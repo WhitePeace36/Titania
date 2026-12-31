@@ -129,7 +129,7 @@ struct cng_akey : cng_obj, pooled<cng_akey> {
 struct cng_secret : cng_obj, pooled<cng_secret> { std::vector<unsigned char> z; ~cng_secret() { OPENSSL_cleanse(z.data(), z.size()); } };
 cng_akey *akey_get(void *h) { return obj_get<cng_akey>(h, MAGIC_AKEY); }
 cng_akey *akey_new() { return new (std::nothrow) cng_akey(); }   /* NCrypt: published by akey_publish */
-void akey_publish(cng_akey *k) { publish(k, MAGIC_AKEY); }
+bool akey_publish(cng_akey *k) { return publish(k, MAGIC_AKEY); }
 void akey_put(cng_akey *k) { if (k && k->magic.load() == MAGIC_AKEY) obj_destroy<cng_akey>(k, MAGIC_AKEY); else if (k) obj_put(k); }
 /* the key strength Windows reports: the size, except curve25519 (253) */
 int akey_strength(const cng_akey *k) { return k->curve >= 0 ? curves[k->curve].strength : k->bits; }
@@ -611,8 +611,7 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateKeyPair(void *alg, void **out, ULONG bi
             k->prov = a; k->alg = a->d->name; k->kind = kind; k->generic = (kind == AK_ECDH || kind == AK_ECDSA) && !a->d->curve;
             k->curve = curve; k->bits = curve >= 0 ? curve_bits(curve) : (int)bits;
             if (kind == AK_MLKEM) k->mlkem_set = (int)bits;
-            publish(k, MAGIC_AKEY);
-            *out = k;
+            st = publish_out(k, MAGIC_AKEY, out);
         }
     }
     if (tt_debug) {
@@ -1146,8 +1145,7 @@ static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, cons
     else {
         if (!(st = import_pair(a, (const WCHAR *)type_w.c_str(), &k, in, cbin, flags))) {
             obj_ref(a); k->prov = a;
-            publish(k, MAGIC_AKEY);
-            *out = k;
+            st = publish_out(k, MAGIC_AKEY, out);
         }
     }
     if (__builtin_expect(tt_debug, 0)) {
@@ -1531,9 +1529,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, 
             if (!d) { obj_put(n); return ST_NO_MEMORY; }
             n->chains.push_back(d);
         }
-        publish(n, MAGIC_KEY);
-        *out = n;
-        return ST_OK;
+        return publish_out(n, MAGIC_KEY, out);
     }
     ref<cng_akey> a(akey_get(key));
     if (!a) return ST_INVALID_HANDLE;
@@ -1566,16 +1562,22 @@ static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **o
                 bn_guard sx, sy;
                 sx.b = BN_new(); sy.b = BN_new();
                 unsigned cb = ec_bytes(a->bits);
-                s->z.resize(cb);
-                bool ok = sp && sx.b && sy.b &&
-                          EC_POINT_mul(a->custom_ec_group, sp, NULL, b->custom_ec_pub, a->custom_ec_priv, NULL) == 1 &&
-                          !EC_POINT_is_at_infinity(a->custom_ec_group, sp) &&
-                          EC_POINT_get_affine_coordinates(a->custom_ec_group, sp, sx.b, sy.b, NULL) == 1 &&
-                          BN_bn2binpad(sx.b, s->z.data(), (int)cb) == (int)cb;
-                EC_POINT_free(sp);
-                ERR_clear_error();
-                if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
-                else { publish(s, MAGIC_SECRET); *out = s; }
+                if (!tt::try_vec_grow(s->z, cb)) {
+                    EC_POINT_free(sp);
+                    obj_put(s);
+                    st = ST_NO_MEMORY;
+                } else {
+                    s->z.resize(cb);
+                    bool ok = sp && sx.b && sy.b &&
+                              EC_POINT_mul(a->custom_ec_group, sp, NULL, b->custom_ec_pub, a->custom_ec_priv, NULL) == 1 &&
+                              !EC_POINT_is_at_infinity(a->custom_ec_group, sp) &&
+                              EC_POINT_get_affine_coordinates(a->custom_ec_group, sp, sx.b, sy.b, NULL) == 1 &&
+                              BN_bn2binpad(sx.b, s->z.data(), (int)cb) == (int)cb;
+                    EC_POINT_free(sp);
+                    ERR_clear_error();
+                    if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
+                    else st = publish_out(s, MAGIC_SECRET, out);
+                }
             }
         }
     }
@@ -1600,13 +1602,17 @@ static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **o
             } else ok = ok && EVP_PKEY_derive_set_peer(c, b->pk) > 0;
             if (ok && a->kind == AK_DH) EVP_PKEY_CTX_set_dh_pad(c, 1);   /* Z keeps the length of p */
             ok = ok && EVP_PKEY_derive(c, NULL, &n) > 0;
-            if (ok) { s->z.resize(n); ok = EVP_PKEY_derive(c, s->z.data(), &n) > 0; s->z.resize(n); }
+            bool oom = false;
+            if (ok) {
+                if (!tt::try_vec_grow(s->z, n)) { ok = false; oom = true; }
+                else { s->z.resize(n); ok = EVP_PKEY_derive(c, s->z.data(), &n) > 0; s->z.resize(n); }
+            }
             EVP_PKEY_CTX_free(c);
             ERR_clear_error();
             /* curve25519's shared secret is little-endian; the KDFs take Z big-endian as for the other curves */
             if (ok && a->curve == CURVE_25519) std::reverse(s->z.begin(), s->z.end());
-            if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
-            else { publish(s, MAGIC_SECRET); *out = s; }
+            if (!ok) { obj_put(s); st = oom ? ST_NO_MEMORY : ST_INVALID_PARAMETER; }
+            else st = publish_out(s, MAGIC_SECRET, out);
         }
     }
     if (tt_debug) {

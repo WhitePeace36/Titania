@@ -126,9 +126,9 @@ template <class T> bool attach_user(HWND d, T *s)
 {
     tt::ScopedLock g(print_state_mu());
     auto &mp = print_state_map();
-    if (mp.count(d)) return false;
+    if (mp.count(d) || !tt::try_hash_insert_probe(mp)) return false;
     __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
-    mp[d] = s;
+    mp.emplace(d, s);
     return true;
 }
 template <class T> T *retain_user(HWND d)

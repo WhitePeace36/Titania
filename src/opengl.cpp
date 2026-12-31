@@ -1959,7 +1959,15 @@ static void gl_record_rbos(GLsizei n, const GLuint *ids)
     gl_share_group *g = cur_ctx->group.get();
     tt::ScopedLock l(g->lock);
     gl_mark_group_obj(g);
-    for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) g->gen_rbos.insert(id);
+    for (GLsizei i = 0; i < n; i++) {
+        if (GLuint id = copy.p[i]) {
+            if (!g->gen_rbos.count(id) && !tt::try_hash_insert_probe(g->gen_rbos)) {
+                gl_set_pending_error(GL_OUT_OF_MEMORY);
+                break;
+            }
+            g->gen_rbos.insert(id);
+        }
+    }
 }
 static bool gl_erase_rbos(GLsizei n, const GLuint *ids)
 {
@@ -1998,13 +2006,13 @@ static GLuint gl_bind_rbo_ext(GLuint id)
         if (core && !g->ext_rbo_map.empty()) {
             auto it = g->ext_rbo_map.find(id);
             if (it != g->ext_rbo_map.end()) {
-                if (!known) g->gen_rbos.insert(id);
+                if (!known && tt::try_hash_insert_probe(g->gen_rbos)) g->gen_rbos.insert(id);
                 gl_mark_group_obj(g);
                 return it->second;
             }
         }
         if (!core || known) {
-            if (!known) g->gen_rbos.insert(id);
+            if (!known && tt::try_hash_insert_probe(g->gen_rbos)) g->gen_rbos.insert(id);
             gl_mark_group_obj(g);
             return id;
         }
@@ -2018,12 +2026,20 @@ static GLuint gl_bind_rbo_ext(GLuint id)
     {
         tt::ScopedLock l(g->lock);
         if (rid) {
-            auto [it, ins] = g->ext_rbo_map.emplace(id, rid);
-            res = it->second;
-            delete_dup = !ins;
-            __atomic_store_n(&g->has_ext_rbos, true, __ATOMIC_RELEASE);
+            auto it = g->ext_rbo_map.find(id);
+            if (it != g->ext_rbo_map.end()) {
+                res = it->second;
+                delete_dup = true;
+            } else if (tt::try_hash_insert_probe(g->ext_rbo_map)) {
+                g->ext_rbo_map.emplace(id, rid);
+                res = rid;
+                __atomic_store_n(&g->has_ext_rbos, true, __ATOMIC_RELEASE);
+            } else {
+                delete_dup = true;
+                gl_set_pending_error(GL_OUT_OF_MEMORY);
+            }
         }
-        g->gen_rbos.insert(id);
+        if (!g->gen_rbos.count(id) && tt::try_hash_insert_probe(g->gen_rbos)) g->gen_rbos.insert(id);
         gl_mark_group_obj(g);
     }
     if (delete_dup) {
@@ -2093,11 +2109,18 @@ static GLsync gl_sync_add(GLsync real_s)
 {
     if (!cur_ctx || !cur_ctx->group) return real_s;
     gl_share_group *g = cur_ctx->group.get();
-    tt::ScopedLock l(g->lock);
-    __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
-    uintptr_t id = g->next_sync++;
-    g->syncs[id] = real_s;
-    return (GLsync)id;
+    {
+        tt::ScopedLock l(g->lock);
+        if (tt::try_hash_insert_probe(g->syncs)) {
+            __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
+            uintptr_t id = g->next_sync++;
+            g->syncs.emplace(id, real_s);
+            return (GLsync)id;
+        }
+    }
+    if (auto del = __atomic_load_n(&real_glDeleteSync, __ATOMIC_ACQUIRE)) del(real_s);
+    gl_set_pending_error(GL_OUT_OF_MEMORY);
+    return nullptr;
 }
 static GLsync gl_sync_lookup(GLsync guest_s, bool erase)
 {
@@ -3754,8 +3777,17 @@ int tt_gl_h25_postwait_test(HDC dc)
     {
         pthread_mutex_lock(&gl_lock);
         auto it = surfaces.find(hw);
-        if (it != surfaces.end()) prev = it->second;
-        surfaces[hw] = tmp;
+        if (it != surfaces.end()) {
+            prev = it->second;
+            it->second = tmp;
+        } else {
+            if (!tt::try_hash_insert_probe(surfaces)) {
+                pthread_mutex_unlock(&gl_lock);
+                delete tmp;
+                return 0;
+            }
+            surfaces.emplace(hw, tmp);
+        }
         gl_shown_state_hook = mock_shown;
         h_eglSwapBuffers = mock_swap;
         pthread_mutex_unlock(&gl_lock);
@@ -3766,8 +3798,11 @@ int tt_gl_h25_postwait_test(HDC dc)
         pthread_mutex_lock(&gl_lock);
         gl_shown_state_hook = nullptr;
         h_eglSwapBuffers = sv_swap;
-        if (prev) surfaces[hw] = prev;
-        else surfaces.erase(hw);
+        if (prev) {
+            auto it = surfaces.find(hw);
+            if (it != surfaces.end()) it->second = prev;
+            else if (tt::try_hash_insert_probe(surfaces)) surfaces.emplace(hw, prev);
+        } else surfaces.erase(hw);
         pthread_mutex_unlock(&gl_lock);
     }
     delete tmp;

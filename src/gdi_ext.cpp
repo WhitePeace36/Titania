@@ -1014,7 +1014,19 @@ static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_r
     HDC key = norm_dc(hdc);
     tt::ScopedLock l(gdi_ext_lock);
     if (all_zero) dc_virt_res.erase(key);
-    else { dc_virt_res[key] = { horz_res, vert_res, horz_size, vert_size }; __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE); }
+    else {
+        auto it = dc_virt_res.find(key);
+        if (it != dc_virt_res.end()) {
+            it->second = { horz_res, vert_res, horz_size, vert_size };
+        } else {
+            if (!tt::try_hash_insert_probe(dc_virt_res)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            dc_virt_res.emplace(key, virt_res{ horz_res, vert_res, horz_size, vert_size });
+        }
+        __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
+    }
     return TRUE;
 }
 extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *vert_res, DWORD *horz_size, DWORD *vert_size)

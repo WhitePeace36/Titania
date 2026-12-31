@@ -2483,8 +2483,8 @@ static WINAPI const void *tt_CertCreateContext(DWORD type, DWORD enc, const BYTE
 static WINAPI BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const void **out)
 {
     if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
-        *out = nullptr;
+        const void *zero = nullptr;
+        if (!tt_probe_poke_copy(out, &zero, sizeof zero)) return fail(E_INVALIDARG_);
     }
     if (n > 0 && (!der || !tt_mem_readable(der, n))) return fail(0xC0000005u);
     store_ref s = h ? as_store(h) : store_ref{};
@@ -2515,7 +2515,8 @@ static WINAPI BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWO
             cprops *p = new (std::nothrow) cprops();
             context *c = p ? ctx_new(d, p, nullptr) : nullptr;
             if (!c) { if (p) props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-            *out = &c->pub;
+            const void *pub = &c->pub;
+            if (!tt_poke_copy(out, &pub, sizeof pub)) { ctx_release(c); return fail(E_INVALIDARG_); }
         } else data_release(d);
         return TRUE;
     }
@@ -2525,7 +2526,8 @@ static WINAPI BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWO
     if (!r) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)tt_get_last_error());
     } else if (out) {
-        *out = &c->pub;
+        const void *pub = &c->pub;
+        if (!tt_poke_copy(out, &pub, sizeof pub)) { ctx_release(c); return fail(E_INVALIDARG_); }
     }
     return r;
 }
@@ -3139,10 +3141,14 @@ static WINAPI BOOL tt_CertSerializeCTLStoreElement(const CTL_CONTEXT *c, DWORD f
 static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DWORD n, DWORD disp, DWORD flags, DWORD types, DWORD *type_out, const void **out)
 {
     (void)flags;
-    if (out && !tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
-    if (type_out && !tt_mem_writable(type_out, sizeof(*type_out))) return fail(E_INVALIDARG_);
-    if (out) *out = nullptr;
-    if (type_out) *type_out = 0;
+    if (out) {
+        const void *zero = nullptr;
+        if (!tt_probe_poke_copy(out, &zero, sizeof zero)) return fail(E_INVALIDARG_);
+    }
+    if (type_out) {
+        DWORD zero = 0;
+        if (!tt_probe_poke_copy(type_out, &zero, sizeof zero)) return fail(E_INVALIDARG_);
+    }
     if (!d || !n) return fail(1100 /* ERROR_END_OF_MEDIA */);
     if (!tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
     store_ref s = h ? as_store(h) : store_ref{};
@@ -3165,7 +3171,22 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
         }
     }
     props_release(p); data_release(cd);
-    if (r) { if (type_out) *type_out = (DWORD)t + 1; if (out && res) *out = &res->pub; }
+    if (r) {
+        if (type_out) {
+            DWORD tv = (DWORD)t + 1;
+            if (!tt_poke_copy(type_out, &tv, sizeof tv)) {
+                if (res) ctx_release(res);
+                return fail(E_INVALIDARG_);
+            }
+        }
+        if (out && res) {
+            const void *pub = &res->pub;
+            if (!tt_poke_copy(out, &pub, sizeof pub)) {
+                ctx_release(res);
+                return fail(E_INVALIDARG_);
+            }
+        }
+    }
     return r;
 }
 static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void *para, DWORD flags)

@@ -1231,10 +1231,15 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
         tt_object *inj_o = get_custom_obj(hDevice, TT_INJ_DEV_KIND_);
         if (inj_o) {
             auto *d = static_cast<InjDeviceObj *>(inj_o->u.custom.data);
+            bool oom = false;
             pthread_mutex_lock(&g_rim_lock);
-            d->feature_reports[report_id] = std::move(in_copy);
+            auto it = d->feature_reports.find(report_id);
+            if (it != d->feature_reports.end()) it->second = std::move(in_copy);
+            else if (!tt::try_hash_insert_probe(d->feature_reports)) oom = true;
+            else d->feature_reports.emplace(report_id, std::move(in_copy));
             pthread_mutex_unlock(&g_rim_lock);
             tt_object_release(inj_o);
+            if (oom) return RIM_STATUS_INSUFFICIENT_RESOURCES;
         }
         DWORD zero = 0;
         if (lpBytesReturned) memcpy(lpBytesReturned, &zero, sizeof zero);
@@ -2084,11 +2089,19 @@ static WINAPI BOOL tt_SetFeatureReportResponse(HANDLE hDevice, const void *pRepo
     }
     BYTE report_id = rep.bytes()[0];
 
+    bool oom = false;
     pthread_mutex_lock(&g_rim_lock);
-    d->feature_reports[report_id] = std::move(rep);
+    auto it = d->feature_reports.find(report_id);
+    if (it != d->feature_reports.end()) it->second = std::move(rep);
+    else if (!tt::try_hash_insert_probe(d->feature_reports)) oom = true;
+    else d->feature_reports.emplace(report_id, std::move(rep));
     pthread_mutex_unlock(&g_rim_lock);
 
     tt_object_release(o);
+    if (oom) {
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2447,7 +2460,17 @@ static WINAPI BOOL tt_SetPointerDeviceInputSpace(HANDLE hDevice, DWORD dwInputSp
     }
 
     pthread_mutex_lock(&g_rim_lock);
-    g_dev_input_spaces[(uintptr_t)hDevice] = { dwInputSpaceId, dwFlags };
+    auto is_it = g_dev_input_spaces.find((uintptr_t)hDevice);
+    if (is_it != g_dev_input_spaces.end()) {
+        is_it->second = { dwInputSpaceId, dwFlags };
+    } else {
+        if (!tt::try_hash_insert_probe(g_dev_input_spaces)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_dev_input_spaces.emplace((uintptr_t)hDevice, InputSpaceBinding{ dwInputSpaceId, dwFlags });
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2461,7 +2484,17 @@ static WINAPI BOOL tt_SetThreadInputBlocked(DWORD dwThreadId, BOOL bBlocked)
     }
     pthread_mutex_lock(&g_rim_lock);
     if (bBlocked) {
-        g_thread_input_blocked[ser] = true;
+        auto it = g_thread_input_blocked.find(ser);
+        if (it != g_thread_input_blocked.end()) {
+            it->second = true;
+        } else {
+            if (!tt::try_hash_insert_probe(g_thread_input_blocked)) {
+                pthread_mutex_unlock(&g_rim_lock);
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_thread_input_blocked.emplace(ser, true);
+        }
     } else {
         g_thread_input_blocked.erase(ser);
     }

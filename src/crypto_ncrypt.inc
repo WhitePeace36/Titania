@@ -91,12 +91,14 @@ WINAPI void nc_put(nc_obj *o)
     else if (m == NC_KEY_MAGIC) delete (nc_key *)o;
     else if (m == NC_SECRET_MAGIC) delete (nc_secret *)o;
 }
-void nc_register(nc_obj *o)
+bool nc_register(nc_obj *o)
 {
     tt::ScopedWrLock l(nc_lock);
     alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
     if (!nc_handles) nc_handles = new (buf) std::unordered_set<void *>();
+    if (!tt::try_hash_insert_probe(*nc_handles)) return false;
     nc_handles->insert(o);
+    return true;
 }
 /* a counted reference to the live object of that type behind h */
 template <class T> WINAPI T *nc_get(ULONG_PTR h, DWORD magic)
@@ -133,7 +135,23 @@ bool nc_close(ULONG_PTR h)
     nc_put(o);
     return true;
 }
-nc_prov *nc_prov_new(bool pcp = false) { nc_prov *p = new (std::nothrow) nc_prov(pcp); if (p) nc_register(p); return p; }
+nc_prov *nc_prov_new(bool pcp = false)
+{
+    nc_prov *p = new (std::nothrow) nc_prov(pcp);
+    if (!p) return nullptr;
+    if (!nc_register(p)) { nc_put(p); return nullptr; }
+    return p;
+}
+/* registers o into nc_handles and pokes *out; pins a ref across register+poke for ABA-safe nc_close rollback */
+LONG nc_publish_out(nc_obj *o, ULONG_PTR *out)
+{
+    o->refs.fetch_add(1, std::memory_order_relaxed);
+    nc_ref<nc_obj> pin(o);
+    if (!nc_register(o)) { nc_put(o); return NTE_NO_MEMORY__; }
+    ULONG_PTR h = (ULONG_PTR)o;
+    if (!tt_poke_copy(out, &h, sizeof h)) { nc_close(h); return NTE_INVALID_PARAMETER__; }
+    return 0;
+}
 /* a new provider reference for a key (the caller's handle stays its own) */
 nc_prov *nc_prov_ref(nc_prov *p) { p->refs.fetch_add(1, std::memory_order_relaxed); return p; }
 
@@ -242,7 +260,7 @@ cng_akey *akey_of(EVP_PKEY *pk, const std::string &alg)
     else a->priv = EVP_PKEY_get_bn_param(pk, a->kind == AK_RSA ? OSSL_PKEY_PARAM_RSA_D : OSSL_PKEY_PARAM_PRIV_KEY, &d);
     BN_clear_free(d);
     ERR_clear_error();
-    akey_publish(a);   /* the bcrypt functions take it as a key handle */
+    if (!akey_publish(a)) { obj_put(a); return nullptr; }   /* the bcrypt functions take it as a key handle */
     return a;
 }
 /* an unfinalized key of algorithm alg */
@@ -257,7 +275,7 @@ cng_akey *akey_unfinalized(const std::string &alg)
     a->bits = a->curve >= 0 ? curve_bits(a->curve) :
               (d->cls == CLS_CIPHER && d->key_min) ? (int)d->key_min : (int)lengths_of(a->kind, 0).def;
     if (a->generic || a->kind == AK_MLKEM) a->bits = 0;
-    akey_publish(a);
+    if (!akey_publish(a)) { obj_put(a); return nullptr; }
     return a;
 }
 
@@ -487,7 +505,7 @@ ULONG_PTR ncrypt_open_key(const WCHAR *provider, const WCHAR *name, DWORD keyspe
     nc_key *k = nc_load(cr::w2u(name), flags & NCRYPT_MACHINE_KEY, p);
     nc_close((ULONG_PTR)p);   /* the key keeps its own reference */
     if (!k) { *err = (DWORD)NTE_BAD_KEYSET___; return 0; }
-    nc_register(k);
+    if (!nc_register(k)) { nc_put(k); *err = (DWORD)NTE_NO_MEMORY__; return 0; }
     return (ULONG_PTR)k;
 }
 bool ncrypt_store_pkey(const WCHAR *provider, const WCHAR *name, EVP_PKEY *pk, bool machine, bool exportable, DWORD *err)
@@ -507,7 +525,7 @@ bool ncrypt_store_pkey(const WCHAR *provider, const WCHAR *name, EVP_PKEY *pk, b
 static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *name, DWORD flags)
 {
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
-    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    ULONG_PTR z = 0; if (!tt_poke_copy(out, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
     std::string n = KSP;
     if (name) {
         std::u16string tmp;
@@ -524,11 +542,9 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
     }
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     // shortcut: Microsoft Platform Crypto Provider is a lightweight Proton-matching stub (no /dev/tpmrm0 TPM 2.0 backend yet); replace with real /dev/tpmrm0 backend only if an app/game requires hardware TPM 2.0 attestation/quotes.
-    nc_prov *np = nc_prov_new(is_pcp);
+    nc_prov *np = new (std::nothrow) nc_prov(is_pcp);
     if (!np) return NTE_NO_MEMORY__;
-    ULONG_PTR pv = (ULONG_PTR)np;
-    memcpy(out, &pv, sizeof pv);
-    return 0;
+    return nc_publish_out(np, out);
 }
 static WINAPI LONG tt_NCryptFreeObject(ULONG_PTR h)
 {
@@ -553,7 +569,7 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !alg) return RPC_NULL_REF;
     if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
-    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    ULONG_PTR z = 0; if (!tt_poke_copy(out, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE)) return NTE_BAD_FLAGS__;
     std::u16string aw;
     bool oom = false;
@@ -583,10 +599,7 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     k->alg = cd->name; k->name = n; k->machine = machine; k->keyspec = keyspec;
     k->k = akey_unfinalized(k->alg);
     if (!k->k) { nc_put(k); return NTE_NO_MEMORY__; }
-    nc_register(k);
-    ULONG_PTR kh = (ULONG_PTR)k;
-    memcpy(out, &kh, sizeof kh);
-    return 0;
+    return nc_publish_out(k, out);
 }
 static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)
 {
@@ -619,14 +632,12 @@ static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR 
     std::u16string nw;
     bool oom = false;
     if (!tt_peek_guest_wstr(name, nw, false, &oom)) return oom ? NTE_NO_MEMORY__ : NTE_INVALID_PARAMETER__;
-    *out = 0;
+    ULONG_PTR z = 0; if (!tt_poke_copy(out, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
     if (p->is_pcp) return NTE_BAD_KEYSET___;   /* PCP stub: no persisted hardware TPM keys */
     nc_key *k = nc_load(cr::w2u((const WCHAR *)nw.c_str()), flags & NCRYPT_MACHINE_KEY, p.get());
     if (!k) return NTE_BAD_KEYSET___;
-    nc_register(k);
-    *out = (ULONG_PTR)k;
-    return 0;
+    return nc_publish_out(k, out);
 }
 static WINAPI LONG tt_NCryptDeleteKey(ULONG_PTR h, DWORD flags)
 {
@@ -741,11 +752,18 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         /* the key's provider, one more handle reference for the caller to free (as .NET does) */
         {
             tt::ScopedWrLock l(nc_lock);
+            if (!nc_handles->count(k->prov)) {
+                if (!tt::try_hash_insert_probe(*nc_handles)) return NTE_NO_MEMORY__;
+                k->prov->handles = 0;
+                nc_handles->insert(k->prov);
+            }
             nc_prov_ref(k->prov);
-            if (!nc_handles->count(k->prov)) { k->prov->handles = 0; nc_handles->insert(k->prov); }
             k->prov->handles++;
         }
-        memcpy(out, &ph, sizeof ph);
+        if (!tt_poke_copy(out, &ph, sizeof ph)) {
+            nc_close(ph);
+            return NTE_INVALID_PARAMETER__;
+        }
         return 0;
     }
     if (pn(prop, "UI Policy")) {
@@ -1596,9 +1614,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         if (!(flags & NCRYPT_OVERWRITE) && nc_exists(k->name, k->machine)) { nc_put(k); return NTE_EXISTS___; }
         if (k->finalized && !nc_persist(k)) { nc_put(k); return NTE_PERM___; }
     }
-    nc_register(k);
-    *out = (ULONG_PTR)k;
-    return 0;
+    return nc_publish_out(k, out);
 }
 static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR *type, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags)
 {
@@ -1797,7 +1813,7 @@ static WINAPI LONG tt_NCryptSecretAgreement(ULONG_PTR priv, ULONG_PTR pub, ULONG
     if (!a || !b) return NTE_INVALID_HANDLE__;
     if (!out) return RPC_NULL_REF;
     if (!tt_mem_writable(out, sizeof *out)) return NTE_INVALID_PARAMETER__;
-    *out = 0;
+    ULONG_PTR z = 0; if (!tt_poke_copy(out, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     if (!a->finalized || !b->finalized) return NTE_BAD_KEY_STATE___;
     if (a->k->kind != AK_ECDH && a->k->kind != AK_DH) return NTE_NOT_SUPPORTED__;
@@ -1808,9 +1824,7 @@ static WINAPI LONG tt_NCryptSecretAgreement(ULONG_PTR priv, ULONG_PTR pub, ULONG
     nc_secret *o = new (std::nothrow) nc_secret();
     if (!o) { tt_BCryptDestroySecret(s); return NTE_NO_MEMORY__; }
     o->s = s;
-    nc_register(o);
-    *out = (ULONG_PTR)o;
-    return 0;
+    return nc_publish_out(o, out);
 }
 static WINAPI LONG tt_NCryptDeriveKey(ULONG_PTR secret, const WCHAR *kdf, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags)
 {
@@ -2234,8 +2248,9 @@ static WINAPI LONG tt_NCryptTranslateHandle(ULONG_PTR *prov, ULONG_PTR *key, ULO
     if (!key) return RPC_NULL_REF;
     if (!tt_mem_writable(key, sizeof *key)) return NTE_INVALID_PARAMETER__;
     if (prov && !tt_mem_writable(prov, sizeof *prov)) return NTE_INVALID_PARAMETER__;
-    *key = 0;
-    if (prov) *prov = 0;
+    ULONG_PTR z = 0;
+    if (!tt_poke_copy(key, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
+    if (prov && !tt_poke_copy(prov, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     bool exportable = false;
     EVP_PKEY *pk = legacy_key ? cr::capi_key_pkey(legacy_key, &exportable) : cr::capi_prov_key(legacy_prov, spec, &exportable);
@@ -2251,10 +2266,30 @@ static WINAPI LONG tt_NCryptTranslateHandle(ULONG_PTR *prov, ULONG_PTR *key, ULO
     k->export_policy = exportable ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : 0;
     EVP_PKEY_free(pk);
     if (!k->k) { nc_put(k); nc_close((ULONG_PTR)p); return NTE_NO_MEMORY__; }
-    nc_register(k);
-    *key = (ULONG_PTR)k;
-    if (prov) *prov = (ULONG_PTR)p;
-    else nc_close((ULONG_PTR)p);
+    k->refs.fetch_add(1, std::memory_order_relaxed);
+    nc_ref<nc_key> kpin(k);
+    if (!nc_register(k)) { nc_put(k); nc_close((ULONG_PTR)p); return NTE_NO_MEMORY__; }
+    ULONG_PTR kh = (ULONG_PTR)k, ph = (ULONG_PTR)p;
+    if (prov) {
+        if (!tt_poke_copy(prov, &ph, sizeof ph)) {
+            nc_close(kh);
+            nc_close(ph);
+            return NTE_INVALID_PARAMETER__;
+        }
+        if (!tt_poke_copy(key, &kh, sizeof kh)) {
+            tt_poke_copy(prov, &z, sizeof z);
+            nc_close(kh);
+            nc_close(ph);
+            return NTE_INVALID_PARAMETER__;
+        }
+    } else {
+        if (!tt_poke_copy(key, &kh, sizeof kh)) {
+            nc_close(kh);
+            nc_close(ph);
+            return NTE_INVALID_PARAMETER__;
+        }
+        nc_close(ph);
+    }
     return 0;
 }
 

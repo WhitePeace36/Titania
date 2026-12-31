@@ -9982,6 +9982,7 @@ static void *mpr_alloc_buf(size_t sz)
     void *p = calloc(1, alloc_sz);
     if (!p) return nullptr;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    if (!tt::try_hash_insert_probe(st.bufs)) { free(p); return nullptr; }
     st.bufs.insert(p);
     return p;
 }

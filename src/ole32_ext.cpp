@@ -850,13 +850,31 @@ class ObjrefMoniker final : public IMoniker {
         if (it == r.map.end()) return nullptr;
         return it->second->try_addref() ? it->second : nullptr;
     }
-public:
-    explicit ObjrefMoniker(tt::IUnknown *u) : obj_(u)
+    bool register_live()
     {
         auto &r = LiveReg::get();
         tt::ScopedLock l(r.mu);
-        r.map[static_cast<IMoniker *>(this)] = this;
-        r.map[static_cast<IMarshal_e *>(&marshal_)] = this;
+        if (!tt::try_hash_insert_probe(r.map)) return false;
+        r.map.emplace(static_cast<IMoniker *>(this), this);
+        if (!tt::try_hash_insert_probe(r.map)) {
+            r.map.erase(static_cast<IMoniker *>(this));
+            return false;
+        }
+        r.map.emplace(static_cast<IMarshal_e *>(&marshal_), this);
+        return true;
+    }
+public:
+    explicit ObjrefMoniker(tt::IUnknown *u) : obj_(u) {}
+    static ObjrefMoniker *create(tt::IUnknown *u)
+    {
+        ObjrefMoniker *m = new (std::nothrow) ObjrefMoniker(u);
+        if (!m) return nullptr;
+        if (!m->register_live()) {
+            m->obj_ = nullptr;
+            delete m;
+            return nullptr;
+        }
+        return m;
     }
     ~ObjrefMoniker()
     {
@@ -4671,7 +4689,7 @@ static WINAPI HRESULT tt_CreateObjrefMoniker(tt::IUnknown *u, IMoniker **out)
     if (u) {
         if (!tt_probe_com_iface(u, 3, true) || !tt::com_addref_safe(u)) return E_INVALIDARG;
     }
-    ObjrefMoniker *m = new (std::nothrow) ObjrefMoniker(u);
+    ObjrefMoniker *m = ObjrefMoniker::create(u);
     if (!m) {
         if (u) tt::com_release_safe(u);
         return E_OUTOFMEMORY;
@@ -4692,7 +4710,7 @@ static HRESULT make_class_moniker_cls(const GUID &iid, void **out)
 }
 static HRESULT make_objref_moniker_cls(const GUID &iid, void **out)
 {
-    ObjrefMoniker *m = new (std::nothrow) ObjrefMoniker(nullptr);
+    ObjrefMoniker *m = ObjrefMoniker::create(nullptr);
     if (!m) return E_OUTOFMEMORY;
     HRESULT hr = m->QueryInterface(iid, out);
     m->Release();

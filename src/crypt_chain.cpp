@@ -127,7 +127,7 @@ bool engine_register(engine *e)
 {
     tt::ScopedWrLock l(engine_lock);
     if (!live_engines) live_engines = new (std::nothrow) std::unordered_set<void *>();
-    if (!live_engines) return false;
+    if (!live_engines || !tt::try_hash_insert_probe(*live_engines)) return false;
     live_engines->insert(e);
     return true;
 }
@@ -1418,23 +1418,26 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateChainEngine: invalid arg (cfg=%p out=%p)\n", (void *)cfg, (void *)out);
         return fail(E_INVALIDARG_);
     }
-    if (!tt_mem_readable(cfg, sizeof(DWORD))) {
-        *out = nullptr;
+    auto poke_null = [&]() { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); };
+    DWORD cb = 0;
+    if (!tt_peek_copy(&cb, cfg, sizeof cb)) {
+        poke_null();
         return fail(E_INVALIDARG_);
     }
-    DWORD cb = 0;
-    memcpy(&cb, cfg, sizeof cb);
     /* the pre-Windows 7, Windows 7 (up to hExclusiveTrustedPeople) and Windows 8 sizes (bug: the Windows 7 size was rejected) */
     if ((cb != ENGINE_CONFIG_V1 && cb != offsetof(ENGINE_CONFIG, dwExclusiveFlags) && cb != sizeof(ENGINE_CONFIG)) ||
         !tt_mem_readable(cfg, cb)) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateChainEngine: unsupported cbSize=%u (expected %zu/%zu/%zu)\n",
                                (unsigned)cb, (size_t)ENGINE_CONFIG_V1,
                                (size_t)offsetof(ENGINE_CONFIG, dwExclusiveFlags), sizeof(ENGINE_CONFIG));
-        *out = nullptr;
+        poke_null();
         return fail(E_INVALIDARG_);
     }
     ENGINE_CONFIG snap = {};
-    memcpy(&snap, cfg, cb);
+    if (!tt_peek_copy(&snap, cfg, cb)) {
+        poke_null();
+        return fail(E_INVALIDARG_);
+    }
     snap.cbSize = cb;
     tt::TryBuf add_stores;
     if (snap.cAdditionalStore) {
@@ -1442,18 +1445,18 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
         if (!snap.rghAdditionalStore ||
             !tt::checked_mul((size_t)snap.cAdditionalStore, sizeof(void *), &sbytes) ||
             !tt_mem_readable(snap.rghAdditionalStore, sbytes)) {
-            *out = nullptr;
+            poke_null();
             return fail(E_INVALIDARG_);
         }
         BYTE chunk[2048];
         for (size_t off = 0; off < sbytes;) {
             size_t take = std::min<size_t>(sbytes - off, sizeof chunk);
             if (!tt_peek_copy(chunk, (const BYTE *)snap.rghAdditionalStore + off, take)) {
-                *out = nullptr;
+                poke_null();
                 return fail(E_INVALIDARG_);
             }
             if (!add_stores.append(chunk, take)) {
-                *out = nullptr;
+                poke_null();
                 return fail(ERROR_NOT_ENOUGH_MEMORY);
             }
             off += take;
@@ -1472,16 +1475,36 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
             }
         }
         if (sys_root) store_close(sys_root);
-        if (missing) { *out = nullptr; return fail(ERROR_FILE_NOT_FOUND); }
+        if (missing) { poke_null(); return fail(ERROR_FILE_NOT_FOUND); }
     }
     engine *e = make_engine(snap.dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, &snap);
-    if (!e || !engine_register(e)) {
-        if (e) engine_release(e);
+    if (!e) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    __atomic_add_fetch(&e->refs, 1, __ATOMIC_ACQ_REL);   /* pin across register+poke for ABA-safe rollback */
+    if (!engine_register(e)) {
+        engine_release(e);
+        engine_release(e);
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
-    *out = e;
+    void *ep = e;
+    if (!tt_poke_copy(out, &ep, sizeof ep)) {
+        engine *drop = nullptr;
+        {
+            tt::ScopedWrLock l(engine_lock);
+            if (live_engines) {
+                auto it = live_engines->find(e);
+                if (it != live_engines->end()) {
+                    live_engines->erase(it);
+                    drop = e;
+                }
+            }
+        }
+        if (drop) engine_release(drop);
+        engine_release(e);
+        return fail(E_INVALIDARG_);
+    }
+    engine_release(e);
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
-                                *out, (unsigned)snap.cbSize, (unsigned)snap.dwFlags);
+                                ep, (unsigned)snap.cbSize, (unsigned)snap.dwFlags);
     return TRUE;
 }
 static WINAPI void tt_CertFreeCertificateChainEngine(void *h)
@@ -2294,63 +2317,85 @@ struct REV_STATUS { DWORD cbSize, dwIndex, dwError, dwReason; BOOL fHasFreshness
 }
 static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void **contexts, DWORD flags, REV_PARA *para, REV_STATUS *st)
 {
-    if (!st || !tt_mem_readable(st, sizeof(DWORD))) return fail(E_INVALIDARG_);
-    DWORD st_cb = st->cbSize;
-    if (st_cb < offsetof(REV_STATUS, fHasFreshnessTime) || !tt_mem_writable(st, offsetof(REV_STATUS, fHasFreshnessTime)))
+    DWORD st_cb = 0;
+    if (!st || !tt_peek_copy(&st_cb, st, sizeof st_cb)) return fail(E_INVALIDARG_);
+    constexpr size_t kMinRevStatus = offsetof(REV_STATUS, fHasFreshnessTime);
+    if (st_cb < kMinRevStatus || !tt_mem_writable(st, kMinRevStatus))
         return fail(E_INVALIDARG_);
-    st->dwIndex = 0; st->dwError = 0; st->dwReason = 0;
+    DWORD z3[3] = { 0, 0, 0 };
+    if (!tt_poke_copy(&st->dwIndex, z3, sizeof z3)) return fail(E_INVALIDARG_);
     if (!n) return TRUE;
-    if ((enc & 0xFFFF) != 1 || type != 1 /* CERT_CONTEXT_REVOCATION_TYPE */) { st->dwError = E_NO_REVOCATION_DLL; return fail(E_NO_REVOCATION_DLL); }
+    if ((enc & 0xFFFF) != 1 || type != 1 /* CERT_CONTEXT_REVOCATION_TYPE */) {
+        DWORD err = E_NO_REVOCATION_DLL;
+        tt_poke_copy(&st->dwError, &err, sizeof err);
+        return fail(E_NO_REVOCATION_DLL);
+    }
     size_t ctx_bytes = 0;
     if (!contexts || !tt::checked_mul<size_t>(n, sizeof(void *), &ctx_bytes) || !tt_mem_readable(contexts, ctx_bytes))
         return fail(E_INVALIDARG_);
     std::vector<const CERT_CONTEXT *> ctxs;
-    ctxs.reserve(std::min<DWORD>(n, 64));
+    if (!tt::try_vec_grow(ctxs, std::min<DWORD>(n, 64))) return fail(ERROR_NOT_ENOUGH_MEMORY);
     for (DWORD i = 0; i < n; i++) {
-        const CERT_CONTEXT *c = (const CERT_CONTEXT *)contexts[i];
-        if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo || !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo))
-            return fail(E_INVALIDARG_);
+        const CERT_CONTEXT *c = nullptr;
+        if (!tt_peek_copy(&c, &contexts[i], sizeof c) || !c) return fail(E_INVALIDARG_);
+        CERT_CONTEXT csnap{};
+        if (!tt_peek_copy(&csnap, c, sizeof csnap) || !csnap.pCertInfo) return fail(E_INVALIDARG_);
+        CERT_INFO cisnap{};
+        if (!tt_peek_copy(&cisnap, csnap.pCertInfo, sizeof cisnap)) return fail(E_INVALIDARG_);
+        if (!tt::try_vec_grow(ctxs, ctxs.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         ctxs.push_back(c);
     }
     REV_PARA psnap{};
     DWORD para_cb = 0;
     if (para) {
-        if (!tt_mem_readable(para, sizeof(DWORD))) return fail(E_INVALIDARG_);
-        para_cb = para->cbSize;
+        if (!tt_peek_copy(&para_cb, para, sizeof para_cb)) return fail(E_INVALIDARG_);
         size_t copy_cb = std::min<size_t>(para_cb, sizeof(REV_PARA));
-        if (copy_cb && !tt_mem_readable(para, copy_cb)) return fail(E_INVALIDARG_);
-        if (copy_cb) memcpy(&psnap, para, copy_cb);
+        if (copy_cb && !tt_peek_copy(&psnap, para, copy_cb)) return fail(E_INVALIDARG_);
     }
     uint64_t when = now_ft();
     if (para_cb >= offsetof(REV_PARA, pftTimeToUse) + sizeof(void *) && psnap.pftTimeToUse) {
-        if (!tt_mem_readable(psnap.pftTimeToUse, sizeof(FT))) return fail(E_INVALIDARG_);
-        FT ft_snap = *psnap.pftTimeToUse;
+        FT ft_snap{};
+        if (!tt_peek_copy(&ft_snap, psnap.pftTimeToUse, sizeof ft_snap)) return fail(E_INVALIDARG_);
         when = ft64(ft_snap);
     }
     const CERT_CONTEXT *para_issuer = nullptr;
     if (para_cb >= offsetof(REV_PARA, pIssuerCert) + sizeof(void *) && psnap.pIssuerCert) {
-        if (!tt_mem_readable(psnap.pIssuerCert, sizeof(CERT_CONTEXT)) ||
-            !psnap.pIssuerCert->pCertInfo || !tt_mem_readable(psnap.pIssuerCert->pCertInfo, sizeof(CERT_INFO)))
+        CERT_CONTEXT isnap{};
+        CERT_INFO icisnap{};
+        if (!tt_peek_copy(&isnap, psnap.pIssuerCert, sizeof isnap) || !isnap.pCertInfo ||
+            !tt_peek_copy(&icisnap, isnap.pCertInfo, sizeof icisnap))
             return fail(E_INVALIDARG_);
         para_issuer = psnap.pIssuerCert;
     }
     std::vector<void *> stores;
-    if (para_cb >= offsetof(REV_PARA, hCrlStore) + sizeof(void *) && psnap.hCrlStore) stores.push_back(psnap.hCrlStore);
+    if (para_cb >= offsetof(REV_PARA, hCrlStore) + sizeof(void *) && psnap.hCrlStore) {
+        if (!tt::try_vec_grow(stores, stores.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        stores.push_back(psnap.hCrlStore);
+    }
     if (para_cb >= offsetof(REV_PARA, rgCertStore) + sizeof(void *) && psnap.cCertStore) {
         size_t st_bytes = 0;
         if (!psnap.rgCertStore || !tt::checked_mul<size_t>(psnap.cCertStore, sizeof(void *), &st_bytes) ||
             !tt_mem_readable(psnap.rgCertStore, st_bytes))
             return fail(E_INVALIDARG_);
-        for (DWORD i = 0; i < psnap.cCertStore; i++) stores.push_back(psnap.rgCertStore[i]);
+        for (DWORD i = 0; i < psnap.cCertStore; i++) {
+            void *sh = nullptr;
+            if (!tt_peek_copy(&sh, &psnap.rgCertStore[i], sizeof sh)) return fail(E_INVALIDARG_);
+            if (!tt::try_vec_grow(stores, stores.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            stores.push_back(sh);
+        }
     }
     DWORD fetch_ms = (para_cb >= offsetof(REV_PARA, dwUrlRetrievalTimeout) + sizeof(DWORD) && psnap.dwUrlRetrievalTimeout)
         ? psnap.dwUrlRetrievalTimeout : 15000;
     void *ca = system_store_open("CA"), *root = system_store_open("Root");
+    if (!tt::try_vec_grow(stores, stores.size() + 2)) { store_close(ca); store_close(root); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     stores.push_back(ca); stores.push_back(root);
     BOOL ok = TRUE;
     for (DWORD i = 0; i < n && ok; i++) {
         const CERT_CONTEXT *c = ctxs[i];
-        if (c->hCertStore && store_is(c->hCertStore)) stores.push_back(c->hCertStore);
+        if (c->hCertStore && store_is(c->hCertStore)) {
+            if (!tt::try_vec_grow(stores, stores.size() + 1)) { store_close(ca); store_close(root); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            stores.push_back(c->hCertStore);
+        }
         const CERT_CONTEXT *issuer = nullptr;
         bool own = false;
         if ((flags & 1 /* CERT_VERIFY_REV_CHAIN_FLAG */) && i + 1 < n) issuer = ctxs[i + 1];
@@ -2364,7 +2409,12 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
         }
         rev_result r = check_revocation(c, issuer, stores, when, fetch_ms, flags & 2 /* CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION */);
         if (own) cert_free(issuer);
-        if (r.error) { st->dwIndex = i; st->dwError = r.error; st->dwReason = r.reason; ok = FALSE; tt_set_last_error(r.error); }
+        if (r.error) {
+            DWORD out_st[3] = { i, r.error, r.reason };
+            tt_poke_copy(&st->dwIndex, out_st, sizeof out_st);
+            ok = FALSE;
+            tt_set_last_error(r.error);
+        }
     }
     store_close(ca); store_close(root);
     return ok;

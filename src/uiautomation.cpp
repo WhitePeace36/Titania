@@ -1271,6 +1271,21 @@ public:
         tt::UnwindUndo nch_u(nch, uia_unwind_holder);
         ProviderHolder *hwh = hw_p ? ProviderHolder::create(hw_p) : nullptr;
         UiaNode *node = new (std::nothrow) UiaNode(ph, h, nch, hwh, is_base_hwnd);
+        if (node) {
+            pthread_mutex_lock(&g_uia_lock);
+            if (!tt::try_hash_insert_probe(g_live_nodes)) {
+                pthread_mutex_unlock(&g_uia_lock);
+                node->prov_holder = nullptr;
+                node->nc_holder = nullptr;
+                node->hwnd_holder = nullptr;
+                delete node;
+                node = nullptr;
+            } else {
+                node->uid = g_next_node_id++;
+                g_live_nodes.insert(node);
+                pthread_mutex_unlock(&g_uia_lock);
+            }
+        }
         if (!node) {
             if (hwh) hwh->release();
             nch_u.end();
@@ -1288,10 +1303,6 @@ private:
     UiaNode(ProviderHolder *ph, HWND h, ProviderHolder *nch, ProviderHolder *hwh, bool is_base_hwnd)
         : prov_holder(ph), nc_holder(nch), hwnd_holder(hwh), hwnd(h), prov_is_base_hwnd(is_base_hwnd)
     {
-        pthread_mutex_lock(&g_uia_lock);
-        uid = g_next_node_id++;
-        g_live_nodes.insert(this);
-        pthread_mutex_unlock(&g_uia_lock);
     }
 
 public:
@@ -8495,11 +8506,20 @@ public:
     int pattern_id = 0;
     IUnknown *provider = nullptr;
 
-    UiaPatternObj(int pid, IUnknown *p) : pattern_id(pid), provider(p)
+    UiaPatternObj(int pid, IUnknown *p) : pattern_id(pid), provider(p) {}
+    static UiaPatternObj *create(int pid, IUnknown *p)
     {
+        auto *obj = new (std::nothrow) UiaPatternObj(pid, p);
+        if (!obj) return nullptr;
         pthread_mutex_lock(&g_uia_lock);
-        g_live_patterns.insert(this);
+        if (!tt::try_hash_insert_probe(g_live_patterns)) {
+            pthread_mutex_unlock(&g_uia_lock);
+            delete obj;
+            return nullptr;
+        }
+        g_live_patterns.insert(obj);
         pthread_mutex_unlock(&g_uia_lock);
+        return obj;
     }
     ~UiaPatternObj() = default;
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
@@ -8537,11 +8557,20 @@ public:
     LONG refs_ = 1;
     IUnknown *provider = nullptr;
 
-    explicit UiaTextRangeObj(IUnknown *p) : provider(p)
+    explicit UiaTextRangeObj(IUnknown *p) : provider(p) {}
+    static UiaTextRangeObj *create(IUnknown *p)
     {
+        auto *obj = new (std::nothrow) UiaTextRangeObj(p);
+        if (!obj) return nullptr;
         pthread_mutex_lock(&g_uia_lock);
-        g_live_textranges.insert(this);
+        if (!tt::try_hash_insert_probe(g_live_textranges)) {
+            pthread_mutex_unlock(&g_uia_lock);
+            delete obj;
+            return nullptr;
+        }
+        g_live_textranges.insert(obj);
         pthread_mutex_unlock(&g_uia_lock);
+        return obj;
     }
     ~UiaTextRangeObj() = default;
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
@@ -8646,7 +8675,7 @@ static WINAPI HRESULT tt_UiaGetPatternProvider(void *huianode, int pattern_id, v
     }
     if (hr < 0) return hr;
     if (!pat_unk) return S_OK;
-    auto *obj = new (std::nothrow) UiaPatternObj(pattern_id, pat_unk);
+    auto *obj = UiaPatternObj::create(pattern_id, pat_unk);
     if (!obj) { tt::com_release_safe(pat_unk); return E_OUTOFMEMORY; }
     void *h = static_cast<void *>(obj);
     if (!uia_poke(phobj, h)) { tt_UiaPatternRelease(h); return E_POINTER; }
@@ -9525,7 +9554,7 @@ static HRESULT acquire_textrange_iface(void *hobj, size_t slot, ITextRangeProvid
 static HRESULT wrap_tr_handle(ITextRangeProvider_ *trp, void **out)
 {
     if (!trp) { *out = nullptr; return S_OK; }
-    auto *obj = new (std::nothrow) UiaTextRangeObj(trp);
+    auto *obj = UiaTextRangeObj::create(trp);
     if (!obj) { tt::com_release_safe(trp); return E_OUTOFMEMORY; }
     void *h = static_cast<void *>(obj);
     if (!uia_poke(out, h)) { tt_UiaTextRangeRelease(h); return E_POINTER; }
@@ -9604,7 +9633,7 @@ static HRESULT wrap_tr_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
         ITextRangeProvider_ *trp = nullptr;
         if (elem) uia_qi_local(elem, IID_ITextRangeProvider_, &trp);
         tt::UnwindUndo trp_u(trp, uia_unwind_release);
-        auto *obj = trp ? new (std::nothrow) UiaTextRangeObj(trp) : nullptr;
+        auto *obj = trp ? UiaTextRangeObj::create(trp) : nullptr;
         trp_u.end();
         if (trp && !obj) { tt::com_release_safe(trp); hr = E_OUTOFMEMORY; break; }
         LONG idx = (LONG)i;

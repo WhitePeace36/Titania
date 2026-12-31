@@ -1076,11 +1076,15 @@ static WINAPI ATOM register_class_ms(const WNDCLASSEXW *wc, bool unicode, bool d
     pthread_mutex_lock(&win_lock);
     tt_class *c = nullptr;
     DWORD err = 0;
+    const bool has_ver = !wc_eq_ci(ver, base);
     if (class_taken_ver(ver, k.inst, global, system)) err = ERROR_CLASS_ALREADY_EXISTS;
     else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
+    else if (has_ver && (!tt::try_hash_insert_probe(class_ver_names, (tt_wcslen(ver) + 1u) * sizeof(char16_t)) ||
+                         !tt::try_hash_insert_probe(leaked_class_atoms, (tt_wcslen(base) + 1u) * sizeof(char16_t))))
+        err = ERROR_NOT_ENOUGH_MEMORY;
     else if (!(c = class_alloc(base))) err = ERROR_NOT_ENOUGH_MEMORY;
     if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); destroy_small_icon(sm_intern); tt_set_last_error(err); return 0; }
-    if (!wc_eq_ci(ver, base)) {
+    if (has_ver) {
         class_ver_names[c] = (const char16_t *)ver;
         auto ait = classes_by_atom.find(c->atom);
         if (ait != classes_by_atom.end()) {

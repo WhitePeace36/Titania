@@ -81,13 +81,15 @@ static inline CngShard &cng_shard(const void *p)
     h ^= h >> 6;
     return cng_shards[h & 63];
 }
-void publish(cng_obj *o, DWORD magic)
+bool publish(cng_obj *o, DWORD magic)
 {
     CngShard &sh = cng_shard(o);
     CryptoWrLock l(sh.lock);
     if (!sh.set) sh.set = new (sh.set_buf) std::unordered_set<void *>();
+    if (!tt::try_hash_insert_probe(*sh.set)) return false;
     o->magic.store(magic, std::memory_order_release);
     sh.set->insert(o);
+    return true;
 }
 /* a counted reference to the object behind h if it is a live object of that type */
 template <class T> T *obj_get(void *h, DWORD magic)
@@ -146,6 +148,15 @@ template <class T> struct ref {
     explicit operator bool() const { return p != nullptr; }
     T *get() const { return p; }
 };
+/* publishes o into cng_shards and writes *out via tt_poke; pins a ref across publish+poke for ABA-safe rollback */
+template <class T> NTSTATUS_ publish_out(T *o, DWORD magic, void **out)
+{
+    obj_ref(o);
+    ref<T> pin(o);
+    if (!publish(o, magic)) { obj_put(o); return ST_NO_MEMORY; }
+    if (!tt_poke(out, (void *)o)) { obj_destroy<T>(o, magic); return ST_INVALID_PARAMETER; }
+    return ST_OK;
+}
 /* The lock of one key, hash or stream (NULL: none), held while the program's memory is read and written: a tt::CallMutex
  * is no no-suspend region, so a buffer that goes away under a call is the program's access violation, and leaving the call
  * that way gives back the lock and the caller's reference. A thread that is ended in a call finishes it (tt::CallEntry).
@@ -340,7 +351,7 @@ void pseudo_init()
         if (!a) continue;
         a->immortal = true;
         if (pseudo_defs[i].mode) a->mode.store(pseudo_defs[i].mode);
-        publish(a, MAGIC_ALG);
+        if (!publish(a, MAGIC_ALG)) { a->immortal = false; obj_put(a); continue; }
         pseudo_algs[i] = a;
     }
 }
@@ -632,9 +643,7 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     if ((flags & 0x8) && (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC)) return ST_NOT_SUPPORTED;
     cng_alg *a = alg_new(d, flags);
     if (!a) return ST_NO_MEMORY;
-    publish(a, MAGIC_ALG);
-    if (!tt_poke(out, (void *)a)) { obj_destroy<cng_alg>(a, MAGIC_ALG); return ST_INVALID_PARAMETER; }
-    return ST_OK;
+    return publish_out(a, MAGIC_ALG, out);
 }
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
@@ -707,9 +716,7 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
         if (cbsecret && !tt_peek_copy(h->k0.data(), secret, cbsecret)) { obj_put(h); return ST_INVALID_PARAMETER; }
     }
     if (!h->start()) { obj_put(h); return ST_NOT_SUPPORTED; }   /* never delete directly: a stale handle may hold a reference */
-    publish(h, MAGIC_HASH);
-    if (!tt_poke(out, (void *)h)) { obj_destroy<cng_hash>(h, MAGIC_HASH); return ST_INVALID_PARAMETER; }
-    return ST_OK;
+    return publish_out(h, MAGIC_HASH, out);
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_hash_ms(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
@@ -816,9 +823,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     bool ok = n->dg.copy_from(x->dg);
     if (ok && x->mac && !(n->mac = EVP_MAC_CTX_dup(x->mac))) { ERR_clear_error(); ok = false; }
     if (!ok) { obj_put(n); return ST_NO_MEMORY; }
-    publish(n, MAGIC_HASH);
-    if (!tt_poke(out, (void *)n)) { obj_destroy<cng_hash>(n, MAGIC_HASH); return ST_INVALID_PARAMETER; }
-    return ST_OK;
+    return publish_out(n, MAGIC_HASH, out);
 }
 /* BCryptHash: one call; plain digests skip the hash object */
 static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_ms(void *alg, BYTE *secret, ULONG cbsecret, BYTE *in, ULONG cbin, BYTE *out, ULONG cbout)

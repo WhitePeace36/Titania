@@ -3,6 +3,7 @@
 #include "nt_io.h"
 #include "util/dib.h"
 #include "util/tls_pointer.h"
+#include "util/try_alloc.h"
 #include <cmath>
 #include <cstddef>
 #include <new>
@@ -270,10 +271,18 @@ static WINAPI __attribute__((noinline, cold)) HDC create_compatible_dc_slow(HDC 
             goto fail_locked;
         }
         if (rdc) {
-            if (rdc->print) dc_ref_print_metrics[h] = rdc->print->m;
-            else if (!dc_ref_print_metrics.empty()) {
+            if (rdc->print) {
+                auto it = dc_ref_print_metrics.find(h);
+                if (it != dc_ref_print_metrics.end()) it->second = rdc->print->m;
+                else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(h, rdc->print->m);
+            } else if (!dc_ref_print_metrics.empty()) {
                 auto it = dc_ref_print_metrics.find(ref);
-                if (it != dc_ref_print_metrics.end()) dc_ref_print_metrics[h] = it->second;
+                if (it != dc_ref_print_metrics.end()) {
+                    tt_page_metrics m = it->second;
+                    auto dit = dc_ref_print_metrics.find(h);
+                    if (dit != dc_ref_print_metrics.end()) dit->second = m;
+                    else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(h, m);
+                }
             }
         }
         return h;
@@ -672,14 +681,19 @@ extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref)
     if (!ddc || !rdc) return;
     ddc->monitor = rdc->monitor;
     if (rdc->print) {
-        dc_ref_print_metrics[dst] = rdc->print->m;
+        auto dit = dc_ref_print_metrics.find(dst);
+        if (dit != dc_ref_print_metrics.end()) dit->second = rdc->print->m;
+        else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(dst, rdc->print->m);
         ddc->vis = { 0, 0, rdc->print->m.res_w, rdc->print->m.res_h };
         dc_fast_publish(ddc);
     } else {
         auto it = dc_ref_print_metrics.find(ref);
         if (it != dc_ref_print_metrics.end()) {
-            dc_ref_print_metrics[dst] = it->second;
-            ddc->vis = { 0, 0, it->second.res_w, it->second.res_h };
+            tt_page_metrics m = it->second;
+            auto dit = dc_ref_print_metrics.find(dst);
+            if (dit != dc_ref_print_metrics.end()) dit->second = m;
+            else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(dst, m);
+            ddc->vis = { 0, 0, m.res_w, m.res_h };
             dc_fast_publish(ddc);
         } else {
             tt_monitor *m = tt_wl_monitor(rdc->monitor < tt_wl_monitor_count() ? rdc->monitor : 0);

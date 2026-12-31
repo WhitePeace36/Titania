@@ -3975,8 +3975,16 @@ public:
         pthread_mutex_lock(&mu_);
         HIMC_ prev = nullptr;
         auto it = hwnd_imc_.find((uintptr_t)hWnd);
-        if (it != hwnd_imc_.end()) prev = it->second;
-        hwnd_imc_[(uintptr_t)hWnd] = hIME;
+        if (it != hwnd_imc_.end()) {
+            prev = it->second;
+            it->second = hIME;
+        } else {
+            if (!tt::try_hash_insert_probe(hwnd_imc_)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            hwnd_imc_.emplace((uintptr_t)hWnd, hIME);
+        }
         pthread_mutex_unlock(&mu_);
         *phPrev = prev;
         return S_OK;
@@ -3987,9 +3995,13 @@ public:
     {
         if (!tt_probe_write_obj(phIMC)) return E_POINTER;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_hash_insert_probe(imcs_)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         uintptr_t h = next_imc_;
         next_imc_ += 4;
-        imcs_[h] = ImcState{};
+        imcs_.emplace(h, ImcState{});
         pthread_mutex_unlock(&mu_);
         *phIMC = (HIMC_)h;
         return S_OK;
@@ -4264,7 +4276,16 @@ public:
     HRESULT WINAPI AssociateContextEx(HWND hWnd, HIMC_ hIMC, DWORD) override
     {
         pthread_mutex_lock(&mu_);
-        hwnd_imc_[(uintptr_t)hWnd] = hIMC;
+        auto it = hwnd_imc_.find((uintptr_t)hWnd);
+        if (it != hwnd_imc_.end()) {
+            it->second = hIMC;
+        } else {
+            if (!tt::try_hash_insert_probe(hwnd_imc_)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            hwnd_imc_.emplace((uintptr_t)hWnd, hIMC);
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -9985,11 +10006,17 @@ public:
                 }
                 it2->second = this;
             } else {
+                if (it2 == g_ac_map.end() && !tt::try_hash_insert_probe(g_ac_map)) {
+                    pthread_mutex_unlock(&g_ac_map_mu);
+                    if (swl && prev_is_orig) swl(hwndEdit, -4 /* GWLP_WNDPROC */, (LONG_PTR)prev);
+                    return E_OUTOFMEMORY;
+                }
                 if (prev_is_orig) {
                     orig_proc_ = prev;
                     edit_unicode_ = is_u;
                 }
-                g_ac_map[hwndEdit] = this;
+                if (it2 != g_ac_map.end()) it2->second = this;
+                else g_ac_map.emplace(hwndEdit, this);
             }
             pthread_mutex_unlock(&g_ac_map_mu);
         }

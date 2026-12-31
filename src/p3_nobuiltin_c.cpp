@@ -597,14 +597,37 @@ static JsValueObj *js_alloc_value(JsContextObj *ctx, JsValueType type)
     else if (type == JsFunction) v->prototype = ctx->fn_proto;
     else if (type == JsError) v->prototype = ctx->err_proto;
     else if (is_object_type(type)) v->prototype = ctx->obj_proto;
-    {
-        tt::ScopedLock lk(ctx->rt->mu);
-        ctx->rt->values.push_back(v);
-    }
+    bool ok = false;
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        st.values.insert(v);
+        if (tt::try_hash_insert_probe(st.values)) {
+            st.values.insert(v);
+            ok = true;
+        }
+    }
+    if (!ok) {
+        delete v;
+        js_account_free(ctx->rt, sizeof(JsValueObj));
+        return nullptr;
+    }
+    ok = false;
+    {
+        tt::ScopedLock lk(ctx->rt->mu);
+        if (tt::try_vec_grow(ctx->rt->values, ctx->rt->values.size() + 1)) {
+            ctx->rt->values.push_back(v);
+            ok = true;
+        }
+    }
+    if (!ok) {
+        {
+            JsState &st = js_state();
+            tt::ScopedLock lk(st.mu);
+            st.values.erase(v);
+        }
+        delete v;
+        js_account_free(ctx->rt, sizeof(JsValueObj));
+        return nullptr;
     }
     return v;
 }
@@ -646,24 +669,43 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
     p->name = name;
     p->guest_name = gname;
     JsPropIdObj *existing = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock lk(rt->mu);
         auto it = rt->str_prop_map.find(name);
         if (it != rt->str_prop_map.end()) {
             existing = it->second;
+        } else if (!tt::try_vec_grow(rt->prop_ids, rt->prop_ids.size() + 1) ||
+                   !tt::try_hash_insert_probe(rt->str_prop_map, (name.size() + 1u) * sizeof(char16_t))) {
+            oom = true;
         } else {
             rt->prop_ids.push_back(p);
-            rt->str_prop_map[name] = p;
+            rt->str_prop_map.emplace(name, p);
         }
     }
-    if (existing) {
+    if (existing || oom) {
         delete p;
         return existing;
     }
+    bool reg_ok = false;
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        st.prop_ids.insert(p);
+        if (tt::try_hash_insert_probe(st.prop_ids)) {
+            st.prop_ids.insert(p);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) {
+        {
+            tt::ScopedLock lk(rt->mu);
+            rt->str_prop_map.erase(name);
+            for (auto vit = rt->prop_ids.begin(); vit != rt->prop_ids.end(); ++vit) {
+                if (*vit == p) { rt->prop_ids.erase(vit); break; }
+            }
+        }
+        delete p;
+        return nullptr;
     }
     return p;
 }
@@ -681,20 +723,44 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
     p->rt = rt;
     p->id_type = JsPropertyIdTypeSymbol;
     p->symbol = sym;
+    JsPropIdObj *existing = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock lk(rt->mu);
         auto it = rt->sym_prop_map.find(sym);
         if (it != rt->sym_prop_map.end()) {
-            delete p;
-            return it->second;
+            existing = it->second;
+        } else if (!tt::try_vec_grow(rt->prop_ids, rt->prop_ids.size() + 1) ||
+                   !tt::try_hash_insert_probe(rt->sym_prop_map)) {
+            oom = true;
+        } else {
+            rt->prop_ids.push_back(p);
+            rt->sym_prop_map.emplace(sym, p);
         }
-        rt->prop_ids.push_back(p);
-        rt->sym_prop_map[sym] = p;
     }
+    if (existing || oom) {
+        delete p;
+        return existing;
+    }
+    bool reg_ok = false;
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        st.prop_ids.insert(p);
+        if (tt::try_hash_insert_probe(st.prop_ids)) {
+            st.prop_ids.insert(p);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) {
+        {
+            tt::ScopedLock lk(rt->mu);
+            rt->sym_prop_map.erase(sym);
+            for (auto vit = rt->prop_ids.begin(); vit != rt->prop_ids.end(); ++vit) {
+                if (*vit == p) { rt->prop_ids.erase(vit); break; }
+            }
+        }
+        delete p;
+        return nullptr;
     }
     return p;
 }

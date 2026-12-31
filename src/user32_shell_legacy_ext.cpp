@@ -10,6 +10,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "proclist.h"
 #include "nls.h"
 #include <limits.h>
@@ -592,7 +593,17 @@ static WINAPI BOOL tt_SetForegroundRedirectionForActivationObject(HANDLE hActiva
     if (dwTargetPid == 0) {
         g_fg_redir_map.erase((uintptr_t)hActivationObject);
     } else {
-        g_fg_redir_map[(uintptr_t)hActivationObject] = dwTargetPid;
+        auto it = g_fg_redir_map.find((uintptr_t)hActivationObject);
+        if (it != g_fg_redir_map.end()) {
+            it->second = dwTargetPid;
+        } else {
+            if (!tt::try_hash_insert_probe(g_fg_redir_map)) {
+                pthread_mutex_unlock(&g_u32_sh_lock);
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_fg_redir_map.emplace((uintptr_t)hActivationObject, dwTargetPid);
+        }
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;
@@ -774,7 +785,17 @@ static WINAPI BOOL tt_ShellMigrateWindow(HWND hwnd, HMONITOR hMonitor, DWORD dwF
             tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
             return FALSE;
         }
-        g_migrated_windows[w] = { hMonitor, dwFlags };
+        auto mit = g_migrated_windows.find(w);
+        if (mit != g_migrated_windows.end()) {
+            mit->second = { hMonitor, dwFlags };
+        } else {
+            if (!tt::try_hash_insert_probe(g_migrated_windows)) {
+                pthread_mutex_unlock(&g_u32_sh_lock);
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_migrated_windows.emplace(w, MigrateState{ hMonitor, dwFlags });
+        }
         pthread_mutex_unlock(&g_u32_sh_lock);
     }
     return TRUE;

@@ -262,12 +262,16 @@ void *get_dlg_state(HWND d)
     auto it = mp.find(d);
     return it == mp.end() ? nullptr : it->second;
 }
-void set_dlg_state(HWND d, void *p)
+bool set_dlg_state(HWND d, void *p)
 {
     tt::ScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
-    if (p) mp[d] = p;
-    else mp.erase(d);
+    if (!p) { mp.erase(d); return true; }
+    auto it = mp.find(d);
+    if (it != mp.end()) { it->second = p; return true; }
+    if (!tt::try_hash_insert_probe(mp)) return false;
+    mp.emplace(d, p);
+    return true;
 }
 void *take_dlg_state(HWND d)
 {
@@ -294,9 +298,9 @@ template <class T> bool attach_dlg_state(HWND d, T *s)
 {
     tt::ScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
-    if (mp.count(d)) return false;
+    if (mp.count(d) || !tt::try_hash_insert_probe(mp)) return false;
     __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
-    mp[d] = s;
+    mp.emplace(d, s);
     return true;
 }
 template <class T> T *retain_dlg_state(HWND d)
@@ -408,8 +412,8 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         if (!arg || !arg->s) return FALSE;
         tt::CtlRef<fr_state> pin(arg->s);
         fr_state *s = pin.get();
+        if (!set_dlg_state(d, s)) return FALSE;
         arg->attached = true;
-        set_dlg_state(d, s);
         FINDREPLACE_ *fr = s->fr;
         FINDREPLACE_ fr_snap{};
         if (!fr || !tt_peek_copy(&fr_snap, fr, sizeof(fr_snap))) return FALSE;

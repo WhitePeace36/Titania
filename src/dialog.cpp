@@ -23,6 +23,7 @@ extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include "controls_ref.h"
 #include "util/code_ptr.h"
 #include "util/counting_bloom.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
 #include <mutex>
@@ -766,27 +767,38 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     {
         dialog *old_d = nullptr;
         dialog *roll_d = nullptr;
+        bool map_oom = false;
         {
             tt::ScopedLock l(dlg_lock);
             auto it = dialogs.find(h);
-            __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
             if (it != dialogs.end()) {
                 it->second->dead = true;
                 old_d = it->second;
+                __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
                 it->second = d;
+            } else if (!tt::try_hash_insert_probe(dialogs)) {
+                map_oom = true;
             } else {
-                dialogs[h] = d;
+                __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
+                dialogs.emplace(h, d);
                 dlg_bloom.add_seq_cst_locked((uintptr_t)h);
             }
-            tt_window *tw = tt_window_get(h);
-            if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
-                if (dialogs.erase(h)) dlg_bloom.remove_locked((uintptr_t)h);
-                d->dead = true;
-                roll_d = d;
+            if (!map_oom) {
+                tt_window *tw = tt_window_get(h);
+                if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
+                    if (dialogs.erase(h)) dlg_bloom.remove_locked((uintptr_t)h);
+                    d->dead = true;
+                    roll_d = d;
+                }
             }
         }
         tt::ctl_release(old_d);
         tt::ctl_release(roll_d);
+        if (map_oom) {
+            destroy_window(h);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return bail();
+        }
     }
     /* a builtin dialog's procedure (message box, common dialogs, property sheet) is stored as its image thunk: the
      * program reads these bytes itself (GetWindowLongPtr), and DefDlgProc calls what they hold */

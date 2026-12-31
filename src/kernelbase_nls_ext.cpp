@@ -355,7 +355,9 @@ static WCHAR *intern_guest_wstr(const std::u16string &s)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cal_strings.find(s);
         if (it != g_cal_strings.end()) res = it->second;
-        else { g_cal_strings.emplace(s, g); res = g; g = nullptr; }
+        else if (tt::try_hash_insert_probe(g_cal_strings, (s.size() + 1u) * sizeof(char16_t))) {
+            g_cal_strings.emplace(s, g); res = g; g = nullptr;
+        }
     }
     if (g) tt_heap_free(g);
     return res;
@@ -1991,7 +1993,9 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cal_nodes.find(key);
         if (it != g_cal_nodes.end()) res = it->second;
-        else { g_cal_nodes.emplace(key, node); res = node; node = nullptr; }
+        else if (tt::try_hash_insert_probe(g_cal_nodes)) {
+            g_cal_nodes.emplace(key, node); res = node; node = nullptr;
+        }
     }
     if (node) tt_heap_free(node);
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

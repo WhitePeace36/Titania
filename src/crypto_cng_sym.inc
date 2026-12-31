@@ -723,13 +723,13 @@ static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BY
     cng_key *k = sym_key_new(a, secret, cbsecret);
     if (!k) return ST_NO_MEMORY;
     if (mode >= 0) k->mode = mode;
-    publish(k, MAGIC_KEY);
-    *out = k;
+    int km = k->mode;
+    if (NTSTATUS_ st = publish_out(k, MAGIC_KEY, out)) return st;
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
         static unsigned bc_sym_n;
         if (tt_trace_budget(&bc_sym_n, "BCryptGenerateSymmetricKey"))
-            TT_TRACE("BCryptGenerateSymmetricKey(%s %s, %u-bit)\n", a->d->name, mode_name(k->mode), cbsecret * 8);
+            TT_TRACE("BCryptGenerateSymmetricKey(%s %s, %u-bit)\n", a->d->name, mode_name(km), cbsecret * 8);
     }
     return ST_OK;
 }

@@ -2046,7 +2046,13 @@ static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR 
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(nname);
-    sslot->repo->notifications.emplace(key, 0ULL);
+    if (sslot->repo->notifications.find(key) == sslot->repo->notifications.end()) {
+        if (!tt::try_hash_insert_probe(sslot->repo->notifications, (key.size() + 1u) * sizeof(char16_t))) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        sslot->repo->notifications.emplace(std::move(key), 0ULL);
+    }
     return TRUE;
 }
 
@@ -3278,7 +3284,14 @@ static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
         else key = fold_ascii_lower(key);
     }
     tt::ScopedLock lk(g_gp_mu);
-    g_gp_force_sync[key] = true;
+    auto it = g_gp_force_sync.find(key);
+    if (it != g_gp_force_sync.end()) {
+        it->second = true;
+    } else {
+        if (!tt::try_hash_insert_probe(g_gp_force_sync, (key.size() + 1u) * sizeof(char16_t)))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        g_gp_force_sync.emplace(std::move(key), true);
+    }
     return ERROR_SUCCESS;
 }
 
