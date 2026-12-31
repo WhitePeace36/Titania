@@ -475,6 +475,7 @@ typedef struct MockWbemSink {
     LONG refs;
     int obj_ready;
     int completed;
+    HANDLE rel_ev;
 } MockWbemSink;
 
 static HRESULT WINAPI mws_QI(IDispatch *iface, REFIID iid, void **out)
@@ -487,7 +488,13 @@ static HRESULT WINAPI mws_QI(IDispatch *iface, REFIID iid, void **out)
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI mws_AddRef(IDispatch *iface) { return (ULONG)InterlockedIncrement(&((MockWbemSink *)iface)->refs); }
-static ULONG WINAPI mws_Release(IDispatch *iface) { return (ULONG)InterlockedDecrement(&((MockWbemSink *)iface)->refs); }
+static ULONG WINAPI mws_Release(IDispatch *iface)
+{
+    MockWbemSink *s = (MockWbemSink *)iface;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 1 && s->rel_ev) SetEvent(s->rel_ev);
+    return (ULONG)r;
+}
 static HRESULT WINAPI mws_GetTIC(IDispatch *iface, UINT *n) { (void)iface; *n = 0; return S_OK; }
 static HRESULT WINAPI mws_GetTI(IDispatch *iface, UINT i, LCID l, ITypeInfo **t) { (void)iface; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI mws_GetIDs(IDispatch *iface, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)iface; (void)r; (void)n; (void)c; (void)l; (void)id; return DISP_E_UNKNOWNNAME; }
@@ -598,11 +605,13 @@ static void test_wbemdisp(void)
         check_dispatch_typeinfo((IDispatch *)svc, "SWbemServices");
         void **sv = *(void ***)svc;
         /* ISWbemServices: [13] SubclassesOf, [16] ExecQueryAsync, [21] ExecNotificationQuery */
-        MockWbemSink wsink = { &g_mws_vtbl, 1, 0, 0 };
+        MockWbemSink wsink = { &g_mws_vtbl, 1, 0, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
         typedef HRESULT (WINAPI *fn_ExecQueryAsync)(void *, IDispatch *, BSTR, BSTR, LONG, IDispatch *, IDispatch *);
         BSTR q = SysAllocString(L"SELECT * FROM Win32_OperatingSystem");
         BSTR ql = SysAllocString(L"WQL");
         hr = ((fn_ExecQueryAsync)sv[16])(svc, (IDispatch *)&wsink, q, ql, 0, NULL, NULL);
+        if (hr == S_OK && wsink.rel_ev) WaitForSingleObject(wsink.rel_ev, 5000);
+        if (wsink.rel_ev) CloseHandle(wsink.rel_ev);
         CHECK(hr == S_OK && wsink.completed >= 1, "ExecQueryAsync hr=0x%08lx ready=%d done=%d",
               (unsigned long)hr, wsink.obj_ready, wsink.completed);
         SysFreeString(q); SysFreeString(ql);

@@ -744,6 +744,7 @@ typedef struct WmiSink {
     int found_proc;
     int complete;
     HRESULT complete_hr;
+    HANDLE rel_ev;
 } WmiSink;
 static HRESULT WINAPI ws_qi(IWbemObjectSink *s, REFIID iid, void **out)
 {
@@ -754,7 +755,13 @@ static HRESULT WINAPI ws_qi(IWbemObjectSink *s, REFIID iid, void **out)
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI ws_ar(IWbemObjectSink *s) { return (ULONG)InterlockedIncrement(&((WmiSink *)s)->refs); }
-static ULONG WINAPI ws_rl(IWbemObjectSink *s) { return (ULONG)InterlockedDecrement(&((WmiSink *)s)->refs); }
+static ULONG WINAPI ws_rl(IWbemObjectSink *s)
+{
+    WmiSink *w = (WmiSink *)s;
+    LONG r = InterlockedDecrement(&w->refs);
+    if (r == 1 && w->rel_ev) SetEvent(w->rel_ev);
+    return (ULONG)r;
+}
 static HRESULT WINAPI ws_ind(IWbemObjectSink *s, LONG n, IWbemClassObject **arr)
 {
     WmiSink *w = (WmiSink *)s;
@@ -861,8 +868,10 @@ static void test_wmi_p0(void)
     CHECK(hr == (HRESULT)WBEM_E_INVALID_CLASS && en == NULL, "WMI CreateClassEnum invalid superclass hr=%#lx", (unsigned long)hr);
 
     /* CreateClassEnumAsync */
-    WmiSink sink = { &g_ws_vtbl, 1, 0, 0, 0, E_FAIL };
+    WmiSink sink = { &g_ws_vtbl, 1, 0, 0, 0, E_FAIL, CreateEventW(NULL, TRUE, FALSE, NULL) };
     hr = IWbemServices_CreateClassEnumAsync(svc, NULL, WBEM_FLAG_DEEP, NULL, (IWbemObjectSink *)&sink);
+    if (hr == S_OK && sink.rel_ev) WaitForSingleObject(sink.rel_ev, 5000);
+    if (sink.rel_ev) CloseHandle(sink.rel_ev);
     CHECK(hr == S_OK && sink.complete && sink.complete_hr == S_OK && sink.indicated >= 10 && sink.found_proc,
           "WMI CreateClassEnumAsync hr=%#lx complete=%d chr=%#lx ind=%d proc=%d",
           (unsigned long)hr, sink.complete, (unsigned long)sink.complete_hr, sink.indicated, sink.found_proc);

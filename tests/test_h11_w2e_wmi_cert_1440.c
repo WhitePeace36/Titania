@@ -107,6 +107,7 @@ typedef struct {
     int indicate_calls;
     int status_calls;
     HRESULT last_hr;
+    HANDLE rel_ev;
 } ThrowSink;
 
 static HRESULT WINAPI ts_qi(IWbemObjectSink *self, REFIID riid, void **out)
@@ -126,7 +127,10 @@ static ULONG WINAPI ts_addref(IWbemObjectSink *self)
 }
 static ULONG WINAPI ts_release(IWbemObjectSink *self)
 {
-    return (ULONG)InterlockedDecrement(&((ThrowSink *)self)->refs);
+    ThrowSink *s = (ThrowSink *)self;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 1 && s->rel_ev) SetEvent(s->rel_ev);
+    return (ULONG)r;
 }
 static HRESULT WINAPI ts_indicate(IWbemObjectSink *self, LONG count, IWbemClassObject **objs)
 {
@@ -154,6 +158,7 @@ typedef struct {
     int throw_complete;
     int ready_calls;
     int complete_calls;
+    HANDLE rel_ev;
 } ThrowDispSink;
 
 static HRESULT WINAPI td_qi(IDispatch *self, REFIID riid, void **out)
@@ -173,7 +178,10 @@ static ULONG WINAPI td_addref(IDispatch *self)
 }
 static ULONG WINAPI td_release(IDispatch *self)
 {
-    return (ULONG)InterlockedDecrement(&((ThrowDispSink *)self)->refs);
+    ThrowDispSink *s = (ThrowDispSink *)self;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 1 && s->rel_ev) SetEvent(s->rel_ev);
+    return (ULONG)r;
 }
 static HRESULT WINAPI td_gti_cnt(IDispatch *self, UINT *n) { (void)self; *n = 0; return S_OK; }
 static HRESULT WINAPI td_gti(IDispatch *self, UINT i, LCID l, ITypeInfo **t) { (void)self; (void)i; (void)l; (void)t; return E_NOTIMPL; }
@@ -249,10 +257,12 @@ static void test_h11s_8_wmi_wbem_seh(IWbemServices *svc, IWbemServices *svc_def)
     /* PutClassAsync, DeleteClassAsync, CreateClassEnumAsync, PutInstanceAsync, DeleteInstanceAsync */
     BSTR cls = SysAllocString(L"Win32_OperatingSystem");
     for (int k = 1; k <= 5; k++) {
-        ThrowSink ts = { { &g_ts_vtbl }, 1, 0, 1, 0, 0 };
+        ThrowSink ts = { { &g_ts_vtbl }, 1, 0, 1, 0, 0, S_OK, CreateEventW(NULL, TRUE, FALSE, NULL) };
         struct seh_ctx sc = { 0 };
         struct wmi_async_call ac = { NULL, svc, &ts.iface, cls, NULL, k };
         seh_call(run_wmi_async_call, &ac, &sc);
+        if (k == 3 && ts.rel_ev) WaitForSingleObject(ts.rel_ev, 5000);
+        if (ts.rel_ev) CloseHandle(ts.rel_ev);
         CHECK(ts.status_calls == 1, "Services *Async kind=%d SetStatus called=%d", k, ts.status_calls);
         CHECK(ts.refs == 1, "Services *Async kind=%d leaked sink refs=%ld", k, (long)ts.refs);
     }
@@ -289,14 +299,19 @@ static void test_h11s_8_wmi_wbem_seh(IWbemServices *svc, IWbemServices *svc_def)
         hr = ISWbemLocator_ConnectServer(swloc, NULL, ns, NULL, NULL, NULL, NULL, 0, NULL, &swsvc);
         CHECK(hr == S_OK && swsvc != NULL, "SWbemLocator ConnectServer hr=0x%08lx", (unsigned long)hr);
         if (swsvc) {
-            ThrowDispSink ds = { { &g_td_vtbl }, 1, 1, 0, 0, 0 };
+            HANDLE ds_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            ThrowDispSink ds = { { &g_td_vtbl }, 1, 1, 0, 0, 0, ds_ev };
             hr = ISWbemServices_ExecQueryAsync(swsvc, &ds.iface, q, wql, 0, NULL, NULL);
+            if (hr == S_OK && ds_ev) WaitForSingleObject(ds_ev, 5000);
             CHECK(hr == S_OK, "SWbemServices ExecQueryAsync(Indicate throw) hr=0x%08lx", (unsigned long)hr);
             CHECK(ds.ready_calls >= 1, "SWbemSinkBridge Indicate invoked=%d", ds.ready_calls);
             CHECK(ds.refs == 1, "SWbemSinkBridge::Indicate leaked disp sink refs=%ld", (long)ds.refs);
 
+            if (ds_ev) ResetEvent(ds_ev);
             ds.refs = 1; ds.throw_ready = 0; ds.throw_complete = 1; ds.complete_calls = 0;
             hr = ISWbemServices_ExecQueryAsync(swsvc, &ds.iface, q, wql, 0, NULL, NULL);
+            if (hr == S_OK && ds_ev) WaitForSingleObject(ds_ev, 5000);
+            if (ds_ev) CloseHandle(ds_ev);
             CHECK(hr == S_OK, "SWbemServices ExecQueryAsync(SetStatus throw) hr=0x%08lx", (unsigned long)hr);
             CHECK(ds.complete_calls == 1, "SWbemSinkBridge SetStatus invoked=%d", ds.complete_calls);
             CHECK(ds.refs == 1, "SWbemSinkBridge::SetStatus leaked disp sink refs=%ld", (long)ds.refs);
@@ -822,8 +837,10 @@ static void test_h11s_11_unprobed_ptrs(IWbemServices *svc)
                 IEnumWbemClassObject_Release(en);
             }
 
-            ThrowSink ts = { { &g_ts_vtbl }, 1, 0, 0, 0, 0, S_OK };
+            ThrowSink ts = { { &g_ts_vtbl }, 1, 0, 0, 0, 0, S_OK, CreateEventW(NULL, TRUE, FALSE, NULL) };
             hr = IWbemServices_ExecQueryAsync(svc, wql, q5k, 0, NULL, &ts.iface);
+            if (hr == S_OK && ts.rel_ev) WaitForSingleObject(ts.rel_ev, 5000);
+            if (ts.rel_ev) { CloseHandle(ts.rel_ev); ts.rel_ev = NULL; }
             CHECK(hr == S_OK && ts.status_calls == 1 && ts.last_hr == S_OK,
                   "ExecQueryAsync 5000-clause hr=0x%08lx status=%d last=0x%08lx",
                   (unsigned long)hr, ts.status_calls, (unsigned long)ts.last_hr);

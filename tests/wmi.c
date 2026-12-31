@@ -23,8 +23,8 @@
 #include <evntrace.h>
 #include "abi32.h"
 
-static int fails;
-#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static volatile LONG fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); InterlockedIncrement(&fails); } } while (0)
 
 /* GUIDs not always defined by mingw-w64 headers */
 static const CLSID CLSID_WbemContext_t = { 0x674b6698, 0xee92, 0x11d0, { 0xad, 0x71, 0x00, 0xc0, 0x4f, 0xd8, 0xfd, 0xff } };
@@ -48,6 +48,7 @@ typedef struct {
     int progress_count;
     int completed;
     HRESULT final_hr;
+    HANDLE done_ev;
     IWbemServices *cancel_svc;   /* if non-NULL, CancelAsyncCall on first Indicate */
     IWbemServices *release_svc;  /* if non-NULL, Release on first Indicate (tests H4 self-hold) */
 } TestSink;
@@ -72,7 +73,10 @@ static ULONG WINAPI sink_release(IWbemObjectSink *iface)
 {
     TestSink *s = (TestSink *)iface;
     LONG r = InterlockedDecrement(&s->refs);
-    if (!r) free(s);
+    if (!r) {
+        if (s->done_ev) CloseHandle(s->done_ev);
+        free(s);
+    }
     return (ULONG)r;
 }
 static HRESULT WINAPI sink_indicate(IWbemObjectSink *iface, LONG count, IWbemClassObject **objs)
@@ -103,7 +107,11 @@ static HRESULT WINAPI sink_set_status(IWbemObjectSink *iface, LONG flags, HRESUL
     TestSink *s = (TestSink *)iface;
     (void)param; (void)obj;
     if (flags == WBEM_STATUS_PROGRESS) s->progress_count++;
-    if (flags == WBEM_STATUS_COMPLETE) { s->completed++; s->final_hr = hr; }
+    if (flags == WBEM_STATUS_COMPLETE) {
+        s->completed++;
+        s->final_hr = hr;
+        if (s->done_ev) SetEvent(s->done_ev);
+    }
     return S_OK;
 }
 static IWbemObjectSinkVtbl sink_vtbl = {
@@ -115,7 +123,12 @@ static TestSink *sink_new(void)
     s->iface.lpVtbl = &sink_vtbl;
     s->refs = 1;
     s->final_hr = E_FAIL;
+    s->done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     return s;
+}
+static void sink_wait(TestSink *s)
+{
+    CHECK(s && s->done_ev && WaitForSingleObject(s->done_ev, 5000) == WAIT_OBJECT_0);
 }
 
 /* ------------------------------------------------------------------ 1. IWbemContext */
@@ -476,6 +489,7 @@ static void test_async_and_call_result(IWbemServices *svc)
     /* ExecQueryAsync with WBEM_FLAG_SEND_STATUS */
     TestSink *s1 = sink_new();
     CHECK(IWbemServices_ExecQueryAsync(svc, wql, q, WBEM_FLAG_SEND_STATUS, NULL, &s1->iface) == S_OK);
+    sink_wait(s1);
     CHECK(s1->indicated >= 1 && s1->progress_count >= 1 && s1->completed == 1 && s1->final_hr == S_OK);
     IWbemObjectSink_Release(&s1->iface);
 
@@ -483,6 +497,7 @@ static void test_async_and_call_result(IWbemServices *svc)
     BSTR cls = SysAllocString(L"Win32_OperatingSystem");
     TestSink *s2 = sink_new();
     CHECK(IWbemServices_CreateInstanceEnumAsync(svc, cls, 0, NULL, &s2->iface) == S_OK);
+    sink_wait(s2);
     CHECK(s2->indicated == 1 && s2->completed == 1 && s2->final_hr == S_OK);
     IWbemObjectSink_Release(&s2->iface);
 
@@ -521,6 +536,7 @@ static void test_async_and_call_result(IWbemServices *svc)
             TestSink *srel = sink_new();
             srel->release_svc = ephemeral;
             CHECK(IWbemServices_ExecQueryAsync(ephemeral, wql, q, 0, NULL, &srel->iface) == S_OK);
+            sink_wait(srel);
             CHECK(srel->indicated >= 1 && srel->completed == 1 && srel->final_hr == S_OK);
             IWbemObjectSink_Release(&srel->iface);
         }
@@ -541,6 +557,7 @@ static void test_async_and_call_result(IWbemServices *svc)
     TestSink *s5 = sink_new();
     s5->cancel_svc = svc;
     CHECK(IWbemServices_ExecQueryAsync(svc, wql, q, 0, NULL, &s5->iface) == S_OK);
+    sink_wait(s5);
     CHECK(s5->indicated == 1 && s5->completed == 1 && s5->final_hr == WBEM_E_CALL_CANCELLED);
     IWbemObjectSink_Release(&s5->iface);
 
@@ -592,6 +609,7 @@ static void test_async_and_call_result(IWbemServices *svc)
         CHECK(IWbemUnsecuredApartment_CreateSinkStub(ua, &inner->iface, WBEM_FLAG_UNSECAPP_DEFAULT_CHECK_ACCESS, NULL, &stub) == S_OK && stub);
         if (stub) {
             CHECK(IWbemServices_ExecQueryAsync(svc, wql, q, 0, NULL, stub) == S_OK);
+            sink_wait(inner);
             CHECK(inner->indicated >= 1 && inner->completed == 1 && inner->final_hr == S_OK);
             IWbemObjectSink_Release(stub);
         }

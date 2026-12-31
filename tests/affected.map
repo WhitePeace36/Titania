@@ -27447,3 +27447,5 @@ src/ntdll_proc_rtl.cpp                 ^test_h68_p0_dlk1_1440\b
 src/esent.cpp                          ^test_h68_p0_dlk1_1440\b
 src/webservices_channel.cpp            ^test_h68_p0_dlk1_1440\b
 tests/test_h68_p0_dlk1_1440.c          ^test_h68_p0_dlk1_1440\b
+src/wmi.cpp                            ^test_ph1_com_wmi_async_1440\b
+tests/test_ph1_com_wmi_async_1440.c    ^test_ph1_com_wmi_async_1440\b

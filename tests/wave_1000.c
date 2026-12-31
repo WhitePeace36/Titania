@@ -53,10 +53,11 @@ static const CLSID CLSID_WbemRefresher_t = { 0xc71566f2, 0x561e, 0x11d1, { 0xad,
 static jmp_buf g_jmp;
 static volatile LONG g_catch_av = 0;
 static volatile DWORD g_last_exc = 0;
+static DWORD g_main_tid = 0;
 
 static LONG CALLBACK veh_catch_av(PEXCEPTION_POINTERS ep)
 {
-    if (g_catch_av &&
+    if (g_catch_av && GetCurrentThreadId() == g_main_tid &&
         (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
          ep->ExceptionRecord->ExceptionCode == 0xE0001000u)) {
         g_last_exc = ep->ExceptionRecord->ExceptionCode;
@@ -195,9 +196,10 @@ static void test_tasksched(void)
 typedef struct {
     IWbemObjectSink iface;
     LONG refs;
-    int mode; /* 0 = raise AV (guarded by tt_seh_guard), 1 = raise 0xE0001000 caught by VEH longjmp */
+    int mode; /* 0 = raise AV (guarded by tt_seh_guard), 1 = raise 0xE0001000 caught by VEH longjmp / worker tt_seh_guard */
     int indicated;
     int completed;
+    HANDLE rel_ev;
 } FaultSink;
 
 static HRESULT WINAPI fsink_qi(IWbemObjectSink *iface, REFIID iid, void **out)
@@ -218,7 +220,9 @@ static ULONG WINAPI fsink_addref(IWbemObjectSink *iface)
 static ULONG WINAPI fsink_release(IWbemObjectSink *iface)
 {
     FaultSink *s = (FaultSink *)iface;
-    return (ULONG)InterlockedDecrement(&s->refs);
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 1 && s->rel_ev) SetEvent(s->rel_ev);
+    return (ULONG)r;
 }
 static HRESULT WINAPI fsink_indicate(IWbemObjectSink *iface, LONG count, IWbemClassObject **objs)
 {
@@ -379,29 +383,27 @@ static void test_wmi(void)
     }
 
     /* deliver_async & GetObjectAsync SEH unwind + CancelAsyncCall (no stack UAF in active_ops_) */
-    FaultSink fs0 = { { &g_fsink_vtbl }, 1, 0, 0, 0 };
+    FaultSink fs0 = { { &g_fsink_vtbl }, 1, 0, 0, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
     g_catch_av = 0;
     hr = IWbemServices_ExecQueryAsync(svc, lang, qstr, 0, NULL, &fs0.iface);
+    if (hr == S_OK && fs0.rel_ev) WaitForSingleObject(fs0.rel_ev, 5000);
+    if (fs0.rel_ev) CloseHandle(fs0.rel_ev);
     CHECK(hr == S_OK && fs0.indicated == 1 && fs0.refs == 1,
           "deliver_async guarded AV (hr=0x%08lx ind=%d refs=%ld)", (unsigned long)hr, fs0.indicated, (long)fs0.refs);
     CHECK(IWbemServices_CancelAsyncCall(svc, &fs0.iface) == S_OK, "CancelAsyncCall after guarded AV");
 
-    FaultSink fs1 = { { &g_fsink_vtbl }, 1, 1, 0, 0 };
-    int unwound = 0;
-    if (setjmp(g_jmp) == 0) {
-        g_catch_av = 1;
-        IWbemServices_ExecQueryAsync(svc, lang, qstr, 0, NULL, &fs1.iface);
-        g_catch_av = 0;
-    } else {
-        unwound = 1;
-    }
-    CHECK(unwound == 1 && fs1.indicated == 1, "deliver_async VEH unwind (unwound=%d ind=%d)", unwound, fs1.indicated);
+    FaultSink fs1 = { { &g_fsink_vtbl }, 1, 1, 0, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
+    hr = IWbemServices_ExecQueryAsync(svc, lang, qstr, 0, NULL, &fs1.iface);
+    if (hr == S_OK && fs1.rel_ev) WaitForSingleObject(fs1.rel_ev, 5000);
+    if (fs1.rel_ev) CloseHandle(fs1.rel_ev);
+    CHECK(hr == S_OK && fs1.indicated == 1 && fs1.refs == 1,
+          "deliver_async async RaiseException (hr=0x%08lx ind=%d refs=%ld)", (unsigned long)hr, fs1.indicated, (long)fs1.refs);
     clobber_stack();
     CHECK(IWbemServices_CancelAsyncCall(svc, &fs1.iface) == S_OK, "CancelAsyncCall after deliver_async unwind + stack clobber");
 
     BSTR objpath = SysAllocString(L"Win32_OperatingSystem");
-    FaultSink fs2 = { { &g_fsink_vtbl }, 1, 1, 0, 0 };
-    unwound = 0;
+    FaultSink fs2 = { { &g_fsink_vtbl }, 1, 1, 0, 0, NULL };
+    int unwound = 0;
     if (setjmp(g_jmp) == 0) {
         g_catch_av = 1;
         IWbemServices_GetObjectAsync(svc, objpath, 0, NULL, &fs2.iface);
@@ -817,6 +819,7 @@ int main(void)
     CHECK(g_noaccess != NULL, "VirtualAlloc PAGE_NOACCESS");
     if (!g_noaccess) return 1;
 
+    g_main_tid = GetCurrentThreadId();
     PVOID vh = AddVectoredExceptionHandler(1, veh_catch_av);
     CHECK(vh != NULL, "AddVectoredExceptionHandler");
 

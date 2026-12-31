@@ -21,11 +21,13 @@
 #include "util/rwlock.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/host_clock.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
 #include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/reg_list.h"
@@ -44,6 +46,7 @@
 #include "display.h"
 #include "iphlpapi_shared.h"
 #include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
@@ -5720,8 +5723,15 @@ static bool valid_namespace(const std::string &ns)
 
 /* ------------------------------------------------------------------ IWbemServices */
 
+class Services;
+enum class WmiAsyncJobKind : uint8_t { Query, InstanceEnum, ClassEnum };
+struct WmiAsyncJob;
+static bool wmi_async_enqueue(WmiAsyncJob *job);
+
 class Services final : public tt::Com<Services, IWbemServices> {
+public:
     struct async_op { IWbemObjectSink *sink; bool cancelled; };
+private:
     bool cimv2_;
     std::string ns_;
     pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -6147,6 +6157,11 @@ class Services final : public tt::Com<Services, IWbemServices> {
         *out_obj = co;
         return S_OK;
     }
+public:
+    static bool is_op_cancelled(const std::shared_ptr<async_op> &op)
+    {
+        return __atomic_load_n(&op->cancelled, __ATOMIC_ACQUIRE);
+    }
     void unlink_async_op(const std::shared_ptr<async_op> &op)
     {
         tt::ScopedLock lk2(async_lock_);
@@ -6154,46 +6169,39 @@ class Services final : public tt::Com<Services, IWbemServices> {
             if (*it == op) { active_ops_.erase(it); break; }
         lk2.unlock();
     }
-    void deliver_async(IWbemObjectSink *sink, LONG flags, HRESULT query_hr, std::vector<object> &&objs)
+    void unlink_async_op_plain(const std::shared_ptr<async_op> &op)
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return;
-        tt::SelfPin<Services> self(this);
-        if (!sink_addref_guarded(sink)) return;
-        auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
-        if (!op) { sink_release_guarded(sink); return; }
-        tt::ScopedLock lk2(async_lock_);
-        if (!tt::try_vec_grow(active_ops_, active_ops_.size() + 1)) {
-            lk2.unlock();
-            sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, WBEM_E_OUT_OF_MEMORY);
-            sink_release_guarded(sink);
-            return;
-        }
-        active_ops_.push_back(op);
+        tt::PlainLock lk2(async_lock_);
+        for (auto it = active_ops_.begin(); it != active_ops_.end(); ++it)
+            if (*it == op) { active_ops_.erase(it); break; }
         lk2.unlock();
-
+    }
+    void deliver_async_op(IWbemObjectSink *sink, LONG flags, HRESULT query_hr, std::vector<object> &&objs,
+                          const std::shared_ptr<async_op> &op, bool &op_unlinked)
+    {
         struct DeliverCtx {
-            Services *svc;
             IWbemObjectSink *sink;
             LONG flags;
             HRESULT query_hr;
             HRESULT final_hr;
             std::vector<object> *objs;
-            std::shared_ptr<async_op> *op;
+            const std::shared_ptr<async_op> *op;
             IWbemClassObject *cur;
-        } ctx{ this, sink, flags, query_hr, query_hr, &objs, &op, nullptr };
+        } ctx{ sink, flags, query_hr, query_hr, &objs, &op, nullptr };
         DWORD ex = 0;
         bool ok = tt_seh_guard([](void *arg) {
             DeliverCtx *c = (DeliverCtx *)arg;
+            if (is_op_cancelled(*c->op)) {
+                c->final_hr = WBEM_E_CALL_CANCELLED;
+                return;
+            }
             if (SUCCEEDED(c->query_hr)) {
                 if (c->flags & WBEM_FLAG_SEND_STATUS) {
                     tt::AppCall app;
                     c->sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
                 }
                 for (size_t i = 0; i < c->objs->size(); i++) {
-                    tt::ScopedLock lk3(c->svc->async_lock_);
-                    bool cancelled = (*c->op)->cancelled;
-                    lk3.unlock();
-                    if (cancelled) { c->final_hr = WBEM_E_CALL_CANCELLED; break; }
+                    if (is_op_cancelled(*c->op)) { c->final_hr = WBEM_E_CALL_CANCELLED; break; }
                     c->cur = new (std::nothrow) ClassObject(std::move((*c->objs)[i]));
                     if (!c->cur) { c->final_hr = WBEM_E_OUT_OF_MEMORY; break; }
                     IWbemClassObject *o = c->cur;
@@ -6201,15 +6209,14 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     c->cur->Release();
                     c->cur = nullptr;
                 }
-                tt::ScopedLock lk3(c->svc->async_lock_);
-                if ((*c->op)->cancelled) c->final_hr = WBEM_E_CALL_CANCELLED;
-                lk3.unlock();
+                if (is_op_cancelled(*c->op)) c->final_hr = WBEM_E_CALL_CANCELLED;
             }
         }, &ctx, nullptr, nullptr, &ex);
         if (ctx.cur) { ctx.cur->Release(); ctx.cur = nullptr; }
+        op_unlinked = true;
         unlink_async_op(op);
 
-        if (ok) {
+        if (ok && !tt_process_is_terminating()) {
             struct StatusCtx { IWbemObjectSink *sink; HRESULT hr; } sctx{ sink, ctx.final_hr };
             tt_seh_guard([](void *arg) {
                 StatusCtx *s = (StatusCtx *)arg;
@@ -6217,21 +6224,49 @@ class Services final : public tt::Com<Services, IWbemServices> {
                 s->sink->SetStatus(WBEM_STATUS_COMPLETE, s->hr, nullptr, nullptr);
             }, &sctx, nullptr, nullptr, &ex);
         }
-        tt_seh_guard([](void *arg) {
-            tt::AppCall app;
-            ((IWbemObjectSink *)arg)->Release();
-        }, sink, nullptr, nullptr, &ex);
     }
+    void run_async_payload(WmiAsyncJobKind kind, const std::string &text, bool query_valid,
+                           LONG flags, IWbemObjectSink *sink, const std::shared_ptr<async_op> &op,
+                           bool &op_unlinked)
+    {
+        std::vector<object> objs;
+        HRESULT hr = S_OK;
+        if (is_op_cancelled(op)) {
+            hr = WBEM_E_CALL_CANCELLED;
+        } else if (kind == WmiAsyncJobKind::ClassEnum) {
+            hr = collect_class_defs(text, flags, objs);
+        } else if (kind == WmiAsyncJobKind::InstanceEnum) {
+            query q;
+            q.cls = text;
+            hr = run_objects(q, objs);
+        } else {
+            if (!query_valid) {
+                hr = WBEM_E_INVALID_QUERY;
+            } else {
+                query q = parse_wql(text);
+                hr = q.ok ? run_objects(q, objs) : WBEM_E_INVALID_QUERY;
+            }
+        }
+        deliver_async_op(sink, flags, hr, std::move(objs), op, op_unlinked);
+    }
+private:
+    HRESULT queue_async(WmiAsyncJobKind kind, std::string &&text, bool query_valid, LONG flags, IWbemObjectSink *sink);
 public:
     explicit Services(bool cimv2, std::string ns = "ROOT\\CIMV2") : cimv2_(cimv2), ns_(std::move(ns)) {}
     ~Services()
     {
         std::vector<IWbemObjectSink *> rem;
-        tt::ScopedLock lk2(async_lock_);
-        rem.swap(notif_sinks_);
-        lk2.unlock();
-        for (IWbemObjectSink *s : rem) {
-            if (tt_probe_com_iface(s, 3, true)) sink_release_guarded(s);
+        if (tt_unwind_ending) {
+            tt::PlainLock lk2(async_lock_);
+            rem.swap(notif_sinks_);
+            lk2.unlock();
+        } else {
+            tt::ScopedLock lk2(async_lock_);
+            rem.swap(notif_sinks_);
+            lk2.unlock();
+            for (IWbemObjectSink *s : rem) {
+                if (tt_probe_com_iface(s, 3, true)) sink_release_guarded(s);
+            }
         }
         pthread_mutex_destroy(&async_lock_);
     }
@@ -6293,7 +6328,7 @@ public:
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         std::vector<IWbemObjectSink *> to_rel;
         tt::ScopedLock lk2(async_lock_);
-        for (const auto &op : active_ops_) if (op->sink == sink) op->cancelled = true;
+        for (const auto &op : active_ops_) if (op->sink == sink) __atomic_store_n(&op->cancelled, true, __ATOMIC_RELEASE);
         size_t matches = 0;
         for (IWbemObjectSink *s : notif_sinks_) if (s == sink) matches++;
         if (matches) {
@@ -6564,10 +6599,7 @@ public:
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
         std::string sup;
         if (superclass && !ClassObject::probe_wstr(superclass, sup)) return WBEM_E_INVALID_PARAMETER;
-        std::vector<object> objs;
-        HRESULT hr = collect_class_defs(sup, flags, objs);
-        deliver_async(sink, flags, hr, std::move(objs));
-        return S_OK;
+        return queue_async(WmiAsyncJobKind::ClassEnum, std::move(sup), true, flags, sink);
     }
     HRESULT WINAPI PutInstance(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
@@ -6613,12 +6645,8 @@ public:
     {
         std::string cls_s;
         if (!sink || !tt_probe_com_iface(sink, 5, true) || !ClassObject::probe_wstr(cls, cls_s)) return WBEM_E_INVALID_PARAMETER;
-        query q; q.cls = std::move(cls_s);
-        TT_TRACE("wmi: instances async of %s\n", q.cls.c_str());
-        std::vector<object> objs;
-        HRESULT hr = run_objects(q, objs);
-        deliver_async(sink, flags, hr, std::move(objs));
-        return S_OK;
+        TT_TRACE("wmi: instances async of %s\n", cls_s.c_str());
+        return queue_async(WmiAsyncJobKind::InstanceEnum, std::move(cls_s), true, flags, sink);
     }
     enum class WqlProbe { Ok, BadPtr, Empty, Oom };
     static WqlProbe probe_wql_text(BSTR text, std::string &utf8_out)
@@ -6676,11 +6704,7 @@ public:
         if (lang && !ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
         if (tp == WqlProbe::Ok) TT_TRACE("wmi: async %s\n", t.c_str());
-        query q = (tp == WqlProbe::Ok) ? parse_wql(t) : query{};
-        std::vector<object> objs;
-        HRESULT hr = q.ok ? run_objects(q, objs) : WBEM_E_INVALID_QUERY;
-        deliver_async(sink, flags, hr, std::move(objs));
-        return S_OK;
+        return queue_async(WmiAsyncJobKind::Query, std::move(t), tp == WqlProbe::Ok, flags, sink);
     }
     HRESULT WINAPI ExecNotificationQuery(BSTR lang, BSTR text, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
@@ -7505,6 +7529,268 @@ public:
         return S_OK;
     }
 };
+
+/* ------------------------------------------------------------------ Async WMI Worker Pool */
+
+struct WmiAsyncJob {
+    typedef void (WINAPI *couninit_fn)(void);
+    Services *svc;
+    IWbemObjectSink *sink;
+    std::shared_ptr<Services::async_op> op;
+    WmiAsyncJobKind kind;
+    LONG flags;
+    bool query_valid;
+    std::string text;
+    couninit_fn couninit = nullptr;
+    bool com_inited = false;
+    bool op_unlinked = false;
+    bool sink_released = false;
+};
+
+struct WmiAsyncPool {
+    static constexpr int64_t kIdleSec = 15;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::deque<WmiAsyncJob *> q;
+    size_t idle = 0;
+    size_t claimed = 0;
+    size_t total = 0;
+};
+
+struct WmiWorkerState {
+    WmiAsyncPool *pool = nullptr;
+    bool in_wait = false;
+};
+
+static WmiAsyncPool *g_wmi_async_pool = nullptr;
+static pthread_once_t g_wmi_async_atfork_once = PTHREAD_ONCE_INIT;
+
+static void wmi_async_atfork_child(void)
+{
+    /* Child starts with no parent worker threads and no parent mutex state. */
+    __atomic_store_n(&g_wmi_async_pool, (WmiAsyncPool *)nullptr, __ATOMIC_RELAXED);
+}
+
+static WmiAsyncPool *wmi_async_pool_get(void)
+{
+    pthread_once(&g_wmi_async_atfork_once, [] { pthread_atfork(nullptr, nullptr, wmi_async_atfork_child); });
+    WmiAsyncPool *p = __atomic_load_n(&g_wmi_async_pool, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    auto *fresh = new (std::nothrow) WmiAsyncPool();
+    if (!fresh) return nullptr;
+    WmiAsyncPool *expected = nullptr;
+    if (__atomic_compare_exchange_n(&g_wmi_async_pool, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    delete fresh;
+    return expected;
+}
+
+static void wmi_worker_pool_undo(void *arg)
+{
+    auto *st = static_cast<WmiWorkerState *>(arg);
+    if (!st) return;
+    if (WmiAsyncPool *p = st->pool) {
+        tt::PlainLock lk(p->mu);
+        if (st->in_wait) {
+            if (p->claimed > 0) p->claimed--;
+            else if (p->idle > 0) p->idle--;
+        }
+        if (p->total > 0) p->total--;
+    }
+    delete st;
+}
+
+static void wmi_job_unwind_cleanup(void *arg)
+{
+    auto *job = static_cast<WmiAsyncJob *>(arg);
+    if (!job) return;
+    Services *svc = job->svc;
+    job->svc = nullptr;
+    IWbemObjectSink *sink = job->sink;
+    bool unlink = !job->op_unlinked;
+    job->op_unlinked = true;
+    bool rel_sink = !job->sink_released;
+    job->sink_released = true;
+    auto op = std::move(job->op);
+    auto cu = job->com_inited ? job->couninit : nullptr;
+    job->com_inited = false;
+    delete job;
+    if (unlink && svc && op) svc->unlink_async_op_plain(op);
+    if (rel_sink && sink && !tt_unwind_ending) sink_release_guarded(sink);
+    if (svc) svc->Release();
+    if (cu && !tt_unwind_ending) cu();
+}
+
+static void wmi_run_async_job(WmiAsyncJob *job)
+{
+    typedef HRESULT (WINAPI *coinit_fn)(void *, DWORD);
+    static void *coinit_slot_ = nullptr;
+    static void *couninit_slot_ = nullptr;
+    auto coinit = (coinit_fn)tt_cached_builtin(&coinit_slot_, "ole32", "CoInitializeEx");
+    auto couninit = (WmiAsyncJob::couninit_fn)tt_cached_builtin(&couninit_slot_, "ole32", "CoUninitialize");
+    job->couninit = couninit;
+
+    tt::UnwindUndo job_undo(job, wmi_job_unwind_cleanup, true);
+    /* Complete on an MTA worker as Windows WMI does, leaving the pooled thread apartment-free when idle. */
+    HRESULT ci = coinit ? coinit(nullptr, 0 /* COINIT_MULTITHREADED */) : E_FAIL;
+    job->com_inited = (ci >= 0);
+
+    job->svc->run_async_payload(job->kind, job->text, job->query_valid, job->flags,
+                                job->sink, job->op, job->op_unlinked);
+
+    IWbemObjectSink *sink = job->sink;
+    Services *svc = job->svc;
+    job->svc = nullptr;
+    bool do_couninit = job->com_inited;
+    job->com_inited = false;
+    job->sink_released = true;
+    job_undo.end();
+    delete job;
+    if (svc) svc->Release();
+    if (!tt_process_is_terminating()) sink_release_guarded(sink);
+    if (do_couninit && couninit) couninit();
+}
+
+static DWORD WINAPI wmi_async_worker_main(void *arg)
+{
+    auto *p = static_cast<WmiAsyncPool *>(arg);
+    auto *st = new (std::nothrow) WmiWorkerState{ p, false };
+    if (!st) {
+        tt::ScopedLock lk(p->mu);
+        if (p->total > 0) p->total--;
+        return 0;
+    }
+    tt::UnwindUndo pool_undo(st, wmi_worker_pool_undo, true);
+    int64_t deadline_ns = -1;
+    for (;;) {
+        WmiAsyncJob *job = nullptr;
+        {
+            tt::ScopedLock lk(p->mu);
+            while (p->q.empty()) {
+                if (tt_process_is_terminating() || tt_process_only_exiter()) {
+                    if (p->total > 0) p->total--;
+                    pool_undo.held(nullptr);
+                    lk.unlock();
+                    pool_undo.end();
+                    delete st;
+                    return 0;
+                }
+                if (deadline_ns < 0) {
+                    tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+                    deadline_ns = (t.sec + WmiAsyncPool::kIdleSec) * 1000000000LL + t.nsec;
+                }
+                p->idle++;
+                st->in_wait = true;
+                bool waited = tt_cond_wait_look(&p->cv, &p->mu, deadline_ns);
+                st->in_wait = false;
+                if (p->claimed > 0) p->claimed--; else if (p->idle > 0) p->idle--;
+                if (!waited && p->q.empty()) {
+                    if (p->total > 0) p->total--;
+                    pool_undo.held(nullptr);
+                    lk.unlock();
+                    pool_undo.end();
+                    delete st;
+                    return 0;
+                }
+            }
+            job = p->q.front();
+            p->q.pop_front();
+            deadline_ns = -1;
+        }
+        if (tt_process_is_terminating() || tt_process_only_exiter()) {
+            Services *svc = job->svc;
+            auto op = std::move(job->op);
+            delete job;
+            if (svc && op) svc->unlink_async_op(op);
+            if (svc) svc->Release();
+            continue;
+        }
+        wmi_run_async_job(job);
+    }
+}
+
+static bool wmi_async_enqueue(WmiAsyncJob *job)
+{
+    WmiAsyncPool *p = wmi_async_pool_get();
+    if (!p) return false;
+    tt::Ref ho;
+    {
+        tt::NoStop ns;
+        {
+            tt::ScopedLock lk(p->mu);
+            if (!tt::try_deque_push_ok(p->q)) return false;
+            p->q.push_back(job);
+            if (p->idle > 0) {
+                p->idle--;
+                p->claimed++;
+                pthread_cond_signal(&p->cv);
+                return true;
+            }
+            p->total++;
+        }
+
+        /* Mask non-synchronous signals around worker creation while keeping faults and SIG_SUSPEND unmasked. */
+        sigset_t all, prev;
+        sigfillset(&all);
+        sigdelset(&all, SIGSEGV);
+        sigdelset(&all, SIGBUS);
+        sigdelset(&all, SIGFPE);
+        sigdelset(&all, SIGILL);
+        sigdelset(&all, SIGABRT);
+        sigdelset(&all, SIGTRAP);
+        sigdelset(&all, SIGSYS);
+        sigdelset(&all, SIG_SUSPEND);
+        pthread_sigmask(SIG_SETMASK, &all, &prev);
+        DWORD err = 0;
+        HANDLE t = tt_thread_create_internal(0, wmi_async_worker_main, p, 0, nullptr, &err);
+        pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+        if (t) {
+            ho = tt::handle(t, TT_OBJ_THREAD);
+            if (ho) tt_handle_close_if(t, ho.get());
+            return true;
+        }
+
+        tt::ScopedLock lk(p->mu);
+        if (p->total > 0) p->total--;
+        auto it = std::find(p->q.begin(), p->q.end(), job);
+        if (it == p->q.end()) return true;   /* another worker already claimed it */
+        if (p->total > 0) {
+            if (p->idle > 0) { p->idle--; p->claimed++; pthread_cond_signal(&p->cv); }
+            return true;
+        }
+        p->q.erase(it);
+        return false;
+    }
+}
+
+HRESULT Services::queue_async(WmiAsyncJobKind kind, std::string &&text, bool query_valid, LONG flags, IWbemObjectSink *sink)
+{
+    if (tt_process_is_terminating()) return (HRESULT)0x80041033L /* WBEM_E_SHUTTING_DOWN */;
+    if (!sink_addref_guarded(sink)) return S_OK;
+    auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
+    if (!op) { sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
+    auto *job = new (std::nothrow) WmiAsyncJob{ this, sink, op, kind, flags, query_valid, std::move(text) };
+    if (!job) { sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
+    {
+        tt::ScopedLock lk2(async_lock_);
+        if (!tt::try_vec_grow(active_ops_, active_ops_.size() + 1)) {
+            lk2.unlock();
+            delete job;
+            sink_release_guarded(sink);
+            return WBEM_E_OUT_OF_MEMORY;
+        }
+        active_ops_.push_back(op);
+    }
+    AddRef();   /* job's strong ref to Services */
+    if (!wmi_async_enqueue(job)) {
+        unlink_async_op(op);
+        delete job;
+        sink_release_guarded(sink);
+        Release();
+        return WBEM_E_OUT_OF_MEMORY;
+    }
+    return S_OK;
+}
 
 /* ------------------------------------------------------------------ IUnsecuredApartment / IWbemUnsecuredApartment */
 
