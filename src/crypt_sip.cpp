@@ -29,6 +29,9 @@
 #include <unistd.h>
 #include <new>
 
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 extern "C" const void *tt_builtin_thunk_target(const void *p);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -195,7 +198,7 @@ bool read_reg_wstr_try(HANDLE key, const WCHAR *val_name, tt::TryBuf &out)
     tt::KeepErrno keep_errno;
     out = {};
     if (!key || !val_name) return false;
-    auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rquery = (reg_query_t)TT_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
     if (!rquery) return false;
     DWORD type = 0, sz = 0;
     if (rquery(key, val_name, nullptr, &type, nullptr, &sz) != 0) return false;
@@ -230,8 +233,8 @@ void *load_sip_reg_func(const GUID_ &g, const char *func_subkey,
                         std::vector<std::pair<std::string, HANDLE>> &loaded_mods, HANDLE *out_mod = nullptr)
 {
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g));
-    auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (reg_open_t)TT_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rclose = (reg_close_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, path.data(), 0, 0x20019 /* KEY_READ */, &k) != 0) return nullptr;
     tt::TryBuf dll_buf, fn_buf;
@@ -250,15 +253,15 @@ void *load_sip_reg_func(const GUID_ &g, const char *func_subkey,
     }
     if (!mod) {
         typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
-        mod = ((loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW"))(dll);
+        mod = ((loadlib_t)TT_CACHED_BUILTIN("kernel32", "LoadLibraryW"))(dll);
         if (!mod) return nullptr;
         fresh = true;
     }
     typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
     std::string fn8 = w2u(fn);
-    void *p = ((getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress"))(mod, fn8.c_str());
+    void *p = ((getproc_t)TT_CACHED_BUILTIN("kernel32", "GetProcAddress"))(mod, fn8.c_str());
     if (!p) {
-        if (fresh) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary"))(mod);
+        if (fresh) ((BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary"))(mod);
         return nullptr;
     }
     if (fresh) loaded_mods.emplace_back(std::move(dll8), mod);
@@ -318,7 +321,7 @@ bool write_at(HANDLE hf, uint64_t off, const void *p, size_t n, bool is_guest = 
 {
     tt::KeepErrno keep_errno;
     typedef BOOL (WINAPI *seek_t)(HANDLE, int64_t, int64_t *, DWORD);
-    auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointerEx");
+    auto pseek = (seek_t)TT_CACHED_BUILTIN("kernel32", "SetFilePointerEx");
     if (off > (uint64_t)INT64_MAX || !pseek(hf, (int64_t)off, nullptr, 0 /* FILE_BEGIN */)) return false;
     if (is_guest) {
         unsigned char stage[4096];
@@ -346,7 +349,7 @@ bool write_at(HANDLE hf, uint64_t off, const void *p, size_t n, bool is_guest = 
 }
 bool truncate_at(HANDLE hf, uint64_t off)
 {
-    return write_at(hf, off, nullptr, 0) && ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEndOfFile"))(hf);
+    return write_at(hf, off, nullptr, 0) && ((BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "SetEndOfFile"))(hf);
 }
 /* the subject file for an in-place edit: the caller's handle, or the named file opened for reading and writing
  * (*opened: close_subject closes it); nullptr with the last error set */
@@ -380,7 +383,7 @@ HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
         return nullptr;
     }
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    HANDLE h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))((const WCHAR *)path_snap.data(), 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
+    HANDLE h = ((cf_t)TT_CACHED_BUILTIN("kernel32", "CreateFileW"))((const WCHAR *)path_snap.data(), 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
                                                                     3 /* FILE_SHARE_READ|FILE_SHARE_WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (!h || h == (HANDLE)(intptr_t)-1) return nullptr;
     *opened = true;
@@ -389,7 +392,7 @@ HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
 void close_subject(HANDLE h, bool opened)
 {
     tt::KeepErrno keep_errno;
-    if (opened) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+    if (opened) ((BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "CloseHandle"))(h);
 }
 
 uint32_t rd32_s(Bytes f, size_t o)
@@ -505,27 +508,27 @@ bool delete_sip_reg_entry(const GUID_ &g, const char *func_subkey)
 {
     tt::KeepErrno keep_errno;
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g));
-    auto rdel = (reg_delete_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto rdel = (reg_delete_t)TT_CACHED_BUILTIN("advapi32", "RegDeleteKeyW");
     return rdel && rdel((HANDLE)(ULONG_PTR)0x80000002, path.data()) == 0;
 }
 
 bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, const WCHAR *fileName, GUID_ *pgSubject)
 {
-    auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (reg_open_t)TT_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rclose = (reg_close_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
     typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
     typedef BOOL (WINAPI *freelib_t)(HANDLE);
-    auto pload = (loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW");
-    auto pget = (getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto pfree = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto pload = (loadlib_t)TT_CACHED_BUILTIN("kernel32", "LoadLibraryW");
+    auto pget = (getproc_t)TT_CACHED_BUILTIN("kernel32", "GetProcAddress");
+    auto pfree = (freelib_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary");
     HANDLE k = nullptr;
     {
         std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + subkey);
         if (ropen((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, 0x20019, &k) != 0) return false;
     }
     tt::UnwindUndo k_undo(k, [](void *h) {
-        if (auto rc = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey")) rc((HANDLE)h);
+        if (auto rc = (reg_close_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey")) rc((HANDLE)h);
     });
     bool found = false;
     auto *subs = new (std::nothrow) std::vector<std::u16string>();
@@ -550,7 +553,7 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         if (!mod) { bufs_undo.end(); delete bufs; continue; }
         /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
         tt::UnwindUndo mod_undo(mod, [](void *h) {
-            if (auto pf = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
+            if (auto pf = (freelib_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) pf((HANDLE)h);
         });
         void *p = nullptr;
         {
@@ -708,7 +711,7 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     if (!have_handle && have_name) {
         tt::KeepErrno keep_errno;
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        open_h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))(fileName, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        open_h = ((cf_t)TT_CACHED_BUILTIN("kernel32", "CreateFileW"))(fileName, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         opened = (open_h != (HANDLE)(intptr_t)-1);
     }
     bool custom = false;
@@ -718,7 +721,7 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
         custom = try_custom_is_my_file_type("IsMyFileType2", true, open_h, fileName, pgSubject);
     if (opened) {
         tt::KeepErrno keep_errno;
-        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(open_h);
+        ((BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "CloseHandle"))(open_h);
     }
     if (custom) return true;
 
@@ -780,7 +783,7 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     auto pfSealed = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *))load_sip_reg_func(subj, "GetSealedDigest", loaded_mods, &mod);
 
     auto free_loaded = [&]() {
-        if (auto pf = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary")) {
+        if (auto pf = (BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) {
             for (const auto &m : loaded_mods) pf(m.second);
         }
     };
@@ -791,8 +794,8 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     } else if (is_builtin_sip(subj)) {
         typedef HANDLE (WINAPI *getmod_t)(const WCHAR *);
         typedef void *(WINAPI *gpa_t)(HANDLE, const char *);
-        auto getmod = (getmod_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
-        auto gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+        auto getmod = (getmod_t)TT_CACHED_BUILTIN("kernel32", "GetModuleHandleW");
+        auto gpa = (gpa_t)TT_CACHED_BUILTIN("kernel32", "GetProcAddress");
         HANDLE wt = getmod ? getmod((const WCHAR *)u"wintrust.dll") : nullptr;
         HANDLE c32 = getmod ? getmod((const WCHAR *)u"crypt32.dll") : nullptr;
         d.hSIP = wt ? wt : (HANDLE)(uintptr_t)0x53495002;
@@ -1428,7 +1431,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
             }
         }
         auto free_temp = [](void *h) {
-            if (auto pf = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
+            if (auto pf = (BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) pf((HANDLE)h);
         };
         /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
         tt::UnwindUndo mod_undo(temp_mod, free_temp);
@@ -1528,7 +1531,7 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
             }
         }
         auto free_temp = [](void *h) {
-            if (auto pf = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
+            if (auto pf = (BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) pf((HANDLE)h);
         };
         tt::UnwindUndo mod_undo(temp_mod, free_temp);
         if (!temp_mod) mod_undo.end();
@@ -1628,14 +1631,14 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
 static WINAPI LONG tt_mssip32_DllRegisterServer(void)
 {
     typedef LONG (WINAPI *reg_t)(void);
-    auto fn = (reg_t)tt_builtin_lookup("wintrust", "mssip32DllRegisterServer");
+    auto fn = (reg_t)TT_CACHED_BUILTIN("wintrust", "mssip32DllRegisterServer");
     return fn ? fn() : 0 /* S_OK */;
 }
 
 static WINAPI LONG tt_mssip32_DllUnregisterServer(void)
 {
     typedef LONG (WINAPI *reg_t)(void);
-    auto fn = (reg_t)tt_builtin_lookup("wintrust", "mssip32DllUnregisterServer");
+    auto fn = (reg_t)TT_CACHED_BUILTIN("wintrust", "mssip32DllUnregisterServer");
     return fn ? fn() : 0 /* S_OK */;
 }
 

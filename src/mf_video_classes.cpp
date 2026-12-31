@@ -33,6 +33,9 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include <string.h>
 #include <deque>
 #include <new>
@@ -171,7 +174,7 @@ static HRESULT create_mf_video_mixer9(tt::IUnknown *outer, const GUID &iid, void
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
-    fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoMixer");
+    fn_t fn = (fn_t)TT_CACHED_BUILTIN("evr", "MFCreateVideoMixer");
     if (!fn) return E_NOTIMPL;
     return fn(outer, &IID_IDirect3DDevice9_v, piid, out);
 }
@@ -184,7 +187,7 @@ static HRESULT create_mf_video_presenter9(tt::IUnknown *outer, const GUID &iid, 
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
-    fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoPresenter");
+    fn_t fn = (fn_t)TT_CACHED_BUILTIN("evr", "MFCreateVideoPresenter");
     if (!fn) return E_NOTIMPL;
     return fn(outer, &IID_IDirect3DDevice9_v, piid, out);
 }
@@ -251,7 +254,7 @@ class SchemeHandler final : public tt::Com<SchemeHandler, IMFSchemeHandler_> {
         }
         if (r) { r->AddRef(); return r; }
         typedef HRESULT (WINAPI *fn_t)(IMFSourceResolver_ **);
-        fn_t create_sr = (fn_t)tt_builtin_lookup("mfplat", "MFCreateSourceResolver");
+        fn_t create_sr = (fn_t)TT_CACHED_BUILTIN("mfplat", "MFCreateSourceResolver");
         if (!create_sr) return nullptr;
         IMFSourceResolver_ *fresh = nullptr;
         if (create_sr(&fresh) < 0 || !fresh) return nullptr;
@@ -378,7 +381,7 @@ class ByteStreamHandler final : public tt::Com<ByteStreamHandler, IMFByteStreamH
         }
         if (r) { r->AddRef(); return r; }
         typedef HRESULT (WINAPI *fn_t)(IMFSourceResolver_ **);
-        fn_t create_sr = (fn_t)tt_builtin_lookup("mfplat", "MFCreateSourceResolver");
+        fn_t create_sr = (fn_t)TT_CACHED_BUILTIN("mfplat", "MFCreateSourceResolver");
         if (!create_sr) return nullptr;
         IMFSourceResolver_ *fresh = nullptr;
         if (create_sr(&fresh) < 0 || !fresh) return nullptr;
@@ -524,13 +527,13 @@ public:
 
         if (kind_ == SINK_MP3) {
             typedef HRESULT (WINAPI *fn_t)(IMFByteStream_ *, IMFMediaSink_ **);
-            fn_t fn = (fn_t)tt_builtin_lookup("mf", "MFCreateMP3MediaSink");
+            fn_t fn = (fn_t)TT_CACHED_BUILTIN("mf", "MFCreateMP3MediaSink");
             return fn ? fn(bs, out) : E_NOTIMPL;
         }
         if (kind_ == SINK_MPEG4) return tt_mfx_create_av_sink(ARCHIVE_MPEG4, bs, video, audio, false, out);
         if (kind_ == SINK_WAVE) {
             typedef HRESULT (WINAPI *fn_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaSink_ **);
-            fn_t fn = (fn_t)tt_builtin_lookup("mfsrcsnk", "MFCreateWAVEMediaSink");
+            fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfsrcsnk", "MFCreateWAVEMediaSink");
             return fn ? fn(bs, audio, out) : E_NOTIMPL;
         }
         return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
@@ -577,7 +580,7 @@ public:
 
         if (clsid_g == CLSID_MFSourceReader_) {
             typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFAttributes_ *, IMFSourceReader_ **);
-            fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromURL");
+            fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromURL");
             if (!fn) return E_NOTIMPL;
             IMFSourceReader_ *sr = nullptr;
             HRESULT hr = fn(url, attrs, &sr);
@@ -589,7 +592,7 @@ public:
         }
         if (clsid_g == CLSID_MFSinkWriter_) {
             typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFByteStream_ *, IMFAttributes_ *, tt::IUnknown **);
-            fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromURL");
+            fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSinkWriterFromURL");
             if (!fn) return E_NOTIMPL;
             tt::IUnknown *sw = nullptr;
             HRESULT hr = fn(url, nullptr, attrs, &sw);
@@ -633,12 +636,12 @@ public:
             if (bs) {
                 if (!probe_obj(bs, 17)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **);
-                fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromByteStream");
+                fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromByteStream");
                 hr = fn ? fn(bs, attrs, &sr) : E_NOTIMPL;
             } else {
                 if (!probe_obj(ms, 13)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, IMFAttributes_ *, IMFSourceReader_ **);
-                fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromMediaSource");
+                fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromMediaSource");
                 hr = fn ? fn(ms, attrs, &sr) : E_NOTIMPL;
             }
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
@@ -661,12 +664,12 @@ public:
             if (bs) {
                 if (!probe_obj(bs, 17)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFByteStream_ *, IMFAttributes_ *, tt::IUnknown **);
-                fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromURL");
+                fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSinkWriterFromURL");
                 hr = fn ? fn(nullptr, bs, attrs, &sw) : E_NOTIMPL;
             } else {
                 if (!probe_obj(sink, 10)) return E_NOINTERFACE;
                 typedef HRESULT (WINAPI *fn_t)(IMFMediaSink_ *, IMFAttributes_ *, tt::IUnknown **);
-                fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromMediaSink");
+                fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSinkWriterFromMediaSink");
                 hr = fn ? fn(sink, attrs, &sw) : E_NOTIMPL;
             }
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
@@ -1749,7 +1752,7 @@ static WINAPI HRESULT tt_MFCreateVideoPresenter2(tt::IUnknown *owner, const GUID
     *out = nullptr;
     if (!tt_mf_video::probe_guid(riid_device) || !tt_mf_video::probe_guid(riid)) return E_POINTER;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
-    fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoPresenter");
+    fn_t fn = (fn_t)TT_CACHED_BUILTIN("evr", "MFCreateVideoPresenter");
     return fn ? fn(owner, riid_device, riid, out) : E_NOTIMPL;
 }
 
@@ -1778,7 +1781,7 @@ static WINAPI HRESULT tt_mf_MFCreateSourceResolver(IMFSourceResolver_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     typedef HRESULT (WINAPI *fn_t)(IMFSourceResolver_ **);
-    fn_t fn = (fn_t)tt_builtin_lookup("mfplat", "MFCreateSourceResolver");
+    fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfplat", "MFCreateSourceResolver");
     return fn ? fn(out) : E_NOTIMPL;
 }
 
@@ -1962,7 +1965,7 @@ static WINAPI HRESULT tt_MFGetMultipleServiceProviders(tt::IUnknown *obj, DWORD 
     svc_snap[count] = IID_IUnknown;
     memset(providers, 0, ptrs_bytes);
     typedef HRESULT (WINAPI *get_svc_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
-    get_svc_t get_svc = (get_svc_t)tt_builtin_lookup("mf", "MFGetService");
+    get_svc_t get_svc = (get_svc_t)TT_CACHED_BUILTIN("mf", "MFGetService");
     if (!get_svc) return E_NOTIMPL;
     DWORD found = 0;
     for (DWORD i = 0; i < count; i++) {
@@ -2479,7 +2482,7 @@ static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelect
             tt::CallRefs refs;
             refs.hold(asf_prof, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
             typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, void **);
-            fn_t fn = (fn_t)tt_builtin_lookup("mf", "MFCreateASFStreamSelector");
+            fn_t fn = (fn_t)TT_CACHED_BUILTIN("mf", "MFCreateASFStreamSelector");
             void *sel = nullptr;
             HRESULT hr = fn ? fn(asf_prof, &sel) : E_NOTIMPL;
             if (hr >= 0 && sel) refs.hold(sel, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
@@ -2530,8 +2533,8 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
 
     typedef BOOL (WINAPI *read_fn_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef DWORD (WINAPI *seek_fn_t)(HANDLE, LONG, LONG *, DWORD);
-    read_fn_t rf = (read_fn_t)tt_builtin_lookup("kernel32", "ReadFile");
-    seek_fn_t sf = (seek_fn_t)tt_builtin_lookup("kernel32", "SetFilePointer");
+    read_fn_t rf = (read_fn_t)TT_CACHED_BUILTIN("kernel32", "ReadFile");
+    seek_fn_t sf = (seek_fn_t)TT_CACHED_BUILTIN("kernel32", "SetFilePointer");
     if (!rf || !sf) return E_FAIL;
     if (sf(hFile, 0, nullptr, 0 /* FILE_BEGIN */) == 0xFFFFFFFFu /* INVALID_SET_FILE_POINTER */)
         return ASF_E_INVALIDHEADER_v;
@@ -2551,7 +2554,7 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
     if (!(g == tt_mf_video::ASF_Header_Object_GUID) || sz < 30 || sz > UINT32_MAX || sz > SIZE_MAX)
         return ASF_E_INVALIDHEADER_v;
     typedef BOOL (WINAPI *gfse_t)(HANDLE, int64_t *);
-    if (auto gfse = (gfse_t)tt_builtin_lookup("kernel32", "GetFileSizeEx")) {
+    if (auto gfse = (gfse_t)TT_CACHED_BUILTIN("kernel32", "GetFileSizeEx")) {
         int64_t fsz = 0;
         if (gfse(hFile, &fsz) && fsz >= 0 && sz > (uint64_t)fsz)
             return ASF_E_INVALIDHEADER_v;
@@ -2601,15 +2604,15 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFile(const WCHAR *filename, BYTE **ppH
 
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    cf_t cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    cf_t cf = (cf_t)TT_CACHED_BUILTIN("kernel32", "CreateFileW");
+    ch_t ch = (ch_t)TT_CACHED_BUILTIN("kernel32", "CloseHandle");
     if (!cf || !ch) return E_FAIL;
 
     HANDLE h = cf(filename, 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
                   nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         typedef DWORD (WINAPI *gle_t)(void);
-        gle_t gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+        gle_t gle = (gle_t)TT_CACHED_BUILTIN("kernel32", "GetLastError");
         DWORD err = gle ? gle() : 2u /* ERROR_FILE_NOT_FOUND */;
         return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
     }

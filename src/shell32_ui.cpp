@@ -34,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include <sys/stat.h>
 #include <wctype.h>
 #include <algorithm>
@@ -3099,7 +3102,7 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
             g_sh_img_cache.emplace(std::move(key), iImageIndex);
         }
     }
-    auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))tt_builtin_lookup("shell32", "SHChangeNotify");
+    auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))TT_CACHED_BUILTIN("shell32", "SHChangeNotify");
     if (notify) {
 #pragma pack(push, 1)
         struct { WORD cb; DWORD dwItem1; DWORD dwItem2; WORD cbZero; } idlist = { 10, (DWORD)iImageIndex, 0, 0 };
@@ -4379,7 +4382,7 @@ static WINAPI BOOL tt_SHFindFiles(const void *pidlFolder, const void *pidlSaveFi
         return FALSE;
     }
     if (pidlFolder) {
-        auto get_path = (BOOL (WINAPI *)(const void *, WCHAR *))tt_builtin_lookup("shell32", "SHGetPathFromIDListW");
+        auto get_path = (BOOL (WINAPI *)(const void *, WCHAR *))TT_CACHED_BUILTIN("shell32", "SHGetPathFromIDListW");
         WCHAR path[MAX_PATH] = {};
         if (get_path && !get_path(pidlFolder, path)) {
             tt_set_last_error(ERROR_PATH_NOT_FOUND);
@@ -5601,7 +5604,7 @@ static std::string g_progman_cur_group;
 static std::string progman_programs_dir()
 {
     typedef BOOL (WINAPI *sfp_t)(HWND, char *, int, BOOL);
-    auto sfp = (sfp_t)tt_builtin_lookup("shell32", "SHGetSpecialFolderPathA");
+    auto sfp = (sfp_t)TT_CACHED_BUILTIN("shell32", "SHGetSpecialFolderPathA");
     char buf[MAX_PATH] = {};
     if (sfp && sfp(nullptr, buf, 2 /* CSIDL_PROGRAMS */, TRUE) && buf[0])
         return std::string(buf);
@@ -5643,7 +5646,7 @@ static bool progman_group_leaf(const std::string &raw, std::string &leaf)
 static bool progman_is_dir(const std::string &path)
 {
     typedef DWORD (WINAPI *gfa_t)(const char *);
-    auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
+    auto gfa = (gfa_t)TT_CACHED_BUILTIN("kernel32", "GetFileAttributesA");
     if (!gfa || path.empty()) return false;
     DWORD a = gfa(path.c_str());
     return a != 0xFFFFFFFFu && (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
@@ -5652,7 +5655,7 @@ static bool progman_is_dir(const std::string &path)
 static bool progman_is_file(const std::string &path)
 {
     typedef DWORD (WINAPI *gfa_t)(const char *);
-    auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
+    auto gfa = (gfa_t)TT_CACHED_BUILTIN("kernel32", "GetFileAttributesA");
     if (!gfa || path.empty()) return false;
     DWORD a = gfa(path.c_str());
     return a != 0xFFFFFFFFu && !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
@@ -5672,7 +5675,7 @@ static bool progman_resolve_exe(const std::string &cand, std::string &resolved)
     if (cand.empty()) return false;
     if (progman_is_file(cand)) { resolved = cand; return true; }
     typedef DWORD (WINAPI *sp_t)(const char *, const char *, const char *, DWORD, char *, char **);
-    auto sp = (sp_t)tt_builtin_lookup("kernel32", "SearchPathA");
+    auto sp = (sp_t)TT_CACHED_BUILTIN("kernel32", "SearchPathA");
     if (!sp) return false;
     char out[MAX_PATH] = {};
     if (sp(nullptr, cand.c_str(), ".exe", MAX_PATH, out, nullptr) > 0 && progman_is_file(out)) {
@@ -5730,7 +5733,7 @@ static bool progman_exec_one(const std::string &name, bool has_parens, const std
         if (base.empty() || !progman_group_leaf(args[0], leaf)) return false;
         std::string gdir = base + "\\" + leaf;
         typedef BOOL (WINAPI *cd_t)(const char *, void *);
-        auto cd = (cd_t)tt_builtin_lookup("kernel32", "CreateDirectoryA");
+        auto cd = (cd_t)TT_CACHED_BUILTIN("kernel32", "CreateDirectoryA");
         if (!cd) return false;
         if (!progman_is_dir(gdir) && !cd(gdir.c_str(), nullptr)) return false;
         pthread_mutex_lock(&g_progman_lock);
@@ -5838,7 +5841,7 @@ static bool progman_exec_one(const std::string &name, bool has_parens, const std
         /* Windows does not sanitize DeleteItem/ReplaceItem names; valid_leaf blocks traversal */
         std::string lnk = gdir + "\\" + args[0] + ".lnk";
         typedef BOOL (WINAPI *df_t)(const char *);
-        auto df = (df_t)tt_builtin_lookup("kernel32", "DeleteFileA");
+        auto df = (df_t)TT_CACHED_BUILTIN("kernel32", "DeleteFileA");
         return df && df(lnk.c_str()) != FALSE;
     }
     return false;
@@ -5917,7 +5920,7 @@ static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, H
     (void)hConv; (void)dwData1; (void)dwData2;
     DWORD inst = __atomic_load_n(&g_progman_dde_inst, __ATOMIC_ACQUIRE);
     typedef DWORD (WINAPI *dqs_t)(DWORD, HANDLE, char *, DWORD, int);
-    auto dqs = (dqs_t)tt_builtin_lookup("user32", "DdeQueryStringA");
+    auto dqs = (dqs_t)TT_CACHED_BUILTIN("user32", "DdeQueryStringA");
 
     switch (wType) {
     case 0x1062 /* XTYP_CONNECT */: {
@@ -5932,7 +5935,7 @@ static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, H
     }
     case 0x4050 /* XTYP_EXECUTE */: {
         typedef DWORD (WINAPI *dgd_t)(HANDLE, BYTE *, DWORD, DWORD);
-        auto dgd = (dgd_t)tt_builtin_lookup("user32", "DdeGetData");
+        auto dgd = (dgd_t)TT_CACHED_BUILTIN("user32", "DdeGetData");
         if (!dgd || !hData) return (HANDLE)(uintptr_t)0;
         DWORD len = dgd(hData, nullptr, 0, 0);
         if (len == 0) return (HANDLE)(uintptr_t)0;
@@ -5955,10 +5958,10 @@ static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, H
         typedef BOOL (WINAPI *fnf_t)(HANDLE, ProgmanFindDataA *);
         typedef BOOL (WINAPI *fc_t)(HANDLE);
         typedef HANDLE (WINAPI *dcdh_t)(DWORD, BYTE *, DWORD, DWORD, HANDLE, UINT, UINT);
-        auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileA");
-        auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileA");
-        auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
-        auto dcdh = (dcdh_t)tt_builtin_lookup("user32", "DdeCreateDataHandle");
+        auto fff = (fff_t)TT_CACHED_BUILTIN("kernel32", "FindFirstFileA");
+        auto fnf = (fnf_t)TT_CACHED_BUILTIN("kernel32", "FindNextFileA");
+        auto fc = (fc_t)TT_CACHED_BUILTIN("kernel32", "FindClose");
+        auto dcdh = (dcdh_t)TT_CACHED_BUILTIN("user32", "DdeCreateDataHandle");
         if (!fff || !fnf || !fc || !dcdh) return nullptr;
         std::string list;
         ProgmanFindDataA fd{};
@@ -6008,11 +6011,11 @@ void tt_progman_dde_ensure(void)
     typedef HANDLE (WINAPI *dcs_t)(DWORD, const char *, int);
     typedef BOOL (WINAPI *dfs_t)(DWORD, HANDLE);
     typedef HANDLE (WINAPI *dns_t)(DWORD, HANDLE, HANDLE, UINT);
-    auto di = (di_t)tt_builtin_lookup("user32", "DdeInitializeA");
-    auto du = (du_t)tt_builtin_lookup("user32", "DdeUninitialize");
-    auto dcs = (dcs_t)tt_builtin_lookup("user32", "DdeCreateStringHandleA");
-    auto dfs = (dfs_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
-    auto dns = (dns_t)tt_builtin_lookup("user32", "DdeNameService");
+    auto di = (di_t)TT_CACHED_BUILTIN("user32", "DdeInitializeA");
+    auto du = (du_t)TT_CACHED_BUILTIN("user32", "DdeUninitialize");
+    auto dcs = (dcs_t)TT_CACHED_BUILTIN("user32", "DdeCreateStringHandleA");
+    auto dfs = (dfs_t)TT_CACHED_BUILTIN("user32", "DdeFreeStringHandle");
+    auto dns = (dns_t)TT_CACHED_BUILTIN("user32", "DdeNameService");
     if (!di || !dcs || !dfs || !dns) {
         finish(0);
         return;
@@ -6029,14 +6032,14 @@ void tt_progman_dde_ensure(void)
     {
         tt::UnwindUndo undo_inst(&g_progman_dde_inst, [](void *p) {
             DWORD id = __atomic_exchange_n(static_cast<DWORD *>(p), 0u, __ATOMIC_ACQ_REL);
-            if (id) if (auto f = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("user32", "DdeUninitialize")) f(id);
+            if (id) if (auto f = (BOOL (WINAPI *)(DWORD))TT_CACHED_BUILTIN("user32", "DdeUninitialize")) f(id);
         });
         HANDLE hsz = dcs(inst, "PROGMAN", 1004 /* CP_WINANSI */);
         if (hsz) {
             {
                 tt::UnwindUndo undo_hsz(hsz, [](void *x) {
                     DWORD id = __atomic_load_n(&g_progman_dde_inst, __ATOMIC_ACQUIRE);
-                    if (id) if (auto f = (BOOL (WINAPI *)(DWORD, HANDLE))tt_builtin_lookup("user32", "DdeFreeStringHandle")) f(id, (HANDLE)x);
+                    if (id) if (auto f = (BOOL (WINAPI *)(DWORD, HANDLE))TT_CACHED_BUILTIN("user32", "DdeFreeStringHandle")) f(id, (HANDLE)x);
                 });
                 ok = (dns(inst, hsz, nullptr, 1 /* DNS_REGISTER */) != nullptr);
                 undo_hsz.end();

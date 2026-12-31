@@ -26,6 +26,9 @@
 #include <utility>
 #include <vector>
 
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
 
@@ -1098,7 +1101,7 @@ struct IOmNavigator_m : IDispatch {
 static std::u16string query_locale_lang_str(LCID lcid)
 {
     using get_loc_t = int (WINAPI *)(LCID, DWORD, WCHAR *, int);
-    auto fn = reinterpret_cast<get_loc_t>(tt_builtin_lookup("kernel32", "GetLocaleInfoW"));
+    auto fn = reinterpret_cast<get_loc_t>(TT_CACHED_BUILTIN("kernel32", "GetLocaleInfoW"));
     if (!fn) return u"en-us";
     WCHAR lang[32]{}, ctry[32]{};
     int nl = fn(lcid, 0x59 /* LOCALE_SISO639LANGNAME */, lang, 32);
@@ -1303,7 +1306,7 @@ public:
     HRESULT WINAPI get_userAgent(BSTR *p) override
     {
         using oua_t = HRESULT (WINAPI *)(DWORD, char *, DWORD *);
-        auto fn = reinterpret_cast<oua_t>(tt_builtin_lookup("urlmon", "ObtainUserAgentString"));
+        auto fn = reinterpret_cast<oua_t>(TT_CACHED_BUILTIN("urlmon", "ObtainUserAgentString"));
         char buf[512]{};
         DWORD sz = sizeof(buf);
         if (fn && fn(0, buf, &sz) >= 0 && sz > 0) {
@@ -1359,7 +1362,7 @@ public:
     HRESULT WINAPI get_browserLanguage(BSTR *p) override
     {
         using uil_t = WORD (WINAPI *)();
-        auto fn = reinterpret_cast<uil_t>(tt_builtin_lookup("kernel32", "GetUserDefaultUILanguage"));
+        auto fn = reinterpret_cast<uil_t>(TT_CACHED_BUILTIN("kernel32", "GetUserDefaultUILanguage"));
         LCID lcid = fn ? (LCID)fn() : (LCID)0x0400;
         return mshtml_alloc_bstr(query_locale_lang_str(lcid), p);
     }
@@ -1395,9 +1398,9 @@ class HtmlScreenObj final : public IHTMLScreen_m {
         using cica_t = HDC (WINAPI *)(const char *, const char *, const char *, const void *);
         using gdc_t = int (WINAPI *)(HDC, int);
         using ddc_t = BOOL (WINAPI *)(HDC);
-        auto cica = reinterpret_cast<cica_t>(tt_builtin_lookup("gdi32", "CreateICA"));
-        auto gdc = reinterpret_cast<gdc_t>(tt_builtin_lookup("gdi32", "GetDeviceCaps"));
-        auto ddc = reinterpret_cast<ddc_t>(tt_builtin_lookup("gdi32", "DeleteDC"));
+        auto cica = reinterpret_cast<cica_t>(TT_CACHED_BUILTIN("gdi32", "CreateICA"));
+        auto gdc = reinterpret_cast<gdc_t>(TT_CACHED_BUILTIN("gdi32", "GetDeviceCaps"));
+        auto ddc = reinterpret_cast<ddc_t>(TT_CACHED_BUILTIN("gdi32", "DeleteDC"));
         if (!cica || !gdc || !ddc) return fallback;
         HDC hdc = cica("DISPLAY", nullptr, nullptr, nullptr);
         if (!hdc) return fallback;
@@ -1410,7 +1413,7 @@ class HtmlScreenObj final : public IHTMLScreen_m {
     {
         Rect_m rc{ 0, 0, 1920, 1040 };
         using spi_t = BOOL (WINAPI *)(UINT, UINT, void *, UINT);
-        auto spi = reinterpret_cast<spi_t>(tt_builtin_lookup("user32", "SystemParametersInfoW"));
+        auto spi = reinterpret_cast<spi_t>(TT_CACHED_BUILTIN("user32", "SystemParametersInfoW"));
         if (spi) spi(0x0030 /* SPI_GETWORKAREA */, 0, &rc, 0);
         return rc;
     }
@@ -1661,21 +1664,21 @@ public:
         } else if (uv.vt != VT_EMPTY && uv.vt != VT_NULL) {
             VARIANT bv{}; tt_VariantInit(&bv);
             using fn_vct = HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE);
-            auto vct = (fn_vct)tt_builtin_lookup("oleaut32", "VariantChangeType");
+            auto vct = (fn_vct)TT_CACHED_BUILTIN("oleaut32", "VariantChangeType");
             if (!vct || vct(&bv, &uv, 0, VT_BSTR) < 0) { tt_VariantClear(&bv); return E_INVALIDARG; }
             if (bv.bstrVal) read_bstr_safe(bv.bstrVal, *val_box.s);
             tt_VariantClear(&bv);
         }
         std::u16string key = norm_fmt(*fmt_box.s);
         if (clipboard_backed_ && (key == u"text" || key == u"url")) {
-            auto open_cb = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "OpenClipboard");
-            auto empty_cb = (BOOL (WINAPI *)(void))tt_builtin_lookup("user32", "EmptyClipboard");
-            auto set_cb = (HANDLE (WINAPI *)(UINT, HANDLE))tt_builtin_lookup("user32", "SetClipboardData");
-            auto close_cb = (BOOL (WINAPI *)(void))tt_builtin_lookup("user32", "CloseClipboard");
-            auto galloc = (HANDLE (WINAPI *)(UINT, SIZE_T))tt_builtin_lookup("kernel32", "GlobalAlloc");
-            auto glock = (void *(WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GlobalLock");
-            auto gunlock = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GlobalUnlock");
-            auto gfree = (HANDLE (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GlobalFree");
+            auto open_cb = (BOOL (WINAPI *)(HWND))TT_CACHED_BUILTIN("user32", "OpenClipboard");
+            auto empty_cb = (BOOL (WINAPI *)(void))TT_CACHED_BUILTIN("user32", "EmptyClipboard");
+            auto set_cb = (HANDLE (WINAPI *)(UINT, HANDLE))TT_CACHED_BUILTIN("user32", "SetClipboardData");
+            auto close_cb = (BOOL (WINAPI *)(void))TT_CACHED_BUILTIN("user32", "CloseClipboard");
+            auto galloc = (HANDLE (WINAPI *)(UINT, SIZE_T))TT_CACHED_BUILTIN("kernel32", "GlobalAlloc");
+            auto glock = (void *(WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "GlobalLock");
+            auto gunlock = (BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "GlobalUnlock");
+            auto gfree = (HANDLE (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "GlobalFree");
             if (open_cb && empty_cb && set_cb && close_cb && galloc && glock && gunlock) {
                 if (open_cb(nullptr)) {
                     empty_cb();
@@ -1720,12 +1723,12 @@ public:
         if (!read_bstr_safe(format, fmt) || fmt.empty()) return E_INVALIDARG;
         std::u16string key = norm_fmt(fmt);
         if (clipboard_backed_ && (key == u"text" || key == u"url")) {
-            auto open_cb = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "OpenClipboard");
-            auto get_cb = (HANDLE (WINAPI *)(UINT))tt_builtin_lookup("user32", "GetClipboardData");
-            auto close_cb = (BOOL (WINAPI *)(void))tt_builtin_lookup("user32", "CloseClipboard");
-            auto glock = (void *(WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GlobalLock");
-            auto gsize = (SIZE_T (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GlobalSize");
-            auto gunlock = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GlobalUnlock");
+            auto open_cb = (BOOL (WINAPI *)(HWND))TT_CACHED_BUILTIN("user32", "OpenClipboard");
+            auto get_cb = (HANDLE (WINAPI *)(UINT))TT_CACHED_BUILTIN("user32", "GetClipboardData");
+            auto close_cb = (BOOL (WINAPI *)(void))TT_CACHED_BUILTIN("user32", "CloseClipboard");
+            auto glock = (void *(WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "GlobalLock");
+            auto gsize = (SIZE_T (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "GlobalSize");
+            auto gunlock = (BOOL (WINAPI *)(HANDLE))TT_CACHED_BUILTIN("kernel32", "GlobalUnlock");
             if (open_cb && get_cb && close_cb && glock && gsize && gunlock && open_cb(nullptr)) {
                 HANDLE h = get_cb(13u /* CF_UNICODETEXT */);
                 std::u16string out;
@@ -1793,9 +1796,9 @@ public:
         if (format && !read_bstr_safe(format, fmt)) return E_INVALIDARG;
         std::u16string key = fmt.empty() ? std::u16string() : norm_fmt(fmt);
         if (clipboard_backed_ && (key.empty() || key == u"text" || key == u"url")) {
-            auto open_cb = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "OpenClipboard");
-            auto empty_cb = (BOOL (WINAPI *)(void))tt_builtin_lookup("user32", "EmptyClipboard");
-            auto close_cb = (BOOL (WINAPI *)(void))tt_builtin_lookup("user32", "CloseClipboard");
+            auto open_cb = (BOOL (WINAPI *)(HWND))TT_CACHED_BUILTIN("user32", "OpenClipboard");
+            auto empty_cb = (BOOL (WINAPI *)(void))TT_CACHED_BUILTIN("user32", "EmptyClipboard");
+            auto close_cb = (BOOL (WINAPI *)(void))TT_CACHED_BUILTIN("user32", "CloseClipboard");
             if (open_cb && empty_cb && close_cb && open_cb(nullptr)) {
                 empty_cb();
                 close_cb();
@@ -4337,7 +4340,7 @@ public:
             HWND hw = h->host_get_doc_hwnd();
             h->host_release_inner();
             if (hw) {
-                auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "PostMessageW");
+                auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_CACHED_BUILTIN("user32", "PostMessageW");
                 if (pm) pm(hw, 0x0010u /* WM_CLOSE */, 0, 0);
             }
         }
@@ -4590,7 +4593,7 @@ public:
         HWND hw = host->host_get_doc_hwnd();
         host->host_release_inner();
         if (!hw) return false;
-        auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos");
+        auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))TT_CACHED_BUILTIN("user32", "SetWindowPos");
         if (swp) swp(hw, nullptr, (int)x, (int)y, (int)w, (int)h, flags | 0x0014u /* SWP_NOZORDER | SWP_NOACTIVATE */);
         return true;
     }

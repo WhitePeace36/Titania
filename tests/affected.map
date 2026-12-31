@@ -27901,3 +27901,13 @@ src/wayland_popup.cpp                  ^test_h61_62_p3_misc_1440\b
 src/wayland_surface.cpp                ^test_h61_62_p3_misc_1440\b
 src/iocp.cpp                           ^test_h61_62_p3_misc_1440\b
 tests/test_h61_62_p3_misc_1440.c       ^test_h61_62_p3_misc_1440\b
+src/crypt_asn1.cpp                     ^test_sib_cxa_api_direct2_1440\b
+src/mshtml_location.cpp                ^test_sib_cxa_api_direct2_1440\b
+src/crypt_sip.cpp                      ^test_sib_cxa_api_direct2_1440\b
+src/msvcrt_file.cpp                    ^test_sib_cxa_api_direct2_1440\b
+src/wininet.cpp                        ^test_sib_cxa_api_direct2_1440\b
+src/mssign32.cpp                       ^test_sib_cxa_api_direct2_1440\b
+src/mf_video_classes.cpp               ^test_sib_cxa_api_direct2_1440\b
+src/crypt_msg.cpp                      ^test_sib_cxa_api_direct2_1440\b
+src/shell32_ui.cpp                     ^test_sib_cxa_api_direct2_1440\b
+tests/test_sib_cxa_api_direct2_1440.c  ^test_sib_cxa_api_direct2_1440\b

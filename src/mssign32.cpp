@@ -26,6 +26,9 @@
 #include <atomic>
 #include <cstddef>
 
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
 #include <cstdlib>
@@ -400,9 +403,9 @@ bool pvk_build_memory(ULONG_PTR hCryptProv, DWORD dwKeySpec, const std::string &
     typedef BOOL (WINAPI *getkey_t)(ULONG_PTR, DWORD, ULONG_PTR *);
     typedef BOOL (WINAPI *export_t)(ULONG_PTR, ULONG_PTR, DWORD, DWORD, BYTE *, DWORD *);
     typedef BOOL (WINAPI *destroy_t)(ULONG_PTR);
-    auto getkey = (getkey_t)tt_builtin_lookup("advapi32", "CryptGetUserKey");
-    auto expkey = (export_t)tt_builtin_lookup("advapi32", "CryptExportKey");
-    auto dstkey = (destroy_t)tt_builtin_lookup("advapi32", "CryptDestroyKey");
+    auto getkey = (getkey_t)TT_CACHED_BUILTIN("advapi32", "CryptGetUserKey");
+    auto expkey = (export_t)TT_CACHED_BUILTIN("advapi32", "CryptExportKey");
+    auto dstkey = (destroy_t)TT_CACHED_BUILTIN("advapi32", "CryptDestroyKey");
     if (!getkey || !expkey || !dstkey) return fail(NTE_FAIL_), false;
 
     DWORD spec = dwKeySpec ? dwKeySpec : AT_SIGNATURE_;
@@ -547,8 +550,8 @@ bool pvk_load_memory(ULONG_PTR hCryptProv, const uint8_t *data, size_t len,
 
     typedef BOOL (WINAPI *import_t)(ULONG_PTR, const BYTE *, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
     typedef BOOL (WINAPI *destroy_t)(ULONG_PTR);
-    auto impkey = (import_t)tt_builtin_lookup("advapi32", "CryptImportKey");
-    auto dstkey = (destroy_t)tt_builtin_lookup("advapi32", "CryptDestroyKey");
+    auto impkey = (import_t)TT_CACHED_BUILTIN("advapi32", "CryptImportKey");
+    auto dstkey = (destroy_t)TT_CACHED_BUILTIN("advapi32", "CryptDestroyKey");
     if (!impkey || !dstkey) {
         explicit_bzero(plain.data(), plain.size());
         return fail(NTE_FAIL_), false;
@@ -580,8 +583,8 @@ bool acquire_tmp_pvk_context(const WCHAR *prov_name, DWORD prov_type,
 {
     typedef BOOL (WINAPI *acq_t)(ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD);
     typedef BOOL (WINAPI *rel_t)(ULONG_PTR, DWORD);
-    auto acq = (acq_t)tt_builtin_lookup("advapi32", "CryptAcquireContextW");
-    auto rel = (rel_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
+    auto acq = (acq_t)TT_CACHED_BUILTIN("advapi32", "CryptAcquireContextW");
+    auto rel = (rel_t)TT_CACHED_BUILTIN("advapi32", "CryptReleaseContext");
     if (!acq || !rel) return fail(NTE_FAIL_), false;
 
     DWORD pt = prov_type ? prov_type : PROV_RSA_FULL_;
@@ -606,8 +609,8 @@ void release_tmp_pvk_context(ULONG_PTR hCryptProv, const WCHAR *prov_name, DWORD
 {
     typedef BOOL (WINAPI *acq_t)(ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD);
     typedef BOOL (WINAPI *rel_t)(ULONG_PTR, DWORD);
-    auto acq = (acq_t)tt_builtin_lookup("advapi32", "CryptAcquireContextW");
-    auto rel = (rel_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
+    auto acq = (acq_t)TT_CACHED_BUILTIN("advapi32", "CryptAcquireContextW");
+    auto rel = (rel_t)TT_CACHED_BUILTIN("advapi32", "CryptReleaseContext");
     if (hCryptProv && rel) rel(hCryptProv, 0);
     if (tmp_name && acq) {
         std::vector<WCHAR> wtmp, wprov;
@@ -932,7 +935,7 @@ bool sign_authenticode_pkcs7(const std::vector<uint8_t> &spc_der,
     if (!hMsg) return false;
 
     typedef BOOL (WINAPI *upd_t)(void *, const BYTE *, DWORD, BOOL);
-    auto upd = (upd_t)tt_builtin_lookup("crypt32", "CryptMsgUpdate");
+    auto upd = (upd_t)TT_CACHED_BUILTIN("crypt32", "CryptMsgUpdate");
     bool ok = upd && upd(hMsg, spc_der.data(), (DWORD)spc_der.size(), TRUE);
     if (ok) {
         DWORD out_len = 0;
@@ -975,7 +978,7 @@ static WINAPI INT_PTR pvk_prompt_dlgproc(HWND hDlg, UINT msg, WPARAM wp, LPARAM 
     (void)wp; (void)lp;
     if (msg == 0x0110u /* WM_INITDIALOG */) {
         typedef BOOL (WINAPI *end_t)(HWND, INT_PTR);
-        auto fn = (end_t)tt_builtin_lookup("user32", "EndDialog");
+        auto fn = (end_t)TT_CACHED_BUILTIN("user32", "EndDialog");
         if (fn) fn(hDlg, 1);
         return TRUE;
     }
@@ -987,15 +990,15 @@ TT_IMAGE_PROCS("mssign32", dlgproc_pvk_prompt, (void *)pvk_prompt_dlgproc)
 static bool pvk_prompt_blocked(HWND hwndOwner)
 {
     typedef HANDLE (WINAPI *gmh_t)(const WCHAR *);
-    auto gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    auto gmh = (gmh_t)TT_CACHED_BUILTIN("kernel32", "GetModuleHandleW");
     if (!gmh || !gmh((const WCHAR *)u"user32.dll")) return false;
     typedef INT_PTR (WINAPI *dlg_t)(HANDLE, const void *, HWND, void *, LPARAM);
-    auto dlg = (dlg_t)tt_builtin_lookup("user32", "DialogBoxIndirectParamW");
+    auto dlg = (dlg_t)TT_CACHED_BUILTIN("user32", "DialogBoxIndirectParamW");
     if (!dlg) return false;
     HWND valid_owner = nullptr;
     if (hwndOwner) {
         typedef BOOL (WINAPI *iswin_t)(HWND);
-        auto iswin = (iswin_t)tt_builtin_lookup("user32", "IsWindow");
+        auto iswin = (iswin_t)TT_CACHED_BUILTIN("user32", "IsWindow");
         if (iswin && iswin(hwndOwner)) valid_owner = hwndOwner;
     }
     DWORD saved_le = tt_get_last_error();
@@ -1433,7 +1436,7 @@ static WINAPI HRESULT tt_PvkGetCryptProv(
         std::vector<WCHAR> wcont;
         if (!read_safe_wstr(pwszKeyContainerName, wcont)) return (HRESULT)E_INVALIDARG_;
         typedef BOOL (WINAPI *acq_t)(ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD);
-        auto acq = (acq_t)tt_builtin_lookup("advapi32", "CryptAcquireContextW");
+        auto acq = (acq_t)TT_CACHED_BUILTIN("advapi32", "CryptAcquireContextW");
         if (!acq || !acq(phCryptProv, wcont.data(), pwszCapiProvider ? wprov.data() : nullptr, pt, 0))
             return tt_SignError();
         if (pdwKeySpec && *pdwKeySpec == 0) *pdwKeySpec = AT_SIGNATURE_;
@@ -1478,7 +1481,7 @@ static WINAPI BOOL tt_GetCryptProvFromCert(
     if (pdwProviderType) *pdwProviderType = PROV_RSA_FULL_;
 
     typedef BOOL (WINAPI *acqcert_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
-    auto acqcert = (acqcert_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto acqcert = (acqcert_t)TT_CACHED_BUILTIN("crypt32", "CryptAcquireCertificatePrivateKey");
     ULONG_PTR hProv = 0;
     DWORD keySpec = 0;
     BOOL didAcq = FALSE;
@@ -1623,7 +1626,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             tmp_cont = nullptr;
         } else if (free_prov && hProv) {
             typedef BOOL (WINAPI *rel_t)(ULONG_PTR, DWORD);
-            auto rel = (rel_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
+            auto rel = (rel_t)TT_CACHED_BUILTIN("advapi32", "CryptReleaseContext");
             if (rel) rel(hProv, 0);
             hProv = 0;
         }
@@ -1686,7 +1689,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             /* Try PKCS#7 certificate bag */
             BLOB b = { (DWORD)spc_bytes.size(), spc_bytes.data() };
             typedef void *(WINAPI *open_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
-            auto open_s = (open_t)tt_builtin_lookup("crypt32", "CertOpenStore");
+            auto open_s = (open_t)TT_CACHED_BUILTIN("crypt32", "CertOpenStore");
             void *p7s = open_s ? open_s((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001u, 0, 0, &b) : nullptr;
             if (p7s) { store_close(spc_store); spc_store = p7s; }
         }
@@ -1719,7 +1722,7 @@ static WINAPI HRESULT tt_SignerSignEx(
 
     if (!hProv) {
         typedef BOOL (WINAPI *acqcert_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
-        auto acqcert = (acqcert_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
+        auto acqcert = (acqcert_t)TT_CACHED_BUILTIN("crypt32", "CryptAcquireCertificatePrivateKey");
         if (!acqcert || !acqcert(signing_cert, 0, nullptr, &hProv, &key_spec, &free_prov)) {
             HRESULT hr = tt_SignError();
             cleanup_certs();
@@ -1772,7 +1775,7 @@ static WINAPI HRESULT tt_SignerSignEx(
                 return hresult_from_err(ERROR_FILE_NOT_FOUND_);
             }
             typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-            auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
+            auto cf = (cf_t)TT_CACHED_BUILTIN("kernel32", "CreateFileW");
             if (!cf) { cleanup_prov(); cleanup_certs(); return E_FAIL_; }
             target_file_handle = cf(wpath.data(), 0xC0000000u /* GENERIC_READ|GENERIC_WRITE */,
                                     0, nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -1785,7 +1788,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             close_target_handle = true;
             if (!subj_fd.open_handle(target_file_handle)) {
                 typedef BOOL (WINAPI *ch_t)(HANDLE);
-                auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+                auto ch = (ch_t)TT_CACHED_BUILTIN("kernel32", "CloseHandle");
                 if (ch) ch(target_file_handle);
                 cleanup_prov();
                 cleanup_certs();
@@ -1834,7 +1837,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         subj_fd.reset();
         if (close_target_handle && target_file_handle) {
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            auto ch = (ch_t)TT_CACHED_BUILTIN("kernel32", "CloseHandle");
             if (ch) ch(target_file_handle);
             target_file_handle = nullptr;
             close_target_handle = false;
@@ -1896,7 +1899,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         }
 
         typedef BOOL (WINAPI *addcert_t)(HANDLE, void *, DWORD *);
-        auto addcert = (addcert_t)tt_builtin_lookup("imagehlp", "ImageAddCertificate");
+        auto addcert = (addcert_t)TT_CACHED_BUILTIN("imagehlp", "ImageAddCertificate");
         DWORD idx = 0;
         if (!addcert || !addcert(target_file_handle, const_cast<char *>(win_cert.data()), &idx)) {
             HRESULT hr = tt_SignError();

@@ -33,6 +33,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -1236,7 +1239,7 @@ p7msg *msg_from_der(const unsigned char *d, size_t n)
 /* the message's certificates as a store (CERT_STORE_PROV_MSG) */
 void *msg_cert_store(void *h)
 {
-    return ((void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *))tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)1, 0x10001, 0, 0, h);
+    return ((void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *))TT_CACHED_BUILTIN("crypt32", "CertOpenStore"))((const char *)1, 0x10001, 0, 0, h);
 }
 uint32_t rd32(Bytes f, size_t o) { return o + 4 <= f.size() ? (uint32_t)f[o] | f[o + 1] << 8 | f[o + 2] << 16 | (uint32_t)f[o + 3] << 24 : 0; }
 uint16_t rd16(Bytes f, size_t o) { return o + 2 <= f.size() ? (uint16_t)(f[o] | f[o + 1] << 8) : 0; }
@@ -2106,7 +2109,7 @@ bool read_reg_wstr(HANDLE key, const WCHAR *val_name, WCHAR *buf, size_t cap_cha
 {
     if (!key || !val_name || !buf || cap_chars < 2) return false;
     typedef LONG (WINAPI *reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rquery = (reg_query_t)TT_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
     if (!rquery) return false;
     DWORD type = 0, sz = (DWORD)((cap_chars - 1) * sizeof(WCHAR));
     if (rquery(key, val_name, nullptr, &type, (BYTE *)buf, &sz) != 0) return false;
@@ -2298,7 +2301,7 @@ LONG chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
     if (ts) flags |= 0x200 /* CERT_CHAIN_TIMESTAMP_TIME */;
     const void *chain = nullptr;
     LONG bad = (LONG)0x800B010A;   /* fail closed if CertGetCertificateChain fails */
-    auto get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    auto get_chain = (chain_t)TT_CACHED_BUILTIN("crypt32", "CertGetCertificateChain");
     if (get_chain && get_chain(nullptr, signer, ts ? &t : nullptr, store, &para, flags, nullptr, &chain) && chain) {
         struct TS { DWORD e, i; };
         struct CC { DWORD cbSize; TS ts; };
@@ -2316,7 +2319,7 @@ LONG chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
         else if (e & 0x8000000 /* CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT */) bad = (LONG)0x800B0105;   /* CERT_E_CRITICAL */
         else if (e & 0x4 /* CERT_TRUST_IS_REVOKED */) bad = (LONG)0x800B010C;           /* CERT_E_REVOKED */
         else if (e & 0x1 /* CERT_TRUST_IS_NOT_TIME_VALID */) bad = (LONG)0x800B0101;    /* CERT_E_EXPIRED */
-        ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
+        ((free_t)TT_CACHED_BUILTIN("crypt32", "CertFreeCertificateChain"))(chain);
     }
     return bad;
 }
@@ -2362,8 +2365,8 @@ LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls
     if (!store) { cert_free(cc); return (LONG)0x800B010A; }
     typedef BOOL (WINAPI *add_cert_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
     typedef BOOL (WINAPI *add_crl_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CRL_CONTEXT **);
-    auto add_cert = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-    auto add_crl = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
+    auto add_cert = (add_cert_t)TT_CACHED_BUILTIN("crypt32", "CertAddEncodedCertificateToStore");
+    auto add_crl = (add_crl_t)TT_CACHED_BUILTIN("crypt32", "CertAddEncodedCRLToStore");
     for (int i = 0; certs && i < sk_X509_num(certs); i++) {
         X509 *x = sk_X509_value(certs, i);
         if (!x) continue;
@@ -2508,7 +2511,7 @@ DWORD hklm_dword(const char16_t *key, const char16_t *name)
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     DWORD v = 0, n = sizeof v;
-    if (((reg_get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)key, (const WCHAR *)name, 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n)) return 0xFFFFFFFF;
+    if (((reg_get_t)TT_CACHED_BUILTIN("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)key, (const WCHAR *)name, 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n)) return 0xFFFFFFFF;
     return v;
 }
 pthread_mutex_t verdict_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2892,8 +2895,8 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         if (t == 2 /* CERT_QUERY_OBJECT_BLOB */) {
             typedef DWORD (WINAPI *gtp_t)(DWORD, WCHAR *);
             typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-            auto gtp = (gtp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
-            auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+            auto gtp = (gtp_t)TT_CACHED_BUILTIN("kernel32", "GetTempPathW");
+            auto gfa = (gfa_t)TT_CACHED_BUILTIN("kernel32", "GetFileAttributesW");
             WCHAR sbo[512];
             WCHAR *tp = sbo;
             std::vector<WCHAR> heap_tp;
@@ -2936,7 +2939,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
                 void *st = store_new_memory();
                 const CERT_CONTEXT *in = nullptr;
                 typedef BOOL (WINAPI *add_t)(void *, const CERT_CONTEXT *, DWORD, const CERT_CONTEXT **);
-                ((add_t)tt_builtin_lookup("crypt32", "CertAddCertificateContextToStore"))(st, x, 4, &in);
+                ((add_t)TT_CACHED_BUILTIN("crypt32", "CertAddCertificateContextToStore"))(st, x, 4, &in);
                 cert_free(x);
                 if (s) *s = st; else store_close(st);
                 if (c) *c = in; else cert_free(in);
@@ -2952,7 +2955,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     }
     if (allow_bin && is_der && (ect & (1u << 12))) {   /* CERT_QUERY_CONTENT_FLAG_PFX */
         typedef BOOL (WINAPI *ispfx_t)(BLOB_ *);
-        auto ispfx = (ispfx_t)tt_builtin_lookup("crypt32", "PFXIsPFXBlob");
+        auto ispfx = (ispfx_t)TT_CACHED_BUILTIN("crypt32", "PFXIsPFXBlob");
         BLOB_ pb = { (DWORD)data.size(), (BYTE *)data.data() };
         if (ispfx && ispfx(&pb)) {
             if (et) *et = 1;    /* X509_ASN_ENCODING */
@@ -3063,7 +3066,7 @@ void wvt_destroy(wvt_state *s)
         tt_heap_free(s->pd.pahStores);
     }
     tt_heap_free(s->pd.pasProvPrivData);
-    if (s->chain) ((void (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(s->chain);
+    if (s->chain) ((void (WINAPI *)(const void *))TT_CACHED_BUILTIN("crypt32", "CertFreeCertificateChain"))(s->chain);
     if (s->primary_msg && s->primary_msg != s->msg) msg_close(s->primary_msg);
     for (void *sm : s->secondary_msgs) if (sm && sm != s->msg) msg_close(sm);
     if (s->msg) msg_close(s->msg);
@@ -3157,7 +3160,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                 if (!signer && store) {
                     CERT_INFO ci; memset(&ci, 0, sizeof ci); ci.Issuer = si->Issuer; ci.SerialNumber = si->SerialNumber;
                     typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, CERT_INFO *);
-                    signer = ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci);
+                    signer = ((subj_t)TT_CACHED_BUILTIN("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci);
                 }
                 if (signer) {
                     typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
@@ -3165,7 +3168,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                     FT ft = ft_of(ts);
                     DWORD cflags = cf | (ts ? 0x200u /* CERT_CHAIN_TIMESTAMP_TIME */ : 0u);
                     const void *chain = nullptr;
-                    if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, ts ? &ft : nullptr, store, &para, cflags, nullptr, &chain) && chain) {
+                    if (((chain_t)TT_CACHED_BUILTIN("crypt32", "CertGetCertificateChain"))(nullptr, signer, ts ? &ft : nullptr, store, &para, cflags, nullptr, &chain) && chain) {
                         s->chain = chain; sgnr->pChainContext = chain;
                         /* CERT_CHAIN_CONTEXT -> the first simple chain -> its elements */
                         struct TS { DWORD e, i; };
@@ -3178,7 +3181,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                             PROV_CERT *certs = (PROV_CERT *)tt_heap_alloc(ncerts * sizeof(PROV_CERT), true);
                             if (certs) {
                                 typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
-                                auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+                                auto pdup = (dup_t)TT_CACHED_BUILTIN("crypt32", "CertDuplicateCertificateContext");
                                 for (DWORD i = 0; i < ncerts; i++) {
                                     const EL *el = cc->sc[0]->el[i];
                                     certs[i].cbStruct = sizeof certs[i];
@@ -3295,7 +3298,7 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
             FT ft = ft_of(ts);
             DWORD cflags = cf | (ts ? 0x200u /* CERT_CHAIN_TIMESTAMP_TIME */ : 0u);
             const void *chain = nullptr;
-            auto get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+            auto get_chain = (chain_t)TT_CACHED_BUILTIN("crypt32", "CertGetCertificateChain");
             if (get_chain && get_chain(nullptr, cert, ts ? &ft : nullptr, extra_store, &para, cflags, nullptr, &chain) && chain) {
                 s->chain = chain; sgnr->pChainContext = chain;
                 struct TS { DWORD e, i; };
@@ -3308,7 +3311,7 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
                     PROV_CERT *certs = (PROV_CERT *)tt_heap_alloc(ncerts * sizeof(PROV_CERT), true);
                     if (certs) {
                         typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
-                        auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+                        auto pdup = (dup_t)TT_CACHED_BUILTIN("crypt32", "CertDuplicateCertificateContext");
                         for (DWORD i = 0; i < ncerts; i++) {
                             const EL *el = cc->sc[0]->el[i];
                             certs[i].cbStruct = sizeof certs[i];
@@ -3359,10 +3362,10 @@ void copy_store_into(void *dst, void *src)
     typedef BOOL (WINAPI *acert_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
     typedef const CRL_CONTEXT *(WINAPI *ecrl_t)(void *, const CRL_CONTEXT *);
     typedef BOOL (WINAPI *acrl_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CRL_CONTEXT **);
-    auto ecert = (ecert_t)tt_builtin_lookup("crypt32", "CertEnumCertificatesInStore");
-    auto acert = (acert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-    auto ecrl = (ecrl_t)tt_builtin_lookup("crypt32", "CertEnumCRLsInStore");
-    auto acrl = (acrl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
+    auto ecert = (ecert_t)TT_CACHED_BUILTIN("crypt32", "CertEnumCertificatesInStore");
+    auto acert = (acert_t)TT_CACHED_BUILTIN("crypt32", "CertAddEncodedCertificateToStore");
+    auto ecrl = (ecrl_t)TT_CACHED_BUILTIN("crypt32", "CertEnumCRLsInStore");
+    auto acrl = (acrl_t)TT_CACHED_BUILTIN("crypt32", "CertAddEncodedCRLToStore");
     if (ecert && acert) {
         const CERT_CONTEXT *c = nullptr;
         while ((c = ecert(src, c)) != nullptr)
@@ -3440,7 +3443,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     action_p = &action_snap;
     {
         typedef BOOL (WINAPI *load_pfns_t)(const GUID *, void *);
-        auto fn_load = (load_pfns_t)tt_builtin_lookup("wintrust", "WintrustLoadFunctionPointers");
+        auto fn_load = (load_pfns_t)TT_CACHED_BUILTIN("wintrust", "WintrustLoadFunctionPointers");
         if (fn_load) {
             struct { DWORD cb; void *pad[24]; } pf{};
             pf.cb = sizeof(pf);

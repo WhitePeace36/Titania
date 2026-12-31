@@ -78,6 +78,9 @@ bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &targ
 #include <string_view>
 #include <new>
 #include <optional>
+
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -1782,7 +1785,7 @@ static std::atomic<bool> g_inet_inited{ false };
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock lk(mu);
     if (__atomic_load_n(&started, __ATOMIC_RELAXED)) return;
-    if (auto fn = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup")) {
+    if (auto fn = (int (WINAPI *)(WORD, void *))TT_CACHED_BUILTIN("ws2_32", "WSAStartup")) {
         alignas(8) uint8_t wd[512];
         if (fn(0x0202, wd) == 0) __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
     }
@@ -3806,8 +3809,7 @@ static const void *build_cert_chain(const std::vector<std::string> &certs, const
 {
     if (certs.empty()) return nullptr;
     using get_chain_t = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, const void *, void *, const void *, DWORD, void *, const void **);
-    static void *get_chain_slot;
-    auto get_chain = (get_chain_t)tt_cached_builtin(&get_chain_slot, "crypt32", "CertGetCertificateChain");
+    const get_chain_t get_chain = (get_chain_t)TT_CACHED_BUILTIN("crypt32", "CertGetCertificateChain");
     const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)certs[0].data(), certs[0].size());
     void *others = leaf ? cr::store_new_memory() : nullptr;
     const void *chain = nullptr;
@@ -3828,8 +3830,7 @@ bool compute_cert_sec_flags(const std::vector<std::string> &certs, const std::st
 {
     out_flags = 0;
     using free_chain_t = void (WINAPI *)(const void *);
-    static void *free_chain_slot;
-    auto free_chain = (free_chain_t)tt_cached_builtin(&free_chain_slot, "crypt32", "CertFreeCertificateChain");
+    const free_chain_t free_chain = (free_chain_t)TT_CACHED_BUILTIN("crypt32", "CertFreeCertificateChain");
     if (!free_chain || certs.empty()) return false;
     const cr::CERT_CONTEXT *leaf = nullptr;
     const void *chain = build_cert_chain(certs, &leaf);
@@ -3899,10 +3900,9 @@ static BOOL query_tls_opt(inet *h, DWORD opt, void *buf, DWORD *len)
         d[0] = tm[0] = 0;
         using ft2st_t = BOOL (WINAPI *)(const cr::FT *, tt_systemtime *);
         using fmt_t = int (WINAPI *)(DWORD, DWORD, const tt_systemtime *, const char *, char *, int);
-        static void *ft2st_slot, *date_slot, *time_slot;
-        auto p_ft2st = (ft2st_t)tt_cached_builtin(&ft2st_slot, "kernel32", "FileTimeToSystemTime");
-        auto p_date = (fmt_t)tt_cached_builtin(&date_slot, "kernel32", "GetDateFormatA");
-        auto p_time = (fmt_t)tt_cached_builtin(&time_slot, "kernel32", "GetTimeFormatA");
+        const ft2st_t p_ft2st = (ft2st_t)TT_CACHED_BUILTIN("kernel32", "FileTimeToSystemTime");
+        const fmt_t p_date = (fmt_t)TT_CACHED_BUILTIN("kernel32", "GetDateFormatA");
+        const fmt_t p_time = (fmt_t)TT_CACHED_BUILTIN("kernel32", "GetTimeFormatA");
         tt_systemtime st{};
         if (p_ft2st && p_ft2st(&ft, &st)) {
             if (!p_date || !p_date(0x0400 /* LOCALE_USER_DEFAULT */, 0, &st, nullptr, d, 32))
@@ -4626,7 +4626,7 @@ template <class C> static WINAPI DWORD crack_url_impl(const C *url, DWORD n, DWO
                     for (C ch : d) { if ((uint16_t)ch > 0xFFu) { all_bytes = false; break; } raw.push_back((char)(uint8_t)ch); }
                     if (all_bytes) {
                         auto mb2wc = (int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int))
-                            tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+                            TT_CACHED_BUILTIN("kernel32", "MultiByteToWideChar");
                         if (mb2wc) {
                             int wn = mb2wc(65001 /* CP_UTF8 */, 8 /* MB_ERR_INVALID_CHARS */, raw.data(), (int)raw.size(), nullptr, 0);
                             if (wn > 0) {
@@ -4999,12 +4999,12 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
     }
     if (w && !(f & NO_UI)) {
         using is_win_t = BOOL (WINAPI *)(HANDLE);
-        auto is_win = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
+        auto is_win = (is_win_t)TT_CACHED_BUILTIN("user32", "IsWindow");
         if (is_win && !is_win(w)) return ret(6);
     }
     typedef int (WINAPI *mbox_t)(HANDLE, const WCHAR *, const WCHAR *, UINT);
     auto ask = [w](const char16_t *text, UINT type) {
-        mbox_t mb = (mbox_t)tt_builtin_lookup("user32", "MessageBoxW");
+        mbox_t mb = (mbox_t)TT_CACHED_BUILTIN("user32", "MessageBoxW");
         int a = mb ? mb(w, (const WCHAR *)text, (const WCHAR *)u"Security Alert", type | 0x30 /* MB_ICONWARNING */) : 2;
         return a == 1 /* IDOK */ || a == 6 /* IDYES */;
     };
@@ -5024,7 +5024,7 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
                 };
                 using cred_prompt_t = DWORD (WINAPI *)(CredUiInfoW_ *, const WCHAR *, void *, DWORD,
                                                        WCHAR *, ULONG, WCHAR *, ULONG, BOOL *, DWORD);
-                auto prompt = (cred_prompt_t)tt_builtin_lookup("credui", "CredUIPromptForCredentialsW");
+                auto prompt = (cred_prompt_t)TT_CACHED_BUILTIN("credui", "CredUIPromptForCredentialsW");
                 if (!prompt) return ret(CANCELLED);
                 constexpr ULONG kUserCap = 514, kPassCap = 257;
                 std::unique_ptr<WCHAR[]> user_buf(new (std::nothrow) WCHAR[kUserCap]);
@@ -5444,7 +5444,7 @@ static WINAPI BOOL tt_InternetCombineUrlW(const WCHAR *base, const WCHAR *rel, W
         }
     }
     typedef LONG (WINAPI *url_combine_w_t)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *, DWORD);
-    auto fn = (url_combine_w_t)tt_builtin_lookup("shlwapi", "UrlCombineW");
+    auto fn = (url_combine_w_t)TT_CACHED_BUILTIN("shlwapi", "UrlCombineW");
     if (!fn) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
     LONG hr = fn(base, rel, out, len, flags ^ 0x20000000u /* ICU_NO_ENCODE */);
     if (hr == (LONG)0x80004003u /* E_POINTER */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -5466,7 +5466,7 @@ static WINAPI BOOL tt_InternetCombineUrlA(const char *base, const char *rel, cha
         return FALSE;
     }
     typedef LONG (WINAPI *url_combine_a_t)(const char *, const char *, char *, DWORD *, DWORD);
-    auto fn = (url_combine_a_t)tt_builtin_lookup("shlwapi", "UrlCombineA");
+    auto fn = (url_combine_a_t)TT_CACHED_BUILTIN("shlwapi", "UrlCombineA");
     if (!fn) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
     LONG hr = fn(base, rel, out, len, flags ^ 0x20000000u /* ICU_NO_ENCODE */);
     if (hr == (LONG)0x80004003u /* E_POINTER */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -5839,8 +5839,7 @@ static BOOL get_sec_info_by_url(const std::string &url, void **cert_chain, DWORD
         return TRUE;
     }
     using free_chain_t = void (WINAPI *)(const void *);
-    static void *free_chain_slot;
-    auto free_chain = (free_chain_t)tt_cached_builtin(&free_chain_slot, "crypt32", "CertFreeCertificateChain");
+    const free_chain_t free_chain = (free_chain_t)TT_CACHED_BUILTIN("crypt32", "CertFreeCertificateChain");
     const cr::CERT_CONTEXT *leaf = nullptr;
     const void *chain = free_chain ? build_cert_chain(e.certs, &leaf) : nullptr;
     bool cn_bad = !e.has_flags && leaf && !cr::ssl_name_matches(leaf, https_host(url));
@@ -5870,7 +5869,7 @@ static bool view_cert_der(HANDLE hwnd, const void *der, size_t len)
     const cr::CERT_CONTEXT *c = cr::cert_create((const BYTE *)der, len);
     if (!c) return false;
     using view_t = BOOL (WINAPI *)(DWORD, const void *, HANDLE, const WCHAR *, DWORD, void *);
-    if (auto view = (view_t)tt_builtin_lookup("cryptui", "CryptUIDlgViewContext")) view(1 /* CERT_STORE_CERTIFICATE_CONTEXT */, c, hwnd, nullptr, 0, nullptr);
+    if (auto view = (view_t)TT_CACHED_BUILTIN("cryptui", "CryptUIDlgViewContext")) view(1 /* CERT_STORE_CERTIFICATE_CONTEXT */, c, hwnd, nullptr, 0, nullptr);
     cr::cert_free(c);
     return true;
 }
@@ -6006,7 +6005,7 @@ static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent)
 {
     if (parent) {
         using is_win_t = BOOL (WINAPI *)(HANDLE);
-        auto is_win = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
+        auto is_win = (is_win_t)TT_CACHED_BUILTIN("user32", "IsWindow");
         if (is_win && !is_win(parent)) {
             tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
             return 1400;
@@ -6015,9 +6014,9 @@ static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent)
     using open_store_t = void *(WINAPI *)(ULONG_PTR, const WCHAR *);
     using enum_cert_t = const void *(WINAPI *)(void *, const void *);
     using close_store_t = BOOL (WINAPI *)(void *, DWORD);
-    auto open_store = (open_store_t)tt_builtin_lookup("crypt32", "CertOpenSystemStoreW");
-    auto enum_cert = (enum_cert_t)tt_builtin_lookup("crypt32", "CertEnumCertificatesInStore");
-    auto close_store = (close_store_t)tt_builtin_lookup("crypt32", "CertCloseStore");
+    auto open_store = (open_store_t)TT_CACHED_BUILTIN("crypt32", "CertOpenSystemStoreW");
+    auto enum_cert = (enum_cert_t)TT_CACHED_BUILTIN("crypt32", "CertEnumCertificatesInStore");
+    auto close_store = (close_store_t)TT_CACHED_BUILTIN("crypt32", "CertCloseStore");
     if (open_store && enum_cert && close_store) {
         static const char16_t my_store[] = u"MY";
         if (void *store = open_store(0, (const WCHAR *)my_store)) {
@@ -7490,7 +7489,7 @@ void delete_cache_file_unlocked(const std::string &win_path, const std::string &
     tt::KeepErrno ke;
     if (unix_path.empty() || !is_inside_dir(unix_path, g_cache_dir_unix)) return;
     if (!win_path.empty()) {
-        auto del_w = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "DeleteFileW");
+        auto del_w = (BOOL (WINAPI *)(const WCHAR *))TT_CACHED_BUILTIN("kernel32", "DeleteFileW");
         if (del_w) {
             tt::U16 wp(win_path.c_str());
             if (wp.c_str()) {
@@ -7533,7 +7532,7 @@ bool cache_encode_url_w(const WCHAR *w, std::string &key, std::string &orig_utf8
         bool non_ascii = false;
         for (unsigned char c : host) if (c >= 0x80u) { non_ascii = true; break; }
         if (non_ascii) {
-            auto idn = (int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int))tt_builtin_lookup("normaliz", "IdnToAscii");
+            auto idn = (int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int))TT_CACHED_BUILTIN("normaliz", "IdnToAscii");
             if (idn) {
                 tt::U16 hw(host.c_str());
                 WCHAR asc[256] = {};
@@ -10403,8 +10402,8 @@ static WINAPI BOOL tt_GetDiskInfoA(const char *path, DWORD *cluster_size, ULONGL
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     tt::KeepErrno ke;
-    auto gdfs_ex = (BOOL (WINAPI *)(const char *, ULONGLONG *, ULONGLONG *, ULONGLONG *))tt_builtin_lookup("kernel32", "GetDiskFreeSpaceExA");
-    auto gdfs = (BOOL (WINAPI *)(const char *, DWORD *, DWORD *, DWORD *, DWORD *))tt_builtin_lookup("kernel32", "GetDiskFreeSpaceA");
+    auto gdfs_ex = (BOOL (WINAPI *)(const char *, ULONGLONG *, ULONGLONG *, ULONGLONG *))TT_CACHED_BUILTIN("kernel32", "GetDiskFreeSpaceExA");
+    auto gdfs = (BOOL (WINAPI *)(const char *, DWORD *, DWORD *, DWORD *, DWORD *))TT_CACHED_BUILTIN("kernel32", "GetDiskFreeSpaceA");
     ULONGLONG avail = 0, total = 0, free_all = 0;
     if (!gdfs_ex || !gdfs_ex(path, &avail, &total, &free_all)) {
         if (tt_get_last_error() == 0) tt_set_last_error(ERROR_PATH_NOT_FOUND);
@@ -10659,7 +10658,7 @@ void notify_url_cache_listeners(DWORD event_mask, WPARAM wp = 0, LPARAM lp = 0)
     }
     if (targets.empty()) return;
     using post_msg_t = BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM);
-    auto post_msg = (post_msg_t)tt_builtin_lookup("user32", "PostMessageW");
+    auto post_msg = (post_msg_t)TT_CACHED_BUILTIN("user32", "PostMessageW");
     if (!post_msg) return;
     for (const auto &t : targets) post_msg(t.first, t.second, wp, lp);
 }
@@ -10672,7 +10671,7 @@ static WINAPI DWORD tt_RegisterUrlCacheNotification(HANDLE hwnd, UINT msg, DWORD
     if (hwnd && !msg) return ERROR_INVALID_PARAMETER;
     if (hwnd) {
         using is_win_t = BOOL (WINAPI *)(HANDLE);
-        auto is_win = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
+        auto is_win = (is_win_t)TT_CACHED_BUILTIN("user32", "IsWindow");
         if (is_win && !is_win(hwnd)) return 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
     }
     tt::ScopedLock lk(g_cache_mu);

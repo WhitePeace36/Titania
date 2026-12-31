@@ -28,6 +28,9 @@
 #include <memory>
 #include <new>
 
+#define TT_CACHED_BUILTIN(dll, name) \
+    ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 using namespace cr;
 
 namespace cr {
@@ -2283,63 +2286,88 @@ void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD 
 }
 } // namespace cr
 
-static const char *find_wvt_coder(const char *type, bool enc)
+struct WvtCoderPair {
+    const char *enc_name, *dec_name;
+    void *(*enc_fn)(void);
+    void *(*dec_fn)(void);
+};
+#define WVT_PAIR(base) { base "Encode", base "Decode", \
+    []() -> void * { return TT_CACHED_BUILTIN("wintrust", base "Encode"); }, \
+    []() -> void * { return TT_CACHED_BUILTIN("wintrust", base "Decode"); } }
+
+static const WvtCoderPair *find_wvt_coder_pair(const char *type)
 {
     if (!type) return nullptr;
+    static constexpr WvtCoderPair p_agency   = WVT_PAIR("WVTAsn1SpcSpAgencyInfo");
+    static constexpr WvtCoderPair p_mincrit  = WVT_PAIR("WVTAsn1SpcMinimalCriteriaInfo");
+    static constexpr WvtCoderPair p_fincrit  = WVT_PAIR("WVTAsn1SpcFinancialCriteriaInfo");
+    static constexpr WvtCoderPair p_indirect = WVT_PAIR("WVTAsn1SpcIndirectDataContent");
+    static constexpr WvtCoderPair p_peimage  = WVT_PAIR("WVTAsn1SpcPeImageData");
+    static constexpr WvtCoderPair p_link     = WVT_PAIR("WVTAsn1SpcLink");
+    static constexpr WvtCoderPair p_stmt     = WVT_PAIR("WVTAsn1SpcStatementType");
+    static constexpr WvtCoderPair p_opus     = WVT_PAIR("WVTAsn1SpcSpOpusInfo");
+    static constexpr WvtCoderPair p_sig      = WVT_PAIR("WVTAsn1SpcSigInfo");
+    static constexpr WvtCoderPair p_seal_i   = WVT_PAIR("WVTAsn1IntentToSealAttribute");
+    static constexpr WvtCoderPair p_seal_s   = WVT_PAIR("WVTAsn1SealingSignatureAttribute");
+    static constexpr WvtCoderPair p_seal_t   = WVT_PAIR("WVTAsn1SealingTimestampAttribute");
+    static constexpr WvtCoderPair p_cat_nv   = WVT_PAIR("WVTAsn1CatNameValue");
+    static constexpr WvtCoderPair p_cat_m    = WVT_PAIR("WVTAsn1CatMemberInfo");
+    static constexpr WvtCoderPair p_cat_m2   = WVT_PAIR("WVTAsn1CatMemberInfo2");
     uintptr_t id = (uintptr_t)type;
     if ((id >> 16) == 0) {
         switch (id) {
-        case 2000: return enc ? "WVTAsn1SpcSpAgencyInfoEncode"        : "WVTAsn1SpcSpAgencyInfoDecode";
-        case 2001: return enc ? "WVTAsn1SpcMinimalCriteriaInfoEncode" : "WVTAsn1SpcMinimalCriteriaInfoDecode";
-        case 2002: return enc ? "WVTAsn1SpcFinancialCriteriaInfoEncode" : "WVTAsn1SpcFinancialCriteriaInfoDecode";
-        case 2003: return enc ? "WVTAsn1SpcIndirectDataContentEncode" : "WVTAsn1SpcIndirectDataContentDecode";
-        case 2004: return enc ? "WVTAsn1SpcPeImageDataEncode"         : "WVTAsn1SpcPeImageDataDecode";
+        case 2000: return &p_agency;
+        case 2001: return &p_mincrit;
+        case 2002: return &p_fincrit;
+        case 2003: return &p_indirect;
+        case 2004: return &p_peimage;
         case 2005:
         case 2008:
-        case 2009: return enc ? "WVTAsn1SpcLinkEncode"                : "WVTAsn1SpcLinkDecode";
-        case 2006: return enc ? "WVTAsn1SpcStatementTypeEncode"       : "WVTAsn1SpcStatementTypeDecode";
-        case 2007: return enc ? "WVTAsn1SpcSpOpusInfoEncode"          : "WVTAsn1SpcSpOpusInfoDecode";
-        case 2130: return enc ? "WVTAsn1SpcSigInfoEncode"             : "WVTAsn1SpcSigInfoDecode";
-        case 2221: return enc ? "WVTAsn1CatNameValueEncode"           : "WVTAsn1CatNameValueDecode";
-        case 2222: return enc ? "WVTAsn1CatMemberInfoEncode"          : "WVTAsn1CatMemberInfoDecode";
-        case 2223: return enc ? "WVTAsn1CatMemberInfo2Encode"         : "WVTAsn1CatMemberInfo2Decode";
+        case 2009: return &p_link;
+        case 2006: return &p_stmt;
+        case 2007: return &p_opus;
+        case 2130: return &p_sig;
+        case 2221: return &p_cat_nv;
+        case 2222: return &p_cat_m;
+        case 2223: return &p_cat_m2;
         default: return nullptr;
         }
     }
-    struct WvtOid { const char *oid; const char *enc_fn; const char *dec_fn; };
-    static const WvtOid tbl[] = {
-        { "1.3.6.1.4.1.311.2.1.4",  "WVTAsn1SpcIndirectDataContentEncode",   "WVTAsn1SpcIndirectDataContentDecode" },
-        { "1.3.6.1.4.1.311.2.1.10", "WVTAsn1SpcSpAgencyInfoEncode",          "WVTAsn1SpcSpAgencyInfoDecode" },
-        { "1.3.6.1.4.1.311.2.1.11", "WVTAsn1SpcStatementTypeEncode",         "WVTAsn1SpcStatementTypeDecode" },
-        { "1.3.6.1.4.1.311.2.1.12", "WVTAsn1SpcSpOpusInfoEncode",            "WVTAsn1SpcSpOpusInfoDecode" },
-        { "1.3.6.1.4.1.311.2.1.15", "WVTAsn1SpcPeImageDataEncode",           "WVTAsn1SpcPeImageDataDecode" },
-        { "1.3.6.1.4.1.311.2.1.18", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
-        { "1.3.6.1.4.1.311.2.1.19", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
-        { "1.3.6.1.4.1.311.2.1.20", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
-        { "1.3.6.1.4.1.311.2.1.25", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
-        { "1.3.6.1.4.1.311.2.1.26", "WVTAsn1SpcMinimalCriteriaInfoEncode",   "WVTAsn1SpcMinimalCriteriaInfoDecode" },
-        { "1.3.6.1.4.1.311.2.1.27", "WVTAsn1SpcFinancialCriteriaInfoEncode", "WVTAsn1SpcFinancialCriteriaInfoDecode" },
-        { "1.3.6.1.4.1.311.2.1.28", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
-        { "1.3.6.1.4.1.311.2.1.30", "WVTAsn1SpcSigInfoEncode",               "WVTAsn1SpcSigInfoDecode" },
-        { "1.3.6.1.4.1.311.2.4.2",  "WVTAsn1IntentToSealAttributeEncode",    "WVTAsn1IntentToSealAttributeDecode" },
-        { "1.3.6.1.4.1.311.2.4.3",  "WVTAsn1SealingSignatureAttributeEncode","WVTAsn1SealingSignatureAttributeDecode" },
-        { "1.3.6.1.4.1.311.2.4.4",  "WVTAsn1SealingTimestampAttributeEncode","WVTAsn1SealingTimestampAttributeDecode" },
-        { "1.3.6.1.4.1.311.12.2.1", "WVTAsn1CatNameValueEncode",             "WVTAsn1CatNameValueDecode" },
-        { "1.3.6.1.4.1.311.12.2.2", "WVTAsn1CatMemberInfoEncode",            "WVTAsn1CatMemberInfoDecode" },
-        { "1.3.6.1.4.1.311.12.2.3", "WVTAsn1CatMemberInfo2Encode",           "WVTAsn1CatMemberInfo2Decode" },
+    struct WvtOid { const char *oid; const WvtCoderPair *pair; };
+    static constexpr WvtOid tbl[] = {
+        { "1.3.6.1.4.1.311.2.1.4",  &p_indirect },
+        { "1.3.6.1.4.1.311.2.1.10", &p_agency },
+        { "1.3.6.1.4.1.311.2.1.11", &p_stmt },
+        { "1.3.6.1.4.1.311.2.1.12", &p_opus },
+        { "1.3.6.1.4.1.311.2.1.15", &p_peimage },
+        { "1.3.6.1.4.1.311.2.1.18", &p_link },
+        { "1.3.6.1.4.1.311.2.1.19", &p_link },
+        { "1.3.6.1.4.1.311.2.1.20", &p_link },
+        { "1.3.6.1.4.1.311.2.1.25", &p_link },
+        { "1.3.6.1.4.1.311.2.1.26", &p_mincrit },
+        { "1.3.6.1.4.1.311.2.1.27", &p_fincrit },
+        { "1.3.6.1.4.1.311.2.1.28", &p_link },
+        { "1.3.6.1.4.1.311.2.1.30", &p_sig },
+        { "1.3.6.1.4.1.311.2.4.2",  &p_seal_i },
+        { "1.3.6.1.4.1.311.2.4.3",  &p_seal_s },
+        { "1.3.6.1.4.1.311.2.4.4",  &p_seal_t },
+        { "1.3.6.1.4.1.311.12.2.1", &p_cat_nv },
+        { "1.3.6.1.4.1.311.12.2.2", &p_cat_m },
+        { "1.3.6.1.4.1.311.12.2.3", &p_cat_m2 },
     };
     for (const auto &e : tbl) {
-        if (!strcmp(type, e.oid)) return enc ? e.enc_fn : e.dec_fn;
+        if (!strcmp(type, e.oid)) return e.pair;
     }
     return nullptr;
 }
+#undef WVT_PAIR
 
 static void *lookup_nonex_coder(const char *set_name, DWORD enc, const char *type, bool is_encode)
 {
     if (void *f = installed_coder(set_name, enc, type)) return f;
     if (valid_encoding(enc)) {
-        if (const char *wvt = find_wvt_coder(type, is_encode))
-            return tt_builtin_lookup("wintrust", wvt);
+        if (const WvtCoderPair *p = find_wvt_coder_pair(type))
+            return is_encode ? p->enc_fn() : p->dec_fn();
     }
     return nullptr;
 }
@@ -3063,7 +3091,7 @@ static WINAPI BOOL tt_CryptUnregisterOIDInfo(const OID_INFO_ *info)
     if (!in.pszOID || !tt_peek_guest_astr(in.pszOID, oid) || oid.empty()) return fail(E_INVALIDARG_);
 
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
-    auto rdel = (rd_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto rdel = (rd_t)TT_CACHED_BUILTIN("advapi32", "RegDeleteKeyW");
     LONG rc = ERROR_FILE_NOT_FOUND;
     if (rdel) {
         std::string sub = "Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CryptDllFindOIDInfo\\" +
@@ -3613,7 +3641,7 @@ void release_func_addr_ref(oid_func_addr *a)
     }
     if (lib_to_free) {
         typedef BOOL (WINAPI *fl_t)(HMODULE);
-        if (auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib_to_free);
+        if (auto fl = (fl_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib_to_free);
     }
     delete to_delete;
 }
@@ -3650,9 +3678,9 @@ std::vector<std::u16string> read_default_dlls(DWORD enc, const char *func)
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
-    auto ropen = (ro_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (rq_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (ro_t)TT_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rquery = (rq_t)TT_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+    auto rclose = (rc_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return out;
     std::vector<WCHAR> wkey = u2w(default_oid_reg_key(enc, func));
     HANDLE hk = nullptr;
@@ -3683,10 +3711,10 @@ std::vector<std::u16string> read_default_dlls(DWORD enc, const char *func)
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *cl_t)(HANDLE);
-    auto rcreate = (rc_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (rs_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rdelv = (rd_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-    auto rclose = (cl_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rcreate = (rc_t)TT_CACHED_BUILTIN("advapi32", "RegCreateKeyExW");
+    auto rset = (rs_t)TT_CACHED_BUILTIN("advapi32", "RegSetValueExW");
+    auto rdelv = (rd_t)TT_CACHED_BUILTIN("advapi32", "RegDeleteValueW");
+    auto rclose = (cl_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (!rcreate || !rset || !rclose) return ERROR_CALL_NOT_IMPLEMENTED;
     std::vector<WCHAR> wkey = u2w(default_oid_reg_key(enc, func));
     HANDLE hk = nullptr;
@@ -3728,9 +3756,9 @@ bool load_func_from_dll(const WCHAR *dll, const char *func_name, HMODULE *lib_ou
     typedef HMODULE (WINAPI *llw_t)(const WCHAR *);
     typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
     typedef BOOL (WINAPI *fl_t)(HMODULE);
-    auto llw = (llw_t)tt_builtin_lookup("kernel32", "LoadLibraryW");
-    auto gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto llw = (llw_t)TT_CACHED_BUILTIN("kernel32", "LoadLibraryW");
+    auto gpa = (gpa_t)TT_CACHED_BUILTIN("kernel32", "GetProcAddress");
+    auto fl = (fl_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary");
     if (!llw || !gpa || !fl) return false;
     HMODULE m = llw(dll);
     if (!m) return false;
@@ -3834,9 +3862,9 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
-    auto ropen = (ro_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (rq_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (ro_t)TT_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rquery = (rq_t)TT_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+    auto rclose = (rc_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (ropen && rquery && rclose) {
         std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, set_name.c_str(), oid));
         HANDLE hk = nullptr;
@@ -3875,7 +3903,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
                 if (load_func_from_dll(dll_buf.data(), target_fn.c_str(), &lib, &addr)) {
                     oid_func_addr *ha = alloc_func_addr(lib, true);
                     if (!ha) {
-                        if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
+                        if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib);
                         return fail(ERROR_NOT_ENOUGH_MEMORY);
                     }
                     *fn = addr;
@@ -3886,13 +3914,14 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
         }
     }
     if (valid_encoding(enc) && (!set_name.compare("CryptDllEncodeObject") || !set_name.compare("CryptDllDecodeObject"))) {
-        if (const char *wvt = find_wvt_coder(oid, set_name == "CryptDllEncodeObject")) {
+        if (const WvtCoderPair *p = find_wvt_coder_pair(oid)) {
+            const char *wvt = (set_name == "CryptDllEncodeObject") ? p->enc_name : p->dec_name;
             HMODULE lib = nullptr;
             void *addr = nullptr;
             if (load_func_from_dll((const WCHAR *)u"wintrust.dll", wvt, &lib, &addr)) {
                 oid_func_addr *ha = alloc_func_addr(lib, true);
                 if (!ha) {
-                    if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
+                    if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib);
                     return fail(ERROR_NOT_ENOUGH_MEMORY);
                 }
                 *fn = addr;
@@ -3976,7 +4005,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
         if (!load_func_from_dll((const WCHAR *)dll_copy.c_str(), set_name.c_str(), &lib, &addr)) return fail(ERROR_FILE_NOT_FOUND);
         oid_func_addr *ha = alloc_func_addr(lib, true);
         if (!ha) {
-            if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
+            if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib);
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         *fn_out = addr;
@@ -4013,7 +4042,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
     }
     if (prev) {
         typedef BOOL (WINAPI *fl_t)(HMODULE);
-        if (auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary")) fl(prev);
+        if (auto fl = (fl_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(prev);
     }
 
     for (;;) {
@@ -4035,7 +4064,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
             }
             if (stale) {
                 typedef BOOL (WINAPI *fl_t)(HMODULE);
-                if (auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary")) fl(stale);
+                if (auto fl = (fl_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(stale);
             }
             *fn_out = addr;
             *hfunc_inout = cur;
@@ -4142,7 +4171,7 @@ static WINAPI BOOL tt_CryptUnregisterOIDFunction(DWORD enc, const char *name, co
     }
     if (name_s.empty()) return TRUE;
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
-    auto rdel = (rd_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto rdel = (rd_t)TT_CACHED_BUILTIN("advapi32", "RegDeleteKeyW");
     if (!rdel) return fail(ERROR_FILE_NOT_FOUND);
     std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, name_s.c_str(), oid_key));
     LONG rc = rdel((HANDLE)(LONG_PTR)(int)0x80000002, wkey.data());
@@ -4169,9 +4198,9 @@ static WINAPI BOOL tt_CryptGetOIDFunctionValue(DWORD enc, const char *func, cons
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
-    auto ropen = (ro_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (rq_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (ro_t)TT_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rquery = (rq_t)TT_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+    auto rclose = (rc_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return fail(ERROR_FILE_NOT_FOUND);
     std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, func_s.c_str(), oid_key));
     HANDLE hk = nullptr;
@@ -4202,10 +4231,10 @@ static WINAPI BOOL tt_CryptSetOIDFunctionValue(DWORD enc, const char *func, cons
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
-    auto ropen = (ro_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rset = (rs_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rdelv = (rd_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-    auto rclose = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (ro_t)TT_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rset = (rs_t)TT_CACHED_BUILTIN("advapi32", "RegSetValueExW");
+    auto rdelv = (rd_t)TT_CACHED_BUILTIN("advapi32", "RegDeleteValueW");
+    auto rclose = (rc_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (!ropen || !rset || !rclose) return fail(ERROR_FILE_NOT_FOUND);
     std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, func_s.c_str(), oid_key));
     HANDLE hk = nullptr;
