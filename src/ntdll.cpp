@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "util/loader_lock.h"
 #include "custom_kinds.h"
 #include "util/guest_copy.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
@@ -11499,7 +11500,7 @@ static WINAPI void tt_LdrShutdownProcess(void)
     }
     extern void tt_loader_process_detach(void);
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderUnwindLock l;
         tt_loader_process_detach();
     }
     if (self) {

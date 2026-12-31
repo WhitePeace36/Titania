@@ -1443,8 +1443,6 @@ static void msx_install_loader(void)
 struct Document;
 struct NodeUnk;
 
-extern "C" void tt_recursive_mutex_unlock_at_end(pthread_mutex_t *m);
-
 struct MsxCallLock {
     tt::CallMutex *m_;
     tt::CallEntry entry_;
@@ -2225,7 +2223,7 @@ static HRESULT create_dom_support_error_info(void **out)
 
 /* ---- the document ---- */
 struct Document : NodeImpl<IXMLDOMDocument3> {
-    pthread_mutex_t mu;
+    tt::CallMutex mu;
     xmlDocPtr xdoc;
     uint64_t dom_gen = 1;                      /* bumped on every DOM child/attribute link or unlink */
     std::unordered_set<xmlNodePtr> detached;   /* root unlinked subtrees only, freed with the document */
@@ -3086,11 +3084,6 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     LONG err_code = 0, err_line = 0, err_pos = 0; std::string err_reason, err_src;
     Document() : NodeImpl((xmlNodePtr)nullptr, (Document *)nullptr)
     {
-        pthread_mutexattr_t ma;
-        pthread_mutexattr_init(&ma);
-        pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&mu, &ma);
-        pthread_mutexattr_destroy(&ma);
         xdoc = xmlNewDoc((const xmlChar *)"1.0");
         node = (xmlNodePtr)xdoc;
         if (xdoc) xdoc->_private = this;
@@ -3098,7 +3091,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         wrapper_add(this, nullptr, this);
         wrapper_add(&doc_unk, nullptr, this);
     }
-    ~Document() override { pthread_mutex_destroy(&mu); }
+    ~Document() override = default;
     bool try_addref()
     {
         LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
@@ -3570,27 +3563,19 @@ static Document *doc_try_pin(Document *d) { return (d && d->try_addref()) ? d : 
 static void doc_lock_pin(Document *d)
 {
     d->AddRef();
-    tt_nosuspend_enter();
-    if (__builtin_expect(tt_mutex_trylock_plain(&d->mu) != 0, 0))
-        tt_mutex_lock_blocked(&d->mu);
+    d->mu.lock_blocking();
 }
 static void doc_unlock_unpin(Document *d)
 {
-    tt_mutex_unlock_plain(&d->mu);
-    tt_nosuspend_leave();
+    d->mu.unlock();
     d->Release();
 }
 static void doc_unlock_unpin_unwind(void *p)
 {
     Document *d = (Document *)p;
     if (!d) return;
-    if (tt_unwind_ending) {
-        tt_recursive_mutex_unlock_at_end(&d->mu);
-        return;
-    }
-    tt_mutex_unlock_plain(&d->mu);
-    if (tt_nosuspend > 0) tt_nosuspend_leave();
-    d->Release();   /* (the last one releases objects of the program) */
+    d->mu.unlock();
+    if (!tt_unwind_ending) d->Release();   /* (the last one releases objects of the program) */
 }
 static void doc_unlock_unpin_extra(Document *d) { if (d) d->Release(); }
 static Document *node_unk_doc_read(NodeUnk *u) { return u ? __atomic_load_n(&u->doc, __ATOMIC_ACQUIRE) : nullptr; }

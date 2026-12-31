@@ -29,6 +29,7 @@
 #include "util/stack_sizes.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/loader_lock.h"
 #include "util/unwind_undo.h"
 #include <fcntl.h>
 #include <sched.h>
@@ -733,7 +734,7 @@ __attribute__((cold)) void run_env(item_owner *o, instance *in, void *arg)
 inline bool in_transaction(void) { return TEB_FIELD(HANDLE volatile, TT_64 ? 0x17B8 : 0x0FAC) != nullptr; }   /* RtlGetCurrentTransaction */
 inline bool leaves_state(const tt_thread *t)
 {
-    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || in_transaction() || tt_thread_nlangs || tt_actctx_used;
+    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_cm.owned_by_self() || in_transaction() || tt_thread_nlangs || tt_actctx_used;
 }
 void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 static tt::FiberVal<bool> tp_let_go;   /* DisassociateCurrentThreadFromCallback ran in the simple callback on this fiber (tp_current is null then) */
@@ -2573,7 +2574,7 @@ void left_behind(item_owner *o, tt_thread *t)
     if (t->background) raise_status((NTSTATUS)0xC0000720 /* STATUS_CALLBACK_RETURNED_PRI_BACK */);
     if (tt_thread_nlangs) raise_status((NTSTATUS)0xC000071F /* STATUS_CALLBACK_RETURNED_LANG */);
     if (in_transaction()) raise_status((NTSTATUS)0xC000071D /* STATUS_CALLBACK_RETURNED_TRANSACTION */);
-    if (tt_loader_lock.__data.__owner == t->tid) raise_status((NTSTATUS)0xC000071E /* STATUS_CALLBACK_RETURNED_LDR_LOCK */);
+    if (tt_loader_cm.owned_by_self()) raise_status((NTSTATUS)0xC000071E /* STATUS_CALLBACK_RETURNED_LDR_LOCK */);
 }
 } // namespace
 static void run_simple_owned(item_owner *o, instance *in, void *)

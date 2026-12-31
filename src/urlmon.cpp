@@ -9122,8 +9122,12 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
     tt::UnwindUndo sink_pin_undo(sink_pinned ? (void *)sink : nullptr, [](void *p) {
         if (p) tt_pin_drop(p);
     }, /*at_end=*/true);
-    struct SinkPinDrop { void *p; tt::UnwindUndo &u; ~SinkPinDrop() { u.end(); if (p) tt_pin_drop(p); } }
-        sink_pin_guard{ sink_pinned ? (void *)sink : nullptr, sink_pin_undo };
+    struct SinkPinDrop {
+        void *p;
+        tt::UnwindUndo &u;
+        void drop() { if (p) { void *q = p; p = nullptr; u.end(); tt_pin_drop(q); } }
+        ~SinkPinDrop() { drop(); }
+    } sink_pin_guard{ sink_pinned ? (void *)sink : nullptr, sink_pin_undo };
     bind->set_active_sink(sink);
     bind->set_proto(proto);
     bind->AddRef();
@@ -9252,8 +9256,12 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
     tt::UnwindUndo sink_pin_undo(sink_pinned ? (void *)sink : nullptr, [](void *p) {
         if (p) tt_pin_drop(p);
     }, /*at_end=*/true);
-    struct SinkPinDrop { void *p; tt::UnwindUndo &u; ~SinkPinDrop() { u.end(); if (p) tt_pin_drop(p); } }
-        sink_pin_guard{ sink_pinned ? (void *)sink : nullptr, sink_pin_undo };
+    struct SinkPinDrop {
+        void *p;
+        tt::UnwindUndo &u;
+        void drop() { if (p) { void *q = p; p = nullptr; u.end(); tt_pin_drop(q); } }
+        ~SinkPinDrop() { drop(); }
+    } sink_pin_guard{ sink_pinned ? (void *)sink : nullptr, sink_pin_undo };
     sink->set_obj_context(moniker, pbc, scheme, riid);
     sink->AddRef();
     refs.hold(sink, clear_sink_obj_ctx);
@@ -9282,6 +9290,7 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
         HRESULT ohr = sink->obj_hr();
         tt::IUnknown *obj = sink->take_obj();
         if (obj) refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        sink_pin_guard.drop();
         refs.undo(sink);
         if (proto) refs.undo(proto);
         HRESULT ret_hr = ohr;
@@ -9302,6 +9311,7 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
     HRESULT hr = sink->result_hr();
     std::u16string mime = sink->mime();
     bind->set_cached_body(sink->take_body());
+    sink_pin_guard.drop();
     refs.undo(sink);
     if (proto) refs.undo(proto);
 

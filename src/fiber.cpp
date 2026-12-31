@@ -52,6 +52,7 @@ struct tt_fiber {
     void *seh_state;              /* per-fiber SEH TLS (dstack/veh_calls/top_filter) while not running */
     void *cxx_eh_state;           /* per-fiber C++ EH TLS while not running (cxx_eh64.cpp, msvcrt_eh32.cpp) */
     void *fiber_tls;              /* per-fiber host TLS slots while not running (util/fiber_tls.h) */
+    uint64_t fiber_id;            /* monotonic per-fiber ID while not running (util/unwind_lock.h) */
 #ifdef __x86_64__
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
     tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
@@ -1052,6 +1053,9 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     from->fiber_tls = tt_cur_fiber_tls;
     tt_cur_fiber_tls = (tt_fiber_tls *)to->fiber_tls;
     to->fiber_tls = nullptr;
+    from->fiber_id = tt_cur_fiber_id;
+    tt_cur_fiber_id = to->fiber_id;
+    to->fiber_id = 0;
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
     from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);   /* and its own C++ EH TLS */
@@ -1118,6 +1122,9 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     from->fiber_tls = tt_cur_fiber_tls;
     tt_cur_fiber_tls = (tt_fiber_tls *)to->fiber_tls;
     to->fiber_tls = nullptr;
+    from->fiber_id = tt_cur_fiber_id;
+    tt_cur_fiber_id = to->fiber_id;
+    to->fiber_id = 0;
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
@@ -1396,10 +1403,14 @@ static WINAPI void tt_DeleteFiber(void *fiber)
             tt_fiber_reclaim_parked(tt_current());
         if (f->seh_state) {
             tt_fiber_tls *saved_ft = tt_cur_fiber_tls;
+            uint64_t saved_fid = tt_cur_fiber_id;
             tt_cur_fiber_tls = (tt_fiber_tls *)f->fiber_tls;
+            tt_cur_fiber_id = f->fiber_id;
             tt_seh_fiber_free(f->seh_state);
             f->fiber_tls = tt_cur_fiber_tls;
+            f->fiber_id = tt_cur_fiber_id;
             tt_cur_fiber_tls = saved_ft;
+            tt_cur_fiber_id = saved_fid;
             f->seh_state = nullptr;
         }
         if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }

@@ -6,40 +6,17 @@
 
 void tt_unwind_locks_end(void);   /* process_suspend.cpp: the thread ends in the middle of a call: its entries are dropped */
 extern __thread bool tt_unwind_ending;   /* ... meanwhile: a drop gives back locks only, it must not call the program (a last Release) */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint64_t tt_cur_fiber_id;
+extern "C" WINAPI __attribute__((visibility("hidden"), noinline, cold)) uint64_t tt_fiber_id_init_slow(void);
+static inline __attribute__((always_inline)) uint64_t tt_cur_fiber_id_get(void)
+{
+    uint64_t id = tt_cur_fiber_id;
+    return __builtin_expect(id != 0, 1) ? id : tt_fiber_id_init_slow();
+}
 WINAPI void tt_unwind_leave_ms(void) __attribute__((noinline, cold));   /* tt_nosuspend_leave_slow, sparing the caller's XMM registers */
 WINAPI void tt_unwind_wait_ms(void) __attribute__((noinline, cold));    /* tt::may_end: a thread that was ended does end here */
 
 namespace tt {
-
-/* A recursive lock for the entries below, cheaper than a pthread mutex: a free one is a compare-and-swap, inline. No
- * no-suspend region. Its owner is named by the address of a variable of the thread. */
-struct CallMutex {
-    /* futex word: 0 free, 1 held, 2 held with waiters, 4 free, but for those that waited */
-    std::atomic<uint32_t> state{0};
-    std::atomic<uintptr_t> owner{0};
-    unsigned depth = 0;
-    std::atomic<uint32_t> late{0};   /* +2 for each that has waited for long and sleeps (tt_count_lock_wait: not one that is stopped) */
-    __attribute__((always_inline)) bool try_lock()
-    {
-        uintptr_t self = (uintptr_t)&tt_unwind_locks;
-        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return true; }
-        uint32_t c = 0;
-        if (__builtin_expect(state.load(std::memory_order_relaxed) != 0 ||
-                             !state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed), 0)) return false;
-        owner.store(self, std::memory_order_relaxed);
-        depth = 1;
-        return true;
-    }
-    __attribute__((always_inline)) void unlock()
-    {
-        if (__builtin_expect(--depth != 0, 0)) return;
-        owner.store(0, std::memory_order_relaxed);
-        uint32_t c = 1;
-        if (__builtin_expect(!state.compare_exchange_strong(c, 0, std::memory_order_release, std::memory_order_relaxed), 0)) unlock_waited();
-    }
-    WINAPI __attribute__((noinline, cold)) bool wait();   /* takes it. false: a stop came first and is due (tt_stop_due) */
-    WINAPI __attribute__((noinline, cold)) void unlock_waited();
-};
 
 /* takes or gives back a lock and notes it in one step for a stop */
 struct NoStop {
@@ -54,6 +31,54 @@ struct NoStop {
     }
     NoStop(const NoStop &) = delete;
     NoStop &operator=(const NoStop &) = delete;
+};
+
+/* A fiber-keyed recursive lock for the entries below, cheaper than a pthread mutex: a free one is a compare-and-swap,
+ * inline. No no-suspend region. Its owner is named by the monotonic per-fiber ID (swapped on SwitchToFiber). */
+struct CallMutex {
+    /* futex word: 0 free, 1 held, 2 held with waiters, 4 free, but for those that waited */
+    std::atomic<uint32_t> state{0};
+    std::atomic<uint64_t> owner{0};
+    unsigned depth = 0;
+    std::atomic<uint32_t> late{0};   /* +2 for each that has waited for long and sleeps (tt_count_lock_wait: not one that is stopped) */
+    __attribute__((always_inline)) bool owned_by_self() const
+    {
+        uint64_t id = tt_cur_fiber_id;
+        return id != 0 && owner.load(std::memory_order_relaxed) == id;
+    }
+    __attribute__((always_inline)) unsigned self_depth() const
+    {
+        return owned_by_self() ? depth : 0;
+    }
+    __attribute__((always_inline)) bool try_lock()
+    {
+        uint64_t self = tt_cur_fiber_id_get();
+        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return true; }
+        uint32_t c = 0;
+        if (__builtin_expect(state.load(std::memory_order_relaxed) != 0 ||
+                             !state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed), 0)) return false;
+        owner.store(self, std::memory_order_relaxed);
+        depth = 1;
+        return true;
+    }
+    __attribute__((always_inline)) void lock_blocking()
+    {
+        if (__builtin_expect(try_lock(), 1)) return;
+        for (;;) {
+            NoStop s;
+            if (wait()) return;
+        }
+    }
+    __attribute__((always_inline)) void unlock()
+    {
+        if (__builtin_expect(--depth != 0, 0)) return;
+        owner.store(0, std::memory_order_relaxed);
+        uint32_t c = 1;
+        if (__builtin_expect(!state.compare_exchange_strong(c, 0, std::memory_order_release, std::memory_order_relaxed), 0)) unlock_waited();
+    }
+    WINAPI __attribute__((noinline, cold)) bool wait();   /* takes it. false: a stop came first and is due (tt_stop_due) */
+    WINAPI __attribute__((noinline, cold)) bool wait_for_ms(unsigned ms);   /* bounded wait (ExitProcess loader-lock reclaim) */
+    WINAPI __attribute__((noinline, cold)) void unlock_waited();
 };
 
 /* a safe place in a long call: the lock's object is whole here, so a thread that was ended does not go on to the end */

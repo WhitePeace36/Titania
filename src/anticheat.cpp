@@ -44,6 +44,7 @@
  * at the user's own risk (docs/ANTICHEAT.md).
  */
 #include "titania.h"
+#include "util/loader_lock.h"
 #include "util/fd_io.h"
 #include "util/host_name.h"
 #include "util/keep_errno.h"
@@ -445,7 +446,7 @@ int tt_anticheat_launcher(const char *unix_exe)
     if (be_dir && name == "BattlEye Launcher") {
         std::string root;
         {
-            tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
+            tt::LoaderScopedLock l;   /* the runtime cache is the loader's */
             root = runtime_root(AC_BATTLEYE);
         }
         if (root.empty()) return 0;

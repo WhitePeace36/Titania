@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "util/loader_lock.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -879,7 +880,8 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     }
     char *u = n ? w2unix((const WCHAR *)text.c_str()) : nullptr;
     {   /* one step (bug: GetDllDirectory in another thread gave a mixture of two folders, two setters left the loader with another one) */
-        tt::ScopedLock both(tt_loader_lock), l(set_dll_dir_lock);
+        tt::LoaderScopedLock both;
+        tt::ScopedLock l(set_dll_dir_lock);
         tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
         set_dll_dir = std::move(text);
     }

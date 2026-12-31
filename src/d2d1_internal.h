@@ -1039,7 +1039,7 @@ struct Multithread final : tt::Com<Multithread, ID2D1Multithread> {
     }
     void WINAPI Leave() override
     {
-        if (f->mt && f->lock.owner.load(std::memory_order_relaxed) == (uintptr_t)&tt_unwind_locks)
+        if (f->mt && f->lock.owned_by_self())
             f->lock.unlock();
     }
 };

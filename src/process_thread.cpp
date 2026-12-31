@@ -8,6 +8,7 @@
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
 #include "util/unwind_lock.h"
+#include "util/loader_lock.h"
 #include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
 #include "proclist.h"
@@ -1749,11 +1750,11 @@ static void exit_wait_other(void) { if (__atomic_load_n(&exit_tid, __ATOMIC_ACQU
  * now that every other Windows thread has been stopped so the surviving caller never deadlocks. */
 static void reclaim_abandoned_loader_lock(void)
 {
-    if (pthread_mutex_trylock(&tt_loader_lock) == 0) {
-        pthread_mutex_unlock(&tt_loader_lock);
+    if (tt::loader_trylock()) {
+        tt::loader_unlock();
         return;
     }
-    pid_t owner = (pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE);
+    pid_t owner = __atomic_load_n(&tt_loader_owner_tid, __ATOMIC_ACQUIRE);
     pid_t me = (pid_t)syscall(SYS_gettid);
     if (owner <= 0 || owner == me) return;
     bool dead_win_thread = false;
@@ -1814,9 +1815,9 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     exit_hold(3);
     tt_unwind_locks_end();   /* called back out of a call of the runtime that will not go on */
     set_shutdown_phase("terminate_other_threads");
-    bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
+    bool locked = tt::loader_trylock();
     if (!terminate_other_threads(code, false)) {   /* the process ends: no per-thread rundown */
-        if (locked) pthread_mutex_unlock(&tt_loader_lock);
+        if (locked) tt::loader_unlock();
         exit_wait_other();
     }
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
@@ -1830,7 +1831,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         /* A thread that was waiting for it, or was in the runtime, stops a little later (term_deferred) and can have it only then: so
          * look again until it is ours (bug: we waited for the ended thread) */
         set_shutdown_phase("loader_lock");
-        do reclaim_abandoned_loader_lock(); while (tt_mutex_lock_for(&tt_loader_lock, 5));
+        do reclaim_abandoned_loader_lock(); while (!tt::loader_lock_for_ms(5));
     }
     set_shutdown_phase("clipboard");
     { extern void tt_clip_process_exit(void); tt_clip_process_exit(); }   /* the clipboard it left open */
@@ -1851,9 +1852,9 @@ void tt_terminate_other_threads(UINT code)
 {
     __atomic_store_n(&process_terminating, 1, __ATOMIC_RELEASE);
     tt_look_wake();
-    bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
+    bool locked = tt::loader_trylock();
     const bool done = terminate_other_threads(code, true);   /* the caller goes on: the threads' subsystem state goes now */
-    if (locked) pthread_mutex_unlock(&tt_loader_lock);
+    if (locked) tt::loader_unlock();
     else if (done) reclaim_abandoned_loader_lock();
     if (!done) exit_wait_other();
     /* they no longer keep the process alive: it ends when the caller does */

@@ -32,6 +32,7 @@
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
+#include "util/loader_lock.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "nls.h"
@@ -83,7 +84,7 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
 {
     if (flags & ~1u) return ST_INVALID_PARAMETER;
     if (!h) return ST_DLL_NOT_FOUND;
-    tt::ScopedLock l(tt_loader_lock);
+    tt::LoaderScopedLock l;
     tt_module *m = tt::find_module_by_addr_locked(h);
     if (!m || m->base != (uint8_t *)h ||
         __atomic_load_n(&m->unloading, __ATOMIC_ACQUIRE) ||
@@ -216,7 +217,7 @@ static void ldr_enum_drain_retired(void)
         }
         list = nxt;
         {
-            tt::UnwindLock l(tt_loader_lock);
+            tt::LoaderUnwindLock l;
             ldr_enum_release_walk_locked(w, cur_end);
         }
     }
@@ -228,7 +229,7 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     if (reserved || !cb) return ST_INVALID_PARAMETER;
     if (!tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
     ldr_enum_drain_retired();
-    tt::UnwindLock l(tt_loader_lock);   /* (bug: an exception that left cb kept the lock, every other thread's next loader call hung) */
+    tt::LoaderUnwindLock l;   /* (bug: an exception that left cb kept the lock, every other thread's next loader call hung) */
     uint8_t *peb = tt_current_peb();
     void *ldr_raw = nullptr;
     if (!peb || !tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
@@ -308,7 +309,7 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
     std::vector<RTL_PROCESS_MODULE_INFORMATION_> mods;
     bool oom = false;
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderScopedLock l;
         uint8_t *peb = tt_current_peb();
         void *ldr_raw = nullptr;
         if (peb && tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) && ldr_raw) {
@@ -599,7 +600,7 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
 
     std::u16string app_dir;
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderScopedLock l;
         if (tt_main_module && tt_main_module->win_path) app_dir = dir_of_wpath(tt_main_module->win_path);
     }
 
@@ -707,7 +708,7 @@ static NTSTATUS build_search_path(bool exe_mode, const WCHAR *exe_name, WCHAR **
     std::u16string win = gwin ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gwin(p, c); }) : std::u16string();
     std::u16string app_dir;
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderScopedLock l;
         if (tt_main_module && tt_main_module->win_path) app_dir = dir_of_wpath(tt_main_module->win_path);
     }
     bool include_cwd = true;
@@ -2198,7 +2199,7 @@ static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dl
 
     std::u16string exe_path, exe_dir;
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderScopedLock l;
         if (tt_main_module && tt_main_module->win_path) {
             exe_path.assign((const char16_t *)tt_main_module->win_path);
             exe_dir = dir_of_wpath(tt_main_module->win_path);
@@ -2290,7 +2291,7 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         std::u16string base_dll = (slash == std::u16string::npos) ? query : query.substr(slash + 1);
         std::u16string exe_path;
         {
-            tt::ScopedLock l(tt_loader_lock);
+            tt::LoaderScopedLock l;
             if (tt_main_module && tt_main_module->win_path) exe_path.assign((const char16_t *)tt_main_module->win_path);
         }
         if (!exe_path.empty() && !base_dll.empty()) {

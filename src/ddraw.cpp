@@ -658,7 +658,7 @@ struct PlainDdLock {
                 if (c == 1 && !m->state.compare_exchange_strong(c, 2, std::memory_order_relaxed)) continue;
                 tt_futex_wait((uint32_t *)&m->state, 2, nullptr);
             }
-            m->owner.store((uintptr_t)&tt_unwind_locks, std::memory_order_relaxed);
+            m->owner.store(tt_cur_fiber_id_get(), std::memory_order_relaxed);
             m->depth = 1;
         }
     }
@@ -7342,7 +7342,7 @@ HRESULT WINAPI tt_ddraw_DllGetClassObject(const GUID *clsid, const GUID *iid, vo
     return g_factories[k].QueryInterface(*iid, out);
 }
 HRESULT WINAPI tt_ddraw_DllCanUnloadNow(void) { return S_FALSE; }
-void WINAPI tt_AcquireDDThreadLock(void)
+static WINAPI __attribute__((noinline, cold)) void acquire_dd_lock_slow(void)
 {
     if (__builtin_expect(!g_lock.try_lock(), 0)) {
         for (bool got = false; !got; ) {
@@ -7351,9 +7351,24 @@ void WINAPI tt_AcquireDDThreadLock(void)
         }
     }
 }
+void WINAPI tt_AcquireDDThreadLock(void)
+{
+    uint64_t self = tt_cur_fiber_id;
+    if (__builtin_expect(self != 0, 1)) {
+        if (__builtin_expect(g_lock.owner.load(std::memory_order_relaxed) == self, 0)) { g_lock.depth++; return; }
+        uint32_t c = 0;
+        if (__builtin_expect(g_lock.state.load(std::memory_order_relaxed) == 0 &&
+                             g_lock.state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed), 1)) {
+            g_lock.owner.store(self, std::memory_order_relaxed);
+            g_lock.depth = 1;
+            return;
+        }
+    }
+    acquire_dd_lock_slow();
+}
 void WINAPI tt_ReleaseDDThreadLock(void)
 {
-    if (__builtin_expect(g_lock.owner.load(std::memory_order_relaxed) == (uintptr_t)&tt_unwind_locks, 1))
+    if (__builtin_expect(g_lock.owned_by_self(), 1))
         g_lock.unlock();
 }
 HRESULT WINAPI tt_SetAppCompatData(DWORD, DWORD) { return DD_OK; }

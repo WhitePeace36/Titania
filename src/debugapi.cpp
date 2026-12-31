@@ -61,6 +61,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/tls_pointer.h"
 #include "remote_thread.h"
 #include "loader_internal.h"
+#include "util/loader_lock.h"
 #include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -561,7 +562,7 @@ std::vector<DWORD> attach_tids_told;   /* RBV-6: tids reported by attach_events(
 std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
 {
     std::vector<mod_info> v;
-    if (!attach) pthread_mutex_lock(&tt_loader_lock);
+    if (!attach) tt::loader_lock();
     for (tt_module *m = tt_modules; m; m = m->next) {
         if ((skip_main && m == tt_main_module) || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
         if (attach) {
@@ -570,7 +571,7 @@ std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
         }
         mod_info i; module_info(m, &i); v.push_back(i);
     }
-    if (!attach) pthread_mutex_unlock(&tt_loader_lock);
+    if (!attach) tt::loader_unlock();
     return v;
 }
 void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)

@@ -2600,9 +2600,31 @@ WINAPI bool tt::CallMutex::wait()
         if (is_late) { tt_count_lock_wait = NULL; late.fetch_sub(2, std::memory_order_relaxed); }
         if (stop) return false;
     }
-    owner.store((uintptr_t)&tt_unwind_locks, std::memory_order_relaxed);
+    owner.store(tt_cur_fiber_id_get(), std::memory_order_relaxed);
     depth = 1;
     return true;
+}
+WINAPI bool tt::CallMutex::wait_for_ms(unsigned ms)
+{
+    if (try_lock()) return true;
+    const uint64_t deadline = tt_monotonic_100ns_ms() + (uint64_t)ms * 10000ull;
+    for (;;) {
+        uint32_t c = state.load(std::memory_order_relaxed);
+        if (!c || c == 4) {
+            if (state.compare_exchange_strong(c, 2, std::memory_order_acquire, std::memory_order_relaxed)) {
+                owner.store(tt_cur_fiber_id_get(), std::memory_order_relaxed);
+                depth = 1;
+                return true;
+            }
+            continue;
+        }
+        uint64_t now = tt_monotonic_100ns_ms();
+        if (now >= deadline) return false;
+        if (c == 1 && !state.compare_exchange_strong(c, 2, std::memory_order_relaxed)) continue;
+        uint64_t rem_ns = (deadline - now) * 100ull;
+        struct timespec ts = { (time_t)(rem_ns / 1000000000ull), (long)(rem_ns % 1000000000ull) };
+        tt_futex_wait((uint32_t *)&state, 2, &ts);
+    }
 }
 /* (another thread may take the lock and free the object as soon as state says so: only its address is used after that) */
 WINAPI void tt::CallMutex::unlock_waited()

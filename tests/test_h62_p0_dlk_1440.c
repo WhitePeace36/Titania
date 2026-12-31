@@ -151,6 +151,11 @@ static void WINAPI dlk02_ldr_fiber_b(void *p)
 static DWORD WINAPI dlk02_thread1(void *p)
 {
     (void)p;
+    typedef LONG (WINAPI *ldr_lock_t)(ULONG, ULONG *, ULONG_PTR *);
+    typedef LONG (WINAPI *ldr_unlock_t)(ULONG, ULONG_PTR);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ldr_lock_t fn_lock = nt ? (ldr_lock_t)(void *)GetProcAddress(nt, "LdrLockLoaderLock") : NULL;
+    ldr_unlock_t fn_unlock = nt ? (ldr_unlock_t)(void *)GetProcAddress(nt, "LdrUnlockLoaderLock") : NULL;
     /* Wait until Thread 2 has already finished DLL_THREAD_ATTACH before acquiring tt_loader_lock. */
     CHECK(WaitForSingleObject(g2_ev_t2_ready, 5000) == WAIT_OBJECT_0);
     g2_fa = ConvertThreadToFiber(NULL);
@@ -159,6 +164,14 @@ static DWORD WINAPI dlk02_thread1(void *p)
     CHECK(g2_fb != NULL);
     SwitchToFiber(g2_fb);
     CHECK(g2_cb_hit == 1);
+    /* Sibling Fiber A on the SAME OS thread MUST see tt_loader_cm busy (fiber-keyed, NOT OS-thread!). */
+    if (fn_lock && fn_unlock) {
+        ULONG disp = 0;
+        ULONG_PTR ck = 0;
+        LONG st = fn_lock(2 /* TRY_ONLY */, &disp, &ck);
+        CHECK(st == 0 && disp == 2 /* LOCK_NOT_ACQUIRED */);
+        if (disp == 1 && ck) fn_unlock(0, ck);
+    }
     /* Signal Thread 2 to cross-thread DeleteFiber(g2_fb) while Thread 1 stays alive! */
     SetEvent(g2_ev_parked);
     CHECK(WaitForSingleObject(g2_ev_deleted, 5000) == WAIT_OBJECT_0);
@@ -209,6 +222,107 @@ static void test_h62_dlk_01_cross_thread_loader_lock(void)
     CloseHandle(g2_ev_t2_ready);
     CloseHandle(g2_ev_parked);
     CloseHandle(g2_ev_deleted);
+}
+
+/* ================================================================== 2b. H62-DLK-01: fiber-keyed CallMutex (D2D1 Multithread migration & sibling exclusion) */
+
+static const GUID kIID_ID2D1Factory     = { 0x06152247, 0x6f50, 0x465a, { 0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07 } };
+static const GUID kIID_ID2D1Multithread = { 0x31e6e7bc, 0xe0ff, 0x4d46, { 0x8c,0x64,0xa0,0xa8,0xc4,0x1c,0x15,0xd3 } };
+
+typedef struct D2dMtVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    BOOL    (WINAPI *GetMultithreadProtected)(void *);
+    void    (WINAPI *Enter)(void *);
+    void    (WINAPI *Leave)(void *);
+} D2dMtVtbl;
+typedef struct D2dMt { D2dMtVtbl *lpVtbl; } D2dMt;
+
+static D2dMt *g2b_mt;
+static void *volatile g2b_ma;
+static void *volatile g2b_wb;
+static void *volatile g2b_mb;
+static volatile LONG g2b_t2_done;
+
+static void WINAPI dlk2b_work_fiber(void *p)
+{
+    (void)p;
+    g2b_mt->lpVtbl->Enter(g2b_mt);
+    SwitchToFiber(g2b_ma);
+    /* Resumed on Thread 2! Re-enter & Leave twice on migrated fiber (previously deadlocked / no-op Leave). */
+    g2b_mt->lpVtbl->Enter(g2b_mt);
+    g2b_mt->lpVtbl->Leave(g2b_mt);
+    g2b_mt->lpVtbl->Leave(g2b_mt);
+    InterlockedExchange(&g2b_t2_done, 1);
+    SwitchToFiber(g2b_mb);
+}
+
+static DWORD WINAPI dlk2b_thread1(void *p)
+{
+    (void)p;
+    g2b_ma = ConvertThreadToFiber(NULL);
+    g2b_wb = CreateFiber(0, dlk2b_work_fiber, NULL);
+    SwitchToFiber(g2b_wb);
+    /* Sibling Fiber A on Thread 1 calls Leave() — MUST be a no-op (fiber-keyed CallMutex)! */
+    g2b_mt->lpVtbl->Leave(g2b_mt);
+    CHECK(ConvertFiberToThread());
+    return 0;
+}
+
+static DWORD WINAPI dlk2b_thread2(void *p)
+{
+    (void)p;
+    g2b_mb = ConvertThreadToFiber(NULL);
+    SwitchToFiber(g2b_wb);
+    DeleteFiber(g2b_wb);
+    g2b_wb = NULL;
+    CHECK(ConvertFiberToThread());
+    return 0;
+}
+
+static DWORD WINAPI dlk2b_thread3(void *p)
+{
+    (void)p;
+    g2b_mt->lpVtbl->Enter(g2b_mt);
+    g2b_mt->lpVtbl->Leave(g2b_mt);
+    return 0;
+}
+
+static void test_h62_dlk_01_d2d_callmutex_fiber(void)
+{
+    HMODULE d2d = LoadLibraryA("d2d1.dll");
+    if (!d2d) return;
+    typedef HRESULT (WINAPI *d2d_create_t)(DWORD, REFIID, const void *, void **);
+    d2d_create_t fn = (d2d_create_t)(void *)GetProcAddress(d2d, "D2D1CreateFactory");
+    if (fn) {
+        IUnknown *fac = NULL;
+        HRESULT hr = fn(1 /* D2D1_FACTORY_TYPE_MULTI_THREADED */, &kIID_ID2D1Factory, NULL, (void **)&fac);
+        CHECK(hr == S_OK && fac != NULL);
+        if (fac) {
+            g2b_mt = NULL;
+            hr = fac->lpVtbl->QueryInterface(fac, &kIID_ID2D1Multithread, (void **)&g2b_mt);
+            CHECK(hr == S_OK && g2b_mt != NULL);
+            if (g2b_mt) {
+                CHECK(g2b_mt->lpVtbl->GetMultithreadProtected(g2b_mt));
+                g2b_t2_done = 0;
+                HANDLE t1 = CreateThread(NULL, 0, dlk2b_thread1, NULL, 0, NULL);
+                CHECK(t1 && WaitForSingleObject(t1, 5000) == WAIT_OBJECT_0);
+                if (t1) CloseHandle(t1);
+                HANDLE t2 = CreateThread(NULL, 0, dlk2b_thread2, NULL, 0, NULL);
+                CHECK(t2 && WaitForSingleObject(t2, 5000) == WAIT_OBJECT_0);
+                if (t2) CloseHandle(t2);
+                CHECK(g2b_t2_done == 1);
+                HANDLE t3 = CreateThread(NULL, 0, dlk2b_thread3, NULL, 0, NULL);
+                CHECK(t3 && WaitForSingleObject(t3, 5000) == WAIT_OBJECT_0);
+                if (t3) CloseHandle(t3);
+                g2b_mt->lpVtbl->Release(g2b_mt);
+                g2b_mt = NULL;
+            }
+            fac->lpVtbl->Release(fac);
+        }
+    }
+    FreeLibrary(d2d);
 }
 
 /* ================================================================== 3. H62-DLK-02: opcservices fiber-migrated reentrancy */
@@ -497,6 +611,7 @@ int main(void)
 
     test_h62_dlk_01_same_thread_region_nosuspend();
     test_h62_dlk_01_cross_thread_loader_lock();
+    test_h62_dlk_01_d2d_callmutex_fiber();
     test_h62_dlk_02_opc_fiber_migration();
     test_h62_dlk_04_07_seh_and_coreui();
     test_h62_dlk_05_06_retire_and_bth();

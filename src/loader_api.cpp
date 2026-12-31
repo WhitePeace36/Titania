@@ -29,6 +29,7 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
 #include "util/guest_raise.h"
 #include "util/code_ptr.h"
 #include "util/unwind_lock.h"
+#include "util/loader_lock.h"
 #include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/handle_rights.h"
@@ -129,7 +130,7 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     dllmain_t fn = nullptr;
     void *ep = nullptr;
     {
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderScopedLock l;
         if (tt_peek_ptr(&m->ldr->EntryPoint, &ep) && ep && ep != m->entry && tt_code_callable(ep) && hooked_builtin_claim(m))
             fn = (dllmain_t)ep;
     }
@@ -155,7 +156,7 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
                 if (callout_bumped) tl_loader_callout_depth.dec();
             }
             {
-                tt::UnwindLock lk(tt_loader_lock);
+                tt::LoaderUnwindLock lk;
                 hooked_builtin_drop(m);
                 if (m->refcount > 0 && module_unref(m) == 0) {
                     ldr_sync_refs(m);
@@ -176,17 +177,10 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     }
     return m->base;
 }
-extern "C" void tt_recursive_mutex_unlock_at_end(pthread_mutex_t *m);
-static void loader_lock_unlock_unwind(void *p)
-{
-    auto *m = static_cast<pthread_mutex_t *>(p);
-    if (tt_unwind_ending) tt_recursive_mutex_unlock_at_end(m);
-    else tt_mutex_unlock_unwind(m);
-}
 static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller)
 {
     ExplicitPathClear exp_clear;
-    tt::UnwindUndo ldr_undo(&tt_loader_lock, loader_lock_unlock_unwind, /*at_end=*/true);
+    tt::UnwindUndo ldr_undo(&tt_loader_cm, tt::loader_unlock_cb, /*at_end=*/true);
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
@@ -194,7 +188,7 @@ static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPC
         if (m->refcount > 0) tt_free_library((HMODULE)m->base);
         else unload_freed_in_load();   /* (it had freed itself) */
         ldr_undo.end();
-        pthread_mutex_unlock(&tt_loader_lock);
+        tt::loader_unlock();
         refs_left_check();
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
         tt_diag_note_fail("dll", name, 0xC0000142u, caller);
@@ -204,7 +198,7 @@ static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPC
     HMODULE h = (HMODULE)m->base;
     if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();   /* (one that freed itself: its handle all the same, as recorded in run 24) */
     ldr_undo.end();
-    pthread_mutex_unlock(&tt_loader_lock);
+    tt::loader_unlock();
     refs_left_check();
     return h;
 }
@@ -466,7 +460,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     tt::KeepErrno keep_errno;
     bool bare = !strchr(name, '\\') && !strchr(name, '/') && !(name[0] && name[1] == ':');
     if (bare) {
-        tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
+        tt::LoaderScopedLock l;   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
         if (loaded && loaded->refcount > 0 && (!loaded->builtin || module_has_resources(loaded) /* a builtin without resources: the file's */)) { module_ref(loaded); ldr_sync_refs(loaded); return loaded->base; }   /* already mapped as an image */
     }
@@ -487,7 +481,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     {
         bool sys = in_system_dir(path);
         char *rp = realpath(path, NULL);
-        tt::ScopedLock l(tt_loader_lock);
+        tt::LoaderScopedLock l;
         tt_module *loaded = rp ? module_by_file(rp) : NULL;
         if (!loaded && sys && (!rp || tt_builtin_stub_file(rp))) {
             char lname[64], have[64];
@@ -843,7 +837,7 @@ static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *
     if (!tt_probe_write_range(cookie, sizeof(*cookie), &pst)) return pst;
     dll_notif *n = new (std::nothrow) dll_notif{ fn, ctx, NULL };
     if (!n) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
-    tt::ScopedLock l(tt_loader_lock);
+    tt::LoaderScopedLock l;
     if (!tt_poke(cookie, (void *)n)) {
         delete n;
         return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : (NTSTATUS)0xC0000005u;
@@ -855,7 +849,7 @@ static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *
 }
 static WINAPI NTSTATUS tt_LdrUnregisterDllNotification(void *cookie)
 {
-    tt::ScopedLock l(tt_loader_lock);
+    tt::LoaderScopedLock l;
     for (dll_notif **pp = &dll_notifs; *pp; pp = &(*pp)->next)
         if (*pp == cookie) { dll_notif *n = *pp; *pp = n->next; delete n; return 0; }
     return (NTSTATUS)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
@@ -1375,7 +1369,7 @@ static bool count_unlocked(tt_module *m, int d)
 bool tt_loader::ref_unlocked(tt_module *m, int d) { return !__atomic_load_n(&refs_unsettled, __ATOMIC_SEQ_CST) && count_unlocked(m, d); }
 void tt_loader::refs_settle(void)   /* it began just before the count changed: wait until it is over */
 {
-    if (__atomic_load_n(&refs_unsettled, __ATOMIC_SEQ_CST)) tt::ScopedLock l(tt_loader_lock);
+    if (__atomic_load_n(&refs_unsettled, __ATOMIC_SEQ_CST)) tt::LoaderScopedLock l;
 }
 static bool handle_ref_unlocked(HMODULE h, int d)
 {
@@ -1443,7 +1437,7 @@ int tt_module_hold(HMODULE h, int d)
             }
         }
     }
-    if (pthread_mutex_trylock(&tt_loader_lock)) return -2;
+    if (!tt::loader_trylock()) return -2;
     tt_module *m = find();
     int r = m != nullptr;
     if (m) {
@@ -1455,7 +1449,7 @@ int tt_module_hold(HMODULE h, int d)
         if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= internal_refs) r = -1;
     }
     if (r > 0) { __atomic_fetch_add(&m->refcount, d, __ATOMIC_SEQ_CST); ldr_sync_refs(m); }
-    pthread_mutex_unlock(&tt_loader_lock);
+    tt::loader_unlock();
     return r;
 }
 /* The other half of tt_module_hold(h, -1) when that could not do it, with the waiters of the callback woken. While others hold the DLL, or its
@@ -1484,16 +1478,16 @@ void tt_module_free(HMODULE h)
 bool tt_loader::refs_left;
 void tt_loader::refs_left_go(void)
 {
-    while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST) && !pthread_mutex_trylock(&tt_loader_lock)) {
-        tt::UnwindUndo lk_u(&tt_loader_lock, loader_lock_unlock_unwind, /*at_end=*/true);
-        const bool inside = tt_loader_lock.__data.__count > 1;   /* (a DllMain that loads or frees: after the outermost one) */
+    while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST) && tt::loader_trylock()) {
+        tt::UnwindUndo lk_u(&tt_loader_cm, tt::loader_unlock_cb, /*at_end=*/true);
+        const bool inside = tt_loader_cm.self_depth() > 1;   /* (a DllMain that loads or frees: after the outermost one) */
         if (!inside) {
             __atomic_store_n(&refs_left, false, __ATOMIC_SEQ_CST);
             unload_freed_in_load();
             for (tt_module *x = tt_modules; x; ) x = collect_cycle(x) ? tt_modules : x->next;
         }
         lk_u.end();
-        pthread_mutex_unlock(&tt_loader_lock);
+        tt::loader_unlock();
         if (inside) return;
     }
 }
@@ -1506,11 +1500,11 @@ BOOL tt_free_library(HMODULE h)
     }
     if (handle_ref_unlocked(h, -1)) return TRUE;   /* not the last one */
     {
-        tt::UnwindLock lk(tt_loader_lock);
+        tt::LoaderUnwindLock lk;
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
         if (!m->builtin && !m->initialized && !m->init_failed && !m->unloading && !m->pinned && m != tt_main_module && m->refcount <= 1 &&
-            tt_loader_lock.__data.__count > 1) {   /* from inside its own load, which goes on with it */
+            tt_loader_cm.self_depth() > 1) {   /* from inside its own load, which goes on with it */
             const bool held = m->refcount > 0;
             if (held) { module_unref(m); ldr_sync_refs(m); freed_in_load = true; }
             if (!held) tt_set_last_error(ERROR_MOD_NOT_FOUND);
@@ -1824,7 +1818,7 @@ static bool module_handle_ex_ref_and_publish(HMODULE h, DWORD flags, bool allow_
         }
         return true;
     }
-    tt::ScopedLock l(tt_loader_lock);
+    tt::LoaderScopedLock l;
     tt_module *m = tt::find_module_by_addr_locked(h);
     if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
         if (!tt_poke(out, h)) { *err_out = 998 /* ERROR_NOACCESS */; return false; }
@@ -2342,7 +2336,7 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
          * LoadLibrary, so its DllMain and TLS callbacks run (the manual image cannot own that one reference). Under the
          * (recursive) loader lock: two threads' first lookups load it once, and a native target stays pinned against a
          * concurrent FreeLibrary, as gpa_slow */
-        tt::UnwindLock l(tt_loader_lock);
+        tt::LoaderUnwindLock l;
         DWORD le = tt_get_last_error();
         HMODULE th = u8_GetModuleHandle(dll.c_str());
         if (!th) { tt_set_last_error(le); th = u8_LoadLibrary(dll.c_str()); }
@@ -2484,7 +2478,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
             pthread_mutex_unlock(&gpa_lock);
         }
     } else {
-        tt::UnwindLock l(tt_loader_lock);
+        tt::LoaderUnwindLock l;
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }
         p = by_name ? tt_get_proc_address(m, safe_name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
