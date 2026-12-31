@@ -646,6 +646,28 @@ static MOCK_WINAPI int32_t mock_h64_wsi_mon_size_fn(void *hwnd, uint32_t *out_w,
     return 0;
 }
 
+static MOCK_WINAPI int32_t mock_h68_mon_info_fn(uint32_t mon_idx, int32_t out_rect[4], uint32_t out_wh[2])
+{
+    if (!g_inited || !g_api.enum_monitors || !g_api.get_monitor_info) return -1;
+    void *hmon = g_api.enum_monitors(mon_idx);
+    if (!hmon) return -2;
+    int32_t r[4] = { 0 };
+    uint32_t w = 0, h = 0;
+    if (!g_api.get_monitor_info(hmon, NULL, r, &w, &h, NULL, NULL, NULL, NULL))
+        return -3;
+    if (out_rect) memcpy(out_rect, r, sizeof(r));
+    if (out_wh) { out_wh[0] = w; out_wh[1] = h; }
+    return 0;
+}
+
+static MOCK_WINAPI int32_t mock_h68_set_wnd_rect_fn(void *hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
+                                                    int32_t topmost, int32_t restore_coords)
+{
+    if (!g_inited || !g_api.set_window_rect || !hwnd) return -1;
+    g_api.set_window_rect(hwnd, x, y, w, h, topmost != 0, restore_coords != 0);
+    return 0;
+}
+
 __attribute__((visibility("default")))
 void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
 {
@@ -663,6 +685,8 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
         if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;
         if (strcmp(sym_name, "DXGIMockSjP1Check1440") == 0) return (void *)mock_sj_p1_check_fn;
         if (strcmp(sym_name, "DXGIMockSjP1FsEnter1440") == 0) return (void *)mock_sj_p1_fs_enter_fn;
+        if (strcmp(sym_name, "DXGIMockH68MonInfo1440") == 0) return (void *)mock_h68_mon_info_fn;
+        if (strcmp(sym_name, "DXGIMockH68SetWndRect1440") == 0) return (void *)mock_h68_set_wnd_rect_fn;
     }
     return NULL;
 }

@@ -179,7 +179,7 @@ static void apply_cursor(void)
             wl_surface_attach(ccur.surface, ccur.buf->buf, 0, 0);
             if (sver >= 4) wl_surface_damage_buffer(ccur.surface, 0, 0, ccur.w, ccur.h);
             else wl_surface_damage(ccur.surface, 0, 0, dw, dh);
-            ccur.buf->busy++;
+            ccur.buf->busy = 1;
             ccur.attached_buf = ccur.buf;
             ccur.dirty = false;
         }
@@ -232,7 +232,7 @@ bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, i
     for (size_t i = 0; i < ccur.cache_n; i++) {
         cursor_buf *cb = ccur.cache[i];
         if (cb->handle == handle && cb->gen == gen && cb->w == w && cb->h == h) {
-            hit = cb;
+            if (cb->busy == 0 || cb == ccur.attached_buf) hit = cb;
             break;
         }
     }
@@ -295,10 +295,18 @@ void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t
         bool want_cache = handle != 0 && gen != 0;
         if (want_cache) {
             for (size_t i = 0; i < ccur.cache_n; i++) {
-                if (ccur.cache[i]->handle == handle && ccur.cache[i]->gen == gen &&
-                    ccur.cache[i]->w == w && ccur.cache[i]->h == h) {
-                    cb = ccur.cache[i];
-                    cb->lru = ++ccur.lru_seq;
+                cursor_buf *e = ccur.cache[i];
+                if (e->handle == handle && e->gen == gen && e->w == w && e->h == h) {
+                    if (e->busy == 0 || e == ccur.attached_buf) {
+                        cb = e;
+                        cb->lru = ++ccur.lru_seq;
+                    } else {
+                        /* Never re-attach an already-busy wl_buffer: refcounting compositors only emit
+                         * wl_buffer.release on 1->0, which would leak e if re-attached while busy. */
+                        ccur.cache[i] = ccur.cache[--ccur.cache_n];
+                        e->cached = false;
+                        if (ccur.buf != e) retire_cursor_buf(e);
+                    }
                     break;
                 }
             }

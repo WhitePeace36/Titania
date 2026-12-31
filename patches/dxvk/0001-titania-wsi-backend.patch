@@ -362,7 +362,7 @@ new file mode 100644
 index 00000000..49a9dbbc
 --- /dev/null
 +++ b/src/wsi/titania/wsi_window_titania.cpp
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,283 @@
 +#if defined(DXVK_WSI_TITANIA)
 +
 +#include "wsi_platform_titania.h"
@@ -451,8 +451,10 @@ index 00000000..49a9dbbc
 +        hWindow, r.left, r.top,
 +        r.right - r.left, r.bottom - r.top,
 +        topmost, restoreCoordinates);
-+      if (restoreCoordinates)
-+        pState->titania.hasSavedRect = false;
++      if (restoreCoordinates) {
++        pState->titania.hasSavedRect  = false;
++        pState->titania.hasSavedStyle = false;
++      }
 +      return;
 +    }
 +
@@ -566,7 +568,8 @@ index 00000000..49a9dbbc
 +    if (pState) {
 +      pState->titania.fullscreen    = false;
 +      pState->titania.monitor       = nullptr;
-+      pState->titania.hasSavedStyle = false;
++      if (!pState->titania.hasSavedRect)
++        pState->titania.hasSavedStyle = false;
 +    }
 +    return ok;
 +  }

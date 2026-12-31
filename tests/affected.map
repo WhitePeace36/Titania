@@ -27427,3 +27427,9 @@ src/file_path.cpp                      ^test_sib_ph1_alc_file_io_1440\b
 src/kernel32_vm.cpp                    ^test_sib_ph1_alc_file_io_1440\b
 src/winmm_midi.cpp                     ^test_sib_ph1_alc_file_io_1440\b
 tests/test_sib_ph1_alc_file_io_1440.c  ^test_sib_ph1_alc_file_io_1440\b
+src/d3d_native.cpp                     ^test_h68_p1_wsi_1440\b
+src/wayland_surface.cpp                ^test_h68_p1_wsi_1440\b
+src/wayland_input.cpp                  ^test_h68_p1_wsi_1440\b
+patches/dxvk/0001-titania-wsi-backend.patch ^test_h68_p1_wsi_1440\b
+tests/d3d_native_mock.c                ^test_h68_p1_wsi_1440\b
+tests/test_h68_p1_wsi_1440.c           ^test_h68_p1_wsi_1440\b

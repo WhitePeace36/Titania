@@ -269,10 +269,12 @@ static bool host_get_monitor_info(void *hmon, uint16_t name32[32], int32_t rect[
     if (mh <= 0) mh = 1080;
     if (name32) memcpy(name32, m->device, 32 * sizeof(uint16_t));
     if (rect) {
-        rect[0] = (int32_t)m->x;
-        rect[1] = (int32_t)m->y;
-        rect[2] = (int32_t)(m->x + mw);
-        rect[3] = (int32_t)(m->y + mh);
+        tt_ensure_thread();
+        RECT mr = tt_user_monitor_rect(idx);
+        rect[0] = (int32_t)mr.left;
+        rect[1] = (int32_t)mr.top;
+        rect[2] = (int32_t)mr.right;
+        rect[3] = (int32_t)mr.bottom;
     }
     if (w) *w = (uint32_t)mw;
     if (h) *h = (uint32_t)mh;

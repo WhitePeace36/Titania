@@ -860,7 +860,7 @@ bool tt_wl::gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     }
     /* DGR-3: fullscreen aspect-fit bars beside a content subsurface stay opaque black rather than attaching an alpha GDI glass buffer */
     if (fullscreen_content_bars(ww) && g->alpha) {
-        attach_background_impl(ww, true);
+        attach_background_impl(ww, false);
         if (ww->configured && ww->shown && ww->surface) { wl_surface_commit(ww->surface); return true; }
         return false;
     }
