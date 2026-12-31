@@ -1254,33 +1254,28 @@ struct dtpb_ex_state_ {
     int depth;
 };
 static tt::FiberObj<dtpb_ex_state_> g_dtpb_ex_tls;
-static WINAPI TT_NOSP void dtpb_ex_restore_ms(dtpb_ex_slot_ *s)
+static WINAPI TT_NOSP void dtpb_ex_restore_ms(void)
 {
+    dtpb_ex_state_ *st = g_dtpb_ex_tls.peek();
+    if (!st || st->depth <= 0) return;
+    dtpb_ex_slot_ s = st->active[--st->depth];
     static void *s_sel, *s_org, *s_del, *s_sbr;
     auto sel_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_sel, "gdi32", "SelectClipRgn");
     auto set_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_org, "gdi32", "SetViewportOrgEx");
     auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
     auto set_bounds = ux_fn<UINT (WINAPI *)(HDC, const RECT *, UINT)>(&s_sbr, "gdi32", "SetBoundsRect");
-    if (s->bounds_saved && set_bounds) {
-        UINT rf = (s->prev_bounds & 4u) ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */;
-        if (s->had_prev_bounds) set_bounds(s->dc, &s->prev_bounds_rc, 1u /* DCB_RESET */ | 2u /* DCB_ACCUMULATE */ | rf);
-        else set_bounds(s->dc, nullptr, 1u /* DCB_RESET */ | rf);
-        s->bounds_saved = false;
+    if (s.bounds_saved && set_bounds) {
+        UINT rf = (s.prev_bounds & 4u) ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */;
+        if (s.had_prev_bounds) set_bounds(s.dc, &s.prev_bounds_rc, 1u /* DCB_RESET */ | 2u /* DCB_ACCUMULATE */ | rf);
+        else set_bounds(s.dc, nullptr, 1u /* DCB_RESET */ | rf);
     }
-    if (s->org_set && set_org) set_org(s->dc, s->org.x, s->org.y, nullptr);
-    if (s->has_r && sel_clip) {
-        sel_clip(s->dc, s->clip);
-        if (s->clip && del_obj) del_obj(s->clip);
-        s->clip = nullptr;
+    if (s.org_set && set_org) set_org(s.dc, s.org.x, s.org.y, nullptr);
+    if (s.has_r && sel_clip) {
+        sel_clip(s.dc, s.clip);
+        if (s.clip && del_obj) del_obj(s.clip);
     }
 }
-static void dtpb_ex_restore(void *)
-{
-    dtpb_ex_state_ *st = g_dtpb_ex_tls.peek();
-    if (!st || st->depth <= 0) return;
-    dtpb_ex_slot_ s = st->active[--st->depth];
-    dtpb_ex_restore_ms(&s);
-}
+static void dtpb_ex_restore(void *) { dtpb_ex_restore_ms(); }
 
 static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
 {
@@ -1395,10 +1390,7 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc,
     }
     on_unwind.back();
     on_unwind.end();
-    if (dtpb_ex_state_ *st2 = g_dtpb_ex_tls.peek(); st2 && st2->depth > 0) {
-        dtpb_ex_slot_ s = st2->active[--st2->depth];
-        dtpb_ex_restore_ms(&s);
-    }
+    dtpb_ex_restore_ms();
     return hr;
 }
 

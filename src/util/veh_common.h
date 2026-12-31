@@ -1018,3 +1018,22 @@ static inline const char *tt_host_object_name(const char *name, const void *map_
         return tt_resolve_fd_name_safe(name, fd_num, map_start, out, cap);
     return tt_extract_host_basename(name, /*must_copy=*/false, "titania", out, cap);
 }
+
+static inline void tt_unwind_locks_swap(tt_unwind_list &other)
+{
+    unsigned na = tt_unwind_locks.n, nb = other.n;
+    if (!na && !nb) return;
+    constexpr unsigned cap = (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e);
+    if (na > cap) na = cap;
+    if (nb > cap) nb = cap;
+    tt_nosuspend_enter();
+    if (!nb) memcpy(other.e, tt_unwind_locks.e, na * sizeof tt_unwind_locks.e[0]);
+    else if (!na) memcpy(tt_unwind_locks.e, other.e, nb * sizeof tt_unwind_locks.e[0]);
+    else {
+        unsigned k = na > nb ? na : nb;
+        for (unsigned i = 0; i < k; i++) std::swap(tt_unwind_locks.e[i], other.e[i]);
+    }
+    other.n = na;
+    tt_unwind_locks.n = nb;
+    tt_nosuspend_leave();
+}

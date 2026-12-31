@@ -904,9 +904,9 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     to->fls = NULL;
     from->actctx = tt_actctx_fiber_switch(to->actctx);
     tt_thread *t = tt_current();
+    tt_nosuspend_enter();
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
-    tt_nosuspend_enter();
     from->fiber_tls = tt_cur_fiber_tls;
     tt_cur_fiber_tls = (tt_fiber_tls *)to->fiber_tls;
     to->fiber_tls = nullptr;
@@ -970,9 +970,9 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     to->fls = NULL;
     from->actctx = tt_actctx_fiber_switch(to->actctx);
     tt_thread *t = tt_current();
+    tt_nosuspend_enter();
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
-    tt_nosuspend_enter();
     from->fiber_tls = tt_cur_fiber_tls;
     tt_cur_fiber_tls = (tt_fiber_tls *)to->fiber_tls;
     to->fiber_tls = nullptr;
