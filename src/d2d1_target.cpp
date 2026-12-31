@@ -5400,12 +5400,13 @@ static void play_pop_frame(PlayState *st, bool unwinding)
     tt::ComBox<IDWriteRenderingParams> replaced = std::move(cur_r->params);
     cur_r->params = std::move(fr.saved_params);
     Bitmap *drop_t = nullptr, *prev_t = nullptr, *done_tile = nullptr;
+    void *old_staging = nullptr;
     if (fr.is_tile) {
         HRESULT tile_hr = cur_r->error;
         cur_r->clips.swap(fr.prev_clips);
         prev_t = fr.prev_target;
         fr.prev_target = nullptr;
-        drop_t = cur_r->swap_target(prev_t);
+        drop_t = cur_r->swap_target(prev_t, &old_staging);
         if (fr.pushed_tile_target && !st->tile_targets.empty()) st->tile_targets.pop_back();
         cur_r->prebaked = fr.prev_prebaked;
         cur_r->prebaked_count = fr.prev_prebaked_count;
@@ -5442,7 +5443,13 @@ static void play_pop_frame(PlayState *st, bool unwinding)
     if (prev_t) pin_release(static_cast<ID2D1Bitmap1 *>(prev_t));
     if (done_tile) pin_release(static_cast<ID2D1Bitmap1 *>(done_tile));
     if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
-    if (replaced) { FUnlock u(cur_r->factory); replaced.reset(); }
+    if (replaced || old_staging) {
+        FUnlock u(cur_r->factory);
+        tt::UnwindUndo su(old_staging, d3d::rel_unwind);
+        if (replaced) replaced.reset();
+        su.end();
+        d3d::release(old_staging);
+    }
 }
 static void play_state_cleanup(void *raw)
 {
@@ -5625,7 +5632,8 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         fr.tile_brush = b;
         fr.tile_bmp = tile;
         fr.tile_to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
-        fr.prev_target = s.swap_target(tile);
+        void *old_staging = nullptr;
+        fr.prev_target = s.swap_target(tile, &old_staging);
         if (fr.prev_target) {
             st->tile_targets.push_back(fr.prev_target);
             fr.pushed_tile_target = true;
@@ -5673,6 +5681,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         sub->AddRef();
         tl_list_replay.push_back(sub);
         st->frames.push_back(std::move(fr));
+        if (old_staging) { FUnlock u(s.factory); d3d::release(old_staging); }
         s.clear(nullptr);
         D2D1_RECT_F dummy = { 0, 0, 0, 0 };
         size_t entered_depth = 0;
