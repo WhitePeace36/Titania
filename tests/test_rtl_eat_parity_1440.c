@@ -100,13 +100,13 @@ static void test_ntdll_eat_parity(void)
     const BYTE *ucall = (const BYTE *)eat_find(nt, "__wine_unix_call", NULL);
     const BYTE *nt2u = (const BYTE *)eat_find(nt, "wine_nt_to_unix_file_name", NULL);
     const BYTE *wsc = (const BYTE *)eat_find(nt, "wine_server_call", NULL);
-    CHECK(uts && memcmp(uts, "\x48\x83\xEC\x48\x49\x89\xD0\x48\x89\xCA", 10) == 0 && uts[24] == 0xFF && uts[25] == 0x25,
+    CHECK(uts && memcmp(uts, "\x48\x83\xEC\x48\x48\x89\x4C\x24\x20\x48\x89\x54\x24\x28", 14) == 0 && uts[24] == 0xFF && uts[25] == 0x25,
           "RtlUserThreadStart prologue");
     CHECK(kuad && memcmp(kuad, "\x48\x8B\x0C\x24\x48\x8B\x54\x24\x08", 9) == 0 && kuad[22] == 0xFC && kuad[24] == 0xFF && kuad[25] == 0x25,
           "KiUserApcDispatcher prologue");
-    CHECK(ldr && memcmp(ldr, "\x65\x48\x8B\x04\x25\x30\x00\x00\x00\x49\x89\xCA", 12) == 0 && ldr[19] == 0xFC && ldr[24] == 0xFF && ldr[25] == 0x25,
+    CHECK(ldr && memcmp(ldr, "\x48\x83\xEC\x28\x48\x89\x4C\x24\x08\x48\x89\x54\x24\x10", 14) == 0 && ldr[22] == 0xFC && ldr[24] == 0xFF && ldr[25] == 0x25,
           "LdrInitializeThunk prologue");
-    CHECK(kucb && memcmp(kucb, "\x65\x48\x8B\x04\x25\x60\x00\x00\x00\x48\x85\xC0", 12) == 0 && kucb[24] == 0xFF && kucb[25] == 0x25,
+    CHECK(kucb && memcmp(kucb, "\x48\x89\x4C\x24\x08\x48\x89\x54\x24\x10\x4C\x89\x44\x24\x18", 15) == 0 && kucb[23] == 0xFC && kucb[24] == 0xFF && kucb[25] == 0x25,
           "KiUserCallbackDispatcher prologue");
     CHECK(ucall && memcmp(ucall, "\x48\xFF\x25", 3) == 0, "__wine_unix_call prologue");
     CHECK(nt2u && memcmp(nt2u, "\x55\x48\x89\xE5\x48\x83\xEC\x40", 8) == 0 && nt2u[0x32] == 0xFF && nt2u[0x33] == 0x15,

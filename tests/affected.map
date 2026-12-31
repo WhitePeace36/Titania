@@ -26375,3 +26375,7 @@ src/mf_ext_asf.cpp                     ^test_h61_p1_perf_1440\b
 src/comctl32.cpp                       ^test_h61_p1_perf_1440\b
 src/rpcrt4_ext.cpp                     ^test_h61_p1_perf_1440\b
 tests/test_h61_p1_perf_1440.c          ^test_h61_p1_perf_1440\b
+src/loader.cpp                         ^test_bodycam_p22_1440\b
+src/kernel32_vm.cpp                    ^test_bodycam_p22_1440\b
+src/wine_preloader.c                   ^test_bodycam_p22_1440\b
+tests/test_bodycam_p22_1440.c          ^test_bodycam_p22_1440\b

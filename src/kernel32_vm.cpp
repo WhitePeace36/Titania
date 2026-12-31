@@ -9364,13 +9364,18 @@ static bool vm_self_read(const void *src, void *dst, size_t n)
 /* Fault-safe, PAGE_GUARD-preserving inspection of an in-image builtin PE .text thunk:
  * reads thunk bytes and .data slot solely via process_vm_readv (never faults on PAGE_NOACCESS
  * and never triggers tt_vm_fault / consumes PAGE_GUARD). */
+#ifdef __x86_64__
+extern "C" const uint8_t tt_nt_win64_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN];
+#endif
 static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_t mod_size)
 {
     static_assert(sizeof tt_builtin_thunk_head == TT_BUILTIN_THUNK_HEAD_LEN, "builtin PE thunk head size");
     uint8_t b[TT_BUILTIN_THUNK_HEAD_LEN + 6];
     if (!vm_self_read(addr, b, sizeof b)) return false;
     bool head_ok = memcmp(b, tt_builtin_thunk_head, TT_BUILTIN_THUNK_HEAD_LEN) == 0;
-#ifndef __x86_64__
+#ifdef __x86_64__
+    if (!head_ok) head_ok = memcmp(b, tt_nt_win64_thunk_head, TT_BUILTIN_THUNK_HEAD_LEN) == 0;
+#else
     if (!head_ok && b[0] == 0xB8) {
         head_ok = true;
         for (size_t i = 5; i < TT_BUILTIN_THUNK_HEAD_LEN; i++) if (b[i] != 0x90) { head_ok = false; break; }

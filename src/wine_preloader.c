@@ -101,6 +101,7 @@ static long wld_mmap_raw(void *addr, size_t len, int prot, int flags, int fd, si
 {
     return sc6(9 /* SYS_mmap */, (long)addr, (long)len, prot, flags, fd, (long)off);
 }
+static long wld_munmap(void *addr, size_t len) { return sc6(11 /* SYS_munmap */, (long)addr, (long)len, 0, 0, 0, 0); }
 static long wld_mprotect(void *addr, size_t len, int prot) { return sc6(10, (long)addr, (long)len, prot, 0, 0, 0); }
 static long wld_prctl(int opt, unsigned long arg2) { return sc6(157, opt, (long)arg2, 0, 0, 0, 0); }
 static long wld_readlink(const char *path, char *buf, size_t len) { return sc6(267 /* SYS_readlinkat */, AT_FDCWD, (long)path, (long)buf, (long)len, 0, 0); }
@@ -241,7 +242,7 @@ struct mapped_elf {
     Elf_Half phnum;
 };
 
-static void map_elf(const char *path, struct mapped_elf *out)
+static void map_elf(const char *path, struct mapped_elf *out, size_t top_gap)
 {
     unsigned char hdr[4096];
     int fd = wld_open(path, O_RDONLY | O_CLOEXEC);
@@ -325,8 +326,19 @@ static void map_elf(const char *path, struct mapped_elf *out)
 
     size_t span = (size_t)(max_va - min_va);
     if (eh->e_type == ET_DYN) {
-        long base = wld_mmap_raw(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        /* Optional unmapped headroom directly above ld-linux so EAC Hook #1 finds free trampoline space fast. */
+        size_t gap = (top_gap && span <= ~(size_t)0 - top_gap) ? top_gap : 0;
+        long base = wld_mmap_raw(NULL, span + gap, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (sc_err(base) && gap) {
+            gap = 0;
+            base = wld_mmap_raw(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
         if (sc_err(base)) fatal("mmap reserve failed: ", path);
+#if defined(__x86_64__)
+        if (gap) (void)wld_munmap((void *)((uintptr_t)base + span), gap);
+#else
+        (void)gap;
+#endif
         out->bias = (Elf_Addr)(uintptr_t)base - min_va;
     } else {
         if ((uintptr_t)max_va > preloader_start && (uintptr_t)min_va < preloader_end)
@@ -475,13 +487,17 @@ void *wld_start(void **stack)
     }
 
     struct mapped_elf main_map, ld_map;
-    map_elf(target, &main_map);
+    map_elf(target, &main_map, 0);
     if (!main_map.interp || main_map.interp_sz == 0 || main_map.interp_sz >= 4096)
         fatal("missing PT_INTERP: ", target);
 
     const char *interp = (const char *)(uintptr_t)(main_map.bias + main_map.interp);
     if (interp[main_map.interp_sz - 1] != '\0') fatal("unterminated PT_INTERP: ", target);
-    map_elf(interp, &ld_map);
+#if defined(__x86_64__)
+    map_elf(interp, &ld_map, 0x100000u);   /* 1 MiB gap above ld-linux (below wine64) */
+#else
+    map_elf(interp, &ld_map, 0);
+#endif
 
     Elf_auxv new_av[8];
     new_av[0].a_type = AT_PHDR;   new_av[0].a_un.a_val = main_map.phdr;

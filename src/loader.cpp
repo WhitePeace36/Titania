@@ -1893,6 +1893,45 @@ extern "C" const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
     0x48, 0x8B, 0xFF,                               /* mov rdi, rdi */
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90,             /* 6x nop (24 bytes through here) */
 };
+/* 24-byte non-sled Win64 shadow-space prologue for ntdll Ldr* exports (Bodycam Pass 22):
+ * preserves rsp, return address, 5th+ stack args, all arg/non-volatile regs, and leaf unwind;
+ * zero RIP-rel, zero branches, zero 0F 1F, clean 15B/20B/24B detour boundaries. */
+extern "C" const uint8_t tt_nt_win64_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08,                   /*  0: mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,                   /*  5: mov [rsp+0x10], rdx */
+    0x4C, 0x89, 0x44, 0x24, 0x18,                   /* 10: mov [rsp+0x18], r8  (15B) */
+    0x4C, 0x89, 0x4C, 0x24, 0x20,                   /* 15: mov [rsp+0x20], r9  (20B) */
+    0x48, 0x8B, 0x04, 0x24,                         /* 20: mov rax, [rsp]      (24B) */
+};
+static bool ntdll_ldr_win64_prologue(const char *en)
+{
+    return tt_str_is(en, "LdrLoadDll") ||
+           tt_str_is(en, "LdrUnloadDll") ||
+           tt_str_is(en, "LdrGetDllHandle") ||
+           tt_str_is(en, "LdrGetDllHandleEx") ||
+           tt_str_is(en, "LdrGetDllHandleByMapping") ||
+           tt_str_is(en, "LdrGetDllHandleByName") ||
+           tt_str_is(en, "LdrGetProcedureAddress") ||
+           tt_str_is(en, "LdrGetProcedureAddressEx") ||
+           tt_str_is(en, "LdrGetProcedureAddressForCaller") ||
+           tt_str_is(en, "LdrRegisterDllNotification") ||
+           tt_str_is(en, "LdrUnregisterDllNotification") ||
+           tt_str_is(en, "LdrFindEntryForAddress") ||
+           tt_str_is(en, "LdrLockLoaderLock") ||
+           tt_str_is(en, "LdrUnlockLoaderLock") ||
+           tt_str_is(en, "LdrAddRefDll") ||
+           tt_str_is(en, "LdrShutdownProcess") ||
+           tt_str_is(en, "LdrShutdownThread") ||
+           tt_str_is(en, "LdrEnumerateLoadedModules") ||
+           tt_str_is(en, "LdrResolveDelayLoadedAPI") ||
+           tt_str_is(en, "LdrQueryProcessModuleInformation") ||
+           tt_str_is(en, "LdrGetDllPath") ||
+           tt_str_is(en, "LdrGetDllDirectory") ||
+           tt_str_is(en, "LdrSetDllDirectory") ||
+           tt_str_is(en, "LdrAddDllDirectory") ||
+           tt_str_is(en, "LdrRemoveDllDirectory") ||
+           tt_str_is(en, "LdrSetDefaultDllDirectories");
+}
 #else
 /* 14-byte plain, 80386-universal, register/flag/stack-preserving prologue shared by all i386 base-DLL export
  * thunks and ntdll's nt_body entry thunks (starting with Win32 hotpatch mov edi, edi): hookable by 2/5/6/7/10/12/14-byte
@@ -1938,7 +1977,9 @@ static inline bool is_wow64_qip_stub(const uint8_t *b) { return b[0] == 0xB8 && 
 static inline bool is_builtin_thunk_head(const uint8_t *b)
 {
     if (!memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP)) return true;
-#ifndef __x86_64__
+#ifdef __x86_64__
+    if (!memcmp(b, tt_nt_win64_thunk_head, NT_BODY_JMP)) return true;
+#else
     if (b[0] == 0xB8) {
         for (uint32_t i = 5; i < NT_BODY_JMP; i++) if (b[i] != 0x90) return false;
         return true;
@@ -2231,7 +2272,7 @@ enum : uint32_t {
     NT_BODY_SRVCALL_OFF       = 0x320, /* 16-byte aligned x64 wine_server_call: Proton 11 22-byte inline unixcall 0x3 wrapper */
     NT_BODY_KUCB_OFF          = 0x340, /* 32-byte aligned x64 KiUserCallbackDispatcher: PEB/KCB prologue + jmp [ptrs+0x40] */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
-    K32_BTIT_LEN        = 40,
+    K32_BTIT_LEN        = 55,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_DBGBRK_OFF = 0x20,   /* kernelbase raise page: DebugBreak (2-byte nop; int3; ret) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
@@ -3822,7 +3863,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             const bool direct = thunk_needs_direct_jmp(lname, fn, en);
             if (thunks || disk_sum) {
                 memset(jmp, 0xCC, sizeof jmp);
-                memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);
+                const uint8_t *head = (is_ntdll && en && ntdll_ldr_win64_prologue(en)) ? tt_nt_win64_thunk_head : tt_builtin_thunk_head;
+                memcpy(jmp, head, NT_BODY_JMP);
                 if (direct) {
                     jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
                     int32_t disp = (int32_t)((int64_t)L.table_rva + 8 * (int64_t)ti - ((int64_t)thunk_rva + NT_BODY_JMP + 6));
@@ -4339,7 +4381,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_RET_OFF,    L.nt_body_rva + NT_BODY_RET_OFF + 1u);
             pdata_add(L.nt_body_rva + NT_BODY_KUED_OFF,    L.nt_body_rva + NT_BODY_KUED_OFF + NT_KUED_LEN, L.unwind_rva + 28u);
             pdata_add(L.nt_body_rva + NT_BODY_KUAD_OFF,    L.nt_body_rva + NT_BODY_KUAD_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 40u);
-            pdata_add(L.nt_body_rva + NT_BODY_LDR_OFF,     L.nt_body_rva + NT_BODY_LDR_OFF + NT_BODY_JMP + 6u);
+            pdata_add(L.nt_body_rva + NT_BODY_LDR_OFF,     L.nt_body_rva + NT_BODY_LDR_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 20u);
             pdata_add(L.nt_body_rva + NT_BODY_USERBP_OFF,  L.nt_body_rva + NT_BODY_USERBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_DBGBP_OFF,   L.nt_body_rva + NT_BODY_DBGBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_RTLDISP_OFF, L.nt_body_rva + NT_BODY_RTLDISP_OFF + NT_BODY_JMP + 6u);
@@ -5152,25 +5194,28 @@ static void k32_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     memcpy(dp + 5, &disp, 4);
     dp[9] = 0x41; dp[10] = 0xFF; dp[11] = 0x22;               /* jmp qword ptr [r10] */
     /* Windows-shaped kernel32!BaseThreadInitThunk(ecx=0, rdx=start, r8=arg) frame (sub rsp, 0x28):
-     * scrubs rax/r8, calls rdx with rcx=arg, then ends the thread (the process) with its exit code without another look
-     * at the stack, as Windows' (bug: it returned to ntdll's entry frame, which a program may have cleared). */
+     * >=21B straight-line branch-free/RIP-rel-free/0F-1F-free prologue, scrubs rax/r8, calls rdx with rcx=arg,
+     * then ends the thread without returning to ntdll's entry frame. */
     uint8_t k32_btit[K32_BTIT_LEN] = {
         0x48, 0x83, 0xEC, 0x28,             /*  0: sub rsp, 0x28 */
-        0x85, 0xC9,                         /*  4: test ecx, ecx */
-        0x75, 0x16,                         /*  6: jnz +22 (-> 30) */
-        0x4C, 0x89, 0xC1,                   /*  8: mov rcx, r8 (arg) */
-        0x31, 0xC0,                         /* 11: xor eax, eax */
-        0x45, 0x31, 0xC0,                   /* 13: xor r8d, r8d */
-        0xFF, 0xD2,                         /* 16: call rdx (start) */
-        0x89, 0xC1,                         /* 18: mov ecx, eax */
-        0x48, 0x83, 0xC4, 0x28,             /* 20: add rsp, 0x28 */
-        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 24: jmp [rip + k32_body_ptrs[8]] (tt_guest_thread_return) */
-        0xB8, 0x57, 0x00, 0x00, 0x00,       /* 30: mov eax, ERROR_INVALID_PARAMETER */
+        0x48, 0x89, 0x4C, 0x24, 0x08,       /*  4: mov [rsp+0x08], rcx */
+        0x48, 0x89, 0x54, 0x24, 0x10,       /*  9: mov [rsp+0x10], rdx (14B) */
+        0x4C, 0x89, 0x44, 0x24, 0x18,       /* 14: mov [rsp+0x18], r8  (19B) */
+        0x85, 0xC9,                         /* 19: test ecx, ecx       (21B) */
+        0x75, 0x16,                         /* 21: jnz +22 (-> 45) */
+        0x4C, 0x89, 0xC1,                   /* 23: mov rcx, r8 (arg) */
+        0x31, 0xC0,                         /* 26: xor eax, eax */
+        0x45, 0x31, 0xC0,                   /* 28: xor r8d, r8d */
+        0xFF, 0xD2,                         /* 31: call rdx (start) */
+        0x89, 0xC1,                         /* 33: mov ecx, eax */
         0x48, 0x83, 0xC4, 0x28,             /* 35: add rsp, 0x28 */
-        0xC3,                               /* 39: ret */
+        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 39: jmp [rip + k32_body_ptrs[8]] (tt_guest_thread_return) */
+        0xB8, 0x57, 0x00, 0x00, 0x00,       /* 45: mov eax, ERROR_INVALID_PARAMETER */
+        0x48, 0x83, 0xC4, 0x28,             /* 50: add rsp, 0x28 */
+        0xC3,                               /* 54: ret */
     };
-    int32_t gret_disp = (int32_t)((int64_t)ptr_rva + 8 - ((int64_t)code_rva + K32_BODY_BTIT_OFF + 30));
-    memcpy(k32_btit + 26, &gret_disp, 4);
+    int32_t gret_disp = (int32_t)((int64_t)ptr_rva + 8 - ((int64_t)code_rva + K32_BODY_BTIT_OFF + 45));
+    memcpy(k32_btit + 41, &gret_disp, 4);
     static_assert(K32_BODY_JMP + 5 <= K32_BODY_BTIT_OFF, "k32_btit past GetProcAddress");
     static_assert(K32_BODY_BTIT_OFF + sizeof k32_btit <= K32_BODY_DISP_OFF, "k32_disp past k32_btit");
     memcpy(at + K32_BODY_BTIT_OFF, k32_btit, sizeof k32_btit);
@@ -5196,19 +5241,21 @@ static constexpr uint8_t nt_kuad_head[NT_BODY_JMP] = {
     0x90,                                     /* 23: nop */
 };
 static constexpr uint8_t nt_kucb_head[NT_BODY_JMP] = {
-    0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, /*  0: mov rax, gs:0x60 */
-    0x48, 0x85, 0xC0,                                     /*  9: test rax, rax */
-    0x74, 0x04,                                           /* 12: jz +4 (-> 18) */
-    0x48, 0x8B, 0x40, 0x58,                               /* 14: mov rax, [rax+0x58] */
-    0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,                   /* 18: 6-byte nop */
+    0x48, 0x89, 0x4C, 0x24, 0x08,             /*  0: mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,             /*  5: mov [rsp+0x10], rdx */
+    0x4C, 0x89, 0x44, 0x24, 0x18,             /* 10: mov [rsp+0x18], r8  (15B) */
+    0x48, 0x8B, 0x44, 0x24, 0x08,             /* 15: mov rax, [rsp+0x08] (20B) */
+    0x48, 0x85, 0xC0,                         /* 20: test rax, rax */
+    0xFC,                                     /* 23: cld (24B straight-line) */
 };
 static constexpr uint8_t nt_ldr_head[NT_BODY_JMP] = {
-    0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, /*  0: mov rax, gs:0x30 (TEB) */
-    0x49, 0x89, 0xCA,                                     /*  9: mov r10, rcx (CONTEXT*) */
-    0x4D, 0x85, 0xD2,                                     /* 12: test r10, r10 */
-    0x4C, 0x8B, 0x58, 0x60,                               /* 15: mov r11, [rax+0x60] (PEB) */
-    0xFC,                                                 /* 19: cld */
-    0x0F, 0x1F, 0x40, 0x00,                               /* 20: 4-byte nop */
+    0x48, 0x83, 0xEC, 0x28,                   /*  0: sub rsp, 0x28 (matches L.unwind_rva+20; below CONTEXT) */
+    0x48, 0x89, 0x4C, 0x24, 0x08,             /*  4: mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,             /*  9: mov [rsp+0x10], rdx (14B) */
+    0x4C, 0x89, 0x44, 0x24, 0x18,             /* 14: mov [rsp+0x18], r8  (19B) */
+    0x48, 0x85, 0xC9,                         /* 19: test rcx, rcx */
+    0xFC,                                     /* 22: cld */
+    0x90,                                     /* 23: nop (24B straight-line) */
 };
 static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 {
@@ -5219,22 +5266,20 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         int32_t d = (int32_t)((int64_t)ptr_rva + (int64_t)slot_off - ((int64_t)code_rva + off + NT_BODY_JMP + 6));
         memcpy(at + off + NT_BODY_JMP + 2, &d, 4);
     };
-    /* RtlUserThreadStart (x64): Proton-shaped non-sled prologue (sub rsp, 0x48 matches L.unwind_rva+12),
-     * keeping FF 25 [rip + nt_body_ptrs[0x00]] at +24 -> NT_BODY_ENTRY_OFF + 23. */
+    /* RtlUserThreadStart (x64): 24B straight-line Win64 prologue (sub rsp, 0x48 matches L.unwind_rva+12,
+     * zero RIP-rel/branch/0F 1F), keeping FF 25 [rip + nt_body_ptrs[0x00]] at +24 -> NT_BODY_ENTRY_OFF + 13. */
     {
         uint8_t uts[30] = {
             0x48, 0x83, 0xEC, 0x48,                   /*  0: sub rsp, 0x48 */
-            0x49, 0x89, 0xD0,                         /*  4: mov r8, rdx (arg) */
-            0x48, 0x89, 0xCA,                         /*  7: mov rdx, rcx (start) */
-            0x48, 0x31, 0xC9,                         /* 10: xor rcx, rcx */
-            0x4C, 0x8B, 0x0D, 0, 0, 0, 0,             /* 13: mov r9, [rip + nt_body_ptrs[0x38]] */
-            0x4D, 0x85, 0xC9,                         /* 20: test r9, r9 */
+            0x48, 0x89, 0x4C, 0x24, 0x20,             /*  4: mov [rsp+0x20], rcx (start) */
+            0x48, 0x89, 0x54, 0x24, 0x28,             /*  9: mov [rsp+0x28], rdx (arg; 14B) */
+            0x49, 0x89, 0xD0,                         /* 14: mov r8, rdx (arg) */
+            0x48, 0x89, 0xCA,                         /* 17: mov rdx, rcx (start) */
+            0x48, 0x31, 0xC9,                         /* 20: xor rcx, rcx */
             0x90,                                     /* 23: nop */
             0xFF, 0x25, 0, 0, 0, 0,                   /* 24: jmp [rip + nt_body_ptrs[0x00]] */
         };
-        int32_t uts_btit_disp = (int32_t)((int64_t)ptr_rva + 0x38 - ((int64_t)code_rva + NT_BODY_UTS_OFF + 20));
         int32_t uts_jmp_disp  = (int32_t)((int64_t)ptr_rva + 0x00 - ((int64_t)code_rva + NT_BODY_UTS_OFF + 30));
-        memcpy(uts + 16, &uts_btit_disp, 4);
         memcpy(uts + 26, &uts_jmp_disp, 4);
         memcpy(at + NT_BODY_UTS_OFF, uts, sizeof uts);
     }
@@ -5296,7 +5341,7 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     emit(NT_BODY_RTLDISP_OFF, 0x18);
     /* In-image x64 Windows-shaped thread/EXE entry frame (sub rsp, 0x48, matching ntdll!RtlUserThreadStart):
-     * entered via RtlUserThreadStart (jumps to +23 with rcx=0, rdx=start, r8=arg, r9=BaseThreadInitThunk, ZF set)
+     * entered via RtlUserThreadStart (jumps to +13 with rcx=0, rdx=start, r8=arg)
      * or directly at +0 via tt_ntdll_entry_thunk() with rcx=start, rdx=arg. Unwinds cleanly through
      * kernel32 -> ntdll -> RIP=0, then tail-jumps via nt_body_ptrs[0x30] to tt_guest_thread_return(ecx=exit_code). */
     uint8_t entry_wrap[47] = {
@@ -5304,9 +5349,9 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         0x49, 0x89, 0xD0,                   /*  4: mov r8, rdx (arg) */
         0x48, 0x89, 0xCA,                   /*  7: mov rdx, rcx (start) */
         0x48, 0x31, 0xC9,                   /* 10: xor rcx, rcx */
-        0x4C, 0x8B, 0x0D, 0, 0, 0, 0,       /* 13: mov r9, [rip + nt_body_ptrs[0x38]] */
+        0x4C, 0x8B, 0x0D, 0, 0, 0, 0,       /* 13: mov r9, [rip + nt_body_ptrs[0x38]] [NT_BODY_UTS_OFF jumps here] */
         0x4D, 0x85, 0xC9,                   /* 20: test r9, r9 */
-        0x74, 0x05,                         /* 23: jz +5 (-> 30) [NT_BODY_UTS_OFF jumps here] */
+        0x74, 0x05,                         /* 23: jz +5 (-> 30) */
         0x41, 0xFF, 0xD1,                   /* 25: call r9 (BaseThreadInitThunk) */
         0xEB, 0x05,                         /* 28: jmp +5 (-> 35) */
         0x4C, 0x89, 0xC1,                   /* 30: mov rcx, r8 (arg) */
@@ -6694,16 +6739,47 @@ void tt_eos_log_pre_k32(void *teb)
     };
     uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE);
     uint8_t *kb = __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
-    char sys16[33], udisp16[33], ldr16[33], gpa16[33];
+    uintptr_t ldrload_addr = 0;
+    if (nt_base) {
+        const IMAGE_NT_HEADERS_N *nt = builtin_nt(nt_base);
+        const IMAGE_DATA_DIRECTORY &dd = nt->OptionalHeader.DataDirectory[DIR_EXPORT];
+        if (dd.VirtualAddress && dd.Size >= sizeof(IMAGE_EXPORT_DIRECTORY)) {
+            IMAGE_EXPORT_DIRECTORY ed{};
+            if (tt_peek_copy(&ed, nt_base + dd.VirtualAddress, sizeof ed) && ed.NumberOfNames && ed.NumberOfFunctions) {
+                uint32_t lo = 0, hi = ed.NumberOfNames;
+                while (lo < hi) {
+                    uint32_t mid = lo + (hi - lo) / 2;
+                    uint32_t nrva = 0;
+                    if (!tt_peek_copy(&nrva, nt_base + ed.AddressOfNames + 4u * mid, 4)) break;
+                    char nm[32] = {};
+                    if (!tt_peek_copy(nm, nt_base + nrva, sizeof nm - 1)) break;
+                    int c = strcmp(nm, "LdrLoadDll");
+                    if (!c) {
+                        uint16_t ord = 0;
+                        uint32_t frva = 0;
+                        if (tt_peek_copy(&ord, nt_base + ed.AddressOfNameOrdinals + 2u * mid, 2) &&
+                            ord < ed.NumberOfFunctions &&
+                            tt_peek_copy(&frva, nt_base + ed.AddressOfFunctions + 4u * ord, 4) && frva)
+                            ldrload_addr = (uintptr_t)(nt_base + frva);
+                        break;
+                    }
+                    if (c < 0) lo = mid + 1; else hi = mid;
+                }
+            }
+        }
+    }
+    char sys16[33], udisp16[33], ldr16[33], gpa16[33], ldrload16[33], ruts16[33];
     hex16((uintptr_t)nt_sys, sys16);
     hex16((uintptr_t)nt_udisp, udisp16);
     hex16(nb ? (uintptr_t)(nb + NT_BODY_LDR_OFF) : 0, ldr16);
     hex16((uintptr_t)kb, gpa16);
-    char line[512];
+    hex16(ldrload_addr, ldrload16);
+    hex16(nb ? (uintptr_t)(nb + NT_BODY_UTS_OFF) : 0, ruts16);
+    char line[640];
     int n = snprintf(line, sizeof line,
-        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x sys16=%s udisp16=%s ldr16=%s gpa16=%s\n",
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
         kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb378, teb33c,
-        sys16, udisp16, ldr16, gpa16);
+        sys16, udisp16, ldr16, gpa16, ldrload16, ruts16);
     if (n > 0)
         tt_process::tt_log_write_raw(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
 #else
@@ -6971,7 +7047,7 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
                 } else {
 #ifdef __x86_64__
                     if (L.nt_body && tt_str_is(name, "RtlUserThreadStart"))
-                        fn = base + L.nt_body_rva + NT_BODY_ENTRY_OFF + 23;
+                        fn = base + L.nt_body_rva + NT_BODY_ENTRY_OFF + 13;
                     else
 #endif
                         fn = tt_builtin_lookup(lname, name);
@@ -7443,7 +7519,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             PS_SYSTEM_DLL_INIT_BLOCK init_blk;
             fill_ntdll_init_block(m->base, L.nt_body_rva, L.data_rva, &init_blk);
 #ifdef __x86_64__
-            void *fn_uts = (void *)(at + NT_BODY_ENTRY_OFF + 23), *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
+            void *fn_uts = (void *)(at + NT_BODY_ENTRY_OFF + 13), *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
             void *fn_rtldisp = (void *)tt_RtlDispatchException, *fn_kuad = (void *)tt_KiUserApcDispatcher, *fn_ldr = (void *)tt_LdrInitializeThunk;
             void *fn_gret = (void *)tt_guest_thread_return, *fn_btit = tt_k32_btit_thunk();
             void *fn_kucb = tt_builtin_lookup("ntdll", "KiUserCallbackDispatcher");
