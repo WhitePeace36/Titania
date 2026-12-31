@@ -5880,6 +5880,7 @@ struct UmsCompletionList {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint32_t refs = 1;
     UmsThreadCtx *head = nullptr;
+    UmsCompletionList *retired_next = nullptr;
     ~UmsCompletionList() { pthread_mutex_destroy(&lock); }
 };
 struct UmsThreadCtx {
@@ -5893,7 +5894,10 @@ struct UmsThreadCtx {
 static pthread_mutex_t g_ums_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<UmsCompletionList *> g_ums_lists;
 static std::vector<UmsThreadCtx *> g_ums_ctxs;
+static UmsCompletionList *g_retired_ums_lists = nullptr;
 static thread_local UmsThreadCtx *g_tls_ums_cur = nullptr;
+static void ums_list_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_ums_list_drain_hook, ums_list_drain_retired)
 
 static UmsCompletionList *ums_list_acquire(void *p)
 {
@@ -5909,6 +5913,49 @@ static void ums_list_destroy(UmsCompletionList *lst)
     if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
     lst->~UmsCompletionList();
     tt_heap_free(lst);
+}
+
+static void ums_list_repush_unwind(void *p)
+{
+    auto *rem = static_cast<UmsCompletionList *>(p);
+    if (!rem) return;
+    UmsCompletionList *tail = rem;
+    while (tail->retired_next) tail = tail->retired_next;
+    {
+        tt::PlainLock lk(g_ums_lock);
+        tail->retired_next = g_retired_ums_lists;
+        g_retired_ums_lists = rem;
+    }
+    tt_retire_drain_mark(&g_ums_list_drain_hook);
+}
+
+static void ums_list_drain_retired(void)
+{
+    if (tt_nosuspend || tt_unwind_ending || !tt_thread_has_teb()) {
+        bool has = false;
+        { tt::PlainLock lk(g_ums_lock); has = (g_retired_ums_lists != nullptr); }
+        if (has) tt_retire_drain_mark(&g_ums_list_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, ums_list_repush_unwind, true);
+    UmsCompletionList *list = nullptr;
+    {
+        tt::ScopedLock lk(g_ums_lock);
+        list = g_retired_ums_lists;
+        g_retired_ums_lists = nullptr;
+        repush.held(list);
+    }
+    while (list) {
+        UmsCompletionList *nxt = list->retired_next;
+        list->retired_next = nullptr;
+        {
+            tt::NoStop ns;
+            repush.held(nxt);
+        }
+        ums_list_destroy(list);
+        list = nxt;
+    }
+    repush.end();
 }
 
 static void ums_list_release(UmsCompletionList *lst)
@@ -5966,6 +6013,7 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
     auto *lst = new (raw) UmsCompletionList{};
     lst->event = ev;
     lst->event_obj = std::move(ev_obj);
+    lst->refs = 2; /* 1 for registry, 1 for this create call */
     bool reg_ok = false;
     {
         tt::ScopedLock lk(g_ums_lock);
@@ -5975,9 +6023,7 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
         }
     }
     if (!reg_ok) {
-        if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
-        lst->~UmsCompletionList();
-        tt_heap_free(lst);
+        ums_list_destroy(lst);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -5986,17 +6032,22 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
         bool destroy = false;
         {
             tt::ScopedLock lk(g_ums_lock);
+            bool removed = false;
             auto it = std::find(g_ums_lists.begin(), g_ums_lists.end(), lst);
             if (it != g_ums_lists.end()) {
                 *it = g_ums_lists.back();
                 g_ums_lists.pop_back();
-                if (lst->refs > 0 && --lst->refs == 0) destroy = true;
+                removed = true;
             }
+            uint32_t drop = removed ? 2u : 1u;
+            lst->refs = (lst->refs > drop) ? (lst->refs - drop) : 0u;
+            destroy = (lst->refs == 0);
         }
         if (destroy) ums_list_destroy(lst);
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    ums_list_release(lst);
     return TRUE;
 }
 
@@ -6103,6 +6154,7 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
         return FALSE;
     }
     auto *ctx = new (raw) UmsThreadCtx{};
+    ctx->refs = 2; /* 1 for registry, 1 for this create call */
     bool reg_ok = false;
     {
         tt::ScopedLock lk(g_ums_lock);
@@ -6112,8 +6164,7 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
         }
     }
     if (!reg_ok) {
-        ctx->~UmsThreadCtx();
-        tt_heap_free(ctx);
+        ums_ctx_destroy(ctx);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -6122,17 +6173,22 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
         bool destroy = false;
         {
             tt::ScopedLock lk(g_ums_lock);
+            bool removed = false;
             auto it = std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), ctx);
             if (it != g_ums_ctxs.end()) {
                 *it = g_ums_ctxs.back();
                 g_ums_ctxs.pop_back();
-                if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
+                removed = true;
             }
+            uint32_t drop = removed ? 2u : 1u;
+            ctx->refs = (ctx->refs > drop) ? (ctx->refs - drop) : 0u;
+            destroy = (ctx->refs == 0);
         }
         if (destroy) ums_ctx_destroy(ctx);
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    ums_ctx_release(ctx);
     return TRUE;
 }
 
@@ -6242,12 +6298,17 @@ static void undo_ums_list(void *p)
 {
     auto *lst = static_cast<UmsCompletionList *>(p);
     if (!lst) return;
-    bool destroy = false;
+    /* at_end=true runs under tt_nosuspend >= 1 even on SEH/TLS teardown: PlainLock + retire only. */
+    bool retired = false;
     {
         tt::PlainLock lk(g_ums_lock);
-        if (lst->refs > 0 && --lst->refs == 0) destroy = true;
+        if (lst->refs > 0 && --lst->refs == 0) {
+            lst->retired_next = g_retired_ums_lists;
+            g_retired_ums_lists = lst;
+            retired = true;
+        }
     }
-    if (destroy) ums_list_destroy(lst);
+    if (retired) tt_retire_drain_mark(&g_ums_list_drain_hook);
 }
 
 static WINAPI BOOL tt_EnterUmsSchedulingMode(UMS_SCHEDULER_STARTUP_INFO_K32 *info)
