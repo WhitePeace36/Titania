@@ -1570,11 +1570,11 @@ struct copy_state {
         free(st->ubp);
         if (st->d) {
             if (st->can_delete_dst) st->d->u.file.delete_on_close = true;
-            tt_handle_close_if(st->h2, st->d);
+            if (st->h2 != INVALID_HANDLE_VALUE) tt_handle_close_if(st->h2, st->d);
             tt_object_release(st->d);
         }
         if (st->s) {
-            tt_handle_close_if(st->h1, st->s);
+            if (st->h1 != INVALID_HANDLE_VALUE) tt_handle_close_if(st->h1, st->s);
             tt_object_release(st->s);
         }
         delete st;
@@ -1834,15 +1834,23 @@ static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_cal
         if (ro) { fchmod(out, ss.st_mode & 0555 & 07777); tt_readonly_attr(out, true); }
         if (int e = call.sync ? tt_fd_sync(out, false) : 0) { err = tt_errno_to_win(e); keep = false; }
     }
-    st->can_delete_dst = !keep && can_delete_dst;
+    if (!keep && can_delete_dst) st->d->u.file.delete_on_close = true;
+    st->can_delete_dst = false;
     if (!err) tt_shortcuts_changed_unix(st->ubp);
+    tt_handle_close_if(st->h2, st->d);
+    tt_handle_close_if(st->h1, st->s);
+    bool sync_clean = false;
     {
         tt::NoStop ns;
+        st->h2 = INVALID_HANDLE_VALUE;
+        st->h1 = INVALID_HANDLE_VALUE;
         copy_undo.end();
         drain_u.end();
-        copy_state::retire_at_end(st);
+        if (tt_nosuspend > 1 || tt_unwind_ending || !tt_thread_has_teb()) sync_clean = true;
+        else copy_state::retire_at_end(st);
     }
-    copy_state_drain_retired();
+    if (sync_clean) copy_state::cleanup(st);
+    else copy_state_drain_retired();
     if (err) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(0);
     return TRUE;

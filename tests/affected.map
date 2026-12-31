@@ -26200,3 +26200,4 @@ src/d2d1_effect_render.cpp             ^test_h60_p0_av3_1440\b
 src/dwrite_fontset.cpp                 ^test_h60_p0_av3_1440\b
 src/dwrite_text.cpp                    ^test_h60_p0_av3_1440\b
 tests/test_h60_p0_av3_1440.c           ^test_h60_p0_av3_1440\b
+src/file_path.cpp                      ^setupapi\b
