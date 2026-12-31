@@ -571,7 +571,7 @@ namespace tt_sec {
 /* the thread's impersonation token: imp_token is a token* with a reference, swapped under imp_lock
  * so that another thread reading it (OpenThreadToken) never sees a freed one */
 pthread_mutex_t imp_lock = PTHREAD_MUTEX_INITIALIZER;
-token *thread_token(tt_thread *t)   /* + a reference, or NULL */
+WINAPI token *thread_token(tt_thread *t)   /* + a reference, or NULL */
 {
     if (!t || !__atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE)) return nullptr;
     if (tt_as_process && t == tt_current()) return nullptr;   /* util/as_process.h */
@@ -2256,7 +2256,7 @@ std::string tt_process_user_sid(void)
     return std::string((const char *)s.b, sid_len(s.b));
 }
 /* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
-WINAPI bool tt_privilege_enabled(DWORD luid)
+WINAPI __attribute__((no_stack_protector)) bool tt_privilege_enabled(DWORD luid)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;

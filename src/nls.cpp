@@ -433,7 +433,7 @@ static constexpr int LCID_CACHE_SZ = 8;
 struct LcidCacheSlot { DWORD lcid; const tt_nls_locale *l; };
 __thread LcidCacheSlot lcid_cache[LCID_CACHE_SZ];
 
-__attribute__((noinline)) const tt_nls_locale *lcid_cache_lookup_do(DWORD lcid)
+WINAPI __attribute__((noinline)) const tt_nls_locale *lcid_cache_lookup_do(DWORD lcid)
 {
     for (int i = 0; i < LCID_CACHE_SZ; i++) {
         if (lcid_cache[i].lcid == lcid && lcid_cache[i].l) {
@@ -480,28 +480,31 @@ WINAPI const tt_nls_locale *tt_nls_ui(void)
     if (!l) { l = env_locale({ "TITANIA_UI_LANGUAGE", "TITANIA_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG" }); ui_loc.store(l, std::memory_order_release); }
     return l;
 }
+static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_invariant_slow(void)
+{
+    const tt_nls_locale *l = make_invariant();
+    invariant_loc.store(l, std::memory_order_release);
+    return l;
+}
 const tt_nls_locale *tt_nls_invariant(void)
 {
     const tt_nls_locale *l = invariant_loc.load(std::memory_order_acquire);
-    if (!l) { l = make_invariant(); invariant_loc.store(l, std::memory_order_release); }
+    return __builtin_expect(l != nullptr, 1) ? l : nls_invariant_slow();
+}
+static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_mathan_slow(void)
+{
+    const tt_nls_locale *l = make_invariant_mathan();
+    mathan_loc.store(l, std::memory_order_release);
     return l;
 }
 static const tt_nls_locale *tt_nls_invariant_mathan(void)
 {
     const tt_nls_locale *l = mathan_loc.load(std::memory_order_acquire);
-    if (!l) { l = make_invariant_mathan(); mathan_loc.store(l, std::memory_order_release); }
-    return l;
+    return __builtin_expect(l != nullptr, 1) ? l : nls_mathan_slow();
 }
 
-WINAPI const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
+static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_from_lcid_slow(DWORD lcid)
 {
-    switch (lcid) {
-    case 0: case 0x400: case 0x800: case 0xC00: case 0x1400: return tt_nls_user();
-    case 0x7F: return tt_nls_invariant();
-    case 0x0001007F: return tt_nls_invariant_mathan();
-    case 0x1000: return nullptr;
-    }
-    if (const tt_nls_locale *c = lcid_cache_lookup(lcid)) return c;
     const tt_nls_locale *l = lookup_lcid(lcid);
     if (!l) {
         if (lcid >> 20) return nullptr;    /* reserved bits */
@@ -513,6 +516,18 @@ WINAPI const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
     }
     lcid_cache_put(lcid, l);
     return l;
+}
+
+WINAPI __attribute__((no_stack_protector)) const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
+{
+    switch (lcid) {
+    case 0: case 0x400: case 0x800: case 0xC00: case 0x1400: return tt_nls_user();
+    case 0x7F: return tt_nls_invariant();
+    case 0x0001007F: return tt_nls_invariant_mathan();
+    case 0x1000: return nullptr;
+    }
+    if (const tt_nls_locale *c = lcid_cache_lookup(lcid)) return c;
+    return nls_from_lcid_slow(lcid);
 }
 
 const tt_nls_locale *tt_nls_from_name(const WCHAR *name)

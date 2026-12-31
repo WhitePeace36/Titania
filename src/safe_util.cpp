@@ -223,7 +223,8 @@ extern "C" WINAPI __attribute__((noinline, no_stack_protector)) void *tt_com_out
     return tt_code_callable(fn) ? fn : nullptr;
 }
 
-WINAPI bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
+WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
 {
     tt_peek_fault_vm = 0;
     if (!p || (unit != 1 && unit != 2)) return false;
@@ -231,7 +232,7 @@ WINAPI bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
         if (len) *len = 0;
         return true;
     }
-    alignas(2) uint16_t wbuf[128];
+    alignas(8) uint16_t wbuf[128];
     const uint8_t *cbuf = reinterpret_cast<const uint8_t *>(wbuf);
     uintptr_t a = reinterpret_cast<uintptr_t>(p);
     size_t n = 0;
@@ -248,10 +249,17 @@ WINAPI bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
         }
         if (!tt_peek_copy(wbuf, reinterpret_cast<const void *>(a), chunk * unit)) return false;
         if (unit == 1) {
-            const void *z = memchr(cbuf, 0, chunk);
-            if (z) {
-                if (len) *len = n + static_cast<size_t>(static_cast<const uint8_t *>(z) - cbuf);
-                return true;
+            size_t i = 0;
+            for (; i + 8 <= chunk; i += 8) {
+                uint64_t v;
+                memcpy(&v, cbuf + i, 8);
+                if ((v - 0x0101010101010101ULL) & ~v & 0x8080808080808080ULL) break;
+            }
+            for (; i < chunk; i++) {
+                if (cbuf[i] == 0) {
+                    if (len) *len = n + i;
+                    return true;
+                }
             }
         } else {
             for (size_t i = 0; i < chunk; i++) {

@@ -58,7 +58,7 @@ HRESULT WINAPI tt_hstring_create(const char16_t *s, HSTRING *out)
     while (s[n]) n++;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)s, (uint32_t)n, out);
 }
-const WCHAR *WINAPI tt_hstring_buffer(HSTRING h, uint32_t *len)
+const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRING h, uint32_t *len)
 {
     static const WCHAR empty_w[1] = { 0 };
     if (len && !tt_mem_writable(len, sizeof *len)) return nullptr;
@@ -66,7 +66,7 @@ const WCHAR *WINAPI tt_hstring_buffer(HSTRING h, uint32_t *len)
         if (len) *len = 0;
         return empty_w;
     }
-    tt_hstr_hdr_ hdr{};
+    tt_hstr_hdr_ hdr;
     if (!tt_mem_readable(h, sizeof hdr) || !tt_probe_peek_copy(&hdr, h, sizeof hdr)) {
         if (len) *len = 0;
         return nullptr;

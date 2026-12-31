@@ -3743,36 +3743,44 @@ HRESULT unmarshaller(const GUID &clsid, IMarshal_ **out)
 
 TT_COM_CLASS(InProcFreeMarshaler, CLSID_InProcFreeMarshaler_, create_ftm)
 
-HRESULT WINAPI tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile)
+static WINAPI __attribute__((noinline, cold))
+HRESULT com_qi_ftm_marshal(tt::IUnknown *outer, void **out)
+{
+    if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+    { tt::AppCall app; outer->AddRef(); }
+    auto *t = new (std::nothrow) FtmTearOff(outer);
+    if (!t) {
+        if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_poke(out, static_cast<void *>(static_cast<IMarshal_ *>(t)))) {
+        t->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+static WINAPI __attribute__((noinline, cold))
+HRESULT com_qi_ftm_agile(tt::IUnknown *outer, void **out)
+{
+    if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+    { tt::AppCall app; outer->AddRef(); }
+    if (!tt_poke(out, static_cast<void *>(outer))) {
+        if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI TT_NOSP tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (!outer) return E_INVALIDARG;
-    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
-        if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-        { tt::AppCall app; outer->AddRef(); }
-        auto *t = new (std::nothrow) FtmTearOff(outer);
-        if (!t) {
-            if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
-            return E_OUTOFMEMORY;
-        }
-        if (!tt_poke(out, static_cast<void *>(static_cast<IMarshal_ *>(t)))) {
-            t->Release();
-            return E_POINTER;
-        }
-        return S_OK;
-    }
-    if (with_agile && *piid == IID_IAgileObject_m) {
-        if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-        { tt::AppCall app; outer->AddRef(); }
-        if (!tt_poke(out, static_cast<void *>(outer))) {
-            if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
-            return E_POINTER;
-        }
-        return S_OK;
-    }
+    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) return com_qi_ftm_marshal(outer, out);
+    if (with_agile && *piid == IID_IAgileObject_m) return com_qi_ftm_agile(outer, out);
     return E_NOINTERFACE;
 }
 

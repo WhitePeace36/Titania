@@ -1107,9 +1107,9 @@ public:
     HRESULT WINAPI TT_NOSP GetRequests(UINT32 maxRequests, DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
                                        UINT32 *numRequests) override;
 
-    [[gnu::noinline]] HRESULT get_requests1_ms(UINT32 flags, UINT32 maxRequests,
-                                                 DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
-                                                 UINT32 *numRequests);
+    [[gnu::noinline]] HRESULT WINAPI get_requests1_ms(UINT32 flags, UINT32 maxRequests,
+                                                        DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+                                                        UINT32 *numRequests);
 
     HRESULT WINAPI TT_NOSP GetRequests1(UINT32 flags, UINT32 maxRequests,
                                         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
@@ -3306,7 +3306,7 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
                                      uncompressedDataSize, num_threads_);
 }
 
-[[gnu::noinline]] HRESULT DsCustomDecompQueue::get_requests1_ms(
+[[gnu::noinline]] HRESULT WINAPI DsCustomDecompQueue::get_requests1_ms(
     UINT32 flags, UINT32 maxRequests,
     DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
     UINT32 *numRequests)

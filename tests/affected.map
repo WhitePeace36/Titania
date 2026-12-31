@@ -27001,3 +27001,13 @@ src/process_suspend.cpp                ^test_h65_p1_perf1_1440\b
 src/process_thread.cpp                 ^test_h65_p1_perf1_1440\b
 src/sync.cpp                           ^test_h65_p1_perf1_1440\b
 tests/test_h65_p1_perf1_1440.c         ^test_h65_p1_perf1_1440\b
+src/safe_util.cpp                      ^test_h65_p1_perf2_1440\b
+src/winrt.cpp                          ^test_h65_p1_perf2_1440\b
+src/marshal.cpp                        ^test_h65_p1_perf2_1440\b
+src/nls.cpp                            ^test_h65_p1_perf2_1440\b
+src/kernel32.cpp                       ^test_h65_p1_perf2_1440\b
+src/dstorage.cpp                       ^test_h65_p1_perf2_1440\b
+src/ws2_32_ext.cpp                     ^test_h65_p1_perf2_1440\b
+src/security.cpp                       ^test_h65_p1_perf2_1440\b
+src/security_internal.h                ^test_h65_p1_perf2_1440\b
+tests/test_h65_p1_perf2_1440.c         ^test_h65_p1_perf2_1440\b

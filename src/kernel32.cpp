@@ -1595,12 +1595,16 @@ static int console_tty_kind_ref(HANDLE h, tt_object **out_obj)
 }
 int tt_console_tty_kind(HANDLE h) { return console_tty_kind_ref(h, nullptr); }
 /* terminal handles and off-screen screen buffers (console_output.cpp) */
-static WINAPI int console_kind_ref(HANDLE h, tt_object **out_obj)
+static WINAPI __attribute__((noinline, cold)) int console_kind_ref_attached(HANDLE h, tt_object **out_obj)
 {
-    if (!tt_console_attached()) { if (out_obj) *out_obj = nullptr; return 0; }
     extern int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj);
     if (int k = tt_console_buffer_kind_ref(h, out_obj)) return k;
     return console_tty_kind_ref(h, out_obj);
+}
+static WINAPI int console_kind_ref(HANDLE h, tt_object **out_obj)
+{
+    if (!tt_console_attached()) { if (out_obj) *out_obj = nullptr; return 0; }
+    return console_kind_ref_attached(h, out_obj);
 }
 static int console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
 static DWORD console_input_mode = 0x1F7, console_output_mode = 0x7;   /* defaults; output includes VIRTUAL_TERMINAL_PROCESSING */

@@ -1325,9 +1325,16 @@ WINAPI TT_NOSP HANDLE tt_ws2::tt_WSACreateEvent(void)
     if (__builtin_expect(fn != nullptr, 1)) return fn(nullptr, TRUE, FALSE, nullptr);
     return wsa_create_event_slow();
 }
-static WINAPI BOOL tt_WSACloseEvent(HANDLE h)
+extern "C" WINAPI NTSTATUS tt_handle_close_nt_ms(HANDLE h);
+static WINAPI __attribute__((noinline, cold)) BOOL wsa_close_event_invalid(void)
 {
-    if (!tt_handle_close(h)) { set_wsa(ERROR_INVALID_HANDLE); return FALSE; }
+    set_wsa(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+static WINAPI TT_NOSP BOOL tt_WSACloseEvent(HANDLE h)
+{
+    if (__builtin_expect((ULONG_PTR)h >= (ULONG_PTR)-6, 0)) return TRUE;
+    if (__builtin_expect(tt_handle_close_nt_ms(h) != 0, 0)) return wsa_close_event_invalid();
     return TRUE;
 }
 WINAPI TT_NOSP BOOL tt_ws2::tt_WSASetEvent(HANDLE h)
