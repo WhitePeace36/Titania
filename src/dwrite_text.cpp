@@ -416,7 +416,20 @@ struct PlaceState {
 /* Per-thread cache of recently shaped runs (GetGlyphs -> GetGlyphPlacements) and reusable scratch
  * objects (HarfBuzz buffer, ICU UBiDi, GlyphsState/PlaceState), heap-allocated via pthread_key_t so
  * static TLS grows by 0 bytes, threads never contend, and thread exit frees everything cleanly. */
-struct CacheEntry { FaceData *face = nullptr; uint64_t key = 0; std::shared_ptr<FaceData> keep; std::shared_ptr<const Shaped> s; };
+struct CacheEntry {
+    FaceData *face = nullptr;
+    uint64_t key = 0;
+    uint64_t feat_hash = 0;
+    int script = 0;
+    char16_t zero = 0;
+    bool rtl = false;
+    bool sideways = false;
+    ws text;
+    std::string lang;
+    std::vector<ShapeFeat> feats;
+    std::shared_ptr<FaceData> keep;
+    std::shared_ptr<const Shaped> s;
+};
 struct DigitMemo { uint64_t key = 0; char16_t zero = 0; };
 struct LineBreakSlot {
     char tag[128] = {};
@@ -424,7 +437,7 @@ struct LineBreakSlot {
     UBreakIterator *bi = nullptr;
 };
 struct ThreadShapeCache {
-    static constexpr unsigned kShapeSlots = 16;
+    static constexpr unsigned kShapeSlots = 32;
     static constexpr unsigned kDigitSlots = 64;
     static constexpr unsigned kLineBreakSlots = 4;
     CacheEntry entries[kShapeSlots];
@@ -738,13 +751,48 @@ void digits_put(ThreadShapeCache &tc, uint64_t key, char16_t zero)
     for (DigitMemo &m : tc.digits) if (m.zero && m.key == key) { m.zero = zero; return; }
     if (zero) tc.digits[tc.digit_next++ % ThreadShapeCache::kDigitSlots] = { key, zero };
 }
-void cache_put(const std::shared_ptr<FaceData> &d, uint64_t key, std::shared_ptr<const Shaped> s, char16_t zero)
+void cache_put(const std::shared_ptr<FaceData> &d, uint64_t key, const ShapeArgs &a, std::shared_ptr<const Shaped> s, char16_t zero)
 {
     ThreadShapeCache *tc = thread_shape_cache();
     if (!tc) return;
     digits_put(*tc, key, zero);
     CacheEntry &e = tc->entries[tc->next++ % ThreadShapeCache::kShapeSlots];
-    e.face = d.get(); e.keep = d; e.key = key; e.s = std::move(s);
+    e.face = nullptr;
+    e.s.reset();
+    e.keep.reset();
+    if (!tt::try_str_reserve(e.text, a.len) || !tt::try_str_reserve(e.lang, a.lang.size()) ||
+        (a.feat_count && !tt::try_vec_grow(e.feats, a.feat_count)))
+        return;
+    e.text.assign(a.text, a.len);
+    e.lang.assign(a.lang);
+    if (a.feat_count) e.feats.assign(a.feats, a.feats + a.feat_count);
+    else e.feats.clear();
+    e.face = d.get();
+    e.keep = d;
+    e.key = key;
+    e.feat_hash = a.feat_hash;
+    e.script = a.script;
+    e.zero = zero;
+    e.rtl = a.rtl;
+    e.sideways = a.sideways;
+    e.s = std::move(s);
+}
+std::shared_ptr<const Shaped> cache_get_exact(FaceData *d, uint64_t key, const ShapeArgs &a, char16_t zero)
+{
+    ThreadShapeCache *tc = thread_shape_cache();
+    if (!tc) return nullptr;
+    for (CacheEntry &e : tc->entries) {
+        if (e.face == d && e.key == key && e.s && e.zero == zero &&
+            e.rtl == a.rtl && e.sideways == a.sideways && e.script == a.script &&
+            e.feat_hash == a.feat_hash && e.text.size() == a.len &&
+            e.lang == a.lang && e.feats.size() == a.feat_count &&
+            (!a.len || memcmp(e.text.data(), a.text, (size_t)a.len * sizeof(char16_t)) == 0) &&
+            (!a.feat_count || memcmp(e.feats.data(), a.feats, a.feat_count * sizeof(ShapeFeat)) == 0)) {
+            digits_put(*tc, key, zero);
+            return e.s;
+        }
+    }
+    return nullptr;
 }
 std::shared_ptr<const Shaped> cache_get(FaceData *d, uint64_t key, const UINT16 *glyphs, UINT32 n)
 {
@@ -1405,15 +1453,26 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         {
             uint64_t key = shape_key(gs->a);   /* of the text as given: GetGlyphPlacements gets that text */
             char16_t zero = substitute_digits(gs->t, subst, sa_snap.script);
-            gs->sp = tt::try_make_shared<Shaped>();
-            if (!gs->sp) { hr = E_OUTOFMEMORY; goto done; }
-            Shaped &s = *gs->sp;
-            if ((sa_snap.shapes & 1 /* NO_VISUAL */) || sa_snap.script >= USCRIPT_CODE_LIMIT) {
-                hr = simple_shape(face, gs->a, s);
-            } else {
-                hr = shape(face, gs->a, s, &gs->d);
+            std::shared_ptr<const Shaped> hit;
+            bool cache_eligible = !(sa_snap.shapes & 1 /* NO_VISUAL */) && sa_snap.script < USCRIPT_CODE_LIMIT;
+            if (cache_eligible) {
+                gs->d = dwrite_face_data(face, NULL);
+                if (gs->d) hit = cache_get_exact(gs->d.get(), key, gs->a, zero);
             }
-            if (hr) goto done;
+            const Shaped *sp = hit.get();
+            if (!sp) {
+                gs->sp = tt::try_make_shared<Shaped>();
+                if (!gs->sp) { hr = E_OUTOFMEMORY; goto done; }
+                Shaped &ms = *gs->sp;
+                if (!cache_eligible) {
+                    hr = simple_shape(face, gs->a, ms);
+                } else {
+                    hr = shape(face, gs->a, ms, &gs->d);
+                }
+                if (hr) goto done;
+                sp = gs->sp.get();
+            }
+            const Shaped &s = *sp;
             UINT32 n = (UINT32)s.glyphs.size();
             if (n > max_glyphs) { hr = E_NOT_SUFFICIENT_BUFFER_; goto done; }
             if (n > 0xFFFF) { hr = E_INVALIDARG; goto done; }   /* the cluster map holds 16-bit glyph indices */
@@ -1424,8 +1483,8 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                     hr = E_INVALIDARG; goto done;
                 }
             }
-            if (gs->d && s.positioned) {
-                cache_put(gs->d, key, gs->sp, zero);   /* shared: s stays ours while other threads evict it */
+            if (!hit && gs->d && s.positioned) {
+                cache_put(gs->d, key, gs->a, gs->sp, zero);   /* shared: s stays ours while other threads evict it */
             }
             /* cluster map: every character points to the first glyph of its cluster */
             UINT32 cc = 0;

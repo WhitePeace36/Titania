@@ -149,6 +149,8 @@ struct FaceReadCache {
     std::unordered_map<UINT32, std::pair<const void *, UINT32>> tables;
     std::unordered_map<UINT32, UINT16> cmap;
     std::unordered_map<UINT16, DWRITE_GLYPH_METRICS_> dmetrics;
+    std::unordered_map<UINT16, INT32> hadv;
+    std::unordered_map<UINT16, INT32> vadv;
     std::atomic<uint32_t> glyph_count{ UINT32_MAX };
     std::atomic<int8_t> is_symbol{ -1 };
     std::atomic<int8_t> is_monospaced{ -1 };
@@ -165,9 +167,11 @@ struct FaceReadCache {
     std::atomic<bool> have_metrics1{ false };
     DWRITE_FONT_METRICS1_ metrics1{};
     std::atomic<int32_t> ascii_cmap[128];
+    std::atomic<int64_t> fast_hadv[256];
     FaceReadCache()
     {
         for (auto &e : ascii_cmap) e.store(-1, std::memory_order_relaxed);
+        for (auto &e : fast_hadv) e.store(INT64_MIN, std::memory_order_relaxed);
     }
 };
 tt::FastRwLock face_rcache_lock;
@@ -2193,20 +2197,83 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI __attribute__((noinline)) get_design_glyph_advances_chunked(UINT32 n, const UINT16 *glyphs, INT32 *advances, BOOL sideways)
     {
         if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
-        DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
+        DWRITE_FONT_METRICS_ fm{};
+        bool have_fm = false;
         UINT16 gin[CHUNK];
         INT32 aout[CHUNK];
+        bool hit[CHUNK];
         for (UINT32 off = 0, k = 0; off < n; off += k) {
             k = std::min(CHUNK, n - off);
             dwrite_guest_read(gin, glyphs + off, (size_t)k * sizeof(UINT16));
-            {
-                tt::ScopedLock l(data->lock);
+            bool any_miss = false;
+            bool need_map_rd = false;
+            if (rcache && !sideways) {
                 for (UINT32 i = 0; i < k; i++) {
-                    FT_Fixed a = 0;
-                    /* sideways glyphs advance by their height, as GetDesignGlyphMetrics reports it */
-                    if (sideways && !FT_HAS_VERTICAL(data->face)) aout[i] = gin[i] < data->face->num_glyphs ? fm.ascent + fm.descent : 0;
-                    else aout[i] = FT_Get_Advance(data->face, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM |
-                                                  (sideways ? FT_LOAD_VERTICAL_LAYOUT : 0), &a) ? 0 : (INT32)a;
+                    if (gin[i] < 256u) {
+                        int64_t v = rcache->fast_hadv[gin[i]].load(std::memory_order_acquire);
+                        if (v != INT64_MIN) { aout[i] = (INT32)v; hit[i] = true; continue; }
+                        hit[i] = false;
+                        any_miss = true;
+                    } else {
+                        hit[i] = false;
+                        need_map_rd = true;
+                    }
+                }
+                if (need_map_rd) {
+                    tt::ScopedRdLock rl(rcache->rw);
+                    for (UINT32 i = 0; i < k; i++) {
+                        if (hit[i] || gin[i] < 256u) continue;
+                        auto it = rcache->hadv.find(gin[i]);
+                        if (it != rcache->hadv.end()) { aout[i] = it->second; hit[i] = true; }
+                        else any_miss = true;
+                    }
+                }
+            } else if (rcache && sideways) {
+                tt::ScopedRdLock rl(rcache->rw);
+                for (UINT32 i = 0; i < k; i++) {
+                    auto it = rcache->vadv.find(gin[i]);
+                    if (it != rcache->vadv.end()) { aout[i] = it->second; hit[i] = true; }
+                    else { hit[i] = false; any_miss = true; }
+                }
+            } else {
+                memset(hit, 0, k);
+                any_miss = true;
+            }
+            if (any_miss) {
+                if (sideways && !have_fm) { GetMetrics(&fm); have_fm = true; }
+                {
+                    tt::ScopedLock l(data->lock);
+                    for (UINT32 i = 0; i < k; i++) {
+                        if (hit[i]) continue;
+                        FT_Fixed a = 0;
+                        /* sideways glyphs advance by their height, as GetDesignGlyphMetrics reports it */
+                        if (sideways && !FT_HAS_VERTICAL(data->face)) aout[i] = gin[i] < data->face->num_glyphs ? fm.ascent + fm.descent : 0;
+                        else aout[i] = FT_Get_Advance(data->face, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM |
+                                                      (sideways ? FT_LOAD_VERTICAL_LAYOUT : 0), &a) ? 0 : (INT32)a;
+                    }
+                }
+                if (rcache) {
+                    bool need_map_wr = false;
+                    if (!sideways) {
+                        for (UINT32 i = 0; i < k; i++) {
+                            if (hit[i]) continue;
+                            if (gin[i] < 256u) rcache->fast_hadv[gin[i]].store((int64_t)aout[i], std::memory_order_release);
+                            else need_map_wr = true;
+                        }
+                    } else {
+                        need_map_wr = true;
+                    }
+                    if (need_map_wr) {
+                        tt::ScopedWrLock wl(rcache->rw);
+                        auto &mp = sideways ? rcache->vadv : rcache->hadv;
+                        for (UINT32 i = 0; i < k; i++) {
+                            if (hit[i] || (!sideways && gin[i] < 256u)) continue;
+                            if (mp.find(gin[i]) == mp.end()) {
+                                if (!tt::try_hash_insert_probe(mp)) break;
+                                mp.emplace(gin[i], aout[i]);
+                            }
+                        }
+                    }
                 }
             }
             dwrite_guest_write(advances + off, aout, (size_t)k * sizeof(INT32));

@@ -517,6 +517,7 @@ struct IDStorageCustomDecompressionQueue1 : IDStorageCustomDecompressionQueue {
 struct GlobalState {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     DSTORAGE_CONFIGURATION1 cfg = {};
+    INT32 decomp_threads = 0;
     UINT32 debug_flags = 0;
     UINT32 staging_size = 32u * 1024u * 1024u;
     uint32_t active_files = 0;
@@ -528,10 +529,9 @@ static GlobalState &gstate() { return g_state; }
 
 static inline uint32_t cpu_decomp_threads()
 {
-    tt::ScopedLock l(gstate().lock);
-    INT32 n = gstate().cfg.NumBuiltInCpuDecompressionThreads;
-    if (n > 0) return (uint32_t)(n > 4 ? 4 : n);
-    return 4u;
+    INT32 n = __atomic_load_n(&gstate().decomp_threads, __ATOMIC_ACQUIRE);
+    if (n > 0) return (uint32_t)n;
+    return tt_gdeflate::DecompPool::hw_threads();
 }
 
 /* Fallible RAII byte buffer (never aborts on OOM under -fno-exceptions) */
@@ -1034,43 +1034,70 @@ public:
 /* ---- IDStorageCustomDecompressionQueue / 1 ---- */
 
 class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
+    static constexpr size_t kMaxPooledJobs = 256u;
+
     struct Job {
+        DsCustomDecompQueue *owner = nullptr;
         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST req = {};
         DsBuf owned_src;
         DsBuf owned_dst;
-        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-        pthread_cond_t cv;
         bool dequeued = false;
         bool done = false;
         HRESULT hr = E_DS_PENDING;
         uint32_t refs = 2; /* 1 for queue waiter, 1 for map while pending/in-flight */
 
-        Job()
-        {
-            pthread_condattr_t a;
-            pthread_condattr_init(&a);
-            pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-            pthread_cond_init(&cv, &a);
-            pthread_condattr_destroy(&a);
-        }
-        ~Job()
-        {
-            pthread_cond_destroy(&cv);
-            pthread_mutex_destroy(&mu);
-        }
         void release()
         {
-            if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0) delete this;
+            if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+                DsCustomDecompQueue *q = owner;
+                if (q) q->recycle_job(this);
+                else delete this;
+            }
         }
     };
 
     tt::IUnknown *owner_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wait_cv_;
     HANDLE ev_handle_ = nullptr;
     tt_object *ev_obj_ = nullptr;
     uint64_t next_id_ = 0;
     std::deque<Job *> pending_;
     std::unordered_map<uint64_t, Job *> inflight_;
+    std::vector<Job *> job_pool_;
+    bool destroying_ = false;
+
+    Job *acquire_job_locked()
+    {
+        Job *j = nullptr;
+        if (!job_pool_.empty()) {
+            j = job_pool_.back();
+            job_pool_.pop_back();
+            j->req = {};
+            j->dequeued = false;
+            j->done = false;
+            j->hr = E_DS_PENDING;
+            j->refs = 2;
+        } else {
+            j = new (std::nothrow) Job();
+            if (j) j->owner = this;
+        }
+        return j;
+    }
+
+    void recycle_job(Job *j)
+    {
+        j->owned_src.reset();
+        j->owned_dst.reset();
+        tt::ScopedLock l(lock_);
+        if (!destroying_ && job_pool_.size() < kMaxPooledJobs &&
+            tt::try_vec_grow(job_pool_, job_pool_.size() + 1u)) {
+            job_pool_.push_back(j);
+            return;
+        }
+        l.unlock();
+        delete j;
+    }
 
     void ensure_event_locked()
     {
@@ -1083,7 +1110,40 @@ class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
     }
 
 public:
-    explicit DsCustomDecompQueue(tt::IUnknown *owner) : owner_(owner) {}
+    struct BatchItem {
+        UINT8 fmt = 0;
+        DsBuf owned_src;
+        const void *src_ptr = nullptr;
+        uint64_t src_sz = 0;
+        DsBuf owned_dst;
+        bool has_owned_dst = false;
+        void *dst_ptr = nullptr;
+        uint64_t dst_sz = 0;
+        HRESULT hr = E_DS_PENDING;
+    };
+
+    explicit DsCustomDecompQueue(tt::IUnknown *owner) : owner_(owner)
+    {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&wait_cv_, &a);
+        pthread_condattr_destroy(&a);
+    }
+
+    ~DsCustomDecompQueue()
+    {
+        {
+            tt::ScopedLock l(lock_);
+            destroying_ = true;
+            for (Job *j : job_pool_) delete j;
+            job_pool_.clear();
+        }
+        if (ev_handle_) { tt_handle_close_if(ev_handle_, ev_obj_); ev_handle_ = nullptr; }
+        if (ev_obj_) { tt_object_release(ev_obj_); ev_obj_ = nullptr; }
+        pthread_cond_destroy(&wait_cv_);
+        pthread_mutex_destroy(&lock_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
     ULONG   WINAPI AddRef() override { return owner_->AddRef(); }
@@ -1122,140 +1182,221 @@ public:
         if (!tt_probe_read_array(results, numResults, sizeof(*results))) return E_POINTER;
 
         DSTORAGE_CUSTOM_DECOMPRESSION_RESULT chunk[64];
+        const int pause_ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED);
         for (UINT32 off = 0; off < numResults; ) {
             UINT32 take = std::min<UINT32>(numResults - off, (UINT32)(sizeof(chunk) / sizeof(chunk[0])));
             if (!tt_probe_peek_copy(chunk, results + off, (size_t)take * sizeof(*results))) return E_POINTER;
             off += take;
-            bool any_inflight = false;
-            {
-                tt::ScopedLock l(lock_);
-                any_inflight = !inflight_.empty();
-            }
-            if (!any_inflight) continue;
-            for (UINT32 i = 0; i < take; ++i) {
-                const auto &res = chunk[i];
-                Job *j = nullptr;
+            if (pause_ms == 0) {
+                Job *done_jobs[64];
+                UINT32 ndone = 0;
                 {
                     tt::ScopedLock l(lock_);
-                    auto it = inflight_.find(res.Id);
-                    if (it != inflight_.end()) {
-                        j = it->second;
-                        inflight_.erase(it);
-                        /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
-                         * finds the request (bug: Close waited for ever) */
-                        tt::ScopedLock jl(j->mu);
-                        j->hr = res.Result;
-                        j->done = true;
-                        pthread_cond_signal(&j->cv);
+                    if (inflight_.empty()) continue;
+                    for (UINT32 i = 0; i < take; ++i) {
+                        auto it = inflight_.find(chunk[i].Id);
+                        if (it != inflight_.end()) {
+                            Job *j = it->second;
+                            inflight_.erase(it);
+                            j->hr = chunk[i].Result;
+                            j->done = true;
+                            done_jobs[ndone++] = j;
+                        }
                     }
+                    if (ndone > 0) pthread_cond_broadcast(&wait_cv_);
                 }
-                if (int ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED)) usleep((useconds_t)ms * 1000u);
-                if (j) j->release();
+                for (UINT32 i = 0; i < ndone; ++i) done_jobs[i]->release();
+            } else {
+                bool any_inflight = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    any_inflight = !inflight_.empty();
+                }
+                if (!any_inflight) continue;
+                for (UINT32 i = 0; i < take; ++i) {
+                    const auto &res = chunk[i];
+                    Job *j = nullptr;
+                    {
+                        tt::ScopedLock l(lock_);
+                        auto it = inflight_.find(res.Id);
+                        if (it != inflight_.end()) {
+                            j = it->second;
+                            inflight_.erase(it);
+                            /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
+                             * finds the request (bug: Close waited for ever) */
+                            j->hr = res.Result;
+                            j->done = true;
+                            pthread_cond_broadcast(&wait_cv_);
+                        }
+                    }
+                    usleep((useconds_t)pause_ms * 1000u);
+                    if (j) j->release();
+                }
             }
         }
         return S_OK;
     }
 
-    /* a queue closes: its thread in submit_and_wait looks at its abort_flag, which is set already */
+    /* a queue closes: its thread in submit_batch_and_wait looks at its abort_flag, which is set already */
     void wake_waiters()
     {
         tt::ScopedLock l(lock_);
-        for (auto &e : inflight_) {
-            tt::ScopedLock jl(e.second->mu);
-            pthread_cond_signal(&e.second->cv);
+        pthread_cond_broadcast(&wait_cv_);
+    }
+
+    /* Submit a batch of custom decompression requests under one lock + one event signal,
+     * allowing multi-threaded guest decompression pools to dequeue >1 request concurrently. */
+    void submit_batch_and_wait(BatchItem *items, size_t count, const bool *abort_flag)
+    {
+        if (count == 0) return;
+        Job *sbo_jobs[128];
+        std::unique_ptr<Job *[]> heap_jobs;
+        Job **jobs = sbo_jobs;
+        if (count > 128u) {
+            heap_jobs.reset(new (std::nothrow) Job *[count]());
+            if (!heap_jobs) {
+                for (size_t i = 0; i < count; i++) items[i].hr = E_OUTOFMEMORY;
+                return;
+            }
+            jobs = heap_jobs.get();
+        }
+        size_t enqueued = 0;
+        {
+            tt::ScopedLock l(lock_);
+            ensure_event_locked();
+            for (size_t i = 0; i < count; i++) {
+                size_t map_need = 0, deq_need = 0, total_need = 0;
+                if (!tt::hash_insert_probe_bytes(inflight_, &map_need) ||
+                    !tt::deque_push_probe_bytes(pending_, 1u, &deq_need) ||
+                    !tt::checked_add(map_need, deq_need, &total_need) ||
+                    !tt::try_alloc_probe(total_need)) {
+                    items[i].hr = E_OUTOFMEMORY;
+                    jobs[i] = nullptr;
+                    continue;
+                }
+                Job *j = acquire_job_locked();
+                if (!j) {
+                    items[i].hr = E_OUTOFMEMORY;
+                    jobs[i] = nullptr;
+                    continue;
+                }
+                j->owned_src = std::move(items[i].owned_src);
+                if (items[i].has_owned_dst) j->owned_dst = std::move(items[i].owned_dst);
+                if (++next_id_ == 0) ++next_id_;
+                uint64_t id = next_id_;
+                j->req.Id = id;
+                j->req.CompressionFormat = items[i].fmt;
+                j->req.Flags = 0;
+                j->req.SrcSize = items[i].src_sz;
+                j->req.SrcBuffer = items[i].src_ptr;
+                j->req.DstSize = items[i].dst_sz;
+                j->req.DstBuffer = items[i].dst_ptr;
+                inflight_[id] = j;
+                pending_.push_back(j);
+                jobs[i] = j;
+                enqueued++;
+            }
+            if (enqueued > 0 && ev_obj_) tt_event_set(ev_obj_);
+
+            /* Wait under lock_ until all enqueued jobs complete or queue aborts */
+            size_t rem = enqueued;
+            while (rem > 0) {
+                if ((abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) ||
+                    tt_process_only_exiter() || tt_process_is_terminating()) {
+                    break;
+                }
+                tt_cond_wait_look(&wait_cv_, &lock_);   /* wake_waiters: the queue closes */
+                rem = 0;
+                for (size_t i = 0; i < count; i++) {
+                    if (jobs[i] && !jobs[i]->done) rem++;
+                }
+            }
+
+            /* Harvest completed results and reclaim any non-dequeued jobs on abort */
+            Job *erased_sbo[128];
+            std::vector<Job *> erased_heap;
+            size_t nerased = 0;
+            bool any_reclaimed = false;
+            for (size_t i = 0; i < count; i++) {
+                Job *j = jobs[i];
+                if (!j) continue;
+                if (j->done) {
+                    items[i].hr = j->hr;
+                    if (items[i].has_owned_dst) items[i].owned_dst = std::move(j->owned_dst);
+                } else {
+                    items[i].hr = hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
+                    if (!j->dequeued) {
+                        auto it = inflight_.find(j->req.Id);
+                        if (it != inflight_.end()) {
+                            Job *ej = it->second;
+                            inflight_.erase(it);
+                            if (nerased < 128u) erased_sbo[nerased++] = ej;
+                            else if (tt::try_vec_grow(erased_heap, erased_heap.size() + 1u)) erased_heap.push_back(ej);
+                        }
+                        any_reclaimed = true;
+                    }
+                }
+            }
+            if (any_reclaimed && !pending_.empty()) {
+                size_t w = 0;
+                for (size_t k = 0; k < pending_.size(); k++) {
+                    Job *pj = pending_[k];
+                    if (inflight_.find(pj->req.Id) != inflight_.end()) pending_[w++] = pj;
+                }
+                pending_.resize(w);
+                if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
+            }
+            l.unlock();
+            for (size_t k = 0; k < nerased; k++) erased_sbo[k]->release();
+            for (Job *ej : erased_heap) ej->release();
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (jobs[i]) jobs[i]->release();
         }
     }
 
-    /* Ownership of host-allocated src/dst scratch buffers transfers into the refcounted Job so
-     * aborting on DsQueue::Close() never frees buffers still exposed to a guest decompression thread. */
+    /* Single-item helper backed by submit_batch_and_wait */
     HRESULT submit_and_wait(UINT8 fmt, DsBuf &&src_owner, const void *src_ptr, uint64_t src_sz,
                             DsBuf *dst_inout, void *dst_ptr, uint64_t dst_sz, const bool *abort_flag)
     {
-        Job *j = new (std::nothrow) Job();
-        if (!j) return E_OUTOFMEMORY;
-        j->owned_src = std::move(src_owner);
-        if (dst_inout) j->owned_dst = std::move(*dst_inout);
-
-        uint64_t id = 0;
-        {
-            tt::ScopedLock l(lock_);
-            size_t map_need = 0, deq_need = 0, total_need = 0;
-            if (!tt::hash_insert_probe_bytes(inflight_, &map_need) ||
-                !tt::deque_push_probe_bytes(pending_, 1u, &deq_need) ||
-                !tt::checked_add(map_need, deq_need, &total_need) ||
-                !tt::try_alloc_probe(total_need)) {
-                l.unlock();
-                if (dst_inout) *dst_inout = std::move(j->owned_dst);
-                delete j;
-                return E_OUTOFMEMORY;
-            }
-            ensure_event_locked();
-            if (++next_id_ == 0) ++next_id_;
-            id = next_id_;
-            j->req.Id = id;
-            j->req.CompressionFormat = fmt;
-            j->req.Flags = 0;
-            j->req.SrcSize = src_sz;
-            j->req.SrcBuffer = src_ptr;
-            j->req.DstSize = dst_sz;
-            j->req.DstBuffer = dst_ptr;
-            inflight_[id] = j;
-            pending_.push_back(j);
-            if (ev_obj_) tt_event_set(ev_obj_);
+        BatchItem item;
+        item.fmt = fmt;
+        item.owned_src = std::move(src_owner);
+        item.src_ptr = src_ptr;
+        item.src_sz = src_sz;
+        if (dst_inout) {
+            item.owned_dst = std::move(*dst_inout);
+            item.has_owned_dst = true;
         }
-
-        HRESULT hr = E_DS_PENDING;
-        bool completed = false;
-        {
-            tt::ScopedLock jl(j->mu);
-            while (!j->done) {
-                if ((abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) ||
-                    tt_process_only_exiter() || tt_process_is_terminating()) {
-                    hr = hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
-                    break;
-                }
-                tt_cond_wait_look(&j->cv, &j->mu);   /* wake_waiters: the queue closes */
-            }
-            if (j->done) { hr = j->hr; completed = true; }
-        }
-
-        if (completed && dst_inout) {
-            *dst_inout = std::move(j->owned_dst);
-        } else if (!completed) {
-            /* Only reclaim from inflight_ if never dequeued by guest; otherwise SetRequestResults drops the ref */
-            Job *erased = nullptr;
-            {
-                tt::ScopedLock l(lock_);
-                if (!j->dequeued) {
-                    auto it = inflight_.find(id);
-                    if (it != inflight_.end()) {
-                        erased = it->second;
-                        inflight_.erase(it);
-                    }
-                    for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
-                        if (*pit == j) { pending_.erase(pit); break; }
-                    }
-                    if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
-                }
-            }
-            if (erased) erased->release();
-        }
-        j->release();
-        return hr;
+        item.dst_ptr = dst_ptr;
+        item.dst_sz = dst_sz;
+        submit_batch_and_wait(&item, 1u, abort_flag);
+        if (dst_inout && item.hr >= 0) *dst_inout = std::move(item.owned_dst);
+        return item.hr;
     }
 };
 
 /* ---- D3D12 Upload Engine (Worker-thread-only, off-lock under tt::AppCall) ---- */
 
 class DsD3D12Uploader {
+public:
+    static constexpr uint32_t kRingSlots = 2u;
+
+private:
+    struct RingSlot {
+        tt::IUnknown *ca = nullptr;
+        tt::IUnknown *staging = nullptr;
+        void *mapped = nullptr;
+        uint64_t cap = 0;
+        uint64_t fence_val = 0;
+    };
+
     tt::IUnknown *dev_ = nullptr;
     tt::IUnknown *cq_ = nullptr;
-    tt::IUnknown *ca_ = nullptr;
     tt::IUnknown *cl_ = nullptr;
     tt::IUnknown *fence_ = nullptr;
-    tt::IUnknown *staging_ = nullptr;
-    void *staging_mapped_ = nullptr;
-    uint64_t staging_cap_ = 0;
+    RingSlot slots_[kRingSlots];
+    uint32_t cur_slot_ = 0;
     uint64_t staging_used_ = 0;
     uint64_t fence_val_ = 0;
     uint64_t completed_val_ = 0;
@@ -1300,15 +1441,17 @@ class DsD3D12Uploader {
         if (hr < 0 || !tmp) return false;
         cq_ = tmp;
 
-        tmp = nullptr;
         GUID iid_ca = IID_ID3D12CommandAllocator;
-        { tt::AppCall app; hr = create_ca(dev_, list_type, &iid_ca, (void **)&tmp); }
-        if (hr < 0 || !tmp) { cleanup(); return false; }
-        ca_ = tmp;
+        for (uint32_t s = 0; s < kRingSlots; s++) {
+            tmp = nullptr;
+            { tt::AppCall app; hr = create_ca(dev_, list_type, &iid_ca, (void **)&tmp); }
+            if (hr < 0 || !tmp) { cleanup(); return false; }
+            slots_[s].ca = tmp;
+        }
 
         tmp = nullptr;
         GUID iid_cl = IID_ID3D12GraphicsCommandList;
-        { tt::AppCall app; hr = create_cl(dev_, 0, list_type, ca_, nullptr, &iid_cl, (void **)&tmp); }
+        { tt::AppCall app; hr = create_cl(dev_, 0, list_type, slots_[0].ca, nullptr, &iid_cl, (void **)&tmp); }
         if (hr < 0 || !tmp) { cleanup(); return false; }
         cl_ = tmp;
 
@@ -1327,17 +1470,17 @@ class DsD3D12Uploader {
         return true;
     }
 
-    tt::IUnknown *ensure_staging(uint64_t bytes)
+    tt::IUnknown *ensure_staging(RingSlot &slot, uint64_t bytes)
     {
         if (bytes == 0) bytes = 256;
-        if (staging_ && staging_cap_ >= bytes) return staging_;
-        if (staging_) {
-            if (staging_mapped_) {
-                staging_mapped_ = nullptr;
-                unmap_staging(staging_);
+        if (slot.staging && slot.cap >= bytes) return slot.staging;
+        if (slot.staging) {
+            if (slot.mapped) {
+                slot.mapped = nullptr;
+                unmap_staging(slot.staging);
             }
-            tt::IUnknown *p = staging_;
-            staging_ = nullptr; staging_cap_ = 0; staging_used_ = 0;
+            tt::IUnknown *p = slot.staging;
+            slot.staging = nullptr; slot.cap = 0;
             safe_guest_release(p);
         }
         auto create_res = (HRESULT (WINAPI *)(tt::IUnknown *, const DS_D3D12_HEAP_PROPERTIES *, INT32,
@@ -1345,28 +1488,38 @@ class DsD3D12Uploader {
                                               const GUID *, void **))com_vslot(dev_, 27);
         if (!create_res) return nullptr;
 
-        uint64_t alloc_sz = bytes < (4ull << 20) ? (4ull << 20) : bytes;
+        /* Honor SetStagingBufferSize (split across ring slots so total staging matches configured budget). */
+        uint64_t cfg_sz = __atomic_load_n(&gstate().staging_size, __ATOMIC_ACQUIRE);
+        if (cfg_sz < 256ull) cfg_sz = 256ull;
+        uint64_t slot_budget = (cfg_sz >= (2ull << 20)) ? (cfg_sz / kRingSlots) : cfg_sz;
+        uint64_t alloc_sz = bytes > slot_budget ? bytes : slot_budget;
         DS_D3D12_HEAP_PROPERTIES hp = { 2 /* UPLOAD */, 0, 0, 1, 1 };
         DS_D3D12_RESOURCE_DESC rd = { 1 /* BUFFER */, 0, alloc_sz, 1, 1, 1, 0, { 1, 0 }, 1 /* ROW_MAJOR */, 0 };
         HRESULT hr;
         tt::IUnknown *tmp = nullptr;
         GUID iid_res = IID_ID3D12Resource;
         { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &iid_res, (void **)&tmp); }
-        if ((hr < 0 || !tmp) && bytes < (4ull << 20)) {
-            alloc_sz = bytes < (1ull << 20) ? (1ull << 20) : bytes;
+        if ((hr < 0 || !tmp) && alloc_sz > bytes) {
+            alloc_sz = (bytes < (1ull << 20) && alloc_sz > (1ull << 20)) ? (1ull << 20) : bytes;
             rd.Width = alloc_sz;
             tmp = nullptr;
             { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &iid_res, (void **)&tmp); }
+            if ((hr < 0 || !tmp) && alloc_sz > bytes) {
+                alloc_sz = bytes;
+                rd.Width = alloc_sz;
+                tmp = nullptr;
+                { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &iid_res, (void **)&tmp); }
+            }
         }
         if (hr < 0 || !tmp) return nullptr;
-        staging_ = tmp;
-        staging_cap_ = alloc_sz;
-        return staging_;
+        slot.staging = tmp;
+        slot.cap = alloc_sz;
+        return slot.staging;
     }
 
-    HRESULT wait_inflight()
+    HRESULT wait_value(uint64_t target)
     {
-        if (completed_val_ >= fence_val_) return S_OK;
+        if (target == 0 || completed_val_ >= target) return S_OK;
         if (!fence_ || !ev_ || !k32().WaitForSingleObject)
             return E_FAIL;
         auto f_done = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence_, 8);
@@ -1374,9 +1527,9 @@ class DsD3D12Uploader {
         if (!f_done || !f_ev) return E_FAIL;
         uint64_t cur = 0;
         { tt::AppCall app; cur = f_done(fence_); }
-        if (cur >= fence_val_) { completed_val_ = cur; return S_OK; }
+        if (cur >= target) { completed_val_ = cur; return S_OK; }
         HRESULT hr;
-        { tt::AppCall app; hr = f_ev(fence_, fence_val_, ev_); }
+        { tt::AppCall app; hr = f_ev(fence_, target, ev_); }
         if (hr < 0) return hr;
         struct timespec ts = {};
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1391,11 +1544,11 @@ class DsD3D12Uploader {
             if (wr != 0u /* WAIT_OBJECT_0 */)
                 return hr_from_win32(wr == 0x00000102u ? 1460u /* ERROR_TIMEOUT */ : 6u /* ERROR_INVALID_HANDLE */);
             { tt::AppCall app; cur = f_done(fence_); }
-            if (cur >= fence_val_) { completed_val_ = cur; return S_OK; }
+            if (cur >= target) { completed_val_ = cur; return S_OK; }
         }
     }
 
-    HRESULT submit_and_wait()
+    HRESULT submit_async_impl()
     {
         auto cl_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(cl_, 9);
         auto cq_exec  = (void (WINAPI *)(tt::IUnknown *, UINT32, tt::IUnknown **))com_vslot(cq_, 10);
@@ -1411,18 +1564,21 @@ class DsD3D12Uploader {
         uint64_t val = ++fence_val_;
         { tt::AppCall app; hr = cq_sig(cq_, fence_, val); }
         if (hr < 0) { fence_val_--; return hr; }
-        return wait_inflight();
+        slots_[cur_slot_].fence_val = val;
+        cur_slot_ = (cur_slot_ + 1u) % kRingSlots;
+        return S_OK;
     }
 
     bool reset_cmd()
     {
-        auto ca_reset = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(ca_, 8);
+        tt::IUnknown *ca = slots_[cur_slot_].ca;
+        auto ca_reset = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(ca, 8);
         auto cl_reset = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown *))com_vslot(cl_, 10);
         if (!ca_reset || !cl_reset) return false;
         HRESULT hr;
-        { tt::AppCall app; hr = ca_reset(ca_); }
+        { tt::AppCall app; hr = ca_reset(ca); }
         if (hr < 0) return false;
-        { tt::AppCall app; hr = cl_reset(cl_, ca_, nullptr); }
+        { tt::AppCall app; hr = cl_reset(cl_, ca, nullptr); }
         return hr >= 0;
     }
 
@@ -1453,7 +1609,8 @@ class DsD3D12Uploader {
     }
 
 public:
-    using FlushFn = void (*)(void *);
+    using SubmitFn = HRESULT (*)(void *);
+    using ReapSlotFn = HRESULT (*)(void *, uint32_t);
 
     void set_device(tt::IUnknown *dev)
     {
@@ -1461,14 +1618,52 @@ public:
         if (dev_) safe_guest_addref(dev_);
     }
 
+    bool has_queue() const { return cq_ != nullptr; }
     bool has_pending() const { return cmd_open_; }
+    bool has_inflight() const { return cmd_open_ || completed_val_ < fence_val_; }
+    uint32_t cur_slot() const { return cur_slot_; }
 
-    HRESULT flush()
+    /* Submit open command list on copy queue without blocking CPU; advances cur_slot_. */
+    HRESULT submit_async()
     {
         if (!cmd_open_) return S_OK;
         cmd_open_ = false;
         staging_used_ = 0;
-        return submit_and_wait();
+        return submit_async_impl();
+    }
+
+    /* Wait until the given ring slot's last submitted fence value has completed on GPU. */
+    HRESULT wait_slot(uint32_t slot_idx)
+    {
+        if (slot_idx >= kRingSlots) return S_OK;
+        HRESULT hr = wait_value(slots_[slot_idx].fence_val);
+        if (hr >= 0) slots_[slot_idx].fence_val = 0;
+        return hr;
+    }
+
+    /* Queue an ID3D12Fence signal directly on the copy queue (no CPU fence stall). */
+    HRESULT signal_fence_async(tt::IUnknown *fence, uint64_t val)
+    {
+        if (!cq_ || !fence) return E_NOTIMPL;
+        if (cmd_open_) {
+            HRESULT shr = submit_async();
+            if (shr < 0) return shr;
+        }
+        auto cq_sig = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(cq_, 14, false);
+        if (!cq_sig) return E_NOTIMPL;
+        HRESULT hr;
+        { tt::AppCall app; hr = cq_sig(cq_, fence, val); }
+        return hr;
+    }
+
+    /* Submit any open commands and wait for all in-flight ring slots. */
+    HRESULT flush()
+    {
+        HRESULT hr = S_OK;
+        if (cmd_open_) hr = submit_async();
+        HRESULT whr = wait_value(fence_val_);
+        for (uint32_t s = 0; s < kRingSlots; s++) slots_[s].fence_val = 0;
+        return hr < 0 ? hr : whr;
     }
 
     static void cleanup_unwind(void *p)
@@ -1479,22 +1674,30 @@ public:
     void cleanup()
     {
         tt::UnwindUndo cont(this, cleanup_unwind, /*at_end=*/false);
-        if (staging_) {
-            if (staging_mapped_) {
-                staging_mapped_ = nullptr;
-                unmap_staging(staging_);
+        for (uint32_t s = 0; s < kRingSlots; s++) {
+            if (slots_[s].staging) {
+                if (slots_[s].mapped) {
+                    slots_[s].mapped = nullptr;
+                    unmap_staging(slots_[s].staging);
+                }
+                tt::IUnknown *p = slots_[s].staging;
+                slots_[s].staging = nullptr; slots_[s].cap = 0; slots_[s].fence_val = 0;
+                safe_guest_release(p);
             }
-            tt::IUnknown *p = staging_;
-            staging_ = nullptr; staging_cap_ = 0; staging_used_ = 0;
-            safe_guest_release(p);
+            if (slots_[s].ca) {
+                tt::IUnknown *p = slots_[s].ca;
+                slots_[s].ca = nullptr;
+                safe_guest_release(p);
+            }
         }
         if (fence_)   { tt::IUnknown *p = fence_;   fence_   = nullptr; safe_guest_release(p); }
         if (cl_)      { tt::IUnknown *p = cl_;      cl_      = nullptr; safe_guest_release(p); }
-        if (ca_)      { tt::IUnknown *p = ca_;      ca_      = nullptr; safe_guest_release(p); }
         if (cq_)      { tt::IUnknown *p = cq_;      cq_      = nullptr; safe_guest_release(p); }
         if (ev_)      { HANDLE h = ev_; ev_ = nullptr; if (k32().CloseHandle) k32().CloseHandle(h); }
         if (dev_)     { tt::IUnknown *p = dev_;     dev_     = nullptr; safe_guest_release(p); }
         fp_scratch_.reset();
+        cur_slot_ = 0;
+        staging_used_ = 0;
         fence_val_ = 0;
         completed_val_ = 0;
         inited_ = false;
@@ -1512,50 +1715,54 @@ private:
     }
 
     HRESULT begin_copy_slot(uint64_t need_bytes, tt::IUnknown **out_stg, void **out_ptr, uint64_t *out_off,
-                            FlushFn flush_fn, void *flush_ctx)
+                            SubmitFn submit_fn, ReapSlotFn reap_fn, void *cb_ctx)
     {
         if (!ensure_init()) return E_FAIL;
         if (need_bytes > SIZE_MAX) return E_OUTOFMEMORY;
         if (cmd_open_) {
+            RingSlot &slot = slots_[cur_slot_];
             uint64_t off = (staging_used_ + 511ull) & ~511ull;
-            if (staging_ && staging_mapped_ && off <= staging_cap_ && need_bytes <= staging_cap_ - off &&
-                (need_bytes == 0 || tt_mem_writable(static_cast<uint8_t *>(staging_mapped_) + (size_t)off, (size_t)need_bytes))) {
-                *out_stg = staging_;
-                *out_ptr = static_cast<uint8_t *>(staging_mapped_) + (size_t)off;
+            if (slot.staging && slot.mapped && off <= slot.cap && need_bytes <= slot.cap - off &&
+                (need_bytes == 0 || tt_mem_writable(static_cast<uint8_t *>(slot.mapped) + (size_t)off, (size_t)need_bytes))) {
+                *out_stg = slot.staging;
+                *out_ptr = static_cast<uint8_t *>(slot.mapped) + (size_t)off;
                 *out_off = off;
                 return S_OK;
             }
-            if (flush_fn) flush_fn(flush_ctx);
-            else (void)flush();
+            /* Submit full ring slot asynchronously (no CPU stall) and switch to the next slot */
+            HRESULT shr = submit_fn ? submit_fn(cb_ctx) : submit_async();
+            if (shr < 0) return shr;
         }
-        HRESULT whr = wait_inflight();
+        /* Only wait if the next ring slot is still busy on the GPU */
+        HRESULT whr = reap_fn ? reap_fn(cb_ctx, cur_slot_) : wait_slot(cur_slot_);
         if (whr < 0) return whr;
-        tt::IUnknown *stg = ensure_staging(need_bytes);
+        RingSlot &slot = slots_[cur_slot_];
+        tt::IUnknown *stg = ensure_staging(slot, need_bytes);
         if (!stg) return E_OUTOFMEMORY;
-        if (!staging_mapped_) {
-            if (!map_staging(stg, &staging_mapped_, need_bytes)) return E_FAIL;
-        } else if (need_bytes > 0 && !tt_mem_writable(staging_mapped_, (size_t)need_bytes)) {
-            staging_mapped_ = nullptr;
+        if (!slot.mapped) {
+            if (!map_staging(stg, &slot.mapped, need_bytes)) return E_FAIL;
+        } else if (need_bytes > 0 && !tt_mem_writable(slot.mapped, (size_t)need_bytes)) {
+            slot.mapped = nullptr;
             unmap_staging(stg);
             return E_FAIL;
         }
         *out_stg = stg;
-        *out_ptr = staging_mapped_;
+        *out_ptr = slot.mapped;
         *out_off = 0;
         return S_OK;
     }
 
 public:
     HRESULT upload_buffer(tt::IUnknown *dst_res, uint64_t dst_off, const uint8_t *data, uint32_t size,
-                          FlushFn flush_fn, void *flush_ctx)
+                          SubmitFn submit_fn, ReapSlotFn reap_fn, void *cb_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
         uint64_t base_off = 0;
-        HRESULT bhr = begin_copy_slot(size, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        HRESULT bhr = begin_copy_slot(size, &stg, &mapped, &base_off, submit_fn, reap_fn, cb_ctx);
         if (bhr < 0) return bhr;
-        if (size && !tt_probe_poke_copy(mapped, data, size)) return E_DS_ACCESS_VIOLATION;
+        if (size) memcpy(mapped, data, size);
         auto copy_buf = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64, tt::IUnknown *, UINT64, UINT64))com_vslot(cl_, 15);
         if (!copy_buf) return E_FAIL;
         if (!ensure_cmd_open()) return E_FAIL;
@@ -1565,7 +1772,7 @@ public:
     }
 
     HRESULT upload_texture_region(tt::IUnknown *dst_res, UINT32 subres, const DS_D3D12_BOX &box,
-                                  const uint8_t *data, uint32_t size, FlushFn flush_fn, void *flush_ctx)
+                                  const uint8_t *data, uint32_t size, SubmitFn submit_fn, ReapSlotFn reap_fn, void *cb_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (box.right <= box.left || box.bottom <= box.top || box.back <= box.front) return E_INVALIDARG;
@@ -1595,15 +1802,25 @@ public:
         tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
         uint64_t base_off = 0;
-        HRESULT bhr = begin_copy_slot(total_bytes, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        HRESULT bhr = begin_copy_slot(total_bytes, &stg, &mapped, &base_off, submit_fn, reap_fn, cb_ctx);
         if (bhr < 0) return bhr;
 
+        /* mapped[0..total_bytes) was validated writable in begin_copy_slot; data is host-owned DsBuf. */
+        uint8_t *dst_base = static_cast<uint8_t *>(mapped);
         uint32_t depth = fp.Footprint.Depth ? fp.Footprint.Depth : 1u;
-        size_t src_off = 0;
+        uint64_t total_rows = (uint64_t)depth * num_rows;
         HRESULT copy_hr = S_OK;
-        for (uint32_t z = 0; z < depth && copy_hr == S_OK && src_off < size; z++) {
-            for (uint32_t y = 0; y < num_rows && src_off < size; y++) {
-                uint64_t row_idx = (uint64_t)z * num_rows + y;
+        if ((uint64_t)fp.Footprint.RowPitch == row_bytes && total_rows > 0) {
+            uint64_t span = 0;
+            if (!tt::checked_mul(total_rows, row_bytes, &span)) copy_hr = E_INVALIDARG;
+            else {
+                size_t copy_n = span < size ? (size_t)span : (size_t)size;
+                if (copy_n > total_bytes - fp.Offset) copy_hr = E_INVALIDARG;
+                else if (copy_n) memcpy(dst_base + (size_t)fp.Offset, data, copy_n);
+            }
+        } else {
+            size_t src_off = 0;
+            for (uint64_t row_idx = 0; row_idx < total_rows && src_off < size; row_idx++) {
                 uint64_t dst_off = 0;
                 if (!tt::checked_mul(row_idx, (uint64_t)fp.Footprint.RowPitch, &dst_off)) { copy_hr = E_INVALIDARG; break; }
                 size_t rem = size - src_off;
@@ -1611,10 +1828,7 @@ public:
                 uint64_t abs_off = 0;
                 if (!tt::checked_add(fp.Offset, dst_off, &abs_off) || abs_off > total_bytes ||
                     copy_n > total_bytes - abs_off) { copy_hr = E_INVALIDARG; break; }
-                if (copy_n && !tt_probe_poke_copy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n)) {
-                    copy_hr = E_DS_ACCESS_VIOLATION;
-                    break;
-                }
+                if (copy_n) memcpy(dst_base + (size_t)abs_off, data + src_off, copy_n);
                 if (!tt::checked_add(src_off, (size_t)row_bytes, &src_off)) src_off = size;
             }
         }
@@ -1635,7 +1849,7 @@ public:
     }
 
     HRESULT upload_multiple_subresources(tt::IUnknown *dst_res, UINT32 first_sub, const uint8_t *data, uint32_t size,
-                                         FlushFn flush_fn, void *flush_ctx)
+                                         SubmitFn submit_fn, ReapSlotFn reap_fn, void *cb_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
@@ -1675,17 +1889,26 @@ public:
         tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
         uint64_t base_off = 0;
-        HRESULT bhr = begin_copy_slot(total_bytes, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        HRESULT bhr = begin_copy_slot(total_bytes, &stg, &mapped, &base_off, submit_fn, reap_fn, cb_ctx);
         if (bhr < 0) { fp_scratch_.trim(1ull << 20); return bhr; }
 
+        uint8_t *dst_base = static_cast<uint8_t *>(mapped);
         size_t src_off = 0;
         HRESULT copy_hr = S_OK;
         for (uint32_t i = 0; i < count && copy_hr == S_OK && src_off < size; i++) {
-            if (rbytes[i] > SIZE_MAX) { copy_hr = E_INVALIDARG; break; }
+            if (rbytes[i] > SIZE_MAX || fps[i].Offset > total_bytes) { copy_hr = E_INVALIDARG; break; }
             uint32_t depth = fps[i].Footprint.Depth ? fps[i].Footprint.Depth : 1u;
-            for (uint32_t z = 0; z < depth && copy_hr == S_OK && src_off < size; z++) {
-                for (uint32_t y = 0; y < rows[i] && src_off < size; y++) {
-                    uint64_t row_idx = (uint64_t)z * rows[i] + y;
+            uint64_t sub_rows = (uint64_t)depth * rows[i];
+            if ((uint64_t)fps[i].Footprint.RowPitch == rbytes[i] && sub_rows > 0) {
+                uint64_t span = 0;
+                if (!tt::checked_mul(sub_rows, rbytes[i], &span)) { copy_hr = E_INVALIDARG; break; }
+                size_t rem = size - src_off;
+                size_t copy_n = span < rem ? (size_t)span : rem;
+                if (copy_n > total_bytes - fps[i].Offset) { copy_hr = E_INVALIDARG; break; }
+                if (copy_n) memcpy(dst_base + (size_t)fps[i].Offset, data + src_off, copy_n);
+                if (span > rem || !tt::checked_add(src_off, (size_t)span, &src_off)) src_off = size;
+            } else {
+                for (uint64_t row_idx = 0; row_idx < sub_rows && src_off < size; row_idx++) {
                     uint64_t dst_off = 0;
                     if (!tt::checked_mul(row_idx, (uint64_t)fps[i].Footprint.RowPitch, &dst_off)) { copy_hr = E_INVALIDARG; break; }
                     size_t rem = size - src_off;
@@ -1693,10 +1916,7 @@ public:
                     uint64_t abs_off = 0;
                     if (!tt::checked_add(fps[i].Offset, dst_off, &abs_off) || abs_off > total_bytes ||
                         copy_n > total_bytes - abs_off) { copy_hr = E_INVALIDARG; break; }
-                    if (copy_n && !tt_probe_poke_copy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n)) {
-                        copy_hr = E_DS_ACCESS_VIOLATION;
-                        break;
-                    }
+                    if (copy_n) memcpy(dst_base + (size_t)abs_off, data + src_off, copy_n);
                     if (!tt::checked_add(src_off, (size_t)rbytes[i], &src_off)) src_off = size;
                 }
             }
@@ -1725,15 +1945,15 @@ public:
 
     HRESULT upload_tiles(tt::IUnknown *dst_res, const DS_D3D12_TILED_COORD &coord,
                          const DS_D3D12_TILE_REGION_SIZE &rsize, const uint8_t *data, uint32_t size,
-                         FlushFn flush_fn, void *flush_ctx)
+                         SubmitFn submit_fn, ReapSlotFn reap_fn, void *cb_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
         uint64_t base_off = 0;
-        HRESULT bhr = begin_copy_slot(size, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        HRESULT bhr = begin_copy_slot(size, &stg, &mapped, &base_off, submit_fn, reap_fn, cb_ctx);
         if (bhr < 0) return bhr;
-        if (size && !tt_probe_poke_copy(mapped, data, size)) return E_DS_ACCESS_VIOLATION;
+        if (size) memcpy(mapped, data, size);
 
         auto copy_tiles = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, const DS_D3D12_TILED_COORD *,
                                            const DS_D3D12_TILE_REGION_SIZE *, tt::IUnknown *, UINT64, INT32))com_vslot(cl_, 18);
@@ -1892,7 +2112,8 @@ class DsQueue final : public IDStorageQueue2 {
     }
 
     HRESULT deliver_payload(const Cmd &c, const uint8_t *data, uint32_t size,
-                            DsD3D12Uploader::FlushFn flush_fn, void *flush_ctx, bool *deferred_gpu)
+                            DsD3D12Uploader::SubmitFn submit_fn, DsD3D12Uploader::ReapSlotFn reap_fn,
+                            void *cb_ctx, bool *deferred_gpu)
     {
         UINT8 dst_type = (UINT8)((c.req.Options.Types >> 1) & 0x7Fu);
         if (dst_type == DS_DST_MEMORY) {
@@ -1904,16 +2125,16 @@ class DsQueue final : public IDStorageQueue2 {
         }
         HRESULT hr = E_DS_INVALID_DESTINATION_TYPE;
         if (dst_type == DS_DST_BUFFER) {
-            hr = uploader_.upload_buffer(c.d3d_res, c.req.Destination.Buffer.Offset, data, size, flush_fn, flush_ctx);
+            hr = uploader_.upload_buffer(c.d3d_res, c.req.Destination.Buffer.Offset, data, size, submit_fn, reap_fn, cb_ctx);
         } else if (dst_type == DS_DST_TEXTURE_REGION) {
             hr = uploader_.upload_texture_region(c.d3d_res, c.req.Destination.Texture.SubresourceIndex,
-                                                 c.req.Destination.Texture.Region, data, size, flush_fn, flush_ctx);
+                                                 c.req.Destination.Texture.Region, data, size, submit_fn, reap_fn, cb_ctx);
         } else if (dst_type == DS_DST_MULTIPLE_SUBRESOURCES) {
             hr = uploader_.upload_multiple_subresources(c.d3d_res, c.req.Destination.MultipleSubresources.FirstSubresource,
-                                                        data, size, flush_fn, flush_ctx);
+                                                        data, size, submit_fn, reap_fn, cb_ctx);
         } else if (dst_type == DS_DST_TILES) {
             hr = uploader_.upload_tiles(c.d3d_res, c.req.Destination.Tiles.TiledRegionStartCoordinate,
-                                        c.req.Destination.Tiles.TileRegionSize, data, size, flush_fn, flush_ctx);
+                                        c.req.Destination.Tiles.TileRegionSize, data, size, submit_fn, reap_fn, cb_ctx);
         }
         if (hr >= 0 && deferred_gpu) *deferred_gpu = true;
         return hr;
@@ -1921,7 +2142,8 @@ class DsQueue final : public IDStorageQueue2 {
 
     HRESULT execute_single_request(Cmd &c, DsBuf *pre_buf, bool direct_mem_done, uint32_t pre_read_len, HRESULT pre_hr,
                                    DsBuf &src_scratch, DsBuf &decomp_scratch,
-                                   DsD3D12Uploader::FlushFn flush_fn, void *flush_ctx, bool *deferred_gpu)
+                                   DsD3D12Uploader::SubmitFn submit_fn, DsD3D12Uploader::ReapSlotFn reap_fn,
+                                   void *cb_ctx, bool *deferred_gpu)
     {
         if (deferred_gpu) *deferred_gpu = false;
         if (c.cancelled) return hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
@@ -1969,7 +2191,7 @@ class DsQueue final : public IDStorageQueue2 {
 
         if (fmt == DS_COMP_NONE) {
             if (src_sz != usize) return E_DS_INVALID_DESTINATION_SIZE;
-            return deliver_payload(c, src_ptr, usize, flush_fn, flush_ctx, deferred_gpu);
+            return deliver_payload(c, src_ptr, usize, submit_fn, reap_fn, cb_ctx, deferred_gpu);
         }
 
         if (fmt == DS_COMP_GDEFLATE) {
@@ -1982,7 +2204,7 @@ class DsQueue final : public IDStorageQueue2 {
             size_t got = 0;
             if (!tt_gdeflate::decompress(src_ptr, src_sz, decomp_scratch.ptr, usize, &got, cpu_decomp_threads()) || got != usize)
                 return E_DS_DECOMPRESSION_ERROR;
-            return deliver_payload(c, decomp_scratch.ptr, usize, flush_fn, flush_ctx, deferred_gpu);
+            return deliver_payload(c, decomp_scratch.ptr, usize, submit_fn, reap_fn, cb_ctx, deferred_gpu);
         }
 
         if (is_custom) {
@@ -1998,7 +2220,7 @@ class DsQueue final : public IDStorageQueue2 {
             HRESULT chr = custom_q_->submit_and_wait(fmt, std::move(src_owner), src_ptr, src_sz,
                                                      &decomp, dst_p, usize, &abort_flag_);
             if (chr < 0) return chr;
-            return deliver_payload(c, decomp.ptr, usize, flush_fn, flush_ctx, deferred_gpu);
+            return deliver_payload(c, decomp.ptr, usize, submit_fn, reap_fn, cb_ctx, deferred_gpu);
         }
 
         return E_INVALIDARG;
@@ -2012,8 +2234,9 @@ class DsQueue final : public IDStorageQueue2 {
         std::vector<DsBuf> bufs;
         DsBuf src_scratch;
         DsBuf decomp_scratch;
-        size_t gpu_pending[128] = {};
-        size_t gpu_pending_n = 0;
+        std::vector<size_t> slot_pending[DsD3D12Uploader::kRingSlots];
+        std::vector<DsCustomDecompQueue::BatchItem> custom_batch;
+        std::vector<size_t> custom_work_idx;
         std::vector<uint8_t> direct_mem;
         std::vector<uint8_t> acquired_fd;
         std::vector<HRESULT> prep_hr;
@@ -2023,6 +2246,13 @@ class DsQueue final : public IDStorageQueue2 {
         size_t reqs_accounted = 0;
         size_t batch_start = 0;
         size_t batch_n = 0;
+
+        bool any_gpu_pending() const
+        {
+            for (uint32_t s = 0; s < DsD3D12Uploader::kRingSlots; s++)
+                if (!slot_pending[s].empty()) return true;
+            return false;
+        }
     };
 
     struct GpuFlushCtx {
@@ -2031,28 +2261,64 @@ class DsQueue final : public IDStorageQueue2 {
         HRESULT *batch_first_err;
     };
 
-    void flush_gpu_batch(WorkerState *ws, HRESULT &batch_first_err)
+    void release_slot_pending(WorkerState *ws, uint32_t slot_idx, HRESULT err_hr, HRESULT &batch_first_err)
     {
-        if (!uploader_.has_pending() && ws->gpu_pending_n == 0) return;
-        HRESULT fhr = uploader_.flush();
-        if (fhr < 0) {
-            if (batch_first_err == S_OK) batch_first_err = fhr;
-            for (size_t idx = 0; idx < ws->gpu_pending_n; idx++) {
-                size_t gi = ws->gpu_pending[idx];
+        auto &vec = ws->slot_pending[slot_idx];
+        if (err_hr < 0) {
+            if (batch_first_err == S_OK) batch_first_err = err_hr;
+            for (size_t gi : vec) {
                 if (gi < ws->work.size() && !ws->work[gi].cancelled)
-                    record_error(fhr, ws->work[gi]);
+                    record_error(err_hr, ws->work[gi]);
             }
         }
-        while (ws->gpu_pending_n > 0) {
-            size_t gi = ws->gpu_pending[--ws->gpu_pending_n];
+        while (!vec.empty()) {
+            size_t gi = vec.back();
+            vec.pop_back();
             if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
         }
     }
 
-    static void flush_gpu_batch_cb(void *ctx)
+    HRESULT submit_gpu_slot_async(WorkerState *ws, HRESULT &batch_first_err)
+    {
+        if (!uploader_.has_pending()) return S_OK;
+        uint32_t slot_idx = uploader_.cur_slot();
+        HRESULT shr = uploader_.submit_async();
+        if (shr < 0) release_slot_pending(ws, slot_idx, shr, batch_first_err);
+        return shr;
+    }
+
+    HRESULT reap_gpu_slot(WorkerState *ws, uint32_t slot_idx, HRESULT &batch_first_err)
+    {
+        HRESULT whr = uploader_.wait_slot(slot_idx);
+        release_slot_pending(ws, slot_idx, whr, batch_first_err);
+        return whr;
+    }
+
+    void flush_gpu_batch(WorkerState *ws, HRESULT &batch_first_err)
+    {
+        if (!uploader_.has_inflight() && !ws->any_gpu_pending()) return;
+        if (uploader_.has_pending()) (void)submit_gpu_slot_async(ws, batch_first_err);
+        for (uint32_t s = 0; s < DsD3D12Uploader::kRingSlots; s++) {
+            (void)reap_gpu_slot(ws, s, batch_first_err);
+        }
+    }
+
+    static HRESULT submit_gpu_slot_cb(void *ctx)
     {
         auto *fc = static_cast<GpuFlushCtx *>(ctx);
-        fc->q->flush_gpu_batch(fc->ws, *fc->batch_first_err);
+        return fc->q->submit_gpu_slot_async(fc->ws, *fc->batch_first_err);
+    }
+
+    static HRESULT reap_gpu_slot_cb(void *ctx, uint32_t slot_idx)
+    {
+        auto *fc = static_cast<GpuFlushCtx *>(ctx);
+        return fc->q->reap_gpu_slot(fc->ws, slot_idx, *fc->batch_first_err);
+    }
+
+    void track_deferred_gpu(WorkerState *ws, size_t wi)
+    {
+        auto &vec = ws->slot_pending[uploader_.cur_slot()];
+        if (tt::try_vec_grow(vec, vec.size() + 1u)) vec.push_back(wi);
     }
 
     void account_completed_reqs(WorkerState *ws, size_t up_to)
@@ -2133,9 +2399,12 @@ class DsQueue final : public IDStorageQueue2 {
         ws->ring.destroy();
         if (!tt_unwind_ending) {
             tt::UnwindUndo cont(ws, worker_state_unwind_seh, /*at_end=*/false);
-            while (ws->gpu_pending_n > 0) {
-                size_t gi = ws->gpu_pending[--ws->gpu_pending_n];
-                if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
+            for (uint32_t s = 0; s < DsD3D12Uploader::kRingSlots; s++) {
+                while (!ws->slot_pending[s].empty()) {
+                    size_t gi = ws->slot_pending[s].back();
+                    ws->slot_pending[s].pop_back();
+                    if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
+                }
             }
             while (ws->work_idx < ws->work.size()) {
                 release_cmd_refs(ws->work[ws->work_idx]);
@@ -2318,62 +2587,246 @@ class DsQueue final : public IDStorageQueue2 {
                         for (size_t m = 0; m < valid_jobs.size(); m++) jobs[valid_jobs[m]] = compact[m];
                     }
 
-                    for (size_t k = 0; k < n; k++) {
+                    for (size_t k = 0; k < n; ) {
+                        /* Batch consecutive eligible custom-decompression FILE requests so guest
+                         * decompression workers see queue depth > 1 in a single GetRequests call. */
+                        auto is_custom_ready = [&](size_t idx) -> bool {
+                            const Cmd &cc = work[i + idx];
+                            HRESULT rhr0 = prep_hr[idx] < 0 ? prep_hr[idx] : jobs[idx].hr;
+                            return !cc.cancelled && rhr0 >= 0 && custom_q_ != nullptr &&
+                                   cc.req.Options.CompressionFormat >= DS_COMP_CUSTOM_0;
+                        };
+                        if (is_custom_ready(k)) {
+                            size_t run_k = k + 1u;
+                            while (run_k < n && is_custom_ready(run_k)) run_k++;
+                            if (run_k - k > 1u) {
+                                ws->custom_batch.clear();
+                                ws->custom_work_idx.clear();
+                                bool batch_alloc_ok = tt::try_vec_grow(ws->custom_batch, run_k - k) &&
+                                                      tt::try_vec_grow(ws->custom_work_idx, run_k - k);
+                                if (batch_alloc_ok) {
+                                    for (size_t m = k; m < run_k; m++) {
+                                        Cmd &cm = work[i + m];
+                                        if (acquired_fd[m]) {
+                                            acquired_fd[m] = 0;
+                                            cm.file->release_fd();
+                                        }
+                                        UINT8 dst_type = (UINT8)((cm.req.Options.Types >> 1) & 0x7Fu);
+                                        uint32_t usize = cm.req.UncompressedSize;
+                                        DsCustomDecompQueue::BatchItem bi;
+                                        bi.fmt = cm.req.Options.CompressionFormat;
+                                        bi.owned_src = std::move(bufs[m]);
+                                        bi.src_ptr = bi.owned_src.ptr;
+                                        bi.src_sz = cm.req.Source.File.Size;
+                                        bi.dst_sz = usize;
+                                        if (dst_type == DS_DST_MEMORY) {
+                                            if (usize > 0 && !ds_probe_write(cm.req.Destination.Memory.Buffer, usize)) {
+                                                bi.hr = E_DS_ACCESS_VIOLATION;
+                                            } else {
+                                                bi.dst_ptr = cm.req.Destination.Memory.Buffer;
+                                            }
+                                        } else {
+                                            if (!bi.owned_dst.alloc(usize)) {
+                                                bi.hr = E_OUTOFMEMORY;
+                                            } else {
+                                                bi.has_owned_dst = true;
+                                                bi.dst_ptr = bi.owned_dst.ptr;
+                                            }
+                                        }
+                                        if (bi.hr == E_DS_PENDING) {
+                                            ws->custom_batch.push_back(std::move(bi));
+                                            ws->custom_work_idx.push_back(i + m);
+                                        } else {
+                                            flush_gpu_batch(ws, batch_first_err);
+                                            if (batch_first_err == S_OK) batch_first_err = bi.hr;
+                                            if (!cm.cancelled) record_error(bi.hr, cm);
+                                            release_cmd_refs(cm);
+                                        }
+                                    }
+                                    if (!ws->custom_batch.empty()) {
+                                        custom_q_->submit_batch_and_wait(ws->custom_batch.data(), ws->custom_batch.size(), &abort_flag_);
+                                        for (size_t bi_i = 0; bi_i < ws->custom_batch.size(); bi_i++) {
+                                            size_t wi = ws->custom_work_idx[bi_i];
+                                            ws->work_idx = wi;
+                                            Cmd &cm = work[wi];
+                                            auto &bi = ws->custom_batch[bi_i];
+                                            bool deferred_gpu = false;
+                                            HRESULT hr = bi.hr;
+                                            if (hr >= 0 && bi.has_owned_dst) {
+                                                if (ws->slot_pending[uploader_.cur_slot()].size() >= 128u)
+                                                    (void)submit_gpu_slot_async(ws, batch_first_err);
+                                                hr = deliver_payload(cm, bi.owned_dst.ptr, cm.req.UncompressedSize,
+                                                                     submit_gpu_slot_cb, reap_gpu_slot_cb, &flush_ctx, &deferred_gpu);
+                                            }
+                                            bi.owned_dst.reset();
+                                            if (hr < 0) {
+                                                flush_gpu_batch(ws, batch_first_err);
+                                                if (batch_first_err == S_OK) batch_first_err = hr;
+                                                if (!cm.cancelled) record_error(hr, cm);
+                                            }
+                                            if (deferred_gpu) track_deferred_gpu(ws, wi);
+                                            else release_cmd_refs(cm);
+                                            ws->work_idx = wi + 1u;
+                                        }
+                                        ws->custom_batch.clear();
+                                        ws->custom_work_idx.clear();
+                                    }
+                                    ws->work_idx = i + run_k;
+                                    k = run_k;
+                                    continue;
+                                }
+                            }
+                        }
+
                         ws->work_idx = i + k;
                         Cmd &c = work[i + k];
                         if (acquired_fd[k]) {
                             acquired_fd[k] = 0;
                             c.file->release_fd();
                         }
-                        if (ws->gpu_pending_n >= 128) flush_gpu_batch(ws, batch_first_err);
+                        if (ws->slot_pending[uploader_.cur_slot()].size() >= 128u)
+                            (void)submit_gpu_slot_async(ws, batch_first_err);
                         HRESULT rhr = prep_hr[k] < 0 ? prep_hr[k] : jobs[k].hr;
                         bool deferred_gpu = false;
                         HRESULT hr = execute_single_request(c, direct_mem[k] ? nullptr : &bufs[k],
                                                             direct_mem[k] != 0, c.req.Source.File.Size, rhr,
                                                             ws->src_scratch, ws->decomp_scratch,
-                                                            flush_gpu_batch_cb, &flush_ctx, &deferred_gpu);
+                                                            submit_gpu_slot_cb, reap_gpu_slot_cb, &flush_ctx, &deferred_gpu);
                         if (hr < 0) {
                             flush_gpu_batch(ws, batch_first_err);
                             if (batch_first_err == S_OK) batch_first_err = hr;
                             if (!c.cancelled) record_error(hr, c);
                         }
                         if (deferred_gpu) {
-                            ws->gpu_pending[ws->gpu_pending_n++] = i + k;
+                            track_deferred_gpu(ws, i + k);
                         } else {
                             release_cmd_refs(c);
                         }
                         ws->work_idx = i + k + 1;
+                        k++;
                     }
                     ws->batch_n = 0;
                     for (size_t k = 0; k < n; k++) bufs[k].trim(1ull << 20);
                     if (bufs.size() > 128) bufs.resize(128);
                     ws->src_scratch.trim(4ull << 20);
                     ws->decomp_scratch.trim(4ull << 20);
-                    if (ws->gpu_pending_n == 0) account_completed_reqs(ws, run_end);
+                    if (!ws->any_gpu_pending()) account_completed_reqs(ws, run_end);
                     i = run_end;
                     continue;
+                }
+
+                /* Batch consecutive MEMORY-source custom-decompression requests too (queue depth > 1). */
+                auto is_mem_custom = [&](size_t wi) -> bool {
+                    const Cmd &cc = work[wi];
+                    return desc_.SourceType == DS_SOURCE_MEMORY &&
+                           cc.type == DS_CMD_REQUEST && !cc.cancelled &&
+                           (cc.req.Options.Types & 1u) == DS_SOURCE_MEMORY &&
+                           custom_q_ != nullptr && cc.req.Options.CompressionFormat >= DS_COMP_CUSTOM_0;
+                };
+                if (is_mem_custom(i)) {
+                    size_t run_end = i + 1u;
+                    while (run_end < work.size() && (run_end - i) < 128u && is_mem_custom(run_end)) run_end++;
+                    if (run_end - i > 1u) {
+                        ws->custom_batch.clear();
+                        ws->custom_work_idx.clear();
+                        if (tt::try_vec_grow(ws->custom_batch, run_end - i) &&
+                            tt::try_vec_grow(ws->custom_work_idx, run_end - i)) {
+                            for (size_t wi = i; wi < run_end; wi++) {
+                                Cmd &cm = work[wi];
+                                UINT8 dst_type = (UINT8)((cm.req.Options.Types >> 1) & 0x7Fu);
+                                uint32_t usize = cm.req.UncompressedSize;
+                                uint32_t ssz = cm.req.Source.Memory.Size;
+                                DsCustomDecompQueue::BatchItem bi;
+                                bi.fmt = cm.req.Options.CompressionFormat;
+                                bi.src_sz = ssz;
+                                bi.dst_sz = usize;
+                                if ((dst_type == DS_DST_MEMORY && cm.req.Destination.Memory.Size != usize) ||
+                                    (dst_type == DS_DST_BUFFER && cm.req.Destination.Buffer.Size != usize)) {
+                                    bi.hr = E_DS_INVALID_DESTINATION_SIZE;
+                                } else if (ssz > 0) {
+                                    if (!ds_probe_read(cm.req.Source.Memory.Source, ssz)) bi.hr = E_DS_ACCESS_VIOLATION;
+                                    else if (!bi.owned_src.alloc(ssz)) bi.hr = E_OUTOFMEMORY;
+                                    else if (!tt_probe_peek_copy(bi.owned_src.ptr, cm.req.Source.Memory.Source, ssz))
+                                        bi.hr = E_DS_ACCESS_VIOLATION;
+                                    else bi.src_ptr = bi.owned_src.ptr;
+                                }
+                                if (bi.hr == E_DS_PENDING) {
+                                    if (dst_type == DS_DST_MEMORY) {
+                                        if (usize > 0 && !ds_probe_write(cm.req.Destination.Memory.Buffer, usize))
+                                            bi.hr = E_DS_ACCESS_VIOLATION;
+                                        else bi.dst_ptr = cm.req.Destination.Memory.Buffer;
+                                    } else {
+                                        if (!bi.owned_dst.alloc(usize)) bi.hr = E_OUTOFMEMORY;
+                                        else { bi.has_owned_dst = true; bi.dst_ptr = bi.owned_dst.ptr; }
+                                    }
+                                }
+                                if (bi.hr == E_DS_PENDING) {
+                                    ws->custom_batch.push_back(std::move(bi));
+                                    ws->custom_work_idx.push_back(wi);
+                                } else {
+                                    flush_gpu_batch(ws, batch_first_err);
+                                    if (batch_first_err == S_OK) batch_first_err = bi.hr;
+                                    if (!cm.cancelled) record_error(bi.hr, cm);
+                                    release_cmd_refs(cm);
+                                }
+                            }
+                            if (!ws->custom_batch.empty()) {
+                                custom_q_->submit_batch_and_wait(ws->custom_batch.data(), ws->custom_batch.size(), &abort_flag_);
+                                for (size_t bi_i = 0; bi_i < ws->custom_batch.size(); bi_i++) {
+                                    size_t wi = ws->custom_work_idx[bi_i];
+                                    ws->work_idx = wi;
+                                    Cmd &cm = work[wi];
+                                    auto &bi = ws->custom_batch[bi_i];
+                                    bool deferred_gpu = false;
+                                    HRESULT hr = bi.hr;
+                                    if (hr >= 0 && bi.has_owned_dst) {
+                                        if (ws->slot_pending[uploader_.cur_slot()].size() >= 128u)
+                                            (void)submit_gpu_slot_async(ws, batch_first_err);
+                                        hr = deliver_payload(cm, bi.owned_dst.ptr, cm.req.UncompressedSize,
+                                                             submit_gpu_slot_cb, reap_gpu_slot_cb, &flush_ctx, &deferred_gpu);
+                                    }
+                                    bi.owned_dst.reset();
+                                    if (hr < 0) {
+                                        flush_gpu_batch(ws, batch_first_err);
+                                        if (batch_first_err == S_OK) batch_first_err = hr;
+                                        if (!cm.cancelled) record_error(hr, cm);
+                                    }
+                                    if (deferred_gpu) track_deferred_gpu(ws, wi);
+                                    else release_cmd_refs(cm);
+                                    ws->work_idx = wi + 1u;
+                                }
+                                ws->custom_batch.clear();
+                                ws->custom_work_idx.clear();
+                            }
+                            ws->work_idx = run_end;
+                            if (!ws->any_gpu_pending()) account_completed_reqs(ws, run_end);
+                            i = run_end;
+                            continue;
+                        }
+                    }
                 }
 
                 ws->work_idx = i;
                 Cmd &c = work[i++];
                 if (c.type == DS_CMD_REQUEST) {
-                    if (ws->gpu_pending_n >= 128) flush_gpu_batch(ws, batch_first_err);
+                    if (ws->slot_pending[uploader_.cur_slot()].size() >= 128u)
+                        (void)submit_gpu_slot_async(ws, batch_first_err);
                     bool deferred_gpu = false;
                     HRESULT hr = execute_single_request(c, nullptr, false, 0, S_OK,
                                                         ws->src_scratch, ws->decomp_scratch,
-                                                        flush_gpu_batch_cb, &flush_ctx, &deferred_gpu);
+                                                        submit_gpu_slot_cb, reap_gpu_slot_cb, &flush_ctx, &deferred_gpu);
                     if (hr < 0) {
                         flush_gpu_batch(ws, batch_first_err);
                         if (batch_first_err == S_OK) batch_first_err = hr;
                         if (!c.cancelled) record_error(hr, c);
                     }
                     if (deferred_gpu) {
-                        ws->gpu_pending[ws->gpu_pending_n++] = i - 1;
+                        track_deferred_gpu(ws, i - 1);
                     } else {
                         release_cmd_refs(c);
                     }
                     ws->work_idx = i;
-                    if (ws->gpu_pending_n == 0) account_completed_reqs(ws, i);
+                    if (!ws->any_gpu_pending()) account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_STATUS) {
                     flush_gpu_batch(ws, batch_first_err);
                     if (c.status_arr) c.status_arr->complete(c.status_idx, batch_first_err);
@@ -2382,11 +2835,16 @@ class DsQueue final : public IDStorageQueue2 {
                     ws->work_idx = i;
                     account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_SIGNAL) {
-                    flush_gpu_batch(ws, batch_first_err);
                     HRESULT shr = S_OK;
-                    if (auto fn_sig = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64))com_vslot(c.fence, 10)) {
-                        tt::AppCall app;
-                        shr = fn_sig(c.fence, c.fence_val);
+                    if (uploader_.has_queue()) {
+                        if (uploader_.has_pending()) (void)submit_gpu_slot_async(ws, batch_first_err);
+                        shr = uploader_.signal_fence_async(c.fence, c.fence_val);
+                    } else {
+                        flush_gpu_batch(ws, batch_first_err);
+                        if (auto fn_sig = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64))com_vslot(c.fence, 10)) {
+                            tt::AppCall app;
+                            shr = fn_sig(c.fence, c.fence_val);
+                        }
                     }
                     if (shr < 0) {
                         if (batch_first_err == S_OK) batch_first_err = shr;
@@ -2394,7 +2852,7 @@ class DsQueue final : public IDStorageQueue2 {
                     }
                     release_cmd_refs(c);
                     ws->work_idx = i;
-                    account_completed_reqs(ws, i);
+                    if (!ws->any_gpu_pending()) account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_EVENT) {
                     flush_gpu_batch(ws, batch_first_err);
                     if (c.ev_obj) tt_event_set(c.ev_obj);
@@ -3152,7 +3610,7 @@ public:
         tt::ScopedLock l(gstate().lock);
         if (gstate().active_queues > 0) return E_DS_STAGING_BUFFER_LOCKED;
         if (size == 0) return E_DS_INVALID_STAGING_BUFFER_SZ;
-        gstate().staging_size = size;
+        __atomic_store_n(&gstate().staging_size, size, __ATOMIC_RELEASE);
         return S_OK;
     }
 };
@@ -3483,6 +3941,7 @@ static WINAPI HRESULT tt_DStorageSetConfiguration(const tt_ds::DSTORAGE_CONFIGUR
     if (tt_ds::gstate().active_queues > 0 || tt_ds::gstate().active_files > 0)
         return tt_ds::E_DS_STAGING_BUFFER_LOCKED;
     tt_ds::gstate().cfg = cfg1;
+    __atomic_store_n(&tt_ds::gstate().decomp_threads, cfg1.NumBuiltInCpuDecompressionThreads, __ATOMIC_RELEASE);
     return S_OK;
 }
 
@@ -3498,6 +3957,7 @@ static WINAPI HRESULT tt_DStorageSetConfiguration1(const tt_ds::DSTORAGE_CONFIGU
     if (tt_ds::gstate().active_queues > 0 || tt_ds::gstate().active_files > 0)
         return tt_ds::E_DS_STAGING_BUFFER_LOCKED;
     tt_ds::gstate().cfg = cfg1;
+    __atomic_store_n(&tt_ds::gstate().decomp_threads, cfg1.NumBuiltInCpuDecompressionThreads, __ATOMIC_RELEASE);
     return S_OK;
 }
 

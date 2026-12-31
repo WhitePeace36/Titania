@@ -26,6 +26,8 @@ using namespace gp;
 
 #define TT_NOSP __attribute__((no_stack_protector))
 
+extern bool tt_gdi_dib32_info(HANDLE h, uint8_t **top, int *pitch, int *w, int *h_out);
+
 namespace {
 WINAPI TT_NOSP bool gp_mem_readable(const void *p, size_t n)
 {
@@ -202,6 +204,9 @@ REAL centre_shift(const GpGraphics *g) { INT p = g->st.pixel_offset; return p ==
 struct Surf {
     BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; wic_buf tmp;
     HDC dib_dc = nullptr; HANDLE dib_old = nullptr;
+    HANDLE cur_bm = nullptr;
+    bool cur_bm_known = false;
+    bool direct_dib = false;
     ~Surf() {
         if (dib_dc) {
             const Gdi &f = gdi();
@@ -252,9 +257,10 @@ bool clip_rect(GpGraphics *g, INT &x0, INT &y0, INT &x1, INT &y1, ClipCursor *cc
 }
 const wic_pf *pf_pbgra() { return wic_pf_find(GUID_WICPixelFormat32bppPBGRA); }
 
-GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
+GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s, bool overwrite = false)
 {
     s.x0 = x0; s.y0 = y0; s.w = x1 - x0; s.h = y1 - y0;
+    s.cur_bm = nullptr; s.cur_bm_known = false; s.direct_dib = false;
     if (g->bmp) {
         GpBitmap *b = g->bmp;
         if (b->locked) return WrongState;
@@ -263,9 +269,21 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
         if (s.w > 0x1fffffff || !wic_alloc_size((UINT)s.w, (UINT)s.h, 4, &n) || !s.tmp.alloc(n)) return OutOfMemory;
         s.stride = s.w * 4;
         s.p = s.tmp.p;
+        if (overwrite) return Ok;
         return gp_bitmap_read(b, GpRect{ x0, y0, s.w, s.h }, pf_pbgra(), s.p, s.stride);
     }
     const Gdi &f = gdi();
+    HANDLE cur_bm = f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr;
+    s.cur_bm = cur_bm;
+    s.cur_bm_known = (f.GetCurrentObject != nullptr);
+    /* Fast direct rasterization into an unmodified 32bpp BI_RGB DIB section (zero BitBlt / zero GetObjectW). */
+    if (g->hdc_dib_top && cur_bm == g->hdc_dib && g->hdc_clip_valid &&
+        x0 >= 0 && y0 >= 0 && x1 <= g->hdc_dib_w && y1 <= g->hdc_dib_h) {
+        s.p = g->hdc_dib_top + (intptr_t)y0 * g->hdc_dib_stride + (size_t)x0 * 4;
+        s.stride = g->hdc_dib_stride;
+        s.direct_dib = true;
+        return Ok;
+    }
     if (!g->memdc || s.w > g->dibw || s.h > g->dibh) {
         INT w = std::max(s.w, g->dibw), h = std::max(s.h, g->dibh);
         BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
@@ -281,7 +299,7 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
     /* If the DIB section selected at GdipCreateFromHDC was later deselected, blit against it directly
      * and keep the scratch DC on Surf until surf_end instead of creating/destroying a second DC. */
     HDC src_dc = g->hdc;
-    if (g->hdc_dib && f.GetCurrentObject && f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) != g->hdc_dib) {
+    if (g->hdc_dib && s.cur_bm_known && cur_bm != g->hdc_dib) {
         DIBSECTION_ ds = {};
         if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
             HDC tdc = f.CreateCompatibleDC(nullptr);
@@ -292,17 +310,19 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
             }
         }
     }
-    bool has_xf = src_dc == g->hdc && !is_identity(g->dc_xform);
-    int saved = has_xf && f.SaveDC ? f.SaveDC(g->hdc) : 0;
-    if (saved) {
-        if (f.ModifyWorldTransform) f.ModifyWorldTransform(g->hdc, nullptr, 1 /* MWT_IDENTITY */);
-        if (f.SetGraphicsMode) f.SetGraphicsMode(g->hdc, 1 /* GM_COMPATIBLE */);
-        if (f.SetMapMode) f.SetMapMode(g->hdc, 1 /* MM_TEXT */);
-        if (f.SetViewportOrgEx) f.SetViewportOrgEx(g->hdc, 0, 0, nullptr);
-        if (f.SetWindowOrgEx) f.SetWindowOrgEx(g->hdc, 0, 0, nullptr);
+    if (!overwrite) {
+        bool has_xf = src_dc == g->hdc && !is_identity(g->dc_xform);
+        int saved = has_xf && f.SaveDC ? f.SaveDC(g->hdc) : 0;
+        if (saved) {
+            if (f.ModifyWorldTransform) f.ModifyWorldTransform(g->hdc, nullptr, 1 /* MWT_IDENTITY */);
+            if (f.SetGraphicsMode) f.SetGraphicsMode(g->hdc, 1 /* GM_COMPATIBLE */);
+            if (f.SetMapMode) f.SetMapMode(g->hdc, 1 /* MM_TEXT */);
+            if (f.SetViewportOrgEx) f.SetViewportOrgEx(g->hdc, 0, 0, nullptr);
+            if (f.SetWindowOrgEx) f.SetWindowOrgEx(g->hdc, 0, 0, nullptr);
+        }
+        f.BitBlt(g->memdc, 0, 0, s.w, s.h, src_dc, x0, y0, SRCCOPY);
+        if (saved && f.RestoreDC) f.RestoreDC(g->hdc, saved);
     }
-    f.BitBlt(g->memdc, 0, 0, s.w, s.h, src_dc, x0, y0, SRCCOPY);
-    if (saved && f.RestoreDC) f.RestoreDC(g->hdc, saved);
     s.p = g->dibbits; s.stride = g->dibw * 4;
     /* Preserve destination alpha: 32 bpp DIBs carry premultiplied ARGB (e.g. transparent layered windows via
      * UpdateLayeredWindow with AC_SRC_ALPHA); blend() computes RGB independent of dst alpha, and non-32 bpp DCs
@@ -311,6 +331,7 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
 }
 GpStatus surf_end(GpGraphics *g, Surf &s)
 {
+    if (s.direct_dib) return Ok;
     if (g->bmp) {
         if (g->bmp->fmt != PF_32bppPARGB) return gp_bitmap_write(g->bmp, GpRect{ s.x0, s.y0, s.w, s.h }, pf_pbgra(), s.p, s.stride);
         g->bmp->dirty();
@@ -320,9 +341,8 @@ GpStatus surf_end(GpGraphics *g, Surf &s)
     HDC dst_dc = s.dib_dc ? s.dib_dc : g->hdc;
     HDC tmp_dc = nullptr;
     HANDLE tmp_old = nullptr;
-    HANDLE cur_bm = nullptr;
+    HANDLE cur_bm = s.cur_bm_known ? s.cur_bm : (f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr);
     if (!s.dib_dc) {
-        cur_bm = f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr;
         if (g->hdc_dib && cur_bm != g->hdc_dib) {
             DIBSECTION_ ds = {};
             if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
@@ -337,10 +357,14 @@ GpStatus surf_end(GpGraphics *g, Surf &s)
     }
     /* A 1 bpp monochrome DDB matches against memdc's 0x00ffffff bk_color (alpha 0); clear alpha and threshold */
     if (dst_dc == g->hdc && cur_bm) {
-        BITMAP_ bm = {};
-        if (f.GetObjectW(cur_bm, sizeof bm, &bm) >= (int)sizeof bm && bm.bmBitsPixel == 1 && !bm.bmBits) {
+        if (cur_bm != g->last_bm) {
+            BITMAP_ bm = {};
+            g->last_bm = cur_bm;
+            g->last_bm_mono = (f.GetObjectW(cur_bm, sizeof bm, &bm) >= (int)sizeof bm && bm.bmBitsPixel == 1 && !bm.bmBits);
+        }
+        if (g->last_bm_mono) {
             for (INT y = 0; y < s.h; y++) {
-                uint32_t *row = (uint32_t *)(s.p + (size_t)y * s.stride);
+                uint32_t *row = (uint32_t *)(s.p + (intptr_t)y * s.stride);
                 for (INT x = 0; x < s.w; x++) {
                     uint32_t p = row[x];
                     UINT lum = (((p >> 16) & 0xff) * 77 + ((p >> 8) & 0xff) * 150 + (p & 0xff) * 29) >> 8;
@@ -961,7 +985,7 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
             }
         }
         if (!any) continue;
-        BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+        BYTE *row = s.p + (intptr_t)(y - y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
             while (ra < rb && cov[ra - x0] <= 0) ra++;   /* the covered part only */
             while (rb > ra && cov[rb - 1 - x0] <= 0) rb--;
@@ -1035,7 +1059,7 @@ GpStatus fill_bands(GpGraphics *g, const Bands &rb, const GpBrush *brush)
     std::vector<uint32_t> src((size_t)(x1 - x0));
     for (INT y = y0; y < y1; y++) {
         tt::may_end();
-        BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+        BYTE *row = s.p + (intptr_t)(y - y0) * s.stride;
         rc.row(y, x0, x1, [&](INT a, INT b) {
             cc.row(y, a, b, [&](INT ra, INT rb2) {
                 paint.span(ra, rb2, y, src.data());
@@ -1599,7 +1623,20 @@ WINAPI TT_NOSP GpGraphics *new_hdc_graphics(HDC hdc)
         HANDLE cur_bm = f.GetCurrentObject(hdc, 7 /* OBJ_BITMAP */);
         if (cur_bm) {
             DIBSECTION_ ds = {};
-            if (f.GetObjectW(cur_bm, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) g->hdc_dib = cur_bm;
+            int got = f.GetObjectW(cur_bm, sizeof ds, &ds);
+            g->last_bm = cur_bm;
+            g->last_bm_mono = (got >= (int)sizeof(BITMAP_) && ds.dsBm.bmBitsPixel == 1 && !ds.dsBm.bmBits);
+            if (got == (int)sizeof ds && ds.dsBm.bmBits) {
+                g->hdc_dib = cur_bm;
+                uint8_t *dtop = nullptr;
+                int dpitch = 0, dw = 0, dh = 0;
+                if (tt_gdi_dib32_info(cur_bm, &dtop, &dpitch, &dw, &dh)) {
+                    g->hdc_dib_top = dtop;
+                    g->hdc_dib_stride = dpitch;
+                    g->hdc_dib_w = dw;
+                    g->hdc_dib_h = dh;
+                }
+            }
         }
     }
     POINT_ vorg = { 0, 0 }, worg = { 0, 0 };
@@ -2473,12 +2510,12 @@ static WINAPI TT_NOSP GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
     ClipCursor cc;
     if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
     Surf s;
-    GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
+    GpStatus st = surf_begin(g, x0, y0, x1, y1, s, cc.b == nullptr);
     if (st != Ok) return st;
     uint32_t p = premul(c);
     for (INT y = 0; y < s.h; y++) {
         tt::may_end();
-        uint32_t *r = (uint32_t *)(s.p + (size_t)y * s.stride);
+        uint32_t *r = (uint32_t *)(s.p + (intptr_t)y * s.stride);
         cc.row(y + y0, x0, x1, [&](INT ra, INT rb) { for (INT x = ra - x0; x < rb - x0; x++) r[x] = p; });
     }
     return surf_end(g, s);
@@ -2514,7 +2551,7 @@ static inline void fill_solid_span_rect(const Surf &s, ClipCursor &cc, INT x0, I
     bool opaque = copy || (sp >> 24) == 255u;
     for (INT y = y0; y < y1; y++) {
         tt::may_end();
-        BYTE *row = s.p + (size_t)(y - s.y0) * s.stride;
+        BYTE *row = s.p + (intptr_t)(y - s.y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
             if (opaque) {
                 uint32_t *dst = (uint32_t *)row;
@@ -2529,7 +2566,7 @@ static inline void fill_paint_span_rect(const Surf &s, ClipCursor &cc, INT x0, I
 {
     for (INT y = y0; y < y1; y++) {
         tt::may_end();
-        BYTE *row = s.p + (size_t)(y - s.y0) * s.stride;
+        BYTE *row = s.p + (intptr_t)(y - s.y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
             uint32_t *dst = (uint32_t *)row + (ra - s.x0);
             INT len = rb - ra;
@@ -2579,10 +2616,11 @@ static bool fill_solid_rects_fast(GpGraphics *g, const GpBrush *b, const RectT *
         if (union_area > 262144ULL && sum_area <= UINT64_MAX / 4ULL && union_area > 4ULL * sum_area)
             return false;
     }
-    Surf s;
-    GpStatus st = surf_begin(g, ux0, uy0, ux1, uy1, s);
-    if (st != Ok) { *out_st = st; return true; }
     bool copy = g->st.compositing == CompositingModeSourceCopy;
+    bool overwrite = (n == 1 && cc.b == nullptr && b->type == BrushTypeSolidColor && (copy || (b->color >> 24) == 255u));
+    Surf s;
+    GpStatus st = surf_begin(g, ux0, uy0, ux1, uy1, s, overwrite);
+    if (st != Ok) { *out_st = st; return true; }
     if (b->type == BrushTypeSolidColor) {
         uint32_t sp = premul(b->color);
         if (n == 1) {
@@ -2894,6 +2932,8 @@ static WINAPI GpStatus tt_GdipSetImageAttributesWrapMode(GpImageAttributes *a, I
     return Ok;
 }
 
+
+
 namespace {
 /* Per-draw precomputed adjustment tables: 256-byte gamma LUT (0 per-pixel powf) + O(log M) sorted remap. */
 struct FastAdj {
@@ -3035,7 +3075,7 @@ WINAPI TT_NOSP GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp
         INT tx = (INT)m.m[4], ty = (INT)m.m[5];
         for (INT y = std::max(y0, (INT)v0 + ty); y < std::min(y1, (INT)v1 + ty); y++) {
             tt::may_end();
-            BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+            BYTE *row = s.p + (intptr_t)(y - y0) * s.stride;
             const uint32_t *sr = (const uint32_t *)(src + (intptr_t)(y - ty) * ss);
             cc.row(y, std::max(x0, (INT)u0 + tx), std::min(x1, (INT)u1 + tx), [&](INT ra, INT rb) {
                 uint32_t *d = (uint32_t *)(row + (size_t)(ra - x0) * 4);
@@ -3058,7 +3098,7 @@ WINAPI TT_NOSP GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp
     if (!simple) fadj.init(*adj);
     for (INT y = y0; y < y1; y++) {
         tt::may_end();
-        BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+        BYTE *row = s.p + (intptr_t)(y - y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
         REAL cx = ra + off, cy = y + off;
         REAL u = cx * inv.m[0] + cy * inv.m[2] + inv.m[4], v = cx * inv.m[1] + cy * inv.m[3] + inv.m[5];
@@ -3318,6 +3358,8 @@ HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void
 void gp_font_dc_release(void *tok, tt::UnwindUndo *u);
 void gp_font_dc_retire(void *tok);
 }
+
+
 namespace {
 struct GpFontDC {
     HDC dc = nullptr;
@@ -3582,6 +3624,8 @@ static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out)
     return Ok;
 }
 
+
+
 namespace {
 /* the em size in device pixels and the world -> device scale of the text */
 REAL font_px(const GpGraphics *g, const GpFont *f, REAL *scale)
@@ -3825,7 +3869,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
                     const size_t dib_stride = (size_t)tdib.c.w * 4u;
                     for (INT y = 0; y < h; y++) {
                         const BYTE *m = tdib.c.bits + (size_t)y * dib_stride;
-                        BYTE *row = sf.p + (size_t)y * sf.stride;
+                        BYTE *row = sf.p + (intptr_t)y * sf.stride;
                         cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
                             paint.span(ra, rb, y + y0, src);
                             for (INT x = ra - x0; x < rb - x0; x++) {
@@ -3985,7 +4029,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
                     const size_t dib_stride = (size_t)tdib.c.w * 4u;
                     for (INT y = 0; y < h; y++) {
                         const BYTE *mk = tdib.c.bits + (size_t)y * dib_stride;
-                        BYTE *row = sf.p + (size_t)y * sf.stride;
+                        BYTE *row = sf.p + (intptr_t)y * sf.stride;
                         cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
                             paint.span(ra, rb, y + y0, src);
                             for (INT x = ra - x0; x < rb - x0; x++) {

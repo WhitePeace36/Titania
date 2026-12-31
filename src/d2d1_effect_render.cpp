@@ -1133,10 +1133,16 @@ struct Renderer {
         return c->space;
     }
     struct CpuStagingCache final : tt::IUnknown {
+        static constexpr UINT32 kSlots = 8u;
+        struct Entry {
+            void *stg = nullptr;
+            UINT32 w = 0, h = 0, fmt = 0;
+            uint64_t lru = 0;
+        };
         LONG refs = 1;
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-        void *stg = nullptr;
-        UINT32 w = 0, h = 0, fmt = 0;
+        Entry slots[kSlots] = {};
+        uint64_t tick = 0;
         ~CpuStagingCache() { pthread_mutex_destroy(&mu); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
@@ -1149,10 +1155,16 @@ struct Renderer {
         {
             LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
             if (r == 0) {
-                void *s = stg;
-                stg = nullptr;
+                void *rel[kSlots] = {};
+                for (UINT32 i = 0; i < kSlots; i++) {
+                    rel[i] = slots[i].stg;
+                    slots[i].stg = nullptr;
+                }
                 delete this;
-                if (s && !tt_unwind_ending) d3d::release(s);
+                if (!tt_unwind_ending) {
+                    for (UINT32 i = 0; i < kSlots; i++)
+                        if (rel[i]) d3d::release(rel[i]);
+                }
             }
             return (ULONG)r;
         }
@@ -1173,6 +1185,7 @@ struct Renderer {
         Bitmap *src = nullptr;
         CpuStagingCache *cache = nullptr;
         void *stg = nullptr;
+        UINT32 stg_w = 0, stg_h = 0;
         void *old_stg = nullptr;
         bool mapped = false;
     };
@@ -1231,29 +1244,48 @@ struct Renderer {
             FUnlock unl(dev->factory);
             if (cs->cache) {
                 tt::ScopedLock cl(cs->cache->mu);
-                if (cs->cache->stg) {
-                    if (cs->cache->w == w && cs->cache->h == h0 && cs->cache->fmt == fmt) {
-                        cs->stg = cs->cache->stg;
-                    } else {
-                        cs->old_stg = cs->cache->stg;
+                int best = -1;
+                uint64_t best_area = UINT64_MAX;
+                const uint64_t need_area = (uint64_t)w * (uint64_t)h0;
+                for (UINT32 i = 0; i < CpuStagingCache::kSlots; i++) {
+                    auto &e = cs->cache->slots[i];
+                    if (!e.stg || e.fmt != fmt) continue;
+                    if (e.w == w && e.h == h0) { best = (int)i; break; }
+                    if (e.w >= w && e.h >= h0) {
+                        uint64_t area = (uint64_t)e.w * (uint64_t)e.h;
+                        if (area <= need_area * 4ull && area < best_area) {
+                            best = (int)i;
+                            best_area = area;
+                        }
                     }
-                    cs->cache->stg = nullptr;
                 }
-            }
-            if (cs->old_stg) {
-                void *s = cs->old_stg;
-                cs->old_stg = nullptr;
-                d3d::release(s);
+                if (best >= 0) {
+                    auto &e = cs->cache->slots[best];
+                    cs->stg = e.stg;
+                    cs->stg_w = e.w;
+                    cs->stg_h = e.h;
+                    e.stg = nullptr;
+                }
             }
             if (!cs->stg) {
                 d3d::TEX2D_DESC td = { w, h0, 1, 1, fmt, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
-                if (FAILED(d3d::create_tex2d(cs->dev->dev, &td, nullptr, &cs->stg))) cs->stg = nullptr;
+                if (SUCCEEDED(d3d::create_tex2d(cs->dev->dev, &td, nullptr, &cs->stg))) {
+                    cs->stg_w = w;
+                    cs->stg_h = h0;
+                } else {
+                    cs->stg = nullptr;
+                }
             }
             if (cs->stg) {
                 cs->dev->submit();
                 d3d::MAPPED m = {};
                 OwnCtxLock cl(cs->dev);
-                d3d::copy_resource(cs->dev->ctx, cs->stg, cs->src->tex);
+                if (cs->stg_w == w && cs->stg_h == h0) {
+                    d3d::copy_resource(cs->dev->ctx, cs->stg, cs->src->tex);
+                } else {
+                    d3d::BOX box = { 0, 0, 0, w, h0, 1 };
+                    d3d::copy_region(cs->dev->ctx, cs->stg, 0, 0, cs->src->tex, &box);
+                }
                 mhr = d3d::map(cs->dev->ctx, cs->stg, d3d::MAP_READ, &m);
                 if (SUCCEEDED(mhr)) {
                     cs->mapped = true;
@@ -1281,11 +1313,19 @@ struct Renderer {
                 }
                 if (cs->cache && SUCCEEDED(mhr)) {
                     tt::ScopedLock cml(cs->cache->mu);
-                    if (!cs->cache->stg) {
-                        cs->cache->stg = cs->stg;
-                        cs->cache->w = w; cs->cache->h = h0; cs->cache->fmt = fmt;
-                        cs->stg = nullptr;
+                    UINT32 put = CpuStagingCache::kSlots;
+                    uint64_t oldest = UINT64_MAX;
+                    UINT32 lru_idx = 0;
+                    for (UINT32 i = 0; i < CpuStagingCache::kSlots; i++) {
+                        if (!cs->cache->slots[i].stg) { put = i; break; }
+                        if (cs->cache->slots[i].lru < oldest) { oldest = cs->cache->slots[i].lru; lru_idx = i; }
                     }
+                    if (put == CpuStagingCache::kSlots) {
+                        put = lru_idx;
+                        cs->old_stg = cs->cache->slots[put].stg;
+                    }
+                    cs->cache->slots[put] = { cs->stg, cs->stg_w, cs->stg_h, fmt, ++cs->cache->tick };
+                    cs->stg = nullptr;
                 }
             }
             csu.end();

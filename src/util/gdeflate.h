@@ -26,6 +26,7 @@
 #include "try_alloc.h"
 #include "unwind_undo.h"
 #include <pthread.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -1075,11 +1076,10 @@ static inline void mt_tile_worker_run(MtTileJob *j, DecompScratch &sc)
     }
 }
 
-/* Lazy persistent GDeflate worker pool (up to 3 workers) + bounded DecompScratch cache (cap 4).
- * Each worker owns a single reusable DecompScratch across tiles and requests. State bit 31 = stop. */
+/* Lazy persistent GDeflate worker pool (scales dynamically to CPU count, no artificial 4-thread cap)
+ * + bounded DecompScratch cache. Each worker owns a single reusable DecompScratch across tiles and requests.
+ * State bit 31 = stop. */
 struct DecompPool {
-    static constexpr uint32_t kMaxWorkers = 3u;
-    static constexpr uint32_t kMaxScratch = 4u;
     static constexpr uint32_t kStateStop  = 0x80000000u;
 
     struct Worker {
@@ -1090,11 +1090,19 @@ struct DecompPool {
     };
 
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    Worker slots[kMaxWorkers]{};
-    DecompScratch *scratch_free[kMaxScratch]{};
-    uint32_t scratch_n = 0;
+    std::vector<std::unique_ptr<Worker>> slots;
+    std::vector<DecompScratch *> scratch_free;
     DWORD owner_pid = 0;
     bool shutting_down = false;
+
+    static uint32_t hw_threads()
+    {
+        static const uint32_t n = []() -> uint32_t {
+            long c = sysconf(_SC_NPROCESSORS_ONLN);
+            return c > 1 ? (uint32_t)c : 1u;
+        }();
+        return n;
+    }
 
     static void *worker_main(void *arg)
     {
@@ -1120,22 +1128,23 @@ struct DecompPool {
     {
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid != 0 && opid != tt_self_pid()) return;
-        pthread_t to_join[kMaxWorkers]{};
-        uint32_t njoin = 0;
+        std::vector<pthread_t> to_join;
         {
             tt::ScopedLock lk(mu);
             shutting_down = true;
-            for (uint32_t k = 0; k < kMaxWorkers; k++) {
-                if (slots[k].started) {
-                    __atomic_or_fetch(&slots[k].state, kStateStop, __ATOMIC_ACQ_REL);
-                    tt_futex_wake(&slots[k].state, 1);
-                    to_join[njoin++] = slots[k].th;
-                    slots[k].started = false;
+            for (auto &wp : slots) {
+                if (wp && wp->started) {
+                    __atomic_or_fetch(&wp->state, kStateStop, __ATOMIC_ACQ_REL);
+                    tt_futex_wake(&wp->state, 1);
+                    if (tt::try_vec_grow(to_join, to_join.size() + 1u))
+                        to_join.push_back(wp->th);
+                    wp->started = false;
                 }
             }
-            while (scratch_n > 0) delete scratch_free[--scratch_n];
+            for (DecompScratch *sc : scratch_free) delete sc;
+            scratch_free.clear();
         }
-        for (uint32_t k = 0; k < njoin; k++) pthread_join(to_join[k], nullptr);
+        for (pthread_t th : to_join) pthread_join(th, nullptr);
     }
 
     DecompScratch *acquire_scratch()
@@ -1144,7 +1153,10 @@ struct DecompPool {
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid == 0 || opid == tt_self_pid()) {
             tt::ScopedLock lk(mu);
-            if (!shutting_down && scratch_n > 0) sc = scratch_free[--scratch_n];
+            if (!shutting_down && !scratch_free.empty()) {
+                sc = scratch_free.back();
+                scratch_free.pop_back();
+            }
         }
         return sc ? sc : new (std::nothrow) DecompScratch;
     }
@@ -1155,8 +1167,10 @@ struct DecompPool {
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid == 0 || opid == tt_self_pid()) {
             tt::ScopedLock lk(mu);
-            if (!shutting_down && scratch_n < kMaxScratch) {
-                scratch_free[scratch_n++] = sc;
+            uint32_t max_sc = hw_threads();
+            if (!shutting_down && scratch_free.size() < max_sc &&
+                tt::try_vec_grow(scratch_free, scratch_free.size() + 1u)) {
+                scratch_free.push_back(sc);
                 return;
             }
         }
@@ -1164,9 +1178,23 @@ struct DecompPool {
     }
 
     struct WaitCtx {
-        Worker *ws[kMaxWorkers]{};
+        static constexpr uint32_t kSbo = 32u;
+        Worker *sbo[kSbo]{};
+        std::unique_ptr<Worker *[]> heap;
+        Worker **ws = sbo;
+        uint32_t cap = kSbo;
         uint32_t count = 0;
         bool ok = true;
+
+        bool init(uint32_t need)
+        {
+            if (need <= kSbo) return true;
+            heap.reset(new (std::nothrow) Worker *[need]());
+            if (!heap) return false;
+            ws = heap.get();
+            cap = need;
+            return true;
+        }
     };
 
     static void wait_and_release(void *p)
@@ -1195,8 +1223,9 @@ struct DecompPool {
     }
 
     /* Try to claim a persistent worker slot for job j; returns true if dispatched, false -> caller runs inline. */
-    bool try_dispatch(const MtTileJob &j, WaitCtx &ctx)
+    bool try_dispatch(const MtTileJob &j, WaitCtx &ctx, uint32_t max_workers)
     {
+        if (ctx.count >= ctx.cap || max_workers == 0u) return false;
         DWORD pid = tt_self_pid();
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid != 0 && opid != pid) return false;
@@ -1205,25 +1234,41 @@ struct DecompPool {
         opid = __atomic_load_n(&owner_pid, __ATOMIC_RELAXED);
         if (opid == 0) __atomic_store_n(&owner_pid, pid, __ATOMIC_RELEASE);
         else if (opid != pid) return false;
-        for (uint32_t k = 0; k < kMaxWorkers; k++) {
-            Worker &w = slots[k];
+        Worker *claimed = nullptr;
+        for (auto &wp : slots) {
+            if (!wp) continue;
             uint32_t z = 0u;
-            if (!__atomic_compare_exchange_n(&w.state, &z, 4u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            if (!__atomic_compare_exchange_n(&wp->state, &z, 4u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 continue;
-            if (!w.started) {
-                if (pthread_create(&w.th, nullptr, worker_main, &w) != 0) {
-                    __atomic_store_n(&w.state, 0u, __ATOMIC_RELEASE);
+            if (!wp->started) {
+                if (pthread_create(&wp->th, nullptr, worker_main, wp.get()) != 0) {
+                    __atomic_store_n(&wp->state, 0u, __ATOMIC_RELEASE);
                     continue;
                 }
-                w.started = true;
+                wp->started = true;
             }
-            w.job = j;
-            ctx.ws[ctx.count++] = &w;
-            __atomic_store_n(&w.state, 1u, __ATOMIC_RELEASE);
-            tt_futex_wake(&w.state, 1);
-            return true;
+            claimed = wp.get();
+            break;
         }
-        return false;
+        if (!claimed && slots.size() < max_workers) {
+            if (tt::try_vec_grow(slots, slots.size() + 1u)) {
+                std::unique_ptr<Worker> nw(new (std::nothrow) Worker());
+                if (nw) {
+                    nw->state = 4u;
+                    if (pthread_create(&nw->th, nullptr, worker_main, nw.get()) == 0) {
+                        nw->started = true;
+                        claimed = nw.get();
+                        slots.push_back(std::move(nw));
+                    }
+                }
+            }
+        }
+        if (!claimed) return false;
+        claimed->job = j;
+        ctx.ws[ctx.count++] = claimed;
+        __atomic_store_n(&claimed->state, 1u, __ATOMIC_RELEASE);
+        tt_futex_wake(&claimed->state, 1);
+        return true;
     }
 };
 
@@ -1251,10 +1296,10 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
 
     size_t data_base = 8u + (size_t)num_tiles * 4u;
     size_t data_size = src_size - data_base;
-    uint32_t stack_offsets[64];
+    uint32_t stack_offsets[256];
     std::unique_ptr<uint32_t[]> heap_offsets;
     uint32_t *offsets = stack_offsets;
-    if (num_tiles > 64u) {
+    if (num_tiles > 256u) {
         heap_offsets.reset(new (std::nothrow) uint32_t[num_tiles]);
         if (!heap_offsets) return false;
         offsets = heap_offsets.get();
@@ -1285,14 +1330,35 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
     if (!sg.sc) return false;
 
     const uint8_t *src_data = src + data_base;
-    uint32_t nthreads = (max_threads > 1u && num_tiles >= 8u) ? (max_threads > 4u ? 4u : max_threads) : 1u;
+    const uint32_t hw = DecompPool::hw_threads();
+    uint32_t nthreads = (max_threads > 1u && num_tiles >= 8u)
+        ? std::min<uint32_t>(max_threads, std::min<uint32_t>(hw, (uint32_t)num_tiles))
+        : 1u;
     if (nthreads <= 1u) {
         MtTileJob j = { src_data, data_size, offsets, num_tiles, tile_size, last_tile_size, dst, 0, num_tiles, true };
         mt_tile_worker_run(&j, *sg.sc);
         if (!j.ok) return false;
     } else {
-        MtTileJob jobs[4];
-        bool dispatched[4] = {};
+        static constexpr uint32_t kJobSbo = 32u;
+        MtTileJob sbo_jobs[kJobSbo];
+        bool sbo_dispatched[kJobSbo]{};
+        std::unique_ptr<MtTileJob[]> heap_jobs;
+        std::unique_ptr<bool[]> heap_dispatched;
+        MtTileJob *jobs = sbo_jobs;
+        bool *dispatched = sbo_dispatched;
+        DecompPool::WaitCtx wctx;
+        if (nthreads > kJobSbo) {
+            heap_jobs.reset(new (std::nothrow) MtTileJob[nthreads]);
+            heap_dispatched.reset(new (std::nothrow) bool[nthreads]());
+            if (!heap_jobs || !heap_dispatched || !wctx.init(nthreads - 1u)) {
+                nthreads = kJobSbo;
+                jobs = sbo_jobs;
+                dispatched = sbo_dispatched;
+            } else {
+                jobs = heap_jobs.get();
+                dispatched = heap_dispatched.get();
+            }
+        }
         uint32_t per = (num_tiles + nthreads - 1u) / nthreads;
         uint32_t actual = 0;
         for (uint32_t t = 0; t < nthreads; t++) {
@@ -1300,13 +1366,14 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
             if (lo >= num_tiles) break;
             uint32_t hi = (lo + per < num_tiles) ? (lo + per) : num_tiles;
             jobs[t] = { src_data, data_size, offsets, num_tiles, tile_size, last_tile_size, dst, lo, hi, false };
+            dispatched[t] = false;
             actual++;
         }
-        DecompPool::WaitCtx wctx;
         /* Arm at_end=true unwind wait before dispatching so TerminateThread waits for workers before freeing buffers/stack. */
         tt::UnwindUndo wait_u(&wctx, DecompPool::wait_and_release, /*at_end=*/true);
+        const uint32_t max_workers = hw > 1u ? hw - 1u : 0u;
         for (uint32_t t = 1; t < actual; t++) {
-            dispatched[t] = pool.try_dispatch(jobs[t], wctx);
+            dispatched[t] = pool.try_dispatch(jobs[t], wctx, max_workers);
         }
         mt_tile_worker_run(&jobs[0], *sg.sc);
         for (uint32_t t = 1; t < actual; t++) {

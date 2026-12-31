@@ -2563,6 +2563,19 @@ void tt_gdi::select_ref(HGDIOBJ h)
     if (((uint32_t)(uintptr_t)h & 0x00800000u) != 0u) return;
     if (gdi_obj *o = gdi_get_locked(h)) if (!o->stock) o->selected++;
 }
+bool tt_gdi_dib32_info(HGDIOBJ h, uint8_t **top, int *pitch, int *w, int *h_out)
+{
+    if (!h) return false;
+    gdi_shared_guard_ms sg;
+    gdi_bitmap *b = static_cast<gdi_bitmap *>(sg ? gdi_get_shared(h, G_BITMAP) : gdi_get_locked_raw(h, G_BITMAP));
+    if (!b || !b->dib || !b->argb() || !b->top || b->w <= 0 || b->h <= 0) return false;
+    *top = b->top;
+    *pitch = b->pitch;
+    *w = b->w;
+    *h_out = b->h;
+    return true;
+}
+
 static WINAPI TT_NOSP BOOL tt_UnrealizeObject(HGDIOBJ h)
 {
     if (__builtin_expect(!h, 0)) return FALSE;

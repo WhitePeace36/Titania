@@ -3412,18 +3412,45 @@ static void kmt_build_display_modes(const tt_display_adapter &ad, UINT src_id, s
     }
 }
 
-static bool kmt_read_sysfs_u64(const char *path, uint64_t *out)
+struct KmtHwmonCacheSlot {
+    uint32_t seq = 0;       /* seqlock: odd = writing, even = stable */
+    uint64_t at_100ns = 0;  /* 0 = uninitialized */
+    UINT32 temp = 450u;
+    UINT32 fan = 0u;
+};
+static constexpr UINT KMT_HWMON_SLOTS = 16u;
+static constexpr uint64_t KMT_HWMON_TTL_100NS = 2000000ull; /* 200 ms monotonic TTL */
+static KmtHwmonCacheSlot g_kmt_hwmon_cache[KMT_HWMON_SLOTS];
+static pthread_mutex_t g_kmt_hwmon_mu = PTHREAD_MUTEX_INITIALIZER;
+
+struct KMT_ADAPTER_PERFDATA {
+    UINT32 PhysicalAdapterIndex;
+    UINT32 _pad0;
+    alignas(8) UINT64 MemoryFrequency;
+    alignas(8) UINT64 MaxMemoryFrequency;
+    alignas(8) UINT64 MaxMemoryFrequencyOC;
+    alignas(8) UINT64 MemoryBandwidth;
+    alignas(8) UINT64 PCIEBandwidth;
+    UINT32 FanRPM;
+    UINT32 Power;
+    UINT32 Temperature;
+    BYTE   PowerStateOverride;
+    BYTE   _pad1[3];
+};
+static_assert(sizeof(KMT_ADAPTER_PERFDATA) == 64 && offsetof(KMT_ADAPTER_PERFDATA, Temperature) == 56, "D3DKMT_ADAPTER_PERFDATA ABI");
+
+static bool kmt_read_sysfs_u64(const char *path, uint64_t *out, int *err_out = nullptr)
 {
     int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) { if (err_out) *err_out = errno; return false; }
     char buf[64] = {};
     ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
     close(fd);
-    if (n <= 0) return false;
+    if (n <= 0) { if (err_out) *err_out = EIO; return false; }
     buf[n] = '\0';
     char *end = nullptr;
     unsigned long long v = strtoull(buf, &end, 10);
-    if (end == buf) return false;
+    if (end == buf) { if (err_out) *err_out = EINVAL; return false; }
     *out = (uint64_t)v;
     return true;
 }
@@ -3746,21 +3773,6 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         return tt_poke_copy(d.pPrivateDriverData, &np, sizeof np) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 62: /* KMTQAITYPE_ADAPTERPERFDATA */ {
-        struct KMT_ADAPTER_PERFDATA {
-            UINT32 PhysicalAdapterIndex;
-            UINT32 _pad0;
-            alignas(8) UINT64 MemoryFrequency;
-            alignas(8) UINT64 MaxMemoryFrequency;
-            alignas(8) UINT64 MaxMemoryFrequencyOC;
-            alignas(8) UINT64 MemoryBandwidth;
-            alignas(8) UINT64 PCIEBandwidth;
-            UINT32 FanRPM;
-            UINT32 Power;
-            UINT32 Temperature;
-            BYTE   PowerStateOverride;
-            BYTE   _pad1[3];
-        };
-        static_assert(sizeof(KMT_ADAPTER_PERFDATA) == 64 && offsetof(KMT_ADAPTER_PERFDATA, Temperature) == 56, "D3DKMT_ADAPTER_PERFDATA ABI");
         if (d.PrivateDriverDataSize < sizeof(KMT_ADAPTER_PERFDATA)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_ADAPTER_PERFDATA))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_ADAPTER_PERFDATA ap = {};
@@ -3775,6 +3787,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         ap.Power = 0;
         ap.Temperature = 450u; /* 45.0 C in deci-Celsius */
         if (ad.pci && ad.sysfs_dev[0]) {
+            bool paths_changed = false;
             if (!ent.hwmon_probed) {
                 char hwdir[288];
                 snprintf(hwdir, sizeof hwdir, "%s/hwmon", ad.sysfs_dev);
@@ -3783,13 +3796,39 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
                     struct dirent *de;
                     while ((de = tt_readdir(d_hw)) != nullptr) {
                         if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
-                        snprintf(ent.hwmon_temp, sizeof ent.hwmon_temp, "%s/%s/temp1_input", hwdir, de->d_name);
-                        snprintf(ent.hwmon_fan, sizeof ent.hwmon_fan, "%s/%s/fan1_input", hwdir, de->d_name);
+                        char p_temp[384], p_fan[384];
+                        snprintf(p_temp, sizeof p_temp, "%s/%s/temp1_input", hwdir, de->d_name);
+                        snprintf(p_fan, sizeof p_fan, "%s/%s/fan1_input", hwdir, de->d_name);
+                        if (access(p_temp, R_OK) == 0) memcpy(ent.hwmon_temp, p_temp, sizeof ent.hwmon_temp);
+                        if (access(p_fan, R_OK) == 0) memcpy(ent.hwmon_fan, p_fan, sizeof ent.hwmon_fan);
                         break;
                     }
                     closedir(d_hw);
                 }
                 ent.hwmon_probed = true;
+                paths_changed = true;
+            }
+            if (ent.hwmon_temp[0]) {
+                uint64_t val = 0;
+                int err = 0;
+                if (kmt_read_sysfs_u64(ent.hwmon_temp, &val, &err)) {
+                    if (val > 0 && val < 200000) ap.Temperature = (UINT32)(val / 100);
+                } else if (err == ENOENT) {
+                    ent.hwmon_temp[0] = '\0';
+                    paths_changed = true;
+                }
+            }
+            if (ent.hwmon_fan[0]) {
+                uint64_t val = 0;
+                int err = 0;
+                if (kmt_read_sysfs_u64(ent.hwmon_fan, &val, &err)) {
+                    if (val <= UINT32_MAX) ap.FanRPM = (UINT32)val;
+                } else if (err == ENOENT) {
+                    ent.hwmon_fan[0] = '\0';
+                    paths_changed = true;
+                }
+            }
+            if (paths_changed) {
                 if (kmt_state *st = kmt()) {
                     tt::ScopedWrLock l(st->lock);
                     for (auto &ae : st->adapters) {
@@ -3802,11 +3841,18 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
                     }
                 }
             }
-            if (ent.hwmon_temp[0]) {
-                uint64_t val = 0;
-                if (kmt_read_sysfs_u64(ent.hwmon_temp, &val) && val > 0 && val < 200000) ap.Temperature = (UINT32)(val / 100);
-                if (kmt_read_sysfs_u64(ent.hwmon_fan, &val) && val <= UINT32_MAX) ap.FanRPM = (UINT32)val;
-            }
+        }
+        if (ent.adapter_idx < KMT_HWMON_SLOTS) {
+            uint64_t now = tt_qpc_fast_100ns();
+            if (!now) now = 1u;
+            tt::ScopedLock hl(g_kmt_hwmon_mu);
+            KmtHwmonCacheSlot &slot = g_kmt_hwmon_cache[ent.adapter_idx];
+            uint32_t s = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.seq, s + 1u, __ATOMIC_RELEASE);
+            slot.temp = ap.Temperature;
+            slot.fan = ap.FanRPM;
+            slot.at_100ns = now;
+            __atomic_store_n(&slot.seq, s + 2u, __ATOMIC_RELEASE);
         }
         return tt_poke_copy(d.pPrivateDriverData, &ap, sizeof ap) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
@@ -3996,6 +4042,39 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
         ids.BusType = fa.pci ? 5u /* PCIe */ : 0u;
         return tt_probe_write_val((KMT_QUERY_DEVICE_IDS *)d.pPrivateDriverData, ids, &pst)
             ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
+    }
+    case 62: /* KMTQAITYPE_ADAPTERPERFDATA */ {
+        if (d.PrivateDriverDataSize < sizeof(KMT_ADAPTER_PERFDATA) ||
+            !tt_probe_write_range(d.pPrivateDriverData, sizeof(KMT_ADAPTER_PERFDATA), &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
+        UINT32 pad_idx = 0;
+        if (!tt_probe_read_val((const UINT32 *)d.pPrivateDriverData, &pad_idx, &pst) || pad_idx != 0)
+            return KMT_STATUS_INVALID_PARAMETER;
+        if (fa.adapter_idx < KMT_HWMON_SLOTS) {
+            const KmtHwmonCacheSlot &slot = g_kmt_hwmon_cache[fa.adapter_idx];
+            uint32_t s1 = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
+            if (!(s1 & 1u)) {
+                uint64_t at = __atomic_load_n(&slot.at_100ns, __ATOMIC_RELAXED);
+                UINT32 temp = __atomic_load_n(&slot.temp, __ATOMIC_RELAXED);
+                UINT32 fan = __atomic_load_n(&slot.fan, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                uint32_t s2 = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
+                if (s1 == s2 && at != 0) {
+                    uint64_t now = tt_qpc_fast_100ns();
+                    if (now - at < KMT_HWMON_TTL_100NS) {
+                        KMT_ADAPTER_PERFDATA ap = {};
+                        ap.MemoryFrequency = 1000000000ULL;
+                        ap.MaxMemoryFrequency = 2000000000ULL;
+                        ap.MaxMemoryFrequencyOC = 2000000000ULL;
+                        ap.FanRPM = fan;
+                        ap.Temperature = temp;
+                        return tt_probe_write_val((KMT_ADAPTER_PERFDATA *)d.pPrivateDriverData, ap, &pst)
+                            ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
+                    }
+                }
+            }
+        }
+        return kmt_query_adapter_info_slow(&d);
     }
     case 70: /* KMTQAITYPE_WDDM_2_7_CAPS */
     case 75: /* KMTQAITYPE_WDDM_2_9_CAPS */

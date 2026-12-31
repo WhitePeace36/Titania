@@ -3182,19 +3182,34 @@ HRESULT blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const R
                            (dst->fmt.kind != K_RGB || !memcmp(dst->fmt.masks, src->fmt.masks, sizeof dst->fmt.masks)));
     const PALETTEENTRY *spal = convert ? palette_of(src) : nullptr;
     const DWORD vmask = fmt_value_mask(src->fmt), skmask = fmt_key_mask(src->fmt), dkmask = fmt_key_mask(dst->fmt);
-    /* the source rows/columns each destination row/column takes */
-    size_t col_n = (size_t)(clip.right - clip.left), col_bytes = 0;
-    if (!tt::checked_mul(col_n, sizeof(LONG), &col_bytes)) return DDERR_OUTOFMEMORY;
-    std::unique_ptr<LONG, decltype(&free)> col((LONG *)malloc(col_bytes ? col_bytes : 1), free);
-    if (!col) return DDERR_OUTOFMEMORY;
-    for (LONG x = clip.left; x < clip.right; x++) {
-        int64_t i = (int64_t)x - dr.left;
-        if (mirror_x) i = dw - 1 - i;
-        col.get()[(size_t)(x - clip.left)] = sr.left + (LONG)(i * sw / dw);
+    /* the source rows/columns each destination row/column takes (skip LUT & divisions for 1:1 unmirrored blits) */
+    const bool x_1to1 = (sw == dw && !mirror_x);
+    const bool y_1to1 = (sh == dh && !mirror_y);
+    const LONG x_off = sr.left - dr.left;
+    const LONG y_off = sr.top - dr.top;
+    LONG sbo_col[2048];
+    std::unique_ptr<LONG, decltype(&free)> heap_col(nullptr, free);
+    LONG *col_ptr = nullptr;
+    if (!x_1to1) {
+        size_t col_n = (size_t)(clip.right - clip.left);
+        if (col_n <= 2048u) {
+            col_ptr = sbo_col;
+        } else {
+            size_t col_bytes = 0;
+            if (!tt::checked_mul(col_n, sizeof(LONG), &col_bytes)) return DDERR_OUTOFMEMORY;
+            heap_col.reset((LONG *)malloc(col_bytes ? col_bytes : 1));
+            if (!heap_col) return DDERR_OUTOFMEMORY;
+            col_ptr = heap_col.get();
+        }
+        for (LONG x = clip.left; x < clip.right; x++) {
+            int64_t i = (int64_t)x - dr.left;
+            if (mirror_x) i = dw - 1 - i;
+            col_ptr[(size_t)(x - clip.left)] = sr.left + (LONG)(i * sw / dw);
+        }
     }
     LONG spitch = src->st->pitch;
     const bool pal4_s = src->fmt.kind == K_PAL4, pal4_d = dst->fmt.kind == K_PAL4;
-    const bool plain = !convert && !sk.on && !dk.on && !mirror_x && sw == dw && !pal4_s && !pal4_d;
+    const bool plain = !convert && !sk.on && !dk.on && x_1to1 && !pal4_s && !pal4_d;
     const bool src_client = src->st->client && (sbits == src->st->bits);
     const bool dst_client = dst->st->client;
     size_t s_lo = 0, s_bytes = 0, d_lo = 0, d_bytes = 0;
@@ -3214,9 +3229,14 @@ HRESULT blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const R
         if (!dbuf) return DDERR_OUTOFMEMORY;
     }
     for (LONG y = clip.top; y < clip.bottom; y++) {
-        int64_t j = (int64_t)y - dr.top;
-        if (mirror_y) j = dh - 1 - j;
-        LONG sy = sr.top + (LONG)(j * sh / dh);
+        LONG sy;
+        if (y_1to1) {
+            sy = y + y_off;
+        } else {
+            int64_t j = (int64_t)y - dr.top;
+            if (mirror_y) j = dh - 1 - j;
+            sy = sr.top + (LONG)(j * sh / dh);
+        }
         const uint8_t *srow_raw = sbits + (ptrdiff_t)sy * spitch;
         uint8_t *drow_raw = dst->st->bits + (ptrdiff_t)y * dst->st->pitch;
         const uint8_t *srow = srow_raw;
@@ -3226,10 +3246,11 @@ HRESULT blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const R
         }
         if (plain) {
             size_t nbytes = (size_t)(clip.right - clip.left) * (size_t)dB;
+            size_t sx0 = (size_t)(clip.left + x_off) * (size_t)sB;
             if (dst_client) {
-                if (!tt_poke_copy(drow_raw + d_lo, srow + (size_t)col.get()[0] * (size_t)sB, nbytes)) return DDERR_INVALIDPARAMS;
+                if (!tt_poke_copy(drow_raw + d_lo, srow + sx0, nbytes)) return DDERR_INVALIDPARAMS;
             } else {
-                memcpy(drow_raw + (size_t)clip.left * (size_t)dB, srow + (size_t)col.get()[0] * (size_t)sB, nbytes);
+                memcpy(drow_raw + (size_t)clip.left * (size_t)dB, srow + sx0, nbytes);
             }
             continue;
         }
@@ -3241,7 +3262,7 @@ HRESULT blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const R
             drow = dbuf.get() - d_lo;
         }
         for (LONG x = clip.left; x < clip.right; x++) {
-            LONG sx = col.get()[(size_t)(x - clip.left)];
+            LONG sx = x_1to1 ? (x + x_off) : col_ptr[(size_t)(x - clip.left)];
             uint32_t v = pal4_s ? rd_pal4(srow, sx) : (rd_px(srow + (size_t)sx * sB, sB) & vmask);
             if (sk.on && key_hit(sk, v & skmask)) continue;
             if (pal4_d) {
@@ -3350,15 +3371,19 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
     RECT dr = pdr ? *pdr : full_rect(dst);
     if (dr.left >= dr.right || dr.top >= dr.bottom) return DDERR_INVALIDRECT;
     if (dst->clip && !dst->clip->hwnd && !dst->clip->has_list) return DDERR_NOCLIPLIST;
-    std::vector<RECT> clips;
+    std::vector<RECT> clips_vec;
+    RECT sbo_clip = dr;
+    const RECT *clip_ptr = &sbo_clip;
+    size_t clip_cnt = 1;
     bool clip_oom = false;
-    bool clipped = clip_list(dst, clips, &clip_oom);
+    bool clipped = dst->clip ? clip_list(dst, clips_vec, &clip_oom) : false;
     if (clip_oom) return DDERR_OUTOFMEMORY;
     RECT full = full_rect(dst);
     if (!clipped) {
         if (dr.left < 0 || dr.top < 0 || dr.right > full.right || dr.bottom > full.bottom) return DDERR_INVALIDRECT;
-        if (!tt::try_vec_grow(clips, 1)) return DDERR_OUTOFMEMORY;
-        clips.push_back(dr);
+    } else {
+        clip_ptr = clips_vec.data();
+        clip_cnt = clips_vec.size();
     }
     const bool zbuf = dst->desc.caps.dwCaps & DDSCAPS_ZBUFFER;
     bool is_fill = false;
@@ -3381,11 +3406,11 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
         DWORD zmask = dst->desc.pf.dwGBitMask & fmt_value_mask(dst->fmt);
         if (!zmask) zmask = fmt_value_mask(dst->fmt);
         fillv = (fillv << __builtin_ctz(zmask)) & zmask;
-        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) { HRESULT fr = fill(dst, r, fillv, ~zmask & fmt_value_mask(dst->fmt)); if (fr != DD_OK) return fr; } }
+        for (size_t ci = 0; ci < clip_cnt; ci++) { RECT r = rect_and(clip_ptr[ci], dr); if (!rect_empty(r)) { HRESULT fr = fill(dst, r, fillv, ~zmask & fmt_value_mask(dst->fmt)); if (fr != DD_OK) return fr; } }
     } else if (is_fill) {
         if ((dst->fmt.kind == K_PAL8 || dst->fmt.kind == K_PAL4) && (flags & DDBLT_ROP) && fillv) fillv = fmt_value_mask(dst->fmt);
         fillv &= fmt_value_mask(dst->fmt);
-        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) { HRESULT fr = fill(dst, r, fillv); if (fr != DD_OK) return fr; } }
+        for (size_t ci = 0; ci < clip_cnt; ci++) { RECT r = rect_and(clip_ptr[ci], dr); if (!rect_empty(r)) { HRESULT fr = fill(dst, r, fillv); if (fr != DD_OK) return fr; } }
     } else {
         if (!src) return DDERR_INVALIDPARAMS;
         RECT sr = psr ? *psr : full_rect(src);
@@ -3429,7 +3454,7 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
             }
             sbits = buf - (ptrdiff_t)sr.top * sp;
         }
-        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) { HRESULT br = blit(dst, dr, src, sr, r, sk, dk, mx, my, sbits); if (br != DD_OK) return br; } }
+        for (size_t ci = 0; ci < clip_cnt; ci++) { RECT r = rect_and(clip_ptr[ci], dr); if (!rect_empty(r)) { HRESULT br = blit(dst, dr, src, sr, r, sk, dk, mx, my, sbits); if (br != DD_OK) return br; } }
     }
     dst->uniq++;
     if (pj) *pj = primary_damage(dst, dr);
@@ -3477,7 +3502,9 @@ static HRESULT WINAPI TT_NOSP do_blt(Surface *dst, RECT *pdr, Surface *src, RECT
                 primary_damage_out(dst, &dr, pj);
             return DD_OK;
         }
-        if ((flags & ~fast_ign) == 0 && src && !src->st->client && src->st != dst->st &&
+        const DWORD op_flags = flags & ~fast_ign;
+        if ((op_flags == 0 || op_flags == DDBLT_KEYSRC || op_flags == DDBLT_KEYSRCOVERRIDE) &&
+            src && !src->st->client && src->st != dst->st &&
             src->fmt.kind == dst->fmt.kind && src->fmt.bpp == dst->fmt.bpp &&
             (dst->fmt.kind != K_RGB || (dst->fmt.masks[0] == src->fmt.masks[0] && dst->fmt.masks[1] == src->fmt.masks[1] &&
                                         dst->fmt.masks[2] == src->fmt.masks[2] && dst->fmt.masks[3] == src->fmt.masks[3]))) {
@@ -3487,17 +3514,92 @@ static HRESULT WINAPI TT_NOSP do_blt(Surface *dst, RECT *pdr, Surface *src, RECT
                 return DDERR_INVALIDRECT;
             if ((dr.right - dr.left) == (sr.right - sr.left) && (dr.bottom - dr.top) == (sr.bottom - sr.top)) {
                 const int B = fmt_bytes(dst->fmt);
-                const size_t nbytes = (size_t)(dr.right - dr.left) * (size_t)B;
+                const LONG w = dr.right - dr.left;
                 const LONG h = dr.bottom - dr.top;
-                for (LONG i = 0; i < h; i++) {
-                    uint8_t *drow = dst->st->bits + (ptrdiff_t)(dr.top + i) * dst->st->pitch + (size_t)dr.left * (size_t)B;
-                    const uint8_t *srow = src->st->bits + (ptrdiff_t)(sr.top + i) * src->st->pitch + (size_t)sr.left * (size_t)B;
-                    dd_row_copy_inline(drow, srow, nbytes);
+                if (op_flags == 0) {
+                    const size_t nbytes = (size_t)w * (size_t)B;
+                    for (LONG i = 0; i < h; i++) {
+                        uint8_t *drow = dst->st->bits + (ptrdiff_t)(dr.top + i) * dst->st->pitch + (size_t)dr.left * (size_t)B;
+                        const uint8_t *srow = src->st->bits + (ptrdiff_t)(sr.top + i) * src->st->pitch + (size_t)sr.left * (size_t)B;
+                        dd_row_copy_inline(drow, srow, nbytes);
+                    }
+                    dst->uniq++;
+                    if (__builtin_expect(pj != nullptr && is_primary_chain(dst) && dst == front_of(dst), 0))
+                        primary_damage_out(dst, &dr, pj);
+                    return DD_OK;
                 }
-                dst->uniq++;
-                if (__builtin_expect(pj != nullptr && is_primary_chain(dst) && dst == front_of(dst), 0))
-                    primary_damage_out(dst, &dr, pj);
-                return DD_OK;
+                if (B == 1 || B == 2 || B == 4) {
+                    DWORD lo, hi;
+                    if (op_flags == DDBLT_KEYSRC) {
+                        if (!(src->desc.dwFlags & DDSD_CKSRCBLT)) return DDERR_INVALIDPARAMS;
+                        lo = src->desc.ckSrcBlt.lo;
+                        hi = src->desc.ckSrcBlt.hi;
+                    } else {
+                        lo = fx->ckSrc.lo;
+                        hi = fx->ckSrc.hi;
+                    }
+                    const DWORD vmask = fmt_value_mask(src->fmt);
+                    const DWORD skmask = fmt_key_mask(src->fmt);
+                    lo &= skmask;
+                    hi &= skmask;
+                    if (hi < lo) hi = lo;
+                    const ptrdiff_t dpitch = dst->st->pitch;
+                    const ptrdiff_t spitch = src->st->pitch;
+                    uint8_t *drow = dst->st->bits + (ptrdiff_t)dr.top * dpitch + (size_t)dr.left * (size_t)B;
+                    const uint8_t *srow = src->st->bits + (ptrdiff_t)sr.top * spitch + (size_t)sr.left * (size_t)B;
+                    if (B == 1) {
+                        const uint8_t vm = (uint8_t)vmask, km = (uint8_t)skmask, klo = (uint8_t)lo, khi = (uint8_t)hi;
+                        if (klo == khi && vm == 0xFFu && km == 0xFFu) {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) { uint8_t v = srow[x]; if (v != klo) drow[x] = v; }
+                        } else if (klo == khi) {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) { uint8_t v = srow[x] & vm; if ((v & km) != klo) drow[x] = v; }
+                        } else {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) { uint8_t v = srow[x] & vm, k = v & km; if (k < klo || k > khi) drow[x] = v; }
+                        }
+                    } else if (B == 2) {
+                        const uint16_t vm = (uint16_t)vmask, km = (uint16_t)skmask, klo = (uint16_t)lo, khi = (uint16_t)hi;
+                        if (klo == khi) {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) {
+                                    uint16_t v; memcpy(&v, srow + (size_t)x * 2u, 2u);
+                                    v &= vm;
+                                    if ((v & km) != klo) memcpy(drow + (size_t)x * 2u, &v, 2u);
+                                }
+                        } else {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) {
+                                    uint16_t v; memcpy(&v, srow + (size_t)x * 2u, 2u);
+                                    v &= vm;
+                                    uint16_t k = v & km;
+                                    if (k < klo || k > khi) memcpy(drow + (size_t)x * 2u, &v, 2u);
+                                }
+                        }
+                    } else {
+                        if (lo == hi) {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) {
+                                    uint32_t v; memcpy(&v, srow + (size_t)x * 4u, 4u);
+                                    v &= vmask;
+                                    if ((v & skmask) != lo) memcpy(drow + (size_t)x * 4u, &v, 4u);
+                                }
+                        } else {
+                            for (LONG i = 0; i < h; i++, drow += dpitch, srow += spitch)
+                                for (LONG x = 0; x < w; x++) {
+                                    uint32_t v; memcpy(&v, srow + (size_t)x * 4u, 4u);
+                                    v &= vmask;
+                                    uint32_t k = v & skmask;
+                                    if (k < lo || k > hi) memcpy(drow + (size_t)x * 4u, &v, 4u);
+                                }
+                        }
+                    }
+                    dst->uniq++;
+                    if (__builtin_expect(pj != nullptr && is_primary_chain(dst) && dst == front_of(dst), 0))
+                        primary_damage_out(dst, &dr, pj);
+                    return DD_OK;
+                }
             }
         }
     }

@@ -1398,8 +1398,34 @@ static inline __attribute__((always_inline)) bool bitblt_fast_srccopy(HDC hd, in
     }
     return true;
 }
+static BOOL bitblt_src(gdi_dc *dc, int x, int y, int w, int h, gdi_dc *sdc, int sx, int sy, DWORD rop)
+{
+    src_info si;
+    if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
+    if (w < 0 || h < 0) return TRUE;
+    /* BitBlt does not stretch: the source has the destination's device size, signed along sdc's axes */
+    RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
+    double ax, ay, ux, uy;
+    gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
+    gdi_lp_to_dp(sdc, (double)sx + 1.0, (double)sy + 1.0, &ux, &uy);
+    double sdw = (ux < ax) ? -((double)d.right - d.left) : ((double)d.right - d.left);
+    double sdh = (uy < ay) ? -((double)d.bottom - d.top) : ((double)d.bottom - d.top);
+    if (sdc->s.layout & 1 /* LAYOUT_RTL */) ax += 1.0;
+    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, sdw, sdh, rop, 1);
+}
 static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
 {
+    if (!rop_uses_src(rop)) {
+        memdc_shared_lock ml(hd);
+        if (gdi_dc *dc = ml.dc) {
+            if (!rop_uses_pat(rop) || gdi_brush_shared_safe(dc->s.brush))
+                return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+        }
+    } else {
+        memdc_shared_pair mp(hd, hs);
+        if (mp.dc && mp.sdc && (!rop_uses_pat(rop) || gdi_brush_shared_safe(mp.dc->s.brush)))
+            return bitblt_src(mp.dc, x, y, w, h, mp.sdc, sx, sy, rop);
+    }
     gdi_held_present present(hd);
     gdi_guard g; gdi_dc *dc = gdi_get_dc_locked(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1415,18 +1441,7 @@ static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, i
         return r;
     }
     gdi_dc *sdc = gdi_get_dc_locked(hs);
-    src_info si;
-    if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
-    if (w < 0 || h < 0) return TRUE;
-    /* BitBlt does not stretch: the source has the destination's device size, signed along sdc's axes */
-    RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
-    double ax, ay, ux, uy;
-    gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
-    gdi_lp_to_dp(sdc, (double)sx + 1.0, (double)sy + 1.0, &ux, &uy);
-    double sdw = (ux < ax) ? -((double)d.right - d.left) : ((double)d.right - d.left);
-    double sdh = (uy < ay) ? -((double)d.bottom - d.top) : ((double)d.bottom - d.top);
-    if (sdc->s.layout & 1 /* LAYOUT_RTL */) ax += 1.0;
-    BOOL r = blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, sdw, sdh, rop, 1);
+    BOOL r = bitblt_src(dc, x, y, w, h, sdc, sx, sy, rop);
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
 }

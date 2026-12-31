@@ -1354,6 +1354,7 @@ struct glctx {
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
 static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
+static uint32_t peer_ctx_count = 0;                    /* live contexts converted to is_peer (protected by gl_lock, atomic load on fast path) */
 struct gl_gamma;
 void tt_gl_gamma_draw(gl_gamma **gp, void *(*get_proc)(const char *), int w, int h);
 void tt_gl_gamma_free(gl_gamma *g);
@@ -2528,8 +2529,8 @@ static void gl_snapshot_surf_for_peer(bool rebind = false)
     h = cur_draw->h;
     int64_t now = tt_vblank_now(), before = cur_draw->peer_ns;
     if (rebind) cur_draw->peer_ns = now;
-    /* a loop of frames, and no other thread can come: the picture is saved when there is a second context (gl_save_skipped) */
-    if (contexts.size() == 1 && before && now - before < 100000000) {
+    /* a loop of frames with no active peer contexts: skip full-screen glReadPixels until a peer actually attaches */
+    if (rebind && peer_ctx_count == 0 && before && now - before < 100000000) {
         __atomic_store_n(&cur_draw->peer_skipped, true, __ATOMIC_RELAXED);
         cur_ctx->seen_peer_gen = cur_draw->peer_gen;
         w = 0;
@@ -2554,7 +2555,12 @@ static void gl_snapshot_surf_for_peer(bool rebind = false)
     pthread_mutex_unlock(&gl_lock);
     free(old_px);
 }
-static void gl_save_skipped() { if (cur_draw && __atomic_load_n(&cur_draw->peer_skipped, __ATOMIC_RELAXED)) gl_snapshot_surf_for_peer(); }
+static void gl_save_skipped(bool force = false)
+{
+    if (!cur_draw || !__atomic_load_n(&cur_draw->peer_skipped, __ATOMIC_RELAXED)) return;
+    if (!force && __atomic_load_n(&peer_ctx_count, __ATOMIC_ACQUIRE) == 0) return;
+    gl_snapshot_surf_for_peer(false);
+}
 static void gl_load_peer_from_surf()
 {
     if (!cur_ctx || !cur_ctx->is_peer || !cur_draw) return;
@@ -3263,6 +3269,7 @@ static void drop_current(void)
     if (old_mig_ctx != EGL_NO_CONTEXT) h_eglDestroyContext(old_mig_edpy, old_mig_ctx);
 
     if (cur_ctx && !cur_ctx->is_peer && cur_draw && cur_draw != ds) gl_drain_cross_swap_if_pending();
+    bool was_same_rebind = false;
     bool unbound_prev = (prev_edpy != EGL_NO_DISPLAY && (prev_edpy != edpy || prev_api != api));
     if (unbound_prev) {
         if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
@@ -3271,7 +3278,8 @@ static void drop_current(void)
     } else if (cur_ctx && cur_ctx != c && cur_ctx->is_peer) {
         gl_flush_peer_to_surf();
     } else if (cur_ctx && cur_ctx == c && cur_draw && cur_draw == ds && !c->is_peer && !c->is_bitmap) {
-        /* Same-context rebind on the window: snapshot backbuffer so a concurrent peer-thread context sees it. */
+        /* Same-context rebind on the window: snapshot backbuffer only when needed for peer-thread contexts. */
+        was_same_rebind = true;
         gl_snapshot_surf_for_peer(true);
     }
     h_eglBindAPI(api);
@@ -3294,6 +3302,7 @@ static void drop_current(void)
             c->edpy = pbuf_dpy;
             c->ctx = pc;
             c->is_peer = true;
+            __atomic_add_fetch(&peer_ctx_count, 1u, __ATOMIC_RELEASE);
             c->peer_surf = ps;
             c->peer_w = ds->w; c->peer_h = ds->h;
             edpy = pbuf_dpy; ectx = pc; dsurf = rsurf = ps;
@@ -3329,6 +3338,7 @@ static void drop_current(void)
         c->has_pending_state = false;
         bool no_compat = c->is_core || c->api == EGL_OPENGL_ES_API;
         bool is_es = (c->api == EGL_OPENGL_ES_API);
+        bool multi_ctx = contexts.size() > 1;
         cur_ctx = c; cur_dc = draw_dc; cur_rdc = read_dc; cur_draw = ds; cur_read = rs;
         glsurf_unref_locked(od);
         glsurf_unref_locked(or_);
@@ -3337,7 +3347,7 @@ static void drop_current(void)
         if (apply_st) apply_gl_state(st, no_compat, is_es);
         gl_detect_swrast_once();
         if (became_peer) gl_load_peer_from_surf();
-        else { gl_sync_peer_if_needed(); gl_save_skipped(); }
+        else { gl_sync_peer_if_needed(); gl_save_skipped(!was_same_rebind && multi_ctx); }
         return true;
     }
     if (cur_ctx != c) c->owner = prev_owner;
@@ -4382,7 +4392,7 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
     pthread_mutex_lock(&gl_lock);
     contexts[c] = c;
     pthread_mutex_unlock(&gl_lock);
-    gl_save_skipped();
+    if (!share) gl_save_skipped(true);
     return c;
 }
 static WINAPI TT_NOSP bool valid_dc(HDC dc)
@@ -4539,6 +4549,7 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
         }
     }
     contexts.erase(h);
+    if (c->is_peer) __atomic_sub_fetch(&peer_ctx_count, 1u, __ATOMIC_RELEASE);
     EGLDisplay edpy = c->edpy;
     EGLContext ectx = c->ctx;
     EGLSurface bsurf = c->bmp_surf;
