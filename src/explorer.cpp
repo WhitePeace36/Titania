@@ -908,15 +908,6 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
     std::vector<std::u16string> history_;
     size_t hist_pos_ = 0;
     std::unordered_map<std::u16string, ExpVarBox *> props_;
-    void clear_props()
-    {
-        std::unordered_map<std::u16string, ExpVarBox *> doomed;
-        {
-            tt::ScopedLock l(mu_);
-            doomed.swap(props_);
-        }
-        for (auto &kv : doomed) if (kv.second) kv.second->drop();
-    }
     HRESULT push_nav(const std::u16string &url)
     {
         tt::ScopedLock l(mu_);
@@ -928,9 +919,40 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
         loc_name_ = (sl != std::u16string::npos && sl + 1 < url.size()) ? url.substr(sl + 1) : url;
         return S_OK;
     }
+    LONG own_refs_ = 1;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<DesktopDispatch *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (!self->props_.empty() || self->browser_)) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->props_.empty()) {
+                auto it = self->props_.begin();
+                ExpVarBox *b = it->second;
+                self->props_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->drop();
+            }
+            if (ShellBrowser *br = self->browser_) {
+                self->browser_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                br->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DesktopDispatch *p) { destroy(p); }
 public:
     DesktopDispatch() { services_.owner = this; browser_ = new (std::nothrow) ShellBrowser(); }
-    ~DesktopDispatch() { clear_props(); if (browser_) browser_->Release(); pthread_mutex_destroy(&mu_); }
+    ~DesktopDispatch() { pthread_mutex_destroy(&mu_); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy_cold(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;

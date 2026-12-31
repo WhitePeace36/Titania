@@ -7692,6 +7692,10 @@ static void *service_host_accept_thread(void *arg) {
         auto *h = static_cast<WS_SERVICE_HOST *>(p);
         if (h && !tt_unwind_ending && ws_obj_release(h, MAGIC_HOST)) destroy_host(h);
     }, /*at_end=*/false);
+    bool ep_pinned = tt_pin_add(entry);
+    tt::UnwindUndo ep_pin_undo(ep_pinned ? (void *)entry : nullptr, [](void *p) {
+        if (p) tt_pin_drop(p);
+    }, /*at_end=*/true);
 
     while (!host->stopFlag.load(std::memory_order_acquire)) {
         WS_CHANNEL *ch = nullptr;
@@ -7800,6 +7804,8 @@ static void *service_host_accept_thread(void *arg) {
         accept_channel_cleanup(g);
     }
 
+    ep_pin_undo.end();
+    if (ep_pinned) tt_pin_drop(entry);
     host_undo.end();
     if (ws_obj_release(host, MAGIC_HOST)) destroy_host(host);
     return nullptr;
@@ -7889,7 +7895,7 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
             if (e->threadRunning) {
                 t = e->thread;
                 e->threadRunning = false;
-                if (pthread_equal(t, pthread_self())) detach_self = true;
+                if (tt_pin_count(e) || pthread_equal(t, pthread_self())) detach_self = true;
                 else join = true;
             }
         }

@@ -42,6 +42,7 @@
 #include "hid.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
@@ -692,59 +693,87 @@ struct shared_port {
     bool parked, end, waiting, theirs;   /* parked: packets, but no waiter: the thread looks at `kick` only; theirs: they are for waiting threads of another process */
     int rounds;                          /* ... which have not taken them for so long (it may be stopped) */
 };
+static void iocp_retire_pks_push_list(void *list)
+{
+    if (!list) return;
+    void *tail = list;
+    while (*(void **)tail) tail = *(void **)tail;
+    void *head = __atomic_load_n(&g_retired_pks, __ATOMIC_RELAXED);
+    do {
+        *(void **)tail = head;
+    } while (!__atomic_compare_exchange_n(&g_retired_pks, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_iocp_drain_hook);
+}
 static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void)
 {
-    void *pks = __atomic_exchange_n(&g_retired_pks, (void *)nullptr, __ATOMIC_ACQ_REL);
-    while (pks) {
-        void *next = *(void **)pks;
-        free(pks);
-        pks = next;
+    if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+        tt_retire_drain_mark(&g_iocp_drain_hook);
+        return;
+    }
+    {
+        tt::UnwindUndo repush_pks((void *)nullptr, [](void *p) {
+            if (p) iocp_retire_pks_push_list(p);
+        }, /*at_end=*/true);
+        void *pks = nullptr;
+        {
+            tt::NoStop ns;
+            pks = __atomic_exchange_n(&g_retired_pks, (void *)nullptr, __ATOMIC_ACQ_REL);
+            repush_pks.held(pks);
+        }
+        while (pks) {
+            void *next = *(void **)pks;
+            {
+                tt::NoStop ns;
+                repush_pks.held(next);
+                *(void **)pks = nullptr;
+            }
+            free(pks);
+            pks = next;
+        }
+        repush_pks.end();
     }
     if (!__atomic_load_n(&g_iocp_retired_pending, __ATOMIC_ACQUIRE)) return;
-    struct drop_item { tt_object *o; uint32_t refs; };
-    drop_item stack_drops[16];
-    size_t n_drops = 0;
-    std::vector<drop_item> heap_drops;
-    bool more = false;
-    {
-        tt::ScopedLock lk(g_iocp_retire_lock);
-        port **pp = &g_retired_ports;
-        while (*pp) {
-            port *p = *pp;
-            if (__atomic_load_n(&p->wait_q_pins, __ATOMIC_ACQUIRE) != 0) {
-                pp = &p->retired_next;
-                continue;
-            }
-            *pp = p->retired_next;
-            p->retired_next = nullptr;
-            uint32_t n = p->retired_refs;
-            p->retired_refs = 0;
-            tt_object *o = p->retired_obj;
-            p->retired_obj = nullptr;
-            if (o && n) {
-                if (n_drops < 16) stack_drops[n_drops++] = { o, n };
-                else if (tt::try_vec_grow(heap_drops, heap_drops.size() + 1)) heap_drops.push_back({ o, n });
-                else {
-                    p->retired_obj = o;
-                    p->retired_refs = n;
-                    p->retired_next = g_retired_ports;
-                    g_retired_ports = p;
+    tt::UnwindUndo repush_mark((void *)1, [](void *p) {
+        if (p && __atomic_load_n(&g_iocp_retired_pending, __ATOMIC_ACQUIRE))
+            tt_retire_drain_mark(&g_iocp_drain_hook);
+    }, /*at_end=*/true);
+    for (;;) {
+        tt_object *o = nullptr;
+        uint32_t n = 0;
+        bool more = false;
+        {
+            tt::ScopedLock lk(g_iocp_retire_lock);
+            port **pp = &g_retired_ports;
+            while (*pp) {
+                port *p = *pp;
+                if (__atomic_load_n(&p->wait_q_pins, __ATOMIC_ACQUIRE) != 0) {
+                    pp = &p->retired_next;
+                    continue;
+                }
+                *pp = p->retired_next;
+                p->retired_next = nullptr;
+                n = p->retired_refs;
+                p->retired_refs = 0;
+                o = p->retired_obj;
+                p->retired_obj = nullptr;
+                if (o && n) {
+                    if (n > 1) __atomic_sub_fetch(&o->refs, (int)(n - 1), __ATOMIC_ACQ_REL);
                     break;
                 }
+                o = nullptr;
+                n = 0;
             }
+            more = (g_retired_ports != nullptr);
+            __atomic_store_n(&g_iocp_retired_pending, more ? 1u : 0u, __ATOMIC_SEQ_CST);
         }
-        more = (g_retired_ports != nullptr);
-        __atomic_store_n(&g_iocp_retired_pending, more ? 1u : 0u, __ATOMIC_SEQ_CST);
+        if (!o) {
+            if (more) tt_retire_drain_mark(&g_iocp_drain_hook);
+            break;
+        }
+        tt_object_release(o);
+        if (!more) break;
     }
-    if (more) tt_retire_drain_mark(&g_iocp_drain_hook);
-    for (size_t i = 0; i < n_drops; i++) {
-        uint32_t rem = stack_drops[i].refs;
-        while (rem--) tt_object_release(stack_drops[i].o);
-    }
-    for (const auto &d : heap_drops) {
-        uint32_t rem = d.refs;
-        while (rem--) tt_object_release(d.o);
-    }
+    repush_mark.end();
 }
 struct wire { uint64_t key, ov, bytes, wcp_tag; uint32_t status, wcp_pid, pad[6]; };
 static_assert(sizeof(wire) == 64 && PIPE_BUF % sizeof(wire) == 0, "one layout for 32- and 64-bit processes, written whole");
@@ -4191,17 +4220,46 @@ static void unpin_nt_pins_box(NtPinsBox *b)
         if (b->pins[i]) { tt_nt_req *q = b->pins[i]; b->pins[i] = nullptr; tt_nt_req_unpin(q); }
     free(b);
 }
+static void drain_retired_nt_pins(void);
+TT_RETIRE_DRAIN_HOOK(g_nt_pins_drain_hook, drain_retired_nt_pins)
+static void retire_nt_pins_push_list(NtPinsBox *list)
+{
+    if (!list) return;
+    NtPinsBox *tail = list;
+    while (tail->retire_next) tail = tail->retire_next;
+    NtPinsBox *head = __atomic_load_n(&g_retired_nt_pins, __ATOMIC_RELAXED);
+    do { tail->retire_next = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_nt_pins, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_nt_pins_drain_hook);
+}
 static void drain_retired_nt_pins(void)
 {
-    NtPinsBox *list = __atomic_exchange_n(&g_retired_nt_pins, (NtPinsBox *)nullptr, __ATOMIC_SEQ_CST);
+    if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+        tt_retire_drain_mark(&g_nt_pins_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush((void *)nullptr, [](void *p) {
+        if (p) retire_nt_pins_push_list((NtPinsBox *)p);
+    }, /*at_end=*/true);
+    NtPinsBox *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_nt_pins, (NtPinsBox *)nullptr, __ATOMIC_SEQ_CST);
+        repush.held(list);
+    }
     while (list) {
         NtPinsBox *b = list;
-        list = b->retire_next;
-        b->retire_next = nullptr;
+        NtPinsBox *nxt = b->retire_next;
+        {
+            tt::NoStop ns;
+            repush.held(nxt);
+            b->retire_next = nullptr;
+        }
+        list = nxt;
         unpin_nt_pins_box(b);
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_nt_pins_drain_hook, drain_retired_nt_pins)
 static void retire_nt_pins_box(void *v)
 {
     auto *b = (NtPinsBox *)v;

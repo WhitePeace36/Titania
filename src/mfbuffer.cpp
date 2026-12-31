@@ -1317,6 +1317,7 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t map_cv_ = PTHREAD_COND_INITIALIZER;
     bool mapping_ = false;
+    bool map_pinned_ = false;
     pthread_t map_owner_ = 0;
     D3D9TwoD twod_{ this };
     D3D9Service svc_{ this };
@@ -1330,11 +1331,16 @@ public:
     unsigned locks_ = 0;
     DWORD lock_flags_ = 0;
 
+    bool map_owned_by_self(pthread_t me) const
+    {
+        return map_pinned_ ? (tt_pin_count(&map_cv_) != 0) : pthread_equal(map_owner_, me);
+    }
     static void finish_map_unwind(void *p)
     {
         auto *self = static_cast<D3D9SurfaceBuffer *>(p);
         if (!self) return;
         tt_mutex_lock_plain(&self->lock_);
+        if (self->map_pinned_) { tt_pin_drop(&self->map_cv_); self->map_pinned_ = false; }
         self->mapping_ = false;
         self->map_owner_ = 0;
         pthread_cond_broadcast(&self->map_cv_);
@@ -1494,13 +1500,14 @@ public:
         {
             tt::ScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
-                if (pthread_equal(map_owner_, me)) return MF_E_UNEXPECTED;
+                if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
             }
             if (mapping_) return MF_E_SHUTDOWN;
             if (linear_) return MF_E_UNEXPECTED;
             if (!locks_) {
                 mapping_ = true;
+                map_pinned_ = tt_pin_add(&map_cv_);
                 map_owner_ = me;
                 AddRef();
                 ref_undo.held(this);
@@ -1526,6 +1533,7 @@ public:
                     locks_ = 1;
                     out_rect = r;
                 }
+                if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
                 mapping_ = false;
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
@@ -1557,7 +1565,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
-                if (pthread_equal(map_owner_, me)) return MF_E_UNEXPECTED;
+                if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
             }
             if (mapping_) return MF_E_SHUTDOWN;
@@ -1566,6 +1574,7 @@ public:
             memset(&rect_, 0, sizeof rect_);
             lock_flags_ = 0;
             mapping_ = true;
+            map_pinned_ = tt_pin_add(&map_cv_);
             map_owner_ = me;
             AddRef();
             ref_undo.held(this);
@@ -1576,6 +1585,7 @@ public:
             { tt::AppCall app; surface_->UnlockRect(); }
             {
                 tt::ScopedLock l(lock_);
+                if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
                 mapping_ = false;
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
@@ -1610,7 +1620,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
-                if (pthread_equal(map_owner_, me)) return MF_E_UNEXPECTED;
+                if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
             }
             if (mapping_) return MF_E_SHUTDOWN;
@@ -1620,6 +1630,7 @@ public:
             } else {
                 if (locks_) return MF_E_INVALIDREQUEST;   /* currently locked via Lock2D */
                 mapping_ = true;
+                map_pinned_ = tt_pin_add(&map_cv_);
                 map_owner_ = me;
                 AddRef();
                 ref_undo.held(this);
@@ -1657,6 +1668,7 @@ public:
                     locks_ = 1;
                     out_ptr = linear_;
                 }
+                if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
                 mapping_ = false;
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
@@ -1686,7 +1698,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
-                if (pthread_equal(map_owner_, me)) return MF_E_UNEXPECTED;
+                if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
             }
             if (mapping_) return MF_E_SHUTDOWN;
@@ -1695,6 +1707,7 @@ public:
             buf = linear_;
             linear_ = nullptr;   /* first: unlocked, also when the surface raises an exception */
             mapping_ = true;
+            map_pinned_ = tt_pin_add(&map_cv_);
             map_owner_ = me;
             AddRef();
             ref_undo.held(this);
@@ -1716,6 +1729,7 @@ public:
         free(buf);
         {
             tt::ScopedLock l(lock_);
+            if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
             mapping_ = false;
             map_owner_ = 0;
             pthread_cond_broadcast(&map_cv_);

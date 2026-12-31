@@ -852,6 +852,7 @@ struct D12 {
     pthread_t busy_owner = 0;
     uint32_t busy_waiters = 0;
     bool busy = false;
+    bool busy_pinned = false;
     void *queue = NULL, *dev = NULL, *alloc[3] = {}, *list = NULL, *fence = NULL, *rtv_heap = NULL;   /* referenced */
     tt::ComBoxNode<tt::IUnknown> *bufs[16] = {};
     uint64_t fv = 0, slot_fv[3] = {}; UINT index = 0, frame = 0; HANDLE ev = NULL;
@@ -866,6 +867,7 @@ void d12_drop_busy(void *p)
     D12 *d = static_cast<D12 *>(p);
     tt::PlainLock l(lock);
     if (d->busy) {
+        if (d->busy_pinned) { tt_pin_drop(&d->busy_cv); d->busy_pinned = false; }
         d->busy = false;
         d->busy_owner = 0;
         if (d->busy_waiters > 0) pthread_cond_broadcast(&d->busy_cv);
@@ -881,7 +883,7 @@ void d12_drop_waiter(void *p)
 bool d12_busy_enter_locked(D12 *d, bool trylock, tt::UnwindUndo &undo, tt::UnwindUndo &wait_undo)
 {
     pthread_t me = pthread_self();
-    if (d->busy && pthread_equal(d->busy_owner, me)) return false;   /* refuse same-thread re-entry (avoid clobbering cmdlist/TLS/bufs) */
+    if (d->busy && (d->busy_pinned ? (tt_pin_count(&d->busy_cv) != 0) : pthread_equal(d->busy_owner, me))) return false;   /* refuse same-fiber re-entry (avoid clobbering cmdlist/TLS/bufs) */
     if (trylock) {
         if (d->busy) return false;
     } else {
@@ -896,6 +898,7 @@ bool d12_busy_enter_locked(D12 *d, bool trylock, tt::UnwindUndo &undo, tt::Unwin
         }
         if (d->busy) return false;
     }
+    d->busy_pinned = tt_pin_add(&d->busy_cv);
     d->busy_owner = me;
     d->busy = true;
     undo.held(d);
@@ -909,6 +912,7 @@ struct D12BusyExit {
     {
         Lock l;
         if (d->busy) {
+            if (d->busy_pinned) { tt_pin_drop(&d->busy_cv); d->busy_pinned = false; }
             d->busy = false;
             d->busy_owner = 0;
             if (d->busy_waiters > 0) pthread_cond_broadcast(&d->busy_cv);

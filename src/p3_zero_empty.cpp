@@ -3864,7 +3864,7 @@ struct InstallCbRef {
     void *cb = nullptr;
     explicit InstallCbRef(void *p) : cb(p) {}
     ~InstallCbRef() {
-        if (cb && tt_mem_readable(cb, sizeof(void *))) {
+        if (!tt_unwind_ending && cb && tt_mem_readable(cb, sizeof(void *))) {
             void *vt = nullptr;
             memcpy(&vt, cb, sizeof(vt));
             if (vt && tt_mem_readable(vt, 3 * sizeof(void *))) {
@@ -3890,10 +3890,28 @@ class InstallEngineObj final : public IInstallEngine2_ {
     CifRefPtr<InstallCbRef> cb_ref_;
     CifFileObj *cif_ = nullptr;
     std::map<std::string, DWORD> actions_;
+    static void destroy(void *p) {
+        auto *self = static_cast<InstallEngineObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->cif_ || self->cb_ref_)) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (CifFileObj *c = self->cif_) {
+                self->cif_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            if (self->cb_ref_) {
+                CifRefPtr<InstallCbRef> cb = std::move(self->cb_ref_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cb.reset();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(InstallEngineObj *p) { destroy(p); }
 public:
     ~InstallEngineObj() {
-        if (cif_) cif_->Release();
-        cb_ref_.reset();
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -3911,7 +3929,7 @@ public:
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (!r) delete this;
+        if (!r) destroy_cold(this);
         return r;
     }
     HRESULT WINAPI GetEngineStatus(DWORD *st) override {

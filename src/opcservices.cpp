@@ -2059,7 +2059,7 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
     pthread_cond_t load_cv_ = PTHREAD_COND_INITIALIZER;
     enum LoadState : int { LOADED = 0, PENDING = 1, LOADING = 2 };
     int load_state_ = LOADED;
-    bool has_loader_ = false;
+    bool loader_pinned_ = false;
     pthread_t loader_thr_{};
     HRESULT load_hr_ = S_OK;
     LONG own_refs_ = 1;
@@ -2074,23 +2074,24 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
             if (!p) return;
             auto *o = static_cast<OpcPackageObj *>(p);
             tt_mutex_lock_plain(&o->load_lock_);
+            if (o->loader_pinned_) { tt_pin_drop(&o->load_cv_); o->loader_pinned_ = false; }
             o->load_hr_ = E_FAIL;
             o->load_state_ = LOADED;
-            o->has_loader_ = false;
             pthread_cond_broadcast(&o->load_cv_);
             tt_mutex_unlock_plain(&o->load_lock_);
         }, /*at_end=*/true);
         {
             tt::ScopedLock l(load_lock_);
             while (load_state_ == LOADING) {
-                if (has_loader_ && pthread_equal(loader_thr_, self)) return E_FAIL;
+                if (loader_pinned_ ? (tt_pin_count(&load_cv_) != 0) : pthread_equal(loader_thr_, self)) return E_FAIL;
                 tt_cond_wait_look(&load_cv_, &load_lock_);
             }
             if (load_state_ == LOADED) return load_hr_;
+            bool pinned = tt_pin_add(&load_cv_);
             stm = pending_stream_;
             pending_stream_ = nullptr;
             load_state_ = LOADING;
-            has_loader_ = true;
+            loader_pinned_ = pinned;
             loader_thr_ = self;
             load_undo.held(this);
         }
@@ -2101,9 +2102,9 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
         HRESULT hr = stm ? populate_package_from_stream(stm->ptr, parts_, rels_) : E_FAIL;
         {
             tt::ScopedLock l(load_lock_);
+            if (loader_pinned_) { tt_pin_drop(&load_cv_); loader_pinned_ = false; }
             load_hr_ = hr;
             load_state_ = LOADED;
-            has_loader_ = false;
             pthread_cond_broadcast(&load_cv_);
             load_undo.end();
         }

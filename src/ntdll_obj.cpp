@@ -3165,22 +3165,79 @@ static inline void keyed_bucket_unlock_plain(keyed_bucket *b)
 }
 static keyed_entry *keyed_retired_head = nullptr;
 static tt_object *keyed_retired_objs = nullptr;
+static void keyed_drain_retired_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_keyed_drain_hook, keyed_drain_retired_hook)
+static void keyed_retired_entries_push_list(keyed_entry *list)
+{
+    if (!list) return;
+    keyed_entry *tail = list;
+    while (tail->next) tail = tail->next;
+    keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_keyed_drain_hook);
+}
+static void keyed_retired_objs_push_list(tt_object *list)
+{
+    if (!list) return;
+    tt_object *tail = list;
+    while (tail->own_next) tail = tail->own_next;
+    tt_object *head = __atomic_load_n(&keyed_retired_objs, __ATOMIC_RELAXED);
+    do { tail->own_next = head; }
+    while (!__atomic_compare_exchange_n(&keyed_retired_objs, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_keyed_drain_hook);
+}
 static WINAPI __attribute__((noinline, cold)) void keyed_drain_retired_slow(void)
 {
-    keyed_entry *list = __atomic_exchange_n(&keyed_retired_head, (keyed_entry *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        keyed_entry *next = list->next;
-        tt_object *o = list->o;
-        delete list;
-        if (o) keyed_oref_drop(o);
-        list = next;
+    if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+        tt_retire_drain_mark(&g_keyed_drain_hook);
+        return;
     }
-    tt_object *olist = __atomic_exchange_n(&keyed_retired_objs, (tt_object *)nullptr, __ATOMIC_ACQ_REL);
-    while (olist) {
-        tt_object *next = olist->own_next;
-        olist->own_next = nullptr;
-        keyed_oref_drop(olist);
-        olist = next;
+    {
+        tt::UnwindUndo repush((void *)nullptr, [](void *p) {
+            if (p) keyed_retired_entries_push_list((keyed_entry *)p);
+        }, /*at_end=*/true);
+        keyed_entry *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&keyed_retired_head, (keyed_entry *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            keyed_entry *nxt = list->next;
+            {
+                tt::NoStop ns;
+                repush.held(nxt);
+                list->next = nullptr;
+            }
+            tt_object *o = list->o;
+            delete list;
+            if (o) keyed_oref_drop(o);
+            list = nxt;
+        }
+        repush.end();
+    }
+    {
+        tt::UnwindUndo repush((void *)nullptr, [](void *p) {
+            if (p) keyed_retired_objs_push_list((tt_object *)p);
+        }, /*at_end=*/true);
+        tt_object *olist = nullptr;
+        {
+            tt::NoStop ns;
+            olist = __atomic_exchange_n(&keyed_retired_objs, (tt_object *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(olist);
+        }
+        while (olist) {
+            tt_object *nxt = olist->own_next;
+            {
+                tt::NoStop ns;
+                repush.held(nxt);
+                olist->own_next = nullptr;
+            }
+            keyed_oref_drop(olist);
+            olist = nxt;
+        }
+        repush.end();
     }
 }
 static inline __attribute__((always_inline)) void keyed_drain_retired(void)
@@ -3190,7 +3247,6 @@ static inline __attribute__((always_inline)) void keyed_drain_retired(void)
         keyed_drain_retired_slow();
 }
 static void keyed_drain_retired_hook(void) { keyed_drain_retired(); }
-TT_RETIRE_DRAIN_HOOK(g_keyed_drain_hook, keyed_drain_retired_hook)
 static void keyed_obj_undo(void *p)
 {
     tt_object *o = (tt_object *)p;

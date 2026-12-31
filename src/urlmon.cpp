@@ -7905,6 +7905,8 @@ class NsBindSink final : public IInternetProtocolSink_um {
     std::u16string url_;
     DWORD bindf_;
     pthread_t main_tid_;
+    bool main_pinned_ = false;
+    bool on_main() const { return main_pinned_ ? (tt_pin_count(this) != 0) : pthread_equal(pthread_self(), main_tid_); }
     int in_continue_ = 0;
     int in_callback_ = 0;
     int in_read_ = 0;
@@ -8864,9 +8866,10 @@ public:
         }
         return E_NOINTERFACE;
     }
+    void set_main_pinned(bool v) { main_pinned_ = v; }
     HRESULT WINAPI Switch(PROTOCOLDATA_um *pd) override
     {
-        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && pthread_equal(pthread_self(), main_tid_)) return E_FAIL_;
+        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && on_main()) return E_FAIL_;
         if (!pd || !tt_mem_readable(pd, sizeof(PROTOCOLDATA_um))) return E_INVALIDARG_;
         Task t{};
         t.kind = TK_SWITCH;
@@ -8884,7 +8887,7 @@ public:
         {
             std::u16string tmp;
             if (szStatusText) read_guest_wstr(szStatusText, tmp);
-            if (!pthread_equal(pthread_self(), main_tid_) || in_reentrant() || has_pending()) {
+            if (!on_main() || in_reentrant() || has_pending()) {
                 Task t{};
                 t.kind = TK_PROGRESS;
                 t.code = ulStatusCode;
@@ -8906,7 +8909,7 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(this);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_reentrant() || has_pending()) {
+        if (!on_main() || in_reentrant() || has_pending()) {
             Task t{};
             t.kind = TK_DATA;
             t.bscf = grfBSCF;
@@ -8928,7 +8931,7 @@ public:
         {
             std::u16string tmp;
             if (szResult) read_guest_wstr(szResult, tmp);
-            if (!pthread_equal(pthread_self(), main_tid_) || in_reentrant() || has_pending()) {
+            if (!on_main() || in_reentrant() || has_pending()) {
                 Task t{};
                 t.kind = TK_RESULT;
                 t.hr = hrResult;
@@ -9114,6 +9117,13 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
     auto *sink = NsBindSink::create(bsc, bind, proto, proto_clsid, url_str, bindf, false, want_file);
     if (!sink) return E_OUTOFMEMORY_;
     refs.hold(sink);
+    bool sink_pinned = tt_pin_add(sink);
+    if (sink_pinned) sink->set_main_pinned(true);
+    tt::UnwindUndo sink_pin_undo(sink_pinned ? (void *)sink : nullptr, [](void *p) {
+        if (p) tt_pin_drop(p);
+    }, /*at_end=*/true);
+    struct SinkPinDrop { void *p; tt::UnwindUndo &u; ~SinkPinDrop() { u.end(); if (p) tt_pin_drop(p); } }
+        sink_pin_guard{ sink_pinned ? (void *)sink : nullptr, sink_pin_undo };
     bind->set_active_sink(sink);
     bind->set_proto(proto);
     bind->AddRef();
@@ -9237,6 +9247,13 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
         return E_OUTOFMEMORY_;
     }
     refs.hold(sink);
+    bool sink_pinned = tt_pin_add(sink);
+    if (sink_pinned) sink->set_main_pinned(true);
+    tt::UnwindUndo sink_pin_undo(sink_pinned ? (void *)sink : nullptr, [](void *p) {
+        if (p) tt_pin_drop(p);
+    }, /*at_end=*/true);
+    struct SinkPinDrop { void *p; tt::UnwindUndo &u; ~SinkPinDrop() { u.end(); if (p) tt_pin_drop(p); } }
+        sink_pin_guard{ sink_pinned ? (void *)sink : nullptr, sink_pin_undo };
     sink->set_obj_context(moniker, pbc, scheme, riid);
     sink->AddRef();
     refs.hold(sink, clear_sink_obj_ctx);

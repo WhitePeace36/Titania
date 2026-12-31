@@ -738,7 +738,7 @@ public:
     std::deque<Op> ops_;
     HRESULT error_ = S_OK, final_hr_ = S_OK;
     LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs; internal refs (+1 while app_refs_ > 0, +1 for worker) */
-    bool worker_ = false, exited_ = false, quit_ = false, worker_tid_set_ = false;
+    bool worker_ = false, exited_ = false, quit_ = false, worker_tid_set_ = false, worker_pinned_ = false;
     pthread_t worker_tid_{};
     IMFSinkWriterCallback_ *callback_ = nullptr;
     IMFSinkWriterCallback2_ *callback2_ = nullptr;
@@ -1003,8 +1003,12 @@ public:
     }
 
     Stream *stream(DWORD i) { return i < streams_.size() ? streams_[i] : nullptr; }
-    /* on the worker thread (lock_ held): application callbacks run there */
-    bool on_worker() const { return worker_tid_set_ && pthread_equal(pthread_self(), worker_tid_); }
+    /* on the worker fiber/thread (lock_ held): application callbacks run there */
+    bool on_worker() const
+    {
+        return worker_pinned_ ? (tt_pin_count(&worker_cond_) != 0)
+                              : (worker_tid_set_ && pthread_equal(pthread_self(), worker_tid_));
+    }
 
     /* ---------------------------------------------------------------- stream configuration */
     /* sets up `s` to take `in` (stream locked, state INITIAL); takes ownership of pre-AddRef'd `params`
@@ -1213,6 +1217,7 @@ public:
         if (!p) return;
         auto *w = (Writer *)p;
         tt::PlainLock l(w->lock_);
+        if (w->worker_pinned_) { tt_pin_drop(&w->worker_cond_); w->worker_pinned_ = false; }
         if (w->error_ >= 0) w->error_ = E_FAIL;
         if (w->state_ == FINALIZING) {
             w->final_hr_ = E_FAIL;
@@ -1253,14 +1258,17 @@ public:
     void worker()
     {
         tt::UnwindUndo worker_undo((void *)this, unwind_worker, /*at_end=*/true);
+        bool pinned = tt_pin_add(&worker_cond_);
         pthread_mutex_lock(&lock_);
         worker_tid_ = pthread_self();
         worker_tid_set_ = true;
+        worker_pinned_ = pinned;
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
             while (ops_.empty() && !quit_ && !tt_process_only_exiter()) tt_cond_wait_look(&worker_cond_, &lock_);
             if (quit_ || ops_.empty()) {
+                if (worker_pinned_) { tt_pin_drop(&worker_cond_); worker_pinned_ = false; }
                 exited_ = true;
                 worker_undo.end();
                 wake_throttled_all_locked();
@@ -1271,6 +1279,7 @@ public:
             Op op = ops_.front();
             ops_.pop_front();
             if (op.kind == OP_QUIT) {
+                if (worker_pinned_) { tt_pin_drop(&worker_cond_); worker_pinned_ = false; }
                 exited_ = true;
                 worker_undo.end();
                 wake_throttled_all_locked();

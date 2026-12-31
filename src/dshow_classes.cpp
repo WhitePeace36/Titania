@@ -3517,6 +3517,14 @@ static bool vfw_decompress_query(DWORD fcc, const BITMAPINFOHEADER_ *in_bih, con
     return vfw_decompress_query_ex(fcc, in_bih, &vh);
 }
 
+template <class T, class = void> struct DsHasDestroy : std::false_type {};
+template <class T> struct DsHasDestroy<T, std::void_t<decltype(T::destroy(std::declval<void *>()))>> : std::true_type {};
+template <class T> static inline void ds_ref_destroy(T *p)
+{
+    if constexpr (DsHasDestroy<T>::value) T::destroy(p);
+    else delete p;
+}
+
 template <class T>
 struct DsRefPtr {
     T *p = nullptr;
@@ -3547,7 +3555,7 @@ struct DsRefPtr {
     {
         T *old = p;
         p = raw;
-        if (old && __atomic_sub_fetch(&old->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete old;
+        if (old && __atomic_sub_fetch(&old->refs_, 1, __ATOMIC_ACQ_REL) == 0) ds_ref_destroy(old);
     }
     void swap(DsRefPtr &o) noexcept { T *t = p; p = o.p; o.p = t; }
     T *detach() noexcept { T *r = p; p = nullptr; return r; }
@@ -3564,7 +3572,7 @@ template <class T> T *hold_dsref(tt::CallRefs &refs, DsRefPtr<T> &&r)
     if (!raw) return nullptr;
     refs.hold(raw, [](void *x) {
         auto *p = static_cast<T *>(x);
-        if (__atomic_sub_fetch(&p->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete p;
+        if (__atomic_sub_fetch(&p->refs_, 1, __ATOMIC_ACQ_REL) == 0) ds_ref_destroy(p);
     });
     return raw;
 }
@@ -3577,11 +3585,30 @@ struct ColorConvState {
     AM_MEDIA_TYPE *dyn_mt = nullptr;
     bool active = false;
 
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ColorConvState *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->pending || self->out_alloc)) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IMediaSample_ *pend = self->pending) {
+                self->pending = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pend->Release();
+            }
+            if (self->out_alloc) {
+                std::shared_ptr<IMemAllocator_> a;
+                a.swap(self->out_alloc);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                a.reset();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ~ColorConvState()
     {
-        if (pending) pending->Release();
         if (dyn_mt) ds::mt_delete(dyn_mt);
-        out_alloc.reset();
         pthread_mutex_destroy(&mu);
     }
     void set_out_alloc(std::shared_ptr<IMemAllocator_> a)

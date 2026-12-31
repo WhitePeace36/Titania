@@ -176,10 +176,17 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     }
     return m->base;
 }
+extern "C" void tt_recursive_mutex_unlock_at_end(pthread_mutex_t *m);
+static void loader_lock_unlock_unwind(void *p)
+{
+    auto *m = static_cast<pthread_mutex_t *>(p);
+    if (tt_unwind_ending) tt_recursive_mutex_unlock_at_end(m);
+    else tt_mutex_unlock_unwind(m);
+}
 static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller)
 {
     ExplicitPathClear exp_clear;
-    tt::UnwindUndo ldr_undo(&tt_loader_lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); });
+    tt::UnwindUndo ldr_undo(&tt_loader_lock, loader_lock_unlock_unwind, /*at_end=*/true);
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
@@ -1478,7 +1485,7 @@ bool tt_loader::refs_left;
 void tt_loader::refs_left_go(void)
 {
     while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST) && !pthread_mutex_trylock(&tt_loader_lock)) {
-        tt::UnwindUndo lk_u(&tt_loader_lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); });
+        tt::UnwindUndo lk_u(&tt_loader_lock, loader_lock_unlock_unwind, /*at_end=*/true);
         const bool inside = tt_loader_lock.__data.__count > 1;   /* (a DllMain that loads or frees: after the outermost one) */
         if (!inside) {
             __atomic_store_n(&refs_left, false, __ATOMIC_SEQ_CST);

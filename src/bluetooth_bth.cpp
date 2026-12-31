@@ -216,7 +216,7 @@ static void bth_radio_destroy(void *p)
     delete static_cast<tt_bt_adapter *>(p);
 }
 
-static HANDLE bth_create_radio_handle(const tt_bt_adapter &adapter)
+static HANDLE bth_create_radio_handle(const tt_bt_adapter &adapter, tt::Ref *out_hold = nullptr)
 {
     auto *copy = new (std::nothrow) tt_bt_adapter(adapter);
     if (!copy) return nullptr;
@@ -225,8 +225,12 @@ static HANDLE bth_create_radio_handle(const tt_bt_adapter &adapter)
     o->u.custom.kind = BTH_RADIO_KIND_;
     o->u.custom.data = copy;
     o->u.custom.destroy = bth_radio_destroy;
+    tt::Ref hold;
+    if (out_hold && tt_object_try_ref(o))
+        hold = tt::Ref(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return nullptr; }
+    if (out_hold) *out_hold = std::move(hold);
     return h;
 }
 
@@ -642,8 +646,9 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
         return nullptr;
     }
     HANDLE hRadio = nullptr;
+    tt::Ref radio_hold;
     if (phRadio) {
-        hRadio = bth_create_radio_handle(snap.adapters[0]);
+        hRadio = bth_create_radio_handle(snap.adapters[0], &radio_hold);
         if (!hRadio) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
@@ -655,7 +660,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
         tt::ScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.find_handles) || !tt::try_hash_insert_probe(st.radio_finds)) {
             lk.unlock();
-            if (hRadio) tt_handle_close(hRadio);
+            if (hRadio) tt_handle_close_if(hRadio, radio_hold.get());
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
@@ -670,7 +675,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
             st.find_handles.erase(hFind);
             st.radio_finds.erase(hFind);
         }
-        tt_handle_close(hRadio);
+        tt_handle_close_if(hRadio, radio_hold.get());
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -713,13 +718,14 @@ static WINAPI BOOL tt_BluetoothFindNextRadio(HANDLE hFind, HANDLE *phRadio)
         return FALSE;
     }
     if (phRadio) {
-        HANDLE hRadio = bth_create_radio_handle(next_adapter);
+        tt::Ref radio_hold;
+        HANDLE hRadio = bth_create_radio_handle(next_adapter, &radio_hold);
         if (!hRadio) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         if (!tt_probe_poke_copy(phRadio, &hRadio, sizeof(hRadio))) {
-            tt_handle_close(hRadio);
+            tt_handle_close_if(hRadio, radio_hold.get());
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }

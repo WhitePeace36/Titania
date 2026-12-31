@@ -15,6 +15,7 @@
 #include "util/io_threads.h"
 #include "util/retire_drain.h"
 #include "util/nosuspend.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nt_due.h"
@@ -195,19 +196,58 @@ void wf_wait_undo(void *p)
     tt_retire_drain_mark(&g_wf_drain_hook);
 }
 
+void wf_wait_push_list(wf_wait_guard *list)
+{
+    if (!list) return;
+    wf_wait_guard *tail = list;
+    while (tail->next_retire) tail = tail->next_retire;
+    wf_wait_guard *head = __atomic_load_n(&g_retired_wf_waits, __ATOMIC_RELAXED);
+    do {
+        tail->next_retire = head;
+    } while (!__atomic_compare_exchange_n(&g_retired_wf_waits, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wf_drain_hook);
+}
+
 TT_COLD_FN static uintptr_t drain_retired_wf_waits_slow(uintptr_t, uintptr_t)
 {
-    wf_wait_guard *list = __atomic_exchange_n(&g_retired_wf_waits, nullptr, __ATOMIC_ACQ_REL);
+    if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+        tt_retire_drain_mark(&g_wf_drain_hook);
+        return 0;
+    }
+    tt::UnwindUndo repush_req((void *)nullptr, [](void *p) {
+        if (p) wf_wait_push_list(static_cast<wf_wait_guard *>(p));
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_list((void *)nullptr, [](void *p) {
+        if (p) wf_wait_push_list(static_cast<wf_wait_guard *>(p));
+    }, /*at_end=*/true);
+    wf_wait_guard *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_wf_waits, nullptr, __ATOMIC_ACQ_REL);
+        repush_list.held(list);
+    }
     wf_wait_guard *requeue = nullptr;
     while (list) {
         wf_wait_guard *g = list;
-        list = g->next_retire;
+        wf_wait_guard *nxt = g->next_retire;
         /* Keep wf->iocp alive until rundown_terminated finishes thread_let_go -> tt_iocp_wait_cancel. */
         if (g->th && __atomic_load_n(&g->th->wait_q, __ATOMIC_ACQUIRE) != nullptr) {
-            g->next_retire = requeue;
-            requeue = g;
+            {
+                tt::NoStop ns;
+                repush_list.held(nxt);
+                g->next_retire = requeue;
+                requeue = g;
+                repush_req.held(requeue);
+            }
+            list = nxt;
             continue;
         }
+        {
+            tt::NoStop ns;
+            repush_list.held(nxt);
+            g->next_retire = nullptr;
+        }
+        list = nxt;
         if (g->entered) {
             tt::ScopedLock lk(g->wf->lock);
             g->wf->waiting.leave(g->tid);
@@ -216,10 +256,13 @@ TT_COLD_FN static uintptr_t drain_retired_wf_waits_slow(uintptr_t, uintptr_t)
         if (g->obj) tt_object_release(g->obj);
         delete g;
     }
-    while (requeue) {
-        wf_wait_guard *g = requeue;
-        requeue = g->next_retire;
-        wf_wait_undo(g);
+    repush_list.end();
+    if (requeue) {
+        tt::NoStop ns;
+        repush_req.end();
+        wf_wait_push_list(requeue);
+    } else {
+        repush_req.end();
     }
     return 0;
 }

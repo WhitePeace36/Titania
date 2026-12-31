@@ -1394,7 +1394,14 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         }
         if (__builtin_expect(fiber_park_pending(), 0))
             tt_fiber_reclaim_parked(tt_current());
-        if (f->seh_state) { tt_seh_fiber_free(f->seh_state); f->seh_state = nullptr; }
+        if (f->seh_state) {
+            tt_fiber_tls *saved_ft = tt_cur_fiber_tls;
+            tt_cur_fiber_tls = (tt_fiber_tls *)f->fiber_tls;
+            tt_seh_fiber_free(f->seh_state);
+            f->fiber_tls = tt_cur_fiber_tls;
+            tt_cur_fiber_tls = saved_ft;
+            f->seh_state = nullptr;
+        }
         if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }
         if (void *ft = f->fiber_tls) { f->fiber_tls = nullptr; tt_fiber_tls_free(ft); }
         if (f->actctx) { tt_actctx_fiber_free(f->actctx); f->actctx = nullptr; }

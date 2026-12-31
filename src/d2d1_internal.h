@@ -744,7 +744,7 @@ struct InternalD3dSlot;
 struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     LONG own_refs_ = 1;
     bool mt;
-    pthread_mutex_t lock;
+    tt::CallMutex lock;
     InternalD3dSlot *d3d_slot = nullptr;   /* refcounted shared internal D3D11 device of HWND/DC/WIC targets */
     struct Device *idev = nullptr;   /* Direct2D's device on it, shared by all those targets (not a reference) */
     std::vector<tt::IUnknown *> effect_props;   /* what GetEffectProperties returned */
@@ -755,14 +755,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     Factory *prev_flock = nullptr;
     std::vector<std::pair<uint32_t, Factory *>> nested_prev;
     std::vector<tt::IUnknown *> dropped_faces;
-    explicit Factory(bool multi) : mt(multi)
-    {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&lock, &a);
-        pthread_mutexattr_destroy(&a);
-    }
+    explicit Factory(bool multi) : mt(multi) {}
     ~Factory();
     [[gnu::noinline, gnu::cold]] static void destroy(void *p);
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -860,7 +853,7 @@ static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uint
                             t_flock_factory.set(ff->nested_prev.back().second);
                             ff->nested_prev.pop_back();
                         }
-                        pthread_mutex_unlock(&ff->lock);
+                        ff->lock.unlock();
                         if (!v.empty()) release_dropped_faces(v);
                     }
                 }, ++tt_unwind_seq };
@@ -870,13 +863,13 @@ static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uint
     };
     {
         tt::NoStop ns;
-        if (!pthread_mutex_trylock(&f->lock)) { publish(); return at_out; }
+        if (f->lock.try_lock()) { publish(); return at_out; }
     }
     tt::may_end();
-    tt::NoStop ns;
-    tt_mutex_lock_blocked(&f->lock);
-    publish();
-    return at_out;
+    for (;;) {
+        tt::NoStop ns;
+        if (f->lock.wait()) { publish(); return at_out; }
+    }
 }
 /* Release drained guest font-face refs under UnwindUndo so an SEH unwind neither leaks the vector nor drops remaining refs. */
 struct FaceDrain {
@@ -921,7 +914,7 @@ static void WINAPI __attribute__((noinline)) flock_leave_ms(Factory *f, unsigned
             t_flock_factory.set(f->nested_prev.back().second);
             f->nested_prev.pop_back();
         }
-        pthread_mutex_unlock(&f->lock);
+        f->lock.unlock();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
     }
@@ -972,7 +965,7 @@ struct FUnlock {
             f->flock_depth = 0;
             t_flock_factory.set(nullptr);
             if (saved_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
-            for (uint32_t k = 0; k < saved_depth; k++) pthread_mutex_unlock(&f->lock);
+            for (uint32_t k = 0; k < saved_depth; k++) f->lock.unlock();
         }
         if (__builtin_expect(!v.empty(), 0)) release_dropped_faces(v);
     }
@@ -980,7 +973,7 @@ struct FUnlock {
     {
         if (!f) return;
         auto finish = [&]() {
-            for (uint32_t k = 1; k < saved_depth; k++) pthread_mutex_lock(&f->lock);
+            for (uint32_t k = 1; k < saved_depth; k++) f->lock.try_lock();
             f->flock_depth = saved_depth;
             f->prev_flock = saved_prev_flock;
             f->nested_prev.swap(saved_nested);
@@ -991,12 +984,13 @@ struct FUnlock {
         if (saved_depth) {
             {
                 tt::NoStop ns;
-                if (!pthread_mutex_trylock(&f->lock)) { finish(); return; }
+                if (f->lock.try_lock()) { finish(); return; }
             }
             tt::may_end();
-            tt::NoStop ns;
-            tt_mutex_lock_blocked(&f->lock);
-            finish();
+            for (;;) {
+                tt::NoStop ns;
+                if (f->lock.wait()) { finish(); return; }
+            }
         } else {
             tt::NoStop ns;
             finish();
@@ -1034,8 +1028,20 @@ struct Multithread final : tt::Com<Multithread, ID2D1Multithread> {
     ~Multithread() { f->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     BOOL WINAPI GetMultithreadProtected() override { return f->mt; }
-    void WINAPI Enter() override { if (f->mt) pthread_mutex_lock(&f->lock); }
-    void WINAPI Leave() override { if (f->mt) pthread_mutex_unlock(&f->lock); }
+    void WINAPI Enter() override
+    {
+        if (!f->mt) return;
+        if (f->lock.try_lock()) return;
+        for (;;) {
+            tt::NoStop ns;
+            if (f->lock.wait()) return;
+        }
+    }
+    void WINAPI Leave() override
+    {
+        if (f->mt && f->lock.owner.load(std::memory_order_relaxed) == (uintptr_t)&tt_unwind_locks)
+            f->lock.unlock();
+    }
 };
 enum { MASK_SIZE = 1024, ATLAS_SIZE = 2048, GLYPH_BATCH = 4096 };
 struct Params {   /* the shader's constant buffer (src/d2d1_shaders.hlsl) */
@@ -1080,8 +1086,8 @@ template <class K> struct BytesHash {
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
-void d2d_ctx_lock_enter(pthread_mutex_t *mu, uintptr_t fp, unsigned *at_out);
-void d2d_ctx_lock_leave(pthread_mutex_t *mu, unsigned at);
+void d2d_ctx_lock_enter(tt::CallMutex *mu, uintptr_t fp, unsigned *at_out);
+void d2d_ctx_lock_leave(tt::CallMutex *mu, unsigned at);
 struct SubmitBatch;
 void d2d_drop_submit_queue(SubmitBatch *head);
 
@@ -1110,7 +1116,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     std::vector<uint8_t> data;
     std::vector<tt::IUnknown *> batch_owners;  /* Titania Bitmap/GradientStops refs keeping cmds' SRVs/RTVs alive without guest AddRef under FLock */
     pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER; /* leaf lock: submit_head/tail, active_submits, has_cmds, mask_retire */
-    pthread_mutex_t ctx_mu = PTHREAD_MUTEX_INITIALIZER; /* recursive unwind-safe lock serializing ctx on !own devices */
+    tt::CallMutex ctx_mu; /* recursive unwind-safe lock serializing ctx on !own devices */
     SubmitBatch *submit_head = nullptr, *submit_tail = nullptr;
     uint32_t active_submits = 0;
     bool has_cmds = false;
@@ -1232,11 +1238,6 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     UINT64 max_texture_memory = ~0ull;
     Device(Factory *f, bool own_) : factory(f), own(own_)
     {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&ctx_mu, &a);
-        pthread_mutexattr_destroy(&a);
         f->AddRef();
     }
     /* the factory's shared device is found by Factory::shared_device under the factory lock:
@@ -1283,7 +1284,6 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     }
     ~Device()
     {
-        pthread_mutex_destroy(&ctx_mu);
         pthread_mutex_destroy(&q_mu);
     }
     HRESULT init(void *d3d_dev);
@@ -1333,11 +1333,11 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
  * and application-supplied devices (per-device Device::ctx_mu); recursive non-region mutex
  * registered in tt_unwind_locks (matching FLock) so guest SEH unwinds never leak the lock. */
 struct OwnCtxLock {
-    pthread_mutex_t *mu;
+    tt::CallMutex *mu;
     bool active;
     unsigned at;
     __attribute__((always_inline)) explicit OwnCtxLock(const Device *d)
-        : mu(d && !d->own ? const_cast<pthread_mutex_t *>(&d->ctx_mu) : nullptr),
+        : mu(d && !d->own ? const_cast<tt::CallMutex *>(&d->ctx_mu) : nullptr),
           active(d != nullptr), at(0xFFFFFFFFu)
     {
         if (active) d2d_ctx_lock_enter(mu, (uintptr_t)__builtin_frame_address(0), &at);

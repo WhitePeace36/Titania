@@ -4057,11 +4057,6 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
 
     ~HtmlWindowObj()
     {
-        if (nav_) nav_->Release();
-        if (screen_) screen_->Release();
-        if (perf_) perf_->Release();
-        custom_perf_.reset();
-        if (host_ && !weak_host_) host_->host_release();
         pthread_mutex_destroy(&mu_);
     }
 
@@ -4148,28 +4143,58 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlWindowObj *p)
+    static void destroy(void *raw)
     {
-        tt::CallRefs refs;
-        if (p->host_ && !p->weak_host_) {
-            IMshtmlDocumentHost *h = p->host_;
-            p->host_ = nullptr;
-            refs.hold(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release(); });
+        auto *self = static_cast<HtmlWindowObj *>(raw);
+        if (!self) return;
+        if (!tt_unwind_ending &&
+            (self->nav_ || self->screen_ || self->perf_ || self->custom_perf_ ||
+             self->ev_store_ || !self->expandos_.empty() || (self->host_ && !self->weak_host_))) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (HtmlNavigatorObj *n = self->nav_) {
+                self->nav_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->Release();
+            }
+            if (HtmlScreenObj *s = self->screen_) {
+                self->screen_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                s->Release();
+            }
+            if (HtmlPerformanceObj *pf = self->perf_) {
+                self->perf_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pf->Release();
+            }
+            if (self->custom_perf_) {
+                std::shared_ptr<VariantBox> cp;
+                cp.swap(self->custom_perf_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                cp.reset();
+            }
+            if (self->ev_store_) {
+                std::shared_ptr<EventTargetStore> es;
+                es.swap(self->ev_store_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                es.reset();
+            }
+            while (!self->expandos_.empty()) {
+                WinExpando ex = std::move(self->expandos_.back());
+                self->expandos_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                ex.val.reset();
+            }
+            if (self->host_ && !self->weak_host_) {
+                IMshtmlDocumentHost *h = self->host_;
+                self->host_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->host_release();
+            }
+            retry.end();
         }
-        if (p->ev_store_) {
-            if (auto *sp = new (std::nothrow) std::shared_ptr<EventTargetStore>(std::move(p->ev_store_)))
-                refs.hold(sp, drop_sp_box<EventTargetStore>);
-        }
-        if (!p->expandos_.empty()) {
-            if (auto *v = new (std::nothrow) std::vector<WinExpando>(std::move(p->expandos_)))
-                refs.hold(v, drop_vec_box<WinExpando>);
-        }
-        if (p->custom_perf_) {
-            if (auto *sp = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(p->custom_perf_)))
-                refs.hold(sp, drop_sp_box<VariantBox>);
-        }
-        delete p;
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlWindowObj *p) { destroy(p); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);

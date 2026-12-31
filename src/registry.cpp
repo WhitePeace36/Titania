@@ -28,6 +28,7 @@
 #include "util/named_object.h"
 #include "util/retire_drain.h"
 #include "util/nosuspend.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
@@ -843,16 +844,44 @@ static void sync_watch_finish(SyncWatchState *s)
     if (s->sync_ev) { tt_object_release(s->sync_ev); s->sync_ev = nullptr; }
     sync_watch_release(s);
 }
+static void sync_notify_push_list(SyncWatchState *list)
+{
+    if (!list) return;
+    SyncWatchState *tail = list;
+    while (tail->next_retire) tail = tail->next_retire;
+    SyncWatchState *head = __atomic_load_n(&retired_sync_watches, __ATOMIC_RELAXED);
+    do {
+        tail->next_retire = head;
+    } while (!__atomic_compare_exchange_n(&retired_sync_watches, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_reg_sync_watch_drain_hook);
+}
 static void drain_retired_sync_watches()
 {
     if (!__atomic_load_n(&retired_sync_watches, __ATOMIC_ACQUIRE)) return;
-    SyncWatchState *list = __atomic_exchange_n(&retired_sync_watches, nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        SyncWatchState *next = list->next_retire;
-        list->next_retire = nullptr;
-        sync_watch_finish(list);
-        list = next;
+    if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+        tt_retire_drain_mark(&g_reg_sync_watch_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush((void *)nullptr, [](void *p) {
+        if (p) sync_notify_push_list(static_cast<SyncWatchState *>(p));
+    }, /*at_end=*/true);
+    SyncWatchState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_sync_watches, nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        SyncWatchState *nxt = list->next_retire;
+        {
+            tt::NoStop ns;
+            repush.held(nxt);
+            list->next_retire = nullptr;
+        }
+        sync_watch_finish(list);
+        list = nxt;
+    }
+    repush.end();
 }
 /* what a call waits for besides its event (NtNotifyChangeKey): its IO_STATUS_BLOCK, its APC */
 struct NotifyDone { void *apc = nullptr, *ctx = nullptr, *io = nullptr; SyncWatchState *sync_st = nullptr; };

@@ -244,11 +244,11 @@ struct InternalD3dSlot {
 };
 static pthread_mutex_t g_internal_d3d_mu = PTHREAD_MUTEX_INITIALIZER;
 static InternalD3dSlot *g_internal_d3d = nullptr;
-static pthread_mutex_t g_internal_ctx_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-static void d2d_ctx_unlock_cb(void *p) { pthread_mutex_unlock(p ? static_cast<pthread_mutex_t *>(p) : &g_internal_ctx_mu); }
-void d2d_ctx_lock_enter(pthread_mutex_t *mu, uintptr_t fp, unsigned *at_out)
+static tt::CallMutex g_internal_ctx_mu;
+static void d2d_ctx_unlock_cb(void *p) { (p ? static_cast<tt::CallMutex *>(p) : &g_internal_ctx_mu)->unlock(); }
+void d2d_ctx_lock_enter(tt::CallMutex *mu, uintptr_t fp, unsigned *at_out)
 {
-    pthread_mutex_t *m = mu ? mu : &g_internal_ctx_mu;
+    tt::CallMutex *m = mu ? mu : &g_internal_ctx_mu;
     auto publish = [&]() {
         unsigned n = tt_unwind_locks.n;
         *at_out = n;
@@ -260,17 +260,18 @@ void d2d_ctx_lock_enter(pthread_mutex_t *mu, uintptr_t fp, unsigned *at_out)
     };
     {
         tt::NoStop ns;
-        if (!pthread_mutex_trylock(m)) { publish(); return; }
+        if (m->try_lock()) { publish(); return; }
     }
     tt::may_end();
-    tt::NoStop ns;
-    tt_mutex_lock_blocked(m);
-    publish();
+    for (;;) {
+        tt::NoStop ns;
+        if (m->wait()) { publish(); return; }
+    }
 }
-void d2d_ctx_lock_leave(pthread_mutex_t *mu, unsigned at)
+void d2d_ctx_lock_leave(tt::CallMutex *mu, unsigned at)
 {
     tt::NoStop ns;
-    pthread_mutex_unlock(mu ? mu : &g_internal_ctx_mu);
+    (mu ? mu : &g_internal_ctx_mu)->unlock();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
 }
@@ -326,10 +327,7 @@ static void internal_d3d_detach(InternalD3dSlot *slot, bool removed)
     delete self;
 }
 
-Factory::~Factory()
-{
-    pthread_mutex_destroy(&lock);
-}
+Factory::~Factory() = default;
 
 static void internal_d3d_detach_keep(void *p) { internal_d3d_detach(static_cast<InternalD3dSlot *>(p), false); }
 

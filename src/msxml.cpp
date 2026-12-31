@@ -899,8 +899,7 @@ IXTLRuntime *create_xtl_runtime(IXMLDOMNode *owner);
  *   1. Document::mu (per-Document recursive mutex; multiple docs locked in ascending pointer order)
  *   2. msx_misc_lock (standalone objects: SchemaCache, XslTemplate, XslProcessor, StaticNamedNodeMap, enums)
  *   3. wrappers_lock (LEAF rwlock for wrapper/Document lookup table and weak back-pointer clearing) */
-pthread_mutex_t msx_misc_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-__attribute__((constructor)) static void msx_misc_lock_region(void) { tt_mutex_region(&msx_misc_lock); }
+tt::CallMutex msx_misc_lock;
 pthread_rwlock_t wrappers_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct Document;
 struct NodeUnk;
@@ -1444,15 +1443,23 @@ static void msx_install_loader(void)
 struct Document;
 struct NodeUnk;
 
-static void misc_unlock_unwind(void *m)
-{
-    tt_mutex_unlock_plain((pthread_mutex_t *)m);
-    if (tt_nosuspend > 0) tt_nosuspend_leave();
-}
+extern "C" void tt_recursive_mutex_unlock_at_end(pthread_mutex_t *m);
+
+struct MsxCallLock {
+    tt::CallMutex *m_;
+    tt::CallEntry entry_;
+    __attribute__((always_inline)) explicit MsxCallLock(tt::CallMutex &m)
+        : m_(&m), entry_([](void *v) { if (v) static_cast<tt::CallMutex *>(v)->unlock(); })
+    {
+        entry_.lock(m_, m_, /*finish=*/false);
+    }
+    __attribute__((always_inline)) ~MsxCallLock() { entry_.unlock(m_); }
+    MsxCallLock(const MsxCallLock &) = delete;
+    MsxCallLock &operator=(const MsxCallLock &) = delete;
+};
 
 struct MiscLock {
-    tt::ScopedLock lock_{ msx_misc_lock };
-    tt_unwind_entry on_unwind_{ &msx_misc_lock, misc_unlock_unwind };
+    MsxCallLock lock_{ msx_misc_lock };
     PolicyScope policy_{ &no_loads };
     __attribute__((always_inline)) MiscLock() = default;
     MiscLock(const MiscLock &) = delete;
@@ -3577,9 +3584,13 @@ static void doc_unlock_unpin_unwind(void *p)
 {
     Document *d = (Document *)p;
     if (!d) return;
+    if (tt_unwind_ending) {
+        tt_recursive_mutex_unlock_at_end(&d->mu);
+        return;
+    }
     tt_mutex_unlock_plain(&d->mu);
     if (tt_nosuspend > 0) tt_nosuspend_leave();
-    if (!tt_unwind_ending) d->Release();   /* (the last one releases objects of the program) */
+    d->Release();   /* (the last one releases objects of the program) */
 }
 static void doc_unlock_unpin_extra(Document *d) { if (d) d->Release(); }
 static Document *node_unk_doc_read(NodeUnk *u) { return u ? __atomic_load_n(&u->doc, __ATOMIC_ACQUIRE) : nullptr; }
@@ -11338,7 +11349,7 @@ static LONG xdr_validate(xmlDocPtr schema, xmlNodePtr el, std::string *why)
 
 static std::string xdr_datatype(Document *d, xmlNodePtr n)
 {
-    tt::ScopedLock ml(msx_misc_lock);
+    MsxCallLock ml(msx_misc_lock);
     SchemaCache *c = d ? our_cache(d->schemas) : NULL;
     xmlNodePtr el = n->type == XML_ATTRIBUTE_NODE ? n->parent : n;
     if (!c || !el || !n->name) return "";
@@ -11373,7 +11384,7 @@ HRESULT WINAPI Document::putref_schemas(VARIANT v)
         LOCK;
         if (v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) {
             if (v.punkVal) {
-                tt::ScopedLock ml(msx_misc_lock);
+                MsxCallLock ml(msx_misc_lock);
                 SchemaCache *sc = our_cache(v.punkVal);
                 if (!sc) return E_FAIL;
                 __atomic_add_fetch(&sc->refs, 1, __ATOMIC_ACQ_REL);
@@ -11389,7 +11400,7 @@ HRESULT WINAPI Document::putref_schemas(VARIANT v)
 /* 0 valid, 1 no schema applies, else an MSXML error code */
 LONG Document::validate_schema(xmlNodePtr n, std::string *why)
 {
-    tt::ScopedLock ml(msx_misc_lock);
+    MsxCallLock ml(msx_misc_lock);
     SchemaCache *c = our_cache(schemas);
     return c ? c->validate_node(n, why) : 1;
 }

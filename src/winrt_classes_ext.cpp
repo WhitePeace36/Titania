@@ -19383,11 +19383,29 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         uint64_t snap_ver_;
         std::vector<std::pair<std::u16string, Stored>> snap_;
         size_t idx_ = 0;
-        ~MapIterator()
+        static void destroy(void *p)
         {
-            for (auto &kv : snap_) Traits::drop_stored(kv.second);
-            parent_->Release();
+            auto *self = static_cast<MapIterator *>(p);
+            if (!self) return;
+            if (!tt_unwind_ending && (!self->snap_.empty() || self->parent_)) {
+                tt::UnwindUndo retry(self, destroy, false, true);
+                while (!self->snap_.empty()) {
+                    auto kv = std::move(self->snap_.back());
+                    self->snap_.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    Traits::drop_stored(kv.second);
+                }
+                if (ObservableStringMapImpl *par = self->parent_) {
+                    self->parent_ = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    par->Release();
+                }
+                retry.end();
+            }
+            delete self;
         }
+        [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MapIterator *p) { destroy(p); }
+        ~MapIterator() = default;
         bool changed() const { return __atomic_load_n(&parent_->version_, __ATOMIC_ACQUIRE) != snap_ver_; }
     public:
         MapIterator(ObservableStringMapImpl *p, uint64_t ver, std::vector<std::pair<std::u16string, Stored>> &&s)
@@ -19403,7 +19421,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &Traits::iid_iter() }); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -19615,7 +19633,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         {
             tt::ScopedLock l(mu_);
             if (handlers_.empty()) return;
-            snap.reserve(handlers_.size());
+            if (!tt::try_vec_grow(snap, handlers_.size())) return;
             for (auto &kv : handlers_) {
                 if (kv.second) { kv.second->retain(); snap.push_back(kv.second); }
             }
@@ -19645,7 +19663,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         {
             tt::ScopedLock l(mu_);
             ver = __atomic_load_n(&version_, __ATOMIC_ACQUIRE);
-            snap.reserve(items_.size());
+            if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
             for (const auto &kv : items_) snap.push_back({ kv.first, Traits::clone_stored(kv.second) });
         }
         auto *it = new (std::nothrow) MapIterator(this, ver, std::move(snap));
@@ -19657,10 +19675,32 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         return S_OK;
     }
 
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ObservableStringMapImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (!self->items_.empty() || !self->handlers_.empty())) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                auto it = self->items_.begin();
+                Stored val = std::move(it->second);
+                self->items_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                Traits::drop_stored(val);
+            }
+            while (!self->handlers_.empty()) {
+                auto *b = self->handlers_.back().second;
+                self->handlers_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->drop();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ObservableStringMapImpl *p) { destroy(p); }
     ~ObservableStringMapImpl()
     {
-        for (auto &kv : items_) Traits::drop_stored(kv.second);
-        for (auto &kv : handlers_) if (kv.second) kv.second->drop();
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -19685,7 +19725,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         if (Traits::is_property_set)

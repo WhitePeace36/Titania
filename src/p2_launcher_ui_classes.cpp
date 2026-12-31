@@ -550,11 +550,15 @@ struct P2OleObjectTearOff final : public IOleObject_ {
     LONG ext_cx_ = 1000;
     LONG ext_cy_ = 1000;
     P2OleObjectTearOff(Owner *o, const GUID *c) : owner_(o), clsid_(c) {}
+    bool has_refs() const { return site_ || moniker_ || adv_holder_; }
+    void drain_refs()
+    {
+        if (ComBox *s = site_) { site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->unpin(); }
+        if (ComBox *m = moniker_) { moniker_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->unpin(); }
+        if (IOleAdviseHolder_p2 *h = adv_holder_) { adv_holder_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); h->Release(); }
+    }
     ~P2OleObjectTearOff()
     {
-        if (site_) site_->unpin();
-        if (moniker_) moniker_->unpin();
-        if (adv_holder_) adv_holder_->Release();
         pthread_mutex_destroy(&site_mu_);
     }
     IOleAdviseHolder_p2 *ensure_adv_holder()
@@ -1017,13 +1021,31 @@ class UIAnimationTransitionImpl final : public IUIAnimationTransition_ {
     bool duration_known_ = true;
     tt::IUnknown *custom_interp_ = nullptr;
 
+    bool unlinked_ = false;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<UIAnimationTransitionImpl *>(p);
+        if (!self) return;
+        if (!self->unlinked_) {
+            self->unlinked_ = true;
+            pthread_mutex_lock(&g_uianim_live_mu);
+            g_live_uianim_trans.erase(static_cast<const void *>(static_cast<IUIAnimationTransition_ *>(self)));
+            g_live_uianim_trans.erase(static_cast<const void *>(static_cast<IUIAnimationTransition2_ *>(&self->trans2_)));
+            pthread_mutex_unlock(&g_uianim_live_mu);
+        }
+        if (!tt_unwind_ending && self->custom_interp_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            tt::IUnknown *ci = self->custom_interp_;
+            self->custom_interp_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            guest_release(ci);
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(UIAnimationTransitionImpl *p) { destroy(p); }
     ~UIAnimationTransitionImpl()
     {
-        pthread_mutex_lock(&g_uianim_live_mu);
-        g_live_uianim_trans.erase(static_cast<const void *>(static_cast<IUIAnimationTransition_ *>(this)));
-        g_live_uianim_trans.erase(static_cast<const void *>(static_cast<IUIAnimationTransition2_ *>(&trans2_)));
-        pthread_mutex_unlock(&g_uianim_live_mu);
-        if (custom_interp_) guest_release(custom_interp_);
         pthread_mutex_destroy(&mu_);
     }
 
@@ -1077,7 +1099,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy_cold(this);
         return (ULONG)r;
     }
 
@@ -8251,7 +8273,20 @@ class ShellNameSpaceImpl final : public IShellNameSpace_ {
     std::u16string cols_;
     VariantBox *root_ = nullptr;
     P2OleObjectTearOff<ShellNameSpaceImpl> ole_obj_{ this, &CLSID_ShellNameSpace_ };
-    ~ShellNameSpaceImpl() { if (root_) root_->unpin(); pthread_mutex_destroy(&mu_); }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ShellNameSpaceImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->root_ || self->ole_obj_.has_refs())) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (VariantBox *r = self->root_) { self->root_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); r->unpin(); }
+            self->ole_obj_.drain_refs();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ShellNameSpaceImpl *p) { destroy(p); }
+    ~ShellNameSpaceImpl() { pthread_mutex_destroy(&mu_); }
 public:
     ShellNameSpaceImpl() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -8268,7 +8303,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI MoveSelectionUp() override { return S_OK; }
     HRESULT WINAPI MoveSelectionDown() override { return S_OK; }
@@ -15264,6 +15299,18 @@ class ShellFolderViewDualImpl final : public IShellFolderViewDual_ {
     std::u16string filter_;
     P2PersistTearOff<ShellFolderViewDualImpl> persist_{ this, &CLSID_ShellFolderViewOC_ };
     P2OleObjectTearOff<ShellFolderViewDualImpl> ole_obj_{ this, &CLSID_ShellFolderViewOC_ };
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ShellFolderViewDualImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && self->ole_obj_.has_refs()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            self->ole_obj_.drain_refs();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ShellFolderViewDualImpl *p) { destroy(p); }
     ~ShellFolderViewDualImpl() { pthread_mutex_destroy(&mu_); }
 public:
     explicit ShellFolderViewDualImpl(bool is_oc = false) : is_oc_(is_oc) {}
@@ -15285,7 +15332,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override
     {
         if (!tt_probe_write_obj(pct)) return E_POINTER;

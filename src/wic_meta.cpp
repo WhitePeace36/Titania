@@ -2509,8 +2509,38 @@ public:
 
 class BlockReader final : public tt::Com<BlockReader, IWICMetadataBlockReader_> {
 public:
+    LONG own_refs_ = 1;
     tt::IUnknown *owner; GUID container; std::vector<IWICMetadataReader_ *> blocks;
-    ~BlockReader() { for (auto *b : blocks) b->Release(); owner->Release(); }
+    ~BlockReader() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BlockReader *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (!self->blocks.empty() || self->owner)) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->blocks.empty()) {
+                IWICMetadataReader_ *b = self->blocks.back();
+                self->blocks.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) tt::com_release_safe(b);
+            }
+            if (tt::IUnknown *o = self->owner) {
+                self->owner = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(o);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(BlockReader *p) { destroy(p); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy_cold(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;

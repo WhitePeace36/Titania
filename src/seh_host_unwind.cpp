@@ -355,16 +355,43 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 #include "util/fiber_tls.h"
 #include "stack_room.h"
 #include <limits.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread uint64_t tt_unwind_seq;  /* monotonic push order across tt_unwind_locks and tt_undos */
 __thread tt_pin_list tt_pins;
 __thread tt_fiber_tls *tt_cur_fiber_tls;
 static uint32_t g_fiber_tls_next_key;
+extern "C" void tt_recursive_mutex_unlock_at_end(pthread_mutex_t *m)
+{
+    if (!m) return;
+    if (tt_mutex_unlock_plain(m) == 0) return;
+    if ((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP) return;
+    const int me = (int)syscall(SYS_gettid);
+    int orig = __atomic_load_n(&m->__data.__owner, __ATOMIC_ACQUIRE);
+    if (orig <= 0 || orig == me) return;
+    if (!__atomic_compare_exchange_n(&m->__data.__owner, &orig, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    const unsigned cnt = __atomic_load_n(&m->__data.__count, __ATOMIC_ACQUIRE);
+    tt_mutex_unlock_plain(m);
+    if (cnt > 1) __atomic_store_n(&m->__data.__owner, orig, __ATOMIC_RELEASE);
+}
 static void run_at_end(tt_undo_list &l)
 {
     const bool prev = tt_unwind_ending;
+    const int saved_ns = tt_nosuspend;
     tt_unwind_ending = true;
-    while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj);
+    while (l.top != l.e) {
+        if (auto e = *--l.top; e.at_end) {
+            if (saved_ns > 0) {
+                tt_nosuspend = saved_ns + 64;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            e.undo(e.obj);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend = saved_ns;
+        }
+    }
     tt_unwind_ending = prev;
 }   /* the thread ended in a callback */
 static void swap_unwind_locks(tt_unwind_list &other)
@@ -387,13 +414,21 @@ void tt_undo_run_at_end(tt_undo_list &l, tt_pin_list &pins, tt_unwind_list &lock
 {
     if (!locks.n && (!l.cap || l.top == l.e)) return;
     tt_nosuspend_enter();
+    const int saved_ns = tt_nosuspend;
     const bool prev = tt_unwind_ending;
     tt_unwind_ending = true;
     if (locks.n) {
         swap_unwind_locks(locks);
         while (tt_unwind_locks.n) {
             const tt_unwind_lock &e = tt_unwind_locks.e[--tt_unwind_locks.n];
-            e.drop(e.obj);
+            tt_nosuspend = saved_ns + 64;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (e.obj == &tt_loader_lock || e.drop == static_cast<void (*)(void *)>(tt::unlock_held))
+                tt_recursive_mutex_unlock_at_end(static_cast<pthread_mutex_t *>(e.obj));
+            else
+                e.drop(e.obj);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend = saved_ns;
         }
         swap_unwind_locks(locks);
     }
@@ -403,6 +438,7 @@ void tt_undo_run_at_end(tt_undo_list &l, tt_pin_list &pins, tt_unwind_list &lock
         std::swap(tt_pins, pins);
     }
     tt_unwind_ending = prev;
+    tt_nosuspend = saved_ns;
     tt_nosuspend_leave();
 }
 /* TerminateThread (ExitProcess does not come here): t stopped for good, or it is this thread and ends itself, by TerminateThread or as the main

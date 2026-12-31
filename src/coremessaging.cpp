@@ -2818,36 +2818,65 @@ class CoreUISessionImpl final : public IUnknown {
     DWORD flags_ = 0;
     DispatcherQueueImpl *queue_ = nullptr;
     IDispatcherQueueController_CM *ctrl_ = nullptr;
+    bool published_ = false;
     bool registered_ = false;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<CoreUISessionImpl *>(p);
+        if (!self) return;
+        if (self->published_) {
+            self->published_ = false;
+            tt::ScopedLock lk2(g_coreui_lock);
+            g_coreui_sessions.erase(self);
+            if (self->registered_) {
+                self->registered_ = false;
+                for (auto it = g_tid_coreui.begin(); it != g_tid_coreui.end();) {
+                    if (it->second == self) it = g_tid_coreui.erase(it);
+                    else ++it;
+                }
+            }
+        }
+        if (!tt_unwind_ending && (self->ctrl_ || self->queue_)) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (self->ctrl_ && (self->flags_ & 1u)) {
+                self->flags_ &= ~1u;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                IAsyncAction_CM *act = nullptr;
+                if (self->ctrl_->ShutdownQueueAsync(&act) == S_OK && act) act->Release();
+            }
+            if (IDispatcherQueueController_CM *c = self->ctrl_) {
+                self->ctrl_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            if (DispatcherQueueImpl *q = self->queue_) {
+                self->queue_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                q->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreUISessionImpl *p) { destroy(p); }
 public:
     CoreUISessionImpl(DWORD tid, DWORD flags, DispatcherQueueImpl *q, IDispatcherQueueController_CM *c)
         : tid_(tid), flags_(flags), queue_(q), ctrl_(c)
     {
         if (queue_) queue_->AddRef();
         if (ctrl_) ctrl_->AddRef();
-        tt::ScopedLock lk2(g_coreui_lock);
-        g_coreui_sessions.insert(this);
-        if (tid_) { g_tid_coreui.push_back({ tid_, this }); registered_ = true; }
-        lk2.unlock();
     }
-    ~CoreUISessionImpl()
+    bool publish()
     {
         tt::ScopedLock lk2(g_coreui_lock);
-        g_coreui_sessions.erase(this);
-        if (registered_) {
-            for (auto it = g_tid_coreui.begin(); it != g_tid_coreui.end();) {
-                if (it->second == this) it = g_tid_coreui.erase(it);
-                else ++it;
-            }
-        }
-        lk2.unlock();
-        if (ctrl_ && (flags_ & 1u)) {
-            IAsyncAction_CM *act = nullptr;
-            if (ctrl_->ShutdownQueueAsync(&act) == S_OK && act) act->Release();
-        }
-        if (ctrl_) ctrl_->Release();
-        if (queue_) queue_->Release();
+        if (!tt::try_hash_insert_probe(g_coreui_sessions)) return false;
+        if (tid_ && !tt::try_vec_grow(g_tid_coreui, g_tid_coreui.size() + 1)) return false;
+        g_coreui_sessions.insert(this);
+        published_ = true;
+        if (tid_) { g_tid_coreui.push_back({ tid_, this }); registered_ = true; }
+        return true;
     }
+    ~CoreUISessionImpl() = default;
     bool try_addref()
     {
         LONG cur = refs_.load(std::memory_order_acquire);
@@ -2891,7 +2920,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
 };
@@ -2901,24 +2930,46 @@ class CoreUIEndpointImpl final : public IUnknown {
     CoreUISessionImpl *session_ = nullptr;
     DWORD priority_ = 0;
     bool conversation_ = false;
+    bool published_ = false;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::deque<std::vector<BYTE>> msgs_;
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<CoreUIEndpointImpl *>(p);
+        if (!self) return;
+        if (self->published_) {
+            self->published_ = false;
+            tt::ScopedLock lk2(g_coreui_lock);
+            g_coreui_endpoints.erase(self);
+        }
+        if (!tt_unwind_ending && self->session_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            CoreUISessionImpl *s = self->session_;
+            self->session_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s->Release();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreUIEndpointImpl *p) { destroy(p); }
 public:
     CoreUIEndpointImpl(CoreUISessionImpl *s, DWORD prio, bool conv)
         : session_(s), priority_(prio), conversation_(conv)
     {
         if (session_) session_->AddRef();
+    }
+    bool publish()
+    {
         tt::ScopedLock lk2(g_coreui_lock);
+        if (!tt::try_hash_insert_probe(g_coreui_endpoints)) return false;
         g_coreui_endpoints.insert(this);
-        lk2.unlock();
+        published_ = true;
+        return true;
     }
     ~CoreUIEndpointImpl()
     {
-        tt::ScopedLock lk2(g_coreui_lock);
-        g_coreui_endpoints.erase(this);
-        lk2.unlock();
         pthread_mutex_destroy(&lock_);
-        if (session_) session_->Release();
     }
     bool try_addref()
     {
@@ -2992,7 +3043,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
 };
@@ -3059,6 +3110,7 @@ HRESULT coreui_create_impl(DWORD flags, void **out)
     if (q) q->Release();
     if (ctrl) ctrl->Release();
     if (!sess) return E_OUTOFMEMORY;
+    if (!sess->publish()) { sess->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(sess)))) {
         sess->Release();
         return E_POINTER;
@@ -3102,6 +3154,7 @@ static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...)
     auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, 0, true);
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
+    if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(ep)))) {
         ep->Release();
         return E_POINTER;
@@ -3122,6 +3175,7 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...)
     auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, 0, false);
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
+    if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(ep)))) {
         ep->Release();
         return E_POINTER;
@@ -3143,6 +3197,7 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, .
     auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, prio, false);
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
+    if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(ep)))) {
         ep->Release();
         return E_POINTER;
