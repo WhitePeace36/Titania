@@ -404,9 +404,132 @@ static void test_gdi_combine_and_flush(void)
     CHECK(GdiFlush() == TRUE, "GdiFlush post-destroy failed");
 }
 
-int main(void)
+/* ---- SIB-PH1-LCK-09: StageLock (proton.cpp) stress, TerminateThread unwind & ExitProcess safety ---- */
+
+static volatile LONG g_stage_stop = 0;
+static volatile LONG g_stage_calls = 0;
+
+static DWORD WINAPI stage_lock_worker(LPVOID arg)
 {
+    int loops = (int)(intptr_t)arg;
+    for (int i = 0; (loops < 0 || i < loops) && !InterlockedCompareExchange(&g_stage_stop, 0, 0); i++) {
+        /* With PROTON_NO_D3D11=1 and .titania-proton-dlls-{64,32} present, LoadLibraryA("d3d11.dll")
+         * enters tt_proton_search -> proton_stage_one -> StageLock every call and returns NULL. */
+        HMODULE m = LoadLibraryA("d3d11.dll");
+        if (m) FreeLibrary(m);
+        InterlockedIncrement(&g_stage_calls);
+    }
+    return 0;
+}
+
+static void WINAPI stage_fls_exit_cb(PVOID data)
+{
+    if (!data) return;
+    /* Runs during ExitProcess after terminate_other_threads (tt_process_only_exiter() == true).
+     * Must not deadlock on StageLock::cv or flock even if a frozen thread held StageLock. */
+    HMODULE m = LoadLibraryA("d3d11.dll");
+    if (m) FreeLibrary(m);
+}
+
+static int run_stage_child(int exit_race)
+{
+    if (!exit_race) {
+        /* 4 concurrent threads hammering StageLock; terminate 2 mid-flight and verify
+         * the remaining 2 finish without stuck gate, lost broadcast, or leaked fd. */
+        HANDLE th[4];
+        for (int i = 0; i < 4; i++) {
+            int loops = (i < 2) ? 2000 : 30;
+            th[i] = CreateThread(NULL, 0, stage_lock_worker, (LPVOID)(intptr_t)loops, 0, NULL);
+            if (!th[i]) return 10;
+        }
+        Sleep(5);
+        TerminateThread(th[0], 0);
+        TerminateThread(th[1], 0);
+        for (int i = 2; i < 4; i++) {
+            if (WaitForSingleObject(th[i], 10000) != WAIT_OBJECT_0) return 11 + i;
+            CloseHandle(th[i]);
+        }
+        WaitForSingleObject(th[0], 5000);
+        WaitForSingleObject(th[1], 5000);
+        CloseHandle(th[0]);
+        CloseHandle(th[1]);
+        /* One more sequential StageLock pass on main thread after TerminateThread unwinds. */
+        HMODULE m = LoadLibraryA("d3d11.dll");
+        if (m) FreeLibrary(m);
+        return (g_stage_calls >= 60) ? 0 : 15;
+    } else {
+        DWORD fls = FlsAlloc(stage_fls_exit_cb);
+        if (fls == FLS_OUT_OF_INDEXES) return 20;
+        FlsSetValue(fls, (PVOID)(uintptr_t)1);
+        HANDLE th[2];
+        for (int i = 0; i < 2; i++) {
+            th[i] = CreateThread(NULL, 0, stage_lock_worker, (LPVOID)(intptr_t)-1, 0, NULL);
+            if (!th[i]) return 21;
+        }
+        Sleep(10);
+        ExitProcess(0);
+    }
+}
+
+static void spawn_stage_child(const char *arg, const char *label)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 64];
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    CHECK(n > 0 && n < sizeof(exe), "GetModuleFileNameA failed for %s", label);
+    if (!n || n >= sizeof(exe)) return;
+    snprintf(cmd, sizeof(cmd), "\"%s\" %s", exe, arg);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "CreateProcessA(%s) failed err=%lu", label, GetLastError());
+    if (!ok) return;
+    DWORD w = WaitForSingleObject(pi.hProcess, 10000);
+    CHECK(w == WAIT_OBJECT_0, "%s timed out (w=0x%lx)", label, w);
+    DWORD ec = 99;
+    if (w == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CHECK(ec == 0, "%s exited with %lu", label, ec);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+static void test_proton_stage_lock(void)
+{
+    char prefix[MAX_PATH];
+    DWORD plen = GetEnvironmentVariableA("TITANIA_PREFIX", prefix, sizeof(prefix));
+    CHECK(plen > 0 && plen < sizeof(prefix), "TITANIA_PREFIX missing");
+    if (!plen || plen >= sizeof(prefix)) return;
+
+    /* Create an empty proton manifest in the test prefix so proton_stage_one enters StageLock. */
+    char mpath[MAX_PATH + 64];
+    const char *mname = (sizeof(void *) == 8) ? ".titania-proton-dlls-64" : ".titania-proton-dlls-32";
+    snprintf(mpath, sizeof(mpath), "Z:%s\\%s", prefix, mname);
+    for (char *p = mpath; *p; p++) if (*p == '/') *p = '\\';
+    HANDLE mf = CreateFileA(mpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(mf != INVALID_HANDLE_VALUE, "failed to create manifest %s err=%lu", mpath, GetLastError());
+    if (mf == INVALID_HANDLE_VALUE) return;
+    CloseHandle(mf);
+
+    SetEnvironmentVariableA("PROTON_NO_D3D11", "1");
+    spawn_stage_child("--stage-child", "StageLock TerminateThread+broadcast");
+    spawn_stage_child("--stage-exit-child", "StageLock ExitProcess");
+    SetEnvironmentVariableA("PROTON_NO_D3D11", NULL);
+    DeleteFileA(mpath);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--stage-child") == 0) return run_stage_child(0);
+    if (argc >= 2 && strcmp(argv[1], "--stage-exit-child") == 0) return run_stage_child(1);
     test_setup_log();
+    test_proton_stage_lock();
     test_k32_query_working_set_ex();
     test_gdi_combine_and_flush();
     if (g_fail) {

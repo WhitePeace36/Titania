@@ -62,6 +62,7 @@
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/io_threads.h"
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/plain_lock.h"
@@ -359,7 +360,7 @@ struct StageLock {
         if (!p) return;
         tt::PlainLock l(mu);
         busy = false;
-        pthread_cond_signal(&cv);
+        pthread_cond_broadcast(&cv);
     }
     static void close_fd_undo(void *p) {
         if (!p) return;
@@ -371,14 +372,15 @@ struct StageLock {
     tt::UnwindUndo gate_undo_;
     tt::UnwindUndo fd_undo_;
     int fd = -1;
-    explicit StageLock(const char *prefix)
-        : gate_undo_((void *)nullptr, release_gate, true),
-          fd_undo_((void *)nullptr, close_fd_undo, true) {
+    bool owns_gate_ = false;
+    __attribute__((noinline)) void acquire(const char *prefix) {
         /* Single-flight in-process gate: keeps tt_nosuspend == 0 across blocking flock, copy, and fsync. */
         {
             tt::ScopedLock l(mu);
-            while (busy) pthread_cond_wait(&cv, &mu);
+            while (busy && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+            if (busy) return;   /* ExitProcess froze the owner holding gate+flock; no other thread can resume. */
             busy = true;
+            owns_gate_ = true;
             gate_undo_.held((void *)&busy);
         }
         if (prefix && *prefix) {
@@ -391,7 +393,7 @@ struct StageLock {
             if (fd >= 0) tt_flock_eintr_blocked(fd, LOCK_EX);
         }
     }
-    ~StageLock() {
+    __attribute__((noinline)) void release() {
         if (fd >= 0) {
             tt::NoStop ns;
             fd_undo_.end();
@@ -399,13 +401,20 @@ struct StageLock {
             close(fd);
             fd = -1;
         }
-        {
+        if (owns_gate_) {
             tt::ScopedLock l(mu);
             busy = false;
+            owns_gate_ = false;
             gate_undo_.end();
-            pthread_cond_signal(&cv);
+            pthread_cond_broadcast(&cv);
         }
     }
+    __attribute__((always_inline)) explicit StageLock(const char *prefix)
+        : gate_undo_((void *)nullptr, release_gate, true),
+          fd_undo_((void *)nullptr, close_fd_undo, true) {
+        acquire(prefix);
+    }
+    __attribute__((always_inline)) ~StageLock() { release(); }
     StageLock(const StageLock &) = delete;
     StageLock &operator=(const StageLock &) = delete;
 };
