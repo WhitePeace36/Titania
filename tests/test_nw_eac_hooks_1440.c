@@ -786,16 +786,105 @@ static void test_eos_p20_pe_teb_prologues(HMODULE nt, HMODULE k32, HMODULE kb, i
         }
         const BYTE *uts = (const BYTE *)(void *)GetProcAddress(nt, "RtlUserThreadStart");
         const BYTE *kuad = (const BYTE *)(void *)GetProcAddress(nt, "KiUserApcDispatcher");
+        const BYTE *ldr = (const BYTE *)(void *)GetProcAddress(nt, "LdrInitializeThunk");
         const BYTE *kucb = (const BYTE *)(void *)GetProcAddress(nt, "KiUserCallbackDispatcher");
         static const BYTE uts_want[16] = { 0x48, 0x83, 0xEC, 0x48, 0x49, 0x89, 0xD0, 0x48, 0x89, 0xCA, 0x48, 0x31, 0xC9, 0x4C, 0x8B, 0x0D };
         static const BYTE kuad_want[22] = { 0x48, 0x8B, 0x0C, 0x24, 0x48, 0x8B, 0x54, 0x24, 0x08, 0x4C, 0x8B, 0x44, 0x24, 0x10, 0x48, 0x8B, 0x44, 0x24, 0x18, 0x49, 0x89, 0xE1 };
+        static const BYTE ldr_want[24] = {
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00,
+            0x49, 0x89, 0xCA, 0x4D, 0x85, 0xD2,
+            0x4C, 0x8B, 0x58, 0x60, 0xFC, 0x0F, 0x1F, 0x40, 0x00
+        };
+        static const BYTE sled_bad[6] = { 0x48, 0x8B, 0xC9, 0x48, 0x8B, 0xD2 };
         static const BYTE kucb_want[9] = { 0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00 };
         CHECK(uts && memcmp(uts, uts_want, sizeof uts_want) == 0, "p20 RtlUserThreadStart prologue mismatch");
         CHECK(kuad && memcmp(kuad, kuad_want, sizeof kuad_want) == 0, "p20 KiUserApcDispatcher prologue mismatch");
+        CHECK(ldr && memcmp(ldr, ldr_want, sizeof ldr_want) == 0 && ldr[24] == 0xFF && ldr[25] == 0x25 &&
+              memcmp(ldr, sled_bad, sizeof sled_bad) != 0,
+              "p21 LdrInitializeThunk non-sled prologue mismatch");
         CHECK(kucb && memcmp(kucb, kucb_want, sizeof kucb_want) == 0, "p20 KiUserCallbackDispatcher prologue mismatch");
         if (kucb) {
             typedef LONG (WINAPI *kucb_t)(ULONG, void *, ULONG);
             CHECK(((kucb_t)(void *)kucb)(0, NULL, 0) == (LONG)0xC0000002u, "p20 KiUserCallbackDispatcher(0) failed");
+        }
+    }
+
+    /* 4. Pass 21: straight-line Wine/Proton 11 prologues on __wine_syscall_dispatcher & __wine_unix_call_dispatcher
+     *    (zero RIP-relative loads and zero branches in the first 32 bytes) + TEB+0x378==0 fault-fallback safety. */
+    {
+        const void *const *p_sc = (const void *const *)(const void *)GetProcAddress(nt, "__wine_syscall_dispatcher");
+        const void *const *p_uc = (const void *const *)(const void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+        const BYTE *sc = (p_sc && *p_sc) ? (const BYTE *)*p_sc : NULL;
+        const BYTE *uc = (p_uc && *p_uc) ? (const BYTE *)*p_uc : NULL;
+        static const BYTE sc_want[35] = {
+            0x65, 0x48, 0x8B, 0x0C, 0x25, 0x78, 0x03, 0x00, 0x00, /* mov %gs:0x378, %rcx */
+            0x4C, 0x89, 0x51, 0x10,                               /* mov %r10, 0x10(%rcx) */
+            0x48, 0x89, 0x51, 0x18,                               /* mov %rdx, 0x18(%rcx) */
+            0x4C, 0x89, 0x41, 0x20,                               /* mov %r8,  0x20(%rcx) */
+            0x4C, 0x89, 0x49, 0x28,                               /* mov %r9,  0x28(%rcx) */
+            0x89, 0x81, 0xB0, 0x00, 0x00, 0x00,                   /* mov %eax, 0xb0(%rcx) */
+            0x48, 0x8B, 0x49, 0x10,                               /* mov 0x10(%rcx), %rcx */
+        };
+        static const BYTE uc_want[41] = {
+            0x65, 0x4C, 0x8B, 0x1C, 0x25, 0x78, 0x03, 0x00, 0x00, /* mov %gs:0x378, %r11 */
+            0x49, 0x89, 0x4B, 0x10,                               /* mov %rcx, 0x10(%r11) */
+            0x49, 0x89, 0x53, 0x18,                               /* mov %rdx, 0x18(%r11) */
+            0x4D, 0x89, 0x43, 0x20,                               /* mov %r8,  0x20(%r11) */
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, /* mov %gs:0x30, %rax */
+            0x41, 0xC7, 0x83, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, /* movl $0x20000, 0xb4(%r11) */
+        };
+        CHECK(sc && memcmp(sc, sc_want, sizeof sc_want) == 0,
+              "p21 __wine_syscall_dispatcher leading 35B mismatch (b0=%02x %02x %02x %02x)",
+              sc ? sc[0] : 0, sc ? sc[1] : 0, sc ? sc[2] : 0, sc ? sc[3] : 0);
+        CHECK(uc && memcmp(uc, uc_want, sizeof uc_want) == 0,
+              "p21 __wine_unix_call_dispatcher leading 41B mismatch (b0=%02x %02x %02x %02x)",
+              uc ? uc[0] : 0, uc ? uc[1] : 0, uc ? uc[2] : 0, uc ? uc[3] : 0);
+        /* Verify straight-line instruction stream (zero RIP-rel loads, zero branches) across first 32B */
+        const BYTE *disps[2] = { sc, uc };
+        const char *dnames[2] = { "__wine_syscall_dispatcher", "__wine_unix_call_dispatcher" };
+        for (int di = 0; di < 2; di++) {
+            const BYTE *p = disps[di];
+            if (!p) continue;
+            size_t off = 0;
+            int bad_insn = 0;
+            while (off < 32) {
+                size_t i = off;
+                while (i < 48 && (p[i] == 0x65 || p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3)) i++;
+                if (i < 48 && (p[i] & 0xF0) == 0x40) i++; /* REX */
+                BYTE op = p[i++];
+                if ((op >= 0x70 && op <= 0x7F) || op == 0xE8 || op == 0xE9 || op == 0xEB || op == 0x0F) {
+                    bad_insn = 1; break;
+                }
+                if (op != 0x89 && op != 0x8B && op != 0xC7) { bad_insn = 1; break; }
+                BYTE modrm = p[i++];
+                BYTE mod = (BYTE)(modrm >> 6), rm = (BYTE)(modrm & 7);
+                if (mod == 0 && rm == 5) { bad_insn = 1; break; } /* RIP-relative */
+                if (mod != 3 && rm == 4) {
+                    BYTE sib = p[i++];
+                    if (mod == 0 && (sib & 7) == 5) i += 4; /* disp32 absolute (e.g. %gs:0x378) */
+                }
+                if (mod == 1) i += 1;
+                else if (mod == 2) i += 4;
+                if (op == 0xC7) i += 4; /* imm32 */
+                off = i;
+            }
+            CHECK(!bad_insn && off >= 32, "p21 %s has branch/RIP-rel in first 32B (off=%zu bad=%d)",
+                  dnames[di], off, bad_insn);
+        }
+        /* Live TEB+0x378 == 0 fault-recovery check for both dispatchers */
+        if (teb) {
+            typedef LONG (WINAPI *nt_close_t)(HANDLE);
+            typedef LONG (WINAPI *udisp_t)(uint64_t, unsigned int, void *);
+            nt_close_t pClose = (nt_close_t)(void *)GetProcAddress(nt, "NtClose");
+            const uint64_t *p_uh = (const uint64_t *)(const void *)GetProcAddress(nt, "__wine_unixlib_handle");
+            void *saved_sf = *(void **)(teb + 0x378);
+            *(void **)(teb + 0x378) = NULL;
+            LONG c_st = pClose ? pClose((HANDLE)(uintptr_t)0x14401440u) : 0;
+            int64_t ft_fb = 0;
+            LONG u_st = (p_uh && *p_uh && uc) ? ((udisp_t)(const void *)uc)(*p_uh, 0x7, &ft_fb) : -1;
+            *(void **)(teb + 0x378) = saved_sf;
+            CHECK(c_st == (LONG)0xC0000008, "p21 TEB+0x378==0 syscall fallback st=%#lx", (unsigned long)c_st);
+            CHECK(u_st == 0 && ft_fb > 130000000000000000LL, "p21 TEB+0x378==0 udisp fallback st=%#lx", (unsigned long)u_st);
         }
     }
 #else
@@ -818,6 +907,7 @@ int main(int argc, char **argv)
 #ifdef _WIN64
     if (argc > 1 && !strcmp(argv[1], "child-fb")) return run_child_fb(0);
     if (argc > 1 && !strcmp(argv[1], "child-fb-relay")) return run_child_fb(1);
+    if (argc > 1 && !strcmp(argv[1], "child-pre-k32")) return 0;
 #endif
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");

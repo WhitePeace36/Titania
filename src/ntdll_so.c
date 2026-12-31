@@ -9,9 +9,6 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
-#ifdef __x86_64__
-#include <sys/auxv.h>
-#endif
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -137,13 +134,8 @@ static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
 __attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
 __attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
 __attribute__((used, visibility("hidden"), section(".data"))) uint8_t __tt_diag_enabled = 0;
-__attribute__((used, visibility("hidden"), section(".data"))) uint8_t __tt_has_fsgsbase = 0;
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_syscall_disp_hits;
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_unix_call_disp_hits;
-__attribute__((constructor)) static void init_fsgsbase(void)
-{
-    __tt_has_fsgsbase = (getauxval(AT_HWCAP2) & 2ul) ? 1u : 0u;
-}
 void __tt_set_diag_enabled(int on)
 {
     __atomic_store_n(&__tt_diag_enabled, on ? (uint8_t)1 : (uint8_t)0, __ATOMIC_RELEASE);
@@ -159,19 +151,14 @@ __asm__(
     "__wine_syscall_dispatcher:\n"
     "    .cfi_startproc\n"
     "    .cfi_def_cfa_offset 16\n"
-    "    cmpb $0, __tt_has_fsgsbase(%rip)\n"
-    "    jz 0f\n"
-    "    .byte 0xf3, 0x49, 0x0f, 0xae, 0xcb\n"   /* rdgsbase %r11 */
-    "    testq %r11, %r11\n"
-    "    jz 0f\n"
-    "    movq %gs:0x378, %r11\n"
-    "    testq %r11, %r11\n"
-    "    jz 0f\n"
-    "    movq %rcx, 0x10(%r11)\n"
-    "    movq %gs:0x30, %rcx\n"
-    "    movl %eax, 0xb0(%r11)\n"
-    "    movq 0x10(%r11), %rcx\n"
-    "0:  cmpb $0, __tt_diag_enabled(%rip)\n"
+    "    movq %gs:0x378, %rcx\n"
+    "    movq %r10, 0x10(%rcx)\n"
+    "    movq %rdx, 0x18(%rcx)\n"
+    "    movq %r8, 0x20(%rcx)\n"
+    "    movq %r9, 0x28(%rcx)\n"
+    "    movl %eax, 0xb0(%rcx)\n"
+    "    movq 0x10(%rcx), %rcx\n"
+    "    cmpb $0, __tt_diag_enabled(%rip)\n"
     "    jne 1f\n"
     "    movq __tt_syscall_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
@@ -192,19 +179,13 @@ __asm__(
     ".type __wine_unix_call_dispatcher,@function\n"
     "__wine_unix_call_dispatcher:\n"
     "    .cfi_startproc\n"
-    "    movq %rcx, %r10\n"
-    "    cmpb $0, __tt_has_fsgsbase(%rip)\n"
-    "    jz 0f\n"
-    "    .byte 0xf3, 0x49, 0x0f, 0xae, 0xcb\n"   /* rdgsbase %r11 */
-    "    testq %r11, %r11\n"
-    "    jz 0f\n"
     "    movq %gs:0x378, %r11\n"
-    "    testq %r11, %r11\n"
-    "    jz 0f\n"
+    "    movq %rcx, 0x10(%r11)\n"
+    "    movq %rdx, 0x18(%r11)\n"
+    "    movq %r8, 0x20(%r11)\n"
     "    movq %gs:0x30, %rax\n"
     "    movl $0x20000, 0xb4(%r11)\n"
-    "    movq %r10, %rcx\n"
-    "0:  cmpb $0, __tt_diag_enabled(%rip)\n"
+    "    cmpb $0, __tt_diag_enabled(%rip)\n"
     "    jne 1f\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"

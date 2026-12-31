@@ -5202,6 +5202,14 @@ static constexpr uint8_t nt_kucb_head[NT_BODY_JMP] = {
     0x48, 0x8B, 0x40, 0x58,                               /* 14: mov rax, [rax+0x58] */
     0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,                   /* 18: 6-byte nop */
 };
+static constexpr uint8_t nt_ldr_head[NT_BODY_JMP] = {
+    0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, /*  0: mov rax, gs:0x30 (TEB) */
+    0x49, 0x89, 0xCA,                                     /*  9: mov r10, rcx (CONTEXT*) */
+    0x4D, 0x85, 0xD2,                                     /* 12: test r10, r10 */
+    0x4C, 0x8B, 0x58, 0x60,                               /* 15: mov r11, [rax+0x60] (PEB) */
+    0xFC,                                                 /* 19: cld */
+    0x0F, 0x1F, 0x40, 0x00,                               /* 20: 4-byte nop */
+};
 static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 {
     memset(at, 0xCC, 0x1000);
@@ -5275,7 +5283,15 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         memcpy(kuad + NT_BODY_JMP + 2, &kuad_disp, 4);
         memcpy(at + NT_BODY_KUAD_OFF, kuad, sizeof kuad);
     }
-    emit(NT_BODY_LDR_OFF, 0x28);
+    /* LdrInitializeThunk (x64): non-sled Proton-shaped TEB/PEB prologue preserving CONTEXT* (rcx) & rsp + jmp [rip + nt_body_ptrs[0x28]]. */
+    {
+        uint8_t ldr[NT_BODY_JMP + 6];
+        memcpy(ldr, nt_ldr_head, NT_BODY_JMP);
+        ldr[NT_BODY_JMP] = 0xFF; ldr[NT_BODY_JMP + 1] = 0x25;
+        int32_t ldr_disp = (int32_t)((int64_t)ptr_rva + 0x28 - ((int64_t)code_rva + NT_BODY_LDR_OFF + 30));
+        memcpy(ldr + NT_BODY_JMP + 2, &ldr_disp, 4);
+        memcpy(at + NT_BODY_LDR_OFF, ldr, sizeof ldr);
+    }
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     emit(NT_BODY_RTLDISP_OFF, 0x18);
@@ -5562,6 +5578,7 @@ static const void *thunk_target_once(const void *p)
         const bool body_head_ok = !memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP)
 #ifdef __x86_64__
             || (a == (uintptr_t)nb + NT_BODY_KUAD_OFF && !memcmp(b, nt_kuad_head, NT_BODY_JMP))
+            || (a == (uintptr_t)nb + NT_BODY_LDR_OFF && !memcmp(b, nt_ldr_head, NT_BODY_JMP))
             || (a == (uintptr_t)nb + NT_BODY_KUCB_OFF && !memcmp(b, nt_kucb_head, NT_BODY_JMP))
 #endif
             ;
@@ -6632,6 +6649,7 @@ void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), 
 void tt_builtin_file_back_base_dlls(void) { tt_builtin_file_back_base_dlls_cb(nullptr, nullptr); }
 #endif
 
+namespace tt_process { void tt_log_write_raw(const char *buf, size_t len); }
 void tt_eos_log_pre_k32(void *teb)
 {
 #ifdef __x86_64__
@@ -6661,11 +6679,33 @@ void tt_eos_log_pre_k32(void *teb)
         memcpy(&teb378, (const uint8_t *)teb + 0x378, sizeof teb378);
         memcpy(&teb33c, (const uint8_t *)teb + 0x33c, sizeof teb33c);
     }
-    char line[320];
+    auto hex16 = [](uintptr_t addr, char out[33]) {
+        uint8_t b[16];
+        if (!addr || !tt_peek_copy(b, (const void *)addr, sizeof b)) {
+            out[0] = '-'; out[1] = '\0';
+            return;
+        }
+        static const char hx[] = "0123456789abcdef";
+        for (int i = 0; i < 16; i++) {
+            out[2 * i]     = hx[b[i] >> 4];
+            out[2 * i + 1] = hx[b[i] & 0xf];
+        }
+        out[32] = '\0';
+    };
+    uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE);
+    uint8_t *kb = __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
+    char sys16[33], udisp16[33], ldr16[33], gpa16[33];
+    hex16((uintptr_t)nt_sys, sys16);
+    hex16((uintptr_t)nt_udisp, udisp16);
+    hex16(nb ? (uintptr_t)(nb + NT_BODY_LDR_OFF) : 0, ldr16);
+    hex16((uintptr_t)kb, gpa16);
+    char line[512];
     int n = snprintf(line, sizeof line,
-        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x\n",
-        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb378, teb33c);
-    if (n > 0) (void)tt_write_all_fd(2, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x sys16=%s udisp16=%s ldr16=%s gpa16=%s\n",
+        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb378, teb33c,
+        sys16, udisp16, ldr16, gpa16);
+    if (n > 0)
+        tt_process::tt_log_write_raw(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
 #else
     (void)teb;
 #endif

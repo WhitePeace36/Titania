@@ -399,6 +399,33 @@ void *tt_unixlib_syscall_dispatcher(void)
 {
     return __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
 }
+#ifdef __x86_64__
+/* Async-signal-safe fallback for seh.cpp when a non-TEB host thread (GS_BASE==0) or zeroed TEB+0x378
+ * faults in ntdll.so's straight-line __wine_syscall_dispatcher / __wine_unix_call_dispatcher prologue. */
+uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, bool *fix_rcx)
+{
+    uintptr_t sc = (uintptr_t)__atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
+    if (sc) {
+        if (pc == sc && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) {
+            *fix_rcx = false;
+            return (uintptr_t)tt_syscall_fast_dispatch;
+        }
+        if (pc == sc + 9u && fault_addr == 0x10u && *(const uint8_t *)pc == 0x4Cu) {
+            *fix_rcx = true;
+            return (uintptr_t)tt_syscall_fast_dispatch;
+        }
+    }
+    uintptr_t uc = (uintptr_t)__atomic_load_n(&shim_unix_call_dispatcher, __ATOMIC_ACQUIRE);
+    if (uc) {
+        if ((pc == uc && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) ||
+            (pc == uc + 9u && fault_addr == 0x10u && *(const uint8_t *)pc == 0x49u)) {
+            *fix_rcx = false;
+            return (uintptr_t)unix_call_dispatcher;
+        }
+    }
+    return 0;
+}
+#endif
 void tt_unixlib_eos_counters(uint64_t out[5])
 {
     uint64_t so[4] = {};

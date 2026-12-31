@@ -4734,6 +4734,15 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         /* Program zeroed GS_BASE (e.g. push/pop %gs) then read %gs: (TEB): retry with GS_BASE restored. */
         if (insn_has_prefix(pc, 0x65)) return;
     }
+    if (sig == SIGSEGV && si->si_code == SEGV_MAPERR && !(uc->uc_mcontext.gregs[REG_ERR] & 0x10)) {
+        extern uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, bool *fix_rcx);
+        bool fix_rcx = false;
+        if (uintptr_t fb = tt_unixlib_dispatcher_fallback((uintptr_t)pc, (uintptr_t)si->si_addr, &fix_rcx)) {
+            if (fix_rcx) uc->uc_mcontext.gregs[REG_RCX] = uc->uc_mcontext.gregs[REG_R10];
+            uc->uc_mcontext.gregs[REG_RIP] = (greg_t)fb;
+            return;
+        }
+    }
     if (sig == SIGABRT) {
         /* Strictly async-signal-safe Phase 1 only: SIGABRT frequently originates inside glibc
          * malloc/loader locks where dladdr/_Unwind_Backtrace would deadlock. */

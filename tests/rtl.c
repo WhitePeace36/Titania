@@ -1500,6 +1500,8 @@ static void *export_target(void *p)
         ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;               /* ntdll!RtlUserThreadStart */
     if (!memcmp(p, "\x48\x8B\x0C\x24\x48\x8B\x54\x24\x08", 9) &&
         ((BYTE *)p)[22] == 0xFC && ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p; /* ntdll!KiUserApcDispatcher */
+    if (!memcmp(p, "\x65\x48\x8B\x04\x25\x30\x00\x00\x00\x49\x89\xCA", 12) &&
+        ((BYTE *)p)[19] == 0xFC && ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p; /* ntdll!LdrInitializeThunk */
     if (!memcmp(p, "\x65\x48\x8B\x04\x25\x60\x00\x00\x00\x48\x85\xC0", 12) &&
         ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;               /* ntdll!KiUserCallbackDispatcher */
     if (!memcmp(p, "\x48\xFF\x25", 3)) return p;                                    /* ntdll!__wine_unix_call */

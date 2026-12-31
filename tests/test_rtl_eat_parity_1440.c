@@ -66,6 +66,7 @@ static void test_ntdll_eat_parity(void)
     static const char *const syms[] = {
         "RtlUserThreadStart",
         "KiUserApcDispatcher",
+        "LdrInitializeThunk",
         "KiUserCallbackDispatcher",
         "__wine_unix_call",
         "wine_nt_to_unix_file_name",
@@ -94,6 +95,7 @@ static void test_ntdll_eat_parity(void)
     /* Verify Proton-shaped prologues remain intact (Bodycam Pass 17/19/20) */
     const BYTE *uts = (const BYTE *)eat_find(nt, "RtlUserThreadStart", NULL);
     const BYTE *kuad = (const BYTE *)eat_find(nt, "KiUserApcDispatcher", NULL);
+    const BYTE *ldr  = (const BYTE *)eat_find(nt, "LdrInitializeThunk", NULL);
     const BYTE *kucb = (const BYTE *)eat_find(nt, "KiUserCallbackDispatcher", NULL);
     const BYTE *ucall = (const BYTE *)eat_find(nt, "__wine_unix_call", NULL);
     const BYTE *nt2u = (const BYTE *)eat_find(nt, "wine_nt_to_unix_file_name", NULL);
@@ -102,6 +104,8 @@ static void test_ntdll_eat_parity(void)
           "RtlUserThreadStart prologue");
     CHECK(kuad && memcmp(kuad, "\x48\x8B\x0C\x24\x48\x8B\x54\x24\x08", 9) == 0 && kuad[22] == 0xFC && kuad[24] == 0xFF && kuad[25] == 0x25,
           "KiUserApcDispatcher prologue");
+    CHECK(ldr && memcmp(ldr, "\x65\x48\x8B\x04\x25\x30\x00\x00\x00\x49\x89\xCA", 12) == 0 && ldr[19] == 0xFC && ldr[24] == 0xFF && ldr[25] == 0x25,
+          "LdrInitializeThunk prologue");
     CHECK(kucb && memcmp(kucb, "\x65\x48\x8B\x04\x25\x60\x00\x00\x00\x48\x85\xC0", 12) == 0 && kucb[24] == 0xFF && kucb[25] == 0x25,
           "KiUserCallbackDispatcher prologue");
     CHECK(ucall && memcmp(ucall, "\x48\xFF\x25", 3) == 0, "__wine_unix_call prologue");
