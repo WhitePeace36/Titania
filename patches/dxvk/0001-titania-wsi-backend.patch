@@ -446,7 +446,7 @@ index 00000000..49a9dbbc
 +    const auto* api = titania::getHostApi();
 +    if (TT_API_HAS(api, set_window_rect) && pState->titania.hasSavedRect) {
 +      const RECT& r = pState->titania.savedRect;
-+      bool topmost = pState->titania.hasSavedStyle && (pState->titania.savedExstyle & kWsExTopmost) != 0;
++      bool topmost = (pState->titania.savedExstyle & kWsExTopmost) != 0;
 +      api->set_window_rect(
 +        hWindow, r.left, r.top,
 +        r.right - r.left, r.bottom - r.top,
@@ -454,6 +454,7 @@ index 00000000..49a9dbbc
 +      if (restoreCoordinates) {
 +        pState->titania.hasSavedRect  = false;
 +        pState->titania.hasSavedStyle = false;
++        pState->titania.savedExstyle  = 0;
 +      }
 +      return;
 +    }
@@ -568,8 +569,7 @@ index 00000000..49a9dbbc
 +    if (pState) {
 +      pState->titania.fullscreen    = false;
 +      pState->titania.monitor       = nullptr;
-+      if (!pState->titania.hasSavedRect)
-+        pState->titania.hasSavedStyle = false;
++      pState->titania.hasSavedStyle = false;
 +    }
 +    return ok;
 +  }
