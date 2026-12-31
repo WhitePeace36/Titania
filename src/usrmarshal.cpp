@@ -39,10 +39,11 @@ constexpr DWORD DV_E_CLIPFORMAT_ = 0x8004006A;
 
 static WINAPI __attribute__((noinline)) void raise(DWORD code)
 {
-    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(code, 0, 0, nullptr);
+    static void *s_re = nullptr;
+    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_cached_builtin(&s_re, "kernel32", "RaiseException"))(code, 0, 0, nullptr);
 }
 static WINAPI __attribute__((noinline)) void raise_av(const void *addr) { tt_raise_av(false, addr); }
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 ULONG flags_val(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? *flags : 0u; }
 DWORD ctx_of(const ULONG *flags) { return flags_val(flags) & 0xFFFFu; }
 using tt::align_len_checked;
@@ -98,7 +99,7 @@ static ULONG wdtp_size_e(ULONG *flags, ULONG real_flags, ULONG start, tt::IUnkno
     if (*err) return start;
     ULONG n = 0;
     if (!unk) return start;
-    HRESULT hr = api<sizemax_t>("ole32", "CoGetMarshalSizeMax")(&n, iid, unk, real_flags & 0xFFFF, nullptr, 0);
+    HRESULT hr = API_FN("ole32", "CoGetMarshalSizeMax", sizemax_t)(&n, iid, unk, real_flags & 0xFFFF, nullptr, 0);
     if (hr < 0) { *err = (DWORD)hr; return start; }
     ULONG s = align_len_checked(start, 3, err);
     return add_len_checked(s, 8ull + (uint64_t)n, err);
@@ -125,14 +126,14 @@ static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IU
     HRESULT hr;
     {
         tt::UnwindUndo st_undo(st, unwind_release_stream);
-        hr = api<marshal_t>("ole32", "CoMarshalInterface")(st, iid, unk, real_flags & 0xFFFF, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        hr = API_FN("ole32", "CoMarshalInterface", marshal_t)(st, iid, unk, real_flags & 0xFFFF, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         st_undo.end();
     }
     if (hr < 0) { st->Release(); ww.fail((DWORD)hr); return; }
     auto abort_marshal = [&]() {
         if (st->Seek(0, 0, nullptr) >= 0) {
             typedef HRESULT (WINAPI *crmd_t)(IStream_ *);
-            if (auto crmd = api<crmd_t>("ole32", "CoReleaseMarshalData")) {
+            if (auto crmd = API_FN("ole32", "CoReleaseMarshalData", crmd_t)) {
                 tt::UnwindUndo st_undo(st, unwind_release_stream);
                 crmd(st);
                 st_undo.end();
@@ -176,7 +177,7 @@ static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GU
     HRESULT hr;
     {
         tt::UnwindUndo st_undo(st, unwind_release_stream);
-        hr = api<unmarshal_t>("ole32", "CoUnmarshalInterface")(st, iid, (void **)&got);
+        hr = API_FN("ole32", "CoUnmarshalInterface", unmarshal_t)(st, iid, (void **)&got);
         st_undo.end();
     }
     st->Release();
@@ -359,7 +360,7 @@ bool cell_count_checked(const SAFEARRAY *sa, USHORT dims, ULONG *out)
 SfType sf_type(SAFEARRAY *sa, VARTYPE *vt_out)
 {
     VARTYPE vt = 0;
-    if (api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) < 0) {
+    if (API_FN("oleaut32", "SafeArrayGetVartype", getvt_t)(sa, &vt) < 0) {
         if (sa->fFeatures & FADF_VARIANT) vt = VT_VARIANT;
         else switch (sa->cbElements) {
             case 1: vt = VT_I1; break;
@@ -484,7 +485,7 @@ static bool recinfo_inspect(IRecordInfo *ri, RecInfoDesc &out, DWORD *err)
         }
         if (!(out.libid == GUID_NULL_)) {
             IRecordInfo *probe = nullptr;
-            if (api<getri_guids_t>("oleaut32", "GetRecordInfoFromGuids")(&out.libid, out.major, out.minor, out.lcid, &out.rec_guid, &probe) >= 0 && probe) {
+            if (API_FN("oleaut32", "GetRecordInfoFromGuids", getri_guids_t)(&out.libid, out.major, out.minor, out.lcid, &out.rec_guid, &probe) >= 0 && probe) {
                 tt::com_release_safe(probe);
                 out.has_guids = true;
             }
@@ -529,7 +530,7 @@ static void recinfo_unmarshal_w(ULONG *flags, Wire &w, IRecordInfo **out)
         DWORD major = 0, minor = 0, lcid = 0;
         if (!w.get(libid) || !w.get(major) || !w.get(minor) || !w.get(lcid) || !w.get(rec_guid)) return;
         IRecordInfo *ri = nullptr;
-        HRESULT hr = api<getri_guids_t>("oleaut32", "GetRecordInfoFromGuids")(&libid, major, minor, (LCID)lcid, &rec_guid, &ri);
+        HRESULT hr = API_FN("oleaut32", "GetRecordInfoFromGuids", getri_guids_t)(&libid, major, minor, (LCID)lcid, &rec_guid, &ri);
         if (hr < 0 || !ri) { w.fail(hr < 0 ? (DWORD)hr : RPC_X_BAD_STUB_DATA); return; }
         *out = ri;
     } else if (mode == 2u) {
@@ -858,7 +859,7 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
     RecInfoDesc ri_desc{};
     tt::UnwindUndo ri_u(nullptr, unwind_release_com, false);
     if (t == SF_RECORD) {
-        HRESULT rhr = api<getri_t>("oleaut32", "SafeArrayGetRecordInfo")(sa, &ri);
+        HRESULT rhr = API_FN("oleaut32", "SafeArrayGetRecordInfo", getri_t)(sa, &ri);
         if (rhr < 0 || !ri) { *err = RPC_X_NULL_REF_POINTER; return size; }
         ri_u.held(ri);
     }
@@ -885,7 +886,7 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
         if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)sizeof(tt::IUnknown *), &need) || need > SIZE_MAX) { *err = RPC_S_INVALID_BOUND; break; }
         if (need && !tt_mem_readable(pv, (size_t)need)) { *err = STATUS_ACCESS_VIOLATION_; break; }
         GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
-        if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
+        if (t == SF_HAVEIID) API_FN("oleaut32", "SafeArrayGetIID", getiid_t)(sa, &iid);
         if (has_eiid) iid = eiid;
         for (ULONG i = 0; i < cells && !*err; i++) {
             tt::IUnknown *u = nullptr;
@@ -967,15 +968,15 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
     RecInfoDesc ri_desc{};
     tt::UnwindUndo ri_u(nullptr, unwind_release_com, false);
     if (t == SF_RECORD) {
-        HRESULT rhr = api<getri_t>("oleaut32", "SafeArrayGetRecordInfo")(sa, &ri);
+        HRESULT rhr = API_FN("oleaut32", "SafeArrayGetRecordInfo", getri_t)(sa, &ri);
         if (rhr < 0 || !ri) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
         ri_u.held(ri);
         DWORD ierr = 0;
         if (!recinfo_inspect(ri, ri_desc, &ierr)) { ri_u.end(); tt::com_release_safe(ri); ww.fail(ierr); return; }
     }
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
-    if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
-    bool have_vt = !(feat & FADF_HAVEIID) && api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) >= 0;
+    if (t == SF_HAVEIID) API_FN("oleaut32", "SafeArrayGetIID", getiid_t)(sa, &iid);
+    bool have_vt = !(feat & FADF_HAVEIID) && API_FN("oleaut32", "SafeArrayGetVartype", getvt_t)(sa, &vt) >= 0;
     DWORD wire_el = elem_wire_size(cb_el, t);
     if (!ww.put<DWORD>(dims) || !ww.put<USHORT>(dims) || !ww.put<USHORT>(feat) ||
         !ww.put<DWORD>(wire_el) || !ww.put<DWORD>((USHORT)locks | (DWORD)(have_vt ? vt : 0) << 16) ||
@@ -1086,7 +1087,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     if (!w.get(refid)) return;
     if (!refid) {
         if (old_sa) {
-            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(old_sa);
+            HRESULT dhr = API_FN("oleaut32", "SafeArrayDestroy", sa_t)(old_sa);
             if (dhr < 0) { w.fail((DWORD)dhr); return; }
             SAFEARRAY *z = nullptr;
             if (!tt_poke_copy(psa, &z, sizeof(z))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
@@ -1207,7 +1208,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         if (prefix_ok && vt_prefix_writable && data_writable && cell_count_checked(old_sa, old_dims, &old_cells) &&
             !__builtin_mul_overflow((uint64_t)old_cells, (uint64_t)old_sa->cbElements, &old_bytes) &&
             old_bytes >= mem_bytes) {
-            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroyData")(old_sa);
+            HRESULT dhr = API_FN("oleaut32", "SafeArrayDestroyData", sa_t)(old_sa);
             if (dhr < 0) { w.fail((DWORD)dhr); return; }
             USHORT re_dims = 0;
             if (!probe_safearray_desc(old_sa, true, &re_dims) || re_dims != dims) {
@@ -1233,12 +1234,12 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
                     return;
                 }
             }
-            if (t == SF_HAVEIID) api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
+            if (t == SF_HAVEIID) API_FN("oleaut32", "SafeArraySetIID", setiid_t)(sa, iid);
         }
     }
     if (!reused) {
         if (old_sa) {
-            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(old_sa);
+            HRESULT dhr = API_FN("oleaut32", "SafeArrayDestroy", sa_t)(old_sa);
             if (dhr < 0) { ri_u.end(); tt::com_release_safe(ri); w.fail((DWORD)dhr); return; }
             SAFEARRAY *z = nullptr;
             if (!tt_poke_copy(psa, &z, sizeof(z))) { ri_u.end(); tt::com_release_safe(ri); w.fail(STATUS_ACCESS_VIOLATION_); return; }
@@ -1247,29 +1248,29 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
             SAFEARRAYBOUND natural[64];   /* SafeArrayCreateEx takes the first dimension first */
             for (DWORD i = 0; i < dims; i++) natural[i] = bounds[dims - 1 - i];
             void *extra = t == SF_HAVEIID ? (void *)&iid : (t == SF_RECORD ? (void *)ri : nullptr);
-            sa = api<createex_t>("oleaut32", "SafeArrayCreateEx")(vt, dims, natural, extra);
-        } else if (api<allocdesc_t>("oleaut32", "SafeArrayAllocDescriptor")(dims, &sa) >= 0) {
+            sa = API_FN("oleaut32", "SafeArrayCreateEx", createex_t)(vt, dims, natural, extra);
+        } else if (API_FN("oleaut32", "SafeArrayAllocDescriptor", allocdesc_t)(dims, &sa) >= 0) {
             memcpy(sa->rgsabound, bounds, sizeof(SAFEARRAYBOUND) * dims);
             sa->cbElements = elem_mem_size(wire_elem, t);
-            if (api<sa_t>("oleaut32", "SafeArrayAllocData")(sa) < 0) { api<sa_t>("oleaut32", "SafeArrayDestroyDescriptor")(sa); sa = nullptr; }
+            if (API_FN("oleaut32", "SafeArrayAllocData", sa_t)(sa) < 0) { API_FN("oleaut32", "SafeArrayDestroyDescriptor", sa_t)(sa); sa = nullptr; }
         }
         if (!sa) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_X_NO_MEMORY); return; }
         sa->fFeatures = (USHORT)((sa->fFeatures & (AUTOSET | TYPE_FLAGS)) | (features & ~(NO_COPY | TYPE_FLAGS)));
         if (t == SF_HAVEIID) {
             sa->fFeatures |= FADF_HAVEIID;
-            api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
+            API_FN("oleaut32", "SafeArraySetIID", setiid_t)(sa, iid);
         }
     }
     ULONG actual_cells = 0;
     bool bad_elem = sa->cbElements != elem_mem_size(wire_elem, t);
     if (bad_elem || !cell_count_checked(sa, (USHORT)dims, &actual_cells) || actual_cells != cells) {
-        if (!reused) api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
+        if (!reused) API_FN("oleaut32", "SafeArrayDestroy", sa_t)(sa);
         ri_u.end(); tt::com_release_safe(ri);
         w.fail(bad_elem ? RPC_X_BAD_STUB_DATA : RPC_S_INVALID_BOUND);
         return;
     }
     if (!tt_poke_copy(psa, &sa, sizeof(sa))) {
-        if (!reused) api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
+        if (!reused) API_FN("oleaut32", "SafeArrayDestroy", sa_t)(sa);
         ri_u.end(); tt::com_release_safe(ri);
         w.fail(STATUS_ACCESS_VIOLATION_);
         return;
@@ -1373,7 +1374,7 @@ extern "C" WINAPI void tt_LPSAFEARRAY_UserFree(ULONG *flags, SAFEARRAY **psa)
     (void)flags;
     SAFEARRAY *sa = nullptr;
     if (!psa || !tt_peek_copy(&sa, psa, sizeof(sa)) || !sa) return;
-    if (api<sa_t>("oleaut32", "SafeArrayDestroy")(sa) >= 0) {
+    if (API_FN("oleaut32", "SafeArrayDestroy", sa_t)(sa) >= 0) {
         SAFEARRAY *z = nullptr;
         tt_poke_copy(psa, &z, sizeof(z));
     }
@@ -2006,7 +2007,7 @@ extern "C" WINAPI ULONG tt_CLIPFORMAT_UserSize(ULONG *flags, ULONG start, WORD *
         if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
         if (ctx_of(flags) != MSHCTX_INPROC) {
             WCHAR name[256];
-            int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
+            int n = API_FN("user32", "GetClipboardFormatNameW", cfname_t)(fmt, name, 255);
             if (!n) err = DV_E_CLIPFORMAT_;
             else size = add_len_checked(size, 12ull + (uint64_t)(n + 1) * 2ull, &err);
         }
@@ -2025,7 +2026,7 @@ extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserMarshal(ULONG *flags, unsigne
     if (!ww.align(3)) { raise(ww.err); return buf; }
     if (fmt >= 0xC000 && ctx_of(flags) != MSHCTX_INPROC) {
         WCHAR name[256];
-        int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
+        int n = API_FN("user32", "GetClipboardFormatNameW", cfname_t)(fmt, name, 255);
         if (!n) { raise(DV_E_CLIPFORMAT_); return ww.p; }
         size_t need = 20u + (size_t)(n + 1) * 2u;
         if (!ww.need(need) || !tt_mem_writable(ww.p, need)) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
@@ -2069,7 +2070,7 @@ static void clipformat_unmarshal_w(Wire &w, WORD *cf)
         if (!tt_probe_peek_copy(name.data(), w.p, nbytes)) { w.fail(RPC_X_BAD_STUB_DATA); return; }
         name[len - 1] = 0;
         w.p += nbytes;
-        f = api<cfreg_t>("user32", "RegisterClipboardFormatW")(name.data());
+        f = API_FN("user32", "RegisterClipboardFormatW", cfreg_t)(name.data());
     }
     if (!f) { w.fail(DV_E_CLIPFORMAT_); return; }
     *cf = (WORD)f;
@@ -2218,9 +2219,9 @@ extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h
         if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
         if (ctx_of(flags) != MSHCTX_INPROC) {
             BITMAP_ bm = {};
-            if (api<getobj_t>("gdi32", "GetObjectW")(*h, sizeof bm, &bm) < (int)BITMAP_HEADER) err = RPC_X_BAD_STUB_DATA;
+            if (API_FN("gdi32", "GetObjectW", getobj_t)(*h, sizeof bm, &bm) < (int)BITMAP_HEADER) err = RPC_X_BAD_STUB_DATA;
             else {
-                LONG n = api<getbits_t>("gdi32", "GetBitmapBits")(*h, 0, nullptr);
+                LONG n = API_FN("gdi32", "GetBitmapBits", getbits_t)(*h, 0, nullptr);
                 if (n < 0) err = RPC_X_BAD_STUB_DATA;
                 /* Win11 26100 adds 4 extra unused bytes for userBITMAP padding (ole32:usrmarshal:1247) */
                 else size = add_len_checked(size, 8ull + BITMAP_HEADER + (uint64_t)(ULONG)n, &err);   /* cbSize + BITMAP_HEADER + pad + bits */
@@ -2245,14 +2246,14 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserMarshal(ULONG *flags, unsigned c
         !ww.put<DWORD>(h32)) { raise(ww.err); return ww.p; }
     if (inproc || !*h) return ww.p;
     BITMAP_ bm = {};
-    if (api<getobj_t>("gdi32", "GetObjectW")(*h, sizeof bm, &bm) < (int)BITMAP_HEADER) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
-    LONG n = api<getbits_t>("gdi32", "GetBitmapBits")(*h, 0, nullptr);
+    if (API_FN("gdi32", "GetObjectW", getobj_t)(*h, sizeof bm, &bm) < (int)BITMAP_HEADER) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
+    LONG n = API_FN("gdi32", "GetBitmapBits", getbits_t)(*h, 0, nullptr);
     if (n < 0) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
     if (!ww.put<DWORD>((DWORD)n) || !ww.write(&bm, BITMAP_HEADER) || !ww.need((size_t)n)) {
         raise(ww.err);
         return ww.p;
     }
-    if (n && api<getbits_t>("gdi32", "GetBitmapBits")(*h, n, ww.p) != n) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
+    if (n && API_FN("gdi32", "GetBitmapBits", getbits_t)(*h, n, ww.p) != n) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
     ww.p += (size_t)n;
     return ww.p;
 }
@@ -2273,7 +2274,7 @@ static void hbitmap_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     DWORD rid = 0;
     if (!w.get(rid)) return;
     if (!rid) {
-        if (*h) api<delobj_t>("gdi32", "DeleteObject")(*h);
+        if (*h) API_FN("gdi32", "DeleteObject", delobj_t)(*h);
         *h = nullptr;
         return;
     }
@@ -2297,9 +2298,9 @@ static void hbitmap_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
         return;
     }
     bm.bmBits = w.p;
-    HANDLE nb = api<createbmi_t>("gdi32", "CreateBitmapIndirect")(&bm);
+    HANDLE nb = API_FN("gdi32", "CreateBitmapIndirect", createbmi_t)(&bm);
     if (!nb) { w.fail(RPC_X_NO_MEMORY); return; }
-    if (*h) api<delobj_t>("gdi32", "DeleteObject")(*h);
+    if (*h) API_FN("gdi32", "DeleteObject", delobj_t)(*h);
     *h = nb;
     w.p += n;
 }
@@ -2318,7 +2319,7 @@ extern "C" WINAPI void tt_HBITMAP_UserFree(ULONG *flags, HANDLE *h)
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
-        api<delobj_t>("gdi32", "DeleteObject")(*h);
+        API_FN("gdi32", "DeleteObject", delobj_t)(*h);
         *h = nullptr;
     }
 }
@@ -2335,7 +2336,7 @@ extern "C" WINAPI ULONG tt_HPALETTE_UserSize(ULONG *flags, ULONG start, HANDLE *
     if (!err && *h) {
         if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
         if (ctx_of(flags) != MSHCTX_INPROC) {
-            UINT n = api<palentries_t>("gdi32", "GetPaletteEntries")(*h, 0, 0, nullptr);
+            UINT n = API_FN("gdi32", "GetPaletteEntries", palentries_t)(*h, 0, 0, nullptr);
             if (n > 0xFFFFu) err = RPC_S_INVALID_BOUND;
             else size = add_len_checked(size, 8ull + 4ull * (uint64_t)n, &err);   /* conformance, palVersion + palNumEntries, the entries */
         }
@@ -2355,13 +2356,13 @@ extern "C" WINAPI unsigned char *tt_HPALETTE_UserMarshal(ULONG *flags, unsigned 
     if (!ww.put<DWORD>(inproc ? WDT_INPROC_CALL : WDT_REMOTE_CALL) ||
         !ww.put<DWORD>(inproc ? (DWORD)(LONG)(LONG_PTR)*h : ref_id(*h))) { raise(ww.err); return ww.p; }   /* the handle, or the LOGPALETTE's referent ID */
     if (inproc || !*h) return ww.p;
-    UINT n = api<palentries_t>("gdi32", "GetPaletteEntries")(*h, 0, 0, nullptr);
+    UINT n = API_FN("gdi32", "GetPaletteEntries", palentries_t)(*h, 0, 0, nullptr);
     if (n > 0xFFFFu) { raise(RPC_S_INVALID_BOUND); return ww.p; }
     if (!ww.put<DWORD>(n) || !ww.put<WORD>(0x300) || !ww.put<WORD>((WORD)n) || !ww.need(4u * (size_t)n)) {
         raise(ww.err);
         return ww.p;
     }
-    if (n && api<palentries_t>("gdi32", "GetPaletteEntries")(*h, 0, n, ww.p) != n) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
+    if (n && API_FN("gdi32", "GetPaletteEntries", palentries_t)(*h, 0, n, ww.p) != n) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
     ww.p += 4u * (size_t)n;
     return ww.p;
 }
@@ -2382,7 +2383,7 @@ static void hpalette_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     DWORD rid = 0;
     if (!w.get(rid)) return;
     if (!rid) {
-        if (*h) api<delobj_t>("gdi32", "DeleteObject")(*h);
+        if (*h) API_FN("gdi32", "DeleteObject", delobj_t)(*h);
         *h = nullptr;
         return;
     }
@@ -2394,9 +2395,9 @@ static void hpalette_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     WORD pal_num = 0;
     memcpy(&pal_num, w.p + 2, 2);
     if (pal_num != n) { w.fail(RPC_X_BAD_STUB_DATA); return; }
-    HANDLE np = api<createpal_t>("gdi32", "CreatePalette")(w.p);
+    HANDLE np = API_FN("gdi32", "CreatePalette", createpal_t)(w.p);
     if (!np) { w.fail(RPC_X_NO_MEMORY); return; }
-    if (*h) api<delobj_t>("gdi32", "DeleteObject")(*h);
+    if (*h) API_FN("gdi32", "DeleteObject", delobj_t)(*h);
     *h = np;
     w.p += pal_bytes;
 }
@@ -2415,7 +2416,7 @@ extern "C" WINAPI void tt_HPALETTE_UserFree(ULONG *flags, HANDLE *h)
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
-        api<delobj_t>("gdi32", "DeleteObject")(*h);
+        API_FN("gdi32", "DeleteObject", delobj_t)(*h);
         *h = nullptr;
     }
 }

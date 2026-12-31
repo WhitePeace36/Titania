@@ -59,7 +59,7 @@ WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v);
 }
 
 namespace {
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 enum { TKIND_ENUM, TKIND_RECORD, TKIND_MODULE, TKIND_INTERFACE, TKIND_DISPATCH, TKIND_COCLASS, TKIND_ALIAS, TKIND_UNION };
 enum { FUNC_VIRTUAL, FUNC_PUREVIRTUAL, FUNC_NONVIRTUAL, FUNC_STATIC, FUNC_DISPATCH };
@@ -167,7 +167,7 @@ struct Reader {
     {
         std::basic_string<WCHAR> w;
         typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-        mb_t mb = fn<mb_t>("kernel32", "MultiByteToWideChar");
+        mb_t mb = API_FN("kernel32", "MultiByteToWideChar", mb_t);
         if (len && mb) {
             w.resize(len);
             int k = mb(0 /* CP_ACP */, 0, a, (int)len, &w[0], (int)len);
@@ -539,19 +539,19 @@ HRESULT read_file(const WCHAR *path, tt::TryBuf &out)
 HRESULT read_resource(const WCHAR *path, int res, tt::TryBuf &out)
 {
     typedef HMODULE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
-    HMODULE m = fn<ll_t>("kernel32", "LoadLibraryExW")(path, nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
+    HMODULE m = API_FN("kernel32", "LoadLibraryExW", ll_t)(path, nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
     out = tt::TryBuf();
     if (!m) return TYPE_E_CANTLOADLIBRARY;
     static const WCHAR type[] = { 'T', 'Y', 'P', 'E', 'L', 'I', 'B', 0 };
-    void *r = fn<void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW")(m, (const WCHAR *)(uintptr_t)res, type);
+    void *r = API_FN("kernel32", "FindResourceW", void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *))(m, (const WCHAR *)(uintptr_t)res, type);
     HRESULT hr = TYPE_E_CANTLOADLIBRARY;
     if (r) {
-        DWORD sz = fn<DWORD (WINAPI *)(HMODULE, void *)>("kernel32", "SizeofResource")(m, r);
-        void *h = fn<void *(WINAPI *)(HMODULE, void *)>("kernel32", "LoadResource")(m, r);
-        const uint8_t *p = (const uint8_t *)fn<void *(WINAPI *)(void *)>("kernel32", "LockResource")(h);
+        DWORD sz = API_FN("kernel32", "SizeofResource", DWORD (WINAPI *)(HMODULE, void *))(m, r);
+        void *h = API_FN("kernel32", "LoadResource", void *(WINAPI *)(HMODULE, void *))(m, r);
+        const uint8_t *p = (const uint8_t *)API_FN("kernel32", "LockResource", void *(WINAPI *)(void *))(h);
         if (p && sz) hr = out.append(p, sz) ? S_OK : E_OUTOFMEMORY;
     }
-    fn<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
+    API_FN("kernel32", "FreeLibrary", BOOL (WINAPI *)(HMODULE))(m);
     return hr;
 }
 } // namespace
@@ -1596,7 +1596,7 @@ HRESULT WINAPI TypeInfoImpl::CreateInstance(tt::IUnknown *outer, const GUID &iid
     *out = nullptr;
     if (kind != TKIND_COCLASS) return TYPE_E_WRONGTYPEKIND;
     typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
-    return fn<cci_t>("ole32", "CoCreateInstance")(t->guid, outer, 0x17 /* CLSCTX_ALL */, iid, out);
+    return API_FN("ole32", "CoCreateInstance", cci_t)(t->guid, outer, 0x17 /* CLSCTX_ALL */, iid, out);
 }
 HRESULT WINAPI TypeInfoImpl::GetContainingTypeLib(ITypeLib **tl, UINT *idx)
 {
@@ -2233,7 +2233,7 @@ HRESULT automation_string(VARIANT *v)
     BSTR b = nullptr;
     if (p && v->vt == VT_LPWSTR) b = tt_SysAllocString((const WCHAR *)p);
     else if (p) {
-        auto a2w = fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+        auto a2w = API_FN("kernel32", "MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
         int n = a2w(0 /* CP_ACP */, 0, (const char *)p, -1, nullptr, 0);
         if (n > 0 && (b = tt_alloc_bstr(nullptr, (size_t)(n - 1)))) a2w(0, 0, (const char *)p, -1, b, n);
     }
@@ -2265,7 +2265,7 @@ void fill_excepinfo(EXCEPINFO *ei, HRESULT code)
     EXCEPINFO tmp = {};
     tmp.scode = code;
     typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
-    auto gei = fn<gei_t>("oleaut32", "GetErrorInfo");
+    auto gei = API_FN("oleaut32", "GetErrorInfo", gei_t);
     tt::IUnknown *u = nullptr;
     if (gei && gei(0, &u) == S_OK && u) {
         auto *st = static_cast<FillExcepState *>(tt_heap_alloc(sizeof(FillExcepState), true));
@@ -2477,7 +2477,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                 if (ist->vararg_sa) {
                     SAFEARRAY *sa = ist->vararg_sa;
                     ist->vararg_sa = nullptr;
-                    if (auto sad = fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+                    if (auto sad = API_FN("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(SAFEARRAY *)))
                         sad(sa);
                 }
                 cont.end();
@@ -2504,10 +2504,10 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             if (is_in(a)) src[a] = (int)(dpl.cArgs - 1 - k++);
         UINT extra = dpl.cArgs > fixed ? (UINT)(dpl.cArgs - fixed) : 0;
         if (!extra) {
-            HRESULT ahr = fn<HRESULT (WINAPI *)(UINT, SAFEARRAY **)>("oleaut32", "SafeArrayAllocDescriptor")(1, &ist->vararg_sa);
+            HRESULT ahr = API_FN("oleaut32", "SafeArrayAllocDescriptor", HRESULT (WINAPI *)(UINT, SAFEARRAY **))(1, &ist->vararg_sa);
             if (ahr < 0 || !ist->vararg_sa) return ahr < 0 ? ahr : E_OUTOFMEMORY;
         } else {
-            ist->vararg_sa = fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector")(VT_VARIANT, 0, extra);
+            ist->vararg_sa = API_FN("oleaut32", "SafeArrayCreateVector", SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG))(VT_VARIANT, 0, extra);
             if (!ist->vararg_sa) return E_OUTOFMEMORY;
             for (UINT i = 0; i < extra; i++) {
                 VARIANT varg;
@@ -2561,7 +2561,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         Slot &s = sl[a];
         if (p.flags & PARAMFLAG_FLCID) {
             vts[a] = VT_I4;
-            LCID lcid_val = ti->lib && ti->lib->L.lcid ? ti->lib->L.lcid : fn<LCID (WINAPI *)()>("kernel32", "GetUserDefaultLCID")();
+            LCID lcid_val = ti->lib && ti->lib->L.lcid ? ti->lib->L.lcid : API_FN("kernel32", "GetUserDefaultLCID", LCID (WINAPI *)())();
             s.v.lVal = (LONG)lcid_val;
             continue;
         }
@@ -2716,8 +2716,8 @@ bool find_file(const WCHAR *name, std::basic_string<WCHAR> &out)
 {
     bool dir = false;
     for (const WCHAR *c = name; *c; c++) dir |= *c == '\\' || *c == '/' || *c == ':';
-    auto full_fn = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
-    auto search_fn = fn<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+    auto full_fn = API_FN("kernel32", "GetFullPathNameW", DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
+    auto search_fn = API_FN("kernel32", "SearchPathW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **));
     DWORD need = dir ? full_fn(name, 0, nullptr, nullptr)
                      : search_fn(nullptr, name, nullptr, 0, nullptr, nullptr);
     if (!need) return false;
@@ -2728,7 +2728,7 @@ bool find_file(const WCHAR *name, std::basic_string<WCHAR> &out)
                   : search_fn(nullptr, name, nullptr, need, out.data(), nullptr);
     if (!k || k >= need) { out.clear(); return false; }
     out.resize(k);
-    DWORD a = fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(out.c_str());
+    DWORD a = API_FN("kernel32", "GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *))(out.c_str());
     return a != 0xFFFFFFFFu && !(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
 }
 HRESULT file_bytes(const WCHAR *path, int res, tt::TryBuf &d)
@@ -2764,7 +2764,7 @@ std::basic_string<WCHAR> ctl_norm_path_key(const WCHAR *path)
     std::basic_string<WCHAR> dyn;
     const WCHAR *use = path ? path : (const WCHAR *)u"";
     if (path && path[0]) {
-        auto gfp = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+        auto gfp = API_FN("kernel32", "GetFullPathNameW", DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
         if (gfp) {
             DWORD k = gfp(path, 1024, full, nullptr);
             if (k > 0 && k < 1024) {
@@ -2916,7 +2916,7 @@ static bool reg_get_sz(HANDLE root, const WCHAR *sub, DWORD flags, std::basic_st
 {
     out.clear();
     if (oom) *oom = false;
-    auto getv = fn<getv_t>("advapi32", "RegGetValueW");
+    auto getv = API_FN("advapi32", "RegGetValueW", getv_t);
     if (!getv) return false;
     WCHAR sbuf[512];
     DWORD n = sizeof sbuf;
@@ -2963,17 +2963,17 @@ struct Reg {
     bool set(const char *sub, const WCHAR *vname, const WCHAR *val, bool only_new = false) const
     {
         HANDLE h; DWORD disp = 0;
-        if (fn<create_t>("advapi32", "RegCreateKeyExW")(root, k(sub).c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, &disp)) return false;
-        if (only_new && disp != 1 /* REG_CREATED_NEW_KEY */) { fn<close_t>("advapi32", "RegCloseKey")(h); return true; }
-        bool ok = !fn<setv_t>("advapi32", "RegSetValueExW")(h, vname, 0, 1 /* REG_SZ */, val ? val : empty, (DWORD)((val ? tt_wcslen(val) : 0) + 1) * 2);
-        fn<close_t>("advapi32", "RegCloseKey")(h);
+        if (API_FN("advapi32", "RegCreateKeyExW", create_t)(root, k(sub).c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, &disp)) return false;
+        if (only_new && disp != 1 /* REG_CREATED_NEW_KEY */) { API_FN("advapi32", "RegCloseKey", close_t)(h); return true; }
+        bool ok = !API_FN("advapi32", "RegSetValueExW", setv_t)(h, vname, 0, 1 /* REG_SZ */, val ? val : empty, (DWORD)((val ? tt_wcslen(val) : 0) + 1) * 2);
+        API_FN("advapi32", "RegCloseKey", close_t)(h);
         return ok;
     }
     bool set(const char *sub, const char *val) const { return set(sub, nullptr, tt::U16(val).c_str()); }
     bool get(const char *sub, WCHAR *out, DWORD bytes) const
     {
         out[0] = 0;
-        return !fn<getv_t>("advapi32", "RegGetValueW")(root, k(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
+        return !API_FN("advapi32", "RegGetValueW", getv_t)(root, k(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
     }
     bool get(const char *sub, std::basic_string<WCHAR> &out) const
     {
@@ -2983,13 +2983,13 @@ struct Reg {
     int subkeys(const char *sub) const   /* -1: no such key */
     {
         HANDLE h;
-        if (fn<open_t>("advapi32", "RegOpenKeyExW")(root, k(sub).c_str(), 0, 0x20019 | view, &h)) return -1;
+        if (API_FN("advapi32", "RegOpenKeyExW", open_t)(root, k(sub).c_str(), 0, 0x20019 | view, &h)) return -1;
         int n = 0; WCHAR nm[256];
-        for (;; n++) { DWORD l = 256; if (fn<enum_t>("advapi32", "RegEnumKeyExW")(h, (DWORD)n, nm, &l, nullptr, nullptr, nullptr, nullptr)) break; }
-        fn<close_t>("advapi32", "RegCloseKey")(h);
+        for (;; n++) { DWORD l = 256; if (API_FN("advapi32", "RegEnumKeyExW", enum_t)(h, (DWORD)n, nm, &l, nullptr, nullptr, nullptr, nullptr)) break; }
+        API_FN("advapi32", "RegCloseKey", close_t)(h);
         return n;
     }
-    void del(const char *sub) const { fn<delex_t>("advapi32", "RegDeleteKeyExW")(root, k(sub).c_str(), view, 0); }
+    void del(const char *sub) const { API_FN("advapi32", "RegDeleteKeyExW", delex_t)(root, k(sub).c_str(), view, 0); }
     void del_tree(const char *sub) const { tt_reg_delete_tree(root, (const char16_t *)k(sub).c_str(), view); }
 };
 void gstr(const GUID &g, char *b)
@@ -3156,7 +3156,7 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
     gstr(*g, lib);
     snprintf(k, sizeof k, "TypeLib\\%s", lib);
     HANDLE hk;
-    if (fn<open_t>("advapi32", "RegOpenKeyExW")(HKCR, tt::U16(k).c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
+    if (API_FN("advapi32", "RegOpenKeyExW", open_t)(HKCR, tt::U16(k).c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
     long best_ma = -1, best_mi = -1;
     std::vector<std::u16string> versions;
     tt_reg_list_keys(hk, versions);
@@ -3193,7 +3193,7 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
             }
         }
     }
-    fn<close_t>("advapi32", "RegCloseKey")(hk);
+    API_FN("advapi32", "RegCloseKey", close_t)(hk);
     return hr;
 }
 struct ActCtxKeyedDataAsmMeta_ {
@@ -3232,7 +3232,7 @@ static_assert(sizeof(ActCtxTlibRedirect_) == 32, "tlibredirect_data ABI");
 static HRESULT typelib_path_actctx(const GUID *g, WORD ma, WORD mi, BSTR *p)
 {
     typedef BOOL (WINAPI *find_guid_t)(DWORD, const void *, ULONG, const void *, void *);
-    auto find_guid = fn<find_guid_t>("kernel32", "FindActCtxSectionGuid");
+    auto find_guid = API_FN("kernel32", "FindActCtxSectionGuid", find_guid_t);
     if (!find_guid) return S_FALSE;
     ActCtxKeyedData_ kd = {};
     kd.cbSize = sizeof kd;
@@ -3254,7 +3254,7 @@ static HRESULT typelib_path_actctx(const GUID *g, WORD ma, WORD mi, BSTR *p)
     WCHAR full[1024] = {};
     std::basic_string<WCHAR> dyn;
     typedef DWORD (WINAPI *search_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    auto sp = fn<search_t>("kernel32", "SearchPathW");
+    auto sp = API_FN("kernel32", "SearchPathW", search_t);
     const WCHAR *use = (const WCHAR *)name.c_str();
     if (sp) {
         DWORD n = sp(nullptr, use, nullptr, 1024, full, nullptr);
@@ -3669,16 +3669,16 @@ static HRESULT psoa_load_typeinfo_by_iid(const GUID &iid, ITypeInfo **ti_out)
     gstr(iid, ig);
     snprintf(key, sizeof key, "Interface\\%s\\TypeLib", ig);
     HANDLE hk = nullptr;
-    auto open_k = fn<open_t>("advapi32", "RegOpenKeyExW");
+    auto open_k = API_FN("advapi32", "RegOpenKeyExW", open_t);
     tt::U16 key_w(key);
     if (open_k(HKCR, key_w.c_str(), 0, 0x20019 /* KEY_READ */, &hk) &&
         open_k(HKCR, key_w.c_str(), 0, 0x20019u | (TT_64 ? 0x200u /* KEY_WOW64_32KEY */ : 0x100u /* KEY_WOW64_64KEY */), &hk))
         return TYPE_E_LIBNOTREGISTERED;
     WCHAR lib_w[64] = {}, ver_w[32] = {};
     DWORD nlib = sizeof lib_w, nver = sizeof ver_w;
-    bool have_lib = !fn<getv_t>("advapi32", "RegGetValueW")(hk, nullptr, nullptr, 2, nullptr, lib_w, &nlib) && lib_w[0];
-    bool have_ver = !fn<getv_t>("advapi32", "RegGetValueW")(hk, nullptr, tt::U16("Version").c_str(), 2, nullptr, ver_w, &nver) && ver_w[0];
-    fn<close_t>("advapi32", "RegCloseKey")(hk);
+    bool have_lib = !API_FN("advapi32", "RegGetValueW", getv_t)(hk, nullptr, nullptr, 2, nullptr, lib_w, &nlib) && lib_w[0];
+    bool have_ver = !API_FN("advapi32", "RegGetValueW", getv_t)(hk, nullptr, tt::U16("Version").c_str(), 2, nullptr, ver_w, &nver) && ver_w[0];
+    API_FN("advapi32", "RegCloseKey", close_t)(hk);
     GUID lib_id{};
     if (!have_lib || !tt_guid_parse_w(lib_w, &lib_id, TT_GUID_BRACED_ONLY)) return TYPE_E_LIBNOTREGISTERED;
     WORD ma = 0xFFFF, mi = 0xFFFF;
@@ -4029,9 +4029,9 @@ struct PsoaWr {
         typedef HRESULT (WINAPI *csoh_t)(void *, BOOL, IStream_oa **);
         typedef HRESULT (WINAPI *cmi_t)(IStream_oa *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
         typedef HRESULT (WINAPI *ghfs_t)(IStream_oa *, void **);
-        auto csoh = fn<csoh_t>("ole32", "CreateStreamOnHGlobal");
-        auto cmi = fn<cmi_t>("ole32", "CoMarshalInterface");
-        auto ghfs = fn<ghfs_t>("ole32", "GetHGlobalFromStream");
+        auto csoh = API_FN("ole32", "CreateStreamOnHGlobal", csoh_t);
+        auto cmi = API_FN("ole32", "CoMarshalInterface", cmi_t);
+        auto ghfs = API_FN("ole32", "GetHGlobalFromStream", ghfs_t);
         if (!csoh || !cmi || !ghfs) { ok = false; return; }
         IStream_oa *stm = nullptr;
         HRESULT hr = csoh(nullptr, TRUE, &stm);
@@ -4072,7 +4072,7 @@ struct PsoaWr {
         if (!tt_peek_copy(bounds, &sa->rgsabound[0], (size_t)dims * sizeof(SAFEARRAYBOUND))) { ok = false; return; }
         typedef HRESULT (WINAPI *sagvt_t)(SAFEARRAY *, VARTYPE *);
         VARTYPE elem_vt = VT_UI1;
-        auto sagvt = fn<sagvt_t>("oleaut32", "SafeArrayGetVartype");
+        auto sagvt = API_FN("oleaut32", "SafeArrayGetVartype", sagvt_t);
         if (sagvt) sagvt(sa, &elem_vt);
         u8(1); u16(dims); u16(feat); u16(elem_vt); u32(cb);
         size_t total = 1;
@@ -4231,7 +4231,7 @@ struct PsoaRd {
         std::u16string s = wstr_u16(&pres);
         if (!ok || !pres) return nullptr;
         typedef void *(WINAPI *cta_t)(size_t);
-        auto cta = fn<cta_t>("ole32", "CoTaskMemAlloc");
+        auto cta = API_FN("ole32", "CoTaskMemAlloc", cta_t);
         size_t nb = 0;
         if (!cta || !tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &nb)) { ok = false; return nullptr; }
         WCHAR *buf = static_cast<WCHAR *>(cta(nb));
@@ -4247,8 +4247,8 @@ struct PsoaRd {
         if (sz > len - pos) { ok = false; return nullptr; }
         typedef HRESULT (WINAPI *csoh_t)(void *, BOOL, IStream_oa **);
         typedef HRESULT (WINAPI *cui_t)(IStream_oa *, const GUID &, void **);
-        auto csoh = fn<csoh_t>("ole32", "CreateStreamOnHGlobal");
-        auto cui = fn<cui_t>("ole32", "CoUnmarshalInterface");
+        auto csoh = API_FN("ole32", "CreateStreamOnHGlobal", csoh_t);
+        auto cui = API_FN("ole32", "CoUnmarshalInterface", cui_t);
         if (!csoh || !cui) { ok = false; return nullptr; }
         void *hg = tt_GlobalAlloc(0x2 /* GMEM_MOVEABLE */, sz);
         if (!hg) { ok = false; return nullptr; }
@@ -4287,8 +4287,8 @@ struct PsoaRd {
         if (!ok) return nullptr;
         typedef SAFEARRAY *(WINAPI *sac_t)(VARTYPE, UINT, SAFEARRAYBOUND *);
         typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
-        auto sac = fn<sac_t>("oleaut32", "SafeArrayCreate");
-        auto sad = fn<sad_t>("oleaut32", "SafeArrayDestroy");
+        auto sac = API_FN("oleaut32", "SafeArrayCreate", sac_t);
+        auto sad = API_FN("oleaut32", "SafeArrayDestroy", sad_t);
         if (!sac || !sad) { ok = false; return nullptr; }
         /* SafeArrayCreate expects bounds in reverse order relative to rgsabound */
         SAFEARRAYBOUND cbounds[64];
@@ -4412,7 +4412,7 @@ static void psoa_free_val(VARTYPE vt, void *ptr)
     if (vt & VT_ARRAY) {
         SAFEARRAY *sa = nullptr; memcpy(&sa, ptr, sizeof sa);
         typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
-        if (sa) if (auto sad = fn<sad_t>("oleaut32", "SafeArrayDestroy")) sad(sa);
+        if (sa) if (auto sad = API_FN("oleaut32", "SafeArrayDestroy", sad_t)) sad(sa);
         return;
     }
     switch (vt) {
@@ -4426,7 +4426,7 @@ static void psoa_free_val(VARTYPE vt, void *ptr)
     case VT_LPWSTR: {
         WCHAR *s = nullptr; memcpy(&s, ptr, sizeof s);
         typedef void (WINAPI *ctf_t)(void *);
-        if (s) if (auto ctf = fn<ctf_t>("ole32", "CoTaskMemFree")) ctf(s);
+        if (s) if (auto ctf = API_FN("ole32", "CoTaskMemFree", ctf_t)) ctf(s);
         break;
     }
     default: break;
@@ -4437,7 +4437,7 @@ static void psoa_free_val(VARTYPE vt, void *ptr)
 /* ---- MS-OAUT NDR helpers for IDispatch (CLSID_PSDispatch / CLSID_PSOAInterface slots 3..6) ---- */
 static __attribute__((noinline)) void psoa_disp_rpc_raise(DWORD code)
 {
-    auto p = fn<void (WINAPI *)(LONG)>("rpcrt4", "RpcRaiseException");
+    auto p = API_FN("rpcrt4", "RpcRaiseException", void (WINAPI *)(LONG));
     if (p) p((LONG)code);
 }
 

@@ -35,9 +35,10 @@ unsigned int crtdll_baseminor = TT_WIN_BUILD & 0xffu;
 
 namespace {
 
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-template <class F> F ucrt_fn(const char *n) { return (F)tt_builtin_lookup("ucrtbase", n); }
-template <class F> F msvcrt_fn(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define K32_FN(name, ...) API_FN("kernel32", name, __VA_ARGS__)
+#define UCRT_FN(name, ...) API_FN("ucrtbase", name, __VA_ARGS__)
+#define MSVCRT_FN(name, ...) API_FN("msvcrt", name, __VA_ARGS__)
 
 /* ------------------------------------------------------------------ shared legacy globals & helpers */
 
@@ -346,7 +347,7 @@ inline int dbg_block_bucket(int block_type)
 
 void dbg_trigger_break(void)
 {
-    auto db = k32<void (WINAPI *)(void)>("DebugBreak");
+    auto db = K32_FN("DebugBreak", void (WINAPI *)(void));
     if (db) db();
 }
 
@@ -362,7 +363,7 @@ void dbg_report_output(int report_type, const char *msg)
         pthread_mutex_unlock(&dbg_report_lock);
     }
     if (mode & DBG_MODE_DEBUG) {
-        auto ods = k32<void (WINAPI *)(const char *)>("OutputDebugStringA");
+        auto ods = K32_FN("OutputDebugStringA", void (WINAPI *)(const char *));
         if (ods) ods(msg);
     }
     if (mode & DBG_MODE_FILE) {
@@ -372,8 +373,8 @@ void dbg_report_output(int report_type, const char *msg)
             /* explicitly invalid report file: skip file output */
         } else if (hf == DBG_FILE_STDOUT || hf == DBG_FILE_STDERR || hf == DBG_INVALID_HFILE || hf == 0) {
             DWORD std_id = (hf == DBG_FILE_STDOUT) ? (DWORD)-11 /* STD_OUTPUT_HANDLE */ : (DWORD)-12 /* STD_ERROR_HANDLE */;
-            auto gsh = k32<HANDLE (WINAPI *)(DWORD)>("GetStdHandle");
-            auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
+            auto gsh = K32_FN("GetStdHandle", HANDLE (WINAPI *)(DWORD));
+            auto wf = K32_FN("WriteFile", BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));
             HANDLE h = gsh ? gsh(std_id) : (HANDLE)(intptr_t)-1;
             if (wf && h && h != (HANDLE)(intptr_t)-1) {
                 DWORD written = 0;
@@ -382,7 +383,7 @@ void dbg_report_output(int report_type, const char *msg)
                 (void)write(hf == DBG_FILE_STDOUT ? STDOUT_FILENO : STDERR_FILENO, msg, len);
             }
         } else {
-            auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
+            auto wf = K32_FN("WriteFile", BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));
             DWORD written = 0;
             if (wf) wf((HANDLE)rfile, msg, (DWORD)len, &written, nullptr);
         }
@@ -651,91 +652,91 @@ extern "C" void *tt_crtdll_data_lookup(const char *func)
     /* For startup-initialized globals (argc/argv/acmdln/environ/pgmptr), call the UCRT's __p__* accessor (msvcrt.dll has them on i386 only)
      * once the main module is loaded so GetProcAddress sees initialized values even in UCRT/manual hosts. */
     if (!strcmp(func, "__argc_dll")) {
-        if (tt_main_module) { auto f = ucrt_fn<int *(CDECL *)(void)>("__p___argc"); if (f) return f(); }
-        return tt_builtin_lookup("msvcrt", "__argc");
+        if (tt_main_module) { auto f = UCRT_FN("__p___argc", int *(CDECL *)(void)); if (f) return f(); }
+        return MSVCRT_FN("__argc", void *);
     }
     if (!strcmp(func, "__argv_dll")) {
-        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p___argv"); if (f) return f(); }
-        return tt_builtin_lookup("msvcrt", "__argv");
+        if (tt_main_module) { auto f = UCRT_FN("__p___argv", char ***(CDECL *)(void)); if (f) return f(); }
+        return MSVCRT_FN("__argv", void *);
     }
     if (!strcmp(func, "_acmdln_dll")) {
-        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__acmdln"); if (f) return f(); }
-        return tt_builtin_lookup("msvcrt", "_acmdln");
+        if (tt_main_module) { auto f = UCRT_FN("__p__acmdln", char **(CDECL *)(void)); if (f) return f(); }
+        return MSVCRT_FN("_acmdln", void *);
     }
     if (!strcmp(func, "_environ_dll")) {
-        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p__environ"); if (f) return f(); }
-        return tt_builtin_lookup("msvcrt", "_environ");
+        if (tt_main_module) { auto f = UCRT_FN("__p__environ", char ***(CDECL *)(void)); if (f) return f(); }
+        return MSVCRT_FN("_environ", void *);
     }
     if (!strcmp(func, "_pgmptr_dll")) {
-        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__pgmptr"); if (f) return f(); }
-        return tt_builtin_lookup("msvcrt", "_pgmptr");
+        if (tt_main_module) { auto f = UCRT_FN("__p__pgmptr", char **(CDECL *)(void)); if (f) return f(); }
+        return MSVCRT_FN("_pgmptr", void *);
     }
-    if (!strcmp(func, "_HUGE_dll"))         return tt_builtin_lookup("msvcrt", "_HUGE");
-    if (!strcmp(func, "__mb_cur_max_dll"))  return tt_builtin_lookup("msvcrt", "__mb_cur_max");
-    if (!strcmp(func, "_aexit_rtn_dll"))    return tt_builtin_lookup("msvcrt", "_aexit_rtn");
-    if (!strcmp(func, "_baseversion_dll"))  return tt_builtin_lookup("msvcrt", "_osver");
-    if (!strcmp(func, "_commode_dll"))      return tt_builtin_lookup("msvcrt", "_commode");
-    if (!strcmp(func, "_fmode_dll"))        return tt_builtin_lookup("msvcrt", "_fmode");
-    if (!strcmp(func, "_osmajor_dll"))      return tt_builtin_lookup("msvcrt", "_winmajor");
-    if (!strcmp(func, "_osminor_dll"))      return tt_builtin_lookup("msvcrt", "_winminor");
-    if (!strcmp(func, "_osver_dll"))        return tt_builtin_lookup("msvcrt", "_osver");
-    if (!strcmp(func, "_osversion_dll"))    return tt_builtin_lookup("msvcrt", "_winver");
-    if (!strcmp(func, "_sys_nerr_dll"))     return tt_builtin_lookup("msvcrt", "_sys_nerr");
-    if (!strcmp(func, "_winmajor_dll"))     return tt_builtin_lookup("msvcrt", "_winmajor");
-    if (!strcmp(func, "_winminor_dll"))     return tt_builtin_lookup("msvcrt", "_winminor");
-    if (!strcmp(func, "_winver_dll"))       return tt_builtin_lookup("msvcrt", "_winver");
+    if (!strcmp(func, "_HUGE_dll"))         return MSVCRT_FN("_HUGE", void *);
+    if (!strcmp(func, "__mb_cur_max_dll"))  return MSVCRT_FN("__mb_cur_max", void *);
+    if (!strcmp(func, "_aexit_rtn_dll"))    return MSVCRT_FN("_aexit_rtn", void *);
+    if (!strcmp(func, "_baseversion_dll"))  return MSVCRT_FN("_osver", void *);
+    if (!strcmp(func, "_commode_dll"))      return MSVCRT_FN("_commode", void *);
+    if (!strcmp(func, "_fmode_dll"))        return MSVCRT_FN("_fmode", void *);
+    if (!strcmp(func, "_osmajor_dll"))      return MSVCRT_FN("_winmajor", void *);
+    if (!strcmp(func, "_osminor_dll"))      return MSVCRT_FN("_winminor", void *);
+    if (!strcmp(func, "_osver_dll"))        return MSVCRT_FN("_osver", void *);
+    if (!strcmp(func, "_osversion_dll"))    return MSVCRT_FN("_winver", void *);
+    if (!strcmp(func, "_sys_nerr_dll"))     return MSVCRT_FN("_sys_nerr", void *);
+    if (!strcmp(func, "_winmajor_dll"))     return MSVCRT_FN("_winmajor", void *);
+    if (!strcmp(func, "_winminor_dll"))     return MSVCRT_FN("_winminor", void *);
+    if (!strcmp(func, "_winver_dll"))       return MSVCRT_FN("_winver", void *);
     return nullptr;
 #else
     CrtDbgCells *c = crt_dbg_cells();
     if (!c) return nullptr;
     if (!strcmp(func, "__argc_dll")) {
         void *p = nullptr;
-        if (tt_main_module) { auto f = ucrt_fn<int *(CDECL *)(void)>("__p___argc"); if (f) p = f(); }
-        if (!p) p = tt_builtin_lookup("msvcrt", "__argc");
+        if (tt_main_module) { auto f = UCRT_FN("__p___argc", int *(CDECL *)(void)); if (f) p = f(); }
+        if (!p) p = MSVCRT_FN("__argc", void *);
         return crtdll_low_or_live(p, 1u << 0, &c->argc_fb);
     }
     if (!strcmp(func, "__argv_dll")) {
         void *p = nullptr;
-        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p___argv"); if (f) p = f(); }
-        if (!p) p = tt_builtin_lookup("msvcrt", "__argv");
+        if (tt_main_module) { auto f = UCRT_FN("__p___argv", char ***(CDECL *)(void)); if (f) p = f(); }
+        if (!p) p = MSVCRT_FN("__argv", void *);
         return crtdll_low_or_live(p, 1u << 1, &c->argv_fb);
     }
     if (!strcmp(func, "_acmdln_dll")) {
         void *p = nullptr;
-        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__acmdln"); if (f) p = f(); }
-        if (!p) p = tt_builtin_lookup("msvcrt", "_acmdln");
+        if (tt_main_module) { auto f = UCRT_FN("__p__acmdln", char **(CDECL *)(void)); if (f) p = f(); }
+        if (!p) p = MSVCRT_FN("_acmdln", void *);
         return crtdll_low_or_live(p, 1u << 2, &c->acmdln_fb);
     }
     if (!strcmp(func, "_environ_dll")) {
         void *p = nullptr;
-        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p__environ"); if (f) p = f(); }
-        if (!p) p = tt_builtin_lookup("msvcrt", "_environ");
+        if (tt_main_module) { auto f = UCRT_FN("__p__environ", char ***(CDECL *)(void)); if (f) p = f(); }
+        if (!p) p = MSVCRT_FN("_environ", void *);
         return crtdll_low_or_live(p, 1u << 3, &c->environ_fb);
     }
     if (!strcmp(func, "_pgmptr_dll")) {
         void *p = nullptr;
-        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__pgmptr"); if (f) p = f(); }
-        if (!p) p = tt_builtin_lookup("msvcrt", "_pgmptr");
+        if (tt_main_module) { auto f = UCRT_FN("__p__pgmptr", char **(CDECL *)(void)); if (f) p = f(); }
+        if (!p) p = MSVCRT_FN("_pgmptr", void *);
         return crtdll_low_or_live(p, 1u << 4, &c->pgmptr_fb);
     }
-    if (!strcmp(func, "_HUGE_dll"))        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_HUGE"),        1u << 5,  &c->huge_fb);
-    if (!strcmp(func, "__mb_cur_max_dll")) return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "__mb_cur_max"), 1u << 6,  &c->mb_cur_max_fb);
-    if (!strcmp(func, "_aexit_rtn_dll"))   return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_aexit_rtn"),   1u << 7,  &c->aexit_rtn_fb);
-    if (!strcmp(func, "_commode_dll"))     return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_commode"),     1u << 8,  &c->commode_fb);
-    if (!strcmp(func, "_fmode_dll"))       return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_fmode"),       1u << 9,  &c->fmode_fb);
+    if (!strcmp(func, "_HUGE_dll"))        return crtdll_low_or_live(MSVCRT_FN("_HUGE", void *),        1u << 5,  &c->huge_fb);
+    if (!strcmp(func, "__mb_cur_max_dll")) return crtdll_low_or_live(MSVCRT_FN("__mb_cur_max", void *), 1u << 6,  &c->mb_cur_max_fb);
+    if (!strcmp(func, "_aexit_rtn_dll"))   return crtdll_low_or_live(MSVCRT_FN("_aexit_rtn", void *),   1u << 7,  &c->aexit_rtn_fb);
+    if (!strcmp(func, "_commode_dll"))     return crtdll_low_or_live(MSVCRT_FN("_commode", void *),     1u << 8,  &c->commode_fb);
+    if (!strcmp(func, "_fmode_dll"))       return crtdll_low_or_live(MSVCRT_FN("_fmode", void *),       1u << 9,  &c->fmode_fb);
     if (!strcmp(func, "_baseversion_dll") || !strcmp(func, "_osver_dll"))
-        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_osver"),    1u << 10, &c->osver_fb);
+        return crtdll_low_or_live(MSVCRT_FN("_osver", void *),    1u << 10, &c->osver_fb);
     if (!strcmp(func, "_osmajor_dll") || !strcmp(func, "_winmajor_dll"))
-        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_winmajor"), 1u << 11, &c->winmajor_fb);
+        return crtdll_low_or_live(MSVCRT_FN("_winmajor", void *), 1u << 11, &c->winmajor_fb);
     if (!strcmp(func, "_osminor_dll") || !strcmp(func, "_winminor_dll"))
-        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_winminor"), 1u << 12, &c->winminor_fb);
+        return crtdll_low_or_live(MSVCRT_FN("_winminor", void *), 1u << 12, &c->winminor_fb);
     if (!strcmp(func, "_osversion_dll") || !strcmp(func, "_winver_dll"))
-        return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_winver"),   1u << 13, &c->winver_fb);
-    if (!strcmp(func, "_sys_nerr_dll"))    return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_sys_nerr"),    1u << 14, &c->sys_nerr_fb);
-    if (!strcmp(func, "_daylight_dll"))    return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_daylight"),    1u << 15, &c->daylight_fb, &crt_daylight);
-    if (!strcmp(func, "_timezone_dll"))    return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_timezone"),    1u << 16, &c->timezone_fb, &crt_timezone);
-    if (!strcmp(func, "_pctype_dll"))      return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_pctype"),      1u << 17, &c->pctype_fb,   &ctype_ptr);
-    if (!strcmp(func, "_pwctype_dll"))     return crtdll_low_or_live(tt_builtin_lookup("msvcrt", "_pwctype"),     1u << 18, &c->pwctype_fb,  &pwctype_ptr);
+        return crtdll_low_or_live(MSVCRT_FN("_winver", void *),   1u << 13, &c->winver_fb);
+    if (!strcmp(func, "_sys_nerr_dll"))    return crtdll_low_or_live(MSVCRT_FN("_sys_nerr", void *),    1u << 14, &c->sys_nerr_fb);
+    if (!strcmp(func, "_daylight_dll"))    return crtdll_low_or_live(MSVCRT_FN("_daylight", void *),    1u << 15, &c->daylight_fb, &crt_daylight);
+    if (!strcmp(func, "_timezone_dll"))    return crtdll_low_or_live(MSVCRT_FN("_timezone", void *),    1u << 16, &c->timezone_fb, &crt_timezone);
+    if (!strcmp(func, "_pctype_dll"))      return crtdll_low_or_live(MSVCRT_FN("_pctype", void *),      1u << 17, &c->pctype_fb,   &ctype_ptr);
+    if (!strcmp(func, "_pwctype_dll"))     return crtdll_low_or_live(MSVCRT_FN("_pwctype", void *),     1u << 18, &c->pwctype_fb,  &pwctype_ptr);
     /* Seed _basemajor_dll/_baseminor_dll once after tt_main_module (tt_crt_told_version) without clobbering guest writes. */
     if (!strcmp(func, "_basemajor_dll"))   return crtdll_low_or_live(nullptr, 1u << 19, &c->basemajor, tt_main_module ? &crtdll_basemajor : nullptr);
     if (!strcmp(func, "_baseminor_dll"))   return crtdll_low_or_live(nullptr, 1u << 20, &c->baseminor, tt_main_module ? &crtdll_baseminor : nullptr);
@@ -750,7 +751,7 @@ static CDECL void tt___GetMainArgs(int *argc, char ***argv, char ***envp, int ex
     int dummy_argc = 0;
     char **dummy_argv = nullptr, **dummy_env = nullptr;
     int si = 0;
-    auto fn = msvcrt_fn<int (CDECL *)(int *, char ***, char ***, int, void *)>("__getmainargs");
+    auto fn = MSVCRT_FN("__getmainargs", int (CDECL *)(int *, char ***, char ***, int, void *));
     if (fn) fn(argc ? argc : &dummy_argc, argv ? argv : &dummy_argv, envp ? envp : &dummy_env, expand_wildcards, &si);
 }
 
@@ -835,7 +836,7 @@ static CDECL int tt__set_fileinfo(int v)
 
 static CDECL void __attribute__((noreturn)) tt__longjmpex(void *buf, int val)
 {
-    auto lj = msvcrt_fn<void (CDECL *)(void *, int)>("longjmp");
+    auto lj = MSVCRT_FN("longjmp", void (CDECL *)(void *, int));
     lj(buf, val);
     __builtin_unreachable();
 }
@@ -844,7 +845,7 @@ static CDECL unsigned int tt__getsystime(ms_tm *t)
 {
     if (!t) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; }
     win_systemtime st = {};
-    auto glt = k32<void (WINAPI *)(win_systemtime *)>("GetLocalTime");
+    auto glt = K32_FN("GetLocalTime", void (WINAPI *)(win_systemtime *));
     if (glt) glt(&st);
     t->tm_sec   = st.wSecond;
     t->tm_min   = st.wMinute;
@@ -870,9 +871,9 @@ static CDECL unsigned int tt__setsystime(ms_tm *t, unsigned int ms)
     st.wMinute       = (WORD)t->tm_min;
     st.wSecond       = (WORD)t->tm_sec;
     st.wMilliseconds = (WORD)ms;
-    auto slt = k32<BOOL (WINAPI *)(const win_systemtime *)>("SetLocalTime");
+    auto slt = K32_FN("SetLocalTime", BOOL (WINAPI *)(const win_systemtime *));
     if (slt && slt(&st)) return 0;
-    auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    auto gle = K32_FN("GetLastError", DWORD (WINAPI *)(void));
     return gle ? (unsigned int)gle() : 1;
 }
 
@@ -880,7 +881,7 @@ extern "C" BOOL tt_heap_summary_internal(HANDLE heap, SIZE_T *allocated, SIZE_T 
 
 static CDECL size_t tt__heapused(size_t *pUsed, size_t *pCommit)
 {
-    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    HANDLE heap = K32_FN("GetProcessHeap", HANDLE (WINAPI *)(void))();
     SIZE_T used = 0, commit = 0, reserved = 0;
     if (heap) tt_heap_summary_internal(heap, &used, &commit, &reserved);
     if (commit < used) commit = used;
@@ -1147,7 +1148,7 @@ static CDECL void *tt__CrtSetReportFile(int report_type, void *report_file)
     char body[2048];
     body[0] = 0;
     if (format) {
-        auto vsnp = msvcrt_fn<int (CDECL *)(char *, size_t, const char *, void *)>("_vsnprintf");
+        auto vsnp = MSVCRT_FN("_vsnprintf", int (CDECL *)(char *, size_t, const char *, void *));
         if (vsnp) {
             int n = vsnp(body, sizeof(body) - 1, format, ap);
             body[(n >= 0 && (size_t)n < sizeof(body)) ? (size_t)n : (sizeof(body) - 1)] = 0;
@@ -1202,8 +1203,8 @@ static CDECL void tt__CrtDbgBreak(void)
 
 static CDECL int tt__CrtCheckMemory(void)
 {
-    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
-    auto hv = k32<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("HeapValidate");
+    HANDLE heap = K32_FN("GetProcessHeap", HANDLE (WINAPI *)(void))();
+    auto hv = K32_FN("HeapValidate", BOOL (WINAPI *)(HANDLE, DWORD, const void *));
     if (heap && hv && !hv(heap, 0, nullptr)) return 0;
     pthread_mutex_lock(&dbg_heap_lock);
     dbg_prune_freed_locked();
@@ -1492,7 +1493,7 @@ static CDECL void __attribute__((noreturn)) tt___security_error_handler(int code
     } else {
         tt_log("CRT security error handler invoked (code=%d, data=%p)\n", code, data);
     }
-    auto exit_fn = msvcrt_fn<void (CDECL *)(int)>("_exit");
+    auto exit_fn = MSVCRT_FN("_exit", void (CDECL *)(int));
     if (exit_fn) exit_fn(3);
     tt_exit_process(3);
     __builtin_unreachable();
@@ -1530,8 +1531,8 @@ static CDECL WCHAR *tt__cgetws(WCHAR *str)
     unsigned max_len = (unsigned)str[0];
     WCHAR *buf = str + 2;
     unsigned len = 0;
-    auto getwch = msvcrt_fn<unsigned short (CDECL *)(void)>("_getwch");
-    auto putwch = msvcrt_fn<unsigned short (CDECL *)(unsigned short)>("_putwch");
+    auto getwch = MSVCRT_FN("_getwch", unsigned short (CDECL *)(void));
+    auto putwch = MSVCRT_FN("_putwch", unsigned short (CDECL *)(unsigned short));
     if (!getwch) { str[1] = 0; buf[0] = 0; return nullptr; }
     while (len + 1 < max_len) {
         unsigned short c = getwch();
@@ -1555,7 +1556,7 @@ static CDECL WCHAR *tt__cgetws(WCHAR *str)
 /* msvcr71 C++ counted swprintf / vswprintf overloads (both wchar_t and unsigned short manglings) */
 static CDECL int tt_msvcr71_vswprintf(WCHAR *buf, size_t count, const WCHAR *fmt, void *args)
 {
-    auto fn = msvcrt_fn<int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *)>("_vsnwprintf");
+    auto fn = MSVCRT_FN("_vsnwprintf", int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *));
     return fn ? fn(buf, count, fmt, args) : -1;
 }
 
@@ -1580,7 +1581,7 @@ static CDECL int tt__CrtDbgReportWV(int report_type, const WCHAR *filename, int 
     WCHAR wbody[1024];
     wbody[0] = 0;
     if (format) {
-        auto vsnwp = msvcrt_fn<int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *)>("_vsnwprintf");
+        auto vsnwp = MSVCRT_FN("_vsnwprintf", int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *));
         if (vsnwp) {
             int n = vsnwp(wbody, 1023, format, ap);
             wbody[(n >= 0 && n < 1024) ? n : 1023] = 0;
@@ -1625,23 +1626,23 @@ static CDECL int tt__CrtSetReportHook2(int mode, void *pfn)
 }
 
 static CDECL void *tt__aligned_malloc_dbg(size_t sz, size_t align, const char *, int)
-{ auto f = msvcrt_fn<void *(CDECL *)(size_t, size_t)>("_aligned_malloc"); return f ? f(sz, align) : nullptr; }
+{ auto f = MSVCRT_FN("_aligned_malloc", void *(CDECL *)(size_t, size_t)); return f ? f(sz, align) : nullptr; }
 static CDECL void tt__aligned_free_dbg(void *p)
-{ auto f = msvcrt_fn<void (CDECL *)(void *)>("_aligned_free"); if (f) f(p); }
+{ auto f = MSVCRT_FN("_aligned_free", void (CDECL *)(void *)); if (f) f(p); }
 static CDECL void *tt__aligned_realloc_dbg(void *p, size_t sz, size_t align, const char *, int)
-{ auto f = msvcrt_fn<void *(CDECL *)(void *, size_t, size_t)>("_aligned_realloc"); return f ? f(p, sz, align) : nullptr; }
+{ auto f = MSVCRT_FN("_aligned_realloc", void *(CDECL *)(void *, size_t, size_t)); return f ? f(p, sz, align) : nullptr; }
 static CDECL void *tt__aligned_offset_malloc_dbg(size_t sz, size_t align, size_t off, const char *, int)
-{ auto f = msvcrt_fn<void *(CDECL *)(size_t, size_t, size_t)>("_aligned_offset_malloc"); return f ? f(sz, align, off) : nullptr; }
+{ auto f = MSVCRT_FN("_aligned_offset_malloc", void *(CDECL *)(size_t, size_t, size_t)); return f ? f(sz, align, off) : nullptr; }
 static CDECL void *tt__aligned_offset_realloc_dbg(void *p, size_t sz, size_t align, size_t off, const char *, int)
-{ auto f = msvcrt_fn<void *(CDECL *)(void *, size_t, size_t, size_t)>("_aligned_offset_realloc"); return f ? f(p, sz, align, off) : nullptr; }
+{ auto f = MSVCRT_FN("_aligned_offset_realloc", void *(CDECL *)(void *, size_t, size_t, size_t)); return f ? f(p, sz, align, off) : nullptr; }
 static CDECL char *tt__fullpath_dbg(char *abs, const char *rel, size_t max_len, int, const char *, int)
-{ auto f = msvcrt_fn<char *(CDECL *)(char *, const char *, size_t)>("_fullpath"); return f ? f(abs, rel, max_len) : nullptr; }
+{ auto f = MSVCRT_FN("_fullpath", char *(CDECL *)(char *, const char *, size_t)); return f ? f(abs, rel, max_len) : nullptr; }
 static CDECL WCHAR *tt__wfullpath_dbg(WCHAR *abs, const WCHAR *rel, size_t max_len, int, const char *, int)
-{ auto f = msvcrt_fn<WCHAR *(CDECL *)(WCHAR *, const WCHAR *, size_t)>("_wfullpath"); return f ? f(abs, rel, max_len) : nullptr; }
+{ auto f = MSVCRT_FN("_wfullpath", WCHAR *(CDECL *)(WCHAR *, const WCHAR *, size_t)); return f ? f(abs, rel, max_len) : nullptr; }
 static CDECL char *tt__tempnam_dbg(const char *dir, const char *pfx, int, const char *, int)
-{ auto f = msvcrt_fn<char *(CDECL *)(const char *, const char *)>("_tempnam"); return f ? f(dir, pfx) : nullptr; }
+{ auto f = MSVCRT_FN("_tempnam", char *(CDECL *)(const char *, const char *)); return f ? f(dir, pfx) : nullptr; }
 static CDECL WCHAR *tt__wtempnam_dbg(const WCHAR *dir, const WCHAR *pfx, int, const char *, int)
-{ auto f = msvcrt_fn<WCHAR *(CDECL *)(const WCHAR *, const WCHAR *)>("_wtempnam"); return f ? f(dir, pfx) : nullptr; }
+{ auto f = MSVCRT_FN("_wtempnam", WCHAR *(CDECL *)(const WCHAR *, const WCHAR *)); return f ? f(dir, pfx) : nullptr; }
 static CDECL unsigned char *tt_mbsdup_dbg(const unsigned char *s, int bt, const char *file, int line)
 { return (unsigned char *)tt__strdup_dbg((const char *)s, bt, file, line); }
 
@@ -1894,7 +1895,7 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
 {
     ExcPtrSlot s{};
     if (p && tt_mem_readable(p, sizeof s)) memcpy(&s, p, sizeof s);
-    auto re = (void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException");
+    auto re = K32_FN("RaiseException", void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *));
     if (re && s.ptr) {
         ep_addref(s.ptr);
         if (s.ptr->obj_copy && s.ptr->obj_size > 512u && s.ptr->obj_size <= SIZE_MAX - 16384u) {
@@ -1955,14 +1956,14 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
 /* Legacy msvcrt C++ exception/RTTI exports */
 static CDECL void __attribute__((noreturn)) tt_cxx_inconsistency(void)
 {
-    auto term = msvcrt_fn<void (CDECL *)(void)>("?terminate@@YAXXZ");
+    auto term = MSVCRT_FN("?terminate@@YAXXZ", void (CDECL *)(void));
     if (term) term();
     tt_exit_process(3);
 }
 #ifdef __x86_64__
 static CDECL void *tt_bad_cast_ctor_alias(void *self, const char *const *msg)
 {
-    auto fn = msvcrt_fn<void *(CDECL *)(void *, const char *const *)>("??0bad_cast@@QEAA@AEBQEBD@Z");
+    auto fn = MSVCRT_FN("??0bad_cast@@QEAA@AEBQEBD@Z", void *(CDECL *)(void *, const char *const *));
     return fn ? fn(self, msg) : self;
 }
 extern "C" CDECL void tt_bad_cast_doraise_impl(const void *self)
@@ -1989,15 +1990,15 @@ CXX_GUARDED(tt_bad_cast_doraise, tt_bad_cast_doraise_impl)
 CXX_GUARDED(tt_bad_typeid_doraise, tt_bad_typeid_doraise_impl)
 static CDECL int tt_is_exception_typeof(const void *ti, const void *ep)
 {
-    auto fn = msvcrt_fn<int (CDECL *)(const void *, const void *)>("_is_exception_typeof");
+    auto fn = MSVCRT_FN("_is_exception_typeof", int (CDECL *)(const void *, const void *));
     return fn ? fn(ti, ep) : 0;
 }
 static CDECL const char *tt_type_info_name_x64(const void *self, void *node)
 {
     if (!self || !tt_mem_readable(self, sizeof(void *) * 2)) return "";
-    auto fn = msvcrt_fn<const char *(CDECL *)(const void *, void *)>("__std_type_info_name");
+    auto fn = MSVCRT_FN("__std_type_info_name", const char *(CDECL *)(const void *, void *));
     if (fn) return fn((const uint8_t *)self + sizeof(void *), node);
-    auto fn2 = msvcrt_fn<const char *(CDECL *)(const void *)>("?name@type_info@@QEBAPEBDXZ");
+    auto fn2 = MSVCRT_FN("?name@type_info@@QEBAPEBDXZ", const char *(CDECL *)(const void *));
     return fn2 ? fn2(self) : "";
 }
 #endif

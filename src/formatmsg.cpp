@@ -167,7 +167,8 @@ bool english_ok(DWORD lang)
            (WORD)lang == (WORD)tt_nls_lcid(tt_nls_ui());   /* (not its sister languages: recorded, 0809 on en-US is 15100) */
 }
 
-template <typename F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define K32_FN(name, ...) API_FN("kernel32", name, __VA_ARGS__)
 
 struct MESSAGE_RESOURCE_ENTRY_ {
     WORD Length;
@@ -269,10 +270,10 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
             res_mod = (HMODULE)loc.base;
         }
     }
-    auto find = k32<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD)>("FindResourceExW");
-    auto load = k32<void *(WINAPI *)(HMODULE, HANDLE)>("LoadResource");
-    auto szof = k32<DWORD (WINAPI *)(HMODULE, HANDLE)>("SizeofResource");
-    auto lasterr = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    auto find = K32_FN("FindResourceExW", HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD));
+    auto load = K32_FN("LoadResource", void *(WINAPI *)(HMODULE, HANDLE));
+    auto szof = K32_FN("SizeofResource", DWORD (WINAPI *)(HMODULE, HANDLE));
+    auto lasterr = K32_FN("GetLastError", DWORD (WINAPI *)(void));
     HANDLE r = find(res_mod, (LPCWSTR)(uintptr_t)11 /* RT_MESSAGETABLE */, (LPCWSTR)(uintptr_t)1, (WORD)lang);
     if (!r) { DWORD e = lasterr(); return e == E_RES_LANG || e == 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND: no resources */ ? e : E_RES_TYPE; }
     const uint8_t *d = (const uint8_t *)load(res_mod, r);
@@ -898,8 +899,8 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
             if (!nt && !sys && !inet) return ST_RES_TYPE;
             if (!english_ok(lang)) return ST_RES_LANG;
             /* Prefer the real in-image .rsrc RT_MESSAGETABLE so returned pointers lie within [hmod, hmod + SizeOfImage) */
-            auto ldr_find = (NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **))tt_builtin_lookup("ntdll", "LdrFindResource_U");
-            auto ldr_acc  = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_builtin_lookup("ntdll", "LdrAccessResource");
+            auto ldr_find = API_FN("ntdll", "LdrFindResource_U", NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **));
+            auto ldr_acc  = API_FN("ntdll", "LdrAccessResource", NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *));
             if (ldr_find && ldr_acc) {
                 struct ldr_msg_sc_t { LDR_RESOURCE_INFO_FM info; void *rsrc; void *ptr; ULONG res_size; };
                 tt::GuestScratch<ldr_msg_sc_t> sc;
@@ -926,8 +927,8 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
         }
     }
 
-    auto ldr_find = (NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **))tt_builtin_lookup("ntdll", "LdrFindResource_U");
-    auto ldr_acc  = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_builtin_lookup("ntdll", "LdrAccessResource");
+    auto ldr_find = API_FN("ntdll", "LdrFindResource_U", NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **));
+    auto ldr_acc  = API_FN("ntdll", "LdrAccessResource", NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *));
     if (!ldr_find || !ldr_acc) return ST_RES_DATA;
     struct ldr_msg_sc_t { LDR_RESOURCE_INFO_FM info; void *rsrc; void *ptr; ULONG res_size; };
     tt::GuestScratch<ldr_msg_sc_t> sc;

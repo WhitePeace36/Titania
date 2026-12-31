@@ -17,7 +17,6 @@
 namespace shl {
 
 /* another builtin's export, looked up atomically once per call site */
-template <class F> inline F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define SHL_API(dll, name, ret, ...) TT_BUILTIN_FN(dll, name, ret __VA_OPT__(,) __VA_ARGS__)
 
 constexpr size_t MAXP = 260;

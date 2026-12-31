@@ -186,10 +186,14 @@ template <int K> MEMBER exc_obj *ctor_closure(exc_obj *e)                /* ??_F
 template <int K> MEMBER exc_obj *copy_export(exc_obj *d, const exc_obj *s) { ensure_rtti(); return copy_ctor<K>(d, s); }
 /* ---- operator new and handlers (the state lives in src/msvcrt.cpp) ---- */
 typedef int (CDECL *new_handler_t)(size_t);
-template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
-CDECL void *operator_new_dbg(size_t n, int, const char *, int) { return crt<void *(CDECL *)(size_t)>(TT_64 ? "??2@YAPEAX_K@Z" : "??2@YAPAXI@Z")(n); }
+#define CRT_FN(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "msvcrt", "" name); })
+CDECL void *operator_new_dbg(size_t n, int, const char *, int)
+{
+    if constexpr (TT_64) return CRT_FN("??2@YAPEAX_K@Z", void *(CDECL *)(size_t))(n);
+    else return CRT_FN("??2@YAPAXI@Z", void *(CDECL *)(size_t))(n);
+}
 /* std::set_new_handler in msvcrt.dll: only NULL can be set; it clears the handler and returns NULL */
-CDECL void *std_set_new_handler(void *f) { (void)f; crt<new_handler_t (CDECL *)(new_handler_t)>("_set_new_handler")(nullptr); return nullptr; }
+CDECL void *std_set_new_handler(void *f) { (void)f; CRT_FN("_set_new_handler", new_handler_t (CDECL *)(new_handler_t))(nullptr); return nullptr; }
 
 } // namespace
 

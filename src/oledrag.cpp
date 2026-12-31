@@ -39,7 +39,7 @@
 #include <vector>
 #include <unistd.h>
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 #define DRAGDROP_S_DROP ((HRESULT)0x00040100)
 #define DRAGDROP_S_CANCEL ((HRESULT)0x00040101)
@@ -131,7 +131,7 @@ __attribute__((constructor)) static void drop_lock_region(void) { tt_mutex_regio
 /* Raw DropBox* entries so process exit never runs COM Release() from a global destructor. */
 std::vector<std::pair<HWND, DropBox *>> drop_targets;
 
-DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId")(); }
+DWORD current_tid() { return API_FN("kernel32", "GetCurrentThreadId", DWORD (WINAPI *)(void))(); }
 /* pure read-only lookup for tt-wayland (no Win32 TEB/SEH: never call PE COM AddRef/Release here) */
 HWND find_target_hwnd(HWND h)
 {
@@ -195,7 +195,7 @@ IDropTarget_ *target_of(HWND h, HWND *found)
 DWORD key_state()
 {
     typedef SHORT (WINAPI *gaks_t)(int);
-    gaks_t g = api<gaks_t>("user32", "GetAsyncKeyState");
+    gaks_t g = API_FN("user32", "GetAsyncKeyState", gaks_t);
     DWORD k = 0;
     if (g(0x01) < 0) k |= 0x0001;   /* MK_LBUTTON */
     if (g(0x02) < 0) k |= 0x0002;   /* MK_RBUTTON */
@@ -211,7 +211,7 @@ void set_cursor_for(DWORD eff)
 {
     typedef HANDLE (WINAPI *lc_t)(HINSTANCE, const WCHAR *); typedef HANDLE (WINAPI *sc_t)(HANDLE);
     UINT id = eff ? 32512 /* IDC_ARROW */ : 32648 /* IDC_NO */;
-    api<sc_t>("user32", "SetCursor")(api<lc_t>("user32", "LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)id));
+    API_FN("user32", "SetCursor", sc_t)(API_FN("user32", "LoadCursorW", lc_t)(nullptr, (const WCHAR *)(ULONG_PTR)id));
 }
 bool is_input(UINT m) { return (m >= 0x0100 && m <= 0x0109) || (m >= 0x0200 && m <= 0x020E); }
 /* the formats a data object offers in HGLOBALs (EnumFormatEtc, else probing the common ones) */
@@ -282,11 +282,11 @@ bool data_bytes(IDataObject_ *d, UINT fmt, std::string &out)
     { tt::AppCall app; ghr = d->GetData(&f, &m); }
     if (FAILED(ghr)) return false;
     if (m.tymed != TYMED_HGLOBAL) {
-        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+        API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&m);
         return false;
     }
     out = global_bytes(m.hGlobal);
-    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+    API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&m);
     return true;
 }
 
@@ -387,7 +387,7 @@ bool dup_medium_dnd(WORD cf, const STGMEDIUM_ &src, STGMEDIUM_ &dst)
                 if (d) {
                     if (buf->size()) memcpy(d, buf->data(), buf->size());
                     tt_GlobalUnlock(hg);
-                    if (api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal")(hg, TRUE, &ns) < 0) {
+                    if (API_FN("ole32", "CreateStreamOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))(hg, TRUE, &ns) < 0) {
                         tt_GlobalFree(hg);
                         ns = nullptr;
                     } else if (ns && buf->size() == 0) {
@@ -410,10 +410,10 @@ bool dup_medium_dnd(WORD cf, const STGMEDIUM_ &src, STGMEDIUM_ &dst)
     case TYMED_ENHMF: {
         HANDLE h = nullptr;
         if (src.tymed == TYMED_ENHMF) {
-            auto cemf = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW");
+            auto cemf = API_FN("gdi32", "CopyEnhMetaFileW", HANDLE (WINAPI *)(HANDLE, const WCHAR *));
             h = cemf ? cemf(src.hGlobal, nullptr) : nullptr;
         } else {
-            h = api<HANDLE (WINAPI *)(HANDLE, WORD, UINT)>("ole32", "OleDuplicateData")(src.hGlobal, cf, 0);
+            h = API_FN("ole32", "OleDuplicateData", HANDLE (WINAPI *)(HANDLE, WORD, UINT))(src.hGlobal, cf, 0);
         }
         if (!h) return false;
         dst.tymed = src.tymed;
@@ -465,7 +465,7 @@ class OfferData final : public IDataObject_ {
         tt_GlobalUnlock(hg);
         if (want_stream) {
             IStream_ *st = nullptr;
-            HRESULT hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal")(hg, TRUE, &st);
+            HRESULT hr = API_FN("ole32", "CreateStreamOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))(hg, TRUE, &st);
             if (FAILED(hr) || !st) { tt_GlobalFree(hg); return false; }
             if (len == 0) st->SetSize(0);
             dst.tymed = TYMED_ISTREAM;
@@ -484,7 +484,7 @@ public:
         if (!self) return;
         if (!tt_unwind_ending) {
             tt::UnwindUndo cont(self, destroy_cb);
-            auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
+            auto rel = API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *));
             for (;;) {
                 STGMEDIUM_ m = {};
                 bool have = false;
@@ -578,7 +578,7 @@ public:
                 if (is_bytes && !make_medium_from_bytes(fe.tymed, stored_tymed, snap_bytes.data(), snap_bytes.size(), dup))
                     return E_OUTOFMEMORY;
                 if (!tt_poke_copy(m, &dup, sizeof dup)) {
-                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&dup);
+                    API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&dup);
                     return E_POINTER;
                 }
                 return S_OK;
@@ -596,7 +596,7 @@ public:
         STGMEDIUM_ out_m = {};
         if (!(fe.tymed & TYMED_HGLOBAL) && (fe.tymed & TYMED_ISTREAM)) {
             IStream_ *st = nullptr;
-            hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal")(hg, TRUE, &st);
+            hr = API_FN("ole32", "CreateStreamOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))(hg, TRUE, &st);
             if (FAILED(hr) || !st) { tt_GlobalFree(hg); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
             out_m.tymed = TYMED_ISTREAM;
             out_m.hGlobal = (HANDLE)st;
@@ -605,7 +605,7 @@ public:
             out_m.hGlobal = hg;
         }
         if (!tt_poke_copy(m, &out_m, sizeof out_m)) {
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&out_m);
+            API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&out_m);
             return E_POINTER;
         }
         return S_OK;
@@ -629,14 +629,14 @@ public:
             STGMEDIUM_ stg = *sm;
             delete sm;
             if (!tt_unwind_ending && stg.tymed)
-                api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stg);
+                API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&stg);
         }, false);
         auto *buf = new (std::nothrow) tt::TryBuf();
         if (!buf) {
             STGMEDIUM_ stg = *tmp;
             tmp_u.end();
             delete tmp;
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stg);
+            API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&stg);
             return E_OUTOFMEMORY;
         }
         tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
@@ -655,7 +655,7 @@ public:
             STGMEDIUM_ stg = *tmp;
             tmp_u.end();
             delete tmp;
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stg);
+            API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&stg);
         }
         if (!have_bytes) { buf_u.end(); delete buf; return E_OUTOFMEMORY; }
         if (lm.tymed == TYMED_HGLOBAL) {
@@ -745,14 +745,14 @@ public:
                 if (!tt::try_vec_grow(stored_, stored_.size() + 1)) {
                     l.unlock();
                     if (!entry.has_bytes && entry.med.tymed)
-                        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&entry.med);
+                        API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&entry.med);
                     return E_OUTOFMEMORY;
                 }
                 stored_.push_back(std::move(entry));
             }
         }
-        if (have_old) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&old_med);
-        if (release) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(tt_mem_writable(m, sizeof *m) ? m : &lm);
+        if (have_old) API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&old_med);
+        if (release) API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(tt_mem_writable(m, sizeof *m) ? m : &lm);
         return S_OK;
     }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
@@ -801,7 +801,7 @@ std::vector<drag_image> drag_images;   /* drop_lock; each holds a reference to i
 bool bitmap_pixels(HANDLE bmp, DWORD key, int *w, int *h, std::unique_ptr<uint32_t[]> &px)
 {
     struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
-    if (!bmp || !api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(bmp, sizeof b, &b) ||
+    if (!bmp || !API_FN("gdi32", "GetObjectW", int (WINAPI *)(HANDLE, int, void *))(bmp, sizeof b, &b) ||
         b.width <= 0 || b.height == 0 || b.height == INT32_MIN) return false;
     *w = b.width; *h = b.height < 0 ? -b.height : b.height;
     size_t npix = 0, nbytes = 0;
@@ -810,9 +810,9 @@ bool bitmap_pixels(HANDLE bmp, DWORD key, int *w, int *h, std::unique_ptr<uint32
     struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, image, xppm, yppm, used, important; } bi = { 40, *w, -*h, 1, 32, 0, 0, 0, 0, 0, 0 };
     std::unique_ptr<uint32_t[]> buf(new (std::nothrow) uint32_t[npix]());
     if (!buf) return false;
-    HDC dc = api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr);
-    int lines = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits")(dc, bmp, 0, (UINT)*h, buf.get(), &bi, 0);
-    api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, dc);
+    HDC dc = API_FN("user32", "GetDC", HDC (WINAPI *)(HWND))(nullptr);
+    int lines = API_FN("gdi32", "GetDIBits", int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT))(dc, bmp, 0, (UINT)*h, buf.get(), &bi, 0);
+    API_FN("user32", "ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, dc);
     if (lines != *h) return false;
     bool alpha = false;
     for (size_t i = 0; i < npix; i++) if (buf[i] >> 24) { alpha = true; break; }
@@ -1042,10 +1042,10 @@ void on_dnd(void *p)
 /* the drag's own window has the mouse */
 void end_capture(void *cap)
 {
-    if (api<HWND (WINAPI *)(void)>("user32", "GetCapture")() == cap) api<BOOL (WINAPI *)(void)>("user32", "ReleaseCapture")();
-    api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")((HWND)cap);
+    if (API_FN("user32", "GetCapture", HWND (WINAPI *)(void))() == cap) API_FN("user32", "ReleaseCapture", BOOL (WINAPI *)(void))();
+    API_FN("user32", "DestroyWindow", BOOL (WINAPI *)(HWND))((HWND)cap);
 }
-void set_cursor(void *c) { api<HANDLE (WINAPI *)(HANDLE)>("user32", "SetCursor")((HANDLE)c); }
+void set_cursor(void *c) { API_FN("user32", "SetCursor", HANDLE (WINAPI *)(HANDLE))((HANDLE)c); }
 
 /* ---- DoDragDrop without the compositor: the mouse as Windows tracks it ---- */
 HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *effect)
@@ -1056,17 +1056,17 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
     typedef HANDLE (WINAPI *gc_t)(void);
     typedef HWND (WINAPI *cwe_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
     typedef HWND (WINAPI *scap_t)(HWND);
-    gcp_t gcp = api<gcp_t>("user32", "GetCursorPos"); wfp_t wfp = api<wfp_t>("user32", "WindowFromPoint"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
-    pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW"); mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects");
+    gcp_t gcp = API_FN("user32", "GetCursorPos", gcp_t); wfp_t wfp = API_FN("user32", "WindowFromPoint", wfp_t); gaks_t gaks = API_FN("user32", "GetAsyncKeyState", gaks_t);
+    pm_t pm = API_FN("user32", "PeekMessageW", pm_t); dm_t dm = API_FN("user32", "DispatchMessageW", dm_t); mw_t mw = API_FN("user32", "MsgWaitForMultipleObjects", mw_t);
     tt::CallRefs refs;   /* undone at the end, last first, also when the source or a target raises an exception */
-    refs.hold(api<gc_t>("user32", "GetCursor")(), set_cursor);
+    refs.hold(API_FN("user32", "GetCursor", gc_t)(), set_cursor);
     POINT *gp = (POINT *)tt_heap_alloc(sizeof(POINT), false);
     if (gp) refs.hold(gp, tt_heap_free);
     WCHAR cls_static[] = { 'S','T','A','T','I','C',0 };
     WCHAR empty_w[] = { 0 };
     /* hidden capture window so GetCapture() is non-NULL during callbacks without blocking WindowFromPoint */
-    HWND cap = api<cwe_t>("user32", "CreateWindowExW")(0, cls_static, empty_w, 0x80000000u /* WS_POPUP */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
-    if (cap) { refs.hold(cap, end_capture); api<scap_t>("user32", "SetCapture")(cap); }
+    HWND cap = API_FN("user32", "CreateWindowExW", cwe_t)(0, cls_static, empty_w, 0x80000000u /* WS_POPUP */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    if (cap) { refs.hold(cap, end_capture); API_FN("user32", "SetCapture", scap_t)(cap); }
     IDropTarget_ *cur = nullptr;
     HWND cur_hwnd = nullptr;
     DWORD eff = 0;
@@ -1145,7 +1145,7 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         while (pm(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (msg->message == 0x0100 /* WM_KEYDOWN */ && msg->wParam == 0x1B) escape = true;
             if (is_input(msg->message)) continue;
-            if (msg->message == 0x0012 /* WM_QUIT */) { api<void (WINAPI *)(int)>("user32", "PostQuitMessage")((int)msg->wParam); escape = true; break; }
+            if (msg->message == 0x0012 /* WM_QUIT */) { API_FN("user32", "PostQuitMessage", void (WINAPI *)(int))((int)msg->wParam); escape = true; break; }
             dm(msg.get());
         }
         if (gaks(0x1B) < 0) escape = true;
@@ -1198,10 +1198,10 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
 {
     typedef BOOL (WINAPI *pm_t)(MSG *, HWND, UINT, UINT, UINT); typedef LRESULT (WINAPI *dm_t)(const MSG *);
     typedef DWORD (WINAPI *mw_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD); typedef SHORT (WINAPI *gaks_t)(int);
-    pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW");
-    mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
+    pm_t pm = API_FN("user32", "PeekMessageW", pm_t); dm_t dm = API_FN("user32", "DispatchMessageW", dm_t);
+    mw_t mw = API_FN("user32", "MsgWaitForMultipleObjects", mw_t); gaks_t gaks = API_FN("user32", "GetAsyncKeyState", gaks_t);
     tt::CallRefs refs;   /* as in local_drag */
-    refs.hold(api<HANDLE (WINAPI *)(void)>("user32", "GetCursor")(), set_cursor);
+    refs.hold(API_FN("user32", "GetCursor", HANDLE (WINAPI *)(void))(), set_cursor);
     refs.hold(&src, [](void *) {
         bool was_test = false;
         {
@@ -1222,7 +1222,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
         while (pm(msg.get(), nullptr, 0, 0, 1)) {   /* the compositor's events arrive as TT_WM_CALLs in here */
             if (msg->message == 0x0100 && msg->wParam == 0x1B) escape = true;
             if (is_input(msg->message)) continue;
-            if (msg->message == 0x0012) { api<void (WINAPI *)(int)>("user32", "PostQuitMessage")((int)msg->wParam); escape = true; break; }
+            if (msg->message == 0x0012) { API_FN("user32", "PostQuitMessage", void (WINAPI *)(int))((int)msg->wParam); escape = true; break; }
             dm(msg.get());
         }
         if (gaks(0x1B) < 0) escape = true;
@@ -1240,7 +1240,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
                 bool seen = s->seen;
                 int code = s->code;
                 delete s;
-                if (seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(code);
+                if (seen) API_FN("user32", "PostQuitMessage", void (WINAPI *)(int))(code);
             }, false);
             for (int k = 0; k < 1000 && !src.finished && !src.cancelled; k++) {
                 mw(0, nullptr, FALSE, 10, 0x04FF);
@@ -1253,7 +1253,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
             bool seen = qs->seen;
             int code = qs->code;
             delete qs;
-            if (seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(code);
+            if (seen) API_FN("user32", "PostQuitMessage", void (WINAPI *)(int))(code);
             DWORD eff = effect_of_action(src.action) & ok;
             if (eff && src.finished && !src.cancelled) { result = DRAGDROP_S_DROP; *effect = eff; }
             break;
@@ -1365,7 +1365,7 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     }
     if (dup) { box->unpin(); return DRAGDROP_E_ALREADYREGISTERED; }
     if (oom) { box->unpin(); return E_OUTOFMEMORY; }
-    api<BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE)>("user32", "SetPropW")(h, ole_drop_prop, (HANDLE)target);
+    API_FN("user32", "SetPropW", BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE))(h, ole_drop_prop, (HANDLE)target);
     return S_OK;
 }
 static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
@@ -1376,7 +1376,7 @@ static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
         tt::ScopedLock l(drop_lock);
         for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { b = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
     }
-    if (valid) api<HANDLE (WINAPI *)(HWND, const WCHAR *)>("user32", "RemovePropW")(h, ole_drop_prop);
+    if (valid) API_FN("user32", "RemovePropW", HANDLE (WINAPI *)(HWND, const WCHAR *))(h, ole_drop_prop);
     if (!valid) { if (b) b->unpin(); return DRAGDROP_E_INVALIDHWND; }
     if (!b) return DRAGDROP_E_NOTREGISTERED;
     b->unpin();
@@ -1600,7 +1600,7 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
             tt::com_release_safe(data);
             return E_OUTOFMEMORY;
         }
-        if (delete_on_ok) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(snap.bmp);
+        if (delete_on_ok) API_FN("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE))(snap.bmp);
         tt::CallRefs refs;
         for (IDataObject_ *g : gone) if (g) refs.hold(g, [](void *p) { tt::com_release_safe(static_cast<IDataObject_ *>(p)); });
         return S_OK;
@@ -1619,19 +1619,19 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
         (void)pt;
         if (!data || !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
         if (!h || !tt_window_get(h)) return E_FAIL;
-        UINT msg = api<UINT (WINAPI *)(const WCHAR *)>("user32", "RegisterWindowMessageW")((const WCHAR *)u"ShellGetDragImage");
+        UINT msg = API_FN("user32", "RegisterWindowMessageW", UINT (WINAPI *)(const WCHAR *))((const WCHAR *)u"ShellGetDragImage");
         SHDRAGIMAGE_ img = {};
         {
             tt::GuestScratch<SHDRAGIMAGE_> g_img;
             if (!g_img) return E_OUTOFMEMORY;
             tt::UnwindUndo g_u(g_img.heap ? (void *)g_img.get() : nullptr, tt_heap_free);
-            if (!api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, msg, 0, (LPARAM)g_img.get()) || !g_img->bmp) return E_FAIL;
+            if (!API_FN("user32", "SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(h, msg, 0, (LPARAM)g_img.get()) || !g_img->bmp) return E_FAIL;
             img = *g_img.get();
         }
-        tt::UnwindUndo bmp_u(img.bmp, [](void *p) { if (p) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(p); }, false);
+        tt::UnwindUndo bmp_u(img.bmp, [](void *p) { if (p) API_FN("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE))(p); }, false);
         HRESULT hr = init_from_bitmap_impl(img, data, false);
         bmp_u.end();
-        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img.bmp);
+        API_FN("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE))(img.bmp);
         return hr;
     }
     HRESULT WINAPI SetFlags(DWORD) override { return S_OK; }   /* DSH_ALLOWDROPDESCRIPTIONTEXT: no text drawn here */

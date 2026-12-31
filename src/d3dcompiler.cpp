@@ -199,13 +199,13 @@ bool load()
 }
 
 /* ---- Windows-path file access through kernel32 ---- */
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define K32_FN(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "kernel32", "" name); })
 bool read_file(const std::u16string &path, tt::TryBuf &out, DWORD *err)
 {
-    auto cf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
-    auto sz = k32<BOOL (WINAPI *)(HANDLE, int64_t *)>("GetFileSizeEx");
-    auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
-    auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    auto cf = K32_FN("CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto sz = K32_FN("GetFileSizeEx", BOOL (WINAPI *)(HANDLE, int64_t *));
+    auto ch = K32_FN("CloseHandle", BOOL (WINAPI *)(HANDLE));
+    auto gle = K32_FN("GetLastError", DWORD (WINAPI *)(void));
     HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000 /* GENERIC_READ */, 1 /* SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { *err = gle(); return false; }
     int64_t s = 0;
@@ -1874,10 +1874,10 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
     delete wfile;
     if (sz && (!ptr || !tt_mem_readable(ptr, sz))) return E_INVALIDARG_;
     if (overwrite) return hr_from_win32(tt_save_file((const WCHAR *)path.c_str(), ptr, sz, 0, true));
-    auto cf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
-    auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
-    auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
-    auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    auto cf = K32_FN("CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto wf = K32_FN("WriteFile", BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));
+    auto ch = K32_FN("CloseHandle", BOOL (WINAPI *)(HANDLE));
+    auto gle = K32_FN("GetLastError", DWORD (WINAPI *)(void));
     HANDLE h = cf((const WCHAR *)path.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80, nullptr);
     if (h == INVALID_HANDLE_VALUE) return hr_from_win32(gle());
     BOOL ok = TRUE;

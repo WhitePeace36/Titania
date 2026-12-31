@@ -27,7 +27,7 @@ TT_GUID(CLSID_StdGlobalInterfaceTable, 0x00000323, 0x0000, 0x0000, 0xC0, 0x00, 0
 TT_GUID(IID_IGlobalInterfaceTable, 0x00000146, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 constexpr DWORD MSHCTX_INPROC = 3, MSHLFLAGS_TABLESTRONG = 1;
 
-template <class F> F ole32(const char *name) { return (F)tt_builtin_lookup("ole32", name); }
+#define OLE32_FN(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "ole32", "" name); })
 typedef HRESULT (WINAPI *create_stream_t)(HANDLE, BOOL, IStream_ **);
 typedef HRESULT (WINAPI *marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
 typedef HRESULT (WINAPI *unmarshal_t)(IStream_ *, const GUID &, void **);
@@ -58,18 +58,18 @@ public:
         if (!tt_probe_guid_ref(iid)) return E_POINTER;   /* as Windows: the object is kept, not the interface; GetInterfaceFromGlobal asks it for the IID it wants */
         if (!tt_probe_com_iface(unk, 3, true)) return E_POINTER;
         IStream_ *s = nullptr;
-        HRESULT hr = ole32<create_stream_t>("CreateStreamOnHGlobal")(nullptr, TRUE, &s);
+        HRESULT hr = OLE32_FN("CreateStreamOnHGlobal", create_stream_t)(nullptr, TRUE, &s);
         if (hr < 0) return hr;
         tt::CallRefs refs;
         refs.hold(s);
-        hr = ole32<marshal_t>("CoMarshalInterface")(s, IID_IUnknown, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
+        hr = OLE32_FN("CoMarshalInterface", marshal_t)(s, IID_IUnknown, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
         if (hr < 0) return hr;
         std::map<DWORD, IStream_ *> *new_map = nullptr;
         if (!__atomic_load_n(&entries, __ATOMIC_ACQUIRE)) {
             new_map = new (std::nothrow) std::map<DWORD, IStream_ *>;
             if (!new_map) {
                 s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-                ole32<release_data_t>("CoReleaseMarshalData")(s);
+                OLE32_FN("CoReleaseMarshalData", release_data_t)(s);
                 return E_OUTOFMEMORY;
             }
         }
@@ -108,7 +108,7 @@ public:
                 }
                 if (mine) {
                     s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-                    ole32<release_data_t>("CoReleaseMarshalData")(s);
+                    OLE32_FN("CoReleaseMarshalData", release_data_t)(s);
                 } else {
                     refs.give(s);
                 }
@@ -118,7 +118,7 @@ public:
             return S_OK;
         }
         s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        ole32<release_data_t>("CoReleaseMarshalData")(s);
+        OLE32_FN("CoReleaseMarshalData", release_data_t)(s);
         return E_OUTOFMEMORY;
     }
     HRESULT WINAPI RevokeInterfaceFromGlobal(DWORD cookie) override
@@ -134,7 +134,7 @@ public:
         tt::CallRefs refs;
         refs.hold(s);
         s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        return ole32<release_data_t>("CoReleaseMarshalData")(s);
+        return OLE32_FN("CoReleaseMarshalData", release_data_t)(s);
     }
     HRESULT WINAPI GetInterfaceFromGlobal(DWORD cookie, const GUID &iid, void **out) override
     {
@@ -154,7 +154,7 @@ public:
         tt::CallRefs refs;
         refs.hold(s);
         s->Seek(0, 0, nullptr);
-        return ole32<unmarshal_t>("CoUnmarshalInterface")(s, g, out);
+        return OLE32_FN("CoUnmarshalInterface", unmarshal_t)(s, g, out);
     }
 };
 Git git;

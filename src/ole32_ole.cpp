@@ -34,8 +34,8 @@
 #include <string>
 #include <string.h>
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define FN(dll, name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>(dll, #name)
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define FN(dll, name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_ = nullptr; name##_t const name##_ = (name##_t)tt_cached_builtin(&name##_slot_, "" dll, #name)
 
 #define REGDB_E_CLASSNOTREG ((HRESULT)0x80040154)
 #define REGDB_E_KEYMISSING ((HRESULT)0x80040152)
@@ -1113,7 +1113,7 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
                 STGMEDIUM_ m = q->m;
                 bool owned = q->owned;
                 tt_heap_free(q);
-                if (owned) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+                if (owned) API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&m);
             }, false);
             HRESULT ghr = E_FAIL;
             { tt::AppCall app; ghr = data->GetData(&f, &mg->m); }
@@ -1123,7 +1123,7 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
             STGMEDIUM_ done_m = mg->m;
             mg_u.end();
             tt_heap_free(mg);
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&done_m);
+            API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&done_m);
         } else { STGMEDIUM_ m = {}; tt::AppCall app; sd.pAdvSink->OnDataChange(&f, &m); }
     }
 public:
@@ -1408,7 +1408,7 @@ LRESULT WINAPI frame_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     FN("user32", CallWindowProcW, LRESULT (WINAPI *)(LONG_PTR, HWND, UINT, WPARAM, LPARAM));
     HANDLE hm = GetPropW_(h, menu_prop);
     ole_menu *m = hm ? lock<ole_menu>(hm) : nullptr;
-    if (!m) return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
+    if (!m) return API_FN("user32", "DefWindowProcW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(h, msg, wp, lp);
     LONG_PTR old = m->old_proc;
     HWND obj = m->object;
     bool forward = false;
@@ -1425,7 +1425,7 @@ LRESULT WINAPI frame_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
     unlock(hm);
-    if (forward && obj) return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(obj, msg, wp, lp);
+    if (forward && obj) return API_FN("user32", "SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(obj, msg, wp, lp);
     return CallWindowProcW_(old, h, msg, wp, lp);
 }
 /* as a program reads it from the window (GWLP_WNDPROC): a thunk in ole32's image (include/titania.h) */
@@ -1577,7 +1577,7 @@ static WINAPI HRESULT tt_OleSetContainedObject(tt::IUnknown *unk, BOOL contained
 static WINAPI HRESULT tt_OleNoteObjectVisible(tt::IUnknown *unk, BOOL visible)
 {
     if (!unk || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG_;
-    return api<HRESULT (WINAPI *)(tt::IUnknown *, BOOL, BOOL)>("ole32", "CoLockObjectExternal")(unk, visible, TRUE);
+    return API_FN("ole32", "CoLockObjectExternal", HRESULT (WINAPI *)(tt::IUnknown *, BOOL, BOOL))(unk, visible, TRUE);
 }
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -1587,7 +1587,7 @@ using get_cf_name_fn_t = int (WINAPI *)(UINT, WCHAR *, int);
 static get_cf_name_fn_t g_get_cf_name_w = nullptr;
 static WINAPI __attribute__((noinline, cold)) get_cf_name_fn_t resolve_get_cf_name_w()
 {
-    get_cf_name_fn_t fn = api<get_cf_name_fn_t>("user32", "GetClipboardFormatNameW");
+    get_cf_name_fn_t fn = (get_cf_name_fn_t)tt_builtin_lookup("user32", "GetClipboardFormatNameW");
     __atomic_store_n(&g_get_cf_name_w, fn, __ATOMIC_RELEASE);
     return fn;
 }

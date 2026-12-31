@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 /* ------------------------------------------------------------------ characters */
 
@@ -73,7 +73,7 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
     struct KeyBuf { WCHAR w[64]; };
     tt::GuestScratch<KeyBuf> w;
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    int k = api<int (WINAPI *)(LONG, LPWSTR, int)>("user32", "GetKeyNameTextW")(lp, w->w, 64);
+    int k = API_FN("user32", "GetKeyNameTextW", int (WINAPI *)(LONG, LPWSTR, int))(lp, w->w, 64);
     if (k < 0) k = 0;
     if (k > 63) k = 63;
     while (k > 0 && tt_utf16_to_acp(w->w, k, nullptr, 0) > n - 1) k--;
@@ -93,15 +93,15 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
 typedef struct { BYTE fVirt; WORD key; WORD cmd; } ACCEL_;
 static WINAPI HANDLE tt_CreateAcceleratorTableA(const ACCEL_ *a, int n)
 {
-    if (!a || n <= 0 || n > 32767) return api<HANDLE (WINAPI *)(const ACCEL_ *, int)>("user32", "CreateAcceleratorTableW")(a, n);
+    if (!a || n <= 0 || n > 32767) return API_FN("user32", "CreateAcceleratorTableW", HANDLE (WINAPI *)(const ACCEL_ *, int))(a, n);
     if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     std::vector<ACCEL_> w(a, a + n);
     for (ACCEL_ &e : w) if (!(e.fVirt & 1 /* FVIRTKEY */)) e.key = (BYTE)e.key;   /* ASCII = UTF-16; high byte ignored */
-    return api<HANDLE (WINAPI *)(const ACCEL_ *, int)>("user32", "CreateAcceleratorTableW")(w.data(), n);
+    return API_FN("user32", "CreateAcceleratorTableW", HANDLE (WINAPI *)(const ACCEL_ *, int))(w.data(), n);
 }
 static WINAPI int tt_CopyAcceleratorTableA(HANDLE h, ACCEL_ *out, int n)
 {
-    int r = api<int (WINAPI *)(HANDLE, ACCEL_ *, int)>("user32", "CopyAcceleratorTableW")(h, out, n);
+    int r = API_FN("user32", "CopyAcceleratorTableW", int (WINAPI *)(HANDLE, ACCEL_ *, int))(h, out, n);
     if (out) for (int i = 0; i < r; i++) if (!(out[i].fVirt & 1) && out[i].key > 0x7F) out[i].key = 0;   /* not representable in one ANSI byte */
     return r;
 }
@@ -173,15 +173,15 @@ static WINAPI LPARAM tt_ReuseDDElParam(LPARAM l, UINT in, UINT out, UINT_PTR lo,
 /* context help ids: a window property, as Windows keeps them */
 static WINAPI BOOL tt_SetWindowContextHelpId(HWND h, DWORD id)
 {
-    auto set = api<BOOL (WINAPI *)(HWND, LPCWSTR, HANDLE)>("user32", "SetPropW");
-    auto rem = api<HANDLE (WINAPI *)(HWND, LPCWSTR)>("user32", "RemovePropW");
-    if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    auto set = API_FN("user32", "SetPropW", BOOL (WINAPI *)(HWND, LPCWSTR, HANDLE));
+    auto rem = API_FN("user32", "RemovePropW", HANDLE (WINAPI *)(HWND, LPCWSTR));
+    if (!API_FN("user32", "IsWindow", BOOL (WINAPI *)(HWND))(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     if (!id) { rem(h, (LPCWSTR)u"SysContextHelpId"); return TRUE; }
     return set(h, (LPCWSTR)u"SysContextHelpId", (HANDLE)(ULONG_PTR)id);
 }
 static WINAPI DWORD tt_GetWindowContextHelpId(HWND h)
 {
-    return (DWORD)(ULONG_PTR)api<HANDLE (WINAPI *)(HWND, LPCWSTR)>("user32", "GetPropW")(h, (LPCWSTR)u"SysContextHelpId");
+    return (DWORD)(ULONG_PTR)API_FN("user32", "GetPropW", HANDLE (WINAPI *)(HWND, LPCWSTR))(h, (LPCWSTR)u"SysContextHelpId");
 }
 /* WinHelp: there is no WinHlp32 viewer; HELP_QUIT and friends succeed, opening help fails */
 static WINAPI BOOL tt_WinHelpW(HWND h, LPCWSTR file, UINT cmd, ULONG_PTR data)
@@ -209,7 +209,7 @@ static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int 
     std::u16string w;
     if (!snap.empty() && !tt_acp_to_u16(snap, w)) return 0;
     if (w.size() > (size_t)INT_MAX) return 0;
-    return api<LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int)>("user32", "TabbedTextOutW")(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), ntabs, tabs, origin);
+    return API_FN("user32", "TabbedTextOutW", LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int))(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), ntabs, tabs, origin);
 }
 static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, const INT *tabs)
 {
@@ -225,7 +225,7 @@ static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, 
     std::u16string w;
     if (!snap.empty() && !tt_acp_to_u16(snap, w)) return 0;
     if (w.size() > (size_t)INT_MAX) return 0;
-    return api<DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *)>("user32", "GetTabbedTextExtentW")(dc, (LPCWSTR)w.c_str(), (int)w.size(), ntabs, tabs);
+    return API_FN("user32", "GetTabbedTextExtentW", DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *))(dc, (LPCWSTR)w.c_str(), (int)w.size(), ntabs, tabs);
 }
 
 typedef BOOL (WINAPI *graystr_cb)(HDC, LPARAM, int);
@@ -236,22 +236,22 @@ typedef BOOL (WINAPI *drawstate_cb)(HDC, LPARAM, WPARAM, int, int);
 /* text drawn in a colour, transparent background */
 static void color_text(HDC dc, int x, int y, LPCWSTR s, int n, DWORD color, bool prefix, int cx, int cy)
 {
-    auto settc = api<DWORD (WINAPI *)(HDC, DWORD)>("gdi32", "SetTextColor");
-    auto setbk = api<int (WINAPI *)(HDC, int)>("gdi32", "SetBkMode");
+    auto settc = API_FN("gdi32", "SetTextColor", DWORD (WINAPI *)(HDC, DWORD));
+    auto setbk = API_FN("gdi32", "SetBkMode", int (WINAPI *)(HDC, int));
     DWORD oc = settc(dc, color); int om = setbk(dc, 1 /* TRANSPARENT */);
     if (prefix) {
         RECT r = { x, y, x + (cx ? cx : 0x7FFF), y + (cy ? cy : 0x7FFF) };
-        api<int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT)>("user32", "DrawTextW")(dc, s, n, &r, 0x100 /* DT_NOCLIP */);
-    } else api<BOOL (WINAPI *)(HDC, int, int, LPCWSTR, int)>("gdi32", "TextOutW")(dc, x, y, s, n);
+        API_FN("user32", "DrawTextW", int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT))(dc, s, n, &r, 0x100 /* DT_NOCLIP */);
+    } else API_FN("gdi32", "TextOutW", BOOL (WINAPI *)(HDC, int, int, LPCWSTR, int))(dc, x, y, s, n);
     settc(dc, oc); setbk(dc, om);
 }
-static DWORD syscolor(int i) { return api<DWORD (WINAPI *)(int)>("user32", "GetSysColor")(i); }
+static DWORD syscolor(int i) { return API_FN("user32", "GetSysColor", DWORD (WINAPI *)(int))(i); }
 /* GrayString without an output function draws the text in COLOR_GRAYTEXT (the solid gray Windows
  * documents for disabled text); with one, the callback draws (in the given colour context) */
 static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, int x, int y, int cx, int cy, bool wide)
 {
     (void)br;
-    if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) return FALSE;
+    if (!dc || !API_FN("gdi32", "GetObjectType", DWORD (WINAPI *)(HANDLE))((HANDLE)dc)) return FALSE;
     if (fn) {
         if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         tt::AppCall app;
@@ -313,15 +313,15 @@ static WINAPI BOOL tt_GrayStringA(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data,
  * shadow then the brush, else the brush (black when NULL). Reproduces the live Win11 DST_BITMAP canvases. */
 template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int y, int cx, int cy, UINT flags, Jam jam)
 {
-    auto cbm = api<HANDLE (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap");
-    auto sel = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject");
-    auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-    auto patblt = api<BOOL (WINAPI *)(HDC, int, int, int, int, DWORD)>("gdi32", "PatBlt");
-    auto blt = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)>("gdi32", "BitBlt");
-    auto sysbr = api<HANDLE (WINAPI *)(int)>("user32", "GetSysColorBrush");
+    auto cbm = API_FN("gdi32", "CreateBitmap", HANDLE (WINAPI *)(int, int, UINT, UINT, const void *));
+    auto sel = API_FN("gdi32", "SelectObject", HANDLE (WINAPI *)(HDC, HANDLE));
+    auto del = API_FN("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
+    auto patblt = API_FN("gdi32", "PatBlt", BOOL (WINAPI *)(HDC, int, int, int, int, DWORD));
+    auto blt = API_FN("gdi32", "BitBlt", BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
+    auto sysbr = API_FN("user32", "GetSysColorBrush", HANDLE (WINAPI *)(int));
     if (cx <= 0 || cy <= 0) return FALSE;   /* CreateBitmap(0, 0) would hand out the stock 1x1 bitmap */
     HANDLE mask = cbm(cx, cy, 1, 1, nullptr);
-    HDC mdc = mask ? api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc) : nullptr;
+    HDC mdc = mask ? API_FN("gdi32", "CreateCompatibleDC", HDC (WINAPI *)(HDC))(dc) : nullptr;
     BOOL ok = FALSE;
     if (mdc) {
         HANDLE om = sel(mdc, mask);
@@ -333,7 +333,7 @@ template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int
             BOOL (WINAPI *del_dc)(HDC);
             BOOL (WINAPI *del)(HANDLE);
         };
-        auto del_dc = api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC");
+        auto del_dc = API_FN("gdi32", "DeleteDC", BOOL (WINAPI *)(HDC));
         auto *mg = (MaskGuard *)malloc(sizeof(MaskGuard));
         if (!mg) {
             if (om) sel(mdc, om);
@@ -356,7 +356,7 @@ template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int
         if (ok && (flags & DSS_UNION)) {
             static const WORD k55aa[8] = { 0x5555, 0xAAAA, 0x5555, 0xAAAA, 0x5555, 0xAAAA, 0x5555, 0xAAAA };
             HANDLE pat = cbm(8, 8, 1, 1, k55aa);
-            HANDLE pb = pat ? api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreatePatternBrush")(pat) : nullptr;
+            HANDLE pb = pat ? API_FN("gdi32", "CreatePatternBrush", HANDLE (WINAPI *)(HANDLE))(pat) : nullptr;
             HANDLE ob = pb ? sel(mdc, pb) : nullptr;
             ok = ob && patblt(mdc, 0, 0, cx, cy, 0x00FA0089 /* DPo */);
             if (ob) sel(mdc, ob);
@@ -364,8 +364,8 @@ template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int
             if (pat) del(pat);
         }
         if (ok) {
-            auto settc = api<DWORD (WINAPI *)(HDC, DWORD)>("gdi32", "SetTextColor");
-            auto setbk = api<DWORD (WINAPI *)(HDC, DWORD)>("gdi32", "SetBkColor");
+            auto settc = API_FN("gdi32", "SetTextColor", DWORD (WINAPI *)(HDC, DWORD));
+            auto setbk = API_FN("gdi32", "SetBkColor", DWORD (WINAPI *)(HDC, DWORD));
             DWORD otc = settc(dc, 0), obk = setbk(dc, 0xFFFFFF);   /* mask black = brush, white = dest kept */
             auto paint = [&](HANDLE b, int px, int py) {
                 HANDLE ob = sel(dc, b);
@@ -375,7 +375,7 @@ template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int
             };
             if (flags & (DSS_DISABLED | DSS_DEFAULT)) ok = paint(sysbr((flags & DSS_DISABLED) ? COLOR_3DHILIGHT_ : COLOR_3DSHADOW_), x + 1, y + 1);
             HANDLE fill = (flags & DSS_DISABLED) ? sysbr(COLOR_3DSHADOW_)
-                        : br ? (HANDLE)br : api<HANDLE (WINAPI *)(int)>("gdi32", "GetStockObject")(4 /* BLACK_BRUSH */);
+                        : br ? (HANDLE)br : API_FN("gdi32", "GetStockObject", HANDLE (WINAPI *)(int))(4 /* BLACK_BRUSH */);
             if (ok) ok = paint(fill, x, y);
             settc(dc, otc); setbk(dc, obk);
         }
@@ -392,7 +392,7 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
     if (type > DST_BITMAP) return FALSE;
     std::u16string w;
     if (type == DST_TEXT || type == DST_PREFIXTEXT) {
-        if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) {
+        if (!dc || !API_FN("gdi32", "GetObjectType", DWORD (WINAPI *)(HANDLE))((HANDLE)dc)) {
             tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
             return FALSE;
         }
@@ -423,7 +423,7 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         if (w.size() > (size_t)INT_MAX) return FALSE;
         if (!cx || !cy) {   /* the size from the text */
             SIZE sz = {};
-            api<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("gdi32", "GetTextExtentPoint32W")(dc, (LPCWSTR)w.c_str(), (int)w.size(), &sz);
+            API_FN("gdi32", "GetTextExtentPoint32W", BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *))(dc, (LPCWSTR)w.c_str(), (int)w.size(), &sz);
             if (!cx) cx = sz.cx;
             if (!cy) cy = sz.cy;
         }
@@ -434,10 +434,10 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
             color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_3DSHADOW_), prefix, cx, cy);
             return TRUE;
         }
-        DWORD color = api<DWORD (WINAPI *)(HDC)>("gdi32", "GetTextColor")(dc);
+        DWORD color = API_FN("gdi32", "GetTextColor", DWORD (WINAPI *)(HDC))(dc);
         if ((flags & (DSS_UNION | DSS_MONO)) && br) {
             struct { UINT style; DWORD color; ULONG_PTR hatch; } lb = {};
-            if (api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(br, sizeof lb, &lb)) color = lb.color;
+            if (API_FN("gdi32", "GetObjectW", int (WINAPI *)(HANDLE, int, void *))(br, sizeof lb, &lb)) color = lb.color;
         }
         color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), color, prefix, cx, cy);
         return TRUE;
@@ -446,14 +446,14 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
     if (type == DST_ICON) {
         /* TRUE whatever happens, NULL/invalid icon or DC too (Win11 26100). DSS_NORMAL draws at the icon's own size:
          * cx/cy only size the state mask (Windows, Wine cursoricon.c tests). */
-        auto die = api<BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HBRUSH, UINT)>("user32", "DrawIconEx");
+        auto die = API_FN("user32", "DrawIconEx", BOOL (WINAPI *)(HDC, int, int, HANDLE, int, int, UINT, HBRUSH, UINT));
         if (normal) { die(dc, x, y, (HANDLE)l, 0, 0, 0, nullptr, 3 /* DI_NORMAL */); return TRUE; }
         if (!cx || !cy) {
             struct { BOOL icon; DWORD hx, hy; HANDLE mask, color; } ii = {};
             struct { LONG type, w, h, wb; WORD planes, bpp; void *bits; } bm = {};
-            if (l && api<BOOL (WINAPI *)(HANDLE, void *)>("user32", "GetIconInfo")((HANDLE)l, &ii)) {
-                auto gob = api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
-                auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            if (l && API_FN("user32", "GetIconInfo", BOOL (WINAPI *)(HANDLE, void *))((HANDLE)l, &ii)) {
+                auto gob = API_FN("gdi32", "GetObjectW", int (WINAPI *)(HANDLE, int, void *));
+                auto del = API_FN("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
                 if (gob(ii.color ? ii.color : ii.mask, sizeof bm, &bm) && !ii.color) bm.h /= 2;   /* AND over XOR */
                 if (ii.mask) del(ii.mask);
                 if (ii.color) del(ii.color);
@@ -467,19 +467,19 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
     if (type == DST_BITMAP) {
         if (!cx || !cy) {
             struct { LONG type, w, h, wb; WORD planes, bpp; void *bits; } bm = {};
-            if (api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")((HANDLE)l, sizeof bm, &bm)) { if (!cx) cx = bm.w; if (!cy) cy = bm.h; }
+            if (API_FN("gdi32", "GetObjectW", int (WINAPI *)(HANDLE, int, void *))((HANDLE)l, sizeof bm, &bm)) { if (!cx) cx = bm.w; if (!cy) cy = bm.h; }
         }
         auto jam = [&](HDC to, int px, int py) {
-            HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc);
+            HDC mem = API_FN("gdi32", "CreateCompatibleDC", HDC (WINAPI *)(HDC))(dc);
             if (!mem) return FALSE;
-            HANDLE old = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, (HANDLE)l);
+            HANDLE old = API_FN("gdi32", "SelectObject", HANDLE (WINAPI *)(HDC, HANDLE))(mem, (HANDLE)l);
             if (!old) {   /* NULL/invalid/already selected: no stock 1x1 blit */
-                api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+                API_FN("gdi32", "DeleteDC", BOOL (WINAPI *)(HDC))(mem);
                 return FALSE;
             }
-            BOOL r = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)>("gdi32", "BitBlt")(to, px, py, cx, cy, mem, 0, 0, 0x00CC0020 /* SRCCOPY */);
-            api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, old);
-            api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+            BOOL r = API_FN("gdi32", "BitBlt", BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD))(to, px, py, cx, cy, mem, 0, 0, 0x00CC0020 /* SRCCOPY */);
+            API_FN("gdi32", "SelectObject", HANDLE (WINAPI *)(HDC, HANDLE))(mem, old);
+            API_FN("gdi32", "DeleteDC", BOOL (WINAPI *)(HDC))(mem);
             return r;
         };
         return normal ? jam(dc, x, y) : draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { return jam(m, 0, 0); });
@@ -491,13 +491,13 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) {
+        if (!dc || !API_FN("gdi32", "GetObjectType", DWORD (WINAPI *)(HANDLE))((HANDLE)dc)) {
             tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
             return FALSE;
         }
         if (!normal) return draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { tt::AppCall app; return fn(m, l, wp, cx, cy); });
-        auto save = api<int (WINAPI *)(HDC)>("gdi32", "SaveDC"); auto restore = api<BOOL (WINAPI *)(HDC, int)>("gdi32", "RestoreDC");
-        auto org = api<BOOL (WINAPI *)(HDC, int, int, POINT *)>("gdi32", "OffsetViewportOrgEx");
+        auto save = API_FN("gdi32", "SaveDC", int (WINAPI *)(HDC)); auto restore = API_FN("gdi32", "RestoreDC", BOOL (WINAPI *)(HDC, int));
+        auto org = API_FN("gdi32", "OffsetViewportOrgEx", BOOL (WINAPI *)(HDC, int, int, POINT *));
         struct DcGuard { HDC dc; int s; BOOL (WINAPI *restore)(HDC, int); };
         auto *dg = (DcGuard *)malloc(sizeof(DcGuard));
         if (!dg) return FALSE;
@@ -529,7 +529,7 @@ static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
     std::string src;
     if (!s || !tt_read_guest_astr(s, src, 32768)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
     tt::A16 w(src.c_str());
-    auto pW = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW");
+    auto pW = API_FN("kernel32", "GetShortPathNameW", DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD));
     DWORD need = pW(w.c_str(), nullptr, 0);
     if (!need) return 0;
     WCHAR *b = nullptr;
@@ -583,7 +583,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
     }
     tt::A16 p((flags & SHGFI_PIDL_) || !path ? "" : pstr.c_str());
     LPCWSTR wp = (flags & SHGFI_PIDL_) ? (LPCWSTR)path : path ? p.c_str() : nullptr;
-    DWORD_PTR r = api<DWORD_PTR (WINAPI *)(LPCWSTR, DWORD, SHFILEINFOW_ *, UINT, UINT)>("shell32", "SHGetFileInfoW")(wp, attrs, info ? &w : nullptr, info ? sizeof w : 0, flags);
+    DWORD_PTR r = API_FN("shell32", "SHGetFileInfoW", DWORD_PTR (WINAPI *)(LPCWSTR, DWORD, SHFILEINFOW_ *, UINT, UINT))(wp, attrs, info ? &w : nullptr, info ? sizeof w : 0, flags);
     if (r && info && n >= sizeof *info) {
         SHFILEINFOA_ out = {};
         out.hIcon = w.hIcon; out.iIcon = w.iIcon; out.dwAttributes = w.dwAttributes;
@@ -600,8 +600,8 @@ static std::string recent_docs_dir_unix(bool create)
     static const struct { DWORD d1; WORD d2, d3; BYTE d4[8]; } FOLDERID_Recent_ = {
         0xAE50C081u, 0xEBD2u, 0x438Au, { 0x86, 0x55, 0x8A, 0x09, 0x2E, 0x34, 0x98, 0x7A }
     };
-    auto get_kf = api<LONG (WINAPI *)(const void *, DWORD, HANDLE, LPWSTR *)>("shell32", "SHGetKnownFolderPath");
-    auto co_free = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+    auto get_kf = API_FN("shell32", "SHGetKnownFolderPath", LONG (WINAPI *)(const void *, DWORD, HANDLE, LPWSTR *));
+    auto co_free = API_FN("ole32", "CoTaskMemFree", void (WINAPI *)(void *));
     if (!get_kf || !co_free) return {};
     LPWSTR wdir = nullptr;
     DWORD flags = create ? 0x8000u /* KF_FLAG_CREATE */ : 0x4000u /* KF_FLAG_DONT_VERIFY */;
@@ -677,8 +677,8 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
     } else if (kind == 0x0001 /* SHARD_PIDL */) {
         /* Validate entire PIDL chain via fault-safe tt_peek_copy walker before handing to shell32 */
         if (!tt_shell::pidl_size(pv, UINT32_MAX)) return;
-        auto get_name = api<LONG (WINAPI *)(const void *, DWORD, LPWSTR *)>("shell32", "SHGetNameFromIDList");
-        auto co_free = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+        auto get_name = API_FN("shell32", "SHGetNameFromIDList", LONG (WINAPI *)(const void *, DWORD, LPWSTR *));
+        auto co_free = API_FN("ole32", "CoTaskMemFree", void (WINAPI *)(void *));
         LPWSTR wpath = nullptr;
         if (!get_name || !co_free || get_name(pv, 0x80058000u /* SIGDN_FILESYSPATH */, &wpath) < 0 || !wpath) return;
         if (wpath[0]) target.assign(reinterpret_cast<const char16_t *>(wpath));
@@ -723,7 +723,7 @@ static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
 {
     if (!buf || !cap) return nullptr;
     WCHAR w[64];
-    if (!api<WCHAR *(WINAPI *)(LONGLONG, WCHAR *, UINT)>("shlwapi", "StrFormatKBSizeW")(v, w, 64)) return nullptr;
+    if (!API_FN("shlwapi", "StrFormatKBSizeW", WCHAR *(WINAPI *)(LONGLONG, WCHAR *, UINT))(v, w, 64)) return nullptr;
     int need = tt_utf16_to_acp(w, -1, nullptr, 0);
     if (need <= 0 || (size_t)need > (size_t)cap || !tt_mem_writable(buf, (size_t)need)) return nullptr;
     int k = tt_utf16_to_acp(w, -1, buf, need);

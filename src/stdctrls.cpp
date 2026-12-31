@@ -39,8 +39,7 @@ namespace {
 #define HIWORD_(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
 #define MAKELONG_(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define FN(dll, T, n) using n##_t = T; static n##_t n##_ = nullptr; if (!n##_) n##_ = api<n##_t>(dll, #n)
+#define FN(dll, T, n) using n##_t = T; static void *n##_slot_ = nullptr; n##_t const n##_ = (n##_t)tt_cached_builtin(&n##_slot_, "" dll, #n)
 
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
 typedef struct { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; } DRAWITEMSTRUCT_;
@@ -472,8 +471,8 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         /* Windows themed (comctl32 v6) Button enables dialog texture on its parent at creation (ETDT_ENABLE) */
         if (comctl_v6_active()) if (tt_window *bw = tt_window_get(h); bw && bw->parent) {
-            typedef LONG (WINAPI *etdt_t)(HWND, DWORD);
-            if (auto etdt = (etdt_t)tt_builtin_lookup("uxtheme", "EnableThemeDialogTexture")) etdt(bw->parent, 2 /* ETDT_ENABLE */);
+            FN("uxtheme", LONG (WINAPI *)(HWND, DWORD), EnableThemeDialogTexture);
+            if (EnableThemeDialogTexture_) EnableThemeDialogTexture_(bw->parent, 2 /* ETDT_ENABLE */);
         }
         return def(h, m, wp, lp);
     }
@@ -1130,8 +1129,8 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         /* Windows themed (comctl32 v6) Static enables dialog texture on its parent at creation (ETDT_ENABLE) */
         if (comctl_v6_active() && w && w->parent) {
-            typedef LONG (WINAPI *etdt_t)(HWND, DWORD);
-            if (auto etdt = (etdt_t)tt_builtin_lookup("uxtheme", "EnableThemeDialogTexture")) etdt(w->parent, 2 /* ETDT_ENABLE */);
+            FN("uxtheme", LONG (WINAPI *)(HWND, DWORD), EnableThemeDialogTexture);
+            if (EnableThemeDialogTexture_) EnableThemeDialogTexture_(w->parent, 2 /* ETDT_ENABLE */);
         }
         return def(h, m, wp, lp);
     }

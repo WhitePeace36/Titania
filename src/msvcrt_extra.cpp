@@ -28,7 +28,8 @@
 namespace tt_crt { WINAPI const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled); }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_strerror;
 namespace {
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define K32_FN(name, ...) API_FN("kernel32", name, __VA_ARGS__)
 #define CRT(name, T) using name##_t = T; static void *name##_slot_; name##_t const name##_ = ::tt::builtin_fn<name##_t>(name##_slot_, "msvcrt", #name)
 WINAPI int *crt_errno() { auto f = TT_BUILTIN_CDECL("msvcrt", _errno, int *, void); return f(); }
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
@@ -267,8 +268,8 @@ static int search_env_vec(const WCHAR *file, const WCHAR *var, std::vector<WCHAR
 {
     out.clear();
     if (!file) return invalid(EINVAL_);
-    auto attrs = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
-    auto full = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
+    auto attrs = K32_FN("GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
+    auto full = K32_FN("GetFullPathNameW", DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
     if (attrs(file) != 0xFFFFFFFF) {
         DWORD need = full(file, 0, nullptr, nullptr);
         if (!need) return fail(ERANGE_);
@@ -374,7 +375,7 @@ std::string b36(unsigned v) { std::string s; for (; v; v /= 36) s.insert(s.begin
  * GetFileAttributesA, which reads the ANSI code page) */
 static DWORD attrs_u8(const char *n)
 {
-    DWORD (WINAPI *attrs)(const WCHAR *) = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
+    DWORD (WINAPI *attrs)(const WCHAR *) = K32_FN("GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
     tt::U16 w(n);
     return attrs(w);
 }
@@ -391,8 +392,8 @@ static bool name_free(const std::string &n)
 static bool path_exists(const char *p)
 {
     if (!p || !*p) return false;
-    DWORD (WINAPI *gle)(void) = k32<DWORD (WINAPI *)(void)>("GetLastError");
-    void (WINAPI *sle)(DWORD) = k32<void (WINAPI *)(DWORD)>("SetLastError");
+    DWORD (WINAPI *gle)(void) = K32_FN("GetLastError", DWORD (WINAPI *)(void));
+    void (WINAPI *sle)(DWORD) = K32_FN("SetLastError", void (WINAPI *)(DWORD));
     DWORD saved = gle();
     bool r = attrs_u8(p) != 0xFFFFFFFF;
     sle(saved);
@@ -406,11 +407,11 @@ static bool tmpnam_next(int kind, std::string &out)
     int k = kind & 3;
     bool s = k == TN_MS_S || k == TN_UCRT_S, ucrt = k >= TN_UCRT, wide = kind & TN_WIDE;
     unsigned max = s ? 2147483647u : 32767u;
-    DWORD pid = k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId")();
+    DWORD pid = K32_FN("GetCurrentProcessId", DWORD (WINAPI *)(void))();
     std::string base;
     if (ucrt) {
         WCHAR tmp[262];   /* UTF-8 inside (bug: GetTempPathA's ANSI bytes were taken as UTF-8) */
-        DWORD n = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW")(262, tmp);
+        DWORD n = K32_FN("GetTempPathW", DWORD (WINAPI *)(DWORD, WCHAR *))(262, tmp);
         if (!n || n >= 262) return false;
         base = tt::U8(tmp).c_str();
         base += wide ? (s ? 'x' : 'v') : (s ? 'u' : 's');
@@ -542,7 +543,7 @@ template <bool U = false, class C> static bool templ_free(const C *t)
     errno = saved;
     return r;
 }
-static unsigned mktemp_id(void) { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
+static unsigned mktemp_id(void) { return K32_FN("GetCurrentThreadId", DWORD (WINAPI *)(void))(); }
 /* msvcrt.dll's _mktemp: a template under six characters stays as it is (sweep324 p3._mktemp shortX), one with
  * too few X's keeps the digits written so far; when all 26 names
  * exist it is left as the last one tried */
@@ -885,20 +886,20 @@ template <bool U> static CDECL size_t mbstrlen_l_(const char *s, void *loc)
     return n;
 }
 template <bool U> static CDECL size_t mbstrlen_(const char *s) { return mbstrlen_l_<U>(s, nullptr); }
-static CDECL intptr_t ucrt__get_heap_handle(void) { return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")(); }
+static CDECL intptr_t ucrt__get_heap_handle(void) { return (intptr_t)K32_FN("GetProcessHeap", HANDLE (WINAPI *)(void))(); }
 /* CRT private heap handle (distinct from GetProcessHeap() as on Windows) */
 static CDECL intptr_t tt__get_heap_handle(void)
 {
     static HANDLE crt_heap = nullptr;
     HANDLE h = __atomic_load_n(&crt_heap, __ATOMIC_ACQUIRE);
     if (!h) {
-        HANDLE nh = k32<HANDLE (WINAPI *)(DWORD, SIZE_T, SIZE_T)>("HeapCreate")(0, 0, 0);
-        if (!nh) return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+        HANDLE nh = K32_FN("HeapCreate", HANDLE (WINAPI *)(DWORD, SIZE_T, SIZE_T))(0, 0, 0);
+        if (!nh) return (intptr_t)K32_FN("GetProcessHeap", HANDLE (WINAPI *)(void))();
         HANDLE expect = nullptr;
         if (__atomic_compare_exchange_n(&crt_heap, &expect, nh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             h = nh;
         } else {
-            k32<BOOL (WINAPI *)(HANDLE)>("HeapDestroy")(nh);
+            K32_FN("HeapDestroy", BOOL (WINAPI *)(HANDLE))(nh);
             h = expect;
         }
     }
@@ -1072,15 +1073,15 @@ static CDECL void __attribute__((noreturn)) tt___report_gsfailure(uintptr_t cook
 
 static CDECL int tt__query_app_type(void)
 {
-    auto fn = (int (CDECL *)(void))tt_builtin_lookup("msvcrt", "__get_app_type");
+    auto fn = API_FN("msvcrt", "__get_app_type", int (CDECL *)(void));
     int t = fn ? fn() : 0;
     return t ? t : 1 /* _crt_console_app */;
 }
 
 static CDECL WCHAR *tt___dcrt_get_wide_environment_from_os(void)
 {
-    auto pGet = k32<WCHAR *(WINAPI *)(void)>("GetEnvironmentStringsW");
-    auto pFree = k32<BOOL (WINAPI *)(WCHAR *)>("FreeEnvironmentStringsW");
+    auto pGet = K32_FN("GetEnvironmentStringsW", WCHAR *(WINAPI *)(void));
+    auto pFree = K32_FN("FreeEnvironmentStringsW", BOOL (WINAPI *)(WCHAR *));
     if (!pGet) return nullptr;
     WCHAR *env = pGet();
     if (!env) return nullptr;

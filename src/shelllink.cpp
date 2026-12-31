@@ -133,20 +133,21 @@ TT_GUID(IID_IResolveShellLink, 0x5cd52983, 0x9449, 0x11d2, 0x96, 0x3a, 0x00, 0xc
 
 struct FILE_ATTR_DATA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo; };
 
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-void set_error(DWORD e) { k32<void (WINAPI *)(DWORD)>("SetLastError")(e); }
-DWORD last_error() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define K32_FN(name, ...) API_FN("kernel32", name, __VA_ARGS__)
+void set_error(DWORD e) { K32_FN("SetLastError", void (WINAPI *)(DWORD))(e); }
+DWORD last_error() { return K32_FN("GetLastError", DWORD (WINAPI *)(void))(); }
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 
 tt_wstr wz(const WCHAR *s) { return s ? tt_wstr(s) : tt_wstr(); }
 bool get_attrs(const tt_wstr &p, FILE_ATTR_DATA &d)
 {
-    return k32<BOOL (WINAPI *)(const WCHAR *, int, void *)>("GetFileAttributesExW")(p.c_str(), 0, &d);
+    return K32_FN("GetFileAttributesExW", BOOL (WINAPI *)(const WCHAR *, int, void *))(p.c_str(), 0, &d);
 }
 bool exists(const tt_wstr &p) { FILE_ATTR_DATA d; return !p.empty() && get_attrs(p, d); }
 tt_wstr full_path(const tt_wstr &p)
 {
-    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
+    auto fn = K32_FN("GetFullPathNameW", DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
     WCHAR b[1024];
     DWORD n = fn(p.c_str(), 1024, b, nullptr);
     if (!n) return tt_wstr();
@@ -162,7 +163,7 @@ tt_wstr full_path(const tt_wstr &p)
 }
 tt_wstr long_path(const tt_wstr &p)
 {
-    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetLongPathNameW");
+    auto fn = K32_FN("GetLongPathNameW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
     WCHAR b[1024];
     DWORD n = fn(p.c_str(), b, 1024);
     if (!n) return p;
@@ -178,7 +179,7 @@ tt_wstr long_path(const tt_wstr &p)
 }
 tt_wstr search_path(const tt_wstr &p, const WCHAR *ext)
 {
-    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("SearchPathW");
+    auto fn = K32_FN("SearchPathW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **));
     WCHAR b[1024];
     DWORD n = fn(nullptr, p.c_str(), ext, 1024, b, nullptr);
     if (!n) return tt_wstr();
@@ -194,7 +195,7 @@ tt_wstr search_path(const tt_wstr &p, const WCHAR *ext)
 }
 tt_wstr expand(const tt_wstr &s)
 {
-    auto fn = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
+    auto fn = K32_FN("ExpandEnvironmentStringsW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
     WCHAR b[512];
     DWORD n = fn(s.c_str(), b, 512);
     if (!n) return s;
@@ -225,7 +226,7 @@ void copy_out(WCHAR *dst, int cch, const tt_wstr &s)
 tt_wstr from_a(const char *s)
 {
     if (!s) return tt_wstr();
-    auto mb = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+    auto mb = K32_FN("MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
     int n = mb(0 /* CP_ACP */, 0, s, -1, nullptr, 0);
     if (n <= 0) return tt_wstr();
     tt_wstr r((size_t)n, 0);
@@ -236,7 +237,7 @@ tt_wstr from_a(const char *s)
 void to_a(char *dst, int cch, const tt_wstr &s)
 {
     if (!dst || cch <= 0) return;
-    auto wc = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    auto wc = K32_FN("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
     int n = wc(0, 0, s.c_str(), -1, dst, cch, nullptr, nullptr);
     if (n <= 0) { /* truncated: WideCharToMultiByte wrote nothing usable */
         tt_wstr t = s;
@@ -348,7 +349,7 @@ public:
                 if ((p = inner_props)) props_readers++;
             }
             if (p) break;
-            auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+            auto fn = API_FN("propsys", "PSCreateMemoryPropertyStore", HRESULT (WINAPI *)(const GUID *, void **));
             void *pv = nullptr;
             if (!fn || fn(&IID_IPropertyStore_, &pv) < 0 || !pv) return nullptr;
             fresh = static_cast<IPropertyStore_sl *>(pv);
@@ -946,9 +947,9 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     if (nlen && !tt_peek_copy(&given[0], name, nbytes)) return HR_WIN32(998 /* ERROR_NOACCESS */);
     size_t nul = given.find(WCHAR(0));
     if (nul != tt_wstr::npos) given.resize(nul);
-    auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
-    auto read = k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile");
-    auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
+    auto create = K32_FN("CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto read = K32_FN("ReadFile", BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
+    auto close = K32_FN("CloseHandle", BOOL (WINAPI *)(HANDLE));
     HANDLE h = create(given.c_str(), 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
     tt::TryBuf buf;

@@ -114,13 +114,13 @@ __asm__(".globl tt_cxx_call_funclet\n"
         "ret\n\t"
         ".cfi_endproc\n");
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 /* shortcut: msvcrt.dll's terminate (exit 3) also for ucrtbase's exported copy of this EH runtime (Windows: 0xC0000409);
  * UCRT programs throw through Microsoft's vcruntime140, which calls ucrtbase's terminate. Upgrade if a program
  * imports the frame handlers from ucrtbase itself. */
 void __attribute__((noreturn)) terminate_now()
 {
-    auto t = api<void (CDECL *)(void)>("msvcrt", "terminate");
+    auto t = API_FN("msvcrt", "terminate", void (CDECL *)(void));
     if (t) t();
     abort();
 }
@@ -405,7 +405,7 @@ void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_inf
 
 typedef void (WINAPI *unwind_ex_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
 typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
-unwind_ex_t unwind_ex() { static unwind_ex_t f; if (!f) f = api<unwind_ex_t>("kernel32", "RtlUnwindEx"); return f; }
+unwind_ex_t unwind_ex() { return API_FN("kernel32", "RtlUnwindEx", unwind_ex_t); }
 /* a program's hook on ntdll!RtlUnwindEx gets a CONTEXT, as from Microsoft's frame handlers (ours passes none) */
 static __attribute__((noinline, cold)) void unwind_hooked(void *h, void *frame, void *ip, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
@@ -425,7 +425,7 @@ lookup_t lookup_fn()
 {
     static void *s_hk;
     if (void *h = tt_ntdll_hooked(&s_hk, "RtlLookupFunctionEntry")) return (lookup_t)h;
-    static lookup_t f; if (!f) f = api<lookup_t>("kernel32", "RtlLookupFunctionEntry"); return f;
+    return API_FN("kernel32", "RtlLookupFunctionEntry", lookup_t);
 }
 
 /* the catch block callback of a consolidated unwind: runs the funclet, finishes the exception */
@@ -1169,7 +1169,7 @@ static CDECL BOOL tt__is_exception_typeof(const type_info_ *ti, EXCEPTION_POINTE
 }
 static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler_noexcept(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
-    auto h = api<EXCEPTION_DISPOSITION (CDECL *)(EXCEPTION_RECORD *, void *, CONTEXT *, DISPATCHER_CONTEXT *)>("msvcrt", "__C_specific_handler");
+    auto h = API_FN("msvcrt", "__C_specific_handler", EXCEPTION_DISPOSITION (CDECL *)(EXCEPTION_RECORD *, void *, CONTEXT *, DISPATCHER_CONTEXT *));
     EXCEPTION_DISPOSITION r = h(rec, frame, ctx, dc);
     if (r == ExceptionContinueSearch && !(rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) && rec->ExceptionCode == CXX_EXCEPTION) terminate_now();
     return r;

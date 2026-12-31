@@ -25,7 +25,7 @@
 #include <vector>
 
 namespace {
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API_FN(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 enum { TKIND_ENUM, TKIND_RECORD, TKIND_MODULE, TKIND_INTERFACE, TKIND_DISPATCH, TKIND_COCLASS, TKIND_ALIAS, TKIND_UNION };
 enum { VAR_PERINSTANCE, VAR_STATIC, VAR_CONST, VAR_DISPATCH };
 constexpr WORD TYPEFLAG_FDISPATCHABLE = 0x1000, INVOKE_PROPERTYPUT = 4, INVOKE_PROPERTYPUTREF = 8;
@@ -39,8 +39,8 @@ BSTR bstr_copy(BSTR s)
     if (!s) return nullptr;
     return tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s));
 }
-HRESULT sa_copy(void *sa, void **out) { return fn<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayCopy")(sa, out); }
-void sa_destroy(void *sa) { if (sa) fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy")(sa); }
+HRESULT sa_copy(void *sa, void **out) { return API_FN("oleaut32", "SafeArrayCopy", HRESULT (WINAPI *)(void *, void **))(sa, out); }
+void sa_destroy(void *sa) { if (sa) API_FN("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(void *))(sa); }
 
 UINT vt_size(VARTYPE vt)
 {
@@ -833,7 +833,7 @@ static WINAPI HRESULT tt_GetRecordInfoFromGuids(const GUID *lib, ULONG major, UL
     GUID glib{}, gtype{};
     if (!tt_probe_read_guid(lib, &glib) || !tt_probe_read_guid(type, &gtype)) return E_POINTER;
     ITypeLib *tl = nullptr;
-    HRESULT hr = fn<HRESULT (WINAPI *)(const GUID &, WORD, WORD, LCID, ITypeLib **)>("oleaut32", "LoadRegTypeLib")(glib, (WORD)major, (WORD)minor, lcid, &tl);
+    HRESULT hr = API_FN("oleaut32", "LoadRegTypeLib", HRESULT (WINAPI *)(const GUID &, WORD, WORD, LCID, ITypeLib **))(glib, (WORD)major, (WORD)minor, lcid, &tl);
     if (hr < 0) return hr;
     ITypeInfo *ti = nullptr;
     hr = tl->GetTypeInfoOfGuid(gtype, &ti);
