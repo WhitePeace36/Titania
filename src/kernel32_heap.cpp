@@ -240,7 +240,12 @@ struct xchunk { size_t size; };
  *                               the xvblk at c - 0x58 has heap, csize, n, magic. */
 struct xchunk { size_t size; size_t meta; };
 #endif
-static const size_t XNBINS = 64 + 4 * (sizeof(size_t) == 8 ? 38 : 23), XMAPW = (XNBINS + 63) / 64;
+static const size_t XNBINS = 64 + 16 * (sizeof(size_t) == 8 ? 38 : 23), XMAPW = (XNBINS + 63) / 64;
+struct xh_bins {
+    uint64_t map[XMAPW];
+    xchunk *bins[XNBINS];
+    size_t bin_max[XNBINS];            /* upper bound on largest free chunk size in bin b (0 when empty) */
+};
 struct xseg_at { uintptr_t base; xseg *s; };
 /* (h->lock is a no-suspend region like Titania's other plain mutexes: pthread_mutex_lock is tt_mutex_lock_ns,
  * titania.h; SuspendThread never stops a thread holding it. HeapLock takes it with the plain functions:
@@ -279,16 +284,13 @@ struct xheap {
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
     ssize_t fast_room, fast_max;       /* the fast lists hold fast_max - fast_room bytes. fast_max 0: they take no more (xh_fast_full) */
     size_t fast_again;                 /* bytes of small blocks allocated since fast lists were full */
-    unsigned none_bin;
     uint32_t offlock;                  /* bits 0..30: active off-lock ops pinning h against xheap_destroy; bit 31: XH_DYING */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
     unsigned nsegs, segs_cap;
     xseg *spare;
     xseg *roomy;                       /* the segments with pages that are only reserved, by next_roomy, oldest first; no big block's */
-    size_t none_size;                  /* no chunk in bin none_bin is that large (0: not known of any) */
-    uint64_t map[XMAPW];
-    xchunk *bins[XNBINS];
+    xh_bins *lbin;                     /* segregated free bins + bitmap + per-bin max size (host memory) */
     xchunk *fast[64];                  /* freed small chunks by size (16-byte classes): still "in use", magic 0 */
 };
 static constexpr uint32_t XH_DYING = 0x80000000u;
@@ -973,16 +975,17 @@ static inline unsigned xh_bin(size_t sz)
 {
     if (sz < XFAST_MAX) return (unsigned)(sz >> XSHIFT);
     unsigned lg = 63 - (unsigned)__builtin_clzll((unsigned long long)sz);
-    unsigned b = 64 + (lg - (XSHIFT + 6u)) * 4 + (unsigned)((sz >> (lg - 2)) & 3);
+    unsigned b = 64 + (lg - (XSHIFT + 6u)) * 16 + (unsigned)((sz >> (lg - 4)) & 15);
     return b < XNBINS ? b : (unsigned)(XNBINS - 1);
 }
 /* the first non-empty bin from b on, or -1 */
 static inline int xh_next_bin(const xheap *h, unsigned b)
 {
     if (b >= XNBINS) return -1;
+    const xh_bins *lb = h->lbin;
     unsigned w = b / 64;
-    uint64_t m = h->map[w] & (~0ull << (b % 64));
-    while (!m) { if (++w >= XMAPW) return -1; m = h->map[w]; }
+    uint64_t m = lb->map[w] & (~0ull << (b % 64));
+    while (!m) { if (++w >= XMAPW) return -1; m = lb->map[w]; }
     return (int)(w * 64 + (unsigned)__builtin_ctzll(m));
 }
 static inline bool xh_span_writable(void *p, size_t n);
@@ -993,12 +996,27 @@ static bool xh_link(xheap *h, xchunk *c)
     size_t m = 0, sz = 0;
     if (!xh_peek_csize(c, &m, &sz) || sz < XMIN) return false;
     unsigned b = xh_bin(sz);
+    xh_bins *lb = h->lbin;
     if (!tt_poke((size_t *)((uint8_t *)c + sz) - 1, sz) || !tt_poke(&xh_prevf(c), (xchunk *)NULL)) {
         (void)tt_poke(&xh_nextf(c), (xchunk *)NULL);
         (void)tt_poke(&xh_prevf(c), (xchunk *)NULL);
         return false;
     }
-    xchunk *head = h->bins[b];
+    xchunk *head = lb->bins[b];
+    /* Keep the largest chunk at head for multi-size bins so xh_fit hits in O(1) whenever any chunk fits. */
+    if (b >= 64 && head) {
+        size_t hm = 0, hsz = 0;
+        xchunk *hn = NULL;
+        if (xh_peek_csize(head, &hm, &hsz) && !(hm & XH_INUSE) && sz < hsz && xh_peek_ptr(&xh_nextf(head), &hn)) {
+            if (tt_poke(&xh_prevf(c), head) && tt_poke(&xh_nextf(c), hn) &&
+                (!hn || tt_poke(&xh_prevf(hn), c)) && tt_poke(&xh_nextf(head), c)) {
+                if (sz > lb->bin_max[b]) lb->bin_max[b] = sz;
+                return true;
+            }
+            if (hn) (void)tt_poke(&xh_prevf(hn), head);
+            (void)tt_poke(&xh_prevf(c), (xchunk *)NULL);
+        }
+    }
     for (int limit = 64; head; limit--) {
         if (tt_poke(&xh_prevf(head), c)) break;
         /* Bin head page was write-protected by guest: detach it so linking c never faults under h->lock. */
@@ -1008,13 +1026,13 @@ static bool xh_link(xheap *h, xchunk *c)
     }
     if (!tt_poke(&xh_nextf(c), head)) {
         if (head) (void)tt_poke(&xh_prevf(head), (xchunk *)NULL);
-        h->bins[b] = head;
-        if (!head) h->map[b / 64] &= ~(1ull << (b % 64));
+        lb->bins[b] = head;
+        if (!head) { lb->map[b / 64] &= ~(1ull << (b % 64)); lb->bin_max[b] = 0; }
         return false;
     }
-    h->bins[b] = c;
-    h->map[b / 64] |= 1ull << (b % 64);
-    if (b == h->none_bin && sz >= h->none_size) h->none_bin = 0;
+    lb->bins[b] = c;
+    lb->map[b / 64] |= 1ull << (b % 64);
+    if (sz > lb->bin_max[b]) lb->bin_max[b] = sz;
     return true;
 }
 /* how many extra segments start at or below a: the last of them is the only one that can contain it (lock held) */
@@ -1065,10 +1083,11 @@ static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; vali
     }
     unsigned b = xh_bin(sz);
     if (b >= XNBINS) { xh_corrupt_log("xh_unlink(bin)", h, c); return false; }
+    xh_bins *lb = h->lbin;
     if (p) {
         xchunk *pn = NULL;
         if (!xh_find_seg(h, p) || !xh_peek_ptr(&xh_nextf(p), &pn) || pn != c) { xh_corrupt_log("xh_unlink(prev)", h, c); return false; }
-    } else if (h->bins[b] != c) {
+    } else if (lb->bins[b] != c) {
         xh_corrupt_log("xh_unlink(head)", h, c);
         return false;
     }
@@ -1085,8 +1104,9 @@ static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; vali
             if (n) (void)tt_poke(&xh_prevf(n), c);
             return false;
         }
-    } else if (!(h->bins[b] = n)) {
-        h->map[b / 64] &= ~(1ull << (b % 64));
+    } else if (!(lb->bins[b] = n)) {
+        lb->map[b / 64] &= ~(1ull << (b % 64));
+        lb->bin_max[b] = 0;
     }
     return true;
 }
@@ -1336,8 +1356,8 @@ retry:
         xh_offlock_leave(h);
         tt_nosuspend_leave();
         const unsigned b = xh_bin(need);
-        xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
-        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
+        xchunk *c = need < XFAST_MAX ? h->lbin->bins[b] : xh_fit(h, b, need, (size_t)-1);
+        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->lbin->bins[nb];
         if (c) return c;
         goto retry;
     }
@@ -1442,8 +1462,8 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
     tt_nosuspend_leave();
     if (h->nsegs != had || __atomic_load_n(&xh_commit_gen, __ATOMIC_RELAXED) != had_commit) {   /* another thread was quicker: is there room now? (bug: 32 threads had a segment of up to 16 MB each) */
         const unsigned b = xh_bin(need);
-        xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
-        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
+        xchunk *c = need < XFAST_MAX ? h->lbin->bins[b] : xh_fit(h, b, need, (size_t)-1);
+        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->lbin->bins[nb];
         if (!c) c = xh_grow_commit(h, need, held);
         if (held == XH_NONE) { if (s) xh_free_dead(s); return NULL; }
         if (c) {
@@ -1749,15 +1769,16 @@ static inline bool xh_can_take(xchunk *c, size_t need, size_t *csz_out)
     if (csz_out) *csz_out = csz;
     return true;
 }
-/* the first chunk of bin b that has `need` bytes, if it is among the first `looks` (lock held). A search of the whole bin without a
- * find is not made again until a chunk that large comes into it.
- * shortcut: one that finds a chunk far behind is as long as the bin; a tree by size if that ever shows in a profile */
+/* the first chunk of bin b that has `need` bytes, if it is among the first `looks` (lock held).
+ * Per-bin max_sz upper bound rejects impossible requests across all bins in O(1) without thrashing. */
 static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
 {
-    if (b == h->none_bin && need >= h->none_size) return NULL;
+    xh_bins *lb = h->lbin;
+    if (need > lb->bin_max[b]) return NULL;
     xchunk *prev = NULL;
     xseg *s = NULL;
-    for (xchunk *x = h->bins[b], *xn = NULL; x; prev = x, x = xn) {
+    size_t max_seen = 0;
+    for (xchunk *x = lb->bins[b], *xn = NULL; x; prev = x, x = xn) {
         if (!looks--) return NULL;
         size_t xm = 0, xsz = 0;
         xchunk *xp = NULL;
@@ -1765,27 +1786,31 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
             || !xh_peek_ptr(&xh_prevf(x), &xp) || xp != prev || !xh_peek_ptr(&xh_nextf(x), &xn)) {
             xh_corrupt_log("xh_take(walk)", h, x);
             if (prev && tt_poke(&xh_nextf(prev), (xchunk *)NULL)) break;
-            h->bins[b] = NULL;
-            h->map[b / 64] &= ~(1ull << (b % 64));
+            lb->bins[b] = NULL;
+            lb->map[b / 64] &= ~(1ull << (b % 64));
+            max_seen = 0;
             break;
         }
+        if (xsz > max_seen) max_seen = xsz;
         if (xsz >= need && xh_can_take(x, need, NULL)) return x;
     }
-    if (prev) { h->none_bin = b; h->none_size = need; }   /* (bug: an empty bin took the mark of a full one: with two sizes in turn that one was searched each time) */
+    lb->bin_max[b] = max_seen;
     return NULL;
 }
 /* Detach an unwritable/corrupt bin head, advancing to the first writable successor or clearing the bin (lock held). */
 static void xh_detach_bin_head(xheap *h, unsigned b, xchunk *c)
 {
-    if (h->bins[b] == c) {
+    xh_bins *lb = h->lbin;
+    if (lb->bins[b] == c) {
         xchunk *next = NULL;
         for (int limit = 64; limit && xh_peek_ptr(&xh_nextf(c), &next) && next && next != c && xh_find_seg(h, next); limit--) {
-            if (tt_poke(&xh_prevf(next), (xchunk *)NULL)) { h->bins[b] = next; return; }
+            if (tt_poke(&xh_prevf(next), (xchunk *)NULL)) { lb->bins[b] = next; return; }
             c = next;
         }
     }
-    h->bins[b] = NULL;
-    h->map[b / 64] &= ~(1ull << (b % 64));
+    lb->bins[b] = NULL;
+    lb->map[b / 64] &= ~(1ull << (b % 64));
+    lb->bin_max[b] = 0;
 }
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
 __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out)
@@ -1813,9 +1838,9 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     unsigned retries = 0;
 search:
     unsigned from_bin = b;
-    c = h->bins[b];
+    c = h->lbin->bins[b];
     if (c && !one_size) c = xh_fit(h, b, need, 16);
-    if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
+    if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->lbin->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
     if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
     if (!c && h->fast_room != h->fast_max) { xh_consolidate(h); goto search; }
     if (!c && xtb_drain(h)) goto search;
@@ -2629,18 +2654,78 @@ static TT_AI lfh_mag *lfh_tc_mag(lfh_tcache *tc, unsigned ci)
     if (m->n != n) m->n = n;
     return m;
 }
-static const unsigned LFH_TC_PRIV = 4;
+static const unsigned LFH_TC_PRIV = 8;
 static const uint32_t LFH_TC_GROW = 1u << 20;
 static __thread lfh_tcache *lfh_tc_p;                   /* the process heap's */
 struct lfh_tc_ref { unsigned gen; lfh_tcache *tc; };    /* gen: the number of the heap it is for, 0: none */
-static __thread lfh_tc_ref lfh_tc_priv[LFH_TC_PRIV];    /* the private heaps', last used first */
-static __thread unsigned lfh_tc_misses;                 /* calls in a row for a heap without one */
-static __thread unsigned lfh_tc_turn;                   /* such calls, in a row or not, since a place was given or got free */
+static __thread lfh_tc_ref lfh_tc_priv[LFH_TC_PRIV];    /* MRU fast inline private-heap caches */
+static __thread lfh_tc_ref *lfh_tc_ovf;                 /* dynamic open-addressed overflow table (gen -> tc) */
+static __thread unsigned lfh_tc_ovf_cap;                /* 0 or power of 2 >= 16 */
+static __thread unsigned lfh_tc_ovf_n;                  /* live entries in lfh_tc_ovf */
 static bool lfh_tc_counts;                              /* TitaniaHeapTest asked for the two */
 static unsigned lfh_tc_evictions, lfh_tc_looks;
 static __thread uint32_t lfh_tc_grown;                  /* bytes the magazines of all of them may hold above their first size */
 static pthread_key_t lfh_tc_key;
 static pthread_once_t lfh_tc_once = PTHREAD_ONCE_INIT;
+
+static inline unsigned lfh_ovf_slot(unsigned gen, unsigned mask) { return (gen * 2654435761u) & mask; }
+static int lfh_ovf_find(unsigned gen)
+{
+    if (!lfh_tc_ovf_n) return -1;
+    unsigned mask = lfh_tc_ovf_cap - 1u;
+    for (unsigned i = lfh_ovf_slot(gen, mask);; i = (i + 1u) & mask) {
+        unsigned g = lfh_tc_ovf[i].gen;
+        if (!g) return -1;
+        if (g == gen) return (int)i;
+    }
+}
+/* Knuth Algorithm R tombstone-free backward-shift erase in lfh_tc_ovf. */
+static void lfh_ovf_erase_at(unsigned hole)
+{
+    unsigned mask = lfh_tc_ovf_cap - 1u;
+    unsigned cur = hole;
+    for (;;) {
+        cur = (cur + 1u) & mask;
+        if (!lfh_tc_ovf[cur].gen) {
+            lfh_tc_ovf[hole] = {};
+            lfh_tc_ovf_n--;
+            return;
+        }
+        unsigned home = lfh_ovf_slot(lfh_tc_ovf[cur].gen, mask);
+        if (((hole - home) & mask) < ((cur - home) & mask)) {
+            lfh_tc_ovf[hole] = lfh_tc_ovf[cur];
+            hole = cur;
+        }
+    }
+}
+static inline void lfh_ovf_insert_existing(lfh_tc_ref r)
+{
+    unsigned mask = lfh_tc_ovf_cap - 1u;
+    unsigned i = lfh_ovf_slot(r.gen, mask);
+    while (lfh_tc_ovf[i].gen) i = (i + 1u) & mask;
+    lfh_tc_ovf[i] = r;
+    lfh_tc_ovf_n++;
+}
+static bool lfh_ovf_grow(void)
+{
+    unsigned ncap = lfh_tc_ovf_cap ? lfh_tc_ovf_cap * 2u : 16u;
+    if (ncap < lfh_tc_ovf_cap) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)ncap, sizeof(lfh_tc_ref), &bytes)) return false;
+    lfh_tc_ref *nt = (lfh_tc_ref *)calloc(1, bytes);
+    if (!nt) return false;
+    unsigned nmask = ncap - 1u;
+    for (unsigned i = 0; i < lfh_tc_ovf_cap; i++) {
+        if (!lfh_tc_ovf[i].gen) continue;
+        unsigned pos = lfh_ovf_slot(lfh_tc_ovf[i].gen, nmask);
+        while (nt[pos].gen) pos = (pos + 1u) & nmask;
+        nt[pos] = lfh_tc_ovf[i];
+    }
+    free(lfh_tc_ovf);
+    lfh_tc_ovf = nt;
+    lfh_tc_ovf_cap = ncap;
+    return true;
+}
 
 static inline uint32_t lfh_mag_extra(unsigned ci, uint32_t cap) { uint32_t m = lfh_mag_min(ci); return cap > m ? 3 * (cap - m) * lfh_recip_tbl.e[ci].stride : 0; }
 /* (many threads have one or two blocks of many sizes: nothing is kept for them but what they use) */
@@ -2678,8 +2763,10 @@ static void lfh_tc_clear(lfh_tcache *tc)
 static lfh_tcache *lfh_tc_have(const xheap *h)
 {
     if (h->is_process) return lfh_tc_p;
-    for (const lfh_tc_ref &r : lfh_tc_priv) if (r.gen == h->gen) return r.tc;
-    return NULL;
+    unsigned g = h->gen;
+    for (const lfh_tc_ref &r : lfh_tc_priv) if (r.gen == g) return r.tc;
+    int pos = lfh_ovf_find(g);
+    return pos >= 0 ? lfh_tc_ovf[pos].tc : NULL;
 }
 static lfh_slab *lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool compact);
 /* a private heap's cache back to it, if it is still there (heaps_lock keeps HeapDestroy out; never the heap's lock: xtc_flush) */
@@ -2706,6 +2793,17 @@ static void lfh_tc_thread_end(void *)
             lfh_tc_give_private(r);
             free(r.tc);
         }
+    if (lfh_tc_ref *ovf = lfh_tc_ovf) {
+        unsigned cap = lfh_tc_ovf_cap;
+        lfh_tc_ovf = NULL;
+        lfh_tc_ovf_cap = lfh_tc_ovf_n = 0;
+        for (unsigned i = 0; i < cap; i++)
+            if (lfh_tc_ref r = ovf[i]; r.tc) {
+                lfh_tc_give_private(r);
+                free(r.tc);
+            }
+        free(ovf);
+    }
 }
 static lfh_tcache lfh_tc_empty;                         /* what a new one looks like */
 static void lfh_tc_key_init(void)
@@ -2740,53 +2838,79 @@ static bool lfh_tc_orphan(lfh_tc_ref r)
     size_t g;
     return !xheap_lookup((HANDLE)r.tc->heap) || !peek_inline((const size_t *)&r.tc->heap->gen, &g) || (unsigned)g != r.gen;
 }
-/* a cache for a heap the thread has none for: a new one in a free place, else that of a heap that is gone, else, after
- * 1024 calls in a row, that of the heap it has not used for longest (a thread that goes round more heaps than it has
- * caches for keeps them). NULL: not now */
+/* Allocate or recycle a cache for a private heap: fills any empty/orphaned inline slot first,
+ * otherwise promotes into slot 0 and parks the displaced MRU-tail in the per-thread overflow table
+ * without flushing or evicting live private heaps. */
 static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_make(xheap *h)
 {
     if (lfh_tc_over) return NULL;
-    unsigned i;
     if (__builtin_expect(lfh_tc_counts, 0)) __atomic_fetch_add(&lfh_tc_looks, 1, __ATOMIC_RELAXED);
-    for (i = 0; i < LFH_TC_PRIV; i++) if (!lfh_tc_priv[i].gen || lfh_tc_orphan(lfh_tc_priv[i])) break;
-    if (i == LFH_TC_PRIV) {
-        if (lfh_tc_misses < 1024) return NULL;
-        if (__builtin_expect(lfh_tc_counts, 0)) __atomic_fetch_add(&lfh_tc_evictions, 1, __ATOMIC_RELAXED);
-        i--;
+    for (unsigned i = 0; i < LFH_TC_PRIV; i++) {
+        if (!lfh_tc_priv[i].gen || lfh_tc_orphan(lfh_tc_priv[i])) {
+            lfh_tc_ref r = lfh_tc_priv[i];
+            if (r.gen) lfh_tc_give_private(r);
+            if (!r.tc && !(r.tc = lfh_tc_new())) return NULL;
+            r.gen = h->gen; r.tc->heap = h;
+            if (xh_tcache *t = xtc_p) xtc_flush(t);
+            memmove(&lfh_tc_priv[1], &lfh_tc_priv[0], i * sizeof lfh_tc_priv[0]);
+            lfh_tc_priv[0] = r;
+            return r.tc;
+        }
     }
-    lfh_tc_ref r = lfh_tc_priv[i];
-    if (r.gen) lfh_tc_give_private(r);
-    if (!r.tc && !(r.tc = lfh_tc_new())) return NULL;
-    r.gen = h->gen; r.tc->heap = h;
-    lfh_tc_misses = lfh_tc_turn = 0;
-    if (xh_tcache *t = xtc_p) xtc_flush(t);   /* chunks of a heap without slabs: the thread has moved on (this one's are slots from now on) */
-    memmove(&lfh_tc_priv[1], &lfh_tc_priv[0], i * sizeof lfh_tc_priv[0]);
-    lfh_tc_priv[0] = r;
-    return r.tc;
+    /* All inline slots are live: reclaim any orphaned overflow entries before growing the overflow table. */
+    lfh_tcache *recycled = NULL;
+    if (lfh_tc_ovf_n && (lfh_tc_ovf_n + 1u) * 2u >= lfh_tc_ovf_cap) {
+        for (unsigned i = 0; i < lfh_tc_ovf_cap; ) {
+            if (lfh_tc_ovf[i].gen && lfh_tc_orphan(lfh_tc_ovf[i])) {
+                lfh_tc_ref dead = lfh_tc_ovf[i];
+                lfh_ovf_erase_at(i);
+                lfh_tc_give_private(dead);
+                if (!recycled) recycled = dead.tc;
+                else free(dead.tc);
+                continue;
+            }
+            i++;
+        }
+    }
+    if ((lfh_tc_ovf_n + 1u) * 2u >= lfh_tc_ovf_cap && !lfh_ovf_grow()) {
+        if (recycled) free(recycled);
+        return NULL;
+    }
+    lfh_tcache *tc = recycled ? recycled : lfh_tc_new();
+    if (!tc) return NULL;
+    tc->heap = h;
+    if (xh_tcache *t = xtc_p) xtc_flush(t);
+    lfh_ovf_insert_existing(lfh_tc_priv[LFH_TC_PRIV - 1]);
+    memmove(&lfh_tc_priv[1], &lfh_tc_priv[0], (LFH_TC_PRIV - 1) * sizeof lfh_tc_priv[0]);
+    lfh_tc_priv[0] = { h->gen, tc };
+    return tc;
 }
 /* this thread's cache for a private heap that is not the one it used last (WINAPI, and nothing SysV in it: no XMM registers
  * to save) */
 static WINAPI TT_NOSP __attribute__((noinline)) lfh_tcache *lfh_tc_switch(xheap *h)
 {
-    for (unsigned i = 0; i < LFH_TC_PRIV; i++) {
-        if (lfh_tc_ref r = lfh_tc_priv[i]; r.gen == h->gen) {
+    unsigned g = h->gen;
+    for (unsigned i = 1; i < LFH_TC_PRIV; i++) {
+        if (lfh_tc_ref r = lfh_tc_priv[i]; r.gen == g) {
             for (; i; i--) lfh_tc_priv[i] = lfh_tc_priv[i - 1];
-            lfh_tc_misses = 0;
             lfh_tc_priv[0] = r;
             return r.tc;
         }
     }
-    lfh_tc_misses++; lfh_tc_turn++;
+    if (int pos = lfh_ovf_find(g); pos >= 0) {
+        lfh_tc_ref r = lfh_tc_ovf[pos];
+        lfh_ovf_erase_at((unsigned)pos);
+        lfh_tc_ref tail = lfh_tc_priv[LFH_TC_PRIV - 1];
+        if (tail.gen) lfh_ovf_insert_existing(tail);
+        for (unsigned i = LFH_TC_PRIV - 1; i > 0; i--) lfh_tc_priv[i] = lfh_tc_priv[i - 1];
+        lfh_tc_priv[0] = r;
+        return r.tc;
+    }
     return lfh_tc_make(h);
 }
-/* NULL: it has none. A thread with many heaps comes here with every call: whether the other heaps are still there and a new
- * one can have a cache it asks at the first call that finds none and at every 64th */
 static TT_AI lfh_tcache *lfh_tc_private(xheap *h)
 {
-    unsigned g = h->gen;
-    if (__builtin_expect(lfh_tc_priv[0].gen == g, 1)) return lfh_tc_priv[0].tc;
-    static_assert(LFH_TC_PRIV == 4);
-    if (lfh_tc_priv[1].gen != g && lfh_tc_priv[2].gen != g && lfh_tc_priv[3].gen != g && (lfh_tc_turn & 63)) { lfh_tc_misses++; lfh_tc_turn++; return NULL; }
+    if (__builtin_expect(lfh_tc_priv[0].gen == h->gen, 1)) return lfh_tc_priv[0].tc;
     return lfh_tc_switch(h);
 }
 
@@ -3514,26 +3638,57 @@ static TT_AI void *lfh_alloc_next(xheap *ph, size_t n, bool zero)
     if (void *p = lfh_tc_pop(tc, ci)) return lfh_hand_out(p, n, zero);
     return lfh_alloc_slow_here(tc, ph, ci, n, zero);
 }
-static constexpr unsigned HEAP_UI_BLOOM_WORDS = 64u;
 static constexpr unsigned HEAP_UI_BLOOM_WORD_BITS = (unsigned)(sizeof(uintptr_t) * 8u);
+static constexpr size_t HEAP_UI_BLOOM_INIT_BITS = 65536u;
+struct heap_ui_bloom_tab {
+    uintptr_t mask;               /* power-of-2 bit count minus 1 */
+    heap_ui_bloom_tab *prev;      /* retired smaller snapshots (geometric sum < live) */
+    uintptr_t words[];
+};
 alignas(64) static size_t g_heap_user_info_count = 0;
-alignas(64) static uintptr_t g_heap_user_info_bloom[HEAP_UI_BLOOM_WORDS];
-static TT_AI unsigned heap_user_info_hash(const void *p)
+alignas(64) static heap_ui_bloom_tab *g_heap_ui_bloom_tab = nullptr;
+static uint32_t *g_heap_ui_bloom_counts = nullptr;   /* guarded by g_heap_meta_lock */
+static size_t g_heap_ui_bloom_bits = 0;              /* guarded by g_heap_meta_lock */
+static TT_AI uintptr_t heap_user_info_hash1(const void *p)
 {
 #if TT_64
-    uint64_t h = ((uint64_t)(uintptr_t)p >> 4) * 0x9e3779b97f4a7c15ull;
-    return (unsigned)(h >> 52);   /* 12 bits: 0..4095 */
+    uint64_t x = (uint64_t)(uintptr_t)p >> 4;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    return (uintptr_t)(x ^ (x >> 27));
 #else
-    uint32_t h = ((uint32_t)(uintptr_t)p >> 3) * 0x9e3779b9u;
-    return (unsigned)(h >> 21);   /* 11 bits: 0..2047 */
+    uint32_t x = (uint32_t)(uintptr_t)p >> 3;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    return (uintptr_t)(x ^ (x >> 15));
+#endif
+}
+static TT_AI uintptr_t heap_user_info_hash2(const void *p)
+{
+#if TT_64
+    uint64_t x = (uint64_t)(uintptr_t)p >> 4;
+    x ^= x >> 33;
+    x *= 0x94d049bb133111ebull;
+    return (uintptr_t)(x ^ (x >> 31));
+#else
+    uint32_t x = (uint32_t)(uintptr_t)p >> 3;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return (uintptr_t)(x ^ (x >> 16));
 #endif
 }
 static TT_AI bool heap_user_info_maybe(const void *p)
 {
     if (__builtin_expect(!__atomic_load_n(&g_heap_user_info_count, __ATOMIC_ACQUIRE), 1)) return false;
-    unsigned h = heap_user_info_hash(p);
-    uintptr_t w = __atomic_load_n(&g_heap_user_info_bloom[h / HEAP_UI_BLOOM_WORD_BITS], __ATOMIC_ACQUIRE);
-    return (w & ((uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u)))) != 0;
+    const heap_ui_bloom_tab *t = __atomic_load_n(&g_heap_ui_bloom_tab, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) return true;
+    uintptr_t mask = t->mask;
+    uintptr_t h1 = heap_user_info_hash1(p) & mask;
+    uintptr_t w1 = __atomic_load_n(&t->words[h1 / HEAP_UI_BLOOM_WORD_BITS], __ATOMIC_ACQUIRE);
+    if (!(w1 & ((uintptr_t)1u << (h1 & (HEAP_UI_BLOOM_WORD_BITS - 1u))))) return false;
+    uintptr_t h2 = heap_user_info_hash2(p) & mask;
+    uintptr_t w2 = __atomic_load_n(&t->words[h2 / HEAP_UI_BLOOM_WORD_BITS], __ATOMIC_ACQUIRE);
+    return (w2 & ((uintptr_t)1u << (h2 & (HEAP_UI_BLOOM_WORD_BITS - 1u)))) != 0;
 }
 static inline void *lfh_alloc_raw(xheap *h, size_t n, bool zero) { return h->is_process ? lfh_alloc_process(h, n, zero) : lfh_alloc_private(h, n, zero); }
 
@@ -3789,6 +3944,13 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
         }
     }
     if (!h) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    xh_bins *lbin = (xh_bins *)calloc(1, sizeof(xh_bins));
+    if (!lbin) {
+        if (!ext_base) tt_virtual_free(h, 0, MEM_RELEASE);
+        if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    h->lbin = lbin;
     /* (fresh memory: every field is zero) */
     pthread_mutex_init(&h->lock, NULL);
     pthread_mutex_init(&h->inner, NULL);
@@ -3809,6 +3971,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
         lfh_state *lfh = lfh_state_create();
         if (!lfh) {
             pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
+            free(lbin);
             tt_virtual_free(h, 0, MEM_RELEASE);
             return NULL;
         }
@@ -3998,13 +4161,21 @@ static WINAPI bool xheap_destroy(HANDLE hh)
         tt_vm_unhide_range(h->lfh, lfh_sz);
         munmap(h->lfh, lfh_sz);
     }
+    const unsigned hgen = h->gen;
+    free(h->lbin);
     free(h->segs);
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
     if (!h->external_base) tt_virtual_free(h, 0, MEM_RELEASE);   /* caller owns external_base */
     lfh_reserve_drop(lfh_reserve_max());   /* its part */
     for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     for (lfh_tc_ref &r : lfh_tc_priv)   /* (other threads' caches of it are dropped when they are looked at) */
-        if (r.tc && r.tc->heap == h) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; lfh_tc_turn = 0; }
+        if (r.gen == hgen && r.tc) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; }
+    if (int pos = lfh_ovf_find(hgen); pos >= 0) {
+        lfh_tcache *tc = lfh_tc_ovf[pos].tc;
+        lfh_ovf_erase_at((unsigned)pos);
+        lfh_tc_clear(tc);
+        free(tc);
+    }
     if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; t->seq++; }
     return true;
 }
@@ -4875,7 +5046,7 @@ static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f)
     xtb_drain(x);
     xh_consolidate(x);
     for (int b = xh_next_bin(x, 0); b >= 0; b = xh_next_bin(x, (unsigned)b + 1)) {
-        for (xchunk *c = x->bins[b], *next = NULL; c; c = next) {
+        for (xchunk *c = x->lbin->bins[b], *next = NULL; c; c = next) {
             size_t cm = 0, csz = 0;
             if (!xh_peek_csize(c, &cm, &csz) || !xh_peek_ptr(&xh_nextf(c), &next)) break;
             if (csz > best) best = csz;
@@ -5556,28 +5727,84 @@ static pthread_mutex_t g_heap_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HANDLE, ULONG> g_heap_compat;
 static std::unordered_map<const void *, heap_user_info_> g_heap_user_info;
 
-static void heap_user_info_bloom_add_locked(const void *p)
+static inline void heap_ui_bloom_inc_bit(heap_ui_bloom_tab *t, uint32_t *counts, uintptr_t h)
 {
-    unsigned h = heap_user_info_hash(p);
-    unsigned wi = h / HEAP_UI_BLOOM_WORD_BITS;
-    uintptr_t bit = (uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u));
-    uintptr_t cur = __atomic_load_n(&g_heap_user_info_bloom[wi], __ATOMIC_RELAXED);
-    if (!(cur & bit)) __atomic_store_n(&g_heap_user_info_bloom[wi], cur | bit, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_heap_user_info_count, g_heap_user_info.size(), __ATOMIC_RELEASE);
-}
-
-static void heap_user_info_bloom_rebuild_locked()
-{
-    uintptr_t nb[HEAP_UI_BLOOM_WORDS] = {};
-    for (const auto &kv : g_heap_user_info) {
-        unsigned h = heap_user_info_hash(kv.first);
-        nb[h / HEAP_UI_BLOOM_WORD_BITS] |= (uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+    if (++counts[h] == 1u) {
+        size_t wi = (size_t)(h / HEAP_UI_BLOOM_WORD_BITS);
+        uintptr_t bit = (uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+        uintptr_t cur = __atomic_load_n(&t->words[wi], __ATOMIC_RELAXED);
+        __atomic_store_n(&t->words[wi], cur | bit, __ATOMIC_RELEASE);
     }
+}
+static inline void heap_ui_bloom_dec_bit(heap_ui_bloom_tab *t, uint32_t *counts, uintptr_t h)
+{
+    if (counts[h] && --counts[h] == 0u) {
+        size_t wi = (size_t)(h / HEAP_UI_BLOOM_WORD_BITS);
+        uintptr_t bit = (uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+        uintptr_t cur = __atomic_load_n(&t->words[wi], __ATOMIC_RELAXED);
+        __atomic_store_n(&t->words[wi], cur & ~bit, __ATOMIC_RELEASE);
+    }
+}
+static bool heap_user_info_bloom_grow_locked(size_t target_entries)
+{
+    size_t nbits = g_heap_ui_bloom_bits ? g_heap_ui_bloom_bits : HEAP_UI_BLOOM_INIT_BITS;
+    while (target_entries * 16u > nbits && nbits <= (SIZE_MAX >> 2)) nbits <<= 1;
+    size_t nwords = nbits / HEAP_UI_BLOOM_WORD_BITS;
+    size_t wbytes = 0, tbytes = 0, cbytes = 0;
+    if (!tt::checked_mul(nwords, sizeof(uintptr_t), &wbytes) ||
+        !tt::checked_add(sizeof(heap_ui_bloom_tab), wbytes, &tbytes) ||
+        !tt::checked_mul(nbits, sizeof(uint32_t), &cbytes))
+        return false;
+    heap_ui_bloom_tab *nt = (heap_ui_bloom_tab *)calloc(1, tbytes);
+    if (!nt) return false;
+    uint32_t *nc = (uint32_t *)calloc(1, cbytes);
+    if (!nc) { free(nt); return false; }
+    uintptr_t mask = (uintptr_t)(nbits - 1u);
+    nt->mask = mask;
+    for (const auto &kv : g_heap_user_info) {
+        uintptr_t h1 = heap_user_info_hash1(kv.first) & mask;
+        uintptr_t h2 = heap_user_info_hash2(kv.first) & mask;
+        nc[h1]++;
+        nt->words[h1 / HEAP_UI_BLOOM_WORD_BITS] |= (uintptr_t)1u << (h1 & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+        nc[h2]++;
+        nt->words[h2 / HEAP_UI_BLOOM_WORD_BITS] |= (uintptr_t)1u << (h2 & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+    }
+    nt->prev = g_heap_ui_bloom_tab;
+    free(g_heap_ui_bloom_counts);
+    g_heap_ui_bloom_counts = nc;
+    g_heap_ui_bloom_bits = nbits;
+    __atomic_store_n(&g_heap_ui_bloom_tab, nt, __ATOMIC_RELEASE);
+    return true;
+}
+/* Must be called ONLY when p was newly inserted into g_heap_user_info (maintains exact counting-bloom counts).
+ * Returns true if the bloom was rebuilt from g_heap_user_info (so already-erased keys are already absent). */
+static bool heap_user_info_bloom_add_locked(const void *p)
+{
+    size_t sz = g_heap_user_info.size();
+    if (!g_heap_ui_bloom_tab || sz * 16u > g_heap_ui_bloom_bits) {
+        if (heap_user_info_bloom_grow_locked(sz)) {
+            __atomic_store_n(&g_heap_user_info_count, sz, __ATOMIC_RELEASE);
+            return true;
+        }
+        /* OOM growing bloom: if an existing tab exists, update it; if none exists, readers conservatively check map. */
+    }
+    if (heap_ui_bloom_tab *t = g_heap_ui_bloom_tab) {
+        uintptr_t mask = t->mask;
+        heap_ui_bloom_inc_bit(t, g_heap_ui_bloom_counts, heap_user_info_hash1(p) & mask);
+        heap_ui_bloom_inc_bit(t, g_heap_ui_bloom_counts, heap_user_info_hash2(p) & mask);
+    }
+    __atomic_store_n(&g_heap_user_info_count, sz, __ATOMIC_RELEASE);
+    return false;
+}
+/* O(1) counting-bloom delete (zero rebuild). Caller already erased p from g_heap_user_info. */
+static void heap_user_info_bloom_del_locked(const void *p)
+{
     size_t sz = g_heap_user_info.size();
     if (!sz) __atomic_store_n(&g_heap_user_info_count, (size_t)0, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < HEAP_UI_BLOOM_WORDS; i++) {
-        if (__atomic_load_n(&g_heap_user_info_bloom[i], __ATOMIC_RELAXED) != nb[i])
-            __atomic_store_n(&g_heap_user_info_bloom[i], nb[i], __ATOMIC_RELEASE);
+    if (heap_ui_bloom_tab *t = g_heap_ui_bloom_tab) {
+        uintptr_t mask = t->mask;
+        heap_ui_bloom_dec_bit(t, g_heap_ui_bloom_counts, heap_user_info_hash1(p) & mask);
+        heap_ui_bloom_dec_bit(t, g_heap_ui_bloom_counts, heap_user_info_hash2(p) & mask);
     }
     if (sz) __atomic_store_n(&g_heap_user_info_count, sz, __ATOMIC_RELEASE);
 }
@@ -5608,8 +5835,12 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE 
     if (!has_user_flags) return p;
     bool inserted = false;
     pthread_mutex_lock(&g_heap_meta_lock);
-    if (g_heap_user_info.count(p) || tt::try_hash_insert_probe(g_heap_user_info)) {
-        g_heap_user_info[p] = heap_user_info_{ h, NULL, flags & 0xE00u, add_ui, n + tail_sz };
+    auto ui_it = g_heap_user_info.find(p);
+    if (ui_it != g_heap_user_info.end()) {
+        ui_it->second = heap_user_info_{ h, NULL, flags & 0xE00u, add_ui, n + tail_sz };
+        inserted = true;
+    } else if (tt::try_hash_insert_probe(g_heap_user_info)) {
+        g_heap_user_info.emplace(p, heap_user_info_{ h, NULL, flags & 0xE00u, add_ui, n + tail_sz });
         heap_user_info_bloom_add_locked(p);
         inserted = true;
     }
@@ -5625,7 +5856,7 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE 
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p)
 {
     pthread_mutex_lock(&g_heap_meta_lock);
-    if (g_heap_user_info.erase(p)) heap_user_info_bloom_rebuild_locked();
+    if (g_heap_user_info.erase(p)) heap_user_info_bloom_del_locked(p);
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
@@ -5694,14 +5925,16 @@ static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const voi
                 dst_it->second.has_inline = false;
                 dst_it->second.inline_off = 0;
                 g_heap_user_info.erase(it);
+                heap_user_info_bloom_del_locked(old_p);
             } else {
                 auto nh = g_heap_user_info.extract(it);
                 nh.key() = new_p;
                 nh.mapped().has_inline = false;
                 nh.mapped().inline_off = 0;
                 g_heap_user_info.insert(std::move(nh));
+                if (!heap_user_info_bloom_add_locked(new_p))
+                    heap_user_info_bloom_del_locked(old_p);
             }
-            heap_user_info_bloom_rebuild_locked();
         }
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
@@ -5713,10 +5946,12 @@ static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::
     g_heap_compat.erase(h);
     if (!g_heap_user_info.empty()) {
         for (auto it = g_heap_user_info.begin(); it != g_heap_user_info.end(); ) {
-            if (it->second.heap == h) it = g_heap_user_info.erase(it);
-            else ++it;
+            if (it->second.heap == h) {
+                const void *key = it->first;
+                it = g_heap_user_info.erase(it);
+                heap_user_info_bloom_del_locked(key);
+            } else ++it;
         }
-        heap_user_info_bloom_rebuild_locked();
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
     extern void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free);
@@ -5986,8 +6221,8 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
         } else {
             if (!tt::try_hash_insert_probe(g_heap_user_info)) return FALSE;
             g_heap_user_info.emplace(ptr, heap_user_info_{ h, user_val, mh ? 0x200u : 0u, false, 0 });
+            heap_user_info_bloom_add_locked(ptr);
         }
-        heap_user_info_bloom_add_locked(ptr);
     }
     if (has_inline) {
         NTSTATUS pst = 0;
@@ -6005,14 +6240,16 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
     {
         tt::ScopedLock lk(g_heap_meta_lock);
         auto it = g_heap_user_info.find(ptr);
+        bool inserted = false;
         if (it == g_heap_user_info.end()) {
             if (!tt::try_hash_insert_probe(g_heap_user_info)) return FALSE;
             it = g_heap_user_info.emplace(ptr, heap_user_info_{ h, mh, mh ? 0x200u : 0u, false, 0 }).first;
+            inserted = true;
         }
         heap_user_info_ &ent = it->second;
         ent.heap = h;
         ent.flags = (ent.flags & ~clear_flags) | set_flags;
-        heap_user_info_bloom_add_locked(ptr);
+        if (inserted) heap_user_info_bloom_add_locked(ptr);
     }
     return TRUE;
 }

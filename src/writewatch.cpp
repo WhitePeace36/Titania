@@ -23,7 +23,6 @@
 #include <unistd.h>
 
 #define TT_NOSP __attribute__((no_stack_protector))
-extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
 
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -37,7 +36,7 @@ static_assert(alignof(ww_stripe) >= 64 && (sizeof(ww_stripe) % 64) == 0);
 ww_stripe ww_op_stripes[64];
 uint64_t ww_next_gen = 0;
 tt::page_writes kernel;
-struct watch { uintptr_t base; size_t size; uint64_t *latched; size_t latched_bytes; uint64_t gen; };
+struct watch { uintptr_t base; size_t size; uint64_t *latched; size_t latched_bytes; size_t latched_count; uint64_t gen; };
 /* pages, not the heap: tt_write_watch_add runs under kernel32_vm.cpp's mem_lock, which no malloc may happen under
  * (its fault handlers take it; a guarded heap page or glibc's arena lock would end the process or deadlock) */
 watch *watches; size_t capwatches;
@@ -158,20 +157,64 @@ bool ensure_latched_locked(watch *w)
 void latched_set(watch *w, uintptr_t p)
 {
     size_t idx = (p - w->base) >> 12;
-    w->latched[idx >> 6] |= (uint64_t)1 << (idx & 63);
+    uint64_t mask = (uint64_t)1 << (idx & 63);
+    if (!(w->latched[idx >> 6] & mask)) {
+        w->latched[idx >> 6] |= mask;
+        w->latched_count++;
+    }
+}
+void latched_clear_bit(watch *w, uintptr_t p)
+{
+    if (!w->latched_count) return;
+    size_t idx = (p - w->base) >> 12;
+    uint64_t mask = (uint64_t)1 << (idx & 63);
+    if (w->latched[idx >> 6] & mask) {
+        w->latched[idx >> 6] &= ~mask;
+        w->latched_count--;
+    }
 }
 void latched_clear_range(watch *w, uintptr_t lo, uintptr_t hi)
 {
-    if (!w->latched) return;
+    if (!w->latched || !w->latched_count || hi <= lo) return;
     size_t i0 = (lo - w->base) >> 12, i1 = (hi - w->base) >> 12;
-    for (size_t i = i0; i < i1; i++)
-        w->latched[i >> 6] &= ~((uint64_t)1 << (i & 63));
-}
-bool latched_test(const watch *w, uintptr_t p)
-{
-    if (!w->latched) return false;
-    size_t idx = (p - w->base) >> 12;
-    return (w->latched[idx >> 6] & ((uint64_t)1 << (idx & 63))) != 0;
+    if (i0 >= i1) return;
+    if (lo == w->base && hi == w->base + w->size) {
+        memset(w->latched, 0, ((i1 + 63) >> 6) * sizeof(uint64_t));
+        w->latched_count = 0;
+        return;
+    }
+    size_t w0 = i0 >> 6, w1 = (i1 - 1) >> 6;
+    uint64_t m0 = ~(uint64_t)0 << (i0 & 63);
+    uint64_t m1 = (i1 & 63) ? (((uint64_t)1 << (i1 & 63)) - 1) : ~(uint64_t)0;
+    if (w0 == w1) {
+        uint64_t mask = m0 & m1;
+        uint64_t old = w->latched[w0];
+        uint64_t cleared = old & mask;
+        if (cleared) {
+            w->latched[w0] = old & ~mask;
+            w->latched_count -= (size_t)__builtin_popcountll(cleared);
+        }
+        return;
+    }
+    uint64_t old0 = w->latched[w0], c0 = old0 & m0;
+    if (c0) {
+        w->latched[w0] = old0 & ~m0;
+        w->latched_count -= (size_t)__builtin_popcountll(c0);
+        if (!w->latched_count) return;
+    }
+    for (size_t wi = w0 + 1; wi < w1; wi++) {
+        uint64_t old = w->latched[wi];
+        if (old) {
+            w->latched[wi] = 0;
+            w->latched_count -= (size_t)__builtin_popcountll(old);
+            if (!w->latched_count) return;
+        }
+    }
+    uint64_t old1 = w->latched[w1], c1 = old1 & m1;
+    if (c1) {
+        w->latched[w1] = old1 & ~m1;
+        w->latched_count -= (size_t)__builtin_popcountll(c1);
+    }
 }
 } // namespace
 
@@ -208,7 +251,7 @@ bool tt_write_watch_add(void *base, size_t size)
     size_t pos = lower_bound_base_locked((uintptr_t)base);
     if (pos < tt_write_watch_count)
         memmove(&watches[pos + 1], &watches[pos], (tt_write_watch_count - pos) * sizeof(watch));
-    watches[pos] = { (uintptr_t)base, size, nullptr, 0, ww_alloc_gen_locked() };
+    watches[pos] = { (uintptr_t)base, size, nullptr, 0, 0, ww_alloc_gen_locked() };
     ww_publish_locked(tt_write_watch_count + 1);
     return true;
 }
@@ -250,11 +293,20 @@ void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t 
     if (re <= wb || rb >= we) return;
     bool have_lo = rb > wb, have_hi = re < we;
     auto fill_sub = [&](watch &dst, uintptr_t sb, uintptr_t se) {
-        dst = { sb, se - sb, nullptr, 0, ww_alloc_gen_locked() };
-        if (orig.latched) {
-            for (uintptr_t p = sb; p < se; p += 0x1000) {
-                if (latched_test(&orig, p)) {
-                    if (!ensure_latched_locked(&dst)) break;
+        dst = { sb, se - sb, nullptr, 0, 0, ww_alloc_gen_locked() };
+        if (orig.latched && orig.latched_count && sb < se) {
+            size_t i0 = (sb - orig.base) >> 12, i1 = (se - orig.base) >> 12;
+            size_t w0 = i0 >> 6, w1 = (i1 - 1) >> 6;
+            for (size_t wi = w0; wi <= w1; wi++) {
+                uint64_t word = orig.latched[wi];
+                if (!word) continue;
+                if (wi == w0) word &= ~(uint64_t)0 << (i0 & 63);
+                if (wi == w1 && (i1 & 63)) word &= ((uint64_t)1 << (i1 & 63)) - 1;
+                while (word) {
+                    unsigned bit = (unsigned)__builtin_ctzll(word);
+                    word &= word - 1;
+                    uintptr_t p = orig.base + (((wi << 6) + bit) << 12);
+                    if (!ensure_latched_locked(&dst)) return;
                     latched_set(&dst, p);
                 }
             }
@@ -590,14 +642,30 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_get_write_watch_body(ULONG f
         uintptr_t lat_cur = a;
         auto emit_page = [&](watch *w, uintptr_t p) {
             staged[got++] = (void *)p;
-            if (reset && w->latched) latched_clear_range(w, p, p + 0x1000);
+            if (reset && w->latched_count) latched_clear_bit(w, p);
         };
         auto flush_latched_before = [&](watch *w, uintptr_t limit) {
-            if (!w->latched) return;
-            while (lat_cur < limit && got < max_out) {
-                if (latched_test(w, lat_cur)) emit_page(w, lat_cur);
-                lat_cur += 0x1000;
+            if (!w->latched || !w->latched_count || lat_cur >= limit || got >= max_out) {
+                if (lat_cur < limit && got < max_out) lat_cur = limit;
+                return;
             }
+            size_t i0 = (lat_cur - w->base) >> 12;
+            size_t i1 = (limit - w->base) >> 12;
+            size_t w0 = i0 >> 6, w1 = (i1 - 1) >> 6;
+            for (size_t wi = w0; wi <= w1 && got < max_out && w->latched_count; wi++) {
+                uint64_t word = w->latched[wi];
+                if (!word) continue;
+                if (wi == w0) word &= ~(uint64_t)0 << (i0 & 63);
+                if (wi == w1 && (i1 & 63)) word &= ((uint64_t)1 << (i1 & 63)) - 1;
+                while (word && got < max_out) {
+                    unsigned bit = (unsigned)__builtin_ctzll(word);
+                    word &= word - 1;
+                    uintptr_t p = w->base + (((wi << 6) + bit) << 12);
+                    emit_page(w, p);
+                    lat_cur = p + 0x1000;
+                }
+            }
+            if (got < max_out && lat_cur < limit) lat_cur = limit;
         };
         uintptr_t at = a;
         while (got < max_out && at < e) {
@@ -727,14 +795,14 @@ static WINAPI TT_NOSP UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size
 {
     NTSTATUS st = tt_NtGetWriteWatch((HANDLE)(LONG_PTR)-1, flags, base, size, addrs, count, gran);
     if (!st) return 0;
-    tt_set_last_error(tt_ntstatus_to_dos_error_ms(st));
+    tt_set_last_nt_error(st);
     return ~0u;
 }
 static WINAPI TT_NOSP UINT tt_ResetWriteWatch(void *base, SIZE_T size)
 {
     NTSTATUS st = tt_NtResetWriteWatch((HANDLE)(LONG_PTR)-1, base, size);
     if (!st) return 0;
-    tt_set_last_error(tt_ntstatus_to_dos_error_ms(st));
+    tt_set_last_nt_error(st);
     return ~0u;
 }
 

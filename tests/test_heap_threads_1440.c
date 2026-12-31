@@ -315,11 +315,20 @@ static void test_many_heaps(void)
         HeapFree(h[0], 0, HeapAlloc(h[0], 0, 64)); HeapFree(h[1], 0, HeapAlloc(h[1], 0, 64)); HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
     }
     CHECK(looks() - looked <= 2000 / 25, "1000 pairs on a fifth heap between those of two others: %lld looks for heaps that are gone", looks() - looked);
+    /* 5+ private heaps: per-thread dynamic overflow keeps all active heaps lock-free with 0 evictions */
     before = evictions();
-    for (int i = 0; i < 500; i++) HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
-    CHECK(evictions() == before, "a cache given up within 500 pairs");
-    for (int i = 0; i < 100; i++) HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
-    CHECK(evictions() == before + 1, "after 600 pairs on a fifth heap %lld caches given up, not 1", evictions() - before);
+    for (int i = 0; i < 600; i++) HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
+    CHECK(evictions() == before, "5th private heap evicted a cache (%lld evictions)", evictions() - before);
+    LONGLONG locks5 = -(small_locks(h[0]) + small_locks(h[1]) + small_locks(h[2]) + small_locks(h[3]) + small_locks(h[9]));
+    for (int r = 0; r < 64; r++) {
+        HeapFree(h[0], 0, HeapAlloc(h[0], 0, 64));
+        HeapFree(h[1], 0, HeapAlloc(h[1], 0, 64));
+        HeapFree(h[2], 0, HeapAlloc(h[2], 0, 64));
+        HeapFree(h[3], 0, HeapAlloc(h[3], 0, 64));
+        HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
+    }
+    locks5 += small_locks(h[0]) + small_locks(h[1]) + small_locks(h[2]) + small_locks(h[3]) + small_locks(h[9]);
+    CHECK(locks5 == 0 && evictions() == before, "5 active private heaps took %lld locks, %lld evictions", locks5, evictions() - before);
     for (int i = 0; i < 100; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
 
     /* the places of heaps that another thread destroyed are free */

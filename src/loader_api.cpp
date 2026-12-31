@@ -1575,12 +1575,42 @@ static void *module_base_by_path(const char *name, bool current_only = false)
 {
     tt::KeepErrno keep_errno;
     if (name[0] && name[1] == ':') {   /* as Windows: the full names of the loaded modules; the files only when none is it */
+        char want[tt::module_name_max];
+        tt::module_lname_normalize(name, want, sizeof want);
+        size_t wl = strlen(want);
+        uint32_t h = tt::module_lname_hash(want, wl);
         tt::ModListRead rd;
         void *b = NULL;
-        TT_FOR_EACH_MODULE(m) {
-            if (!m->win_path || module_dying(m) || !same_win_path(name, m->win_path)) continue;
-            if (!m->builtin) return m->base;
-            if (!b && !(tt_module_ldr_flags(m) & LDRP_REDIRECTED) && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0) b = m->base;
+        bool hashed = false;
+        for (int tries = 0; tries < 4; tries++) {
+            unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+            const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+            if (!t || !t->cap) break;
+            if (s & 1u) { __builtin_ia32_pause(); continue; }
+            unsigned mask = t->cap * 2u - 1u;
+            const tt::modname_slot *slots = tt::modtab_name_slots(t);
+            void *nat = NULL, *bi = NULL;
+            for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+                tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
+                if (!m) break;
+                if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) != h) continue;
+                if (!m->win_path || module_dying(m) || !same_win_path(name, m->win_path)) continue;
+                if (!m->builtin) { nat = m->base; break; }
+                if (!bi && !(tt_module_ldr_flags(m) & LDRP_REDIRECTED) && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0) bi = m->base;
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) {
+                b = nat ? nat : bi;
+                hashed = true;
+                break;
+            }
+        }
+        if (!hashed) {
+            TT_FOR_EACH_MODULE(m) {
+                if (!m->win_path || module_dying(m) || !same_win_path(name, m->win_path)) continue;
+                if (!m->builtin) return m->base;
+                if (!b && !(tt_module_ldr_flags(m) & LDRP_REDIRECTED) && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0) b = m->base;
+            }
         }
         if (b) return b;
     }
@@ -1612,35 +1642,57 @@ static void *module_base_by_path(const char *name, bool current_only = false)
         if (found && search_dll(bn, found.get(), 4096, true) && !tt_builtin_stub_file(found.get())) rp = realpath(found.get(), NULL);
     }
     void *b = NULL;
-    {
+    if (rp) {
+        if (tt_module *fm = module_by_file(rp)) b = fm->base;
+    }
+    if (!b) {
         tt::ModListRead rd;
-        char have[64];
         if (rp) {
-            void *dying = NULL;
-            TT_FOR_EACH_MODULE(m) {
-                if (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) {
-                    if (!module_dying(m)) { b = m->base; break; }
-                    if (!dying) dying = m->base;
-                }
+            if (const void *ib = ::tt_share_image_by_inode(rp)) {
+                tt_module *im = tt::find_module_by_addr_locked(ib);
+                if (im && !im->builtin && im->base == ib && !module_dying(im)) b = im->base;
             }
             if (!b) {
-                if (const void *ib = ::tt_share_image_by_inode(rp)) {
-                    TT_FOR_EACH_MODULE(m) {
-                        if (!m->builtin && m->base == ib && !module_dying(m)) { b = m->base; break; }
-                    }
+                TT_FOR_EACH_MODULE(m) {
+                    if (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) { b = m->base; break; }
                 }
             }
-            if (!b) b = dying;
         }
         if (!b && sys) {
-            TT_FOR_EACH_MODULE(m) {
-                if (!m->builtin || (tt_module_ldr_flags(m) & LDRP_REDIRECTED) ||
-                    __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
-                base_name_lower(m->name, have, sizeof have, true);
-                if (!strcmp(have, lname)) { b = m->base; break; }
+            size_t wl = strlen(lname);
+            uint32_t h = tt::module_lname_hash(lname, wl);
+            bool hashed = false;
+            for (int tries = 0; tries < 4; tries++) {
+                unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+                const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+                if (!t || !t->cap) break;
+                if (s & 1u) { __builtin_ia32_pause(); continue; }
+                unsigned mask = t->cap * 2u - 1u;
+                const tt::modname_slot *slots = tt::modtab_name_slots(t);
+                void *hit = NULL;
+                for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+                    tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
+                    if (!m) break;
+                    if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) != h) continue;
+                    if (!m->builtin || (tt_module_ldr_flags(m) & LDRP_REDIRECTED) ||
+                        __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+                    if (tt::module_lname_eq(tt::module_full_name(m), lname, wl)) { hit = m->base; break; }
+                }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) { b = hit; hashed = true; break; }
+            }
+            if (!hashed) {
+                char have[64];
+                TT_FOR_EACH_MODULE(m) {
+                    if (!m->builtin || (tt_module_ldr_flags(m) & LDRP_REDIRECTED) ||
+                        __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+                    base_name_lower(m->name, have, sizeof have, true);
+                    if (!strcmp(have, lname)) { b = m->base; break; }
+                }
             }
         }
         if (!b && !sys && !strcmp(lname, "comctl32") && strcasestr(name, "winsxs") != nullptr) {
+            char have[64];
             TT_FOR_EACH_MODULE(m) {
                 if (!m->builtin || !(tt_module_ldr_flags(m) & LDRP_REDIRECTED) ||
                     __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0 || module_dying(m)) continue;
@@ -2143,11 +2195,49 @@ static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModule
  * trampolines), never recomputed. Builtin modules are never unloaded, so a thread may keep the
  * last one it looked at. The hot path makes no SysV call (no xmm6-15 spills: docs/arch/process.md). */
 #define GPA_NOTFOUND ((void *)(uintptr_t)1)
-enum { GPA_ORDS = 4096, GPA_NAMES = 2048 };
+enum { GPA_ORDS = 4096, GPA_INIT_NAMES = 256, GPA_TLS_SLOTS = 8 };
 struct gpa_name { uint32_t h; void *fn; char name[1]; };
-struct builtin_exports { void *ords[GPA_ORDS]; gpa_name *names[GPA_NAMES]; int nnames; };
-static __thread tt_module *gpa_last;
+struct gpa_name_tab { uint32_t mask; gpa_name_tab *prev; gpa_name *slots[]; };
+struct builtin_exports { void *ords[GPA_ORDS]; gpa_name_tab *tab; uint32_t nnames; };
+static __thread tt_module *gpa_tls_mods[GPA_TLS_SLOTS];
 static pthread_mutex_t gpa_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline __attribute__((always_inline)) tt_module *gpa_tls_find(HMODULE h)
+{
+    tt_module *m = gpa_tls_mods[0];
+    if (__builtin_expect(m && (HMODULE)m->base == h, 1))
+        return (!(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) ? m : nullptr;
+    for (unsigned i = 1; i < GPA_TLS_SLOTS; i++) {
+        m = gpa_tls_mods[i];
+        if (!m) return nullptr;
+        if ((HMODULE)m->base == h) {
+            if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) return nullptr;
+            for (unsigned j = i; j > 0; j--) gpa_tls_mods[j] = gpa_tls_mods[j - 1];
+            gpa_tls_mods[0] = m;
+            return m;
+        }
+    }
+    return nullptr;
+}
+static inline void gpa_tls_remember(tt_module *m)
+{
+    if (gpa_tls_mods[0] == m) return;
+    unsigned pos = GPA_TLS_SLOTS - 1;
+    for (unsigned i = 1; i < GPA_TLS_SLOTS; i++) {
+        if (gpa_tls_mods[i] == m || !gpa_tls_mods[i]) { pos = i; break; }
+    }
+    for (unsigned j = pos; j > 0; j--) gpa_tls_mods[j] = gpa_tls_mods[j - 1];
+    gpa_tls_mods[0] = m;
+}
+static gpa_name_tab *gpa_tab_alloc(uint32_t cap)
+{
+    size_t sbytes = 0, total = 0;
+    if (!tt::checked_mul((size_t)cap, sizeof(gpa_name *), &sbytes) ||
+        !tt::checked_add(sizeof(gpa_name_tab), sbytes, &total))
+        return nullptr;
+    gpa_name_tab *t = (gpa_name_tab *)calloc(1, total);
+    if (t) t->mask = cap - 1u;
+    return t;
+}
 static inline uint32_t gpa_hash(const char *s)
 {
     uint32_t h = 2166136261u;
@@ -2475,28 +2565,75 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     if (native_done) {
         /* resolved lock-free above */
     } else if (perm) {
-        p = by_name ? tt_get_proc_address(perm, safe_name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
         if (perm->builtin && (HMODULE)perm->base == h) {
-            gpa_last = perm;
+            gpa_tls_remember(perm);
+            if (builtin_exports *x = (builtin_exports *)__atomic_load_n(&perm->exports, __ATOMIC_ACQUIRE)) {
+                void *cached = NULL;
+                if (!by_name) {
+                    if ((uintptr_t)name < GPA_ORDS) cached = __atomic_load_n(&x->ords[(uintptr_t)name], __ATOMIC_ACQUIRE);
+                } else if (gpa_name_tab *tab = __atomic_load_n(&x->tab, __ATOMIC_ACQUIRE)) {
+                    uint32_t hh = gpa_hash(safe_name), mask = tab->mask;
+                    for (uint32_t i = hh;; i++) {
+                        gpa_name *e = __atomic_load_n(&tab->slots[i & mask], __ATOMIC_ACQUIRE);
+                        if (!e) break;
+                        if (e->h == hh && !strcmp(e->name, safe_name)) { cached = e->fn; break; }
+                    }
+                }
+                if (cached) {
+                    p = (cached == GPA_NOTFOUND) ? NULL : cached;
+                    goto perm_resolved;
+                }
+            }
+        }
+        p = by_name ? tt_get_proc_address(perm, safe_name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
+        if (perm->builtin && (HMODULE)perm->base == h && (p || !tt_fwd_loop_err)) {
             pthread_mutex_lock(&gpa_lock);
             builtin_exports *x = (builtin_exports *)perm->exports;
             if (!x && (x = (builtin_exports *)calloc(1, sizeof *x))) __atomic_store_n(&perm->exports, (void *)x, __ATOMIC_RELEASE);
             if (!x) { /* out of memory: return p uncached */ }
             else if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
-            else if (x->nnames < GPA_NAMES * 3 / 4) {
-                uint32_t hh = gpa_hash(safe_name);
-                unsigned i = hh;
-                while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, safe_name)) break; i++; }
-                size_t l = strlen(safe_name);
-                gpa_name *e;   /* out of memory: return p unmemoized */
-                if (!x->names[i & (GPA_NAMES - 1)] && (e = (gpa_name *)malloc(sizeof *e + l))) {
-                    e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, safe_name, l + 1);
-                    __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
-                    x->nnames++;
+            else {
+                gpa_name_tab *tab = x->tab;
+                uint32_t cap = tab ? (tab->mask + 1u) : 0u;
+                if (!tab || (uint64_t)(x->nnames + 1u) * 4u > (uint64_t)cap * 3u) {
+                    uint32_t ncap = cap ? (cap <= 0x40000000u ? cap * 2u : 0u) : (uint32_t)GPA_INIT_NAMES;
+                    if (ncap) {
+                        if (gpa_name_tab *nt = gpa_tab_alloc(ncap)) {
+                            uint32_t nmask = nt->mask;
+                            if (tab) {
+                                for (uint32_t k = 0; k < cap; k++) {
+                                    gpa_name *oe = tab->slots[k];
+                                    if (!oe) continue;
+                                    uint32_t ni = oe->h;
+                                    while (nt->slots[ni & nmask]) ni++;
+                                    nt->slots[ni & nmask] = oe;
+                                }
+                                nt->prev = tab;
+                            }
+                            __atomic_store_n(&x->tab, nt, __ATOMIC_RELEASE);
+                            tab = nt;
+                        }
+                    }
+                }
+                if (tab && x->nnames < tab->mask) {
+                    uint32_t hh = gpa_hash(safe_name), mask = tab->mask;
+                    uint32_t i = hh;
+                    while (tab->slots[i & mask]) {
+                        if (tab->slots[i & mask]->h == hh && !strcmp(tab->slots[i & mask]->name, safe_name)) break;
+                        i++;
+                    }
+                    size_t l = strlen(safe_name);
+                    gpa_name *e;   /* out of memory: return p unmemoized */
+                    if (!tab->slots[i & mask] && (e = (gpa_name *)malloc(sizeof *e + l))) {
+                        e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, safe_name, l + 1);
+                        __atomic_store_n(&tab->slots[i & mask], e, __ATOMIC_RELEASE);
+                        x->nnames++;
+                    }
                 }
             }
             pthread_mutex_unlock(&gpa_lock);
         }
+    perm_resolved:;
     } else {
         tt::LoaderUnwindLock l;
         tt_module *m = tt::find_module_by_addr_locked(h);
@@ -2769,19 +2906,20 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
 }
 extern "C" WINAPI __attribute__((no_stack_protector)) FARPROC tt_gpa_builtin_cache_hit(HMODULE h, LPCSTR name)
 {
-    tt_module *m = gpa_last;
-    if (__builtin_expect(m && (HMODULE)m->base == h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0), 1)) {
+    tt_module *m = gpa_tls_find(h);
+    if (__builtin_expect(m != nullptr, 1)) {
         builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
         if (__builtin_expect(x != NULL, 1)) {
             uintptr_t v = (uintptr_t)name;
             void *p = NULL;
             if (!(v >> 16)) {
                 if (v < GPA_ORDS) p = __atomic_load_n(&x->ords[v], __ATOMIC_ACQUIRE);
-            } else {
+            } else if (gpa_name_tab *tab = __atomic_load_n(&x->tab, __ATOMIC_ACQUIRE)) {
                 uint32_t hh = 0;
                 if (gpa_hash_peek(name, &hh)) {
-                    for (unsigned i = hh;; i++) {
-                        gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+                    uint32_t mask = tab->mask;
+                    for (uint32_t i = hh;; i++) {
+                        gpa_name *e = __atomic_load_n(&tab->slots[i & mask], __ATOMIC_ACQUIRE);
                         if (!e) break;
                         if (e->h == hh) {
                             bool eq = false;
@@ -2804,10 +2942,13 @@ static WINAPI __attribute__((noinline, cold)) void gpa_note_miss(const tt_module
         tt_diag_note_gpa_miss_slow(m->name, NULL, (uint16_t)v, (const void *)(v ^ (uintptr_t)m->base), tt_get_last_error(), caller);
         return;
     }
+    const gpa_name_tab *tab = __atomic_load_n(&x->tab, __ATOMIC_ACQUIRE);
+    if (!tab) return;
     uint32_t hh = 0;
     if (!gpa_hash_peek(name, &hh)) return;
-    for (unsigned i = hh;; i++) {
-        const gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+    uint32_t mask = tab->mask;
+    for (uint32_t i = hh;; i++) {
+        const gpa_name *e = __atomic_load_n(&tab->slots[i & mask], __ATOMIC_ACQUIRE);
         bool eq = false;
         if (!e || (e->h == hh && !gpa_streq_peek(e->name, name, &eq))) return;
         if (eq) { tt_diag_note_gpa_miss_slow(m->name, e->name, 0, e, tt_get_last_error(), caller); return; }
@@ -2816,21 +2957,22 @@ static WINAPI __attribute__((noinline, cold)) void gpa_note_miss(const tt_module
 /* tt_GetProcAddress; `caller` is NULL without logging, so that nothing is kept or tested for the lines */
 static inline __attribute__((always_inline)) FARPROC gpa_lookup(HMODULE h, LPCSTR name, const void *caller)
 {
-    tt_module *m = gpa_last;
-    if (m && (HMODULE)m->base == h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) {
+    tt_module *m = gpa_tls_find(h);
+    if (m) {
         builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
         if (x) {
             uintptr_t v = (uintptr_t)name;
             void *p = NULL;
             bool faulted = false;
             if (!(v >> 16)) { if (v < GPA_ORDS) p = __atomic_load_n(&x->ords[v], __ATOMIC_ACQUIRE); }
-            else {
+            else if (gpa_name_tab *tab = __atomic_load_n(&x->tab, __ATOMIC_ACQUIRE)) {
                 uint32_t hh = 0;
                 if (!gpa_hash_peek(name, &hh)) {
                     faulted = true;
                 } else {
-                    for (unsigned i = hh;; i++) {
-                        gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+                    uint32_t mask = tab->mask;
+                    for (uint32_t i = hh;; i++) {
+                        gpa_name *e = __atomic_load_n(&tab->slots[i & mask], __ATOMIC_ACQUIRE);
                         if (!e) break;
                         if (e->h == hh) {
                             bool eq = false;
@@ -3136,7 +3278,11 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_w_heap_
             from_peb = true;
         }
     }
-    WCHAR *path = NULL;
+    /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
+     * the caller's buffer is written outside it (a fault there raises an exception) */
+    WCHAR sbo[512];
+    WCHAR *heap_path = NULL;
+    const WCHAR *path = NULL;
     auto copy_win_path = [&](tt_module *m) {
         if (!m || (target && m->base != (uint8_t *)target) || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0))
             return;
@@ -3144,30 +3290,49 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_w_heap_
         if (m->ldr && tt_peek_copy(&fdn, &m->ldr->FullDllName, sizeof fdn)) {
             size_t chars = fdn.Length / sizeof(WCHAR);
             if (chars > 0 && fdn.Buffer) {
-                WCHAR *tmp = (WCHAR *)malloc((chars + 1) * sizeof(WCHAR));
-                if (tmp && tt_peek_copy(tmp, fdn.Buffer, chars * sizeof(WCHAR))) {
-                    tmp[chars] = 0;
-                    path = tmp;
-                    return;
+                if (chars < 512) {
+                    if (tt_peek_copy(sbo, fdn.Buffer, chars * sizeof(WCHAR))) {
+                        sbo[chars] = 0;
+                        path = sbo;
+                        return;
+                    }
+                } else {
+                    WCHAR *tmp = (WCHAR *)malloc((chars + 1) * sizeof(WCHAR));
+                    if (tmp && tt_peek_copy(tmp, fdn.Buffer, chars * sizeof(WCHAR))) {
+                        tmp[chars] = 0;
+                        heap_path = tmp;
+                        path = tmp;
+                        return;
+                    }
+                    free(tmp);
                 }
-                free(tmp);
             }
         }
         if (m->win_path) {
-            size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
-            if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
+            size_t chars = tt_wcslen(m->win_path);
+            if (chars < 512) {
+                memcpy(sbo, m->win_path, (chars + 1) * sizeof(WCHAR));
+                path = sbo;
+            } else {
+                WCHAR *tmp = (WCHAR *)malloc((chars + 1) * sizeof(WCHAR));
+                if (tmp) {
+                    memcpy(tmp, m->win_path, (chars + 1) * sizeof(WCHAR));
+                    heap_path = tmp;
+                    path = tmp;
+                }
+            }
         }
     };
     if (target) tt::with_module_by_addr(target, copy_win_path);
     else if (!from_peb) copy_win_path(tt_main_module);
     if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
-    if (!size) { free(path); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!size) { free(heap_path); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
     else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
     else { memcpy(buf, path, (n + 1) * 2); tt_set_last_error(0); }
-    free(path);
+    free(heap_path);
     return r;
 }
 static WINAPI TT_NOSP __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
@@ -3380,25 +3545,40 @@ static WINAPI __attribute__((noinline)) DWORD get_module_file_name_a_ms(HMODULE 
     }
     if (!n) return 0;
     if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    char *s = tt_w2acp(w, -1);
-    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    size_t l = strlen(s);
-    if (!buf) { free(s); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    char abuf[1024];
+    char *s_heap = NULL;
+    const char *s = NULL;
+    size_t l = 0;
+    if (n < sizeof abuf) {
+        bool ascii = true;
+        for (DWORD i = 0; i < n; i++) {
+            if (w[i] >= 0x80u) { ascii = false; break; }
+            abuf[i] = (char)w[i];
+        }
+        if (ascii) { abuf[n] = '\0'; s = abuf; l = n; }
+    }
+    if (!s) {
+        s_heap = tt_w2acp(w, -1);
+        if (!s_heap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        s = s_heap;
+        l = strlen(s);
+    }
+    if (!buf) { free(s_heap); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t write_len = l >= size ? (size_t)size : l + 1;
-    if (!tt_mem_writable(buf, write_len)) { free(s); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (!tt_mem_writable(buf, write_len)) { free(s_heap); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     if (l >= size) {
         char z = 0;
         if ((size > 1 && !tt_probe_poke_copy(buf, s, size - 1)) || !tt_probe_poke_copy(buf + size - 1, &z, 1)) {
-            free(s);
+            free(s_heap);
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return 0;
         }
-        free(s);
+        free(s_heap);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return size;
     }
-    if (!tt_probe_poke_copy(buf, s, l + 1)) { free(s); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
-    free(s);
+    if (!tt_probe_poke_copy(buf, s, l + 1)) { free(s_heap); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    free(s_heap);
     tt_set_last_error(0);
     return (DWORD)l;
 }

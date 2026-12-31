@@ -27253,3 +27253,9 @@ src/d3dkmt.cpp                         ^test_ph1_gfx_p1_1440\b
 src/gdiplus_draw.cpp                   ^test_ph1_gfx_p1_1440\b
 src/gdiplus_draw.h                     ^test_ph1_gfx_p1_1440\b
 tests/test_ph1_gfx_p1_1440.c           ^test_ph1_gfx_p1_1440\b
+src/seh.cpp                            ^test_ph1_vml_heap_ldr_1440\b
+src/loader.cpp                         ^test_ph1_vml_heap_ldr_1440\b
+src/loader_api.cpp                     ^test_ph1_vml_heap_ldr_1440\b
+src/kernel32_heap.cpp                  ^test_ph1_vml_heap_ldr_1440\b
+src/writewatch.cpp                     ^test_ph1_vml_heap_ldr_1440\b
+tests/test_ph1_vml_heap_ldr_1440.c     ^test_ph1_vml_heap_ldr_1440\b

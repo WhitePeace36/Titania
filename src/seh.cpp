@@ -161,8 +161,10 @@ static uint64_t dyn_seq;
 static std::unordered_map<RUNTIME_FUNCTION *, std::vector<dyn_table *>> dyn_by_table;
 static std::unordered_set<dyn_table *> dyn_growables;
 alignas(64) static dyn_snap *dyn_cur;         /* atomic RCU snapshot on its own cache line */
-static dyn_retire *dyn_retired;               /* deferred frees (dyn_lock) while any reader stripe > 0 */
-struct alignas(64) dyn_reader_stripe { unsigned n; };
+alignas(64) static uint32_t dyn_rcu_epoch;    /* 2-epoch quiescence (prevents reader starvation) */
+static dyn_retire *dyn_retired_cur;
+static dyn_retire *dyn_retired_prev;
+struct alignas(64) dyn_reader_stripe { unsigned n[2]; };
 static dyn_reader_stripe dyn_reader_stripes[64];
 static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -173,23 +175,62 @@ static inline unsigned dyn_stripe_idx(void)
     id *= 0x45d9f3bu;
     return (unsigned)((id ^ (id >> 16)) & 63u);
 }
+struct DynReadGuard {
+    unsigned stripe;
+    uint32_t bit;
+    DynReadGuard() : stripe(dyn_stripe_idx()), bit(__atomic_load_n(&dyn_rcu_epoch, __ATOMIC_RELAXED) & 1u) {
+        __atomic_fetch_add(&dyn_reader_stripes[stripe].n[bit], 1u, __ATOMIC_SEQ_CST);
+    }
+    ~DynReadGuard() {
+        __atomic_fetch_sub(&dyn_reader_stripes[stripe].n[bit], 1u, __ATOMIC_RELEASE);
+    }
+};
 static inline bool dyn_entry_less(const dyn_entry &a, const dyn_entry &b)
 {
     return a.start != b.start ? a.start < b.start : a.d->seq < b.d->seq;
 }
-static void dyn_reclaim_locked(void)
+static bool dyn_epoch_drained_locked(uint32_t bit)
 {
-    if (!dyn_retired) return;
     for (size_t i = 0; i < 64; i++)
-        if (__atomic_load_n(&dyn_reader_stripes[i].n, __ATOMIC_SEQ_CST) != 0) return;
-    dyn_retire *r = dyn_retired;
-    dyn_retired = NULL;
+        if (__atomic_load_n(&dyn_reader_stripes[i].n[bit], __ATOMIC_SEQ_CST) != 0) return false;
+    return true;
+}
+static dyn_retire *dyn_retire_concat(dyn_retire *a, dyn_retire *b)
+{
+    if (!a) return b;
+    if (!b) return a;
+    dyn_retire *tail = a;
+    while (tail->retire_next) tail = tail->retire_next;
+    tail->retire_next = b;
+    return a;
+}
+static dyn_retire *dyn_reclaim_detach_locked(void)
+{
+    if (!dyn_retired_prev && !dyn_retired_cur) return NULL;
+    uint32_t cur_ep = __atomic_load_n(&dyn_rcu_epoch, __ATOMIC_RELAXED);
+    uint32_t prev_bit = (cur_ep ^ 1u) & 1u;
+    if (!dyn_epoch_drained_locked(prev_bit)) return NULL;
+    dyn_retire *out = dyn_retired_prev;
+    dyn_retired_prev = NULL;
+    if (dyn_retired_cur) {
+        dyn_retired_prev = dyn_retired_cur;
+        dyn_retired_cur = NULL;
+        __atomic_store_n(&dyn_rcu_epoch, cur_ep + 1u, __ATOMIC_SEQ_CST);
+        if (dyn_epoch_drained_locked(cur_ep & 1u)) {
+            out = dyn_retire_concat(out, dyn_retired_prev);
+            dyn_retired_prev = NULL;
+        }
+    }
+    return out;
+}
+static void dyn_free_retired(dyn_retire *r)
+{
     while (r) { dyn_retire *next = r->retire_next; free(r); r = next; }
 }
 static inline void dyn_retire_push_locked(dyn_retire *r)
 {
-    r->retire_next = dyn_retired;
-    dyn_retired = r;
+    r->retire_next = dyn_retired_cur;
+    dyn_retired_cur = r;
 }
 static dyn_run *dyn_make_run(const dyn_entry *src, size_t n)
 {
@@ -216,7 +257,7 @@ static void dyn_fill_snap_locked(dyn_snap *ns)
     }
 }
 /* Amortized O(log N) Bentley-Saxe sorted run merge + atomic RCU snapshot publish. */
-static bool dyn_add_locked(dyn_table *d)
+static bool dyn_add_locked(dyn_table *d, dyn_retire **reclaim_out)
 {
     d->seq = ++dyn_seq;
     size_t dst = 0;
@@ -275,10 +316,10 @@ static bool dyn_add_locked(dyn_table *d)
     dyn_fill_snap_locked(ns);
     dyn_snap *old = __atomic_exchange_n(&dyn_cur, ns, __ATOMIC_SEQ_CST);
     if (old) dyn_retire_push_locked(&old->retire);
-    dyn_reclaim_locked();
+    *reclaim_out = dyn_reclaim_detach_locked();
     return true;
 }
-static void dyn_compact_locked(void)
+static dyn_retire *dyn_compact_locked(void)
 {
     if (dyn_live_count == 0) {
         dyn_snap *old = __atomic_exchange_n(&dyn_cur, NULL, __ATOMIC_SEQ_CST);
@@ -291,30 +332,29 @@ static void dyn_compact_locked(void)
             dyn_tiers[k] = NULL;
         }
         dyn_dead_count = 0;
-        dyn_reclaim_locked();
-        return;
+        return dyn_reclaim_detach_locked();
     }
     std::vector<dyn_entry> live;
     std::vector<dyn_table *> purged;
-    if (!tt::try_vec_grow(live, dyn_live_count)) return;
+    if (!tt::try_vec_grow(live, dyn_live_count)) return NULL;
     for (size_t k = 0; k < DYN_TIERS; k++) {
         dyn_run *r = dyn_tiers[k];
         if (!r) continue;
         for (size_t i = 0; i < r->count; i++) {
             if (r->items[i].d->deleted) {
-                if (!tt::try_vec_grow(purged, purged.size() + 1)) return;
+                if (!tt::try_vec_grow(purged, purged.size() + 1)) return NULL;
                 purged.push_back(r->items[i].d);
             } else {
-                if (!tt::try_vec_grow(live, live.size() + 1)) return;
+                if (!tt::try_vec_grow(live, live.size() + 1)) return NULL;
                 live.push_back(r->items[i]);
             }
         }
     }
     std::sort(live.begin(), live.end(), dyn_entry_less);
     dyn_run *nr = dyn_make_run(live.data(), live.size());
-    if (!nr) return;
+    if (!nr) return NULL;
     dyn_snap *ns = (dyn_snap *)malloc(sizeof(dyn_snap));
-    if (!ns) { free(nr); return; }
+    if (!ns) { free(nr); return NULL; }
     for (size_t k = 0; k < DYN_TIERS; k++) {
         if (dyn_tiers[k]) { dyn_retire_push_locked(&dyn_tiers[k]->retire); dyn_tiers[k] = NULL; }
     }
@@ -326,17 +366,16 @@ static void dyn_compact_locked(void)
     dyn_fill_snap_locked(ns);
     dyn_snap *old = __atomic_exchange_n(&dyn_cur, ns, __ATOMIC_SEQ_CST);
     if (old) dyn_retire_push_locked(&old->retire);
-    dyn_reclaim_locked();
+    return dyn_reclaim_detach_locked();
 }
-static void dyn_delete_locked(dyn_table *d)
+static dyn_retire *dyn_delete_locked(dyn_table *d)
 {
     __atomic_store_n(&d->deleted, 1u, __ATOMIC_SEQ_CST);
     dyn_live_count--;
     dyn_dead_count++;
     if (dyn_live_count == 0 || (dyn_dead_count >= 64 && dyn_dead_count >= dyn_live_count))
-        dyn_compact_locked();
-    else
-        dyn_reclaim_locked();
+        return dyn_compact_locked();
+    return dyn_reclaim_detach_locked();
 }
 /* Lock-free, async-signal-safe binary search over sorted runs with prefix_max_end pruning. */
 template <class F>
@@ -397,21 +436,29 @@ static __thread volatile sig_atomic_t in_fatal_crash;
 static inline bool module_pdata(const tt_module *m, RUNTIME_FUNCTION **out_tab, DWORD *out_count)
 {
     if (!m || !m->base || m->size < 0x40) return false;
+    /* Builtin images are immutable: skip 7x PE header tt_peek reads and use load-time m->pdata directly. */
+    if (m->builtin) {
+        if (m->pdata && m->npdata) { *out_tab = m->pdata; *out_count = m->npdata; return true; }
+        return false;
+    }
     uint16_t mz = 0, magic = 0;
-    uint32_t lfanew = 0, sig = 0, nrva = 0, exc_rva = 0, exc_sz = 0;
+    uint32_t lfanew = 0, sig = 0, nrva = 0;
+    int64_t exc_dd = 0;
     if (tt_peek_u16(m->base, &mz) && mz == 0x5A4Du &&
         tt_peek_u32(m->base + 0x3C, &lfanew) &&
         lfanew <= m->size && m->size - lfanew >= 24u + 112u + 4u * 8u &&
         tt_peek_u32(m->base + lfanew, &sig) && sig == 0x00004550u &&
         tt_peek_u16(m->base + lfanew + 24u, &magic) && magic == 0x020Bu &&
         tt_peek_u32(m->base + lfanew + 24u + 108u, &nrva) && nrva > 3u &&
-        tt_peek_u32(m->base + lfanew + 24u + 112u + 3u * 8u, &exc_rva) &&
-        tt_peek_u32(m->base + lfanew + 24u + 112u + 3u * 8u + 4u, &exc_sz) &&
-        exc_rva && exc_sz >= sizeof(RUNTIME_FUNCTION) &&
-        exc_rva <= m->size && exc_sz <= m->size - exc_rva) {
-        *out_tab = (RUNTIME_FUNCTION *)(m->base + exc_rva);
-        *out_count = exc_sz / (DWORD)sizeof(RUNTIME_FUNCTION);
-        return true;
+        tt_peek_i64(m->base + lfanew + 24u + 112u + 3u * 8u, &exc_dd)) {
+        uint32_t exc_rva = (uint32_t)(uint64_t)exc_dd;
+        uint32_t exc_sz = (uint32_t)((uint64_t)exc_dd >> 32);
+        if (exc_rva && exc_sz >= sizeof(RUNTIME_FUNCTION) &&
+            exc_rva <= m->size && exc_sz <= m->size - exc_rva) {
+            *out_tab = (RUNTIME_FUNCTION *)(m->base + exc_rva);
+            *out_count = exc_sz / (DWORD)sizeof(RUNTIME_FUNCTION);
+            return true;
+        }
     }
     if (m->pdata && m->npdata) {
         *out_tab = m->pdata;
@@ -472,24 +519,51 @@ static inline bool is_known_code_signal(DWORD64 pc, bool allow_cache_update)
     }
     if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {
         bool dyn_known = false;
-        unsigned stripe = dyn_stripe_idx();
-        __atomic_fetch_add(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_SEQ_CST);
-        dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
-        dyn_for_each_match(s, pc, [&](dyn_table *) -> bool {
-            dyn_known = true;
-            return false;
-        });
-        __atomic_fetch_sub(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_RELEASE);
+        {
+            DynReadGuard drg;
+            dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
+            dyn_for_each_match(s, pc, [&](dyn_table *) -> bool {
+                dyn_known = true;
+                return false;
+            });
+        }
         if (dyn_known) return true;
     }
     return false;
 }
 
-/* The .pdata tables of builtins known to be built, so that a walk need not ask tt_lazy_export_dir again (bug: it searched all
- * modules' lazy sections for every exception, a fifth of a raise). An entry stays right for good: a builtin's image is never
- * unmapped, not by FreeLibrary and not by UnmapViewOfFile (loader.cpp), and what is built stays built. */
-static uintptr_t built_pdata[16];   /* atomic; by address */
-static inline uintptr_t *built_slot(const void *tab) { return &built_pdata[((uintptr_t)tab >> 16 ^ (uintptr_t)tab >> 20) & 15]; }
+/* Lock-free open-addressed set of builtin .pdata tables known to be materialized so walks skip tt_lazy_export_dir
+ * without 16-slot direct-mapped thrashing when 50+ builtins are loaded. Builtin images are never unmapped. */
+static constexpr size_t BUILT_PDATA_CAP = 512;
+static uintptr_t built_pdata[BUILT_PDATA_CAP];
+static inline size_t built_pdata_hash(uintptr_t p)
+{
+    uint64_t h = ((uint64_t)p >> 12) * 0x9e3779b97f4a7c15ull;
+    return (size_t)(h >> 55) & (BUILT_PDATA_CAP - 1);
+}
+static inline bool built_pdata_known(const void *tab)
+{
+    uintptr_t v = (uintptr_t)tab;
+    size_t h = built_pdata_hash(v);
+    for (size_t i = 0; i < BUILT_PDATA_CAP; i++) {
+        uintptr_t cur = __atomic_load_n(&built_pdata[(h + i) & (BUILT_PDATA_CAP - 1)], __ATOMIC_ACQUIRE);
+        if (cur == v) return true;
+        if (!cur) return false;
+    }
+    return false;
+}
+static inline void built_pdata_mark(const void *tab)
+{
+    uintptr_t v = (uintptr_t)tab;
+    size_t h = built_pdata_hash(v);
+    for (size_t i = 0; i < BUILT_PDATA_CAP; i++) {
+        uintptr_t *slot = &built_pdata[(h + i) & (BUILT_PDATA_CAP - 1)];
+        uintptr_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (cur == v) return;
+        if (!cur && __atomic_compare_exchange_n(slot, &cur, v, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+        if (cur == v) return;
+    }
+}
 
 /* the entry for pc in a module's table, through those that only point to another one */
 static inline RUNTIME_FUNCTION *module_entry(RUNTIME_FUNCTION *tab, DWORD ntab, DWORD64 mod_base, size_t size, DWORD64 pc)
@@ -518,6 +592,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     bool mod_known = false;
     RUNTIME_FUNCTION *builtin_tab = NULL;
     DWORD builtin_len = 0;
+    unsigned walk_seq = 1u;
     auto probe = [&](tt_module *m) -> RUNTIME_FUNCTION * {
         if (!m) return NULL;
         mod_known = !m->builtin;
@@ -526,12 +601,20 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
         if (!module_pdata(m, &tab, &ntab)) return NULL;
-        if (m->builtin && !builtin_tab && __atomic_load_n(built_slot(tab), __ATOMIC_ACQUIRE) != (uintptr_t)tab) {
+        if (m->builtin && !builtin_tab && !built_pdata_known(tab)) {
             builtin_tab = tab;
             builtin_len = ntab * (DWORD)sizeof(RUNTIME_FUNCTION);
             return NULL;   /* materialize outside ModListRead before searching */
         }
-        if (in && in->base == mod_base) { in->pdata = tab; in->npdata = ntab; }
+        if (in && !(walk_seq & 1u) && __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE) == walk_seq &&
+            __atomic_load_n(&tt_modtab_cur, __ATOMIC_RELAXED) != NULL) {
+            in->base = mod_base;
+            in->size = m->size;
+            in->seq = walk_seq;
+            in->builtin = m->builtin;
+            in->pdata = tab;
+            in->npdata = ntab;
+        }
         return module_entry(tab, ntab, mod_base, m->size, pc);
     };
     RUNTIME_FUNCTION *fe;
@@ -539,32 +622,39 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         mod_known = !in->builtin;
         mod_base = in->base;
         fe = module_entry((RUNTIME_FUNCTION *)in->pdata, in->npdata, mod_base, in->size, pc);
-    } else fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
-                         : tt::with_module_by_addr_signal((void *)pc, probe);
+    } else {
+        if (in) {
+            if (!in->holds(pc)) *in = {};
+            walk_seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        }
+        fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
+                      : tt::with_module_by_addr_signal((void *)pc, probe);
+    }
     if (allow_cb && builtin_tab) {
         tt_lazy_export_dir(builtin_tab, builtin_len);
-        __atomic_store_n(built_slot(builtin_tab), (uintptr_t)builtin_tab, __ATOMIC_RELEASE);
+        built_pdata_mark(builtin_tab);
+        if (in) walk_seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
         fe = tt::with_module_by_addr((void *)pc, probe);
     }
     if (mod_known) *known_code = true;
     if (mod_base) *base = mod_base;
     if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
-        unsigned stripe = dyn_stripe_idx();
-        __atomic_fetch_add(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_SEQ_CST);
-        dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
         struct dyn_cb_hit { RUNTIME_FUNCTION *(WINAPI *cb)(DWORD64, void *); void *ctx; DWORD64 base; } cbs[16];
         size_t ncbs = 0;
-        dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
-            *known_code = true;
-            if (d->callback) {
-                if (ncbs < 16) cbs[ncbs++] = { d->callback, d->ctx, d->base };
-            } else if (pc - d->base <= 0xFFFFFFFFULL) {
-                fe = search_dyn_table(d, __atomic_load_n(&d->count, __ATOMIC_ACQUIRE), (DWORD)(pc - d->base));
-                if (fe) { *base = d->base; return false; }
-            }
-            return true;
-        });
-        __atomic_fetch_sub(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_RELEASE);
+        {
+            DynReadGuard drg;
+            dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
+            dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
+                *known_code = true;
+                if (d->callback) {
+                    if (ncbs < 16) cbs[ncbs++] = { d->callback, d->ctx, d->base };
+                } else if (pc - d->base <= 0xFFFFFFFFULL) {
+                    fe = search_dyn_table(d, __atomic_load_n(&d->count, __ATOMIC_ACQUIRE), (DWORD)(pc - d->base));
+                    if (fe) { *base = d->base; return false; }
+                }
+                return true;
+            });
+        }
         if (!fe && allow_cb) {
             for (size_t i = 0; i < ncbs; i++) {
                 if (!tt_code_callable((const void *)cbs[i].cb)) continue;
@@ -592,9 +682,11 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
     RUNTIME_FUNCTION *mod_tab = NULL;
     DWORD64 mod_base = 0;
     ULONG mod_len = 0;
+    bool mod_builtin = false;
     bool hit = tt::with_module_by_addr((void *)pc, [&](tt_module *m) {
         if (!m) return false;
         mod_base = (DWORD64)m->base;
+        mod_builtin = m->builtin;
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
         if (module_pdata(m, &tab, &ntab)) {
@@ -606,37 +698,40 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
     });
     if (mod_base && base) *base = mod_base;
     if (hit) {
-        tt_lazy_export_dir(mod_tab, mod_len);
+        if (mod_builtin && !built_pdata_known(mod_tab)) {
+            tt_lazy_export_dir(mod_tab, mod_len);
+            built_pdata_mark(mod_tab);
+        }
         if (len) *len = mod_len;
         return mod_tab;
     }
     bool hit_growable = false;
     if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {
-        unsigned stripe = dyn_stripe_idx();
-        __atomic_fetch_add(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_SEQ_CST);
-        dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
         RUNTIME_FUNCTION *tab = NULL;
         DWORD64 tab_base = 0;
         ULONG tab_len = 0;
-        dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
-            if (d->growable) { hit_growable = true; return true; }
-            if (d->callback || !d->table) return true;
-            DWORD cnt = __atomic_load_n(&d->count, __ATOMIC_ACQUIRE);
-            if (!cnt) return true;
-            if (pc - d->base <= 0xFFFFFFFFULL && search_dyn_table(d, cnt, (DWORD)(pc - d->base))) {
-                tab = d->table;
-                tab_base = d->base;
-                tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
-                return false;
-            }
-            if (!tab) {
-                tab = d->table;
-                tab_base = d->base;
-                tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
-            }
-            return true;
-        });
-        __atomic_fetch_sub(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_RELEASE);
+        {
+            DynReadGuard drg;
+            dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
+            dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
+                if (d->growable) { hit_growable = true; return true; }
+                if (d->callback || !d->table) return true;
+                DWORD cnt = __atomic_load_n(&d->count, __ATOMIC_ACQUIRE);
+                if (!cnt) return true;
+                if (pc - d->base <= 0xFFFFFFFFULL && search_dyn_table(d, cnt, (DWORD)(pc - d->base))) {
+                    tab = d->table;
+                    tab_base = d->base;
+                    tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
+                    return false;
+                }
+                if (!tab) {
+                    tab = d->table;
+                    tab_base = d->base;
+                    tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
+                }
+                return true;
+            });
+        }
         if (tab) {
             if (base) *base = tab_base;
             if (len) *len = tab_len;
@@ -674,7 +769,7 @@ static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookup
     if (ht && tt_probe_read_range(ht, sizeof *ht, &pst)) {
         DWORD cnt = ht->Count;
         if (cnt > 12) cnt = 12;
-        if (ht->Search == 1 /* UNWIND_HISTORY_TABLE_LOCAL */ && cnt && pc >= ht->LowAddress && pc < ht->HighAddress) {
+        if ((ht->Search == 1 || ht->Search == 2) && cnt && pc >= ht->LowAddress && pc < ht->HighAddress) {
             for (DWORD i = 0; i < cnt; i++) {
                 RUNTIME_FUNCTION *e = ht->Entry[i].FunctionEntry;
                 DWORD64 eb = ht->Entry[i].ImageBase;
@@ -715,6 +810,7 @@ static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookup
                     if (hi > ht->HighAddress) ht->HighAddress = hi;
                 }
                 ht->Count = cnt + 1;
+                if (!ht->Search) ht->Search = 1; /* UNWIND_HISTORY_TABLE_LOCAL */
             }
         }
     }
@@ -755,9 +851,11 @@ static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD
     d->start = has_range ? base + min_begin : base;
     d->end = has_range ? base + max_end : base;
     d->unsorted = unsorted;
+    dyn_retire *reclaim = NULL;
     pthread_mutex_lock(&dyn_lock);
-    bool ok = dyn_add_locked(d);
+    bool ok = dyn_add_locked(d, &reclaim);
     pthread_mutex_unlock(&dyn_lock);
+    dyn_free_retired(reclaim);
     if (!ok) { free(d); return FALSE; }
     return TRUE;
 }
@@ -768,14 +866,17 @@ static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 bas
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     if (!d) return FALSE;
     d->table = (RUNTIME_FUNCTION *)id; d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
+    dyn_retire *reclaim = NULL;
     pthread_mutex_lock(&dyn_lock);
-    bool ok = dyn_add_locked(d);
+    bool ok = dyn_add_locked(d, &reclaim);
     pthread_mutex_unlock(&dyn_lock);
+    dyn_free_retired(reclaim);
     if (!ok) { free(d); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 {
+    dyn_retire *reclaim = NULL;
     pthread_mutex_lock(&dyn_lock);
     auto it = dyn_by_table.find(t);
     bool ok = false;
@@ -783,10 +884,11 @@ static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
         dyn_table *found = it->second.back();
         it->second.pop_back();
         if (it->second.empty()) dyn_by_table.erase(it);
-        dyn_delete_locked(found);
+        reclaim = dyn_delete_locked(found);
         ok = true;
     }
     pthread_mutex_unlock(&dyn_lock);
+    dyn_free_retired(reclaim);
     return ok ? TRUE : FALSE;
 }
 static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, DWORD n, DWORD max, ULONG_PTR start, ULONG_PTR end)
@@ -795,19 +897,23 @@ static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     if (!d) return 0xC0000017u;   /* STATUS_NO_MEMORY */
     d->table = t; d->count = n; d->max = max; d->base = start; d->start = start; d->end = end; d->growable = true;
+    dyn_retire *reclaim = NULL;
     pthread_mutex_lock(&dyn_lock);
-    bool ok = dyn_add_locked(d);
+    bool ok = dyn_add_locked(d, &reclaim);
     pthread_mutex_unlock(&dyn_lock);
+    dyn_free_retired(reclaim);
     if (!ok) { free(d); return 0xC0000017u; }
     void *hp = d;
     if (!tt_poke_copy(h, &hp, sizeof hp)) {
+        reclaim = NULL;
         pthread_mutex_lock(&dyn_lock);
         auto it = dyn_growables.find(d);
         if (it != dyn_growables.end()) {
             dyn_growables.erase(it);
-            dyn_delete_locked(d);
+            reclaim = dyn_delete_locked(d);
         }
         pthread_mutex_unlock(&dyn_lock);
+        dyn_free_retired(reclaim);
         return 0xC0000005u;   /* STATUS_ACCESS_VIOLATION */
     }
     return 0;
@@ -826,14 +932,16 @@ static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n)
 static WINAPI void tt_RtlDeleteGrowableFunctionTable(void *h)
 {
     if (!h) return;
+    dyn_retire *reclaim = NULL;
     pthread_mutex_lock(&dyn_lock);
     auto it = dyn_growables.find((dyn_table *)h);
     if (it != dyn_growables.end()) {
         dyn_table *found = *it;
         dyn_growables.erase(it);
-        dyn_delete_locked(found);
+        reclaim = dyn_delete_locked(found);
     }
     pthread_mutex_unlock(&dyn_lock);
+    dyn_free_retired(reclaim);
 }
 
 /* ------------------------------------------------------------------ virtual unwind */
@@ -1314,11 +1422,11 @@ static bool host_exec_code(DWORD64 pc)
     return false;
 }
 /* one step up the stack; returns false at the end of PE code */
-static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc, bool allow_cb = true, bool same = false)   /* same: *out equals *ctx */
+static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc, bool allow_cb = true, bool same = false, tt_walk_module *in = nullptr)   /* same: *out equals *ctx */
 {
     DWORD64 pc = ctx->Rip, base = 0;
     bool known;
-    RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known, allow_cb);
+    RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known, allow_cb, in);
     /* Only actual host executable code ends the PE walk (falling back to dstack/tt_seh_guard).
      * Any other PC without a RUNTIME_FUNCTION is unwound as an x64 leaf frame (Rip = [Rsp]; Rsp += 8),
      * matching Windows x64 RtlDispatchException so JIT/shellcode frames that push saved registers or
@@ -2453,10 +2561,11 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
 {
     rec->ExceptionFlags |= EXCEPTION_UNWINDING;
     CONTEXT ctx = *orig;
+    tt_walk_module walk_mod;
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
-        if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
+        if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc, true, false, &walk_mod)) {
             level = dstack_live(level, ctx.Rsp);
             tt_host_walk_note note;
             if (!(level > g->ddepth && dstack_next(level, &ctx, false)) && host_stop(&ctx, &next, &note) && frame_left(next.Rsp, g->sp) && !(level > g->ddepth && dstack_nearer(&level, &ctx, &next, &note))) { ctx = next; continue; }
@@ -2818,9 +2927,10 @@ static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec
     DWORD64 nested_limit = 0;              /* highest NestedFrame EstablisherFrame (EXCEPTION_NESTED_CALL scope) */
     TopFilter filter = TopFilter::Ask;     /* the handler of the thread's first frame calls the top-level filter: not when that was cleared */
     bool same = false;                     /* next equals ctx */
+    tt_walk_module walk_mod;
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
-        bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc, true, same);
+        bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc, true, same, &walk_mod);
         same = false;
         if (tt_debug > 1 && shown) {
             static unsigned seh_p1_n;
@@ -3254,9 +3364,10 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
     };
     bool first = true, same = false;   /* same: next equals *context */
     CONTEXT next;
+    tt_walk_module walk_mod;
     for (size_t steps = walk_limit(); steps; steps--, first = false) {
         DISPATCHER_CONTEXT dc = { 0 };
-        bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc, true, same);
+        bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc, true, same, &walk_mod);
         same = false;
         if (log_p2) {
             static unsigned seh_p2_n;
@@ -4420,12 +4531,13 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
     CONTEXT c = *ctx, next;
     c.Rip = ret; c.Rsp = rsp + 8;
     const uintptr_t kb = (uintptr_t)__atomic_load_n(&tt_kb_nt_call_pc, __ATOMIC_ACQUIRE);
+    tt_walk_module walk_mod;
     for (int depth = 0; depth < 8; depth++) {
         DISPATCHER_CONTEXT dc = {};
         DWORD64 fb; bool fk;
         /* a return address at its function's EndAddress (a call to a noreturn function last): the call's .pdata entry */
-        if (!lookup_entry(c.Rip, &fb, &fk, false) && lookup_entry(c.Rip - 1, &fb, &fk, false)) c.Rip--;
-        if (!unwind_step(UNW_FLAG_NHANDLER, &c, &next, &dc, false) || !next.Rip || next.Rsp <= c.Rsp) break;
+        if (!lookup_entry(c.Rip, &fb, &fk, false, &walk_mod) && lookup_entry(c.Rip - 1, &fb, &fk, false, &walk_mod)) c.Rip--;
+        if (!unwind_step(UNW_FLAG_NHANDLER, &c, &next, &dc, false, false, &walk_mod) || !next.Rip || next.Rsp <= c.Rsp) break;
         c = next;
         if (!depth) {
             p = crash_append_str(buf, sizeof buf, 0, "  caller:");
@@ -5330,6 +5442,7 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
  * that ends a function (noreturn, no padding after it) returns to its .pdata EndAddress (AoE3:DE's walks stopped there) */
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0)
 {
+    tt_walk_module walk_mod;
     for (int depth = 0; depth < 24 && *len < cap - 64; depth++) {
         tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ctx.Rip);
         size_t p = (size_t)*len;   /* (no snprintf: also called from the SIG_STACKDUMP handler) */
@@ -5342,10 +5455,10 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0)
         line[p] = 0;
         *len = (int)p;
         DWORD64 base, pc = ctx.Rip; bool known;
-        if (!lookup_entry(pc, &base, &known, false) && (depth || ret0) && lookup_entry(pc - 1, &base, &known, false)) ctx.Rip = pc - 1;
+        if (!lookup_entry(pc, &base, &known, false, &walk_mod) && (depth || ret0) && lookup_entry(pc - 1, &base, &known, false, &walk_mod)) ctx.Rip = pc - 1;
         if (!known) break;
         CONTEXT next; DISPATCHER_CONTEXT dc = {};
-        if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc, false) || !next.Rip) break;
+        if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc, false, false, &walk_mod) || !next.Rip) break;
         if (next.Rsp == ctx.Rsp && next.Rip == pc) break;
         ctx = next;
     }

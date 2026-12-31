@@ -64,6 +64,23 @@ __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint8_t 
 static_assert(sizeof(tt_modlist_ro_line) == 64, "tt_modlist_ro_line cache line");
 static_assert(sizeof(tt_modlist_stripe) == 64, "tt_modlist_stripe cache line");
 static bool modtab_off;   /* a table could not be allocated: lookups walk the list for good */
+static unsigned modtab_name_count;
+struct modpath_tab { unsigned cap, n; tt::modname_slot slots[]; };   /* native modules indexed by unix_path FNV-1a */
+static modpath_tab *modpath_cur;
+static void modtab_insert_name(tt_modtab *t, tt_module *x)
+{
+    unsigned hcap = t->cap * 2u;
+    unsigned mask = hcap - 1u;
+    tt::modname_slot *slots = (tt::modname_slot *)(t->r + t->cap);
+    char lname[tt::module_name_max];
+    tt::module_lname_normalize(tt::module_full_name(x), lname, sizeof lname);
+    uint32_t h = tt::module_lname_hash(lname, strlen(lname));
+    unsigned idx = h & mask;
+    while (slots[idx].mod) idx = (idx + 1u) & mask;
+    __atomic_store_n(&slots[idx].hash, h, __ATOMIC_RELAXED);
+    __atomic_store_n(&slots[idx].mod, x, __ATOMIC_RELAXED);
+    modtab_name_count++;
+}
 static void modtab_fill_names(tt_modtab *t)
 {
     unsigned hcap = t->cap * 2u;
@@ -85,15 +102,43 @@ static void modtab_fill_names(tt_modtab *t)
         __atomic_store_n(&slots[idx].mod, x, __ATOMIC_RELAXED);
         inserted++;
     }
+    modtab_name_count = inserted;
+}
+static void modpath_fill(modpath_tab *pt)
+{
+    unsigned mask = pt->cap - 1u;
+    for (unsigned k = 0; k < pt->cap; k++) {
+        __atomic_store_n(&pt->slots[k].hash, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&pt->slots[k].mod, (tt_module *)NULL, __ATOMIC_RELAXED);
+    }
+    unsigned inserted = 0;
+    TT_FOR_EACH_MODULE(x) {
+        if (x->builtin || !x->unix_path) continue;
+        if (inserted + 1u >= pt->cap) break;
+        uint32_t h = tt::module_lname_hash(x->unix_path, strlen(x->unix_path));
+        unsigned idx = h & mask;
+        while (pt->slots[idx].mod) idx = (idx + 1u) & mask;
+        __atomic_store_n(&pt->slots[idx].hash, h, __ATOMIC_RELAXED);
+        __atomic_store_n(&pt->slots[idx].mod, x, __ATOMIC_RELAXED);
+        inserted++;
+    }
+    pt->n = inserted;
 }
 /* adds or removes m's range in tt_modtab_cur (include/titania.h; loader lock held) */
 static void modtab_update(tt_module *m, bool add)
 {
     if (modtab_off || !m->base || !m->size) return;   /* (no range: never found by address) */
     tt_modtab *t = tt_modtab_cur;
+    tt_modtab *old_t = NULL;
+    modpath_tab *old_pt = NULL;
     uintptr_t b = (uintptr_t)m->base;
-    unsigned n = t ? t->n : 0, i = 0;
-    while (i < n && t->r[i].base < b) i++;   /* (linear: loads are rare next to lookups) */
+    unsigned n = t ? t->n : 0;
+    unsigned lo = 0, hi = n;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (t->r[mid].base < b) lo = mid + 1; else hi = mid;
+    }
+    unsigned i = lo;
     bool grew = false;
     if (add && (!t || n == t->cap)) {
         size_t cap = t ? (size_t)t->cap * 2u : 64u;
@@ -106,20 +151,46 @@ static void modtab_update(tt_module *m, bool add)
             !tt::checked_add(bytes, name_bytes, &bytes)) {
             modtab_off = true;
             __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&modpath_cur, (modpath_tab *)NULL, __ATOMIC_RELEASE);
             return;
         }
         tt_modtab *nt = (tt_modtab *)malloc(bytes);
-        if (!nt) { modtab_off = true; __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE); return; }
+        if (!nt) {
+            modtab_off = true;
+            __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&modpath_cur, (modpath_tab *)NULL, __ATOMIC_RELEASE);
+            return;
+        }
         nt->cap = (unsigned)cap; nt->n = n;
         if (n) memcpy(nt->r, t->r, n * sizeof(tt_modrange));
         modtab_fill_names(nt);
-        __atomic_store_n(&tt_modtab_cur, nt, __ATOMIC_RELEASE);   /* the old table is not freed: a reader may be in it */
+        old_t = t;
+        __atomic_store_n(&tt_modtab_cur, nt, __ATOMIC_RELEASE);
         t = nt;
         grew = true;
     }
     if (!add) {
         while (i < n && t->r[i].base == b && t->r[i].mod != m) i++;
         if (i == n || t->r[i].mod != m) return;
+    }
+    bool update_path = !m->builtin && m->unix_path != NULL;
+    modpath_tab *pt = modpath_cur;
+    bool pt_grew = false;
+    if (update_path && add && (!pt || (pt->n + 1u) * 2u >= pt->cap)) {
+        size_t pcap = pt ? (size_t)pt->cap * 2u : 64u;
+        size_t sbytes = 0, pbytes = 0;
+        if (pcap <= (size_t)UINT_MAX / 2u &&
+            tt::checked_mul(pcap, sizeof(tt::modname_slot), &sbytes) &&
+            tt::checked_add(sizeof(modpath_tab), sbytes, &pbytes)) {
+            if (modpath_tab *npt = (modpath_tab *)malloc(pbytes)) {
+                npt->cap = (unsigned)pcap;
+                modpath_fill(npt);
+                old_pt = pt;
+                __atomic_store_n(&modpath_cur, npt, __ATOMIC_RELEASE);
+                pt = npt;
+                pt_grew = true;
+            }
+        }
     }
     unsigned s = tt_modtab_seq;
     __atomic_store_n(&tt_modtab_seq, s + 1, __ATOMIC_RELAXED);
@@ -139,8 +210,28 @@ static void modtab_update(tt_module *m, bool add)
             range_store(t->r[k], t->r[k + 1].base, t->r[k + 1].end, t->r[k + 1].mod);
         __atomic_store_n(&t->n, n - 1, __ATOMIC_RELAXED);
     }
-    if (!grew) modtab_fill_names(t);
+    if (!grew) {
+        if (add && modtab_name_count + 1u < t->cap * 2u) modtab_insert_name(t, m);
+        else modtab_fill_names(t);
+    }
+    if (update_path && pt && !pt_grew) {
+        if (add && pt->n + 1u < pt->cap) {
+            uint32_t h = tt::module_lname_hash(m->unix_path, strlen(m->unix_path));
+            unsigned idx = h & (pt->cap - 1u);
+            while (pt->slots[idx].mod) idx = (idx + 1u) & (pt->cap - 1u);
+            __atomic_store_n(&pt->slots[idx].hash, h, __ATOMIC_RELAXED);
+            __atomic_store_n(&pt->slots[idx].mod, m, __ATOMIC_RELAXED);
+            pt->n++;
+        } else {
+            modpath_fill(pt);
+        }
+    }
     __atomic_store_n(&tt_modtab_seq, s + 2, __ATOMIC_RELEASE);
+    if (old_t || old_pt) {
+        tt_loader::modlist_synchronize();
+        free(old_t);
+        free(old_pt);
+    }
 }
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 tt::CallMutex tt_loader_cm;
@@ -827,9 +918,58 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected, bool sy
  * loads <system32>\ddraw.dll, dinput8.dll or d3d9.dll by path, as DDrawCompat, dxwrapper and mod loaders do,
  * got itself back and recursed): the native module mapped from that file (real path), or for a path in the
  * system directory without a real file there the builtin of that name. */
+/* O(1) live-module name lookup via tt_modtab's existing name hash index (falls back to list scan if off). */
+static tt_module *find_live_mod_fast(const char *name, bool sys_only = false)
+{
+    char want[tt::module_name_max];
+    tt::module_lname_normalize(name, want, sizeof want);
+    size_t wl = strlen(want);
+    uint32_t h = tt::module_lname_hash(want, wl);
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+        if (!t || !t->cap) break;
+        if (s & 1u) { __builtin_ia32_pause(); continue; }
+        unsigned mask = t->cap * 2u - 1u;
+        const tt::modname_slot *slots = tt::modtab_name_slots(t);
+        tt_module *hit = NULL;
+        for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+            tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
+            if (!m) break;
+            if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) != h) continue;
+            if (module_dying(m) || (tt_module_ldr_flags(m) & LDRP_REDIRECTED)) continue;
+            if (m->builtin && !m->pinned && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+            if (sys_only && !m->builtin && !(m->unix_path && tt_loader::in_system_dir(m->unix_path))) continue;
+            if (tt::module_lname_eq(tt::module_full_name(m), want, wl)) { hit = m; break; }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) return hit;
+    }
+    return find_live_module_by_name_locked(name, sys_only);
+}
 tt_module *tt_loader::module_by_file(const char *real)
 {
     tt::ModListRead rd;
+    uint32_t h = tt::module_lname_hash(real, strlen(real));
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const modpath_tab *pt = __atomic_load_n(&modpath_cur, __ATOMIC_ACQUIRE);
+        if (!pt || !pt->cap) break;
+        if (s & 1u) { __builtin_ia32_pause(); continue; }
+        unsigned mask = pt->cap - 1u;
+        tt_module *hit = NULL;
+        for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+            tt_module *m = __atomic_load_n(&pt->slots[idx].mod, __ATOMIC_RELAXED);
+            if (!m) break;
+            if (__atomic_load_n(&pt->slots[idx].hash, __ATOMIC_RELAXED) == h &&
+                !m->builtin && !module_dying(m) && m->unix_path && !strcmp(m->unix_path, real)) {
+                hit = m;
+                break;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) return hit;
+    }
     TT_FOR_EACH_MODULE(m) if (!m->builtin && !module_dying(m) && m->unix_path && !strcmp(m->unix_path, real)) return m;
     return NULL;
 }
@@ -843,6 +983,28 @@ static tt_module *builtin_by_lname_locked(const char *lname)
 {
     if (!strcmp(lname, "comctl32")) return __atomic_load_n(&comctl32_v5_mod, __ATOMIC_ACQUIRE);
     if (is_comctl32_v6_lname(lname)) return __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
+    size_t wl = strlen(lname);
+    uint32_t h = tt::module_lname_hash(lname, wl);
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+        if (!t || !t->cap) break;
+        if (s & 1u) { __builtin_ia32_pause(); continue; }
+        unsigned mask = t->cap * 2u - 1u;
+        const tt::modname_slot *slots = tt::modtab_name_slots(t);
+        tt_module *hit = NULL;
+        for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+            tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
+            if (!m) break;
+            if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) == h &&
+                m->builtin && tt::module_lname_eq(tt::module_full_name(m), lname, wl)) {
+                hit = m;
+                break;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) return hit;
+    }
     char have[64];
     TT_FOR_EACH_MODULE(m) {
         if (!m->builtin) continue;
@@ -2224,6 +2386,45 @@ static constexpr uint64_t TT_MANUAL_BUILTIN_SENTINEL = 0x4B7E1D93A5C04B7EULL;
 static_assert((TT_MANUAL_BUILTIN_SENTINEL >> 56) != 0 && (TT_MANUAL_BUILTIN_SENTINEL >> 56) != 0xFF, "sentinel is non-canonical on LA57");
 #endif
 static int lazy_dir_count;
+static constexpr size_t LAZY_DIR_HASH_CAP = 1024;   /* power of 2; open-addressed (idx + 1) by base */
+static uint32_t lazy_dir_base_idx[LAZY_DIR_HASH_CAP];
+static bool lazy_dir_base_overflow;
+static inline size_t lazy_dir_base_hash(const uint8_t *base)
+{
+    uint64_t h = ((uint64_t)(uintptr_t)base >> 12) * 0x9e3779b97f4a7c15ull;
+    return (size_t)(h >> 54) & (LAZY_DIR_HASH_CAP - 1);
+}
+static void lazy_dir_base_register(const uint8_t *base, int idx)
+{
+    if ((size_t)idx >= LAZY_DIR_HASH_CAP * 3u / 4u) {
+        __atomic_store_n(&lazy_dir_base_overflow, true, __ATOMIC_RELEASE);
+        return;
+    }
+    size_t h = lazy_dir_base_hash(base);
+    for (size_t i = 0; i < LAZY_DIR_HASH_CAP; i++) {
+        uint32_t *slot = &lazy_dir_base_idx[(h + i) & (LAZY_DIR_HASH_CAP - 1)];
+        if (!__atomic_load_n(slot, __ATOMIC_RELAXED)) {
+            __atomic_store_n(slot, (uint32_t)(idx + 1), __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    __atomic_store_n(&lazy_dir_base_overflow, true, __ATOMIC_RELEASE);
+}
+static inline lazy_dir *lazy_dir_by_base(const uint8_t *base)
+{
+    size_t h = lazy_dir_base_hash(base);
+    for (size_t i = 0; i < LAZY_DIR_HASH_CAP; i++) {
+        uint32_t v = __atomic_load_n(&lazy_dir_base_idx[(h + i) & (LAZY_DIR_HASH_CAP - 1)], __ATOMIC_ACQUIRE);
+        if (!v) break;
+        lazy_dir &d = lazy_dir_at((int)(v - 1));
+        if (d.base == base) return &d;
+    }
+    if (__builtin_expect(__atomic_load_n(&lazy_dir_base_overflow, __ATOMIC_ACQUIRE), 0)) {
+        int ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < ldc; i++) if (lazy_dir_at(i).base == base) return &lazy_dir_at(i);
+    }
+    return nullptr;
+}
 static int lazy_unbuilt_count;
 static uintptr_t lazy_unbuilt_lo = ~(uintptr_t)0;
 static uintptr_t lazy_unbuilt_hi = 0;
@@ -6705,9 +6906,7 @@ void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), 
         });
         if (loc.found) {
             /* the layout the module was built with, never re-read from its header page (the program's to change) */
-            lazy_dir *ld = nullptr;
-            for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
-                if (lazy_dir_at(i).base == loc.base) ld = &lazy_dir_at(i);
+            lazy_dir *ld = lazy_dir_by_base((const uint8_t *)loc.base);
             if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
         }
         if (after_dll && (!strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase"))) {
@@ -7883,6 +8082,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             if (L.reloc_span && L.reloc_rva) expand_unbuilt((uintptr_t)d.base + L.reloc_rva, (uintptr_t)d.base + L.reloc_rva + L.reloc_span);
             __atomic_add_fetch(&lazy_unbuilt_count, 1, __ATOMIC_RELEASE);
         }
+        lazy_dir_base_register(d.base, lazy_dir_count);
         __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
         for (size_t i = 0; i < sizeof chain_lowers / sizeof chain_lowers[0]; i++) {
             if (!strcmp(lname_noext, chain_lowers[i].dll)) {
@@ -8006,7 +8206,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
     for (int i = 0; i < n; i++) {
         char dl[64];
         base_name_lower(names[i], dl, sizeof dl, true);
-        tt_module *t = find_live_module_by_name_locked(names[i]);
+        tt_module *t = find_live_mod_fast(names[i]);
         if (!t || module_dying(t)) t = builtin_by_lname(dl);
         came |= !t || t->refcount <= 0;
         if (t && t->builtin) builtin_ref(t, true);
@@ -9222,7 +9422,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     if (by_name) {   /* loaded and initialised: no wait for another thread's load */
         {
             tt::ModListRead rd;
-            m = find_live_module_by_name_locked(name, from_apiset);
+            m = find_live_mod_fast(name, from_apiset);
             if (m && !ref_unlocked(m, 1)) m = NULL;
         }
         if (m) { refs_settle(); return m; }
@@ -9333,7 +9533,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         else lk_guard.unlock();
         return m;
     };
-    m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
+    m = by_name ? find_live_mod_fast(name, from_apiset) : NULL;
     if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
@@ -9370,7 +9570,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     } else if (sxs_gone) {
         m = module_of_gone_file(lp.p->sxs_path);
     } else if (!by_path && !by_name) {
-        m = find_live_module_by_name_locked(name, from_apiset);
+        m = find_live_mod_fast(name, from_apiset);
     }
     if (m && !module_dying(m)) return take(m);
     m = NULL;
@@ -9458,7 +9658,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                     bool installed = scan_install(missing, false);
                     /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
                      * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
-                    if (!by_path) m = find_live_module_by_name_locked(name, from_apiset);
+                    if (!by_path) m = find_live_mod_fast(name, from_apiset);
                     else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
                     if (m && !module_dying(m)) return take(m);
                     m = NULL;
@@ -9524,7 +9724,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (denied) *err = denied;
         else if (loader_lock_depth() == 1) {
             tt_module *mine = map_pe_unlocked(path, err);
-            m = by_path ? NULL : find_live_module_by_name_locked(name, from_apiset);   /* another thread was first: its module */
+            m = by_path ? NULL : find_live_mod_fast(name, from_apiset);   /* another thread was first: its module */
             if (!m) m = from_file();
             if (m) {
                 if (mine) drop_image(mine);
@@ -9828,7 +10028,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     tt_module *t;
     {
         tt::LoaderUnwindLock l;
-        t = find_live_module_by_name_locked(dll, from_apiset);
+        t = find_live_mod_fast(dll, from_apiset);
         bool have = t == m || t == owner;
         for (int i = 0; t && !have && i < owner->nfwd_deps; i++) have = owner->fwd_deps[i] == t;
         if (!have && (t = tt_load_library(from_apiset ? orig_dll : dll, NULL))) {
@@ -11452,9 +11652,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         /* Builtins with a lazy PE export directory return their in-image MEM_IMAGE PAGE_EXECUTE_READ
          * thunks/stubs (and i386 .data Wow64Transition) matching PE EAT & \KnownDlls; under
          * TITANIA_RELAY=1 the .data table slots hold relay_wrap(...) so relay tracing keeps working. */
-        lazy_dir *ld = nullptr;
-        int ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
-        for (int i = 0; i < ldc; i++) if (lazy_dir_at(i).base == m->base) { ld = &lazy_dir_at(i); break; }
+        lazy_dir *ld = lazy_dir_by_base(m->base);
         char mlname_buf[96];
         const char *mlname = ld ? ld->lname : nullptr;
         if (!mlname) { base_name_lower(m->name, mlname_buf, sizeof mlname_buf, true); mlname = mlname_buf; }

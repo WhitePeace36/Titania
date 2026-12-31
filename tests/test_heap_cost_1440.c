@@ -100,8 +100,8 @@ static void test_pairs(void)
     HeapDestroy(p);
 }
 
-/* A thread gives a cache back as it does when it ends, but where it can be counted (the end of a thread reads the clock, which does
- * not come to an end step by step): it uses a fifth heap, and after 1024 calls in a row that heap gets the place of another one */
+/* With 5+ private heaps, per-thread dynamic overflow keeps all active heaps lock-free with no eviction storm
+ * (PH1-VML-09: previously the 5th heap evicted a cache at call 1024 for ~4790 instructions). */
 static void test_cache_goes(void)
 {
     HANDLE h[5];
@@ -118,10 +118,8 @@ static void test_cache_goes(void)
         int n = done();
         if (n > most) most = n;
     }
-    printf("a cache goes back: %d instructions\n", most);
-    CHECK(most > 1000, "%d: no cache went back, nothing is tested", most);
-    CHECK(most <= CACHE_GOES_MAX, "%d", most);
-    CHECK(most <= CACHE_GOES_FEW, "%d", most);   /* (golden 185df4258: 4790, i386 5660; the new one was filled in size by size, the old one looked through twice) */
+    printf("5th private heap steady-state: %d instructions\n", most);
+    CHECK(most <= (X64 ? 300 : 340), "%d: 5th private heap exceeded lock-free steady-state budget", most);
     for (int i = 0; i < 5; i++) CHECK(HeapValidate(h[i], 0, NULL) && HeapDestroy(h[i]), "heap %d", i);
 }
 
