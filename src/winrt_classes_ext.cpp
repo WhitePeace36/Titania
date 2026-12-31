@@ -589,7 +589,7 @@ struct WeakRefSourceTearOff final : IWeakReferenceSource_ {
         WeakRefControl *c = __atomic_exchange_n(&ctrl, nullptr, __ATOMIC_ACQ_REL);
         if (c) c->invalidate_from_owner();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
     ULONG WINAPI AddRef() override { return outer->AddRef(); }
     ULONG WINAPI Release() override { return outer->Release(); }
     HRESULT WINAPI GetWeakReference(IWeakReference_ **out) override
@@ -730,7 +730,7 @@ class BufferImpl final : public IBuffer_ {
     uint32_t length_ = 0;
     struct ByteAccessTearOff final : IBufferByteAccess_ {
         BufferImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI Buffer(uint8_t **value) override
@@ -803,7 +803,7 @@ class BufferFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IBufferFactory_ {
         BufferFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -821,7 +821,7 @@ class BufferFactory final : public tt::IActivationFactory {
     };
     struct StaticsTearOff final : IBufferStatics_ {
         BufferFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -893,7 +893,7 @@ class CompletedAsyncAction final : public IAsyncAction_ {
     bool handler_assigned_ = false;
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedAsyncAction *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -1064,7 +1064,7 @@ class CompletedAsyncOp final : public IAsyncOperation_<T> {
     AgileComPtr<IAsyncOperationCompletedHandler_<T>> handler_;   /* Close() never frees it under an in-flight get_Completed (H1) */
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedAsyncOp *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -1263,7 +1263,7 @@ class StringVectorView final : public IVectorView_<HSTRING> {
     std::vector<std::u16string> items_;
     struct IterableTearOff final : IIterable_<HSTRING> {
         StringVectorView *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -1353,7 +1353,7 @@ class StringVectorImpl final : public IVector_<HSTRING> {
     std::vector<std::u16string> items_;
     struct IterableTearOff final : IIterable_<HSTRING> {
         StringVectorImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -1699,7 +1699,7 @@ class EmptyVectorView final : public IVectorView_<T> {
     GUID itor_iid_;
     struct IterableTearOff final : IIterable_<T> {
         EmptyVectorView *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -1944,7 +1944,7 @@ class ApiInformationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IApiInformationStatics_ {
         ApiInformationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -2148,7 +2148,7 @@ class DataWriterImpl final : public IDataWriter_ {
     bool closed_ = false;
     struct ClosableTearOff final : IClosable_ {
         DataWriterImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -2635,7 +2635,7 @@ class DataWriterFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IDataWriterFactory_ {
         DataWriterFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -2812,7 +2812,7 @@ class PropertyValueImpl final : public IPropertyValue_ {
 
     struct RefTearOff final : IReferenceRaw_ {
         PropertyValueImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3225,7 +3225,7 @@ class PropertyValueFactory final : public tt::IActivationFactory {
             *pv = obj;
             return S_OK;
         }
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3345,7 +3345,7 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : ICryptographicBufferStatics_ {
         CryptographicBufferFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3643,7 +3643,7 @@ class KeyCredentialManagerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IKeyCredentialManagerStatics_ {
         KeyCredentialManagerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3795,7 +3795,7 @@ class LanguageImpl final : public ILanguage_ {
     int32_t layout_dir_ = 0; /* 0=Ltr, 1=Rtl */
     struct Lang2TearOff final : ILanguage2_ {
         LanguageImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3875,7 +3875,7 @@ class LanguageFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : ILanguageFactory_ {
         LanguageFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3898,7 +3898,7 @@ class LanguageFactory final : public tt::IActivationFactory {
     };
     struct StaticsTearOff final : ILanguageStatics_ {
         LanguageFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -3919,7 +3919,7 @@ class LanguageFactory final : public tt::IActivationFactory {
     };
     struct Statics2TearOff final : ILanguageStatics2_ {
         LanguageFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4060,7 +4060,7 @@ class GeographicRegionFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IGeographicRegionFactory_ {
         GeographicRegionFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4078,7 +4078,7 @@ class GeographicRegionFactory final : public tt::IActivationFactory {
     };
     struct StaticsTearOff final : IGeographicRegionStatics_ {
         GeographicRegionFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4140,7 +4140,7 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IApplicationLanguagesStatics_ {
         ApplicationLanguagesFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4180,7 +4180,7 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
     };
     struct Statics2TearOff final : IApplicationLanguagesStatics2_ {
         ApplicationLanguagesFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4242,7 +4242,7 @@ class GlobalizationPreferencesFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IGlobalizationPreferencesStatics_ {
         GlobalizationPreferencesFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4429,7 +4429,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
     LONG refs_ = 1;
     struct Disp2TearOff final : IDisplayInformation2_ {
         DisplayInformationImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4439,7 +4439,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
     };
     struct Disp3TearOff final : IDisplayInformation3_ {
         DisplayInformationImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4449,7 +4449,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
     };
     struct Disp4TearOff final : IDisplayInformation4_ {
         DisplayInformationImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4474,7 +4474,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
     };
     struct Disp5TearOff final : IDisplayInformation5_ {
         DisplayInformationImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4549,7 +4549,7 @@ class DisplayInformationFactory final : public tt::IActivationFactory {
     int32_t auto_rot_ = 0;
     struct StaticsTearOff final : IDisplayInformationStatics_ {
         DisplayInformationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4602,7 +4602,7 @@ class CoreWindowFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : public ICoreWindowStatic_ {
         CoreWindowFactory *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4665,7 +4665,7 @@ class CoreComponentInputSourceImpl final : public ICoreInputSourceBase_ {
     std::vector<std::pair<int64_t, tt::IUnknown *>> handlers_;
     struct InteropTearOff final : ICoreInputInterop_ {
         CoreComponentInputSourceImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI SetInputSource(tt::IUnknown *value) override
@@ -4840,7 +4840,7 @@ class DesignModeFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IDesignModeStatics_ {
         DesignModeFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4850,7 +4850,7 @@ class DesignModeFactory final : public tt::IActivationFactory {
     };
     struct S2 final : IDesignModeStatics2_ {
         DesignModeFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4890,7 +4890,7 @@ class PackageFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IPackageStatics_ {
         PackageFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -4983,7 +4983,7 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IThreadPoolStatics_ {
         ThreadPoolFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5169,7 +5169,7 @@ class ToastNotificationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IToastNotificationFactory_ {
         ToastNotificationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5250,7 +5250,7 @@ class ToastNotificationManagerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IToastNotificationManagerStatics_ {
         ToastNotificationManagerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5312,7 +5312,7 @@ class ColorHelperFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IColorHelperStatics_ {
         ColorHelperFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5327,7 +5327,7 @@ class ColorHelperFactory final : public tt::IActivationFactory {
     };
     struct S2 final : IColorHelperStatics2_ {
         ColorHelperFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5444,7 +5444,7 @@ class JsonValueImpl final : public IJsonValue_ {
     std::u16string str_;
     struct StringableTearOff final : IStringable_ {
         JsonValueImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5513,7 +5513,7 @@ class JsonObjectImpl final : public IJsonObject_ {
     std::vector<IJsonValue_ *> retired_;
     struct ValueTearOff final : IJsonValue_ {
         JsonObjectImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5529,7 +5529,7 @@ class JsonObjectImpl final : public IJsonObject_ {
     };
     struct StringableTearOff final : IStringable_ {
         JsonObjectImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5875,7 +5875,7 @@ class JsonArrayImpl final : public IJsonArray_ {
     std::vector<IJsonValue_ *> items_;
     struct ValueTearOff final : IJsonValue_ {
         JsonArrayImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -5891,7 +5891,7 @@ class JsonArrayImpl final : public IJsonArray_ {
     };
     struct StringableTearOff final : IStringable_ {
         JsonArrayImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6235,7 +6235,7 @@ class JsonValueFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IJsonValueStatics_ {
         JsonValueFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6501,7 +6501,7 @@ class InputPaneFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IInputPaneStatics_ {
         InputPaneFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6511,7 +6511,7 @@ class InputPaneFactory final : public tt::IActivationFactory {
     };
     struct S2 final : IInputPaneStatics2_ {
         InputPaneFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6622,7 +6622,7 @@ class UISettingsImpl final : public IUISettings_ {
     LONG refs_ = 1;
     struct S2 final : IUISettings2_ {
         UISettingsImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6634,7 +6634,7 @@ class UISettingsImpl final : public IUISettings_ {
     };
     struct S3 final : IUISettings3_ {
         UISettingsImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6779,7 +6779,7 @@ class UIViewSettingsFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IUIViewSettingsStatics_ {
         UIViewSettingsFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6862,7 +6862,7 @@ class CoreInputViewImpl final : public ICoreInputView_ {
     WeakRefSourceTearOff weak_;
     struct V2 final : ICoreInputView2_ {
         CoreInputViewImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6876,7 +6876,7 @@ class CoreInputViewImpl final : public ICoreInputView_ {
     };
     struct V3 final : ICoreInputView3_ {
         CoreInputViewImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6888,7 +6888,7 @@ class CoreInputViewImpl final : public ICoreInputView_ {
     };
     struct V4 final : ICoreInputView4_ {
         CoreInputViewImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6936,7 +6936,7 @@ class CoreInputViewFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ICoreInputViewStatics_ {
         CoreInputViewFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -6946,7 +6946,7 @@ class CoreInputViewFactory final : public tt::IActivationFactory {
     };
     struct S2 final : ICoreInputViewStatics2_ {
         CoreInputViewFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7192,7 +7192,7 @@ class CoreTextServicesManagerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ICoreTextServicesManagerStatics_ {
         CoreTextServicesManagerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7279,7 +7279,7 @@ class CoreDragDropManagerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ICoreDragDropManagerStatics_ {
         CoreDragDropManagerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7289,7 +7289,7 @@ class CoreDragDropManagerFactory final : public tt::IActivationFactory {
     };
     struct InteropTearOff final : IDragDropManagerInterop_ {
         CoreDragDropManagerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7344,7 +7344,7 @@ class IsolatedWindowsEnvironmentHostFactory final : public tt::IActivationFactor
     LONG refs_ = 1;
     struct S1 final : IIsolatedWindowsEnvironmentHostStatics_ {
         IsolatedWindowsEnvironmentHostFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7436,7 +7436,7 @@ class DeviceAccessInformationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IDeviceAccessInformationStatics_ {
         DeviceAccessInformationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7668,7 +7668,7 @@ class DevPropMapView final : public IDevMapView_ {
     std::vector<DevPropItem> items_;
     struct IterTearOff final : IDevIterableKVP_ {
         DevPropMapView *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -7839,7 +7839,7 @@ class DeviceVectorView final : public IVectorView_<tt::IInspectable *> {
     std::vector<DeviceInformationImpl *> items_;
     struct IterTearOff final : IIterable_<tt::IInspectable *> {
         DeviceVectorView *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -9279,7 +9279,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
     }
     struct S1 final : IDeviceInformationStatics_ {
         DeviceInformationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -9302,7 +9302,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
     };
     struct S2 final : IDeviceInformationStatics2_ {
         DeviceInformationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -9348,7 +9348,7 @@ class RadioFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IRadioStatics_ {
         RadioFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -9594,7 +9594,7 @@ class BluetoothAdapterFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IBluetoothAdapterStatics_ {
         BluetoothAdapterFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -9674,7 +9674,7 @@ class BluetoothDeviceFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IBluetoothDeviceStatics_ {
         BluetoothDeviceFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -9749,7 +9749,7 @@ class BluetoothLEDeviceFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IBluetoothLEDeviceStatics_ {
         BluetoothLEDeviceFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -10125,7 +10125,7 @@ class UsbDeviceFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IUsbDeviceStatics_ {
         UsbDeviceFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -10399,7 +10399,7 @@ class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
     struct CloseIface final : IClosable_ {
         WgcSurfaceImpl *o;
         explicit CloseIface(WgcSurfaceImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -10415,7 +10415,7 @@ class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
     struct DxgiIface final : IDirect3DDxgiInterfaceAccess_wgc_ {
         WgcSurfaceImpl *o;
         explicit DxgiIface(WgcSurfaceImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetInterface(const GUID &iid, void **out) override
@@ -10471,7 +10471,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
     struct F2 final : IDirect3D11CaptureFrame2_ {
         Direct3D11CaptureFrameImpl *o;
         explicit F2(Direct3D11CaptureFrameImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -10535,7 +10535,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 struct IterableTearOff final : IIterable_<RectInt32_> {
                     SingleRectView *o;
                     explicit IterableTearOff(SingleRectView *p) : o(p) {}
-                    HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+                    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
                     ULONG WINAPI AddRef() override { return o->AddRef(); }
                     ULONG WINAPI Release() override { return o->Release(); }
                     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -10604,7 +10604,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
     struct CloseIface final : IClosable_ {
         Direct3D11CaptureFrameImpl *o;
         explicit CloseIface(Direct3D11CaptureFrameImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -10802,7 +10802,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     struct S2 final : IGraphicsCaptureSession2_ {
         GraphicsCaptureSessionImpl *o;
         explicit S2(GraphicsCaptureSessionImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -10831,7 +10831,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     struct S3 final : IGraphicsCaptureSession3_ {
         GraphicsCaptureSessionImpl *o;
         explicit S3(GraphicsCaptureSessionImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -10860,7 +10860,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     struct CloseIface final : IClosable_ {
         GraphicsCaptureSessionImpl *o;
         explicit CloseIface(GraphicsCaptureSessionImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -11242,7 +11242,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     struct CloseIface final : IClosable_ {
         Direct3D11CaptureFramePoolImpl *o;
         explicit CloseIface(Direct3D11CaptureFramePoolImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -11900,7 +11900,7 @@ class GraphicsCaptureSessionFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IGraphicsCaptureSessionStatics_ {
         GraphicsCaptureSessionFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -11947,7 +11947,7 @@ class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
     struct S1 final : IDirect3D11CaptureFramePoolStatics_ {
         Direct3D11CaptureFramePoolFactory *o;
         explicit S1(Direct3D11CaptureFramePoolFactory *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -11959,7 +11959,7 @@ class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
     struct S2 final : IDirect3D11CaptureFramePoolStatics2_ {
         Direct3D11CaptureFramePoolFactory *o;
         explicit S2(Direct3D11CaptureFramePoolFactory *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -12042,7 +12042,7 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
     struct S1 final : IGraphicsCaptureItemStatics_ {
         GraphicsCaptureItemFactory *o;
         explicit S1(GraphicsCaptureItemFactory *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -12058,7 +12058,7 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
     struct S2 final : IGraphicsCaptureItemStatics2_ {
         GraphicsCaptureItemFactory *o;
         explicit S2(GraphicsCaptureItemFactory *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
@@ -12072,7 +12072,7 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
     struct Interop final : IGraphicsCaptureItemInterop_ {
         GraphicsCaptureItemFactory *o;
         explicit Interop(GraphicsCaptureItemFactory *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI CreateForWindow(HWND w, const GUID &riid, void **res) override { return make_item_for_hwnd(w, riid, res); }
@@ -12106,7 +12106,7 @@ class GraphicsCapturePickerImpl final : public IGraphicsCapturePicker_ {
     struct InitWin final : IInitializeWithWindow_wgc_ {
         GraphicsCapturePickerImpl *o;
         explicit InitWin(GraphicsCapturePickerImpl *p) : o(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI Initialize(HWND hwnd) override { o->owner_ = hwnd; return S_OK; }
@@ -12256,7 +12256,7 @@ class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
     tt::ComBoxNode<tt::IUnknown> *progress_ = nullptr;
     struct InfoTearOff final : IAsyncInfo_ {
         DeploymentAsyncOpImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -12611,7 +12611,7 @@ class InspectableVectorViewImpl final : public IVectorView_<tt::IInspectable *> 
     std::vector<tt::IInspectable *> items_;
     struct IterTearOff final : IIterable_<tt::IInspectable *> {
         InspectableVectorViewImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -12781,7 +12781,7 @@ class StorageStreamTransactionImpl final : public IStorageStreamTransaction_pm_ 
     tt::WinRtTxStream tx_;
     struct ClosableTearOff final : IClosable_ {
         StorageStreamTransactionImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -12830,7 +12830,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
     std::u16string name_;
     struct ItemTearOff final : IStorageItem_pm_ {
         StorageFileItemImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -13093,7 +13093,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
     std::u16string name_;
     struct ItemTearOff final : IStorageItem_pm_ {
         StorageFolderItemImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -13661,7 +13661,7 @@ class PackageObjImpl final : public IPackage_pm_ {
     RegisteredPkgInfo info_;
     struct Pkg3TearOff final : IPackage3_pm_ {
         PackageObjImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -13847,7 +13847,7 @@ class PackageManagerImpl final : public IPackageManager_ {
     }
     struct PM2TearOff final : IPackageManager2_ {
         PackageManagerImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -14260,7 +14260,7 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IAppCapabilityStatics_ {
         AppCapabilityFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -14390,7 +14390,7 @@ class ClosedCaptionPropertiesFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IClosedCaptionPropertiesStatics_ {
         ClosedCaptionPropertiesFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -14725,7 +14725,7 @@ class MusicDisplayPropertiesImpl final : public IMusicDisplayProperties_ {
     StringVectorImpl *genres_ = nullptr;
     struct P2TearOff final : IMusicDisplayProperties2_ {
         MusicDisplayPropertiesImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15000,7 +15000,7 @@ class SystemMediaTransportControlsFactory final : public tt::IActivationFactory 
     LONG refs_ = 1;
     struct S1 final : ISystemMediaTransportControlsStatics_ {
         SystemMediaTransportControlsFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15010,7 +15010,7 @@ class SystemMediaTransportControlsFactory final : public tt::IActivationFactory 
     };
     struct InteropTearOff final : ISystemMediaTransportControlsInterop_ {
         SystemMediaTransportControlsFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15196,7 +15196,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
     }
     struct MP2TearOff final : IMediaPlayer2_ {
         MediaPlayerImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15217,7 +15217,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
     };
     struct ClosableTearOff final : IClosable_ {
         MediaPlayerImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15423,7 +15423,7 @@ class BackgroundMediaPlayerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IBackgroundMediaPlayerStatics_ {
         BackgroundMediaPlayerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15519,7 +15519,7 @@ class SpeechRecListConstraintImpl final : public ISpeechRecognitionListConstrain
     StringVectorImpl *commands_ = nullptr;
     struct ConstraintTearOff final : ISpeechRecognitionConstraint_ {
         SpeechRecListConstraintImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15581,7 +15581,7 @@ class SpeechRecListConstraintFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct F1 final : ISpeechRecognitionListConstraintFactory_ {
         SpeechRecListConstraintFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -15773,7 +15773,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     std::vector<tt::IInspectable *> items_;
     struct IterTearOff final : IIterable_<tt::IInspectable *> {
         ConstraintVectorImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16254,7 +16254,7 @@ class SpeechRecognizerImpl final : public ISpeechRecognizer_ {
     WeakRefSourceTearOff weak_;
     struct SR2TearOff final : ISpeechRecognizer2_ {
         SpeechRecognizerImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16279,7 +16279,7 @@ class SpeechRecognizerImpl final : public ISpeechRecognizer_ {
     };
     struct ClosableTearOff final : IClosable_ {
         SpeechRecognizerImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16404,7 +16404,7 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct F1 final : ISpeechRecognizerFactory_ {
         SpeechRecognizerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16422,7 +16422,7 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
     };
     struct S1 final : ISpeechRecognizerStatics_ {
         SpeechRecognizerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16434,7 +16434,7 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
     };
     struct S2 final : ISpeechRecognizerStatics2_ {
         SpeechRecognizerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16519,7 +16519,7 @@ class VoiceVectorViewImpl final : public IVectorView_<tt::IInspectable *> {
     VoiceInformationImpl *voice_ = nullptr;
     struct IterTearOff final : IIterable_<tt::IInspectable *> {
         VoiceVectorViewImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16620,7 +16620,7 @@ class SpeechSynthesisStreamImpl final : public ISpeechSynthesisStream_ {
 
     struct RasTearOff final : IRandomAccessStream_wr_ {
         SpeechSynthesisStreamImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16638,7 +16638,7 @@ class SpeechSynthesisStreamImpl final : public ISpeechSynthesisStream_ {
     };
     struct CtTearOff final : IContentTypeProvider_wr_ {
         SpeechSynthesisStreamImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16648,7 +16648,7 @@ class SpeechSynthesisStreamImpl final : public ISpeechSynthesisStream_ {
     };
     struct InTearOff final : IInputStream_wr_ {
         SpeechSynthesisStreamImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16661,7 +16661,7 @@ class SpeechSynthesisStreamImpl final : public ISpeechSynthesisStream_ {
     };
     struct OutTearOff final : IOutputStream_wr_ {
         SpeechSynthesisStreamImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16672,7 +16672,7 @@ class SpeechSynthesisStreamImpl final : public ISpeechSynthesisStream_ {
     };
     struct ClTearOff final : IClosable_ {
         SpeechSynthesisStreamImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16770,7 +16770,7 @@ class SpeechSynthesizerImpl final : public ISpeechSynthesizer_ {
     WeakRefSourceTearOff weak_;
     struct ClosableTearOff final : IClosable_ {
         SpeechSynthesizerImpl *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -16843,7 +16843,7 @@ class SpeechSynthesizerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IInstalledVoicesStatic_ {
         SpeechSynthesizerFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17109,7 +17109,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
     std::vector<UsedWin> used_windows_;
     struct Interop final : IHolographicSpaceInterop_ {
         HolographicSpaceFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17190,7 +17190,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
     };
     struct S2 final : IHolographicSpaceStatics2_ {
         HolographicSpaceFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17203,7 +17203,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
     };
     struct S3 final : IHolographicSpaceStatics3_ {
         HolographicSpaceFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17244,7 +17244,7 @@ class SpatialAnchorExporterFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ISpatialAnchorExporterStatics_ {
         SpatialAnchorExporterFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17290,7 +17290,7 @@ class SpatialSurfaceObserverFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ISpatialSurfaceObserverStatics_ {
         SpatialSurfaceObserverFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17304,7 +17304,7 @@ class SpatialSurfaceObserverFactory final : public tt::IActivationFactory {
     };
     struct S2 final : ISpatialSurfaceObserverStatics2_ {
         SpatialSurfaceObserverFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17382,7 +17382,7 @@ class OnlineIdTicketReqFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct F1 final : IOnlineIdServiceTicketRequestFactory_ {
         OnlineIdTicketReqFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17506,7 +17506,7 @@ class OnlineIdSystemAuthenticatorFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IOnlineIdSystemAuthenticatorStatics_ {
         OnlineIdSystemAuthenticatorFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17546,7 +17546,7 @@ class UserConsentVerifierFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IUserConsentVerifierStatics_ {
         UserConsentVerifierFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17610,7 +17610,7 @@ class ApplicationDataFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IApplicationDataStatics_ {
         ApplicationDataFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17620,7 +17620,7 @@ class ApplicationDataFactory final : public tt::IActivationFactory {
     };
     struct S2 final : IApplicationDataStatics2_ {
         ApplicationDataFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17710,7 +17710,7 @@ class SystemIdentificationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ISystemIdentificationStatics_ {
         SystemIdentificationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -17749,7 +17749,7 @@ class SmbiosInformationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : ISmbiosInformationStatics_ {
         SmbiosInformationFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18004,7 +18004,7 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
     std::vector<WwwFormUrlDecoderEntryImpl *> entries_;
     struct VectorViewTearOff final : IVectorView_WwwEntry_ {
         WwwFormUrlDecoderImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18056,7 +18056,7 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
     } vv_;
     struct IterableTearOff final : IIterable_WwwEntry_ {
         WwwFormUrlDecoderImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18130,7 +18130,7 @@ class WwwFormUrlDecoderFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IWwwFormUrlDecoderFactory_ {
         WwwFormUrlDecoderFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18204,7 +18204,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
 
     struct WeakSrcTearOff final : IWeakReferenceSource_ {
         UriRuntimeClassImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetWeakReference(IWeakReference_ **wr) override
@@ -18219,7 +18219,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
 
     struct CanonTearOff final : IUriRuntimeClassWithAbsoluteCanonical_ {
         UriRuntimeClassImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18231,7 +18231,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
 
     struct StringableTearOff final : IStringable_uri_ {
         UriRuntimeClassImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18738,7 +18738,7 @@ class UriFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IUriRuntimeClassFactory_ {
         UriFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -18867,7 +18867,7 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
     std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> handlers_;
     struct ByteAccessTearOff final : IMemoryBufferByteAccess_ {
         MemoryBufferReferenceImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetBuffer(uint8_t **value, uint32_t *capacity) override
@@ -18893,7 +18893,7 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
     } ba_;
     struct ClosableTearOff final : IClosable_ {
         MemoryBufferReferenceImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -19073,7 +19073,7 @@ class MemoryBufferImpl final : public IMemoryBuffer_ {
     MemoryBufferShared *shared_ = nullptr;
     struct ClosableTearOff final : IClosable_ {
         MemoryBufferImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -19224,7 +19224,7 @@ class MemoryBufferFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IMemoryBufferFactory_ {
         MemoryBufferFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -19595,7 +19595,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         uint64_t snap_ver_;
         struct IterableTearOff final : IIterable_KVP_S_<Val> {
             MapView *outer = nullptr;
-            HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+            HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
             ULONG WINAPI AddRef() override { return outer->AddRef(); }
             ULONG WINAPI Release() override { return outer->Release(); }
             HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -19656,7 +19656,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
 
     struct PropSetTearOff final : IPropertySet_ {
         ObservableStringMapImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -19666,7 +19666,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
 
     struct ObsTearOff final : IObservableMap_S_<Val> {
         ObservableStringMapImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -19725,7 +19725,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
 
     struct IterableTearOff final : IIterable_KVP_S_<Val> {
         ObservableStringMapImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -20098,7 +20098,7 @@ class DataReaderImpl final : public IDataReader_ {
     bool closed_ = false;
     struct ClosableTearOff final : IClosable_ {
         DataReaderImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -20430,7 +20430,7 @@ class DataReaderFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct FactoryTearOff final : IDataReaderFactory_ {
         DataReaderFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -20448,7 +20448,7 @@ class DataReaderFactoryImpl final : public tt::IActivationFactory {
     } factory_;
     struct StaticsTearOff final : IDataReaderStatics_ {
         DataReaderFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -20662,7 +20662,7 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
     }
     struct FactoryTearOff final : ICalendarFactory_ {
         CalendarFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -20726,7 +20726,7 @@ class CalendarIdentifiersFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : ICalendarIdentifiersStatics_ {
         CalendarIdentifiersFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -20768,7 +20768,7 @@ class ClockIdentifiersFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IClockIdentifiersStatics_ {
         ClockIdentifiersFactoryImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21021,7 +21021,7 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
     std::vector<IXmlNode_dom_ *> nodes_;
     struct VecViewTearOff final : IVectorView_<tt::IInspectable *> {
         XmlDomNodeListImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21063,7 +21063,7 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
     } vv_;
     struct IterTearOff final : IIterable_<tt::IInspectable *> {
         XmlDomNodeListImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21307,7 +21307,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct NodeTearOff final : IXmlNode_dom_ {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21556,7 +21556,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct SerTearOff final : IXmlNodeSerializer_dom_ {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21601,7 +21601,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct AttrTearOff final : IXmlAttribute_dom_ {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21631,7 +21631,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct CharDataTearOff final : IXmlCharacterData_dom_ {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21705,7 +21705,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct TextTearOff final : IXmlText_dom_ {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21736,7 +21736,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct PiTearOff final : IXmlProcessingInstruction_dom_ {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -21765,7 +21765,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     struct MarkerTearOff final : tt::IInspectable {
         XmlDomNodeImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -22631,7 +22631,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
 
     struct IoTearOff final : IXmlDocumentIO_dom_ {
         XmlDocumentImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -22683,7 +22683,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
     } io_;
     struct SerTearOff final : IXmlNodeSerializer_dom_ {
         XmlDocumentImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -22705,7 +22705,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
     } ser_;
     struct DocNodeTearOff final : IXmlNode_dom_ {
         XmlDocumentImpl *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -23179,7 +23179,7 @@ class WebErrorFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct S1 final : IWebErrorStatics_ {
         WebErrorFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -23270,7 +23270,7 @@ class HttpMethodFactory final : public tt::IActivationFactory {
     }
     struct F1 final : IHttpMethodFactory_ {
         HttpMethodFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
@@ -23287,7 +23287,7 @@ class HttpMethodFactory final : public tt::IActivationFactory {
     } f1_;
     struct S1 final : IHttpMethodStatics_ {
         HttpMethodFactory *outer;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }

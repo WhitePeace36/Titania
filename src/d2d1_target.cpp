@@ -203,6 +203,27 @@ struct TargetWicFactory_ : tt::IUnknown {
 /* ---- render targets ---- */
 enum RTKind { RT_DXGI, RT_HWND, RT_DC, RT_WIC, RT_BITMAP, RT_CONTEXT };
 struct ClipInfo { IRect sc; D2D1_RECT_F clip; bool aa; };
+static void WINAPI __attribute__((noinline, cold)) mask_delete_ms(Mask *m) { delete m; }
+struct MaskPtr {
+    Mask *p = nullptr;
+    MaskPtr() = default;
+    ~MaskPtr() { if (__builtin_expect(p != nullptr, 0)) mask_delete_ms(p); }
+    MaskPtr(MaskPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    MaskPtr &operator=(MaskPtr &&o) noexcept
+    {
+        if (this != &o) {
+            if (__builtin_expect(p != nullptr, 0)) mask_delete_ms(p);
+            p = o.p;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    MaskPtr(const MaskPtr &) = delete;
+    MaskPtr &operator=(const MaskPtr &) = delete;
+    explicit operator bool() const { return p != nullptr; }
+    Mask *operator->() const { return p; }
+    Mask &operator*() const { return *p; }
+};
 struct ClipEntry {
     bool layer = false, aa = false;
     D2D1_RECT_F r = {};
@@ -211,7 +232,7 @@ struct ClipEntry {
     Layer *layer_obj = nullptr;
     float opacity = 1;
     bool has_mask = false;
-    Mask mask;
+    MaskPtr mask;
     ID2D1Brush *opacity_brush = nullptr;   /* a snapshot, with the device transform PushLayer was called under */
     Mat brush_xf = IDENTITY;   /* the context's transform, units and DPI at PushLayer, for it */
     UINT32 brush_unit = 0;
@@ -384,6 +405,23 @@ struct RT {
         }
     }
     EffectPool effects;
+    Mask *mask_scratch = nullptr;           /* reusable rasterize() scratch owned by RT (taken by MaskBox, returned on exit) */
+    Mask *take_mask_scratch()
+    {
+        Mask *p = mask_scratch;
+        mask_scratch = nullptr;
+        return p ? p : new (std::nothrow) Mask();
+    }
+    void put_mask_scratch(Mask *p)
+    {
+        if (!p) return;
+        p->x0 = p->y0 = p->w = p->h = 0;
+        p->a.clear();
+        /* Trim retained vector buffer only when oversized (>4 MiB) so huge one-off fills do not stay pinned. */
+        if (p->a.capacity() > (4u << 20)) std::vector<uint8_t>().swap(p->a);
+        if (!mask_scratch) mask_scratch = p;
+        else delete p;
+    }
     std::shared_ptr<VertexBufferCache> vb_cache = tt::try_make_shared<VertexBufferCache>();
     bool opacity = false;   /* the current draw has an opacity brush: */
     Params op;
@@ -680,11 +718,13 @@ struct RT {
         return opacity;
     }
     struct MaskBox {
+        RT *rt;
         Mask *m;
         tt::UnwindUndo u;
-        __attribute__((always_inline)) MaskBox() : m(new (std::nothrow) Mask()),
-            u(m, [](void *p) { delete static_cast<Mask *>(p); }) {}
-        __attribute__((always_inline)) ~MaskBox() { u.end(); delete m; }
+        __attribute__((always_inline)) explicit MaskBox(RT *owner)
+            : rt(owner), m(owner->take_mask_scratch()),
+              u(m, [](void *p) { delete static_cast<Mask *>(p); }) {}
+        __attribute__((always_inline)) ~MaskBox() { u.end(); rt->put_mask_scratch(m); }
         MaskBox(const MaskBox &) = delete;
         MaskBox &operator=(const MaskBox &) = delete;
     };
@@ -692,7 +732,7 @@ struct RT {
     {
         ClipInfo ci;
         if (!clip_info(ci, false)) return;
-        MaskBox mb;
+        MaskBox mb(this);
         if (!mb.m) { set_error(E_OUTOFMEMORY); return; }
         if (!rasterize(polys, nonzero, ci.sc, aliased, *mb.m)) return;
         draw_mask(p, srv, samp, ci, *mb.m);
@@ -961,7 +1001,7 @@ struct RT {
         return true;
     }
     /* tint: a colour the pixels are multiplied with (sprites); clamp_src: clamp linear UVs to src rect in shader */
-    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src, const D2D1_COLOR_F *tint = nullptr, bool clamp_src = false)
+    void WINAPI __attribute__((noipa)) draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src, const D2D1_COLOR_F *tint = nullptr, bool clamp_src = false)
     {
         Params p; D2D1_RECT_F d; Pin<Bitmap> bm_pin;
         if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm_pin, clamp_src)) return;
@@ -1017,7 +1057,7 @@ struct RT {
         return true;
     }
     /* the brush through the alpha of a bitmap */
-    void fill_opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+    void WINAPI __attribute__((noipa)) fill_opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
     {
         if (!can_draw()) return;
         if (aa != D2D1_ANTIALIAS_MODE_ALIASED) { set_error(D2DERR_WRONG_STATE); return; }   /* as documented */
@@ -1046,7 +1086,7 @@ struct RT {
         *unlocked = true;
         PathSink *ps = path_sink_create();
         if (!ps) { set_error(E_OUTOFMEMORY); return false; }
-        MaskBox mk_box;
+        MaskBox mk_box(this);
         if (!mk_box.m) { path_sink_release(ps); set_error(E_OUTOFMEMORY); return false; }
         Mask &mk = *mk_box.m;
         IDWriteFontFace *face = (IDWriteFontFace *)k.face;
@@ -1310,12 +1350,12 @@ struct RT {
         if (!gr.isSideways && glyph_run_atlas(origin, &gr, b, p, srv, samp)) return;
         outline_run(origin, &gr, b);
     }
-    void draw_glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring)
+    void WINAPI __attribute__((noipa)) draw_glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring)
     {
         if (__builtin_expect(list != nullptr, 0)) record([&] { return list->glyphs(origin, run, desc, b, measuring); });
         else glyph_run(origin, run, b);
     }
-    void fill_rect(const D2D1_RECT_F &rc, ID2D1Brush *b)
+    void WINAPI __attribute__((noipa)) fill_rect(const D2D1_RECT_F &rc, ID2D1Brush *b)
     {
         if (__builtin_expect(list != nullptr, 0)) { record([&] { return list->fill_rectangle(rc, b); }); return; }
         if (!can_draw()) return;
@@ -1358,7 +1398,7 @@ struct RT {
         } else set_error(hr);
         path_sink_release(ps);
     }
-    void clear(const D2D1_COLOR_F *col)
+    void WINAPI __attribute__((noipa)) clear(const D2D1_COLOR_F *col)
     {
         if (__builtin_expect(list != nullptr, 0)) { record([&] { return list->clear(col); }); return; }
         if (!can_draw()) return;
@@ -1386,7 +1426,7 @@ struct RT {
         draw_quad(p, nullptr, nullptr, ci, ci.sc);
         blend = saved;
     }
-    void push_clip(const D2D1_RECT_F *r, UINT32 mode)
+    void WINAPI __attribute__((noipa)) push_clip(const D2D1_RECT_F *r, UINT32 mode)
     {
         if (!r) { set_error(E_INVALIDARG); return; }
         if (list) { record([&] { return list->push_clip(*r, mode); }); return; }
@@ -1395,28 +1435,31 @@ struct RT {
         e.aa = mode == D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
         clips.push_back(std::move(e));
     }
-    void pop_clip()
+    void WINAPI __attribute__((noinline, cold)) pop_clip_list()
     {
-        if (list) { record([&] { return list->pop(ListOp::PUSH_CLIP); }); return; }
+        record([&] { return list->pop(ListOp::PUSH_CLIP); });
+    }
+    void WINAPI TT_NOSP pop_clip()
+    {
+        if (__builtin_expect(list != nullptr, 0)) { pop_clip_list(); return; }
         /* nothing pushed: unbalanced; a layer on top: the wrong pop (Win11 26100) */
         if (clips.empty()) { set_error(D2DERR_PUSH_POP_UNBALANCED); return; }
         if (clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
         clips.pop_back();
     }
-    void push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_ = 0);
-    void pop_layer();
+    void WINAPI __attribute__((noipa)) push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_ = 0);
+    void WINAPI __attribute__((noinline, cold)) pop_layer_list();
+    void WINAPI __attribute__((noinline)) pop_layer_active();
+    void WINAPI TT_NOSP __attribute__((noipa)) pop_layer();
     void unwind_layer(ClipEntry &e, bool composite);
-    void draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options);
-    void draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options);
-    void WINAPI __attribute__((noipa)) begin_draw();
-    HRESULT end_draw(D2D1_TAG *t1, D2D1_TAG *t2);
-    HRESULT flush(D2D1_TAG *t1, D2D1_TAG *t2)
+    void WINAPI __attribute__((noipa)) draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options);
+    void WINAPI __attribute__((noipa)) draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options);
+    void WINAPI __attribute__((noinline, cold)) begin_draw_dc_wic();
+    void WINAPI TT_NOSP __attribute__((noipa)) begin_draw();
+    HRESULT WINAPI __attribute__((noinline)) end_draw_active(D2D1_TAG *t1, D2D1_TAG *t2);
+    HRESULT WINAPI TT_NOSP __attribute__((noipa)) end_draw(D2D1_TAG *t1, D2D1_TAG *t2);
+    HRESULT WINAPI __attribute__((noinline)) flush_active(D2D1_TAG *t1, D2D1_TAG *t2)
     {
-        if (!drawing) {   /* outside BeginDraw/EndDraw (Win11 26100); the error state is untouched */
-            if (t1) *t1 = 0;
-            if (t2) *t2 = 0;
-            return D2DERR_WRONG_STATE;
-        }
         leave();
         { FUnlock unl(factory); OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
         HRESULT hr = error;
@@ -1424,6 +1467,26 @@ struct RT {
         if (t2) *t2 = FAILED(hr) ? etag2 : 0;
         return hr;
     }
+    HRESULT WINAPI TT_NOSP __attribute__((noipa)) flush(D2D1_TAG *t1, D2D1_TAG *t2)
+    {
+        if (!drawing) {   /* outside BeginDraw/EndDraw (Win11 26100); the error state is untouched */
+            if (t1) *t1 = 0;
+            if (t2) *t2 = 0;
+            return D2DERR_WRONG_STATE;
+        }
+        return flush_active(t1, t2);
+    }
+    void WINAPI __attribute__((noipa)) draw_line_locked(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
+    void WINAPI __attribute__((noipa)) draw_rect_locked(const D2D1_RECT_F *rc, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
+    void WINAPI __attribute__((noipa)) draw_rounded_rect_locked(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
+    void WINAPI __attribute__((noipa)) fill_rounded_rect_locked(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b);
+    void WINAPI __attribute__((noipa)) draw_ellipse_locked(const D2D1_ELLIPSE *e, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
+    void WINAPI __attribute__((noipa)) fill_ellipse_locked(const D2D1_ELLIPSE *e, ID2D1Brush *b);
+    void WINAPI __attribute__((noipa)) draw_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
+    void WINAPI __attribute__((noipa)) fill_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, const BrushCore *bc, ID2D1Brush *opacity);
+    void WINAPI __attribute__((noipa)) fill_mesh_locked(tt::IUnknown *mesh, ID2D1Brush *b);
+    void WINAPI __attribute__((noinline, cold)) record_opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src);
+    void WINAPI __attribute__((noinline, cold)) record_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src);
     HRESULT readback(BYTE *dst, UINT pitch);
     void set_dpi(float x, float y)
     {
@@ -1433,7 +1496,7 @@ struct RT {
     }
 };
 
-void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_)
+void WINAPI __attribute__((noipa)) RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_)
 {
     if (!lp) { set_error(E_INVALIDARG); return; }
     if (list) { record([&] { return list->push_layer(*lp, layer); }); return; }
@@ -1464,11 +1527,13 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
         GeometryImpl *g = geometry_impl(lp->geometricMask);
         if (!g) { if (lo) { lo->in_use = false; lo->Release(); } set_error(E_INVALIDARG); return; }
         if (geometry_factory(g) != factory) { geometry_release(g); if (lo) { lo->in_use = false; lo->Release(); } set_error(D2DERR_WRONG_FACTORY); return; }
+        e.mask.p = new (std::nothrow) Mask();
+        if (!e.mask.p) { geometry_release(g); if (lo) { lo->in_use = false; lo->Release(); } set_error(E_OUTOFMEMORY); return; }
         std::vector<Poly> polys;
         flatten(geometry_path(g), mul(lp->maskTransform, dev_xf()), 0.2f, polys, false);
         IRect all = { 0, 0, (int)width(), (int)height() };
         e.has_mask = true;
-        rasterize(polys, geometry_path(g).fill_mode == D2D1_FILL_MODE_WINDING, all, lp->maskAntialiasMode == D2D1_ANTIALIAS_MODE_ALIASED, e.mask);
+        rasterize(polys, geometry_path(g).fill_mode == D2D1_FILL_MODE_WINDING, all, lp->maskAntialiasMode == D2D1_ANTIALIAS_MODE_ALIASED, *e.mask);
         geometry_release(g);
     }
     /* the layer's own texture, transparent */
@@ -1599,7 +1664,7 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
             if (lo) lo->Release();
         }
     };
-    if (composite && !(e.has_mask && e.mask.a.empty())) {
+    if (composite && !(e.has_mask && (!e.mask || e.mask->a.empty()))) {
         auto *st = new (std::nothrow) LayerUnwindState{ this, std::move(e), blend, false };
         if (!st) {
             set_error(E_OUTOFMEMORY);
@@ -1627,7 +1692,7 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
             void *samp = dev->sampler(false, 0, 0);
             blend = st->e.blend;
             set_srv_own(layer_tex);
-            if (st->e.has_mask) draw_mask(p, layer_tex->srv, samp, ci, st->e.mask);
+            if (st->e.has_mask && st->e.mask) draw_mask(p, layer_tex->srv, samp, ci, *st->e.mask);
             else draw_quad(p, layer_tex->srv, samp, ci, ci.sc);
         }
         blend = st->saved_blend;
@@ -1642,14 +1707,22 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
     e.tex = nullptr;
     release_entry(layer_tex, ob, lo);
 }
-void RT::pop_layer()
+void WINAPI __attribute__((noinline, cold)) RT::pop_layer_list()
 {
-    if (list) { record([&] { return list->pop(ListOp::PUSH_LAYER); }); return; }
-    if (clips.empty()) { set_error(D2DERR_PUSH_POP_UNBALANCED); return; }   /* as pop_clip */
-    if (!clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
+    record([&] { return list->pop(ListOp::PUSH_LAYER); });
+}
+void WINAPI __attribute__((noinline)) RT::pop_layer_active()
+{
     ClipEntry e = std::move(clips.back());
     clips.pop_back();
     unwind_layer(e, drawing);
+}
+void WINAPI TT_NOSP __attribute__((noipa)) RT::pop_layer()
+{
+    if (__builtin_expect(list != nullptr, 0)) { pop_layer_list(); return; }
+    if (clips.empty()) { set_error(D2DERR_PUSH_POP_UNBALANCED); return; }   /* as pop_clip */
+    if (!clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
+    pop_layer_active();
 }
 void RT::destroy_members()
 {
@@ -1695,6 +1768,7 @@ void RT::destroy_members()
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (b) b->Release();
     }
+    if (Mask *ms = mask_scratch) { mask_scratch = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); delete ms; }
     if (ContextObj *sc = scratch) { scratch = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); scratch_release(sc); }
     if (tt::IUnknown *so = srv_own) { srv_own = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); so->Release(); }
     if (tt::IUnknown *oo = op_own) { op_own = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); oo->Release(); }
@@ -1831,13 +1905,17 @@ static HRESULT wic_lock_fits(UINT w, UINT h, UINT stride, UINT size, const BYTE 
     uint64_t row = (uint64_t)w * bpp;
     return stride >= row && size >= (uint64_t)stride * (h - 1) + row ? S_OK : WINCODEC_ERR_INSUFFICIENTBUFFER_;
 }
-void WINAPI __attribute__((noipa)) RT::begin_draw()
+void WINAPI TT_NOSP __attribute__((noipa)) RT::begin_draw()
 {
     if (drawing) { set_error(D2DERR_WRONG_STATE); return; }
     drawing = true;
     error = S_OK;
     etag1 = etag2 = 0;
-    if ((kind == RT_DC || kind == RT_WIC) && target) dev->submit();
+    if (__builtin_expect(kind == RT_DC || kind == RT_WIC, 0)) begin_draw_dc_wic();
+}
+void WINAPI __attribute__((noinline, cold)) RT::begin_draw_dc_wic()
+{
+    if (target) dev->submit();
     if (kind == RT_DC && hdc && memdc && target) {
         /* GDI content below the drawing: DC render targets compose over what the DC has */
         gdi_user().BitBlt(memdc, 0, 0, dib_w, dib_h, hdc, dc_rect.left, dc_rect.top, SRCCOPY_);
@@ -1945,11 +2023,15 @@ void WINAPI __attribute__((noipa)) RT::begin_draw()
         }
     }
 }
-HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
+HRESULT WINAPI TT_NOSP __attribute__((noipa)) RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
 {
     if (t1) *t1 = 0;
     if (t2) *t2 = 0;
     if (!drawing) return D2DERR_WRONG_STATE;
+    return end_draw_active(t1, t2);
+}
+HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_TAG *t2)
+{
     if (gdi_dc) { gdi_free(); set_error(D2DERR_WRONG_STATE); }
     if (kind == RT_DC && !hdc) { if (error == S_OK) error = D2DERR_WRONG_STATE; }
     if (list && list->balance()) set_error(D2DERR_PUSH_POP_UNBALANCED);
@@ -2259,7 +2341,7 @@ struct RenderingParamsPin {
     RenderingParamsPin &operator=(const RenderingParamsPin &) = delete;
 };
 
-void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
+void WINAPI __attribute__((noipa)) RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
 {
     if (!layout || !tt_probe_com_slots(layout, { 58 }, true)) { FLock l(factory); set_error(E_INVALIDARG); return; }
     UINT32 taa = 0;
@@ -2322,7 +2404,7 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
     }
     if (r) r->Release();
 }
-void RT::draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options)
+void WINAPI __attribute__((noipa)) RT::draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options)
 {
     D2D1_RECT_F rv;
     if ((!s && n) || !fmt || !rect || !tt_peek_copy(&rv, rect, sizeof rv) || !tt_probe_com_iface(fmt, 3, true)) {
@@ -2511,7 +2593,7 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
 
 static inline __attribute__((always_inline)) Pin<BrushCore> rt_pin_brush(ID2D1Brush *&b)
 {
-    LiveEntry e{};
+    LiveEntry e;
     if (!b || !live_pin_or_qi_raw(b, IID_ID2D1Brush, ObjKind::Brush, &e)) return {};
     auto *c = static_cast<BrushCore *>(e.obj);
     b = static_cast<ID2D1Brush *>(c->self);
@@ -2621,41 +2703,205 @@ static HRESULT rt_record_shape(RT *r, const D2D1_ROUNDED_RECT *rr, const D2D1_EL
 
 #define RT_RECORD_SHAPE(...) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return rt_record_shape(r, __VA_ARGS__); }); return; } } while (0)
 
-static void WINAPI __attribute__((noinline)) rt_draw_line(RT *r, D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+void WINAPI __attribute__((noipa)) RT::draw_line_locked(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
 {
-    ComPin pin(r->self);
-    auto bp_ = rt_pin_brush(b);
-    RTL;
+    RT *r = this;
     RECORD(line(p0, p1, b, w, s));
     Path p;
     Figure f;
     f.pts = { { p0.x, p0.y }, { p1.x, p1.y } };
     f.segs = { SEG_LINE };
     p.figs.push_back(std::move(f));
-    r->stroke_path(p, b, w, s);
+    stroke_path(p, b, w, s);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_rect(RT *r, const D2D1_RECT_F *rc, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+void WINAPI __attribute__((noipa)) RT::draw_rect_locked(const D2D1_RECT_F *rc, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+{
+    RT *r = this;
+    const D2D1_RECT_F &v_ = *rc;
+    RECORD(rectangle(v_, b, w, s));
+    if ((v_.left == v_.right || v_.top == v_.bottom) && !s && fabsf(w) > 0) {
+        float hw = fabsf(w) * 0.5f;
+        float l = fminf(v_.left, v_.right) - hw, t = fminf(v_.top, v_.bottom) - hw;
+        float R = fmaxf(v_.left, v_.right) + hw, B = fmaxf(v_.top, v_.bottom) + hw;
+        fill_rect({ l, t, R, B }, b);
+        return;
+    }
+    Path p;
+    path_rect(p, v_);
+    stroke_path(p, b, w, s);
+}
+
+void WINAPI __attribute__((noipa)) RT::draw_rounded_rect_locked(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+{
+    RT *r = this;
+    const D2D1_ROUNDED_RECT &v_ = *rr;
+    RT_RECORD_SHAPE(&v_, nullptr, false, b, w, s);
+    if ((v_.rect.left == v_.rect.right || v_.rect.top == v_.rect.bottom) && !s && fabsf(w) > 0) {
+        float hw = fabsf(w) * 0.5f;
+        if (v_.radiusX != 0 && v_.radiusY != 0) {
+            if (v_.rect.left == v_.rect.right && v_.rect.top == v_.rect.bottom) {
+                D2D1_ELLIPSE e = { { v_.rect.left, v_.rect.top }, hw, hw };
+                Path p; path_ellipse(p, e); p.fill_mode = D2D1_FILL_MODE_WINDING;
+                fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
+            } else {
+                D2D1_ROUNDED_RECT cap = {
+                    { fminf(v_.rect.left, v_.rect.right) - hw, fminf(v_.rect.top, v_.rect.bottom) - hw,
+                      fmaxf(v_.rect.left, v_.rect.right) + hw, fmaxf(v_.rect.top, v_.rect.bottom) + hw },
+                    hw, hw
+                };
+                Path p; path_rounded_rect(p, cap); p.fill_mode = D2D1_FILL_MODE_WINDING;
+                fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            return;
+        }
+        float l = fminf(v_.rect.left, v_.rect.right) - hw, t = fminf(v_.rect.top, v_.rect.bottom) - hw;
+        float R = fmaxf(v_.rect.left, v_.rect.right) + hw, B = fmaxf(v_.rect.top, v_.rect.bottom) + hw;
+        fill_rect({ l, t, R, B }, b);
+        return;
+    }
+    if (draw_shape(v_, b, fabsf(w), s)) return;
+    Path p;
+    path_rounded_rect(p, v_);
+    stroke_path(p, b, w, s);
+}
+
+void WINAPI __attribute__((noipa)) RT::fill_rounded_rect_locked(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b)
+{
+    RT *r = this;
+    const D2D1_ROUNDED_RECT &v_ = *rr;
+    RT_RECORD_SHAPE(&v_, nullptr, true, b, 0, nullptr);
+    if (draw_shape(v_, b, -1, nullptr)) return;
+    Path p;
+    path_rounded_rect(p, v_);
+    p.fill_mode = D2D1_FILL_MODE_WINDING;
+    fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
+}
+
+void WINAPI __attribute__((noipa)) RT::draw_ellipse_locked(const D2D1_ELLIPSE *e, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+{
+    RT *r = this;
+    const D2D1_ELLIPSE &v_ = *e;
+    RT_RECORD_SHAPE(nullptr, &v_, false, b, w, s);
+    if ((v_.radiusX == 0 || v_.radiusY == 0) && !s && fabsf(w) > 0) {
+        float hw = fabsf(w) * 0.5f, rx = fabsf(v_.radiusX), ry = fabsf(v_.radiusY);
+        if (rx == 0 && ry == 0) {
+            D2D1_ELLIPSE disk = { v_.point, hw, hw };
+            Path p; path_ellipse(p, disk); p.fill_mode = D2D1_FILL_MODE_WINDING;
+            fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
+        } else {
+            D2D1_ROUNDED_RECT cap = {
+                { v_.point.x - rx - hw, v_.point.y - ry - hw, v_.point.x + rx + hw, v_.point.y + ry + hw },
+                hw, hw
+            };
+            Path p; path_rounded_rect(p, cap); p.fill_mode = D2D1_FILL_MODE_WINDING;
+            fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        return;
+    }
+    if (draw_shape(ellipse_rr(v_), b, fabsf(w), s)) return;
+    Path p;
+    path_ellipse(p, v_);
+    stroke_path(p, b, w, s);
+}
+
+void WINAPI __attribute__((noipa)) RT::fill_ellipse_locked(const D2D1_ELLIPSE *e, ID2D1Brush *b)
+{
+    RT *r = this;
+    const D2D1_ELLIPSE &v_ = *e;
+    RT_RECORD_SHAPE(nullptr, &v_, true, b, 0, nullptr);
+    if (draw_shape(ellipse_rr(v_), b, -1, nullptr)) return;
+    Path p;
+    path_ellipse(p, v_);
+    p.fill_mode = D2D1_FILL_MODE_WINDING;
+    fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
+}
+
+void WINAPI __attribute__((noipa)) RT::draw_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+{
+    RT *r = this;
+    RECORD(geometry(g, b, w, s));
+    GeometryImpl *gi = geometry_impl(g);
+    if (!gi) { set_error(E_INVALIDARG); return; }
+    tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
+    ID2D1Factory *gf = nullptr;
+    g->GetFactory(&gf);
+    bool same_f = (gf == factory);
+    if (gf) gf->Release();
+    if (!same_f) set_error(D2DERR_WRONG_FACTORY);
+    else if (!can_draw()) {}
+    else if (!draw_cached(gi, b, true, w, s)) stroke_path(geometry_path(gi), b, w, s);
+    gi_u.end();
+    geometry_release(gi);
+}
+
+void WINAPI __attribute__((noipa)) RT::fill_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, const BrushCore *bc, ID2D1Brush *opacity)
+{
+    RT *r = this;
+    RECORD(fill_geometry(g, b, opacity));
+    GeometryImpl *gi = geometry_impl(g);
+    if (!gi) { set_error(E_INVALIDARG); return; }
+    tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
+    ID2D1Factory *gf = nullptr;
+    g->GetFactory(&gf);
+    bool same_f = (gf == factory);
+    if (gf) gf->Release();
+    if (!same_f) set_error(D2DERR_WRONG_FACTORY);
+    else if (!can_draw()) {}
+    else if (opacity && bc && bc->kind != BR_BITMAP) set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
+    else if (!draw_cached(gi, b, false, 0, nullptr, opacity)) fill_path(geometry_path(gi), b, aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
+    gi_u.end();
+    geometry_release(gi);
+}
+
+void WINAPI __attribute__((noipa)) RT::fill_mesh_locked(tt::IUnknown *mesh, ID2D1Brush *b)
+{
+    RT *r = this;
+    RECORD(mesh(mesh, b));
+    MeshTriangles t;
+    HRESULT hr = mesh_triangles(mesh, factory, t);
+    if (SUCCEEDED(hr) && aa != D2D1_ANTIALIAS_MODE_ALIASED) hr = D2DERR_WRONG_STATE;   /* documented: only aliased */
+    if (FAILED(hr)) { set_error(hr); return; }
+    if (!can_draw()) return;
+    Params p; void *srv, *samp;
+    ClipInfo ci;
+    Mask count, m;
+    if (!setup_brush(b, p, &srv, &samp) || !clip_info(ci, false)) return;
+    for (int layer = 0, n = rasterize_triangles(t, dev_xf(), ci.sc, count); layer < n; layer++) {
+        mask_layer(count, layer, m);
+        draw_mask(p, srv, samp, ci, m);
+    }
+}
+
+void WINAPI __attribute__((noinline, cold)) RT::record_opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+{
+    record([&] { return list->opacity_mask(mask, b, dst, src); });
+}
+
+void WINAPI __attribute__((noinline, cold)) RT::record_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src)
+{
+    record([&] { return list->bitmap(bmp, dst, opacity, interp, src, nullptr); });
+}
+
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_line(RT *r, D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+{
+    ComPin pin(r->self);
+    auto bp_ = rt_pin_brush(b);
+    RTL;
+    r->draw_line_locked(p0, p1, b, w, s);
+}
+
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_rect(RT *r, const D2D1_RECT_F *rc, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
 {
     D2D1_RECT_F v_;
     if (!rc || !tt_peek_copy(&v_, rc, sizeof v_)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RECORD(rectangle(v_, b, w, s));
-    if ((v_.left == v_.right || v_.top == v_.bottom) && !s && fabsf(w) > 0) {
-        float hw = fabsf(w) * 0.5f;
-        float l = fminf(v_.left, v_.right) - hw, t = fminf(v_.top, v_.bottom) - hw;
-        float R = fmaxf(v_.left, v_.right) + hw, B = fmaxf(v_.top, v_.bottom) + hw;
-        r->fill_rect({ l, t, R, B }, b);
-        return;
-    }
-    Path p;
-    path_rect(p, v_);
-    r->stroke_path(p, b, w, s);
+    r->draw_rect_locked(&v_, b, w, s);
 }
 
-static void WINAPI __attribute__((noinline)) rt_fill_rect(RT *r, const D2D1_RECT_F *rc, ID2D1Brush *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_rect(RT *r, const D2D1_RECT_F *rc, ID2D1Brush *b)
 {
     D2D1_RECT_F v_;
     if (!rc || !tt_peek_copy(&v_, rc, sizeof v_)) { RTL; r->set_error(E_INVALIDARG); return; }
@@ -2665,104 +2911,47 @@ static void WINAPI __attribute__((noinline)) rt_fill_rect(RT *r, const D2D1_RECT
     r->fill_rect(v_, b);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_rounded_rect(RT *r, const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_rounded_rect(RT *r, const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
 {
     D2D1_ROUNDED_RECT v_;
     if (!rr || !tt_peek_copy(&v_, rr, sizeof v_)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RT_RECORD_SHAPE(&v_, nullptr, false, b, w, s);
-    if ((v_.rect.left == v_.rect.right || v_.rect.top == v_.rect.bottom) && !s && fabsf(w) > 0) {
-        float hw = fabsf(w) * 0.5f;
-        if (v_.radiusX != 0 && v_.radiusY != 0) {
-            if (v_.rect.left == v_.rect.right && v_.rect.top == v_.rect.bottom) {
-                D2D1_ELLIPSE e = { { v_.rect.left, v_.rect.top }, hw, hw };
-                Path p; path_ellipse(p, e); p.fill_mode = D2D1_FILL_MODE_WINDING;
-                r->fill_path(p, b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
-            } else {
-                D2D1_ROUNDED_RECT cap = {
-                    { fminf(v_.rect.left, v_.rect.right) - hw, fminf(v_.rect.top, v_.rect.bottom) - hw,
-                      fmaxf(v_.rect.left, v_.rect.right) + hw, fmaxf(v_.rect.top, v_.rect.bottom) + hw },
-                    hw, hw
-                };
-                Path p; path_rounded_rect(p, cap); p.fill_mode = D2D1_FILL_MODE_WINDING;
-                r->fill_path(p, b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
-            }
-            return;
-        }
-        float l = fminf(v_.rect.left, v_.rect.right) - hw, t = fminf(v_.rect.top, v_.rect.bottom) - hw;
-        float R = fmaxf(v_.rect.left, v_.rect.right) + hw, B = fmaxf(v_.rect.top, v_.rect.bottom) + hw;
-        r->fill_rect({ l, t, R, B }, b);
-        return;
-    }
-    if (r->draw_shape(v_, b, fabsf(w), s)) return;
-    Path p;
-    path_rounded_rect(p, v_);
-    r->stroke_path(p, b, w, s);
+    r->draw_rounded_rect_locked(&v_, b, w, s);
 }
 
-static void WINAPI __attribute__((noinline)) rt_fill_rounded_rect(RT *r, const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_rounded_rect(RT *r, const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b)
 {
     D2D1_ROUNDED_RECT v_;
     if (!rr || !tt_peek_copy(&v_, rr, sizeof v_)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RT_RECORD_SHAPE(&v_, nullptr, true, b, 0, nullptr);
-    if (r->draw_shape(v_, b, -1, nullptr)) return;
-    Path p;
-    path_rounded_rect(p, v_);
-    p.fill_mode = D2D1_FILL_MODE_WINDING;
-    r->fill_path(p, b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
+    r->fill_rounded_rect_locked(&v_, b);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_ellipse(RT *r, const D2D1_ELLIPSE *e, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_ellipse(RT *r, const D2D1_ELLIPSE *e, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
 {
     D2D1_ELLIPSE v_;
     if (!e || !tt_peek_copy(&v_, e, sizeof v_)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RT_RECORD_SHAPE(nullptr, &v_, false, b, w, s);
-    if ((v_.radiusX == 0 || v_.radiusY == 0) && !s && fabsf(w) > 0) {
-        float hw = fabsf(w) * 0.5f, rx = fabsf(v_.radiusX), ry = fabsf(v_.radiusY);
-        if (rx == 0 && ry == 0) {
-            D2D1_ELLIPSE disk = { v_.point, hw, hw };
-            Path p; path_ellipse(p, disk); p.fill_mode = D2D1_FILL_MODE_WINDING;
-            r->fill_path(p, b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
-        } else {
-            D2D1_ROUNDED_RECT cap = {
-                { v_.point.x - rx - hw, v_.point.y - ry - hw, v_.point.x + rx + hw, v_.point.y + ry + hw },
-                hw, hw
-            };
-            Path p; path_rounded_rect(p, cap); p.fill_mode = D2D1_FILL_MODE_WINDING;
-            r->fill_path(p, b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
-        }
-        return;
-    }
-    if (r->draw_shape(ellipse_rr(v_), b, fabsf(w), s)) return;
-    Path p;
-    path_ellipse(p, v_);
-    r->stroke_path(p, b, w, s);
+    r->draw_ellipse_locked(&v_, b, w, s);
 }
 
-static void WINAPI __attribute__((noinline)) rt_fill_ellipse(RT *r, const D2D1_ELLIPSE *e, ID2D1Brush *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_ellipse(RT *r, const D2D1_ELLIPSE *e, ID2D1Brush *b)
 {
     D2D1_ELLIPSE v_;
     if (!e || !tt_peek_copy(&v_, e, sizeof v_)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RT_RECORD_SHAPE(nullptr, &v_, true, b, 0, nullptr);
-    if (r->draw_shape(ellipse_rr(v_), b, -1, nullptr)) return;
-    Path p;
-    path_ellipse(p, v_);
-    p.fill_mode = D2D1_FILL_MODE_WINDING;
-    r->fill_path(p, b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
+    r->fill_ellipse_locked(&v_, b);
 }
 
-static void WINAPI __attribute__((noinline)) rt_push_clip(RT *r, const D2D1_RECT_F *rc, UINT32 mode)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_push_clip(RT *r, const D2D1_RECT_F *rc, UINT32 mode)
 {
     D2D1_RECT_F v;
     if (!rc || !tt_peek_copy(&v, rc, sizeof v)) { RTL; r->set_error(E_INVALIDARG); return; }
@@ -2770,7 +2959,7 @@ static void WINAPI __attribute__((noinline)) rt_push_clip(RT *r, const D2D1_RECT
     r->push_clip(&v, mode);
 }
 
-static void WINAPI __attribute__((noinline)) rt_pop_clip(RT *r)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_pop_clip(RT *r)
 {
     RTL;
     r->pop_clip();
@@ -2786,7 +2975,7 @@ template <class T> static inline __attribute__((always_inline)) bool rt_probe_op
     return true;
 }
 
-static void WINAPI __attribute__((noinline)) rt_get_factory(RT *r, ID2D1Factory **f)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_get_factory(RT *r, ID2D1Factory **f)
 {
     if (!f || !tt_mem_writable(f, sizeof *f)) return;
     *f = r->factory;
@@ -3038,71 +3227,33 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_mesh(RT *r, tt::IUnkno
     return create_mesh(r->factory, out);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_geometry(RT *r, ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_geometry(RT *r, ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
 {
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RECORD(geometry(g, b, w, s));
-    GeometryImpl *gi = geometry_impl(g);
-    if (!gi) { r->set_error(E_INVALIDARG); return; }
-    tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
-    ID2D1Factory *gf = nullptr;
-    g->GetFactory(&gf);
-    bool same_f = (gf == r->factory);
-    if (gf) gf->Release();
-    if (!same_f) r->set_error(D2DERR_WRONG_FACTORY);
-    else if (!r->can_draw()) {}
-    else if (!r->draw_cached(gi, b, true, w, s)) r->stroke_path(geometry_path(gi), b, w, s);
-    gi_u.end();
-    geometry_release(gi);
+    r->draw_geometry_locked(g, b, w, s);
 }
 
-static void WINAPI __attribute__((noinline)) rt_fill_geometry(RT *r, ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_geometry(RT *r, ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
 {
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     auto op_ = rt_pin_brush(opacity);
     RTL;
-    RECORD(fill_geometry(g, b, opacity));
-    GeometryImpl *gi = geometry_impl(g);
-    if (!gi) { r->set_error(E_INVALIDARG); return; }
-    tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
-    ID2D1Factory *gf = nullptr;
-    g->GetFactory(&gf);
-    bool same_f = (gf == r->factory);
-    if (gf) gf->Release();
-    if (!same_f) r->set_error(D2DERR_WRONG_FACTORY);
-    else if (!r->can_draw()) {}
-    else if (opacity && bp_ && bp_->kind != BR_BITMAP) r->set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
-    else if (!r->draw_cached(gi, b, false, 0, nullptr, opacity)) r->fill_path(geometry_path(gi), b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
-    gi_u.end();
-    geometry_release(gi);
+    r->fill_geometry_locked(g, b, bp_.get(), opacity);
 }
 
-static void WINAPI __attribute__((noinline)) rt_fill_mesh(RT *r, tt::IUnknown *mesh, ID2D1Brush *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_mesh(RT *r, tt::IUnknown *mesh, ID2D1Brush *b)
 {
     ComPin pin(r->self);
     auto mp_ = live_pin<tt::IUnknown>(mesh, ObjKind::Mesh);
     auto bp_ = rt_pin_brush(b);
     RTL;
-    RECORD(mesh(mesh, b));
-    MeshTriangles t;
-    HRESULT hr = mesh_triangles(mesh, r->factory, t);
-    if (SUCCEEDED(hr) && r->aa != D2D1_ANTIALIAS_MODE_ALIASED) hr = D2DERR_WRONG_STATE;   /* documented: only aliased */
-    if (FAILED(hr)) { r->set_error(hr); return; }
-    if (!r->can_draw()) return;
-    Params p; void *srv, *samp;
-    ClipInfo ci;
-    Mask count, m;
-    if (!r->setup_brush(b, p, &srv, &samp) || !r->clip_info(ci, false)) return;
-    for (int layer = 0, n = rasterize_triangles(t, r->dev_xf(), ci.sc, count); layer < n; layer++) {
-        mask_layer(count, layer, m);
-        r->draw_mask(p, srv, samp, ci, m);
-    }
+    r->fill_mesh_locked(mesh, b);
 }
 
-static void WINAPI __attribute__((noinline)) rt_fill_opacity_mask(RT *r, ID2D1Bitmap *mask, ID2D1Brush *b, UINT32 content, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_opacity_mask(RT *r, ID2D1Bitmap *mask, ID2D1Brush *b, UINT32 content, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
 {
     D2D1_RECT_F dv, sv;
     if (!rt_probe_opt(dst, dv, dst) || !rt_probe_opt(src, sv, src)) { RTL; r->set_error(E_INVALIDARG); return; }
@@ -3110,22 +3261,22 @@ static void WINAPI __attribute__((noinline)) rt_fill_opacity_mask(RT *r, ID2D1Bi
     auto bp_ = rt_pin_brush(b);
     RTL;
     if (content > 2) { r->set_error(E_INVALIDARG); return; }
-    RECORD(opacity_mask(mask, b, dst, src));
+    if (__builtin_expect(r->list != nullptr, 0)) { r->record_opacity_mask(mask, b, dst, src); return; }
     r->fill_opacity_mask(mask, b, dst, src);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_bitmap(RT *r, ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_bitmap(RT *r, ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src)
 {
     D2D1_RECT_F dv, sv;
     if (!rt_probe_opt(dst, dv, dst) || !rt_probe_opt(src, sv, src)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
     RTL;
     if (interp > 1) { r->set_error(E_INVALIDARG); return; }
-    RECORD(bitmap(bmp, dst, opacity, interp, src, nullptr));
+    if (__builtin_expect(r->list != nullptr, 0)) { r->record_bitmap(bmp, dst, opacity, interp, src); return; }
     r->draw_bitmap(bmp, dst, opacity, interp == 1, src);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_text(RT *r, tt::IUnknown *self, const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_text(RT *r, tt::IUnknown *self, const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options)
 {
     tt::CallRefs self_ref;
     self->AddRef();
@@ -3134,7 +3285,7 @@ static void WINAPI __attribute__((noinline)) rt_draw_text(RT *r, tt::IUnknown *s
     r->draw_text(s, n, fmt, rect, b, options);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_text_layout(RT *r, tt::IUnknown *self, D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_text_layout(RT *r, tt::IUnknown *self, D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
 {
     tt::CallRefs self_ref;
     self->AddRef();
@@ -3143,7 +3294,7 @@ static void WINAPI __attribute__((noinline)) rt_draw_text_layout(RT *r, tt::IUnk
     r->draw_text_layout(origin, layout, b, options);
 }
 
-static void WINAPI __attribute__((noinline)) rt_draw_glyph_run(RT *r, tt::IUnknown *self, D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32 measuring)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_glyph_run(RT *r, tt::IUnknown *self, D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32 measuring)
 {
     DWRITE_GLYPH_RUN rv;
     const DWRITE_GLYPH_RUN *rp = nullptr;
@@ -3162,7 +3313,7 @@ static void WINAPI __attribute__((noinline)) rt_draw_glyph_run(RT *r, tt::IUnkno
 
 /* params may be the program's object: ComBox pins atomically under FLock; AddRef/Release run off-lock under AppCall
  * (FUnlock also drops nested FLock when called from CommandList replay inside DrawImage). */
-static void WINAPI __attribute__((noinline)) rt_set_text_rendering_params(RT *r, IDWriteRenderingParams *p)
+static void WINAPI __attribute__((noinline, cold)) rt_set_text_rendering_params_slow(RT *r, IDWriteRenderingParams *p)
 {
     ComPin pin(r->self);
     tt::ComBox<IDWriteRenderingParams> next, old;
@@ -3171,9 +3322,17 @@ static void WINAPI __attribute__((noinline)) rt_set_text_rendering_params(RT *r,
     if (old) { FUnlock u(r->factory); old.reset(); }
 }
 
-static void WINAPI __attribute__((noinline)) rt_get_text_rendering_params(RT *r, IDWriteRenderingParams **p)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_set_text_rendering_params(RT *r, IDWriteRenderingParams *p)
 {
-    if (!p || !tt_mem_writable(p, sizeof *p)) return;
+    if (!p) {
+        RTL;
+        if (__builtin_expect(!r->params.get(), 1)) return;
+    }
+    rt_set_text_rendering_params_slow(r, p);
+}
+
+static void WINAPI __attribute__((noinline, cold)) rt_get_text_rendering_params_slow(RT *r, IDWriteRenderingParams **p)
+{
     ComPin pin(r->self);
     IDWriteRenderingParams *raw = nullptr;
     bool addref_ok = false;
@@ -3193,7 +3352,20 @@ static void WINAPI __attribute__((noinline)) rt_get_text_rendering_params(RT *r,
     }
 }
 
-static void WINAPI __attribute__((noinline)) rt_push_layer(RT *r, const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_get_text_rendering_params(RT *r, IDWriteRenderingParams **p)
+{
+    if (!p || !tt_mem_writable(p, sizeof *p)) return;
+    bool has = false;
+    { RTL; has = r->params.get() != nullptr; }
+    if (__builtin_expect(!has, 1)) {
+        IDWriteRenderingParams *z = nullptr;
+        (void)tt_probe_poke_copy(p, &z, sizeof z);
+        return;
+    }
+    rt_get_text_rendering_params_slow(r, p);
+}
+
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_push_layer(RT *r, const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer)
 {
     if (!p || !tt_mem_readable(p, sizeof(*p))) { RTL; r->set_error(E_INVALIDARG); return; }
     D2D1_LAYER_PARAMETERS q = *p;
@@ -3204,14 +3376,14 @@ static void WINAPI __attribute__((noinline)) rt_push_layer(RT *r, const D2D1_LAY
     r->push_layer(&q, layer);
 }
 
-static void WINAPI __attribute__((noinline)) rt_pop_layer(RT *r)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_pop_layer(RT *r)
 {
     ComPin pin(r->self);
     RTL;
     r->pop_layer();
 }
 
-static HRESULT WINAPI __attribute__((noinline)) rt_flush(RT *r, D2D1_TAG *t1, D2D1_TAG *t2)
+static HRESULT WINAPI TT_NOSP __attribute__((noinline)) rt_flush(RT *r, D2D1_TAG *t1, D2D1_TAG *t2)
 {
     if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
     ComPin pin(r->self);
@@ -3223,10 +3395,8 @@ static HRESULT WINAPI __attribute__((noinline)) rt_flush(RT *r, D2D1_TAG *t1, D2
     return hr;
 }
 
-static void WINAPI TT_NOSP __attribute__((noinline)) rt_save_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
+static void WINAPI __attribute__((noinline, cold)) rt_save_drawing_state_params(RT *r, StateBlock *s)
 {
-    auto s = state_block_of(b);
-    if (!s) return;
     tt::ComBox<IDWriteRenderingParams> old;
     {
         RTL;
@@ -3236,10 +3406,21 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_save_drawing_state(RT *r
     }
 }
 
-static void WINAPI TT_NOSP __attribute__((noinline)) rt_restore_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_save_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
 {
     auto s = state_block_of(b);
     if (!s) return;
+    bool need_params = false;
+    {
+        RTL;
+        if (__builtin_expect(s->params.get() != nullptr || r->params.get() != nullptr, 0)) need_params = true;
+        else s->d = { r->aa, r->text_aa, r->tag1, r->tag2, r->xf, r->blend, r->unit };
+    }
+    if (__builtin_expect(need_params, 0)) rt_save_drawing_state_params(r, s.get());
+}
+
+static void WINAPI __attribute__((noinline, cold)) rt_restore_drawing_state_params(RT *r, StateBlock *s)
+{
     tt::ComBox<IDWriteRenderingParams> old;
     {
         RTL;
@@ -3250,7 +3431,23 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_restore_drawing_state(RT
     }
 }
 
-static void WINAPI __attribute__((noinline)) rt_clear(RT *r, const D2D1_COLOR_F *c)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_restore_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
+{
+    auto s = state_block_of(b);
+    if (!s) return;
+    bool need_params = false;
+    {
+        RTL;
+        if (__builtin_expect(s->params.get() != nullptr || r->params.get() != nullptr, 0)) need_params = true;
+        else {
+            r->aa = s->d.antialiasMode; r->text_aa = s->d.textAntialiasMode; r->tag1 = s->d.tag1; r->tag2 = s->d.tag2;
+            r->xf = s->d.transform; r->blend = s->d.primitiveBlend <= 4 ? s->d.primitiveBlend : 0; r->unit = s->d.unitMode;
+        }
+    }
+    if (__builtin_expect(need_params, 0)) rt_restore_drawing_state_params(r, s.get());
+}
+
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_clear(RT *r, const D2D1_COLOR_F *c)
 {
     D2D1_COLOR_F v;
     if (!rt_probe_opt(c, v, c)) { RTL; r->set_error(E_INVALIDARG); return; }
@@ -3266,7 +3463,7 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_begin_draw(RT *r)
     r->begin_draw();
 }
 
-static HRESULT WINAPI __attribute__((noinline)) rt_end_draw(RT *r, D2D1_TAG *t1, D2D1_TAG *t2)
+static HRESULT WINAPI TT_NOSP __attribute__((noinline)) rt_end_draw(RT *r, D2D1_TAG *t1, D2D1_TAG *t2)
 {
     if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
     ComPin pin(r->self);
