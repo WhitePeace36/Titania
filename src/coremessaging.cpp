@@ -2833,8 +2833,7 @@ HRESULT WINAPI DqcStaticsTearOff::CreateOnDedicatedThread(IDispatcherQueueContro
 
 HRESULT dq_factory(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
     static DispatcherQueueFactory *cached = nullptr;
     DispatcherQueueFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!s) {
@@ -2849,8 +2848,7 @@ HRESULT dq_factory(const GUID &iid, void **out)
 
 HRESULT dqc_factory(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
     static DispatcherQueueControllerFactory *cached = nullptr;
     DispatcherQueueControllerFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!s) {

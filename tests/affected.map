@@ -28458,3 +28458,6 @@ src/ntdll.cpp                          ^test_h59_64_p3_tail_1440\b
 src/urlmon.cpp                         ^test_h59_64_p3_tail_1440\b
 src/d3dkmt.cpp                         ^test_h59_64_p3_tail_1440\b
 tests/test_h59_64_p3_tail_1440.c       ^test_h59_64_p3_tail_1440\b
+src/coremessaging.cpp                  ^test_h68_p3_misc_1440\b
+src/ws2_32_ext.cpp                     ^test_h68_p3_misc_1440\b
+tests/test_h68_p3_misc_1440.c          ^test_h68_p3_misc_1440\b
