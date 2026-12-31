@@ -407,6 +407,8 @@ struct CpuFreqSlot {
 };
 pthread_rwlock_t g_cpufreq_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::vector<CpuFreqSlot> g_cpufreq_slots;
+std::vector<PROC_POWER_INFO_> g_cpufreq_snap;
+uint64_t g_cpufreq_snap_ms = 0;
 
 struct GuidLess {
     bool operator()(const GUID &a, const GUID &b) const { return memcmp(&a, &b, sizeof(GUID)) < 0; }
@@ -675,6 +677,26 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         if (n < 1) n = 1;
         size_t need = (size_t)n * sizeof(PROC_POWER_INFO_);
         if (!out || outl < need) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        constexpr uint64_t kCpuFreqTtlMs = 200ULL;
+        uint64_t now = pwr_mono_ms();
+        PROC_POWER_INFO_ stack_snap[64];
+        std::vector<PROC_POWER_INFO_> heap_snap;
+        PROC_POWER_INFO_ *dst = stack_snap;
+        if (n > 64) {
+            if (!tt::try_vec_grow(heap_snap, (size_t)n)) return (LONG)0xC0000017u; /* STATUS_NO_MEMORY */
+            heap_snap.resize((size_t)n);
+            dst = heap_snap.data();
+        }
+        bool snap_hit = false;
+        {
+            tt::ScopedRdLock lk(g_cpufreq_lock);
+            if (g_cpufreq_snap.size() == (size_t)n && (now - g_cpufreq_snap_ms) < kCpuFreqTtlMs) {
+                memcpy(dst, g_cpufreq_snap.data(), need);
+                snap_hit = true;
+            }
+        }
+        if (snap_hit)
+            return tt_poke_copy(out, dst, need) ? 0 : (LONG)0xC0000005u;
         for (int i = 0; i < n; i++) {
             int host_cpu = tt_topo_cpu_id(i);
             if (host_cpu < 0) host_cpu = i;
@@ -738,10 +760,16 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
             info.CurrentMhz = cur > 0 ? (ULONG)(cur / 1000) : info.MaxMhz;
             info.MhzLimit = lim > 0 ? (ULONG)(lim / 1000) : info.MaxMhz;
             info.MaxIdleState = 1;
-            if (!tt_poke_copy((BYTE *)out + (size_t)i * sizeof(info), &info, sizeof(info)))
-                return (LONG)0xC0000005u;
+            dst[i] = info;
         }
-        return 0;
+        {
+            tt::ScopedWrLock lk(g_cpufreq_lock);
+            if (tt::try_vec_grow(g_cpufreq_snap, (size_t)n)) {
+                g_cpufreq_snap.assign(dst, dst + n);
+                g_cpufreq_snap_ms = now;
+            }
+        }
+        return tt_poke_copy(out, dst, need) ? 0 : (LONG)0xC0000005u;
     }
     case 12: { /* SystemPowerInformation: legacy idle/thermal fields, no idle detection or thermal throttling here */
         struct { ULONG MaxIdlenessAllowed, Idleness, TimeRemaining; UCHAR CoolingMode; } spi = {};
@@ -784,7 +812,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         struct { BYTE AcOnLine, BatteryPresent, Charging, Discharging, Spare1[3], Tag; DWORD MaxCapacity, RemainingCapacity, Rate, EstimatedTime, DefaultAlert1, DefaultAlert2; } s = {};
         static_assert(sizeof s == 32);
         tt_battery_state b;
-        tt_power_status_refresh(&b);
+        tt_power_status_cached(&b);
         s.AcOnLine = b.ac;
         s.BatteryPresent = b.present;
         if (b.present) {   /* mWh, mW (negative: discharging) and seconds (BATTERY_UNKNOWN_TIME unless it discharges), as documented */

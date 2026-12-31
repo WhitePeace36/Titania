@@ -28,11 +28,16 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/guid_hash.h"
+#include "util/rwlock.h"
 #include "util/stack_room.h"
 #include "util/oleaut_decl.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
+#include <atomic>
 #include <new>
+#include <time.h>
+#include <unordered_map>
 #include <pthread.h>
 #include <string>
 #include <unistd.h>
@@ -1602,20 +1607,43 @@ Iface *from_typelib(const GUID &iid)
 /* ================================================================== lookup */
 
 namespace {
-pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
-struct CacheEntry { GUID iid; const Iface *f; };
-std::vector<CacheEntry> *cache;
+pthread_rwlock_t cache_lock = PTHREAD_RWLOCK_INITIALIZER;
+struct NegEntry { uint64_t gen; uint64_t ts_ms; };
+std::unordered_map<GUID, const Iface *, tt::GuidHash> *pos_cache;
+std::unordered_map<GUID, NegEntry, tt::GuidHash> *neg_cache;
+std::atomic<uint64_t> neg_gen{1};
+constexpr uint64_t kOrpcNegTtlMs = 2000ULL;
+constexpr size_t kOrpcNegMax = 4096u;
+uint64_t orpc_mono_ms(void)
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 TT_GUID(CLSID_PSOAInterface, 0x00020424, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_PSDispatch, 0x00020420, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 }
 
+void orpc::invalidate_neg_cache(void)
+{
+    neg_gen.fetch_add(1, std::memory_order_release);
+}
+
 const Iface *orpc::lookup(const GUID &iid)
 {
+    uint64_t g0 = neg_gen.load(std::memory_order_acquire);
+    uint64_t now = orpc_mono_ms();
     {
-        tt::ScopedLock l(cache_lock);
-        if (!cache) cache = new (std::nothrow) std::vector<CacheEntry>;
-        if (!cache) return nullptr;
-        for (const CacheEntry &e : *cache) if (e.iid == iid) return e.f;
+        tt::ScopedRdLock l(cache_lock);
+        if (pos_cache) {
+            auto it = pos_cache->find(iid);
+            if (it != pos_cache->end()) return it->second;
+        }
+        if (neg_cache) {
+            auto it = neg_cache->find(iid);
+            if (it != neg_cache->end() && it->second.gen == g0 && (now - it->second.ts_ms) < kOrpcNegTtlMs)
+                return nullptr;
+        }
     }
     /* outside the lock: loading a proxy DLL runs its code, a base interface recurses */
     Iface *f = builtin(iid);
@@ -1644,11 +1672,24 @@ const Iface *orpc::lookup(const GUID &iid)
         }
     if (!f) {
         TT_TRACE("orpc: no marshaller for %s\n", tt_guid_format_a(iid, false, true).c_str());
+        if (neg_gen.load(std::memory_order_acquire) == g0) {
+            tt::ScopedWrLock l(cache_lock);
+            if (neg_gen.load(std::memory_order_acquire) == g0) {
+                if (!neg_cache) neg_cache = new (std::nothrow) std::unordered_map<GUID, NegEntry, tt::GuidHash>;
+                if (neg_cache) {
+                    if (neg_cache->size() >= kOrpcNegMax) neg_cache->clear();
+                    if (tt::try_hash_insert_probe(*neg_cache)) (*neg_cache)[iid] = { g0, now };
+                }
+            }
+        }
         return nullptr;
     }
-    tt::ScopedLock l(cache_lock);
-    for (const CacheEntry &e : *cache) if (e.iid == iid) return e.f;   /* another thread was first */
-    if (!tt::try_vec_grow(*cache, cache->size() + 1)) return nullptr;
-    cache->push_back({ iid, f });
+    tt::ScopedWrLock l(cache_lock);
+    if (!pos_cache) pos_cache = new (std::nothrow) std::unordered_map<GUID, const Iface *, tt::GuidHash>;
+    if (!pos_cache) return nullptr;
+    if (auto it = pos_cache->find(iid); it != pos_cache->end()) return it->second;   /* another thread was first */
+    if (!tt::try_hash_insert_probe(*pos_cache)) return nullptr;
+    pos_cache->emplace(iid, f);
+    if (neg_cache) neg_cache->erase(iid);
     return f;
 }

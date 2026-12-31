@@ -4758,6 +4758,7 @@ void tt_marshal_clear_registered_ps(long apt)
     tt::ScopedLock l(ps_lock);
     ps_registered.clear();
     __atomic_store_n(&ps_registered_count, 0u, __ATOMIC_RELEASE);
+    orpc::invalidate_neg_cache();
 }
 static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
 {
@@ -4768,10 +4769,11 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
     long cur_apt = tt_com_apartment();
     if (cur_apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(ps_lock);
-    for (auto &p : ps_registered) if (p.iid == local_iid) { p.clsid = local_clsid; p.apt = cur_apt; return S_OK; }
+    for (auto &p : ps_registered) if (p.iid == local_iid) { p.clsid = local_clsid; p.apt = cur_apt; orpc::invalidate_neg_cache(); return S_OK; }
     if (!tt::try_vec_grow(ps_registered, ps_registered.size() + 1)) return E_OUTOFMEMORY;
     ps_registered.push_back({ local_iid, local_clsid, cur_apt });
     __atomic_store_n(&ps_registered_count, (uint32_t)ps_registered.size(), __ATOMIC_RELEASE);
+    orpc::invalidate_neg_cache();
     return S_OK;
 }
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)

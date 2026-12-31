@@ -423,6 +423,177 @@ static uint64_t adl_mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+/* Per-GPU cached sysfs/hwmon telemetry (short monotonic TTL for dynamic sensors/clocks,
+ * once-cached for immutable PCI BAR / max link width fields). */
+struct AdlActivitySnap {
+    long long busy = -1;
+    int s_lo = 0, s_hi = 0, s_cur = -1;
+    int m_lo = 0, m_hi = 0, m_cur = -1;
+    bool s_ok = false, m_ok = false;
+    long long cur_link = 0;
+};
+struct AdlGpuSysfsCache {
+    std::string temp_path;
+    int temp_mc = -1;
+    uint64_t temp_ts_ms = 0;
+    bool temp_known = false;
+    bool act_valid = false;
+    uint64_t act_ts_ms = 0;
+    AdlActivitySnap act{};
+    bool vram_valid = false;
+    uint64_t vram_ts_ms = 0;
+    long long vram_used = -1;
+    bool vis_vram_valid = false;
+    long long vis_vram = -1;
+    bool max_link_valid = false;
+    long long max_link = -1;
+};
+static pthread_mutex_t g_adl_sysfs_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, AdlGpuSysfsCache> g_adl_sysfs_cache;
+
+static inline uint64_t adl_gpu_key(const tt_gpu &g)
+{
+    if (!g.pci) return 0;
+    return (1ULL << 63) | ((uint64_t)(g.domain & 0xFFFFu) << 24) |
+           ((uint64_t)(g.bus & 0xFFu) << 16) | ((uint64_t)(g.dev & 0xFFu) << 8) |
+           (uint64_t)(g.func & 0xFFu);
+}
+
+static bool dpm_levels_read(const tt_gpu &g, const char *file, int *lo, int *hi, int *cur)
+{
+    char p[512]; tt_gpu_sysfs(g, p, sizeof p);
+    if (!*p) return false;
+    strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
+    FILE *f = fopen(p, "re");
+    if (!f) return false;
+    std::string line; bool any = false;
+    *cur = -1;
+    while (tt_getline_str(f, line)) {
+        int lvl, mhz;
+        if (sscanf(line.c_str(), "%d: %d", &lvl, &mhz) != 2 || mhz <= 0) continue;
+        if (!any || mhz < *lo) *lo = mhz;
+        if (!any || mhz > *hi) *hi = mhz;
+        if (strchr(line.c_str(), '*')) *cur = mhz;
+        any = true;
+    }
+    fclose(f);
+    return any;
+}
+
+static long long adl_vram_used_cached(const tt_gpu &g)
+{
+    uint64_t key = adl_gpu_key(g);
+    if (!key) return -1;
+    constexpr uint64_t kVramTtlMs = 200ULL;
+    uint64_t now = adl_mono_ms();
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end() && it->second.vram_valid && (now - it->second.vram_ts_ms) < kVramTtlMs)
+            return it->second.vram_used;
+    }
+    long long v = tt_gpu_sysfs_int(g, "mem_info_vram_used", -1);
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end()) {
+            it->second.vram_used = v;
+            it->second.vram_ts_ms = now;
+            it->second.vram_valid = true;
+        } else if (tt::try_hash_insert_probe(g_adl_sysfs_cache)) {
+            AdlGpuSysfsCache e{};
+            e.vram_used = v; e.vram_ts_ms = now; e.vram_valid = true;
+            g_adl_sysfs_cache.emplace(key, std::move(e));
+        }
+    }
+    return v;
+}
+
+static long long adl_vis_vram_total_cached(const tt_gpu &g)
+{
+    uint64_t key = adl_gpu_key(g);
+    if (!key) return -1;
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end() && it->second.vis_vram_valid)
+            return it->second.vis_vram;
+    }
+    long long v = tt_gpu_sysfs_int(g, "mem_info_vis_vram_total", -1);
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end()) {
+            it->second.vis_vram = v;
+            it->second.vis_vram_valid = true;
+        } else if (tt::try_hash_insert_probe(g_adl_sysfs_cache)) {
+            AdlGpuSysfsCache e{};
+            e.vis_vram = v; e.vis_vram_valid = true;
+            g_adl_sysfs_cache.emplace(key, std::move(e));
+        }
+    }
+    return v;
+}
+
+static long long adl_max_link_width_cached(const tt_gpu &g, long long fallback)
+{
+    uint64_t key = adl_gpu_key(g);
+    if (!key) return fallback;
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end() && it->second.max_link_valid)
+            return it->second.max_link >= 0 ? it->second.max_link : fallback;
+    }
+    long long v = tt_gpu_sysfs_int(g, "max_link_width", -1);
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end()) {
+            it->second.max_link = v;
+            it->second.max_link_valid = true;
+        } else if (tt::try_hash_insert_probe(g_adl_sysfs_cache)) {
+            AdlGpuSysfsCache e{};
+            e.max_link = v; e.max_link_valid = true;
+            g_adl_sysfs_cache.emplace(key, std::move(e));
+        }
+    }
+    return v >= 0 ? v : fallback;
+}
+
+static AdlActivitySnap adl_activity_cached(const tt_gpu &g)
+{
+    uint64_t key = adl_gpu_key(g);
+    if (!key) return {};
+    constexpr uint64_t kActTtlMs = 200ULL;
+    uint64_t now = adl_mono_ms();
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end() && it->second.act_valid && (now - it->second.act_ts_ms) < kActTtlMs)
+            return it->second.act;
+    }
+    AdlActivitySnap snap{};
+    snap.busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
+    snap.s_ok = dpm_levels_read(g, "pp_dpm_sclk", &snap.s_lo, &snap.s_hi, &snap.s_cur);
+    snap.m_ok = dpm_levels_read(g, "pp_dpm_mclk", &snap.m_lo, &snap.m_hi, &snap.m_cur);
+    snap.cur_link = tt_gpu_sysfs_int(g, "current_link_width", 0);
+    {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end()) {
+            it->second.act = snap;
+            it->second.act_ts_ms = now;
+            it->second.act_valid = true;
+        } else if (tt::try_hash_insert_probe(g_adl_sysfs_cache)) {
+            AdlGpuSysfsCache e{};
+            e.act = snap; e.act_ts_ms = now; e.act_valid = true;
+            g_adl_sysfs_cache.emplace(key, std::move(e));
+        }
+    }
+    return snap;
+}
+
 /* GRAPHICS_PLATFORM_DESKTOP 0, MOBILE 1: a machine with a battery is a notebook */
 static bool has_battery(void)
 {
@@ -616,7 +787,7 @@ static CDECL int tt_ADL2_Adapter_VRAMUsage_Get(void *ctx, int i, int *mb)
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!mb) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(mb, sizeof *mb)) return ADL_ERR_INVALID_PARAM;
-    long long used = tt_gpu_sysfs_int(gpu_of(h.c, i), "mem_info_vram_used", -1);
+    long long used = adl_vram_used_cached(gpu_of(h.c, i));
     if (used < 0) return ADL_ERR_NOT_SUPPORTED;
     *mb = (int)(used >> 20);
     return ADL_OK;
@@ -811,48 +982,43 @@ static CDECL int tt_ADL2_Display_DDCInfo2_Get(void *ctx, int i, int display, ADL
 static CDECL int tt_ADL_Display_DDCInfo2_Get(int i, int display, ADLDDCInfo2 *info) { return tt_ADL2_Display_DDCInfo2_Get(nullptr, i, display, info); }
 
 /* ---- sensors: the amdgpu driver's sysfs files */
-struct HwmonTempCache {
-    std::string temp_path;
-    uint64_t ts_ms = 0;
-};
-static pthread_mutex_t g_hwmon_cache_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<std::string, HwmonTempCache> g_hwmon_temp_cache;
-
 static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown */
 {
-    char dir[512]; tt_gpu_sysfs(g, dir, sizeof dir);
-    if (!*dir) return -1;
-    constexpr uint64_t kHwmonTtlMs = 5000ULL;
+    uint64_t key = adl_gpu_key(g);
+    if (!key) return -1;
+    constexpr uint64_t kTempTtlMs = 200ULL;
+    constexpr uint64_t kHwmonNegTtlMs = 5000ULL;
     uint64_t now = adl_mono_ms();
-    std::string key;
-    if (!tt::try_str_reserve(key, strlen(dir))) return -1;
-    key.assign(dir);
     std::string cached_path;
-    bool cache_hit = false;
-    bool neg_fresh = false;
     {
-        tt::ScopedLock lk(g_hwmon_cache_mu);
-        auto it = g_hwmon_temp_cache.find(key);
-        if (it != g_hwmon_temp_cache.end()) {
-            cache_hit = true;
-            if (!it->second.temp_path.empty()) {
-                if (tt::try_str_reserve(cached_path, it->second.temp_path.size()))
-                    cached_path.assign(it->second.temp_path);
-            } else if ((now - it->second.ts_ms) < kHwmonTtlMs) {
-                neg_fresh = true;
-            }
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end() && it->second.temp_known) {
+            uint64_t ttl = it->second.temp_mc >= 0 ? kTempTtlMs : kHwmonNegTtlMs;
+            if ((now - it->second.temp_ts_ms) < ttl)
+                return it->second.temp_mc;
+            if (!it->second.temp_path.empty() && tt::try_str_reserve(cached_path, it->second.temp_path.size()))
+                cached_path.assign(it->second.temp_path);
         }
     }
-    if (neg_fresh) return -1;
-    if (cache_hit && !cached_path.empty()) {
+    if (!cached_path.empty()) {
         int r = -1;
         if (FILE *f = fopen(cached_path.c_str(), "re")) {
             if (fscanf(f, "%d", &r) != 1) r = -1;
             fclose(f);
+            tt::ScopedLock lk(g_adl_sysfs_mu);
+            auto it = g_adl_sysfs_cache.find(key);
+            if (it != g_adl_sysfs_cache.end()) {
+                it->second.temp_mc = r;
+                it->second.temp_ts_ms = now;
+                it->second.temp_known = true;
+            }
             return r;
         }
         if (errno != ENOENT && errno != ENODEV) return -1;
     }
+    char dir[512]; tt_gpu_sysfs(g, dir, sizeof dir);
+    if (!*dir) return -1;
     strncat(dir, "/hwmon", sizeof dir - strlen(dir) - 1);
     int r = -1;
     std::string found_path;
@@ -872,31 +1038,20 @@ static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown
         closedir(d);
     }
     {
-        tt::ScopedLock lk(g_hwmon_cache_mu);
-        auto it = g_hwmon_temp_cache.find(key);
-        if (it != g_hwmon_temp_cache.end()) {
+        tt::ScopedLock lk(g_adl_sysfs_mu);
+        auto it = g_adl_sysfs_cache.find(key);
+        if (it != g_adl_sysfs_cache.end()) {
             it->second.temp_path = std::move(found_path);
-            it->second.ts_ms = now;
-        } else if (tt::try_hash_insert_probe(g_hwmon_temp_cache)) {
-            g_hwmon_temp_cache.emplace(std::move(key), HwmonTempCache{ std::move(found_path), now });
+            it->second.temp_mc = r;
+            it->second.temp_ts_ms = now;
+            it->second.temp_known = true;
+        } else if (tt::try_hash_insert_probe(g_adl_sysfs_cache)) {
+            AdlGpuSysfsCache e{};
+            e.temp_path = std::move(found_path);
+            e.temp_mc = r; e.temp_ts_ms = now; e.temp_known = true;
+            g_adl_sysfs_cache.emplace(key, std::move(e));
         }
     }
-    return r;
-}
-/* the active level's clock (MHz) of pp_dpm_sclk / pp_dpm_mclk ("1: 1050Mhz *") */
-static int current_clock(const tt_gpu &g, const char *file)
-{
-    char p[512]; tt_gpu_sysfs(g, p, sizeof p);
-    if (!*p) return -1;
-    strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
-    FILE *f = fopen(p, "re");
-    if (!f) return -1;
-    std::string line; int r = -1;
-    while (tt_getline_str(f, line)) {
-        int lvl, mhz;
-        if (strchr(line.c_str(), '*') && sscanf(line.c_str(), "%d: %d", &lvl, &mhz) == 2) r = mhz;
-    }
-    fclose(f);
     return r;
 }
 static CDECL int tt_ADL2_OverdriveN_Temperature_Get(void *ctx, int i, int type, int *t)
@@ -935,17 +1090,15 @@ static CDECL int tt_ADL2_Overdrive5_CurrentActivity_Get(void *ctx, int i, ADLPMA
     if (!a) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(a, sizeof *a)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    long long busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
-    if (busy < 0) return ADL_ERR_NOT_SUPPORTED;
-    int sclk = current_clock(g, "pp_dpm_sclk"), mclk = current_clock(g, "pp_dpm_mclk");
+    AdlActivitySnap snap = adl_activity_cached(g);
+    if (snap.busy < 0) return ADL_ERR_NOT_SUPPORTED;
     memset(a, 0, sizeof *a);
     a->iSize = sizeof *a;
-    a->iEngineClock = (sclk >= 0 ? sclk : g.core_mhz) * 100;
-    a->iMemoryClock = (mclk >= 0 ? mclk : g.mem_mhz) * 100;
-    a->iActivityPercent = (int)busy;
-    long long w = tt_gpu_sysfs_int(g, "current_link_width", 0);
-    a->iCurrentBusLanes = (int)w;
-    a->iMaximumBusLanes = (int)tt_gpu_sysfs_int(g, "max_link_width", w);
+    a->iEngineClock = (snap.s_ok && snap.s_cur >= 0 ? snap.s_cur : g.core_mhz) * 100;
+    a->iMemoryClock = (snap.m_ok && snap.m_cur >= 0 ? snap.m_cur : g.mem_mhz) * 100;
+    a->iActivityPercent = (int)snap.busy;
+    a->iCurrentBusLanes = (int)snap.cur_link;
+    a->iMaximumBusLanes = (int)adl_max_link_width_cached(g, snap.cur_link);
     return ADL_OK;
 }
 static CDECL int tt_ADL_Overdrive5_CurrentActivity_Get(int i, ADLPMActivity *a) { return tt_ADL2_Overdrive5_CurrentActivity_Get(nullptr, i, a); }
@@ -1056,7 +1209,7 @@ static CDECL int tt_ADL2_Adapter_MemoryInfo2_Get(void *ctx, int i, ADLMemoryInfo
     snprintf(mi->strMemoryType, sizeof mi->strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
     mi->iMemoryBandwidth = g.mem_bandwidth;
     mi->iHyperMemorySize = (long long)g.shared_bytes;
-    long long vis = tt_gpu_sysfs_int(g, "mem_info_vis_vram_total", -1);
+    long long vis = adl_vis_vram_total_cached(g);
     if (vis < 0 || vis > mi->iMemorySize) vis = mi->iMemorySize;
     mi->iVisibleMemorySize = vis;
     mi->iInvisibleMemorySize = mi->iMemorySize - vis;
@@ -1215,33 +1368,17 @@ static CDECL int tt_ADL2_ApplicationProfiles_HitListsX3_Get(void *ctx, int type,
 }
 
 /* ---- Overdrive 6: the clock ranges and the current state (10 kHz units), read-only (no customisation) */
-/* the lowest, highest and active level of pp_dpm_sclk / pp_dpm_mclk (MHz); false without the file */
-static bool dpm_levels(const tt_gpu &g, const char *file, int *lo, int *hi, int *cur)
-{
-    char p[512]; tt_gpu_sysfs(g, p, sizeof p);
-    if (!*p) return false;
-    strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
-    FILE *f = fopen(p, "re");
-    if (!f) return false;
-    std::string line; bool any = false;
-    while (tt_getline_str(f, line)) {
-        int lvl, mhz;
-        if (sscanf(line.c_str(), "%d: %d", &lvl, &mhz) != 2 || mhz <= 0) continue;
-        if (!any || mhz < *lo) *lo = mhz;
-        if (!any || mhz > *hi) *hi = mhz;
-        if (strchr(line.c_str(), '*')) *cur = mhz;
-        any = true;
-    }
-    fclose(f);
-    return any;
-}
 struct Clocks { int s_lo, s_hi, s_cur, m_lo, m_hi, m_cur; };
-static Clocks clocks_of(const tt_gpu &g)
+static Clocks clocks_from_snap(const tt_gpu &g, const AdlActivitySnap &snap)
 {
-    Clocks c = { g.core_mhz, g.core_mhz, g.core_mhz, g.mem_mhz, g.mem_mhz, g.mem_mhz };
-    dpm_levels(g, "pp_dpm_sclk", &c.s_lo, &c.s_hi, &c.s_cur);
-    dpm_levels(g, "pp_dpm_mclk", &c.m_lo, &c.m_hi, &c.m_cur);
-    return c;
+    return {
+        snap.s_ok ? snap.s_lo : g.core_mhz,
+        snap.s_ok ? snap.s_hi : g.core_mhz,
+        (snap.s_ok && snap.s_cur >= 0) ? snap.s_cur : g.core_mhz,
+        snap.m_ok ? snap.m_lo : g.mem_mhz,
+        snap.m_ok ? snap.m_hi : g.mem_mhz,
+        (snap.m_ok && snap.m_cur >= 0) ? snap.m_cur : g.mem_mhz,
+    };
 }
 static CDECL int tt_ADL2_Overdrive6_Capabilities_Get(void *ctx, int i, ADLOD6Capabilities *caps)
 {
@@ -1252,10 +1389,11 @@ static CDECL int tt_ADL2_Overdrive6_Capabilities_Get(void *ctx, int i, ADLOD6Cap
     if (!tt_mem_writable(caps, sizeof *caps)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
-    Clocks c = clocks_of(g);
+    AdlActivitySnap snap = adl_activity_cached(g);
+    Clocks c = clocks_from_snap(g, snap);
     memset(caps, 0, sizeof *caps);
-    if (tt_gpu_sysfs_int(g, "gpu_busy_percent", -1) >= 0) caps->iCapabilities = 0x4;   /* ADL_OD6_CAPABILITY_GPU_ACTIVITY_MONITOR */
-    caps->iSupportedStates = 0x1;                                                       /* ADL_OD6_SUPPORTEDSTATE_PERFORMANCE */
+    if (snap.busy >= 0) caps->iCapabilities = 0x4;   /* ADL_OD6_CAPABILITY_GPU_ACTIVITY_MONITOR */
+    caps->iSupportedStates = 0x1;                    /* ADL_OD6_SUPPORTEDSTATE_PERFORMANCE */
     caps->iNumberOfPerformanceLevels = 2;
     caps->sEngineClockRange = { c.s_lo * 100, c.s_hi * 100, 100 };
     caps->sMemoryClockRange = { c.m_lo * 100, c.m_hi * 100, 100 };
@@ -1280,7 +1418,7 @@ static CDECL int tt_ADL2_Overdrive6_StateInfo_Get(void *ctx, int i, int type, AD
     int n = room < 2 ? room : 2;
     size_t need_bytes = offsetof(ADLOD6StateInfo, aLevels) + (size_t)n * sizeof(ADLOD6PerformanceLevel);
     if (!tt_mem_writable(info, need_bytes)) return ADL_ERR_INVALID_PARAM;
-    Clocks c = clocks_of(g);
+    Clocks c = clocks_from_snap(g, adl_activity_cached(g));
     info->iNumberOfPerformanceLevels = n;
     info->iExtValue = info->iExtMask = 0;
     ADLOD6PerformanceLevel *lv = (ADLOD6PerformanceLevel *)((uint8_t *)info + offsetof(ADLOD6StateInfo, aLevels));   /* room levels */
@@ -1297,17 +1435,17 @@ static CDECL int tt_ADL2_Overdrive6_CurrentStatus_Get(void *ctx, int i, ADLOD6Cu
     if (!st) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(st, sizeof *st)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    long long busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
-    if (!g.amdgpu || busy < 0) return ADL_ERR_NOT_SUPPORTED;
-    Clocks c = clocks_of(g);
+    if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
+    AdlActivitySnap snap = adl_activity_cached(g);
+    if (snap.busy < 0) return ADL_ERR_NOT_SUPPORTED;
+    Clocks c = clocks_from_snap(g, snap);
     memset(st, 0, sizeof *st);
     st->iEngineClock = c.s_cur * 100;
     st->iMemoryClock = c.m_cur * 100;
-    st->iActivityPercent = (int)busy;
+    st->iActivityPercent = (int)snap.busy;
     st->iCurrentPerformanceLevel = c.s_cur * 2 > c.s_lo + c.s_hi ? 1 : 0;   /* the nearer of the two levels */
-    long long w = tt_gpu_sysfs_int(g, "current_link_width", 0);
-    st->iCurrentBusLanes = (int)w;
-    st->iMaximumBusLanes = (int)tt_gpu_sysfs_int(g, "max_link_width", w);
+    st->iCurrentBusLanes = (int)snap.cur_link;
+    st->iMaximumBusLanes = (int)adl_max_link_width_cached(g, snap.cur_link);
     return ADL_OK;
 }
 static CDECL int tt_ADL_Overdrive6_CurrentStatus_Get(int i, ADLOD6CurrentStatus *st) { return tt_ADL2_Overdrive6_CurrentStatus_Get(nullptr, i, st); }

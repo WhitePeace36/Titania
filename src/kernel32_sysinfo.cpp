@@ -638,22 +638,81 @@ WINAPI bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < ge
 /* the same nodes for the GetNuma* queries and SystemNumaProcessorMap (bug: they knew one node, the records several) */
 WINAPI TT_NOSP ULONG tt_numa_highest(void) { size_t n = get_nodes().size(); return n ? (ULONG)(n - 1) : 0; }
 ULONGLONG tt_numa_mask(ULONG node) { const auto &ns = get_nodes(); return node < ns.size() ? ns[node] : 1; }   /* node <= tt_numa_highest() */
+struct NumaAvailSlot {
+    int fd = -1;
+    DWORD pid = 0;
+    uint64_t ts_ms = 0;
+    ULONGLONG bytes = 0;
+    bool valid = false;
+    bool missing = false;
+};
+static pthread_mutex_t g_numa_avail_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<NumaAvailSlot> g_numa_avail_slots;
+
+static uint64_t numa_avail_mono_ms(void)
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 /* a node's free memory; of the only one what GlobalMemoryStatusEx calls available */
 ULONGLONG tt_numa_avail(ULONG node)
 {
     tt::KeepErrno ke;
     tt_mem mem; tt_mem_snapshot(&mem);
-    if (!tt_numa_highest()) return mem.avail;
+    ULONG highest = tt_numa_highest();
+    if (!highest) return mem.avail;
+    constexpr uint64_t kNumaAvailTtlMs = 250ULL;
+    constexpr uint64_t kNumaMissingTtlMs = 5000ULL;
+    uint64_t now = numa_avail_mono_ms();
+    DWORD self = tt_self_pid();
+    int fd = -1;
+    bool can_cache = (node <= highest);
+    if (can_cache) {
+        tt::ScopedLock lk(g_numa_avail_mu);
+        if (node < g_numa_avail_slots.size()) {
+            const NumaAvailSlot &sl = g_numa_avail_slots[node];
+            if (sl.valid && (now - sl.ts_ms) < (sl.missing ? kNumaMissingTtlMs : kNumaAvailTtlMs))
+                return std::min(sl.bytes, (ULONGLONG)mem.avail);
+            if (sl.fd >= 0 && sl.pid == self) fd = sl.fd;
+        }
+    }
     const std::string n = std::to_string(node), pre = "Node " + n + " ";
     const std::string key[4] = { pre + "MemFree:", pre + "Active(file):", pre + "Inactive(file):", pre + "SReclaimable:" };
     const std::string_view names[4] = { key[0], key[1], key[2], key[3] };
+    bool opened_new = false;
+    if (fd < 0) {
+        do { fd = open(tt_fp::host_path(("/sys/devices/system/node/node" + n + "/meminfo").c_str()).c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) opened_new = true;
+    }
     long long kb[4], sum = 0;
-    int fd;
-    do { fd = open(tt_fp::host_path(("/sys/devices/system/node/node" + n + "/meminfo").c_str()).c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     tt_proc_numbers(fd, names, 4, kb);
-    if (fd >= 0) close(fd);
     for (long long v : kb) if (v > 0) sum += v;
-    return std::min((ULONGLONG)sum * 1024, (ULONGLONG)mem.avail);
+    ULONGLONG bytes = (ULONGLONG)sum * 1024;
+    int close_fd = -1;
+    if (can_cache) {
+        tt::ScopedLock lk(g_numa_avail_mu);
+        if (node >= g_numa_avail_slots.size() && tt::try_vec_grow(g_numa_avail_slots, (size_t)node + 1u))
+            g_numa_avail_slots.resize((size_t)node + 1u);
+        if (node < g_numa_avail_slots.size()) {
+            NumaAvailSlot &sl = g_numa_avail_slots[node];
+            if (opened_new) {
+                if (sl.fd >= 0 && sl.pid == self) close_fd = fd;
+                else { sl.fd = fd; sl.pid = self; }
+            }
+            sl.bytes = bytes;
+            sl.ts_ms = now;
+            sl.valid = true;
+            sl.missing = (fd < 0);
+        } else if (opened_new) {
+            close_fd = fd;
+        }
+    } else if (opened_new) {
+        close_fd = fd;
+    }
+    if (close_fd >= 0) close(close_fd);
+    return std::min(bytes, (ULONGLONG)mem.avail);
 }
 /* what Win32_Processor reports: the cores, and the size of all caches of a level together */
 unsigned tt_topo_cores(void) { return (unsigned)get_topo_full().cores.size(); }

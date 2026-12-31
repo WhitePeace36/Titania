@@ -19,6 +19,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/lru_map.h"
 #include "util/random.h"
 #include "util/readlink_str.h"
 #include "util/try_alloc.h"
@@ -609,11 +610,55 @@ std::string read_trimmed(const std::string &path)
     return line;
 }
 
+uint64_t wlan_mono_ms(void)
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+struct WlanBoolCache { bool val = false; uint64_t ts_ms = 0; };
+struct WlanStrCache { std::string val; uint64_t ts_ms = 0; };
+struct WlanRfkillCache {
+    std::string rfkill_dir;
+    bool has_dir = false;
+    DWORD sw = DOT11_RADIO_ON;
+    DWORD hw = DOT11_RADIO_ON;
+    uint64_t ts_ms = 0;
+};
+struct WlanProcEntry { int rssi = -60; uint32_t quality = 75; };
+
+pthread_mutex_t g_wlan_sysfs_mu = PTHREAD_MUTEX_INITIALIZER;
+tt::LruMap<std::string, WlanBoolCache> g_wlan_is_wireless_cache;
+tt::LruMap<std::string, WlanStrCache> g_wlan_desc_cache;
+tt::LruMap<std::string, WlanRfkillCache> g_wlan_rfkill_cache;
+std::unordered_map<std::string, WlanProcEntry> g_wlan_proc_snap;
+uint64_t g_wlan_proc_ts_ms = 0;
+bool g_wlan_proc_valid = false;
+bool g_wlan_proc_missing = false;
+int g_wlan_proc_fd = -1;
+DWORD g_wlan_proc_pid = 0;
+std::string g_wlan_regdom_val;
+uint64_t g_wlan_regdom_ts_ms = 0;
+bool g_wlan_regdom_valid = false;
+
 bool is_wireless_name(const std::string &name)
 {
+    constexpr uint64_t kTtlMs = 5000ULL;
+    uint64_t now = wlan_mono_ms();
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        if (WlanBoolCache *e = g_wlan_is_wireless_cache.find(name); e && (now - e->ts_ms) < kTtlMs)
+            return e->val;
+    }
     struct stat st;
-    return stat(("/sys/class/net/" + name + "/wireless").c_str(), &st) == 0 ||
-           stat(("/sys/class/net/" + name + "/phy80211").c_str(), &st) == 0;
+    bool w = stat(("/sys/class/net/" + name + "/wireless").c_str(), &st) == 0 ||
+             stat(("/sys/class/net/" + name + "/phy80211").c_str(), &st) == 0;
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        g_wlan_is_wireless_cache.put(name, WlanBoolCache{ w, now }, 256);
+    }
+    return w;
 }
 
 bool is_wireless_if(const tt_net::ifc &i)
@@ -623,6 +668,13 @@ bool is_wireless_if(const tt_net::ifc &i)
 
 std::string wireless_description(const std::string &ifname)
 {
+    constexpr uint64_t kTtlMs = 5000ULL;
+    uint64_t now = wlan_mono_ms();
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        if (WlanStrCache *e = g_wlan_desc_cache.find(ifname); e && (now - e->ts_ms) < kTtlMs)
+            return e->val;
+    }
     FILE *f = fopen(("/sys/class/net/" + ifname + "/device/uevent").c_str(), "re");
     std::string drv;
     if (f) {
@@ -637,7 +689,12 @@ std::string wireless_description(const std::string &ifname)
         }
         fclose(f);
     }
-    return drv.empty() ? ifname : (drv + " (" + ifname + ")");
+    std::string desc = drv.empty() ? ifname : (drv + " (" + ifname + ")");
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        g_wlan_desc_cache.put(ifname, WlanStrCache{ desc, now }, 256);
+    }
+    return desc;
 }
 
 uint32_t freq_to_channel(uint32_t mhz)
@@ -658,39 +715,100 @@ uint32_t rssi_to_quality(int rssi_dbm)
 
 bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *quality)
 {
-    FILE *f = fopen("/proc/net/wireless", "re");
-    if (!f) return false;
-    std::string line;
-    bool found = false;
-    while (tt_getline_str(f, line)) {
-        size_t colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        size_t p = 0;
-        while (p < colon && (line[p] == ' ' || line[p] == '\t')) p++;
-        if (ifname.size() != colon - p || memcmp(ifname.data(), line.data() + p, ifname.size()) != 0) continue;
-        unsigned status = 0;
-        double link = 0, level = 0, noise = 0;
-        if (sscanf(line.c_str() + colon + 1, " %x %lf %lf %lf", &status, &link, &level, &noise) >= 3) {
-            /* Modern cfg80211 drivers report level == 0 when WEXT signal stats are unsupported */
-            int rssi = (level > 0 && level <= 255) ? (int)(level - 256) : (int)level;
-            bool valid_rssi = (level != 0.0) && (rssi >= -120 && rssi < 0);
-            bool valid_link = (link > 0.0);
-            if (valid_rssi || valid_link) {
-                if (!valid_rssi) rssi = -60;
-                if (rssi_dbm) *rssi_dbm = rssi;
-                if (quality) {
-                    uint32_t q = valid_rssi ? rssi_to_quality(rssi) : 75;
-                    if (valid_link && link <= 70.0) q = (uint32_t)((link * 100.0) / 70.0 + 0.5);
-                    else if (valid_link && link <= 100.0 && !valid_rssi) q = (uint32_t)(link + 0.5);
-                    if (q > 100) q = 100;
-                    *quality = q;
-                }
-                found = true;
+    constexpr uint64_t kProcTtlMs = 250ULL;
+    constexpr uint64_t kMissingTtlMs = 5000ULL;
+    uint64_t now = wlan_mono_ms();
+    int fd = -1;
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        if (g_wlan_proc_valid) {
+            uint64_t ttl = g_wlan_proc_missing ? kMissingTtlMs : kProcTtlMs;
+            if ((now - g_wlan_proc_ts_ms) < ttl) {
+                auto it = g_wlan_proc_snap.find(ifname);
+                if (it == g_wlan_proc_snap.end()) return false;
+                if (rssi_dbm) *rssi_dbm = it->second.rssi;
+                if (quality) *quality = it->second.quality;
+                return true;
             }
         }
-        break;
+        if (g_wlan_proc_fd >= 0 && g_wlan_proc_pid == tt_self_pid()) fd = g_wlan_proc_fd;
     }
-    fclose(f);
+    bool opened_new = false;
+    if (fd < 0) {
+        do { fd = open("/proc/net/wireless", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            tt::ScopedLock lk(g_wlan_sysfs_mu);
+            g_wlan_proc_snap.clear();
+            g_wlan_proc_ts_ms = now;
+            g_wlan_proc_valid = true;
+            g_wlan_proc_missing = true;
+            return false;
+        }
+        opened_new = true;
+    }
+    std::string body;
+    char chunk[2048];
+    off_t off = 0;
+    for (;;) {
+        ssize_t nr;
+        do { nr = pread(fd, chunk, sizeof chunk, off); } while (nr < 0 && errno == EINTR);
+        if (nr <= 0) break;
+        body.append(chunk, (size_t)nr);
+        off += nr;
+    }
+    std::unordered_map<std::string, WlanProcEntry> snap;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t eol = body.find('\n', pos);
+        if (eol == std::string::npos) eol = body.size();
+        size_t colon = body.find(':', pos);
+        if (colon != std::string::npos && colon < eol) {
+            size_t p = pos;
+            while (p < colon && (body[p] == ' ' || body[p] == '\t')) p++;
+            if (colon > p) {
+                std::string name(body, p, colon - p);
+                std::string rest(body, colon + 1, eol - (colon + 1));
+                unsigned status = 0;
+                double link = 0, level = 0, noise = 0;
+                if (sscanf(rest.c_str(), " %x %lf %lf %lf", &status, &link, &level, &noise) >= 3) {
+                    /* Modern cfg80211 drivers report level == 0 when WEXT signal stats are unsupported */
+                    int rssi = (level > 0 && level <= 255) ? (int)(level - 256) : (int)level;
+                    bool valid_rssi = (level != 0.0) && (rssi >= -120 && rssi < 0);
+                    bool valid_link = (link > 0.0);
+                    if (valid_rssi || valid_link) {
+                        if (!valid_rssi) rssi = -60;
+                        uint32_t q = valid_rssi ? rssi_to_quality(rssi) : 75;
+                        if (valid_link && link <= 70.0) q = (uint32_t)((link * 100.0) / 70.0 + 0.5);
+                        else if (valid_link && link <= 100.0 && !valid_rssi) q = (uint32_t)(link + 0.5);
+                        if (q > 100) q = 100;
+                        snap.emplace(std::move(name), WlanProcEntry{ rssi, q });
+                    }
+                }
+            }
+        }
+        pos = eol + 1;
+    }
+    int drop_fd = -1;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        if (opened_new) {
+            DWORD self = tt_self_pid();
+            if (g_wlan_proc_fd >= 0 && g_wlan_proc_pid == self) drop_fd = fd;
+            else { g_wlan_proc_fd = fd; g_wlan_proc_pid = self; }
+        }
+        g_wlan_proc_snap = std::move(snap);
+        g_wlan_proc_ts_ms = now;
+        g_wlan_proc_valid = true;
+        g_wlan_proc_missing = false;
+        auto it = g_wlan_proc_snap.find(ifname);
+        if (it != g_wlan_proc_snap.end()) {
+            if (rssi_dbm) *rssi_dbm = it->second.rssi;
+            if (quality) *quality = it->second.quality;
+            found = true;
+        }
+    }
+    if (drop_fd >= 0) close(drop_fd);
     return found;
 }
 
@@ -698,22 +816,85 @@ void read_rfkill_state(const std::string &ifname, DWORD *sw_state, DWORD *hw_sta
 {
     *sw_state = DOT11_RADIO_ON;
     *hw_state = DOT11_RADIO_ON;
-    std::string dirp = "/sys/class/net/" + ifname + "/phy80211";
-    int dfd;
-    do { dfd = open(dirp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
-    if (dfd < 0) return;
-    DIR *d = fdopendir(dfd);
-    if (!d) { close(dfd); return; }
-    while (dirent *e = readdir(d)) {
-        if (strncmp(e->d_name, "rfkill", 6)) continue;
-        std::string base = dirp + "/" + e->d_name;
-        std::string soft = read_trimmed(base + "/soft");
-        std::string hard = read_trimmed(base + "/hard");
-        if (soft == "1") *sw_state = DOT11_RADIO_OFF;
-        if (hard == "1") *hw_state = DOT11_RADIO_OFF;
-        break;
+    constexpr uint64_t kRfkillTtlMs = 250ULL;
+    constexpr uint64_t kRfkillMissingTtlMs = 5000ULL;
+    uint64_t now = wlan_mono_ms();
+    std::string cached_dir;
+    bool had_dir = false;
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        if (WlanRfkillCache *e = g_wlan_rfkill_cache.find(ifname)) {
+            uint64_t ttl = e->has_dir ? kRfkillTtlMs : kRfkillMissingTtlMs;
+            if ((now - e->ts_ms) < ttl) {
+                *sw_state = e->sw;
+                *hw_state = e->hw;
+                return;
+            }
+            if (e->has_dir) { cached_dir = e->rfkill_dir; had_dir = true; }
+        }
     }
-    closedir(d);
+    DWORD sw = DOT11_RADIO_ON, hw = DOT11_RADIO_ON;
+    bool has_dir = false;
+    std::string found_dir;
+    if (had_dir) {
+        std::string soft = read_trimmed(cached_dir + "/soft");
+        std::string hard = read_trimmed(cached_dir + "/hard");
+        if (!soft.empty() || !hard.empty()) {
+            if (soft == "1") sw = DOT11_RADIO_OFF;
+            if (hard == "1") hw = DOT11_RADIO_OFF;
+            has_dir = true;
+            found_dir = std::move(cached_dir);
+        }
+    }
+    if (!has_dir) {
+        std::string dirp = "/sys/class/net/" + ifname + "/phy80211";
+        int dfd;
+        do { dfd = open(dirp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+        if (dfd >= 0) {
+            DIR *d = fdopendir(dfd);
+            if (!d) {
+                close(dfd);
+            } else {
+                while (dirent *e = readdir(d)) {
+                    if (strncmp(e->d_name, "rfkill", 6)) continue;
+                    std::string base = dirp + "/" + e->d_name;
+                    std::string soft = read_trimmed(base + "/soft");
+                    std::string hard = read_trimmed(base + "/hard");
+                    if (soft == "1") sw = DOT11_RADIO_OFF;
+                    if (hard == "1") hw = DOT11_RADIO_OFF;
+                    found_dir = std::move(base);
+                    has_dir = true;
+                    break;
+                }
+                closedir(d);
+            }
+        }
+    }
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        g_wlan_rfkill_cache.put(ifname, WlanRfkillCache{ std::move(found_dir), has_dir, sw, hw, now }, 256);
+    }
+    *sw_state = sw;
+    *hw_state = hw;
+}
+
+std::string cached_ieee80211_regdom(void)
+{
+    constexpr uint64_t kRegdomTtlMs = 5000ULL;
+    uint64_t now = wlan_mono_ms();
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        if (g_wlan_regdom_valid && (now - g_wlan_regdom_ts_ms) < kRegdomTtlMs)
+            return g_wlan_regdom_val;
+    }
+    std::string reg = read_trimmed("/sys/module/cfg80211/parameters/ieee80211_regdom");
+    {
+        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        g_wlan_regdom_val = reg;
+        g_wlan_regdom_ts_ms = now;
+        g_wlan_regdom_valid = true;
+    }
+    return reg;
 }
 
 /* Minimal self-contained NETLINK_GENERIC / nl80211 reader (arch-independent, unprivileged) */
@@ -2003,7 +2184,7 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
             (WLAN_COUNTRY_OR_REGION_STRING_LIST_ *)wlan_alloc(sizeof(WLAN_COUNTRY_OR_REGION_STRING_LIST_));
         if (cl) {
             cl->dwNumberOfItems = 1;
-            std::string reg = read_trimmed("/sys/module/cfg80211/parameters/ieee80211_regdom");
+            std::string reg = cached_ieee80211_regdom();
             cl->pCountryOrRegionStringList[0][0] = (reg.size() >= 2 && reg[0] != '0') ? reg[0] : 'U';
             cl->pCountryOrRegionStringList[0][1] = (reg.size() >= 2 && reg[1] != '0') ? reg[1] : 'S';
             cl->pCountryOrRegionStringList[0][2] = ' ';

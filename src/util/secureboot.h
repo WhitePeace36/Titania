@@ -29,9 +29,20 @@ inline WINAPI __attribute__((noinline, cold)) const char *tt_efi_test_root(void)
 }
 inline const char *tt_efi_root(void) { const char *t = tt_efi_test_root(); return t ? t : "/sys/firmware/efi"; }
 
-static inline bool tt_efi_is_uefi(void)
+inline bool tt_efi_is_uefi(void)
 {
-    return access(tt_efi_root(), F_OK) == 0;
+    static const bool present = (access(tt_efi_root(), F_OK) == 0);
+    return present;
+}
+
+inline bool tt_efi_has_efivars(void)
+{
+    static const bool present = [] {
+        char p[512];
+        int n = snprintf(p, sizeof p, "%s/efivars", tt_efi_root());
+        return n > 0 && (size_t)n < sizeof p && access(p, F_OK) == 0;
+    }();
+    return present;
 }
 
 static inline bool tt_efi_read_var(const char *name, const void *guid16, std::vector<uint8_t> &data_out,

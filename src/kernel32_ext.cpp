@@ -42,6 +42,8 @@
 #include "util/muldiv64.h"
 #include "util/run_dir.h"
 #include "util/fd_io.h"
+#include "util/lru_map.h"
+#include "util/nosuspend.h"
 #include "util/wow64_redir.h"
 #include "proclist.h"
 #include "nt_internal.h"
@@ -6167,55 +6169,122 @@ static WINAPI TT_NOSP BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
     *node = (UCHAR)n;
     return r;
 }
+struct NumaAddrKey {
+    uint16_t family;
+    uint8_t addr[16];
+    bool operator==(const NumaAddrKey &o) const noexcept { return family == o.family && memcmp(addr, o.addr, sizeof addr) == 0; }
+};
+struct NumaAddrHash {
+    size_t operator()(const NumaAddrKey &k) const noexcept {
+        uint64_t a, b;
+        memcpy(&a, k.addr, 8);
+        memcpy(&b, k.addr + 8, 8);
+        uint64_t h = (a ^ (b * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)k.family << 48)) * 0x9E3779B97F4A7C15ULL;
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+struct NumaTtlVal { USHORT node; uint64_t ts_ms; };
+static pthread_mutex_t g_numa_handle_mu = PTHREAD_MUTEX_INITIALIZER;
+static tt::LruMap<uint64_t, USHORT> g_numa_dev_cache;
+static tt::LruMap<std::string, NumaTtlVal> g_numa_if_cache;
+static tt::LruMap<NumaAddrKey, NumaTtlVal, NumaAddrHash> g_numa_addr_cache;
+
+static USHORT numa_node_for_ifname(const char *ifname, uint64_t now_ms)
+{
+    constexpr uint64_t kIfTtlMs = 5000ULL;
+    std::string key(ifname);
+    {
+        tt::ScopedLock lk(g_numa_handle_mu);
+        if (NumaTtlVal *e = g_numa_if_cache.find(key)) {
+            if (now_ms - e->ts_ms < kIfTtlMs) return e->node;
+        }
+    }
+    USHORT found = 0;
+    char p[128];
+    snprintf(p, sizeof p, "/sys/class/net/%s/device/numa_node", ifname);
+    sysfs_read_numa_node(p, &found);
+    {
+        tt::ScopedLock lk(g_numa_handle_mu);
+        g_numa_if_cache.put(key, NumaTtlVal{ found, now_ms }, 256);
+    }
+    return found;
+}
+
 static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
 {
     tt::Ref o = h && h != INVALID_HANDLE_VALUE ? tt::handle(h, 0) : tt::Ref();
     if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!node || !tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_numa_highest()) { *node = 0; return TRUE; }
     USHORT found = 0;
     bool is_sock = (o->type == TT_OBJ_SOCKET || (o->type == TT_OBJ_FILE && o->u.file.sock != nullptr));
     if (!is_sock && o->u.file.fd >= 0) {
         struct stat st = {};
         if (fstat(o->u.file.fd, &st) == 0) {
             dev_t d = (S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode)) ? st.st_rdev : st.st_dev;
-            unsigned maj = major(d), min = minor(d);
-            char p[128];
-            snprintf(p, sizeof p, "/sys/dev/block/%u:%u/device/numa_node", maj, min);
-            if (!sysfs_read_numa_node(p, &found)) {
-                snprintf(p, sizeof p, "/sys/dev/block/%u:%u/../device/numa_node", maj, min);
+            uint64_t dk = (uint64_t)d;
+            bool cached = false;
+            {
+                tt::ScopedLock lk(g_numa_handle_mu);
+                if (USHORT *v = g_numa_dev_cache.find(dk)) { found = *v; cached = true; }
+            }
+            if (!cached) {
+                unsigned maj = major(d), min = minor(d);
+                char p[128];
+                snprintf(p, sizeof p, "/sys/dev/block/%u:%u/device/numa_node", maj, min);
                 if (!sysfs_read_numa_node(p, &found)) {
-                    snprintf(p, sizeof p, "/sys/dev/char/%u:%u/device/numa_node", maj, min);
-                    sysfs_read_numa_node(p, &found);
+                    snprintf(p, sizeof p, "/sys/dev/block/%u:%u/../device/numa_node", maj, min);
+                    if (!sysfs_read_numa_node(p, &found)) {
+                        snprintf(p, sizeof p, "/sys/dev/char/%u:%u/device/numa_node", maj, min);
+                        sysfs_read_numa_node(p, &found);
+                    }
                 }
+                tt::ScopedLock lk(g_numa_handle_mu);
+                g_numa_dev_cache.put(dk, found, 512);
             }
         }
     } else if (is_sock && o->u.file.fd >= 0) {
+        uint64_t now_ms = tt_tick_ms();
         char ifname[64] = {};
         socklen_t iflen = sizeof(ifname) - 1;
         if (getsockopt(o->u.file.fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, &iflen) == 0 && ifname[0]) {
-            char p[128];
-            snprintf(p, sizeof p, "/sys/class/net/%s/device/numa_node", ifname);
-            sysfs_read_numa_node(p, &found);
+            found = numa_node_for_ifname(ifname, now_ms);
         } else {
             struct sockaddr_storage ss = {};
             socklen_t slen = sizeof ss;
             if (getsockname(o->u.file.fd, (struct sockaddr *)&ss, &slen) == 0 &&
                 (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
-                struct ifaddrs *ifa = nullptr;
-                if (getifaddrs(&ifa) == 0) {
-                    for (struct ifaddrs *it = ifa; it; it = it->ifa_next) {
-                        if (!it->ifa_addr || !it->ifa_name || it->ifa_addr->sa_family != ss.ss_family) continue;
-                        bool match = ss.ss_family == AF_INET
-                            ? memcmp(&((struct sockaddr_in *)it->ifa_addr)->sin_addr, &((struct sockaddr_in *)&ss)->sin_addr, 4) == 0
-                            : memcmp(&((struct sockaddr_in6 *)it->ifa_addr)->sin6_addr, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16) == 0;
-                        if (match) {
-                            char p[128];
-                            snprintf(p, sizeof p, "/sys/class/net/%s/device/numa_node", it->ifa_name);
-                            sysfs_read_numa_node(p, &found);
-                            break;
-                        }
+                NumaAddrKey ak{};
+                ak.family = (uint16_t)ss.ss_family;
+                if (ss.ss_family == AF_INET)
+                    memcpy(ak.addr, &((struct sockaddr_in *)&ss)->sin_addr, 4);
+                else
+                    memcpy(ak.addr, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
+                constexpr uint64_t kAddrTtlMs = 2000ULL;
+                bool cached = false;
+                {
+                    tt::ScopedLock lk(g_numa_handle_mu);
+                    if (NumaTtlVal *e = g_numa_addr_cache.find(ak)) {
+                        if (now_ms - e->ts_ms < kAddrTtlMs) { found = e->node; cached = true; }
                     }
-                    freeifaddrs(ifa);
+                }
+                if (!cached) {
+                    struct ifaddrs *ifa = nullptr;
+                    if (getifaddrs(&ifa) == 0) {
+                        for (struct ifaddrs *it = ifa; it; it = it->ifa_next) {
+                            if (!it->ifa_addr || !it->ifa_name || it->ifa_addr->sa_family != ss.ss_family) continue;
+                            bool match = ss.ss_family == AF_INET
+                                ? memcmp(&((struct sockaddr_in *)it->ifa_addr)->sin_addr, ak.addr, 4) == 0
+                                : memcmp(&((struct sockaddr_in6 *)it->ifa_addr)->sin6_addr, ak.addr, 16) == 0;
+                            if (match) {
+                                found = numa_node_for_ifname(it->ifa_name, now_ms);
+                                break;
+                            }
+                        }
+                        freeifaddrs(ifa);
+                    }
+                    tt::ScopedLock lk(g_numa_handle_mu);
+                    g_numa_addr_cache.put(ak, NumaTtlVal{ found, now_ms }, 256);
                 }
             }
         }
@@ -8066,32 +8135,60 @@ static uint32_t power_status_read(tt_battery_state *more)
     return v;
 }
 /* Games poll this per frame: the sysfs scan is cached for 1 s. Snapshot = refresh tick (ms, never 0) << 32 | bytes
- * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits) */
+ * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits).
+ * Both GetSystemPowerStatus and NtPowerInformation(SystemBatteryState) share this snapshot. */
 static std::atomic<uint64_t> power_snap{0};
 static pthread_mutex_t power_refresh = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t power_bat_mu = PTHREAD_MUTEX_INITIALIZER;
+static tt_battery_state power_bat_snap{};
+
+static uint64_t power_status_publish_locked(uint32_t now, tt_battery_state *out)
+{
+    tt_battery_state bat{};
+    const uint32_t v = power_status_read(&bat);
+    {
+        tt::ScopedLock bl(power_bat_mu);
+        power_bat_snap = bat;
+    }
+    const uint64_t s = (uint64_t)now << 32 | v;
+    power_snap.store(s, std::memory_order_release);
+    if (out) *out = bat;
+    return s;
+}
+
 uint32_t tt_power_status_refresh(tt_battery_state *more)
 {
     tt::ScopedLock l(power_refresh);
-    const uint32_t v = power_status_read(more);
-    power_snap.store((uint64_t)((uint32_t)tt_tick_ms() | 1) << 32 | v, std::memory_order_release);
-    return v;
+    return (uint32_t)power_status_publish_locked((uint32_t)tt_tick_ms() | 1u, more);
 }
-static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
+
+uint32_t tt_power_status_cached(tt_battery_state *more)
 {
-    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     uint64_t s = power_snap.load(std::memory_order_acquire);
-    uint32_t now = (uint32_t)tt_tick_ms() | 1;
-    if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000) {
+    uint32_t now = (uint32_t)tt_tick_ms() | 1u;
+    if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000u) {
+        tt::NoSuspend ns;
         if (!(s >> 32) ? !pthread_mutex_lock(&power_refresh) : !pthread_mutex_trylock(&power_refresh)) {
             s = power_snap.load(std::memory_order_acquire);
-            if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000) {
-                s = (uint64_t)now << 32 | power_status_read(nullptr);
-                power_snap.store(s, std::memory_order_release);
+            if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000u) {
+                s = power_status_publish_locked(now, more);
+                pthread_mutex_unlock(&power_refresh);
+                return (uint32_t)s;
             }
             pthread_mutex_unlock(&power_refresh);
         }
     }
-    uint32_t v = (uint32_t)s, unknown = 0xFFFFFFFF;
+    if (more) {
+        tt::ScopedLock bl(power_bat_mu);
+        *more = power_bat_snap;
+    }
+    return (uint32_t)s;
+}
+
+static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
+{
+    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    uint32_t v = tt_power_status_cached(nullptr), unknown = 0xFFFFFFFF;
     memcpy(st, &v, 4);
     memcpy(st + 4, &unknown, 4); memcpy(st + 8, &unknown, 4);              /* lifetimes unknown */
     return TRUE;

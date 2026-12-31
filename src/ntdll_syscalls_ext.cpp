@@ -3378,8 +3378,8 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
     if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     if (info_class != 1 && info_class != 2) return ST_INVALID_PARAMETER;
 
+    if (!tt_efi_has_efivars()) return ST_NOT_IMPLEMENTED;
     std::string efivars_dir = std::string(tt_efi_root()) + "/efivars";
-    if (access(efivars_dir.c_str(), F_OK) != 0) return ST_NOT_IMPLEMENTED;
     DIR *d = opendir(efivars_dir.c_str());
     if (!d) return errno == EACCES ? ST_PRIVILEGE_NOT_HELD : ST_NOT_IMPLEMENTED;
 
@@ -3499,7 +3499,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValue(const UNICODE_STRING *na
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     if (s.empty()) return ST_INVALID_PARAMETER;
-    if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
+    if (!tt_efi_has_efivars()) return ST_NOT_IMPLEMENTED;
     return ST_VARIABLE_NOT_FOUND;
 }
 
@@ -3527,7 +3527,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
         if (c == 0 || c == u'/' || c == u'\\') return ST_INVALID_PARAMETER;
         if (c == u'.' && i + 1 < s.size() && s[i + 1] == u'.') return ST_INVALID_PARAMETER;
     }
-    if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
+    if (!tt_efi_has_efivars()) return ST_NOT_IMPLEMENTED;
 
     /* Try reading Linux efivarfs (/sys/firmware/efi/efivars/<Name>-<GUID>) if present */
     char *u8 = tt_w2u((const WCHAR *)s.data(), (int)s.size());

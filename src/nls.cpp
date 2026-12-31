@@ -139,18 +139,28 @@ struct NameAlias {
 };
 NameAlias name_aliases[NAME_ALIAS_CAP];
 std::atomic<int> name_alias_count{0};
-/* TLS 1-entry fast-match target for nls_loc_fast() (two scalar TLS loads, no %fs:0 address-of):
- * fast_loc_name points to an immortal NUL-terminated WCHAR name (l->name, name_aliases[k].key,
- * or static special-alias literal), and fast_loc_ptr is the corresponding immortal tt_nls_locale*. */
-__thread const WCHAR *fast_loc_name;
-__thread const tt_nls_locale *fast_loc_ptr;
+/* TLS 4-entry MRU fast-match cache for nls_loc_fast() (scalar TLS loads, no %fs:0/%gs:0 address-of):
+ * each fast_loc_nameN points to an immortal NUL-terminated WCHAR name (l->name, name_aliases[k].key,
+ * or static special-alias literal), and fast_loc_ptrN is the corresponding immortal tt_nls_locale*. */
+__thread const WCHAR *fast_loc_name0, *fast_loc_name1, *fast_loc_name2, *fast_loc_name3;
+__thread const tt_nls_locale *fast_loc_ptr0, *fast_loc_ptr1, *fast_loc_ptr2, *fast_loc_ptr3;
 
 static inline void fast_loc_remember(const WCHAR *key, const tt_nls_locale *l)
 {
-    if (key && key[0] && l) {
-        fast_loc_name = key;
-        fast_loc_ptr = l;
+    if (!key || !key[0] || !l) return;
+    if (fast_loc_name0 == key && fast_loc_ptr0 == l) return;
+    if (fast_loc_name1 == key && fast_loc_ptr1 == l) {
+        fast_loc_name1 = fast_loc_name0; fast_loc_ptr1 = fast_loc_ptr0;
+    } else if (fast_loc_name2 == key && fast_loc_ptr2 == l) {
+        fast_loc_name2 = fast_loc_name1; fast_loc_ptr2 = fast_loc_ptr1;
+        fast_loc_name1 = fast_loc_name0; fast_loc_ptr1 = fast_loc_ptr0;
+    } else {
+        fast_loc_name3 = fast_loc_name2; fast_loc_ptr3 = fast_loc_ptr2;
+        fast_loc_name2 = fast_loc_name1; fast_loc_ptr2 = fast_loc_ptr1;
+        fast_loc_name1 = fast_loc_name0; fast_loc_ptr1 = fast_loc_ptr0;
     }
+    fast_loc_name0 = key;
+    fast_loc_ptr0 = l;
 }
 static void name_cache_promote_inner(tt_nls_locale *r)
 {
@@ -534,7 +544,22 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
 {
     if (!name) return tt_nls_user();
     if (!name[0]) return tt_nls_invariant();
-    if (fast_loc_name && !fast_loc_ptr->transient && ieq(fast_loc_name, name)) return fast_loc_ptr;
+    if (fast_loc_name0 && !fast_loc_ptr0->transient && ieq(fast_loc_name0, name)) return fast_loc_ptr0;
+    if (fast_loc_name1 && !fast_loc_ptr1->transient && ieq(fast_loc_name1, name)) {
+        const tt_nls_locale *hit = fast_loc_ptr1;
+        fast_loc_remember(fast_loc_name1, hit);
+        return hit;
+    }
+    if (fast_loc_name2 && !fast_loc_ptr2->transient && ieq(fast_loc_name2, name)) {
+        const tt_nls_locale *hit = fast_loc_ptr2;
+        fast_loc_remember(fast_loc_name2, hit);
+        return hit;
+    }
+    if (fast_loc_name3 && !fast_loc_ptr3->transient && ieq(fast_loc_name3, name)) {
+        const tt_nls_locale *hit = fast_loc_ptr3;
+        fast_loc_remember(fast_loc_name3, hit);
+        return hit;
+    }
     if (tt_nls_locale *l = lookup_name(name)) { fast_loc_remember(l->name, l); return l; }
     if (const NameAlias *a = lookup_name_alias(name)) { fast_loc_remember(a->key, a->loc); return a->loc; }
     if (name[0] == 'x' || name[0] == 'X' || name[0] == '!') {
@@ -2673,7 +2698,11 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
         !(lcid_cache[0].lcid == lcid && lcid_cache[0].l) &&
         !(lcid_cache[1].lcid == lcid && lcid_cache[1].l) &&
         !(lcid_cache[2].lcid == lcid && lcid_cache[2].l) &&
-        !(lcid_cache[3].lcid == lcid && lcid_cache[3].l)) {
+        !(lcid_cache[3].lcid == lcid && lcid_cache[3].l) &&
+        !(lcid_cache[4].lcid == lcid && lcid_cache[4].l) &&
+        !(lcid_cache[5].lcid == lcid && lcid_cache[5].l) &&
+        !(lcid_cache[6].lcid == lcid && lcid_cache[6].l) &&
+        !(lcid_cache[7].lcid == lcid && lcid_cache[7].l)) {
         if (!nls_from_lcid_ms(lcid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     thread_lcid = (lcid == 0x400 || lcid == 0x800 || lcid == 0) ? 0 : lcid;
@@ -2753,7 +2782,32 @@ static inline __attribute__((always_inline)) const tt_nls_locale *nls_lcid_fast(
     if (lcid_cache[1].lcid == lcid && lcid_cache[1].l) return lcid_cache[1].l;
     if (lcid_cache[2].lcid == lcid && lcid_cache[2].l) return lcid_cache[2].l;
     if (lcid_cache[3].lcid == lcid && lcid_cache[3].l) return lcid_cache[3].l;
+    if (lcid_cache[4].lcid == lcid && lcid_cache[4].l) return lcid_cache[4].l;
+    if (lcid_cache[5].lcid == lcid && lcid_cache[5].l) return lcid_cache[5].l;
+    if (lcid_cache[6].lcid == lcid && lcid_cache[6].l) return lcid_cache[6].l;
+    if (lcid_cache[7].lcid == lcid && lcid_cache[7].l) return lcid_cache[7].l;
     return nullptr;
+}
+static inline __attribute__((always_inline)) bool nls_loc_match_one(const WCHAR *loc, uint16_t c0, const WCHAR *cname)
+{
+    uintptr_t pl = ((uintptr_t)loc + 1u) >> 12;
+    uint16_t x = c0, y = cname[0];
+    for (size_t i = 0; ; ) {
+        if (x >= 'A' && x <= 'Z') x = (uint16_t)(x + 32u);
+        if (y >= 'A' && y <= 'Z') y = (uint16_t)(y + 32u);
+        if (x != y) return false;
+        if (!x) return true;
+        i++;
+        uintptr_t addr = (uintptr_t)(loc + i);
+        if (__builtin_expect(addr < (uintptr_t)loc || addr > UINTPTR_MAX - 1u, 0)) return false;
+        if (__builtin_expect((addr >> 12) != pl || ((addr + 1u) >> 12) != pl, 0)) {
+            if (__builtin_expect(!tt_peek_u16((const void *)addr, &x), 0)) return false;
+            pl = (addr + 1u) >> 12;
+        } else {
+            x = loc[i];
+        }
+        y = cname[i];
+    }
 }
 static inline __attribute__((always_inline)) const tt_nls_locale *nls_loc_fast(const WCHAR *loc)
 {
@@ -2761,31 +2815,18 @@ static inline __attribute__((always_inline)) const tt_nls_locale *nls_loc_fast(c
     uint16_t c0 = 0;
     if (__builtin_expect(!tt_peek_u16(loc, &c0), 0)) return nullptr;
     if (!c0) return invariant_loc.load(std::memory_order_acquire);
-    const WCHAR *cname = fast_loc_name;
-    const tt_nls_locale *cand = fast_loc_ptr;
-    if (__builtin_expect(!cname, 0)) {
-        cand = user_loc.load(std::memory_order_acquire);
-        if (!cand) return nullptr;
-        cname = cand->name;
+    const WCHAR *n0 = fast_loc_name0;
+    const tt_nls_locale *p0 = fast_loc_ptr0;
+    if (__builtin_expect(!n0, 0)) {
+        p0 = user_loc.load(std::memory_order_acquire);
+        if (!p0) return nullptr;
+        n0 = p0->name;
     }
-    uintptr_t pl = ((uintptr_t)loc + 1u) >> 12;
-    uint16_t x = c0, y = cname[0];
-    for (size_t i = 0; ; ) {
-        if (x >= 'A' && x <= 'Z') x = (uint16_t)(x + 32u);
-        if (y >= 'A' && y <= 'Z') y = (uint16_t)(y + 32u);
-        if (x != y) return nullptr;
-        if (!x) return cand;
-        i++;
-        uintptr_t addr = (uintptr_t)(loc + i);
-        if (__builtin_expect(addr < (uintptr_t)loc || addr > UINTPTR_MAX - 1u, 0)) return nullptr;
-        if (__builtin_expect((addr >> 12) != pl || ((addr + 1u) >> 12) != pl, 0)) {
-            if (__builtin_expect(!tt_peek_u16((const void *)addr, &x), 0)) return nullptr;
-            pl = (addr + 1u) >> 12;
-        } else {
-            x = loc[i];
-        }
-        y = cname[i];
-    }
+    if (nls_loc_match_one(loc, c0, n0)) return p0;
+    if (const WCHAR *n1 = fast_loc_name1; n1 && nls_loc_match_one(loc, c0, n1)) return fast_loc_ptr1;
+    if (const WCHAR *n2 = fast_loc_name2; n2 && nls_loc_match_one(loc, c0, n2)) return fast_loc_ptr2;
+    if (const WCHAR *n3 = fast_loc_name3; n3 && nls_loc_match_one(loc, c0, n3)) return fast_loc_ptr3;
+    return nullptr;
 }
 static inline __attribute__((always_inline)) const tt_nls_locale *nls_specific_fast(const tt_nls_locale *l)
 {

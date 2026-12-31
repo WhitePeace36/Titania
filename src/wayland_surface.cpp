@@ -139,19 +139,27 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
 
 /* Reusable malloc()-backed staging pool for ww->pend so bursts that outpace wl_buffer.release
  * avoid cross-thread mmap/munmap TLB shootdowns (especially on i386) and never call free() under tt_wl_lock().
- * Pointers remain plain malloc() allocations so external destroy paths (free(ww->pend)) work unchanged. */
-static constexpr size_t PEND_POOL_MAX_BYTES = 4u * 1024u * 1024u;
+ * Pointers remain plain malloc() allocations so external destroy paths (free(ww->pend)) work unchanged.
+ * Dynamic byte budget scales with incoming frame size (no artificial resolution cap for 1080p/1440p/4K/8K). */
 static constexpr int PEND_POOL_SLOTS = 16;
+static constexpr size_t PEND_POOL_MIN_BUDGET = 64u * 1024u * 1024u;
 struct pend_pool_entry { uint32_t *px; size_t bytes; };
 static pthread_mutex_t pend_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static pend_pool_entry pend_pool[PEND_POOL_SLOTS];
 static int pend_pool_n;
+static size_t pend_pool_bytes;
 struct pend_tls_slot {
     uint32_t *px = nullptr;
     size_t bytes = 0;
     ~pend_tls_slot() { free(px); }
 };
 static thread_local pend_tls_slot g_pend_tls;
+
+static inline size_t pend_pool_budget(size_t bytes)
+{
+    size_t dyn = bytes <= (SIZE_MAX / 4u) ? bytes * 4u : SIZE_MAX;
+    return dyn > PEND_POOL_MIN_BUDGET ? dyn : PEND_POOL_MIN_BUDGET;
+}
 
 static uint32_t *pend_alloc(size_t bytes)
 {
@@ -162,26 +170,26 @@ static uint32_t *pend_alloc(size_t bytes)
         g_pend_tls.bytes = 0;
         return p;
     }
-    uint32_t *hit = nullptr, *evict = nullptr;
-    if (bytes <= PEND_POOL_MAX_BYTES) {
+    uint32_t *hit = nullptr;
+    {
         tt::ScopedLock l(pend_pool_mu);
         for (int i = pend_pool_n - 1; i >= 0; i--) {
             if (pend_pool[i].bytes == bytes) {
                 hit = pend_pool[i].px;
-                pend_pool[i] = pend_pool[--pend_pool_n];
+                pend_pool_bytes -= bytes;
+                --pend_pool_n;
+                if (i < pend_pool_n)
+                    memmove(&pend_pool[i], &pend_pool[i + 1], (size_t)(pend_pool_n - i) * sizeof(pend_pool[0]));
                 break;
             }
         }
-        if (!hit && pend_pool_n == PEND_POOL_SLOTS)
-            evict = pend_pool[--pend_pool_n].px;
     }
-    if (evict) free(evict);
     return hit ? hit : (uint32_t *)malloc(bytes);
 }
 static void pend_free(uint32_t *px, size_t bytes)
 {
     if (!px) return;
-    if (!bytes || bytes > PEND_POOL_MAX_BYTES) { free(px); return; }
+    if (!bytes) { free(px); return; }
     if (!g_pend_tls.px) {
         g_pend_tls.px = px;
         g_pend_tls.bytes = bytes;
@@ -195,15 +203,23 @@ static void pend_free(uint32_t *px, size_t bytes)
         px = old_px;
         bytes = old_bytes;
     }
-    bool stored = false;
+    uint32_t *evicted[PEND_POOL_SLOTS];
+    int evict_n = 0;
     {
         tt::ScopedLock l(pend_pool_mu);
-        if (pend_pool_n < PEND_POOL_SLOTS) {
-            pend_pool[pend_pool_n++] = { px, bytes };
-            stored = true;
+        size_t budget = pend_pool_budget(bytes);
+        while (pend_pool_n >= PEND_POOL_SLOTS ||
+               (pend_pool_n > 0 && (bytes > budget || pend_pool_bytes > budget - bytes))) {
+            evicted[evict_n++] = pend_pool[0].px;
+            pend_pool_bytes -= pend_pool[0].bytes;
+            --pend_pool_n;
+            if (pend_pool_n > 0)
+                memmove(&pend_pool[0], &pend_pool[1], (size_t)pend_pool_n * sizeof(pend_pool[0]));
         }
+        pend_pool[pend_pool_n++] = { px, bytes };
+        pend_pool_bytes += bytes;
     }
-    if (!stored) free(px);
+    for (int i = 0; i < evict_n; i++) free(evicted[i]);
 }
 static void send_full_damage(struct wl_surface *s)
 {

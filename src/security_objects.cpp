@@ -15,6 +15,7 @@
 #include "util/token_serial.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
+#include "util/lru_map.h"
 #include "util/readlink_str.h"
 #include "util/keep_errno.h"
 #include <fcntl.h>
@@ -65,28 +66,30 @@ static dir_id dir_identity(const char *path)
     if (statx(AT_FDCWD, path, 0, STATX_INO | STATX_BTIME, &x)) return {};
     return { (uint64_t)x.stx_dev_major << 32 | x.stx_dev_minor, x.stx_ino, x.stx_btime.tv_sec, x.stx_btime.tv_nsec };
 }
-struct dir_cache_entry { std::string path; eff_dacl d; uint64_t gen; uint64_t when; dir_id id; };
+static constexpr size_t DIR_CACHE_MAX = 2048;
+struct dir_cache_val { eff_dacl d; uint64_t gen; uint64_t when; dir_id id; };
 static pthread_mutex_t dir_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<dir_cache_entry> *dir_cache;
+static tt::LruMap<std::string, dir_cache_val> *dir_cache;
 static uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts); return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
 static bool dir_cache_get(const std::string &p, const dir_id &id, eff_dacl &out)
 {
     uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE), t = now_ms();
     tt::ScopedLock l(dir_cache_lock);
     if (!dir_cache) return false;
-    for (auto &e : *dir_cache) if (e.path == p) { if (e.gen != g || t - e.when > 1000 || !(e.id == id)) return false; out = e.d; return true; }
-    return false;
+    dir_cache_val *e = dir_cache->find(p);
+    if (!e || e->gen != g || t - e->when > 1000 || !(e->id == id)) return false;
+    out = e->d;
+    return true;
 }
 static void dir_cache_put(const std::string &p, const dir_id &id, const eff_dacl &d, uint64_t g)
 {
+    uint64_t t = now_ms();
     tt::ScopedLock l(dir_cache_lock);
     if (!dir_cache) {
-        dir_cache = new (std::nothrow) std::vector<dir_cache_entry>();
+        dir_cache = new (std::nothrow) tt::LruMap<std::string, dir_cache_val>();
         if (!dir_cache) return;
     }
-    for (auto &e : *dir_cache) if (e.path == p) { e.d = d; e.gen = g; e.when = now_ms(); e.id = id; return; }
-    if (dir_cache->size() >= 128) dir_cache->erase(dir_cache->begin(), dir_cache->begin() + 64);
-    dir_cache->push_back({ p, d, g, now_ms(), id });
+    dir_cache->put(p, dir_cache_val{ d, g, t, id }, DIR_CACHE_MAX);
 }
 struct dev_ino_key {
     uint64_t dev, ino;

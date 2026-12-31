@@ -21,6 +21,8 @@
 #include "fingerprint.h"
 #include "prefix_tools.h"
 #include "nt_io.h"
+#include "util/lru_map.h"
+#include <pthread.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -97,14 +99,46 @@ std::vector<uint8_t> adapter_descriptor(const tt_fp::disk &d)
     b[30] = d.nvme ? 1 : 0;           /* SrbType: STORAGE_REQUEST_BLOCK under storport (NVMe) */
     return b;
 }
+struct DiskPropCache {
+    bool align_valid = false;
+    uint32_t physical_sector = 512u;
+    bool seek_valid = false;
+    uint8_t seek_penalty = 0;
+    bool devid_valid = false;
+    bool devid_ok = false;
+    std::vector<uint8_t> devid_desc;
+};
+pthread_mutex_t g_disk_prop_mu = PTHREAD_MUTEX_INITIALIZER;
+tt::LruMap<std::string, DiskPropCache> g_disk_prop_cache;
+
+std::string disk_prop_key(const tt_fp::disk &d)
+{
+    return d.name + "#" + std::to_string(d.arrival) + "#" + d.serial + "#" + std::to_string(d.sector);
+}
+
 std::vector<uint8_t> alignment_descriptor(const tt_fp::disk &d)
 {
     uint32_t logical = d.sector ? d.sector : 512u;
     uint32_t physical = logical;
-    std::string pbs = tt_fp::read_line("/sys/block/" + d.name + "/queue/physical_block_size");
-    if (!pbs.empty()) {
-        unsigned long v = strtoul(pbs.c_str(), nullptr, 10);
-        if (v >= logical && v <= 65536u && (v & (v - 1)) == 0) physical = (uint32_t)v;
+    std::string key = disk_prop_key(d);
+    bool hit = false;
+    {
+        tt::ScopedLock lk(g_disk_prop_mu);
+        if (DiskPropCache *e = g_disk_prop_cache.find(key); e && e->align_valid) {
+            physical = e->physical_sector;
+            hit = true;
+        }
+    }
+    if (!hit) {
+        std::string pbs = tt_fp::read_line("/sys/block/" + d.name + "/queue/physical_block_size");
+        if (!pbs.empty()) {
+            unsigned long v = strtoul(pbs.c_str(), nullptr, 10);
+            if (v >= logical && v <= 65536u && (v & (v - 1)) == 0) physical = (uint32_t)v;
+        }
+        tt::ScopedLock lk(g_disk_prop_mu);
+        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
+        e.physical_sector = physical;
+        e.align_valid = true;
     }
     std::vector<uint8_t> b(28, 0);    /* STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR */
     put32(b.data(), 0, 28); put32(b.data(), 4, 28);
@@ -114,8 +148,24 @@ std::vector<uint8_t> alignment_descriptor(const tt_fp::disk &d)
 }
 std::vector<uint8_t> seek_penalty_descriptor(const tt_fp::disk &d)
 {
-    std::string rot = tt_fp::read_line("/sys/block/" + d.name + "/queue/rotational");
-    uint8_t penalty = (!rot.empty() && rot[0] == '1') ? 1 : 0;
+    std::string key = disk_prop_key(d);
+    uint8_t penalty = 0;
+    bool hit = false;
+    {
+        tt::ScopedLock lk(g_disk_prop_mu);
+        if (DiskPropCache *e = g_disk_prop_cache.find(key); e && e->seek_valid) {
+            penalty = e->seek_penalty;
+            hit = true;
+        }
+    }
+    if (!hit) {
+        std::string rot = tt_fp::read_line("/sys/block/" + d.name + "/queue/rotational");
+        penalty = (!rot.empty() && rot[0] == '1') ? 1 : 0;
+        tt::ScopedLock lk(g_disk_prop_mu);
+        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
+        e.seek_penalty = penalty;
+        e.seek_valid = true;
+    }
     std::vector<uint8_t> b(12, 0);    /* DEVICE_SEEK_PENALTY_DESCRIPTOR */
     put32(b.data(), 0, 12); put32(b.data(), 4, 12);
     b[8] = penalty;                   /* IncursSeekPenalty */
@@ -126,6 +176,15 @@ std::vector<uint8_t> seek_penalty_descriptor(const tt_fp::disk &d)
  * translation's EUI-64 designator); none: not supported */
 bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
 {
+    std::string key = disk_prop_key(d);
+    {
+        tt::ScopedLock lk(g_disk_prop_mu);
+        if (DiskPropCache *e = g_disk_prop_cache.find(key); e && e->devid_valid) {
+            if (!e->devid_ok) return false;
+            *out = e->devid_desc;
+            return true;
+        }
+    }
     struct id { uint32_t codeset, type, assoc; std::string data; };
     std::vector<id> ids;
     std::string base = "/sys/block/" + d.name;
@@ -150,7 +209,13 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
             }
         }
     }
-    if (ids.empty()) return false;
+    if (ids.empty()) {
+        tt::ScopedLock lk(g_disk_prop_mu);
+        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
+        e.devid_ok = false;
+        e.devid_valid = true;
+        return false;
+    }
     std::vector<uint8_t> b(12, 0);
     for (auto &i : ids) {
         size_t at = b.size(), next = (16 + i.data.size() + 3) & ~(size_t)3;
@@ -162,7 +227,14 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
         if (!i.data.empty()) memcpy(b.data() + at + 16, i.data.data(), i.data.size());
     }
     put32(b.data(), 0, 12 + 4); put32(b.data(), 4, (uint32_t)b.size()); put32(b.data(), 8, (uint32_t)ids.size());
-    *out = b;
+    {
+        tt::ScopedLock lk(g_disk_prop_mu);
+        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
+        e.devid_desc = b;
+        e.devid_ok = true;
+        e.devid_valid = true;
+    }
+    *out = std::move(b);
     return true;
 }
 /* DISK_GEOMETRY: Windows' fake CHS (255 heads, 63 sectors per track) over the disk's size */

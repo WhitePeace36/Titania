@@ -197,6 +197,8 @@ struct module_info {
     std::unordered_map<std::string, size_t> syms_by_name;   /* lazy display-name -> first index in syms */
     std::unordered_map<ULONG, pdb_type> types;
     std::unordered_map<std::string, ULONG> types_by_name;
+    bool types_lname_valid = false;
+    std::unordered_map<std::string, std::vector<ULONG>> types_by_lname;
     std::vector<srcsrv_entry> srcsrv;
     std::unordered_map<std::string, std::string> srcsrv_vars;
     std::vector<line_entry> lines;     /* sorted by (addr, line_num) */
@@ -394,6 +396,35 @@ void ensure_line_file_map(module_info &m)
     for (auto &kv : m.lines_by_path) std::sort(kv.second.begin(), kv.second.end(), by_line);
     for (auto &kv : m.lines_by_base) std::sort(kv.second.begin(), kv.second.end(), by_line);
     m.line_file_map_valid = true;
+}
+std::string lower_ascii_str(const char *s)
+{
+    std::string r;
+    if (!s) return r;
+    r.reserve(strlen(s));
+    for (const char *p = s; *p; p++) r.push_back((char)tolower((unsigned char)*p));
+    return r;
+}
+bool has_wild_basic(const char *s)
+{
+    for (; s && *s; s++) if (*s == '*' || *s == '?') return true;
+    return false;
+}
+bool has_wild_sym(const char *s)
+{
+    for (; s && *s; s++) if (*s == '*' || *s == '?' || *s == '[') return true;
+    return false;
+}
+void ensure_types_lname_map(module_info &m)
+{
+    if (m.types_lname_valid) return;
+    m.types_by_lname.clear();
+    for (const auto &kv : m.types) {
+        if (kv.second.name.empty()) continue;
+        m.types_by_lname[lower_ascii_str(kv.second.name.c_str())].push_back(kv.second.id);
+    }
+    for (auto &kv : m.types_by_lname) std::sort(kv.second.begin(), kv.second.end());
+    m.types_lname_valid = true;
 }
 module_info *find_mod_by_base(sym_process *p, DWORD64 base)
 {
@@ -2174,17 +2205,31 @@ BOOL enum_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, const C *raw_f
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_pdb(p, *m);
-        for (size_t i = 0; i < m->lines.size(); i++) {
-            const line_entry &e = m->lines[i];
-            if (obj_pat && *obj_pat && !wild_match(obj_pat, e.obj.c_str())) continue;
-            if (file_pat && *file_pat) {
-                if (!wild_match(file_pat, e.file.c_str()) && !paths_match_srcsrv(e.file, file_pat)) {
-                    size_t sep = e.file.find_last_of("\\/");
-                    const char *bn = (sep == std::string::npos) ? e.file.c_str() : e.file.c_str() + sep + 1;
-                    if (!wild_match(file_pat, bn)) continue;
+        if (file_pat && *file_pat && !has_wild_basic(file_pat)) {
+            ensure_line_file_map(*m);
+            std::string nq = norm_line_path(file_pat);
+            const auto &idx_map = (nq.find('\\') != std::string::npos) ? m->lines_by_path : m->lines_by_base;
+            if (auto fit = idx_map.find(nq); fit != idx_map.end()) {
+                for (size_t i : fit->second) {
+                    const line_entry &e = m->lines[i];
+                    if (obj_pat && *obj_pat && !wild_match(obj_pat, e.obj.c_str())) continue;
+                    hits.push_back({ m->base, i, e });
                 }
+                std::sort(hits.begin(), hits.end(), [](const auto &a, const auto &b) { return a.idx < b.idx; });
             }
-            hits.push_back({ m->base, i, e });
+        } else {
+            for (size_t i = 0; i < m->lines.size(); i++) {
+                const line_entry &e = m->lines[i];
+                if (obj_pat && *obj_pat && !wild_match(obj_pat, e.obj.c_str())) continue;
+                if (file_pat && *file_pat) {
+                    if (!wild_match(file_pat, e.file.c_str()) && !paths_match_srcsrv(e.file, file_pat)) {
+                        size_t sep = e.file.find_last_of("\\/");
+                        const char *bn = (sep == std::string::npos) ? e.file.c_str() : e.file.c_str() + sep + 1;
+                        if (!wild_match(file_pat, bn)) continue;
+                    }
+                }
+                hits.push_back({ m->base, i, e });
+            }
         }
     }
     for (const auto &h : hits) {
@@ -5208,34 +5253,95 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
         const bool want_near = (flags & 0x02u /* ESLFLAG_NEAREST */) != 0;
         const bool want_prev = (flags & 0x04u /* ESLFLAG_PREV */) != 0;
         const bool want_next = (flags & 0x08u /* ESLFLAG_NEXT */) != 0;
-        std::vector<line_hit> cand;
-        for (size_t i = 0; i < m->lines.size(); i++) {
-            const line_entry &e = m->lines[i];
-            if (obj && *obj && !wild_match(obj, e.obj.c_str())) continue;
-            if (file && *file) {
-                bool ok = want_full ? (strcasecmp(e.file.c_str(), file) == 0 || wild_match(file, e.file.c_str()))
-                                    : (paths_match_srcsrv(e.file, file) || wild_match(file, e.file.c_str()) ||
-                                       wild_match(file, file_of_path(e.file).c_str()));
-                if (!ok) continue;
-            }
-            cand.push_back({ m->base, e, i });
-        }
-        if (line_num == 0) {
-            hits = std::move(cand);
-        } else {
-            for (const auto &c : cand) {
-                if (c.le.line_num == line_num) hits.push_back(c);
-            }
-            if (hits.empty() && !cand.empty() && (want_near || want_prev || want_next)) {
-                const line_hit *best = nullptr;
-                DWORD best_d = UINT32_MAX;
-                for (const auto &c : cand) {
-                    if (want_prev && c.le.line_num > line_num) continue;
-                    if (want_next && c.le.line_num < line_num) continue;
-                    DWORD d = c.le.line_num > line_num ? (c.le.line_num - line_num) : (line_num - c.le.line_num);
-                    if (d < best_d) { best_d = d; best = &c; }
+        if (file && *file && !has_wild_basic(file)) {
+            ensure_line_file_map(*m);
+            std::string nq = norm_line_path(file);
+            bool has_sep = nq.find('\\') != std::string::npos;
+            const auto &idx_map = (want_full || has_sep) ? m->lines_by_path : m->lines_by_base;
+            if (auto fit = idx_map.find(nq); fit != idx_map.end()) {
+                const auto &idxs = fit->second;
+                auto entry_ok = [&](size_t i) {
+                    const line_entry &e = m->lines[i];
+                    if (obj && *obj && !wild_match(obj, e.obj.c_str())) return false;
+                    if (want_full && strcasecmp(e.file.c_str(), file) != 0) return false;
+                    return true;
+                };
+                if (line_num == 0) {
+                    for (size_t i : idxs)
+                        if (entry_ok(i)) hits.push_back({ m->base, m->lines[i], i });
+                    std::sort(hits.begin(), hits.end(), [](const auto &a, const auto &b) { return a.idx < b.idx; });
+                } else {
+                    auto lit = std::lower_bound(idxs.begin(), idxs.end(), line_num,
+                                                [&](size_t idx, DWORD ln) { return m->lines[idx].line_num < ln; });
+                    for (auto it = lit; it != idxs.end() && m->lines[*it].line_num == line_num; ++it)
+                        if (entry_ok(*it)) hits.push_back({ m->base, m->lines[*it], *it });
+                    if (hits.empty() && (want_near || want_prev || want_next) && !(want_prev && want_next)) {
+                        bool have_prev = false, have_next = false;
+                        size_t prev_idx = 0, next_idx = 0;
+                        if (!want_next) {
+                            for (auto it = lit; it != idxs.begin(); ) {
+                                --it;
+                                if (!entry_ok(*it)) continue;
+                                DWORD ln = m->lines[*it].line_num;
+                                prev_idx = *it;
+                                have_prev = true;
+                                while (it != idxs.begin()) {
+                                    --it;
+                                    if (m->lines[*it].line_num != ln) break;
+                                    if (entry_ok(*it)) prev_idx = *it;
+                                }
+                                break;
+                            }
+                        }
+                        if (!want_prev) {
+                            for (auto it = lit; it != idxs.end(); ++it) {
+                                if (m->lines[*it].line_num <= line_num) continue;
+                                if (entry_ok(*it)) { next_idx = *it; have_next = true; break; }
+                            }
+                        }
+                        if (have_prev && have_next) {
+                            DWORD dp = line_num - m->lines[prev_idx].line_num;
+                            DWORD dn = m->lines[next_idx].line_num - line_num;
+                            size_t pick = (dp < dn || (dp == dn && prev_idx < next_idx)) ? prev_idx : next_idx;
+                            hits.push_back({ m->base, m->lines[pick], pick });
+                        } else if (have_prev) {
+                            hits.push_back({ m->base, m->lines[prev_idx], prev_idx });
+                        } else if (have_next) {
+                            hits.push_back({ m->base, m->lines[next_idx], next_idx });
+                        }
+                    }
                 }
-                if (best) hits.push_back(*best);
+            }
+        } else {
+            std::vector<line_hit> cand;
+            for (size_t i = 0; i < m->lines.size(); i++) {
+                const line_entry &e = m->lines[i];
+                if (obj && *obj && !wild_match(obj, e.obj.c_str())) continue;
+                if (file && *file) {
+                    bool ok = want_full ? (strcasecmp(e.file.c_str(), file) == 0 || wild_match(file, e.file.c_str()))
+                                        : (paths_match_srcsrv(e.file, file) || wild_match(file, e.file.c_str()) ||
+                                           wild_match(file, file_of_path(e.file).c_str()));
+                    if (!ok) continue;
+                }
+                cand.push_back({ m->base, e, i });
+            }
+            if (line_num == 0) {
+                hits = std::move(cand);
+            } else {
+                for (const auto &c : cand) {
+                    if (c.le.line_num == line_num) hits.push_back(c);
+                }
+                if (hits.empty() && !cand.empty() && (want_near || want_prev || want_next)) {
+                    const line_hit *best = nullptr;
+                    DWORD best_d = UINT32_MAX;
+                    for (const auto &c : cand) {
+                        if (want_prev && c.le.line_num > line_num) continue;
+                        if (want_next && c.le.line_num < line_num) continue;
+                        DWORD d = c.le.line_num > line_num ? (c.le.line_num - line_num) : (line_num - c.le.line_num);
+                        if (d < best_d) { best_d = d; best = &c; }
+                    }
+                    if (best) hits.push_back(*best);
+                }
             }
         }
     }
@@ -5288,13 +5394,25 @@ static BOOL enum_types_t(HANDLE process, ULONG64 base, const C *raw_mask, enum_s
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_pdb(p, *m);
-        for (const auto &kv : m->types) {
-            const pdb_type &t = kv.second;
-            if (t.name.empty()) continue;
-            if (mask && *mask && !sym_match_impl(t.name.c_str(), mask, false)) continue;
-            hits.push_back({ m->base, t.id, t.tag, t.has_length ? (ULONG)t.length : 0u, t.name });
+        if (mask && *mask && !has_wild_sym(mask)) {
+            ensure_types_lname_map(*m);
+            if (auto it = m->types_by_lname.find(lower_ascii_str(mask)); it != m->types_by_lname.end()) {
+                for (ULONG tid : it->second) {
+                    auto tit = m->types.find(tid);
+                    if (tit == m->types.end()) continue;
+                    const pdb_type &t = tit->second;
+                    hits.push_back({ m->base, t.id, t.tag, t.has_length ? (ULONG)t.length : 0u, t.name });
+                }
+            }
+        } else {
+            for (const auto &kv : m->types) {
+                const pdb_type &t = kv.second;
+                if (t.name.empty()) continue;
+                if (mask && *mask && !sym_match_impl(t.name.c_str(), mask, false)) continue;
+                hits.push_back({ m->base, t.id, t.tag, t.has_length ? (ULONG)t.length : 0u, t.name });
+            }
+            std::sort(hits.begin(), hits.end(), [](const type_hit &a, const type_hit &b) { return a.id < b.id; });
         }
-        std::sort(hits.begin(), hits.end(), [](const type_hit &a, const type_hit &b) { return a.id < b.id; });
     }
     struct { SYMBOL_INFO_T<C> si; C extra[512]; } buf;
     for (const auto &h : hits) {

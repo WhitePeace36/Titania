@@ -64,6 +64,7 @@ struct Iface { GUID iid; uint32_t nmethods = 0; Method *m = nullptr; void **vtbl
 /* the description of an interface, from the builtin table, a registered proxy/stub DLL or a type
  * library; cached for the process. Null: no marshaller for it (QueryInterface answers E_NOINTERFACE). */
 const Iface *lookup(const GUID &iid);
+void invalidate_neg_cache(void);
 
 /* ---- object references (src/orpc.cpp) ---- */
 enum : uint8_t { REF_NOREF = 1, REF_UNCLAIMED = 2, REF_TABLE = 4 /* table-marshalled data: each unmarshal adds a reference */,
