@@ -429,11 +429,61 @@ void tt_milestone_slow(int kind, const char *what)
     tt_log("milestone: %s\n", what);
 }
 
-WINAPI __attribute__((no_stack_protector)) int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
+#ifdef __x86_64__
+extern long tt_kuser_wait(long nr, long a, long b, long c, long d, long e, long f);
+static WINAPI __attribute__((noinline, cold)) int tt_futex_set_errno_ms(long r)
+{
+    errno = (int)-r;
+    return -1;
+}
+static WINAPI __attribute__((noinline, cold)) void tt_kuser_woke_ms(void)
+{
+    tt_kuser_woke();
+}
+static WINAPI __attribute__((noinline, cold)) int tt_futex_wait_slow(uint32_t *addr, uint32_t val, const struct timespec *rel)
 {
     return (int)tt_wait_syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
 }
-WINAPI __attribute__((no_stack_protector)) int tt_futex_wake(uint32_t *addr, int n) { return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
+static WINAPI __attribute__((noinline, cold)) int tt_futex_wake_slow(uint32_t *addr, int n)
+{
+    return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
+}
+#endif
+
+WINAPI TT_NOSP int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
+{
+#ifdef __x86_64__
+    if (__builtin_expect((void *)tt_wait_syscall == (void *)tt_kuser_wait, 1)) {
+        uint32_t *mark = tt_own_wait_mark();
+        if (mark && *mark == TT_WAIT_OWN) mark = nullptr;
+        if (mark) __atomic_store_n(mark, 1, __ATOMIC_RELEASE);
+        long r = tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)addr, FUTEX_WAIT_PRIVATE, (long)val, (long)(uintptr_t)rel, 0, 0);
+        if (mark) {
+            __atomic_store_n(mark, 0, __ATOMIC_RELEASE);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0)) tt_kuser_woke_ms();
+        }
+        if (__builtin_expect((unsigned long)r >= (unsigned long)-4095L, 0)) return tt_futex_set_errno_ms(r);
+        return (int)r;
+    }
+    return tt_futex_wait_slow(addr, val, rel);
+#else
+    return (int)tt_wait_syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
+#endif
+}
+WINAPI TT_NOSP int tt_futex_wake(uint32_t *addr, int n)
+{
+#ifdef __x86_64__
+    if (__builtin_expect(tt_wake_syscall == syscall, 1)) {
+        long r = tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)addr, FUTEX_WAKE_PRIVATE, (long)n, 0, 0, 0);
+        if (__builtin_expect((unsigned long)r >= (unsigned long)-4095L, 0)) return tt_futex_set_errno_ms(r);
+        return (int)r;
+    }
+    return tt_futex_wake_slow(addr, n);
+#else
+    return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
+#endif
+}
 
 WINAPI __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns_ms(void) { return tt_host_monotonic_100ns(); }
 __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns(void) { return tt_host_monotonic_100ns(); }

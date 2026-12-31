@@ -38,6 +38,11 @@
 #include <unwind.h>
 #include <gnu/libc-version.h>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+#ifdef __x86_64__
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+#endif
+
 extern char *tt_dll_path;
 extern void tt_fls_thread_init(tt_thread *t);
 extern void tt_thread_clear_nt_priority(tt_thread *t);

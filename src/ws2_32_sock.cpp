@@ -167,10 +167,14 @@ static inline __attribute__((always_inline)) void ws2_fast_reenable_read(tt_sock
         return;
     ws2_reenable_read_ms(s);
 }
-static WINAPI __attribute__((noinline, cold)) void ws2_snd_fast_wake_ms(uint32_t *p)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void ws2_snd_fast_wake_ms(uint32_t *p)
 {
+#ifdef __x86_64__
+    tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)p, FUTEX_WAKE_PRIVATE, INT_MAX, 0, 0, 0);
+#else
     tt::KeepErrno keep;
     syscall(SYS_futex, p, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#endif
 }
 static inline __attribute__((always_inline)) void ws2_snd_fast_release(tt_sock *s)
 {

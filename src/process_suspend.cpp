@@ -2915,11 +2915,17 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     pthread_mutex_lock(m);
     return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
 }
-WINAPI void tt_cond_wake(pthread_cond_t *c, bool all)
+WINAPI TT_NOSP void tt_cond_wake(pthread_cond_t *c, bool all)
 {
     uint32_t *w = (uint32_t *)c;
     __atomic_add_fetch(&w[0], 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&w[1], __ATOMIC_SEQ_CST)) syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
+    if (__atomic_load_n(&w[1], __ATOMIC_SEQ_CST)) {
+#ifdef __x86_64__
+        tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)&w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, 0, 0, 0);
+#else
+        syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
+#endif
+    }
 }
 /* Event-driven tt_cond_wait_look: sleeps on both c and look_epoch (futex_waitv) with zero 50 ms idle polling.
  * Predicates (tt_thread_tid_stopped, tt_process_only_exiter, etc.) arm tl_look_epoch before reading state;
