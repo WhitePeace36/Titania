@@ -7409,7 +7409,7 @@ NTSTATUS nt_image_path_to_win32(const ws &in, ws &out)
     ws n = in;
     while (!n.empty() && n.back() == u'\0') n.pop_back();
     if (n.empty() || n.find(u'\0') != ws::npos) return UP_OBJECT_NAME_INVALID;
-    for (int depth = 0; depth < 2; depth++) {
+    for (int depth = 0; depth <= 32; depth++) {
         bool had_nt_prefix = false;
         if (istarts_ascii(n, "\\??\\")) { n = n.substr(4); had_nt_prefix = true; }
         else if (istarts_ascii(n, "\\DosDevices\\")) { n = n.substr(12); had_nt_prefix = true; }

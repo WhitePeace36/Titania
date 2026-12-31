@@ -9319,7 +9319,7 @@ static bool log_has_changes(int hive)
     while (base == std::string::npos && ((n = pread(fd, b.data(), b.size(), (off_t)s.size())) > 0 || (n < 0 && errno == EINTR)))
         if (n > 0) { s.append(b.data(), (size_t)n); base = s.find("\n#\n", s.size() > (size_t)n + 2 ? s.size() - (size_t)n - 2 : 0); }
     close(fd);
-    if (base != std::string::npos) return (size_t)st.st_size > base + 3;
+    if (base != std::string::npos) return st.st_size >= 0 && (uint64_t)st.st_size > (uint64_t)base + 3;
     size_t nl = s.find('\n');
     return nl != std::string::npos && s.size() > nl + 1;
 }

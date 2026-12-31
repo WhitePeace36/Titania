@@ -14,7 +14,9 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
 #include "util/random.h"
+#include "util/retire_drain.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -175,6 +177,9 @@ struct AuthzClientCtx {
     SID_AND_ATTRIBUTES_A_ *dyn_restricted_ptr = nullptr;
     LUID_AUTHZ_ id{};
     int64_t expire_time = 0;
+    bool retired = false;
+    HANDLE self_h = nullptr;
+    AuthzClientCtx *next_retired = nullptr;
 };
 
 struct AuthzState {
@@ -210,6 +215,79 @@ struct LazySingleton {
 };
 
 static inline AuthzState &authz_state() { return LazySingleton<AuthzState>::get(); }
+
+static AuthzClientCtx *g_authz_retired_ctxs = nullptr;
+static void authz_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_authz_ctx_drain_hook, authz_drain_retired)
+
+static auto find_live_ctx(AuthzState &st, HANDLE h)
+{
+    auto it = st.ctxs.find(h);
+    return (it != st.ctxs.end() && it->second.retired) ? st.ctxs.end() : it;
+}
+
+static void authz_repush_retired(void *p)
+{
+    auto *list = static_cast<AuthzClientCtx *>(p);
+    if (!list) return;
+    AuthzClientCtx *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        auto &st = authz_state();
+        tt::PlainLock lk(st.mu);
+        tail->next_retired = g_authz_retired_ctxs;
+        __atomic_store_n(&g_authz_retired_ctxs, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_authz_ctx_drain_hook);
+}
+
+static void authz_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_authz_retired_ctxs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_authz_ctx_drain_hook);
+        return;
+    }
+    auto &st = authz_state();
+    tt::UnwindUndo repush(nullptr, authz_repush_retired, /*at_end=*/true);
+    AuthzClientCtx *list = nullptr;
+    {
+        tt::ScopedLock lk(st.mu);
+        list = g_authz_retired_ctxs;
+        __atomic_store_n(&g_authz_retired_ctxs, (AuthzClientCtx *)nullptr, __ATOMIC_RELAXED);
+        repush.held(list);
+    }
+    while (list) {
+        tt::ScopedLock lk(st.mu);
+        AuthzClientCtx *cur = list;
+        list = cur->next_retired;
+        repush.held(list);
+        cur->next_retired = nullptr;
+        HANDLE h = cur->self_h;
+        st.ctxs.erase(h);
+    }
+    repush.end();
+}
+
+/* at_end=true: PlainLock + intrusive retire only (zero ScopedLock or map erase/free). */
+static void authz_ctx_undo(void *p)
+{
+    if (!p) return;
+    auto &st = authz_state();
+    bool mark = false;
+    {
+        tt::PlainLock lk(st.mu);
+        auto it = st.ctxs.find((HANDLE)p);
+        if (it != st.ctxs.end() && !it->second.retired) {
+            it->second.retired = true;
+            it->second.self_h = (HANDLE)p;
+            it->second.next_retired = g_authz_retired_ctxs;
+            __atomic_store_n(&g_authz_retired_ctxs, &it->second, __ATOMIC_RELEASE);
+            mark = true;
+        }
+    }
+    if (mark) tt_retire_drain_mark(&g_authz_ctx_drain_hook);
+}
 
 static bool probe_guest_sid_len(const void *sid, size_t *out_len)
 {
@@ -311,7 +389,7 @@ static bool populate_dynamic_groups(HANDLE hctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUP
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(hctx);
+        auto it = find_live_ctx(st, hctx);
         if (it == st.ctxs.end()) return false;
         size_t gneed = 0, rneed = 0;
         if (!tt::checked_add(it->second.groups.size(), added_groups.size(), &gneed) ||
@@ -462,6 +540,7 @@ static WINAPI BOOL tt_AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_
 static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HANDLE rm, int64_t *expire_time,
                                                     LUID_AUTHZ_ id, void *dynamic_group, HANDLE *client_context)
 {
+    authz_drain_retired();
     if (!client_context || !tt_mem_writable(client_context, sizeof(*client_context))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -491,12 +570,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
 
     PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ compute_cb = nullptr;
     HANDLE h = nullptr;
-    tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
-        if (!p) return;
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
-        st.ctxs.erase((HANDLE)p);
-    });
+    tt::UnwindUndo ctx_undo(nullptr, authz_ctx_undo, /*at_end=*/true);
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
@@ -539,6 +613,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
 static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_handle, HANDLE rm, int64_t *expire_time,
                                                       LUID_AUTHZ_ id, void *dynamic_group, HANDLE *client_context)
 {
+    authz_drain_retired();
     if (!client_context || !tt_mem_writable(client_context, sizeof(*client_context))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -619,12 +694,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
 
     PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ compute_cb = nullptr;
     HANDLE h = nullptr;
-    tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
-        if (!p) return;
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
-        st.ctxs.erase((HANDLE)p);
-    });
+    tt::UnwindUndo ctx_undo(nullptr, authz_ctx_undo, /*at_end=*/true);
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
@@ -671,7 +741,7 @@ static WINAPI BOOL tt_AuthzFreeContext(HANDLE client_context)
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(client_context);
+        auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         free_cb = it->second.free_groups_cb;
         p1 = it->second.dyn_groups_ptr;
@@ -750,7 +820,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(client_context);
+        auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { finish_acs(); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx_copy = it->second;
     }
@@ -949,7 +1019,7 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(client_context);
+        auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt::try_hash_insert_probe(st.ctxs)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         AuthzClientCtx nc = it->second;
@@ -1048,7 +1118,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(client_context);
+        auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt::try_hash_insert_probe(st.ctxs)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         AuthzClientCtx nc = it->second;
@@ -1087,7 +1157,7 @@ static WINAPI BOOL tt_AuthzGetInformationFromContext(HANDLE client_context, DWOR
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(client_context);
+        auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx = it->second;
     }
@@ -1182,7 +1252,7 @@ static WINAPI BOOL tt_AuthzEvaluateSacl(HANDLE client_context, AUTHZ_ACCESS_REQU
     }
     auto &st = authz_state();
     tt::ScopedLock lk(st.mu);
-    if (st.ctxs.find(client_context) == st.ctxs.end()) {
+    if (find_live_ctx(st, client_context) == st.ctxs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1201,7 +1271,7 @@ static WINAPI BOOL tt_AuthzOpenObjectAudit(DWORD flags, HANDLE client_context, A
     }
     auto &st = authz_state();
     tt::ScopedLock lk(st.mu);
-    if (st.ctxs.find(client_context) == st.ctxs.end()) {
+    if (find_live_ctx(st, client_context) == st.ctxs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1473,7 +1543,7 @@ static WINAPI BOOL tt_AuthziCheckContextMembership(HANDLE client_context, void *
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        auto it = st.ctxs.find(client_context);
+        auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx = it->second;
     }

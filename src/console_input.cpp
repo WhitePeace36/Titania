@@ -20,6 +20,7 @@
 #include "util/mb_tail.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/poll_eintr.h"
 #include "util/retire_obj.h"
 #include "util/sig_entry.h"
@@ -346,6 +347,7 @@ void flush_echo();
 struct Read;
 Read *retired_reads = nullptr;                 /* qlock; at_end=true read_undo defers tt_sio_on unlink+delete here */
 void drain_retired_reads();
+TT_RETIRE_DRAIN_HOOK(g_console_reads_drain_hook, drain_retired_reads)
 class QueueLock {
 public:
     QueueLock()
@@ -818,17 +820,42 @@ void serve_readers()
         r = restart ? readers_head : nxt;
     }
 }
+void repush_retired_reads(void *p)
+{
+    Read *list = static_cast<Read *>(p);
+    if (!list) return;
+    Read *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(qlock);
+        tail->next_retired = retired_reads;
+        __atomic_store_n(&retired_reads, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_console_reads_drain_hook);
+}
 void drain_retired_reads()
 {
+    if (__builtin_expect(!__atomic_load_n(&retired_reads, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_console_reads_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_reads, /*at_end=*/true);
     Read *list = nullptr;
     {
         tt::ScopedLock l(qlock);
         list = retired_reads;
         __atomic_store_n(&retired_reads, (Read *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
         Read *r = list;
-        list = r->next_retired;
+        {
+            tt::NoStop ns;
+            list = r->next_retired;
+            repush.held(list);
+            r->next_retired = nullptr;
+        }
         if (r->sio) {
             tt_sio_on_unlink(r->sio);
             delete r->sio;
@@ -836,6 +863,7 @@ void drain_retired_reads()
         }
         delete r;
     }
+    repush.end();
 }
 void read_sio_undo(void *p)
 {
@@ -881,6 +909,7 @@ void read_undo(void *p)
         /* Defer tt_sio_on unlink+delete and heap delete off at_end=true / TerminateThread. */
         r->next_retired = retired_reads;
         __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_console_reads_drain_hook);
     }
     if (!fd0_busy) {
         if (readers_head) efd_signal(readers_head->efd);
@@ -1737,6 +1766,7 @@ void tt_console_thread_gone(tt_thread *t)
                     if (r->sio) {
                         r->next_retired = retired_reads;
                         __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
+                        tt_retire_drain_mark(&g_console_reads_drain_hook);
                     } else {
                         delete r;
                     }

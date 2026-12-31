@@ -3596,19 +3596,43 @@ static FeRawCallState *g_fe_retired = nullptr;
 static void fe_drain_retired();
 TT_RETIRE_DRAIN_HOOK(g_fe_raw_drain_hook, fe_drain_retired)
 
+static void fe_repush_retired(void *p)
+{
+    auto *list = static_cast<FeRawCallState *>(p);
+    if (!list) return;
+    FeRawCallState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    FeRawCallState *h = __atomic_load_n(&g_fe_retired, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_fe_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_fe_raw_drain_hook);
+}
+
 static void fe_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&g_fe_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_fe_raw_drain_hook);
         return;
     }
-    FeRawCallState *list = __atomic_exchange_n(&g_fe_retired, (FeRawCallState *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        FeRawCallState *n = list->next_retired;
-        delete list;
-        list = n;
+    tt::UnwindUndo repush(nullptr, fe_repush_retired, /*at_end=*/true);
+    FeRawCallState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_fe_retired, (FeRawCallState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
+    while (list) {
+        FeRawCallState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
 
 static void fe_raw_free_buf(void *p)

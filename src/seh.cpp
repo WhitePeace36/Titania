@@ -6441,7 +6441,7 @@ static WINAPI void tt_RtlRaiseStatus(NTSTATUS status)
     tt_RaiseFailFastException(&rec, nullptr, 0);
 }
 
-static WINAPI NTSTATUS tt_KiRaiseUserExceptionDispatcher(void)
+static WINAPI TT_NOSP NTSTATUS tt_KiRaiseUserExceptionDispatcher(void)
 {
     tt_thread *t = tt_current();
     DWORD code = (t && t->teb) ? *(DWORD *)((BYTE *)t->teb + 0x2C0) : 0;

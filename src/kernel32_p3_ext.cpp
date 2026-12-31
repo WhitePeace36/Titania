@@ -482,7 +482,7 @@ static const char *dosdev_strip_prefix(const char *s)
         s += 10;
     else if ((s[0] == '\\' || s[0] == '/') && !strncasecmp(s + 1, "DosDevices", 10) && (s[11] == '\\' || s[11] == '/'))
         s += 12;
-    for (int d = 0; d < 8 && !strncasecmp(s, "GLOBALROOT", 10) && (s[10] == '\\' || s[10] == '/'); d++) {
+    for (int d = 0; d < 32 && !strncasecmp(s, "GLOBALROOT", 10) && (s[10] == '\\' || s[10] == '/'); d++) {
         s += 11;
         if (s[0] == '?' && s[1] == '?' && (s[2] == '\\' || s[2] == '/')) s += 3;
         else if (!strncasecmp(s, "GLOBAL??", 8) && (s[8] == '\\' || s[8] == '/')) s += 9;

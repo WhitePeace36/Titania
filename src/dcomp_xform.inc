@@ -6,13 +6,16 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     using Obj::Obj;
     void destroy() override { delete this; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation }); }
-    Curve *edit()   /* under the lock */
+    WINAPI __attribute__((noinline, cold)) Curve *edit_cow()
     {
-        if (c.use_count() > 1) {
-            auto nc = tt::try_make_shared<Curve>(*c);
-            if (!nc) return nullptr;
-            c = std::move(nc);
-        }
+        auto nc = tt::try_make_shared<Curve>(*c);
+        if (!nc) return nullptr;
+        c = std::move(nc);
+        return c.get();
+    }
+    inline __attribute__((always_inline)) Curve *edit()   /* under the lock */
+    {
+        if (__builtin_expect(c.use_count() > 1, 0)) return edit_cow();
         return c.get();
     }
     HRESULT WINAPI add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)

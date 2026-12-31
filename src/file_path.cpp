@@ -100,7 +100,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
     if (ext) {
         p += 4;
         bool in_dos_ns = true;
-        for (int depth = 0; depth < 8 && (!strncasecmp(p, "GLOBALROOT\\", 11) || !strncasecmp(p, "GLOBALROOT/", 11)); depth++) {
+        for (int depth = 0; depth < 32 && (!strncasecmp(p, "GLOBALROOT\\", 11) || !strncasecmp(p, "GLOBALROOT/", 11)); depth++) {
             p += 11;
             if (!strncmp(p, "?\?\\", 3) || !strncmp(p, "?\?/", 3)) p += 3;
             else if (!strncasecmp(p, "GLOBAL?\?\\", 9) || !strncasecmp(p, "GLOBAL?\?/", 9)) p += 9;

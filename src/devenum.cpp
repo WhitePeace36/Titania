@@ -8183,32 +8183,78 @@ std::vector<Notif *> notifs;
 struct NotifList { std::vector<Notif *> v; std::string path; std::vector<uint8_t> data; NotifList *next_retired = nullptr; };
 Notif *retired_notifs = nullptr;
 NotifList *retired_notif_lists = nullptr;
+static void devenum_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_devenum_drain_hook, devenum_drain_retired)
+void repush_retired_notifs(void *p)
+{
+    auto *list = static_cast<Notif *>(p);
+    if (!list) return;
+    Notif *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(notif_lock);
+        tail->next_retired = retired_notifs;
+        __atomic_store_n(&retired_notifs, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_devenum_drain_hook);
+}
+void repush_retired_notif_lists(void *p)
+{
+    auto *list = static_cast<NotifList *>(p);
+    if (!list) return;
+    NotifList *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(notif_lock);
+        tail->next_retired = retired_notif_lists;
+        __atomic_store_n(&retired_notif_lists, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_devenum_drain_hook);
+}
 void drain_retired_notifs()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_notifs, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&retired_notif_lists, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_devenum_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_n(nullptr, repush_retired_notifs, /*at_end=*/true);
+    tt::UnwindUndo repush_l(nullptr, repush_retired_notif_lists, /*at_end=*/true);
     Notif *list = nullptr;
     NotifList *llist = nullptr;
     {
         tt::ScopedLock l(notif_lock);
         list = retired_notifs;
         __atomic_store_n(&retired_notifs, (Notif *)nullptr, __ATOMIC_RELEASE);
+        repush_n.held(list);
         llist = retired_notif_lists;
         __atomic_store_n(&retired_notif_lists, (NotifList *)nullptr, __ATOMIC_RELEASE);
+        repush_l.held(llist);
     }
     while (list) {
-        Notif *next = list->next_retired;
-        delete list;
-        list = next;
+        Notif *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush_n.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush_n.end();
     while (llist) {
-        NotifList *next = llist->next_retired;
-        delete llist;
-        llist = next;
+        NotifList *cur = llist;
+        {
+            tt::NoStop ns;
+            llist = cur->next_retired;
+            repush_l.held(llist);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush_l.end();
 }
-static void devenum_drain_retired(void);
-TT_RETIRE_DRAIN_HOOK(g_devenum_drain_hook, devenum_drain_retired)
 constexpr uintptr_t DEVNOTIFY_ID_BASE = 0x444E0001u;
 uintptr_t next_devnotify_id = DEVNOTIFY_ID_BASE;   /* atomic; +4 per registration, eliminates raw-ptr ABA */
 DWORD watcher_tid;            /* atomic */
@@ -8806,11 +8852,42 @@ WatcherState *active_watcher = nullptr;
 uintptr_t next_watcher_gen = 0;
 bool watcher_needs_restart = false;
 WatcherState *retired_watchers = nullptr;
+void repush_retired_watchers(void *p)
+{
+    auto *list = static_cast<WatcherState *>(p);
+    if (!list) return;
+    WatcherState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    WatcherState *h = __atomic_load_n(&retired_watchers, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_watchers, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_devenum_drain_hook);
+}
 void drain_retired_watchers()
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_watchers, __ATOMIC_RELAXED), 1)) return;
-    WatcherState *list = __atomic_exchange_n(&retired_watchers, (WatcherState *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { WatcherState *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_watchers, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_devenum_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_watchers, /*at_end=*/true);
+    WatcherState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_watchers, (WatcherState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        WatcherState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
 static void devenum_drain_retired(void)
 {

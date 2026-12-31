@@ -1530,10 +1530,17 @@ inline __attribute__((always_inline)) bool filter_env_stale()
 }
 WINAPI __attribute__((noinline, cold)) void refresh_filter_slow() { refresh_filter(false); }
 
-WINAPI void prepare_xinput()
+uint8_t xi_started;
+WINAPI __attribute__((noinline, cold)) void start_slow()
 {
     pthread_once(&xi.once, start);
-    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
+    __atomic_store_n(&xi_started, 1, __ATOMIC_RELEASE);
+}
+
+WINAPI TT_NOSP void prepare_xinput()
+{
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
 }
 Pad *slot_locked(DWORD i)
 {
@@ -1573,12 +1580,6 @@ void synth_log(Pad &p, const char *fmt, ...)
  * keeps finding the snapshot half-written (its writer preempted in the middle) reads it under the
  * lock, both through ms_abi trampolines (bug: pthread_once on every poll, the xmm spills, and an
  * unbounded spin) */
-uint8_t xi_started;
-WINAPI __attribute__((noinline, cold)) void start_slow()
-{
-    pthread_once(&xi.once, start);
-    __atomic_store_n(&xi_started, 1, __ATOMIC_RELEASE);
-}
 /* an empty slot: xinput1_4's device lookup leaves the last error 0 (oracle), only the bad-argument check comes before it */
 WINAPI __attribute__((noinline, cold)) DWORD no_pad() { tt_set_last_error(0); return ERROR_DEVICE_NOT_CONNECTED; }
 WINAPI __attribute__((noinline, cold)) DWORD state_locked(DWORD i, XINPUT_STATE *s, bool ex)

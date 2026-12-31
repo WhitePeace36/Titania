@@ -2848,7 +2848,9 @@ DWORD g_user_lcid = 0;
 DWORD g_sys_lcid  = 0;
 WORD  g_user_ui   = 0, g_install_ui = 0;   /* the display language, not the locale of the formats */
 
-void init_nls_defaults()
+uint8_t g_nls_inited = 0;
+
+WINAPI __attribute__((noinline, cold)) void init_nls_defaults_slow()
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] {
@@ -2864,6 +2866,13 @@ void init_nls_defaults()
         __atomic_store_n(&g_user_ui, ui, __ATOMIC_RELEASE);
         __atomic_store_n(&g_install_ui, ui, __ATOMIC_RELEASE);
     });
+    __atomic_store_n(&g_nls_inited, 1, __ATOMIC_RELEASE);
+}
+
+inline __attribute__((always_inline)) void init_nls_defaults()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_nls_inited, __ATOMIC_ACQUIRE), 0))
+        init_nls_defaults_slow();
 }
 
 } // namespace

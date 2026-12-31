@@ -1544,24 +1544,46 @@ static PendingOp *g_retired_sync_ops = nullptr;
 static void drain_retired_sync_ops();
 TT_RETIRE_DRAIN_HOOK(g_http_sync_ops_drain_hook, drain_retired_sync_ops)
 
+static void repush_retired_sync_ops(void *p)
+{
+    auto *list = static_cast<PendingOp *>(p);
+    if (!list) return;
+    PendingOp *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(g_mu);
+        tail->next_retired = g_retired_sync_ops;
+        __atomic_store_n(&g_retired_sync_ops, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_http_sync_ops_drain_hook);
+}
+
 static void drain_retired_sync_ops()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sync_ops, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_http_sync_ops_drain_hook);
         return;
     }
-    PendingOp *list;
+    tt::UnwindUndo repush(nullptr, repush_retired_sync_ops, /*at_end=*/true);
+    PendingOp *list = nullptr;
     {
         tt::ScopedLock l(g_mu);
         list = g_retired_sync_ops;
-        __atomic_store_n(&g_retired_sync_ops, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_retired_sync_ops, (PendingOp *)nullptr, __ATOMIC_RELAXED);
+        repush.held(list);
     }
     while (list) {
-        PendingOp *next = list->next_retired;
-        delete list;
-        list = next;
+        PendingOp *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush.end();
 }
 
 void unlock_and_flush_done(tt::ScopedLock &lk, AsyncDoneList &done)

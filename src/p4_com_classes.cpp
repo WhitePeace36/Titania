@@ -20625,18 +20625,73 @@ struct SpRetiredJobNode {
     void (*destroy)(SpRetiredJobNode *) = nullptr;
 };
 static SpRetiredJobNode *g_retired_sp_jobs = nullptr;
+static void drain_retired_sp_cancel();
+TT_RETIRE_DRAIN_HOOK(g_p4_sp_drain_hook, drain_retired_sp_cancel)
+static void repush_sp_cancel(void *p)
+{
+    auto *list = static_cast<SpCancelFlag *>(p);
+    if (!list) return;
+    SpCancelFlag *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    SpCancelFlag *h = __atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sp_cancel, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_p4_sp_drain_hook);
+}
+static void repush_sp_jobs(void *p)
+{
+    auto *list = static_cast<SpRetiredJobNode *>(p);
+    if (!list) return;
+    SpRetiredJobNode *tail = list;
+    while (tail->next) tail = tail->next;
+    SpRetiredJobNode *h = __atomic_load_n(&g_retired_sp_jobs, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sp_jobs, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_p4_sp_drain_hook);
+}
 static void drain_retired_sp_cancel()
 {
-    if (__builtin_expect(__atomic_load_n(&g_retired_sp_cancel, __ATOMIC_ACQUIRE) != nullptr, 0)) {
-        SpCancelFlag *list = __atomic_exchange_n(&g_retired_sp_cancel, (SpCancelFlag *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { SpCancelFlag *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&g_retired_sp_cancel, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_sp_jobs, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_p4_sp_drain_hook);
+        return;
     }
-    if (__builtin_expect(__atomic_load_n(&g_retired_sp_jobs, __ATOMIC_ACQUIRE) != nullptr, 0)) {
-        SpRetiredJobNode *jlist = __atomic_exchange_n(&g_retired_sp_jobs, (SpRetiredJobNode *)nullptr, __ATOMIC_ACQ_REL);
-        while (jlist) { SpRetiredJobNode *n = jlist->next; jlist->destroy(jlist); jlist = n; }
+    tt::UnwindUndo repush_c(nullptr, repush_sp_cancel, /*at_end=*/true);
+    tt::UnwindUndo repush_j(nullptr, repush_sp_jobs, /*at_end=*/true);
+    SpCancelFlag *list = nullptr;
+    SpRetiredJobNode *jlist = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_sp_cancel, (SpCancelFlag *)nullptr, __ATOMIC_ACQ_REL);
+        repush_c.held(list);
+        jlist = __atomic_exchange_n(&g_retired_sp_jobs, (SpRetiredJobNode *)nullptr, __ATOMIC_ACQ_REL);
+        repush_j.held(jlist);
     }
+    while (list) {
+        SpCancelFlag *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush_c.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush_c.end();
+    while (jlist) {
+        SpRetiredJobNode *cur = jlist;
+        {
+            tt::NoStop ns;
+            jlist = cur->next;
+            repush_j.held(jlist);
+            cur->next = nullptr;
+        }
+        cur->destroy(cur);
+    }
+    repush_j.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_p4_sp_drain_hook, drain_retired_sp_cancel)
 static void retire_sp_cancel(SpCancelFlag *c)
 {
     if (!c) return;

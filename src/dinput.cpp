@@ -1480,11 +1480,11 @@ public:
     {
         if (!c || !tt_mem_readable(c, sizeof(DWORD))) return E_POINTER_;
         DWORD sz = 0;
-        memcpy(&sz, &c->dwSize, sizeof sz);
+        if (!tt_peek_copy(&sz, &c->dwSize, sizeof sz)) return E_POINTER_;
         if (sz != sizeof(DIDEVCAPS_) && sz != DEVCAPS_DX3) return DIERR_INVALIDPARAM;
         if (!tt_mem_writable(c, sz)) return E_POINTER_;
-        memset(c, 0, sz);
-        c->dwSize = sz;
+        DIDEVCAPS_ out{};
+        out.dwSize = sz;
         bool attached = true;
         if (v_->d.kind == JOY) {                         /* read outside locks (lock order), stored under dv->lock; a racing Acquire
                                                             may store an older copy: same id = same device (never reused) */
@@ -1492,13 +1492,14 @@ public:
             attached = v_->find_joy(&ji);
             if (attached) { pthread_mutex_lock(&v_->lock); if (ji.id == v_->d.joy_id) v_->d.info = ji; pthread_mutex_unlock(&v_->lock); }
         }
-        c->dwFlags = attached ? (DWORD)DIDC_ATTACHED : 0u;
-        if (v_->d.kind != JOY) c->dwFlags |= DIDC_EMULATED;
-        if (v_->d.ff) c->dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS |
-                                    DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY;
-        c->dwDevType = v_->version >= 0x800 ? v_->d.type8 : v_->d.type7;
-        c->dwAxes = (DWORD)v_->n_axes; c->dwButtons = (DWORD)v_->n_buttons; c->dwPOVs = (DWORD)v_->n_povs;
-        if (sz >= sizeof(DIDEVCAPS_) && v_->d.ff) { c->dwFFSamplePeriod = 1000; c->dwFFMinTimeResolution = 1000; }
+        out.dwFlags = attached ? (DWORD)DIDC_ATTACHED : 0u;
+        if (v_->d.kind != JOY) out.dwFlags |= DIDC_EMULATED;
+        if (v_->d.ff) out.dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS |
+                                     DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY;
+        out.dwDevType = v_->version >= 0x800 ? v_->d.type8 : v_->d.type7;
+        out.dwAxes = (DWORD)v_->n_axes; out.dwButtons = (DWORD)v_->n_buttons; out.dwPOVs = (DWORD)v_->n_povs;
+        if (sz >= sizeof(DIDEVCAPS_) && v_->d.ff) { out.dwFFSamplePeriod = 1000; out.dwFFMinTimeResolution = 1000; }
+        if (!tt_poke_copy(c, &out, sz)) return E_POINTER_;
         return DI_OK;
     }
     void fill_obj(DIDEVICEOBJECTINSTANCE_T<C> *o, const dobj &ob, DWORD size)
@@ -3694,21 +3695,22 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetEffectInfo(DIEFFECTINFO_T<C> *i
 {
     if (!info || !g || !tt_mem_readable(info, sizeof(DWORD)) || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
     DWORD sz = 0;
-    memcpy(&sz, &info->dwSize, sizeof sz);
+    if (!tt_peek_copy(&sz, &info->dwSize, sizeof sz)) return E_POINTER_;
     if (sz != sizeof(*info)) return DIERR_INVALIDPARAM;
     if (!tt_mem_writable(info, sizeof(*info))) return E_POINTER_;
-    GUID gid;
-    memcpy(&gid, g, sizeof(GUID));
+    GUID gid{};
+    if (!tt_peek_copy(&gid, g, sizeof(GUID))) return E_POINTER_;
     int k = effect_kind(gid);
     if (!v_->d.ff || k < 0 || !kind_supported(v_->d.info, k)) return DIERR_DEVICENOTREG;
-    memset(info, 0, sizeof *info);
-    info->dwSize = sizeof *info;
-    info->guid = gid;
-    info->dwEffType = effect_type_flags(k);
+    DIEFFECTINFO_T<C> out{};
+    out.dwSize = sizeof out;
+    out.guid = gid;
+    out.dwEffType = effect_type_flags(k);
     DWORD params = DIEP_DURATION | DIEP_GAIN | DIEP_TRIGGERBUTTON | DIEP_AXES | DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_STARTDELAY;
     if (effect_kinds[k].type != DIEFT_CONDITION) params |= DIEP_ENVELOPE;
-    info->dwStaticParams = info->dwDynamicParams = params;
-    copy_name(info->tszName, effect_kinds[k].name, 260);
+    out.dwStaticParams = out.dwDynamicParams = params;
+    copy_name(out.tszName, effect_kinds[k].name, 260);
+    if (!tt_poke_copy(info, &out, sizeof out)) return E_POINTER_;
     return DI_OK;
 }
 template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)

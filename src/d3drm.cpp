@@ -6905,21 +6905,27 @@ public:
     HRESULT WINAPI GetViewport(D3DVIEWPORT_ *vp) override
     {
         if (!vp || !tt_mem_writable(vp, sizeof *vp)) return E_INVALIDARG;
-        if (vp->dwSize < sizeof *vp) return E_INVALIDARG;
+        DWORD sz = 0;
+        if (!tt_peek_copy(&sz, &vp->dwSize, sizeof sz) || sz < sizeof *vp) return E_INVALIDARG;
         DWORD x, y, w, h;
         { tt::ScopedLock l(mu_); x = x_; y = y_; w = w_; h = h_; }
-        vp->dwX = x; vp->dwY = y; vp->dwWidth = w; vp->dwHeight = h;
+        D3DVIEWPORT_ out{};
+        out.dwSize = sz;
+        out.dwX = x; out.dwY = y; out.dwWidth = w; out.dwHeight = h;
         float scale = (w > h) ? ((float)w / 2.0f) : ((float)h / 2.0f);
-        vp->dvScaleX = scale; vp->dvScaleY = scale;
-        vp->dvMaxX = scale > 0.0f ? ((float)w / (2.0f * scale)) : 0.0f;
-        vp->dvMaxY = scale > 0.0f ? ((float)h / (2.0f * scale)) : 0.0f;
-        vp->dvMinZ = 0.0f; vp->dvMaxZ = 1.0f;
+        out.dvScaleX = scale; out.dvScaleY = scale;
+        out.dvMaxX = scale > 0.0f ? ((float)w / (2.0f * scale)) : 0.0f;
+        out.dvMaxY = scale > 0.0f ? ((float)h / (2.0f * scale)) : 0.0f;
+        out.dvMinZ = 0.0f; out.dvMaxZ = 1.0f;
+        if (!tt_poke_copy(vp, &out, sizeof out)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetViewport(D3DVIEWPORT_ *vp) override
     {
-        if (!vp || !tt_mem_readable(vp, sizeof *vp) || vp->dwSize < sizeof *vp) return E_INVALIDARG;
-        set_rect(vp->dwX, vp->dwY, vp->dwWidth, vp->dwHeight);
+        D3DVIEWPORT_ in{};
+        if (!vp || !tt_mem_readable(vp, sizeof in) || !tt_peek_copy(&in, vp, sizeof in) || in.dwSize < sizeof in)
+            return E_INVALIDARG;
+        set_rect(in.dwX, in.dwY, in.dwWidth, in.dwHeight);
         return S_OK;
     }
     std::vector<ComBox<tt::IUnknown>> lights_;
@@ -7007,22 +7013,24 @@ public:
     }
     HRESULT WINAPI GetViewport2(D3DVIEWPORT_ *vp) override
     {
-        if (!vp || !tt_mem_writable(vp, sizeof *vp) || vp->dwSize < sizeof *vp) return E_INVALIDARG;
-        DWORD sz = vp->dwSize;
+        if (!vp || !tt_mem_writable(vp, sizeof *vp)) return E_INVALIDARG;
+        DWORD sz = 0;
+        if (!tt_peek_copy(&sz, &vp->dwSize, sizeof sz) || sz < sizeof *vp) return E_INVALIDARG;
         DWORD x, y, w, h;
         { tt::ScopedLock l(mu_); x = x_; y = y_; w = w_; h = h_; }
-        memset(vp, 0, sizeof *vp);
-        vp->dwSize = sz;
-        vp->dwX = x;
-        vp->dwY = y;
-        vp->dwWidth = w;
-        vp->dwHeight = h;
-        vp->dvScaleX = -1.0f; /* dvClipX */
-        vp->dvScaleY = 1.0f;  /* dvClipY */
-        vp->dvMaxX = 2.0f;    /* dvClipWidth */
-        vp->dvMaxY = 2.0f;    /* dvClipHeight */
-        vp->dvMinZ = 0.0f;
-        vp->dvMaxZ = 1.0f;
+        D3DVIEWPORT_ out{};
+        out.dwSize = sz;
+        out.dwX = x;
+        out.dwY = y;
+        out.dwWidth = w;
+        out.dwHeight = h;
+        out.dvScaleX = -1.0f; /* dvClipX */
+        out.dvScaleY = 1.0f;  /* dvClipY */
+        out.dvMaxX = 2.0f;    /* dvClipWidth */
+        out.dvMaxY = 2.0f;    /* dvClipHeight */
+        out.dvMinZ = 0.0f;
+        out.dvMaxZ = 1.0f;
+        if (!tt_poke_copy(vp, &out, sizeof out)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetViewport2(D3DVIEWPORT_ *vp) override { return SetViewport(vp); }

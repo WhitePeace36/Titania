@@ -35,6 +35,7 @@
 #include "util/retire_obj.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <optional>
 #include "frame_trace.h"
 #include <dirent.h>
@@ -91,16 +92,45 @@ struct dw_sync {
     dw_sync *next_free = nullptr;
 };
 static dw_sync *g_dw_sync_retire = nullptr;
+static void dw_sync_reap();
+TT_RETIRE_DRAIN_HOOK(g_dw_sync_drain_hook, dw_sync_reap)
+static void dw_sync_repush(void *p)
+{
+    auto *list = static_cast<dw_sync *>(p);
+    if (!list) return;
+    dw_sync *tail = list;
+    while (tail->next_free) tail = tail->next_free;
+    dw_sync *head = __atomic_load_n(&g_dw_sync_retire, __ATOMIC_RELAXED);
+    do { tail->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_dw_sync_retire, &head, list, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dw_sync_drain_hook);
+}
 static void dw_sync_reap()
 {
-    dw_sync *list = __atomic_exchange_n(&g_dw_sync_retire, (dw_sync *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        dw_sync *nx = list->next_free;
-        delete list;
-        list = nx;
+    if (__builtin_expect(!__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dw_sync_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, dw_sync_repush, /*at_end=*/true);
+    dw_sync *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_dw_sync_retire, (dw_sync *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        dw_sync *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_free;
+            repush.held(list);
+            cur->next_free = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_dw_sync_drain_hook, dw_sync_reap)
 static void dw_sync_drop(dw_sync *sw, uint32_t bit)
 {
     if (!sw) return;
