@@ -106,10 +106,19 @@ pthread_mutex_t &print_state_mu()
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     return m;
 }
-std::unordered_map<HWND, tt::ctl_base *> &print_state_map()
+using PrintStateMap = std::unordered_map<HWND, tt::ctl_base *>;
+static PrintStateMap *g_print_state_map = nullptr;
+static WINAPI __attribute__((noinline, cold)) PrintStateMap *print_state_map_init()
 {
-    static std::unordered_map<HWND, tt::ctl_base *> *mp = new std::unordered_map<HWND, tt::ctl_base *>();
-    return *mp;
+    alignas(PrintStateMap) static unsigned char storage[sizeof(PrintStateMap)];
+    static auto *mp = new (storage) PrintStateMap();
+    __atomic_store_n(&g_print_state_map, mp, __ATOMIC_RELEASE);
+    return mp;
+}
+PrintStateMap &print_state_map()
+{
+    PrintStateMap *mp = __atomic_load_n(&g_print_state_map, __ATOMIC_ACQUIRE);
+    return __builtin_expect(mp != nullptr, 1) ? *mp : *print_state_map_init();
 }
 template <class T> void ctl_drop_user(void *p) { if (p) tt::ctl_release((T *)p); }
 template <class T> struct UserPin {

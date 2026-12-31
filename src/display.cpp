@@ -39,12 +39,18 @@
 #include <vector>
 #include <algorithm>
 
-static const char *drm_root_override(void)
+static const char *g_drm_root = nullptr;
+static WINAPI __attribute__((noinline, cold)) const char *drm_root_override_init(void)
 {
-    static const char *val = []() -> const char * {
-        const char *r = getenv("TITANIA_DRM_ROOT");
-        return (r && *r) ? r : "";
-    }();
+    const char *r = getenv("TITANIA_DRM_ROOT");
+    const char *v = (r && *r) ? r : "";
+    __atomic_store_n(&g_drm_root, v, __ATOMIC_RELEASE);
+    return v;
+}
+static inline const char *drm_root_override(void)
+{
+    const char *val = __atomic_load_n(&g_drm_root, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!val, 0)) val = drm_root_override_init();
     return *val ? val : NULL;
 }
 static const char *drm_root(void)
@@ -52,16 +58,22 @@ static const char *drm_root(void)
     const char *r = drm_root_override();
     return r ? r : "/sys/class/drm";
 }
-static int hdr_env_override(void)
+static signed char g_hdr_env = -2;
+static WINAPI __attribute__((noinline, cold)) int hdr_env_override_init(void)
 {
-    static const int val = []() -> int {
-        const char *e = getenv("TITANIA_HDR");
-        if (!e || !*e) return -1;
-        if (!strcmp(e, "0")) return 0;
-        if (!strcmp(e, "1")) return 1;
-        return -1;
-    }();
-    return val;
+    const char *e = getenv("TITANIA_HDR");
+    int v = -1;
+    if (e && *e) {
+        if (!strcmp(e, "0")) v = 0;
+        else if (!strcmp(e, "1")) v = 1;
+    }
+    __atomic_store_n(&g_hdr_env, (signed char)v, __ATOMIC_RELAXED);
+    return v;
+}
+static inline int hdr_env_override(void)
+{
+    signed char v = __atomic_load_n(&g_hdr_env, __ATOMIC_RELAXED);
+    return __builtin_expect(v != -2, 1) ? (int)v : hdr_env_override_init();
 }
 static size_t read_file_path(const char *path, void *buf, size_t n)
 {

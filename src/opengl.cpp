@@ -4671,13 +4671,19 @@ static bool snapshot_ctx_state(glctx *target, uint32_t mask, gl_state_snap *out)
     return ok;
 }
 
+static int g_wgl_share_retry = -1;
+static WINAPI __attribute__((noinline, cold)) bool wgl_share_retry_once_slow()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_WGL_SHARE_RETRY");
+    int exp = -1;
+    if (!__atomic_compare_exchange_n(&g_wgl_share_retry, &exp, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return false;
+    return h && !strcmp(h, "1") && e && !strcmp(e, "1");
+}
 static inline bool wgl_share_retry_once()
 {
-    static int armed = []() __attribute__((noinline, cold)) {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_WGL_SHARE_RETRY");
-        return (h && !strcmp(h, "1") && e && !strcmp(e, "1")) ? 1 : 0;
-    }();
-    return __builtin_expect(__atomic_load_n(&armed, __ATOMIC_RELAXED) != 0, 0) && __atomic_exchange_n(&armed, 0, __ATOMIC_ACQ_REL) != 0;
+    if (__builtin_expect(__atomic_load_n(&g_wgl_share_retry, __ATOMIC_RELAXED) == 0, 1)) return false;
+    return wgl_share_retry_once_slow();
 }
 /* EGL shares at creation: recreate `b` sharing with `a` as long as `b`'s share group has no shared objects yet,
  * preserving `b`'s GL state if it has already been used or is currently bound on this thread. */

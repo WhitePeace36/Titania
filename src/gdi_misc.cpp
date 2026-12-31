@@ -776,13 +776,18 @@ static __attribute__((noinline, cold)) void print_test_sleep_ms(int ms)
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, nullptr);
 }
+static signed char g_startpage_race = -1;
+static WINAPI __attribute__((noinline, cold)) bool startpage_race_hook_init(void)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_STARTPAGE_RACE");
+    bool on = h && strcmp(h, "1") == 0 && e && strcmp(e, "1") == 0;
+    __atomic_store_n(&g_startpage_race, on ? 1 : 0, __ATOMIC_RELAXED);
+    return on;
+}
 static inline bool startpage_race_hook(void)
 {
-    static const bool on = []() __attribute__((noinline, cold)) {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_STARTPAGE_RACE");
-        return h && strcmp(h, "1") == 0 && e && strcmp(e, "1") == 0;
-    }();
-    return on;
+    signed char v = __atomic_load_n(&g_startpage_race, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? (v != 0) : startpage_race_hook_init();
 }
 static WINAPI int tt_StartPage(HDC h)
 {
@@ -1128,7 +1133,8 @@ static bool draw_edge_local(HDC h, RECT &rc, UINT edge, UINT flags)
     bool valid_dc = false;
     { gdi_guard g; valid_dc = gdi_get_dc(h) != nullptr; }
     typedef DWORD (WINAPI *gsc_t)(int);
-    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+    static void *gsc_slot;
+    auto gsc = (gsc_t)tt_cached_builtin(&gsc_slot, "user32", "GetSysColor");
     /* COLOR_3DHILIGHT 20, COLOR_3DLIGHT 22, COLOR_3DSHADOW 16, COLOR_3DDKSHADOW 21 */
     COLORREF outer_tl, outer_br, inner_tl, inner_br;
     bool raised_out = edge & 1, sunken_out = edge & 2, raised_in = edge & 4, sunken_in = edge & 8;
@@ -1270,7 +1276,8 @@ static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
     { gdi_guard g; if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } }
     if (type < 1 || type > 5) return FALSE;
     typedef DWORD (WINAPI *gsc_t)(int);
-    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+    static void *gsc_slot;
+    auto gsc = (gsc_t)tt_cached_builtin(&gsc_slot, "user32", "GetSysColor");
     int w = rc.right - rc.left, hh = rc.bottom - rc.top, s = w < hh ? w : hh;
     if (s <= 0) return FALSE;
     UINT kind = state & 0xFF;

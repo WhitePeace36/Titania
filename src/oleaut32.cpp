@@ -1269,10 +1269,18 @@ struct SaRefState {
     std::unordered_map<void *, SaRefEntry> datas;
 };
 static std::atomic<uint32_t> g_sa_pin_count{0};
+static SaRefState *g_sa_ref_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) SaRefState *sa_ref_state_init()
+{
+    alignas(SaRefState) static unsigned char storage[sizeof(SaRefState)];
+    static auto *s = new (storage) SaRefState();
+    __atomic_store_n(&g_sa_ref_state, s, __ATOMIC_RELEASE);
+    return s;
+}
 static SaRefState &sa_ref_state()
 {
-    static SaRefState *s = new SaRefState();
-    return *s;
+    SaRefState *s = __atomic_load_n(&g_sa_ref_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *sa_ref_state_init();
 }
 /* Behind the bounds of a descriptor we allocated for cells that can call the program: which call is releasing them, or the record
  * info, now. The program is called there without a lock and can redim or destroy the array (Win11 26100, sweep166). An inner or

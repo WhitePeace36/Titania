@@ -269,11 +269,18 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     std::atomic<bool> have_size{ false };
     std::atomic<unsigned long long> cached_size{ 0 };
 
-    static tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1> &live()
+    static inline tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1> *s_live_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1> *live_init_slow()
     {
         alignas(tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1>) static unsigned char storage[sizeof(tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1>)];
         static auto *s = new (storage) tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1>();
-        return *s;
+        __atomic_store_n(&s_live_, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static tt::LiveSet<FontFaceReference, IDWriteFontFaceReference1> &live()
+    {
+        auto *p = __atomic_load_n(&s_live_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_init_slow();
     }
     bool publish() { return live().add(this); }
     void unreg() { live().remove(this); }
@@ -930,10 +937,18 @@ const std::pair<ws, ws> &pick_preferred_value(const std::vector<std::pair<ws, ws
 }
 
 struct FontSet;
+static tt::LiveSet<FontSet, IDWriteFontSet> *g_font_set_live = nullptr;
+static WINAPI __attribute__((noinline, cold)) tt::LiveSet<FontSet, IDWriteFontSet> *font_set_live_init()
+{
+    alignas(tt::LiveSet<FontSet, IDWriteFontSet>) static unsigned char storage[sizeof(tt::LiveSet<FontSet, IDWriteFontSet>)];
+    static auto *s = new (storage) tt::LiveSet<FontSet, IDWriteFontSet>();
+    __atomic_store_n(&g_font_set_live, s, __ATOMIC_RELEASE);
+    return s;
+}
 tt::LiveSet<FontSet, IDWriteFontSet> &font_set_live()
 {
-    static auto *s = new tt::LiveSet<FontSet, IDWriteFontSet>();
-    return *s;
+    auto *p = __atomic_load_n(&g_font_set_live, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *font_set_live_init();
 }
 
 template <class Out, class Obj>

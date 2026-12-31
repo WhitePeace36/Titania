@@ -556,13 +556,15 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
                 }
             } else {
                 using wait_t = DWORD (WINAPI *)(HANDLE, DWORD);
-                static wait_t wfso = (wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+                static void *wfso_slot;
+                auto wfso = (wait_t)tt_cached_builtin(&wfso_slot, "kernel32", "WaitForSingleObject");
                 if (wfso) wfso(th, 0xFFFFFFFFu /* INFINITE */);
             }
         }
         if (!pin) {
             using close_h_t = BOOL (WINAPI *)(HANDLE);
-            static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            static void *ch_slot;
+            auto ch = (close_h_t)tt_cached_builtin(&ch_slot, "kernel32", "CloseHandle");
             if (ch) ch(th);
         }
     }

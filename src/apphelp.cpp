@@ -59,7 +59,8 @@ bool is_valid_file_handle(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return false;
     typedef DWORD (WINAPI *GetFileType_t)(HANDLE);
-    static const GetFileType_t get_type = (GetFileType_t)tt_builtin_lookup("kernel32", "GetFileType");
+    static void *get_type_slot;
+    auto get_type = (GetFileType_t)tt_cached_builtin(&get_type_slot, "kernel32", "GetFileType");
     if (!get_type) return true;
     DWORD saved = tt_get_last_error();
     DWORD ft = get_type(h);
@@ -71,8 +72,9 @@ void *guest_heap_alloc(size_t bytes)
 {
     typedef HANDLE (WINAPI *get_heap_t)(void);
     typedef void *(WINAPI *heap_alloc_t)(HANDLE, DWORD, SIZE_T);
-    static const get_heap_t fn_get = (get_heap_t)tt_builtin_lookup("kernel32", "GetProcessHeap");
-    static const heap_alloc_t fn_alloc = (heap_alloc_t)tt_builtin_lookup("kernel32", "HeapAlloc");
+    static void *get_slot, *alloc_slot;
+    auto fn_get = (get_heap_t)tt_cached_builtin(&get_slot, "kernel32", "GetProcessHeap");
+    auto fn_alloc = (heap_alloc_t)tt_cached_builtin(&alloc_slot, "kernel32", "HeapAlloc");
     if (!fn_get || !fn_alloc) return nullptr;
     HANDLE h = fn_get();
     return h ? fn_alloc(h, 0x00000008u /* HEAP_ZERO_MEMORY */, bytes) : nullptr;
@@ -83,8 +85,9 @@ void guest_heap_free(void *ptr)
     if (!ptr) return;
     typedef HANDLE (WINAPI *get_heap_t)(void);
     typedef BOOL (WINAPI *heap_free_t)(HANDLE, DWORD, void *);
-    static const get_heap_t fn_get = (get_heap_t)tt_builtin_lookup("kernel32", "GetProcessHeap");
-    static const heap_free_t fn_free = (heap_free_t)tt_builtin_lookup("kernel32", "HeapFree");
+    static void *get_slot, *free_slot;
+    auto fn_get = (get_heap_t)tt_cached_builtin(&get_slot, "kernel32", "GetProcessHeap");
+    auto fn_free = (heap_free_t)tt_cached_builtin(&free_slot, "kernel32", "HeapFree");
     if (!fn_get || !fn_free) return;
     HANDLE h = fn_get();
     if (h) fn_free(h, 0, ptr);
@@ -3996,7 +3999,8 @@ static WINAPI BOOL tt_SdbGetDllPath(HSDB hsdb, TAGREF trShim, LPWSTR szPath, DWO
 static WINAPI int tt_SdbLoadString(HINSTANCE hInst, UINT uID, LPWSTR lpBuffer, int cchBufferMax)
 {
     typedef int (WINAPI *load_str_t)(HINSTANCE, UINT, LPWSTR, int);
-    static const load_str_t fn = (load_str_t)tt_builtin_lookup("user32", "LoadStringW");
+    static void *fn_slot;
+    auto fn = (load_str_t)tt_cached_builtin(&fn_slot, "user32", "LoadStringW");
     return fn ? fn(hInst, uID, lpBuffer, cchBufferMax) : 0;
 }
 

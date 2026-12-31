@@ -1311,12 +1311,22 @@ public:
 UINT next_token;
 }   /* namespace */
 
+static UINT g_devmgr_seed = 0;
+static WINAPI __attribute__((noinline, cold)) UINT devmgr_seed_init(void)
+{
+    UINT s = (UINT)(tt_qpc_100ns() / 10000) | 0x10000;   /* differs per process */
+    UINT exp = 0;
+    if (!__atomic_compare_exchange_n(&g_devmgr_seed, &exp, s, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return exp;
+    return s;
+}
 static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, IDirect3DDeviceManager9_ **out)
 {
     if (!token || !out || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(out, sizeof(*out)) ||
         !tt_poke(out, (IDirect3DDeviceManager9_ *)nullptr))
         return E_POINTER;
-    static const UINT seed = (UINT)(tt_qpc_100ns() / 10000) | 0x10000;   /* differs per process */
+    UINT seed = __atomic_load_n(&g_devmgr_seed, __ATOMIC_RELAXED);
+    if (__builtin_expect(!seed, 0)) seed = devmgr_seed_init();
     DeviceManager9 *m = new (std::nothrow) DeviceManager9(seed + __atomic_add_fetch(&next_token, 1, __ATOMIC_RELAXED));
     if (!m) return E_OUTOFMEMORY;
     if (!tt_poke(token, m->token) || !tt_poke(out, static_cast<IDirect3DDeviceManager9_ *>(m))) {
@@ -1615,7 +1625,7 @@ static bool dxvahd_builtin_filter_range(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *
 class DxvahdDevice;
 
 class DxvahdVideoProcessor final : public tt::Com<DxvahdVideoProcessor, IDXVAHD_VideoProcessor_> {
-    struct StreamState {
+    struct StreamStateData {
         DXVAHD_STREAM_STATE_D3DFORMAT_DATA_ fmt = { 0 };
         DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ frame_fmt = { 0 };
         DXVAHD_STREAM_STATE_INPUT_COLOR_SPACE_DATA_ color_space = { 0 };
@@ -1623,13 +1633,15 @@ class DxvahdVideoProcessor final : public tt::Com<DxvahdVideoProcessor, IDXVAHD_
         DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ src_rect = { FALSE, {} };
         DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst_rect = { FALSE, {} };
         DXVAHD_STREAM_STATE_ALPHA_DATA_ alpha = { FALSE, 1.0f };
-        std::vector<DWORD> palette;
         DXVAHD_STREAM_STATE_LUMA_KEY_DATA_ luma_key = { FALSE, 0.0f, 0.0f };
         DXVAHD_STREAM_STATE_ASPECT_RATIO_DATA_ aspect = { FALSE, { 1, 1 }, { 1, 1 } };
         DXVAHD_STREAM_STATE_FILTER_DATA_ filters[7] = {
             { FALSE, 0 }, { FALSE, 100 }, { FALSE, 0 }, { FALSE, 100 },
             { FALSE, 0 }, { FALSE, 0 }, { FALSE, 0 }
         };
+    };
+    struct StreamState : StreamStateData {
+        std::vector<DWORD> palette;
     };
 
     LONG own_refs_ = 1;
@@ -2181,9 +2193,9 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
         DXVAHD_STREAM_STATE_FILTER_DATA_ filter;
     } snap = {};
     {
-        static const StreamState def_stream{};
+        static constexpr StreamStateData def_stream{};
         tt::ScopedLock l(lock_);
-        const StreamState &s = stream < streams_.size() ? streams_[stream] : def_stream;
+        const StreamStateData &s = stream < streams_.size() ? static_cast<const StreamStateData &>(streams_[stream]) : def_stream;
         switch (state) {
         case 0: snap.fmt = s.fmt; break;
         case 1: snap.frame_fmt = s.frame_fmt; break;

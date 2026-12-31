@@ -178,10 +178,19 @@ typedef LONG (WINAPI *shcsof_fn)(const WCHAR *, DWORD, DWORD, BOOL, IStream_ *, 
 
 namespace {
 static pthread_mutex_t g_wic_stream_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<const void *> &wic_live_streams()
+using WicLiveStreams = std::unordered_set<const void *>;
+static WicLiveStreams *g_wic_live_streams = nullptr;
+static WINAPI __attribute__((noinline, cold)) WicLiveStreams *wic_live_streams_init()
 {
-    static auto *s = new std::unordered_set<const void *>();
-    return *s;
+    alignas(WicLiveStreams) static unsigned char storage[sizeof(WicLiveStreams)];
+    static auto *s = new (storage) WicLiveStreams();
+    __atomic_store_n(&g_wic_live_streams, s, __ATOMIC_RELEASE);
+    return s;
+}
+static WicLiveStreams &wic_live_streams()
+{
+    WicLiveStreams *s = __atomic_load_n(&g_wic_live_streams, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *wic_live_streams_init();
 }
 
 using SelfPin = tt::SelfPin<tt::IUnknown>;
@@ -1150,7 +1159,7 @@ public:
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Bitmap()
     {
-        if (view) { typedef BOOL (WINAPI *unmap_fn)(void *); static unmap_fn um = (unmap_fn)tt_builtin_lookup("kernel32", "UnmapViewOfFile"); if (um) um(view); }
+        if (view) { typedef BOOL (WINAPI *unmap_fn)(void *); static void *um_slot_; auto um = (unmap_fn)tt_cached_builtin(&um_slot_, "kernel32", "UnmapViewOfFile"); if (um) um(view); }
         else if (data) tt_heap_free(data);
     }
     HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override

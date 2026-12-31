@@ -1913,7 +1913,18 @@ struct gdi_fns {
     F(DPtoLP, BOOL (WINAPI *)(HDC, POINT *, int));
 #undef F
 };
-const gdi_fns &fns() { static const gdi_fns f; return f; }
+static const gdi_fns *g_gdi_fns = nullptr;
+static WINAPI __attribute__((noinline, cold)) const gdi_fns *fns_init()
+{
+    static const gdi_fns f;
+    __atomic_store_n(&g_gdi_fns, &f, __ATOMIC_RELEASE);
+    return &f;
+}
+const gdi_fns &fns()
+{
+    const gdi_fns *p = __atomic_load_n(&g_gdi_fns, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *fns_init();
+}
 void store(HGDIOBJ *table, UINT n, HGDIOBJ obj)
 {
     if (table) {

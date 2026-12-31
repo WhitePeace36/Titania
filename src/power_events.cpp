@@ -30,7 +30,6 @@ uint32_t running;                      /* the listener whose callback runs */
 tt_thread *teller;
 std::atomic<uint64_t> supply_known{0};   /* the status that was told last: 1 << 32 | tt_power_status_refresh() */
 
-template<class F> F user32(const char *name) { return (F)tt_builtin_lookup("user32", name); }
 void clear_running(void *p)
 {
     if (!p) return;
@@ -76,7 +75,8 @@ WINAPI void answered(HWND, UINT, ULONG_PTR number, LRESULT) { if (number == aske
 
 void tell_setting(const Event &ev, const std::vector<Listener> &list)
 {
-    static const auto post = user32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW");
+    static void *post_slot;
+    auto post = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_cached_builtin(&post_slot, "user32", "PostMessageW");
     for (auto &e : list) {
         tt_power_setting s = {};
         if (e.suspend || (ev.only ? e.id != ev.only : memcmp(e.guid, ev.guid, 16) != 0) || !tt_power_setting_now(e.guid, s.data, &s.len)) continue;
@@ -95,9 +95,10 @@ void tell_setting(const Event &ev, const std::vector<Listener> &list)
 }
 void tell_all(const Event &ev, const std::vector<Listener> &list)
 {
-    static const auto enum_windows = user32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows");
-    static const auto send = user32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM, void (WINAPI *)(HWND, UINT, ULONG_PTR, LRESULT), ULONG_PTR)>("SendMessageCallbackW");
-    static const auto wait = user32<DWORD (WINAPI *)(DWORD, const HANDLE *, DWORD, DWORD, DWORD)>("MsgWaitForMultipleObjectsEx");
+    static void *enum_slot, *send_slot, *wait_slot;
+    auto enum_windows = (BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM))tt_cached_builtin(&enum_slot, "user32", "EnumWindows");
+    auto send = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM, void (WINAPI *)(HWND, UINT, ULONG_PTR, LRESULT), ULONG_PTR))tt_cached_builtin(&send_slot, "user32", "SendMessageCallbackW");
+    auto wait = (DWORD (WINAPI *)(DWORD, const HANDLE *, DWORD, DWORD, DWORD))tt_cached_builtin(&wait_slot, "user32", "MsgWaitForMultipleObjectsEx");
     std::vector<HWND> windows;
     enum_windows([](HWND h, LPARAM l) WINAPI -> BOOL { if (tt_window_get(h)) ((std::vector<HWND> *)l)->push_back(h); return TRUE; }, (LPARAM)&windows);
     if (ev.pbt != TT_PBT_STATUS_CHANGE)

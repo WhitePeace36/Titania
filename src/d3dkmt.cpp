@@ -6484,6 +6484,21 @@ static inline struct timespec kmt_ts_add_ms(const struct timespec &t, uint32_t m
     return r;
 }
 
+static int g_kmt_shm_die_ms = -1;
+static WINAPI __attribute__((noinline, cold)) int kmt_shm_die_ms_init(void)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    int ms = 0;
+    if (h && h[0] == '1') {
+        char *d = tt_env_get("TT_TEST_KMT_SHM_DIE_MS");
+        ms = d ? atoi(d) : 0;
+        free(d);
+        if (ms < 0) ms = 0;
+    }
+    __atomic_store_n(&g_kmt_shm_die_ms, ms, __ATOMIC_RELAXED);
+    return ms;
+}
+
 static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
                                       const std::shared_ptr<bool> &local_alive,
                                       UINT owner_local, UINT64 key,
@@ -6498,14 +6513,8 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
 
     bool flushed = false;
     KmtShmGuard g(shm);
-    static const int shm_die_ms = [] {
-        const char *h = getenv("TITANIA_TEST_HOOKS");
-        if (!h || h[0] != '1') return 0;
-        char *d = tt_env_get("TT_TEST_KMT_SHM_DIE_MS");
-        int ms = d ? atoi(d) : 0;
-        free(d);
-        return ms;
-    }();
+    int shm_die_ms = __atomic_load_n(&g_kmt_shm_die_ms, __ATOMIC_RELAXED);
+    if (__builtin_expect(shm_die_ms < 0, 0)) shm_die_ms = kmt_shm_die_ms_init();
     if (__builtin_expect(shm_die_ms > 0, 0)) { usleep((useconds_t)shm_die_ms * 1000u); _exit(3); }
     for (;;) {
         if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;

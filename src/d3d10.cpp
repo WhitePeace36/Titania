@@ -1467,10 +1467,18 @@ struct EffectPoolLiveMap {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, EffectImpl *> map;
 };
+static EffectPoolLiveMap *g_live_effect_pools = nullptr;
+static WINAPI __attribute__((noinline, cold)) EffectPoolLiveMap *live_effect_pools_init()
+{
+    alignas(EffectPoolLiveMap) static unsigned char storage[sizeof(EffectPoolLiveMap)];
+    static auto *m = new (storage) EffectPoolLiveMap();
+    __atomic_store_n(&g_live_effect_pools, m, __ATOMIC_RELEASE);
+    return m;
+}
 static EffectPoolLiveMap &live_effect_pools()
 {
-    static auto *m = new EffectPoolLiveMap();
-    return *m;
+    EffectPoolLiveMap *m = __atomic_load_n(&g_live_effect_pools, __ATOMIC_ACQUIRE);
+    return __builtin_expect(m != nullptr, 1) ? *m : *live_effect_pools_init();
 }
 
 struct EffectImpl final : ID3D10Effect_ {

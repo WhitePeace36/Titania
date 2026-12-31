@@ -266,31 +266,35 @@ struct DHCPV6_TRACE_ARRAY_ {
 /* ---- kernel32 helpers ---- */
 HANDLE get_process_heap()
 {
-    static HANDLE (WINAPI *fn)(void) = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
+    static void *slot;
+    auto fn = (HANDLE (WINAPI *)(void))tt_cached_builtin(&slot, "kernel32", "GetProcessHeap");
     return fn ? fn() : nullptr;
 }
 void *k32_heap_alloc(SIZE_T n)
 {
-    static void *(WINAPI *fn)(HANDLE, DWORD, SIZE_T) = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_builtin_lookup("kernel32", "HeapAlloc");
+    static void *slot;
+    auto fn = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&slot, "kernel32", "HeapAlloc");
     HANDLE h = get_process_heap();
     return (fn && h) ? fn(h, 8 /* HEAP_ZERO_MEMORY */, n ? n : 1) : nullptr;
 }
 void k32_heap_free(void *p)
 {
     if (!p) return;
-    static BOOL (WINAPI *fn)(HANDLE, DWORD, void *) = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
+    static void *slot;
+    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_cached_builtin(&slot, "kernel32", "HeapFree");
     HANDLE h = get_process_heap();
     if (fn && h) fn(h, 0, p);
 }
 HANDLE k32_create_event(BOOL manual, BOOL init)
 {
-    static HANDLE (WINAPI *fn)(void *, BOOL, BOOL, const WCHAR *) =
-        (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+    static void *slot;
+    auto fn = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_cached_builtin(&slot, "kernel32", "CreateEventW");
     return fn ? fn(nullptr, manual, init, nullptr) : nullptr;
 }
 BOOL k32_set_event(HANDLE h)
 {
-    static BOOL (WINAPI *fn)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+    static void *slot;
+    auto fn = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&slot, "kernel32", "SetEvent");
     return (fn && h) ? fn(h) : FALSE;
 }
 

@@ -79,10 +79,17 @@ Gdi load_gdi()
 #undef L
     return G;
 }
-WINAPI __attribute__((noinline)) const Gdi &gdi()
+static const Gdi *g_gdi_table = nullptr;
+static WINAPI __attribute__((noinline, cold)) const Gdi *gdi_init()
 {
     static const Gdi G = load_gdi();   /* two racing first calls compute the same table */
-    return G;
+    __atomic_store_n(&g_gdi_table, &G, __ATOMIC_RELEASE);
+    return &G;
+}
+static inline const Gdi &gdi()
+{
+    const Gdi *p = __atomic_load_n(&g_gdi_table, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *gdi_init();
 }
 std::u16string lower(const WCHAR *s, size_t n = (size_t)-1)
 {
@@ -416,10 +423,17 @@ GpFontCollection *make_installed()
     __atomic_store_n(&listed_begin, n->listed.data(), __ATOMIC_RELEASE);
     return n;
 }
-GpFontCollection *installed()
+static GpFontCollection *g_installed_coll = nullptr;
+static WINAPI __attribute__((noinline, cold)) GpFontCollection *installed_init()
 {
     static GpFontCollection *const c = make_installed();
+    if (c) __atomic_store_n(&g_installed_coll, c, __ATOMIC_RELEASE);
     return c;
+}
+GpFontCollection *installed()
+{
+    GpFontCollection *c = __atomic_load_n(&g_installed_coll, __ATOMIC_ACQUIRE);
+    return __builtin_expect(c != nullptr, 1) ? c : installed_init();
 }
 /* the installed collection's own object for a name; no lock, the array never changes */
 GpFontFamily *listed_family(GpFontCollection *inst, const WCHAR *name)
@@ -453,10 +467,19 @@ bool gp_collection_private(const GpFontCollection *c) { return c && !c->installe
  * deleted private collection lives on until its last GdipDeleteFontFamily (Wine gdiplus:font), the installed
  * collection's stay (its listed ones are not even counted: no lock). family_mu guards refs, owner, every collection's objs and live_private (a leaf lock). */
 static pthread_mutex_t family_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<const GpFontCollection *> &live_private()
+using LivePrivateVec = std::vector<const GpFontCollection *>;
+static LivePrivateVec *g_live_private = nullptr;
+static WINAPI __attribute__((noinline, cold)) LivePrivateVec *live_private_init()
 {
-    static auto *const v = new std::vector<const GpFontCollection *>();
-    return *v;
+    alignas(LivePrivateVec) static unsigned char storage[sizeof(LivePrivateVec)];
+    static auto *const v = new (storage) LivePrivateVec();
+    __atomic_store_n(&g_live_private, v, __ATOMIC_RELEASE);
+    return v;
+}
+static LivePrivateVec &live_private()
+{
+    LivePrivateVec *v = __atomic_load_n(&g_live_private, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *live_private_init();
 }
 /* null or a deleted private collection (a font's copy can outlive it): the installed one */
 GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name)

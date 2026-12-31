@@ -215,7 +215,9 @@ struct PcscBridge {
     bool ready() const { return establish && release && connect && disconnect && control && get_attrib; }
 };
 
-static const PcscBridge &pcsc_bridge()
+static const PcscBridge *g_pcsc_bridge = nullptr;
+
+static WINAPI __attribute__((noinline, cold)) const PcscBridge *pcsc_bridge_init()
 {
     static const PcscBridge b = []() {
         PcscBridge api{};
@@ -229,7 +231,14 @@ static const PcscBridge &pcsc_bridge()
         api.get_attrib = (PcscBridge::get_attrib_t)dlsym(api.so, "SCardGetAttrib");
         return api;
     }();
-    return b;
+    __atomic_store_n(&g_pcsc_bridge, &b, __ATOMIC_RELEASE);
+    return &b;
+}
+
+static inline const PcscBridge &pcsc_bridge()
+{
+    const PcscBridge *p = __atomic_load_n(&g_pcsc_bridge, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *pcsc_bridge_init();
 }
 
 static unsigned long win_ctl_to_pcsc(DWORD code)
