@@ -19,6 +19,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -272,20 +273,18 @@ static ULONG check_local_machine(const WCHAR *machine)
     if (!tt_peek_guest_wstr(machine, wm, false, &oom))
         return oom ? ERR_NOT_ENOUGH_MEMORY : ERR_NOACCESS;
     if (wm.empty()) return ERROR_SUCCESS;
-    char *u = tt_w2u((const WCHAR *)wm.c_str(), -1);
-    if (!u) return ERR_INVALID_NAME;
-    std::string s(u);
-    free(u);
+    std::string s;
+    if (!tt_u16_to_utf8(wm, s)) return ERR_NOT_ENOUGH_MEMORY;
     size_t pos = 0;
     if (s.size() >= 2 && s[0] == '\\' && s[1] == '\\') pos = 2;
-    std::string host = s.substr(pos);
-    if (host.empty()) return ERR_INVALID_NAME;
-    for (char c : host) {
-        if (c == '\\' || c == '/' || isspace((unsigned char)c)) return ERR_INVALID_NAME;
+    const char *host = s.c_str() + pos;
+    if (!*host) return ERR_INVALID_NAME;
+    for (const char *p = host; *p; p++) {
+        if (*p == '\\' || *p == '/' || isspace((unsigned char)*p)) return ERR_INVALID_NAME;
     }
     std::string local = tt_fp::computer_name();
-    if (!strcasecmp(host.c_str(), local.c_str()) || !strcasecmp(host.c_str(), "localhost") ||
-        host == "." || host == "127.0.0.1")
+    if (!strcasecmp(host, local.c_str()) || !strcasecmp(host, "localhost") ||
+        !strcmp(host, ".") || !strcmp(host, "127.0.0.1"))
         return ERROR_SUCCESS;
     return ERR_RPC_SERVER_UNAVAILABLE;
 }

@@ -1337,7 +1337,9 @@ static WINAPI LONG tt_DnsValidateName_A(const char *name, int format)
         if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
         return ERROR_INVALID_NAME_;
     }
-    return (LONG)validate(to16(s.c_str(), CS_ANSI).c_str(), format);
+    std::u16string w;
+    if (!tt_acp_to_u16(s, w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+    return (LONG)validate(w.c_str(), format);
 }
 static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format)
 {
@@ -1348,7 +1350,9 @@ static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format)
         if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
         return ERROR_INVALID_NAME_;
     }
-    return (LONG)validate(to16(s.c_str(), CS_UTF8).c_str(), format);
+    std::u16string w;
+    if (!tt_utf8_to_u16(s, w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+    return (LONG)validate(w.c_str(), format);
 }
 /* case-insensitive, trailing dots ignored; NULL equals only NULL; identical pointers match without deref */
 static WINAPI BOOL tt_DnsNameCompare_W(const WCHAR *a, const WCHAR *b)
@@ -1365,7 +1369,9 @@ static WINAPI BOOL tt_DnsNameCompare_A(const char *a, const char *b)
     if (!a || !b) return FALSE;
     std::string sa, sb;
     if (!tt_peek_guest_astr(a, sa) || !tt_peek_guest_astr(b, sb)) return FALSE;
-    return name_eq(to16(sa.c_str(), CS_ANSI).c_str(), to16(sb.c_str(), CS_ANSI).c_str());
+    std::u16string wa, wb;
+    if (!tt_acp_to_u16(sa, wa) || !tt_acp_to_u16(sb, wb)) return FALSE;
+    return name_eq(wa.c_str(), wb.c_str());
 }
 /* the resolver cache is Winsock's getaddrinfo cache (ws2_32_dns.cpp); flushing it always works. DNS names are
  * ASCII (punycode), so the ANSI, UTF-8 and UTF-16 forms of a cached name are the same bytes */

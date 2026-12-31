@@ -97,6 +97,29 @@ static void test_rtl_formats(void *bad_ptr, void *ro_ptr)
     need = GetCurrencyFormatW(0x0409, 0, long_val_w, &cf_w, NULL, 0);
     CHECK(need == 15007, "GetCurrencyFormatW long need=%d err=%lu", need, (unsigned long)GetLastError());
 
+    /* Quadratic expansion overflow guard: 200,001 digits + 100,000-char thousand sep with Grouping=1 (>INT_MAX) */
+    {
+        const size_t qval_len = 200001;
+        const size_t qsep_len = 100000;
+        WCHAR *qval = (WCHAR *)malloc((qval_len + 1) * sizeof(WCHAR));
+        WCHAR *qsep = (WCHAR *)malloc((qsep_len + 1) * sizeof(WCHAR));
+        CHECK(qval && qsep, "rtl quad alloc");
+        if (qval && qsep) {
+            qval[0] = L'1';
+            for (size_t i = 1; i < qval_len; i++) qval[i] = L'0';
+            qval[qval_len] = 0;
+            for (size_t i = 0; i < qsep_len; i++) qsep[i] = L',';
+            qsep[qsep_len] = 0;
+            NUMBERFMTW qnf = { 0, 1, 1, L".", qsep, 1 };
+            SetLastError(0);
+            int qn = GetNumberFormatW(0x0409, 0, qval, &qnf, NULL, 0);
+            CHECK(qn == 0 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                  "GetNumberFormatW quad overflow qn=%d err=%lu", qn, (unsigned long)GetLastError());
+            free(qval);
+            free(qsep);
+        }
+    }
+
     /* Fault-safe probes on bad pointers & read-only output */
     SetLastError(0);
     CHECK(GetNumberFormatA(0x0409, 0, (const char *)bad_ptr, NULL, NULL, 0) == 0 &&

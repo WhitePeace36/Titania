@@ -29,6 +29,7 @@ extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include "com.h"
 #include "nls.h"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <limits.h>
 #include <time.h>
@@ -150,65 +151,95 @@ WINAPI __attribute__((noinline, no_stack_protector)) const section *rva_section(
 /* ---- number formatting ---- */
 struct numfmt { UINT digits, leading, grouping; std::u16string dec, thou; UINT neg, pos; std::u16string sym; std::u16string group_str; };
 
-bool parse_number(const WCHAR *s, bool *neg, std::string *ip, std::string *fp)
+bool parse_number(const std::u16string &wval, bool *neg, std::string *ip, std::string *fp, bool *oom)
 {
-    *neg = false; ip->clear(); fp->clear();
-    if (!*s) return true;   /* Windows formats "" as 0 */
-    if (*s == '-') { *neg = true; s++; }
+    *neg = false; *oom = false; ip->clear(); fp->clear();
+    if (wval.empty()) return true;   /* Windows formats "" as 0 */
+    size_t i = 0;
+    if (wval[0] == u'-') { *neg = true; i = 1; }
     bool dot = false;
-    for (; *s; s++) {
-        if (*s >= '0' && *s <= '9') (dot ? fp : ip)->push_back((char)*s);
-        else if (*s == '.' && !dot) dot = true;
+    size_t ip_n = 0, fp_n = 0;
+    for (size_t k = i; k < wval.size(); k++) {
+        char16_t c = wval[k];
+        if (c >= u'0' && c <= u'9') { if (dot) fp_n++; else ip_n++; }
+        else if (c == u'.' && !dot) dot = true;
         else return false;
     }
-    if (ip->empty() && fp->empty()) return false;
+    if (!ip_n && !fp_n) return false;
+    if (!tt::try_str_reserve(*ip, ip_n) || !tt::try_str_reserve(*fp, fp_n)) { *oom = true; return false; }
+    dot = false;
+    for (size_t k = i; k < wval.size(); k++) {
+        char16_t c = wval[k];
+        if (c == u'.') dot = true;
+        else (dot ? fp : ip)->push_back((char)c);
+    }
     return true;
 }
 /* digits rounded half up to n fraction digits */
-void round_to(std::string &ip, std::string &fp, UINT n)
+bool round_to(std::string &ip, std::string &fp, UINT n)
 {
-    if (fp.size() <= n) { fp.append(n - fp.size(), '0'); return; }
+    if (fp.size() <= n) {
+        if (!tt::try_str_reserve(fp, n)) return false;
+        fp.append(n - fp.size(), '0');
+        return true;
+    }
     bool up = fp[n] >= '5';
     fp.resize(n);
-    if (!up) return;
-    std::string all = ip + fp;
-    int i = (int)all.size() - 1;
-    for (; i >= 0; i--) { if (all[i] == '9') all[i] = '0'; else { all[i]++; break; } }
-    if (i < 0) all.insert(all.begin(), '1');
-    ip = all.substr(0, all.size() - n);
-    fp = all.substr(all.size() - n);
+    if (!up) return true;
+    for (size_t i = fp.size(); i-- > 0; ) {
+        if (fp[i] == '9') fp[i] = '0';
+        else { fp[i]++; return true; }
+    }
+    for (size_t i = ip.size(); i-- > 0; ) {
+        if (ip[i] == '9') ip[i] = '0';
+        else { ip[i]++; return true; }
+    }
+    if (!tt::try_str_reserve(ip, ip.size() + 1)) return false;
+    ip.insert(ip.begin(), '1');
+    return true;
 }
 /* NUMBERFMT.Grouping: group sizes as decimal digits, most significant first, applied from the decimal
  * point outward (23 = 2, then 3s); the last size repeats unless the value ends in 0 (230 = 2, 3, then
  * none). A 0 between sizes is an empty group: another separator at the same place (203 = "1,234,567,,89").
  * (Bug: a 0 in the middle stopped the grouping.) */
-std::u16string group_sizes(const std::string &ip, const std::vector<int> &sizes, bool repeat, const std::u16string &sep)
+bool group_sizes(const std::string &ip, const std::vector<int> &sizes, bool repeat, const std::u16string &sep, std::u16string &out)
 {
-    std::vector<int> cuts(ip.size() + 1, 0);
-    int at = (int)ip.size();
+    out.clear();
+    size_t cuts_n = 0;
+    if (!tt::checked_add(ip.size(), (size_t)1, &cuts_n)) return false;
+    std::vector<int> cuts;
+    if (!tt::try_vec_grow(cuts, cuts_n)) return false;
+    cuts.assign(cuts_n, 0);
+    size_t at = ip.size(), total_cuts = 0;
     bool any = false;
     for (int s : sizes) if (s) any = true;
     for (size_t i = 0; any && !sizes.empty(); ) {
-        int sz = sizes[i];
-        if (sz && at - sz <= 0) break;
+        size_t sz = (size_t)sizes[i];
+        if (sz && at <= sz) break;
         at -= sz;
         cuts[at]++;
+        if (!tt::checked_add(total_cuts, (size_t)1, &total_cuts)) return false;
         if (i + 1 < sizes.size()) i++;
         else if (!repeat) break;
     }
-    std::u16string out;
+    size_t sep_chars = 0, total_chars = 0;
+    if (!tt::checked_mul(total_cuts, sep.size(), &sep_chars) ||
+        !tt::checked_add(ip.size(), sep_chars, &total_chars) ||
+        total_chars >= (size_t)INT_MAX ||
+        !tt::try_str_reserve(out, total_chars))
+        return false;
     for (size_t i = 0; i < ip.size(); i++) { for (int k = 0; k < cuts[i]; k++) out += sep; out += (char16_t)ip[i]; }
-    return out;
+    return true;
 }
-std::u16string group(const std::string &ip, UINT grouping, const std::u16string &sep)
+bool group(const std::string &ip, UINT grouping, const std::u16string &sep, std::u16string &out)
 {
     std::vector<int> sizes;
     for (UINT v = grouping; v; v /= 10) sizes.insert(sizes.begin(), (int)(v % 10));
     bool repeat = true;
     if (!sizes.empty() && sizes.back() == 0) { sizes.pop_back(); repeat = false; }
-    return group_sizes(ip, sizes, repeat, sep);
+    return group_sizes(ip, sizes, repeat, sep, out);
 }
-std::u16string group_from_str(const std::string &ip, const std::u16string &gstr, const std::u16string &sep)
+bool group_from_str(const std::string &ip, const std::u16string &gstr, const std::u16string &sep, std::u16string &out)
 {
     std::vector<int> sizes;
     for (char16_t c : gstr) if (c >= u'0' && c <= u'9') sizes.push_back((int)(c - u'0'));
@@ -222,17 +253,43 @@ std::u16string group_from_str(const std::string &ip, const std::u16string &gstr,
         if (!sizes.empty() && sizes.back() == 0) sizes.pop_back();
         else repeat = !sizes.empty();
     }
-    return group_sizes(ip, sizes, repeat, sep);
+    return group_sizes(ip, sizes, repeat, sep, out);
 }
-std::u16string body(const numfmt &f, std::string ip, std::string fp)
+bool body(const numfmt &f, std::string ip, std::string fp, std::u16string &out)
 {
-    round_to(ip, fp, f.digits);
-    while (ip.size() > 1 && ip[0] == '0') ip.erase(0, 1);
+    if (!round_to(ip, fp, f.digits)) return false;
+    size_t lz = 0;
+    while (lz + 1 < ip.size() && ip[lz] == '0') lz++;
+    if (lz) ip.erase(0, lz);
     if (ip == "0" && !f.leading && f.digits) ip.clear();
-    if (ip.empty() && (f.leading || !f.digits)) ip = "0";
-    std::u16string s = f.group_str.empty() ? group(ip, f.grouping, f.thou) : group_from_str(ip, f.group_str, f.thou);
-    if (f.digits) { s += f.dec; for (char c : fp) s += (char16_t)c; }
-    return s;
+    if (ip.empty() && (f.leading || !f.digits)) {
+        if (!tt::try_str_reserve(ip, 1)) return false;
+        ip = "0";
+    }
+    if (!(f.group_str.empty() ? group(ip, f.grouping, f.thou, out) : group_from_str(ip, f.group_str, f.thou, out)))
+        return false;
+    if (f.digits) {
+        size_t total = 0;
+        if (!tt::checked_add(out.size(), f.dec.size(), &total) ||
+            !tt::checked_add(total, fp.size(), &total) ||
+            total >= (size_t)INT_MAX ||
+            !tt::try_str_reserve(out, total))
+            return false;
+        out += f.dec;
+        for (char c : fp) out += (char16_t)c;
+    }
+    return true;
+}
+bool concat_u16(std::u16string &dst, std::initializer_list<std::u16string_view> parts)
+{
+    size_t total = 0;
+    for (auto p : parts) {
+        if (!tt::checked_add(total, p.size(), &total) || total >= (size_t)INT_MAX) return false;
+    }
+    dst.clear();
+    if (!tt::try_str_reserve(dst, total)) return false;
+    for (auto p : parts) dst.append(p.data(), p.size());
+    return true;
 }
 bool is_zero(const std::u16string &s) { for (char16_t c : s) if (c >= u'1' && c <= u'9') return false; return true; }
 
@@ -305,15 +362,22 @@ int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, con
         f = { fs.NumDigits, fs.LeadingZero, fs.Grouping, std::move(wdec), std::move(wthou), fs.NegativeOrder, 0, u"", u"" };
     }
     bool neg; std::string ip, fp;
-    if (!parse_number((const WCHAR *)wval.c_str(), &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    std::u16string b = body(f, ip, fp), s;
-    if (!neg || is_zero(b)) s = b;
-    else switch (f.neg) {
-        case 0: s = u"(" + b + u")"; break;
-        case 1: s = u"-" + b; break;
-        case 2: s = u"- " + b; break;
-        case 3: s = b + u"-"; break;
-        default: s = b + u" -"; break;
+    if (!parse_number(wval, &neg, &ip, &fp, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+    }
+    std::u16string b, s;
+    if (!body(f, std::move(ip), std::move(fp), b)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!neg || is_zero(b)) s = std::move(b);
+    else {
+        bool ok = false;
+        switch (f.neg) {
+        case 0: ok = concat_u16(s, { u"(", b, u")" }); break;
+        case 1: ok = concat_u16(s, { u"-", b }); break;
+        case 2: ok = concat_u16(s, { u"- ", b }); break;
+        case 3: ok = concat_u16(s, { b, u"-" }); break;
+        default: ok = concat_u16(s, { b, u" -" }); break;
+        }
+        if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     }
     return give(s, out, n);
 }
@@ -358,20 +422,39 @@ int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, c
               fs.NegativeOrder, fs.PositiveOrder, std::move(wsym), u"" };
     }
     bool neg; std::string ip, fp;
-    if (!parse_number((const WCHAR *)wval.c_str(), &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    std::u16string b = body(f, ip, fp), sym = f.sym, s;
-    if (!neg || is_zero(b)) {
-        switch (f.pos) { case 0: s = sym + b; break; case 1: s = b + sym; break; case 2: s = sym + u" " + b; break; default: s = b + u" " + sym; break; }
-    } else switch (f.neg) {
-        case 0: s = u"(" + sym + b + u")"; break;      case 1: s = u"-" + sym + b; break;
-        case 2: s = sym + u"-" + b; break;             case 3: s = sym + b + u"-"; break;
-        case 4: s = u"(" + b + sym + u")"; break;      case 5: s = u"-" + b + sym; break;
-        case 6: s = b + u"-" + sym; break;             case 7: s = b + sym + u"-"; break;
-        case 8: s = u"-" + b + u" " + sym; break;      case 9: s = u"-" + sym + u" " + b; break;
-        case 10: s = b + u" " + sym + u"-"; break;     case 11: s = sym + u" " + b + u"-"; break;
-        case 12: s = sym + u" -" + b; break;           case 13: s = b + u"- " + sym; break;
-        case 14: s = u"(" + sym + u" " + b + u")"; break; default: s = u"(" + b + u" " + sym + u")"; break;
+    if (!parse_number(wval, &neg, &ip, &fp, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
     }
+    std::u16string b, s;
+    if (!body(f, std::move(ip), std::move(fp), b)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    const std::u16string &sym = f.sym;
+    bool ok = false;
+    if (!neg || is_zero(b)) {
+        switch (f.pos) {
+        case 0: ok = concat_u16(s, { sym, b }); break;
+        case 1: ok = concat_u16(s, { b, sym }); break;
+        case 2: ok = concat_u16(s, { sym, u" ", b }); break;
+        default: ok = concat_u16(s, { b, u" ", sym }); break;
+        }
+    } else switch (f.neg) {
+        case 0: ok = concat_u16(s, { u"(", sym, b, u")" }); break;
+        case 1: ok = concat_u16(s, { u"-", sym, b }); break;
+        case 2: ok = concat_u16(s, { sym, u"-", b }); break;
+        case 3: ok = concat_u16(s, { sym, b, u"-" }); break;
+        case 4: ok = concat_u16(s, { u"(", b, sym, u")" }); break;
+        case 5: ok = concat_u16(s, { u"-", b, sym }); break;
+        case 6: ok = concat_u16(s, { b, u"-", sym }); break;
+        case 7: ok = concat_u16(s, { b, sym, u"-" }); break;
+        case 8: ok = concat_u16(s, { u"-", b, u" ", sym }); break;
+        case 9: ok = concat_u16(s, { u"-", sym, u" ", b }); break;
+        case 10: ok = concat_u16(s, { b, u" ", sym, u"-" }); break;
+        case 11: ok = concat_u16(s, { sym, u" ", b, u"-" }); break;
+        case 12: ok = concat_u16(s, { sym, u" -", b }); break;
+        case 13: ok = concat_u16(s, { b, u"- ", sym }); break;
+        case 14: ok = concat_u16(s, { u"(", sym, u" ", b, u")" }); break;
+        default: ok = concat_u16(s, { u"(", b, u" ", sym, u")" }); break;
+    }
+    if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return give(s, out, n);
 }
 

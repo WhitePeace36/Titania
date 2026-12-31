@@ -21852,7 +21852,10 @@ public:
         if (!tt::try_vec_grow(snap, items_.size())) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
         snap = items_;
         pthread_mutex_unlock(&lock_);
-        auto *pl = new (std::nothrow) WmpPlaylistImpl(want);
+        std::u16string pl_name;
+        if (!tt::try_str_reserve(pl_name, want.size())) return E_OUTOFMEMORY;
+        pl_name = want;
+        auto *pl = new (std::nothrow) WmpPlaylistImpl(std::move(pl_name));
         if (!pl) return E_OUTOFMEMORY;
         for (const auto &m : snap) {
             BSTR bn = nullptr;
@@ -21902,7 +21905,10 @@ public:
         if (!tt::try_vec_grow(snap, items_.size())) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
         snap = items_;
         pthread_mutex_unlock(&lock_);
-        auto *pl = new (std::nothrow) WmpPlaylistImpl(v);
+        std::u16string pl_name;
+        if (!tt::try_str_reserve(pl_name, v.size())) return E_OUTOFMEMORY;
+        pl_name = v;
+        auto *pl = new (std::nothrow) WmpPlaylistImpl(std::move(pl_name));
         if (!pl) return E_OUTOFMEMORY;
         BSTR attr_b = attr ? tt_alloc_bstr((const WCHAR *)k.c_str(), k.size()) : nullptr;
         if (attr && !attr_b) { pl->Release(); return E_OUTOFMEMORY; }
