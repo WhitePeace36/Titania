@@ -3301,7 +3301,7 @@ static LDAPControlW_ *make_control_w(const std::string &oid, const std::vector<u
 
 /* ---- Core UTF-8 LDAP operation implementations ---- */
 
-static ULONG do_bind(LDAP_ *ld, const std::string &dn, const std::string &cred, ULONG method,
+[[gnu::noinline]] static ULONG do_bind(LDAP_ *ld, const std::string &dn, const std::string &cred, ULONG method,
                      const std::string &sasl_mech, const BERVAL_ *sasl_cred,
                      const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid, BERVAL_ **out_srv_cred)
 {
@@ -3611,7 +3611,7 @@ static ULONG do_compare(LDAP_ *ld, const std::string &dn, const std::string &att
     return session_transact(s.get(), msgid, wire, Op::Other, REPLY_WAIT_MS, nullptr);
 }
 
-static ULONG do_extended_op(LDAP_ *ld, const std::string &oid, const BERVAL_ *data,
+[[gnu::noinline]] static ULONG do_extended_op(LDAP_ *ld, const std::string &oid, const BERVAL_ *data,
                             const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid,
                             std::string *out_resp_oid, BERVAL_ **out_resp_val, LDAPMessage_ **out_msg = nullptr, Op op = Op::Other)
 {
@@ -5629,7 +5629,7 @@ struct SessionExclusive {
     }
 };
 
-static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, const std::vector<ParsedControl> &ctrls)
+[[gnu::noinline]] static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, const std::vector<ParsedControl> &ctrls)
 {
     ldap_drain_retired_sessions();
     if (srv_ret) {
