@@ -5345,7 +5345,7 @@ struct NodeList final : IXMLDOMSelection {
             if (!tt::try_str_reserve(c->sel_expr, sel_expr.size()) ||
                 !tt::try_str_reserve(c->sel_lang_ovr, sel_lang_ovr.size()) ||
                 !tt::try_str_reserve(c->sel_ns_ovr, sel_ns_ovr.size()) ||
-                !tt::try_vec_grow(c->item_unks, item_unks.size()) ||
+                !tt::try_deque_push_n_ok(c->item_unks, item_unks.size()) ||
                 !tt::try_vec_grow(c->raw_items, raw_items.size())) {
                 oom = true;
             } else {
