@@ -1161,15 +1161,21 @@ static WINAPI int tt_SetGraphicsMode(HDC h, int m)
 }
 static WINAPI int tt_GetRelAbs(HDC h, DWORD f) { (void)f; dc_shared_reader r(h); return r.dc ? r.dc->s.relabs : 0; }
 static WINAPI int tt_SetRelAbs(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; int o = dc->s.relabs; dc->s.relabs = m; return o; }
-static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
+static WINAPI TT_NOSP BOOL tt_SetMiterLimit(HDC h, float l, float *old)
 {
+    uint32_t lb;
+    memcpy(&lb, &l, sizeof lb);
     if (old && !tt_mem_writable(old, sizeof *old)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!(l >= 1.0f) || !std::isfinite(l)) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (lb < 0x3F800000u || lb >= 0x7F800000u) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (old) tt_poke_struct(old, dc->s.miter);
-    dc->s.miter = l;
-    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_miter_cold(dc, l);
+    memcpy(&dc->s.miter, &lb, sizeof lb);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) {
+        float lv;
+        memcpy(&lv, &lb, sizeof lv);
+        dc_mf_miter_cold(dc, lv);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l)
@@ -1896,9 +1902,27 @@ static WINAPI TT_NOSP bool valid_xform(const gdi_xform &m)
 {
     if (!std::isfinite(m.m11) || !std::isfinite(m.m12) || !std::isfinite(m.m21) ||
         !std::isfinite(m.m22) || !std::isfinite(m.dx) || !std::isfinite(m.dy)) return false;
-    /* Win11 rounds the two products to float precision but not range: 0.9999999 * 1.0000001 against 1 * 1
-     * is singular, a 1.2e-38 diagonal is not */
-    auto prod = [](double a, double b) { int e; double f = std::frexp(a * b, &e); return std::ldexp((double)(float)f, e); };
+    /* Win11 rounds the two products to float precision (24-bit significand) without float range clamping:
+     * 0.9999999 * 1.0000001 against 1 * 1 is singular, a 1.2e-38 diagonal is not; bit-rounding avoids libm spills */
+    auto prod = [](double a, double b) -> double {
+        double p = a * b;
+        uint64_t u;
+        memcpy(&u, &p, sizeof u);
+        uint64_t exp = (u >> 52) & 0x7FFu;
+        if (__builtin_expect(exp == 0 || exp == 0x7FFu, 0)) {
+            if (exp == 0 && (u & ((1ull << 52) - 1u))) {
+                p *= 0x1p54;
+                memcpy(&u, &p, sizeof u);
+                u = (u + ((1ull << 28) - 1u) + ((u >> 29) & 1u)) & ~((1ull << 29) - 1u);
+                memcpy(&p, &u, sizeof p);
+                return p * 0x1p-54;
+            }
+            return p;
+        }
+        u = (u + ((1ull << 28) - 1u) + ((u >> 29) & 1u)) & ~((1ull << 29) - 1u);
+        memcpy(&p, &u, sizeof p);
+        return p;
+    };
     double det = prod(m.m11, m.m22) - prod(m.m12, m.m21);
     return std::isfinite(det) && det != 0;
 }
@@ -1906,9 +1930,9 @@ static WINAPI TT_NOSP BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
 {
     float f[6];   /* the program's XFORM, read once */
     if (!x || !tt_peek_copy(f, x, sizeof f)) return FALSE;
-    gdi_xform t = { f[0], f[1], f[2], f[3], f[4], f[5] };
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->s.graphics != 2) return FALSE;
+    gdi_xform t = { f[0], f[1], f[2], f[3], f[4], f[5] };
     if (!valid_xform(t)) return FALSE;
     dc->s.world = t;
     dc_fast_publish(dc);

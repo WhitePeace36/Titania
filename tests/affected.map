@@ -27806,3 +27806,10 @@ src/winmm_wave.cpp                     ^test_ph1_p3_aud_ms_1440\b
 src/kernel32_p3_ext.cpp                ^test_ph1_p3_aud_ms_1440\b
 src/opengl.cpp                         ^test_ph1_p3_aud_ms_1440\b
 tests/test_ph1_p3_aud_ms_1440.c        ^test_ph1_p3_aud_ms_1440\b
+src/dshow_base.cpp                     ^test_ph1_p3_dshow_msi_1440\b
+src/dshow_source.cpp                   ^test_ph1_p3_dshow_msi_1440\b
+src/dshow_classes.cpp                  ^test_ph1_p3_dshow_msi_1440\b
+src/msi_package.cpp                    ^test_ph1_p3_dshow_msi_1440\b
+src/util/win_dir_rm.h                  ^test_ph1_p3_dshow_msi_1440\b
+src/gdi_dc.cpp                         ^test_ph1_p3_dshow_msi_1440\b
+tests/test_ph1_p3_dshow_msi_1440.c     ^test_ph1_p3_dshow_msi_1440\b

@@ -12619,9 +12619,8 @@ public:
             return S_OK;
         }
         if (g == IID_IMediaSeeking) {
-            pthread_mutex_lock(&lock_);
-            bool en = seeking_enabled_;
-            pthread_mutex_unlock(&lock_);
+            bool en = false;
+            { tt::ScopedLock l(lock_); en = seeking_enabled_; }
             if (en) {
                 AddRef();
                 *out = static_cast<IMediaSeeking_ *>(&seeking_);
@@ -12676,18 +12675,16 @@ public:
         std::vector<DsRefPtr<Waiter>> snap;
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
-            pthread_mutex_lock(&lock_);
-            if (state_ != State_Stopped) {
-                if (!tt::try_vec_grow(ssnap, streams_.size())) {
-                    pthread_mutex_unlock(&lock_);
-                    return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ != State_Stopped) {
+                    if (!tt::try_vec_grow(ssnap, streams_.size())) return E_OUTOFMEMORY;
+                    ssnap = streams_;
+                    eos_count_ = 0;
+                    state_ = State_Stopped;
                 }
-                ssnap = streams_;
-                eos_count_ = 0;
-                state_ = State_Stopped;
+                snap = take_waiters_locked();
             }
-            snap = take_waiters_locked();
-            pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(ssnap), sbox)) {
                 cancel_waiters_unlocked(std::move(snap));
                 return E_OUTOFMEMORY;
@@ -12715,16 +12712,14 @@ public:
         tt::BoxVec<IAMMediaStream_ *> sbox;
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
-            pthread_mutex_lock(&lock_);
-            if (state_ != State_Paused) {
-                if (!tt::try_vec_grow(ssnap, streams_.size())) {
-                    pthread_mutex_unlock(&lock_);
-                    return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ != State_Paused) {
+                    if (!tt::try_vec_grow(ssnap, streams_.size())) return E_OUTOFMEMORY;
+                    ssnap = streams_;
+                    state_ = State_Paused;
                 }
-                ssnap = streams_;
-                state_ = State_Paused;
             }
-            pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(ssnap), sbox)) return E_OUTOFMEMORY;
         }
         for (IAMMediaStream_ *s : *sbox.v) {
@@ -12741,19 +12736,17 @@ public:
         bool complete = false;
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
-            pthread_mutex_lock(&lock_);
-            bool was_running = state_ == State_Running;
-            start_ = start;
-            if (!was_running) {
-                if (!tt::try_vec_grow(ssnap, streams_.size())) {
-                    pthread_mutex_unlock(&lock_);
-                    return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(lock_);
+                bool was_running = state_ == State_Running;
+                start_ = start;
+                if (!was_running) {
+                    if (!tt::try_vec_grow(ssnap, streams_.size())) return E_OUTOFMEMORY;
+                    ssnap = streams_;
+                    state_ = State_Running;
                 }
-                ssnap = streams_;
-                state_ = State_Running;
+                complete = eos_notify_enabled_ && !was_running && !streams_.empty() && eos_count_ == (int)streams_.size();
             }
-            complete = eos_notify_enabled_ && !was_running && !streams_.empty() && eos_count_ == (int)streams_.size();
-            pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(ssnap), sbox)) return E_OUTOFMEMORY;
         }
         for (IAMMediaStream_ *s : *sbox.v) {
@@ -12771,19 +12764,18 @@ public:
         if (c && !tt_probe_com_iface(c, 3, true)) return E_POINTER;
         std::shared_ptr<IReferenceClock_> next = make_com_shared(c);
         std::shared_ptr<IReferenceClock_> old;
-        pthread_mutex_lock(&lock_);
-        old.swap(clock_);
-        clock_.swap(next);
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            old.swap(clock_);
+            clock_.swap(next);
+        }
         return S_OK;
     }
     HRESULT WINAPI GetSyncSource(IReferenceClock_ **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
         std::shared_ptr<IReferenceClock_> clk;
-        pthread_mutex_lock(&lock_);
-        clk = clock_;
-        pthread_mutex_unlock(&lock_);
+        { tt::ScopedLock l(lock_); clk = clock_; }
         *c = clk.get();
         if (clk) clk->AddRef();
         return S_OK;
@@ -12918,13 +12910,11 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         std::vector<std::shared_ptr<IAMMediaStream_>> snap;
-        pthread_mutex_lock(&lock_);
-        if (!tt::try_vec_grow(snap, streams_.size())) {
-            pthread_mutex_unlock(&lock_);
-            return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
+            snap = streams_;
         }
-        snap = streams_;
-        pthread_mutex_unlock(&lock_);
         std::vector<std::shared_ptr<IPin_>> pins;
         for (auto &s : snap) {
             IPin_ *p = nullptr;
@@ -12943,13 +12933,11 @@ public:
         tt::BoxVec<IAMMediaStream_ *> sbox;
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
-            pthread_mutex_lock(&lock_);
-            if (!tt::try_vec_grow(snap, streams_.size())) {
-                pthread_mutex_unlock(&lock_);
-                return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(lock_);
+                if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
+                for (const auto &st : streams_) snap.push_back(st);
             }
-            for (const auto &st : streams_) snap.push_back(st);
-            pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(snap), sbox)) return E_OUTOFMEMORY;
         }
         auto rel_pin = [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); };
@@ -13020,15 +13008,17 @@ public:
             else if (sink && !tt_probe_com_iface(sink, 4, true)) { tt::com_release_safe(sink); sink = nullptr; }
         }
         bool had_prev = false, had_prev_sink = false;
-        pthread_mutex_lock(&lock_);
-        had_prev = (graph_ != nullptr && graph_ != g);
-        graph_ = g;
-        pthread_mutex_lock(&sink_lock_);
-        had_prev_sink = (sink_ != nullptr && sink_ != sink);
-        sink_ = sink;
-        pthread_mutex_unlock(&sink_lock_);
-        name_[0] = 0;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            had_prev = (graph_ != nullptr && graph_ != g);
+            graph_ = g;
+            {
+                tt::ScopedLock sl(sink_lock_);
+                had_prev_sink = (sink_ != nullptr && sink_ != sink);
+                sink_ = sink;
+            }
+            name_[0] = 0;
+        }
         if (had_prev) ds::weak_drain(&graph_);
         if (had_prev_sink) ds::weak_drain(&sink_);
         if (sink) { tt::AppCall app; sink->Release(); }   /* weak, like graph_ */
@@ -13047,13 +13037,11 @@ public:
         if (!sp) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         IAMMediaStream_ *raw = nullptr;
-        pthread_mutex_lock(&lock_);
-        if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) {
-            pthread_mutex_unlock(&lock_);
-            return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
+            streams_.push_back(sp);
         }
-        streams_.push_back(sp);
-        pthread_mutex_unlock(&lock_);
         if (!hold_shared(refs, std::move(sp), &raw)) return E_OUTOFMEMORY;
         { tt::AppCall app; raw->JoinFilter(this); }
         return S_OK;
@@ -13069,13 +13057,11 @@ public:
         tt::BoxVec<IAMMediaStream_ *> sbox;
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
-            pthread_mutex_lock(&lock_);
-            if (!tt::try_vec_grow(snap, streams_.size())) {
-                pthread_mutex_unlock(&lock_);
-                return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(lock_);
+                if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
+                snap = streams_;
             }
-            snap = streams_;
-            pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(snap), sbox)) return E_OUTOFMEMORY;
         }
         for (IAMMediaStream_ *s : *sbox.v) {
@@ -13108,13 +13094,11 @@ public:
         IAMMediaStream_ *s_raw = nullptr;
         {
             std::shared_ptr<IAMMediaStream_> s;
-            pthread_mutex_lock(&lock_);
-            if ((size_t)Index >= streams_.size()) {
-                pthread_mutex_unlock(&lock_);
-                return S_FALSE;
+            {
+                tt::ScopedLock l(lock_);
+                if ((size_t)Index >= streams_.size()) return S_FALSE;
+                s = streams_[(size_t)Index];
             }
-            s = streams_[(size_t)Index];
-            pthread_mutex_unlock(&lock_);
             if (!ppMediaStream) return E_POINTER;
             if (!hold_shared(refs, std::move(s), &s_raw) || !s_raw) return E_OUTOFMEMORY;
         }
@@ -13136,17 +13120,12 @@ public:
         tt::BoxVec<IAMMediaStream_ *> sbox;
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
-            pthread_mutex_lock(&lock_);
-            if (seeking_enabled_) {
-                pthread_mutex_unlock(&lock_);
-                return (HRESULT)0x800704DFu; /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */
+            {
+                tt::ScopedLock l(lock_);
+                if (seeking_enabled_) return (HRESULT)0x800704DFu; /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */
+                if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
+                snap = streams_;
             }
-            if (!tt::try_vec_grow(snap, streams_.size())) {
-                pthread_mutex_unlock(&lock_);
-                return E_OUTOFMEMORY;
-            }
-            snap = streams_;
-            pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(snap), sbox)) return E_OUTOFMEMORY;
         }
         IAMMediaStream_ *found = nullptr;
@@ -13184,23 +13163,24 @@ public:
             }
         }
         if (!found) return E_NOINTERFACE;
-        pthread_mutex_lock(&lock_);
-        if (seeking_enabled_) {
-            pthread_mutex_unlock(&lock_);
-            return (HRESULT)0x800704DFu;
+        {
+            tt::ScopedLock l(lock_);
+            if (seeking_enabled_) return (HRESULT)0x800704DFu;
+            seeking_stream_ = found;
+            seeking_enabled_ = true;
+            eos_notify_enabled_ = true;
         }
-        seeking_stream_ = found;
-        seeking_enabled_ = true;
-        eos_notify_enabled_ = true;
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI ReferenceTimeToStreamTime(REFERENCE_TIME *pTime) override
     {
-        pthread_mutex_lock(&lock_);
-        bool has_clk = (bool)clock_;
-        REFERENCE_TIME st = start_;
-        pthread_mutex_unlock(&lock_);
+        bool has_clk = false;
+        REFERENCE_TIME st = 0;
+        {
+            tt::ScopedLock l(lock_);
+            has_clk = (bool)clock_;
+            st = start_;
+        }
         if (!has_clk) return S_FALSE;
         if (!pTime || !tt_mem_writable(pTime, sizeof(*pTime))) return E_POINTER;
         *pTime -= st;
@@ -13211,11 +13191,13 @@ public:
         if (!pCurrentStreamTime || !tt_mem_writable(pCurrentStreamTime, sizeof(*pCurrentStreamTime))) return E_POINTER;
         std::shared_ptr<IReferenceClock_> c;
         REFERENCE_TIME st = 0;
-        pthread_mutex_lock(&lock_);
-        c = clock_;
-        st = start_;
-        bool running = state_ == State_Running;
-        pthread_mutex_unlock(&lock_);
+        bool running = false;
+        {
+            tt::ScopedLock l(lock_);
+            c = clock_;
+            st = start_;
+            running = state_ == State_Running;
+        }
         if (!c || !running) return ds_poke(pCurrentStreamTime, (REFERENCE_TIME)0) ? S_FALSE : E_POINTER;
         tt::CallRefs refs;
         IReferenceClock_ *clk = nullptr;
@@ -13239,11 +13221,12 @@ public:
         std::shared_ptr<IReferenceClock_> c;
         REFERENCE_TIME offset = 0;
         uint64_t gen = 0;
-        pthread_mutex_lock(&lock_);
-        c = clock_;
-        offset = start_;
-        gen = cancel_gen_;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            c = clock_;
+            offset = start_;
+            gen = cancel_gen_;
+        }
         if (!c || !ds::w32.CreateEventW || !ds::w32.WaitForSingleObject) return E_FAIL;
         HANDLE ev = ds::w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ev) return E_OUTOFMEMORY;
@@ -13287,45 +13270,51 @@ public:
         tt::UnwindUndo u_unlink(nullptr, wait_unlink_unwound, true);
         tt::UnwindUndo u_unadvise(nullptr, wait_unadvise_unwound, false);
         bool raced = false, oom = false;
-        pthread_mutex_lock(&lock_);
-        if (cancel_gen_ != gen) raced = true;
-        else if (!tt::try_vec_grow(waiters_, waiters_.size() + 1u)) oom = true;
-        else {
-            __atomic_add_fetch(&wr->refs_, 1, __ATOMIC_RELAXED);
-            waiters_.push_back(DsRefPtr<Waiter>(wr));
-            u_unlink.held(wr);
-            u_unadvise.held(wr);
+        {
+            tt::ScopedLock l(lock_);
+            if (cancel_gen_ != gen) raced = true;
+            else if (!tt::try_vec_grow(waiters_, waiters_.size() + 1u)) oom = true;
+            else {
+                __atomic_add_fetch(&wr->refs_, 1, __ATOMIC_RELAXED);
+                waiters_.push_back(DsRefPtr<Waiter>(wr));
+                u_unlink.held(wr);
+                u_unadvise.held(wr);
+            }
         }
-        pthread_mutex_unlock(&lock_);
         if (raced || oom) {
             { tt::AppCall ac; clk->Unadvise(cookie); }
             return oom ? E_OUTOFMEMORY : S_FALSE;
         }
         ds::w32.WaitForSingleObject(ev, 0xFFFFFFFFu);
         u_unadvise.end();
-        pthread_mutex_lock(&lock_);
-        waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(), [wr](const DsRefPtr<Waiter> &x) { return x.get() == wr; }), waiters_.end());
-        u_unlink.end();
-        bool cancelled = wr->cancelled;
-        pthread_mutex_unlock(&lock_);
+        bool cancelled = false;
+        {
+            tt::ScopedLock l(lock_);
+            waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(), [wr](const DsRefPtr<Waiter> &x) { return x.get() == wr; }), waiters_.end());
+            u_unlink.end();
+            cancelled = wr->cancelled;
+        }
         return cancelled ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Flush(BOOL cancel_eos) override
     {
         std::vector<DsRefPtr<Waiter>> snap;
-        pthread_mutex_lock(&lock_);
-        if (cancel_eos) --eos_count_;
-        snap = take_waiters_locked();
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            if (cancel_eos) --eos_count_;
+            snap = take_waiters_locked();
+        }
         cancel_waiters_unlocked(std::move(snap));
         return S_OK;
     }
     HRESULT WINAPI EndOfStream() override
     {
-        pthread_mutex_lock(&lock_);
-        ++eos_count_;
-        bool complete = eos_notify_enabled_ && state_ == State_Running && eos_count_ == (int)streams_.size();
-        pthread_mutex_unlock(&lock_);
+        bool complete = false;
+        {
+            tt::ScopedLock l(lock_);
+            ++eos_count_;
+            complete = eos_notify_enabled_ && state_ == State_Running && eos_count_ == (int)streams_.size();
+        }
         if (complete) send_complete();
         return S_OK;
     }
@@ -13343,11 +13332,12 @@ WINAPI IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
         IAMMediaStream_ *s_raw = nullptr;
         {
             std::shared_ptr<IAMMediaStream_> s;
-            pthread_mutex_lock(&owner_->lock_);
-            for (auto &cand : owner_->streams_) {
-                if (cand.get() == owner_->seeking_stream_) { s = cand; break; }
+            {
+                tt::ScopedLock l(owner_->lock_);
+                for (auto &cand : owner_->streams_) {
+                    if (cand.get() == owner_->seeking_stream_) { s = cand; break; }
+                }
             }
-            pthread_mutex_unlock(&owner_->lock_);
             if (!s || !hold_shared(refs, std::move(s), &s_raw) || !s_raw) return nullptr;
         }
         if (!tt_probe_com_iface(s_raw, 3, true)) return nullptr;

@@ -16,6 +16,9 @@
 #include <sys/stat.h>
 #include <vector>
 
+#define TT_DIR_RM_K32_(name, ...) \
+    ({ static void *tt_cb_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cb_slot_, "" "kernel32", "" name); })
+
 static inline std::u16string tt_win_join_u16(const std::u16string &dir, const std::u16string &child)
 {
     if (dir.empty()) return child;
@@ -43,7 +46,7 @@ static inline std::u16string tt_win_unique_sibling_path(const std::u16string &pa
                                                         const std::u16string &desired,
                                                         bool is_folder)
 {
-    auto get_attrs = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto get_attrs = TT_DIR_RM_K32_("GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
     std::u16string base = tt_win_join_u16(parent, desired);
     if (!get_attrs || get_attrs((const WCHAR *)base.c_str()) == 0xFFFFFFFFu) return base;
     std::u16string stem = desired, ext;
@@ -88,12 +91,12 @@ static inline bool tt_win_delete_dir_tree(const std::u16string &dir_path)
         WCHAR fileName[260];
         WCHAR altName[14];
     };
-    auto get_attrs  = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
-    auto find_first = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
-    auto find_next  = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "FindNextFileW");
-    auto find_close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
-    auto del_file   = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "DeleteFileW");
-    auto rm_dir     = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "RemoveDirectoryW");
+    auto get_attrs  = TT_DIR_RM_K32_("GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
+    auto find_first = TT_DIR_RM_K32_("FindFirstFileW", HANDLE (WINAPI *)(const WCHAR *, void *));
+    auto find_next  = TT_DIR_RM_K32_("FindNextFileW", BOOL (WINAPI *)(HANDLE, void *));
+    auto find_close = TT_DIR_RM_K32_("FindClose", BOOL (WINAPI *)(HANDLE));
+    auto del_file   = TT_DIR_RM_K32_("DeleteFileW", BOOL (WINAPI *)(const WCHAR *));
+    auto rm_dir     = TT_DIR_RM_K32_("RemoveDirectoryW", BOOL (WINAPI *)(const WCHAR *));
     if (!get_attrs || !rm_dir) return false;
 
     struct Frame { std::u16string path; bool is_root; bool expanded; bool has_id; std::pair<dev_t, ino_t> did; };
@@ -189,3 +192,4 @@ static inline bool tt_win_delete_dir_tree(const std::u16string &dir_path)
     }
     return root_ok;
 }
+#undef TT_DIR_RM_K32_

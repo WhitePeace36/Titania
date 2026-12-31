@@ -347,6 +347,29 @@ HANDLE thread_start(void (*fn)(void *), void *ctx)
     if (free_now) delete w;
     return h;
 }
+static void thread_wait_handle(HANDLE h)
+{
+    if (tt_nosuspend || !tt::can_get_sent_messages()) {
+        w32.WaitForSingleObject(h, 0xFFFFFFFFu /* INFINITE */);
+        return;
+    }
+    static void *mwmo_slot;
+    auto mwmo = (DWORD (WINAPI *)(DWORD, const HANDLE *, DWORD, DWORD, DWORD))
+        tt_cached_builtin(&mwmo_slot, "user32", "MsgWaitForMultipleObjectsEx");
+    if (!mwmo) {
+        w32.WaitForSingleObject(h, 0xFFFFFFFFu /* INFINITE */);
+        return;
+    }
+    while (!tt_process_only_exiter()) {
+        DWORD r = mwmo(1, &h, 0xFFFFFFFFu /* INFINITE */, 0x0040u /* QS_SENDMESSAGE */, 0x0004u /* MWMO_INPUTAVAILABLE */);
+        if (r == 1 /* WAIT_OBJECT_0 + 1 */ && !tt_nosuspend) {
+            tt::answer_sent_messages();   /* it delivers to the program */
+            continue;
+        }
+        if (r == 1) w32.WaitForSingleObject(h, 0xFFFFFFFFu /* INFINITE */);
+        break;
+    }
+}
 void thread_wait(HANDLE h)
 {
     if (!h || tt_process_only_exiter()) return;
@@ -358,14 +381,14 @@ void thread_wait(HANDLE h)
     tt_thread *target = tr ? tr->u.thread.t : nullptr;
     if (!target) {
         if (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId())
-            while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
-                tt::answer_sent_messages();   /* it delivers to the program */
+            thread_wait_handle(h);
         return;
     }
     const uint64_t self_fid = tt_fiber_id();
     bool saw_worker = false;
     while (!tt_process_only_exiter()) {
         bool wait_cv = false;
+        bool wait_handle = false;
         {
             tt::ScopedLock l(g_ds_workers_mu);
             DsWorker *w = nullptr;
@@ -377,15 +400,21 @@ void thread_wait(HANDLE h)
             /* the worker fiber itself dropped the last reference (even if migrated): it ends after returning */
             if (w->fid != 0 && w->fid == self_fid) return;
             if (w->fid == 0 && __atomic_load_n(&target->finished, __ATOMIC_ACQUIRE)) break;
-            wait_cv = true;
-            cond_wait_ms(&g_ds_workers_cv, &g_ds_workers_mu, 10);
+            if (w->fid != 0 && target != tt_current()) {
+                wait_handle = true;
+            } else {
+                wait_cv = true;
+                cond_wait_ms(&g_ds_workers_cv, &g_ds_workers_mu, 10);
+            }
+        }
+        if (wait_handle) {
+            thread_wait_handle(h);
+            return;
         }
         if (wait_cv) tt::answer_sent_messages();   /* it delivers to the program */
     }
-    if (!saw_worker && target != tt_current()) {
-        while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
-            tt::answer_sent_messages();
-    }
+    if (!saw_worker && target != tt_current())
+        thread_wait_handle(h);
 }
 void thread_join(HANDLE h)
 {

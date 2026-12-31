@@ -95,6 +95,10 @@ static std::string norm_unix(const std::string &p)
 }
 static bool under_drive_c(const ustr &win, bool allow_leaf_symlink = false);
 template <class F> static F k32(const char *n) { return api<F>("kernel32", n); }
+#define MSI_API(dll, name, ...) \
+    ({ static void *tt_cb_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+#define MSI_K32(name, ...) MSI_API("kernel32", name, __VA_ARGS__)
+#define MSI_ADV(name, ...) MSI_API("advapi32", name, __VA_ARGS__)
 
 std::string unix_path(const ustr &win)
 {
@@ -180,8 +184,8 @@ static bool prepare_overwrite_msi(const ustr &dst)
     }
     if (S_ISREG(lst.st_mode)) {
         if (!(lst.st_mode & 0200)) (void)chmod(up.c_str(), (lst.st_mode & 07777) | 0200);
-        auto gfa = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
-        auto sfa = k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW");
+        auto gfa = MSI_K32("GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
+        auto sfa = MSI_K32("SetFileAttributesW", BOOL (WINAPI *)(const WCHAR *, DWORD));
         DWORD attrs = gfa(wc(dst));
         if (attrs != 0xFFFFFFFFu && (attrs & 0x1u /* FILE_ATTRIBUTE_READONLY */)) {
             DWORD next = attrs & ~0x1u;
@@ -299,7 +303,7 @@ static bool make_dirs(const ustr &win)
 }
 static ustr full_path(const ustr &p)
 {
-    auto gfp = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
+    auto gfp = MSI_K32("GetFullPathNameW", DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
     DWORD need = gfp(wc(p), 0, nullptr, nullptr);
     if (!need) return p;
     auto b = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
@@ -338,10 +342,10 @@ static ustr folder(int csidl)
     for (const auto &k : kmap) {
         if (k.csidl != base) continue;
         WCHAR *p = nullptr;
-        auto gkf = api<LONG (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
+        auto gkf = MSI_API("shell32", "SHGetKnownFolderPath", LONG (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **));
         if (gkf && gkf(&k.id, 0xC000u /* KF_FLAG_CREATE | KF_FLAG_DONT_VERIFY */, nullptr, &p) == 0 && p) {
             ustr r = with_bs(wz(p));
-            api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p);
+            MSI_API("ole32", "CoTaskMemFree", void (WINAPI *)(void *))(p);
             return r;
         }
         break;
@@ -350,7 +354,7 @@ static ustr folder(int csidl)
 }
 static ustr env(const ustr &n)
 {
-    auto gev = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("GetEnvironmentVariableW");
+    auto gev = MSI_K32("GetEnvironmentVariableW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
     DWORD need = gev(wc(n), nullptr, 0);
     if (!need) return ustr();
     auto b = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
@@ -557,7 +561,7 @@ static void log_stamp(char *out, size_t n)
 static void log_begin()
 {
     if (log_depth++) return;
-    auto gmf = k32<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>("GetModuleFileNameW");
+    auto gmf = MSI_K32("GetModuleFileNameW", DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD));
     std::vector<WCHAR> me;
     ustr me_str;
     for (size_t cap = 1024; cap <= (size_t)UINT32_MAX / 2u; cap *= 2) {
@@ -1154,7 +1158,7 @@ void Package::resolve_dirs_locked()
                     if (sl != ustr::npos) src_parent = fp.substr(0, sl + 1);
                 }
                 if (src_parent.empty()) {
-                    auto gcd = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW");
+                    auto gcd = MSI_K32("GetCurrentDirectoryW", DWORD (WINAPI *)(DWORD, WCHAR *));
                     DWORD need = gcd(0, nullptr);
                     if (need) {
                         auto cwd = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
@@ -1483,7 +1487,7 @@ UINT Package::costing()
         uint64_t avail = 0, total = 0, freeb = 0;
         ustr root = prop_locked(u"ROOTDRIVE");
         if (root.size() < 2 || root[1] != u':') root = u"C:\\";
-        if (k32<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("GetDiskFreeSpaceExW")(wc(root), &avail, &total, &freeb)) {
+        if (MSI_K32("GetDiskFreeSpaceExW", BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *))(wc(root), &avail, &total, &freeb)) {
             uint64_t avail_512 = avail / 512, req_512 = (req_bytes + 511) / 512;
             uint64_t rem_512 = avail_512 > req_512 ? avail_512 - req_512 : 0;
             props[u"PrimaryVolumeSpaceAvailable"] = u16(std::to_string((unsigned long long)avail_512).c_str());
@@ -1577,13 +1581,13 @@ static bool target_in_use(const ustr &path)
     std::string up = unix_path(path);
     struct stat lst{};
     if (up.empty() || lstat(up.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
-    HANDLE h = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
+    HANDLE h = MSI_K32("CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))(
         wc(path), 0x40000000u /* GENERIC_WRITE */ | 0x00010000u /* DELETE */, 0, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (h != (HANDLE)(intptr_t)-1) {
-        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+        MSI_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
         return false;
     }
-    DWORD e = k32<DWORD (WINAPI *)(void)>("GetLastError")();
+    DWORD e = MSI_K32("GetLastError", DWORD (WINAPI *)(void))();
     return e == 32 /* ERROR_SHARING_VIOLATION */ || e == 33 /* ERROR_LOCK_VIOLATION */;
 }
 
@@ -1662,14 +1666,14 @@ static int open_external_cab(Package *p, const ustr &srcdir, const InstallJob &j
     int fd = open_reg_ro_nb(u);
     if (fd >= 0 || job.label.empty()) return fd;
     ustr rel = srcdir.size() > 3 && srcdir[1] == u':' ? srcdir.substr(3) : ustr();
-    DWORD drives = k32<DWORD (WINAPI *)(void)>("GetLogicalDrives")();
+    DWORD drives = MSI_K32("GetLogicalDrives", DWORD (WINAPI *)(void))();
     for (int i = 0; i < 26 && fd < 0; i++) {
         if (!(drives & (1u << i))) continue;
         ustr root = ustr(1, (char16_t)(u'A' + i)) + u":\\";
-        UINT type = k32<UINT (WINAPI *)(const WCHAR *)>("GetDriveTypeW")(wc(root));
+        UINT type = MSI_K32("GetDriveTypeW", UINT (WINAPI *)(const WCHAR *))(wc(root));
         if (type != 2 /* DRIVE_REMOVABLE */ && type != 5 /* DRIVE_CDROM */) continue;
         WCHAR label[64] = { 0 };
-        if (!k32<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("GetVolumeInformationW")(wc(root), label, 64, nullptr, nullptr, nullptr, nullptr, 0)) continue;
+        if (!MSI_K32("GetVolumeInformationW", BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD))(wc(root), label, 64, nullptr, nullptr, nullptr, nullptr, 0)) continue;
         if (upper(wz(label)) != upper(job.label)) continue;
         for (const ustr &c : { root + rel + job.cabinet, root + job.cabinet }) {
             u = unix_path(c);
@@ -2289,7 +2293,7 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
             p->log("Assembly %s: %s is not a .NET assembly: not put into the assembly cache", u8(name).c_str(), u8(manifest).c_str());
             return (UINT)ERROR_SUCCESS;
         }
-        auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
+        auto move = MSI_K32("MoveFileExW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
         for (const ustr &dir : dirs) {
             if (!under_drive_c(dir)) {
                 p->log("Assembly %s: target path %s is outside C:\\", u8(name).c_str(), u8(dir).c_str());
@@ -2317,7 +2321,7 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
                  * when its file version is higher (a serviced assembly against an older package) */
                 if (file_exists(f.first) && file_exists(dir + f.second) && file_version(dir + f.second) > file_version(f.first)) {
                     p->log("Assembly %s: %s%s has a higher file version: kept", u8(name).c_str(), u8(dir).c_str(), u8(f.second).c_str());
-                    k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(f.first));
+                    MSI_K32("DeleteFileW", BOOL (WINAPI *)(const WCHAR *))(wc(f.first));
                     continue;
                 }
                 if (file_exists(f.first)) {
@@ -2499,7 +2503,7 @@ static UINT act_assemblies(Package *p, bool remove)
                 return (UINT)E_FUNCTION_FAILED;
             }
             auto copy = tt_copy_file_over;
-            auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
+            auto move = MSI_K32("MoveFileExW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
             if (!make_dirs(sxs + u"Manifests\\")) { p->log("Assembly %s: cannot create Manifests dir", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
             if (!file_exists(msrc)) return (UINT)ERROR_SUCCESS;   /* InstallFiles kept what is there (same version): published before */
             if (!prepare_overwrite_msi(manifest) || !copy(wc(msrc), wc(manifest), FALSE)) { p->log("Assembly %s: cannot write its manifest %s", u8(key).c_str(), u8(manifest).c_str()); return (UINT)E_FUNCTION_FAILED; }
@@ -2550,11 +2554,10 @@ static UINT act_create_folders(Package *p, bool remove)
  * (30 s at most, as Windows Installer). All of them go through Titania's SCM (src/services.cpp). */
 namespace {
 enum : DWORD { SVC_CONFIG_DESCRIPTION = 1, ERROR_SERVICE_EXISTS_ = 1073, ERROR_SERVICE_NOT_ACTIVE_ = 1062, ERROR_SERVICE_ALREADY_RUNNING_ = 1056 };
-template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
 struct ServiceStatus_ { DWORD type, state, accepted, exit, svc_exit, checkpoint, wait_hint; };
-HANDLE scm_open() { return adv<HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("OpenSCManagerW")(nullptr, nullptr, 0xF003F /* SC_MANAGER_ALL_ACCESS */); }
-void svc_close(HANDLE h) { if (h) adv<BOOL (WINAPI *)(HANDLE)>("CloseServiceHandle")(h); }
-DWORD last_error() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")(); }
+HANDLE scm_open() { return MSI_ADV("OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))(nullptr, nullptr, 0xF003F /* SC_MANAGER_ALL_ACCESS */); }
+void svc_close(HANDLE h) { if (h) MSI_ADV("CloseServiceHandle", BOOL (WINAPI *)(HANDLE))(h); }
+DWORD last_error() { return MSI_API("kernel32", "GetLastError", DWORD (WINAPI *)(void))(); }
 /* "[~]"-separated (or one) names -> REG_MULTI_SZ-style list */
 ustr multi_sz(const ustr &v)
 {
@@ -2589,10 +2592,10 @@ static bool svc_config(HANDLE svc, const ustr &name, SvcConfig &c)
     struct Q { DWORD type, start, errctl; WCHAR *cmd, *group; DWORD tag; WCHAR *deps, *user, *display; };
     typedef BOOL (WINAPI *q_t)(HANDLE, void *, DWORD, DWORD *);
     DWORD need = 0;
-    adv<q_t>("QueryServiceConfigW")(svc, nullptr, 0, &need);
+    MSI_ADV("QueryServiceConfigW", q_t)(svc, nullptr, 0, &need);
     auto err_of = [](BOOL ok) -> DWORD { return ok ? 0 : tt_get_last_error(); };   /* (ERROR_INSUFFICIENT_BUFFER: longer by now) */
     std::vector<uint64_t> b;
-    if (!need || tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { b.assign(n / 8 + 1, 0); return err_of(adv<q_t>("QueryServiceConfigW")(svc, b.data(), (DWORD)b.size() * 8, &n)); })) return false;
+    if (!need || tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { b.assign(n / 8 + 1, 0); return err_of(MSI_ADV("QueryServiceConfigW", q_t)(svc, b.data(), (DWORD)b.size() * 8, &n)); })) return false;
     const Q *q = (const Q *)b.data();
     c.type = q->type; c.start = q->start; c.errctl = q->errctl;
     c.cmd = wstr(q->cmd); c.group = wstr(q->group); c.user = wstr(q->user); c.display = wstr(q->display);
@@ -2602,7 +2605,7 @@ static bool svc_config(HANDLE svc, const ustr &name, SvcConfig &c)
     DWORD cb = 0;
     auto stored = [&](void *to, DWORD &n) {
         tt_reg_system installer_;
-        return (DWORD)api<LONG (WINAPI *)(HKEY_, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
+        return (DWORD)MSI_API("advapi32", "RegGetValueW", LONG (WINAPI *)(HKEY_, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))(
             reg_root(2), wc(key), wc(u"ImagePath"), 0x10000006 /* RRF_NOEXPAND, REG_SZ, REG_EXPAND_SZ */, nullptr, to, &n);
     };
     if (!stored(nullptr, cb) && !tt_sized_read(cb, ERROR_MORE_DATA, [&](DWORD &n) { raw.assign(n / 2 + 1, 0); return stored(raw.data(), n); })) c.cmd = wstr(raw.data());
@@ -2613,9 +2616,9 @@ static bool svc_config(HANDLE svc, const ustr &name, SvcConfig &c)
     auto q2 = [&](DWORD level) {
         typedef BOOL (WINAPI *q2_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
         DWORD n = 0;
-        adv<q2_t>("QueryServiceConfig2W")(svc, level, nullptr, 0, &n);
+        MSI_ADV("QueryServiceConfig2W", q2_t)(svc, level, nullptr, 0, &n);
         d.assign(1, 0);
-        return n && !tt_sized_read(n, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &len) { d.assign(len / 8 + 1, 0); return err_of(adv<q2_t>("QueryServiceConfig2W")(svc, level, d.data(), (DWORD)d.size() * 8, &len)); });
+        return n && !tt_sized_read(n, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &len) { d.assign(len / 8 + 1, 0); return err_of(MSI_ADV("QueryServiceConfig2W", q2_t)(svc, level, d.data(), (DWORD)d.size() * 8, &len)); });
     };
     if (q2(SVC_CONFIG_DESCRIPTION)) c.desc = wstr(*(WCHAR **)d.data());
     for (DWORD l : { 3u, 4u, 5u, 7u }) if ((c.have[l] = q2(l))) c.dw[l] = *(DWORD *)d.data();
@@ -2631,31 +2634,31 @@ static bool svc_config(HANDLE svc, const ustr &name, SvcConfig &c)
     }
     typedef BOOL (WINAPI *qs_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
     need = 0;
-    adv<qs_t>("QueryServiceObjectSecurity")(svc, 4 /* DACL_SECURITY_INFORMATION */, nullptr, 0, &need);
+    MSI_ADV("QueryServiceObjectSecurity", qs_t)(svc, 4 /* DACL_SECURITY_INFORMATION */, nullptr, 0, &need);
     c.sd.clear();
-    if (need && tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { c.sd.assign(n / 8 + 1, 0); return err_of(adv<qs_t>("QueryServiceObjectSecurity")(svc, 4, c.sd.data(), (DWORD)c.sd.size() * 8, &n)); })) c.sd.clear();
+    if (need && tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { c.sd.assign(n / 8 + 1, 0); return err_of(MSI_ADV("QueryServiceObjectSecurity", qs_t)(svc, 4, c.sd.data(), (DWORD)c.sd.size() * 8, &n)); })) c.sd.clear();
     return true;
 }
 /* the levels 2-7 and the DACL as saved (after the service is created or reconfigured) */
 static void svc_set_config2(HANDLE svc, const SvcConfig &c)
 {
     typedef BOOL (WINAPI *c2_t)(HANDLE, DWORD, void *);
-    for (DWORD l : { 3u, 4u, 5u, 7u }) if (c.have[l]) { DWORD v = c.dw[l]; adv<c2_t>("ChangeServiceConfig2W")(svc, l, &v); }
+    for (DWORD l : { 3u, 4u, 5u, 7u }) if (c.have[l]) { DWORD v = c.dw[l]; MSI_ADV("ChangeServiceConfig2W", c2_t)(svc, l, &v); }
     if (c.have[2]) {
         static const DWORD none[2] = {};
         struct FA { DWORD reset; const WCHAR *reboot, *command; DWORD n; const DWORD *actions; } f = {
             c.reset, wc(c.reboot), wc(c.command), (DWORD)(c.actions.size() / 2), c.actions.empty() ? none : c.actions.data() };   /* none: clears them */
-        adv<c2_t>("ChangeServiceConfig2W")(svc, 2, &f);
+        MSI_ADV("ChangeServiceConfig2W", c2_t)(svc, 2, &f);
     }
-    if (c.have[6]) { const WCHAR *r = wc(c.privs); adv<c2_t>("ChangeServiceConfig2W")(svc, 6, &r); }
-    if (!c.sd.empty()) adv<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("SetServiceObjectSecurity")(svc, 4, c.sd.data());
+    if (c.have[6]) { const WCHAR *r = wc(c.privs); MSI_ADV("ChangeServiceConfig2W", c2_t)(svc, 6, &r); }
+    if (!c.sd.empty()) MSI_ADV("SetServiceObjectSecurity", BOOL (WINAPI *)(HANDLE, DWORD, const void *))(svc, 4, c.sd.data());
 }
 static void svc_set_desc(HANDLE svc, const ustr &desc)
 {
     const WCHAR *dp = wc(desc);
-    adv<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("ChangeServiceConfig2W")(svc, SVC_CONFIG_DESCRIPTION, &dp);
+    MSI_ADV("ChangeServiceConfig2W", BOOL (WINAPI *)(HANDLE, DWORD, void *))(svc, SVC_CONFIG_DESCRIPTION, &dp);
 }
-static HANDLE svc_open(HANDLE scm, const ustr &name) { return adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF); }
+static HANDLE svc_open(HANDLE scm, const ustr &name) { return MSI_ADV("OpenServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD))(scm, wc(name), 0xF01FF); }
 /* undo: the service as it was configured (recreated when it is gone) */
 static void rb_service_config(const ustr &name, const SvcConfig &c)
 {
@@ -2667,10 +2670,10 @@ static void rb_service_config(const ustr &name, const SvcConfig &c)
         const WCHAR *g = wc(c.group), *u = c.user.empty() ? nullptr : wc(c.user), *dn = c.display.empty() ? nullptr : wc(c.display);
         HANDLE svc = svc_open(scm, name);
         BOOL ok;
-        if (svc) ok = adv<BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *,
-                                          const WCHAR *)>("ChangeServiceConfigW")(svc, c.type, c.start, c.errctl, wc(c.cmd), g, nullptr, wc(c.deps), u, nullptr, dn);
-        else ok = (svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *,
-                                               const WCHAR *, const WCHAR *, const WCHAR *)>("CreateServiceW")(scm, wc(name), dn, 0xF01FF, c.type, c.start,
+        if (svc) ok = MSI_ADV("ChangeServiceConfigW", BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *,
+                                          const WCHAR *))(svc, c.type, c.start, c.errctl, wc(c.cmd), g, nullptr, wc(c.deps), u, nullptr, dn);
+        else ok = (svc = MSI_ADV("CreateServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *,
+                                               const WCHAR *, const WCHAR *, const WCHAR *))(scm, wc(name), dn, 0xF01FF, c.type, c.start,
                                                                                                                 c.errctl, wc(c.cmd), g, nullptr, wc(c.deps), u, nullptr)) != nullptr;
         if (ok) { svc_set_desc(svc, c.desc); svc_set_config2(svc, c); }
         else rb_log("service %s could not be restored (error %u)", u8(name).c_str(), (unsigned)last_error());
@@ -2687,15 +2690,15 @@ static void rb_service_state(const ustr &name, bool start)
         HANDLE svc = scm ? svc_open(scm, name) : nullptr;
         if (svc) {
             ServiceStatus_ st = {};
-            BOOL ok = start ? adv<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("StartServiceW")(svc, 0, nullptr)
-                            : adv<BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *)>("ControlService")(svc, 1 /* SERVICE_CONTROL_STOP */, &st);
+            BOOL ok = start ? MSI_ADV("StartServiceW", BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **))(svc, 0, nullptr)
+                            : MSI_ADV("ControlService", BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *))(svc, 1 /* SERVICE_CONTROL_STOP */, &st);
             DWORD e = ok ? 0 : last_error();
             if (start && !e) {   /* running before the next undo step (the files it needs are back already) */
-                for (int i = 0; i < 100 && adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &st) && st.state == 2; i++)
-                    api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(100);
+                for (int i = 0; i < 100 && MSI_ADV("QueryServiceStatus", BOOL (WINAPI *)(HANDLE, ServiceStatus_ *))(svc, &st) && st.state == 2; i++)
+                    MSI_API("kernel32", "Sleep", void (WINAPI *)(DWORD))(100);
             } else if (!start && !e) {
-                for (int i = 0; i < 100 && adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &st) && st.state != 1; i++)
-                    api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(100);
+                for (int i = 0; i < 100 && MSI_ADV("QueryServiceStatus", BOOL (WINAPI *)(HANDLE, ServiceStatus_ *))(svc, &st) && st.state != 1; i++)
+                    MSI_API("kernel32", "Sleep", void (WINAPI *)(DWORD))(100);
             }
             if (e && e != ERROR_SERVICE_ALREADY_RUNNING_ && e != ERROR_SERVICE_NOT_ACTIVE_)
                 rb_log("service %s could not be %s (error %u)", u8(name).c_str(), start ? "started again" : "stopped", (unsigned)e);
@@ -2707,7 +2710,7 @@ static void rb_service_state(const ustr &name, bool start)
 static DWORD svc_state_of(HANDLE svc)
 {
     ServiceStatus_ st = {};
-    return adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &st) ? st.state : 0;
+    return MSI_ADV("QueryServiceStatus", BOOL (WINAPI *)(HANDLE, ServiceStatus_ *))(svc, &st) ? st.state : 0;
 }
 
 UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD type, DWORD start, DWORD errctl, const ustr &group, const ustr &deps,
@@ -2722,7 +2725,7 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
     typedef BOOL (WINAPI *change_t)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
     const WCHAR *g = group.empty() ? nullptr : wc(group), *d = deps.empty() ? nullptr : wc(deps), *u = user.empty() ? nullptr : wc(user),
                 *pw = password.empty() ? nullptr : wc(password), *dn = display.empty() ? nullptr : wc(display);
-    HANDLE svc = adv<create_t>("CreateServiceW")(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
+    HANDLE svc = MSI_ADV("CreateServiceW", create_t)(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
     DWORD err = svc ? 0 : last_error();
     if (svc) {   /* a failed install deletes it again */
         rb_note_svc_new(name);
@@ -2732,7 +2735,7 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
         svc = svc_open(scm, name);
         SvcConfig old;
         if (svc && svc_config(svc, name, old)) rb_service_config(name, old);
-        if (svc && !adv<change_t>("ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
+        if (svc && !MSI_ADV("ChangeServiceConfigW", change_t)(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
         else err = svc ? 0 : last_error();
     }
     if (svc && !err && !desc.empty()) svc_set_desc(svc, desc);
@@ -2747,7 +2750,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
 {
     HANDLE scm = scm_open();
     if (!scm) return ERROR_SUCCESS;
-    HANDLE svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
+    HANDLE svc = MSI_ADV("OpenServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD))(scm, wc(name), 0xF01FF);
     UINT r = ERROR_SUCCESS;
     if (!svc) {
         if (what == 1 && p) r = fail(p, u"Service " + name + u" could not be started: it is not installed.");
@@ -2758,8 +2761,8 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
     auto wait_for = [&](DWORD state) {
         for (int i = 0; wait && i < 300; i++) {
             ServiceStatus_ st = {};
-            if (!adv<query_t>("QueryServiceStatus")(svc, &st) || st.state == state || st.state == 1 /* stopped */) return st.state == state;
-            api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(100);
+            if (!MSI_ADV("QueryServiceStatus", query_t)(svc, &st) || st.state == state || st.state == 1 /* stopped */) return st.state == state;
+            MSI_API("kernel32", "Sleep", void (WINAPI *)(DWORD))(100);
         }
         return !wait;
     };
@@ -2773,7 +2776,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
             for (auto &a : parts) argv.push_back(wc(a));
         }
         ServiceStatus_ cur = {};
-        adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &cur);
+        MSI_ADV("QueryServiceStatus", BOOL (WINAPI *)(HANDLE, ServiceStatus_ *))(svc, &cur);
         if (cur.type && !(cur.type & 0x30)) {
             /* a kernel or file system driver: Titania's SCM runs none (StartService fails), and the package installs
              * as before these actions existed (review 133 F2: anti-cheat and device vendors' packages) */
@@ -2782,7 +2785,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
             svc_close(scm);
             return ERROR_SUCCESS;
         }
-        BOOL ok = adv<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("StartServiceW")(svc, (DWORD)argv.size(), argv.empty() ? nullptr : argv.data());
+        BOOL ok = MSI_ADV("StartServiceW", BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **))(svc, (DWORD)argv.size(), argv.empty() ? nullptr : argv.data());
         DWORD err = ok ? 0 : last_error();
         if (ok && cur.state == 1 /* stopped */) rb_service_state(name, false);
         if (err && err != ERROR_SERVICE_ALREADY_RUNNING_) r = fail(p, u"Service " + name + u" could not be started.");
@@ -2791,7 +2794,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
     } else if (what == 2) {
         ServiceStatus_ st = {};
         DWORD was = svc_state_of(svc);
-        if (adv<BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *)>("ControlService")(svc, 1 /* SERVICE_CONTROL_STOP */, &st)) {
+        if (MSI_ADV("ControlService", BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *))(svc, 1 /* SERVICE_CONTROL_STOP */, &st)) {
             if (was == 4 /* running */) rb_service_state(name, true);
             wait_for(1);
         }
@@ -2813,7 +2816,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
         }
         SvcConfig old;
         if (svc_config(svc, name, old)) rb_service_config(name, old);
-        adv<BOOL (WINAPI *)(HANDLE)>("DeleteService")(svc);
+        MSI_ADV("DeleteService", BOOL (WINAPI *)(HANDLE))(svc);
         if (p) p->log("DeleteServices: %s", u8(name).c_str());
         else rb_log("DeleteServices: %s", u8(name).c_str());
     }
@@ -2934,10 +2937,10 @@ static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const us
     HKEY_ h = nullptr;
     typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
     typedef LONG (WINAPI *close_t)(HKEY_);
-    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    LONG e = MSI_API("advapi32", "RegOpenKeyExW", open_t)(root, wc(key), 0, 0x20019 | view, &h);
     DWORD type = 0;
     std::vector<uint8_t> d;
-    if (!e) { e = tt_reg_nt_query_value(h, name.c_str(), &type, &d, nullptr); api<close_t>("advapi32", "RegCloseKey")(h); }
+    if (!e) { e = tt_reg_nt_query_value(h, name.c_str(), &type, &d, nullptr); MSI_API("advapi32", "RegCloseKey", close_t)(h); }
     if (err) *err = tt_reg_gone(e) ? 0 : e;
     if (e || type != 7 /* REG_MULTI_SZ */) return out;
     ustr w(d.size() / 2, 0);
@@ -3325,7 +3328,7 @@ static UINT act_ini(Package *p, bool remove)
     };
     auto read_ini_val = [](const ustr &file, const ustr &sec, const ustr &key, ustr &out, bool &oom) -> bool {
         out.clear(); oom = false;
-        auto gpps = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW");
+        auto gpps = MSI_API("kernel32", "GetPrivateProfileStringW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *));
         size_t cap = 4096;
         for (;;) {
             auto buf = tt::try_make_unique<WCHAR[]>(cap);
@@ -3341,7 +3344,7 @@ static UINT act_ini(Package *p, bool remove)
     auto apply_ini_del = [p, clean_empty_ini, read_ini_val](const ustr &file, const ustr &sec, const ustr &key, const ustr &val, int act) {
         rb_file(file, true);
         if (rb_refused()) return p->log("cannot save %s, it is left as it is", u8(file).c_str());
-        auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
+        auto wpps = MSI_API("kernel32", "WritePrivateProfileStringW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *));
         if (act == 4 /* msidbIniFileActionRemoveTag */) {
             ustr cur; bool oom = false;
             if (read_ini_val(file, sec, key, cur, oom)) {
@@ -3360,7 +3363,7 @@ static UINT act_ini(Package *p, bool remove)
         }
         /* if the section is now empty, remove the section header too; then remove the file if empty */
         WCHAR sbuf[256] = {};
-        DWORD sn = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileSectionW")(wc(sec), sbuf, 256, wc(file));
+        DWORD sn = MSI_API("kernel32", "GetPrivateProfileSectionW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD, const WCHAR *))(wc(sec), sbuf, 256, wc(file));
         if (sn == 0) wpps(wc(sec), nullptr, nullptr, wc(file));
         clean_empty_ini(file);
     };
@@ -3388,10 +3391,10 @@ static UINT act_ini(Package *p, bool remove)
                 schedule(p, [p, file, sec, key, val, act, read_ini_val]() {
                     rb_file(file, true);
                     if (rb_refused()) return fail(p, u"Could not save the file " + file);
-                    auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
+                    auto wpps = MSI_API("kernel32", "WritePrivateProfileStringW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *));
                     if (act == 1 /* create line if not present */) {
                         WCHAR buf[4] = {};
-                        if (api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(wc(sec), wc(key), (const WCHAR *)u"", buf, 4, wc(file)) > 0)
+                        if (MSI_API("kernel32", "GetPrivateProfileStringW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *))(wc(sec), wc(key), (const WCHAR *)u"", buf, 4, wc(file)) > 0)
                             return (UINT)ERROR_SUCCESS;
                     } else if (act == 3 /* add tag */) {
                         ustr cur; bool oom = false;
@@ -3464,13 +3467,13 @@ template <class F> F vfn(void *obj, int i) { return (F)((IUnknown_ *)obj)->vt[i]
 static bool save_shortcut(const ustr &lnk, const ustr &target, const ustr &args, const ustr &desc, const ustr &wkdir, const ustr &icon, int icon_index, int show, WORD hotkey)
 {
     typedef LONG (WINAPI *cci_t)(const GUID_ *, void *, DWORD, const GUID_ *, void **);
-    LONG co_hr = api<LONG (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 2);
+    LONG co_hr = MSI_API("ole32", "CoInitializeEx", LONG (WINAPI *)(void *, DWORD))(nullptr, 2);
     struct CoGuard {
         bool init;
-        ~CoGuard() { if (init) api<void (WINAPI *)(void)>("ole32", "CoUninitialize")(); }
+        ~CoGuard() { if (init) MSI_API("ole32", "CoUninitialize", void (WINAPI *)(void))(); }
     } co_guard{ co_hr >= 0 };
     void *sl = nullptr, *pf = nullptr;
-    if (api<cci_t>("ole32", "CoCreateInstance")(&CLSID_ShellLink_, nullptr, 1, &IID_IShellLinkW_, &sl) || !sl) return false;
+    if (MSI_API("ole32", "CoCreateInstance", cci_t)(&CLSID_ShellLink_, nullptr, 1, &IID_IShellLinkW_, &sl) || !sl) return false;
     /* IShellLinkW: 7 SetDescription 9 SetWorkingDirectory 11 SetArguments 13 SetHotkey 15 SetShowCmd 17 SetIconLocation 20 SetPath */
     vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 20)(sl, wc(target));
     if (!args.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 11)(sl, wc(args));
@@ -3528,7 +3531,7 @@ static UINT act_shortcuts(Package *p, bool remove)
         if (remove) {
             if (really_remove(p, c->second)) schedule(p, [p, lnk, dir]() {
                 rb_note_shortcut(lnk);
-                if (!rb_file(lnk)) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(lnk));
+                if (!rb_file(lnk)) MSI_K32("DeleteFileW", BOOL (WINAPI *)(const WCHAR *))(wc(lnk));
                 remove_empty_dirs(p, dir);
                 return (UINT)ERROR_SUCCESS;
             });
@@ -3568,12 +3571,12 @@ static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &f
 {
     found = false;
     void *h = nullptr;
-    if (api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return ustr();
+    if (MSI_API("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, void **))(root, wc(key), 0, 0x20019 | view, &h)) return ustr();
     DWORD type = 0, size = 0;
-    LONG e = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
+    LONG e = MSI_API("advapi32", "RegQueryValueExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *))(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
     std::vector<uint8_t> d;
-    if (!e) e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 4, 0); return api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
-    api<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey")(h);
+    if (!e) e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 4, 0); return MSI_API("advapi32", "RegQueryValueExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *))(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
+    MSI_API("advapi32", "RegCloseKey", LONG (WINAPI *)(void *))(h);
     if (e) return ustr();
     found = true;
     if (type == 1) {
@@ -3584,7 +3587,7 @@ static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &f
     if (type == 2) {
         ustr s((const char16_t *)d.data(), size / 2);
         while (!s.empty() && !s.back()) s.pop_back();
-        auto ees = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
+        auto ees = MSI_K32("ExpandEnvironmentStringsW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
         DWORD need = ees(wc(s), nullptr, 0);
         if (need) {
             if (auto exp = tt::try_make_unique<WCHAR[]>((size_t)need + 1)) {
@@ -3771,7 +3774,7 @@ static ustr app_search_one(Package *p, const ustr &sig, std::set<ustr> *vis = nu
         Record &r = *rows[0].get();
         auto b = tt::try_make_unique<WCHAR[]>(2048);
         if (!b) return ustr();
-        api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW")(
+        MSI_API("kernel32", "GetPrivateProfileStringW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *))(
             wc(r.str(2)), wc(r.str(3)), (const WCHAR *)u"", b.get(), 2048, wc(long_name(r.str(1))));
         ustr v = wz(b.get());
         if (v.empty()) return ustr();
@@ -3925,19 +3928,19 @@ static UINT run_exe(Package *p, const ustr &cmdline, const ustr &dir, bool async
     p->log("Custom action: running %s", u8(cmdline).c_str());
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     tt_spawn_no_job = true;   /* the Windows Installer service starts it (Win11 26100, q1440.start.MSI.*) */
-    const BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : wc(dir), &si, &pi);
+    const BOOL ok = MSI_K32("CreateProcessW", cp_t)(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : wc(dir), &si, &pi);
     tt_spawn_no_job = false;
     if (!ok) {
         p->log("Custom action: cannot start %s", u8(cmdline).c_str());
         return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     }
-    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
+    MSI_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(pi.t);
     DWORD code = 0;
     if (!async) {
-        k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.p, 0xFFFFFFFF);
-        k32<BOOL (WINAPI *)(HANDLE, DWORD *)>("GetExitCodeProcess")(pi.p, &code);
+        MSI_K32("WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(pi.p, 0xFFFFFFFF);
+        MSI_K32("GetExitCodeProcess", BOOL (WINAPI *)(HANDLE, DWORD *))(pi.p, &code);
     }
-    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
+    MSI_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(pi.p);
     p->log("Custom action: exit code %u", code);
     if (code && !ignore) return E_INSTALL_FAILURE;
     return ERROR_SUCCESS;
@@ -4031,13 +4034,13 @@ bool in_custom_action() { tt_undo_left(); return ca_depth.get() > 0 || remote_cl
         return E_INSTALL_FAILURE;
     }
     typedef void *(WINAPI *ll_t)(const WCHAR *);
-    void *h = k32<ll_t>("LoadLibraryW")(wc(dll_path));
+    void *h = MSI_K32("LoadLibraryW", ll_t)(wc(dll_path));
     if (!h) {
         p->log("Custom action: cannot load %s", u8(dll_path).c_str());
         return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     }
     std::string e = u8(entry);
-    void *fn = k32<void *(WINAPI *)(void *, const char *)>("GetProcAddress")(h, e.c_str());
+    void *fn = MSI_K32("GetProcAddress", void *(WINAPI *)(void *, const char *))(h, e.c_str());
     UINT r = E_INSTALL_FAILURE;
     if (fn && tt_code_callable(fn)) {
         DWORD hi = handle_new(p);
@@ -4062,7 +4065,7 @@ bool in_custom_action() { tt_undo_left(); return ca_depth.get() > 0 || remote_cl
         }
         handle_close(hi);
     } else p->log("Custom action: %s has no export %s", u8(dll_path).c_str(), e.c_str());
-    k32<BOOL (WINAPI *)(void *)>("FreeLibrary")(h);
+    MSI_K32("FreeLibrary", BOOL (WINAPI *)(void *))(h);
     if (ignore) return ERROR_SUCCESS;
     if (r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS || r == E_INSTALL_USEREXIT || r == E_INSTALL_SUSPEND || r == ERROR_SUCCESS) return r;
     return E_INSTALL_FAILURE;
@@ -4070,7 +4073,7 @@ bool in_custom_action() { tt_undo_left(); return ca_depth.get() > 0 || remote_cl
 
 static ustr msi_temp_dir()
 {
-    auto gtp = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW");
+    auto gtp = MSI_K32("GetTempPathW", DWORD (WINAPI *)(DWORD, WCHAR *));
     if (!gtp) return ustr();
     std::vector<WCHAR> tmp(1024, 0);
     DWORD n = gtp((DWORD)tmp.size(), tmp.data());
@@ -4255,7 +4258,7 @@ struct MsiScriptSession : IDispatch {
         }
         if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out.clear(); return true; }
         VARIANT tmp = {};
-        auto vc = api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
+        auto vc = MSI_API("oleaut32", "VariantChangeType", HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE));
         if (vc && vc(&tmp, &v, 0, VT_BSTR) >= 0) {
             out = tmp.bstrVal ? wz(tmp.bstrVal) : ustr();
             if (tmp.bstrVal) tt_SysFreeString(tmp.bstrVal);
@@ -4269,7 +4272,7 @@ struct MsiScriptSession : IDispatch {
         if (v.vt == VT_I4) { out = (int)v.lVal; return true; }
         if (v.vt == VT_I2) { out = (int)v.iVal; return true; }
         VARIANT tmp = {};
-        auto vc = api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
+        auto vc = MSI_API("oleaut32", "VariantChangeType", HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE));
         if (vc && vc(&tmp, &v, 0, VT_I4) >= 0) { out = (int)tmp.lVal; return true; }
         return false;
     }
@@ -4309,7 +4312,7 @@ struct MsiScriptSession : IDispatch {
             if (is_put && is_req && argc >= 2) {
                 ustr k; int st = 0;
                 if (!var_to_ustr(args[1], k) || !var_to_i4(args[0], st)) return DISP_E_TYPEMISMATCH;
-                auto fn = api<UINT (WINAPI *)(DWORD, const WCHAR *, int)>("msi", is_feat ? "MsiSetFeatureStateW" : "MsiSetComponentStateW");
+                auto fn = (is_feat ? MSI_API("msi", "MsiSetFeatureStateW", UINT (WINAPI *)(DWORD, const WCHAR *, int)) : MSI_API("msi", "MsiSetComponentStateW", UINT (WINAPI *)(DWORD, const WCHAR *, int)));
                 UINT r = fn ? fn(hpkg, wc(k), st) : E_FUNCTION_FAILED;
                 return r == ERROR_SUCCESS ? S_OK : E_EXC;
             }
@@ -4317,7 +4320,7 @@ struct MsiScriptSession : IDispatch {
                 ustr k;
                 if (!var_to_ustr(args[0], k)) return DISP_E_TYPEMISMATCH;
                 int inst = IS_UNKNOWN, act = IS_UNKNOWN;
-                auto fn = api<UINT (WINAPI *)(DWORD, const WCHAR *, int *, int *)>("msi", is_feat ? "MsiGetFeatureStateW" : "MsiGetComponentStateW");
+                auto fn = (is_feat ? MSI_API("msi", "MsiGetFeatureStateW", UINT (WINAPI *)(DWORD, const WCHAR *, int *, int *)) : MSI_API("msi", "MsiGetComponentStateW", UINT (WINAPI *)(DWORD, const WCHAR *, int *, int *)));
                 UINT r = fn ? fn(hpkg, wc(k), &inst, &act) : E_FUNCTION_FAILED;
                 if (r != ERROR_SUCCESS) return E_EXC;
                 if (res) { res->vt = VT_I4; res->lVal = is_req ? act : inst; }
@@ -4345,7 +4348,7 @@ struct MsiScriptSession : IDispatch {
             if (is_put && argc >= 2) {
                 ustr k, v;
                 if (!var_to_ustr(args[1], k) || !var_to_ustr(args[0], v)) return DISP_E_TYPEMISMATCH;
-                auto fn = api<UINT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *)>("msi", "MsiSetTargetPathW");
+                auto fn = MSI_API("msi", "MsiSetTargetPathW", UINT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *));
                 return (fn && fn(hpkg, wc(k), wc(v)) == ERROR_SUCCESS) ? S_OK : E_EXC;
             }
             if (!is_put && argc >= 1) {
@@ -4480,7 +4483,7 @@ struct MsiScriptHostSite : MsiActiveScriptSite {
     } src(src_raw);
     MsiMtaGuard mta_guard;
     tt::CallRefs refs;
-    auto cci = api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    auto cci = MSI_API("ole32", "CoCreateInstance", HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **));
     if (!cci) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScript *as = nullptr;
     HRESULT hr;
@@ -4625,7 +4628,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
             struct AsyncDllArg { Ptr<Package> pkg; ustr dll, target; bool ignore, temp; };
             auto *arg = new (std::nothrow) AsyncDllArg{ ref(p), dll, target, ignore, temp };
             if (!arg) {
-                if (temp) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(dll));
+                if (temp) MSI_K32("DeleteFileW", BOOL (WINAPI *)(const WCHAR *))(wc(dll));
                 return ignore ? ERROR_SUCCESS : 14 /* ERROR_OUTOFMEMORY */;
             }
             auto entry_fn = +[](void *pv) WINAPI -> DWORD {
@@ -4674,7 +4677,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         ustr exe = binary_to_temp(p, source, "exe");
         if (exe.empty()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
         UINT r = run_exe(p, u"\"" + exe + u"\" " + F(target), ustr(), async, ignore);
-        if (!async) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(exe));
+        if (!async) MSI_K32("DeleteFileW", BOOL (WINAPI *)(const WCHAR *))(wc(exe));
         return r;
     }
     case 18: {   /* EXE: installed file */
@@ -4886,7 +4889,7 @@ static UINT act_move_files(Package *p)
         bool do_move = (opts & 1) != 0;
         schedule(p, [p, sname, dname, sdir, ddir, do_move]() {
             auto copy = tt_copy_file_over;
-            auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
+            auto move = MSI_K32("MoveFileExW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
             auto transfer = [&](const ustr &from, const ustr &to) {
                 if (!under_drive_c(from) || !under_drive_c(to, true) || !file_exists(from) || dir_exists(from)) return;
                 make_dirs(ddir);
@@ -4907,16 +4910,16 @@ static UINT act_move_files(Package *p)
             if (sname.find(u'*') != ustr::npos || sname.find(u'?') != ustr::npos) {
                 ustr pat = with_bs(sdir) + sname;
                 struct { DWORD attr; DWORD ct[2], at[2], wt[2], szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd = {};
-                void *hf = k32<void *(WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(pat), &fd);
+                void *hf = MSI_K32("FindFirstFileW", void *(WINAPI *)(const WCHAR *, void *))(wc(pat), &fd);
                 if (hf && hf != (void *)(intptr_t)-1) {
                     std::vector<ustr> found;
                     do {
                         if (fd.attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
                         ustr fn = wz(fd.name);
                         if (tt_is_safe_win_child_name(fn) && safe_component(fn)) found.push_back(fn);
-                    } while (k32<BOOL (WINAPI *)(void *, void *)>("FindNextFileW")(hf, &fd));
+                    } while (MSI_K32("FindNextFileW", BOOL (WINAPI *)(void *, void *))(hf, &fd));
                     const DWORD end = tt_get_last_error();
-                    k32<BOOL (WINAPI *)(void *)>("FindClose")(hf);
+                    MSI_K32("FindClose", BOOL (WINAPI *)(void *))(hf);
                     if (end != ERROR_NO_MORE_FILES) return E_INSTALL_FAILURE;   /* not all of them are known: none is moved */
                     bool used_dname = false;
                     for (const ustr &fn : found) {
@@ -5241,20 +5244,18 @@ static UINT act_typelibs(Package *p, bool unreg)
         int ver = r->null(4) ? -1 : r->integer(4);
         bool per_user = !p->per_machine();
         schedule(p, [target, help, libid, lang, ver, unreg, per_user]() {
-            auto load_tl = api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ITypeLib **)>("oleaut32", "LoadTypeLibEx");
+            auto load_tl = MSI_API("oleaut32", "LoadTypeLibEx", HRESULT (WINAPI *)(const WCHAR *, DWORD, ITypeLib **));
             if (!load_tl) return (UINT)ERROR_SUCCESS;
             ITypeLib *tl = nullptr;
             HRESULT hr = load_tl(wc(target), 2 /* REGKIND_NONE */, &tl);
             if (!unreg) {
                 if (hr >= 0 && tl) {
-                    auto reg_tl = api<HRESULT (WINAPI *)(ITypeLib *, const WCHAR *, const WCHAR *)>(
-                        "oleaut32", per_user ? "RegisterTypeLibForUser" : "RegisterTypeLib");
+                    auto reg_tl = (per_user ? MSI_API("oleaut32", "RegisterTypeLibForUser", HRESULT (WINAPI *)(ITypeLib *, const WCHAR *, const WCHAR *)) : MSI_API("oleaut32", "RegisterTypeLib", HRESULT (WINAPI *)(ITypeLib *, const WCHAR *, const WCHAR *)));
                     if (reg_tl) reg_tl(tl, wc(target), help.empty() ? nullptr : wc(help));
                     tl->Release();
                 }
             } else {
-                auto unreg_tl = api<HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, int)>(
-                    "oleaut32", per_user ? "UnRegisterTypeLibForUser" : "UnRegisterTypeLib");
+                auto unreg_tl = (per_user ? MSI_API("oleaut32", "UnRegisterTypeLibForUser", HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, int)) : MSI_API("oleaut32", "UnRegisterTypeLib", HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, int)));
                 if (unreg_tl) {
                     if (hr >= 0 && tl) {
                         TLIBATTR *attr = nullptr;
@@ -5265,7 +5266,7 @@ static UINT act_typelibs(Package *p, bool unreg)
                         tl->Release();
                     } else if (ver >= 0) {
                         GUID g = {};
-                        auto clsid = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+                        auto clsid = MSI_API("ole32", "CLSIDFromString", HRESULT (WINAPI *)(const WCHAR *, GUID *));
                         if (clsid && clsid(wc(libid), &g) >= 0) {
                             WORD maj = (WORD)((ver >> 8) & 0xff), min = (WORD)(ver & 0xff);
                             unreg_tl(&g, maj, min, (LCID)lang, TT_64 ? 3 /* SYS_WIN64 */ : 1 /* SYS_WIN32 */);
@@ -5299,14 +5300,14 @@ static UINT act_selfreg(Package *p, bool unreg)
         ustr target = f.target;
         if (target.empty() || !under_drive_c(target)) continue;
         schedule(p, [target, unreg]() {
-            HMODULE hm = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")(wc(target));
+            HMODULE hm = MSI_K32("LoadLibraryW", HMODULE (WINAPI *)(const WCHAR *))(wc(target));
             if (hm) {
-                auto fn = (HRESULT (WINAPI *)())k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(hm, unreg ? "DllUnregisterServer" : "DllRegisterServer");
+                auto fn = (HRESULT (WINAPI *)())MSI_K32("GetProcAddress", void *(WINAPI *)(HMODULE, const char *))(hm, unreg ? "DllUnregisterServer" : "DllRegisterServer");
                 if (fn && tt_code_callable((const void *)fn)) {
                     DWORD ex = 0;
                     tt_seh_guard([](void *a) { tt::AppCall app; ((HRESULT (WINAPI *)())a)(); }, (void *)fn, nullptr, nullptr, &ex);
                 }
-                k32<BOOL (WINAPI *)(HMODULE)>("FreeLibrary")(hm);
+                MSI_K32("FreeLibrary", BOOL (WINAPI *)(HMODULE))(hm);
             }
             return (UINT)ERROR_SUCCESS;
         });
@@ -5339,7 +5340,7 @@ static UINT act_odbc(Package *p, bool remove)
             if (remove) {
                 schedule(p, [desc]() {
                     DWORD usage = 0;
-                    if (auto fn = api<rem_drv_t>("odbccp32", "SQLRemoveDriverW")) fn(wc(desc), FALSE, &usage);
+                    if (auto fn = MSI_API("odbccp32", "SQLRemoveDriverW", rem_drv_t)) fn(wc(desc), FALSE, &usage);
                     return (UINT)ERROR_SUCCESS;
                 });
             } else {
@@ -5364,7 +5365,7 @@ static UINT act_odbc(Package *p, bool remove)
                     if (!tt::try_vec_grow(out, cap)) return 14u /* ERROR_OUTOFMEMORY */;
                     out.assign(cap, 0);
                     WORD out_len = 0; DWORD usage = 0;
-                    if (auto fn = api<inst_drv_t>("odbccp32", "SQLInstallDriverExW"))
+                    if (auto fn = MSI_API("odbccp32", "SQLInstallDriverExW", inst_drv_t))
                         fn((const WCHAR *)spec.data(), dir.empty() ? nullptr : wc(dir), out.data(), (WORD)cap, &out_len, 2, &usage);
                     return (UINT)ERROR_SUCCESS;
                 });
@@ -5382,7 +5383,7 @@ static UINT act_odbc(Package *p, bool remove)
             if (remove) {
                 schedule(p, [desc]() {
                     DWORD usage = 0;
-                    if (auto fn = api<rem_tr_t>("odbccp32", "SQLRemoveTranslatorW")) fn(wc(desc), &usage);
+                    if (auto fn = MSI_API("odbccp32", "SQLRemoveTranslatorW", rem_tr_t)) fn(wc(desc), &usage);
                     return (UINT)ERROR_SUCCESS;
                 });
             } else {
@@ -5407,7 +5408,7 @@ static UINT act_odbc(Package *p, bool remove)
                     if (!tt::try_vec_grow(out, cap)) return 14u /* ERROR_OUTOFMEMORY */;
                     out.assign(cap, 0);
                     WORD out_len = 0; DWORD usage = 0;
-                    if (auto fn = api<inst_tr_t>("odbccp32", "SQLInstallTranslatorExW"))
+                    if (auto fn = MSI_API("odbccp32", "SQLInstallTranslatorExW", inst_tr_t))
                         fn((const WCHAR *)spec.data(), dir.empty() ? nullptr : wc(dir), out.data(), (WORD)cap, &out_len, 2, &usage);
                     return (UINT)ERROR_SUCCESS;
                 });
@@ -5573,7 +5574,7 @@ UINT Package::do_action(const ustr &a)
                 if (sl != ustr::npos) sd = fp.substr(0, sl + 1);
             }
             if (sd.empty()) {
-                auto gcd = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW");
+                auto gcd = MSI_K32("GetCurrentDirectoryW", DWORD (WINAPI *)(DWORD, WCHAR *));
                 DWORD need = gcd(0, nullptr);
                 if (need) {
                     auto cwd = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
@@ -5773,8 +5774,8 @@ UINT Package::sequence(const ustr &table)
         ths.swap(async_threads);
     }
     for (void *th : ths) {
-        k32<DWORD (WINAPI *)(void *, DWORD)>("WaitForSingleObject")(th, 30000);
-        k32<BOOL (WINAPI *)(void *)>("CloseHandle")(th);
+        MSI_K32("WaitForSingleObject", DWORD (WINAPI *)(void *, DWORD))(th, 30000);
+        MSI_K32("CloseHandle", BOOL (WINAPI *)(void *))(th);
     }
     if (result == E_INSTALL_SUSPEND) {
         /* suspended (1604): as Windows, nothing is undone, the installation stays as far as it got (Windows keeps
@@ -5843,14 +5844,14 @@ static void system_properties(Package *p)
     auto set = [p](const char *n, const ustr &v) { p->props[S(n)] = v; };
     ustr tmpl = p->db->suminfo ? p->db->suminfo->str(7) : ustr();
     bool pkg64 = package_64bit(p);
-    DWORD ver = k32<DWORD (WINAPI *)(void)>("GetVersion")();
+    DWORD ver = MSI_K32("GetVersion", DWORD (WINAPI *)(void))();
     int vnt = (int)(ver & 0xFF) * 100 + (int)((ver >> 8) & 0xFF);
     int wbuild = (int)((ver >> 16) & 0xFFFF);
     ustr vnt_s = itos(vnt);
     set("VersionNT", vnt_s); set("VersionNT64", vnt_s); set("WindowsBuild", itos(wbuild)); set("ServicePackLevel", u"0"); set("ServicePackLevelMinor", u"0");
     set("VersionMsi", u"5.00"); set("VersionDatabase", itos(p->db->suminfo ? p->db->suminfo->integer(14, 500) : 500));
     struct SysInfo_ { WORD arch, res; DWORD page; void *lo, *hi; ULONG_PTR mask; DWORD ncpu, type, gran; WORD level, rev; } si{};
-    k32<void (WINAPI *)(SysInfo_ *)>("GetNativeSystemInfo")(&si);
+    MSI_K32("GetNativeSystemInfo", void (WINAPI *)(SysInfo_ *))(&si);
     ustr cpu_lvl = itos(si.level ? si.level : 6);
     set("MsiNTProductType", u"1"); set("Msix64", cpu_lvl); set("MsiAMD64", cpu_lvl);
     if (!pkg64) set("Intel", cpu_lvl);
@@ -5865,14 +5866,14 @@ static void system_properties(Package *p)
     set("PersonalFolder", folder(0x05)); set("FavoritesFolder", folder(0x06)); set("FontsFolder", folder(0x14)); set("SendToFolder", folder(0x09));
     set("RecentFolder", folder(0x08)); set("NetHoodFolder", folder(0x13)); set("PrintHoodFolder", folder(0x1B)); set("MyPicturesFolder", folder(0x27));
     WCHAR b[256]; DWORD n = 256;
-    if (api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("advapi32", "GetUserNameW")(b, &n)) set("LogonUser", wz(b));
+    if (MSI_API("advapi32", "GetUserNameW", BOOL (WINAPI *)(WCHAR *, DWORD *))(b, &n)) set("LogonUser", wz(b));
     n = 256;
-    if (k32<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetComputerNameW")(b, &n)) set("ComputerName", wz(b));
+    if (MSI_K32("GetComputerNameW", BOOL (WINAPI *)(WCHAR *, DWORD *))(b, &n)) set("ComputerName", wz(b));
     set("UserSID", user_sid());
-    set("UserLanguageID", itos(k32<WORD (WINAPI *)(void)>("GetUserDefaultLangID")()));
-    set("SystemLanguageID", itos(k32<WORD (WINAPI *)(void)>("GetSystemDefaultLangID")()));
-    int sx = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(0);
-    int sy = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(1);
+    set("UserLanguageID", itos(MSI_K32("GetUserDefaultLangID", WORD (WINAPI *)(void))()));
+    set("SystemLanguageID", itos(MSI_K32("GetSystemDefaultLangID", WORD (WINAPI *)(void))()));
+    int sx = MSI_API("user32", "GetSystemMetrics", int (WINAPI *)(int))(0);
+    int sy = MSI_API("user32", "GetSystemMetrics", int (WINAPI *)(int))(1);
     set("ScreenX", itos(sx > 0 ? sx : 1920)); set("ScreenY", itos(sy > 0 ? sy : 1080)); set("ColorBits", u"32");
     set("PhysicalMemory", u"16384"); set("VirtualMemory", u"16384");
     set("OLEAdvtSupport", u"1"); set("ShellAdvtSupport", u"1"); set("RedirectedDllSupport", u"2");
@@ -6034,7 +6035,7 @@ static UINT run_exe_code(Package *p, const ustr &cmdline, const ustr *extra_env 
     if (extra_env && !extra_env->empty()) {
         size_t eq = extra_env->find(u'=');
         ustr kpre = eq == ustr::npos ? *extra_env : extra_env->substr(0, eq + 1);
-        WCHAR *cur = k32<WCHAR *(WINAPI *)(void)>("GetEnvironmentStringsW")();
+        WCHAR *cur = MSI_K32("GetEnvironmentStringsW", WCHAR *(WINAPI *)(void))();
         if (cur) {
             for (const WCHAR *s = cur; *s; ) {
                 size_t len = 0;
@@ -6043,7 +6044,7 @@ static UINT run_exe_code(Package *p, const ustr &cmdline, const ustr *extra_env 
                 if (!dup) envblk.insert(envblk.end(), s, s + len + 1);
                 s += len + 1;
             }
-            k32<BOOL (WINAPI *)(WCHAR *)>("FreeEnvironmentStringsW")(cur);
+            MSI_K32("FreeEnvironmentStringsW", BOOL (WINAPI *)(WCHAR *))(cur);
         }
         envblk.insert(envblk.end(), extra_env->begin(), extra_env->end());
         envblk.push_back(0);
@@ -6053,14 +6054,14 @@ static UINT run_exe_code(Package *p, const ustr &cmdline, const ustr *extra_env 
     }
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     tt_spawn_no_job = true;   /* as above */
-    const BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, TRUE, flags, envp, nullptr, &si, &pi);
+    const BOOL ok = MSI_K32("CreateProcessW", cp_t)(nullptr, buf.data(), nullptr, nullptr, TRUE, flags, envp, nullptr, &si, &pi);
     tt_spawn_no_job = false;
     if (!ok) return E_INSTALL_FAILURE;
-    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
+    MSI_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(pi.t);
     DWORD code = E_INSTALL_FAILURE;
-    k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.p, 0xFFFFFFFF);
-    k32<BOOL (WINAPI *)(HANDLE, DWORD *)>("GetExitCodeProcess")(pi.p, &code);
-    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
+    MSI_K32("WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(pi.p, 0xFFFFFFFF);
+    MSI_K32("GetExitCodeProcess", BOOL (WINAPI *)(HANDLE, DWORD *))(pi.p, &code);
+    MSI_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(pi.p);
     return code;
 }
 
@@ -6109,8 +6110,8 @@ static UINT validate_package_template(Database *db)
     if (!langs.empty()) {
         typedef WORD (WINAPI *gl_t)(void);
         typedef BOOL (WINAPI *ivl_t)(DWORD, DWORD);
-        WORD sys_lang = k32<gl_t>("GetSystemDefaultLangID")();
-        auto pIsValidLocale = k32<ivl_t>("IsValidLocale");
+        WORD sys_lang = MSI_K32("GetSystemDefaultLangID", gl_t)();
+        auto pIsValidLocale = MSI_K32("IsValidLocale", ivl_t);
         bool lang_ok = false;
         size_t i = 0;
         while (i <= langs.size()) {
@@ -6927,7 +6928,7 @@ static UINT verify_disk_space(Package *p)
             need[upper(t.substr(0, 3))] += (uint64_t)comp_cost_sectors(p, ckv.first) * 512u;
         }
     }
-    auto free_space = api<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("kernel32", "GetDiskFreeSpaceExW");
+    auto free_space = MSI_API("kernel32", "GetDiskFreeSpaceExW", BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *));
     for (const auto &v : need) {
         uint64_t avail = 0;
         if (v.second && free_space(wc(v.first), &avail, nullptr, nullptr) && avail < v.second) return 112 /* ERROR_DISK_FULL */;

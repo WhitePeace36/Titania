@@ -1209,59 +1209,62 @@ public:
         tt::UnwindUndo undo(s, demux_undo, /*at_end=*/true);
         const auto &act = s->streams_;
         for (;;) {
-            pthread_mutex_lock(&s->q_lock_);
-            bool any_open = false;
-            for (;;) {
-                if (s->quit_ || tt_process_only_exiter()) break;
-                size_t total = 0;
-                bool starving = false;
-                any_open = false;
-                for (auto *o : act) {
-                    if (!o->eof_) {
-                        total += o->q_.size();
-                        any_open = true;
-                        if (o->q_.empty()) starving = true;
+            bool done = false;
+            {
+                tt::ScopedLock ql(s->q_lock_);
+                bool any_open = false;
+                for (;;) {
+                    if (s->quit_ || tt_process_only_exiter()) break;
+                    size_t total = 0;
+                    bool starving = false;
+                    any_open = false;
+                    for (auto *o : act) {
+                        if (!o->eof_) {
+                            total += o->q_.size();
+                            any_open = true;
+                            if (o->q_.empty()) starving = true;
+                        }
                     }
+                    if (!any_open) break;
+                    if ((!starving && total >= 64) || total >= 4096)
+                        tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
+                    else break;
                 }
-                if (!any_open) break;
-                if ((!starving && total >= 64) || total >= 4096)
-                    tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
-                else break;
+                done = s->quit_ || !any_open || tt_process_only_exiter();
             }
-            if (s->quit_ || !any_open || tt_process_only_exiter()) { pthread_mutex_unlock(&s->q_lock_); break; }
-            pthread_mutex_unlock(&s->q_lock_);
+            if (done) break;
             AVPacket *pkt = av.av_packet_alloc();
             {
                 tt::ScopedLock ql(s->q_lock_);
                 s->demux_pkt_ = pkt;
             }
             int r = pkt ? av.av_read_frame(s->fmt_, pkt) : AVERROR(ENOMEM);   /* out of memory ends the stream */
-            pthread_mutex_lock(&s->q_lock_);
-            s->demux_pkt_ = nullptr;
-            if (r < 0) {
-                for (auto *o : act) o->eof_ = true;
-                pthread_cond_broadcast(&s->q_cond_);
-                pthread_mutex_unlock(&s->q_lock_);
-                av.av_packet_free(&pkt);
-                break;
-            }
-            SplitOut *dst = nullptr;
-            for (auto *o : act) if (o->index_ == pkt->stream_index && !o->eof_) dst = o;
-            if (dst) {
-                if (dshow_src_deque_can_push(dst->q_)) {
-                    dst->q_.push_back(pkt);
-                    pkt = nullptr;
-                    pthread_cond_broadcast(&s->q_cond_);
-                } else {
+            bool stop = false;
+            {
+                tt::ScopedLock ql(s->q_lock_);
+                s->demux_pkt_ = nullptr;
+                if (r < 0) {
                     for (auto *o : act) o->eof_ = true;
                     pthread_cond_broadcast(&s->q_cond_);
-                    pthread_mutex_unlock(&s->q_lock_);
-                    av.av_packet_free(&pkt);
-                    break;
+                    stop = true;
+                } else {
+                    SplitOut *dst = nullptr;
+                    for (auto *o : act) if (o->index_ == pkt->stream_index && !o->eof_) dst = o;
+                    if (dst) {
+                        if (dshow_src_deque_can_push(dst->q_)) {
+                            dst->q_.push_back(pkt);
+                            pkt = nullptr;
+                            pthread_cond_broadcast(&s->q_cond_);
+                        } else {
+                            for (auto *o : act) o->eof_ = true;
+                            pthread_cond_broadcast(&s->q_cond_);
+                            stop = true;
+                        }
+                    }
                 }
             }
-            pthread_mutex_unlock(&s->q_lock_);
             if (pkt) av.av_packet_free(&pkt);
+            if (stop) break;
         }
         undo.end();
     }
@@ -1411,10 +1414,11 @@ public:
                 stopping_ = true;   /* the joins handle sent messages: the program can call Stop, Run or a seek again */
                 undo.held(this);
             }
-            pthread_mutex_lock(&q_lock_);
-            quit_ = true;
-            pthread_cond_broadcast(&q_cond_);
-            pthread_mutex_unlock(&q_lock_);
+            {
+                tt::ScopedLock ql(q_lock_);
+                quit_ = true;
+                pthread_cond_broadcast(&q_cond_);
+            }
         }
         /* Wait without closing on SEH unwind: keep each handle open in demux_/o->thread_ until thread_wait returns. */
         for (;;) {
@@ -1964,13 +1968,14 @@ void SplitOut::thread(void *p)
     tt::UnwindUndo undo(o, thread_undo, /*at_end=*/true);
     auto finish_q = [&]() {
         std::deque<AVPacket *> drop;
-        pthread_mutex_lock(&s->q_lock_);
-        o->cur_pkt_ = nullptr;
-        o->eof_ = true;
-        drop.swap(o->q_);
-        pthread_cond_broadcast(&s->q_cond_);
-        undo.end();
-        pthread_mutex_unlock(&s->q_lock_);
+        {
+            tt::ScopedLock ql(s->q_lock_);
+            o->cur_pkt_ = nullptr;
+            o->eof_ = true;
+            drop.swap(o->q_);
+            pthread_cond_broadcast(&s->q_cond_);
+            undo.end();
+        }
         for (auto *pkt : drop) av.av_packet_free(&pkt);
     };
     if (!o->dec_ && !o->raw_) { finish_q(); o->deliver_eos(); return; }   /* no decoder: nothing to stream */
@@ -1980,13 +1985,16 @@ void SplitOut::thread(void *p)
     av.av_frame_unref(f);
     bool eos = false;
     for (;;) {
-        pthread_mutex_lock(&s->q_lock_);
-        while (!s->quit_ && o->q_.empty() && !o->eof_ && !tt_process_only_exiter())
-            tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
-        if (s->quit_ || tt_process_only_exiter()) { pthread_mutex_unlock(&s->q_lock_); break; }
         AVPacket *pkt = nullptr;
-        if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); o->cur_pkt_ = pkt; pthread_cond_broadcast(&s->q_cond_); }
-        pthread_mutex_unlock(&s->q_lock_);
+        bool stop = false;
+        {
+            tt::ScopedLock ql(s->q_lock_);
+            while (!s->quit_ && o->q_.empty() && !o->eof_ && !tt_process_only_exiter())
+                tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
+            if (s->quit_ || tt_process_only_exiter()) stop = true;
+            else if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); o->cur_pkt_ = pkt; pthread_cond_broadcast(&s->q_cond_); }
+        }
+        if (stop) break;
         bool drain = !pkt;
         int res = 0;
         if (o->raw_) {
