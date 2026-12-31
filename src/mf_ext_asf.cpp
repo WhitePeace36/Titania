@@ -506,7 +506,8 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         StreamConfig *c = clone();
         if (!c) return E_OUTOFMEMORY;
-        *out = c;
+        IMFASFStreamConfig_ *res = c;
+        if (!tt_poke_copy(out, &res, sizeof(res))) { c->Release(); return E_POINTER; }
         return S_OK;
     }
     WINAPI __attribute__((noinline)) StreamConfig *clone()
@@ -640,8 +641,7 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
     if (hr < 0) { c_undo.end(); c->Release(); return hr; }
     c->publish();
     c_undo.end();
-    IMFASFStreamConfig_ *res = c;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { c->Release(); return E_POINTER; }
+    *out = c;
     return S_OK;
 }
 

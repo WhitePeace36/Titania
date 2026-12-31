@@ -526,14 +526,17 @@ static void test_shlwapi_d3dc_mf_opc_uia_dx8(void)
         }
     }
 
-    /* 3. mfplat / mf ASF factories */
+    /* 3. mfplat / mf ASF factories + StreamConfig::Clone */
     HMODULE mf = LoadLibraryA("mf.dll");
-    if (!mf) mf = LoadLibraryA("mfplat.dll");
+    HMODULE mfplat = LoadLibraryA("mfplat.dll");
+    if (!mf) mf = mfplat;
     if (mf) {
         typedef HRESULT (WINAPI *pCreateCI)(IUnknown **);
         typedef HRESULT (WINAPI *pCreateProf)(IUnknown **);
+        typedef HRESULT (WINAPI *pCreateMT)(IUnknown **);
         pCreateCI fnCI = (pCreateCI)GetProcAddress(mf, "MFCreateASFContentInfo");
         pCreateProf fnProf = (pCreateProf)GetProcAddress(mf, "MFCreateASFProfile");
+        pCreateMT fnMT = mfplat ? (pCreateMT)GetProcAddress(mfplat, "MFCreateMediaType") : NULL;
         if (fnCI) {
             HRESULT hr = fnCI((IUnknown **)g_ro_page);
             CHECK(hr == E_POINTER, "MFCreateASFContentInfo ro: 0x%08lX", (unsigned long)hr);
@@ -541,6 +544,45 @@ static void test_shlwapi_d3dc_mf_opc_uia_dx8(void)
         if (fnProf) {
             HRESULT hr = fnProf((IUnknown **)g_ro_page);
             CHECK(hr == E_POINTER, "MFCreateASFProfile ro: 0x%08lX", (unsigned long)hr);
+            IUnknown *prof = NULL, *mt = NULL;
+            if (fnMT && SUCCEEDED(fnProf(&prof)) && prof && SUCCEEDED(fnMT(&mt)) && mt) {
+                static const GUID MF_MT_MAJOR_TYPE_ = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f } };
+                static const GUID MFMediaType_Audio_ = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+                typedef HRESULT (WINAPI *fn_set_guid_t)(void *, const GUID *, const GUID *);
+                typedef HRESULT (WINAPI *fn_create_stream_t)(void *, IUnknown *, IUnknown **);
+                typedef HRESULT (WINAPI *fn_clone_t)(void *, IUnknown **);
+                void **mt_vt = *(void ***)mt;
+                ((fn_set_guid_t)mt_vt[24])(mt, &MF_MT_MAJOR_TYPE_, &MFMediaType_Audio_);
+                void **prof_vt = *(void ***)prof;
+                IUnknown *sc = NULL;
+                hr = ((fn_create_stream_t)prof_vt[38])(prof, mt, &sc);
+                CHECK(SUCCEEDED(hr) && sc != NULL, "IMFASFProfile::CreateStream: 0x%08lX", (unsigned long)hr);
+                if (sc) {
+                    void **sc_vt = *(void ***)sc;
+                    CHECK(((fn_clone_t)sc_vt[42])(sc, (IUnknown **)g_ro_page) == E_POINTER, "StreamConfig::Clone ro");
+                    CHECK(((fn_clone_t)sc_vt[42])(sc, (IUnknown **)g_na_page) == E_POINTER, "StreamConfig::Clone na");
+                    void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (page) {
+                        FlipArg fa = { page, 0, 0, 0 };
+                        HANDLE th = CreateThread(NULL, 0, flip_prot_thread, &fa, 0, NULL);
+                        for (int i = 0; i < 150; i++) {
+                            if (SUCCEEDED(((fn_clone_t)sc_vt[42])(sc, (IUnknown **)page))) {
+                                flip_pause(&fa);
+                                IUnknown *cl = *(IUnknown **)page;
+                                if (cl) IUnknown_Release(cl);
+                                flip_resume(&fa);
+                            }
+                        }
+                        InterlockedExchange(&fa.stop, 1);
+                        WaitForSingleObject(th, INFINITE);
+                        CloseHandle(th);
+                        VirtualFree(page, 0, MEM_RELEASE);
+                    }
+                    IUnknown_Release(sc);
+                }
+            }
+            if (mt) IUnknown_Release(mt);
+            if (prof) IUnknown_Release(prof);
         }
     }
 

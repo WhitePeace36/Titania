@@ -1376,7 +1376,15 @@ static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char 
     if (!tt_safe_strnlen(n, 1, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!tt_safe_strnlen(g, 1, 128, &glen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (nlen == 0 || nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string ns(n, nlen), gs(g, glen);
+    std::string ns, gs;
+    if (!tt::try_str_reset_resize(ns, nlen) || !tt::try_str_reset_resize(gs, glen)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!tt_peek_copy(&ns[0], n, nlen) || !tt_peek_copy(&gs[0], g, glen)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     tt::A16 nw(ns.c_str()), gw(gs.c_str());
     return fw_set(nw, gw, v, s);
 }

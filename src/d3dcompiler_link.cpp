@@ -4157,11 +4157,11 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
     HRESULT WINAPI CreateModuleInstance(ID3D11ModuleInstance_ **instance, ID3DBlob_ **messages) override
     {
         if (messages) {
-            if (!tt_mem_writable(messages, sizeof(*messages))) return fail(E_INVALIDARG, "error: output messages pointer is invalid\n");
-            *messages = nullptr;
+            if (!tt_mem_writable(messages, sizeof(*messages)) || !tt_poke_zero(messages, sizeof(*messages)))
+                return fail(E_INVALIDARG, "error: output messages pointer is invalid\n");
         }
-        if (!instance || !tt_mem_writable(instance, sizeof(*instance))) return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
-        *instance = nullptr;
+        if (!instance || !tt_mem_writable(instance, sizeof(*instance)) || !tt_poke_zero(instance, sizeof(*instance)))
+            return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
         std::string hlsl, err_copy, pos_field;
         std::vector<FlgCallRef> calls_snap;
         bool built = false, has_calls = false, has_out = false;
