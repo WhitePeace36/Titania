@@ -26773,3 +26773,11 @@ src/mapi32.cpp                         ^test_h64_p1_av3_1440\b
 src/mpr.cpp                            ^test_h64_p1_av3_1440\b
 src/msvfw32.cpp                        ^test_h64_p1_av3_1440\b
 tests/test_h64_p1_av3_1440.c           ^test_h64_p1_av3_1440\b
+src/orpc.cpp                           ^test_h64_p0_dlk1_1440\b
+src/devenum.cpp                        ^test_h64_p0_dlk1_1440\b
+src/snmp_net_ext.cpp                   ^test_h64_p0_dlk1_1440\b
+src/coremessaging.cpp                  ^test_h64_p0_dlk1_1440\b
+src/user32_msg.cpp                     ^test_h64_p0_dlk1_1440\b
+src/d2d1.cpp                           ^test_h64_p0_dlk1_1440\b
+src/d2d1_target.cpp                    ^test_h64_p0_dlk1_1440\b
+tests/test_h64_p0_dlk1_1440.c          ^test_h64_p0_dlk1_1440\b

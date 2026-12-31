@@ -1895,8 +1895,18 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
     set_srv_own(nullptr);
     set_op_own(nullptr);
     /* Keep drawing = true across off-FLock present/readback/flush so concurrent BeginDraw()/BindDC()
-     * cannot race with frame teardown; draw_u clears drawing under FLock if guest COM throws SEH. */
-    tt::UnwindUndo draw_u(this, [](void *p) { auto *rt = static_cast<RT *>(p); FLock l(rt->factory); rt->drawing = false; });
+     * cannot race with frame teardown; draw_u clears under FLock on SEH, draw_end_u clears atomically at_end. */
+    tt::UnwindUndo draw_u(this, [](void *p) {
+        if (!p || tt_unwind_ending) return;
+        auto *rt = static_cast<RT *>(p);
+        FLock l(rt->factory);
+        __atomic_store_n(&rt->drawing, false, __ATOMIC_RELEASE);
+    });
+    tt::UnwindUndo draw_end_u(this, [](void *p) {
+        if (!p || !tt_unwind_ending) return;
+        auto *rt = static_cast<RT *>(p);
+        __atomic_store_n(&rt->drawing, false, __ATOMIC_RELEASE);
+    }, /*at_end=*/true);
     effects_end_frame();
     HRESULT frame_err = error;
     D2D1_TAG et1 = etag1, et2 = etag2;
@@ -1970,8 +1980,12 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
     } else { FUnlock u(factory); OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
     HRESULT rem_hr;
     { FUnlock u(factory); rem_hr = d3d::removed_reason(dev->dev); }
-    drawing = false;
-    draw_u.end();
+    {
+        tt::NoStop ns;
+        draw_end_u.end();
+        draw_u.end();
+        __atomic_store_n(&drawing, false, __ATOMIC_RELEASE);
+    }
     if (rem_hr != S_OK) { frame_err = D2DERR_RECREATE_TARGET; et1 = tag1; et2 = tag2; }
     if (t1) *t1 = FAILED(frame_err) ? et1 : 0;
     if (t2) *t2 = FAILED(frame_err) ? et2 : 0;

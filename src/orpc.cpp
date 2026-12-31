@@ -1149,7 +1149,13 @@ bool ensure_server(void)
 /* ------------------------------------------------------------------ the client side: connections */
 
 struct TConn { DWORD pid; Conn c; bool busy = false; bool dead = false; LONG refs = 1; TConn *next_retired = nullptr; };
-struct TConns { std::vector<TConn *> v; tt::TryBuf buf; bool buf_busy = false; };
+void tconn_unref(TConn *c);
+struct TConns {
+    std::vector<TConn *> v;
+    tt::TryBuf buf;
+    bool buf_busy = false;
+    ~TConns() { for (TConn *c : v) tconn_unref(c); }
+};
 void retire_tconn_at_end(TConn *c)
 {
     TConn *h = __atomic_load_n(&g_retired_tconns, __ATOMIC_RELAXED);
@@ -1252,22 +1258,8 @@ void orpc_drain_retired(void)
     }
     repush_apts.end();
 }
-pthread_key_t tconn_key;
-pthread_once_t tconn_once = PTHREAD_ONCE_INIT;
-void tconns_free(void *p)
-{
-    TConns *t = (TConns *)p;
-    for (TConn *c : t->v) tconn_unref(c);
-    delete t;
-}
-void tconn_init(void) { pthread_key_create(&tconn_key, tconns_free); }
-TConns *tconns_here(void)
-{
-    pthread_once(&tconn_once, tconn_init);
-    TConns *t = (TConns *)pthread_getspecific(tconn_key);
-    if (!t) { t = new (std::nothrow) TConns; if (t) pthread_setspecific(tconn_key, t); }
-    return t;
-}
+tt::FiberObj<TConns> tconns_tls;
+TConns *tconns_here(void) { return tconns_tls.get(); }
 TConn *conn_to(DWORD pid)
 {
     if (!com_ok()) return nullptr;
@@ -1301,7 +1293,7 @@ void conn_drop(TConn *c)
 {
     if (!c) return;
     __atomic_store_n(&c->dead, true, __ATOMIC_RELEASE);
-    TConns *t = (TConns *)pthread_getspecific(tconn_key);
+    TConns *t = tconns_tls.peek();
     if (!t) return;
     for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { t->v[i] = t->v.back(); t->v.pop_back(); tconn_unref(c); return; }
 }
@@ -1309,7 +1301,7 @@ void conn_release(TConn *c)
 {
     if (!c) return;
     c->busy = false;
-    TConns *t = (TConns *)pthread_getspecific(tconn_key);
+    TConns *t = tconns_tls.peek();
     if (t) {
         for (TConn *o : t->v) if (o != c && o->pid == c->pid && !o->busy && !__atomic_load_n(&o->dead, __ATOMIC_ACQUIRE)) { conn_drop(c); break; }
     }
@@ -1777,10 +1769,16 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     if (TT_64 && fregs) for (uint16_t i = 0; i < m.n; i++) if (m.p[i].fp && m.p[i].off <= 24) memcpy(args + m.p[i].off, &fregs[m.p[i].off / 8], 8);
     Ctx c; c.frame = args; c.m = &m; c.client = true;
     Wr w;
+    tt::UnwindUndo buf_undo(nullptr, [](void *p) { if (p) static_cast<TConns *>(p)->buf_busy = false; }, /*at_end=*/true);
     TConns *tc = tconns_here();
-    bool own_buf = !tc->buf_busy;   /* the thread's buffer, not a fresh one per call (a nested call makes its own) */
-    if (own_buf) { tc->buf_busy = true; w.b.swap(tc->buf); }
-    tt::UnwindUndo buf_undo(own_buf ? tc : nullptr, [](void *p) { if (p) static_cast<TConns *>(p)->buf_busy = false; });
+    bool own_buf = false;   /* the fiber's buffer, not a fresh one per call (a nested call makes its own) */
+    if (tc && !tc->buf_busy) {
+        tt::NoStop ns;
+        own_buf = true;
+        tc->buf_busy = true;
+        buf_undo.held(tc);
+    }
+    if (own_buf) w.b.swap(tc->buf);
     msg_start(w);
     w.peer = mgr->pid;
     std::vector<ObjRef> exported;
@@ -1802,8 +1800,14 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     if (err < 0)   /* never sent: the references of our objects exported for it go again (review 103 F11) */
         for (const ObjRef &ref : exported) unexport_ref(ref, mgr->pid);
     else st = rpc(mgr->pid, w, M_CALL, mgr->oid, self->iid, idx, 0, &h, &r, &used_conn.c);
-    buf_undo.end();
-    if (own_buf) { if (w.err >= 0 && w.b.size() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
+    if (own_buf) {
+        if (w.err >= 0 && w.b.size() <= (1u << 20)) w.b.swap(tc->buf);
+        tt::NoStop ns;
+        buf_undo.end();
+        tc->buf_busy = false;
+    } else {
+        buf_undo.end();
+    }
     if (st < 0) {
         tt_com_ei_set(nullptr);
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */

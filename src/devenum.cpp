@@ -8558,6 +8558,7 @@ void deliver(const Node &n, bool arrival)
             if (!p) return;
             Notif *nr = static_cast<Notif *>(p);
             tt::PlainLock l(notif_lock);
+            if (!tt_unwind_ending) tt_pin_drop(nr);
             nr->busy--;
             pthread_cond_broadcast(&notif_cond);
         }, true);
@@ -8573,6 +8574,8 @@ void deliver(const Node &n, bool arrival)
                 match = ic && (r->all || tt_guid_eq(r->guid, *ic));
                 hwnd = r->hwnd;
                 is_wide = r->wide;
+            } else if (!tt_pin_add(r)) {
+                skip = true;
             } else {
                 r->busy++;
                 busy_unwind.held(r);
@@ -8642,6 +8645,7 @@ void deliver(const Node &n, bool arrival)
         }
         {
             tt::ScopedLock l(notif_lock);
+            tt_pin_drop(r);
             r->busy--;
             pthread_cond_broadcast(&notif_cond);
             busy_unwind.end();
@@ -8962,9 +8966,9 @@ bool remove_notif(Notif *n)
             n->refs++;
             ref_undo.held(n);
         }
-        /* wait for running callbacks, unless this is one of them */
-        if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-            while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
+        /* wait for running callbacks, unless this fiber is inside one */
+        while (n->busy > (int)tt_pin_count(n) && !tt_process_only_exiter())
+            tt_cond_wait_look(&notif_cond, &notif_lock);
         {
             tt::NoStop ns;
             ref_undo.end();
@@ -9003,8 +9007,8 @@ bool remove_notif_by_id(uintptr_t handle_id)
             n->refs++;
             ref_undo.held(n);
         }
-        if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-            while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
+        while (n->busy > (int)tt_pin_count(n) && !tt_process_only_exiter())
+            tt_cond_wait_look(&notif_cond, &notif_lock);
         {
             tt::NoStop ns;
             ref_undo.end();

@@ -1186,24 +1186,37 @@ HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
     if ((opts & D2D1_MAP_OPTIONS_WRITE) && !(td.CPUAccessFlags & d3d::CPU_WRITE)) return E_INVALIDARG;
     UINT d3d_map = (opts == (D2D1_MAP_OPTIONS_READ | D2D1_MAP_OPTIONS_WRITE)) ? 3u /* MAP_READ_WRITE */
                  : (opts == D2D1_MAP_OPTIONS_WRITE) ? (UINT)d3d::MAP_WRITE : (UINT)d3d::MAP_READ;
-    {
-        FLock l(dev->factory);
-        if (map_state != 0) return D2DERR_WRONG_STATE;
-        map_state = 1;
-    }
-    tt::UnwindUndo map_undo(this, [](void *p) {
+    tt::UnwindUndo map_undo(nullptr, [](void *p) {
+        if (!p || tt_unwind_ending) return;
         auto *bm = static_cast<Bitmap *>(p);
         FLock l(bm->dev->factory);
-        if (bm->map_state == 1) bm->map_state = 0;
+        if (__atomic_load_n(&bm->map_state, __ATOMIC_ACQUIRE) == 1)
+            __atomic_store_n(&bm->map_state, (uint8_t)0, __ATOMIC_RELEASE);
     });
+    tt::UnwindUndo map_end_undo(nullptr, [](void *p) {
+        if (!p || !tt_unwind_ending) return;
+        auto *bm = static_cast<Bitmap *>(p);
+        uint8_t expected = 1;
+        __atomic_compare_exchange_n(&bm->map_state, &expected, (uint8_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }, /*at_end=*/true);
+    {
+        FLock l(dev->factory);
+        if (__atomic_load_n(&map_state, __ATOMIC_ACQUIRE) != 0) return D2DERR_WRONG_STATE;
+        tt::NoStop ns;
+        __atomic_store_n(&map_state, (uint8_t)1, __ATOMIC_RELEASE);
+        map_undo.held(this);
+        map_end_undo.held(this);
+    }
     d3d::MAPPED mp = {};
     HRESULT hr;
     dev->submit();
     { OwnCtxLock cl(dev); hr = d3d::map(dev->ctx, tex, d3d_map, &mp); }
     if (FAILED(hr)) {
-        map_undo.end();
         FLock l(dev->factory);
-        map_state = 0;
+        tt::NoStop ns;
+        map_end_undo.end();
+        map_undo.end();
+        __atomic_store_n(&map_state, (uint8_t)0, __ATOMIC_RELEASE);
         return hr;
     }
     D2D1_MAPPED_RECT out;
@@ -1212,33 +1225,54 @@ HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
     out.bits = (BYTE *)mp.pData;
     if (!tt_poke_copy(m, &out, sizeof out)) {
         { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
-        map_undo.end();
         FLock l(dev->factory);
-        map_state = 0;
+        tt::NoStop ns;
+        map_end_undo.end();
+        map_undo.end();
+        __atomic_store_n(&map_state, (uint8_t)0, __ATOMIC_RELEASE);
         return E_INVALIDARG;
     }
-    map_undo.end();
-    { FLock l(dev->factory); map_state = 2; }
+    {
+        FLock l(dev->factory);
+        tt::NoStop ns;
+        map_end_undo.end();
+        map_undo.end();
+        __atomic_store_n(&map_state, (uint8_t)2, __ATOMIC_RELEASE);
+    }
     return S_OK;
 }
 HRESULT WINAPI Bitmap::Unmap()
 {
     ComPin self_pin(static_cast<ID2D1Bitmap1 *>(this));
+    tt::UnwindUndo unmap_undo(nullptr, [](void *p) {
+        if (!p || tt_unwind_ending) return;
+        auto *bm = static_cast<Bitmap *>(p);
+        FLock l(bm->dev->factory);
+        if (__atomic_load_n(&bm->map_state, __ATOMIC_ACQUIRE) == 1)
+            __atomic_store_n(&bm->map_state, (uint8_t)0, __ATOMIC_RELEASE);
+    });
+    tt::UnwindUndo unmap_end_undo(nullptr, [](void *p) {
+        if (!p || !tt_unwind_ending) return;
+        auto *bm = static_cast<Bitmap *>(p);
+        uint8_t expected = 1;
+        __atomic_compare_exchange_n(&bm->map_state, &expected, (uint8_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }, /*at_end=*/true);
     {
         FLock l(dev->factory);
-        if (map_state != 2) return D2DERR_WRONG_STATE;
-        map_state = 1;
+        if (__atomic_load_n(&map_state, __ATOMIC_ACQUIRE) != 2) return D2DERR_WRONG_STATE;
+        tt::NoStop ns;
+        __atomic_store_n(&map_state, (uint8_t)1, __ATOMIC_RELEASE);
+        unmap_undo.held(this);
+        unmap_end_undo.held(this);
     }
-    tt::UnwindUndo unmap_undo(this, [](void *p) {
-        auto *bm = static_cast<Bitmap *>(p);
-        if (!tt_unwind_ending) {
-            FLock l(bm->dev->factory);
-            if (bm->map_state == 1) bm->map_state = 0;
-        }
-    });
     { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
-    unmap_undo.end();
-    { FLock l(dev->factory); map_state = 0; }
+    {
+        FLock l(dev->factory);
+        tt::NoStop ns;
+        unmap_end_undo.end();
+        unmap_undo.end();
+        __atomic_store_n(&map_state, (uint8_t)0, __ATOMIC_RELEASE);
+    }
     return S_OK;
 }
 

@@ -17,6 +17,7 @@
 #include "util/retire_drain.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/try_alloc.h"
 #include "util/com_cold.h"
 #include <cstdarg>
@@ -868,6 +869,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     LONG refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD owner_tid_ = 0;
+    uint64_t owner_fid_ = 0;
     HWND msg_hwnd_ = nullptr;
     bool dedicated_ = false;
     QState state_ = QState::Running;
@@ -1135,6 +1137,7 @@ public:
         {
             tt::ScopedLock lk2(lock_);
             owner_tid_ = tid;
+            __atomic_store_n(&owner_fid_, tt_fiber_id(), __ATOMIC_RELEASE);
             msg_hwnd_ = hwnd;
         }
         {
@@ -1144,6 +1147,7 @@ public:
                 lk3.unlock();
                 tt::ScopedLock lk2(lock_);
                 owner_tid_ = 0;
+                __atomic_store_n(&owner_fid_, 0, __ATOMIC_RELEASE);
                 msg_hwnd_ = nullptr;
                 return false;
             }
@@ -1160,6 +1164,7 @@ public:
         lk2.unlock();
         return t;
     }
+    uint64_t owner_fid() const { return __atomic_load_n(&owner_fid_, __ATOMIC_ACQUIRE); }
 
     HWND msg_hwnd()
     {
@@ -2142,7 +2147,12 @@ void DispatcherQueueImpl::drain_retired()
     repush_dq.end();
 }
 
-static void dq_drain_retired_cb() { DispatcherQueueImpl::drain_retired(); }
+static void dq_drain_retired_ctrls();
+static void dq_drain_retired_cb()
+{
+    DispatcherQueueImpl::drain_retired();
+    dq_drain_retired_ctrls();
+}
 
 /* ---- Message-only window proc & dedicated worker thread */
 
@@ -2326,6 +2336,8 @@ class DispatcherQueueControllerImpl final : public IDispatcherQueueController_CM
     LONG refs_ = 1;
     DispatcherQueueImpl *queue_;
     HANDLE worker_thread_;
+    DispatcherQueueControllerImpl *next_retired_ = nullptr;
+    static inline DispatcherQueueControllerImpl *g_retired_ctrls_ = nullptr;
 
     ~DispatcherQueueControllerImpl()
     {
@@ -2333,7 +2345,80 @@ class DispatcherQueueControllerImpl final : public IDispatcherQueueController_CM
         if (queue_) queue_->Release();
     }
 
+    static void close_worker_handle(HANDLE wt)
+    {
+        if (!wt) return;
+        if (tt_object *tobj = tt_handle_get(wt, TT_OBJ_THREAD)) {
+            tt_handle_close_if(wt, tobj);
+            tt_object_release(tobj);
+        }
+    }
+
+    static void finish_release(DispatcherQueueControllerImpl *self, bool do_shutdown)
+    {
+        if (!self) return;
+        HANDLE wt = self->worker_thread_;
+        DispatcherQueueImpl *q = self->queue_;
+        self->worker_thread_ = nullptr;
+        self->queue_ = nullptr;
+        delete self;
+        close_worker_handle(wt);
+        if (q) {
+            if (do_shutdown) {
+                tt::UnwindUndo q_u(q, [](void *p) { if (p) static_cast<DispatcherQueueImpl *>(p)->Release(); });
+                q->request_shutdown(nullptr);
+                q_u.end();
+            }
+            q->Release();
+        }
+    }
+
 public:
+    static void retire_ctrl(DispatcherQueueControllerImpl *c)
+    {
+        if (!c) return;
+        auto *h = __atomic_load_n(&g_retired_ctrls_, __ATOMIC_RELAXED);
+        do { c->next_retired_ = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_ctrls_, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dq_retire_drain_hook);
+    }
+
+    static void drain_retired()
+    {
+        if (__builtin_expect(!__atomic_load_n(&g_retired_ctrls_, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+            tt_retire_drain_mark(&g_dq_retire_drain_hook);
+            return;
+        }
+        tt::UnwindUndo repush(nullptr, [](void *p) {
+            auto *rem = static_cast<DispatcherQueueControllerImpl *>(p);
+            if (!rem) return;
+            auto *tail = rem;
+            while (tail->next_retired_) tail = tail->next_retired_;
+            auto *h = __atomic_load_n(&g_retired_ctrls_, __ATOMIC_RELAXED);
+            do { tail->next_retired_ = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_ctrls_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_dq_retire_drain_hook);
+        }, /*at_end=*/true);
+        DispatcherQueueControllerImpl *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&g_retired_ctrls_, (DispatcherQueueControllerImpl *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            auto *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next_retired_;
+                repush.held(list);
+                cur->next_retired_ = nullptr;
+            }
+            finish_release(cur, true);
+        }
+        repush.end();
+    }
+
     DispatcherQueueControllerImpl(DispatcherQueueImpl *q, HANDLE thread) : queue_(q), worker_thread_(thread)
     {
         if (queue_) queue_->AddRef();
@@ -2358,32 +2443,48 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) TT_COM_COLD({
+            tt::UnwindUndo ctrl_undo(nullptr, [](void *p) {
+                if (p && !tt_unwind_ending) finish_release(static_cast<DispatcherQueueControllerImpl *>(p), false);
+            });
+            tt::UnwindUndo ctrl_end(nullptr, [](void *p) {
+                if (p && tt_unwind_ending) retire_ctrl(static_cast<DispatcherQueueControllerImpl *>(p));
+            }, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                ctrl_undo.held(this);
+                ctrl_end.held(this);
+            }
             DispatcherQueueImpl *q = queue_;
             HANDLE wt = worker_thread_;
-            queue_ = nullptr;
-            worker_thread_ = nullptr;
-            delete this;
-            tt::UnwindUndo wt_undo(wt, [](void *p) {
-                if (p) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")((HANDLE)p);
-            });
-            tt::UnwindUndo q_undo(q, [](void *p) {
-                if (p) static_cast<DispatcherQueueImpl *>(p)->Release();
-            });
             if (q) {
                 q->request_shutdown(nullptr);
                 if (wt) {
-                    if (!tt_process_only_exiter() && cm_current_tid() != q->owner_tid()) {
+                    if (!tt_process_only_exiter() && tt_fiber_id() != q->owner_fid()) {
                         cm_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(wt, 5000);
                     }
-                    wt_undo.end();
-                    cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(wt);
-                    wt = nullptr;
+                    {
+                        tt::NoStop ns;
+                        worker_thread_ = nullptr;
+                        close_worker_handle(wt);
+                    }
                 }
-                q_undo.end();
+                {
+                    tt::NoStop ns;
+                    queue_ = nullptr;
+                    ctrl_end.end();
+                    ctrl_undo.end();
+                }
+                delete this;
                 q->Release();
-            } else if (wt) {
-                wt_undo.end();
-                cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(wt);
+            } else {
+                {
+                    tt::NoStop ns;
+                    worker_thread_ = nullptr;
+                    ctrl_end.end();
+                    ctrl_undo.end();
+                    close_worker_handle(wt);
+                }
+                delete this;
             }
         });
         return (ULONG)r;
@@ -2422,6 +2523,7 @@ public:
         return queue_->request_shutdown(operation);
     }
 };
+static void dq_drain_retired_ctrls() { DispatcherQueueControllerImpl::drain_retired(); }
 
 HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **out)
 {

@@ -21,6 +21,10 @@
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
+#include "util/fiber_tls.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/box_vec.h"
 #include "util/wipe.h"
 #include "util/com_box.h"
@@ -1786,7 +1790,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     int wake_pipe_[2] = { -1, -1 };
     int listen_fd_ = -1;
     HANDLE listen_thread_ = nullptr;
-    std::atomic<pid_t> listen_tid_{0};
+    std::atomic<uint64_t> listen_fid_{0};
     bool listen_starting_ = false;
     std::atomic<bool> stop_{false};
 
@@ -1795,6 +1799,65 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         int wake_fd;
         int listen_fd;
     };
+    struct StartCleanup {
+        WsdDiscoveryPublisherImpl *self = nullptr;
+        bool clear_starting = false;
+        int pipe_r = -1;
+        int pipe_w = -1;
+        int lfd = -1;
+        HANDLE th = nullptr;
+        StartCleanup *next_retired = nullptr;
+    };
+    static inline StartCleanup *g_retired_starts_ = nullptr;
+    static void retire_start_cleanup(StartCleanup *st);
+    static void finish_start_cleanup(StartCleanup *st) {
+        if (!st) return;
+        if (st->lfd >= 0) { close(st->lfd); st->lfd = -1; }
+        if (st->th) {
+            if (st->pipe_w >= 0) {
+                char b = 1;
+                ssize_t r;
+                do r = write(st->pipe_w, &b, 1); while (r < 0 && errno == EINTR);
+                (void)r;
+            }
+            typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+            static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            bool on_listener = st->self && (st->self->listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
+            if (!on_listener && !tt_process_only_exiter() && wfso) wfso(st->th, 0xFFFFFFFFu);
+            if (tt_object *tobj = tt_handle_get(st->th, TT_OBJ_THREAD)) {
+                tt_handle_close_if(st->th, tobj);
+                tt_object_release(tobj);
+            }
+            st->th = nullptr;
+        }
+        if (st->pipe_w >= 0) { close(st->pipe_w); st->pipe_w = -1; }
+        if (st->pipe_r >= 0) { close(st->pipe_r); st->pipe_r = -1; }
+        WsdDiscoveryPublisherImpl *self = st->self;
+        delete st;
+        if (self) self->Release();
+    }
+    static void undo_start_cleanup(void *p) {
+        auto *st = static_cast<StartCleanup *>(p);
+        if (!st) return;
+        if (st->clear_starting && st->self) {
+            {
+                tt::PlainLock lk(st->self->mu_);
+                st->self->listen_starting_ = false;
+            }
+            st->clear_starting = false;
+        }
+        if (st->pipe_w >= 0 && st->th) {
+            char b = 1;
+            ssize_t r;
+            do r = write(st->pipe_w, &b, 1); while (r < 0 && errno == EINTR);
+            (void)r;
+        }
+        if (tt_unwind_ending || tt_nosuspend) {
+            retire_start_cleanup(st);
+        } else {
+            finish_start_cleanup(st);
+        }
+    }
 
     static void addref_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->AddRef(); } }
     static void release_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->Release(); } }
@@ -2048,7 +2111,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         delete a;
         /* Guard multicast fd with at_end=true host-only close so guest SEH unwind or thread exit never leaks fd. */
         tt::UnwindUndo fd_undo((void *)(intptr_t)(fd >= 0 ? fd + 1 : 0), undo_close_fd, true);
-        self->listen_tid_.store((pid_t)syscall(SYS_gettid), std::memory_order_release);
+        self->listen_fid_.store(tt_fiber_id(), std::memory_order_release);
         tt::BoxVec<char> buf;
         if (!buf.v || !tt::try_vec_grow(*buf.v, 65536)) goto done;
         buf.v->resize(65536);
@@ -2118,34 +2181,68 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     }
 
     void ensure_listener_started() {
-        SelfRef self_ref{nullptr};
+        auto *st = new (std::nothrow) StartCleanup{};
+        if (!st) return;
+        tt::UnwindUndo start_undo(nullptr, undo_start_cleanup, /*at_end=*/true);
         {
             tt::ScopedLock lk(mu_);
-            if (listen_thread_ || listen_starting_ || stop_.load(std::memory_order_acquire)) return;
-            /* Keep `this` alive across unlocked thread startup so concurrent Release() cannot UAF `mu_`/`this`. */
-            if (!try_addref()) return;
-            self_ref.self = this;
+            if (listen_thread_ || listen_starting_ || stop_.load(std::memory_order_acquire) || !try_addref()) {
+                lk.unlock();
+                delete st;
+                return;
+            }
+            /* Keep `this` alive and guard startup state/resources across unlocked thread creation. */
             listen_starting_ = true;
+            st->self = this;
+            st->clear_starting = true;
+            start_undo.held(st);
         }
         int p[2] = { -1, -1 };
-        if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
-            tt::ScopedLock lk(mu_);
-            listen_starting_ = false;
+        {
+            tt::NoStop ns;
+            if (pipe2(p, O_CLOEXEC | O_NONBLOCK) == 0) {
+                st->pipe_r = p[0];
+                st->pipe_w = p[1];
+            }
+        }
+        if (st->pipe_r < 0) {
+            {
+                tt::ScopedLock lk(mu_);
+                listen_starting_ = false;
+                st->clear_starting = false;
+                start_undo.end();
+            }
+            finish_start_cleanup(st);
             return;
         }
         int lfd = open_multicast_listener();
+        {
+            tt::NoStop ns;
+            st->lfd = lfd;
+        }
         typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
         static const ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
         auto *args = ct ? new (std::nothrow) ListenerStartArgs{ this, p[0], lfd } : nullptr;
+        if (args) {
+            tt::NoStop ns;
+            st->lfd = -1; /* handed off to listener_entry; restored below if CreateThread fails */
+        }
         HANDLE th = args ? ct(nullptr, 0, listener_entry, args, 0, nullptr) : nullptr;
         if (!th) {
             delete args;
-            if (lfd >= 0) close(lfd);
-            close(p[0]);
-            close(p[1]);
-            tt::ScopedLock lk(mu_);
-            listen_starting_ = false;
+            {
+                tt::ScopedLock lk(mu_);
+                st->lfd = lfd;
+                listen_starting_ = false;
+                st->clear_starting = false;
+                start_undo.end();
+            }
+            finish_start_cleanup(st);
             return;
+        }
+        {
+            tt::NoStop ns;
+            st->th = th;
         }
         bool raced_stop = false;
         {
@@ -2157,8 +2254,13 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                 wake_pipe_[1] = p[1];
                 listen_fd_ = lfd;
                 listen_thread_ = th;
+                st->pipe_r = -1;
+                st->pipe_w = -1;
+                st->th = nullptr;
             }
             listen_starting_ = false;
+            st->clear_starting = false;
+            if (!raced_stop) start_undo.end();
         }
         if (raced_stop) {
             char b = 1;
@@ -2166,17 +2268,35 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             do r = write(p[1], &b, 1); while (r < 0 && errno == EINTR);
             (void)r;
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-            typedef BOOL (WINAPI *ch_t)(HANDLE);
             static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
-            static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-            if (wfso) wfso(th, 0xFFFFFFFFu);
-            if (ch) ch(th);
-            close(p[1]);
-            close(p[0]);
+            bool on_listener = (listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
+            if (!on_listener && !tt_process_only_exiter() && wfso) wfso(th, 0xFFFFFFFFu);
+            WsdDiscoveryPublisherImpl *rel = nullptr;
+            {
+                tt::NoStop ns;
+                start_undo.end();
+                st->th = nullptr;
+                st->pipe_w = -1;
+                st->pipe_r = -1;
+                rel = st->self;
+                st->self = nullptr;
+                if (tt_object *tobj = tt_handle_get(th, TT_OBJ_THREAD)) {
+                    tt_handle_close_if(th, tobj);
+                    tt_object_release(tobj);
+                }
+                close(p[1]);
+                close(p[0]);
+            }
+            delete st;
+            if (rel) rel->Release();
+        } else {
+            WsdDiscoveryPublisherImpl *rel = st->self;
+            delete st;
+            if (rel) rel->Release();
         }
     }
-
-public:
+    public:
+    static void drain_retired();
     explicit WsdDiscoveryPublisherImpl(IWSDXMLContextObj *ctx) : ctx_(ctx) {
         if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
     }
@@ -2207,8 +2327,7 @@ public:
             (void)r;
         }
         if (th) {
-            pid_t cur_tid = (pid_t)syscall(SYS_gettid);
-            bool on_listener = (self->listen_tid_.load(std::memory_order_acquire) == cur_tid);
+            bool on_listener = (self->listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
             static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
@@ -2416,6 +2535,51 @@ public:
         return HR_OK_;
     }
 };
+static void wsd_drain_retired_cb() { WsdDiscoveryPublisherImpl::drain_retired(); }
+TT_RETIRE_DRAIN_HOOK(g_wsd_retire_drain_hook, wsd_drain_retired_cb)
+void WsdDiscoveryPublisherImpl::retire_start_cleanup(StartCleanup *st)
+{
+    if (!st) return;
+    StartCleanup *h = __atomic_load_n(&g_retired_starts_, __ATOMIC_RELAXED);
+    do { st->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_starts_, &h, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wsd_retire_drain_hook);
+}
+void WsdDiscoveryPublisherImpl::drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_starts_, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_wsd_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<StartCleanup *>(p);
+        if (!rem) return;
+        StartCleanup *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        StartCleanup *h = __atomic_load_n(&g_retired_starts_, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_starts_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_wsd_retire_drain_hook);
+    }, /*at_end=*/true);
+    StartCleanup *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_starts_, (StartCleanup *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        StartCleanup *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        finish_start_cleanup(cur);
+    }
+    repush.end();
+}
 
 /* ---- Real WSD Linked Memory Tree Pool ---- */
 struct LinkedNode {
