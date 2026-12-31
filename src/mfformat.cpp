@@ -4844,20 +4844,24 @@ static WINAPI HRESULT tt_MFCreateVideoSampleFromSurface(tt::IUnknown *surface, I
 
 static WINAPI HRESULT tt_MFCreateVideoMixer(tt::IUnknown *owner, const GUID *riid_device, const GUID *riid, void **out)
 {
-    if (out) *out = nullptr;
-    if (!out || !riid || !riid_device) return E_POINTER;
-    if (!valid_evr_device_id(*riid_device)) return E_INVALIDARG;
-    if (owner && !(*riid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) EvrVideoMixer, owner, *riid, out);
+    void *null_p = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
+    GUID gdev{}, giid{};
+    if (!riid || !riid_device || !tt_probe_read_guid(riid_device, &gdev) || !tt_probe_read_guid(riid, &giid)) return E_POINTER;
+    if (!valid_evr_device_id(gdev)) return E_INVALIDARG;
+    if (owner && !(giid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) EvrVideoMixer, owner, giid, out);
 }
 
 static WINAPI HRESULT tt_MFCreateVideoPresenter(tt::IUnknown *owner, const GUID *riid_device, const GUID *riid, void **out)
 {
-    if (out) *out = nullptr;
-    if (!out || !riid || !riid_device) return E_POINTER;
-    if (!valid_evr_device_id(*riid_device)) return E_INVALIDARG;
-    if (owner && !(*riid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) EvrVideoPresenter, owner, *riid, out);
+    void *null_p = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
+    GUID gdev{}, giid{};
+    if (!riid || !riid_device || !tt_probe_read_guid(riid_device, &gdev) || !tt_probe_read_guid(riid, &giid)) return E_POINTER;
+    if (!valid_evr_device_id(gdev)) return E_INVALIDARG;
+    if (owner && !(giid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) EvrVideoPresenter, owner, giid, out);
 }
 
 extern WINAPI long tt_com_apartment(void); /* src/misc.cpp */
@@ -4867,21 +4871,26 @@ static WINAPI HRESULT tt_MFCreateVideoMixerAndPresenter(tt::IUnknown *mixer_owne
 {
     if (!riid_mixer || !out_mixer || !riid_presenter || !out_presenter) return E_POINTER;
     if (!tt_mf_started() && tt_com_apartment() < 0) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
-    if (!tt_mem_writable(out_mixer, sizeof(*out_mixer)) || !tt_mem_writable(out_presenter, sizeof(*out_presenter)) ||
-        !tt_mem_readable(riid_mixer, sizeof(*riid_mixer)) || !tt_mem_readable(riid_presenter, sizeof(*riid_presenter)))
+    void *null_p = nullptr;
+    GUID gm{}, gp{};
+    if (!tt_probe_read_guid(riid_mixer, &gm) || !tt_probe_read_guid(riid_presenter, &gp) ||
+        !tt_probe_poke_copy(out_mixer, &null_p, sizeof(null_p)) ||
+        !tt_probe_poke_copy(out_presenter, &null_p, sizeof(null_p)))
         return E_POINTER;
-    *out_mixer = nullptr;
-    *out_presenter = nullptr;
     void *m = nullptr, *p = nullptr;
-    HRESULT hr = tt_MFCreateVideoMixer(mixer_owner, &IID_IDirect3DDevice9_evr, riid_mixer, &m);
+    HRESULT hr = tt_MFCreateVideoMixer(mixer_owner, &IID_IDirect3DDevice9_evr, &gm, &m);
     if (hr < 0) return hr;
-    hr = tt_MFCreateVideoPresenter(presenter_owner, &IID_IDirect3DDevice9_evr, riid_presenter, &p);
+    hr = tt_MFCreateVideoPresenter(presenter_owner, &IID_IDirect3DDevice9_evr, &gp, &p);
     if (hr < 0) {
         ((tt::IUnknown *)m)->Release();
         return hr;
     }
-    *out_mixer = m;
-    *out_presenter = p;
+    if (!tt_probe_poke_copy(out_mixer, &m, sizeof(m)) || !tt_probe_poke_copy(out_presenter, &p, sizeof(p))) {
+        (void)tt_probe_poke_copy(out_mixer, &null_p, sizeof(null_p));
+        ((tt::IUnknown *)p)->Release();
+        ((tt::IUnknown *)m)->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

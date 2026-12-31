@@ -1019,15 +1019,22 @@ public:
 };
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateTopology(IMFTopology_ **out) { if (!out) return E_POINTER; Topology *t = Topology::create(); if (!t) { *out = nullptr; return E_OUTOFMEMORY; } *out = t; return S_OK; }
+static WINAPI HRESULT tt_MFCreateTopology(IMFTopology_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFTopology_ *)nullptr)) return E_POINTER;
+    Topology *t = Topology::create();
+    if (!t) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFTopology_ *>(t))) { t->Release(); return E_POINTER; }
+    return S_OK;
+}
 static WINAPI HRESULT tt_MFCreateTopologyNode(DWORD type, IMFTopologyNode_ **out)
 {
     if (!out) return E_POINTER;
     if (type > MF_TOPOLOGY_TEE_NODE) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFTopologyNode_ *)nullptr)) return E_POINTER;
     Node *n = Node::create(type);
     if (!n) return E_OUTOFMEMORY;
-    *out = n;
+    if (!tt_poke(out, static_cast<IMFTopologyNode_ *>(n))) { n->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD stream, BOOL output, IMFMediaType_ **type)
@@ -2455,7 +2462,14 @@ public:
 };
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) { tt_set_last_error(0); return E_POINTER; } TopoLoader *tl = new (std::nothrow) TopoLoader; if (!tl) { *out = nullptr; return E_OUTOFMEMORY; } *out = tl; return S_OK; }
+static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFTopoLoader_ *)nullptr)) { tt_set_last_error(0); return E_POINTER; }
+    TopoLoader *tl = new (std::nothrow) TopoLoader;
+    if (!tl) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFTopoLoader_ *>(tl))) { tl->Release(); return E_POINTER; }
+    return S_OK;
+}
 
 /* ================================================================== clocks */
 
@@ -3590,36 +3604,50 @@ public:
 };
 HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (*piid == IID_IMFRateControl) {
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+    if (g == IID_IMFRateControl) {
         Rate *r = new (std::nothrow) Rate(this);
         if (!r) return E_OUTOFMEMORY;
-        *out = static_cast<IMFRateControl_ *>(r);
+        if (!tt_poke(out, static_cast<void *>(static_cast<IMFRateControl_ *>(r)))) { r->Release(); return E_POINTER; }
         return S_OK;
     }
-    if (*piid == IID_IMFTimer_) {
+    if (g == IID_IMFTimer_) {
         Timer *tm = new (std::nothrow) Timer(this);
         if (!tm) return E_OUTOFMEMORY;
-        *out = static_cast<IMFTimer_ *>(tm);
+        if (!tt_poke(out, static_cast<void *>(static_cast<IMFTimer_ *>(tm)))) { tm->Release(); return E_POINTER; }
         return S_OK;
     }
-    if (*piid == IID_IMFShutdown) {
+    if (g == IID_IMFShutdown) {
         ShutdownObj *sd = new (std::nothrow) ShutdownObj(this);
         if (!sd) return E_OUTOFMEMORY;
-        *out = static_cast<IMFShutdown_ *>(sd);
+        if (!tt_poke(out, static_cast<void *>(static_cast<IMFShutdown_ *>(sd)))) { sd->Release(); return E_POINTER; }
         return S_OK;
     }
-    return qi(*piid, out, { &IID_IMFClock, &IID_IMFPresentationClock, &IID_TtPresentationClock });
+    return qi(g, out, { &IID_IMFClock, &IID_IMFPresentationClock, &IID_TtPresentationClock });
 }
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out) { if (!out) return E_POINTER; SystemTimeSource *s = new (std::nothrow) SystemTimeSource; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFPresentationTimeSource_ *)nullptr)) return E_POINTER;
+    SystemTimeSource *s = new (std::nothrow) SystemTimeSource;
+    if (!s) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFPresentationTimeSource_ *>(s))) { s->Release(); return E_POINTER; }
+    return S_OK;
+}
 /* mfsinks.cpp: the audio renderer's presentation time source */
 IMFPresentationTimeSource_ *tt_mf_audio_time_source(void) { return new (std::nothrow) SystemTimeSource(true); }
-static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!tt_mf_started()) return MF_E_SHUTDOWN; if (!out) return E_POINTER; PresentationClock *c = new (std::nothrow) PresentationClock; if (!c) { *out = nullptr; return E_OUTOFMEMORY; } *out = c; return S_OK; }
+static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out)
+{
+    if (!tt_mf_started()) return MF_E_SHUTDOWN;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFPresentationClock_ *)nullptr)) return E_POINTER;
+    PresentationClock *c = new (std::nothrow) PresentationClock;
+    if (!c) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFPresentationClock_ *>(c))) { c->Release(); return E_POINTER; }
+    return S_OK;
+}
 
 /* ================================================================== the media session */
 

@@ -691,19 +691,24 @@ static WINAPI LONG tt_RpcAsyncInitializeHandle(RPC_ASYNC_STATE_ *as, unsigned in
 {
     if (!as || size != sizeof(RPC_ASYNC_STATE_) || !tt_mem_writable(as, size)) return RPC_S_INVALID_ARG;
     /* the caller's own fields (UserInfo, Event, NotificationType, u) stay as they are */
-    as->Size = size;
-    as->Signature = RPC_ASYNC_SIG;
-    as->Lock = 0;
-    as->Flags = 0;
-    as->StubInfo = nullptr;
-    as->RuntimeInfo = nullptr;   /* set once a call runs on the handle */
-    memset(as->Reserved, 0, sizeof as->Reserved);
+    unsigned long sig = RPC_ASYNC_SIG, zero_ul = 0;
+    void *null_p = nullptr;
+    if (!tt_probe_poke_copy(&as->Size, &size, sizeof as->Size) ||
+        !tt_probe_poke_copy(&as->Signature, &sig, sizeof as->Signature) ||
+        !tt_probe_poke_copy(&as->Lock, &zero_ul, sizeof as->Lock) ||
+        !tt_probe_poke_copy(&as->Flags, &zero_ul, sizeof as->Flags) ||
+        !tt_probe_poke_copy(&as->StubInfo, &null_p, sizeof as->StubInfo) ||
+        !tt_probe_poke_copy(&as->RuntimeInfo, &null_p, sizeof as->RuntimeInfo) ||
+        !tt_poke_zero(as->Reserved, sizeof as->Reserved))
+        return RPC_S_INVALID_ARG;
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
 {
-    if (!as || !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_))) return RPC_S_INVALID_ASYNC_HANDLE;
-    if (as->Signature != RPC_ASYNC_SIG || !as->RuntimeInfo) return RPC_S_INVALID_BINDING;   /* no call runs on it */
+    RPC_ASYNC_STATE_ snap{};
+    if (!as || !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || !tt_probe_peek_copy(&snap, as, sizeof snap))
+        return RPC_S_INVALID_ASYNC_HANDLE;
+    if (snap.Signature != RPC_ASYNC_SIG || !snap.RuntimeInfo) return RPC_S_INVALID_BINDING;   /* no call runs on it */
     if (AsyncCall *ac = async_find_ref(as)) {
         LONG st;
         {
@@ -715,7 +720,7 @@ static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
         async_call_unref(ac);
         return st;
     }
-    return (LONG)as->Reserved[1];
+    return (LONG)snap.Reserved[1];
 }
 static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
 {

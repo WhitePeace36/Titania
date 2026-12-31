@@ -89,13 +89,9 @@ static inline void usp_guest_read(void *dst, const void *src, size_t n)
 {
     while (__builtin_expect(!tt_peek_copy(dst, src, n), 0)) TT_COLD_CALL(usp_raise_fault_cold, 0, 0);
 }
-static inline void usp_guest_touch(void *p, size_t n)
+static inline void usp_guest_write(void *dst, const void *src, size_t n)
 {
-    const uintptr_t a = (uintptr_t)p, last = a + n - 1 < a ? ~(uintptr_t)0 : a + n - 1;
-    for (uintptr_t at = a;; at = (at | 4095u) + 1) {
-        while (__builtin_expect(!tt_touch_write_byte((void *)at), 0)) TT_COLD_CALL(usp_raise_fault_cold, 1, 0);
-        if ((at | 4095u) >= last) return;
-    }
+    while (__builtin_expect(!tt_poke_copy(dst, src, n), 0)) TT_COLD_CALL(usp_raise_fault_cold, 1, 0);
 }
 }
 
@@ -2178,8 +2174,8 @@ static WINAPI TT_NOSP HRESULT tt_ScriptCacheGetHeight(HDC hdc, void **psc, LONG 
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
-    usp_guest_touch(height, sizeof *height);
-    *height = c->tm.tmHeight;
+    LONG h = c->tm.tmHeight;
+    usp_guest_write(height, &h, sizeof h);
     return S_OK;
 }
 static WINAPI TT_NOSP HRESULT tt_ScriptGetFontProperties(HDC hdc, void **psc, SCRIPT_FONTPROPERTIES_ *fp)
@@ -2191,8 +2187,7 @@ static WINAPI TT_NOSP HRESULT tt_ScriptGetFontProperties(HDC hdc, void **psc, SC
     int cb = 0;
     usp_guest_read(&cb, &fp->cBytes, sizeof cb);
     if (cb != (int)sizeof *fp) return E_INVALIDARG;
-    usp_guest_touch(fp, sizeof *fp);
-    *fp = c->fp;
+    usp_guest_write(fp, &c->fp, sizeof *fp);
     return S_OK;
 }
 static WINAPI __attribute__((noinline)) HRESULT script_get_glyph_abc_ms(HDC hdc, void **psc, WORD glyph, ABC_ *abc)
@@ -2202,10 +2197,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_get_glyph_abc_ms(HDC hdc,
     if (hr != S_OK) return hr;
     ABC_ got;   /* the program's memory only without the lock */
     { tt::ScopedLock l(c->lock); hr = glyph_abcs(hdc, c, &glyph, 1, &got); }
-    if (hr == S_OK) {
-        tt_guest_touch(abc, sizeof *abc);
-        *abc = got;
-    }
+    if (hr == S_OK) tt_guest_write(abc, &got, sizeof got);
     return hr;
 }
 static WINAPI TT_NOSP HRESULT tt_ScriptGetGlyphABCWidth(HDC hdc, void **psc, WORD glyph, ABC_ *abc)

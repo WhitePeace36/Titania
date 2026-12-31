@@ -998,15 +998,14 @@ void WINAPI DesiredIface::Clear() { s->clear_desired(); }
 
 static HRESULT create_memory_buffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFMediaBuffer_ *)nullptr)) return E_POINTER;
     uint64_t need = (uint64_t)max + (uint64_t)align + 1;
     if (need > SIZE_MAX) return E_OUTOFMEMORY;
     uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
     if (!raw) return E_OUTOFMEMORY;
     MemoryBuffer *mb = new (std::nothrow) MemoryBuffer(raw, max, align);
     if (!mb) { free(raw); return E_OUTOFMEMORY; }
-    *out = mb;
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(mb))) { mb->Release(); return E_POINTER; }
     return S_OK;
 }
 HRESULT tt_mf_create_media_type(IMFMediaType_ **out)
@@ -1029,26 +1028,57 @@ HRESULT tt_mf_create_sample(IMFSample_ **out)
 }
 HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { return create_memory_buffer(max, 15, out); }
 
-static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (void)size; if (!out) return E_POINTER; AttributeStore *a = new (std::nothrow) AttributeStore; if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
+static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size)
+{
+    (void)size;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFAttributes_ *)nullptr)) return E_POINTER;
+    AttributeStore *a = new (std::nothrow) AttributeStore;
+    if (!a) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFAttributes_ *>(a))) { a->Release(); return E_POINTER; }
+    return S_OK;
+}
 static WINAPI HRESULT tt_MFCreateMediaType(IMFMediaType_ **out) { return tt_mf_create_media_type(out); }
 static WINAPI HRESULT tt_MFCreateSample(IMFSample_ **out) { return tt_mf_create_sample(out); }
 static WINAPI HRESULT tt_MFCreateMemoryBuffer(DWORD max, IMFMediaBuffer_ **out) { return tt_mf_create_memory_buffer(max, out); }
 static WINAPI HRESULT tt_MFCreateTrackedSample(IMFTrackedSample_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFTrackedSample_ *)nullptr)) return E_POINTER;
     Sample *s = new (std::nothrow) Sample;
-    if (!s) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!s) return E_OUTOFMEMORY;
     s->tracked_ = true;
-    *out = &s->tracked_iface_;
+    if (!tt_poke(out, static_cast<IMFTrackedSample_ *>(&s->tracked_iface_))) { s->Release(); return E_POINTER; }
     return S_OK;
 }
-HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new (std::nothrow) Sample; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } s->tracked_ = true; *out = s; return S_OK; }
-HRESULT tt_mf_create_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new (std::nothrow) Sample; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } s->tracked_ = true; s->desired_ = true; *out = s; return S_OK; }
-HRESULT tt_mf_create_surface_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new (std::nothrow) Sample; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } s->tracked_ = true; s->desired_ = true; s->surface_sample_ = true; *out = s; return S_OK; }
+HRESULT tt_mf_create_tracked_sample(IMFSample_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
+    Sample *s = new (std::nothrow) Sample;
+    if (!s) return E_OUTOFMEMORY;
+    s->tracked_ = true;
+    if (!tt_poke(out, static_cast<IMFSample_ *>(s))) { s->Release(); return E_POINTER; }
+    return S_OK;
+}
+HRESULT tt_mf_create_video_sample(IMFSample_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
+    Sample *s = new (std::nothrow) Sample;
+    if (!s) return E_OUTOFMEMORY;
+    s->tracked_ = true; s->desired_ = true;
+    if (!tt_poke(out, static_cast<IMFSample_ *>(s))) { s->Release(); return E_POINTER; }
+    return S_OK;
+}
+HRESULT tt_mf_create_surface_video_sample(IMFSample_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
+    Sample *s = new (std::nothrow) Sample;
+    if (!s) return E_OUTOFMEMORY;
+    s->tracked_ = true; s->desired_ = true; s->surface_sample_ = true;
+    if (!tt_poke(out, static_cast<IMFSample_ *>(s))) { s->Release(); return E_POINTER; }
+    return S_OK;
+}
 static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFMediaBuffer_ *)nullptr)) return E_POINTER;
     if (align > 0x100000u || (align & (align + 1))) return E_INVALIDARG;   /* MF_xBYTE_ALIGNMENT: 2^n - 1, capped at 1 MiB */
     return create_memory_buffer(max, align < 15 ? 15 : align, out);
 }

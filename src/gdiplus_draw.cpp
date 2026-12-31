@@ -1791,13 +1791,17 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     if (!g || !out) return InvalidParameter;
     GP_LOCK(g);
     if (g->lock_depth > 1) return ObjectBusy;
-    *out = nullptr;
-    if (g->hdc) { *out = g->hdc; gp_lock_.hold_dc(); return Ok; }
+    if (!tt_poke(out, (HDC)nullptr)) return InvalidParameter;
+    if (g->hdc) {
+        if (!tt_poke(out, g->hdc)) return InvalidParameter;
+        gp_lock_.hold_dc();
+        return Ok;
+    }
     if (gp_has_meta(g) && meta_is_recording(g)) {
         HDC dc = meta_get_dc(g);
         if (!dc) return GenericError;
+        if (!tt_poke(out, dc)) return InvalidParameter;
         gp_lock_.hold_dc();
-        *out = dc;
         return Ok;
     }
     /* a bitmap: write-only DIB filled with Windows' 0x0c0b0d sentinel (R=0x0d, G=0x0b, B=0x0c) without reading b->bits */
@@ -1817,8 +1821,8 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     size_t npix = (size_t)b->w * b->h;
     uint32_t *px = (uint32_t *)g->outbits;
     for (size_t i = 0; i < npix; i++) px[i] = 0x000d0b0cu;
+    if (!tt_poke(out, g->outdc)) return InvalidParameter;
     gp_lock_.hold_dc(); __atomic_add_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
-    *out = g->outdc;
     return Ok;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
@@ -1872,7 +1876,7 @@ static WINAPI GpStatus tt_GdipFlush(GpGraphics *g, INT) { if (!g) return Invalid
 
 /* ---------------------------------------------------------------- state */
 #define GP_GET(name, field) \
-    static WINAPI GpStatus tt_Gdip##name(GpGraphics *g, INT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->st.field; return Ok; }
+    static WINAPI GpStatus tt_Gdip##name(GpGraphics *g, INT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); return tt_poke(v, g->st.field) ? Ok : InvalidParameter; }
 GP_GET(GetInterpolationMode, interp)
 GP_GET(GetSmoothingMode, smoothing)
 GP_GET(GetCompositingMode, compositing)
@@ -1880,7 +1884,7 @@ GP_GET(GetCompositingQuality, comp_quality)
 GP_GET(GetPixelOffsetMode, pixel_offset)
 GP_GET(GetTextRenderingHint, text_hint)
 GP_GET(GetPageUnit, page_unit)
-static WINAPI GpStatus tt_GdipGetTextContrast(GpGraphics *g, UINT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = (UINT)g->st.text_contrast; return Ok; }
+static WINAPI GpStatus tt_GdipGetTextContrast(GpGraphics *g, UINT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); return tt_poke(v, (UINT)g->st.text_contrast) ? Ok : InvalidParameter; }
 static WINAPI __attribute__((noinline, cold)) void meta_rec_prop_cold(GpGraphics *g, WORD rec, WORD fl)
 {
     if (meta_is_emfplus(g)) meta_rec_prop(g, rec, fl, nullptr, 0);
@@ -1950,9 +1954,9 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetPageScale(GpGraphics *g, REAL v)
     if (__builtin_expect(gp_has_meta(g), 0)) meta_rec_page_transform_cold(g);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPageScale(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->st.page_scale; return Ok; }
-static WINAPI GpStatus tt_GdipGetDpiX(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->dpix; return Ok; }
-static WINAPI GpStatus tt_GdipGetDpiY(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->dpiy; return Ok; }
+static WINAPI GpStatus tt_GdipGetPageScale(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); return tt_probe_poke_copy(v, &g->st.page_scale, sizeof(*v)) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetDpiX(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); return tt_probe_poke_copy(v, &g->dpix, sizeof(*v)) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetDpiY(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); return tt_probe_poke_copy(v, &g->dpiy, sizeof(*v)) ? Ok : InvalidParameter; }
 static WINAPI TT_NOSP GpStatus tt_GdipSetRenderingOrigin(GpGraphics *g, INT x, INT y)
 {
     if (!g) return InvalidParameter;
@@ -2091,9 +2095,9 @@ static WINAPI TT_NOSP GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, cons
 
 /* ---------------------------------------------------------------- brushes and pens */
 static WINAPI TT_NOSP GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!gp_initialized()) return GdiplusNotInitialized; if (!gp_zero_out(out)) return InvalidParameter; GpBrush *b = new (std::nothrow) GpBrush(); if (!b) return OutOfMemory; b->color = c; return gp_publish_obj(out, b, GP_KIND_BRUSH); }
-static WINAPI GpStatus tt_GdipGetSolidFillColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeSolidColor) return InvalidParameter; *c = b->color; return Ok; }
+static WINAPI GpStatus tt_GdipGetSolidFillColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeSolidColor) return InvalidParameter; return tt_poke(c, b->color) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetSolidFillColor(GpBrush *b, ARGB c) { if (!b || b->type != BrushTypeSolidColor) return InvalidParameter; b->color = c; return Ok; }
-static WINAPI GpStatus tt_GdipGetBrushType(GpBrush *b, INT *t) { if (!b || !t) return InvalidParameter; *t = b->type; return Ok; }
+static WINAPI GpStatus tt_GdipGetBrushType(GpBrush *b, INT *t) { if (!b || !t) return InvalidParameter; return tt_poke(t, b->type) ? Ok : InvalidParameter; }
 static WINAPI TT_NOSP GpStatus tt_GdipCloneBrush(GpBrush *b, GpBrush **out) { if (!gp_zero_out(out)) return InvalidParameter; if (!gp_valid(b, GP_KIND_BRUSH)) return InvalidParameter; GpBrush *n = new (std::nothrow) GpBrush(*b); if (!n) return OutOfMemory; return gp_publish_obj(out, n, GP_KIND_BRUSH); }
 static WINAPI TT_NOSP GpStatus tt_GdipDeleteBrush(GpBrush *b) { if (!gp_unreg(b, GP_KIND_BRUSH)) return InvalidParameter; delete b; return Ok; }
 /* Windows' line brush model (Wine's tests): the gradient runs across rect.Width in gradient space; xform rotates and
@@ -2220,9 +2224,9 @@ static WINAPI GpStatus tt_GdipCreateHatchBrush(INT style, ARGB fore, ARGB back, 
     b->type = BrushTypeHatchFill; b->hatch = style; b->color = fore; b->color2 = back;
     return gp_publish_obj(out, b, GP_KIND_BRUSH);
 }
-static WINAPI GpStatus tt_GdipGetHatchStyle(GpBrush *b, INT *v) { if (!b || !v || b->type != BrushTypeHatchFill) return InvalidParameter; *v = b->hatch; return Ok; }
-static WINAPI GpStatus tt_GdipGetHatchForegroundColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeHatchFill) return InvalidParameter; *c = b->color; return Ok; }
-static WINAPI GpStatus tt_GdipGetHatchBackgroundColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeHatchFill) return InvalidParameter; *c = b->color2; return Ok; }
+static WINAPI GpStatus tt_GdipGetHatchStyle(GpBrush *b, INT *v) { if (!b || !v || b->type != BrushTypeHatchFill) return InvalidParameter; return tt_poke(v, b->hatch) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetHatchForegroundColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeHatchFill) return InvalidParameter; return tt_poke(c, b->color) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetHatchBackgroundColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeHatchFill) return InvalidParameter; return tt_poke(c, b->color2) ? Ok : InvalidParameter; }
 
 static bool pen_unit_ok(INT u) { return u >= UnitWorld && u <= UnitMillimeter && u != UnitDisplay; }
 static WINAPI GpStatus tt_GdipCreatePen1(ARGB c, REAL w, INT unit, GpPen **out)
@@ -2252,10 +2256,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipClonePen(GpPen *p, GpPen **out)
     return gp_publish_obj(out, c, GP_KIND_PEN);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipDeletePen(GpPen *p) { if (!gp_unreg(p, GP_KIND_PEN)) return InvalidParameter; delete p; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenWidth(GpPen *p, REAL *w) { if (!p || !w) return InvalidParameter; *w = p->width; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenWidth(GpPen *p, REAL *w) { if (!p || !w) return InvalidParameter; return tt_probe_poke_copy(w, &p->width, sizeof(*w)) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetPenWidth(GpPen *p, REAL w) { if (!p) return InvalidParameter; p->width = w; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenUnit(GpPen *p, INT *u) { if (!p || !u) return InvalidParameter; *u = p->unit; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenColor(GpPen *p, ARGB *c) { if (!p || !c) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; *c = p->brush.color; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenUnit(GpPen *p, INT *u) { if (!p || !u) return InvalidParameter; return tt_poke(u, p->unit) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetPenColor(GpPen *p, ARGB *c) { if (!p || !c) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; return tt_poke(c, p->brush.color) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetPenColor(GpPen *p, ARGB c) { if (!p) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; p->brush.color = c; return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPenBrushFill(GpPen *p, GpBrush *b) { if (!p || !b || !gp_valid(p, GP_KIND_PEN) || !gp_valid(b, GP_KIND_BRUSH)) return InvalidParameter; p->brush = *b; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenDashStyle(GpPen *p, INT s)
@@ -2264,7 +2268,7 @@ static WINAPI GpStatus tt_GdipSetPenDashStyle(GpPen *p, INT s)
     p->dash_style = s;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPenDashStyle(GpPen *p, INT *s) { if (!p || !s) return InvalidParameter; *s = p->dash_style; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenDashStyle(GpPen *p, INT *s) { if (!p || !s) return InvalidParameter; return tt_poke(s, p->dash_style) ? Ok : InvalidParameter; }
 /* the pattern GetPenDashArray reports: the style's, the custom one, nothing for solid */
 static size_t pen_dashes(const GpPen *p, const REAL **out)
 {
@@ -2297,8 +2301,7 @@ static WINAPI GpStatus tt_GdipGetPenDashCount(GpPen *p, INT *n)
 {
     if (!p || !n) return InvalidParameter;
     const REAL *d;
-    *n = (INT)pen_dashes(p, &d);
-    return Ok;
+    return tt_poke(n, (INT)pen_dashes(p, &d)) ? Ok : InvalidParameter;
 }
 /* Windows: fewer entries than the pattern has are copied (Ok), more are InvalidParameter */
 static WINAPI TT_NOSP GpStatus tt_GdipGetPenDashArray(GpPen *p, REAL *d, INT n)
@@ -2312,7 +2315,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPenDashArray(GpPen *p, REAL *d, INT n)
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetPenDashOffset(GpPen *p, REAL o) { if (!p || !isfinite(o)) return InvalidParameter; p->dash_offset = o; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenDashOffset(GpPen *p, REAL *o) { if (!p || !o) return InvalidParameter; *o = p->dash_offset; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenDashOffset(GpPen *p, REAL *o) { if (!p || !o) return InvalidParameter; return tt_probe_poke_copy(o, &p->dash_offset, sizeof(*o)) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetPenDashCap197819(GpPen *p, INT c)
 {
     if (!p) return InvalidParameter;
@@ -2320,7 +2323,7 @@ static WINAPI GpStatus tt_GdipSetPenDashCap197819(GpPen *p, INT c)
     p->dash_cap = c;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPenDashCap197819(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->dash_cap; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenDashCap197819(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; return tt_poke(c, p->dash_cap) ? Ok : InvalidParameter; }
 
 /* ---------------------------------------------------------------- line caps, joins and custom caps */
 static bool cap_ok(INT c) { return (c >= LineCapFlat && c <= LineCapTriangle) || (c >= LineCapNoAnchor && c <= LineCapArrowAnchor) || c == LineCapCustom; }
@@ -2334,17 +2337,17 @@ static WINAPI GpStatus tt_GdipSetPenLineCap197819(GpPen *p, INT start, INT end, 
 }
 static WINAPI GpStatus tt_GdipSetPenStartCap(GpPen *p, INT c) { if (!p) return InvalidParameter; p->start_cap = c; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenEndCap(GpPen *p, INT c) { if (!p) return InvalidParameter; p->end_cap = c; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenStartCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->start_cap; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenEndCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->end_cap; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenStartCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; return tt_poke(c, p->start_cap) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetPenEndCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; return tt_poke(c, p->end_cap) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetPenLineJoin(GpPen *p, INT j) { if (!p) return InvalidParameter; p->join = j; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenLineJoin(GpPen *p, INT *j) { if (!p || !j) return InvalidParameter; *j = p->join; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenLineJoin(GpPen *p, INT *j) { if (!p || !j) return InvalidParameter; return tt_poke(j, p->join) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetPenMiterLimit(GpPen *p, REAL v)
 {
     if (!p || isnan(v)) return InvalidParameter;
     p->miter_limit = v < 1 ? 1 : v;   /* Windows' docs: a limit below 1 is 1 */
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPenMiterLimit(GpPen *p, REAL *v) { if (!p || !v) return InvalidParameter; *v = p->miter_limit; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenMiterLimit(GpPen *p, REAL *v) { if (!p || !v) return InvalidParameter; return tt_probe_poke_copy(v, &p->miter_limit, sizeof(*v)) ? Ok : InvalidParameter; }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPenCustomStartCap(GpPen *p, GpCustomLineCap *c)
 {
     if (!p || !c) return InvalidParameter;
@@ -2408,7 +2411,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipCloneCustomLineCap(GpCustomLineCap *c, GpC
     if (!n) return OutOfMemory;
     return gp_publish_obj(out, n, GP_KIND_CAP);
 }
-static WINAPI GpStatus tt_GdipGetCustomLineCapType(GpCustomLineCap *c, INT *t) { if (!c || !t) return InvalidParameter; *t = c->type; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapType(GpCustomLineCap *c, INT *t) { if (!c || !t) return InvalidParameter; return tt_poke(t, c->type) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetCustomLineCapStrokeCaps(GpCustomLineCap *c, INT start, INT end)
 {
     if (!c || !basic_cap(start) || !basic_cap(end)) return InvalidParameter;
@@ -2422,13 +2425,13 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetCustomLineCapStrokeCaps(GpCustomLineCap
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetCustomLineCapStrokeJoin(GpCustomLineCap *c, INT j) { if (!c || !join_ok(j)) return InvalidParameter; c->stroke_join = j; return Ok; }
-static WINAPI GpStatus tt_GdipGetCustomLineCapStrokeJoin(GpCustomLineCap *c, INT *j) { if (!c || !j) return InvalidParameter; *j = c->stroke_join; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapStrokeJoin(GpCustomLineCap *c, INT *j) { if (!c || !j) return InvalidParameter; return tt_poke(j, c->stroke_join) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetCustomLineCapBaseCap(GpCustomLineCap *c, INT b) { if (!c || !basic_cap(b)) return InvalidParameter; c->base_cap = b; return Ok; }
-static WINAPI GpStatus tt_GdipGetCustomLineCapBaseCap(GpCustomLineCap *c, INT *b) { if (!c || !b) return InvalidParameter; *b = c->base_cap; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapBaseCap(GpCustomLineCap *c, INT *b) { if (!c || !b) return InvalidParameter; return tt_poke(b, c->base_cap) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetCustomLineCapBaseInset(GpCustomLineCap *c, REAL v) { if (!c || !isfinite(v)) return InvalidParameter; c->base_inset = v; return Ok; }
-static WINAPI GpStatus tt_GdipGetCustomLineCapBaseInset(GpCustomLineCap *c, REAL *v) { if (!c || !v) return InvalidParameter; *v = c->base_inset; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapBaseInset(GpCustomLineCap *c, REAL *v) { if (!c || !v) return InvalidParameter; return tt_probe_poke_copy(v, &c->base_inset, sizeof(*v)) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetCustomLineCapWidthScale(GpCustomLineCap *c, REAL v) { if (!c || !isfinite(v)) return InvalidParameter; c->width_scale = v; return Ok; }
-static WINAPI GpStatus tt_GdipGetCustomLineCapWidthScale(GpCustomLineCap *c, REAL *v) { if (!c || !v) return InvalidParameter; *v = c->width_scale; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapWidthScale(GpCustomLineCap *c, REAL *v) { if (!c || !v) return InvalidParameter; return tt_probe_poke_copy(v, &c->width_scale, sizeof(*v)) ? Ok : InvalidParameter; }
 /* an adjustable arrow: its tip on the end point, height and width in pen widths. The line stops where the arrow is
  * one pen wide (inset height / width), under a filled arrow, and ends in a triangle there (Windows' base cap). */
 static void arrow_update(GpCustomLineCap *c) { c->base_inset = c->arrow_w != 0 ? c->arrow_h / c->arrow_w : 0; }
@@ -2446,13 +2449,13 @@ static WINAPI GpStatus tt_GdipCreateAdjustableArrowCap(REAL h, REAL w, BOOL fill
 }
 static GpCustomLineCap *arrow(GpCustomLineCap *c) { return c && c->type == CustomLineCapTypeAdjustableArrow ? c : nullptr; }
 static WINAPI GpStatus tt_GdipSetAdjustableArrowCapHeight(GpCustomLineCap *c, REAL v) { if (!arrow(c) || !isfinite(v)) return InvalidParameter; c->arrow_h = v; arrow_update(c); return Ok; }
-static WINAPI GpStatus tt_GdipGetAdjustableArrowCapHeight(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; *v = c->arrow_h; return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapHeight(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; return tt_probe_poke_copy(v, &c->arrow_h, sizeof(*v)) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetAdjustableArrowCapWidth(GpCustomLineCap *c, REAL v) { if (!arrow(c) || !isfinite(v)) return InvalidParameter; c->arrow_w = v; arrow_update(c); return Ok; }
-static WINAPI GpStatus tt_GdipGetAdjustableArrowCapWidth(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; *v = c->arrow_w; return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapWidth(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; return tt_probe_poke_copy(v, &c->arrow_w, sizeof(*v)) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetAdjustableArrowCapMiddleInset(GpCustomLineCap *c, REAL v) { if (!arrow(c) || !isfinite(v)) return InvalidParameter; c->arrow_mid = v; return Ok; }
-static WINAPI GpStatus tt_GdipGetAdjustableArrowCapMiddleInset(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; *v = c->arrow_mid; return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapMiddleInset(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; return tt_probe_poke_copy(v, &c->arrow_mid, sizeof(*v)) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetAdjustableArrowCapFillState(GpCustomLineCap *c, BOOL f) { if (!arrow(c)) return InvalidParameter; c->arrow_fill = f != FALSE; return Ok; }
-static WINAPI GpStatus tt_GdipGetAdjustableArrowCapFillState(GpCustomLineCap *c, BOOL *f) { if (!arrow(c) || !f) return InvalidParameter; *f = c->arrow_fill; return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapFillState(GpCustomLineCap *c, BOOL *f) { if (!arrow(c) || !f) return InvalidParameter; return tt_poke(f, (BOOL)c->arrow_fill) ? Ok : InvalidParameter; }
 
 /* ---------------------------------------------------------------- fills and outlines */
 static GpStatus check(GpGraphics *g, const void *obj) { return g && obj ? Ok : InvalidParameter; }
@@ -3181,7 +3184,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetTextureImage(GpBrush *b, GpImage **out)
     if (st == Ok) *out = c;
     return st;
 }
-static WINAPI GpStatus tt_GdipGetTextureWrapMode(GpBrush *b, INT *w) { if (!texture(b) || !w) return InvalidParameter; *w = b->wrap; return Ok; }
+static WINAPI GpStatus tt_GdipGetTextureWrapMode(GpBrush *b, INT *w) { if (!texture(b) || !w) return InvalidParameter; return tt_poke(w, b->wrap) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetTextureWrapMode(GpBrush *b, INT w) { if (!texture(b) || !wrap_ok(w)) return InvalidParameter; b->wrap = w; return Ok; }
 static WINAPI GpStatus tt_GdipGetTextureTransform(GpBrush *b, GpMatrix *m) { if (!texture(b) || !m) return InvalidParameter; *m = b->tex_m; return Ok; }
 /* a transform that cannot be inverted (or is not finite) is refused, the old one stays */
@@ -3566,9 +3569,9 @@ static WINAPI TT_NOSP GpStatus tt_GdipCloneFont(GpFont *f, GpFont **out)
     return gp_publish_obj(out, c, GP_KIND_FONT);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipDeleteFont(GpFont *f) { if (!gp_unreg(f, GP_KIND_FONT)) return InvalidParameter; delete f; return Ok; }
-static WINAPI GpStatus tt_GdipGetFontSize(GpFont *f, REAL *s) { if (!f || !s) return InvalidParameter; *s = f->size; return Ok; }
-static WINAPI GpStatus tt_GdipGetFontStyle(GpFont *f, INT *s) { if (!f || !s) return InvalidParameter; *s = f->style; return Ok; }
-static WINAPI GpStatus tt_GdipGetFontUnit(GpFont *f, INT *u) { if (!f || !u) return InvalidParameter; *u = f->unit; return Ok; }
+static WINAPI GpStatus tt_GdipGetFontSize(GpFont *f, REAL *s) { if (!f || !s) return InvalidParameter; return tt_probe_poke_copy(s, &f->size, sizeof(*s)) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetFontStyle(GpFont *f, INT *s) { if (!f || !s) return InvalidParameter; return tt_poke(s, f->style) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetFontUnit(GpFont *f, INT *u) { if (!f || !u) return InvalidParameter; return tt_poke(u, f->unit) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out)
 {
     if (!f || !out) return InvalidParameter;
@@ -4099,15 +4102,15 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetFontHeight(const GpFont *font, const Gp
                           : g->st.page_unit == UnitPixel ? 1.0f : unit_px(g->st.page_unit, dpi)) * ps;
             sz = page_sy > 0 ? px / page_sy : px;
         }
-        *h = sz * m[3] / m[0];
-        return Ok;
+        REAL out_h = sz * m[3] / m[0];
+        return tt_probe_poke_copy(h, &out_h, sizeof(out_h)) ? Ok : InvalidParameter;
     }
     REAL scale = 1, em = g ? font_px(g, font, &scale) : font_px_dc(nullptr, font);
     TEXTMETRIC_ tm;
     if (!font_tm(font, em, &tm)) return OutOfMemory;
     REAL px = (REAL)(tm.tmHeight + tm.tmExternalLeading);
-    *h = px / scale;
-    return Ok;
+    REAL out_h = px / scale;
+    return tt_probe_poke_copy(h, &out_h, sizeof(out_h)) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetLogFontW(GpFont *font, GpGraphics *g, LOGFONTW_ *lf)
 {
@@ -4211,15 +4214,15 @@ static WINAPI GpStatus tt_GdipDeleteStringFormat(GpStringFormat *f)
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetStringFormatAlign(GpStringFormat *f, INT a) { if (!f || a < 0 || a > 2) return InvalidParameter; f->align = a; return Ok; }
-static WINAPI GpStatus tt_GdipGetStringFormatAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; *a = f->align; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; return tt_poke(a, f->align) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetStringFormatLineAlign(GpStringFormat *f, INT a) { if (!f || a < 0 || a > 2) return InvalidParameter; f->line_align = a; return Ok; }
-static WINAPI GpStatus tt_GdipGetStringFormatLineAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; *a = f->line_align; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatLineAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; return tt_poke(a, f->line_align) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetStringFormatFlags(GpStringFormat *f, INT v) { if (!f) return InvalidParameter; f->flags = v; return Ok; }
-static WINAPI GpStatus tt_GdipGetStringFormatFlags(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; *v = f->flags; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatFlags(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; return tt_poke(v, f->flags) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetStringFormatHotkeyPrefix(GpStringFormat *f, INT v) { if (!f || v < 0 || v > 2) return InvalidParameter; f->hotkey = v; return Ok; }
-static WINAPI GpStatus tt_GdipGetStringFormatHotkeyPrefix(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; *v = f->hotkey; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatHotkeyPrefix(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; return tt_poke(v, f->hotkey) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetStringFormatTrimming(GpStringFormat *f, INT v) { if (!f || v < 0 || v > 5) return InvalidParameter; f->trimming = v; return Ok; }
-static WINAPI GpStatus tt_GdipGetStringFormatTrimming(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; *v = f->trimming; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatTrimming(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; return tt_poke(v, f->trimming) ? Ok : InvalidParameter; }
 
 TT_EXPORTS("gdiplus", gdiplus_draw,
     TT_X(GdipCreateFromHDC), TT_X(GdipCreateFromHDC2), TT_X(GdipCreateFromHWND), { "GdipCreateFromHWNDICM", (void *)tt_GdipCreateFromHWND },

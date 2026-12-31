@@ -2117,10 +2117,13 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     if (len && (!tt::checked_mul(len, sizeof(char16_t), &in_bytes) || !tt::try_alloc_probe(in_bytes)))
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     std::u16string dst(len, 0);
-    if (len && !tt_peek_copy(dst.data(), pwszInput, in_bytes)) {
-        tt_raise_av(0, pwszInput);
+    auto raise_av = [&](bool wr, const void *addr) -> BOOL {
+        std::u16string().swap(dst);
+        tt_raise_av(wr, addr);
         return fail(ERROR_INVALID_PARAMETER);
-    }
+    };
+    if (len && !tt_peek_copy(dst.data(), pwszInput, in_bytes))
+        return raise_av(false, pwszInput);
 
     size_t sep = dst.find(u"://");
     if (sep != std::u16string::npos && dst.find_first_of(u"/?#", 0) < sep)
@@ -2176,35 +2179,25 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     DWORD need = (DWORD)need_sz;
     DWORD cap = 0;
-    if (!tt_peek_copy(&cap, pcchOutput, sizeof cap)) {
-        tt_raise_av(1, pcchOutput);
-        return fail(ERROR_INVALID_PARAMETER);
-    }
+    if (!tt_peek_copy(&cap, pcchOutput, sizeof cap))
+        return raise_av(true, pcchOutput);
     if (!pwszOutput || cap < need) {
-        if (!tt_poke(pcchOutput, need)) {
-            tt_raise_av(1, pcchOutput);
-            return fail(ERROR_INVALID_PARAMETER);
-        }
+        if (!tt_poke(pcchOutput, need))
+            return raise_av(true, pcchOutput);
         return fail(NTE_BUFFER_TOO_SMALL_);
     }
     size_t out_bytes = 0;
     if (!tt::checked_mul(need_sz, sizeof(WCHAR), &out_bytes))
         return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (!tt_mem_writable(pwszOutput, out_bytes)) {
-        tt_raise_av(1, pwszOutput);
-        return fail(ERROR_INVALID_PARAMETER);
-    }
-    if (!tt_poke_copy(pwszOutput, dst.c_str(), out_bytes)) {
-        tt_raise_av(1, pwszOutput);
-        return fail(ERROR_INVALID_PARAMETER);
-    }
+    if (!tt_mem_writable(pwszOutput, out_bytes))
+        return raise_av(true, pwszOutput);
+    if (!tt_poke_copy(pwszOutput, dst.c_str(), out_bytes))
+        return raise_av(true, pwszOutput);
     /* Win11 26100 prepends "http://" (7 chars) for schemeless inputs under TO_ASCII/TO_UNICODE and adjusts *pcchOutput by -7. */
     if ((dwFlags & (FLAG_TO_ASCII_ | FLAG_TO_UNICODE_)) && sep == std::u16string::npos) {
         DWORD adj = cap >= 7u ? cap - 7u : 0u;
-        if (!tt_poke(pcchOutput, adj)) {
-            tt_raise_av(1, pcchOutput);
-            return fail(ERROR_INVALID_PARAMETER);
-        }
+        if (!tt_poke(pcchOutput, adj))
+            return raise_av(true, pcchOutput);
     }
     return TRUE;
 }

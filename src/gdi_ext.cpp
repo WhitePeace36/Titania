@@ -1153,11 +1153,11 @@ static WINAPI BOOL tt_GdiCurrentProcessSplWow64(void) { return FALSE; }
 static WINAPI BOOL tt_GdiGetEntry(DWORD idx, void *entry_out)
 {
     (void)idx;
-    if (!entry_out || !tt_mem_writable(entry_out, 16)) {
+    static const uint8_t zero[16] = {};
+    if (!entry_out || !tt_mem_writable(entry_out, 16) || !tt_probe_poke_copy(entry_out, zero, 16)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(entry_out, 0, 16);
     return FALSE;
 }
 

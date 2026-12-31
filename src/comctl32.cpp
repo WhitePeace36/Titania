@@ -212,8 +212,11 @@ void pager_copy_w_trunc(WCHAR *dst, int cap, const std::vector<WCHAR> &src)
     if (!dst || cap <= 0 || !tt_mem_writable(dst, (size_t)cap * sizeof(WCHAR))) return;
     size_t avail = src.empty() ? 0 : src.size() - 1;
     size_t take = std::min<size_t>(avail, (size_t)cap);
-    if (take) memcpy(dst, src.data(), take * sizeof(WCHAR));
-    if (take < (size_t)cap) dst[take] = 0;
+    if (take && !tt_probe_poke_copy(dst, src.data(), take * sizeof(WCHAR))) return;
+    if (take < (size_t)cap) {
+        WCHAR z = 0;
+        (void)tt_probe_poke_copy(dst + take, &z, sizeof z);
+    }
 }
 struct pager_gen_desc {
     UINT code_w, code_a;

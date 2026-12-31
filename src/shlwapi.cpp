@@ -1319,7 +1319,7 @@ static WINAPI IStream_ *tt_SHOpenRegStreamA(HANDLE key, const char *sub, const c
 static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_poke(out, (IStream_ *)nullptr)) return E_POINTER;
     Stream *s = Stream::create();
     if (!s) return E_OUTOFMEMORY;
     s->mb->is_hglobal = true;
@@ -1329,7 +1329,7 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
         tt_global_size(hg, &s->mb->hsize);
     }
     s->publish();
-    *out = s;
+    if (!tt_poke(out, static_cast<IStream_ *>(s))) { s->Release(); return E_POINTER; }
     tt_set_last_error(0);
     return S_OK;
 }
@@ -1352,8 +1352,8 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
         hg = s->mb->ensure_hglobal();
     }
     s->Release();
-    if (!hg) { *out = NULL; return E_OUTOFMEMORY; }
-    *out = hg;
+    if (!hg) { (void)tt_poke(out, (void *)nullptr); return E_OUTOFMEMORY; }
+    if (!tt_poke(out, hg)) return E_POINTER;
     return S_OK;
 }
 TT_EXPORTS("ole32", ole32_streams, TT_X(CreateStreamOnHGlobal), TT_X(GetHGlobalFromStream))

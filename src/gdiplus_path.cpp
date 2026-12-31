@@ -286,15 +286,13 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPointCount(GpPath *p, INT *n)
 {
     if (!p || !n) return InvalidParameter;
     if (!gp_valid(p, GP_KIND_PATH)) return InvalidParameter;
-    *n = (INT)p->pts.size();
-    return Ok;
+    return tt_poke(n, (INT)p->pts.size()) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathFillMode(GpPath *p, INT *f)
 {
     if (!p || !f) return InvalidParameter;
     if (!gp_valid(p, GP_KIND_PATH)) return InvalidParameter;
-    *f = p->fill;
-    return Ok;
+    return tt_poke(f, p->fill) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPathFillMode(GpPath *p, INT f)
 {
@@ -1030,8 +1028,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipIsVisiblePathPoint(GpPath *p, REAL x, REAL
 {
     (void)g;
     if (!p || !res) return InvalidParameter;
-    *res = path_hit(*p, x, y);
-    return Ok;
+    return tt_poke(res, (BOOL)path_hit(*p, x, y)) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipIsVisiblePathPointI(GpPath *p, INT x, INT y, GpGraphics *g, BOOL *res) { return tt_GdipIsVisiblePathPoint(p, (REAL)x, (REAL)y, g, res); }
 
@@ -1040,7 +1037,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipIsOutlineVisiblePathPoint(GpPath *p, REAL 
     if (!p || !pen) return InvalidParameter;
     if (!res || !gp_valid(p, GP_KIND_PATH)) return InvalidParameter;
     GP_LOCK(g);
-    *res = FALSE;
+    if (!tt_poke(res, (BOOL)FALSE)) return InvalidParameter;
     if (p->pts.empty()) return Ok;
     GpPath sw(*p);
     GpMatrix dm = g ? device_matrix(g) : GpMatrix();
@@ -1048,8 +1045,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipIsOutlineVisiblePathPoint(GpPath *p, REAL 
     GpStatus st = tt_GdipWidenPath(&sw, pen, g ? &dm : nullptr, FlatnessDefault);
     if (st != Ok) return st;
     sw.fill = FillModeWinding;
-    *res = path_hit(sw, pt.X, pt.Y);
-    return Ok;
+    return tt_poke(res, (BOOL)path_hit(sw, pt.X, pt.Y)) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipIsOutlineVisiblePathPointI(GpPath *p, INT x, INT y, GpPen *pen, GpGraphics *g, BOOL *res)
 {
@@ -1262,8 +1258,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipPathIterGetCount(GpPathIterator *it, INT *
 {
     if (!it || !n) return InvalidParameter;
     if (!gp_valid(it, GP_KIND_PATHITER)) return InvalidParameter;
-    *n = it->count();
-    return Ok;
+    return tt_poke(n, it->count()) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipPathIterGetSubpathCount(GpPathIterator *it, INT *n)
 {
@@ -1271,23 +1266,21 @@ static WINAPI TT_NOSP GpStatus tt_GdipPathIterGetSubpathCount(GpPathIterator *it
     if (!gp_valid(it, GP_KIND_PATHITER)) return InvalidParameter;
     INT c = 0;
     for (BYTE t : it->types) c += (t & PathPointTypePathTypeMask) == PathPointTypeStart;
-    *n = c;
-    return Ok;
+    return tt_poke(n, c) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipPathIterIsValid(GpPathIterator *it, BOOL *v)
 {
     if (!it || !v) return InvalidParameter;
     if (!gp_valid(it, GP_KIND_PATHITER)) return InvalidParameter;
-    *v = TRUE;
-    return Ok;
+    return tt_poke(v, (BOOL)TRUE) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipPathIterHasCurve(GpPathIterator *it, BOOL *v)
 {
     if (!it || !v) return InvalidParameter;
     if (!gp_valid(it, GP_KIND_PATHITER)) return InvalidParameter;
-    *v = FALSE;
-    for (BYTE t : it->types) if ((t & PathPointTypePathTypeMask) == PathPointTypeBezier) { *v = TRUE; break; }
-    return Ok;
+    BOOL has = FALSE;
+    for (BYTE t : it->types) if ((t & PathPointTypePathTypeMask) == PathPointTypeBezier) { has = TRUE; break; }
+    return tt_poke(v, has) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipPathIterRewind(GpPathIterator *it)
 {

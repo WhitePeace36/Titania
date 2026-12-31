@@ -9764,16 +9764,20 @@ static DWORD alloc_text_log_section(DWORD flags, uint64_t *token_out)
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionW(const WCHAR *name, DWORD flags, const WCHAR *inf, uint64_t *token_out)
 {
-    ustr s;
-    if (name && !probe_wstr_in(name, s)) { tt_raise_av(false, name); return FALSE; }
-    if (inf && !probe_wstr_in(inf, s)) { tt_raise_av(false, inf); return FALSE; }
+    bool bad_name = false, bad_inf = false;
+    if (name) { ustr s; bad_name = !probe_wstr_in(name, s); }
+    if (bad_name) { tt_raise_av(false, name); return FALSE; }
+    if (inf) { ustr s; bad_inf = !probe_wstr_in(inf, s); }
+    if (bad_inf) { tt_raise_av(false, inf); return FALSE; }
     return alloc_text_log_section(flags, token_out);
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionA(const char *name, DWORD flags, const char *inf, uint64_t *token_out)
 {
-    ustr s;
-    if (name && !probe_astr_in(name, s)) { tt_raise_av(false, name); return FALSE; }
-    if (inf && !probe_astr_in(inf, s)) { tt_raise_av(false, inf); return FALSE; }
+    bool bad_name = false, bad_inf = false;
+    if (name) { ustr s; bad_name = !probe_astr_in(name, s); }
+    if (bad_name) { tt_raise_av(false, name); return FALSE; }
+    if (inf) { ustr s; bad_inf = !probe_astr_in(inf, s); }
+    if (bad_inf) { tt_raise_av(false, inf); return FALSE; }
     return alloc_text_log_section(flags, token_out);
 }
 static WINAPI DWORD tt_pSetupCloseTextLogSection(uint64_t token, DWORD status)
@@ -10144,11 +10148,12 @@ static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx)
 static BOOL pnp_drp_query_false(const WCHAR *path, BOOL *out)
 {
     if (!path) { set_error(0); return TRUE; }
-    ustr s;
-    if (!probe_wstr_in(path, s)) { tt_raise_av(false, path); return FALSE; }
+    bool bad_path = false;
+    { ustr s; bad_path = !probe_wstr_in(path, s); }
+    if (bad_path) { tt_raise_av(false, path); return FALSE; }
     if (out) {
-        if (!tt_mem_writable(out, sizeof(BOOL))) { tt_raise_av(true, out); return FALSE; }
-        *out = FALSE;
+        BOOL v = FALSE;
+        if (!tt_mem_writable(out, sizeof(BOOL)) || !tt_poke_copy(out, &v, sizeof(v))) { tt_raise_av(true, out); return FALSE; }
     }
     set_error(0);
     return TRUE;

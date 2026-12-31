@@ -741,19 +741,21 @@ static HRESULT open_file(const WCHAR *path, DWORD access, DWORD mode, DWORD flag
     struct stat st;
     if (fstat(f->fd(), &st)) { f->Release(); return E_FAIL; }
     if (mode == 3) f->SetCurrentPosition((QWORD)st.st_size);
-    *out = f;
+    if (!tt_poke(out, static_cast<IMFByteStream_ *>(f))) { f->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFByteStream_ **out)
 {
-    if (!url || !out) return E_POINTER;
-    *out = nullptr;
+    if (!url || !out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFByteStream_ *)nullptr)) return E_POINTER;
     if (!(access & 3) || access > 3) return E_INVALIDARG;
-    if (!url[0]) {
+    std::u16string path;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, path, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    if (path.empty()) {
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HRESULT)0x80070003u;
     }
-    return open_file(url, access, mode, flags, out);
+    return open_file((const WCHAR *)path.c_str(), access, mode, flags, out);
 }
 
 /* (the name for a sink or a source resolver may be a file: URL, which MFCreateFile does not take) */
@@ -1625,8 +1627,7 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamWrapper(IMFByteStream_ *stream, IMF
 static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags, IMFByteStream_ **out)
 {
     (void)flags;
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFByteStream_ *)nullptr)) return E_POINTER;
     if (!(access & 3) || access > 3) {
         tt_set_last_error(0);
         return E_INVALIDARG;
@@ -1637,24 +1638,39 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     }
     typedef DWORD (WINAPI *tmp_t)(DWORD, WCHAR *);
     static tmp_t get_temp = (tmp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
-    WCHAR dir[300];
-    DWORD n = get_temp ? get_temp(260, dir) : 0;
-    if (!n || n >= 260) return E_FAIL;
+    if (!get_temp) return E_FAIL;
+    std::vector<WCHAR> dir;
+    DWORD cap = 260, n = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t alloc_n = (size_t)cap + 40u;
+        if (!tt::try_vec_grow(dir, alloc_n)) return E_OUTOFMEMORY;
+        dir.resize(alloc_n);
+        n = get_temp(cap, dir.data());
+        if (!n) return E_FAIL;
+        if (n < cap) break;
+        if (n > (DWORD)0x7FFFFFFFu - 40u) return E_OUTOFMEMORY;
+        cap = n + 1;
+        n = 0;
+    }
+    if (!n) return E_FAIL;
     ULONGLONG rnd = 0;
     if (getentropy(&rnd, sizeof rnd) < 0) rnd = tt_monotonic_100ns() ^ ((ULONGLONG)getpid() << 32);
     char name[32];
     snprintf(name, sizeof name, "MFP%llX.TMP", (unsigned long long)rnd);
-    for (size_t i = 0; name[i]; i++) dir[n++] = (WCHAR)name[i];
-    dir[n] = 0;
-    char *path = tt_mf_unix_url(dir);
-    HRESULT hr = open_file(dir, access, mode, 0, out);
+    size_t pos = n;
+    for (size_t i = 0; name[i]; i++) dir[pos++] = (WCHAR)name[i];
+    dir[pos] = 0;
+    char *path = tt_mf_unix_url(dir.data());
+    HRESULT hr = open_file(dir.data(), access, mode, 0, out);
     if (hr >= 0) unlink(path);   /* delete on close: the open descriptor keeps the data */
-    else if (hr != E_INVALIDARG && mode != 0 && mode != 2) {   /* the modes that need an existing file fail */
+    else if (hr != E_INVALIDARG && hr != E_POINTER && mode != 0 && mode != 2) {   /* the modes that need an existing file fail */
         int mfd = memfd_create("mf_temp", MFD_CLOEXEC);
         if (mfd >= 0) {
             FileStream *f = new (std::nothrow) FileStream(mfd, access & 3);
-            if (f) { *out = f; hr = S_OK; }
-            else { close(mfd); hr = E_OUTOFMEMORY; }
+            if (f) {
+                if (tt_poke(out, static_cast<IMFByteStream_ *>(f))) hr = S_OK;
+                else { f->Release(); hr = E_POINTER; }
+            } else { close(mfd); hr = E_OUTOFMEMORY; }
         }
     }
     free(path);
@@ -4271,16 +4287,17 @@ void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), 
 
 static WINAPI HRESULT tt_MFCreateSourceResolver(IMFSourceResolver_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSourceResolver_ *)nullptr)) return E_POINTER;
     SourceResolver *r = new (std::nothrow) SourceResolver;
-    if (!r) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = r;
+    if (!r) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFSourceResolver_ *>(r))) { r->Release(); return E_POINTER; }
     return S_OK;
 }
 static HRESULT create_resolver(const GUID &iid, void **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     SourceResolver *r = new (std::nothrow) SourceResolver;
-    if (!r) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->QueryInterface(iid, out);
     r->Release();
     return hr;

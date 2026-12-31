@@ -2203,16 +2203,15 @@ static WINAPI BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent,
     if (!tt::checked_mul((size_t)n, sizeof *s, &sbytes) || !tt_mem_readable(s, sbytes)) { if (user) tt_raise_av(false, s); return FALSE; }
     tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int> ldx(dx ? (size_t)n : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (n && !str.read(s, (size_t)n)) { if (user) tt_raise_av(false, s); return FALSE; }
+    if (n && !str.read(s, (size_t)n)) { str.heap.reset(); ldx.heap.reset(); if (user) tt_raise_av(false, s); return FALSE; }
     int lfit = 0; SIZE lsz{};
     bool is_raster = false;
     if (!extent_host(h, str.p, n, gi, max_extent, fit ? &lfit : nullptr, dx ? ldx.p : nullptr, &lsz, &is_raster)) return FALSE;
     if (raster) *raster = is_raster;
     else if (user) tt_set_last_error(0);
-    if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
-    *sz = lsz;
-    if (fit) { if (!tt_mem_writable(fit, sizeof *fit)) return FALSE; *fit = lfit; }
-    if (dx && n) { size_t dxb = 0; if (!tt::checked_mul((size_t)n, sizeof *dx, &dxb) || !tt_mem_writable(dx, dxb)) return FALSE; memcpy(dx, ldx.p, dxb); }
+    if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &lsz, sizeof lsz)) return FALSE;
+    if (fit && (!tt_mem_writable(fit, sizeof *fit) || !tt_poke_copy(fit, &lfit, sizeof lfit))) return FALSE;
+    if (dx && n) { size_t dxb = 0; if (!tt::checked_mul((size_t)n, sizeof *dx, &dxb) || !tt_mem_writable(dx, dxb) || !tt_poke_copy(dx, ldx.p, dxb)) return FALSE; }
     return TRUE;
 }
 /* 64-bit Windows measures a TrueType font without a system call: a bad size is the program's fault and the last error stays */
@@ -2223,9 +2222,8 @@ static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_text_extent_32w_s
     if (sizeof(void *) != 8 || raster) {
         if (!sz) return FALSE;
         tt_set_last_error(0);
-        if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
-    } else if (!tt_mem_writable(sz, sizeof *sz)) { tt_raise_av(true, sz); return FALSE; }
-    *sz = got;
+        if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) return FALSE;
+    } else if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) { tt_raise_av(true, sz); return FALSE; }
     return TRUE;
 }
 static BOOL get_text_extent_32w_host(HDC h, const WCHAR *s, int n, SIZE *sz)
@@ -2235,9 +2233,8 @@ static BOOL get_text_extent_32w_host(HDC h, const WCHAR *s, int n, SIZE *sz)
     if (sizeof(void *) != 8 || raster) {
         if (!sz) return FALSE;
         tt_set_last_error(0);
-        if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
-    } else if (!tt_mem_writable(sz, sizeof *sz)) { tt_raise_av(true, sz); return FALSE; }
-    *sz = got;
+        if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) return FALSE;
+    } else if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) { tt_raise_av(true, sz); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
@@ -2418,6 +2415,7 @@ static WINAPI BOOL get_char_width32_w(HDC h, UINT first, UINT last, int *out)
     if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!get_char_width32_w_host(h, first, last, w.p, out != nullptr)) return FALSE;
     if (tt_mem_writable(out, n * sizeof *out) && w.write(out, n)) return TRUE;
+    w.heap.reset();
 #ifndef __i386__
     bool raster;
     { gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f; raster = !dc_font(h, &dc, &font, &f) || raster_font(font); }
@@ -4365,9 +4363,9 @@ static WINAPI BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, cons
     tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 128> ldx(dx ? ndx : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     RECT lrc = {};
-    if (n && !str.read(s, (size_t)n)) { tt_raise_av(false, s); return FALSE; }
-    if (n && dx && !ldx.read(dx, ndx)) { tt_raise_av(false, dx); return FALSE; }
-    if (rc && !tt_peek_copy(&lrc, rc, sizeof lrc)) { tt_raise_av(false, rc); return FALSE; }
+    if (n && !str.read(s, (size_t)n)) { str.heap.reset(); ldx.heap.reset(); tt_raise_av(false, s); return FALSE; }
+    if (n && dx && !ldx.read(dx, ndx)) { str.heap.reset(); ldx.heap.reset(); tt_raise_av(false, dx); return FALSE; }
+    if (rc && !tt_peek_copy(&lrc, rc, sizeof lrc)) { str.heap.reset(); ldx.heap.reset(); tt_raise_av(false, rc); return FALSE; }
     return text_out_host(h, x, y, opts, rc ? &lrc : nullptr, n ? str.p : nullptr, n, (n && dx) ? ldx.p : nullptr);
 }
 static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return (s || !n) && text_done(text_out(h, x, y, opts, rc, s, (int)n, dx), n); }
@@ -4386,11 +4384,11 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     const size_t alen = s ? (size_t)n : 0u;
     tt::guest_array<char> a(alen + 1u);
     if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (alen && !a.read(s, alen)) { tt_raise_av(false, s); return FALSE; }
+    if (alen && !a.read(s, alen)) { a.heap.reset(); tt_raise_av(false, s); return FALSE; }
     a.p[alen] = '\0';
     tt::guest_array<int, 2 * max_shared_text> ldx((dx && n) ? ndx : 0u);
     if (!ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (dx && n && !ldx.read(dx, ndx)) { tt_raise_av(false, dx); return FALSE; }
+    if (dx && n && !ldx.read(dx, ndx)) { ldx.heap.reset(); a.heap.reset(); tt_raise_av(false, dx); return FALSE; }
     const int *sdx = (dx && n) ? ldx.p : nullptr;
     int len = alen ? tt_acp_to_utf16(a.p, (int)alen, nullptr, 0) : 0;
     if (len < 0) len = 0;
@@ -5777,7 +5775,8 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     if (!get_text_metrics_w(h, &tm, &y_dir)) { tt_set_last_error(le); return 0; }
     int lh = tm.tmHeight + ((fmt & 0x0200 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
     /* Win11: a string or a rectangle it cannot read is the program's access violation (sweep112) */
-    if (!rc || !tt_mem_readable(rc, sizeof *rc)) { tt_raise_av(false, rc); return 0; }
+    RECT lrc{};
+    if (!rc || !tt_mem_readable(rc, sizeof *rc) || !tt_peek_copy(&lrc, rc, sizeof lrc)) { tt_raise_av(false, rc); return 0; }
     if ((fmt & DT_CALCRECT) && !tt_mem_writable(rc, sizeof *rc)) { tt_raise_av(true, rc); return 0; }
     if (n == 0) {
         if (host_str) {
@@ -5788,13 +5787,18 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
                 return (fmt & DT_SINGLELINE) ? lh : 1;
         }
     }
+    DRAWTEXTPARAMS_ lparams{};
     if (params && !host_params) {
-        if (!tt_mem_readable(params, sizeof params->cbSize)) { tt_raise_av(false, params); return 0; }
-        if (params->cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!tt_mem_readable(params, sizeof params->cbSize) || !tt_peek_copy(&lparams.cbSize, &params->cbSize, sizeof lparams.cbSize)) { tt_raise_av(false, params); return 0; }
+        if (lparams.cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         if (!tt_mem_writable(params, sizeof *params)) { tt_raise_av(true, params); return 0; }
-    } else if (params && params->cbSize != sizeof *params) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        if (!tt_peek_copy(&lparams, params, sizeof lparams)) { tt_raise_av(false, params); return 0; }
+    } else if (params) {
+        lparams = *params;
+        if (lparams.cbSize != sizeof *params) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
     }
     size_t slen = 0;
     if (host_str) {
@@ -5810,18 +5814,26 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     if (!text_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (slen) {
         if (host_str) memcpy(text_buf.p, str, slen * sizeof(WCHAR));
-        else if (!text_buf.read(str, slen)) { tt_raise_av(false, str); return 0; }
+        else if (!text_buf.read(str, slen)) { text_buf.heap.reset(); tt_raise_av(false, str); return 0; }
     }
     std::u16string_view text((const char16_t *)text_buf.p, slen);
     if (text.empty()) {
-        if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + y_dir * (fmt & DT_SINGLELINE ? lh : 0); }
+        if (fmt & DT_CALCRECT) {
+            lrc.right = lrc.left;
+            lrc.bottom = lrc.top + y_dir * (fmt & DT_SINGLELINE ? lh : 0);
+            tt_poke_copy(rc, &lrc, sizeof lrc);
+        }
         return (fmt & DT_SINGLELINE) ? lh : 1;
     }
-    int tabchars = (fmt & DT_TABSTOP) && params ? params->iTabLength : 8;
+    int tabchars = (fmt & DT_TABSTOP) && params ? lparams.iTabLength : 8;
     if (tabchars <= 0) tabchars = 8;
-    const int lmargin = params ? params->iLeftMargin : 0, rmargin = params ? params->iRightMargin : 0;
-    if (params) params->uiLengthDrawn = (UINT)text.size();
-    const int left = rc->left + lmargin, right = rc->right - rmargin, maxw = right - left;
+    const int lmargin = params ? lparams.iLeftMargin : 0, rmargin = params ? lparams.iRightMargin : 0;
+    if (params) {
+        UINT ld = (UINT)text.size();
+        if (host_params) params->uiLengthDrawn = ld;
+        else tt_poke_copy(&params->uiLengthDrawn, &ld, sizeof ld);
+    }
+    const int left = lrc.left + lmargin, right = lrc.right - rmargin, maxw = right - left;
     /* break into lines (track original end offset per line for uiLengthDrawn) */
     tt::guest_array<WCHAR> single_buf((fmt & DT_SINGLELINE) ? slen : 0);
     if (!single_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
@@ -5932,9 +5944,12 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
                     str[k] = 0;
                     if (modified) *modified = true;
                 } else if (tt_mem_writable(str, (k + 1) * sizeof(WCHAR))) {
-                    for (size_t j = 0; j < k; j++) str[j] = s[j];
-                    str[k] = 0;
-                    if (modified) *modified = true;
+                    tt::guest_array<WCHAR> tmp(k + 1);
+                    if (tmp.p) {
+                        for (size_t j = 0; j < k; j++) tmp.p[j] = s[j];
+                        tmp.p[k] = 0;
+                        if (tt_poke_copy(str, tmp.p, (k + 1) * sizeof(WCHAR)) && modified) *modified = true;
+                    }
                 }
             }
         }
@@ -5942,27 +5957,27 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
         widest = std::max(widest, text_width(h, s));
     }
     if (fmt & DT_CALCRECT) {
-        rc->right = rc->left + lmargin + widest + rmargin;
+        lrc.right = lrc.left + lmargin + widest + rmargin;
         int ret_h = total_h;
         if (fmt & DT_SINGLELINE) {
-            if (fmt & DT_BOTTOM) ret_h = (rc->bottom - rc->top) * y_dir;
-            else if (fmt & DT_VCENTER) ret_h = ((rc->bottom - rc->top) * y_dir - lh) / 2 + lh;
+            if (fmt & DT_BOTTOM) ret_h = (lrc.bottom - lrc.top) * y_dir;
+            else if (fmt & DT_VCENTER) ret_h = ((lrc.bottom - lrc.top) * y_dir - lh) / 2 + lh;
             if (ret_h == 0) ret_h = 1;
         }
-        rc->bottom = rc->top + y_dir * total_h;
+        lrc.bottom = lrc.top + y_dir * total_h;
+        tt_poke_copy(rc, &lrc, sizeof lrc);
         return ret_h;
     }
-    int y = rc->top;
+    int y = lrc.top;
     if (fmt & DT_SINGLELINE) {
-        if (fmt & DT_VCENTER) y = rc->top + y_dir * (((rc->bottom - rc->top) * y_dir - lh) / 2);
-        else if (fmt & DT_BOTTOM) y = rc->bottom - y_dir * lh;
+        if (fmt & DT_VCENTER) y = lrc.top + y_dir * (((lrc.bottom - lrc.top) * y_dir - lh) / 2);
+        else if (fmt & DT_BOTTOM) y = lrc.bottom - y_dir * lh;
     }
     UINT opts = (fmt & DT_NOCLIP) ? 0 : 4 /* ETO_CLIPPED */;
-    RECT lrc = *rc;
     size_t drawn_chars = 0;
     for (size_t i = 0; i < shown.size(); i++, y += y_dir * lh) {
         if (!(fmt & DT_NOCLIP) && (fmt & 0x2000 /* DT_EDITCONTROL */) && i > 0) {
-            if ((y_dir > 0 && y + lh > rc->bottom) || (y_dir < 0 && y - lh < rc->bottom)) break;
+            if ((y_dir > 0 && y + lh > lrc.bottom) || (y_dir < 0 && y - lh < lrc.bottom)) break;
         }
         drawn_chars = line_end[i];
         int w = text_width(h, shown[i]);
@@ -5979,7 +5994,11 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
             }
         }
     }
-    if (params && (fmt & 0x2000 /* DT_EDITCONTROL */) && !(fmt & DT_NOCLIP)) params->uiLengthDrawn = (UINT)drawn_chars;
+    if (params && (fmt & 0x2000 /* DT_EDITCONTROL */) && !(fmt & DT_NOCLIP)) {
+        UINT ld = (UINT)drawn_chars;
+        if (host_params) params->uiLengthDrawn = ld;
+        else tt_poke_copy(&params->uiLengthDrawn, &ld, sizeof ld);
+    }
     return total_h;
 }
 static WINAPI TT_NOSP int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_w(h, str, n, rc, fmt, params); }
@@ -6009,19 +6028,24 @@ static WINAPI int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAW
     }
     tt::guest_array<char> a((size_t)n);
     if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    if (n && !a.read(s, (size_t)n)) { tt_raise_av(false, s); return 0; }
+    if (n && !a.read(s, (size_t)n)) { a.heap.reset(); tt_raise_av(false, s); return 0; }
     int wn = n ? tt_acp_to_utf16(a.p, n, nullptr, 0) : 0;
     if (wn < 0) wn = 0;
     tt::guest_array<WCHAR> w((size_t)wn + 5);   /* DT_MODIFYSTRING adds up to four characters */
     if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     int got = wn ? tt_acp_to_utf16(a.p, n, w.p, wn) : 0;
+    a.heap.reset();
     if (got < 0) got = 0;
     if (got > wn) got = wn;
     memset(w.p + got, 0, ((size_t)(wn - got) + 5) * sizeof(WCHAR));
     wn = got;
     bool modify = nul_term && wn && (fmt & DT_MODIFYSTRING) && (fmt & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS));
     bool modified = false;
+    WCHAR *w_heap = w.heap.release();
+    tt::UnwindUndo w_undo(w_heap, [](void *q) { delete[] static_cast<WCHAR *>(q); });
     int r = draw_text_ex_w(h, w.p, modify || !wn ? -1 : wn, rc, fmt, params, &modified, true, host_params);
+    w_undo.end();
+    w.heap.reset(w_heap);
     if (modify && r && modified && s) {
         int cap = n + 4;
         tt::guest_array<char> ma((size_t)cap);
@@ -6046,8 +6070,8 @@ static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, con
     tt::guest_array<WCHAR> sbuf((size_t)n);
     tt::guest_array<INT> tbuf((ntabs > 0 && tabs) ? (size_t)ntabs : 0);
     if (!sbuf.p || !tbuf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    memcpy(sbuf.p, s, (size_t)n * sizeof(WCHAR));
-    if (ntabs > 0 && tabs) memcpy(tbuf.p, tabs, (size_t)ntabs * sizeof(INT));
+    if (!sbuf.read(s, (size_t)n)) { sbuf.heap.reset(); tbuf.heap.reset(); tt_raise_av(false, s); return 0; }
+    if (ntabs > 0 && tabs && !tbuf.read(tabs, (size_t)ntabs)) { sbuf.heap.reset(); tbuf.heap.reset(); tt_raise_av(false, tabs); return 0; }
     const WCHAR *sp = sbuf.p;
     const INT *tp = (ntabs > 0 && tabs) ? tbuf.p : nullptr;
     int def_raw = (ntabs == 1 && tp && tp[0] != 0) ? tp[0] : 8 * std::max<LONG>(1, tm.tmAveCharWidth);

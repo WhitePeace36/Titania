@@ -10,6 +10,7 @@
 #include "util/page_scan.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "msvcrt_internal.h"
 #include <limits.h>
@@ -770,6 +771,7 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
     int saved = errno;                                       /* a call that works leaves it alone (sweep324 p3._putenv) */
     char *name = strndup(s, (size_t)(eq - s));
     if (!name) { errno = ENOMEM; return -1; }
+    tt::UnwindUndo name_undo(name, free);
     bool ok, bad;
     do {
         bad = false;
@@ -790,6 +792,7 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
         }
         if (bad) tt_raise_guest_fault(false);   /* a handler that goes on has made the memory readable */
     } while (bad);
+    name_undo.end();
     free(name);
     errno = ok ? saved : ENOMEM;
     return ok ? 0 : -1;
@@ -908,9 +911,11 @@ template <crt_dll D> static int putenv_s_u8(const char *n, const char *v, bool w
     size_t nl = strlen(n), vl = strlen(v);
     char *s = (char *)malloc(nl + vl + 2);
     if (!s) { errno = ENOMEM; return ENOMEM; }
+    tt::UnwindUndo s_undo(s, free);
     memcpy(s, n, nl); s[nl] = '='; tt_copy_measured(s + nl + 1, v, vl);
     int r = env_put_u8(s, wide, D != CRT_MSVCRT, raw_narrow);
     int e = r ? errno : 0;
+    s_undo.end();
     free(s);
     if (e) errno = e;
     return e;
@@ -918,26 +923,49 @@ template <crt_dll D> static int putenv_s_u8(const char *n, const char *v, bool w
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__putenv(const char *s)
 {
     if (!s) { crt_refuse<D>(EINVAL); return -1; }
-    return crt_ctype_cp(nullptr, U) == 65001 ? env_put_u8(s, false, D != CRT_MSVCRT, true) : env_put_u8(tt::AU(s), false, D != CRT_MSVCRT);
+    if (crt_ctype_cp(nullptr, U) == 65001) return env_put_u8(s, false, D != CRT_MSVCRT, true);
+    bool same = tt_au_same(s, tt_acp);
+    char *own = same ? nullptr : tt_a2u(s, -1, tt_acp);
+    if (!same && !own) { errno = ENOMEM; return -1; }
+    tt::UnwindUndo u(own, free);
+    int r = env_put_u8(own ? own : s, false, D != CRT_MSVCRT);
+    u.end();
+    free(own);
+    return r;
 }
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__putenv_s(const char *n, const char *v)
 {
     if (crt_ctype_cp(nullptr, U) == 65001) return putenv_s_u8<D>(n, v, false, true);
-    tt::AU a(n), b(v);
-    return putenv_s_u8<D>(a, b, false);
+    if (!n || !v) return crt_refuse<D>(EINVAL);
+    bool sn = tt_au_same(n, tt_acp), sv = tt_au_same(v, tt_acp);
+    char *an = sn ? nullptr : tt_a2u(n, -1, tt_acp);
+    char *bv = sv ? nullptr : tt_a2u(v, -1, tt_acp);
+    if ((!sn && !an) || (!sv && !bv)) { free(an); free(bv); errno = ENOMEM; return ENOMEM; }
+    tt::UnwindUndo ua(an, free), ub(bv, free);
+    int r = putenv_s_u8<D>(an ? an : n, bv ? bv : v, false);
+    ub.end(); ua.end();
+    free(an); free(bv);
+    return r;
 }
 template <crt_dll D> static CDECL int tt__wputenv(const WCHAR *s)
 {
     if (!s) { crt_refuse<D>(EINVAL); return -1; }
     char *a = tt_w2u(s, -1);
     if (!a) { errno = ENOMEM; return -1; }
-    int r = env_put_u8(a, true, D != CRT_MSVCRT); free(a); return r;
+    tt::UnwindUndo ua(a, free);
+    int r = env_put_u8(a, true, D != CRT_MSVCRT);
+    ua.end();
+    free(a);
+    return r;
 }
 template <crt_dll D> static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
 {
     if (!n || !v) { return crt_refuse<D>(EINVAL); }
     char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
-    int r = a && b ? putenv_s_u8<D>(a, b, true) : (errno = ENOMEM);
+    if (!a || !b) { free(a); free(b); errno = ENOMEM; return ENOMEM; }
+    tt::UnwindUndo ua(a, free), ub(b, free);
+    int r = putenv_s_u8<D>(a, b, true);
+    ub.end(); ua.end();
     free(a); free(b);
     return r;
 }

@@ -307,9 +307,28 @@ static tt_printer_desc pdf_printer()
 static tt_wstr registry_default()
 {
     UI("advapi32", RegGetValueW, LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
+    if (!RegGetValueW_) return tt_wstr();
     WCHAR v[300]; DWORD n = sizeof(v);
-    if (!RegGetValueW_ || RegGetValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 0x2 /* RRF_RT_REG_SZ */, nullptr, v, &n)) return tt_wstr();
-    tt_wstr s = v;
+    LONG st = RegGetValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 0x2 /* RRF_RT_REG_SZ */, nullptr, v, &n);
+    tt_wstr s;
+    if (!st) {
+        s = v;
+    } else if (st == 234 /* ERROR_MORE_DATA */ && n) {
+        std::vector<WCHAR> big;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            size_t need = (size_t)n / sizeof(WCHAR) + 2;
+            if (!tt::try_vec_grow(big, need)) return tt_wstr();
+            big.assign(need, 0);
+            DWORD cap = (DWORD)(need * sizeof(WCHAR));
+            st = RegGetValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 0x2, nullptr, big.data(), &cap);
+            if (!st) { s = big.data(); break; }
+            if (st != 234 || !cap) return tt_wstr();
+            n = cap;
+        }
+        if (st) return tt_wstr();
+    } else {
+        return tt_wstr();
+    }
     size_t c = s.find(',');
     return c == tt_wstr::npos ? s : s.substr(0, c);
 }

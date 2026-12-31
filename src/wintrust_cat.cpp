@@ -1243,18 +1243,22 @@ static WINAPI void wt_free(void *p) { if (p) tt_heap_free(p); }
 /* One more element for an array of the provider data: the program owns *pd and can change it meanwhile, so the count is read
  * once, and the element goes into the block that was made for this count. The array can be one that the program made with
  * pfnAlloc or will free with pfnFree. */
-template <class T> static bool wt_append(T *&array, DWORD &count, T item)
+template <class T> static bool wt_append(T **array_p, DWORD *count_p, T item)
 {
-    const DWORD c = *(volatile DWORD *)&count;
+    DWORD c = 0;
+    T *old = nullptr;
+    if (!tt_probe_peek_copy(&c, count_p, sizeof(c)) || !tt_probe_peek_copy(&old, array_p, sizeof(old)))
+        return false;
     size_t next_c = 0, bytes = 0;
     if (c == UINT32_MAX || !tt::checked_add((size_t)c, (size_t)1, &next_c) ||
         !tt::checked_mul(next_c, sizeof(T), &bytes))
         return false;
-    T *old = *(T *volatile *)&array, *n = (T *)tt_heap_realloc(old, bytes, false);
+    T *n = (T *)tt_heap_realloc(old, bytes, false);
     if (!n) return false;
     n[c] = item;
-    array = n;
-    count = c + 1;
+    DWORD nc = c + 1;
+    if (!tt_probe_poke_copy(array_p, &n, sizeof(n))) return false;
+    if (!tt_probe_poke_copy(count_p, &nc, sizeof(nc))) return false;
     return true;
 }
 static WINAPI BOOL wt_add_store(PROV_DATA *pd, void *store)
@@ -1262,35 +1266,45 @@ static WINAPI BOOL wt_add_store(PROV_DATA *pd, void *store)
     if (!pd || !tt_mem_writable(pd, sizeof *pd) || !safe_store_is(store)) return fail(ERROR_INVALID_PARAMETER);
     void *dup = store_dup(store);
     if (!dup) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (!wt_append(pd->pahStores, pd->chStores, dup)) { store_close(dup); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    if (!wt_append(&pd->pahStores, &pd->chStores, dup)) { store_close(dup); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     return TRUE;
 }
 static WINAPI BOOL wt_add_sgnr(PROV_DATA *pd, BOOL counter, DWORD idx, PROV_SGNR *sgnr)
 {
-    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !sgnr || !tt_mem_readable(sgnr, sizeof(DWORD)))
+    DWORD cb = 0;
+    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !sgnr || !tt_probe_peek_copy(&cb, &sgnr->cbStruct, sizeof cb))
         return fail(ERROR_INVALID_PARAMETER);
-    DWORD cb = sgnr->cbStruct;
     if (cb > sizeof(PROV_SGNR)) return fail(ERROR_INVALID_PARAMETER);
-    if (cb && !tt_mem_readable(sgnr, cb)) return fail(ERROR_INVALID_PARAMETER);
     PROV_SGNR copy{};
-    if (cb) memcpy(&copy, sgnr, cb);
-    if (!counter) return wt_append(pd->pasSigners, pd->csSigners, copy) ? TRUE : fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (idx >= pd->csSigners || !pd->pasSigners || !tt_probe_write_array(pd->pasSigners, (size_t)idx + 1u, sizeof(PROV_SGNR)))
+    if (cb && !tt_probe_peek_copy(&copy, sgnr, cb)) return fail(ERROR_INVALID_PARAMETER);
+    if (!counter) return wt_append(&pd->pasSigners, &pd->csSigners, copy) ? TRUE : fail(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD cs_signers = 0;
+    PROV_SGNR *pas_signers = nullptr;
+    if (!tt_probe_peek_copy(&cs_signers, &pd->csSigners, sizeof cs_signers) ||
+        !tt_probe_peek_copy(&pas_signers, &pd->pasSigners, sizeof pas_signers) ||
+        idx >= cs_signers || !pas_signers || !tt_probe_write_array(pas_signers, (size_t)idx + 1u, sizeof(PROV_SGNR)))
         return fail(ERROR_INVALID_PARAMETER);
-    PROV_SGNR *p = &pd->pasSigners[idx];
-    return wt_append(p->pasCounterSigners, p->csCounterSigners, copy) ? TRUE : fail(ERROR_NOT_ENOUGH_MEMORY);
+    PROV_SGNR *p = &pas_signers[idx];
+    return wt_append(&p->pasCounterSigners, &p->csCounterSigners, copy) ? TRUE : fail(ERROR_NOT_ENOUGH_MEMORY);
 }
 static WINAPI BOOL wt_add_cert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cidx, const CERT_CONTEXT *cert)
 {
+    DWORD cs_signers = 0;
+    PROV_SGNR *pas_signers = nullptr;
     if (!pd || !tt_mem_readable(pd, sizeof *pd) || !cert || !tt_mem_readable(cert, sizeof *cert) ||
-        idx >= pd->csSigners || !pd->pasSigners || !tt_probe_write_array(pd->pasSigners, (size_t)idx + 1u, sizeof(PROV_SGNR)))
+        !tt_probe_peek_copy(&cs_signers, &pd->csSigners, sizeof cs_signers) ||
+        !tt_probe_peek_copy(&pas_signers, &pd->pasSigners, sizeof pas_signers) ||
+        idx >= cs_signers || !pas_signers || !tt_probe_write_array(pas_signers, (size_t)idx + 1u, sizeof(PROV_SGNR)))
         return fail(ERROR_INVALID_PARAMETER);
-    PROV_SGNR *s = &pd->pasSigners[idx];
+    PROV_SGNR *s = &pas_signers[idx];
     if (counter) {
-        if (cidx >= s->csCounterSigners || !s->pasCounterSigners ||
-            !tt_probe_write_array(s->pasCounterSigners, (size_t)cidx + 1u, sizeof(PROV_SGNR)))
+        DWORD cs_cnt = 0;
+        PROV_SGNR *pas_cnt = nullptr;
+        if (!tt_probe_peek_copy(&cs_cnt, &s->csCounterSigners, sizeof cs_cnt) ||
+            !tt_probe_peek_copy(&pas_cnt, &s->pasCounterSigners, sizeof pas_cnt) ||
+            cidx >= cs_cnt || !pas_cnt || !tt_probe_write_array(pas_cnt, (size_t)cidx + 1u, sizeof(PROV_SGNR)))
             return fail(ERROR_INVALID_PARAMETER);
-        s = &s->pasCounterSigners[cidx];
+        s = &pas_cnt[cidx];
     }
     typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
     const CERT_CONTEXT *dup = ((dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext"))(cert);
@@ -1298,14 +1312,15 @@ static WINAPI BOOL wt_add_cert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cid
     PROV_CERT pc{};
     pc.cbStruct = sizeof pc;
     pc.pCert = dup;
-    if (!wt_append(s->pasCertChain, s->csCertChain, pc)) { cert_free(dup); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    if (!wt_append(&s->pasCertChain, &s->csCertChain, pc)) { cert_free(dup); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     return TRUE;
 }
 static WINAPI BOOL wt_add_privdata(PROV_DATA *pd, PROV_PRIVDATA *priv)
 {
-    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !priv || !tt_mem_readable(priv, sizeof *priv))
+    PROV_PRIVDATA copy{};
+    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !priv || !tt_probe_peek_copy(&copy, priv, sizeof copy))
         return fail(ERROR_INVALID_PARAMETER);
-    return wt_append(pd->pasProvPrivData, pd->csProvPrivData, *priv) ? TRUE : fail(ERROR_NOT_ENOUGH_MEMORY);
+    return wt_append(&pd->pasProvPrivData, &pd->csProvPrivData, copy) ? TRUE : fail(ERROR_NOT_ENOUGH_MEMORY);
 }
 
 typedef LONG (WINAPI *reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);

@@ -2222,7 +2222,7 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
     if (!result) return E_POINTER;
     if (!tt_probe_com_slots(result, { 1, 2 }, false)) return E_INVALIDARG;
     const ULONGLONG k = KEY_SCHEDULED | alloc_timed_seq();
-    if (key) *key = k;   /* before anything is made: a bad pointer raises here */
+    if (key) tt_guest_write(key, &k, sizeof(k));   /* before anything is made: a bad pointer raises here */
     tt::CallRefs r_ref;
     { tt::AppCall app; result->AddRef(); }
     r_ref.hold(result, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });

@@ -1172,13 +1172,14 @@ bool type_of_extension(const WCHAR *url, WCHAR *type, DWORD cch)
     while (url[end] && url[end] != '?' && url[end] != '#') end++;
     size_t dot = end;
     while (dot > 0 && url[dot - 1] != '.' && url[dot - 1] != '/' && url[dot - 1] != '\\' && url[dot - 1] != ':') dot--;
-    if (!dot || url[dot - 1] != '.' || dot == end || end - dot + 1 >= 64) return false;
-    WCHAR ext[64];
-    memcpy(ext, url + dot - 1, (end - dot + 1) * sizeof(WCHAR));
-    ext[end - dot + 1] = 0;
+    if (!dot || url[dot - 1] != '.' || dot == end) return false;
+    size_t ext_len = end - dot + 1;
+    std::u16string ext;
+    if (!tt::try_str_reset_resize(ext, ext_len)) return false;
+    memcpy(&ext[0], url + dot - 1, ext_len * sizeof(WCHAR));
     auto get = (LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
     DWORD bytes = cch * sizeof(WCHAR);
-    return get && !get((HANDLE)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, ext, (const WCHAR *)u"Content Type",
+    return get && !get((HANDLE)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (const WCHAR *)ext.c_str(), (const WCHAR *)u"Content Type",
                        2 /* RRF_RT_REG_SZ */, nullptr, type, &bytes) && type[0];
 }
 

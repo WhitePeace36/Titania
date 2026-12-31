@@ -323,12 +323,9 @@ TT_GUID(MEDIASUBTYPE_MPEG1Payload_,      0xe436eb81, 0x524f, 0x11ce, 0x9f, 0x53,
 
 static inline bool probe_qi_args(const GUID &iid, void **out, GUID *copy_iid)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return false;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return false;
-    memcpy(copy_iid, piid, sizeof(GUID));
-    return true;
+    void *null_p = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_probe_poke_copy(out, &null_p, sizeof(null_p))) return false;
+    return tt_probe_guid_ref(iid, copy_iid);
 }
 
 template <class T>

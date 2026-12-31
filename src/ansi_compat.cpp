@@ -259,34 +259,35 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
     }
     if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* a string it cannot read is the program's access violation (sweep112, GrayStringW) */
-    auto unreadable = [data] { tt_raise_av(false, (const void *)data); return FALSE; };
     std::u16string w;
+    bool fault = false;
     if (wide) {
         const WCHAR *s = (const WCHAR *)data;
         if (n > 0) {
             size_t cb = 0;
-            if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_mem_readable(s, cb)) return unreadable();
-            if (!tt::try_str_reset_resize(w, (size_t)n)) return FALSE;
-            if (!tt_probe_peek_copy(&w[0], s, cb)) return unreadable();
+            if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_mem_readable(s, cb)) fault = true;
+            else if (!tt::try_str_reset_resize(w, (size_t)n)) return FALSE;
+            else if (!tt_probe_peek_copy(&w[0], s, cb)) fault = true;
         } else {
             tt_probe_str_status st = tt_peek_cstr_u16(s, w, (size_t)INT_MAX, false);
-            if (st == TT_PROBE_STR_FAULT) return unreadable();
-            if (st != TT_PROBE_STR_OK) return FALSE;
+            if (st == TT_PROBE_STR_FAULT) fault = true;
+            else if (st != TT_PROBE_STR_OK) return FALSE;
         }
     } else {
         const char *s = (const char *)data;
         std::string a;
         if (n > 0) {
-            if (!tt_mem_readable(s, (size_t)n)) return unreadable();
-            if (!tt::try_str_reset_resize(a, (size_t)n)) return FALSE;
-            if (!tt_probe_peek_copy(&a[0], s, (size_t)n)) return unreadable();
+            if (!tt_mem_readable(s, (size_t)n)) fault = true;
+            else if (!tt::try_str_reset_resize(a, (size_t)n)) return FALSE;
+            else if (!tt_probe_peek_copy(&a[0], s, (size_t)n)) fault = true;
         } else {
             tt_probe_str_status st = tt_peek_cstr_u8(s, a, (size_t)INT_MAX, false);
-            if (st == TT_PROBE_STR_FAULT) return n ? unreadable() : FALSE;   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
-            if (st != TT_PROBE_STR_OK) return FALSE;
+            if (st == TT_PROBE_STR_FAULT) { if (n) fault = true; else return FALSE; }   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
+            else if (st != TT_PROBE_STR_OK) return FALSE;
         }
-        if (!a.empty() && !tt_acp_to_u16(a, w)) return FALSE;
+        if (!fault && !a.empty() && !tt_acp_to_u16(a, w)) return FALSE;
     }
+    if (fault) { std::u16string().swap(w); tt_raise_av(false, (const void *)data); return FALSE; }
     if (w.size() > (size_t)INT_MAX) return FALSE;
     color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_GRAYTEXT_), false, cx, cy);
     return TRUE;

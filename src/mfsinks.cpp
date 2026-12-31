@@ -3186,23 +3186,22 @@ HRESULT create_audio_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (hr < 0) { delete r; return hr; }
     Sink *s = new (std::nothrow) Sink(r);
     if (!s) { delete r; return E_OUTOFMEMORY; }
-    *out = s;
+    if (!tt_poke(out, static_cast<IMFMediaSink_ *>(s))) { s->Release(); return E_POINTER; }
     return S_OK;
 }
 }   /* namespace */
 
 static WINAPI HRESULT tt_MFCreateAudioRenderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFMediaSink_ *)nullptr)) return E_POINTER;
     return create_audio_renderer(attrs, out);
 }
 static WINAPI HRESULT tt_MFCreateAudioRendererActivate(IMFActivate_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFActivate_ *)nullptr)) return E_POINTER;
     SinkActivate *a = new (std::nothrow) SinkActivate(create_audio_renderer);
-    if (!a) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = a;
+    if (!a) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFActivate_ *>(a))) { a->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -3508,18 +3507,18 @@ HRESULT create_video_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (!vr) return E_OUTOFMEMORY;
     Sink *s = new (std::nothrow) Sink(vr);
     if (!s) { delete vr; return E_OUTOFMEMORY; }
-    *out = s;
+    if (!tt_poke(out, static_cast<IMFMediaSink_ *>(s))) { s->Release(); return E_POINTER; }
     return S_OK;
 }
 }   /* namespace */
 
 static WINAPI HRESULT tt_MFCreateVideoRendererActivate(HWND hwnd, IMFActivate_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFActivate_ *)nullptr)) return E_POINTER;
     SinkActivate *a = new (std::nothrow) SinkActivate(create_video_renderer);
-    if (!a) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!a) return E_OUTOFMEMORY;
     a->SetUINT64(MF_ACTIVATE_VIDEO_WINDOW, (ULONGLONG)(ULONG_PTR)hwnd);
-    *out = a;
+    if (!tt_poke(out, static_cast<IMFActivate_ *>(a))) { a->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateVideoRenderer(const GUID *iid, void **out)

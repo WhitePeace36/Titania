@@ -1107,21 +1107,18 @@ static WINAPI CUresult tt_cuLaunchKernel(CUfunction f,
         size_t buf_size = 0;
         bool has_buf_size = false;
         for (size_t i = 0; i < 64; ) {
-            if (!tt_mem_readable(extra + i, sizeof(void *))) return CUDA_ERROR_INVALID_VALUE;
             void *key_p = nullptr;
-            memcpy(&key_p, extra + i, sizeof(key_p));
+            if (!tt_probe_peek_copy(&key_p, extra + i, sizeof(key_p))) return CUDA_ERROR_INVALID_VALUE;
             uintptr_t key = (uintptr_t)key_p;
             if (key == 0 /* CU_LAUNCH_PARAM_END */) { found_end = true; break; }
-            if (i + 1 >= 64 || !tt_mem_readable(extra + i + 1, sizeof(void *)))
-                return CUDA_ERROR_INVALID_VALUE;
             void *val = nullptr;
-            memcpy(&val, extra + i + 1, sizeof(val));
+            if (i + 1 >= 64 || !tt_probe_peek_copy(&val, extra + i + 1, sizeof(val)))
+                return CUDA_ERROR_INVALID_VALUE;
             if (key == 1 /* CU_LAUNCH_PARAM_BUFFER_POINTER */) {
                 buf_ptr = val;
             } else if (key == 2 /* CU_LAUNCH_PARAM_BUFFER_SIZE */) {
-                if (!val || !tt_probe_read_obj(static_cast<const size_t *>(val)))
+                if (!val || !tt_probe_peek_copy(&buf_size, val, sizeof(buf_size)))
                     return CUDA_ERROR_INVALID_VALUE;
-                memcpy(&buf_size, val, sizeof(buf_size));
                 has_buf_size = true;
             } else {
                 return CUDA_ERROR_INVALID_VALUE;

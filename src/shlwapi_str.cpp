@@ -514,20 +514,20 @@ static WINAPI HRESULT tt_StrRetToBufA(STRRET_ *sr, const void *pidl, char *buf, 
 static WINAPI HRESULT tt_StrRetToStrW(STRRET_ *sr, const void *pidl, WCHAR **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
     if (!sr) return E_INVALIDARG;
     wstr t; bool wide;
     if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
     WCHAR *r = (WCHAR *)co_alloc((t.size() + 1) * sizeof(WCHAR));
     if (!r) return E_OUTOFMEMORY;
     put(r, t.c_str(), t.size(), t.size() + 1);
-    *out = r;
+    if (!tt_poke(out, r)) { tt_CoTaskMemFree(r); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_StrRetToStrA(STRRET_ *sr, const void *pidl, char **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_poke(out, (char *)nullptr)) return E_POINTER;
     if (!sr) return E_INVALIDARG;
     wstr t; bool wide;
     if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
@@ -535,7 +535,7 @@ static WINAPI HRESULT tt_StrRetToStrA(STRRET_ *sr, const void *pidl, char **out)
     char *r = (char *)co_alloc(a.size() + 1);
     if (!r) return E_OUTOFMEMORY;
     put(r, a.c_str(), a.size(), a.size() + 1);
-    *out = r;
+    if (!tt_poke(out, r)) { tt_CoTaskMemFree(r); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_StrRetToBSTR(STRRET_ *sr, const void *pidl, WCHAR **out)

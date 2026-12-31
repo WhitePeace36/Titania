@@ -6,6 +6,9 @@
  * Windows as observed by Wine's conformance tests (url.c, path.c).
  */
 #include "shlwapi_int.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include <vector>
 
@@ -64,9 +67,16 @@ template <class C> HRESULT parse_url(const C *u, PARSEDURL_<C> *p)
 /* copy a result out: E_POINTER and the size with the NUL when it does not fit, else the length */
 template <class C> HRESULT out_str(const std::basic_string<C> &s, C *out, DWORD *len, HRESULT ok)
 {
-    if (s.size() + 1 > *len) { *len = (DWORD)s.size() + 1; return E_POINTER; }
-    put(out, s.c_str(), s.size(), *len);
-    *len = (DWORD)s.size();
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (s.size() + 1 > cap) {
+        DWORD need = (DWORD)(s.size() + 1);
+        (void)tt_probe_poke_copy(len, &need, sizeof need);
+        return E_POINTER;
+    }
+    if (!tt_probe_poke_copy(out, s.c_str(), (s.size() + 1) * sizeof(C))) return E_POINTER;
+    DWORD written = (DWORD)s.size();
+    if (!tt_probe_poke_copy(len, &written, sizeof written)) return E_POINTER;
     return ok;
 }
 
@@ -131,26 +141,44 @@ template <class C> HRESULT get_part(const C *url, C *out, DWORD *len, DWORD part
 /* UrlApplyScheme */
 enum { APPLY_DEFAULT = 1, APPLY_GUESSSCHEME = 2, APPLY_GUESSFILE = 4, APPLY_FORCEAPPLY = 8 };
 template <class C> std::basic_string<C> L(const char *s) { std::basic_string<C> r; for (; *s; s++) r += (C)*s; return r; }
+wstr reg_get_wstr(HANDLE root, const WCHAR *sub, const WCHAR *val)
+{
+    auto rgv = SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    if (!rgv) return wstr();
+    WCHAR buf[128];
+    DWORD bytes = sizeof buf;
+    LONG st = rgv(root, sub, val, 2, nullptr, buf, &bytes);
+    if (!st) return wstr(buf);
+    if (st != 234 /* ERROR_MORE_DATA */ || !bytes) return wstr();
+    std::vector<WCHAR> big;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t need = (size_t)bytes / sizeof(WCHAR) + 2;
+        if (!tt::try_vec_grow(big, need)) return wstr();
+        big.assign(need, 0);
+        DWORD cap = (DWORD)(need * sizeof(WCHAR));
+        st = rgv(root, sub, val, 2, nullptr, big.data(), &cap);
+        if (!st) return wstr(big.data());
+        if (st != 234 || !cap) return wstr();
+        bytes = cap;
+    }
+    return wstr();
+}
 /* the prefix for "www.x" style names: HKLM ...\CurrentVersion\URL\Prefixes, else Windows' defaults */
 wstr guess_prefix(const wstr &u)
 {
     size_t dot = u.find('.');
     if (dot == wstr::npos || !dot) return wstr();
     wstr name = u.substr(0, dot);
-    WCHAR v[64]; DWORD n = sizeof v - 2;
-    if (!SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(
-            (HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\URL\\Prefixes", name.c_str(), 2, nullptr, v, &n))
-        return wstr(v);
+    wstr reg = reg_get_wstr((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\URL\\Prefixes", name.c_str());
+    if (!reg.empty()) return reg;
     static const char *const def[][2] = { { "www", "http://" }, { "ftp", "ftp://" }, { "gopher", "gopher://" }, { "home", "http://" }, { "mosaic", "http://" } };
     for (auto &d : def) if (!sicmp(name.c_str(), L<WCHAR>(d[0]).c_str())) return L<WCHAR>(d[1]);
     return wstr();
 }
 wstr default_prefix()
 {
-    WCHAR v[64]; DWORD n = sizeof v - 2;
-    if (!SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(
-            (HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\URL\\DefaultPrefix", nullptr, 2, nullptr, v, &n))
-        return wstr(v);
+    wstr reg = reg_get_wstr((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\URL\\DefaultPrefix", nullptr);
+    if (!reg.empty()) return reg;
     return L<WCHAR>("http://");
 }
 HRESULT apply_scheme(const WCHAR *url, wstr &res, DWORD flags)
@@ -340,10 +368,16 @@ void escape_into(const WCHAR *url, DWORD flags, wstr &out)
  * needed with the NUL (the buffer is left alone) */
 template <class C> HRESULT copy_out(const std::basic_string<C> &s, C *out, DWORD *len)
 {
-    if (s.size() >= *len) { *len = (DWORD)s.size() + 1; return E_POINTER; }
-    for (size_t i = 0; i < s.size(); i++) out[i] = s[i];
-    out[s.size()] = 0;
-    *len = (DWORD)s.size();
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (s.size() >= cap) {
+        DWORD need = (DWORD)(s.size() + 1);
+        (void)tt_probe_poke_copy(len, &need, sizeof need);
+        return E_POINTER;
+    }
+    if (!tt_probe_poke_copy(out, s.c_str(), (s.size() + 1) * sizeof(C))) return E_POINTER;
+    DWORD written = (DWORD)s.size();
+    if (!tt_probe_poke_copy(len, &written, sizeof written)) return E_POINTER;
     return S_OK;
 }
 
@@ -941,70 +975,119 @@ static WINAPI HRESULT tt_PathCreateFromUrlAlloc(const WCHAR *u, WCHAR **out, DWO
 {
     (void)r;
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
     if (!u) return E_INVALIDARG;
+    std::u16string in;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(u, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr s;
-    HRESULT hr = path_from_url(u, s);
+    HRESULT hr = path_from_url((const WCHAR *)in.c_str(), s);
     if (hr != S_OK) return hr;
     WCHAR *p = (WCHAR *)tt_local_alloc((s.size() + 1) * sizeof(WCHAR), false);
     if (!p) return E_OUTOFMEMORY;
     put(p, s.c_str(), s.size(), s.size() + 1);
-    *out = p;
+    if (!tt_poke(out, p)) {
+        SHL_API("kernel32", LocalFree, void *, void *)(p);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
 /* UrlEscape */
 static WINAPI HRESULT tt_UrlEscapeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
 {
-    if (!url || !out || !len || !*len) return E_INVALIDARG;
+    if (!url || !out || !len) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    std::u16string in;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr r;
-    escape_into(url, flags, r);
+    escape_into((const WCHAR *)in.c_str(), flags, r);
     return copy_out(r, out, len);
 }
 static WINAPI HRESULT tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWORD flags)
 {
-    if (!url || !out || !len || !*len) return E_INVALIDARG;
-    if (*len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!url || !out || !len) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    if (cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (flags & F_AS_UTF8) return E_NOTIMPL;   /* W only */
+    std::string in;
+    bool oom = false;
+    if (!tt_peek_guest_astr(url, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr r;
-    escape_into(to_w(url).c_str(), flags, r);   /* through the code page: 0x80 is U+20AC and stays (not "%80") */
+    escape_into(to_w(in.c_str()).c_str(), flags, r);   /* through the code page: 0x80 is U+20AC and stays (not "%80") */
     return copy_out(to_a(r.c_str()), out, len);
 }
 /* UrlUnescape: URL_UNESCAPE_INPLACE writes over the input and ignores out and len */
 template <class C> static HRESULT url_unescape(C *url, C *out, DWORD *len, DWORD flags, bool utf8)
 {
     if (!url) return E_INVALIDARG;
-    bool inplace = flags & F_UNESCAPE_INPLACE;
-    if (!inplace && (!out || !len || !*len)) return E_INVALIDARG;
+    bool inplace = (flags & F_UNESCAPE_INPLACE) != 0;
+    if (!inplace) {
+        if (!out || !len) return E_INVALIDARG;
+        DWORD cap = 0;
+        if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+        if (!cap) return E_INVALIDARG;
+        if (sizeof(C) == 1 && cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    }
+    bool oom = false;
     std::basic_string<C> r;
-    unescape_into(url, flags, utf8, r);
-    if (inplace) { for (size_t i = 0; i <= r.size(); i++) url[i] = r.c_str()[i]; return S_OK; }
+    if constexpr (sizeof(C) == 2) {
+        std::u16string in;
+        if (!tt_peek_guest_wstr((const WCHAR *)url, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        unescape_into((const C *)in.c_str(), flags, utf8, r);
+    } else {
+        std::string in;
+        if (!tt_peek_guest_astr((const char *)url, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        unescape_into((const C *)in.c_str(), flags, utf8, r);
+    }
+    if (inplace) return tt_probe_poke_copy(url, r.c_str(), (r.size() + 1) * sizeof(C)) ? S_OK : E_POINTER;
     return copy_out(r, out, len);
 }
 static WINAPI HRESULT tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags) { return url_unescape(url, out, len, flags, flags & F_AS_UTF8); }
-static WINAPI HRESULT tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags)
-{
-    if (!(flags & F_UNESCAPE_INPLACE) && len && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
-    return url_unescape(url, out, len, flags, false);
-}
+static WINAPI HRESULT tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape(url, out, len, flags, false); }
 
 /* UrlCanonicalize */
 static WINAPI HRESULT tt_UrlCanonicalizeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
 {
-    if (!url || !out || !len || !*len) return E_INVALIDARG;
-    if (!*url) { *out = 0; *len = 0; return S_OK; }
+    if (!url || !out || !len) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    std::u16string in;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    if (in.empty()) {
+        WCHAR z = 0; DWORD zlen = 0;
+        if (!tt_probe_poke_copy(out, &z, sizeof z) || !tt_probe_poke_copy(len, &zlen, sizeof zlen)) return E_POINTER;
+        return S_OK;
+    }
     wstr r;
-    canonicalize(url, flags, r);
+    canonicalize((const WCHAR *)in.c_str(), flags, r);
     return copy_out(r, out, len);
 }
 static WINAPI HRESULT tt_UrlCanonicalizeA(const char *url, char *out, DWORD *len, DWORD flags)
 {
-    if (!url || !out || !len || !*len) return E_INVALIDARG;
-    if (*len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
-    if (!*url) { *out = 0; *len = 0; return S_OK; }
+    if (!url || !out || !len) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    if (cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    std::string in;
+    bool oom = false;
+    if (!tt_peek_guest_astr(url, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    if (in.empty()) {
+        char z = 0; DWORD zlen = 0;
+        if (!tt_probe_poke_copy(out, &z, sizeof z) || !tt_probe_poke_copy(len, &zlen, sizeof zlen)) return E_POINTER;
+        return S_OK;
+    }
     wstr r;
     const bool dbcs = tt_acp_dbcs();
-    canonicalize((dbcs ? to_w(url) : bytes_to_w(url)).c_str(), flags, r);
+    canonicalize((dbcs ? to_w(in.c_str()) : bytes_to_w(in.c_str())).c_str(), flags, r);
     return copy_out(dbcs ? to_a(r.c_str()) : w_to_bytes(r), out, len);
 }
 

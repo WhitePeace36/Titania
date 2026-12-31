@@ -2568,7 +2568,7 @@ static WINAPI BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, co
             copy_missing_props(p, c->p);
             context *nc = ctx_new(d, p, nullptr);
             if (!nc) { props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-            *out = &nc->pub;
+            if (!tt_poke(out, (const void *)&nc->pub)) { ctx_release(nc); return fail(E_INVALIDARG_); }
         }
         return TRUE;
     }
@@ -2581,7 +2581,7 @@ static WINAPI BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, co
     if (!r) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
     } else {
-        if (out) *out = &res->pub;
+        if (out && !tt_poke(out, (const void *)&res->pub)) { ctx_release(res); return fail(E_INVALIDARG_); }
         tt_set_last_error(0);   /* Win11 26100 q1440.rostore.*.add: 0 */
     }
     return r;

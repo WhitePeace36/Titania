@@ -28,6 +28,7 @@
 #include "util/endian.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/box_vec.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
@@ -1954,46 +1955,55 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         if (type_in.empty() || ieq(type_in, "waveaudio") || ieq(type_in, "sequencer") || ieq(type_in, "mpegvideo") || ieq(type_in, "avivideo"))
             if (!ieq(type_in, "cdaudio")) return MCIERR_UNSUPPORTED_FUNCTION;   /* file devices cannot be shared (Windows) */
     }
-    str type = type_in, element = elem, alias = alias_in;
     if (!(flags & MCI_OPEN_TYPE) && !(flags & MCI_OPEN_ELEMENT)) return MCIERR_MISSING_PARAMETER;
-    if (type.empty()) {
-        size_t bang = element.find('!');
-        if (bang != str::npos && bang > 0) { type = element.substr(0, bang); element = element.substr(bang + 1); }
-        else if (type_by_name(element) && !(flags & MCI_OPEN_TYPE)) { type = element; element.clear(); }
-        else {
-            const char *t = type_by_ext(ext_of(element));
-            if (!t) return ext_of(element).empty() ? MCIERR_INVALID_DEVICE_NAME : MCIERR_EXTENSION_NOT_FOUND;   /* no extension: a device name */
-            type = t;
+    Device *d = nullptr;
+    bool is_cd = false, had_element = false;
+    {
+        str type = type_in, element = elem, alias = alias_in;
+        if (type.empty()) {
+            size_t bang = element.find('!');
+            if (bang != str::npos && bang > 0) { type = element.substr(0, bang); element = element.substr(bang + 1); }
+            else if (type_by_name(element) && !(flags & MCI_OPEN_TYPE)) { type = element; element.clear(); }
+            else {
+                const char *t = type_by_ext(ext_of(element));
+                if (!t) return ext_of(element).empty() ? MCIERR_INVALID_DEVICE_NAME : MCIERR_EXTENSION_NOT_FOUND;   /* no extension: a device name */
+                type = t;
+            }
+        }
+        if (!element.empty() && element[0] == '!') element = element.substr(1);
+        const TypeInfo *ti = type_by_name(type);
+        if (!ti) return element.empty() ? MCIERR_INVALID_DEVICE_NAME : MCIERR_FILE_NOT_FOUND;   /* "nosuchdevice!file": the name reaches mciwave */
+        if (ti->devtype == MCI_DEVTYPE_CD_AUDIO) {
+            is_cd = true;
+        } else {
+            if (!ti->driver) return MCIERR_INVALID_DEVICE_NAME;
+            bool is_new = ieq(element, "new") || ((flags & MCI_OPEN_ELEMENT) && element.empty() && ti->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO);
+            if (is_new && ti->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO) return MCIERR_FILE_NOT_FOUND;
+            if (alias.empty()) alias = !element.empty() && !is_new ? element : is_new ? str() : type;
+            if (alias.empty()) return MCIERR_NEW_REQUIRES_ALIAS;
+            if (by_alias(alias)) return !element.empty() && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
+            d = new (std::nothrow) Device();
+            if (!d) return MCIERR_OUT_OF_MEMORY;
+            d->type = ti->name; d->devtype = ti->devtype; d->alias = alias; d->is_new = is_new;
+            if (ieq(d->type, "avivideo")) d->time_format = MCI_FORMAT_FRAMES;
+            d->element = is_new ? str() : element;
+            had_element = !element.empty();
+            MCIERROR r = 0;
+            if (!d->element.empty()) {
+                if (d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO) r = load_wave(d);
+                else if (d->devtype == MCI_DEVTYPE_SEQUENCER) r = load_midi(d);
+                else r = load_media(d);
+            } else if (is_new) {
+                WAVEFORMATEX_ f = { 1, 1, 11025, 11025, 1, 8, 0 };   /* mciwave's default recording format */
+                d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
+            }
+            if (r) { delete d; return r; }
         }
     }
-    if (!element.empty() && element[0] == '!') element = element.substr(1);
-    const TypeInfo *ti = type_by_name(type);
-    if (!ti) return element.empty() ? MCIERR_INVALID_DEVICE_NAME : MCIERR_FILE_NOT_FOUND;   /* "nosuchdevice!file": the name reaches mciwave */
-    if (ti->devtype == MCI_DEVTYPE_CD_AUDIO) {
+    if (is_cd) {
         if (p) tt_guest_touch(&p->wDeviceID, sizeof p->wDeviceID);   /* Win11 (sweep121): read-only block faults */
         return MCIERR_CANNOT_LOAD_DRIVER;   /* no CD-ROM drive */
     }
-    if (!ti->driver) return MCIERR_INVALID_DEVICE_NAME;
-    bool is_new = ieq(element, "new") || ((flags & MCI_OPEN_ELEMENT) && element.empty() && ti->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO);
-    if (is_new && ti->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO) return MCIERR_FILE_NOT_FOUND;
-    if (alias.empty()) alias = !element.empty() && !is_new ? element : is_new ? str() : type;
-    if (alias.empty()) return MCIERR_NEW_REQUIRES_ALIAS;
-    if (by_alias(alias)) return !element.empty() && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
-    Device *d = new (std::nothrow) Device();
-    if (!d) return MCIERR_OUT_OF_MEMORY;
-    d->type = ti->name; d->devtype = ti->devtype; d->alias = alias; d->is_new = is_new;
-    if (ieq(d->type, "avivideo")) d->time_format = MCI_FORMAT_FRAMES;
-    d->element = is_new ? str() : element;
-    MCIERROR r = 0;
-    if (!d->element.empty()) {
-        if (d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO) r = load_wave(d);
-        else if (d->devtype == MCI_DEVTYPE_SEQUENCER) r = load_midi(d);
-        else r = load_media(d);
-    } else if (is_new) {
-        WAVEFORMATEX_ f = { 1, 1, 11025, 11025, 1, 8, 0 };   /* mciwave's default recording format */
-        d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
-    }
-    if (r) { delete d; return r; }
     tt::UnwindUndo dev_undo(d, [](void *x) { if (!tt_unwind_ending) delete (Device *)x; });
     if (p) tt_guest_touch(&p->wDeviceID, sizeof p->wDeviceID);   /* a parameter block that cannot take the ID raises its exception here, before there is a window */
     if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && d->video_w > 0 && d->video_h > 0) {
@@ -2033,11 +2043,11 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
 #endif
             }
         }
-        if (by_alias(alias)) {
+        if (by_alias(d->alias)) {
             destroy_video_hwnds(vh, nullptr, lk);
             dev_undo.end();
             delete d;
-            return !element.empty() && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
+            return had_element && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
         }
         d->video_hwnd = vh;
         d->src_rc = { 0, 0, d->video_w, d->video_h };
@@ -2075,38 +2085,42 @@ MCIERROR do_sysinfo(UINT id, DWORD flags, SYSINFO_PARMS *p, Ctx &cx)
     tt_guest_read(&sp, p, sizeof sp);
     UINT want = id == MCI_ALL_DEVICE_ID ? 0 : sp.wDeviceType;   /* 0: all types */
     if (id != MCI_ALL_DEVICE_ID && id) return MCIERR_INVALID_DEVICE_NAME;
-    str result;
     auto installed = [&](UINT dt) { unsigned n = 0; for (auto &t : types) if (t.driver && (!dt || (t.devtype == dt && devtype_name(dt) && !strcmp(devtype_name(dt), t.name)))) n++; return n; };
+    if ((flags & MCI_SYSINFO_QUANTITY) && !cx.ret) {
+        unsigned n = 0;
+        if (flags & MCI_SYSINFO_OPEN) { for (auto *d : devices) if (!d->zombie && (!want || d->devtype == want)) n++; }
+        else n = installed(want);
+        if (!sp.lpstrReturn || sp.dwRetSize < sizeof(DWORD)) return MCIERR_PARAM_OVERFLOW;
+        DWORD nv = n;
+        tt_guest_write(sp.lpstrReturn, &nv, sizeof nv);
+        return 0;
+    }
+    tt::Box<str> result;
+    if (!result) return MCIERR_OUT_OF_MEMORY;
     if (flags & MCI_SYSINFO_QUANTITY) {
         unsigned n = 0;
         if (flags & MCI_SYSINFO_OPEN) { for (auto *d : devices) if (!d->zombie && (!want || d->devtype == want)) n++; }
         else n = installed(want);
-        if (cx.ret) result = std::to_string(n);
-        else {
-            if (!sp.lpstrReturn || sp.dwRetSize < sizeof(DWORD)) return MCIERR_PARAM_OVERFLOW;
-            DWORD nv = n;
-            tt_guest_write(sp.lpstrReturn, &nv, sizeof nv);
-            return 0;
-        }
+        *result = std::to_string(n);
     } else if (flags & MCI_SYSINFO_NAME) {
         if (flags & MCI_SYSINFO_OPEN) {
             unsigned n = 0; Device *hit = nullptr;
             for (auto *d : devices) if (!d->zombie && (!want || d->devtype == want) && ++n == sp.dwNumber) { hit = d; break; }
             if (!hit) return MCIERR_OUTOFRANGE;
-            result = hit->alias;
+            *result = hit->alias;
         } else {
             unsigned n = 0; const char *hit = nullptr;
             for (auto &t : types) if (t.driver && (!want || t.devtype == want) && ++n == sp.dwNumber) { hit = t.name; break; }
             if (!hit) return MCIERR_OUTOFRANGE;
-            result = hit;
+            *result = hit;
         }
     } else if (flags & MCI_SYSINFO_INSTALLNAME) {
         if (id == MCI_ALL_DEVICE_ID) return MCIERR_CANNOT_USE_ALL;
         return MCIERR_INVALID_DEVICE_NAME;
     } else return MCIERR_MISSING_PARAMETER;
-    if (cx.ret) { *cx.ret = result; return 0; }
+    if (cx.ret) { *cx.ret = *result; return 0; }
     bool fault = false;
-    while (!put_str(result, sp.lpstrReturn, sp.dwRetSize, cx.wide, &fault)) {
+    while (!put_str(*result, sp.lpstrReturn, sp.dwRetSize, cx.wide, &fault)) {
         if (!fault) return MCIERR_PARAM_OVERFLOW;
         tt_raise_guest_fault(true);
     }
@@ -2133,16 +2147,16 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             tt_guest_read(&raw_cb, &sp->dwCallback, sizeof raw_cb);
             cb = (HWND)raw_cb;
         }
-        str sname = "SystemDefault";
-        if (sp && (flags & MCI_SOUND_NAME)) {
-            const void *sn = nullptr;
+        const void *sn = nullptr;
+        if (sp && (flags & MCI_SOUND_NAME))
             tt_guest_read(&sn, &sp->lpstrSoundName, sizeof sn);
-            if (sn) {
-                bool oom = false;
-                while (!peek_guest_str_u8(sn, cx.wide, sname, &oom)) {
-                    if (oom) return MCIERR_OUT_OF_MEMORY;
-                    raise_guest_fault_at(false, sn);
-                }
+        str sname = "SystemDefault";
+        if (sn) {
+            bool oom = false;
+            while (!peek_guest_str_u8(sn, cx.wide, sname, &oom)) {
+                if (oom) return MCIERR_OUT_OF_MEMORY;
+                str().swap(sname);
+                raise_guest_fault_at(false, sn);
             }
         }
         std::vector<WCHAR> name = to_w(sname);
@@ -2155,15 +2169,16 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     }
     if (id == MCI_ALL_DEVICE_ID) {
         if (msg != MCI_CLOSE && msg != MCI_STOP && msg != MCI_PAUSE && msg != MCI_RESUME && msg != MCI_PLAY) return MCIERR_CANNOT_USE_ALL;
-        std::vector<UINT> ids;
-        for (auto *d : devices) ids.push_back(d->id);
+        tt::BoxVec<UINT> ids;
+        if (!ids.v) return MCIERR_OUT_OF_MEMORY;
+        for (auto *d : devices) ids.v->push_back(d->id);
         MCIERROR first = 0; bool differ = false;
-        for (size_t i = 0; i < ids.size(); i++) {
-            MCIERROR r = command(ids[i], msg, flags & ~MCI_NOTIFY, param, cx);
+        for (size_t i = 0; i < ids.v->size(); i++) {
+            MCIERROR r = command((*ids.v)[i], msg, flags & ~MCI_NOTIFY, param, cx);
             if (i == 0) first = r; else if (r != first) differ = true;
         }
         if (differ) return MCIERR_MULTIPLE;
-        if (!first && (flags & MCI_NOTIFY) && param && !ids.empty()) {
+        if (!first && (flags & MCI_NOTIFY) && param && !ids.v->empty()) {
             DWORD_PTR cb = 0;
             tt_guest_read(&cb, &((const GENERIC_PARMS *)param)->dwCallback, sizeof cb);
             post_notify((HWND)cb, MCI_NOTIFY_SUCCESSFUL, MCI_ALL_DEVICE_ID);
@@ -2425,15 +2440,18 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_SAVE: {
         if (d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO) return MCIERR_UNSUPPORTED_FUNCTION;
         const SAVE_PARMS *p = (const SAVE_PARMS *)param;
-        str path;
+        const void *fn = nullptr;
         if (flags & MCI_SAVE_FILE) {
             if (!p) return MCIERR_FILENAME_REQUIRED;
-            const void *fn = nullptr;
             tt_guest_read(&fn, &p->lpfilename, sizeof fn);
             if (!fn) return MCIERR_FILENAME_REQUIRED;
+        }
+        str path;
+        if (flags & MCI_SAVE_FILE) {
             bool oom = false;
             while (!peek_guest_str_u8(fn, cx.wide, path, &oom)) {
                 if (oom) return MCIERR_OUT_OF_MEMORY;
+                str().swap(path);
                 raise_guest_fault_at(false, fn);
             }
         } else {
@@ -2546,25 +2564,26 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     }
     case MCI_INFO: {
         INFO_PARMS *p = (INFO_PARMS *)param;
-        str s;
-        if (flags & MCI_INFO_PRODUCT) s = d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO ? "WAVE Audio" : d->devtype == MCI_DEVTYPE_SEQUENCER ? "MIDI Sequencer" : d->type == "avivideo" ? "Video for Windows" : "DirectShow";
-        else if (flags & MCI_INFO_FILE) { if (d->is_new) return MCIERR_NONAPPLICABLE_FUNCTION; s = d->element; }
-        else if (flags & 0x10000 /* MCI_DGV_INFO_TEXT, MCI_WAVE_INPUT */ && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) s = "";
-        else if ((flags & 0x20000 /* MCI_DGV_INFO_ITEM: version */) || (flags & 0x400000)) s = "1.1";
-        else if (flags & (MCI_INFO_NAME | MCI_INFO_COPYRIGHT)) { if (d->devtype != MCI_DEVTYPE_SEQUENCER) return MCIERR_UNRECOGNIZED_KEYWORD; s = ""; }
+        tt::Box<str> s;
+        if (!s) return MCIERR_OUT_OF_MEMORY;
+        if (flags & MCI_INFO_PRODUCT) *s = d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO ? "WAVE Audio" : d->devtype == MCI_DEVTYPE_SEQUENCER ? "MIDI Sequencer" : d->type == "avivideo" ? "Video for Windows" : "DirectShow";
+        else if (flags & MCI_INFO_FILE) { if (d->is_new) return MCIERR_NONAPPLICABLE_FUNCTION; *s = d->element; }
+        else if (flags & 0x10000 /* MCI_DGV_INFO_TEXT, MCI_WAVE_INPUT */ && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) *s = "";
+        else if ((flags & 0x20000 /* MCI_DGV_INFO_ITEM: version */) || (flags & 0x400000)) *s = "1.1";
+        else if (flags & (MCI_INFO_NAME | MCI_INFO_COPYRIGHT)) { if (d->devtype != MCI_DEVTYPE_SEQUENCER) return MCIERR_UNRECOGNIZED_KEYWORD; *s = ""; }
         else return flags & ~(MCI_NOTIFY | MCI_WAIT) ? MCIERR_UNRECOGNIZED_KEYWORD : MCIERR_MISSING_PARAMETER;
-        if (cx.ret) *cx.ret = s;
+        if (cx.ret) *cx.ret = *s;
         else {
             INFO_PARMS ip{};
             tt_guest_read(&ip, p, sizeof ip);
             if (d->devtype == MCI_DEVTYPE_SEQUENCER) tt_guest_touch(&p->dwRetSize, sizeof p->dwRetSize);   /* Win11 (sweep123): mciseq writes p */
             bool fault = false;
-            while (!put_str(s, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
+            while (!put_str(*s, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
                 if (fault) { tt_raise_guest_fault(true); continue; }
                 /* a short buffer gets what fits (Windows) */
                 if (!ip.lpstrReturn || !ip.dwRetSize) return MCIERR_PARAM_OVERFLOW;
-                str cut = s.substr(0, ip.dwRetSize - 1);
-                while (!put_str(cut, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
+                if (s->size() > ip.dwRetSize - 1) s->resize(ip.dwRetSize - 1);
+                while (!put_str(*s, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
                     if (!fault) break;
                     tt_raise_guest_fault(true);
                 }
@@ -3619,6 +3638,7 @@ static WINAPI MCIERROR tt_mciSendStringW(const WCHAR *cmd, WCHAR *ret, UINT size
     str cmd_u8;
     while (!peek_guest_str_u8(cmd, true, cmd_u8, &oom)) {
         if (oom) return MCIERR_OUT_OF_MEMORY;
+        str().swap(cmd_u8);
         raise_guest_fault_at(false, cmd);
     }
     str out;
@@ -3637,6 +3657,7 @@ static WINAPI MCIERROR tt_mciSendStringA(const char *cmd, char *ret, UINT size, 
     str cmd_u8;
     while (!peek_guest_str_u8(cmd, false, cmd_u8, &oom)) {
         if (oom) return MCIERR_OUT_OF_MEMORY;
+        str().swap(cmd_u8);
         raise_guest_fault_at(false, cmd);
     }
     str out;
@@ -3703,6 +3724,7 @@ static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name)
     str s;
     while (!peek_guest_str_u8(name, true, s, &oom)) {
         if (oom) return 0;
+        str().swap(s);
         raise_guest_fault_at(false, name);
     }
     return device_id(s);
@@ -3714,6 +3736,7 @@ static WINAPI UINT tt_mciGetDeviceIDA(const char *name)
     str s;
     while (!peek_guest_str_u8(name, false, s, &oom)) {
         if (oom) return 0;
+        str().swap(s);
         raise_guest_fault_at(false, name);
     }
     return device_id(s);

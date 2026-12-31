@@ -779,8 +779,8 @@ GpStatus metric(const GpFontFamily *f, INT style, int which, WORD *out)
     if (!f || !out) return InvalidParameter;
     UINT m[4];
     if (!gp_design_metrics(f, style, m)) return FontStyleNotFound;
-    *out = (WORD)m[which];
-    return Ok;
+    WORD val = (WORD)m[which];
+    return tt_probe_poke_copy(out, &val, sizeof(val)) ? Ok : InvalidParameter;
 }
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetEmHeight(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 0, h); }
@@ -792,8 +792,8 @@ static WINAPI TT_NOSP GpStatus tt_GdipIsStyleAvailable(const GpFontFamily *f, IN
     if (!f || !avail) return InvalidParameter;
     /* GDI synthesises bold and italic for every TrueType family */
     UINT m[4];
-    *avail = gp_design_metrics(f, style, m);
-    return Ok;
+    BOOL v = gp_design_metrics(f, style, m);
+    return tt_poke(avail, v) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi, REAL *h)
 {
@@ -801,8 +801,8 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, 
     UINT m[4];
     if (!gp_design_metrics(&font->family, font->style, m)) return GenericError;
     REAL px = font->size * unit_px(font->unit, dpi);
-    *h = px * m[3] / m[0];
-    return Ok;
+    REAL val = px * m[3] / m[0];
+    return tt_probe_poke_copy(h, &val, sizeof(val)) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, LOGFONTA_ *lf)
 {
@@ -852,7 +852,7 @@ static WINAPI GpStatus tt_GdipSetStringFormatTabStops(GpStringFormat *f, REAL fi
     }
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetStringFormatTabStopCount(const GpStringFormat *f, INT *n) { if (!f || !n) return InvalidParameter; *n = (INT)f->tabs.size(); return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatTabStopCount(const GpStringFormat *f, INT *n) { if (!f || !n) return InvalidParameter; return tt_poke(n, (INT)f->tabs.size()) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipGetStringFormatTabStops(const GpStringFormat *f, INT n, REAL *first, REAL *tabs)
 {
     if (!f || !first || !tabs || n < 0) return InvalidParameter;
@@ -868,15 +868,16 @@ static WINAPI GpStatus tt_GdipSetStringFormatMeasurableCharacterRanges(GpStringF
 {
     if (!f || !ranges || n < 0) return InvalidParameter;
     if (n > 32) return ValueOverflow;   /* Windows' limit */
+    INT tmp[64];
+    if (n && !tt_probe_peek_copy(tmp, ranges, (size_t)n * 2 * sizeof(INT))) return InvalidParameter;
     f->ranges.clear();
-    for (INT i = 0; i < n; i++) f->ranges.push_back({ ranges[2 * i], ranges[2 * i + 1] });
+    for (INT i = 0; i < n; i++) f->ranges.push_back({ tmp[2 * i], tmp[2 * i + 1] });
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetStringFormatMeasurableCharacterRangeCount(const GpStringFormat *f, INT *n)
 {
     if (!f || !n) return InvalidParameter;
-    *n = (INT)f->ranges.size();
-    return Ok;
+    return tt_poke(n, (INT)f->ranges.size()) ? Ok : InvalidParameter;
 }
 
 /* ================================================================== layout */

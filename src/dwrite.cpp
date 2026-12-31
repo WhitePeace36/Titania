@@ -2222,12 +2222,18 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
         if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
-        for (UINT32 i = 0; i < n; i++) advances[i] = 0;
+        while (__builtin_expect(!tt_poke_zero(advances, (size_t)n * sizeof(INT32)), 0)) tt_raise_guest_fault(true);
         GdiWidth gdi;
         if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
         HRESULT hr = GetDesignGlyphAdvances(n, glyphs, advances, sideways);
         if (hr) return hr;
-        for (UINT32 i = 0; i < n; i++) advances[i] = gdi.fit(advances[i]);
+        INT32 buf[256];
+        for (UINT32 off = 0; off < n; off += 256) {
+            UINT32 k = std::min<UINT32>(256, n - off);
+            dwrite_guest_read(buf, advances + off, (size_t)k * sizeof(INT32));
+            for (UINT32 i = 0; i < k; i++) buf[i] = gdi.fit(buf[i]);
+            dwrite_guest_write(advances + off, buf, (size_t)k * sizeof(INT32));
+        }
         return S_OK;
     }
     HRESULT WINAPI GetKerningPairAdjustments(UINT32 n, const UINT16 *glyphs, INT32 *adjustments) override
@@ -2664,11 +2670,11 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
 
     HRESULT WINAPI GetGlyphImageFormats(UINT16 glyph, UINT32 ppem_first, UINT32 ppem_last, DWRITE_GLYPH_IMAGE_FORMATS_ *formats) override
     {
-        if (!formats || !tt_mem_writable(formats, sizeof *formats)) {
+        DWRITE_GLYPH_IMAGE_FORMATS_ zero = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
+        if (!formats || !tt_mem_writable(formats, sizeof *formats) || !tt_poke_copy(formats, &zero, sizeof zero)) {
             tt_raise_av(true, formats);
             return E_POINTER;
         }
-        *formats = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
         /* Win11 26100 (S139-RP-01, p8s3/dw_glyph_fmts): 4-arg GetGlyphImageFormats reports only image/color glyph
          * formats (COLR/SVG/PNG/JPEG/TIFF/BGRA), returning NONE (0) for monochrome TrueType/CFF outline glyphs.
          * Vector formats (COLR/SVG) are ppem-independent; inverted ppem ranges only skip bitmap strikes. */
@@ -2685,7 +2691,11 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                 }
             }
         }
-        *formats = (DWRITE_GLYPH_IMAGE_FORMATS_)fmts;
+        DWRITE_GLYPH_IMAGE_FORMATS_ res = (DWRITE_GLYPH_IMAGE_FORMATS_)fmts;
+        if (!tt_poke_copy(formats, &res, sizeof res)) {
+            tt_raise_av(true, formats);
+            return E_POINTER;
+        }
         return S_OK;
     }
     DWRITE_GLYPH_IMAGE_FORMATS_ WINAPI TT_NOSP GetGlyphImageFormats() override
@@ -6399,24 +6409,27 @@ IDWriteFontCollection *dwrite_system_collection(void) { return get_system_coll()
 static WINAPI HRESULT tt_DWriteCreateFactory(int type, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    void *null_p = nullptr;
+    if (!tt_probe_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
+    GUID g{};
     if ((type != 0 && type != 1) || !iid) return E_INVALIDARG;
+    if (!tt_probe_read_guid(iid, &g)) return E_POINTER;
     get_system_coll();
     if (type == 0) {
         static pthread_mutex_t shared_mu = PTHREAD_MUTEX_INITIALIZER;
         static Factory *shared_factory = nullptr;
         Factory *sf = nullptr;
         {
-            tt::ScopedLock g(shared_mu);
+            tt::ScopedLock lk(shared_mu);
             if (!shared_factory) shared_factory = new (std::nothrow) Factory();
             sf = shared_factory;
         }
         if (!sf) return E_OUTOFMEMORY;
-        return sf->QueryInterface(*iid, out);
+        return sf->QueryInterface(g, out);
     }
     Factory *f = new (std::nothrow) Factory();
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(*iid, out);
+    HRESULT hr = f->QueryInterface(g, out);
     f->Release();
     return hr;
 }

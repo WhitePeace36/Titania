@@ -664,21 +664,28 @@ template <class C> static WINAPI __attribute__((noinline)) BOOL enum_providers(D
     DWORD t = providers[i].type;
     DWORD n32 = (DWORD)need;
     if (!name) {
-        memcpy(type, &t, sizeof(DWORD));
-        memcpy(len, &n32, sizeof(DWORD));
+        if (!tt_probe_poke_copy(type, &t, sizeof(DWORD)) || !tt_probe_poke_copy(len, &n32, sizeof(DWORD)))
+            return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
     DWORD cap = 0;
-    memcpy(&cap, len, sizeof(DWORD));
+    if (!tt_probe_peek_copy(&cap, len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     if (cap < n32) {
-        memcpy(type, &t, sizeof(DWORD));
-        memcpy(len, &n32, sizeof(DWORD));
+        if (!tt_probe_poke_copy(type, &t, sizeof(DWORD)) || !tt_probe_poke_copy(len, &n32, sizeof(DWORD)))
+            return fail(ERROR_INVALID_PARAMETER);
         return fail(ERROR_MORE_DATA);
     }
     if (!tt_mem_writable(name, need)) return fail(ERROR_INVALID_PARAMETER);
-    memcpy(type, &t, sizeof(DWORD));
-    for (size_t k = 0; k <= l; k++) { C ch = (C)providers[i].name[k]; memcpy(name + k, &ch, sizeof(C)); }
-    memcpy(len, &n32, sizeof(DWORD));
+    if (!tt_probe_poke_copy(type, &t, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if constexpr (sizeof(C) == 1) {
+        if (!tt_probe_poke_copy(name, providers[i].name, need)) return fail(ERROR_INVALID_PARAMETER);
+    } else {
+        std::basic_string<C> w;
+        if (!tt::try_str_reset_resize(w, l)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        for (size_t k = 0; k < l; k++) w[k] = (C)(unsigned char)providers[i].name[k];
+        if (!tt_probe_poke_copy(name, w.c_str(), need)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (!tt_probe_poke_copy(len, &n32, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 template <class C> static WINAPI __attribute__((noinline)) BOOL enum_provider_types(DWORD i, DWORD *reserved, DWORD flags, DWORD *type, C *name, DWORD *len)
@@ -691,21 +698,28 @@ template <class C> static WINAPI __attribute__((noinline)) BOOL enum_provider_ty
     DWORD t = prov_types[i].type;
     DWORD n32 = (DWORD)need;
     if (!name) {
-        memcpy(type, &t, sizeof(DWORD));
-        memcpy(len, &n32, sizeof(DWORD));
+        if (!tt_probe_poke_copy(type, &t, sizeof(DWORD)) || !tt_probe_poke_copy(len, &n32, sizeof(DWORD)))
+            return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
     DWORD cap = 0;
-    memcpy(&cap, len, sizeof(DWORD));
+    if (!tt_probe_peek_copy(&cap, len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     if (cap < n32) {
-        memcpy(type, &t, sizeof(DWORD));
-        memcpy(len, &n32, sizeof(DWORD));
+        if (!tt_probe_poke_copy(type, &t, sizeof(DWORD)) || !tt_probe_poke_copy(len, &n32, sizeof(DWORD)))
+            return fail(ERROR_INVALID_PARAMETER);
         return fail(ERROR_MORE_DATA);
     }
     if (!tt_mem_writable(name, need)) return fail(ERROR_INVALID_PARAMETER);
-    memcpy(type, &t, sizeof(DWORD));
-    for (size_t k = 0; k <= l; k++) { C ch = (C)prov_types[i].name[k]; memcpy(name + k, &ch, sizeof(C)); }
-    memcpy(len, &n32, sizeof(DWORD));
+    if (!tt_probe_poke_copy(type, &t, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if constexpr (sizeof(C) == 1) {
+        if (!tt_probe_poke_copy(name, prov_types[i].name, need)) return fail(ERROR_INVALID_PARAMETER);
+    } else {
+        std::basic_string<C> w;
+        if (!tt::try_str_reset_resize(w, l)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        for (size_t k = 0; k < l; k++) w[k] = (C)(unsigned char)prov_types[i].name[k];
+        if (!tt_probe_poke_copy(name, w.c_str(), need)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (!tt_probe_poke_copy(len, &n32, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 typedef LONG (WINAPI *capi_reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);

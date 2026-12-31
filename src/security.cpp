@@ -85,10 +85,24 @@ int tt_manifest_run_level(const char *m, size_t len)
 static std::string compat_layers(const WCHAR *win_path)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    char cl[256] = "";                                      /* the Windows environment (a child's is its parent's block) */
+    std::string layer;                                      /* the Windows environment (a child's is its parent's block) */
     typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-    DWORD n = ((gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA"))("__COMPAT_LAYER", cl, sizeof cl);
-    std::string layer = n && n < sizeof cl ? cl : "";
+    if (gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA")) {
+        char cl[256];
+        DWORD n = gev("__COMPAT_LAYER", cl, sizeof cl);
+        if (n && n < sizeof cl) {
+            layer.assign(cl, n);
+        } else if (n >= sizeof cl) {
+            std::string big;
+            for (int attempt = 0; attempt < 4; attempt++) {
+                if (!tt::try_str_reset_resize(big, n)) break;
+                DWORD got = gev("__COMPAT_LAYER", &big[0], n);
+                if (got && got < n) { layer.assign(big.data(), got); break; }
+                if (!got) break;
+                n = got;
+            }
+        }
+    }
     if (win_path && *win_path) {
         typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
         rgv_t rgv = (rgv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
@@ -97,10 +111,31 @@ static std::string compat_layers(const WCHAR *win_path)
         for (size_t i = 0; i < sizeof key; i++) k[i] = (WCHAR)key[i];
         const HANDLE roots[2] = { (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ };
         for (HANDLE r : roots) {
-            WCHAR v[512]; DWORD bytes = sizeof v;
-            if (rgv && !rgv(r, k, win_path, 0x2 /* RRF_RT_REG_SZ */, nullptr, v, &bytes)) {
+            if (!rgv) break;
+            WCHAR v[256]; DWORD bytes = sizeof v;
+            LONG st = rgv(r, k, win_path, 0x2 /* RRF_RT_REG_SZ */, nullptr, v, &bytes);
+            if (!st) {
                 for (const WCHAR *p = v; *p; p++) layer += (char)(*p < 128 ? *p : '_');
                 break;
+            }
+            if (st == 234 /* ERROR_MORE_DATA */ && bytes) {
+                std::vector<WCHAR> big;
+                bool found = false;
+                for (int attempt = 0; attempt < 4; attempt++) {
+                    size_t need = (size_t)bytes / sizeof(WCHAR) + 2;
+                    if (!tt::try_vec_grow(big, need)) break;
+                    big.assign(need, 0);
+                    DWORD cap = (DWORD)(need * sizeof(WCHAR));
+                    st = rgv(r, k, win_path, 0x2, nullptr, big.data(), &cap);
+                    if (!st) {
+                        for (const WCHAR *p = big.data(); *p; p++) layer += (char)(*p < 128 ? *p : '_');
+                        found = true;
+                        break;
+                    }
+                    if (st != 234 || !cap) break;
+                    bytes = cap;
+                }
+                if (found) break;
             }
         }
     }
