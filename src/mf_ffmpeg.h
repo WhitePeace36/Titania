@@ -116,7 +116,7 @@ struct TtAvOut {
     AVSampleFormat sfmt = AV_SAMPLE_FMT_NONE; int rate = 0, channels = 0; UINT channel_mask = 0;
     SwsContext *sws = nullptr; int sws_w = 0, sws_h = 0, sws_dw = 0, sws_dh = 0, sws_fmt = -1;
     SwrContext *swr = nullptr;
-    std::vector<uint8_t> audio_tmp;   /* reused scratch for swr_convert */
+    std::vector<uint8_t> scale_tmp;   /* reused scratch for tt_av_scale padded-row path */
     LONGLONG next_ts = -1;            /* audio: for frames without a timestamp */
     void reset();                     /* drops the scaler/resampler state (seek, flush) */
     void set_format(const TtAvOut &o)  /* takes the output format of `o` (not its state) */
@@ -136,10 +136,13 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
 /* the decoded frame (timestamps in `tb`) as a sample of the output type; flip: bottom-up RGB */
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out, bool flip);
 static inline HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out) { return tt_av_convert(o, f, tb, fps, out, o.flip_out); }
+/* converts a decoded video frame directly into a reusable byte buffer (skips CPU IMFMediaBuffer alloc on DXGI path) */
+HRESULT tt_av_convert_video_raw(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, tt::TryBuf &dst_buf, LONGLONG *ts_out, LONGLONG *dur_out, bool flip);
 /* sws_scale of a whole frame into a `dw` x `dh` image of `pix` that touches only the image's own bytes. The source
  * must be readable TT_OVERREAD bytes past its end (FFmpeg's frames are; the program's memory: util/overread.h) */
 void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines[4], int src_h,
-                 AVPixelFormat pix, int dw, int dh, uint8_t *const dst[4], const int dst_lines[4]);
+                 AVPixelFormat pix, int dw, int dh, uint8_t *const dst[4], const int dst_lines[4],
+                 std::vector<uint8_t> *scratch = nullptr);
 /* tt_overread_guard for an image locked at `scan0`/`pitch` (4:2:0 chroma follows the luma): the new scan0, nullptr
  * when the image is not readable */
 BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, std::vector<uint8_t> &keep);

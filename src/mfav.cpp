@@ -964,7 +964,8 @@ HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, I
 }
 
 void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines[4], int src_h,
-                 AVPixelFormat pix, int dw, int dh, uint8_t *const dst[4], const int dst_lines[4])
+                 AVPixelFormat pix, int dw, int dh, uint8_t *const dst[4], const int dst_lines[4],
+                 std::vector<uint8_t> *scratch)
 {
     /* The SIMD writers of 8-bit planes store 16 bytes at a time and are exact only in the last two rows: they spill
      * into what follows a narrow row, a border, or (bottom-up) the row above. Packed formats are written exactly. */
@@ -986,15 +987,27 @@ void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines
         size_t plane_sz = 0;
         if (!tt::checked_mul((size_t)lines[i], (size_t)rows[i], &plane_sz) || !tt::checked_add(size, plane_sz, &size)) return;
     }
-    uint8_t *img = (uint8_t *)malloc(size ? size : 1);
-    if (!img) return;
+    size_t alloc_sz = size ? size : 1;
+    uint8_t *img = nullptr;
+    bool own_img = false;
+    if (scratch) {
+        if (scratch->size() < alloc_sz) {
+            if (!tt::try_vec_grow(*scratch, alloc_sz)) return;
+            scratch->resize(alloc_sz);
+        }
+        img = scratch->data();
+    } else {
+        img = (uint8_t *)malloc(alloc_sz);
+        if (!img) return;
+        own_img = true;
+    }
     uint8_t *tmp[4] = {};
     for (int i = 0; i < 4 && dst[i]; i++) tmp[i] = img + off[i];
     av.sws_scale(c, src, src_lines, 0, src_h, tmp, lines);
     for (int i = 0; i < 4 && dst[i]; i++)
         for (int y = 0; y < rows[i]; y++)
             memcpy(dst[i] + (ptrdiff_t)y * dst_lines[i], tmp[i] + (size_t)y * (size_t)lines[i], (size_t)row[i]);
-    free(img);
+    if (own_img) free(img);
 }
 BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, std::vector<uint8_t> &keep)
 {
@@ -1065,54 +1078,125 @@ static bool av_swr_input_matches(SwrContext *swr, const AVFrame *f)
     av.av_channel_layout_uninit(&ch);
     return same;
 }
+static bool try_direct_plane_copy(AVPixelFormat pix, int dw, int dh,
+                                  const uint8_t *const src[4], const int src_lines[4],
+                                  uint8_t *const dst[4], const int dst_lines[4])
+{
+    int row[4] = {};
+    if (av.av_image_fill_linesizes(row, pix, dw) < 0) return false;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get_fn ? av_pix_fmt_desc_get_fn(pix) : nullptr;
+    if (desc && (desc->flags & AV_PIX_FMT_FLAG_BITSTREAM)) return false;
+    int vs = 1;
+    if (desc && !(desc->flags & AV_PIX_FMT_FLAG_RGB)) vs = 1 << desc->log2_chroma_h;
+    else if (pix == AV_PIX_FMT_NV12 || pix == AV_PIX_FMT_YUV420P) vs = 2;
+    else if (pix == AV_PIX_FMT_YUV410P) vs = 4;
+    for (int i = 0; i < 4 && dst[i]; i++) {
+        if (!src[i] || row[i] <= 0) return false;
+        int rows = (i == 1 || i == 2) ? (int)(((int64_t)dh + vs - 1) / vs) : dh;
+        if (src_lines[i] == dst_lines[i] && dst_lines[i] == row[i]) {
+            memcpy(dst[i], src[i], (size_t)row[i] * (size_t)rows);
+        } else {
+            for (int y = 0; y < rows; y++)
+                memcpy(dst[i] + (ptrdiff_t)y * dst_lines[i], src[i] + (ptrdiff_t)y * src_lines[i], (size_t)row[i]);
+        }
+    }
+    return true;
+}
+
+static HRESULT av_convert_video_into(TtAvOut &o, AVFrame *f, BYTE *p, int size, bool flip)
+{
+    auto is_422 = [](int pf) {
+        if (const AVPixFmtDescriptor *d = av_pix_fmt_desc_get_fn ? av_pix_fmt_desc_get_fn((AVPixelFormat)pf) : nullptr)
+            return d->log2_chroma_w == 1 && d->log2_chroma_h == 0;
+        return pf == AV_PIX_FMT_YUYV422 || pf == AV_PIX_FMT_UYVY422 || pf == AV_PIX_FMT_YVYU422 || pf == AV_PIX_FMT_NV16
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+            || pf == AV_PIX_FMT_Y216LE
+#endif
+            ;
+    };
+    int sx = o.src_x, sy = o.src_y, sw = o.src_w ? o.src_w : f->width, sh = o.src_h ? o.src_h : f->height;
+    if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || (int64_t)sx + sw > f->width || (int64_t)sy + sh > f->height) {
+        sx = 0; sy = 0; sw = f->width; sh = f->height;
+    }
+    if (is_422(f->format)) {
+        sx &= ~1;
+        sw &= ~1;
+        if (sw <= 0 || (int64_t)sx + sw > f->width) { sx = 0; sw = f->width & ~1; }
+        if (sw <= 0) return E_FAIL;
+    }
+    int dx = o.dst_x, dy = o.dst_y, dw = o.dst_w ? o.dst_w : o.w, dh = o.dst_h ? o.dst_h : o.h;
+    if (dx < 0 || dy < 0 || dw <= 0 || dh <= 0 || (int64_t)dx + dw > o.w || (int64_t)dy + dh > o.h) {
+        dx = 0; dy = 0; dw = o.w; dh = o.h;
+    }
+    if (is_422(o.pix)) {
+        dx &= ~1;
+        dw &= ~1;
+        if (dw <= 0 || (int64_t)dx + dw > o.w) { dx = 0; dw = o.w & ~1; }
+        if (dw <= 0) return E_FAIL;
+    }
+    if (dx != 0 || dy != 0 || dw != o.w || dh != o.h) memset(p, 0, (size_t)size);
+    uint8_t *planes[4] = {}; int lines[4] = {};
+    av.av_image_fill_arrays(planes, lines, p, o.pix, o.w, o.h, 1);
+    if (o.swap_uv) { uint8_t *x = planes[1]; planes[1] = planes[2]; planes[2] = x; }
+    if (flip && planes[0] && !planes[1]) {
+        planes[0] += (ptrdiff_t)lines[0] * (o.h - 1);
+        lines[0] = -lines[0];
+    }
+    shift_video_planes(o.pix, planes, lines, dx, dy, o.w);
+    const uint8_t *src_planes[4] = { f->data[0], f->data[1], f->data[2], f->data[3] };
+    int src_lines[4] = { f->linesize[0], f->linesize[1], f->linesize[2], f->linesize[3] };
+    shift_video_planes((AVPixelFormat)f->format, src_planes, src_lines, sx, sy, f->width);
+
+    /* Fast path: identical pixel format & dimensions with aligned offsets bypasses sws_scale completely. */
+    bool direct_ok = ((AVPixelFormat)f->format == o.pix && sw == dw && sh == dh &&
+                      (!planes[1] || ((!sx && !sy) || (o.pix != AV_PIX_FMT_YUV410P && !(sx & 1) && !(sy & 1)))));
+    if (direct_ok && try_direct_plane_copy(o.pix, dw, dh, src_planes, src_lines, planes, lines))
+        return S_OK;
+
+    if (o.sws && (o.sws_w != sw || o.sws_h != sh || o.sws_dw != dw || o.sws_dh != dh || o.sws_fmt != f->format)) {
+        av.sws_freeContext(o.sws); o.sws = nullptr;
+    }
+    if (!o.sws) {
+        bool unscaled_to_rgb = (sw == dw && sh == dh) &&
+            (o.pix == AV_PIX_FMT_BGRA || o.pix == AV_PIX_FMT_BGR0 || o.pix == AV_PIX_FMT_RGBA ||
+             o.pix == AV_PIX_FMT_RGB0 || o.pix == AV_PIX_FMT_BGR24 || o.pix == AV_PIX_FMT_RGB24 ||
+             o.pix == AV_PIX_FMT_RGB555LE || o.pix == AV_PIX_FMT_RGB565LE);
+        o.sws = av.sws_getContext(sw, sh, (AVPixelFormat)f->format, dw, dh, o.pix,
+            unscaled_to_rgb ? SWS_POINT : SWS_BILINEAR, nullptr, nullptr, nullptr);
+        o.sws_w = sw; o.sws_h = sh; o.sws_dw = dw; o.sws_dh = dh; o.sws_fmt = f->format;
+    }
+    if (!o.sws) return E_FAIL;
+    tt_av_scale(o.sws, src_planes, src_lines, sh, o.pix, dw, dh, planes, lines, &o.scale_tmp);
+    return S_OK;
+}
+
+static void av_video_timing(AVFrame *f, AVRational tb, AVRational fps, LONGLONG *ts_out, LONGLONG *dur_out)
+{
+    int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+    *ts_out = tt_av_to_100ns(pts, tb);
+    if (f->duration > 0) *dur_out = tt_av_to_100ns(f->duration, tb);
+    else if (fps.num > 0 && fps.den > 0) *dur_out = (LONGLONG)((10000000ULL * (uint64_t)fps.den + (uint64_t)fps.num / 2) / (uint64_t)fps.num);
+    else *dur_out = 0;
+}
+
+HRESULT tt_av_convert_video_raw(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, tt::TryBuf &dst_buf, LONGLONG *ts_out, LONGLONG *dur_out, bool flip)
+{
+    if (!o.video || f->width <= 0 || f->height <= 0 || o.w <= 0 || o.h <= 0 || o.pix == AV_PIX_FMT_NONE) return E_FAIL;
+    int size = av.av_image_get_buffer_size(o.pix, o.w, o.h, 1);
+    if (size <= 0) return E_FAIL;
+    if (!dst_buf.resize((size_t)size)) return E_OUTOFMEMORY;
+    HRESULT hr = av_convert_video_into(o, f, dst_buf.bytes(), size, flip);
+    if (hr < 0) return hr;
+    av_video_timing(f, tb, fps, ts_out, dur_out);
+    return S_OK;
+}
+
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out, bool flip)
 {
     *out = nullptr;
     int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
     if (o.video) {
         if (f->width <= 0 || f->height <= 0 || o.w <= 0 || o.h <= 0 || o.pix == AV_PIX_FMT_NONE) return E_FAIL;
-        auto is_422 = [](int pf) {
-            if (const AVPixFmtDescriptor *d = av_pix_fmt_desc_get_fn ? av_pix_fmt_desc_get_fn((AVPixelFormat)pf) : nullptr)
-                return d->log2_chroma_w == 1 && d->log2_chroma_h == 0;
-            return pf == AV_PIX_FMT_YUYV422 || pf == AV_PIX_FMT_UYVY422 || pf == AV_PIX_FMT_YVYU422 || pf == AV_PIX_FMT_NV16
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
-                || pf == AV_PIX_FMT_Y216LE
-#endif
-                ;
-        };
-        int sx = o.src_x, sy = o.src_y, sw = o.src_w ? o.src_w : f->width, sh = o.src_h ? o.src_h : f->height;
-        if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || (int64_t)sx + sw > f->width || (int64_t)sy + sh > f->height) {
-            sx = 0; sy = 0; sw = f->width; sh = f->height;
-        }
-        if (is_422(f->format)) {
-            sx &= ~1;
-            sw &= ~1;
-            if (sw <= 0 || (int64_t)sx + sw > f->width) { sx = 0; sw = f->width & ~1; }
-            if (sw <= 0) return E_FAIL;
-        }
-        int dx = o.dst_x, dy = o.dst_y, dw = o.dst_w ? o.dst_w : o.w, dh = o.dst_h ? o.dst_h : o.h;
-        if (dx < 0 || dy < 0 || dw <= 0 || dh <= 0 || (int64_t)dx + dw > o.w || (int64_t)dy + dh > o.h) {
-            dx = 0; dy = 0; dw = o.w; dh = o.h;
-        }
-        if (is_422(o.pix)) {
-            dx &= ~1;
-            dw &= ~1;
-            if (dw <= 0 || (int64_t)dx + dw > o.w) { dx = 0; dw = o.w & ~1; }
-            if (dw <= 0) return E_FAIL;
-        }
-        if (o.sws && (o.sws_w != sw || o.sws_h != sh || o.sws_dw != dw || o.sws_dh != dh || o.sws_fmt != f->format)) {
-            av.sws_freeContext(o.sws); o.sws = nullptr;
-        }
-        if (!o.sws) {
-            bool unscaled_to_rgb = (sw == dw && sh == dh) &&
-                (o.pix == AV_PIX_FMT_BGRA || o.pix == AV_PIX_FMT_BGR0 || o.pix == AV_PIX_FMT_RGBA ||
-                 o.pix == AV_PIX_FMT_RGB0 || o.pix == AV_PIX_FMT_BGR24 || o.pix == AV_PIX_FMT_RGB24 ||
-                 o.pix == AV_PIX_FMT_RGB555LE || o.pix == AV_PIX_FMT_RGB565LE);
-            o.sws = av.sws_getContext(sw, sh, (AVPixelFormat)f->format, dw, dh, o.pix,
-                unscaled_to_rgb ? SWS_POINT : SWS_BILINEAR, nullptr, nullptr, nullptr);
-            o.sws_w = sw; o.sws_h = sh; o.sws_dw = dw; o.sws_dh = dh; o.sws_fmt = f->format;
-        }
-        if (!o.sws) return E_FAIL;
         int size = av.av_image_get_buffer_size(o.pix, o.w, o.h, 1);
         if (size <= 0) return E_FAIL;
         IMFMediaBuffer_ *b = nullptr;
@@ -1120,29 +1204,19 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         if (hr < 0) return hr;
         BYTE *p = nullptr;
         if (b->Lock(&p, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
-        if (dx != 0 || dy != 0 || dw != o.w || dh != o.h) memset(p, 0, (size_t)size);
-        uint8_t *planes[4]; int lines[4];
-        av.av_image_fill_arrays(planes, lines, p, o.pix, o.w, o.h, 1);
-        if (o.swap_uv) { uint8_t *x = planes[1]; planes[1] = planes[2]; planes[2] = x; }
-        if (flip && planes[0] && !planes[1]) {
-            planes[0] += (ptrdiff_t)lines[0] * (o.h - 1);
-            lines[0] = -lines[0];
-        }
-        shift_video_planes(o.pix, planes, lines, dx, dy, o.w);
-        const uint8_t *src_planes[4] = { f->data[0], f->data[1], f->data[2], f->data[3] };
-        int src_lines[4] = { f->linesize[0], f->linesize[1], f->linesize[2], f->linesize[3] };
-        shift_video_planes((AVPixelFormat)f->format, src_planes, src_lines, sx, sy, f->width);
-        tt_av_scale(o.sws, src_planes, src_lines, sh, o.pix, dw, dh, planes, lines);
+        hr = av_convert_video_into(o, f, p, size, flip);
         b->Unlock();
+        if (hr < 0) { b->Release(); return hr; }
         b->SetCurrentLength((DWORD)size);
         IMFSample_ *smp = nullptr;
         hr = tt_mf_create_sample(&smp);
         if (hr < 0) { b->Release(); return hr; }
         smp->AddBuffer(b);
         b->Release();
-        smp->SetSampleTime(tt_av_to_100ns(pts, tb));
-        if (f->duration > 0) smp->SetSampleDuration(tt_av_to_100ns(f->duration, tb));
-        else if (fps.num > 0 && fps.den > 0) smp->SetSampleDuration((LONGLONG)((10000000ULL * (uint64_t)fps.den + (uint64_t)fps.num / 2) / (uint64_t)fps.num));
+        LONGLONG ts = 0, dur = 0;
+        av_video_timing(f, tb, fps, &ts, &dur);
+        smp->SetSampleTime(ts);
+        if (dur > 0) smp->SetSampleDuration(dur);
         smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
         *out = smp;
         return S_OK;
@@ -1162,17 +1236,29 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     int max = out_n + 32;
     if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
     size_t need = (size_t)max * (size_t)bps;
-    uint8_t *tmp = (uint8_t *)malloc(need);
-    if (!tmp) return E_OUTOFMEMORY;
-    uint8_t *outp = tmp;
+    if (need > 0xFFFFFFFFu) return E_OUTOFMEMORY;
+    IMFMediaBuffer_ *b = nullptr;
+    HRESULT hr = tt_mf_create_memory_buffer((DWORD)need, &b);
+    if (hr < 0) return hr;
+    BYTE *p = nullptr;
+    if (b->Lock(&p, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
+    uint8_t *outp = p;
     int got = av.swr_convert(o.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
-    if (got < 0) { free(tmp); return E_FAIL; }
+    b->Unlock();
+    if (got < 0) { b->Release(); return E_FAIL; }
+    b->SetCurrentLength((DWORD)((size_t)got * (size_t)bps));
+    IMFSample_ *smp = nullptr;
+    hr = tt_mf_create_sample(&smp);
+    if (hr < 0) { b->Release(); return hr; }
+    smp->AddBuffer(b);
+    b->Release();
     LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, tb) : o.next_ts >= 0 ? o.next_ts : 0;
     LONGLONG dur = (LONGLONG)((double)got * 1e7 / o.rate);
     o.next_ts = ts + dur;
-    HRESULT hr = tt_av_sample(tmp, (size_t)got * (size_t)bps, ts, dur, out);
-    free(tmp);
-    if (hr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
-    return hr;
+    smp->SetSampleTime(ts);
+    if (dur > 0) smp->SetSampleDuration(dur);
+    smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+    *out = smp;
+    return S_OK;
 }
 #endif

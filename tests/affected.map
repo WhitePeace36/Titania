@@ -27259,3 +27259,12 @@ src/loader_api.cpp                     ^test_ph1_vml_heap_ldr_1440\b
 src/kernel32_heap.cpp                  ^test_ph1_vml_heap_ldr_1440\b
 src/writewatch.cpp                     ^test_ph1_vml_heap_ldr_1440\b
 tests/test_ph1_vml_heap_ldr_1440.c     ^test_ph1_vml_heap_ldr_1440\b
+src/mf_ffmpeg.h                        ^test_ph1_aud_mf_wmv_1440\b
+src/mfav.cpp                           ^test_ph1_aud_mf_wmv_1440\b
+src/mfdxgi.cpp                         ^test_ph1_aud_mf_wmv_1440\b
+src/mfreader.cpp                       ^test_ph1_aud_mf_wmv_1440\b
+src/mfsource.cpp                       ^test_ph1_aud_mf_wmv_1440\b
+src/mfsinks.cpp                        ^test_ph1_aud_mf_wmv_1440\b
+src/wmvcore.cpp                        ^test_ph1_aud_mf_wmv_1440\b
+src/dshow_render.cpp                   ^test_ph1_aud_mf_wmv_1440\b
+tests/test_ph1_aud_mf_wmv_1440.c       ^test_ph1_aud_mf_wmv_1440\b

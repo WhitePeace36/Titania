@@ -6062,10 +6062,12 @@ public:
     IDirectSoundBuffer_ *buf_ = nullptr;
     DWORD size_ = 0, write_ = 0, last_play_ = 0;
     LONGLONG written_ = 0, played_ = 0;
+    tt::TryBuf ds_stage_;
     /* WaveOut */
     WinMM mm_ = {};
     HANDLE wo_ = nullptr;
     std::deque<WAVEHDR_ *> hdrs_;
+    std::vector<WAVEHDR_ *> hdr_pool_;   /* reused prepared WAVEHDR_ buffers (capacity in dwUser) */
     LONGLONG queued_ = 0;
     static constexpr UINT WAVE_MAPPER_ = 0xFFFFFFFF;
     GUID ds_guid_{};   /* the device (IPersistPropertyBag), under dev_lock_; GUID_NULL and WAVE_MAPPER_: the default one */
@@ -6145,15 +6147,27 @@ public:
         if ((uint64_t)wf->nSamplesPerSec * wf->nBlockAlign > 0x0FFFFFFFull) return S_FALSE;
         return S_OK;
     }
-    static void reclaim_list(const WinMM &mm, HANDLE wo, std::deque<WAVEHDR_ *> &hdrs, bool all, LONGLONG *queued = nullptr)
+    static void reclaim_list(const WinMM &mm, HANDLE wo, std::deque<WAVEHDR_ *> &hdrs, bool all, LONGLONG *queued = nullptr, std::vector<WAVEHDR_ *> *pool = nullptr)
     {
         while (!hdrs.empty() && (all || (hdrs.front()->dwFlags & 1 /* WHDR_DONE */))) {
             WAVEHDR_ *h = hdrs.front();
             hdrs.pop_front();
-            mm.waveOutUnprepareHeader(wo, h, sizeof *h);
             if (queued) *queued -= h->dwBufferLength;
+            if (pool && pool->size() < 16 && tt::try_vec_grow(*pool, pool->size() + 1u)) {
+                pool->push_back(h);
+            } else {
+                mm.waveOutUnprepareHeader(wo, h, sizeof *h);
+                tt_heap_free(h);
+            }
+        }
+    }
+    static void free_pool_list(const WinMM &mm, HANDLE wo, std::vector<WAVEHDR_ *> &pool)
+    {
+        for (WAVEHDR_ *h : pool) {
+            mm.waveOutUnprepareHeader(wo, h, sizeof *h);
             tt_heap_free(h);
         }
+        pool.clear();
     }
     void close()
     {
@@ -6162,6 +6176,7 @@ public:
         HANDLE old_wo = nullptr;
         WinMM old_mm = {};
         std::deque<WAVEHDR_ *> old_hdrs;
+        std::vector<WAVEHDR_ *> old_pool;
         bool drained = true;
         {
             tt::ScopedLock l(dev_lock_);
@@ -6171,6 +6186,7 @@ public:
                 old_wo = wo_; wo_ = nullptr;
                 old_mm = mm_;
                 old_hdrs.swap(hdrs_);
+                old_pool.swap(hdr_pool_);
                 queued_ = 0;
             }
             if (old_buf || old_ds) {
@@ -6182,6 +6198,7 @@ public:
         if (old_wo) {
             old_mm.waveOutReset(old_wo);
             reclaim_list(old_mm, old_wo, old_hdrs, true);
+            free_pool_list(old_mm, old_wo, old_pool);
             old_mm.waveOutClose(old_wo);
         }
         if (drained) {
@@ -6266,6 +6283,7 @@ public:
         HANDLE old_wo = nullptr;
         WinMM old_mm = {};
         std::deque<WAVEHDR_ *> old_hdrs;
+        std::vector<WAVEHDR_ *> old_pool;
         bool drained = true;
         {
             tt::ScopedLock l(dev_lock_);
@@ -6276,6 +6294,7 @@ public:
                 old_wo = wo_;
                 old_mm = mm_;
                 old_hdrs.swap(hdrs_);
+                old_pool.swap(hdr_pool_);
                 queued_ = 0;
             }
             ds_ = new_ds;
@@ -6294,6 +6313,7 @@ public:
         if (old_wo) {
             old_mm.waveOutReset(old_wo);
             reclaim_list(old_mm, old_wo, old_hdrs, true);
+            free_pool_list(old_mm, old_wo, old_pool);
             old_mm.waveOutClose(old_wo);
         }
         if (drained) {
@@ -6313,12 +6333,15 @@ public:
         buf_->SetCurrentPosition(0);
         write_ = 0; last_play_ = 0; written_ = played_ = 0;
     }
-    void reclaim(bool all) { reclaim_list(mm_, wo_, hdrs_, all, &queued_); }
+    void reclaim(bool all) { reclaim_list(mm_, wo_, hdrs_, all, &queued_, &hdr_pool_); }
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
     void write_ds(const BYTE *p, DWORD n, tt::UnwindLock &dev_l)
     {
         if (!wf_.nBlockAlign || size_ < wf_.nBlockAlign) return;
-        DWORD silence = size_ / 4;
+        DWORD silence = wf_.nAvgBytesPerSec / 50;   /* ~20 ms trailing safety silence */
+        silence -= silence % wf_.nBlockAlign;
+        if (silence < wf_.nBlockAlign) silence = wf_.nBlockAlign;
+        if (silence > size_ / 4) silence = size_ / 4;
         DWORD quarter = (size_ / 4) - (size_ / 4) % wf_.nBlockAlign;
         DWORD want_min = (DWORD)wf_.nBlockAlign * 16;
         if (want_min > quarter) want_min = quarter;
@@ -6345,6 +6368,10 @@ public:
             max_space -= max_space % wf_.nBlockAlign;
             DWORD min_space = max_space && want_min > max_space ? max_space : want_min;
             if (space < min_space) {
+                DWORD deficit = min_space - space;
+                DWORD wait_ms = wf_.nAvgBytesPerSec ? (DWORD)((uint64_t)deficit * 1000ull / wf_.nAvgBytesPerSec) : 5u;
+                if (wait_ms < 1u) wait_ms = 1u;
+                if (wait_ms > 10u) wait_ms = 10u;
                 {
                     tt::NoStop ns;
                     dev_l.entry.held(nullptr);
@@ -6355,24 +6382,30 @@ public:
                     tt::UnwindLock bl(lock_);
                     stop = gen_ != sample_gen_ || tt_process_only_exiter() || tt_process_is_terminating();
                     if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; cond_broadcast(); }
-                    if (!stop) cond_wait_ms(10);
+                    if (!stop) cond_wait_ms(wait_ms);
                     stop = gen_ != sample_gen_ || tt_process_only_exiter() || tt_process_is_terminating();
                 }
                 dev_l.entry.lock(&dev_lock_, &dev_lock_, false);
                 if (stop || !buf_) return;
                 continue;
             }
-            BYTE tmp[2048];
-            DWORD max_k = (DWORD)(sizeof(tmp) - sizeof(tmp) % wf_.nBlockAlign);
-            if (!max_k) return;
             DWORD k = n < space ? n : space;
-            if (k > max_k) k = max_k;
-            if (!tt_peek_copy(tmp, p, k)) return;   /* fault-safe copy without dropping tt_nosuspend under dev_lock_ */
+            BYTE stack_tmp[2048];
+            BYTE *src = nullptr;
+            if (ds_stage_.resize(k)) {
+                src = ds_stage_.bytes();
+            } else {
+                DWORD max_k = (DWORD)(sizeof(stack_tmp) - sizeof(stack_tmp) % wf_.nBlockAlign);
+                if (!max_k) return;
+                if (k > max_k) k = max_k;
+                src = stack_tmp;
+            }
+            if (!tt_peek_copy(src, p, k)) return;   /* fault-safe copy without dropping tt_nosuspend under dev_lock_ */
             void *p1, *p2; DWORD n1, n2;
             if (buf_->Lock(write_, k, &p1, &n1, &p2, &n2, 0) < 0) return;
             DWORD c1 = n1 < k ? n1 : k;
-            memcpy(p1, tmp, c1);
-            if (p2 && k > c1) memcpy(p2, tmp + c1, n2 < k - c1 ? n2 : k - c1);
+            memcpy(p1, src, c1);
+            if (p2 && k > c1) memcpy(p2, src + c1, n2 < k - c1 ? n2 : k - c1);
             buf_->Unlock(p1, n1, p2, n2);
             write_ = (write_ + k) % size_; written_ += k; p += k; n -= k;
             /* silence after the data: a late sample or the end plays nothing old */
@@ -6387,14 +6420,46 @@ public:
             }
         }
     }
-    void write_wo_staged(WAVEHDR_ *h, DWORD n)
+    void write_wo_pooled(const BYTE *src, DWORD n)
     {
         reclaim(false);
-        if (!tt::try_deque_push_ok(hdrs_)) { tt_heap_free(h); return; }
-        if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { tt_heap_free(h); return; }
+        if (!tt::try_deque_push_ok(hdrs_)) return;
+        WAVEHDR_ *h = nullptr;
+        size_t best_i = (size_t)-1;
+        size_t best_cap = SIZE_MAX;
+        for (size_t i = 0; i < hdr_pool_.size(); i++) {
+            size_t cap = (size_t)hdr_pool_[i]->dwUser;
+            if (cap >= n && cap < best_cap) { best_cap = cap; best_i = i; }
+        }
+        bool was_prepared = false;
+        if (best_i != (size_t)-1) {
+            h = hdr_pool_[best_i];
+            hdr_pool_[best_i] = hdr_pool_.back();
+            hdr_pool_.pop_back();
+            was_prepared = true;
+        } else {
+            size_t total = 0;
+            if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return;
+            h = (WAVEHDR_ *)tt_heap_alloc(total, false);
+            if (!h) return;
+            memset(h, 0, sizeof *h);
+            h->lpData = (char *)(h + 1);
+            h->dwUser = (DWORD_PTR)n;
+        }
+        if (!tt_peek_copy(h->lpData, src, n)) {
+            if (was_prepared && hdr_pool_.size() < 16 && tt::try_vec_grow(hdr_pool_, hdr_pool_.size() + 1u)) hdr_pool_.push_back(h);
+            else { if (was_prepared) mm_.waveOutUnprepareHeader(wo_, h, sizeof *h); tt_heap_free(h); }
+            return;
+        }
+        h->dwBufferLength = n;
+        if (!was_prepared) {
+            if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { tt_heap_free(h); return; }
+        } else {
+            h->dwFlags &= ~1u /* WHDR_DONE */;
+        }
         if (mm_.waveOutWrite(wo_, h, sizeof *h)) {
-            mm_.waveOutUnprepareHeader(wo_, h, sizeof *h);
-            tt_heap_free(h);
+            if (hdr_pool_.size() < 16 && tt::try_vec_grow(hdr_pool_, hdr_pool_.size() + 1u)) hdr_pool_.push_back(h);
+            else { mm_.waveOutUnprepareHeader(wo_, h, sizeof *h); tt_heap_free(h); }
             return;
         }
         hdrs_.push_back(h);
@@ -6405,17 +6470,8 @@ public:
         if (!snap.have_ptr || !snap.ptr || snap.actual <= 0) return;
         DWORD n = (DWORD)snap.actual;
         if (!dsound_) {
-            size_t total = 0;
-            if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return;
-            WAVEHDR_ *h = (WAVEHDR_ *)tt_heap_alloc(total, false);
-            if (!h) return;
-            memset(h, 0, sizeof *h);
-            h->lpData = (char *)(h + 1);
-            if (!tt_peek_copy(h->lpData, snap.ptr, n)) { tt_heap_free(h); return; }
-            h->dwBufferLength = n;
             tt::ScopedLock l(dev_lock_);
-            if (wo_) write_wo_staged(h, n);
-            else tt_heap_free(h);
+            if (wo_) write_wo_pooled(snap.ptr, n);
             return;
         }
         tt::UnwindLock l(dev_lock_);

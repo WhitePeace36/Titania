@@ -359,74 +359,65 @@ static bool poke_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT
 
 static void unwind_d3d_release(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(tt_d3d::unk(p)); }
 static void unwind_km_release_sync(void *p) { if (p && !tt_unwind_ending) tt_d3d::km_release(p, 0); }
-static void drain_d3d_vec_heap(void *p)
-{
-    auto *v = static_cast<std::vector<void *> *>(p);
-    if (!v || tt_unwind_ending) return;
-    if (!v->empty()) {
-        tt::UnwindUndo retry(v, drain_d3d_vec_heap);
-        while (!v->empty()) {
-            void *t = v->back();
-            v->pop_back();
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt::com_release_safe(tt_d3d::unk(t));
-        }
-        retry.end();
-    }
-    delete v;
-}
-static void drain_d3d_vec(std::vector<void *> &src)
-{
-    if (src.empty()) return;
-    if (auto *v = new (std::nothrow) std::vector<void *>(std::move(src))) {
-        drain_d3d_vec_heap(v);
-        return;
-    }
-    while (!src.empty()) {
-        void *t = src.back();
-        src.pop_back();
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (!tt_unwind_ending) tt::com_release_safe(tt_d3d::unk(t));
-    }
-    std::vector<void *>().swap(src);
-}
 
 /* DXVK's ID3D11DeviceContext::Flush() is asynchronous (enqueues onto dxvk-cs without waiting for
  * Vulkan submission/completion), and non-keyed-mutex MISC_SHARED textures have no cross-VkDevice
- * Vulkan semaphore. Waiting on a D3D11_QUERY_EVENT guarantees the write is visible to another
- * D3D11 device before ReadSample / Unlock2D / TransferVideoFrame returns. */
-static void sync_shared_write(void *dev, void *ctx, UINT misc)
+ * Vulkan semaphore. We pool a reusable D3D11_QUERY_EVENT per texture slot and defer the GetData()
+ * wait until cross-device handoff (IMFDXGIBuffer::GetResource), avoiding per-frame query churn
+ * and CPU-GPU stalls on the decode/upload thread. */
+static void wait_event_query(void *ctx, void *q)
 {
-    if (!ctx || !tt_d3d::is_shared_misc(misc)) return;
+    if (!ctx || !q) return;
+    BOOL done = FALSE;
+    if (tt_d3d::get_data(ctx, q, &done, sizeof done, 0) != S_FALSE) return;
+    struct timespec ts_now = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    uint64_t deadline = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec + 2000000000ULL;
+    for (int spin = 0; tt_d3d::get_data(ctx, q, &done, sizeof done, 0) == S_FALSE; spin++) {
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+        uint64_t now = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec;
+        if (now >= deadline) break;
+        if (spin < 16) sched_yield();
+        else { struct timespec sl = { 0, 100000 }; nanosleep(&sl, nullptr); }
+    }
+}
+
+/* Returns true iff a deferred D3D11_QUERY_EVENT was ended+flushed into *cached_query without blocking. */
+static bool sync_shared_write_ex(void *dev, void *ctx, UINT misc, void **cached_query, bool defer_wait)
+{
+    if (!ctx || !tt_d3d::is_shared_misc(misc)) return false;
     if (!(misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_) &&
         dev && tt_probe_com_slots(dev, { 24 }) && tt_probe_com_slots(ctx, { 28, 29, 111 })) {
-        D3D11_QUERY_DESC_ qd = { 0 /* D3D11_QUERY_EVENT */, 0 };
-        void *q = nullptr;
-        if (tt_d3d::create_query(dev, &qd, &q) >= 0 && q) {
-            tt::UnwindUndo q_undo(q, unwind_d3d_release);
+        void *q = cached_query ? *cached_query : nullptr;
+        bool own_q = false;
+        if (!q) {
+            D3D11_QUERY_DESC_ qd = { 0 /* D3D11_QUERY_EVENT */, 0 };
+            if (tt_d3d::create_query(dev, &qd, &q) >= 0 && q) {
+                if (cached_query) *cached_query = q;
+                else own_q = true;
+            }
+        }
+        if (q) {
+            tt::UnwindUndo q_undo(own_q ? q : nullptr, unwind_d3d_release);
             tt_d3d::end_query(ctx, q);
             tt_d3d::flush(ctx);
-            BOOL done = FALSE;
-            struct timespec ts_now = {};
-            clock_gettime(CLOCK_MONOTONIC, &ts_now);
-            uint64_t deadline = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec + 2000000000ULL;
-            for (int spin = 0; tt_d3d::get_data(ctx, q, &done, sizeof done, 0) == S_FALSE; spin++) {
-                clock_gettime(CLOCK_MONOTONIC, &ts_now);
-                uint64_t now = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec;
-                if (now >= deadline) break;
-                if (spin < 16) sched_yield();
-                else { struct timespec sl = { 0, 100000 }; nanosleep(&sl, nullptr); }
+            if (defer_wait && !own_q) return true;
+            wait_event_query(ctx, q);
+            if (own_q) {
+                q_undo.end();
+                tt_d3d::release(q);
             }
-            q_undo.end();
-            tt_d3d::release(q);
-            return;
+            return false;
         }
     }
     if (tt_probe_com_slots(ctx, { 111 })) tt_d3d::flush(ctx);
+    return false;
 }
 
-HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
+static HRESULT d3d11_write_ex(void *tex, UINT sub, const BYTE *data, UINT pitch,
+                              void **cached_query, bool defer_wait, bool *sync_pending_out)
 {
+    if (sync_pending_out) *sync_pending_out = false;
     if (!tex) return E_INVALIDARG;
     D3D11_TEXTURE2D_DESC_ d = {};
     tt_d3d::tex_desc(tex, &d);
@@ -455,7 +446,10 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
             tt_d3d::unmap(ctx, tex, sub);
         }
     } else hr = E_INVALIDARG;   /* immutable */
-    if (hr >= 0) sync_shared_write(dev, ctx, d.MiscFlags);
+    if (hr >= 0) {
+        bool pending = sync_shared_write_ex(dev, ctx, d.MiscFlags, cached_query, defer_wait);
+        if (sync_pending_out) *sync_pending_out = pending;
+    }
     ctx_undo.end();
     tt_d3d::release(ctx);
     dev_undo.end();
@@ -463,11 +457,17 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
     return hr;
 }
 
+HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
+{
+    return d3d11_write_ex(tex, sub, data, pitch, nullptr, false, nullptr);
+}
+
 struct TtTexturePool {
+    struct Slot { void *tex; void *query; };
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     LONG refs = 1;
     bool owner_gone = false;
-    std::vector<void *> idle;   /* ID3D11Texture2D */
+    std::vector<Slot> idle;     /* FIFO reusable { ID3D11Texture2D, optional D3D11_QUERY_EVENT } */
     void *device = nullptr;     /* the device the idle textures belong to (not a reference) */
     D3D11_TEXTURE2D_DESC_ desc = {};
     TtTexturePool *retired_next = nullptr;
@@ -479,10 +479,11 @@ struct TtTexturePool {
         if (!tt_unwind_ending && !self->idle.empty()) {
             tt::UnwindUndo retry(self, destroy_self);
             while (!self->idle.empty()) {
-                void *t = self->idle.back();
+                Slot s = self->idle.back();
                 self->idle.pop_back();
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                tt::com_release_safe(tt_d3d::unk(t));
+                if (s.query) tt::com_release_safe(tt_d3d::unk(s.query));
+                if (s.tex) tt::com_release_safe(tt_d3d::unk(s.tex));
             }
             retry.end();
         } else {
@@ -492,12 +493,13 @@ struct TtTexturePool {
     }
     void unref() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) destroy_self(this); }
     ~TtTexturePool() { pthread_mutex_destroy(&lock); }
-    /* a texture comes back from a released buffer; one of an earlier device (the application reset the
-     * manager's device) or description is dropped */
-    void give_back(void *t)
+    /* a texture (and its reusable sync query) comes back from a released buffer; one of an earlier device
+     * (the application reset the manager's device) or description is dropped */
+    void give_back(void *t, void *q)
     {
         tt::UnwindUndo pool_undo(this, [](void *p) { static_cast<TtTexturePool *>(p)->unref(); });
         tt::UnwindUndo tex_undo(t, unwind_d3d_release);
+        tt::UnwindUndo q_undo(q, unwind_d3d_release);
         void *dev = tt_d3d::device_of(t);
         tt::UnwindUndo dev_undo(dev, unwind_d3d_release);
         D3D11_TEXTURE2D_DESC_ d = {};
@@ -506,13 +508,17 @@ struct TtTexturePool {
             tt::ScopedLock l(lock);
             if (!owner_gone && idle.size() < 8 && dev == device && !memcmp(&d, &desc, sizeof d) &&
                 tt::try_vec_grow(idle, idle.size() + 1u)) {
-                idle.push_back(t);
+                idle.push_back({ t, q });
+                q_undo.end();
                 tex_undo.end();
+                q = nullptr;
                 t = nullptr;
             }
         }
         dev_undo.end();
         tt::com_release_safe(tt_d3d::unk(dev));
+        q_undo.end();
+        tt::com_release_safe(tt_d3d::unk(q));
         tex_undo.end();
         tt::com_release_safe(tt_d3d::unk(t));
         pool_undo.end();
@@ -580,17 +586,53 @@ void tt_mf_texture_pool_unpin_at_end(void *p)
     if (tt_mf_texture_pool_unpin_nostop(static_cast<TtTexturePool *>(p)) && !tt_unwind_ending)
         tt_mf_texture_pool_drain_retired();
 }
+static void drain_pool_slots_heap(void *p)
+{
+    auto *v = static_cast<std::vector<TtTexturePool::Slot> *>(p);
+    if (!v || tt_unwind_ending) return;
+    if (!v->empty()) {
+        tt::UnwindUndo retry(v, drain_pool_slots_heap);
+        while (!v->empty()) {
+            TtTexturePool::Slot s = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (s.query) tt::com_release_safe(tt_d3d::unk(s.query));
+            if (s.tex) tt::com_release_safe(tt_d3d::unk(s.tex));
+        }
+        retry.end();
+    }
+    delete v;
+}
+static void drain_pool_slots(std::vector<TtTexturePool::Slot> &src)
+{
+    if (src.empty()) return;
+    if (auto *v = new (std::nothrow) std::vector<TtTexturePool::Slot>(std::move(src))) {
+        drain_pool_slots_heap(v);
+        return;
+    }
+    while (!src.empty()) {
+        TtTexturePool::Slot s = src.back();
+        src.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (!tt_unwind_ending) {
+            if (s.query) tt::com_release_safe(tt_d3d::unk(s.query));
+            if (s.tex) tt::com_release_safe(tt_d3d::unk(s.tex));
+        }
+    }
+    std::vector<TtTexturePool::Slot>().swap(src);
+}
+
 void tt_mf_texture_pool_release(TtTexturePool *p)
 {
     if (!p) return;
     tt::UnwindUndo pool_undo(p, [](void *q) { static_cast<TtTexturePool *>(q)->unref(); });
-    std::vector<void *> drop;
+    std::vector<TtTexturePool::Slot> drop;
     {
         tt::ScopedLock l(p->lock);
         p->owner_gone = true;
         drop.swap(p->idle);
     }
-    drain_d3d_vec(drop);
+    drain_pool_slots(drop);
     pool_undo.end();
     p->unref();
 }
@@ -646,6 +688,9 @@ public:
     bool d3d12_ = false;
     DWORD cur_ = 0;
     TtTexturePool *pool_ = nullptr;
+    void *sync_query_ = nullptr;     /* reusable D3D11_QUERY_EVENT for non-keyed-mutex MISC_SHARED writes */
+    bool sync_pending_ = false;      /* true when sync_query_ was ended+flushed and awaits lazy wait */
+    bool syncing_ = false;           /* flush_pending_sync() running off-lock */
     void *staging_ = nullptr;
     D3D12Staging *d3d12_stg_ = nullptr;
     D3D11_MAPPED_SUBRESOURCE_ map_ = {};
@@ -682,7 +727,7 @@ public:
     {
         auto *self = static_cast<DxgiBuffer *>(p);
         if (!self || tt_unwind_ending) return;
-        if (self->locks_ || self->d3d12_stg_ || self->staging_ || !self->private_.empty() || self->pool_ || self->tex_) {
+        if (self->locks_ || self->d3d12_stg_ || self->staging_ || !self->private_.empty() || self->pool_ || self->tex_ || self->sync_query_) {
             tt::UnwindUndo retry(self, destroy);
             if (self->locks_) {
                 self->locks_ = 0;
@@ -707,11 +752,17 @@ public:
             }
             TtTexturePool *pl = self->pool_;
             void *tx = self->tex_;
+            void *sq = self->sync_query_;
             self->pool_ = nullptr;
             self->tex_ = nullptr;
+            self->sync_query_ = nullptr;
+            self->sync_pending_ = false;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (pl) pl->give_back(tx);
-            else if (tx) tt::com_release_safe(tt_d3d::unk(tx));
+            if (pl) pl->give_back(tx, sq);
+            else {
+                if (sq) tt::com_release_safe(tt_d3d::unk(sq));
+                if (tx) tt::com_release_safe(tt_d3d::unk(tx));
+            }
             retry.end();
         }
         delete self;
@@ -1033,13 +1084,75 @@ public:
             if (wrote) {
                 D3D11_TEXTURE2D_DESC_ d = {};
                 tt_d3d::tex_desc(tex_, &d);
-                sync_shared_write(dev, ctx, d.MiscFlags);
+                void *sq = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (!syncing_) { sq = sync_query_; sync_query_ = nullptr; sync_pending_ = false; }
+                }
+                tt::UnwindUndo sq_undo(sq, unwind_d3d_release);
+                sync_shared_write_ex(dev, ctx, d.MiscFlags, &sq, false);
+                sq_undo.held(sq);
+                if (sq) {
+                    void *drop_sq = nullptr;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (!sync_query_) { sync_query_ = sq; sq_undo.end(); sq = nullptr; }
+                        else drop_sq = sq;
+                    }
+                    if (drop_sq) { sq_undo.end(); tt_d3d::release(drop_sq); }
+                }
             }
         }
         ctx_undo.end();
         tt_d3d::release(ctx);
         dev_undo.end();
         tt_d3d::release(dev);
+    }
+    void flush_pending_sync()
+    {
+        void *q = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            while (syncing_ && !tt_process_only_exiter())
+                tt_cond_wait_look(&map_cv_, &lock_);
+            if (!sync_pending_ || !sync_query_) return;
+            q = sync_query_;
+            sync_query_ = nullptr;
+            sync_pending_ = false;
+            syncing_ = true;
+        }
+        tt::UnwindUndo q_undo(q, unwind_d3d_release);
+        tt::UnwindUndo sync_undo(this, [](void *p) {
+            auto *self = static_cast<DxgiBuffer *>(p);
+            if (!self) return;
+            tt_mutex_lock_plain(&self->lock_);
+            self->syncing_ = false;
+            pthread_cond_broadcast(&self->map_cv_);
+            tt_mutex_unlock_plain(&self->lock_);
+        }, /*at_end=*/true);
+        void *dev = tt_d3d::device_of(tex_);
+        if (dev) {
+            tt::UnwindUndo dev_undo(dev, unwind_d3d_release);
+            void *ctx = tt_d3d::immediate_context(dev);
+            if (ctx) {
+                tt::UnwindUndo ctx_undo(ctx, unwind_d3d_release);
+                wait_event_query(ctx, q);
+                ctx_undo.end();
+                tt_d3d::release(ctx);
+            }
+            dev_undo.end();
+            tt_d3d::release(dev);
+        }
+        void *drop_q = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!sync_query_) { sync_query_ = q; q_undo.end(); q = nullptr; }
+            else drop_q = q;
+            syncing_ = false;
+            pthread_cond_broadcast(&map_cv_);
+            sync_undo.end();
+        }
+        if (drop_q) { q_undo.end(); tt_d3d::release(drop_q); }
     }
     /* Lock2D/Lock2DSize: the mapped staging copy itself */
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
@@ -1458,6 +1571,7 @@ HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
     GUID g = *piid;
     tt::SelfPin<DxgiBuffer> self_pin(b);
     if (!tt_probe_com_iface(b->tex_, 3, true)) return E_NOINTERFACE;
+    b->flush_pending_sync();
     tt::AppCall app;
     return tt_d3d::unk(b->tex_)->QueryInterface(g, out);
 }
@@ -1590,7 +1704,8 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
                     : usage == D3D11_USAGE_STAGING_ ? (UINT)(D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_) : 0u;
     D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, usage, bind, cpu_access, misc };
     void *tex = nullptr;
-    std::vector<void *> stale;
+    void *query = nullptr;
+    std::vector<TtTexturePool::Slot> stale;
     {
         tt::ScopedLock l(p->lock);
         if (p->device != device || memcmp(&d, &p->desc, sizeof d)) {
@@ -1598,13 +1713,21 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
             p->device = device;
             p->desc = d;
         }
-        if (!p->idle.empty()) { tex = p->idle.back(); p->idle.pop_back(); }
+        if (!p->idle.empty()) {
+            tex = p->idle.front().tex;
+            query = p->idle.front().query;
+            p->idle.erase(p->idle.begin());
+        }
     }
     tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
-    drain_d3d_vec(stale);
+    tt::UnwindUndo q_undo(query, unwind_d3d_release);
+    drain_pool_slots(stale);
     if (!tex) {
         HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex);
-        if (hr < 0 || !tex) return hr < 0 ? hr : E_FAIL;
+        if (hr < 0 || !tex) {
+            if (query) { q_undo.end(); tt_d3d::release(query); }
+            return hr < 0 ? hr : E_FAIL;
+        }
         tex_undo.held(tex);
     }
     void *km = nullptr;
@@ -1633,7 +1756,11 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
             hr = hr < 0 ? hr : E_NOINTERFACE;
         }
     }
-    if (hr >= 0) hr = tt_mf_d3d11_write(tex, 0, data, pitch);
+    bool sync_pending = false;
+    if (hr >= 0) {
+        hr = d3d11_write_ex(tex, 0, data, pitch, &query, /*defer_wait=*/true, &sync_pending);
+        q_undo.held(query);
+    }
     if (km_locked) {
         km_sync_undo.end();
         HRESULT rhr = tt_d3d::km_release(km, 0);
@@ -1643,14 +1770,29 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
         km_undo.end();
         tt_d3d::release(km);
     }
-    if (hr < 0) { tex_undo.end(); tt_d3d::release(tex); return hr; }
+    if (hr < 0) {
+        q_undo.end();
+        if (query) tt_d3d::release(query);
+        tex_undo.end();
+        tt_d3d::release(tex);
+        return hr;
+    }
     DxgiBuffer *b = new (std::nothrow) DxgiBuffer(tex, 0);
-    if (!b) { tex_undo.end(); tt_d3d::release(tex); return E_OUTOFMEMORY; }
+    if (!b) {
+        q_undo.end();
+        if (query) tt_d3d::release(query);
+        tex_undo.end();
+        tt_d3d::release(tex);
+        return E_OUTOFMEMORY;
+    }
+    q_undo.end();
     tex_undo.end();
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (format == DXGI_NV12_ || format == DXGI_P010_);
     b->cur_ = b->size();
+    b->sync_query_ = query;
+    b->sync_pending_ = sync_pending;
     p->ref();
     b->pool_ = p;
     if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }

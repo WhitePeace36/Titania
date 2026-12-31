@@ -2379,12 +2379,21 @@ public:
     bool lost_ = false;   /* the device went away: the next render() renews the stream */
     UINT32 bufsize_ = 0, rate_ = 48000, channels_ = 2;
     DWORD mask_ = 3;
-    bool playing_ = false, shut_down_ = false, eos_seen_ = false;
+    bool playing_ = false, shut_down_ = false, eos_seen_ = false, start_in_flight_ = false;
     DWORD ts_state_ = MFCLOCK_STATE_INVALID;
     LONGLONG ts_start_mono_ = 0, ts_start_off_ = 0, ts_paused_ = 0;
     LONGLONG rendered_end_ = 0;   /* the clock waits here for more audio */
     unsigned gen_ = 0, render_gen_ = 0;   /* starts and stops; the one in which due() said RENDER */
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* for a render() that waits out a pause */
+    HANDLE wasapi_ev_ = nullptr;   /* AUDCLNT_STREAMFLAGS_EVENTCALLBACK wakeup handle */
+    BOOL (WINAPI *fn_set_ev_)(HANDLE) = nullptr;
+    DWORD (WINAPI *fn_wait_ev_)(HANDLE, DWORD) = nullptr;
+    BOOL (WINAPI *fn_close_ev_)(HANDLE) = nullptr;
+    void wake_waiters_locked()
+    {
+        pthread_cond_broadcast(&cond_);
+        if (wasapi_ev_ && fn_set_ev_) fn_set_ev_(wasapi_ev_);
+    }
     float clock_rate_ = 1.0f;
     LONGLONG end_ = 0;   /* presentation time at the end of the audio written so far */
     LONGLONG silence_ = 0;   /* before the sample that is due: it follows a gap */
@@ -2495,6 +2504,8 @@ public:
         tt::ComBox<tt_wasapi::IAudioSessionControl> sc;
         {
             tt::ScopedLock l(lock_);
+            while (start_in_flight_ && !tt_process_only_exiter())
+                tt_cond_wait_look(&cond_, &lock_);
             cl = client_; client_ = nullptr;
             rc = render_; render_ = nullptr;
             ac = aud_clk_; aud_clk_ = nullptr;
@@ -2506,6 +2517,7 @@ public:
         if (ac) ac->Release();
         if (cl) { cl->Stop(); cl->Release(); }
         if (rc) rc->Release();
+        if (wasapi_ev_ && fn_close_ev_) { fn_close_ev_(wasapi_ev_); wasapi_ev_ = nullptr; }
         cached_type_.reset();
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
@@ -2554,15 +2566,24 @@ public:
         f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)channels_; f.Format.nSamplesPerSec = rate_; f.Format.wBitsPerSample = 32;
         f.Format.nBlockAlign = (WORD)(4 * channels_); f.Format.nAvgBytesPerSec = rate_ * 4 * channels_; f.Format.cbSize = 22;
         f.wValidBitsPerSample = 32; f.dwChannelMask = mask_; f.SubFormat = MFAudioFormat_Float;
+        auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+        fn_set_ev_ = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+        fn_wait_ev_ = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        fn_close_ev_ = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+        if (fn_ce && fn_set_ev_ && fn_wait_ev_ && fn_close_ev_)
+            wasapi_ev_ = fn_ce(nullptr, FALSE, FALSE, nullptr);
         tt::AudioSpec &spec = keep_.spec;
-        spec.flags = 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */;
+        spec.flags = 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */
+                   | (wasapi_ev_ ? 0x00040000u /* AUDCLNT_STREAMFLAGS_EVENTCALLBACK */ : 0u);
         spec.dur = 10000000;   /* 1 s */
         spec.fmt = f;
+        spec.event = wasapi_ev_;
         spec.rests = true;
         HRESULT shr = E_FAIL;
         if (attrs) shr = with_sg(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, [&](const GUID &g) { tt::AppCall app; return attrs->GetGUID(g, &spec.session); });
         if (shr < 0) spec.session = GUID{};
         hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
+        if (hr >= 0 && wasapi_ev_) hr = client_->SetEventHandle(wasapi_ev_);
         if (hr >= 0) tt_audio_client_rests(client_);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = with_sg(IID_IAudioRenderClient_mf, [&](const GUID &g) { return client_->GetService(g, (void **)&render_); });
@@ -2792,7 +2813,9 @@ public:
                 staged = dst_raw;
             }
             int64_t wait_ns = 0;
-            bool stop = false, paused = false;
+            bool stop = false, paused = false, use_event_wait = false;
+            IAudioClient_ *start_cl = nullptr;
+            unsigned start_gen = 0;
             {
                 tt::ScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_) { stop = true; }
@@ -2814,20 +2837,52 @@ public:
                             else {
                                 if (n) {
                                     float *o = (float *)dst;
+                                    float vol_sbo[32];
+                                    bool use_sbo = (channels_ <= 32u);
+                                    bool unity = true;
+                                    if (use_sbo) {
+                                        for (UINT c = 0; c < channels_; c++) {
+                                            float v = chan_vol_locked(c);
+                                            vol_sbo[c] = v;
+                                            if (v != 1.0f) unity = false;
+                                        }
+                                    }
                                     if (in_float_) {
-                                        const float *srcf = (const float *)staged;
-                                        for (UINT i = 0; i < n; i++)
-                                            for (UINT c = 0; c < channels_; c++)
-                                                o[(size_t)i * channels_ + c] = srcf[(size_t)i * channels_ + c] * chan_vol_locked(c);
+                                        if (use_sbo && unity) {
+                                            memcpy(o, staged, (size_t)n * channels_ * sizeof(float));
+                                        } else {
+                                            const float *srcf = (const float *)staged;
+                                            for (UINT i = 0; i < n; i++) {
+                                                size_t base = (size_t)i * channels_;
+                                                for (UINT c = 0; c < channels_; c++)
+                                                    o[base + c] = srcf[base + c] * (use_sbo ? vol_sbo[c] : chan_vol_locked(c));
+                                            }
+                                        }
                                     } else {
                                         const int16_t *srcs = (const int16_t *)staged;
-                                        for (UINT i = 0; i < n; i++)
-                                            for (UINT c = 0; c < channels_; c++)
-                                                o[(size_t)i * channels_ + c] = (srcs[(size_t)i * channels_ + c] / 32768.0f) * chan_vol_locked(c);
+                                        if (use_sbo) {
+                                            for (UINT c = 0; c < channels_; c++) vol_sbo[c] *= (1.0f / 32768.0f);
+                                            for (UINT i = 0; i < n; i++) {
+                                                size_t base = (size_t)i * channels_;
+                                                for (UINT c = 0; c < channels_; c++)
+                                                    o[base + c] = (float)srcs[base + c] * vol_sbo[c];
+                                            }
+                                        } else {
+                                            for (UINT i = 0; i < n; i++) {
+                                                size_t base = (size_t)i * channels_;
+                                                for (UINT c = 0; c < channels_; c++)
+                                                    o[base + c] = (float)srcs[base + c] * (chan_vol_locked(c) * (1.0f / 32768.0f));
+                                            }
+                                        }
                                     }
                                     render_->ReleaseBuffer(n, 0);
                                     aud_written_ += n;
-                                    if (!playing_) { client_->Start(); playing_ = true; }
+                                    if (!playing_) {
+                                        start_cl = client_;
+                                        playing_ = true;
+                                        start_in_flight_ = true;
+                                        start_gen = gen_;
+                                    }
                                     done += n;
                                     end_ = t + (LONGLONG)done * 10000000 / rate_;
                                     aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
@@ -2840,22 +2895,53 @@ public:
                                     wait_ns = rate_ ? (int64_t)want * 1000000000LL / rate_ : 20000000LL;
                                     if (keep_.active() && wait_ns > 200000000LL) wait_ns = 200000000LL;
                                     if (wait_ns < 5000000LL) wait_ns = 5000000LL;
+                                    use_event_wait = (wasapi_ev_ != nullptr && fn_wait_ev_ != nullptr && !keep_.active() && playing_);
                                 }
                             }
                         }
                     }
                 }
             }
+            if (start_cl) {
+                HRESULT shr = start_cl->Start();
+                bool need_stop = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (shr < 0) {
+                        if (gen_ == start_gen && client_ == start_cl) playing_ = false;
+                    } else if (shut_down_ || gen_ != start_gen || ts_state_ != MFCLOCK_STATE_RUNNING || client_ != start_cl) {
+                        need_stop = true;
+                    }
+                }
+                if (need_stop) start_cl->Stop();
+                {
+                    tt::ScopedLock l(lock_);
+                    start_in_flight_ = false;
+                    pthread_cond_broadcast(&cond_);
+                }
+            }
             if (stop) break;
             if (paused) continue;
             if (wait_ns > 0) {
-                tt::ScopedLock l(lock_);
-                if (shut_down_ || gen_ != render_gen_ || tt_process_only_exiter()) break;
-                if (ts_state_ == MFCLOCK_STATE_PAUSED) continue;
-                struct timespec ts;
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + wait_ns;
-                tt_cond_wait_look(&cond_, &lock_, deadline_ns);
+                if (use_event_wait) {
+                    DWORD ms = (DWORD)(wait_ns / 1000000LL);
+                    if (ms < 10u) ms = 10u;
+                    if (ms > 200u) ms = 200u;
+                    bool abort_now = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        abort_now = shut_down_ || gen_ != render_gen_ || ts_state_ == MFCLOCK_STATE_PAUSED || tt_process_only_exiter();
+                    }
+                    if (!abort_now) fn_wait_ev_(wasapi_ev_, ms);
+                } else {
+                    tt::ScopedLock l(lock_);
+                    if (shut_down_ || gen_ != render_gen_ || tt_process_only_exiter()) break;
+                    if (ts_state_ == MFCLOCK_STATE_PAUSED) continue;
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + wait_ns;
+                    tt_cond_wait_look(&cond_, &lock_, deadline_ns);
+                }
             }
         }
     }
@@ -2927,7 +3013,7 @@ public:
             end_ = rendered_end_ = ts_start_off_;
         }
         gen_++;
-        pthread_cond_broadcast(&cond_);
+        wake_waiters_locked();
     }
     void clock_stop() override
     {
@@ -2948,7 +3034,7 @@ public:
         end_ = 0;
         rendered_end_ = 0;
         gen_++;
-        pthread_cond_broadcast(&cond_);
+        wake_waiters_locked();
     }
     void clock_pause() override
     {
@@ -2957,7 +3043,7 @@ public:
         ts_state_ = MFCLOCK_STATE_PAUSED;
         if (!shut_down_ && playing_ && client_) client_->Stop();
         playing_ = false;
-        pthread_cond_broadcast(&cond_);
+        wake_waiters_locked();
     }
     void clock_restart() override
     {
@@ -2968,7 +3054,7 @@ public:
         aud_idle_ = false;
         rendered_end_ = std::max(rendered_end_, ts_start_off_);   /* another rate runs past the audio */
         ts_state_ = MFCLOCK_STATE_RUNNING;
-        pthread_cond_broadcast(&cond_);
+        wake_waiters_locked();
         if (!shut_down_ && client_ && !playing_) {
             if (client_->Start() >= 0) playing_ = true;
         }
@@ -2991,17 +3077,17 @@ public:
         }
         aud_idle_ = false;
         clock_rate_ = r;
-        pthread_cond_broadcast(&cond_);
+        wake_waiters_locked();
     }
     bool time_source() override { return true; }
-    void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; pthread_cond_broadcast(&cond_); }
+    void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; wake_waiters_locked(); }
     void shutdown() override
     {
         tt::ScopedLock l(lock_);
         shut_down_ = true;
         if (playing_ && client_) client_->Stop();
         playing_ = false;
-        pthread_cond_broadcast(&cond_);
+        wake_waiters_locked();
     }
     HRESULT service(const GUID &service, const GUID &iid, void **out) override;
 };

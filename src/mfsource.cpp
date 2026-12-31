@@ -2051,26 +2051,12 @@ struct SafeHostLock {
 };
 
 class MediaSource;
-struct IoLeaveToken {
-    MediaSource *src;
-    uint64_t tid;
-    IoLeaveToken *next_retired;
-};
-static IoLeaveToken *g_retired_io_tokens = nullptr;
-static void drain_retired_io_tokens(void)
-{
-    if (__builtin_expect(!__atomic_load_n(&g_retired_io_tokens, __ATOMIC_ACQUIRE), 1)) return;
-    IoLeaveToken *list = __atomic_exchange_n(&g_retired_io_tokens, (IoLeaveToken *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        IoLeaveToken *next = list->next_retired;
-        delete list;
-        list = next;
-    }
-}
-TT_RETIRE_DRAIN_HOOK(g_mfsource_io_tok_drain_hook, drain_retired_io_tokens)
 
 class MediaSource final : public EventGen<MediaSource, IOrigin> {
 public:
+    /* Lock order: io_lock_ -> lock_. lock_ is short-hold state only (never held across
+     * FFmpeg av_read_frame / av_seek_frame or guest IMFByteStream callbacks). */
+    pthread_mutex_t io_lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     enum State { STOPPED, STARTED, PAUSED, SHUTDOWN } state_ = STOPPED;
     std::string url_;
@@ -2078,7 +2064,7 @@ public:
     tt::ComBox<IMFByteStream_> io_bytes_;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
-    std::vector<uint64_t> io_tids_;
+    uint32_t io_active_ = 0;
     bool pending_close_ = false;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
@@ -2156,6 +2142,7 @@ public:
     MediaSource() { self = this; }
     ~MediaSource()
     {
+        pthread_mutex_destroy(&io_lock_);
         pthread_mutex_destroy(&lock_);
     }
     HRESULT open(const char *url, IMFByteStream_ *bs)
@@ -2555,7 +2542,7 @@ public:
         tt::ComBox<IMFByteStream_> drop_io_bs;
         {
             SafeHostLock l(&lock_);
-            if (!pending_close_ || !io_tids_.empty()) return;
+            if (!pending_close_ || io_active_) return;
             pending_close_ = false;
             drop_fmt = fmt_; fmt_ = nullptr;
             drop_io = io_; io_ = nullptr;
@@ -2564,53 +2551,40 @@ public:
         }
         tt_av_close(&drop_fmt, &drop_io);
     }
-    void io_pop_tid(uint64_t target)
-    {
-        for (size_t i = io_tids_.size(); i--;)
-            if (io_tids_[i] == target) { io_tids_.erase(io_tids_.begin() + (long)i); return; }
-    }
     static void io_leave(void *p)
     {
-        auto *tok = static_cast<IoLeaveToken *>(p);
-        if (!tok) return;
-        if (MediaSource *s = tok->src) {
-            tt_mutex_lock_plain(&s->lock_);
-            s->io_pop_tid(tok->tid);
-            tt_mutex_unlock_plain(&s->lock_);
-        }
-        if (tt_unwind_ending || tt_nosuspend) {
-            IoLeaveToken *head = __atomic_load_n(&g_retired_io_tokens, __ATOMIC_RELAXED);
-            do { tok->next_retired = head; }
-            while (!__atomic_compare_exchange_n(&g_retired_io_tokens, &head, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&g_mfsource_io_tok_drain_hook);
-        } else {
-            delete tok;
-        }
+        MediaSource *s = static_cast<MediaSource *>(p);
+        if (!s) return;
+        tt_mutex_lock_plain(&s->lock_);
+        if (s->io_active_ > 0) s->io_active_--;
+        tt_mutex_unlock_plain(&s->lock_);
     }
-    void seek(LONGLONG t)
+    /* called under io_lock_ with lock_ NOT held */
+    void seek_io(LONGLONG t)
     {
-        if (!fmt_ || state_ == SHUTDOWN) return;
+        AVFormatContext *fc = nullptr;
         tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
-        if (!tt::try_vec_grow(io_tids_, io_tids_.size() + 1u)) return;
-        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, tt_fiber_id(), nullptr };
-        if (!tok) return;
         {
+            tt::UnwindLock l(lock_);
+            if (!fmt_ || state_ == SHUTDOWN) return;
             tt::NoStop ns;
-            io_tids_.push_back(tok->tid);
-            undo.held(tok);
+            fc = fmt_;
+            io_active_++;
+            undo.held(this);
         }
-        { tt::AppCall app; av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD); }
+        { tt::AppCall app; av.av_seek_frame(fc, -1, t / 10, AVSEEK_FLAG_BACKWARD); }
         undo.back();
         {
-            tt::NoStop ns;
-            io_pop_tid(tok->tid);
-            undo.end();
+            tt::UnwindLock l(lock_);
+            {
+                tt::NoStop ns;
+                if (io_active_ > 0) io_active_--;
+                undo.end();
+            }
+            if (state_ == SHUTDOWN) return;
+            for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
+            demux_eof_ = false; ended_ = false;
         }
-        delete tok;
-        drain_retired_io_tokens();
-        if (state_ == SHUTDOWN) return;
-        for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
-        demux_eof_ = false; ended_ = false;
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
@@ -2640,18 +2614,26 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMFMediaSource_ *>(this));
+        bool need_seek = false;
         {
             UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             UINT64 pd_dur = 0;
             if (has_pos && start > 0 && pd_ && pd_->GetUINT64(MF_PD_DURATION, &pd_dur) >= 0 && pd_dur > 0 && (UINT64)start > pd_dur)
                 return (HRESULT)0xC00D36E5 /* MF_E_INVALID_POSITION */;
-            State was = state_;
-            bool seeked = has_pos && was != STOPPED;
-            if (has_pos || (was == STOPPED && rewind_)) seek(start < 0 ? 0 : start);
+            need_seek = has_pos || (state_ == STOPPED && rewind_);
+        }
+        if (need_seek) {
+            UnwindLock iol(io_lock_);
+            seek_io(start < 0 ? 0 : start);
+        }
+        {
+            UnwindLock l(lock_);
             if (state_ == SHUTDOWN) {
                 start_hr = MF_E_SHUTDOWN;
             } else {
+                State was = state_;
+                bool seeked = has_pos && was != STOPPED;
                 rewind_ = false;
                 DWORD n = 0;
                 { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
@@ -2731,7 +2713,7 @@ public:
                 s->detach_source();
                 s->st = nullptr;
             }
-            if (!io_tids_.empty()) {
+            if (io_active_) {
                 pending_close_ = true;
             } else {
                 drop_fmt = fmt_; fmt_ = nullptr;
@@ -2769,66 +2751,91 @@ public:
         for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; ref(); return true; }
         return false;
     }
-    void demux()
+    /* called under io_lock_ with lock_ NOT held */
+    void demux_io()
     {
-        if (!fmt_ || state_ == SHUTDOWN) { demux_eof_ = true; return; }
+        AVFormatContext *fc = nullptr;
+        tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
+        {
+            tt::UnwindLock l(lock_);
+            if (!fmt_ || state_ == SHUTDOWN) { demux_eof_ = true; return; }
+            tt::NoStop ns;
+            fc = fmt_;
+            io_active_++;
+            undo.held(this);
+        }
         AVPacket *p = av.av_packet_alloc();
-        if (!p) { demux_eof_ = true; return; }
+        if (!p) {
+            undo.back();
+            tt::UnwindLock l(lock_);
+            tt::NoStop ns;
+            if (io_active_ > 0) io_active_--;
+            undo.end();
+            demux_eof_ = true;
+            return;
+        }
         tt::UnwindUndo free_p((void *)p, [](void *arg) {
             AVPacket *pkt = (AVPacket *)arg;
             if (pkt && !tt_unwind_ending) av.av_packet_free(&pkt);
         });
-        tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
-        if (!tt::try_vec_grow(io_tids_, io_tids_.size() + 1u)) {
-            free_p.end();
-            av.av_packet_free(&p);
-            demux_eof_ = true;
-            return;
-        }
-        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, tt_fiber_id(), nullptr };
-        if (!tok) {
-            free_p.end();
-            av.av_packet_free(&p);
-            demux_eof_ = true;
-            return;
-        }
-        {
-            tt::NoStop ns;
-            io_tids_.push_back(tok->tid);
-            undo.held(tok);
-        }
         int r;
-        { tt::AppCall app; r = av.av_read_frame(fmt_, p); }
+        { tt::AppCall app; r = av.av_read_frame(fc, p); }
         undo.back();
         {
-            tt::NoStop ns;
-            io_pop_tid(tok->tid);
-            undo.end();
+            tt::UnwindLock l(lock_);
+            {
+                tt::NoStop ns;
+                if (io_active_ > 0) io_active_--;
+                undo.end();
+            }
+            if (r < 0 || state_ == SHUTDOWN) {
+                demux_eof_ = true;
+            } else {
+                for (auto *s : streams_)
+                    if (s->av_index == p->stream_index && s->active && !s->eos) {
+                        free_p.end();
+                        s->push_packet(p);
+                        return;
+                    }
+            }
         }
-        delete tok;
-        drain_retired_io_tokens();
         free_p.end();
-        if (r < 0 || state_ == SHUTDOWN) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM/shutdown ends it too */
-        for (auto *s : streams_)
-            if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
         av.av_packet_free(&p);
     }
-    /* answers the first request of `s`; appends tokens/samples to release outside lock_ */
-    void deliver(SourceStream *s, std::vector<tt::IUnknown *> &drop)
+    /* answers `req` of `s` under io_lock_ (lock_ taken only around short state transitions);
+       appends tokens/samples to release outside lock_ */
+    void deliver_io(SourceStream *s, SourceStream::SampleReq req, std::vector<tt::IUnknown *> &drop)
     {
-        SourceStream::SampleReq req = s->requests.front();
-        s->requests.pop_front();
         AVPacket *p = nullptr;
         bool skipped = false;
+        AVRational tb = { 1, 10000000 };
+        bool has_tb = false;
         for (;;) {
-            while (s->packets.empty() && !demux_eof_) demux();
-            if (state_ == SHUTDOWN) {
-                if (req.token) drop.push_back(req.token);
-                return;
+            bool need_demux = false;
+            {
+                tt::UnwindLock l(lock_);
+                if (state_ == SHUTDOWN) {
+                    if (req.token) drop.push_back(req.token);
+                    return;
+                }
+                if (!s->packets.empty()) {
+                    p = s->pop_packet();
+                    if (s->st) { tb = s->st->time_base; has_tb = true; }
+                } else if (!demux_eof_) {
+                    need_demux = true;
+                }
             }
-            if (s->packets.empty()) break;
-            p = s->pop_packet();
-            if ((req.thin || s->active_thin) && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
+            if (need_demux) {
+                demux_io();
+                continue;
+            }
+            if (!p) break;
+            bool is_video = false;
+            {
+                tt::UnwindLock l(lock_);
+                is_video = (req.thin || s->active_thin) && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+            }
+            if (is_video && !(p->flags & AV_PKT_FLAG_KEY)) {
                 skipped = true;
                 av.av_packet_free(&p);
                 p = nullptr;
@@ -2836,16 +2843,21 @@ public:
             }
             break;
         }
-        if (req.thin != s->active_thin && (!req.thin || skipped || !p)) {
-            s->active_thin = req.thin;
-            PROPVARIANT tv = {};
-            tv.vt = VT_INT;
-            tv.lVal = s->active_thin ? 1 : 0;
-            s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
-        }
-        tt::IUnknown *token = req.token;
-        if (!p) {
-            if (token) drop.push_back(token);
+        if (!p || !has_tb) {
+            if (p) av.av_packet_free(&p);
+            tt::UnwindLock l(lock_);
+            if (state_ == SHUTDOWN) {
+                if (req.token) drop.push_back(req.token);
+                return;
+            }
+            if (req.thin != s->active_thin) {
+                s->active_thin = req.thin;
+                PROPVARIANT tv = {};
+                tv.vt = VT_INT;
+                tv.lVal = s->active_thin ? 1 : 0;
+                s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
+            }
+            if (req.token) drop.push_back(req.token);
             for (auto &r : s->requests) if (r.token) drop.push_back(r.token);
             s->requests.clear();
             s->eos = true;
@@ -2855,7 +2867,6 @@ public:
             if (all && !ended_) { ended_ = true; event(MEEndOfPresentation); }
             return;
         }
-        AVRational tb = s->st->time_base;
         LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, tb);
         bool key = p->flags & AV_PKT_FLAG_KEY;
         IMFSample_ *smp = nullptr;
@@ -2866,6 +2877,20 @@ public:
             hr = tt_av_sample(nal.data(), nal.size(), ts, tt_av_to_100ns(p->duration, tb), &smp);
         } else hr = tt_av_sample(p->data, (size_t)p->size, ts, tt_av_to_100ns(p->duration, tb), &smp);
         av.av_packet_free(&p);
+        tt::UnwindLock l(lock_);
+        if (state_ == SHUTDOWN) {
+            if (req.token) drop.push_back(req.token);
+            if (smp) drop.push_back(smp);
+            return;
+        }
+        if (req.thin != s->active_thin && (!req.thin || skipped)) {
+            s->active_thin = req.thin;
+            PROPVARIANT tv = {};
+            tv.vt = VT_INT;
+            tv.lVal = s->active_thin ? 1 : 0;
+            s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
+        }
+        tt::IUnknown *token = req.token;
         if (hr < 0) {   /* no memory for the sample: the stream fails as Windows' sources do */
             if (token) drop.push_back(token);
             s->event(MEError_, hr);
@@ -2912,12 +2937,22 @@ public:
             std::vector<tt::IUnknown *> drop;
             bool done = false;
             {
-                tt::UnwindLock l(src->lock_);
+                tt::UnwindLock iol(src->io_lock_);
                 SourceStream *s = nullptr;
-                if (src->state_ == STARTED)
-                    for (auto *x : src->streams_) if (x->active && !x->requests.empty()) { s = x; break; }
-                if (!s) { src->worker_ = false; w_undo.end(); done = true; }
-                else src->deliver(s, drop);
+                SourceStream::SampleReq req = {};
+                {
+                    tt::UnwindLock l(src->lock_);
+                    if (src->state_ == STARTED)
+                        for (auto *x : src->streams_) if (x->active && !x->requests.empty()) { s = x; break; }
+                    if (!s) { src->worker_ = false; w_undo.end(); done = true; }
+                    else { req = s->requests.front(); s->requests.pop_front(); }
+                }
+                if (!done) {
+                    tt::CallRefs tok_guard;
+                    if (req.token) tok_guard.hold(req.token, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
+                    src->deliver_io(s, req, drop);
+                    if (req.token) tok_guard.give(req.token);
+                }
             }
             if (!drop.empty()) {
                 tt::CallRefs drefs;

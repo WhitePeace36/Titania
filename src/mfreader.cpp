@@ -247,11 +247,12 @@ template <class R> void async_worker(void *p)
             if (r->requests_.empty()) { r->worker_ = false; w_undo.end(); break; }
             q = r->requests_.front();
             r->requests_.pop_front();
-            if (q.flush) { r->flush_locked(q.stream); r->flushes_--; }
+            if (q.flush) { r->flush_locked(q.stream); r->flushes_--; r->in_flight_ = true; }
             else r->in_flight_ = true;
         }
         if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
             r->post_flush(q.stream);
+            { tt::UnwindLock l(r->lock_); tt::NoStop ns; r->in_flight_ = false; }
             { tt::AppCall app; r->callback_->OnFlush(q.stream); }
             continue;
         }
@@ -292,6 +293,7 @@ struct Stream {
     std::deque<AVPacket *> packets;      /* demuxed, not yet consumed */
     size_t packet_bytes = 0;
     bool demux_eof = false, flushed = false, swr_flushed = false, eos = false, type_changed = false;
+    bool clear_pending = false;          /* set under lock_ on deselect; drained under io_lock_ */
     tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
     std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> transforms;
 };
@@ -369,6 +371,9 @@ static inline bool mfreader_deque_probe(const std::deque<T> &dq, size_t add = 1u
 }
 
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
+    /* Lock order: io_lock_ -> lock_ -> tex_lock_. lock_ is short-hold state only (never held across
+     * FFmpeg demux/decode/seek or guest IMFByteStream I/O); io_lock_ serializes FFmpeg container/codecs. */
+    pthread_mutex_t io_lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     using UnwindLock = tt::UnwindLock;
     AVFormatContext *fmt_ = nullptr;
@@ -382,9 +387,10 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     bool worker_ = false, in_flight_ = false, requests_abandoned_ = false;
     void clear_abandoned_requests_locked() { if (requests_abandoned_) { requests_.clear(); requests_abandoned_ = false; } }
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
-    pthread_mutex_t tex_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* guards pool_ outside lock_ */
+    pthread_mutex_t tex_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* guards pool_ & dxgi_stage_ outside lock_ */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
     TtTexturePool *pool_ = nullptr;
+    tt::TryBuf dxgi_stage_;                          /* reused CPU upload buffer for DXGI video frames */
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
     UINT misc_flags_ = 0;                            /* MF_SA_D3D11_SHARED / MF_SA_D3D11_SHARED_WITHOUT_MUTEX */
     float rate_ = 1.0f;
@@ -392,12 +398,87 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     bool has_file_size_ = false;
     ULONGLONG file_size_ = 0;
     struct TexSpec {
-        AVPixelFormat pix;
-        int w, h;
-        UINT bind, misc;
-        bool want;
-        tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft;
+        AVPixelFormat pix = AV_PIX_FMT_NONE;
+        int w = 0, h = 0;
+        UINT bind = 0, misc = 0;
+        bool want = false;
+        tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
+        tt::TryBuf stage;
     };
+    static UINT dxgi_pix_format(AVPixelFormat pix, int w, int h)
+    {
+        UINT fmt = pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_
+                 : pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
+                 : pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_
+                 : pix == AV_PIX_FMT_RGBA ? (UINT)DXGI_R8G8B8A8_UNORM_
+                 : pix == AV_PIX_FMT_YUYV422 ? (UINT)DXGI_YUY2_ : 0u;
+        if (!fmt || w <= 0 || h <= 0) return 0u;
+        if ((fmt == DXGI_NV12_ && ((w | h) & 1)) || (fmt == DXGI_YUY2_ && (w & 1))) return 0u;
+        return fmt;
+    }
+    HRESULT convert_frame(Stream &s, AVFrame *f, IMFSample_ **out, TexSpec *tex)
+    {
+        if (dxgi_ && s.out->video && tex && dxgi_pix_format(s.out->pix, s.out->w, s.out->h)) {
+            tt::TryBuf stage;
+            { tt::ScopedLock tl(tex_lock_); stage.swap(dxgi_stage_); }
+            LONGLONG ts = 0, dur = 0;
+            HRESULT hr = tt_av_convert_video_raw(*s.out, f, s.st->time_base, fps(s), stage, &ts, &dur, s.out->flip_out);
+            if (hr < 0) {
+                tt::ScopedLock tl(tex_lock_);
+                if (stage.capacity() > dxgi_stage_.capacity()) dxgi_stage_.swap(stage);
+                return hr;
+            }
+            IMFSample_ *smp = nullptr;
+            hr = tt_mf_create_sample(&smp);
+            if (hr < 0) {
+                tt::ScopedLock tl(tex_lock_);
+                if (stage.capacity() > dxgi_stage_.capacity()) dxgi_stage_.swap(stage);
+                return hr;
+            }
+            smp->SetSampleTime(ts);
+            if (dur > 0) smp->SetSampleDuration(dur);
+            smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+            *out = smp;
+            tt_mf_ifaces::ComRef<IMFTransform_> *mft = nullptr;
+            UINT b_ex = 0, m_fl = 0;
+            {
+                UnwindLock l(lock_);
+                mft = s.dec_mft ? s.dec_mft : (!s.transforms.empty() ? s.transforms[0] : nullptr);
+                if (mft) mft->grab();
+                b_ex = bind_extra_;
+                m_fl = misc_flags_;
+            }
+            tex->pix = s.out->pix;
+            tex->w = s.out->w;
+            tex->h = s.out->h;
+            tex->bind = b_ex;
+            tex->misc = m_fl;
+            tex->want = true;
+            tex->dec_mft = mft;
+            tex->stage.swap(stage);
+            return S_OK;
+        }
+        HRESULT hr = tt_av_convert(*s.out, f, s.st->time_base, fps(s), out);
+        if (hr >= 0 && dxgi_ && s.out->video && tex) {
+            tt_mf_ifaces::ComRef<IMFTransform_> *mft = nullptr;
+            UINT b_ex = 0, m_fl = 0;
+            {
+                UnwindLock l(lock_);
+                mft = s.dec_mft ? s.dec_mft : (!s.transforms.empty() ? s.transforms[0] : nullptr);
+                if (mft) mft->grab();
+                b_ex = bind_extra_;
+                m_fl = misc_flags_;
+            }
+            tex->pix = s.out->pix;
+            tex->w = s.out->w;
+            tex->h = s.out->h;
+            tex->bind = b_ex;
+            tex->misc = m_fl;
+            tex->want = true;
+            tex->dec_mft = mft;
+        }
+        return hr;
+    }
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::vector<uint8_t> nal_tmp_;                   /* persistent scratch for Annex B conversion */
     friend class ReaderRateControl<SourceReader>;
@@ -436,7 +517,24 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         return p;
     }
 
-    /* reads one packet from the container into its stream's queue; false at the end */
+    void drain_clear_pending_io()
+    {
+        bool any = false;
+        {
+            UnwindLock l(lock_);
+            for (auto &s : streams_) {
+                if (s.clear_pending) { s.clear_pending = false; any = true; }
+            }
+        }
+        if (!any) return;
+        for (auto &s : streams_) {
+            bool sel = false;
+            { UnwindLock l(lock_); sel = s.selected; }
+            if (!sel) clear_packets(s);
+        }
+    }
+
+    /* reads one packet from the container into its stream's queue; false at the end (io_lock_ held, lock_ NOT held) */
     bool demux()
     {
         AVPacket *p = av.av_packet_alloc();
@@ -447,13 +545,18 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             return false;
         }
         for (auto &s : streams_)
-            if (s.av_index == p->stream_index && s.selected) {
-                if (!push_packet(s, p)) {
-                    av.av_packet_free(&p);
-                    for (auto &st : streams_) st.demux_eof = true;
-                    return false;
+            if (s.av_index == p->stream_index) {
+                bool sel = false;
+                { UnwindLock l(lock_); sel = s.selected; }
+                if (sel) {
+                    if (!push_packet(s, p)) {
+                        av.av_packet_free(&p);
+                        for (auto &st : streams_) st.demux_eof = true;
+                        return false;
+                    }
+                    return true;
                 }
-                return true;
+                break;
             }
         av.av_packet_free(&p);
         return true;
@@ -488,28 +591,18 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (s.packets.empty()) { s.eos = true; return S_FALSE; }
             AVPacket *p = pop_packet(s);
             bool got = tt_av_raw_frame(s.st->codecpar, p, frame_);   /* a short packet is dropped */
-            HRESULT hr = got ? tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out) : S_OK;
+            HRESULT hr = got ? convert_frame(s, frame_, out, tex) : S_OK;
             av.av_frame_unref(frame_);
             av.av_packet_free(&p);
             if (!got) continue;
-            if (hr >= 0 && dxgi_ && s.out->video && tex) {
-                auto *mft = s.dec_mft ? s.dec_mft : (!s.transforms.empty() ? s.transforms[0] : nullptr);
-                if (mft) mft->grab();
-                *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true, mft };
-            }
             return hr;
         }
         for (;;) {
             av.av_frame_unref(frame_);
             int r = av.avcodec_receive_frame(s.dec, frame_);
             if (r == 0) {
-                HRESULT hr = tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out);
+                HRESULT hr = convert_frame(s, frame_, out, tex);
                 av.av_frame_unref(frame_);
-                if (hr >= 0 && dxgi_ && s.out->video && tex) {
-                    auto *mft = s.dec_mft ? s.dec_mft : (!s.transforms.empty() ? s.transforms[0] : nullptr);
-                    if (mft) mft->grab();
-                    *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true, mft };
-                }
                 return hr;
             }
             if (r == AVERROR_EOF) {
@@ -520,20 +613,33 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
                     if (bps > 0 && s.out->rate > 0 && out_n > 0 && out_n <= INT_MAX - 32) {
                         int max = out_n + 32;
                         if ((size_t)max <= SIZE_MAX / (size_t)bps) {
-                            uint8_t *tmp = (uint8_t *)malloc((size_t)max * (size_t)bps);
-                            if (!tmp) return E_OUTOFMEMORY;
-                            uint8_t *outp = tmp;
+                            size_t need = (size_t)max * (size_t)bps;
+                            if (need > 0xFFFFFFFFu) return E_OUTOFMEMORY;
+                            IMFMediaBuffer_ *b = nullptr;
+                            HRESULT bhr = tt_mf_create_memory_buffer((DWORD)need, &b);
+                            if (bhr < 0) return bhr;
+                            BYTE *bp = nullptr;
+                            if (b->Lock(&bp, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
+                            uint8_t *outp = bp;
                             int got = av.swr_convert(s.out->swr, &outp, max, nullptr, 0);
+                            b->Unlock();
                             if (got > 0) {
+                                b->SetCurrentLength((DWORD)((size_t)got * (size_t)bps));
+                                IMFSample_ *smp = nullptr;
+                                HRESULT fhr = tt_mf_create_sample(&smp);
+                                if (fhr < 0) { b->Release(); return fhr; }
+                                smp->AddBuffer(b);
+                                b->Release();
                                 LONGLONG ts = s.out->next_ts >= 0 ? s.out->next_ts : 0;
                                 LONGLONG dur = (LONGLONG)((double)got * 1e7 / s.out->rate);
                                 s.out->next_ts = ts + dur;
-                                HRESULT fhr = tt_av_sample(tmp, (size_t)got * (size_t)bps, ts, dur, out);
-                                free(tmp);
-                                if (fhr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                                return fhr;
+                                smp->SetSampleTime(ts);
+                                if (dur > 0) smp->SetSampleDuration(dur);
+                                smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                                *out = smp;
+                                return S_OK;
                             }
-                            free(tmp);
+                            b->Release();
                         }
                     }
                 }
@@ -553,16 +659,33 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     }
 
     /* with a DXGI device manager: the decoded frame moves into a texture of the manager's D3D11 device
-     * (a DXGI buffer replaces the memory buffer). Runs outside lock_ (never nests lock_ -> LockDevice). */
-    void to_texture(const TexSpec &o, IMFSample_ *smp)
+     * (from reusable stage buffer directly into the texture pool, avoiding per-frame CPU IMFMediaBuffer churn).
+     * Runs outside io_lock_ & lock_ (never nests lock_ -> LockDevice). */
+    void to_texture(TexSpec &o, IMFSample_ *smp)
     {
-        if (!dxgi_) return;
-        UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_
-                 : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
-                 : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_
-                 : o.pix == AV_PIX_FMT_RGBA ? (UINT)DXGI_R8G8B8A8_UNORM_
-                 : o.pix == AV_PIX_FMT_YUYV422 ? (UINT)DXGI_YUY2_ : 0;
-        if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1)) || (fmt == DXGI_YUY2_ && (o.w & 1))) return;
+        auto give_back_stage = [&]() {
+            if (o.stage.capacity()) {
+                tt::ScopedLock tl(tex_lock_);
+                if (o.stage.capacity() > dxgi_stage_.capacity()) dxgi_stage_.swap(o.stage);
+            }
+        };
+        auto attach_cpu_fallback = [&]() {
+            if (o.stage.empty()) return;
+            IMFMediaBuffer_ *fb = nullptr;
+            if (tt_mf_create_memory_buffer((DWORD)o.stage.size(), &fb) >= 0 && fb) {
+                BYTE *fp = nullptr;
+                if (fb->Lock(&fp, nullptr, nullptr) >= 0 && fp) {
+                    memcpy(fp, o.stage.bytes(), o.stage.size());
+                    fb->Unlock();
+                    fb->SetCurrentLength((DWORD)o.stage.size());
+                    smp->AddBuffer(fb);
+                }
+                fb->Release();
+            }
+        };
+        if (!dxgi_) { attach_cpu_fallback(); give_back_stage(); return; }
+        UINT fmt = dxgi_pix_format(o.pix, o.w, o.h);
+        if (!fmt) { attach_cpu_fallback(); give_back_stage(); return; }
         tt::SelfPin<SourceReader> self_pin(this);
         tt::CallRefs refs;
         UINT bind_ov = o.bind, misc_ov = o.misc;
@@ -582,13 +705,20 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             }
         }
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
-        BYTE *p = nullptr; DWORD len = 0;
-        if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
-        refs.hold(mem);
-        if (mem->Lock(&p, nullptr, &len) < 0) return;
-        refs.locked(mem);
+        const BYTE *p = nullptr;
+        bool from_stage = !o.stage.empty();
+        if (from_stage) {
+            p = o.stage.bytes();
+        } else {
+            BYTE *mp = nullptr; DWORD len = 0;
+            if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
+            refs.hold(mem);
+            if (mem->Lock(&mp, nullptr, &len) < 0) return;
+            refs.locked(mem);
+            p = mp;
+        }
         DxgiLockState *ds = new (std::nothrow) DxgiLockState{ dxgi_, nullptr, nullptr, false };
-        if (!ds) return;
+        if (!ds) { if (from_stage) { attach_cpu_fallback(); give_back_stage(); } return; }
         refs.hold(ds, DxgiLockState::cleanup);
         GUID d3d11_iid = IID_ID3D11Device;
         HANDLE h = nullptr;
@@ -596,72 +726,88 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         HRESULT hr = S_OK;
         { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&h); }
         ds->h = h;
-        if (hr < 0 || !ds->h) return;
-        { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, d3d11_iid, &dev, TRUE); }
-        if (dev) ds->dev = dev;
-        if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
-            HANDLE old_h = ds->h;
-            ds->h = nullptr;
-            if (ds->dev) { void *od = ds->dev; ds->dev = nullptr; tt::com_release_safe(tt_d3d::unk(od)); }
-            { tt::AppCall app; dxgi_->CloseDeviceHandle(old_h); }
-            h = nullptr;
-            { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&h); }
-            ds->h = h;
-            if (hr < 0 || !ds->h) return;
-            dev = nullptr;
+        if (hr >= 0 && ds->h) {
             { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, d3d11_iid, &dev, TRUE); }
             if (dev) ds->dev = dev;
-        }
-        if (hr >= 0) {
-            ds->locked = true;
-            /* the reader writes through the application's immediate context from its own thread, while the
-             * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
-             * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
-             * safeguard: on every lock, because the application may turn it off again or reset the device. */
-            tt_d3d::protect(ds->dev);
-            UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w
-                       : fmt == DXGI_YUY2_ ? (((UINT)o.w + 1u) / 2u) * 4u
-                       : (UINT)o.w * 4u;
-            UINT bind = bind_ov ? bind_ov : D3D11_BIND_SHADER_RESOURCE_ | ((fmt == DXGI_NV12_ || fmt == DXGI_YUY2_) ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
-            TtTexturePool *pool = nullptr;
-            {
-                tt::ScopedLock tl(tex_lock_);
-                if (!pool_) pool_ = tt_mf_texture_pool_create();
-                pool = pool_;
+            if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
+                HANDLE old_h = ds->h;
+                ds->h = nullptr;
+                if (ds->dev) { void *od = ds->dev; ds->dev = nullptr; tt::com_release_safe(tt_d3d::unk(od)); }
+                { tt::AppCall app; dxgi_->CloseDeviceHandle(old_h); }
+                h = nullptr;
+                { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&h); }
+                ds->h = h;
+                if (hr >= 0 && ds->h) {
+                    dev = nullptr;
+                    { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, d3d11_iid, &dev, TRUE); }
+                    if (dev) ds->dev = dev;
+                }
             }
-            if (pool) {
-                tt::AppCall app;   /* the program's device */
-                tt_mf_texture_pool_buffer_ex(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, misc_ov, p, pitch, &tex);
+            if (hr >= 0 && ds->h) {
+                ds->locked = true;
+                /* the reader writes through the application's immediate context from its own thread, while the
+                 * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
+                 * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
+                 * safeguard: on every lock, because the application may turn it off again or reset the device. */
+                tt_d3d::protect(ds->dev);
+                UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w
+                           : fmt == DXGI_YUY2_ ? (((UINT)o.w + 1u) / 2u) * 4u
+                           : (UINT)o.w * 4u;
+                UINT bind = bind_ov ? bind_ov : D3D11_BIND_SHADER_RESOURCE_ | ((fmt == DXGI_NV12_ || fmt == DXGI_YUY2_) ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+                TtTexturePool *pool = nullptr;
+                {
+                    tt::ScopedLock tl(tex_lock_);
+                    if (!pool_) pool_ = tt_mf_texture_pool_create();
+                    pool = pool_;
+                }
+                if (pool) {
+                    tt::AppCall app;   /* the program's device */
+                    tt_mf_texture_pool_buffer_ex(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, misc_ov, p, pitch, &tex);
+                }
             }
         }
         if (tex) refs.hold(tex);
         refs.undo(ds);
-        refs.undo(mem);   /* Unlock */
-        refs.undo(mem);   /* Release */
-        if (!tex) return;
-        smp->RemoveAllBuffers();
+        if (mem) {
+            refs.undo(mem);   /* Unlock */
+            refs.undo(mem);   /* Release */
+        }
+        if (!tex) {
+            if (from_stage) { attach_cpu_fallback(); give_back_stage(); }
+            return;
+        }
+        if (!from_stage) smp->RemoveAllBuffers();
         smp->AddBuffer(tex);
+        if (from_stage) give_back_stage();
     }
 
+    /* runs under io_lock_ (lock_ taken only briefly for stream selection / flags) */
     HRESULT read_locked(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample, TexSpec *tex)
     {
         *actual = index; *sflags = 0; *ts = 0; *sample = nullptr;
         if (tex) tex->want = false;
+        drain_clear_pending_io();
         Stream *s = nullptr;
-        if (index == ALL_STREAMS) {   /* MF_SOURCE_READER_ANY_STREAM: the stream with data first, else the next to read */
-            for (auto &x : streams_) if (x.selected && !x.eos && !x.packets.empty()) { s = &x; break; }
-            if (!s) for (auto &x : streams_) if (x.selected && !x.eos) { s = &x; break; }
-            if (!s) { *sflags = RF_ENDOFSTREAM; *actual = 0; return S_OK; }
-        } else {
-            s = stream(index);
-            if (!s) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
-            if (!s->selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
+        bool type_ch = false;
+        {
+            UnwindLock l(lock_);
+            if (index == ALL_STREAMS) {   /* MF_SOURCE_READER_ANY_STREAM: the stream with data first, else the next to read */
+                for (auto &x : streams_) if (x.selected && !x.eos && !x.packets.empty()) { s = &x; break; }
+                if (!s) for (auto &x : streams_) if (x.selected && !x.eos) { s = &x; break; }
+                if (!s) { *sflags = RF_ENDOFSTREAM; *actual = 0; return S_OK; }
+            } else {
+                s = stream(index);
+                if (!s) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
+                if (!s->selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
+            }
+            type_ch = s->type_changed;
+            s->type_changed = false;
         }
         *actual = index_of(s);
         if (flags & 1 /* MF_SOURCE_READER_CONTROLF_DRAIN */) {
             if (s->decode && s->dec && !s->flushed) { av.avcodec_send_packet(s->dec, nullptr); s->flushed = true; }
         }
-        if (s->type_changed) { *sflags |= RF_CURRENTMEDIATYPECHANGED; s->type_changed = false; }
+        if (type_ch) *sflags |= RF_CURRENTMEDIATYPECHANGED;
         HRESULT hr = next_sample(*s, sample, tex);
         if (hr < 0) { *sflags |= RF_ERROR; return hr; }
         if (hr == S_FALSE) { *sflags |= RF_ENDOFSTREAM; return S_OK; }
@@ -674,8 +820,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         TexSpec tex = {};
         HRESULT hr;
         {
-            UnwindLock l(lock_);   /* reads the program's byte stream, uses its decoder */
-            tt::AppCall app;
+            UnwindLock l(io_lock_);   /* serializes FFmpeg I/O & decode without holding state lock_ */
             hr = read_locked(index, flags, actual, sflags, ts, sample, want_tex ? &tex : nullptr);
         }
         tt::CallRefs tex_refs;
@@ -743,6 +888,8 @@ public:
     ~SourceReader()
     {
         pthread_mutex_destroy(&tex_lock_);
+        pthread_mutex_destroy(&io_lock_);
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT open(const char *url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {
@@ -845,11 +992,11 @@ public:
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
     {
         tt::UnwindLock l(lock_);
-        if (index == ALL_STREAMS) { for (auto &s : streams_) { s.selected = selected; if (!selected) clear_packets(s); } return S_OK; }
+        if (index == ALL_STREAMS) { for (auto &s : streams_) { s.selected = selected != 0; if (!s.selected) s.clear_pending = true; } return S_OK; }
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        s->selected = selected;
-        if (!selected) clear_packets(*s);
+        s->selected = selected != 0;
+        if (!s->selected) s->clear_pending = true;
         return S_OK;
     }
     HRESULT WINAPI GetNativeMediaType(DWORD index, DWORD type_index, IMFMediaType_ **type) override
@@ -895,14 +1042,21 @@ public:
         bool want_dec_mft = false, is_video = false;
         HRESULT res = S_OK;
         {
-            UnwindLock l(lock_);
+            UnwindLock iol(io_lock_);   /* io_lock_ -> lock_ order */
             Stream *s = stream(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            IMFMediaType_ *native_copy = nullptr;
+            if (HRESULT nhr = tt_mf_create_media_type(&native_copy); nhr < 0) return nhr;
+            refs.hold(native_copy);
+            {
+                UnwindLock l(lock_);
+                s->native->CopyAllItems(native_copy);
+            }
             GUID major, sub, nmajor, nsub;
             if (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &major); }) < 0 ||
                 with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &sub); }) < 0) return MF_E_INVALIDMEDIATYPE;
-            s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
-            s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
+            native_copy->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
+            native_copy->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
             UINT bind = 0, misc = 0;
             bool has_bind = false, has_misc = false;
@@ -914,20 +1068,20 @@ public:
             IMFMediaType_ *t = nullptr;
             bool same_native = tt_guid_eq(sub, nsub);
             if (same_native && tt_guid_eq(major, MFMediaType_Audio))
-                same_native = audio_params_match_native(type, s->native);
+                same_native = audio_params_match_native(type, native_copy);
+            bool new_decode = false;
             if (same_native) {   /* the native type */
                 if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
                 refs.hold(t);
-                if (tt_guid_eq(major, MFMediaType_Audio)) s->native->CopyAllItems(t);
+                if (tt_guid_eq(major, MFMediaType_Audio)) native_copy->CopyAllItems(t);
                 { tt::AppCall app; type->CopyAllItems(t); }
-                s->decode = false;
                 s->swr_flushed = false;
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
                 tt::UnwindUndo free_o((void *)o, [](void *p) { if (!tt_unwind_ending) delete (TtAvOut *)p; });
                 HRESULT hr;
-                { tt::AppCall app; hr = tt_av_output_type(type, s->native, o, &t); }
+                { tt::AppCall app; hr = tt_av_output_type(type, native_copy, o, &t); }
                 free_o.end();
                 if (hr < 0) { delete o; return hr; }
                 if (t) refs.hold(t);
@@ -947,7 +1101,7 @@ public:
                 if (res >= 0) {
                     delete s->out;
                     s->out = o;
-                    s->decode = true;
+                    new_decode = true;
                     s->swr_flushed = false;
                     want_dec_mft = true;
                     is_video = s->video;
@@ -955,6 +1109,8 @@ public:
                 }
             }
             if (res >= 0) {
+                UnwindLock l(lock_);
+                s->decode = new_decode;
                 if (has_bind) bind_extra_ = bind;
                 if (has_misc) misc_flags_ = misc;
                 drop = s->current;
@@ -1034,12 +1190,14 @@ public:
         asm volatile("" : "+m"(pos_snap));
         if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
         tt::SelfPin<SourceReader> self_pin(this);
-        UnwindLock l(lock_);   /* seeks in the program's byte stream */
-        clear_abandoned_requests_locked();
-        if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
+        UnwindLock iol(io_lock_);   /* seeks in the program's byte stream without holding state lock_ */
+        {
+            UnwindLock l(lock_);
+            clear_abandoned_requests_locked();
+            if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
+        }
         int64_t t = pos_snap.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
-        int sr;
-        { tt::AppCall app; sr = av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD); }
+        int sr = av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD);
         if (sr < 0) return E_FAIL;
         for (auto &s : streams_) {
             clear_packets(s);
@@ -1084,8 +1242,10 @@ public:
         if (!sample && sp) sp->Release();
         return hr;
     }
-    void flush_locked(DWORD index)
+    void flush_locked(DWORD) {}
+    void flush_io(DWORD index)
     {
+        UnwindLock iol(io_lock_);
         auto flush = [&](Stream &s) {
             clear_packets(s);
             if (s.dec) av.avcodec_flush_buffers(s.dec);
@@ -1097,35 +1257,40 @@ public:
         if (index == ALL_STREAMS) for (auto &s : streams_) flush(s);
         else if (Stream *s = stream(index)) flush(*s);
     }
-    void post_flush(DWORD) {}
+    void post_flush(DWORD index) { flush_io(index); }
     /* Asynchronous mode, as Windows: returns at once; the stream's pending reads are cancelled without OnReadSample;
        a read already running delivers its sample first, then the worker flushes and calls OnFlush. */
     HRESULT WINAPI Flush(DWORD index) override
     {
         bool kick = false;
+        bool sync_flush = false;
         {
             tt::UnwindLock l(lock_);
             clear_abandoned_requests_locked();
             Stream *target = index == ALL_STREAMS ? nullptr : stream(index);
             if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
-            if (!callback_) { flush_locked(index); return S_OK; }
-            if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time, as Wine (SOURCE_READER_FLUSHING) */
-            if (!mfreader_deque_probe(requests_, 1u)) return E_OUTOFMEMORY;
-            if (target) index = index_of(target);       /* OnFlush names the real stream */
-            /* only the flushed stream's reads are cancelled; ANY_STREAM reads only by a flush of all */
-            size_t out_i = 0;
-            for (size_t i = 0; i < requests_.size(); i++) {
-                const ReadRequest &q = requests_[i];
-                if (target && q.stream != ALL_STREAMS && stream(q.stream) != target) {
-                    if (out_i != i) requests_[out_i] = q;
-                    out_i++;
+            if (!callback_) {
+                sync_flush = true;
+            } else {
+                if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time, as Wine (SOURCE_READER_FLUSHING) */
+                if (!mfreader_deque_probe(requests_, 1u)) return E_OUTOFMEMORY;
+                if (target) index = index_of(target);       /* OnFlush names the real stream */
+                /* only the flushed stream's reads are cancelled; ANY_STREAM reads only by a flush of all */
+                size_t out_i = 0;
+                for (size_t i = 0; i < requests_.size(); i++) {
+                    const ReadRequest &q = requests_[i];
+                    if (target && q.stream != ALL_STREAMS && stream(q.stream) != target) {
+                        if (out_i != i) requests_[out_i] = q;
+                        out_i++;
+                    }
                 }
+                requests_.resize(out_i);
+                requests_.push_back({ index, 0, true });
+                flushes_++;
+                kick = async_kick_locked(this);
             }
-            requests_.resize(out_i);
-            requests_.push_back({ index, 0, true });
-            flushes_++;
-            kick = async_kick_locked(this);
         }
+        if (sync_flush) { flush_io(index); return S_OK; }
         if (kick) tt_mf_queue_work(async_worker<SourceReader>, this);
         return S_OK;
     }

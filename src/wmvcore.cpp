@@ -1103,7 +1103,11 @@ struct Allocator {
 
 class WmCore {
 public:
+    /* Lock order: io_lock -> lock. lock is short-hold state only (never held across
+     * SourceReader::ReadSample / SetCurrentPosition or guest IStream callbacks). */
+    pthread_mutex_t io_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    uint64_t open_gen = 0;
     IMFSourceReader_ *mf = nullptr;
     std::vector<WmStream> streams;   /* in stream-number order */
     std::vector<size_t> outputs;     /* output number -> index in streams */
@@ -1118,7 +1122,7 @@ public:
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
 
-    ~WmCore() { if (!tt_unwind_ending) close(); pthread_mutex_destroy(&lock); }
+    ~WmCore() { if (!tt_unwind_ending) close(); pthread_mutex_destroy(&io_lock); pthread_mutex_destroy(&lock); }
     bool has_com_refs() const
     {
         if (mf) return true;
@@ -1161,6 +1165,7 @@ public:
 
     void close()
     {
+        open_gen++;
         for (auto &s : streams) {
             s.clear_peek();
             if (s.alloc_stream) s.alloc_stream->release();
@@ -1172,6 +1177,23 @@ public:
         editor_open = false;
         duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
         asf_rates = {};
+    }
+    /* detaches mf and stream refs under lock so caller releases mf (and guest IStream) off lock */
+    IMFSourceReader_ *close_detach()
+    {
+        open_gen++;
+        for (auto &s : streams) {
+            s.clear_peek();
+            if (s.alloc_stream) s.alloc_stream->release();
+            if (s.alloc_output) s.alloc_output->release();
+        }
+        streams.clear(); outputs.clear(); attrs.clear(); attr_stream_counts.clear(); markers.clear(); scripts.clear(); extra_codecs.clear();
+        IMFSourceReader_ *old_mf = mf;
+        mf = nullptr;
+        editor_open = false;
+        duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
+        asf_rates = {};
+        return old_mf;
     }
 
     /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs */
@@ -1395,15 +1417,35 @@ public:
         }
         return S_OK;
     }
+    /* takes io_lock -> lock; drops lock across mf->SetCurrentPosition */
     HRESULT seek(LONGLONG start, LONGLONG dur)
     {
         if (start < 0 || dur < 0) return E_INVALIDARG;
-        PROPVARIANT pv{};
-        pv.vt = VT_I8; pv.hVal = start;
-        static const GUID null_guid = {};
-        /* never read or seeked: already at the start (a source that cannot seek still plays from 0) */
-        bool ok = !start && !moved;
-        if (!ok) { moved = true; ok = mf->SetCurrentPosition(null_guid, pv) >= 0; }
+        tt::UnwindLock io(io_lock);
+        bool ok = false;
+        IMFSourceReader_ *rdr = nullptr;
+        uint64_t ogen = 0;
+        {
+            tt::UnwindLock l(lock);
+            if (!is_open()) return NS_E_INVALID_REQUEST;
+            /* never read or seeked: already at the start (a source that cannot seek still plays from 0) */
+            ok = !start && !moved;
+            if (!ok) {
+                moved = true;
+                if (mf) { rdr = mf; rdr->AddRef(); }
+            }
+            ogen = open_gen;
+        }
+        if (rdr) {
+            tt::CallRefs rdr_ref;
+            rdr_ref.hold(rdr, [](void *p) { tt::com_release_safe(static_cast<IMFSourceReader_ *>(p)); });
+            PROPVARIANT pv{};
+            pv.vt = VT_I8; pv.hVal = start;
+            static const GUID null_guid = {};
+            { tt::AppCall app; ok = rdr->SetCurrentPosition(null_guid, pv) >= 0; }
+        }
+        tt::UnwindLock l(lock);
+        if (!is_open() || open_gen != ogen) return NS_E_INVALID_REQUEST;
         range_start = start;
         range_end = dur && dur <= INT64_MAX - start ? start + dur : -1;
         for (auto &s : streams) { s.clear_peek(); s.eos = !ok; s.discont = true; s.next_ts = start; }
@@ -1418,51 +1460,124 @@ public:
         return p < 0 ? range_start : p;
     }
 
-    /* ---- reading ---- */
-    HRESULT fill_peek(WmStream &x)
+    /* ---- reading (io_lock held, lock NOT held on entry) ---- */
+    HRESULT fill_peek_idx(size_t si)
     {
-        if (x.peek_smp && (x.peek_gen != x.gen || (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !x.peek_key)))
-            x.clear_peek();
-        if (x.peek_smp) return S_OK;
-        if (x.eos) return NS_E_NO_MORE_SAMPLES;
-        if (x.type_hr < 0) return x.type_hr;
         for (;;) {
-            DWORD actual, fl = 0; LONGLONG ts = 0;
+            DWORD mf_idx = 0, gen = 0;
+            bool compressed = false, video = false;
+            int sel = 0;
+            LONGLONG rstart = 0, rend = -1, asf_dur = 0;
+            uint64_t ogen = 0;
+            IMFSourceReader_ *rdr = nullptr;
+            {
+                tt::UnwindLock l(lock);
+                if (!is_open() || !mf || si >= streams.size()) return NS_E_NO_MORE_SAMPLES;
+                WmStream &x = streams[si];
+                if (x.peek_smp && (x.peek_gen != x.gen || (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !x.peek_key)))
+                    x.clear_peek();
+                if (x.peek_smp) return S_OK;
+                if (x.eos) return NS_E_NO_MORE_SAMPLES;
+                if (x.type_hr < 0) return x.type_hr;
+                moved = true;
+                mf_idx = x.index;
+                gen = x.gen;
+                compressed = x.compressed;
+                video = x.video;
+                sel = x.selection;
+                rstart = range_start;
+                rend = range_end;
+                asf_dur = asf_rates.duration_100ns;
+                ogen = open_gen;
+                rdr = mf;
+                rdr->AddRef();
+            }
+            DWORD actual = 0, fl = 0;
+            LONGLONG ts = 0;
             IMFSample_ *smp = nullptr;
-            moved = true;
-            HRESULT hr = mf->ReadSample(x.index, 0, &actual, &fl, &ts, &smp);
+            HRESULT hr = E_FAIL;
+            {
+                tt::CallRefs rdr_ref;
+                rdr_ref.hold(rdr, [](void *p) { tt::com_release_safe(static_cast<IMFSourceReader_ *>(p)); });
+                tt::AppCall app;
+                hr = rdr->ReadSample(mf_idx, 0, &actual, &fl, &ts, &smp);
+            }
             if (hr < 0 || (fl & 2 /* ENDOFSTREAM */) || !smp) {
                 if (smp) smp->Release();
-                x.eos = true;
+                tt::UnwindLock l(lock);
+                if (is_open() && open_gen == ogen && si < streams.size()) streams[si].eos = true;
                 return NS_E_NO_MORE_SAMPLES;
             }
             LONGLONG dur = 0;
             smp->GetSampleDuration(&dur);
             UINT key = 0;
             smp->GetUINT32(MFSampleExtension_CleanPoint, &key);
-            if (range_end >= 0 && ts >= range_end) { x.eos = true; smp->Release(); return NS_E_NO_MORE_SAMPLES; }
-            if (!x.compressed && !x.video && asf_rates.duration_100ns > 0 && dur > 0 && ts + (dur / 10000) * 10000 > asf_rates.duration_100ns) {
-                x.eos = true; smp->Release(); return NS_E_NO_MORE_SAMPLES;
+            if (rend >= 0 && ts >= rend) {
+                smp->Release();
+                tt::UnwindLock l(lock);
+                if (is_open() && open_gen == ogen && si < streams.size()) streams[si].eos = true;
+                return NS_E_NO_MORE_SAMPLES;
+            }
+            if (!compressed && !video && asf_dur > 0 && dur > 0 && ts + (dur / 10000) * 10000 > asf_dur) {
+                smp->Release();
+                tt::UnwindLock l(lock);
+                if (is_open() && open_gen == ogen && si < streams.size()) streams[si].eos = true;
+                return NS_E_NO_MORE_SAMPLES;
             }
             bool drop = false;
-            if (!x.compressed && ts + std::max<LONGLONG>(dur, 1) <= range_start) drop = true;
-            if (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !key) drop = true;
+            if (!compressed && ts + std::max<LONGLONG>(dur, 1) <= rstart) drop = true;
+            if (compressed && sel == WMT_CLEANPOINT_ONLY && !key) drop = true;
             if (drop) { smp->Release(); continue; }
-            x.peek_smp = smp; x.peek_ts = ts; x.peek_dur = dur; x.peek_key = key; x.peek_gen = x.gen;
+            tt::UnwindLock l(lock);
+            if (!is_open() || open_gen != ogen || si >= streams.size()) { smp->Release(); return NS_E_NO_MORE_SAMPLES; }
+            WmStream &x = streams[si];
+            if (x.gen != gen) { smp->Release(); continue; }
+            x.clear_peek();
+            x.peek_smp = smp; x.peek_ts = ts; x.peek_dur = dur; x.peek_key = key; x.peek_gen = gen;
             x.next_ts = ts;
             return S_OK;
         }
     }
-    /* the next sample of a stream, or of the stream with the earliest actual timestamp (want == nullptr) */
-    HRESULT read(WmStream *want, RawSample *out)
+    /* the next sample of `stream_num`, or of the stream with the earliest actual timestamp (stream_num == 0);
+       acquires io_lock -> lock internally and drops lock across SourceReader::ReadSample */
+    HRESULT read(WORD stream_num, RawSample *out, OutFmt *fmt_out = nullptr, AllocBox **alloc_out = nullptr, bool lock_alloc = false)
     {
-        WmStream *s = want;
-        if (s) {
-            HRESULT hr = fill_peek(*s);
+        tt::UnwindLock io(io_lock);
+        size_t want_idx = (size_t)-1;
+        size_t n_streams = 0;
+        {
+            tt::UnwindLock l(lock);
+            if (!is_open()) return NS_E_INVALID_REQUEST;
+            n_streams = streams.size();
+            if (stream_num) {
+                WmStream *w = by_number(stream_num);
+                if (!w) return E_INVALIDARG;
+                if (w->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
+                want_idx = (size_t)(w - streams.data());
+            }
+        }
+        if (want_idx != (size_t)-1) {
+            HRESULT hr = fill_peek_idx(want_idx);
             if (hr < 0) return hr;
         } else {
-            for (auto &x : streams)
-                if (x.selection != WMT_OFF && !x.eos && x.type_hr >= 0) (void)fill_peek(x);
+            for (size_t i = 0; i < n_streams; i++) {
+                bool need = false;
+                {
+                    tt::UnwindLock l(lock);
+                    if (!is_open() || i >= streams.size()) break;
+                    const WmStream &x = streams[i];
+                    need = x.selection != WMT_OFF && !x.eos && x.type_hr >= 0;
+                }
+                if (need) (void)fill_peek_idx(i);
+            }
+        }
+        tt::UnwindLock l(lock);
+        if (!is_open()) return NS_E_NO_MORE_SAMPLES;
+        WmStream *s = nullptr;
+        if (want_idx != (size_t)-1) {
+            if (want_idx >= streams.size() || !streams[want_idx].peek_smp) return NS_E_NO_MORE_SAMPLES;
+            s = &streams[want_idx];
+        } else {
             for (auto &x : streams) {
                 if (x.selection == WMT_OFF || !x.peek_smp) continue;
                 if (!s || x.peek_ts < s->peek_ts || (x.peek_ts == s->peek_ts && x.number < s->number))
@@ -1476,6 +1591,13 @@ public:
         s->next_ts = s->peek_ts + (s->peek_dur > 0 ? s->peek_dur : 1);
         out->flags = s->compressed ? (s->peek_key ? (DWORD)WM_SF_CLEANPOINT : 0u) : (DWORD)WM_SF_CLEANPOINT;
         if (s->discont) { out->flags |= WM_SF_DISCONTINUITY; s->discont = false; }
+        if (lock_alloc) alloc_locked = true;
+        if (fmt_out) *fmt_out = out_fmt(*s);
+        if (alloc_out) {
+            AllocBox *ab = (fmt_out ? fmt_out->compressed : s->compressed) ? s->alloc_stream : s->alloc_output;
+            if (ab) ab->retain();
+            *alloc_out = ab;
+        }
         return S_OK;
     }
     static OutFmt out_fmt(const WmStream &s)
@@ -3136,6 +3258,7 @@ struct ReaderCommon {
         MediaType t;
         HRESULT shr = t.set(*m);
         if (shr < 0) return shr;
+        tt::UnwindLock io(c.io_lock);
         tt::UnwindLock l(c.lock);
         if (!c.is_open()) return NS_E_INVALID_REQUEST;
         return c.set_output_type(o, t);
@@ -3206,6 +3329,7 @@ struct ReaderCommon {
     {
         IMFSample_ *drop = nullptr;
         {
+            tt::UnwindLock io(c.io_lock);
             tt::UnwindLock l(c.lock);
             WmStream *s = c.by_number(n);
             if (!s) return E_INVALIDARG;
@@ -4083,6 +4207,7 @@ public:
         AddRef();
         self_pin.hold(this);
         std::vector<AllocBox *> old_allocs;
+        IMFSourceReader_ *old_mf = nullptr;
         {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
@@ -4090,8 +4215,9 @@ public:
                 if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
                 if (s.alloc_output) { old_allocs.push_back(s.alloc_output); s.alloc_output = nullptr; }
             }
-            core_.close();
+            old_mf = core_.close_detach();
         }
+        if (old_mf) tt::com_release_safe(old_mf);
         for (AllocBox *b : old_allocs) b->release();
         return S_OK;
     }
@@ -4100,10 +4226,10 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        tt::UnwindLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        if ((LONGLONG)start < 0) return E_INVALIDARG;
-        tt::AppCall app;
+        if ((LONGLONG)start < 0) {
+            tt::UnwindLock l(core_.lock);
+            return core_.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
+        }
         return core_.seek((LONGLONG)start, duration);
     }
     HRESULT WINAPI SetRangeByFrameEx(WORD stream, QWORD frame, LONGLONG frames, QWORD *start) override
@@ -4112,8 +4238,7 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        LONGLONG t = 0;
-        HRESULT hr = S_OK;
+        LONGLONG t = 0, dur = 0;
         {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
@@ -4124,8 +4249,9 @@ public:
             if (frame - 1 > (QWORD)((INT64_MAX - s->start_ts) / s->frame_dur)) return E_INVALIDARG;
             if (frames > INT64_MAX / s->frame_dur) frames = 0;   /* to the end */
             t = s->start_ts + (LONGLONG)(frame - 1) * s->frame_dur;
-            { tt::AppCall app; hr = core_.seek(t, frames * s->frame_dur); }
+            dur = frames * s->frame_dur;
         }
+        HRESULT hr = core_.seek(t, dur);
         if (hr >= 0 && start) {
             QWORD sv = (QWORD)t;
             if (!tt_poke_copy(start, &sv, sizeof(*start))) return E_POINTER;
@@ -4154,18 +4280,19 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        tt::UnwindLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        WmStream *s = core_.by_number(stream);
-        if (!s) return E_INVALIDARG;
-        LONGLONG t0 = timecode_to_100ns(st.dwTimecode, s->frame_dur);
-        LONGLONG dur = 0;
-        if (has_end) {
-            LONGLONG t1 = timecode_to_100ns(en.dwTimecode, s->frame_dur);
-            if (t1 < t0) return E_INVALIDARG;
-            dur = t1 - t0;
+        LONGLONG t0 = 0, dur = 0;
+        {
+            tt::UnwindLock l(core_.lock);
+            if (!core_.is_open()) return NS_E_INVALID_REQUEST;
+            WmStream *s = core_.by_number(stream);
+            if (!s) return E_INVALIDARG;
+            t0 = timecode_to_100ns(st.dwTimecode, s->frame_dur);
+            if (has_end) {
+                LONGLONG t1 = timecode_to_100ns(en.dwTimecode, s->frame_dur);
+                if (t1 < t0) return E_INVALIDARG;
+                dur = t1 - t0;
+            }
         }
-        tt::AppCall app;
         return core_.seek(t0, dur);
     }
     HRESULT WINAPI GetNextSample(WORD stream, INSSBuffer_ **sample, QWORD *time, QWORD *duration, DWORD *flags, DWORD *output, WORD *stream_out) override
@@ -4183,25 +4310,16 @@ public:
         RawSample r;
         OutFmt f = {};
         AllocBox *app_box = nullptr;
-        HRESULT read_hr = S_OK;
         bool set_sout = false;
-        {
+        if (stream) {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-            WmStream *want = nullptr;
-            if (stream) {
-                if (!(want = core_.by_number(stream))) return E_INVALIDARG;
-                if (want->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
-                set_sout = true;
-            }
-            { tt::AppCall app; read_hr = core_.read(want, &r); }
-            if (read_hr >= 0) {
-                core_.alloc_locked = true;
-                f = WmCore::out_fmt(*r.s);
-                app_box = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
-                if (app_box) app_box->retain();
-            }
+            WmStream *want = core_.by_number(stream);
+            if (!want) return E_INVALIDARG;
+            if (want->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
+            set_sout = true;
         }
+        HRESULT read_hr = core_.read(stream, &r, &f, &app_box, /*lock_alloc=*/true);
         tt::CallRefs refs;
         if (read_hr >= 0) {
             refs.hold(r.smp);
@@ -4794,9 +4912,11 @@ struct AsyncState {
             bool here = op.pos == (LONGLONG)WM_START_CURRENTPOSITION;
             if (!here) drop_pending();
             auto do_seek = [self = this, here, pos = op.pos, dur = op.dur]() {
-                tt::UnwindLock c(self->core.lock);
-                if (!here) { self->core.seek(pos, dur); self->start_pos = pos; }
-                else {
+                if (!here) {
+                    self->core.seek(pos, dur);
+                    self->start_pos = pos;
+                } else {
+                    tt::UnwindLock c(self->core.lock);
                     self->start_pos = self->pending.smp ? std::min(self->pending.ts, self->core.position()) : self->core.position();
                     self->core.range_end = dur && dur <= INT64_MAX - self->start_pos ? self->start_pos + dur : -1;
                     if (self->pending.smp && self->core.range_end >= 0 && self->pending.ts >= self->core.range_end) {
@@ -4956,8 +5076,7 @@ struct AsyncState {
             } else if (act == ACT_READ) {
                 struct ReadOut { RawSample r; HRESULT hr = E_FAIL; };
                 auto do_read = [self = this](ReadOut &out) {
-                    tt::UnwindLock c(self->core.lock);
-                    out.hr = self->core.read(nullptr, &out.r);
+                    out.hr = self->core.read(0, &out.r);
                 };
                 ReadOut rout;
                 if (!io_worker.call(do_read, rout)) do_read(rout);
