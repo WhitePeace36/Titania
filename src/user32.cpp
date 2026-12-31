@@ -140,15 +140,24 @@ int tt_user32::q_lookups __attribute__((aligned(64)));   /* its own cache line: 
 static char q_lookups_pad[64 - sizeof(int)] __attribute__((unused));
 
 extern "C" WINAPI uint64_t tt_tick_fast_ms(void);
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 DWORD tt_user32::msg_time(void) { return (DWORD)tt_tick_fast_ms(); }   /* GetTickCount's clock */
 /* GetLastInputInfo: the tick count of the session's last keyboard or mouse input (Wayland events, SendInput, the
  * compositor's idle notifier when it has one: ext_idle_notifier_v1, wayland.cpp), kept in a word every Titania
  * process of the user maps (/dev/shm/titania-<uid>-input; this process's own word without it). A process start
  * counts as input (someone started it): a program launched from a native window long after the last input to a
  * Titania window must not see hours of idle at its first call (bug). The word is
- * in CLOCK_BOOTTIME milliseconds without the test offsets of tt_tick_ms (TITANIA_TICK_START_MS, ...), which
- * differ between processes; a reader adds its own. */
-static uint64_t input_clock_ms(void) { struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+ * in disciplined-TSC CLOCK_BOOTTIME milliseconds without the test offsets of tt_tick_ms (TITANIA_TICK_START_MS,
+ * tt_suspend_test_ms), matching GetTickCount()'s clock domain so GetTickCount() - dwTime never underflows. */
+static uint64_t input_clock_ms(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) != 0, 0)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_BOOTTIME, &ts);
+        return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+    }
+    return tt_qpc_fast_100ns() / 10000ull;
+}
 static volatile uint64_t input_local __attribute__((aligned(8)));
 static volatile uint64_t *input_word;            /* the shared word, or &input_local */
 static void raise_word(volatile uint64_t *w)     /* to now, never back (processes race) */

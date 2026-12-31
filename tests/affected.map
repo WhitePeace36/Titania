@@ -26543,3 +26543,8 @@ src/util/live_com.h                    ^test_h67_p1_perf1_1440\b
 src/dstorage.cpp                       ^test_h67_p1_perf1_1440\b
 src/d2d1_internal.h                    ^test_h67_p1_perf1_1440\b
 tests/test_h67_p1_perf1_1440.c         ^test_h67_p1_perf1_1440\b
+src/user32_msg.cpp                     ^test_sj_p1_input_msg_1440\b
+src/user32_input.cpp                   ^test_sj_p1_input_msg_1440\b
+src/user32_events.cpp                  ^test_sj_p1_input_msg_1440\b
+src/user32.cpp                         ^test_sj_p1_input_msg_1440\b
+tests/test_sj_p1_input_msg_1440.c      ^test_sj_p1_input_msg_1440\b

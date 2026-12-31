@@ -1750,7 +1750,7 @@ int tt_user32::raw_index_locked(uintptr_t v)
 {
     if ((v & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(v & 0xFFFFFF)) return -1;
     uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
-    return raw_tag[i] == seq ? (int)i : -1;
+    return __atomic_load_n(&raw_tag[i], __ATOMIC_ACQUIRE) == seq ? (int)i : -1;
 }
 /* the data of an HRAWINPUT; false if the handle is not (or no longer) valid */
 bool tt_user32::raw_get(HANDLE h, RAWINPUT *out)
@@ -1763,11 +1763,12 @@ bool tt_user32::raw_get(HANDLE h, RAWINPUT *out)
 }
 void tt_user32::raw_invalidate(HANDLE h)
 {
-    if (!h) return;
-    pthread_mutex_lock(&raw_lock);
-    int i = raw_index_locked((uintptr_t)h);
-    if (i >= 0) __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&raw_lock);
+    uintptr_t v = (uintptr_t)h;
+    if ((v & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(v & 0xFFFFFF)) return;
+    uint32_t seq = (uint32_t)(v & 0xFFFFFF), i = seq % RAW_RING;
+    uint32_t cur = __atomic_load_n(&raw_tag[i], __ATOMIC_ACQUIRE);
+    if (cur == seq)
+        __atomic_compare_exchange_n(&raw_tag[i], &cur, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 /* where raw mouse / keyboard input goes (from the registrations, RegisterRawInputDevices), each one
@@ -2022,15 +2023,17 @@ void tt_dinput_mouse_wheel(int delta);
 static uint8_t generic_vk(uint8_t vk) { return vk == 0xA0 || vk == 0xA1 ? 0x10 : vk == 0xA2 || vk == 0xA3 ? 0x11 : vk == 0xA4 || vk == 0xA5 ? 0x12 : vk; }
 void tt_user32::set_key_state(uint8_t vk, bool down)
 {
+    bool bump = true;
     if (down) {
         __atomic_store_n(&key_pressed_async[vk], 1, __ATOMIC_RELAXED);
         uint8_t prev = __atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED);
-        if (!(prev & 0x80) && (vk == 0x14 || vk == 0x90 || vk == 0x91))
+        bump = !(prev & 0x80);
+        if (bump && (vk == 0x14 || vk == 0x90 || vk == 0x91))
             __atomic_xor_fetch(&key_state[vk], 1, __ATOMIC_RELAXED);
     } else {
         __atomic_and_fetch(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     }
-    __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
+    if (bump) __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
     tt_shm_key_publish(vk, down, down);
     uint8_t g = generic_vk(vk);
     __atomic_store_n(&key_injected[vk], down && in_send_input, __ATOMIC_RELAXED);
@@ -2038,13 +2041,15 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
     if (g != vk) {   /* the generic modifier VKs mirror L/R */
         uint8_t l = g == 0x10 ? 0xA0 : g == 0x11 ? 0xA2 : 0xA4;
         bool g_down = ((__atomic_load_n(&key_state[l], __ATOMIC_RELAXED) | __atomic_load_n(&key_state[l + 1], __ATOMIC_RELAXED)) & 0x80) != 0;
+        bool g_bump = true;
         if (g_down) {
             if (down) __atomic_store_n(&key_pressed_async[g], 1, __ATOMIC_RELAXED);
-            __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED);
-        }
-        else
+            uint8_t g_prev = __atomic_fetch_or(&key_state[g], 0x80, __ATOMIC_RELAXED);
+            g_bump = !(down && (g_prev & 0x80));
+        } else {
             __atomic_and_fetch(&key_state[g], (uint8_t)~0x80, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE);
+        }
+        if (g_bump) __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE);
         tt_shm_key_publish(g, g_down, down && g_down);
     }
 }
@@ -2369,7 +2374,7 @@ static void key_deliver(tt_window *w, const key_event &k)
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = alive(w);
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_deliver(k, was, sys, f ? f->hwnd : NULL);
-    if (f) post_key_msg(f, k.vk, (uint8_t)k.scan, k.ext, k.down, was, sys, k.down && !altgr ? key_chars(k.hkl, k.evdev, k.vk, k.utf32, sys) : 0);
+    if (f && !raw_nolegacy(raw_kbd_rt)) post_key_msg(f, k.vk, (uint8_t)k.scan, k.ext, k.down, was, sys, k.down && !altgr ? key_chars(k.hkl, k.evdev, k.vk, k.utf32, sys) : 0);
 }
 static uint32_t locks_waiting;   /* tt_user_on_kb_locks calls behind waiting keys, the last one's Num Lock */
 static bool num_lock_next;

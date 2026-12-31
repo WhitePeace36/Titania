@@ -1,5 +1,6 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#include "frame_trace.h"
 #include "util/muldiv64.h"
 #include "proclist.h"
 #include "util/rwlock.h"
@@ -11,6 +12,9 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/win_id.h"
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <list>
 #include <new>
 #include <unordered_map>
@@ -1056,24 +1060,19 @@ template <class F> static uint64_t timer_soonest_locked(const std::vector<tt_tim
     }
     return limit;
 }
-static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
+static uint64_t next_timer_due(HWND filter, UINT fmin, UINT fmax)
 {
     struct tt_msgq *q = my_queue();
     uint64_t earliest = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
-    if (earliest == ~0ull || msgq_n(q, QS_POSTMESSAGE_) >= QPOST_MAX) return -1;   /* (peek_queue gives none) */
+    if (earliest == ~0ull || msgq_n(q, QS_POSTMESSAGE_) >= QPOST_MAX) return ~0ull;   /* (peek_queue gives none) */
     bool want_t = range_matches(fmin, fmax, WM_TIMER), want_s = range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */);
-    if (!want_t && !want_s) return -1;
-    uint64_t now = now_100ns();
-    if (!filter && want_t && want_s) {
-        uint32_t rem;
-        return earliest > now ? (int64_t)tt_div64_32(earliest - now + 9999ull, 10000u, &rem) : 0;
-    }
+    if (!want_t && !want_s) return ~0ull;
+    if (!filter && want_t && want_s) return earliest;
     uint64_t best = ~0ull;
     msgq_lock(q);
     if (q->timer_store) best = timer_soonest_locked(q->timer_store->heap, best, [&](const tt_timer *t) { return (t->sys ? want_s : want_t) && hwnd_matches(filter, t->hwnd); });
     msgq_unlock(q);
-    uint32_t rem;
-    return best == ~0ull ? -1 : best > now ? (int64_t)tt_div64_32(best - now + 9999ull, 10000u, &rem) : 0;
+    return best;
 }
 
 /* the QS bits of what is in the queue now (GetQueueStatus' low word); a timer that came due since
@@ -1097,17 +1096,37 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
     msgq_unlock(q);
     return b;
 }
-/* ms until the next timer comes due that was not seen due yet (-1: none) */
-static int64_t next_unseen_timer_ms(struct tt_msgq *q)
+/* due timestamp (100 ns) of the next timer not seen due yet (~0ull: none) */
+static uint64_t next_unseen_timer_due(struct tt_msgq *q)
 {
-    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
-    uint64_t best_due = ~0ull, now = now_100ns();
+    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return ~0ull;
+    uint64_t best_due = ~0ull;
     msgq_lock(q);
     if (q->timer_store) best_due = timer_soonest_locked(q->timer_store->heap, best_due, [seen = q->timers_seen](const tt_timer *t) { return t->due >= seen; });
     msgq_unlock(q);
-    if (best_due == ~0ull) return -1;
+    return best_due;
+}
+static inline bool rem_100ns_to_mono_abs(uint64_t rem_100ns, struct timespec *abs)
+{
     uint32_t rem;
-    return best_due > now ? (int64_t)tt_div64_32(best_due - now + 9999ull, 10000u, &rem) : 0;
+    uint64_t sec = tt_div64_32(rem_100ns, 10000000u, &rem);
+    if (sec >= (sizeof(time_t) == 4 ? 0x3FFFFFFFull : 0x100000000ull)) return false;
+    clock_gettime(CLOCK_MONOTONIC, abs);
+    abs->tv_sec += (time_t)sec;
+    abs->tv_nsec += (long)rem * 100L;
+    if (abs->tv_nsec >= 1000000000L) { abs->tv_sec++; abs->tv_nsec -= 1000000000L; }
+    return true;
+}
+static inline void msg_futex_wait_abs(tt_thread *me, uint32_t seq, const struct timespec *pabs)
+{
+    __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq) {
+        if (pabs)
+            tt_wait_syscall(SYS_futex, &me->wake_seq, FUTEX_WAIT_BITSET_PRIVATE, seq, pabs, NULL, FUTEX_BITSET_MATCH_ANY);
+        else
+            tt_futex_wait(&me->wake_seq, seq, NULL);
+    }
+    __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
 }
 
 __thread DWORD tt_user32::last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
@@ -1617,8 +1636,21 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
             leave_wait();
             return m->message != WM_QUIT;
         }
-        int64_t t = next_timer_ms(h, a, b);
-        if (!spun && t != 0) {
+        uint64_t due = next_timer_due(h, a, b);
+        struct timespec abs;
+        const struct timespec *pabs = NULL;
+        if (due != ~0ull) {
+            uint64_t cur = now_100ns();
+            if (due <= cur) continue;
+            uint64_t rem_100ns = due - cur;
+            if (rem_100ns <= 250ull) {
+                while (now_100ns() < due && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                    __builtin_ia32_pause();
+                continue;
+            }
+            if (rem_100ns_to_mono_abs(rem_100ns, &abs)) pabs = &abs;
+        }
+        if (!spun) {
             spun = true;
             int base = tt_wait_spin_budget();
             int spin = 0;
@@ -1634,7 +1666,8 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
             if (spin > 0) {
                 bool woke = false;
                 for (int sp = 0; sp < spin; sp++) {
-                    if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) != seq) { woke = true; break; }
+                    if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) != seq ||
+                        (due != ~0ull && now_100ns() >= due)) { woke = true; break; }
                     __builtin_ia32_pause();
                 }
                 if (woke) {
@@ -1644,11 +1677,7 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
                 if (getmsg_spin_misses < 3u) getmsg_spin_misses++;
             }
         }
-        struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
-        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
-            tt_futex_wait(&me->wake_seq, seq, t >= 0 ? &ts : NULL);
-        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+        msg_futex_wait_abs(me, seq, pabs);
     }
 }
 static WINAPI TT_NOSP BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
@@ -1768,25 +1797,98 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         on_idle.held(idle_s);
         tt_nosuspend_leave();
     }
-    uint64_t deadline = (ms == INFINITE || ms == 0) ? 0 : now_100ns() + (uint64_t)ms * 10000ull;
+    uint64_t deadline = (ms == INFINITE) ? ~0ull : (ms == 0 ? 0ull : now_100ns() + (uint64_t)ms * 10000ull);
     DWORD r;
     for (;;) {
-        DWORD wait;
-        if (ms == INFINITE) wait = INFINITE;
-        else if (ms == 0) wait = 0;
+        uint64_t target = deadline;
+        uint64_t tdue = (ms == 0) ? ~0ull : next_unseen_timer_due(q);
+        bool timer_cut = (tdue != ~0ull && tdue < target);
+        if (timer_cut) target = tdue;   /* a timer coming due is a new QS_TIMER */
+        uint64_t rem_100ns;
+        if (target == ~0ull) rem_100ns = ~0ull;
+        else if (target == 0) rem_100ns = 0;
         else {
             uint64_t cur = now_100ns();
-            uint32_t rem;
-            wait = deadline > cur ? (DWORD)tt_div64_32(deadline - cur + 9999ull, 10000u, &rem) : 0;
+            rem_100ns = target > cur ? (target - cur) : 0;
         }
-        int64_t t = wait ? next_unseen_timer_ms(q) : -1;
-        bool timer_cut = t >= 0 && (wait == INFINITE || (uint64_t)t < wait);
-        if (timer_cut) wait = (DWORD)t;   /* a timer coming due is a new QS_TIMER */
         if (!all && msgwait_ready()) {
             /* Win11 26100 (msgqueue.c:236): a waiting message is reported before a signalled object and before APCs */
             r = WAIT_OBJECT_0 + n;
-        } else
-            r = tt_wait_ex(n, hs, all, wait, alertable, (n > 0 && !all && wait == 0) ? NULL : msgwait_ready);
+        } else if (n == 0 && !alertable) {
+            if (rem_100ns == 0) {
+                r = msgwait_ready() ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+            } else {
+                tt::UnwindUndo on_mw((void *)nullptr, msg_wait_left, true);
+                if (!idle_counted) {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+                    on_mw.held(&me->msg_waiting);
+                }
+                for (;;) {
+                    uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+                    if (msgwait_ready()) { r = WAIT_OBJECT_0; break; }
+                    struct timespec abs;
+                    const struct timespec *pabs = NULL;
+                    if (target != ~0ull) {
+                        uint64_t c2 = now_100ns();
+                        if (c2 >= target) { r = WAIT_TIMEOUT; break; }
+                        if (target - c2 <= 250ull) {
+                            while (now_100ns() < target && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                                __builtin_ia32_pause();
+                            continue;
+                        }
+                        if (rem_100ns_to_mono_abs(target - c2, &abs)) pabs = &abs;
+                    }
+                    msg_futex_wait_abs(me, seq, pabs);
+                }
+                if (!idle_counted) {
+                    tt::NoStop ns;
+                    on_mw.end();
+                    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+                }
+            }
+        } else if (target == ~0ull || rem_100ns == 0 || rem_100ns >= 10000ull) {
+            uint32_t rem_sub = 0;
+            DWORD wait_ms = (target == ~0ull) ? INFINITE : (DWORD)tt_div64_32(rem_100ns, 10000u, &rem_sub);
+            r = tt_wait_ex(n, hs, all, wait_ms, alertable, (n > 0 && !all && wait_ms == 0) ? NULL : msgwait_ready);
+            if (r == WAIT_TIMEOUT && target != ~0ull && rem_sub > 0 && now_100ns() < target)
+                continue;   /* floor finished whole ms; loop to finish sub-ms tail without +1 ms overshoot */
+        } else {
+            /* Sub-ms tail (0 < rem_100ns < 1 ms) with handles or alertable: poll objects/APCs
+             * immediately, then sleep in <= 100 us absolute-futex slices on wake_seq until target. */
+            r = tt_wait_ex(n, hs, all, 0, alertable, (n > 0 && !all) ? NULL : msgwait_ready);
+            if (r == WAIT_TIMEOUT) {
+                tt::UnwindUndo on_mw((void *)nullptr, msg_wait_left, true);
+                if (!idle_counted) {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+                    on_mw.held(&me->msg_waiting);
+                }
+                for (;;) {
+                    uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+                    if (!all && msgwait_ready()) { r = WAIT_OBJECT_0 + n; break; }
+                    r = tt_wait_ex(n, hs, all, 0, alertable, (n > 0 && !all) ? NULL : msgwait_ready);
+                    if (r != WAIT_TIMEOUT) break;
+                    uint64_t c2 = now_100ns();
+                    if (c2 >= target) { r = WAIT_TIMEOUT; break; }
+                    uint64_t step = target - c2;
+                    if (step <= 250ull) {
+                        while (now_100ns() < target && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                            __builtin_ia32_pause();
+                        continue;
+                    }
+                    if (step > 1000ull) step = 1000ull;   /* 100 us slice */
+                    struct timespec slice_abs;
+                    if (rem_100ns_to_mono_abs(step, &slice_abs))
+                        msg_futex_wait_abs(me, seq, &slice_abs);
+                }
+                if (!idle_counted) {
+                    tt::NoStop ns;
+                    on_mw.end();
+                    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+                }
+            }
+        }
         if (r == WAIT_OBJECT_0 + n) {
             bool ready = false;
             if (msgq_n(q, QS_INTERNAL_) > 0 && (queue_wake_bits(q) & QS_INTERNAL_)) {
