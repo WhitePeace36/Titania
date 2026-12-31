@@ -8360,13 +8360,14 @@ static __attribute__((noinline, cold)) void wsi_notify_wl_presented(const VkPres
         (pi->pResults && !vk_can_read_array(pi->pResults, cnt)))
         return;
     tt::guest_array<VkSwapchainKHR, 8> scs(cnt);
+    tt::guest_array<VkResult, 8> results(pi->pResults ? cnt : 0);
     if (!scs.p || !scs.read(pi->pSwapchains, cnt)) return;
+    if (pi->pResults && (!results.p || !results.read(pi->pResults, cnt))) return;
     bool single_ok = false;
     {
         tt::ScopedLock l(wsi_lock);
         for (uint32_t i = 0; i < cnt; i++) {
-            VkResult ri = res;
-            if (pi->pResults && !vk_read_val(&pi->pResults[i], &ri)) break;
+            VkResult ri = pi->pResults ? results.p[i] : res;
             if (ri != VK_SUCCESS && ri != VK_SUBOPTIMAL_KHR) continue;
             for (auto &c : wsi_chains) {
                 if (c.sc == scs.p[i] && !c.destroyed) {
@@ -10596,7 +10597,7 @@ static __attribute__((noinline)) VkResult wsi_gamma_present(VkQueue q, const VkP
     {
         wsi_present_guard present_guard;
         int mark = wsi_mark_presented(scs, n);
-        if (__builtin_expect(mark != 0, 0) && (mark == 1 || !__atomic_load_n(&nremote, __ATOMIC_ACQUIRE))) {
+        if (__builtin_expect(mark > 0, 0) && (mark == 1 || !__atomic_load_n(&nremote, __ATOMIC_ACQUIRE))) {
             present_guard.leave();
             return wsi_present_result(&p, mark == 2 ? wsi_lost_present(q, &p) : wsi_unseen_present(q, &p));
         }
@@ -13658,6 +13659,27 @@ int tt_vk_test_h67_wsi(HWND hwnd, void *wls, bool (*step_fn)(void *ctx, int step
             wsi_device_destroyed(d1);
         }
     }
+
+    /* 0x400: wsi_gamma_present with active gamma ramp + first present (mark == -1) + pResults must NOT hijack into wsi_unseen_present */
+    VkSwapchainKHR sc4 = VK_NULL_HANDLE;
+    h67_next_sc = (VkSwapchainKHR)0x67C4ull;
+    int saved_gamma_on = __atomic_exchange_n(&tt_gamma_on, 1, __ATOMIC_ACQ_REL);
+    if (wsi_create_swapchain(d1, &ci, &sc4, NULL, false) == VK_SUCCESS && sc4 == h67_next_sc) {
+        VkResult pres_res = VK_SUCCESS;
+        VkPresentInfoKHR pi4 = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+        pi4.swapchainCount = 1;
+        pi4.pSwapchains = &sc4;
+        pi4.pImageIndices = &img0;
+        pi4.pResults = &pres_res;
+        h67_pres_rc = VK_SUCCESS;
+        VkResult pr4 = wsi_gamma_present(q1, pi4);
+        if ((pr4 == VK_SUCCESS || pr4 == VK_SUBOPTIMAL_KHR) &&
+            (pres_res == VK_SUCCESS || pres_res == VK_SUBOPTIMAL_KHR) &&
+            step_fn(ctx, 2))
+            bits |= 0x400;
+        wsi_destroy_swapchain(d1, sc4);
+    }
+    __atomic_store_n(&tt_gamma_on, saved_gamma_on, __ATOMIC_RELEASE);
 
     if (sc1) wsi_destroy_swapchain(d1, sc1);
     void *uwls = NULL; struct tt_wl_window *uww = NULL; struct tt_wl_child *uchild = NULL;

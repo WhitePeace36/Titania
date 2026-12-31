@@ -377,6 +377,7 @@ int main(void)
                 CHECK((bits & 0x080) != 0, "H67-WSI-01h: oldSwapchain recreate emitted parent commit or dropped suppression (bits=0x%x)", bits);
                 CHECK((bits & 0x100) != 0, "H67-WSI-01i: wsi_destroy_swapchain on last swapchain failed to flush/restore GDI (bits=0x%x)", bits);
                 CHECK((bits & 0x200) != 0, "H67-WSI-01j: wsi_device_destroyed on last swapchain failed to flush/restore GDI (bits=0x%x)", bits);
+                CHECK((bits & 0x400) != 0, "H67-WSI-01k: wsi_gamma_present on first present with tt_gamma_on active failed or hijacked to unseen (bits=0x%x)", bits);
             }
         }
         DestroyWindow(h);

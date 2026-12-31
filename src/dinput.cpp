@@ -1646,7 +1646,7 @@ public:
                 else if (i >= 0) hr = DIERR_UNSUPPORTED;
                 else if (id == DIPROP_INSTANCENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else if (!tt::try_str_reserve(out_str, dv->d.inst_name.size())) hr = DIERR_OUTOFMEMORY; else { out_str = dv->d.inst_name; has_str = true; } }
                 else if (id == DIPROP_PRODUCTNAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else if (!tt::try_str_reserve(out_str, dv->d.prod_name.size())) hr = DIERR_OUTOFMEMORY; else { out_str = dv->d.prod_name; has_str = true; } }
-                else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); out_str = t; has_str = true; } }
+                else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; int tn = snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); if (tn < 0 || !tt::try_str_reserve(out_str, (size_t)tn)) hr = DIERR_OUTOFMEMORY; else { out_str.assign(t, (size_t)tn); has_str = true; } } }
                 else {
                     if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
                     want_user = true;
