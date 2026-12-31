@@ -168,6 +168,16 @@ static_assert(offsetof(OBJECT_DIRECTORY_INFORMATION_, ObjectTypeName) == (TT_64 
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
+static WINAPI __attribute__((noinline, cold)) void *ms_builtin_lookup_slot(void **slot, const char *dll, const char *func)
+{
+    return tt_builtin_lookup_slot(slot, dll, func);
+}
+static inline void *ms_cached_builtin(void **slot, const char *dll, const char *func)
+{
+    void *f = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    return __builtin_expect(f != nullptr, 1) ? f : ms_builtin_lookup_slot(slot, dll, func);
+}
+#define API_MS(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)ms_cached_builtin(&var##_slot_, dll, #name)
 
 bool ieq_prefix(const WCHAR *s, size_t n, const char *p, size_t *used)
 {
@@ -2540,6 +2550,49 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
     [](NTSTATUS st, const void *ra, HANDLE *out, ACCESS_MASK access, const OA *oa, auto...) { if (tt_debug) tt_trace_obj_nt(name, oa, access, out, st, create, ra); }
 #define TRACED_WORK static inline __attribute__((always_inline))
 
+struct open_sync_desc { void **slot; const char *fn_name; const char *trace_name; };
+typedef HANDLE (WINAPI *open_sync_fn_t)(DWORD, BOOL, const WCHAR *);
+static WINAPI __attribute__((noinline)) NTSTATUS nt_open_sync_ms(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                                                 const open_sync_desc *d)
+{
+    KeepLastError keep;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    std::u16string n; OA oa_copy = {};
+    NTSTATUS st = object_name(oa, n, true, &oa_copy);
+    if (st) return st;
+    open_sync_fn_t fn = (open_sync_fn_t)tt_cached_builtin(d->slot, "kernel32", d->fn_name);
+    return opened(fn(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_open_sync_traced_ms(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                                                              const open_sync_desc *d, const void *ra)
+{
+    NTSTATUS st = nt_open_sync_ms(out, access, oa, d);
+    if (tt_debug) tt_trace_obj_nt(d->trace_name, oa, access, out, st, false, ra);
+    return st;
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_nt_ref_pseudo(HANDLE h, int want_type, tt_object **out)
+{
+    tt::Ref r;
+    NTSTATUS st = tt_nt_ref(h, want_type, r);
+    if (!st) *out = r.release();
+    return st;
+}
+static inline __attribute__((always_inline)) NTSTATUS nt_ref_rights_ms(HANDLE h, int want_type, tt::Ref &out, DWORD *rights)
+{
+    *rights = 0;
+    if (__builtin_expect(tt_is_pseudo_handle(h), 0)) {
+        tt_object *p = nullptr;
+        NTSTATUS st = ms_nt_ref_pseudo(h, want_type, &p);
+        if (!st) out = tt::Ref(p);
+        return st;
+    }
+    out = tt::Ref(tt_handle_get_ms(h, 0, rights));
+    if (!out) return ST_INVALID_HANDLE;
+    if (want_type && out->type != want_type) { out = tt::Ref(); return ST_OBJECT_TYPE_MISMATCH; }
+    return ST_SUCCESS;
+}
+
 /* ================================================================== events */
 
 TRACED_WORK NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
@@ -2563,20 +2616,14 @@ static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const O
 {
     return tt_wow64_out(TT_TRACED(nt_NtCreateEvent, TRACE_OBJ("NtCreateEvent", true), out, access, oa, type, initial), out, oa);
 }
-TRACED_WORK NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static void *open_event_slot;
+static const open_sync_desc open_event_desc = { &open_event_slot, "OpenEventW", "NtOpenEvent" };
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, true, &oa_copy);
-    if (st) return st;
-    API(oe, "kernel32", OpenEventW, HANDLE (WINAPI *OpenEventW_t)(DWORD, BOOL, const WCHAR *));
-    return opened(oe(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
-}
-static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtOpenEvent, TRACE_OBJ("NtOpenEvent", false), out, access, oa), out, oa);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_open_sync_traced_ms(out, access, oa, &open_event_desc, __builtin_return_address(0))
+        : nt_open_sync_ms(out, access, oa, &open_event_desc);
+    return tt_wow64_out(st, out, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtSetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 0, prev); }
 static WINAPI TT_NOSP NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 1, prev); }
@@ -2640,20 +2687,14 @@ static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const 
 {
     return tt_wow64_out(TT_TRACED(nt_NtCreateMutant, TRACE_OBJ("NtCreateMutant", true), out, access, oa, owner), out, oa);
 }
-TRACED_WORK NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static void *open_mutant_slot;
+static const open_sync_desc open_mutant_desc = { &open_mutant_slot, "OpenMutexW", "NtOpenMutant" };
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, true, &oa_copy);
-    if (st) return st;
-    API(om, "kernel32", OpenMutexW, HANDLE (WINAPI *OpenMutexW_t)(DWORD, BOOL, const WCHAR *));
-    return opened(om(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
-}
-static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtOpenMutant, TRACE_OBJ("NtOpenMutant", false), out, access, oa), out, oa);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_open_sync_traced_ms(out, access, oa, &open_mutant_desc, __builtin_return_address(0))
+        : nt_open_sync_ms(out, access, oa, &open_mutant_desc);
+    return tt_wow64_out(st, out, oa);
 }
 /* MUTANT_BASIC_INFORMATION.CurrentCount: 1 free, 0 owned once, -(n-1) owned n times */
 static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
@@ -2755,20 +2796,14 @@ static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, con
 {
     return tt_wow64_out(TT_TRACED(nt_NtCreateSemaphore, TRACE_OBJ("NtCreateSemaphore", true), out, access, oa, init, max), out, oa);
 }
-TRACED_WORK NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static void *open_semaphore_slot;
+static const open_sync_desc open_semaphore_desc = { &open_semaphore_slot, "OpenSemaphoreW", "NtOpenSemaphore" };
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, true, &oa_copy);
-    if (st) return st;
-    API(os, "kernel32", OpenSemaphoreW, HANDLE (WINAPI *OpenSemaphoreW_t)(DWORD, BOOL, const WCHAR *));
-    return opened(os(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
-}
-static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtOpenSemaphore, TRACE_OBJ("NtOpenSemaphore", false), out, access, oa), out, oa);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_open_sync_traced_ms(out, access, oa, &open_semaphore_desc, __builtin_return_address(0))
+        : nt_open_sync_ms(out, access, oa, &open_semaphore_desc);
+    return tt_wow64_out(st, out, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { return tt_nt_release_semaphore(h, n, prev); }
 static WINAPI TT_NOSP NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -2833,54 +2868,49 @@ static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const O
 {
     return tt_wow64_out(TT_TRACED(nt_NtCreateTimer, TRACE_OBJ("NtCreateTimer", true), out, access, oa, type), out, oa);
 }
-TRACED_WORK NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static void *open_timer_slot;
+static const open_sync_desc open_timer_desc = { &open_timer_slot, "OpenWaitableTimerW", "NtOpenTimer" };
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, true, &oa_copy);
-    if (st) return st;
-    API(ot, "kernel32", OpenWaitableTimerW, HANDLE (WINAPI *OpenWaitableTimerW_t)(DWORD, BOOL, const WCHAR *));
-    return opened(ot(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_open_sync_traced_ms(out, access, oa, &open_timer_desc, __builtin_return_address(0))
+        : nt_open_sync_ms(out, access, oa, &open_timer_desc);
+    return tt_wow64_out(st, out, oa);
 }
-static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtOpenTimer, TRACE_OBJ("NtOpenTimer", false), out, access, oa), out, oa);
-}
-static bool timer_signaled(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); /* (sync.cpp) */ tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
+static WINAPI __attribute__((noinline)) bool timer_signaled(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); /* (sync.cpp) */ tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
+static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_timer_no_nt(tt_object *o) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(o); }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
-static NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
     NTSTATUS st = 0;
     if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     if (period < 0) return ST_INVALID_PARAMETER;
     KeepLastError keep;
-    DWORD rights; tt::Ref r; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
+    DWORD rights; tt::Ref r; st = nt_ref_rights_ms(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
-    if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
+    if (__builtin_expect(r->u.timer.is_ir_timer, 0)) return ms_timer_no_nt(r.get());   /* sync.cpp */
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     bool was = prev ? timer_signaled(r.get()) : false;
-    API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
+    API_MS(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
     LONGLONG local_due = (LONGLONG)due_val;
     if (!swt(h, &local_due, period, apc, ctx, FALSE)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_PARAMETER;
     if (prev) { BOOLEAN b = was ? 1 : 0; if (!tt_poke_copy(prev, &b, sizeof b)) return ST_ACCESS_VIOLATION; }
     return resume ? (NTSTATUS)0x40000025 /* STATUS_TIMER_RESUME_IGNORED: no wake from suspend */ : ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
     int64_t due_val = 0; NTSTATUS st = 0;
     if (!tt_probe_read_i64(due, &due_val, &st)) return st;
     return nt_set_timer_impl(h, due_val, apc, ctx, resume, period, prev);
 }
-static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
+static WINAPI TT_NOSP NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
 {
     NTSTATUS pst = 0;
     if (state && !tt_probe_write_range(state, sizeof(BOOLEAN), &pst)) return pst;
     KeepLastError keep;
-    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
+    DWORD rights; tt::Ref r; NTSTATUS st = nt_ref_rights_ms(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
-    if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
+    if (__builtin_expect(r->u.timer.is_ir_timer, 0)) return ms_timer_no_nt(r.get());   /* sync.cpp */
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     extern WINAPI bool tt_timer_cancel(tt_object *o);   /* sync.cpp */
     BOOLEAN b = tt_timer_cancel(r.get()) ? 1 : 0;
@@ -2996,7 +3026,9 @@ static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, void *timer_id, ACCESS_MA
     if (!tt_probe_read_range(timer_id, sizeof(ULONG), &pst)) return pst;
     return nt_create_timer2_impl(out, NULL, NULL, 0, access);
 }
-static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGLONG *period, const T2_SET_PARAMETERS_ *params)
+static WINAPI __attribute__((noinline)) void ms_timer2_set(tt_object *o, int64_t due, int64_t period) { tt_timer2_set(o, due, period); }
+static WINAPI __attribute__((noinline)) void ms_timer2_cancel(tt_object *o) { tt_timer2_cancel(o); }
+static WINAPI TT_NOSP NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGLONG *period, const T2_SET_PARAMETERS_ *params)
 {
     int64_t due_val = 0, period_val = 0;
     NTSTATUS st = 0;
@@ -3012,14 +3044,14 @@ static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGL
     }
     if (period_val < 0) return ST_INVALID_PARAMETER;
     tt::Ref r;
-    DWORD rights; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
+    DWORD rights; st = nt_ref_rights_ms(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    tt_timer2_set(r.get(), due_val, period_val);
+    ms_timer2_set(r.get(), due_val, period_val);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *params)
+static WINAPI TT_NOSP NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *params)
 {
     NTSTATUS st = 0;
     if (params) {
@@ -3029,27 +3061,27 @@ static WINAPI NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *
         if (p.Version != 0 || p.Reserved != 0) return ST_INVALID_PARAMETER;
     }
     tt::Ref r;
-    DWORD rights; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
+    DWORD rights; st = nt_ref_rights_ms(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    tt_timer2_cancel(r.get());
+    ms_timer2_cancel(r.get());
     return ST_SUCCESS;
 }
 /* NtSetIRTimer: arms an IRTimer once at DueTime (no period); no DueTime cancels it. DueTime is probed before the
  * handle, as NtSetTimer2's */
-static WINAPI NTSTATUS tt_NtSetIRTimer(HANDLE h, const LONGLONG *due)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetIRTimer(HANDLE h, const LONGLONG *due)
 {
     int64_t due_val = 0;
     NTSTATUS st = 0;
     if (due && !tt_probe_read_i64(due, &due_val, &st)) return st;
     tt::Ref r;
-    DWORD rights; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
+    DWORD rights; st = nt_ref_rights_ms(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    if (due) tt_timer2_set(r.get(), due_val, 0);
-    else tt_timer2_cancel(r.get());
+    if (due) ms_timer2_set(r.get(), due_val, 0);
+    else ms_timer2_cancel(r.get());
     return ST_SUCCESS;
 }
 /* NtSetTimerEx(TimerSetCoalescableTimer = 0): NtSetTimer with a TIMER_SET_COALESCABLE_TIMER_INFO. The tolerable
@@ -3066,7 +3098,7 @@ struct TIMER_SET_COALESCABLE_TIMER_INFO_ {
 };
 static_assert(sizeof(TIMER_SET_COALESCABLE_TIMER_INFO_) == (TT_64 ? 48 : 32), "TIMER_SET_COALESCABLE_TIMER_INFO size");
 static_assert(offsetof(TIMER_SET_COALESCABLE_TIMER_INFO_, PreviousState) == (TT_64 ? 40 : 28), "TIMER_SET_COALESCABLE_TIMER_INFO layout");
-static WINAPI NTSTATUS tt_NtSetTimerEx(HANDLE h, ULONG cls, void *info, ULONG len)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetTimerEx(HANDLE h, ULONG cls, void *info, ULONG len)
 {
     if (cls != 0 /* TimerSetCoalescableTimer */) return ST_INVALID_INFO_CLASS;
     if (len != sizeof(TIMER_SET_COALESCABLE_TIMER_INFO_)) return ST_INFO_LENGTH_MISMATCH;

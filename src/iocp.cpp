@@ -559,7 +559,7 @@ static bool has_runnable_waiter(const port *p)
 }
 /* lock held (after leaving was unlinked, or leaving == nullptr to ensure a looker exists): if packets wait
  * on a limited port and no other non-suspended waiter is looking, hand the looking role to an idle waiter. */
-static tt_thread *lim_handoff_looker_locked(port *p, const waiter *leaving)
+static WINAPI __attribute__((noinline)) tt_thread *lim_handoff_looker_locked(port *p, const waiter *leaving)
 {
     if ((leaving && !leaving->looking) || p->count == 0 || !p->waiters || !(p->fast_flags & PF_LIMITED) || (p->closed & PORT_SHARED))
         return nullptr;
@@ -652,13 +652,9 @@ static void lim_thread_exit(tt_thread *t)
     iocp_thread_unref(m->t);
     delete m;
 }
-/* p->lock held (may briefly release and re-acquire p->lock!): true if >= p->limit OTHER members run right now */
-static bool port_is_full_locked(port *p, tt_thread *me)
+/* p->lock held (may briefly release and re-acquire p->lock!): slow path when unparked >= limit */
+static WINAPI __attribute__((noinline, cold)) bool port_is_full_slow(port *p, tt_thread *me)
 {
-    if (p->unparked < p->limit) {
-        p->look_full = 0;
-        return false;
-    }
     uint64_t now = mono_ns();
     if (p->look_ns && now >= p->look_ns && now - p->look_ns < 50000ull) return p->look_full != 0;
     pid_t stack_tids[64];
@@ -689,6 +685,15 @@ static bool port_is_full_locked(port *p, tt_thread *me)
     p->look_ns = mono_ns();
     p->look_full = (running + delta >= lim) ? 1 : 0;
     return p->look_full != 0;
+}
+/* p->lock held (may briefly release and re-acquire p->lock!): true if >= p->limit OTHER members run right now */
+static inline __attribute__((always_inline)) bool port_is_full_locked(port *p, tt_thread *me)
+{
+    if (__builtin_expect(p->unparked < p->limit, 1)) {
+        p->look_full = 0;
+        return false;
+    }
+    return port_is_full_slow(p, me);
 }
 /* A port that another process has a handle of (Windows 11 26100, q1440.procs.port.*: one port): its packets are in a pipe that
  * every such process holds open. The kernel keeps them in order and whole, whoever ends. Posts get here by `sink`, looks by
@@ -1150,79 +1155,53 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
             ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
     return PR_OK;
 }
-/* SCALE-5: dequeue from a limited port (entered with p->lock held, me attached via ms_lim_enter) */
-WINAPI __attribute__((noinline, cold)) int port_remove_limited(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
+static inline __attribute__((always_inline)) void lim_restore_running_locked(port *p, iocp_member *m, bool was_running)
 {
-    iocp_member *m = tls_lim_member;
-    bool was_running = false;
-    if (m && m->p == p && !m->parked) {
-        was_running = true;
-        __atomic_store_n(&m->parked, (uint8_t)1, __ATOMIC_RELEASE);
-        if (p->unparked) p->unparked--;
-        if (p->look_full) p->look_ns = 0;
+    if (was_running && m && m->p == p && !(p->closed & PORT_ENDED)) {
+        if (m->parked) {
+            __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
+            p->unparked++;
+        }
+        if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
+        p->take_seq++;
     }
-    auto restore_running_locked = [&]() {
-        if (was_running && m && m->p == p && !(p->closed & PORT_ENDED)) {
-            if (m->parked) {
-                __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
-                p->unparked++;
-            }
-            if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
-            p->take_seq++;
+}
+static WINAPI __attribute__((noinline, cold)) void lim_restore_running(port *p, iocp_member *m, bool was_running)
+{
+    if (!was_running) return;
+    port_lock(p);
+    lim_restore_running_locked(p, m, was_running);
+    port_unlock(p);
+}
+static inline __attribute__((always_inline)) void lim_finish_take(port *p, iocp_member *m, packet *out, size_t max, size_t *got)
+{
+    *got = ring_take(p, out, max);
+    publish_count(p);
+    if (m && m->p == p) {
+        if (m->parked) {
+            __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
+            p->unparked++;
         }
-    };
-    auto restore_running = [&]() {
-        if (!was_running) return;
-        port_lock(p);
-        restore_running_locked();
-        port_unlock(p);
-    };
-    auto finish_take = [&]() {
-        *got = ring_take(p, out, max);
-        publish_count(p);
-        if (m && m->p == p) {
-            if (m->parked) {
-                __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
-                p->unparked++;
-            }
-            if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
-            p->take_seq++;
-        }
-        tls_iocp_id = p->id;
-        tt_thread *handoff = (p->count != 0 && p->waiters) ? lim_handoff_looker_locked(p, nullptr) : nullptr;
-        if (handoff) {
-            port_release(p);
-            wake_thread(handoff);
-            iocp_thread_unref(handoff);
-            port_region_leave();
-        } else {
-            port_unlock(p);
-        }
-        for (size_t i = 0; i < *got; i++)
-            if (__builtin_expect(out[i].deferred_iosb != nullptr, 0))
-                ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
-    };
-again_lim:
-    if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) { restore_running_locked(); port_unlock(p); return PR_TIMEOUT; }
-    if (alertable && tls_iocp_id != p->id && tt_apc_due(me)) { restore_running_locked(); port_unlock(p); return PR_ALERTED; }
-    if (p->count != 0) {
-        bool full = port_is_full_locked(p, me);
-        if (p->closed & PORT_ENDED) { port_unlock(p); return PR_ABANDONED; }
-        if (p->count != 0 && !full) { finish_take(); return PR_OK; }
+        if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
+        p->take_seq++;
     }
-    if (p->closed & PORT_ENDED) { port_unlock(p); return PR_ABANDONED; }
-    if (alertable && tt_apc_due(me)) { restore_running_locked(); port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
-    if (timeout_100ns == 0) {
-        bool coming = p->count == 0 && !p->waiters && announced_has(p);
-        if (!coming) restore_running_locked();
+    tt_thread *handoff = (p->count != 0 && p->waiters) ? lim_handoff_looker_locked(p, nullptr) : nullptr;
+    if (__builtin_expect(handoff != nullptr, 0)) {
+        port_release(p);
+        wake_thread(handoff);
+        iocp_thread_unref(handoff);
+        port_region_leave();
+    } else {
         port_unlock(p);
-        if (coming) {
-            if (ms_announced_wait(p, nullptr)) { port_lock(p); goto again_lim; }
-            restore_running();
-        }
-        return PR_TIMEOUT;
     }
+    for (size_t i = 0; i < *got; i++)
+        if (__builtin_expect(out[i].deferred_iosb != nullptr, 0))
+            ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
+}
+/* SCALE-5 blocking wait path for a limited port (entered with p->lock held, me parked) */
+static WINAPI __attribute__((noinline, cold)) int port_remove_limited_wait(port *p, tt_thread *me, iocp_member *m, bool was_running, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
+{
     waiter w;
     w.t = me; w.state = W_WAITING; w.next = p->waiters; w.cancel_flag = cancel_flag; w.outer = me->wait_q; w.p = p;
     w.looking = p->count != 0 ? 1 : 0;
@@ -1355,7 +1334,7 @@ again_lim:
             w.state = W_GONE;
             __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
             iocp_wait_q_unpin(p);
-            finish_take();
+            lim_finish_take(p, m, out, max, got);
             return PR_OK;
         }
         __atomic_store_n(&w.looking, (uint8_t)(p->count != 0 ? 1 : 0), __ATOMIC_RELEASE);
@@ -1369,7 +1348,7 @@ again_lim:
     iocp_wait_q_unpin(p);
     port_region_leave();
     if (st == W_ABANDONED) return PR_ABANDONED;
-    if (st == W_CANCELLED) { restore_running(); return PR_TIMEOUT; }
+    if (st == W_CANCELLED) { lim_restore_running(p, m, was_running); return PR_TIMEOUT; }
     if (st == W_PACKET) {
         *got = 1;
         port_lock(p);
@@ -1391,8 +1370,42 @@ again_lim:
                 ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
         return PR_OK;
     }
-    restore_running();
+    lim_restore_running(p, m, was_running);
     return r;
+}
+/* SCALE-5: dequeue from a limited port (entered with p->lock held, me attached via ms_lim_enter) */
+WINAPI __attribute__((noinline)) TT_NOSP int port_remove_limited(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
+{
+    iocp_member *m = tls_lim_member;
+    bool was_running = false;
+    if (m && m->p == p && !m->parked) {
+        was_running = true;
+        __atomic_store_n(&m->parked, (uint8_t)1, __ATOMIC_RELEASE);
+        if (p->unparked) p->unparked--;
+        if (p->look_full) p->look_ns = 0;
+    }
+again_lim:
+    if (__builtin_expect(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE), 0)) { lim_restore_running_locked(p, m, was_running); port_unlock(p); return PR_TIMEOUT; }
+    if (__builtin_expect(alertable && tls_iocp_id != p->id && tt_apc_due(me), 0)) { lim_restore_running_locked(p, m, was_running); port_unlock(p); return PR_ALERTED; }
+    if (__builtin_expect(p->count != 0, 1)) {
+        bool full = port_is_full_locked(p, me);
+        if (__builtin_expect((p->closed & PORT_ENDED) != 0, 0)) { port_unlock(p); return PR_ABANDONED; }
+        if (__builtin_expect(p->count != 0 && !full, 1)) { lim_finish_take(p, m, out, max, got); return PR_OK; }
+    }
+    if (__builtin_expect((p->closed & PORT_ENDED) != 0, 0)) { port_unlock(p); return PR_ABANDONED; }
+    if (__builtin_expect(alertable && tt_apc_due(me), 0)) { lim_restore_running_locked(p, m, was_running); port_unlock(p); return PR_ALERTED; }
+    tls_iocp_id = p->id;
+    if (timeout_100ns == 0) {
+        bool coming = p->count == 0 && !p->waiters && announced_has(p);
+        if (!coming) lim_restore_running_locked(p, m, was_running);
+        port_unlock(p);
+        if (__builtin_expect(coming, 0)) {
+            if (ms_announced_wait(p, nullptr)) { port_lock(p); goto again_lim; }
+            lim_restore_running(p, m, was_running);
+        }
+        return PR_TIMEOUT;
+    }
+    return port_remove_limited_wait(p, me, m, was_running, out, max, got, timeout_100ns, alertable, cancel_flag);
 }
 /* GetQueuedCompletionStatus(Ex), NtRemoveIoCompletion(Ex): up to max packets, waiting up to timeout_100ns (IOCP_INF: infinite) */
 WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag = nullptr)
@@ -1412,7 +1425,10 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, ui
         tls_iocp_id = p->id;
         return PR_TIMEOUT;
     }
-    if (__builtin_expect(tls_lim_member != nullptr || (p->fast_flags & PF_LIMITED) != 0, 0))
+    iocp_member *lm = tls_lim_member;
+    port *lp = lm ? __atomic_load_n(&lm->p, __ATOMIC_ACQUIRE) : nullptr;
+    bool want_lim = (p->fast_flags & PF_LIMITED) != 0 && !(p->closed & PORT_SHARED);
+    if (__builtin_expect(want_lim ? (lp != p) : (lp != nullptr), 0))
         ms_lim_enter(p, me);
 again:
     port_lock(p);
