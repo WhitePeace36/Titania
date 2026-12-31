@@ -2826,9 +2826,10 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 rb_fd = g_awe_fd;
                 if (!unmap_vas.empty()) {
                     std::sort(unmap_vas.begin(), unmap_vas.end());
-                    unmap_ops.reserve(unmap_vas.size());
-                    for (uintptr_t va : unmap_vas)
-                        unmap_ops.push_back({ (void *)va, 4096u, -1, 0, -1, 0 });
+                    if (tt::try_vec_grow(unmap_ops, unmap_vas.size())) {
+                        for (uintptr_t va : unmap_vas)
+                            unmap_ops.push_back({ (void *)va, 4096u, -1, 0, -1, 0 });
+                    }
                     awe_coalesce_vas(unmap_vas.data(), unmap_vas.size(), ivs);
                     owner = awe_busy_add_many_locked(ivs);
                     tt_nosuspend_enter();   /* protect VA busy pin across unlocked unmap */
@@ -2841,8 +2842,15 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 break;
             }
         }
-        if (!unmap_ops.empty()) {
-            (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
+        if (!unmap_vas.empty()) {
+            if (!unmap_ops.empty()) {
+                (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
+            } else {
+                for (uintptr_t va : unmap_vas) {
+                    tt_awe_map_op op = { (void *)va, 4096u, -1, 0, -1, 0 };
+                    (void)tt_vm_awe_remap_locked(nullptr, 0, &op, 1, true);
+                }
+            }
             {
                 tt::ScopedLock lk(g_awe_lock);
                 if (owner) awe_busy_remove_locked(owner);

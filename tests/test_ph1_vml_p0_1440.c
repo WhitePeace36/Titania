@@ -319,6 +319,33 @@ static void test_ph1_vml03(void)
         return;
     }
 
+    /* (0) Before the first QueryWorkingSetEx in the process, protect >128 disjoint touched allocations
+     * PAGE_NOACCESS -> PAGE_READWRITE: allocations past 128 must still report Valid=0 before touch! */
+    {
+        enum { N_PRE = 140 };
+        BYTE *pre[N_PRE];
+        memset(pre, 0, sizeof pre);
+        int n_ok = 0;
+        for (int i = 0; i < N_PRE; i++) {
+            pre[i] = (BYTE *)VirtualAlloc(NULL, 128u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!pre[i]) break;
+            pre[i][0] = (BYTE)(0x21 + i);
+            DWORD op = 0;
+            CHECK(VirtualProtect(pre[i], 4096u, PAGE_NOACCESS, &op), "pre[%d] -> NOACCESS", i);
+            CHECK(VirtualProtect(pre[i], 4096u, PAGE_READWRITE, &op), "pre[%d] -> RW", i);
+            n_ok++;
+        }
+        CHECK(n_ok == N_PRE, "allocated %d/%d pre-query buffers", n_ok, N_PRE);
+        if (n_ok == N_PRE) {
+            CHECK(!page_ws_valid(pre[0]), "pre[0] before touch must be Valid=0");
+            CHECK(!page_ws_valid(pre[135]), "pre[135] (>128) before touch must be Valid=0");
+            (void)*(volatile BYTE *)pre[135];
+            CHECK(page_ws_valid(pre[135]), "pre[135] after touch must be Valid=1");
+            CHECK(!page_ws_valid(pre[136]), "pre[136] untouched must remain Valid=0");
+        }
+        for (int i = 0; i < n_ok; i++) VirtualFree(pre[i], 0, MEM_RELEASE);
+    }
+
     /* (a) MEM_IMAGE NOACCESS -> READONLY keeps Valid=0 until touched (0-mprotect stay_none path) */
     BYTE *exe = (BYTE *)GetModuleHandleA(NULL);
     CHECK(exe != NULL, "GetModuleHandleA(NULL)");

@@ -1854,17 +1854,17 @@ static bool span_add_coalesced_locked(vm_span_tab<host_noacc, InitCap> &tab, uin
     return true;
 }
 /* What is touched must be known only to a program that asks (tt_vm_page_ws_evicted). While QueryWorkingSetEx
- * is actively used, vm_ws_exact_budget keeps per-page tracking exact; once it decays to 0, faults coalesce by
- * 64 KiB after WS_EXACT and switch to zero-fault direct mprotect after WS_DIRECT (PH1-VML-03). */
-static uint32_t vm_ws_exact_budget;   /* atomic: remaining exact ws_evict faults after QueryWorkingSetEx */
-static uint32_t vm_ws_faults_noask;   /* atomic: ws_evict faults without recent QueryWorkingSetEx */
-static constexpr unsigned WS_EXACT = 64;
-static constexpr unsigned WS_DIRECT = 128;
-static constexpr unsigned WS_EXACT_WINDOW = 128;
+ * is actively used, high 32 bits keep per-page tracking exact; once they decay to 0, low 32 bits count faults
+ * to coalesce by 64 KiB after WS_EXACT and switch to zero-fault direct mprotect after WS_DIRECT (PH1-VML-03). */
+alignas(8) static uint64_t vm_ws_state;   /* atomic: (exact_budget << 32) | faults_noask */
+static constexpr uint32_t WS_EXACT = 64;
+static constexpr uint32_t WS_DIRECT = 128;
+static constexpr uint32_t WS_EXACT_WINDOW = 128;
+static constexpr uint64_t WS_EXACT_RESET = (uint64_t)WS_EXACT_WINDOW << 32;
 static WINAPI inline bool vm_ws_direct_mode(void)
 {
-    return __atomic_load_n(&vm_ws_exact_budget, __ATOMIC_RELAXED) == 0 &&
-           __atomic_load_n(&vm_ws_faults_noask, __ATOMIC_RELAXED) >= WS_DIRECT;
+    uint64_t s = __atomic_load_n(&vm_ws_state, __ATOMIC_RELAXED);
+    return (s >> 32) == 0 && (uint32_t)s >= WS_DIRECT;
 }
 static int win_to_prot_cow(DWORD p, bool cow_ro);
 static void ws_evict_restore_range_locked(uintptr_t a, uintptr_t e)
@@ -1966,10 +1966,8 @@ static bool ws_page_not_resident(uintptr_t p)
 }
 bool tt_vm_page_ws_evicted(const void *va)
 {
-    if (__atomic_load_n(&vm_ws_exact_budget, __ATOMIC_RELAXED) != WS_EXACT_WINDOW)
-        __atomic_store_n(&vm_ws_exact_budget, WS_EXACT_WINDOW, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&vm_ws_faults_noask, __ATOMIC_RELAXED) != 0)
-        __atomic_store_n(&vm_ws_faults_noask, 0u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&vm_ws_state, __ATOMIC_RELAXED) != WS_EXACT_RESET)
+        __atomic_store_n(&vm_ws_state, WS_EXACT_RESET, __ATOMIC_RELAXED);
     uintptr_t p = (uintptr_t)va & ~(uintptr_t)0xFFF;
     bool ev = false, guarded = false;
     auto look = [&] {
@@ -3013,16 +3011,25 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
                 ws_evict_remove_locked(pg, pg + 4096);
                 const bool ok = page_open_locked(addr, access);
                 if (ok) {
-                    uint32_t eb = __atomic_load_n(&vm_ws_exact_budget, __ATOMIC_RELAXED);
-                    if (eb > 0) {
-                        __atomic_store_n(&vm_ws_exact_budget, eb - 1u, __ATOMIC_RELAXED);
-                    } else {
-                        uint32_t fn = __atomic_load_n(&vm_ws_faults_noask, __ATOMIC_RELAXED);
-                        if (fn < WS_DIRECT) __atomic_store_n(&vm_ws_faults_noask, ++fn, __ATOMIC_RELAXED);
-                        uintptr_t u_lo = pg & ~(uintptr_t)0xFFFF, u_hi = (pg | 0xFFFF) + 1;
-                        if (fn >= WS_EXACT && !vm_busy_overlaps_locked(u_lo, u_hi))
-                            ws_open_locked(u_lo, u_hi);
+                    uint64_t cur = __atomic_load_n(&vm_ws_state, __ATOMIC_RELAXED);
+                    bool open_unit = false;
+                    for (;;) {
+                        uint32_t eb = (uint32_t)(cur >> 32), fn = (uint32_t)cur;
+                        uint64_t next;
+                        if (eb > 0) {
+                            next = ((uint64_t)(eb - 1u) << 32) | fn;
+                            open_unit = false;
+                        } else {
+                            if (fn < WS_DIRECT) fn++;
+                            next = (uint64_t)fn;
+                            open_unit = (fn >= WS_EXACT);
+                        }
+                        if (next == cur || __atomic_compare_exchange_n(&vm_ws_state, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                            break;
                     }
+                    uintptr_t u_lo = pg & ~(uintptr_t)0xFFFF, u_hi = (pg | 0xFFFF) + 1;
+                    if (open_unit && !vm_busy_overlaps_locked(u_lo, u_hi))
+                        ws_open_locked(u_lo, u_hi);
                 }
                 mem_lock_leave();
                 if (ok) return 3;
@@ -5228,7 +5235,7 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon, bool sk
             if (!skip_pool_remap || __builtin_expect(vm_test_remap_fail, 0)) {
                 size_t run_len = (size_t)(run_hi - cur);
                 if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
-                if (anon && run_len >= VM_MADV_PRE_MIN && !__builtin_expect(vm_test_remap_fail, 0) &&
+                if (anon && !(away && away->n) && run_len >= VM_MADV_PRE_MIN && !__builtin_expect(vm_test_remap_fail, 0) &&
                     !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
                     madvise((void *)cur, run_len, MADV_DONTNEED);
                 bool remapped = !__builtin_expect(vm_test_remap_fail, 0) && vm_remap_prot_none((void *)cur, run_len);
@@ -8630,8 +8637,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         bool cow_ro = false;
         DWORD sp = slice_prot(n, &cow_ro);
         int old_kprot = win_to_prot_pure(old_prot, cow_ro);
-        bool ws_direct = vm_ws_direct_mode() ||
-                         (__atomic_load_n(&vm_ws_exact_budget, __ATOMIC_RELAXED) == 0 && rget(nws_evict) >= (int)WS_DIRECT);
+        bool ws_direct = vm_ws_direct_mode();
         bool want_ws_evict = !ws_direct && (old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) &&
                              len <= 0x10000u && !(len == 4096u && tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len)));
         bool check_res = want_ws_evict && len > 4096u && rtype == MEM_PRIVATE;
@@ -10212,23 +10218,20 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
     if (discard) {
         /* Preserve dirty write-watch pages before MADV_DONTNEED and re-arm WP markers after, off mem_lock under
          * vm_busy, skipping away.take_mapped so vm_userfaultfd_ctx is never stripped on >= 4 MiB watched ranges. */
-        vm_away::span ww_spans[32];
-        int n_ww = 0;
-        bool ww_overflow = false;
-        if (has_watch) {
+        auto collect_ww_spans = [&](uintptr_t &c, vm_away::span *out, int cap) -> int {
+            int nw = 0;
             uint8_t *prev_ab = nullptr;
-            for (uintptr_t c = a; c < end; ) {
+            while (c < end) {
                 region_node *n = region_find((const void *)c);
                 if (n) {
                     uintptr_t hi = std::min(end, (uintptr_t)(n->r.base + n->r.size));
                     if (n->r.flags & REG_F_WRITE_WATCH) {
-                        if (n_ww > 0 && n->r.alloc_base == prev_ab && ww_spans[n_ww - 1].lo + ww_spans[n_ww - 1].sz == (uint8_t *)c) {
-                            ww_spans[n_ww - 1].sz += (size_t)(hi - c);
-                        } else if (n_ww < 32) {
-                            ww_spans[n_ww++] = { (uint8_t *)c, (size_t)(hi - c) };
+                        if (nw > 0 && n->r.alloc_base == prev_ab && out[nw - 1].lo + out[nw - 1].sz == (uint8_t *)c) {
+                            out[nw - 1].sz += (size_t)(hi - c);
+                        } else if (nw < cap) {
+                            out[nw++] = { (uint8_t *)c, (size_t)(hi - c) };
                             prev_ab = n->r.alloc_base;
                         } else {
-                            ww_overflow = true;
                             break;
                         }
                     }
@@ -10238,6 +10241,15 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
                     c = ub && (uintptr_t)ub->r.base < end ? (uintptr_t)ub->r.base : end;
                 }
             }
+            return nw;
+        };
+        vm_away::span ww_spans[32];
+        int n_ww = 0;
+        bool ww_overflow = false;
+        if (has_watch) {
+            uintptr_t c = a;
+            n_ww = collect_ww_spans(c, ww_spans, 32);
+            ww_overflow = (c < end);
         }
         vm_away::span spans[16];
         int nspans = (!used_host && !has_watch && !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
@@ -10246,28 +10258,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         auto run_ww_batched = [&](void (*fn)(void *, size_t)) {
             for (uintptr_t c = a; c < end; ) {
                 vm_away::span wb[32];
-                int nw = 0;
-                uint8_t *prev_ab = nullptr;
-                while (c < end) {
-                    region_node *n = region_find((const void *)c);
-                    if (n) {
-                        uintptr_t hi = std::min(end, (uintptr_t)(n->r.base + n->r.size));
-                        if (n->r.flags & REG_F_WRITE_WATCH) {
-                            if (nw > 0 && n->r.alloc_base == prev_ab && wb[nw - 1].lo + wb[nw - 1].sz == (uint8_t *)c) {
-                                wb[nw - 1].sz += (size_t)(hi - c);
-                            } else if (nw < 32) {
-                                wb[nw++] = { (uint8_t *)c, (size_t)(hi - c) };
-                                prev_ab = n->r.alloc_base;
-                            } else {
-                                break;
-                            }
-                        }
-                        c = hi;
-                    } else {
-                        region_node *ub = region_upper_bound(c);
-                        c = ub && (uintptr_t)ub->r.base < end ? (uintptr_t)ub->r.base : end;
-                    }
-                }
+                int nw = collect_ww_spans(c, wb, 32);
                 if (!nw) break;
                 if (pinned) { tt_nosuspend_enter(); mem_lock_leave(false); }
                 for (int i = 0; i < nw; i++) fn(wb[i].lo, wb[i].sz);
