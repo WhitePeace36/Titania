@@ -22,6 +22,7 @@
 extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include "controls_ref.h"
 #include "util/code_ptr.h"
+#include "util/counting_bloom.h"
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
 #include <mutex>
@@ -80,34 +81,10 @@ struct dialog : tt::ctl_base {
 using dlg_ref = tt::CtlRef<dialog>;
 pthread_mutex_t dlg_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, dialog *> dialogs;
-alignas(64) uint64_t dlg_bloom = 0;
-inline uint64_t dlg_bloom_bits(HWND h)
-{
-    uint64_t x = (uint64_t)(uintptr_t)h * 0x9e3779b97f4a7c15ull;
-    x ^= x >> 33;
-    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
-}
-inline bool dlg_bloom_may_match(uint64_t bloom, HWND h)
-{
-    if (!bloom) return false;
-    uint64_t bits = dlg_bloom_bits(h);
-    return (bloom & bits) == bits;
-}
-inline void dlg_bloom_add_locked(HWND h)
-{
-    __atomic_store_n(&dlg_bloom, __atomic_load_n(&dlg_bloom, __ATOMIC_RELAXED) | dlg_bloom_bits(h), __ATOMIC_SEQ_CST);
-}
-void dlg_bloom_sync_locked()
-{
-    if (dialogs.empty()) { __atomic_store_n(&dlg_bloom, 0ull, __ATOMIC_RELEASE); return; }
-    if (dialogs.size() > 32) return;
-    uint64_t b = 0;
-    for (const auto &kv : dialogs) b |= dlg_bloom_bits(kv.first);
-    __atomic_store_n(&dlg_bloom, b, __ATOMIC_RELEASE);
-}
+tt::CountingBloom<2048> dlg_bloom;
 inline __attribute__((always_inline)) dlg_ref info(HWND h)
 {
-    if (!dlg_bloom_may_match(__atomic_load_n(&dlg_bloom, __ATOMIC_ACQUIRE), h)) return {};
+    if (!dlg_bloom.may_match((uintptr_t)h)) return {};
     dialog *d = nullptr;
     {
         tt::ScopedLock l(dlg_lock);
@@ -137,11 +114,11 @@ inline __attribute__((always_inline)) dlg_ref ensure_info(HWND h)
                 if (d) {
                     __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
                     dialogs[h] = d;
-                    dlg_bloom_add_locked(h);
+                    dlg_bloom.add_seq_cst_locked((uintptr_t)h);
                     /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
                     if (__atomic_load_n(&w->destroyed, __ATOMIC_SEQ_CST)) {
                         dialogs.erase(h);
-                        dlg_bloom_sync_locked();
+                        dlg_bloom.remove_locked((uintptr_t)h);
                         d->dead = true;
                         __atomic_sub_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
                         drop = d;
@@ -639,7 +616,7 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 
 void cleanup_dialog(HWND h)
 {
-    if (!dlg_bloom_may_match(__atomic_load_n(&dlg_bloom, __ATOMIC_SEQ_CST), h)) return;
+    if (!dlg_bloom.may_match_seq_cst((uintptr_t)h)) return;
     dialog *d = nullptr;
     {
         tt::ScopedLock l(dlg_lock);
@@ -648,7 +625,7 @@ void cleanup_dialog(HWND h)
             d = it->second;
             d->dead = true;
             dialogs.erase(it);
-            dlg_bloom_sync_locked();
+            dlg_bloom.remove_locked((uintptr_t)h);
         }
     }
     tt::ctl_release(d);
@@ -792,17 +769,18 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         {
             tt::ScopedLock l(dlg_lock);
             auto it = dialogs.find(h);
+            __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
             if (it != dialogs.end()) {
                 it->second->dead = true;
                 old_d = it->second;
+                it->second = d;
+            } else {
+                dialogs[h] = d;
+                dlg_bloom.add_seq_cst_locked((uintptr_t)h);
             }
-            __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
-            dialogs[h] = d;
-            dlg_bloom_add_locked(h);
             tt_window *tw = tt_window_get(h);
             if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
-                dialogs.erase(h);
-                dlg_bloom_sync_locked();
+                if (dialogs.erase(h)) dlg_bloom.remove_locked((uintptr_t)h);
                 d->dead = true;
                 roll_d = d;
             }

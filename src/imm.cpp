@@ -22,6 +22,7 @@
  */
 #include "tsf_ime_bridge.h"
 #include "util/code_ptr.h"
+#include "util/counting_bloom.h"
 #include "util/acp_cut.h"
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
@@ -242,45 +243,7 @@ std::unordered_map<HWND, BOOL> g_winnls_enabled;
 std::unordered_map<HWND, BOOL> g_console_ime_active;
 uint32_t g_ime_windows_live = 0;      /* atomic non-empty flag for ime_windows (under imm_lock) */
 uint32_t g_imm_hwnd_state_live = 0;   /* atomic flag for assoc|g_winnls_enabled|g_console_ime_active|ti_wanted_top */
-struct imm_thr_bloom_t {
-    uint64_t bits = 0;
-    size_t count = 0;
-    size_t bit_cnt[64] = {};
-    static inline uint64_t hash_key(DWORD tid)
-    {
-        uint64_t x = (uint64_t)tid * 0x9e3779b97f4a7c15ull;
-        return x ^ (x >> 33);
-    }
-    bool may_match(DWORD tid) const
-    {
-        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
-        uint64_t b = __atomic_load_n(&bits, __ATOMIC_ACQUIRE);
-        uint64_t x = hash_key(tid);
-        uint64_t m = (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
-        return (b & m) == m;
-    }
-    void add_locked(DWORD tid)
-    {
-        uint64_t x = hash_key(tid);
-        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
-        uint64_t nb = bits;
-        if (++bit_cnt[b0] == 1) nb |= (1ull << b0);
-        if (b1 != b0 && ++bit_cnt[b1] == 1) nb |= (1ull << b1);
-        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
-        __atomic_store_n(&count, count + 1, __ATOMIC_RELEASE);
-    }
-    void remove_locked(DWORD tid)
-    {
-        uint64_t x = hash_key(tid);
-        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
-        uint64_t nb = bits;
-        if (bit_cnt[b0] && --bit_cnt[b0] == 0) nb &= ~(1ull << b0);
-        if (b1 != b0 && bit_cnt[b1] && --bit_cnt[b1] == 0) nb &= ~(1ull << b1);
-        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
-        if (count) __atomic_store_n(&count, count - 1, __ATOMIC_RELEASE);
-    }
-};
-imm_thr_bloom_t g_imm_thr_bloom;
+tt::CountingBloom<2048> g_imm_thr_bloom;
 
 static inline void imm_sync_ime_windows_locked()
 {

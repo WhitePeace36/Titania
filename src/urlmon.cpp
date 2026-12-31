@@ -47,6 +47,7 @@
 #include "util/guest_probe.h"
 #include "util/host_clock.h"
 #include "util/io_threads.h"
+#include "util/lru_map.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -4643,8 +4644,9 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
     struct Mapping { DWORD zone; std::u16string pat; std::string pat_low; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ComSlot<tt::IUnknown> site_;
+    static constexpr size_t SECURL_CACHE_MAX = 1024;
     std::vector<Mapping> mappings_;
-    std::unordered_map<std::u16string, std::u16string> securl_cache_;
+    tt::LruMap<std::u16string, std::u16string> securl_cache_;
     uint64_t securl_cache_gen_ = 0;
 
     bool match_mapping_locked(const std::string &scheme, const std::string &host, DWORD *out_zone)
@@ -4700,8 +4702,7 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
             securl_cache_.clear();
             securl_cache_gen_ = ns_gen;
         }
-        auto it_c = securl_cache_.find(raw_url);
-        if (it_c != securl_cache_.end()) { resolved = it_c->second; hit = true; }
+        if (std::u16string *cached = securl_cache_.find(raw_url)) { resolved = *cached; hit = true; }
         pthread_mutex_unlock(&lock_);
         if (!hit) {
             resolve_pluggable_security_url(raw_url, 2 /* PSU_SECURITY_URL_ONLY */, resolved);
@@ -4712,8 +4713,7 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
                     securl_cache_.clear();
                     securl_cache_gen_ = cur_gen;
                 }
-                if (securl_cache_.size() >= 64) securl_cache_.clear();
-                securl_cache_[raw_url] = resolved;
+                securl_cache_.put(raw_url, resolved, SECURL_CACHE_MAX);
             }
             pthread_mutex_unlock(&lock_);
         }

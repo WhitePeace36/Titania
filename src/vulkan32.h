@@ -43,6 +43,7 @@ static bool vk32_cb_is_secondary(VkCommandBuffer cb);
 #endif
 
 #if defined(VK32_IMPLEMENTATION) && !defined(__x86_64__)
+#include "util/counting_bloom.h"
 #include "util/stack_room.h"
 static void *vk32_alloc(vk32_arena *a, size_t n)
 {
@@ -373,12 +374,10 @@ struct vk32_gpl_key_hash {
 };
 static constexpr uint32_t VK32_GPL_SHARDS = 16u;
 static inline uint32_t vk32_gpl_shard_idx(uint64_t h) { return (uint32_t)(h & (VK32_GPL_SHARDS - 1u)); }
-static inline uint64_t vk32_gpl_bloom_bits(uint64_t h) { return (1ull << ((h >> 4) & 63u)) | (1ull << ((h >> 10) & 63u)); }
 using vk32_gpl_table = std::unordered_map<vk32_gpl_key, VkGraphicsPipelineLibraryFlagsEXT, vk32_gpl_key_hash>;
 struct alignas(64) vk32_gpl_shard {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
-    uint64_t bloom = 0;
-    uint32_t count = 0;
+    tt::CountingBloom<512> bloom;
     vk32_gpl_table *tbl = nullptr;
 };
 static vk32_gpl_shard vk32_gpl_shards[VK32_GPL_SHARDS];
@@ -415,9 +414,7 @@ static vk32_gpl_info vk32_gpl_parse_info(VkDevice dev, const VkGraphicsPipelineC
                 uint64_t pipe = (uint64_t)l->pLibraries[k];
                 uint64_t h = vk32_gpl_mix(dev, pipe);
                 vk32_gpl_shard &sh = vk32_gpl_shards[vk32_gpl_shard_idx(h)];
-                if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
-                uint64_t bits = vk32_gpl_bloom_bits(h);
-                if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) continue;
+                if (!sh.bloom.may_match_hash(h >> 4)) continue;
                 tt::ScopedRdLock rlk(sh.lock);
                 auto *m = vk32_gpl_map(sh, false);
                 if (m) {
@@ -466,15 +463,13 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
             auto *m = vk32_gpl_map(sh, true);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
-                uint64_t b = __atomic_load_n(&sh.bloom, __ATOMIC_RELAXED);
                 for (uint32_t i = 0; i < got; i++) {
                     if (batch[i].shard != s) continue;
-                    (*m)[{ dev, batch[i].pipe }] = batch[i].flags;
-                    b |= vk32_gpl_bloom_bits(batch[i].h);
+                    auto [it, ins] = m->emplace(vk32_gpl_key{ dev, batch[i].pipe }, batch[i].flags);
+                    if (ins) sh.bloom.add_hash_locked(batch[i].h >> 4);
+                    else it->second = batch[i].flags;
                 }
                 uint32_t new_sz = (uint32_t)m->size();
-                __atomic_store_n(&sh.bloom, b, __ATOMIC_RELEASE);
-                __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
                 if (new_sz > old_sz) __atomic_fetch_add(&vk32_gpl_count, new_sz - old_sz, __ATOMIC_RELEASE);
             }
         }
@@ -486,15 +481,11 @@ static void vk32_gpl_forget(VkDevice dev, VkPipeline p)
     if (p == VK_NULL_HANDLE || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) return;
     uint64_t h = vk32_gpl_mix(dev, (uint64_t)p);
     vk32_gpl_shard &sh = vk32_gpl_shards[vk32_gpl_shard_idx(h)];
-    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return;
-    uint64_t bits = vk32_gpl_bloom_bits(h);
-    if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) return;
+    if (!sh.bloom.may_match_hash(h >> 4)) return;
     tt::ScopedWrLock wlk(sh.lock);
     auto *m = vk32_gpl_map(sh, false);
     if (m && m->erase({ dev, (uint64_t)p })) {
-        uint32_t sz = (uint32_t)m->size();
-        if (!sz) __atomic_store_n(&sh.bloom, 0ull, __ATOMIC_RELEASE);
-        __atomic_store_n(&sh.count, sz, __ATOMIC_RELEASE);
+        sh.bloom.remove_hash_locked(h >> 4);
         __atomic_fetch_sub(&vk32_gpl_count, 1u, __ATOMIC_RELEASE);
     }
 }
@@ -503,22 +494,22 @@ static void vk32_gpl_forget_device(VkDevice dev)
     if (!dev || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) return;
     for (uint32_t s = 0; s < VK32_GPL_SHARDS; s++) {
         vk32_gpl_shard &sh = vk32_gpl_shards[s];
-        if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
+        if (sh.bloom.empty()) continue;
         tt::ScopedWrLock wlk(sh.lock);
         auto *m = vk32_gpl_map(sh, false);
         if (m) {
             uint32_t old_sz = (uint32_t)m->size();
-            uint64_t b = 0;
             for (auto it = m->begin(); it != m->end(); ) {
-                if (it->first.dev == dev) it = m->erase(it);
-                else { b |= vk32_gpl_bloom_bits(vk32_gpl_mix(it->first.dev, it->first.pipe)); ++it; }
+                if (it->first.dev == dev) {
+                    sh.bloom.remove_hash_locked(vk32_gpl_mix(it->first.dev, it->first.pipe) >> 4);
+                    it = m->erase(it);
+                } else {
+                    ++it;
+                }
             }
             uint32_t new_sz = (uint32_t)m->size();
-            if (new_sz != old_sz) {
-                __atomic_store_n(&sh.bloom, b, __ATOMIC_RELEASE);
-                __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
+            if (new_sz != old_sz)
                 __atomic_fetch_sub(&vk32_gpl_count, old_sz - new_sz, __ATOMIC_RELEASE);
-            }
         }
     }
 }
@@ -534,13 +525,11 @@ static inline uint64_t vk32_cb_mix(VkCommandBuffer cb)
     return h;
 }
 static inline uint32_t vk32_cb_shard_idx(uint64_t h) { return (uint32_t)(h & (VK32_CB_SHARDS - 1u)); }
-static inline uint64_t vk32_cb_bloom_bits(uint64_t h) { return (1ull << ((h >> 4) & 63u)) | (1ull << ((h >> 10) & 63u)); }
 struct vk32_sec_cb_val { VkDevice dev; VkCommandPool pool; };
 using vk32_cb_table = std::unordered_map<VkCommandBuffer, vk32_sec_cb_val>;
 struct alignas(64) vk32_cb_shard {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
-    uint64_t bloom = 0;
-    uint32_t count = 0;
+    tt::CountingBloom<512> bloom;
     vk32_cb_table *tbl = nullptr;
 };
 static vk32_cb_shard vk32_sec_cb_shards[VK32_CB_SHARDS];
@@ -576,15 +565,13 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
             auto *m = vk32_sec_cb_map(sh, true);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
-                uint64_t b = __atomic_load_n(&sh.bloom, __ATOMIC_RELAXED);
                 for (uint32_t i = 0; i < got; i++) {
                     if (buf[i].shard != s) continue;
-                    (*m)[buf[i].cb] = { dev, ai->commandPool };
-                    b |= vk32_cb_bloom_bits(buf[i].h);
+                    auto [it, ins] = m->emplace(buf[i].cb, vk32_sec_cb_val{ dev, ai->commandPool });
+                    if (ins) sh.bloom.add_hash_locked(buf[i].h >> 4);
+                    else it->second = { dev, ai->commandPool };
                 }
                 uint32_t new_sz = (uint32_t)m->size();
-                __atomic_store_n(&sh.bloom, b, __ATOMIC_RELEASE);
-                __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
                 if (new_sz > old_sz) __atomic_fetch_add(&vk32_sec_cb_count, new_sz - old_sz, __ATOMIC_RELEASE);
             }
         }
@@ -594,7 +581,7 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
 static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
 {
     if (!count || !cbs || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return;
-    struct rec { VkCommandBuffer cb; uint8_t shard; };
+    struct rec { VkCommandBuffer cb; uint64_t h; uint8_t shard; };
     NTSTATUS pst = 0;
     for (uint32_t off = 0; off < count; off += 64u) {
         rec buf[64];
@@ -607,10 +594,8 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
             uint64_t h = vk32_cb_mix(cb);
             uint32_t s = vk32_cb_shard_idx(h);
             vk32_cb_shard &sh = vk32_sec_cb_shards[s];
-            if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
-            uint64_t bits = vk32_cb_bloom_bits(h);
-            if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) continue;
-            buf[got++] = { cb, (uint8_t)s };
+            if (!sh.bloom.may_match_hash(h >> 4)) continue;
+            buf[got++] = { cb, h, (uint8_t)s };
             shard_mask |= 1u << s;
         }
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
@@ -621,14 +606,12 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
                 for (uint32_t i = 0; i < got; i++) {
-                    if (buf[i].shard == s) m->erase(buf[i].cb);
+                    if (buf[i].shard == s && m->erase(buf[i].cb))
+                        sh.bloom.remove_hash_locked(buf[i].h >> 4);
                 }
                 uint32_t new_sz = (uint32_t)m->size();
-                if (new_sz != old_sz) {
-                    if (!new_sz) __atomic_store_n(&sh.bloom, 0ull, __ATOMIC_RELEASE);
-                    __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
+                if (new_sz != old_sz)
                     __atomic_fetch_sub(&vk32_sec_cb_count, old_sz - new_sz, __ATOMIC_RELEASE);
-                }
             }
         }
         if (bad || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) break;
@@ -639,22 +622,22 @@ static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_po
     if (!dev || (match_pool && !pool) || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return;
     for (uint32_t s = 0; s < VK32_CB_SHARDS; s++) {
         vk32_cb_shard &sh = vk32_sec_cb_shards[s];
-        if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) continue;
+        if (sh.bloom.empty()) continue;
         tt::ScopedWrLock wlk(sh.lock);
         auto *m = vk32_sec_cb_map(sh, false);
         if (m) {
             uint32_t old_sz = (uint32_t)m->size();
-            uint64_t b = 0;
             for (auto it = m->begin(); it != m->end(); ) {
-                if (it->second.dev == dev && (!match_pool || it->second.pool == pool)) it = m->erase(it);
-                else { b |= vk32_cb_bloom_bits(vk32_cb_mix(it->first)); ++it; }
+                if (it->second.dev == dev && (!match_pool || it->second.pool == pool)) {
+                    sh.bloom.remove_hash_locked(vk32_cb_mix(it->first) >> 4);
+                    it = m->erase(it);
+                } else {
+                    ++it;
+                }
             }
             uint32_t new_sz = (uint32_t)m->size();
-            if (new_sz != old_sz) {
-                __atomic_store_n(&sh.bloom, b, __ATOMIC_RELEASE);
-                __atomic_store_n(&sh.count, new_sz, __ATOMIC_RELEASE);
+            if (new_sz != old_sz)
                 __atomic_fetch_sub(&vk32_sec_cb_count, old_sz - new_sz, __ATOMIC_RELEASE);
-            }
         }
     }
 }
@@ -665,9 +648,7 @@ static bool vk32_cb_is_secondary(VkCommandBuffer cb)
     if (!cb || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return false;
     uint64_t h = vk32_cb_mix(cb);
     vk32_cb_shard &sh = vk32_sec_cb_shards[vk32_cb_shard_idx(h)];
-    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return false;
-    uint64_t bits = vk32_cb_bloom_bits(h);
-    if ((__atomic_load_n(&sh.bloom, __ATOMIC_ACQUIRE) & bits) != bits) return false;
+    if (!sh.bloom.may_match_hash(h >> 4)) return false;
     tt::ScopedRdLock rlk(sh.lock);
     auto *m = vk32_sec_cb_map(sh, false);
     return m && m->find(cb) != m->end();

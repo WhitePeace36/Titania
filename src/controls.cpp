@@ -16,6 +16,7 @@
 #include "xwindow.h"
 #include "controls_ref.h"
 #include "util/box_vec.h"
+#include "util/counting_bloom.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <wctype.h>
@@ -119,35 +120,11 @@ struct listbox : tt::ctl_base {
 }
 static pthread_mutex_t lb_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, listbox *> lb_map;
-alignas(64) static uint64_t lb_bloom = 0;
-static inline uint64_t ctl_bloom_bits(HWND h)
-{
-    uint64_t x = (uint64_t)(uintptr_t)h * 0x9e3779b97f4a7c15ull;
-    x ^= x >> 33;
-    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
-}
-static inline bool ctl_bloom_may_match(uint64_t bloom, HWND h)
-{
-    if (!bloom) return false;
-    uint64_t bits = ctl_bloom_bits(h);
-    return (bloom & bits) == bits;
-}
-static inline void lb_bloom_add_locked(HWND h)
-{
-    __atomic_store_n(&lb_bloom, __atomic_load_n(&lb_bloom, __ATOMIC_RELAXED) | ctl_bloom_bits(h), __ATOMIC_RELEASE);
-}
-static void lb_bloom_sync_locked()
-{
-    if (lb_map.empty()) { __atomic_store_n(&lb_bloom, 0ull, __ATOMIC_RELEASE); return; }
-    if (lb_map.size() > 32) return;
-    uint64_t b = 0;
-    for (const auto &kv : lb_map) b |= ctl_bloom_bits(kv.first);
-    __atomic_store_n(&lb_bloom, b, __ATOMIC_RELEASE);
-}
+static tt::CountingBloom<2048> lb_bloom;
 using lb_ref = tt::CtlRef<listbox>;
 static inline __attribute__((always_inline)) lb_ref lb_get(HWND h)
 {
-    if (!ctl_bloom_may_match(__atomic_load_n(&lb_bloom, __ATOMIC_ACQUIRE), h)) return {};
+    if (!lb_bloom.may_match((uintptr_t)h)) return {};
     listbox *b = nullptr;
     {
         tt::ScopedLock l(lb_lock);
@@ -163,7 +140,7 @@ static void mdi_forget(HWND h);   /* MDI section below */
 void tt_listbox_forget(HWND h)
 {
     mdi_forget(h);
-    if (!ctl_bloom_may_match(__atomic_load_n(&lb_bloom, __ATOMIC_ACQUIRE), h)) return;
+    if (!lb_bloom.may_match((uintptr_t)h)) return;
     listbox *b = nullptr;
     {
         tt::ScopedLock l(lb_lock);
@@ -172,13 +149,13 @@ void tt_listbox_forget(HWND h)
         b = it->second;
         b->dead = true;
         lb_map.erase(it);
-        lb_bloom_sync_locked();
+        lb_bloom.remove_locked((uintptr_t)h);
     }
     tt::ctl_release(b);
 }
 static bool lb_alive(HWND h, const listbox *b)
 {
-    if (!b || b->dead || !ctl_bloom_may_match(__atomic_load_n(&lb_bloom, __ATOMIC_ACQUIRE), h)) return false;
+    if (!b || b->dead || !lb_bloom.may_match((uintptr_t)h)) return false;
     tt::ScopedLock l(lb_lock);
     auto it = lb_map.find(h);
     return it != lb_map.end() && it->second == b;
@@ -1146,13 +1123,18 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         b->refs = 2;   /* 1 for lb_map, 1 for local br */
         {
             tt::ScopedLock l(lb_lock);
-            if (lb_map.find(h) == lb_map.end() && !tt::try_hash_insert_probe(lb_map)) {
-                l.unlock();
-                delete b;
-                return m == 0x0081 ? FALSE : -1;
+            auto it = lb_map.find(h);
+            if (it == lb_map.end()) {
+                if (!tt::try_hash_insert_probe(lb_map)) {
+                    l.unlock();
+                    delete b;
+                    return m == 0x0081 ? FALSE : -1;
+                }
+                lb_map.emplace(h, b);
+                lb_bloom.add_locked((uintptr_t)h);
+            } else {
+                it->second = b;
             }
-            lb_map[h] = b;
-            lb_bloom_add_locked(h);
         }
         br = lb_ref(b, lb_ref::adopt_t{});
         font_height(b);
@@ -1539,25 +1521,13 @@ struct mdi_user32 {   /* only function pointers: mdi_api checks them all */
 #undef MDI_FN
 pthread_mutex_t mdi_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, mdi_info> mdi_map;   /* MDI clients, from WM_NCCREATE to WM_NCDESTROY */
-alignas(64) uint64_t mdi_bloom = 0;
-inline void mdi_bloom_add_locked(HWND h)
-{
-    __atomic_store_n(&mdi_bloom, __atomic_load_n(&mdi_bloom, __ATOMIC_RELAXED) | ctl_bloom_bits(h), __ATOMIC_RELEASE);
-}
-void mdi_bloom_sync_locked()
-{
-    if (mdi_map.empty()) { __atomic_store_n(&mdi_bloom, 0ull, __ATOMIC_RELEASE); return; }
-    if (mdi_map.size() > 32) return;
-    uint64_t b = 0;
-    for (const auto &kv : mdi_map) b |= ctl_bloom_bits(kv.first);
-    __atomic_store_n(&mdi_bloom, b, __ATOMIC_RELEASE);
-}
+tt::CountingBloom<2048> mdi_bloom;
 }  // namespace
 static void mdi_forget(HWND h)
 {
-    if (!ctl_bloom_may_match(__atomic_load_n(&mdi_bloom, __ATOMIC_ACQUIRE), h)) return;
+    if (!mdi_bloom.may_match((uintptr_t)h)) return;
     tt::ScopedLock l(mdi_lock);
-    if (mdi_map.erase(h)) mdi_bloom_sync_locked();
+    if (mdi_map.erase(h)) mdi_bloom.remove_locked((uintptr_t)h);
 }   /* NCDESTROY, or no NCDESTROY (thread end) */
 
 /* the user32 functions MDI calls, NULL if one is missing (then MDI does nothing rather than crash) */
@@ -1581,7 +1551,7 @@ static bool mdi_child_of(const mdi_user32 *u, HWND client, HWND h)
 /* client's state; an active or maximized child that is gone (destroyed without DefMDIChildProc) reads as none */
 static bool mdi_get_pod(const mdi_user32 *u, HWND client, mdi_pod *out)
 {
-    if (!ctl_bloom_may_match(__atomic_load_n(&mdi_bloom, __ATOMIC_ACQUIRE), client)) return false;
+    if (!mdi_bloom.may_match((uintptr_t)client)) return false;
     {
         tt::ScopedLock l(mdi_lock);
         auto it = mdi_map.find(client);
@@ -1595,7 +1565,7 @@ static bool mdi_get_pod(const mdi_user32 *u, HWND client, mdi_pod *out)
 }
 static bool mdi_get(const mdi_user32 *u, HWND client, mdi_info *out)
 {
-    if (!ctl_bloom_may_match(__atomic_load_n(&mdi_bloom, __ATOMIC_ACQUIRE), client)) return false;
+    if (!mdi_bloom.may_match((uintptr_t)client)) return false;
     {
         tt::ScopedLock l(mdi_lock);
         auto it = mdi_map.find(client);
@@ -1609,7 +1579,7 @@ static bool mdi_get(const mdi_user32 *u, HWND client, mdi_info *out)
 }
 template <class F> static void mdi_set(HWND client, F f)
 {
-    if (!ctl_bloom_may_match(__atomic_load_n(&mdi_bloom, __ATOMIC_ACQUIRE), client)) return;
+    if (!mdi_bloom.may_match((uintptr_t)client)) return;
     tt::ScopedLock l(mdi_lock);
     auto it = mdi_map.find(client);
     if (it != mdi_map.end()) f(it->second);
@@ -1934,10 +1904,15 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             mdi_info init;
             init.has_scroll = w && (w->style & (WS_HSCROLL_ | WS_VSCROLL_)) != 0;
             tt::ScopedLock l(mdi_lock);
-            if (mdi_map.find(h) == mdi_map.end() && !tt::try_hash_insert_probe(mdi_map))
-                return FALSE;
-            mdi_map[h] = std::move(init);
-            mdi_bloom_add_locked(h);
+            auto it = mdi_map.find(h);
+            if (it == mdi_map.end()) {
+                if (!tt::try_hash_insert_probe(mdi_map))
+                    return FALSE;
+                mdi_map.emplace(h, std::move(init));
+                mdi_bloom.add_locked((uintptr_t)h);
+            } else {
+                it->second = std::move(init);
+            }
         }
         return def();
     }

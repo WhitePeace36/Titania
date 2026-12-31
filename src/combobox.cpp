@@ -25,6 +25,7 @@
 #include "user.h"
 #include "controls_ref.h"
 #include "nls.h"
+#include "util/counting_bloom.h"
 #include "util/guest_copy.h"
 #include "util/sent_text.h"
 #include "util/unwind_undo.h"
@@ -102,35 +103,10 @@ LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l
  * not of another control, and keep it while the window goes */
 pthread_mutex_t combos_lock = PTHREAD_MUTEX_INITIALIZER;
 Combo *combos;
-size_t combos_count = 0;
-alignas(64) uint64_t combos_bloom = 0;
-inline uint64_t combos_bloom_bits(HWND h)
-{
-    uint64_t x = (uint64_t)(uintptr_t)h * 0x9e3779b97f4a7c15ull;
-    x ^= x >> 33;
-    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
-}
-inline bool combos_bloom_may_match(uint64_t bloom, HWND h)
-{
-    if (!bloom) return false;
-    uint64_t bits = combos_bloom_bits(h);
-    return (bloom & bits) == bits;
-}
-inline void combos_bloom_add_locked(HWND h)
-{
-    __atomic_store_n(&combos_bloom, __atomic_load_n(&combos_bloom, __ATOMIC_RELAXED) | combos_bloom_bits(h), __ATOMIC_RELEASE);
-}
-void combos_bloom_sync_locked()
-{
-    if (!combos) { __atomic_store_n(&combos_bloom, 0ull, __ATOMIC_RELEASE); return; }
-    if (combos_count > 32) return;
-    uint64_t b = 0;
-    for (Combo *c = combos; c; c = c->next) b |= combos_bloom_bits(c->hwnd);
-    __atomic_store_n(&combos_bloom, b, __ATOMIC_RELEASE);
-}
+tt::CountingBloom<2048> combos_bloom;
 inline __attribute__((always_inline)) tt::CtlRef<Combo> find_combo(HWND h)
 {
-    if (!combos_bloom_may_match(__atomic_load_n(&combos_bloom, __ATOMIC_ACQUIRE), h)) return {};
+    if (!combos_bloom.may_match((uintptr_t)h)) return {};
     Combo *c = nullptr;
     {
         tt::ScopedLock l(combos_lock);
@@ -142,7 +118,7 @@ inline __attribute__((always_inline)) tt::CtlRef<Combo> find_combo(HWND h)
 }
 inline __attribute__((always_inline)) tt::CtlRef<Combo> find_combo_by_edit(HWND eh)
 {
-    if (!__atomic_load_n(&combos_bloom, __ATOMIC_ACQUIRE)) return {};
+    if (combos_bloom.empty()) return {};
     Combo *c = nullptr;
     {
         tt::ScopedLock l(combos_lock);
@@ -677,7 +653,7 @@ LRESULT create(HWND h, const CREATESTRUCT_ *cs_in)
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
     c->v6 = comctl_v6_active();
     c->min_visible = 30; c->sel_at_drop = -1;
-    { tt::ScopedLock l(combos_lock); c->next = combos; combos = c; combos_count++; combos_bloom_add_locked(h); }
+    { tt::ScopedLock l(combos_lock); c->next = combos; combos = c; combos_bloom.add_locked((uintptr_t)h); }
     /* as on Windows the combo has no frame or scroll bars of its own: those belong to its list */
     DWORD orig_scroll = tw ? (tw->style & 0x00300000u /* WS_HSCROLL | WS_VSCROLL */) : 0;
     if (tw && ((tw->style & 0x00B00000 /* WS_BORDER | WS_HSCROLL | WS_VSCROLL */) || (tw->exstyle & 0x200 /* WS_EX_CLIENTEDGE */))) {
@@ -1063,13 +1039,12 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 void tt_combo_forget(HWND h)
 {
-    if (!combos_bloom_may_match(__atomic_load_n(&combos_bloom, __ATOMIC_ACQUIRE), h)) return;
+    if (!combos_bloom.may_match((uintptr_t)h)) return;
     tt::ScopedLock l(combos_lock);
     for (Combo **pp = &combos; *pp; pp = &(*pp)->next) {
         if ((*pp)->hwnd == h) {
             *pp = (*pp)->next;
-            if (combos_count) combos_count--;
-            combos_bloom_sync_locked();
+            combos_bloom.remove_locked((uintptr_t)h);
             break;
         }
     }
@@ -1077,7 +1052,7 @@ void tt_combo_forget(HWND h)
 
 bool tt_is_combobox(HWND h)
 {
-    if (!h || !combos_bloom_may_match(__atomic_load_n(&combos_bloom, __ATOMIC_ACQUIRE), h)) return false;
+    if (!h || !combos_bloom.may_match((uintptr_t)h)) return false;
     tt::ScopedLock l(combos_lock);
     for (Combo *c = combos; c; c = c->next)
         if (c->hwnd == h) return true;
