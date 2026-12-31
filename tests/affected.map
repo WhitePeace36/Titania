@@ -26693,3 +26693,11 @@ src/winmm_joy.cpp                      ^test_h64_wsi_input_1440\b
 src/wayland_popup.cpp                  ^test_h64_wsi_input_1440\b
 src/wayland_input.cpp                  ^test_h64_wsi_input_1440\b
 tests/test_h64_wsi_input_1440.c        ^test_h64_wsi_input_1440\b
+src/xaudio2_internal.h                 ^test_h64_wsi_audio_1440\b
+src/dsound.cpp                         ^test_h64_wsi_audio_1440\b
+src/winmm_timer.cpp                    ^test_h64_wsi_audio_1440\b
+src/d3d_native.cpp                     ^test_h64_wsi_audio_1440\b
+patches/dxvk/0001-titania-wsi-backend.patch ^test_h64_wsi_audio_1440\b
+tests/d3d_native_mock.c                ^test_h64_wsi_audio_1440\b
+tests/test_h64_wsi_audio_1440.c        ^test_h64_wsi_audio_1440\b
+packaging/build-pkg.sh                 ^test_build_conf_1440\b

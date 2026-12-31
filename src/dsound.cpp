@@ -54,6 +54,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -68,7 +69,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 namespace tt_ds {
 namespace {
-thread_local Device *t_mixer_dev;   /* this thread's device if it is a mixer thread (application effects run on it) */
+tt::FiberVal<Device *> t_mixer_dev;   /* this fiber's device if it is a mixer worker (application effects run on it) */
 inline void release_fx_ref(FxRef &r)
 {
     if (!r) return;
@@ -560,7 +561,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
     addref();   /* the mixer thread's reference, dropped in shutdown() */
     thread = start_thread([](void *p) WINAPI -> DWORD {
         Device *d = (Device *)p;
-        t_mixer_dev = d;
+        t_mixer_dev.set(d);
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
         tt::UnwindUndo fx_undo(d, fx_mixer_unwind, /*at_end=*/true);
@@ -594,7 +595,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
             if (hr == tt::AUDIO_DEVICE_LOST || d->keep.active()) d->renew(hr == tt::AUDIO_DEVICE_LOST, left);
         }
         fx_undo.end();
-        t_mixer_dev = nullptr;
+        t_mixer_dev.set(nullptr);
         HANDLE self_th = nullptr;
         d->lock.lock();
         if (d->self_shutdown) { self_th = d->thread; d->thread = nullptr; }
@@ -642,7 +643,7 @@ void Device::renew(bool lost, UINT32 left)
 void Device::shutdown()
 {
     if (thread) {
-        if (t_mixer_dev == this) {
+        if (t_mixer_dev.get() == this) {
             /* final IDirectSound::Release() on this device's mixer thread: cannot join itself;
              * signal quit and let the mixer thread close its handle and drop its ref on exit */
             lock.lock();
@@ -1699,7 +1700,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (!__atomic_load_n(&dev->fx_inflight, __ATOMIC_ACQUIRE)) break;
         dev->lock.unlock();
         fx_lock.unlock();
-        if (t_mixer_dev == dev || tt_process_only_exiter())   /* from an effect's own code on the mixer thread, or process exiting */
+        if (t_mixer_dev.get() == dev || tt_process_only_exiter())   /* from an effect's own code on the mixer fiber, or process exiting */
             return finish_build(DSERR_INVALIDCALL);
         uint32_t v = 1;   /* (a thread that is ended or stopped in this wait leaves only the mark, which the next wake takes away) */
         if (__atomic_compare_exchange_n(&dev->fx_inflight, &v, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || v == 2u) {

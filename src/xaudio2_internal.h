@@ -4,6 +4,7 @@
 #include "com_server.h"
 #include "wasapi_com.h"
 #include "mmcss.h"
+#include "util/fiber_tls.h"
 #include "util/io_threads.h"
 #include "util/known_wait.h"
 #include "util/plain_lock.h"
@@ -11,7 +12,6 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
-#include "util/win_id.h"
 #include <algorithm>
 #include <deque>
 #include <emmintrin.h>
@@ -194,12 +194,6 @@ inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_PCM_ = tt_wasapi::KSDATAFORMAT
 inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-inline DWORD current_win_tid()
-{
-    if (!tt_thread_has_teb()) return 0;
-    tt_thread *t = tt_current();
-    return t ? tt_win_id((uint32_t)t->tid) : 0;
-}
 inline BOOL k32_set_event(HANDLE h)
 {
     static void *slot;
@@ -986,7 +980,7 @@ public:
     UINT32 pass_min = 0, pass_max = 0;
     void count_pass() { UINT64 t = __builtin_ia32_rdtsc(); if (t > pass_tsc) pass_cycles += t - pass_tsc; pass_tsc = t; }
     HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
-    DWORD thread_id = 0;
+    alignas(8) uint64_t engine_fid = 0;   /* per-fiber identity of the engine worker (swapped on SwitchToFiber) */
     std::optional<tt_com_mta_hold> mta;   /* XAudio2 holds the process COM MTA alive while an engine exists (Windows 11) */
     /* Application code (voice and engine callbacks, XAPO Process) and voice DSP math (decode, resample,
      * filter, mix, WASAPI render calls) run on the engine thread WITHOUT the lock, so API calls from
@@ -1014,8 +1008,9 @@ public:
         DWORD err = 0;
         thread = tt_thread_create_native((void *)+[](void *p) WINAPI -> DWORD {
             Engine *e = (Engine *)p;
-            __atomic_store_n(&e->thread_id, current_win_tid(), __ATOMIC_RELEASE);
+            __atomic_store_n(&e->engine_fid, tt_fiber_id(), __ATOMIC_RELEASE);
             e->run();
+            __atomic_store_n(&e->engine_fid, (uint64_t)0, __ATOMIC_RELEASE);
             bool own;
             { EngineHold l(e->lock); own = e->self_delete; }
             if (own) Engine::destroy(e);   /* else the owner waits for this thread, then frees the engine */
@@ -1023,8 +1018,6 @@ public:
         }, this, &err);
         if (!thread) return false;
         mta.emplace();
-        if (auto gtid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId"))
-            __atomic_store_n(&thread_id, gtid(thread), __ATOMIC_RELEASE);
         return true;
     }
     IAudioClient_ *pin_master_client(bool *want_run)
@@ -1313,8 +1306,8 @@ public:
     }
     bool on_engine_thread()
     {
-        DWORD eid = __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE);
-        return eid != 0 && current_win_tid() == eid;
+        uint64_t eid = __atomic_load_n(&engine_fid, __ATOMIC_ACQUIRE);
+        return eid != 0 && tt_fiber_id() == eid;
     }
     static void clear_all_busy_unwind(void *p)
     {

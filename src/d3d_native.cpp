@@ -311,23 +311,50 @@ static bool host_get_monitor_info(void *hmon, uint16_t name32[32], int32_t rect[
 }
 
 typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
-static swp_t cached_set_window_pos(void)
+typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+typedef BOOL (WINAPI *awre_t)(RECT *, DWORD, BOOL, DWORD);
+typedef LONG (WINAPI *gwl_t)(HWND, int);
+typedef LONG (WINAPI *swl_t)(HWND, int, LONG);
+typedef HMENU (WINAPI *gmenu_t)(HWND);
+
+template <class Fn>
+static Fn cached_user32_fn(Fn *slot, const char *name)
 {
-    static swp_t pSetWindowPos;
-    swp_t fn = __atomic_load_n(&pSetWindowPos, __ATOMIC_ACQUIRE);
+    Fn fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (!fn) {
-        fn = (swp_t)tt_builtin_lookup("user32", "SetWindowPos");
-        if (fn) __atomic_store_n(&pSetWindowPos, fn, __ATOMIC_RELEASE);
+        fn = (Fn)tt_builtin_lookup("user32", name);
+        if (fn) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
     }
     return fn;
 }
+static swp_t cached_set_window_pos(void) { static swp_t s; return cached_user32_fn(&s, "SetWindowPos"); }
+static gwr_t cached_get_window_rect(void) { static gwr_t s; return cached_user32_fn(&s, "GetWindowRect"); }
+static awre_t cached_adjust_window_rect_ex(void) { static awre_t s; return cached_user32_fn(&s, "AdjustWindowRectEx"); }
+static gwl_t cached_get_window_long_w(void) { static gwl_t s; return cached_user32_fn(&s, "GetWindowLongW"); }
+static swl_t cached_set_window_long_w(void) { static swl_t s; return cached_user32_fn(&s, "SetWindowLongW"); }
+static gmenu_t cached_get_menu(void) { static gmenu_t s; return cached_user32_fn(&s, "GetMenu"); }
 
 static void host_resize_window(void *hwnd, uint32_t w, uint32_t h)
 {
     if (!hwnd) return;
     tt_ensure_thread();
+    HWND hw = (HWND)hwnd;
+    RECT r = { 0, 0, (LONG)w, (LONG)h };
+    if (gwl_t pGwl = cached_get_window_long_w()) {
+        DWORD style = (DWORD)pGwl(hw, -16 /* GWL_STYLE */);
+        DWORD exstyle = (DWORD)pGwl(hw, -20 /* GWL_EXSTYLE */);
+        BOOL has_menu = FALSE;
+        /* WS_CHILD | WS_POPUP is top-level (can have a menu bar), matching tt_is_child_style. */
+        if ((style & (0x40000000u | 0x80000000u)) != 0x40000000u) {
+            if (gmenu_t pGm = cached_get_menu(); pGm && pGm(hw) != nullptr)
+                has_menu = TRUE;
+        }
+        if (awre_t pAdj = cached_adjust_window_rect_ex())
+            pAdj(&r, style, has_menu, exstyle);
+    }
     if (swp_t fn = cached_set_window_pos())
-        fn((HWND)hwnd, nullptr, 0, 0, (int)w, (int)h, 0x0002u /* SWP_NOMOVE */ | 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
+        fn(hw, nullptr, 0, 0, (int)(r.right - r.left), (int)(r.bottom - r.top),
+           0x0002u /* SWP_NOMOVE */ | 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
 }
 
 static bool host_set_fullscreen(void *hwnd, void *hmon, bool enter,
@@ -335,7 +362,7 @@ static bool host_set_fullscreen(void *hwnd, void *hmon, bool enter,
 {
     (void)hz_num; (void)hz_den;
     tt_ensure_thread();
-    int mi = hmon ? hmon_to_index(hmon) : -1;
+    int mi = hmon ? hmon_to_index(hmon) : (hwnd ? hmon_to_index(host_get_window_monitor(hwnd)) : -1);
     return tt_user_set_fullscreen((HWND)hwnd, mi, enter, (int)w, (int)h);
 }
 
@@ -350,13 +377,7 @@ static bool host_get_window_style(void *hwnd, int32_t *style, int32_t *exstyle)
 {
     if (!hwnd) return false;
     tt_ensure_thread();
-    typedef LONG (WINAPI *gwl_t)(HWND, int);
-    static gwl_t pGetWindowLongW;
-    gwl_t fn = __atomic_load_n(&pGetWindowLongW, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        fn = (gwl_t)tt_builtin_lookup("user32", "GetWindowLongW");
-        if (fn) __atomic_store_n(&pGetWindowLongW, fn, __ATOMIC_RELEASE);
-    }
+    gwl_t fn = cached_get_window_long_w();
     if (!fn || !host_is_window(hwnd)) return false;
     if (style) *style = (int32_t)fn((HWND)hwnd, -16 /* GWL_STYLE */);
     if (exstyle) *exstyle = (int32_t)fn((HWND)hwnd, -20 /* GWL_EXSTYLE */);
@@ -367,13 +388,7 @@ static void host_set_window_style(void *hwnd, int32_t style, int32_t exstyle)
 {
     if (!hwnd) return;
     tt_ensure_thread();
-    typedef LONG (WINAPI *swl_t)(HWND, int, LONG);
-    static swl_t pSetWindowLongW;
-    swl_t fn = __atomic_load_n(&pSetWindowLongW, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        fn = (swl_t)tt_builtin_lookup("user32", "SetWindowLongW");
-        if (fn) __atomic_store_n(&pSetWindowLongW, fn, __ATOMIC_RELEASE);
-    }
+    swl_t fn = cached_set_window_long_w();
     if (!fn) return;
     fn((HWND)hwnd, -16 /* GWL_STYLE */, (LONG)style);
     fn((HWND)hwnd, -20 /* GWL_EXSTYLE */, (LONG)exstyle);
@@ -383,13 +398,7 @@ static bool host_get_window_rect(void *hwnd, int32_t rect[4])
 {
     if (!hwnd || !rect) return false;
     tt_ensure_thread();
-    typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
-    static gwr_t pGetWindowRect;
-    gwr_t fn = __atomic_load_n(&pGetWindowRect, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        fn = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
-        if (fn) __atomic_store_n(&pGetWindowRect, fn, __ATOMIC_RELEASE);
-    }
+    gwr_t fn = cached_get_window_rect();
     RECT r = {};
     if (!fn || !fn((HWND)hwnd, &r)) return false;
     rect[0] = (int32_t)r.left;

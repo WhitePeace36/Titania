@@ -455,4 +455,59 @@ cl_rpath_line=$(grep -F 'rpath.ld' "$top/packaging/corelibs.sh" | grep -F 'ORIGI
 got=$(env -u ORIGIN w="$T" sh -eu -c "$cl_rpath_line && cat \"\$w/rpath.ld\"")
 assert_eq "$got" '-rpath=$ORIGIN --enable-new-dtags' "corelibs.sh rpath.ld"
 
+# ---- 9. packaging/build-pkg.sh deps_ready() patch-stamp & ABI-stamp verification ----
+btop=$T/bpkg_top
+bdeps=$T/bpkg_deps
+mkdir -p "$btop/packaging" "$btop/patches" "$btop/include" "$bdeps"
+cp "$top/build.conf" "$btop/build.conf"
+cp "$top/packaging/build-conf.sh" "$top/packaging/apply-patches.sh" "$top/packaging/build-pkg.sh" "$btop/packaging/"
+cp -r "$top/patches/dxvk" "$top/patches/vkd3d-proton" "$btop/patches/"
+cp "$top/include/titania_d3d_host.h" "$btop/include/titania_d3d_host.h"
+
+for _d in ffmpeg dxvk vkd3d-proton vkd3d dxvk-nvapi d7vk lsteamclient lib include openssl xkbcommon fonts; do
+    mkdir -p "$bdeps/$_d"
+done
+mkdir -p "$bdeps/dxvk/native/x86_64" "$bdeps/dxvk/native/i386" \
+         "$bdeps/vkd3d-proton/native/x86_64" "$bdeps/vkd3d-proton/native/i386"
+: >"$bdeps/VERSIONS"
+printf '%s\n' "$bc_sig" >"$bdeps/.build-conf"
+for _f in dxvk/native/x86_64/libtitania_dxvk.so dxvk/native/i386/libtitania_dxvk.so \
+          vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so vkd3d-proton/native/i386/libtitania_vkd3d_proton.so; do
+    : >"$bdeps/$_f"
+done
+b_abi=$(sha256sum <"$btop/include/titania_d3d_host.h" | cut -d' ' -f1)
+b_dxvk_ph=$(sh "$btop/packaging/apply-patches.sh" --hash "$btop/patches/dxvk")
+b_vkd3d_ph=$(sh "$btop/packaging/apply-patches.sh" --hash "$btop/patches/vkd3d-proton")
+printf '%s\n' "$dxvk_commit patches=$b_dxvk_ph abi=$b_abi $bc_sig" >"$bdeps/dxvk/.stamp"
+printf '%s\n' "$vkd3d_commit patches=$b_vkd3d_ph abi=$b_abi $bc_sig" >"$bdeps/vkd3d-proton/.stamp"
+
+check_deps_ready() {
+    env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 \
+        sh -eu -c '
+            top=$1; deps=$2
+            . "$top/packaging/build-conf.sh"
+            eval "$(sed -n "/^deps_ready()/,/^}/p" "$top/packaging/build-pkg.sh")"
+            deps_ready "$deps"
+        ' _ "$btop" "$bdeps"
+}
+
+check_deps_ready || fail "deps_ready should pass when dxvk + vkd3d-proton patch & ABI stamps match"
+
+# Stale dxvk patch hash must fail deps_ready
+printf '%s\n' "$dxvk_commit patches=0000000000000000000000000000000000000000000000000000000000000000 abi=$b_abi $bc_sig" >"$bdeps/dxvk/.stamp"
+if check_deps_ready; then fail "deps_ready must reject stale dxvk patch hash"; fi
+printf '%s\n' "$dxvk_commit patches=$b_dxvk_ph abi=$b_abi $bc_sig" >"$bdeps/dxvk/.stamp"
+
+# Missing vkd3d-proton .stamp must fail deps_ready
+rm -f "$bdeps/vkd3d-proton/.stamp"
+if check_deps_ready; then fail "deps_ready must reject missing vkd3d-proton .stamp"; fi
+printf '%s\n' "$vkd3d_commit patches=$b_vkd3d_ph abi=$b_abi $bc_sig" >"$bdeps/vkd3d-proton/.stamp"
+
+# Stale ABI hash must fail deps_ready
+printf '%s\n' "$vkd3d_commit patches=$b_vkd3d_ph abi=deadbeef $bc_sig" >"$bdeps/vkd3d-proton/.stamp"
+if check_deps_ready; then fail "deps_ready must reject stale vkd3d-proton ABI hash"; fi
+printf '%s\n' "$vkd3d_commit patches=$b_vkd3d_ph abi=$b_abi $bc_sig" >"$bdeps/vkd3d-proton/.stamp"
+
+check_deps_ready || fail "deps_ready should pass again after restoring matching stamps"
+
 echo "TEST_BUILD_CONF_1440 OK"

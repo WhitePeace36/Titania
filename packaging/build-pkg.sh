@@ -94,6 +94,16 @@ deps_ready() {
               vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so vkd3d-proton/native/i386/libtitania_vkd3d_proton.so; do
         [ -f "$1/$_f" ] || return 1
     done
+    _abi=none
+    [ -f "$top/include/titania_d3d_host.h" ] && _abi=$(sha256sum <"$top/include/titania_d3d_host.h" | cut -d' ' -f1)
+    for _c in dxvk vkd3d-proton; do
+        _ph=$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/$_c")
+        _st=$(cat "$1/$_c/.stamp" 2>/dev/null || true)
+        case " $_st " in
+            *" patches=$_ph abi=$_abi "*) ;;
+            *) return 1 ;;
+        esac
+    done
 }
 
 local_version() {

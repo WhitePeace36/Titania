@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "mmcss.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
@@ -54,11 +55,11 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t wake;
 pthread_once_t wake_once = PTHREAD_ONCE_INIT;
 UINT sync_id = 0;   /* the TIME_KILL_SYNCHRONOUS timer whose callback runs */
+uint64_t sync_fid = 0;   /* per-fiber ID of the in-flight TIME_KILL_SYNCHRONOUS callback */
 pthread_cond_t sync_done = PTHREAD_COND_INITIALIZER;
 MmTimer timers[MAX_TIMERS];
 UINT created = 0;
 HANDLE thread = nullptr;
-DWORD thread_id = 0;
 
 struct FiringState {
     MmTimer *slot = nullptr;
@@ -138,6 +139,7 @@ static void timer_fire_unwind(void *p)
         tt::PlainLock l(lock);
         if (g_firing.sync && sync_id == g_firing.id) {
             sync_id = 0;
+            sync_fid = 0;
             pthread_cond_broadcast(&sync_done);
         }
         if (!(g_firing.flags & TIME_PERIODIC)) {
@@ -187,6 +189,7 @@ bool call_page_gone(const EXCEPTION_RECORD *r, void *t)
 DWORD WINAPI timer_thread(void *)
 {
     auto set_event = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"), pulse_event = k32<BOOL (WINAPI *)(HANDLE)>("PulseEvent");
+    const uint64_t self_fid = tt_fiber_id();
     tt_mmcss_scope mmcss("Audio");   /* bug: SetThreadPriority(TIME_CRITICAL) alone is a no-op without CAP_SYS_NICE */
     pthread_once(&wake_once, init_wake);
     struct CbCache { UINT id = 0; void *func = nullptr; uint64_t gen = 0; bool ok = false; };
@@ -228,7 +231,7 @@ DWORD WINAPI timer_thread(void *)
              * the thread in one, the kill of every synchronous timer hung) */
             fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
             sync = (t.flags & TIME_KILL_SYNCHRONOUS) != 0;   /* (an event's signal, too: bug, it came after the kill, also to the next event with that handle value) */
-            if (sync) sync_id = t.id;
+            if (sync) { sync_id = t.id; sync_fid = self_fid; }
             g_firing = { slot, t.id, t.flags, t.period, fn, sync };
             fire_undo.held((void *)1);
         }
@@ -255,7 +258,7 @@ DWORD WINAPI timer_thread(void *)
             tt::ScopedLock l(lock);
             fire_undo.held(nullptr);
             g_firing = {};
-            if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }
+            if (sync) { sync_id = 0; sync_fid = 0; pthread_cond_broadcast(&sync_done); }
             if (bad_cb && slot->id == t.id) {
                 drop_period = slot->period;
                 slot->id = 0; slot->period = 0; slot->firing = false;
@@ -318,7 +321,7 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
             t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
             if (!thread) {
                 DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
-                thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, &thread_id, &err);
+                thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, nullptr, &err);
                 if (!thread) { t.id = 0; t.period = 0; id = 0; }
             }
         }
@@ -351,9 +354,10 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     if (down) return TIMERR_NOERROR;
     period_ref(period, false);
     if (flags & TIME_KILL_SYNCHRONOUS) {
+        uint64_t self_fid = tt_fiber_id();
         tt::ScopedLock l(lock);
-        if ((DWORD)tt_ensure_thread()->tid != thread_id)
-            while (sync_id == id && !tt_process_only_exiter()) tt_cond_wait_look(&sync_done, &lock);
+        while (sync_id == id && sync_fid != self_fid && !tt_process_only_exiter())
+            tt_cond_wait_look(&sync_done, &lock);
     }
     return TIMERR_NOERROR;
 }

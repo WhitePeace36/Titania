@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Timon <timon2201@gmail.com>
 Date: Thu, 31 Dec 2026 01:51:57 +0100
-Subject: [PATCH 1/3] wsi: add Titania native-host WSI backend
+Subject: [PATCH] wsi: add Titania native-host WSI backend
 
 
 diff --git a/src/wsi/meson.build b/src/wsi/meson.build
@@ -359,10 +359,10 @@ index 00000000..6389709c
 +#endif
 diff --git a/src/wsi/titania/wsi_window_titania.cpp b/src/wsi/titania/wsi_window_titania.cpp
 new file mode 100644
-index 00000000..a489a6a8
+index 00000000..49a9dbbc
 --- /dev/null
 +++ b/src/wsi/titania/wsi_window_titania.cpp
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,280 @@
 +#if defined(DXVK_WSI_TITANIA)
 +
 +#include "wsi_platform_titania.h"
@@ -427,6 +427,8 @@ index 00000000..a489a6a8
 +    }
 +
 +    getWindowSize(hWindow, &pState->titania.savedWidth, &pState->titania.savedHeight);
++    if (!saveStyle && pState->titania.fullscreen)
++      pState->titania.sizeDirty = true;
 +  }
 +
 +  void TitaniaWsiDriver::restoreWindowState(
@@ -435,6 +437,11 @@ index 00000000..a489a6a8
 +          bool             restoreCoordinates) {
 +    if (!pState || !hWindow)
 +      return;
++
++    bool hostSaved = pState->titania.hostStateSaved;
++    bool sizeDirty = pState->titania.sizeDirty;
++    pState->titania.hostStateSaved = false;
++    pState->titania.sizeDirty      = false;
 +
 +    const auto* api = titania::getHostApi();
 +    if (TT_API_HAS(api, set_window_rect) && pState->titania.hasSavedRect) {
@@ -452,7 +459,7 @@ index 00000000..a489a6a8
 +    if (!restoreCoordinates)
 +      return;
 +
-+    if (pState->titania.savedWidth && pState->titania.savedHeight)
++    if ((!hostSaved || sizeDirty) && pState->titania.savedWidth && pState->titania.savedHeight)
 +      resizeWindow(hWindow, pState, pState->titania.savedWidth, pState->titania.savedHeight);
 +  }
 +
@@ -461,18 +468,21 @@ index 00000000..a489a6a8
 +          HWND             hWindow,
 +          DxvkWindowState* pState,
 +    const WsiMode&         mode) {
-+    if (pState)
-+      pState->titania.fullscreenMode = mode;
-+
 +    const auto* api = titania::getHostApi();
 +    if (!api || !api->set_fullscreen || !hWindow)
 +      return false;
 +
 +    if (pState && pState->titania.fullscreen) {
-+      return api->set_fullscreen(
-+        hWindow, hMonitor, true,
-+        mode.width, mode.height,
-+        mode.refreshRate.numerator, mode.refreshRate.denominator);
++      if (!api->set_fullscreen(
++            hWindow, hMonitor, true,
++            mode.width, mode.height,
++            mode.refreshRate.numerator, mode.refreshRate.denominator))
++        return false;
++    }
++
++    if (pState) {
++      pState->titania.fullscreenMode = mode;
++      pState->titania.monitor        = hMonitor;
 +    }
 +
 +    return true;
@@ -509,10 +519,14 @@ index 00000000..a489a6a8
 +      }
 +    }
 +
-+    WsiMode mode = pState ? pState->titania.fullscreenMode : WsiMode{ };
-+    if (modeSwitch && (!mode.width || !mode.height)) {
-+      if (mon)
-+        getCurrentDisplayMode(mon, &mode);
++    WsiMode mode = { };
++    if (modeSwitch) {
++      if (pState)
++        mode = pState->titania.fullscreenMode;
++      if (!mode.width || !mode.height) {
++        if (mon)
++          getCurrentDisplayMode(mon, &mode);
++      }
 +    }
 +
 +    bool ok = api->set_fullscreen(
@@ -520,8 +534,12 @@ index 00000000..a489a6a8
 +      modeSwitch ? mode.width : 0u, modeSwitch ? mode.height : 0u,
 +      modeSwitch ? mode.refreshRate.numerator : 0u, modeSwitch ? mode.refreshRate.denominator : 0u);
 +
-+    if (ok && pState)
-+      pState->titania.fullscreen = true;
++    if (ok && pState) {
++      pState->titania.fullscreen     = true;
++      pState->titania.monitor        = mon;
++      pState->titania.hostStateSaved = true;
++      pState->titania.sizeDirty      = false;
++    }
 +
 +    return ok;
 +  }
@@ -543,9 +561,11 @@ index 00000000..a489a6a8
 +      }
 +    }
 +
-+    bool ok = api->set_fullscreen(hWindow, nullptr, false, 0, 0, 0, 0);
++    HMONITOR mon = pState ? pState->titania.monitor : nullptr;
++    bool ok = api->set_fullscreen(hWindow, mon, false, 0, 0, 0, 0);
 +    if (pState) {
 +      pState->titania.fullscreen    = false;
++      pState->titania.monitor       = nullptr;
 +      pState->titania.hasSavedStyle = false;
 +    }
 +    return ok;
@@ -553,9 +573,10 @@ index 00000000..a489a6a8
 +
 +  bool TitaniaWsiDriver::restoreDisplayMode() {
 +    const auto* api = titania::getHostApi();
-+    if (api && api->set_fullscreen)
-+      return api->set_fullscreen(nullptr, nullptr, false, 0, 0, 0, 0);
-+    return true;
++    if (!api || !api->set_fullscreen)
++      return true;
++
++    return api->set_fullscreen(nullptr, nullptr, false, 0, 0, 0, 0);
 +  }
 +
 +  HMONITOR TitaniaWsiDriver::getWindowMonitor(HWND hWindow) {
@@ -591,13 +612,18 @@ index 00000000..a489a6a8
 +    if (!api || !hWindow)
 +      return;
 +
++    HMONITOR mon = hMonitor ? hMonitor : getWindowMonitor(hWindow);
 +    RECT bounds = { };
-+    if (hMonitor && getDesktopCoordinates(hMonitor, &bounds) && TT_API_HAS(api, set_window_rect)) {
++    if (mon && getDesktopCoordinates(mon, &bounds) && TT_API_HAS(api, set_window_rect)) {
 +      api->set_window_rect(
 +        hWindow, bounds.left, bounds.top,
 +        bounds.right - bounds.left, bounds.bottom - bounds.top,
 +        forceTopmost, true);
++      return;
 +    }
++
++    if (api->set_fullscreen)
++      api->set_fullscreen(hWindow, mon, true, 0, 0, 0, 0);
 +  }
 +
 +#undef TT_API_HAS
@@ -655,10 +681,10 @@ index 2dfd9280..68ee4ff0 100644
    void init();
    void quit();
 diff --git a/src/wsi/wsi_window.h b/src/wsi/wsi_window.h
-index 7446039b..bcdf0896 100644
+index 7446039b..307527b0 100644
 --- a/src/wsi/wsi_window.h
 +++ b/src/wsi/wsi_window.h
-@@ -35,6 +35,19 @@ namespace dxvk::wsi {
+@@ -35,6 +35,22 @@ namespace dxvk::wsi {
  #endif
  #if defined(DXVK_WSI_WAYLAND)
      // Nothing to store
@@ -669,11 +695,14 @@ index 7446039b..bcdf0896 100644
 +      int32_t  savedStyle     = 0;
 +      int32_t  savedExstyle   = 0;
 +      RECT     savedRect      = { 0, 0, 0, 0 };
++      HMONITOR monitor        = nullptr;
 +      uint32_t savedWidth     = 0;
 +      uint32_t savedHeight    = 0;
 +      bool     hasSavedStyle  = false;
 +      bool     hasSavedRect   = false;
 +      bool     fullscreen     = false;
++      bool     hostStateSaved = false;
++      bool     sizeDirty      = false;
 +    } titania;
  #endif
    };

@@ -72,7 +72,12 @@ typedef struct tt_window {
     uint32_t fs_req;           /* that request's number (tt_wl_set_fullscreen) */
     bool fs_emu_mode;          /* tt_user_set_fullscreen applied display mode emulation on fs_emu_mon */
     int fs_emu_mon;            /* monitor index emulated by tt_user_set_fullscreen */
-    DWORD fs_stripped_style;   /* WS_CAPTION|WS_THICKFRAME stripped by tt_user_set_fullscreen when caller left them set */
+    bool fs_saved;             /* tt_user_set_fullscreen saved pre-fullscreen rect/styles for restore */
+    RECT fs_saved_rect;        /* pre-fullscreen outer window rect */
+    DWORD fs_saved_style;      /* pre-fullscreen GWL_STYLE */
+    DWORD fs_saved_exstyle;    /* pre-fullscreen GWL_EXSTYLE */
+    DWORD fs_applied_style;    /* post-strip GWL_STYLE read back after fix_exstyle */
+    DWORD fs_applied_exstyle;  /* post-strip GWL_EXSTYLE read back after fix_exstyle */
     struct tt_wl_window *wl;   /* Wayland backend state (NULL for child/message-only windows) */
     struct tt_prop *props;     /* SetProp/GetProp list (see user32.cpp) */
     int64_t zorder;            /* sibling order, smaller = higher (GetWindow, tab order); see user32.cpp */

@@ -618,6 +618,34 @@ static MOCK_WINAPI int32_t mock_sj_p1_fs_enter_fn(void *hwnd, uint32_t mon_idx, 
     return g_api.set_fullscreen(hwnd, hmon, true, emu_w, emu_h, 144000, 1000) ? 1 : 0;
 }
 
+static MOCK_WINAPI int32_t mock_h64_wsi_resize_fn(void *hwnd, uint32_t w, uint32_t h)
+{
+    if (!g_inited || !g_api.resize_window) return -1;
+    g_api.resize_window(hwnd, w, h);
+    return 0;
+}
+
+static MOCK_WINAPI int32_t mock_h64_wsi_fullscreen_fn(void *hwnd, int enter, uint32_t w, uint32_t h)
+{
+    if (!g_inited || !g_api.set_fullscreen) return -1;
+    void *hmon = (hwnd && g_api.get_window_monitor) ? g_api.get_window_monitor(hwnd) : NULL;
+    return g_api.set_fullscreen(hwnd, hmon, enter != 0, w, h, w ? 60000u : 0u, w ? 1000u : 0u) ? 0 : -2;
+}
+
+static MOCK_WINAPI int32_t mock_h64_wsi_mon_size_fn(void *hwnd, uint32_t *out_w, uint32_t *out_h)
+{
+    if (!g_inited || !g_api.get_monitor_info) return -1;
+    void *hmon = (hwnd && g_api.get_window_monitor) ? g_api.get_window_monitor(hwnd)
+                                                    : (g_api.enum_monitors ? g_api.enum_monitors(0) : NULL);
+    if (!hmon) return -2;
+    uint32_t w = 0, h = 0;
+    if (!g_api.get_monitor_info(hmon, NULL, NULL, &w, &h, NULL, NULL, NULL, NULL))
+        return -3;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return 0;
+}
+
 __attribute__((visibility("default")))
 void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
 {
@@ -627,6 +655,9 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
         if (strcmp(sym_name, "D3D12GetDebugInterface") == 0) return (void *)D3D12GetDebugInterface;
         if (strcmp(sym_name, "D3D12MockResolveOnly1440") == 0) return (void *)mock_resolve_only_fn;
         if (strcmp(sym_name, "D3D12MockH59Check1440") == 0) return (void *)mock_h59_check_fn;
+        if (strcmp(sym_name, "D3D12MockH64WsiResize1440") == 0) return (void *)mock_h64_wsi_resize_fn;
+        if (strcmp(sym_name, "D3D12MockH64WsiFullscreen1440") == 0) return (void *)mock_h64_wsi_fullscreen_fn;
+        if (strcmp(sym_name, "D3D12MockH64WsiMonSize1440") == 0) return (void *)mock_h64_wsi_mon_size_fn;
     }
     if (strcmp(dll_name, "dxgi") == 0) {
         if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;

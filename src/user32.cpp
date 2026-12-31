@@ -1919,7 +1919,7 @@ bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h)
         return fn;
     };
     if (!hwnd) {
-        if (!enter) { restore_fs_mode(-1); return true; }
+        if (!enter) { restore_fs_mode(mon); return true; }
         return false;
     }
     tt_window *win = tt_window_get(hwnd);
@@ -1928,6 +1928,9 @@ bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h)
     if (nmon < 1) nmon = 1;
     if (enter) {
         if (mon < 0 || mon >= nmon) mon = 0;
+        RECT orig_rect = tt_rect_load(&win->rect);
+        DWORD orig_style = win->style;
+        DWORD orig_exstyle = win->exstyle;
         if (win->fs_emu_mode && win->fs_emu_mon != mon) {
             int prev_mon = win->fs_emu_mon;
             win->fs_emu_mode = false;
@@ -1945,18 +1948,39 @@ bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h)
             win->fs_emu_mode = emu;
             win->fs_emu_mon = mon;
         }
-        /* Strip WS_CAPTION | WS_THICKFRAME if caller didn't already so rect_covers_monitor() holds. */
+        /* Strip WS_OVERLAPPEDWINDOW / WS_EX_OVERLAPPEDWINDOW if caller didn't already so rect_covers_monitor() holds. */
+        constexpr DWORD kWsOverlapped = 0x00CF0000u;
+        constexpr DWORD kWsExOverlapped = 0x00000300u;
         DWORD cur_style = win->style;
-        DWORD strip = 0;
-        if ((cur_style & WS_CAPTION) == WS_CAPTION) strip |= WS_CAPTION;
-        if (cur_style & WS_THICKFRAME) strip |= WS_THICKFRAME;
-        if (strip) {
-            if (swl_t fn = set_win_long()) {
-                win->fs_stripped_style |= strip;
-                fn(hwnd, GWL_STYLE, (LONG)(cur_style & ~strip));
+        DWORD cur_exstyle = win->exstyle;
+        DWORD new_style = cur_style & ~kWsOverlapped;
+        DWORD new_exstyle = cur_exstyle & ~kWsExOverlapped;
+        bool stripped_style = false, stripped_exstyle = false;
+        if (swl_t fn = set_win_long()) {
+            if (new_style != cur_style) {
+                fn(hwnd, GWL_STYLE, (LONG)new_style);
                 win = tt_window_get(hwnd);
                 if (!win || win->destroyed) return false;
+                stripped_style = true;
             }
+            if (new_exstyle != cur_exstyle) {
+                fn(hwnd, GWL_EXSTYLE, (LONG)new_exstyle);
+                win = tt_window_get(hwnd);
+                if (!win || win->destroyed) return false;
+                stripped_exstyle = true;
+            }
+        }
+        /* Read back after fix_exstyle() so leave compares against actual post-enter styles. */
+        if (!win->fs_saved) {
+            win->fs_saved = true;
+            win->fs_saved_rect = orig_rect;
+            win->fs_saved_style = orig_style;
+            win->fs_saved_exstyle = orig_exstyle;
+            win->fs_applied_style = win->style;
+            win->fs_applied_exstyle = win->exstyle;
+        } else {
+            if (stripped_style) win->fs_applied_style = win->style;
+            if (stripped_exstyle) win->fs_applied_exstyle = win->exstyle;
         }
         RECT mr = monitor_rect(mon);
         int tw = (int)(mr.right - mr.left);
@@ -1993,13 +2017,36 @@ bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h)
         win = tt_window_get(hwnd);
         if (!win || win->destroyed) return true;
     }
-    if (DWORD restore = win->fs_stripped_style) {
-        win->fs_stripped_style = 0;
+    bool has_saved = win->fs_saved;
+    RECT saved_rect = win->fs_saved_rect;
+    DWORD saved_style = win->fs_saved_style;
+    DWORD saved_exstyle = win->fs_saved_exstyle;
+    DWORD applied_style = win->fs_applied_style;
+    DWORD applied_exstyle = win->fs_applied_exstyle;
+    win->fs_saved = false;
+    if (has_saved) {
         if (swl_t fn = set_win_long()) {
-            fn(hwnd, GWL_STYLE, (LONG)((DWORD)win->style | restore));
-            win = tt_window_get(hwnd);
-            if (!win || win->destroyed) return true;
+            DWORD cur_raw_style = win->style;
+            DWORD cur_raw_exstyle = win->exstyle;
+            if ((cur_raw_style & ~WS_VISIBLE) == (applied_style & ~WS_VISIBLE) &&
+                (cur_raw_exstyle & ~WS_EX_TOPMOST) == (applied_exstyle & ~WS_EX_TOPMOST)) {
+                DWORD restore_style = (saved_style & ~WS_VISIBLE) | (cur_raw_style & WS_VISIBLE);
+                fn(hwnd, GWL_STYLE, (LONG)restore_style);
+                win = tt_window_get(hwnd);
+                if (!win || win->destroyed) return true;
+                fn(hwnd, GWL_EXSTYLE, (LONG)saved_exstyle);
+                win = tt_window_get(hwnd);
+                if (!win || win->destroyed) return true;
+            }
         }
+        HWND z = (saved_exstyle & WS_EX_TOPMOST) ? (HWND)(LONG_PTR)-1 : (HWND)(LONG_PTR)-2;
+        set_window_pos_internal(hwnd, z,
+                                (int)saved_rect.left, (int)saved_rect.top,
+                                (int)(saved_rect.right - saved_rect.left),
+                                (int)(saved_rect.bottom - saved_rect.top),
+                                SWP_FRAMECHANGED | SWP_NOACTIVATE, false);
+        win = tt_window_get(hwnd);
+        if (!win || win->destroyed) return true;
     }
     if (win->fullscreen) {
         RECT cur_r = tt_rect_load(&win->rect);
