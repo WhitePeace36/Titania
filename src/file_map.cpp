@@ -62,20 +62,37 @@ struct pe_layout {
     bool pe64, has_cor;
 };
 /* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
-bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
+bool pe_layout_of(int fd, pe_layout *l, tt::TryBuf &hdr)
 {
-    hdr.assign(4096, 0);
-    ssize_t n = tt_pread_some(fd, hdr.data(), hdr.size(), 0);
+    if (!hdr.resize(4096)) return false;
+    ssize_t n = tt_pread_some(fd, hdr.bytes(), hdr.size(), 0);
     if (n < 0x40) return false;
     tt_pe_view pe{};
-    if (!tt_pe_parse(hdr.data(), (size_t)n, &pe, false)) return false;
-    /* a section table that ends beyond the first 4 KiB (review 75 F4): the headers are read up to its end */
-    size_t need = pe.sections_off + (size_t)pe.num_sections * 40u;
-    if (!pe.sections_in_buf) {
-        if ((uint64_t)n != hdr.size() || need > (16u << 20)) return false;
-        hdr.assign(need, 0);
-        n = tt_pread_some(fd, hdr.data(), need, 0);
-        if (n < 0 || !tt_pe_parse(hdr.data(), (size_t)n, &pe, true)) return false;
+    size_t need = 0;
+    if (!tt_pe_parse(hdr.bytes(), (size_t)n, &pe, false)) {
+        if ((uint64_t)n != hdr.size() || hdr.bytes()[0] != 'M' || hdr.bytes()[1] != 'Z') return false;
+        uint32_t e_lfanew = tt_pe_rd32(hdr.bytes() + 0x3Cu);
+        uint8_t coff[24];
+        if (e_lfanew < 0x40u || tt_pread_some(fd, coff, sizeof coff, (off_t)e_lfanew) != (ssize_t)sizeof coff ||
+            tt_pe_rd32(coff) != 0x00004550u)
+            return false;
+        uint16_t num_sec = tt_pe_rd16(coff + 6u);
+        uint16_t opt_sz = tt_pe_rd16(coff + 20u);
+        if (__builtin_add_overflow((size_t)e_lfanew, (size_t)24u + opt_sz, &need) ||
+            __builtin_add_overflow(need, (size_t)num_sec * 40u, &need))
+            return false;
+    } else if (!pe.sections_in_buf) {
+        /* a section table that ends beyond the first 4 KiB (review 75 F4): the headers are read up to its end */
+        if ((uint64_t)n != hdr.size() || __builtin_add_overflow(pe.sections_off, (size_t)pe.num_sections * 40u, &need))
+            return false;
+    }
+    if (need) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (st.st_size < 0 || (uint64_t)need > (uint64_t)st.st_size))
+            return false;
+        if (!hdr.resize(need)) return false;
+        n = tt_pread_some(fd, hdr.bytes(), need, 0);
+        if (n < 0 || !tt_pe_parse(hdr.bytes(), (size_t)n, &pe, true)) return false;
     }
     l->pe64 = pe.is_pe64;
     /* a 32-bit (WOW64) process maps PE32+ images of x86-64 only (Windows 26100: kernel32:loader 1295) */
@@ -180,7 +197,7 @@ bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_
  * relocated copy of a DYNAMIC_BASE image, so every view has the header and the code of the loaded one, wherever it lies:
  * the program and its DLLs (probe_images, *.section.*), found by the file itself, not its name; a built-in DLL's file in
  * the system folder, or its \KnownDlls section (sweep274; a memfd with the DLL's name: open_known_dll_section). */
-static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector<uint8_t> &hdr, size_t img_size, const struct stat *known_st = nullptr)
+static uint64_t loaded_module_base(int fd, const pe_layout &l, const tt::TryBuf &hdr, size_t img_size, const struct stat *known_st = nullptr)
 {
     if (l.pe64 != (bool)TT_64) return 0;
     if (tt_pe_kernel_relocates(l.file_chars, l.dll_chars, l.align, l.has_cor)) {
@@ -193,7 +210,7 @@ static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector
                     return m && m->base == b && m->size == img_size ? (uint64_t)(uintptr_t)b : 0;
                 });
     }
-    if (!tt_builtin_image_nt_off(hdr.data(), hdr.size())) return 0;
+    if (!tt_builtin_image_nt_off(hdr.bytes(), hdr.size())) return 0;
     std::string path;
     if (tt_fd_path(fd, &path)) {
         if (!tt_loader::in_system_dir(path.c_str())) return 0;
@@ -216,7 +233,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     struct stat vst;
     const bool have_vst = fd >= 0 && !fstat(fd, &vst);
     tt_img_hold vmark(have_vst && S_ISREG(vst.st_mode) ? tt_share_image_hold(vst.st_dev, vst.st_ino) : nullptr);
-    pe_layout l; std::vector<uint8_t> hdr;
+    pe_layout l; tt::TryBuf hdr;
     if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
     size_t img_size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
     if ((off & 0xFFFF) || off >= img_size) { *err = (off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER; return NULL; }
@@ -320,12 +337,12 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         }
         inserted_sec_base = false;
     };
-    uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
-    uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
+    uint32_t pe; memcpy(&pe, hdr.bytes() + 0x3C, 4);
+    uint16_t nsec, ohsize; memcpy(&nsec, hdr.bytes() + pe + 6, 2); memcpy(&ohsize, hdr.bytes() + pe + 20, 2);
     auto fill_image = [&](uint8_t *dst) -> bool {
         size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), img_size);
         if (tt_pread_some(fd, dst, hbytes, 0) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
-        const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
+        const uint8_t *sh = hdr.bytes() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, rptr;
             memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
@@ -414,7 +431,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         size_t hsize = ((size_t)l.headers + 0xFFF) & ~(size_t)0xFFF;
         if (!hsize) hsize = 0x1000;
         apply_slice(0, std::min(hsize, img_size), 1u);
-        const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
+        const uint8_t *sh = hdr.bytes() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, ch;
             memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&ch, sh + 36, 4);
@@ -473,7 +490,7 @@ bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *si
 
 uint64_t tt_section_module_base(int fd)
 {
-    pe_layout l; std::vector<uint8_t> hdr;
+    pe_layout l; tt::TryBuf hdr;
     return pe_layout_of(fd, &l, hdr) ? loaded_module_base(fd, l, hdr, ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF) : 0;
 }
 
@@ -759,7 +776,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
             need |= 0x20u; /* FILE_EXECUTE */
         if (ipage == 0x04u || ipage == 0x40u) need |= 0x02u; /* FILE_WRITE_DATA */
         if ((facc & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
-        pe_layout l; std::vector<uint8_t> hdr;
+        pe_layout l; tt::TryBuf hdr;
         if (!pe_layout_of(f->u.file.fd, &l, hdr)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
         uint64_t req_sz = ((uint64_t)hi << 32) | lo;
         uint64_t img_aligned = ((uint64_t)l.image_size + 0xFFF) & ~(uint64_t)0xFFF;
@@ -1274,7 +1291,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n)
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit)
 {
     if (fd < 0) return NULL;
-    pe_layout l; std::vector<uint8_t> hdr;
+    pe_layout l; tt::TryBuf hdr;
     if (!pe_layout_of(fd, &l, hdr)) { close(fd); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     if (!o) { close(fd); return NULL; }

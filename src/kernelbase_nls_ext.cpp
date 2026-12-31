@@ -971,12 +971,10 @@ static WINAPI int tt_GetStringScripts(DWORD dwFlags, const WCHAR *lpString, int 
         return 0;
     }
     size_t bytes = (size_t)need * sizeof(WCHAR);
-    if (!tt_probe_write(lpScripts, bytes)) {
+    if (!tt_probe_write(lpScripts, bytes) || !tt_poke_copy(lpScripts, result.c_str(), bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    if (!result.empty()) memcpy(lpScripts, result.c_str(), result.size() * sizeof(WCHAR));
-    lpScripts[result.size()] = 0;
     return need;
 }
 
@@ -1131,29 +1129,42 @@ static WINAPI BOOL tt_GetUILanguageInfo(DWORD dwFlags, const WCHAR *pwmszLanguag
     }
 
     if (pcchFallbackLanguages) {
-        DWORD have = *pcchFallbackLanguages;
-        DWORD need = (DWORD)fb.size();
-        if (!pwszFallbackLanguages && have == 0) {
-            *pAttributes = attrs;
-            *pcchFallbackLanguages = need;
-            return TRUE;
-        }
-        if (have < need) {
-            *pAttributes = attrs;
-            *pcchFallbackLanguages = need;
-            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return FALSE;
-        }
-        if (!tt_probe_write(pwszFallbackLanguages, (size_t)need * sizeof(WCHAR))) {
+        DWORD have = 0;
+        if (!tt_peek_copy(&have, pcchFallbackLanguages, sizeof(have))) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
-        memcpy(pwszFallbackLanguages, fb.data(), (size_t)need * sizeof(WCHAR));
-        *pAttributes = attrs;
-        *pcchFallbackLanguages = need;
+        DWORD need = (DWORD)fb.size();
+        if (!pwszFallbackLanguages && have == 0) {
+            if (!tt_poke_copy(pAttributes, &attrs, sizeof(attrs)) ||
+                !tt_poke_copy(pcchFallbackLanguages, &need, sizeof(need))) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
+            return TRUE;
+        }
+        if (have < need) {
+            if (!tt_poke_copy(pAttributes, &attrs, sizeof(attrs)) ||
+                !tt_poke_copy(pcchFallbackLanguages, &need, sizeof(need))) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        if (!tt_probe_write(pwszFallbackLanguages, (size_t)need * sizeof(WCHAR)) ||
+            !tt_poke_copy(pwszFallbackLanguages, fb.data(), (size_t)need * sizeof(WCHAR)) ||
+            !tt_poke_copy(pAttributes, &attrs, sizeof(attrs)) ||
+            !tt_poke_copy(pcchFallbackLanguages, &need, sizeof(need))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         return TRUE;
     }
-    *pAttributes = attrs;
+    if (!tt_poke_copy(pAttributes, &attrs, sizeof(attrs))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1236,13 +1247,12 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_probe_write(Buffer, (size_t)need * sizeof(WCHAR))) {
+    if (!tt_probe_write(Buffer, (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(Buffer, resolved.c_str(), (size_t)need * sizeof(WCHAR)) ||
+        (pcchBufferOut && !tt_poke_copy(pcchBufferOut, &need, sizeof(need)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (!resolved.empty()) memcpy(Buffer, resolved.c_str(), resolved.size() * sizeof(WCHAR));
-    Buffer[resolved.size()] = 0;
-    if (pcchBufferOut) *pcchBufferOut = need;
     return TRUE;
 }
 
@@ -1668,7 +1678,10 @@ static WINAPI BOOL tt_GetCPFileNameFromRegistry(UINT CodePage, WCHAR *lpFileName
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    memcpy(lpFileName, fname.c_str(), (size_t)need * sizeof(WCHAR));
+    if (!tt_poke_copy(lpFileName, fname.c_str(), (size_t)need * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1904,12 +1917,13 @@ static WINAPI int tt_InternalLcidToName(DWORD lcid, WCHAR *lpName, int cchName, 
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    if (!tt_probe_write(lpName, (size_t)need * sizeof(WCHAR))) {
+    WCHAR nul = 0;
+    if (!tt_probe_write(lpName, (size_t)need * sizeof(WCHAR)) ||
+        (len > 0 && !tt_poke_copy(lpName, name, len * sizeof(WCHAR))) ||
+        !tt_poke_copy(lpName + len, &nul, sizeof(nul))) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    if (len > 0) memcpy(lpName, name, len * sizeof(WCHAR));
-    lpName[len] = 0;
     return need;
 }
 
@@ -2090,7 +2104,10 @@ static WINAPI BOOL tt_GetEraNameCountedString(DWORD CalId, DWORD EraIndex, WCHAR
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    memcpy(lpEraName, era, (len + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(lpEraName, era, (len + 1) * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2151,7 +2168,10 @@ static WINAPI BOOL tt_GetUserOverrideString(void *pLocaleHashNode, DWORD LCType,
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    memcpy(lpData, val.c_str(), (size_t)need * sizeof(WCHAR));
+    if (!tt_poke_copy(lpData, val.c_str(), (size_t)need * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2230,7 +2250,10 @@ static WINAPI int tt_GetUserInfo(void *pLocaleHashNode, DWORD LCType, WCHAR *lpD
                                 return 0;
                             }
                             DWORD dw = (DWORD)num;
-                            memcpy(lpData, &dw, sizeof(DWORD));
+                            if (!tt_poke_copy(lpData, &dw, sizeof(DWORD))) {
+                                tt_set_last_error(ERROR_NOACCESS);
+                                return 0;
+                            }
                             return 2;
                         }
                     }
@@ -2241,7 +2264,10 @@ static WINAPI int tt_GetUserInfo(void *pLocaleHashNode, DWORD LCType, WCHAR *lpD
                         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
                         return 0;
                     }
-                    memcpy(lpData, val.c_str(), (size_t)need * sizeof(WCHAR));
+                    if (!tt_poke_copy(lpData, val.c_str(), (size_t)need * sizeof(WCHAR))) {
+                        tt_set_last_error(ERROR_NOACCESS);
+                        return 0;
+                    }
                     return need;
                 }
             }
@@ -2330,14 +2356,21 @@ static WINAPI int tt_GetStringTableEntry(UINT uID, WCHAR *lpBuffer, int cchBuffe
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
+    WCHAR nul = 0;
     if (!s || slen == 0) {
-        lpBuffer[0] = 0;
+        if (!tt_poke_copy(lpBuffer, &nul, sizeof(nul))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
         tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_KB4);
         return 0;
     }
     int copy_n = std::min(slen, cchBuffer - 1);
-    if (copy_n > 0) memcpy(lpBuffer, s, (size_t)copy_n * sizeof(WCHAR));
-    lpBuffer[copy_n] = 0;
+    if ((copy_n > 0 && !tt_poke_copy(lpBuffer, s, (size_t)copy_n * sizeof(WCHAR))) ||
+        !tt_poke_copy(lpBuffer + copy_n, &nul, sizeof(nul))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return copy_n;
 }
 
@@ -2554,14 +2587,21 @@ static WINAPI int tt_LoadStringBaseExW(HMODULE hModule, UINT uID, WCHAR *lpBuffe
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
+    WCHAR nul = 0;
     if (!s || slen == 0) {
-        lpBuffer[0] = 0;
+        if (!tt_poke_copy(lpBuffer, &nul, sizeof(nul))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
         tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_KB4);
         return 0;
     }
     int copy_n = std::min(slen, cchBufferMax - 1);
-    if (copy_n > 0) memcpy(lpBuffer, s, (size_t)copy_n * sizeof(WCHAR));
-    lpBuffer[copy_n] = 0;
+    if ((copy_n > 0 && !tt_poke_copy(lpBuffer, s, (size_t)copy_n * sizeof(WCHAR))) ||
+        !tt_poke_copy(lpBuffer + copy_n, &nul, sizeof(nul))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return copy_n;
 }
 
@@ -2583,19 +2623,21 @@ static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WC
 
     std::u16string resolved;
     DWORD rerr = 0;
+    WCHAR nul = 0;
     if (!resolve_indirect_string_impl(src, nullptr, 0, resolved, &rerr)) {
-        pszOutBuf[0] = 0;
+        if (!tt_poke_copy(pszOutBuf, &nul, sizeof(nul))) return hr_from_win32_kb4(ERROR_NOACCESS);
         return hr_from_win32_kb4(rerr ? rerr : ERROR_FILE_NOT_FOUND);
     }
     if (resolved.size() + 1 > (size_t)cchOutBuf) {
         /* Copy truncated output + NUL and return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
         size_t copy_n = (size_t)cchOutBuf - 1;
-        if (copy_n > 0) memcpy(pszOutBuf, resolved.c_str(), copy_n * sizeof(WCHAR));
-        pszOutBuf[copy_n] = 0;
+        if ((copy_n > 0 && !tt_poke_copy(pszOutBuf, resolved.c_str(), copy_n * sizeof(WCHAR))) ||
+            !tt_poke_copy(pszOutBuf + copy_n, &nul, sizeof(nul)))
+            return hr_from_win32_kb4(ERROR_NOACCESS);
         return hr_from_win32_kb4(ERROR_INSUFFICIENT_BUFFER);
     }
-    if (!resolved.empty()) memcpy(pszOutBuf, resolved.c_str(), resolved.size() * sizeof(WCHAR));
-    pszOutBuf[resolved.size()] = 0;
+    if (!tt_poke_copy(pszOutBuf, resolved.c_str(), (resolved.size() + 1) * sizeof(WCHAR)))
+        return hr_from_win32_kb4(ERROR_NOACCESS);
     return S_OK;
 }
 
@@ -2692,13 +2734,12 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_probe_write(pszOut, (size_t)need * sizeof(WCHAR))) {
+    if (!tt_probe_write(pszOut, (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(pszOut, val.c_str(), (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(pcchOut, &need, sizeof(need))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (!val.empty()) memcpy(pszOut, val.c_str(), val.size() * sizeof(WCHAR));
-    pszOut[val.size()] = 0;
-    *pcchOut = need;
     return TRUE;
 }
 

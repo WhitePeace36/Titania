@@ -3609,16 +3609,14 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     tt::KeepErrno keep_errno;
     if (!app && !cmdline) { tt_set_last_nt_error((NTSTATUS)0xC0000030 /* STATUS_INVALID_PARAMETER_MIX */); return FALSE; }
     if (!pi) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
-    if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
-    memset(pi, 0, sizeof *pi);
+    if (!tt_poke_zero(pi, sizeof *pi)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     struct sa_probe_ { DWORD n; void *sd; BOOL inh; };
     sa_probe_ pattr_snap = {}, tattr_snap = {};
     tt_sa_copy pattr_own, tattr_own;
     const void *proc_sa = pattr ? &pattr_snap : nullptr, *thread_sa = tattr ? &tattr_snap : nullptr;
     auto probe_and_check_sa = [](const void *sa, sa_probe_ &snap, tt_sa_copy &own, const void *&checked) -> bool {
         NTSTATUS pst = (NTSTATUS)0xC0000005;
-        if (!tt_probe_read_range(sa, sizeof(sa_probe_), &pst)) { tt_set_last_nt_error(pst); return false; }
-        memcpy(&snap, sa, sizeof(sa_probe_));
+        if (!tt_probe_read_val((const sa_probe_ *)sa, &snap, &pst)) { tt_set_last_nt_error(pst); return false; }
         if (snap.sd && !tt_probe_sd_read(snap.sd, &pst)) { tt_set_last_nt_error(pst); return false; }
         if (DWORD se = own.check(checked, true)) { tt_set_last_error(se); return false; }
         return true;
@@ -3900,19 +3898,17 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
     STARTUPINFOEXW_local siw_ex = {};
     STARTUPINFOW_ *siw = NULL;
     WCHAR *si_res = NULL, *si_desk = NULL, *si_title = NULL;
-    if (si && tt_mem_readable(si, sizeof(STARTUPINFOW_))) {
-        siw_ex.si = *si;
-        if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si->cb >= sizeof(STARTUPINFOW_) + sizeof(void *) &&
-            tt_mem_readable((const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *)))
-            memcpy(&siw_ex.attr_list, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *));
+    if (si && tt_peek_copy(&siw_ex.si, si, sizeof(STARTUPINFOW_))) {
+        if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && siw_ex.si.cb >= sizeof(STARTUPINFOW_) + sizeof(void *))
+            (void)tt_peek_copy(&siw_ex.attr_list, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *));
         auto conv_a = [](const char *p) -> WCHAR * {
             if (!p) return NULL;
             size_t len = 0;
             return tt_safe_cstrnlen(p, 32767, &len) ? tt_acp2w(p, -1) : NULL;
         };
-        si_res = conv_a((const char *)si->lpReserved);
-        si_desk = conv_a((const char *)si->lpDesktop);
-        si_title = conv_a((const char *)si->lpTitle);
+        si_res = conv_a((const char *)siw_ex.si.lpReserved);
+        si_desk = conv_a((const char *)siw_ex.si.lpDesktop);
+        si_title = conv_a((const char *)siw_ex.si.lpTitle);
         siw_ex.si.lpReserved = si_res;
         siw_ex.si.lpDesktop = si_desk;
         siw_ex.si.lpTitle = si_title;

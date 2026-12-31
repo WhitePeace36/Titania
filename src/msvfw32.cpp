@@ -370,7 +370,8 @@ static std::u16string mb_to_u16(const char *s)
     if (!mb) return tt_ascii_to_u16(s);
     int n = mb(0, 0, s, -1, nullptr, 0);
     if (n <= 1) return {};
-    std::u16string out((size_t)(n - 1), u'\0');
+    std::u16string out;
+    if (!tt::try_str_reset_resize(out, (size_t)(n - 1))) return {};
     mb(0, 0, s, -1, (WCHAR *)out.data(), n);
     return out;
 }
@@ -3223,15 +3224,11 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
     } else if (wFlags & ICINSTALL_DRIVER_) {
         if (!lParam) return FALSE;
         if (wFlags & ICINSTALL_UNICODE_) {
-            const WCHAR *ws = (const WCHAR *)lParam;
-            size_t len = 0;
-            if (!tt_safe_cwcsnlen(ws, 4096, &len) || len == 0) return FALSE;
-            entry.driver_path.assign((const char16_t *)ws, len);
+            if (!tt_peek_guest_wstr((const WCHAR *)lParam, entry.driver_path) || entry.driver_path.empty()) return FALSE;
         } else {
-            const char *as = (const char *)lParam;
-            size_t len = 0;
-            if (!tt_safe_cstrnlen(as, 4096, &len) || len == 0) return FALSE;
-            entry.driver_path = mb_to_u16(std::string(as, len).c_str());
+            std::string as;
+            if (!tt_peek_guest_astr((const char *)lParam, as) || as.empty()) return FALSE;
+            entry.driver_path = mb_to_u16(as.c_str());
             if (entry.driver_path.empty()) return FALSE;
         }
     } else if (wFlags & ICINSTALL_HDRV_) {
@@ -3243,13 +3240,10 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
 
     if (szDesc) {
         if (wFlags & ICINSTALL_UNICODE_) {
-            size_t len = 0;
-            if (tt_safe_cwcsnlen((const WCHAR *)szDesc, 4096, &len))
-                entry.desc.assign((const char16_t *)(const WCHAR *)szDesc, len);
+            if (!tt_peek_guest_wstr((const WCHAR *)szDesc, entry.desc)) entry.desc.clear();
         } else {
-            size_t len = 0;
-            if (tt_safe_cstrnlen(szDesc, 4096, &len))
-                entry.desc = mb_to_u16(std::string(szDesc, len).c_str());
+            std::string as;
+            if (tt_peek_guest_astr(szDesc, as)) entry.desc = mb_to_u16(as.c_str());
         }
     }
 
@@ -3260,6 +3254,7 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
             return TRUE;
         }
     }
+    if (!tt::try_vec_grow(g_installed, g_installed.size() + 1u)) return FALSE;
     g_installed.insert(g_installed.begin(), std::move(entry));
     return TRUE;
 }

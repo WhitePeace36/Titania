@@ -2275,8 +2275,8 @@ static WINAPI ULONG tt_BaseIsDosApplication(const UNICODE_STRING *pathName, NTST
     UNICODE_STRING us = {};
     if (!pathName || !read_guest(pathName, &us) || (us.Length & 1u) || us.Length < 8 || !us.Buffer) return 0;
     WCHAR ext[4];
-    if (!tt_probe_read((const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext)) return 0;
-    memcpy(ext, (const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext);
+    const void *ext_ptr = (const BYTE *)us.Buffer + us.Length - sizeof ext;
+    if (!tt_probe_read(ext_ptr, sizeof ext) || !tt_peek_copy(ext, ext_ptr, sizeof ext)) return 0;
     if (ext[0] != '.') return 0;
     char e[4] = {};
     for (int i = 1; i < 4; i++) e[i - 1] = ext[i] < 128 ? (char)(ext[i] | 0x20) : 0;

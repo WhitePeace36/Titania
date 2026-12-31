@@ -204,36 +204,36 @@ static bool ieq_u16(const std::u16string &a, const std::u16string &b)
     return true;
 }
 
-static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = 32768)
+static bool read_guest_wstr(LPCWSTR p, std::u16string &out)
 {
-    return tt_read_guest_wstr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
+    return tt_peek_guest_wstr(p, out, true);
 }
 
-static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768)
+static bool read_guest_astr(LPCSTR p, std::string &out)
 {
-    return tt_read_guest_astr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
+    return tt_peek_guest_astr(p, out, true);
 }
 
-static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768)
+static bool probe_guest_wstr(LPCWSTR p)
 {
     if (!p) return true;
     size_t len = 0;
-    return tt_safe_wcsnlen(p, max_chars + 1, &len) && len <= max_chars;
+    return tt_safe_wcsnlen(p, SIZE_MAX, &len) && len < SIZE_MAX;
 }
 
-static bool probe_guest_astr(LPCSTR p, size_t max_chars = 32768)
+static bool probe_guest_astr(LPCSTR p)
 {
     if (!p) return true;
     size_t len = 0;
-    return tt_safe_strnlen(p, 1, max_chars + 1, &len) && len <= max_chars;
+    return tt_safe_strnlen(p, 1, SIZE_MAX, &len) && len < SIZE_MAX;
 }
 
-static bool read_guest_astr_as_u16(LPCSTR p, std::u16string &out, size_t max_chars = 32768)
+static bool read_guest_astr_as_u16(LPCSTR p, std::u16string &out)
 {
+    out.clear();
     std::string a;
-    if (!read_guest_astr(p, a, max_chars)) return false;
-    out = tt_acp_to_u16(a);
-    return true;
+    if (!tt_peek_guest_astr(p, a, true)) return false;
+    return a.empty() || tt_acp_to_u16(a, out);
 }
 
 static DWORD logical_drives_mask()
@@ -599,8 +599,8 @@ static WINAPI DWORD tt_WNetAddConnectionW(LPCWSTR remote, LPCWSTR password, LPCW
 {
     if (!remote) return wnet_ret(WN_BAD_POINTER_);
     std::u16string rem, loc;
-    if (!read_guest_wstr(remote, rem, 4096) || !read_guest_wstr(local, loc, 64) ||
-        !probe_guest_wstr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(remote, rem) || !read_guest_wstr(local, loc) ||
+        !probe_guest_wstr(password)) return wnet_ret(WN_BAD_POINTER_);
     return add_connection_core(loc, rem, {}, {}, {}, RESOURCETYPE_DISK_, 0, true, nullptr, nullptr, nullptr);
 }
 
@@ -608,8 +608,8 @@ static WINAPI DWORD tt_WNetAddConnectionA(LPCSTR remote, LPCSTR password, LPCSTR
 {
     if (!remote) return wnet_ret(WN_BAD_POINTER_);
     std::u16string rem, loc;
-    if (!read_guest_astr_as_u16(remote, rem, 4096) || !read_guest_astr_as_u16(local, loc, 64) ||
-        !probe_guest_astr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(remote, rem) || !read_guest_astr_as_u16(local, loc) ||
+        !probe_guest_astr(password)) return wnet_ret(WN_BAD_POINTER_);
     return add_connection_core(loc, rem, {}, {}, {}, RESOURCETYPE_DISK_, 0, false, nullptr, nullptr, nullptr);
 }
 
@@ -618,12 +618,12 @@ static WINAPI DWORD tt_WNetAddConnection2W(NETRESOURCEW_ *res, LPCWSTR password,
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEW_))) return wnet_ret(WN_BAD_POINTER_);
     if (!res->lpRemoteName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc, rem, cmt, prv, usr;
-    if (!read_guest_wstr(res->lpLocalName, loc, 64) ||
-        !read_guest_wstr(res->lpRemoteName, rem, 4096) ||
-        !read_guest_wstr(res->lpComment, cmt, 1024) ||
-        !read_guest_wstr(res->lpProvider, prv, 256) ||
-        !read_guest_wstr(username, usr, 256) ||
-        !probe_guest_wstr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(res->lpLocalName, loc) ||
+        !read_guest_wstr(res->lpRemoteName, rem) ||
+        !read_guest_wstr(res->lpComment, cmt) ||
+        !read_guest_wstr(res->lpProvider, prv) ||
+        !read_guest_wstr(username, usr) ||
+        !probe_guest_wstr(password)) return wnet_ret(WN_BAD_POINTER_);
     return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, true, nullptr, nullptr, nullptr);
 }
 
@@ -632,12 +632,12 @@ static WINAPI DWORD tt_WNetAddConnection2A(NETRESOURCEA_ *res, LPCSTR password, 
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEA_))) return wnet_ret(WN_BAD_POINTER_);
     if (!res->lpRemoteName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc, rem, cmt, prv, usr;
-    if (!read_guest_astr_as_u16(res->lpLocalName, loc, 64) ||
-        !read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) ||
-        !read_guest_astr_as_u16(res->lpComment, cmt, 1024) ||
-        !read_guest_astr_as_u16(res->lpProvider, prv, 256) ||
-        !read_guest_astr_as_u16(username, usr, 256) ||
-        !probe_guest_astr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(res->lpLocalName, loc) ||
+        !read_guest_astr_as_u16(res->lpRemoteName, rem) ||
+        !read_guest_astr_as_u16(res->lpComment, cmt) ||
+        !read_guest_astr_as_u16(res->lpProvider, prv) ||
+        !read_guest_astr_as_u16(username, usr) ||
+        !probe_guest_astr(password)) return wnet_ret(WN_BAD_POINTER_);
     return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, false, nullptr, nullptr, nullptr);
 }
 
@@ -664,12 +664,12 @@ static WINAPI DWORD tt_WNetUseConnectionW(HWND hwnd, NETRESOURCEW_ *res, LPCWSTR
     if (bufSize && !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
     std::u16string loc, rem, cmt, prv, usr;
-    if (!read_guest_wstr(res->lpLocalName, loc, 64) ||
-        !read_guest_wstr(res->lpRemoteName, rem, 4096) ||
-        !read_guest_wstr(res->lpComment, cmt, 1024) ||
-        !read_guest_wstr(res->lpProvider, prv, 256) ||
-        !read_guest_wstr(userid, usr, 256) ||
-        !probe_guest_wstr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(res->lpLocalName, loc) ||
+        !read_guest_wstr(res->lpRemoteName, rem) ||
+        !read_guest_wstr(res->lpComment, cmt) ||
+        !read_guest_wstr(res->lpProvider, prv) ||
+        !read_guest_wstr(userid, usr) ||
+        !probe_guest_wstr(password)) return wnet_ret(WN_BAD_POINTER_);
 
     return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, true, accessName, bufSize, result);
 }
@@ -685,12 +685,12 @@ static WINAPI DWORD tt_WNetUseConnectionA(HWND hwnd, NETRESOURCEA_ *res, LPCSTR 
     if (bufSize && !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
     std::u16string loc, rem, cmt, prv, usr;
-    if (!read_guest_astr_as_u16(res->lpLocalName, loc, 64) ||
-        !read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) ||
-        !read_guest_astr_as_u16(res->lpComment, cmt, 1024) ||
-        !read_guest_astr_as_u16(res->lpProvider, prv, 256) ||
-        !read_guest_astr_as_u16(userid, usr, 256) ||
-        !probe_guest_astr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(res->lpLocalName, loc) ||
+        !read_guest_astr_as_u16(res->lpRemoteName, rem) ||
+        !read_guest_astr_as_u16(res->lpComment, cmt) ||
+        !read_guest_astr_as_u16(res->lpProvider, prv) ||
+        !read_guest_astr_as_u16(userid, usr) ||
+        !probe_guest_astr(password)) return wnet_ret(WN_BAD_POINTER_);
 
     return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, false, accessName, bufSize, result);
 }
@@ -714,7 +714,7 @@ static WINAPI DWORD tt_WNetCancelConnection2W(LPCWSTR name, DWORD flags, BOOL fo
     (void)flags; (void)force;
     if (!name) return wnet_ret(WN_BAD_POINTER_);
     std::u16string s;
-    if (!read_guest_wstr(name, s, 4096)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(name, s)) return wnet_ret(WN_BAD_POINTER_);
     return cancel_connection_core(s);
 }
 
@@ -723,7 +723,7 @@ static WINAPI DWORD tt_WNetCancelConnection2A(LPCSTR name, DWORD flags, BOOL for
     (void)flags; (void)force;
     if (!name) return wnet_ret(WN_BAD_POINTER_);
     std::u16string s;
-    if (!read_guest_astr_as_u16(name, s, 4096)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(name, s)) return wnet_ret(WN_BAD_POINTER_);
     return cancel_connection_core(s);
 }
 
@@ -751,7 +751,7 @@ static WINAPI DWORD tt_WNetSetConnectionW(LPCWSTR name, DWORD property, LPVOID v
 {
     if (!name) return wnet_ret(WN_BAD_POINTER_);
     std::u16string s;
-    if (!read_guest_wstr(name, s, 4096)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(name, s)) return wnet_ret(WN_BAD_POINTER_);
     if (property != NETPROPERTY_PERSISTENT_) return wnet_ret(WN_BAD_VALUE_);
     if (!value || !tt_mem_readable(value, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     if (!is_valid_drive_name(s)) return wnet_ret(WN_BAD_LOCALNAME_);
@@ -768,7 +768,7 @@ static WINAPI DWORD tt_WNetSetConnectionA(LPCSTR name, DWORD property, LPVOID va
 {
     if (!name) return wnet_ret(WN_BAD_POINTER_);
     std::u16string s;
-    if (!read_guest_astr_as_u16(name, s, 4096)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(name, s)) return wnet_ret(WN_BAD_POINTER_);
     if (property != NETPROPERTY_PERSISTENT_) return wnet_ret(WN_BAD_VALUE_);
     if (!value || !tt_mem_readable(value, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     if (!is_valid_drive_name(s)) return wnet_ret(WN_BAD_LOCALNAME_);
@@ -786,7 +786,7 @@ static WINAPI DWORD tt_WNetRestoreConnectionW(HWND hwnd, LPCWSTR device)
     (void)hwnd;
     if (!device) return WN_NO_ERROR_;
     std::u16string s;
-    if (!read_guest_wstr(device, s, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(device, s)) return wnet_ret(WN_BAD_POINTER_);
     if (s.empty()) return WN_NO_ERROR_;
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
@@ -798,7 +798,7 @@ static WINAPI DWORD tt_WNetRestoreConnectionA(HWND hwnd, LPCSTR device)
     (void)hwnd;
     if (!device) return WN_NO_ERROR_;
     std::u16string s;
-    if (!read_guest_astr_as_u16(device, s, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(device, s)) return wnet_ret(WN_BAD_POINTER_);
     if (s.empty()) return WN_NO_ERROR_;
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
@@ -813,7 +813,7 @@ static WINAPI DWORD tt_WNetGetConnectionW(LPCWSTR localName, LPWSTR remoteName, 
 {
     if (!localName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc;
-    if (!read_guest_wstr(localName, loc, 64)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(localName, loc)) return wnet_ret(WN_BAD_POINTER_);
     if (!is_valid_drive_name(loc)) return wnet_ret(WN_BAD_LOCALNAME_);
     loc = upper_u16(loc);
 
@@ -833,7 +833,7 @@ static WINAPI DWORD tt_WNetGetConnectionA(LPCSTR localName, LPSTR remoteName, LP
 {
     if (!localName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc;
-    if (!read_guest_astr_as_u16(localName, loc, 64)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(localName, loc)) return wnet_ret(WN_BAD_POINTER_);
     if (!is_valid_drive_name(loc)) return wnet_ret(WN_BAD_LOCALNAME_);
     loc = upper_u16(loc);
 
@@ -861,7 +861,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameW(LPCWSTR localPath, DWORD infoLevel,
 {
     if (!localPath) return wnet_ret(WN_BAD_POINTER_);
     std::u16string path;
-    if (!read_guest_wstr(localPath, path, 32768)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(localPath, path)) return wnet_ret(WN_BAD_POINTER_);
     if (!has_drive_or_unc_prefix(path)) return wnet_ret(WN_BAD_LOCALNAME_);
     if (infoLevel != UNIVERSAL_NAME_INFO_LEVEL_ && infoLevel != REMOTE_NAME_INFO_LEVEL_)
         return wnet_ret(124 /* ERROR_INVALID_LEVEL */);
@@ -912,7 +912,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, 
 {
     if (!localPath) return wnet_ret(WN_BAD_POINTER_);
     std::u16string path;
-    if (!read_guest_astr_as_u16(localPath, path, 32768)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(localPath, path)) return wnet_ret(WN_BAD_POINTER_);
     if (!has_drive_or_unc_prefix(path)) return wnet_ret(WN_BAD_LOCALNAME_);
     if (infoLevel != UNIVERSAL_NAME_INFO_LEVEL_ && infoLevel != REMOTE_NAME_INFO_LEVEL_)
         return wnet_ret(124 /* ERROR_INVALID_LEVEL */);
@@ -981,7 +981,7 @@ static WINAPI DWORD tt_WNetGetUserW(LPCWSTR name, LPWSTR userName, LPDWORD lpnLe
 {
     if (!lpnLength) return wnet_ret(WN_BAD_POINTER_);
     std::u16string dev;
-    if (!read_guest_wstr(name, dev, 1024)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(name, dev)) return wnet_ret(WN_BAD_POINTER_);
     std::u16string usr;
     DWORD r = get_user_core(dev, usr);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
@@ -992,7 +992,7 @@ static WINAPI DWORD tt_WNetGetUserA(LPCSTR name, LPSTR userName, LPDWORD lpnLeng
 {
     if (!lpnLength) return wnet_ret(WN_BAD_POINTER_);
     std::u16string dev;
-    if (!read_guest_astr_as_u16(name, dev, 1024)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(name, dev)) return wnet_ret(WN_BAD_POINTER_);
     std::u16string usr;
     DWORD r = get_user_core(dev, usr);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
@@ -1115,7 +1115,7 @@ static WINAPI DWORD tt_WNetOpenEnumW(DWORD scope, DWORD type, DWORD usage, NETRE
     if (has_res) {
         if (!tt_mem_readable(res, sizeof(NETRESOURCEW_))) return wnet_ret(WN_BAD_POINTER_);
         disp = res->dwDisplayType;
-        if (!read_guest_wstr(res->lpRemoteName, rem, 4096) || !read_guest_wstr(res->lpProvider, prv, 256))
+        if (!read_guest_wstr(res->lpRemoteName, rem) || !read_guest_wstr(res->lpProvider, prv))
             return wnet_ret(WN_BAD_POINTER_);
     }
     return open_enum_core(scope, type, usage, has_res, disp, rem, prv, hEnum);
@@ -1133,7 +1133,7 @@ static WINAPI DWORD tt_WNetOpenEnumA(DWORD scope, DWORD type, DWORD usage, NETRE
     if (has_res) {
         if (!tt_mem_readable(res, sizeof(NETRESOURCEA_))) return wnet_ret(WN_BAD_POINTER_);
         disp = res->dwDisplayType;
-        if (!read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) || !read_guest_astr_as_u16(res->lpProvider, prv, 256))
+        if (!read_guest_astr_as_u16(res->lpRemoteName, rem) || !read_guest_astr_as_u16(res->lpProvider, prv))
             return wnet_ret(WN_BAD_POINTER_);
     }
     return open_enum_core(scope, type, usage, has_res, disp, rem, prv, hEnum);
@@ -1433,7 +1433,7 @@ static WINAPI DWORD tt_WNetGetResourceInformationW(NETRESOURCEW_ *res, LPVOID bu
     if (system && !tt_mem_writable(system, sizeof(LPWSTR))) return wnet_ret(WN_BAD_POINTER_);
 
     std::u16string rem, prv;
-    if (!read_guest_wstr(res->lpRemoteName, rem, 4096) || !read_guest_wstr(res->lpProvider, prv, 256))
+    if (!read_guest_wstr(res->lpRemoteName, rem) || !read_guest_wstr(res->lpProvider, prv))
         return wnet_ret(WN_BAD_POINTER_);
     DWORD disp = 0, usage = 0, type = 0;
     std::u16string out_rem, out_prv, out_sys;
@@ -1496,7 +1496,7 @@ static WINAPI DWORD tt_WNetGetResourceInformationA(NETRESOURCEA_ *res, LPVOID bu
     if (system && !tt_mem_writable(system, sizeof(LPSTR))) return wnet_ret(WN_BAD_POINTER_);
 
     std::u16string rem, prv;
-    if (!read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) || !read_guest_astr_as_u16(res->lpProvider, prv, 256))
+    if (!read_guest_astr_as_u16(res->lpRemoteName, rem) || !read_guest_astr_as_u16(res->lpProvider, prv))
         return wnet_ret(WN_BAD_POINTER_);
     DWORD disp = 0, usage = 0, type = 0;
     std::u16string out_rem16, out_prv16, out_sys16;
@@ -1584,7 +1584,7 @@ static WINAPI DWORD tt_WNetGetResourceParentW(NETRESOURCEW_ *res, LPVOID buf, LP
         return wnet_ret(WN_BAD_POINTER_);
 
     std::u16string rem, prv;
-    if (!read_guest_wstr(res->lpRemoteName, rem, 4096) || !read_guest_wstr(res->lpProvider, prv, 256))
+    if (!read_guest_wstr(res->lpRemoteName, rem) || !read_guest_wstr(res->lpProvider, prv))
         return wnet_ret(WN_BAD_POINTER_);
     if (rem.empty()) return wnet_ret(WN_BAD_NETNAME_);
     DWORD disp = 0, usage = 0;
@@ -1633,7 +1633,7 @@ static WINAPI DWORD tt_WNetGetResourceParentA(NETRESOURCEA_ *res, LPVOID buf, LP
         return wnet_ret(WN_BAD_POINTER_);
 
     std::u16string rem, prv;
-    if (!read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) || !read_guest_astr_as_u16(res->lpProvider, prv, 256))
+    if (!read_guest_astr_as_u16(res->lpRemoteName, rem) || !read_guest_astr_as_u16(res->lpProvider, prv))
         return wnet_ret(WN_BAD_POINTER_);
     if (rem.empty()) return wnet_ret(WN_BAD_NETNAME_);
     DWORD disp = 0, usage = 0;
@@ -1701,7 +1701,7 @@ static WINAPI DWORD tt_WNetGetNetworkInformationW(LPCWSTR provider, NETINFOSTRUC
 {
     if (!provider) return wnet_ret(WN_BAD_POINTER_);
     std::u16string p;
-    if (!read_guest_wstr(provider, p, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(provider, p)) return wnet_ret(WN_BAD_POINTER_);
     return get_network_info_core(p, info);
 }
 
@@ -1709,7 +1709,7 @@ static WINAPI DWORD tt_WNetGetNetworkInformationA(LPCSTR provider, NETINFOSTRUCT
 {
     if (!provider) return wnet_ret(WN_BAD_POINTER_);
     std::u16string p;
-    if (!read_guest_astr_as_u16(provider, p, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(provider, p)) return wnet_ret(WN_BAD_POINTER_);
     return get_network_info_core(p, info);
 }
 
@@ -1886,7 +1886,7 @@ static WINAPI DWORD tt_MultinetGetConnectionPerformanceW(NETRESOURCEW_ *res, NET
 {
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEW_))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc, rem;
-    if (!read_guest_wstr(res->lpLocalName, loc, 64) || !read_guest_wstr(res->lpRemoteName, rem, 4096))
+    if (!read_guest_wstr(res->lpLocalName, loc) || !read_guest_wstr(res->lpRemoteName, rem))
         return wnet_ret(WN_BAD_POINTER_);
     return conn_perf_core(loc, rem, info);
 }
@@ -1895,7 +1895,7 @@ static WINAPI DWORD tt_MultinetGetConnectionPerformanceA(NETRESOURCEA_ *res, NET
 {
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEA_))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc, rem;
-    if (!read_guest_astr_as_u16(res->lpLocalName, loc, 64) || !read_guest_astr_as_u16(res->lpRemoteName, rem, 4096))
+    if (!read_guest_astr_as_u16(res->lpLocalName, loc) || !read_guest_astr_as_u16(res->lpRemoteName, rem))
         return wnet_ret(WN_BAD_POINTER_);
     return conn_perf_core(loc, rem, info);
 }
@@ -1959,7 +1959,7 @@ static std::string mpr_ascii_upper(const std::string &s)
     return out;
 }
 
-static bool read_guest_astr_raw(LPCSTR p, std::string &out, size_t max_chars) { return tt_read_guest_astr(p, out, max_chars, true); }
+static bool read_guest_astr_raw(LPCSTR p, std::string &out) { return tt_peek_guest_astr(p, out, true); }
 
 static WINAPI DWORD tt_NPSAuthenticationDialogA(AUTHDLGSTRUCTA_ *dlg)
 {
@@ -2003,7 +2003,7 @@ static WINAPI DWORD tt_NPSGetSectionNameA(ULONG_PTR hProvider, LPCSTR *lpszSecti
 static WINAPI DWORD tt_NPSSetExtendedErrorA(DWORD netSpecificError, LPSTR lpExtendedErrorText)
 {
     std::u16string text;
-    if (lpExtendedErrorText && !read_guest_astr_as_u16(lpExtendedErrorText, text, 4096))
+    if (lpExtendedErrorText && !read_guest_astr_as_u16(lpExtendedErrorText, text))
         return wnet_ret(WN_BAD_POINTER_);
     g_tl_ext_error.code = netSpecificError;
     g_tl_ext_error.text = std::move(text);
@@ -2014,7 +2014,7 @@ static WINAPI DWORD tt_NPSSetExtendedErrorA(DWORD netSpecificError, LPSTR lpExte
 static WINAPI void tt_NPSSetCustomTextA(LPSTR lpCustomErrorText)
 {
     std::string text;
-    if (lpCustomErrorText && !read_guest_astr_raw(lpCustomErrorText, text, 4096)) return;
+    if (lpCustomErrorText && !read_guest_astr_raw(lpCustomErrorText, text)) return;
     g_tl_nps_custom_text = std::move(text);
 }
 
@@ -2024,7 +2024,7 @@ static WINAPI DWORD tt_NPSCopyStringA(LPCSTR lpString, void *lpBuffer, LPDWORD l
         return wnet_ret(WN_BAD_POINTER_);
     if (!lpString) return wnet_ret(WN_BAD_POINTER_);
     std::string s;
-    if (!read_guest_astr_raw(lpString, s, 32768)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_raw(lpString, s)) return wnet_ret(WN_BAD_POINTER_);
     DWORD need = (DWORD)(s.size() + 1);
     if (!lpBuffer || *lpdwBufferSize < need) {
         *lpdwBufferSize = need;
@@ -2042,7 +2042,7 @@ static WINAPI DWORD tt_NPSDeviceGetNumberA(LPSTR lpLocalName, LPDWORD lpdwNumber
     if (!tt_mem_writable(lpdwNumber, sizeof(*lpdwNumber)) || !tt_mem_writable(lpdwType, sizeof(*lpdwType)))
         return wnet_ret(WN_BAD_POINTER_);
     std::string s;
-    if (!read_guest_astr_raw(lpLocalName, s, 64)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_raw(lpLocalName, s)) return wnet_ret(WN_BAD_POINTER_);
     std::string u = mpr_ascii_upper(s);
     if (u.size() == 2 && u[0] >= 'A' && u[0] <= 'Z' && u[1] == ':') {
         *lpdwNumber = (DWORD)(u[0] - 'A');
@@ -2130,7 +2130,7 @@ static WINAPI DWORD tt_PwdGetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
 {
     if (!status || !tt_mem_writable(status, sizeof(*status))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
-    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     std::string key = pwd_status_key(prov, dwIndex);
     DWORD val = 0;
     {
@@ -2146,7 +2146,7 @@ static WINAPI DWORD tt_PwdGetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, L
 {
     if (!status || !tt_mem_writable(status, sizeof(*status))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     std::string key = pwd_status_key(prov, dwIndex);
     DWORD val = 0;
     {
@@ -2161,7 +2161,7 @@ static WINAPI DWORD tt_PwdGetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, L
 static WINAPI DWORD tt_PwdSetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, DWORD status)
 {
     std::u16string prov;
-    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     std::string key = pwd_status_key(prov, dwIndex);
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
@@ -2177,7 +2177,7 @@ static WINAPI DWORD tt_PwdSetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
 static WINAPI DWORD tt_PwdSetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, DWORD status)
 {
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     std::string key = pwd_status_key(prov, dwIndex);
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
@@ -2194,7 +2194,7 @@ static WINAPI DWORD tt_PwdChangePasswordW(LPCWSTR lpProvider, HWND hWnd, DWORD f
 {
     (void)hWnd; (void)flags;
     std::u16string prov;
-    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     if (info && !tt_mem_readable(info, sizeof(*info))) return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_CANCEL_);
 }
@@ -2203,7 +2203,7 @@ static WINAPI DWORD tt_PwdChangePasswordA(LPCSTR lpProvider, HWND hWnd, DWORD fl
 {
     (void)hWnd; (void)flags;
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     if (info && !tt_mem_readable(info, sizeof(*info))) return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_CANCEL_);
 }
@@ -2251,7 +2251,7 @@ static WINAPI DWORD tt_WNetLogonW(LPCWSTR lpProvider, HWND hwndOwner)
 {
     (void)hwndOwner;
     std::u16string prov;
-    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     if (!prov.empty() && !ieq_u16(prov, u"Microsoft Windows Network") && !ieq_u16(prov, u"Web Client Network"))
         return wnet_ret(WN_BAD_PROVIDER_);
     return wnet_ret(WN_NO_NETWORK_);
@@ -2261,7 +2261,7 @@ static WINAPI DWORD tt_WNetLogonA(LPCSTR lpProvider, HWND hwndOwner)
 {
     (void)hwndOwner;
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     if (!prov.empty() && !ieq_u16(prov, u"Microsoft Windows Network") && !ieq_u16(prov, u"Web Client Network"))
         return wnet_ret(WN_BAD_PROVIDER_);
     return wnet_ret(WN_NO_NETWORK_);
@@ -2271,7 +2271,7 @@ static WINAPI DWORD tt_WNetLogoffW(LPCWSTR lpProvider, HWND hwndOwner)
 {
     (void)hwndOwner;
     std::u16string prov;
-    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     if (!prov.empty() && !ieq_u16(prov, u"Microsoft Windows Network") && !ieq_u16(prov, u"Web Client Network"))
         return wnet_ret(WN_BAD_PROVIDER_);
     return wnet_ret(WN_NO_NETWORK_);
@@ -2281,7 +2281,7 @@ static WINAPI DWORD tt_WNetLogoffA(LPCSTR lpProvider, HWND hwndOwner)
 {
     (void)hwndOwner;
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     if (!prov.empty() && !ieq_u16(prov, u"Microsoft Windows Network") && !ieq_u16(prov, u"Web Client Network"))
         return wnet_ret(WN_BAD_PROVIDER_);
     return wnet_ret(WN_NO_NETWORK_);
@@ -2292,7 +2292,7 @@ static WINAPI DWORD tt_WNetVerifyPasswordW(LPCWSTR lpszPassword, BOOL *pfMatch)
     if (!pfMatch || !tt_mem_writable(pfMatch, sizeof(*pfMatch))) return wnet_ret(WN_BAD_POINTER_);
     *pfMatch = FALSE;
     std::u16string pw;
-    if (!read_guest_wstr(lpszPassword, pw, 1024)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpszPassword, pw)) return wnet_ret(WN_BAD_POINTER_);
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     return wnet_ret(WN_NO_NETWORK_);
 }
@@ -2302,7 +2302,7 @@ static WINAPI DWORD tt_WNetVerifyPasswordA(LPCSTR lpszPassword, BOOL *pfMatch)
     if (!pfMatch || !tt_mem_writable(pfMatch, sizeof(*pfMatch))) return wnet_ret(WN_BAD_POINTER_);
     *pfMatch = FALSE;
     std::string pw;
-    if (!read_guest_astr_raw(lpszPassword, pw, 1024)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_raw(lpszPassword, pw)) return wnet_ret(WN_BAD_POINTER_);
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size());
     return wnet_ret(WN_NO_NETWORK_);
 }
@@ -2462,7 +2462,7 @@ static WINAPI DWORD tt_WNetFormatNetworkNameW(LPCWSTR lpProvider, LPCWSTR lpRemo
     (void)dwFlags; (void)dwAveCharPerLine;
     if (!lpProvider || !lpRemoteName || !lpnLength) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov, remote;
-    if (!read_guest_wstr(lpProvider, prov, 256) || !read_guest_wstr(lpRemoteName, remote, 2048))
+    if (!read_guest_wstr(lpProvider, prov) || !read_guest_wstr(lpRemoteName, remote))
         return wnet_ret(WN_BAD_POINTER_);
     if (prov.empty() || remote.empty()) return wnet_ret(WN_BAD_VALUE_);
     return write_out_wstr(remote, lpFormattedName, lpnLength);
@@ -2474,7 +2474,7 @@ static WINAPI DWORD tt_WNetFormatNetworkNameA(LPCSTR lpProvider, LPCSTR lpRemote
     (void)dwFlags; (void)dwAveCharPerLine;
     if (!lpProvider || !lpRemoteName || !lpnLength) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov, remote;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256) || !read_guest_astr_as_u16(lpRemoteName, remote, 2048))
+    if (!read_guest_astr_as_u16(lpProvider, prov) || !read_guest_astr_as_u16(lpRemoteName, remote))
         return wnet_ret(WN_BAD_POINTER_);
     if (prov.empty() || remote.empty()) return wnet_ret(WN_BAD_VALUE_);
     return write_out_astr(remote, lpFormattedName, lpnLength);
@@ -2489,7 +2489,7 @@ static WINAPI DWORD tt_WNetGetHomeDirectoryW(LPCWSTR lpProviderName, LPWSTR lpDi
             return wnet_ret(WN_BAD_POINTER_);
     }
     std::u16string prov;
-    if (!read_guest_wstr(lpProviderName, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProviderName, prov)) return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_NO_NETWORK_);
 }
 
@@ -2499,7 +2499,7 @@ static WINAPI DWORD tt_WNetGetHomeDirectoryA(LPCSTR lpProviderName, LPSTR lpDire
     if (lpDirectory && *lpBufferSize > 0 && !tt_mem_writable(lpDirectory, *lpBufferSize))
         return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProviderName, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProviderName, prov)) return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_NO_NETWORK_);
 }
 
@@ -2513,7 +2513,7 @@ static WINAPI DWORD tt_WNetGetDirectoryTypeA(LPSTR lpName, DWORD *lpType, BOOL b
     (void)bFlushCache;
     if (!lpName || !lpType || !tt_mem_writable(lpType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string name;
-    if (!read_guest_astr_as_u16(lpName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpName, name)) return wnet_ret(WN_BAD_POINTER_);
     *lpType = 0; /* WNDT_NORMAL */
     return WN_NO_ERROR_;
 }
@@ -2592,14 +2592,14 @@ static WINAPI DWORD tt_WNetFMXEditPerm(LPSTR lpDriveName, HWND hwndFMX, DWORD nD
     (void)hwndFMX; (void)nDialogType;
     if (!lpDriveName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string drv;
-    if (!read_guest_astr_as_u16(lpDriveName, drv, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpDriveName, drv)) return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_NOT_SUPPORTED_);
 }
 
 static WINAPI DWORD tt_WNetFMXGetPermCaps(LPSTR lpDriveName)
 {
     std::u16string drv;
-    if (lpDriveName && !read_guest_astr_as_u16(lpDriveName, drv, 256)) return 0;
+    if (lpDriveName && !read_guest_astr_as_u16(lpDriveName, drv)) return 0;
     return 0;
 }
 
@@ -2613,7 +2613,7 @@ static WINAPI DWORD tt_WNetFMXGetPermHelp(LPSTR lpDriveName, DWORD nDialogType, 
     if (lpFileNameBuffer && *lpBufferSize > 0 && !tt_mem_writable(lpFileNameBuffer, *lpBufferSize))
         return wnet_ret(WN_BAD_POINTER_);
     std::u16string drv;
-    if (!read_guest_astr_as_u16(lpDriveName, drv, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpDriveName, drv)) return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_NOT_SUPPORTED_);
 }
 
@@ -2627,8 +2627,8 @@ static WINAPI DWORD tt_WNetLogonNotify(LPCWSTR lpPrimaryAuthenticator, void *lpL
         *lpLogonScripts = nullptr;
     }
     std::u16string tmp;
-    if (!read_guest_wstr(lpPrimaryAuthenticator, tmp, 256) || !read_guest_wstr(lpAuthentInfoType, tmp, 256) ||
-        !read_guest_wstr(lpPreviousAuthentInfoType, tmp, 256) || !read_guest_wstr(lpStationName, tmp, 256))
+    if (!read_guest_wstr(lpPrimaryAuthenticator, tmp) || !read_guest_wstr(lpAuthentInfoType, tmp) ||
+        !read_guest_wstr(lpPreviousAuthentInfoType, tmp) || !read_guest_wstr(lpStationName, tmp))
         return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_NOT_SUPPORTED_);
 }
@@ -2640,8 +2640,8 @@ static WINAPI DWORD tt_WNetPasswordChangeNotify(LPCWSTR lpAuthentInfoType, void 
 {
     (void)lpAuthentInfo; (void)lpPreviousAuthentInfo; (void)StationHandle; (void)dwChangeInfo; (void)lpReserved;
     std::u16string tmp;
-    if (!read_guest_wstr(lpAuthentInfoType, tmp, 256) || !read_guest_wstr(lpPreviousAuthentInfoType, tmp, 256) ||
-        !read_guest_wstr(lpStationName, tmp, 256))
+    if (!read_guest_wstr(lpAuthentInfoType, tmp) || !read_guest_wstr(lpPreviousAuthentInfoType, tmp) ||
+        !read_guest_wstr(lpStationName, tmp))
         return wnet_ret(WN_BAD_POINTER_);
     return wnet_ret(WN_NOT_SUPPORTED_);
 }
@@ -2700,8 +2700,8 @@ static WINAPI void tt_WNetSetLastErrorW(DWORD err, LPWSTR lpError, LPWSTR lpProv
 {
     WNetExtError ex{};
     ex.code = err;
-    if (lpError) read_guest_wstr(lpError, ex.text, 4096);
-    if (lpProviders) read_guest_wstr(lpProviders, ex.provider, 4096);
+    if (lpError) read_guest_wstr(lpError, ex.text);
+    if (lpProviders) read_guest_wstr(lpProviders, ex.provider);
     g_tl_ext_error = std::move(ex);
 }
 static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProviders)
@@ -2710,11 +2710,11 @@ static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProvid
     ex.code = err;
     if (lpError) {
         std::string s;
-        if (read_guest_astr(lpError, s, 4096)) ex.text = tt_acp_to_u16(s);
+        if (read_guest_astr(lpError, s)) ex.text = tt_acp_to_u16(s);
     }
     if (lpProviders) {
         std::string s;
-        if (read_guest_astr(lpProviders, s, 4096)) ex.provider = tt_acp_to_u16(s);
+        if (read_guest_astr(lpProviders, s)) ex.provider = tt_acp_to_u16(s);
     }
     g_tl_ext_error = std::move(ex);
 }
@@ -2731,14 +2731,14 @@ static WINAPI DWORD tt_WNetGetProviderTypeW(LPCWSTR lpProvider, LPDWORD lpNetTyp
 {
     if (!lpProvider || !lpNetType || !tt_mem_writable(lpNetType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
-    if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     return provider_type_for_name(prov, lpNetType);
 }
 static WINAPI DWORD tt_WNetGetProviderTypeA(LPCSTR lpProvider, LPDWORD lpNetType)
 {
     if (!lpProvider || !lpNetType || !tt_mem_writable(lpNetType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov;
-    if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_astr_as_u16(lpProvider, prov)) return wnet_ret(WN_BAD_POINTER_);
     return provider_type_for_name(prov, lpNetType);
 }
 static WINAPI DWORD tt_WNetDirectoryNotifyW(HWND hwnd, LPWSTR lpDir, DWORD dwOper)
@@ -2801,9 +2801,9 @@ static WINAPI DWORD tt_I_MprSaveConn(HANDLE hKey, LPCWSTR lpProviderName, DWORD 
 {
     if (!lpLocalName || !lpRemoteName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string prov, user, local, remote;
-    if (lpProviderName && !read_guest_wstr(lpProviderName, prov, 512)) return wnet_ret(WN_BAD_POINTER_);
-    if (lpUserName && !read_guest_wstr(lpUserName, user, 512)) return wnet_ret(WN_BAD_POINTER_);
-    if (!read_guest_wstr(lpLocalName, local, 256) || !read_guest_wstr(lpRemoteName, remote, 2048))
+    if (lpProviderName && !read_guest_wstr(lpProviderName, prov)) return wnet_ret(WN_BAD_POINTER_);
+    if (lpUserName && !read_guest_wstr(lpUserName, user)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpLocalName, local) || !read_guest_wstr(lpRemoteName, remote))
         return wnet_ret(WN_BAD_POINTER_);
     return mpr_save_conn_reg(hKey, prov, dwProviderType, user, local, remote, dwType, dwProviderFlags, dwDeferFlags);
 }

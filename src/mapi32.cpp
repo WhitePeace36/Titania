@@ -2272,9 +2272,9 @@ struct MapiMemoryStream final : IStream_ {
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) override {
         if (plibNewPos && !tt_mem_writable(plibNewPos, sizeof(ULONGLONG))) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        size_t sz = data_.size();
-        if (fd_ >= 0) { struct stat st{}; if (!fstat(fd_, &st)) sz = (size_t)st.st_size; }
-        int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? (int64_t)sz : -1;
+        int64_t sz = (int64_t)data_.size();
+        if (fd_ >= 0) { struct stat st{}; if (!fstat(fd_, &st)) sz = (int64_t)st.st_size; }
+        int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? sz : -1;
         int64_t target = 0;
         const uint64_t max_pos = fd_ >= 0
             ? std::min<uint64_t>((uint64_t)std::numeric_limits<off_t>::max(), (uint64_t)SIZE_MAX)
@@ -2287,7 +2287,7 @@ struct MapiMemoryStream final : IStream_ {
         pos_ = (size_t)target;
         ULONGLONG new_pos = pos_;
         pthread_mutex_unlock(&mu_);
-        if (plibNewPos) *plibNewPos = new_pos;
+        if (plibNewPos && !tt_poke_copy(plibNewPos, &new_pos, sizeof(new_pos))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override {
@@ -3561,25 +3561,26 @@ static WINAPI ULONG tt_MAPISendDocuments(ULONG_PTR ulUIParam, LPSTR lpszDelimCha
     return MAPI_E_NOT_SUPPORTED_S;
 }
 
-static bool read_safe_opt_str(LPCSTR p, size_t max_len, std::string &out)
+static bool read_safe_opt_str(LPCSTR p, std::string &out)
 {
-    return tt_read_guest_astr(p, out, max_len, true);
+    return tt_peek_guest_astr(p, out, true);
 }
 
 static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, MapiMessageA *lpMessage, ULONG flFlags, ULONG ulReserved, LPSTR lpszMessageID)
 {
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
-    if (!lpMessage || !tt_mem_readable(lpMessage, sizeof(MapiMessageA)))
+    MapiMessageA msg{};
+    if (!lpMessage || !tt_peek_copy(&msg, lpMessage, sizeof(msg)))
         return MAPI_E_INVALID_MESSAGE;
     if (!lpszMessageID || !tt_mem_writable(lpszMessageID, 64))
         return MAPI_E_FAILURE_SIMPLE;
     StoredMail m;
-    if (!read_safe_opt_str(lpMessage->lpszSubject, 1u << 16, m.subject) ||
-        !read_safe_opt_str(lpMessage->lpszNoteText, 1u << 20, m.note) ||
-        !read_safe_opt_str(lpMessage->lpszMessageType, 256, m.msg_type) ||
-        !read_safe_opt_str(lpMessage->lpszDateReceived, 128, m.date_recv))
+    if (!read_safe_opt_str(msg.lpszSubject, m.subject) ||
+        !read_safe_opt_str(msg.lpszNoteText, m.note) ||
+        !read_safe_opt_str(msg.lpszMessageType, m.msg_type) ||
+        !read_safe_opt_str(msg.lpszDateReceived, m.date_recv))
         return MAPI_E_INVALID_MESSAGE;
-    m.flags = lpMessage->flFlags;
+    m.flags = msg.flFlags;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
@@ -3616,7 +3617,7 @@ static WINAPI ULONG tt_MAPIFindNext(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
     if (!lpszMessageID || !tt_mem_writable(lpszMessageID, 64))
         return MAPI_E_FAILURE_SIMPLE;
     std::string mtype, seed;
-    if (!read_safe_opt_str(lpszMessageType, 256, mtype) || !read_safe_opt_str(lpszSeedMessageID, 256, seed))
+    if (!read_safe_opt_str(lpszMessageType, mtype) || !read_safe_opt_str(lpszSeedMessageID, seed))
         return MAPI_E_FAILURE_SIMPLE;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
@@ -3653,7 +3654,7 @@ static WINAPI ULONG tt_MAPIReadMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
     if (!lpszMessageID || !lppMessage || !tt_mem_writable(lppMessage, sizeof(MapiMessageA *)))
         return MAPI_E_INVALID_MESSAGE;
     std::string msgid;
-    if (!read_safe_opt_str(lpszMessageID, 256, msgid))
+    if (!read_safe_opt_str(lpszMessageID, msgid))
         return MAPI_E_INVALID_MESSAGE;
     *lppMessage = nullptr;
     pthread_mutex_lock(&g_mapi_mu);
@@ -3697,7 +3698,7 @@ static WINAPI ULONG tt_MAPIDeleteMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, 
 {
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
     std::string msgid;
-    if (!lpszMessageID || !read_safe_opt_str(lpszMessageID, 256, msgid)) return MAPI_E_INVALID_MESSAGE;
+    if (!lpszMessageID || !read_safe_opt_str(lpszMessageID, msgid)) return MAPI_E_INVALID_MESSAGE;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
@@ -3720,7 +3721,7 @@ static WINAPI ULONG tt_MAPIResolveName(ULONG_PTR lhSession, ULONG_PTR ulUIParam,
     if (!lpszName || !lppRecip || !tt_mem_writable(lppRecip, sizeof(MapiRecipDescA *)))
         return MAPI_E_FAILURE_SIMPLE;
     std::string name;
-    if (!read_safe_opt_str(lpszName, 4096, name))
+    if (!read_safe_opt_str(lpszName, name))
         return MAPI_E_FAILURE_SIMPLE;
     *lppRecip = nullptr;
     LPVOID base = nullptr;
@@ -6583,7 +6584,7 @@ static WINAPI ULONG tt_BMAPIReadMail(ULONG_PTR *lplMsg, ULONG *lpnRecips, ULONG 
     if (lpnRecips) (void)tt_poke_copy(lpnRecips, &zero_u, sizeof zero_u);
     if (lpnFiles) (void)tt_poke_copy(lpnFiles, &zero_u, sizeof zero_u);
     std::string msgid;
-    if (!lpszMessageID || !read_safe_opt_str(lpszMessageID, 256, msgid)) return MAPI_E_INVALID_MESSAGE;
+    if (!lpszMessageID || !read_safe_opt_str(lpszMessageID, msgid)) return MAPI_E_INVALID_MESSAGE;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
@@ -6731,7 +6732,7 @@ static WINAPI ULONG tt_cmc_list(ULONG session, LPSTR msg_type, ULONG flags, CMC_
     if (!count_only && (!result || !tt_mem_writable(result, sizeof(void *)))) return CMC_E_INVALID_PARAM_CODE;
     if (result && tt_mem_writable(result, sizeof(void *))) *result = nullptr;
     std::string mtype;
-    if (!read_safe_opt_str(msg_type, 256, mtype)) return CMC_E_INVALID_PARAM_CODE;
+    if (!read_safe_opt_str(msg_type, mtype)) return CMC_E_INVALID_PARAM_CODE;
     std::vector<StoredMail> matches;
     pthread_mutex_lock(&g_mapi_mu);
     if (!g_sessions.count((ULONG_PTR)session)) { pthread_mutex_unlock(&g_mapi_mu); return CMC_E_INVALID_SESSION_CODE; }
@@ -6848,7 +6849,7 @@ static WINAPI ULONG tt_cmc_look_up(ULONG session, CMC_recipient_ *recip_in, ULON
     *count = 0;
     *recip_out = nullptr;
     std::string name;
-    if (!recip_in->name || !read_safe_opt_str(recip_in->name, 4096, name)) return CMC_E_INVALID_PARAM_CODE;
+    if (!recip_in->name || !read_safe_opt_str(recip_in->name, name)) return CMC_E_INVALID_PARAM_CODE;
     pthread_mutex_lock(&g_mapi_mu);
     bool ok = g_sessions.count((ULONG_PTR)session) != 0;
     pthread_mutex_unlock(&g_mapi_mu);
@@ -6890,9 +6891,9 @@ static WINAPI ULONG tt_cmc_send_documents(LPSTR recips, LPSTR subject, LPSTR tex
 {
     (void)flags; (void)ui_id;
     std::string s;
-    if (!read_safe_opt_str(recips, 4096, s) || !read_safe_opt_str(subject, 4096, s) ||
-        !read_safe_opt_str(text_note, 65536, s) || !read_safe_opt_str(file_paths, 32768, s) ||
-        !read_safe_opt_str(file_names, 32768, s) || !read_safe_opt_str(delim, 16, s))
+    if (!read_safe_opt_str(recips, s) || !read_safe_opt_str(subject, s) ||
+        !read_safe_opt_str(text_note, s) || !read_safe_opt_str(file_paths, s) ||
+        !read_safe_opt_str(file_names, s) || !read_safe_opt_str(delim, s))
         return CMC_E_INVALID_PARAM_CODE;
     return CMC_E_NOT_SUPPORTED;
 }

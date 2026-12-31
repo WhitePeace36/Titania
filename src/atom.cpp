@@ -1305,12 +1305,12 @@ static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
     WCHAR w[MAX_ATOM_LEN + 1];
     UINT wl = tt_GlobalGetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
-    char t[MAX_ATOM_LEN * 3 + 1];
-    int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
+    char t[MAX_ATOM_LEN * 3 + 2];
+    int len = tt_utf16_to_acp(w, (int)wl, t, (int)(sizeof t - 1));
     if (len < 0) len = 0;
     int c = len < count - 1 ? len : count - 1;
-    if (!tt_mem_writable(buf, (size_t)c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memcpy(buf, t, (size_t)c); buf[c] = 0;
+    t[c] = 0;
+    if (!tt_poke_copy(buf, t, (size_t)c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (len >= count) { tt_set_last_error(234); return 0; }
     return (UINT)len;
 }
@@ -1429,14 +1429,13 @@ UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 static WINAPI __attribute__((noinline, cold))
 UINT get_atom_name_a_slow(const WCHAR *w, UINT wl, char *buf, uint32_t ucount)
 {
-    char t[MAX_ATOM_LEN * 3 + 1];
-    int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
+    char t[MAX_ATOM_LEN * 3 + 2];
+    int len = tt_utf16_to_acp(w, (int)wl, t, (int)(sizeof t - 1));
     if (len < 0) len = 0;
     size_t max_chars = (size_t)ucount - 1;
     size_t c = (size_t)len < max_chars ? (size_t)len : max_chars;
-    if (!tt_mem_writable(buf, c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (c) memcpy(buf, t, c);
-    buf[c] = 0;
+    t[c] = 0;
+    if (!tt_poke_copy(buf, t, c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return (UINT)c;
 }
 static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))

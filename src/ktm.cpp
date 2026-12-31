@@ -158,11 +158,10 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     }
     KtmGuid id = make_guid();
     if (uow) {
-        if (!tt_mem_readable(uow, sizeof(KtmGuid))) {
+        if (!tt_peek_copy(&id, uow, sizeof(KtmGuid))) {
             tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
             return INVALID_HANDLE_VALUE;
         }
-        memcpy(&id, uow, sizeof(KtmGuid));
     }
     std::u16string dstr;
     if (!read_optional_wstr(desc, dstr)) {
@@ -230,12 +229,11 @@ static WINAPI HANDLE tt_PrivCreateTransaction(void *sa, void *uow, DWORD opts, D
 
 static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
 {
-    if (!tx_id || !tt_mem_readable(tx_id, sizeof(KtmGuid))) {
+    KtmGuid g{};
+    if (!tx_id || !tt_peek_copy(&g, tx_id, sizeof(g))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    KtmGuid g{};
-    memcpy(&g, tx_id, sizeof(g));
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
@@ -333,11 +331,10 @@ static WINAPI BOOL tt_GetTransactionId(HANDLE h, void *out_id)
 {
     KtmRef<tx_state> t;
     if (DWORD err = tx_get(h, tt_ktm::TX_QUERY_INFORMATION, t)) { tt_set_last_error(err); return FALSE; }
-    if (!out_id || !tt_mem_writable(out_id, sizeof(KtmGuid))) {
+    if (!out_id || !tt_poke_copy(out_id, &t->id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(out_id, &t->id, sizeof(KtmGuid));
     return TRUE;
 }
 
@@ -377,16 +374,24 @@ static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD 
             desc_copy = t->desc;
         }
     }
-    if (outcome) *outcome = st_val == 1 ? 2 : st_val == 2 ? 3 : 1;
-    if (iso) *iso = iso_val;
-    if (isof) *isof = isof_val;
-    if (timeout) *timeout = to_val;
+    DWORD out_val = st_val == 1 ? 2 : st_val == 2 ? 3 : 1;
+    if ((outcome && !tt_poke_copy(outcome, &out_val, sizeof(out_val))) ||
+        (iso && !tt_poke_copy(iso, &iso_val, sizeof(iso_val))) ||
+        (isof && !tt_poke_copy(isof, &isof_val, sizeof(isof_val))) ||
+        (timeout && !tt_poke_copy(timeout, &to_val, sizeof(to_val)))) {
+        tt_set_last_error(KTM_ERR_NOACCESS);
+        return FALSE;
+    }
     if (desc && n) {
         size_t copy = desc_copy.size();
         bool truncated = copy + 1 > (size_t)n;
         if (truncated) copy = (size_t)n - 1;
-        if (copy) memcpy(desc, desc_copy.data(), copy * sizeof(WCHAR));
-        desc[copy] = 0;
+        WCHAR nul = 0;
+        if ((copy && !tt_poke_copy(desc, desc_copy.data(), copy * sizeof(WCHAR))) ||
+            !tt_poke_copy(desc + copy, &nul, sizeof(nul))) {
+            tt_set_last_error(KTM_ERR_NOACCESS);
+            return FALSE;
+        }
         if (truncated) {
             tt_set_last_error(KTM_ERR_MORE_DATA);
             return FALSE;
@@ -522,12 +527,11 @@ static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desir
 static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_access, ULONG open_opts)
 {
     (void)open_opts;
-    if (!tm_id || !tt_mem_readable(tm_id, sizeof(KtmGuid))) {
+    KtmGuid g{};
+    if (!tm_id || !tt_peek_copy(&g, tm_id, sizeof(g))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    KtmGuid g{};
-    memcpy(&g, tm_id, sizeof(g));
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
@@ -546,11 +550,10 @@ static WINAPI BOOL tt_GetTransactionManagerId(HANDLE h, void *out_id)
 {
     KtmRef<tm_state> m;
     if (DWORD err = tm_get(h, tt_ktm::TM_QUERY_INFORMATION, m)) { tt_set_last_error(err); return FALSE; }
-    if (!out_id || !tt_mem_writable(out_id, sizeof(KtmGuid))) {
+    if (!out_id || !tt_poke_copy(out_id, &m->id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(out_id, &m->id, sizeof(KtmGuid));
     return TRUE;
 }
 
@@ -568,7 +571,10 @@ static WINAPI BOOL tt_GetCurrentClockTransactionManager(HANDLE h, void *vclock_o
         tt::ScopedLock lk(reg.mu);
         vc = m->vclock;
     }
-    memcpy(vclock_out, &vc, sizeof(vc));
+    if (!tt_poke_copy(vclock_out, &vc, sizeof(vc))) {
+        tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -593,11 +599,10 @@ static WINAPI BOOL tt_RollforwardTransactionManager(HANDLE h, void *vclock_in)
     int64_t vc = 0;
     bool has_vc = false;
     if (vclock_in) {
-        if (!tt_mem_readable(vclock_in, sizeof(int64_t))) {
+        if (!tt_peek_copy(&vc, vclock_in, sizeof(vc))) {
             tt_set_last_error(KTM_ERR_NOACCESS);
             return FALSE;
         }
-        memcpy(&vc, vclock_in, sizeof(vc));
         has_vc = true;
     }
     auto &reg = ktm_reg();
@@ -609,7 +614,8 @@ static WINAPI BOOL tt_RollforwardTransactionManager(HANDLE h, void *vclock_in)
 
 static WINAPI BOOL tt_RenameTransactionManager(LPWSTR log_file_name, void *existing_tm_guid)
 {
-    if (!log_file_name || !existing_tm_guid || !tt_mem_readable(existing_tm_guid, sizeof(KtmGuid))) {
+    KtmGuid g{};
+    if (!log_file_name || !existing_tm_guid || !tt_peek_copy(&g, existing_tm_guid, sizeof(g))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -618,8 +624,6 @@ static WINAPI BOOL tt_RenameTransactionManager(LPWSTR log_file_name, void *exist
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    KtmGuid g{};
-    memcpy(&g, existing_tm_guid, sizeof(g));
     auto &reg = ktm_reg();
     tt::ScopedLock lk(reg.mu);
     auto it = reg.tms.find(guid_key(g));
@@ -651,11 +655,10 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     }
     KtmGuid id = make_guid();
     if (rm_id) {
-        if (!tt_mem_readable(rm_id, sizeof(KtmGuid))) {
+        if (!tt_peek_copy(&id, rm_id, sizeof(id))) {
             tt_set_last_error(KTM_ERR_NOACCESS);
             return INVALID_HANDLE_VALUE;
         }
-        memcpy(&id, rm_id, sizeof(id));
     }
     tt_sa_copy sa_own;
     const void *sa_p = sa;
@@ -723,12 +726,11 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
         tt_set_last_error(err);
         return INVALID_HANDLE_VALUE;
     }
-    if (!rm_guid || !tt_mem_readable(rm_guid, sizeof(KtmGuid))) {
+    KtmGuid g{};
+    if (!rm_guid || !tt_peek_copy(&g, rm_guid, sizeof(g))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    KtmGuid g{};
-    memcpy(&g, rm_guid, sizeof(g));
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
@@ -1023,12 +1025,11 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
 {
     KtmRef<rm_state> r;
     if (DWORD err = rm_get(rm_handle, 0, r)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
-    if (!enlist_id || !tt_mem_readable(enlist_id, sizeof(KtmGuid))) {
+    KtmGuid g{};
+    if (!enlist_id || !tt_peek_copy(&g, enlist_id, sizeof(g))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    KtmGuid g{};
-    memcpy(&g, enlist_id, sizeof(g));
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
@@ -1047,11 +1048,10 @@ static WINAPI BOOL tt_GetEnlistmentId(HANDLE h, void *out_id)
 {
     KtmRef<enlist_state> e;
     if (DWORD err = enlist_get(h, tt_ktm::EN_QUERY_INFORMATION, e)) { tt_set_last_error(err); return FALSE; }
-    if (!out_id || !tt_mem_writable(out_id, sizeof(KtmGuid))) {
+    if (!out_id || !tt_poke_copy(out_id, &e->id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(out_id, &e->id, sizeof(KtmGuid));
     return TRUE;
 }
 

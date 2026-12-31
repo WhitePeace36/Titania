@@ -10581,8 +10581,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
 {
     if (!result) return ST_INVALID_PARAMETER;
     NTSTATUS pst_nt = 0;
-    if (!tt_probe_write_range(result, sizeof *result, &pst_nt)) return (NTSTATUS_)pst_nt;
-    *result = nullptr;
+    if (!tt_probe_write_val(result, (TT_RTL_USER_PROCESS_PARAMETERS *)nullptr, &pst_nt)) return (NTSTATUS_)pst_nt;
     if (!ImagePathName) return ST_INVALID_PARAMETER;
 
     pp_ustr_snap s_image, s_dll, s_curdir_arg, s_cmdline, s_title, s_desktop, s_shell, s_runtime;
@@ -10605,8 +10604,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     RTL_USER_PROCESS_PARAMETERS cur_params_snap = {};
     bool have_cur_params = false;
     if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &cur_params_raw) &&
-        cur_params_raw && tt_mem_readable(cur_params_raw, sizeof cur_params_snap)) {
-        memcpy(&cur_params_snap, cur_params_raw, sizeof cur_params_snap);
+        cur_params_raw && tt_peek_copy(&cur_params_snap, cur_params_raw, sizeof cur_params_snap)) {
         have_cur_params = true;
     }
 

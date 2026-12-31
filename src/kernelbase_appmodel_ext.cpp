@@ -1227,11 +1227,11 @@ static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyName(const WCHAR *packa
         return ERROR_INSUFFICIENT_BUFFER;
 
     if (!tt_probe_write(packageName, (size_t)need_name * sizeof(WCHAR)) ||
-        !tt_probe_write(packagePublisherId, (size_t)need_pid * sizeof(WCHAR)))
+        !tt_probe_write(packagePublisherId, (size_t)need_pid * sizeof(WCHAR)) ||
+        !tt_poke_copy(packageName, name.c_str(), (size_t)need_name * sizeof(WCHAR)) ||
+        !tt_poke_copy(packagePublisherId, pid.c_str(), (size_t)need_pid * sizeof(WCHAR)))
         return ERROR_NOACCESS;
 
-    memcpy(packageName, name.c_str(), (size_t)need_name * sizeof(WCHAR));
-    memcpy(packagePublisherId, pid.c_str(), (size_t)need_pid * sizeof(WCHAR));
     return ERROR_SUCCESS;
 }
 
@@ -1259,9 +1259,9 @@ static WINAPI LONG tt_VerifyPackageId(const PACKAGE_ID_KB2 *packageId)
 {
     SaveLastError save_le;
     if (!packageId) return ERROR_INVALID_PARAMETER;
-    if (!tt_probe_read(packageId, sizeof(*packageId))) return ERROR_NOACCESS;
     PACKAGE_ID_KB2 id;
-    memcpy(&id, packageId, sizeof(id));
+    if (!tt_probe_read(packageId, sizeof(*packageId)) || !tt_peek_copy(&id, packageId, sizeof(id)))
+        return ERROR_NOACCESS;
 
     if (!arch_to_name(id.processorArchitecture)) return ERROR_INVALID_PARAMETER;
 
@@ -1438,12 +1438,11 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(Acl, sizeof(ACL_HDR_KB2))) {
+    ACL_HDR_KB2 hdr;
+    if (!tt_probe_read(Acl, sizeof(ACL_HDR_KB2)) || !tt_peek_copy(&hdr, Acl, sizeof(hdr))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    ACL_HDR_KB2 hdr;
-    memcpy(&hdr, Acl, sizeof(hdr));
     if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) ||
         hdr.AclSize < sizeof(ACL_HDR_KB2) ||
         (hdr.AclSize & 3u) != 0) {
@@ -1455,8 +1454,16 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
         return FALSE;
     }
     /* Snapshot guest ACL bytes once to eliminate live-memory TOCTOU across ACE/SID reads */
-    std::vector<BYTE> snap(hdr.AclSize);
-    memcpy(snap.data(), Acl, hdr.AclSize);
+    std::vector<BYTE> snap;
+    if (!tt::try_vec_grow(snap, hdr.AclSize)) {
+        tt_set_last_error(ERROR_OUTOFMEMORY_KB2);
+        return FALSE;
+    }
+    snap.resize(hdr.AclSize);
+    if (!tt_peek_copy(snap.data(), Acl, hdr.AclSize)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     memcpy(&hdr, snap.data(), sizeof(hdr));
     if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) ||
         hdr.AclSize < sizeof(ACL_HDR_KB2) ||
@@ -1594,11 +1601,11 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_probe_write(ObjectPath, (size_t)need * sizeof(WCHAR))) {
+    if (!tt_probe_write(ObjectPath, (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(ObjectPath, path.c_str(), (size_t)need * sizeof(WCHAR))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    memcpy(ObjectPath, path.c_str(), (size_t)need * sizeof(WCHAR));
     return TRUE;
 }
 
@@ -1734,22 +1741,21 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(TokenHandle, sizeof(HANDLE))) {
+    if (!tt_probe_write(TokenHandle, sizeof(HANDLE)) || !tt_poke(TokenHandle, (HANDLE)nullptr)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    *TokenHandle = nullptr;
 
     if (!SecurityCapabilities) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(SecurityCapabilities, sizeof(*SecurityCapabilities))) {
+    SECURITY_CAPABILITIES_KB2 sc;
+    if (!tt_probe_read(SecurityCapabilities, sizeof(*SecurityCapabilities)) ||
+        !tt_peek_copy(&sc, SecurityCapabilities, sizeof(sc))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    SECURITY_CAPABILITIES_KB2 sc;
-    memcpy(&sc, SecurityCapabilities, sizeof(sc));
     if (sc.Reserved != 0 || !sc.AppContainerSid) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3126,15 +3132,13 @@ static std::u16string am_ascii_to_u16(const std::string &s)
 static LONG am_write_astr(const std::string &s, UINT32 *pLen, char *buf)
 {
     if (!pLen) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_NOACCESS;
-    UINT32 cap = *pLen;
+    UINT32 cap = 0;
+    if (!tt_mem_writable(pLen, sizeof(UINT32)) || !tt_peek_copy(&cap, pLen, sizeof(cap))) return ERROR_NOACCESS;
     if (!buf && cap > 0) return ERROR_INVALID_PARAMETER;
     UINT32 need = (UINT32)(s.size() + 1);
-    *pLen = need;
+    if (!tt_poke_copy(pLen, &need, sizeof(need))) return ERROR_NOACCESS;
     if (!buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(buf, need)) return ERROR_NOACCESS;
-    memcpy(buf, s.data(), s.size());
-    buf[s.size()] = 0;
+    if (!tt_poke_copy(buf, s.c_str(), need)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -3164,8 +3168,7 @@ static bool am_parse_pkg_id_a(const void *pkgId, PACKAGE_ID_A_KB2 &out_id,
                               bool check_arch_and_consistency, LONG *err_out)
 {
     if (!pkgId) { *err_out = ERROR_INVALID_PARAMETER; return false; }
-    if (!tt_mem_readable(pkgId, sizeof(PACKAGE_ID_A_KB2))) { *err_out = ERROR_NOACCESS; return false; }
-    memcpy(&out_id, pkgId, sizeof(out_id));
+    if (!tt_peek_copy(&out_id, pkgId, sizeof(out_id))) { *err_out = ERROR_NOACCESS; return false; }
     if (check_arch_and_consistency && !arch_to_name(out_id.processorArchitecture)) {
         *err_out = ERROR_INVALID_PARAMETER;
         return false;
@@ -3648,10 +3651,9 @@ static WINAPI LONG tt_ParseApplicationUserModelIdA(const char *aumid, UINT32 *pf
     *praidLen = need_praid;
     if (!pfnOut || have_pfn < need_pfn || !praidOut || have_praid < need_praid)
         return ERROR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(pfnOut, need_pfn) || !tt_mem_writable(praidOut, need_praid))
+    if (!tt_mem_writable(pfnOut, need_pfn) || !tt_mem_writable(praidOut, need_praid) ||
+        !tt_poke_copy(pfnOut, pfn.c_str(), need_pfn) || !tt_poke_copy(praidOut, praid.c_str(), need_praid))
         return ERROR_NOACCESS;
-    memcpy(pfnOut, pfn.c_str(), need_pfn);
-    memcpy(praidOut, praid.c_str(), need_praid);
     return ERROR_SUCCESS;
 }
 
@@ -3683,10 +3685,9 @@ static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyNameA(const char *pfn, 
     *pubLen = need_pub;
     if (!nameOut || have_name < need_name || !pubOut || have_pub < need_pub)
         return ERROR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(nameOut, need_name) || !tt_mem_writable(pubOut, need_pub))
+    if (!tt_mem_writable(nameOut, need_name) || !tt_mem_writable(pubOut, need_pub) ||
+        !tt_poke_copy(nameOut, name.c_str(), need_name) || !tt_poke_copy(pubOut, pid.c_str(), need_pub))
         return ERROR_NOACCESS;
-    memcpy(nameOut, name.c_str(), need_name);
-    memcpy(pubOut, pid.c_str(), need_pub);
     return ERROR_SUCCESS;
 }
 
@@ -3724,14 +3725,14 @@ static WINAPI LONG tt_PackageIdFromFullNameA(const char *fullName, UINT32 flags,
     id.version.Revision = parsed.revision;
     char *dst = (char *)(buf + sizeof(PACKAGE_ID_A_KB2));
     id.name = dst;
-    memcpy(dst, nm.c_str(), nm.size() + 1);
+    if (!tt_poke_copy(dst, nm.c_str(), nm.size() + 1)) return ERROR_NOACCESS;
     dst += nm.size() + 1;
     id.resourceId = dst;
-    memcpy(dst, rid.c_str(), rid.size() + 1);
+    if (!tt_poke_copy(dst, rid.c_str(), rid.size() + 1)) return ERROR_NOACCESS;
     dst += rid.size() + 1;
     id.publisherId = dst;
-    memcpy(dst, pid.c_str(), pid.size() + 1);
-    memcpy(buf, &id, sizeof(id));
+    if (!tt_poke_copy(dst, pid.c_str(), pid.size() + 1)) return ERROR_NOACCESS;
+    if (!tt_poke_copy(buf, &id, sizeof(id))) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -3972,7 +3973,7 @@ static WINAPI LONG tt_PackagePublisherIdFromPublisher(const WCHAR *pub, UINT32 *
     if (!tt_mem_writable(out, need * sizeof(WCHAR))) return ERROR_NOACCESS;
     std::u16string pid;
     if (!compute_publisher_id(s, pid)) return ERROR_NOT_ENOUGH_MEMORY;
-    memcpy(out, pid.c_str(), need * sizeof(WCHAR));
+    if (!tt_poke_copy(out, pid.c_str(), need * sizeof(WCHAR))) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_PublisherFromPackageFullName(const WCHAR *fullName, UINT32 *pLen, WCHAR *out)
@@ -3993,8 +3994,7 @@ static WINAPI NTSTATUS tt_PsmGetAumidFromKey(const WCHAR *key, WCHAR *buf, ULONG
 }
 static WINAPI NTSTATUS tt_PsmGetDynamicIdFromKey(const WCHAR *key, void *guidOut)
 {
-    if (!guidOut || !tt_mem_writable(guidOut, 16)) return (NTSTATUS)0xC000000D;
-    memset(guidOut, 0, 16);
+    if (!guidOut || !tt_poke_zero(guidOut, 16)) return (NTSTATUS)0xC000000D;
     std::u16string s;
     if (!am_read_wstr(key, s, 256) || s.empty()) return (NTSTATUS)0xC000000D;
     return (NTSTATUS)0xC0000225;

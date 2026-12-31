@@ -537,11 +537,9 @@ static LONG comctl32_dll_get_version(void *pdvi, bool v6)
 {
     struct DLLVERSIONINFO_ { DWORD cbSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformID; };
     struct DLLVERSIONINFO2_ { DLLVERSIONINFO_ info1; DWORD dwFlags; alignas(8) uint64_t ullVersion; };
-    if (!pdvi || !tt_mem_readable(pdvi, sizeof(DWORD))) return (LONG)0x80070057u /* E_INVALIDARG */;
     DWORD cb = 0;
-    memcpy(&cb, pdvi, sizeof cb);
+    if (!pdvi || !tt_peek_copy(&cb, pdvi, sizeof cb)) return (LONG)0x80070057u /* E_INVALIDARG */;
     if (cb != sizeof(DLLVERSIONINFO_) && cb != sizeof(DLLVERSIONINFO2_)) return (LONG)0x80070057u;
-    if (!tt_mem_writable(pdvi, cb)) return (LONG)0x80070057u;
     DLLVERSIONINFO2_ out = {};
     out.info1.cbSize = cb;
     out.info1.dwMajorVersion = v6 ? 6 : 5;
@@ -551,7 +549,7 @@ static LONG comctl32_dll_get_version(void *pdvi, bool v6)
     out.dwFlags = 0;
     out.ullVersion = ((uint64_t)out.info1.dwMajorVersion << 48) | ((uint64_t)out.info1.dwMinorVersion << 32)
                    | ((uint64_t)out.info1.dwBuildNumber << 16) | 1ULL;
-    memcpy(pdvi, &out, cb);
+    if (!tt_poke_copy(pdvi, &out, cb)) return (LONG)0x80070057u;
     return 0 /* S_OK */;
 }
 static WINAPI LONG tt_comctl32_v5_DllGetVersion(void *pdvi) { return comctl32_dll_get_version(pdvi, false); }

@@ -3496,13 +3496,23 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (name) {
-        if (!lbl.empty()) memcpy(name, lbl.c_str(), lbl.size() * sizeof(WCHAR));
-        name[lbl.size()] = 0;
+        WCHAR nul = 0;
+        if ((!lbl.empty() && !tt_poke_copy(name, lbl.c_str(), lbl.size() * sizeof(WCHAR))) ||
+            !tt_poke_copy(name + lbl.size(), &nul, sizeof nul)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
-    if (serial) *serial = tt_fp::volume_serial(st.st_dev, fd, fp);
-    if (maxc) *maxc = 255;
-    if (flags) *flags = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;   /* (as GetVolumeInformationW / FileFsAttributeInformation: object IDs + open-by-FileId for Go ReadDir) */
-    if (fs) memcpy(fs, kind, kl * sizeof(WCHAR));
+    if (serial) {
+        DWORD sv = tt_fp::volume_serial(st.st_dev, fd, fp);
+        if (!tt_poke_copy(serial, &sv, sizeof sv)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
+    if (maxc) {
+        DWORD mc = 255;
+        if (!tt_poke_copy(maxc, &mc, sizeof mc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
+    if (flags) {
+        DWORD fv = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;
+        if (!tt_poke_copy(flags, &fv, sizeof fv)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
+    if (fs && !tt_poke_copy(fs, kind, kl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* NtReadFile/NtWriteFile: Rust's std does all handle I/O through them (stdout, stderr, files,

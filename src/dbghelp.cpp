@@ -309,12 +309,12 @@ struct DbgGuestBuf {
     DbgGuestBuf(const DbgGuestBuf &) = delete;
     DbgGuestBuf &operator=(const DbgGuestBuf &) = delete;
 };
-bool read_guest_cstr(const char *p, size_t max_len, std::string &out);
-bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out);
-template <class C> bool read_guest_str_t(const C *p, size_t max_len, std::string &out)
+bool read_guest_cstr(const char *p, std::string &out);
+bool read_guest_wstr(const WCHAR *p, std::string &out);
+template <class C> bool read_guest_str_t(const C *p, std::string &out)
 {
-    if constexpr (sizeof(C) == 1) return read_guest_cstr((const char *)p, max_len, out);
-    else return read_guest_wstr((const WCHAR *)p, max_len, out);
+    if constexpr (sizeof(C) == 1) return read_guest_cstr((const char *)p, out);
+    else return read_guest_wstr((const WCHAR *)p, out);
 }
 pthread_mutex_t sym_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void sym_lock_region(void) { tt_mutex_region(&sym_lock); }
@@ -1281,8 +1281,8 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
 static WINAPI DWORD64 tt_SymLoadModuleEx(HANDLE process, HANDLE file, const char *image, const char *modname, DWORD64 base, DWORD size, void *data, DWORD flags)
 {
     std::string img_s, mod_s;
-    if ((image && !read_guest_cstr(image, 32768, img_s)) ||
-        (modname && !read_guest_cstr(modname, 32768, mod_s))) {
+    if ((image && !read_guest_cstr(image, img_s)) ||
+        (modname && !read_guest_cstr(modname, mod_s))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return 0;
     }
@@ -1849,7 +1849,7 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
     {
         std::string m("*");
         if (raw_mask) {
-            if (!read_guest_str_t(raw_mask, 4096, m)) {
+            if (!read_guest_str_t(raw_mask, m)) {
                 tt::ScopedLock l(sym_lock);
                 if (find_proc(process)) tt_set_last_error(ERROR_INVALID_PARAMETER_);
                 return FALSE;
@@ -2161,8 +2161,8 @@ BOOL enum_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, const C *raw_f
     auto &hits = *hits_box;
     {
         std::string so, sf;
-        if ((raw_obj && !read_guest_str_t(raw_obj, 1024, so)) ||
-            (raw_file && !read_guest_str_t(raw_file, 1024, sf))) {
+        if ((raw_obj && !read_guest_str_t(raw_obj, so)) ||
+            (raw_file && !read_guest_str_t(raw_file, sf))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
@@ -2224,7 +2224,7 @@ static WINAPI BOOL tt_SymGetLineFromAddr(HANDLE process, DWORD addr, DWORD *disp
 static WINAPI BOOL tt_SymGetLineFromName64(HANDLE process, const char *mod, const char *file, DWORD ln, LONG *disp, IMAGEHLP_LINE64_ *line)
 {
     std::string sm, sf;
-    if ((mod && !read_guest_cstr(mod, 1024, sm)) || !read_guest_cstr(file, 1024, sf)) {
+    if ((mod && !read_guest_cstr(mod, sm)) || !read_guest_cstr(file, sf)) {
         tt::ScopedLock l(sym_lock);
         if (find_proc(process)) tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -2235,7 +2235,7 @@ static WINAPI BOOL tt_SymGetLineFromNameW64(HANDLE process, const WCHAR *mod, co
 {
     if (!validate_line_w(line)) return FALSE;
     std::string sm, sf;
-    if ((mod && !read_guest_wstr(mod, 1024, sm)) || !read_guest_wstr(file, 1024, sf)) {
+    if ((mod && !read_guest_wstr(mod, sm)) || !read_guest_wstr(file, sf)) {
         tt::ScopedLock l(sym_lock);
         if (find_proc(process)) tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -2271,7 +2271,7 @@ static WINAPI BOOL tt_SymGetLineFromInlineContextW(HANDLE process, DWORD64 addr,
 static WINAPI BOOL tt_SymGetLineFromName(HANDLE process, const char *mod, const char *file, DWORD ln, LONG *disp, IMAGEHLP_LINE_ *line)
 {
     std::string sm, sf;
-    if ((mod && !read_guest_cstr(mod, 1024, sm)) || !read_guest_cstr(file, 1024, sf)) {
+    if ((mod && !read_guest_cstr(mod, sm)) || !read_guest_cstr(file, sf)) {
         tt::ScopedLock l(sym_lock);
         if (find_proc(process)) tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -3430,7 +3430,7 @@ static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const cha
 {
     std::string name_copy;
     SYMBOL_INFO_T<char> in_si = {};
-    if (!read_guest_cstr(name, 1024, name_copy) || name_copy.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
+    if (!read_guest_cstr(name, name_copy) || name_copy.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
         !tt_peek_copy(&in_si, si, offsetof(SYMBOL_INFO_T<char>, Name)) ||
         in_si.SizeOfStruct != sizeof(SYMBOL_INFO_T<char>)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -3694,7 +3694,7 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
 static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const char *src, void **token, DWORD *size)
 {
     std::string src_copy;
-    if (!src || !read_guest_cstr(src, 1024, src_copy) || src_copy.empty() ||
+    if (!src || !read_guest_cstr(src, src_copy) || src_copy.empty() ||
         !token || !size || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -3762,7 +3762,7 @@ static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const 
 static WINAPI BOOL tt_SymGetSourceFileTokenW(HANDLE process, ULONG64 base, const WCHAR *src, void **token, DWORD *size)
 {
     std::string src_copy;
-    if (!src || !read_guest_wstr(src, 1024, src_copy) || src_copy.empty() ||
+    if (!src || !read_guest_wstr(src, src_copy) || src_copy.empty() ||
         !token || !size || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -3834,26 +3834,32 @@ constexpr DWORD SSRVOPT_DWORD_    = 0x0002u;
 constexpr DWORD SSRVOPT_DWORDPTR_ = 0x0004u;
 constexpr DWORD SSRVOPT_GUIDPTR_  = 0x0008u;
 
-bool read_guest_cstr(const char *p, size_t max_len, std::string &out)
+bool read_guest_cstr(const char *p, std::string &out)
 {
-    (void)max_len;
+    out.clear();
     std::string raw;
     if (!p || !tt_peek_guest_astr(p, raw)) return false;
     tt::AU u(raw.c_str(), tt_file_cp());
-    out.assign(u.c_str() ? u.c_str() : "");
+    const char *s = u.c_str() ? u.c_str() : "";
+    size_t len = strlen(s);
+    if (!tt::try_str_reserve(out, len)) return false;
+    out.assign(s, len);
     return true;
 }
 
-bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out)
+bool read_guest_wstr(const WCHAR *p, std::string &out)
 {
-    (void)max_len;
+    out.clear();
     std::u16string tmp;
     if (!p || !tt_peek_guest_wstr(p, tmp)) return false;
+    if (tmp.size() > (size_t)INT_MAX) return false;
     char *u = tt_w2u(reinterpret_cast<const WCHAR *>(tmp.c_str()), (int)tmp.size());
     if (!u) return false;
-    out.assign(u);
+    size_t len = strlen(u);
+    bool ok = tt::try_str_reserve(out, len);
+    if (ok) out.assign(u, len);
     free(u);
-    return true;
+    return ok;
 }
 
 bool write_guest_str_a(char *dst, size_t cap, const std::string &src)
@@ -4405,12 +4411,12 @@ static WINAPI HANDLE tt_FindDebugInfoFileEx(const char *file_name, const char *s
 {
     tt::Box<find_file_state> st;
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, 1024, st->fn)) {
+    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, st->fn)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
     if (st->fn.empty()) return NULL;
-    if (sym_path && !read_guest_cstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    if (sym_path && !read_guest_cstr(sym_path, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
     return find_file_in_path_open<char>(*st, debug_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindDebugInfoFileExW(const WCHAR *file_name, const WCHAR *sym_path, WCHAR *debug_file_path,
@@ -4418,11 +4424,11 @@ static WINAPI HANDLE tt_FindDebugInfoFileExW(const WCHAR *file_name, const WCHAR
 {
     tt::Box<find_file_state> st;
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !debug_file_path) {
+    if (!read_guest_wstr(file_name, st->fn) || st->fn.empty() || !debug_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (sym_path && !read_guest_wstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    if (sym_path && !read_guest_wstr(sym_path, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
     return find_file_in_path_open<WCHAR>(*st, debug_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindDebugInfoFile(const char *file_name, const char *sym_path, char *debug_file_path)
@@ -4435,11 +4441,11 @@ static WINAPI HANDLE tt_FindExecutableImageEx(const char *file_name, const char 
 {
     tt::Box<find_file_state> st;
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!read_guest_cstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
+    if (!read_guest_cstr(file_name, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (sym_path && !read_guest_cstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    if (sym_path && !read_guest_cstr(sym_path, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
     return find_file_in_path_open<char>(*st, image_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindExecutableImageExW(const WCHAR *file_name, const WCHAR *sym_path, WCHAR *image_file_path,
@@ -4447,11 +4453,11 @@ static WINAPI HANDLE tt_FindExecutableImageExW(const WCHAR *file_name, const WCH
 {
     tt::Box<find_file_state> st;
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
+    if (!read_guest_wstr(file_name, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (sym_path && !read_guest_wstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    if (sym_path && !read_guest_wstr(sym_path, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
     return find_file_in_path_open<WCHAR>(*st, image_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindExecutableImage(const char *file_name, const char *sym_path, char *image_file_path)
@@ -4467,8 +4473,8 @@ static WINAPI BOOL tt_EnumDirTree(HANDLE process, const char *root_path, const c
     tt::Box<tree_search_state> st_box;
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tree_search_state &st = *st_box;
-    if (!root_path || !input_path || !read_guest_cstr(root_path, 1024, st.root) ||
-        !read_guest_cstr(input_path, 1024, st.inp) ||
+    if (!root_path || !input_path || !read_guest_cstr(root_path, st.root) ||
+        !read_guest_cstr(input_path, st.inp) ||
         (output_buf && !tt_mem_writable(output_buf, sizeof(char)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -4517,8 +4523,8 @@ static WINAPI BOOL tt_EnumDirTreeW(HANDLE process, const WCHAR *root_path, const
     tt::Box<tree_search_state> st_box;
     if (!st_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tree_search_state &st = *st_box;
-    if (!root_path || !input_path || !read_guest_wstr(root_path, 1024, st.root) ||
-        !read_guest_wstr(input_path, 1024, st.inp) ||
+    if (!root_path || !input_path || !read_guest_wstr(root_path, st.root) ||
+        !read_guest_wstr(input_path, st.inp) ||
         (output_buf && !tt_mem_writable(output_buf, sizeof(WCHAR)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -4588,10 +4594,10 @@ BOOL sym_find_file_in_path_t(HANDLE process, const C *raw_search, const C *raw_f
     auto &st = *st_box;
     bool has_sp = false;
     if (raw_search) {
-        if (!read_guest_str_t(raw_search, 4096, st.sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!read_guest_str_t(raw_search, st.sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         has_sp = !st.sp.empty();
     }
-    if (!read_guest_str_t(raw_file, 1024, st.fn) || st.fn.empty() || !found_file || !tt_mem_writable(found_file, sizeof(C))) {
+    if (!read_guest_str_t(raw_file, st.fn) || st.fn.empty() || !found_file || !tt_mem_writable(found_file, sizeof(C))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -4799,10 +4805,10 @@ static WINAPI BOOL tt_SymGetSymbolFile(HANDLE process, const char *sym_path, con
     std::string sp, img;
     bool has_sp = false;
     if (sym_path) {
-        if (!read_guest_cstr(sym_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!read_guest_cstr(sym_path, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         has_sp = true;
     }
-    if (!read_guest_cstr(image_file, 1024, img) || img.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_cstr(image_file, img) || img.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return sym_get_symbol_file_t<char>(process, has_sp ? &sp : nullptr, img, type, sym_file, c_sym_file, dbg_file, c_dbg_file);
 }
 
@@ -4812,10 +4818,10 @@ static WINAPI BOOL tt_SymGetSymbolFileW(HANDLE process, const WCHAR *sym_path, c
     std::string sp, img;
     bool has_sp = false;
     if (sym_path) {
-        if (!read_guest_wstr(sym_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (!read_guest_wstr(sym_path, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         has_sp = true;
     }
-    if (!read_guest_wstr(image_file, 1024, img) || img.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(image_file, img) || img.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return sym_get_symbol_file_t<WCHAR>(process, has_sp ? &sp : nullptr, img, type, sym_file, c_sym_file, dbg_file, c_dbg_file);
 }
 static WINAPI BOOL tt_SymRegisterCallback64(HANDLE process, void *cb, ULONG64 ctx)
@@ -4934,7 +4940,7 @@ static WINAPI BOOL tt_SymMatchStringA(const char *str, const char *expr, BOOL ca
 {
     if (!str || !expr) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     std::string sa, ea;
-    if (!read_guest_cstr(str, 4096, sa) || !read_guest_cstr(expr, 4096, ea)) {
+    if (!read_guest_cstr(str, sa) || !read_guest_cstr(expr, ea)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -4945,7 +4951,7 @@ static WINAPI BOOL tt_SymMatchStringW(const WCHAR *str, const WCHAR *expr, BOOL 
 {
     if (!str || !expr) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     std::string sa, ea;
-    if (!read_guest_wstr(str, 4096, sa) || !read_guest_wstr(expr, 4096, ea)) {
+    if (!read_guest_wstr(str, sa) || !read_guest_wstr(expr, ea)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -5023,14 +5029,14 @@ static BOOL add_symbol_impl(HANDLE process, ULONG64 base, const std::string &nam
 static WINAPI BOOL tt_SymAddSymbol(HANDLE process, ULONG64 base, const char *name, DWORD64 addr, DWORD size, DWORD flags)
 {
     std::string na;
-    if (!read_guest_cstr(name, 2048, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_cstr(name, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return add_symbol_impl(process, base, na, addr, size, flags);
 }
 
 static WINAPI BOOL tt_SymAddSymbolW(HANDLE process, ULONG64 base, const WCHAR *name, DWORD64 addr, DWORD size, DWORD flags)
 {
     std::string na;
-    if (!read_guest_wstr(name, 2048, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(name, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return add_symbol_impl(process, base, na, addr, size, flags);
 }
 
@@ -5108,7 +5114,7 @@ static BOOL enum_source_files_t(HANDLE process, ULONG64 base, const C *raw_mask,
             if (!find_proc(process)) return FALSE;
         }
         std::string ma;
-        if (raw_mask && !read_guest_str_t(raw_mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (raw_mask && !read_guest_str_t(raw_mask, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
@@ -5184,8 +5190,8 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
             if (!find_proc(process)) return FALSE;
         }
         std::string so, sf;
-        if ((raw_obj && !read_guest_str_t(raw_obj, 1024, so)) ||
-            (raw_file && !read_guest_str_t(raw_file, 1024, sf))) {
+        if ((raw_obj && !read_guest_str_t(raw_obj, so)) ||
+            (raw_file && !read_guest_str_t(raw_file, sf))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
@@ -5273,7 +5279,7 @@ static BOOL enum_types_t(HANDLE process, ULONG64 base, const C *raw_mask, enum_s
             }
         }
         std::string ma;
-        if (raw_mask && !read_guest_str_t(raw_mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (raw_mask && !read_guest_str_t(raw_mask, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         const char *mask = raw_mask ? ma.c_str() : nullptr;
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
@@ -5468,7 +5474,7 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
             if (!find_proc(process)) return FALSE;
         }
         std::string ma;
-        if (raw_mask && !read_guest_str_t(raw_mask, 2048, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        if (raw_mask && !read_guest_str_t(raw_mask, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         const char *mask = raw_mask ? ma.c_str() : nullptr;
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
@@ -5609,28 +5615,6 @@ static WINAPI BOOL tt_SymSetContext(HANDLE process, IMAGEHLP_STACK_FRAME_ *frame
     return TRUE;
 }
 
-static bool read_guest_cstr_all(const char *p, std::string &out)
-{
-    out.clear();
-    std::string raw;
-    if (!p || !tt_peek_guest_astr(p, raw)) return false;
-    tt::AU u(raw.c_str(), tt_file_cp());
-    out.assign(u.c_str() ? u.c_str() : "");
-    return true;
-}
-
-static bool read_guest_wstr_all(const WCHAR *p, std::string &out)
-{
-    out.clear();
-    std::u16string tmp;
-    if (!p || !tt_peek_guest_wstr(p, tmp)) return false;
-    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(tmp.c_str()), (int)tmp.size());
-    if (!u) return false;
-    out.assign(u);
-    free(u);
-    return true;
-}
-
 static bool ensure_home_dir(HomeDirBuf &h, const std::string *new_dir)
 {
     std::string tmp_a;
@@ -5678,7 +5662,7 @@ static bool ensure_home_dir(HomeDirBuf &h, const std::string *new_dir)
 static WINAPI char *tt_SymSetHomeDirectory(HANDLE process, const char *dir)
 {
     std::string da;
-    if (dir && !read_guest_cstr_all(dir, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (dir && !read_guest_cstr(dir, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     tt::ScopedLock l(sym_lock);
     sym_process *p = nullptr;
     if (process) for (sym_process *q : procs) if (q->handle == process) { p = q; break; }
@@ -5691,7 +5675,7 @@ static WINAPI char *tt_SymSetHomeDirectory(HANDLE process, const char *dir)
 static WINAPI WCHAR *tt_SymSetHomeDirectoryW(HANDLE process, const WCHAR *dir)
 {
     std::string da;
-    if (dir && !read_guest_wstr_all(dir, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (dir && !read_guest_wstr(dir, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     tt::ScopedLock l(sym_lock);
     sym_process *p = nullptr;
     if (process) for (sym_process *q : procs) if (q->handle == process) { p = q; break; }
@@ -6010,7 +5994,7 @@ static WINAPI BOOL tt_SymSrvGetFileIndexInfo(const char *file, SYMSRV_INDEX_INFO
 {
     (void)flags;
     std::string fa;
-    if (!read_guest_cstr(file, 2048, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_cstr(file, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return symsrv_get_index_info_t<char>(fa, info);
 }
 
@@ -6018,7 +6002,7 @@ static WINAPI BOOL tt_SymSrvGetFileIndexInfoW(const WCHAR *file, SYMSRV_INDEX_IN
 {
     (void)flags;
     std::string fa;
-    if (!read_guest_wstr(file, 2048, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(file, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return symsrv_get_index_info_t<WCHAR>(fa, info);
 }
 
@@ -6060,7 +6044,7 @@ static WINAPI BOOL tt_SymSrvGetFileIndexes(const char *file, SYMSRV_GUID_ *guid,
 {
     (void)flags;
     std::string fa;
-    if (!read_guest_cstr(file, 2048, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_cstr(file, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return symsrv_get_file_indexes_impl(fa, guid, pdw1, pdw2);
 }
 
@@ -6068,7 +6052,7 @@ static WINAPI BOOL tt_SymSrvGetFileIndexesW(const WCHAR *file, SYMSRV_GUID_ *gui
 {
     (void)flags;
     std::string fa;
-    if (!read_guest_wstr(file, 2048, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(file, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return symsrv_get_file_indexes_impl(fa, guid, pdw1, pdw2);
 }
 
@@ -6084,7 +6068,7 @@ static WINAPI BOOL tt_SymUnDName64(IMAGEHLP_SYMBOL64_ *s, char *out, DWORD max_l
         return FALSE;
     }
     std::string nm;
-    if (!read_guest_cstr(s->Name, 4096, nm)) {
+    if (!read_guest_cstr(s->Name, nm)) {
         tt_set_last_error(0xC0000005u);
         return FALSE;
     }
@@ -6104,7 +6088,7 @@ static WINAPI BOOL tt_SymUnDName(IMAGEHLP_SYMBOL_ *s, char *out, DWORD max_len)
         return FALSE;
     }
     std::string nm;
-    if (!read_guest_cstr(s->Name, 4096, nm)) {
+    if (!read_guest_cstr(s->Name, nm)) {
         tt_set_last_error(0xC0000005u);
         return FALSE;
     }
@@ -8106,7 +8090,7 @@ static WINAPI BOOL tt_DbgHelpCreateUserDumpW(const WCHAR *file_name, void *cb, v
     (void)cb; (void)user_data;
     std::string fname = "user.dmp";
     if (file_name) {
-        if (!read_guest_wstr(file_name, 1024, fname) || fname.empty()) {
+        if (!read_guest_wstr(file_name, fname) || fname.empty()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
@@ -8126,7 +8110,7 @@ static WINAPI BOOL tt_DbgHelpCreateUserDump(const char *file_name, void *cb, voi
 {
     if (!file_name) return tt_DbgHelpCreateUserDumpW(nullptr, cb, user_data);
     std::string fa;
-    if (!read_guest_cstr(file_name, 1024, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_cstr(file_name, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U16 w(fa.c_str());
     return tt_DbgHelpCreateUserDumpW(w.c_str(), cb, user_data);
 }
@@ -8184,8 +8168,8 @@ std::unordered_set<void *> mapped_dbg_infos;
 static WINAPI void *tt_MapDebugInformation(HANDLE file_handle, char *file_name, char *sym_path, DWORD image_base)
 {
     std::string fa, sa;
-    if (file_name && !read_guest_cstr(file_name, 1024, fa)) return nullptr;
-    if (sym_path && !read_guest_cstr(sym_path, 4096, sa)) return nullptr;
+    if (file_name && !read_guest_cstr(file_name, fa)) return nullptr;
+    if (sym_path && !read_guest_cstr(sym_path, sa)) return nullptr;
     if (fa.empty() && !file_handle) return nullptr;
     char resolved[MAX_PATH] = {};
     if (!fa.empty()) {
@@ -8294,7 +8278,7 @@ static BOOL add_source_stream_impl(HANDLE process, ULONG64 base, const std::stri
 static WINAPI BOOL tt_SymAddSourceStream(HANDLE process, ULONG64 base, const char *stream_file, BYTE *buf, size_t size)
 {
     std::string sf;
-    if (stream_file && !read_guest_cstr(stream_file, 32768, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (stream_file && !read_guest_cstr(stream_file, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return add_source_stream_impl(process, base, stream_file ? &sf : nullptr, buf, size);
 }
 
@@ -8304,7 +8288,7 @@ static WINAPI BOOL tt_SymAddSourceStreamA(HANDLE process, ULONG64 base, const ch
 static WINAPI BOOL tt_SymAddSourceStreamW(HANDLE process, ULONG64 base, const WCHAR *stream_file, BYTE *buf, size_t size)
 {
     std::string sf;
-    if (stream_file && !read_guest_wstr(stream_file, 32768, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (stream_file && !read_guest_wstr(stream_file, sf)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return add_source_stream_impl(process, base, stream_file ? &sf : nullptr, buf, size);
 }
 
@@ -8369,7 +8353,7 @@ static BOOL delete_symbol_impl(HANDLE process, ULONG64 base, const std::string *
 static WINAPI BOOL tt_SymDeleteSymbol(HANDLE process, ULONG64 base, const char *name, DWORD64 addr, DWORD flags)
 {
     std::string na;
-    if (name && !read_guest_cstr(name, 2048, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (name && !read_guest_cstr(name, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (na.empty() && addr == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return delete_symbol_impl(process, base, name ? &na : nullptr, addr, flags);
 }
@@ -8377,7 +8361,7 @@ static WINAPI BOOL tt_SymDeleteSymbol(HANDLE process, ULONG64 base, const char *
 static WINAPI BOOL tt_SymDeleteSymbolW(HANDLE process, ULONG64 base, const WCHAR *name, DWORD64 addr, DWORD flags)
 {
     std::string na;
-    if (name && !read_guest_wstr(name, 2048, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (name && !read_guest_wstr(name, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (na.empty() && addr == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return delete_symbol_impl(process, base, name ? &na : nullptr, addr, flags);
 }
@@ -8565,7 +8549,7 @@ static WINAPI HANDLE tt_SymFindDebugInfoFile(HANDLE process, const char *file_na
 {
     tt::Box<find_file_state> st;
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, 1024, st->fn)) {
+    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, st->fn)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -8596,7 +8580,7 @@ static WINAPI HANDLE tt_SymFindDebugInfoFileW(HANDLE process, const WCHAR *file_
             if (u) { st->sp.assign(u); free(u); }
         }
     }
-    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !debug_file_path) {
+    if (!read_guest_wstr(file_name, st->fn) || st->fn.empty() || !debug_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -8608,7 +8592,7 @@ static WINAPI HANDLE tt_SymFindExecutableImage(HANDLE process, const char *file_
 {
     tt::Box<find_file_state> st;
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (!read_guest_cstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
+    if (!read_guest_cstr(file_name, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -8638,7 +8622,7 @@ static WINAPI HANDLE tt_SymFindExecutableImageW(HANDLE process, const WCHAR *fil
             if (u) { st->sp.assign(u); free(u); }
         }
     }
-    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
+    if (!read_guest_wstr(file_name, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -8655,8 +8639,8 @@ static WINAPI ULONG tt_SymGetFileLineOffsets64(HANDLE process, const char *mod_n
 {
     constexpr ULONG LINE_ERROR = 0xFFFFFFFFu;
     std::string ma, fa;
-    if (mod_name && !read_guest_cstr(mod_name, 1024, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
-    if (!read_guest_cstr(file_name, 1024, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
+    if (mod_name && !read_guest_cstr(mod_name, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
+    if (!read_guest_cstr(file_name, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
     size_t nbytes = 0;
     if (buf_lines > 0) {
         if (!buf || !tt::checked_mul((size_t)buf_lines, sizeof(DWORD64), &nbytes) || !tt_mem_writable(buf, nbytes)) {
@@ -8830,8 +8814,8 @@ static WINAPI BOOL tt_SymGetSourceVarFromToken(HANDLE process, void *token, cons
 {
     (void)params;
     std::string tok, vn;
-    if (!token || !read_guest_cstr((const char *)token, 4096, tok) ||
-        !read_guest_cstr(var_name, 256, vn) || !value || size == 0 || !tt_mem_writable(value, size)) {
+    if (!token || !read_guest_cstr((const char *)token, tok) ||
+        !read_guest_cstr(var_name, vn) || !value || size == 0 || !tt_mem_writable(value, size)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -8857,8 +8841,8 @@ static WINAPI BOOL tt_SymGetSourceVarFromTokenW(HANDLE process, void *token, con
     (void)params;
     std::string tok, vn;
     size_t nbytes = 0;
-    if (!token || !read_guest_wstr((const WCHAR *)token, 4096, tok) ||
-        !read_guest_wstr(var_name, 256, vn) || !value || size == 0 ||
+    if (!token || !read_guest_wstr((const WCHAR *)token, tok) ||
+        !read_guest_wstr(var_name, vn) || !value || size == 0 ||
         !tt::checked_mul((size_t)size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(value, nbytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -8881,7 +8865,7 @@ static WINAPI BOOL tt_SymGetSourceFileFromToken(HANDLE process, void *token, con
 {
     (void)params;
     std::string tok;
-    if (!token || !read_guest_cstr((const char *)token, 4096, tok) || !file_path || size == 0 || !tt_mem_writable(file_path, size)) {
+    if (!token || !read_guest_cstr((const char *)token, tok) || !file_path || size == 0 || !tt_mem_writable(file_path, size)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -8906,7 +8890,7 @@ static WINAPI BOOL tt_SymGetSourceFileFromTokenW(HANDLE process, void *token, co
     (void)params;
     std::string tok;
     size_t nbytes = 0;
-    if (!token || !read_guest_wstr((const WCHAR *)token, 4096, tok) || !file_path || size == 0 ||
+    if (!token || !read_guest_wstr((const WCHAR *)token, tok) || !file_path || size == 0 ||
         !tt::checked_mul((size_t)size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(file_path, nbytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -8957,7 +8941,7 @@ static WINAPI BOOL tt_SymGetSourceFile(HANDLE process, ULONG64 base, const char 
 {
     (void)params;
     std::string fs, out;
-    if (!read_guest_cstr(file_spec, 1024, fs) || fs.empty() || !file_path || size == 0 || !tt_mem_writable(file_path, size)) {
+    if (!read_guest_cstr(file_spec, fs) || fs.empty() || !file_path || size == 0 || !tt_mem_writable(file_path, size)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -8971,12 +8955,12 @@ static WINAPI BOOL tt_SymGetSourceFileW(HANDLE process, ULONG64 base, const WCHA
 {
     std::string fs, pa, out;
     size_t nbytes = 0;
-    if (!read_guest_wstr(file_spec, 1024, fs) || fs.empty() || !file_path || size == 0 ||
+    if (!read_guest_wstr(file_spec, fs) || fs.empty() || !file_path || size == 0 ||
         !tt::checked_mul((size_t)size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(file_path, nbytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (params && !read_guest_wstr(params, 1024, pa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (params && !read_guest_wstr(params, pa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!sym_get_source_file_u8(process, base, fs, out)) return FALSE;
     if (!write_guest_str_w(file_path, size, out)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     return TRUE;
@@ -8986,7 +8970,7 @@ static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WC
 {
     std::string na;
     SYMBOL_INFO_T<WCHAR> in_si = {};
-    if (!read_guest_wstr(name, 1024, na) || na.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
+    if (!read_guest_wstr(name, na) || na.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
         !tt_peek_copy(&in_si, si, offsetof(SYMBOL_INFO_T<WCHAR>, Name)) ||
         in_si.SizeOfStruct != sizeof(SYMBOL_INFO_T<WCHAR>)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -9396,7 +9380,7 @@ static WINAPI BOOL tt_SymSrvIsStore(HANDLE process, const char *path)
 {
     (void)process;
     std::string pa;
-    if (!read_guest_cstr(path, 1024, pa) || pa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_cstr(path, pa) || pa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return sym_srv_is_store_u8(pa);
 }
 
@@ -9404,7 +9388,7 @@ static WINAPI BOOL tt_SymSrvIsStoreW(HANDLE process, const WCHAR *path)
 {
     (void)process;
     std::string pa;
-    if (!read_guest_wstr(path, 1024, pa) || pa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(path, pa) || pa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return sym_srv_is_store_u8(pa);
 }
 
@@ -9437,7 +9421,7 @@ static WINAPI BOOL tt_SymSrvGetFileIndexString(HANDLE process, const char *srv_p
 {
     (void)process; (void)srv_path; (void)flags;
     std::string fa;
-    if (!read_guest_cstr(file, 1024, fa) || fa.empty() || !index_out || size == 0 || !tt_mem_writable(index_out, size)) {
+    if (!read_guest_cstr(file, fa) || fa.empty() || !index_out || size == 0 || !tt_mem_writable(index_out, size)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -9455,8 +9439,8 @@ static WINAPI BOOL tt_SymSrvGetFileIndexStringW(HANDLE process, const WCHAR *srv
     (void)process; (void)flags;
     std::string sa, fa;
     size_t nbytes = 0;
-    if (srv_path && !read_guest_wstr(srv_path, 1024, sa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (!read_guest_wstr(file, 1024, fa) || fa.empty() || !index_out || size == 0 ||
+    if (srv_path && !read_guest_wstr(srv_path, sa)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!read_guest_wstr(file, fa) || fa.empty() || !index_out || size == 0 ||
         !tt::checked_mul(size, sizeof(WCHAR), &nbytes) || !tt_mem_writable(index_out, nbytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -9477,8 +9461,8 @@ static WINAPI const char *tt_SymSrvDeltaName(HANDLE process, const char *sym_pat
 {
     (void)process;
     std::string sp, tp, f1, f2;
-    if ((sym_path && !read_guest_cstr(sym_path, 1024, sp)) || !read_guest_cstr(type, 64, tp) ||
-        !read_guest_cstr(file1, 1024, f1) || !read_guest_cstr(file2, 1024, f2)) {
+    if ((sym_path && !read_guest_cstr(sym_path, sp)) || !read_guest_cstr(type, tp) ||
+        !read_guest_cstr(file1, f1) || !read_guest_cstr(file2, f2)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9489,8 +9473,8 @@ static WINAPI const WCHAR *tt_SymSrvDeltaNameW(HANDLE process, const WCHAR *sym_
 {
     (void)process;
     std::string sp, tp, f1, f2;
-    if ((sym_path && !read_guest_wstr(sym_path, 1024, sp)) || !read_guest_wstr(type, 64, tp) ||
-        !read_guest_wstr(file1, 1024, f1) || !read_guest_wstr(file2, 1024, f2)) {
+    if ((sym_path && !read_guest_wstr(sym_path, sp)) || !read_guest_wstr(type, tp) ||
+        !read_guest_wstr(file1, f1) || !read_guest_wstr(file2, f2)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9841,7 +9825,7 @@ static WINAPI const char *tt_SymSrvGetSupplement(HANDLE process, const char *sym
 {
     (void)process;
     std::string sp, nd, fl, out;
-    if (!read_guest_cstr(sym_path, 4096, sp) || !read_guest_cstr(node, 4096, nd) || !read_guest_cstr(file, 4096, fl)) {
+    if (!read_guest_cstr(sym_path, sp) || !read_guest_cstr(node, nd) || !read_guest_cstr(file, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9853,7 +9837,7 @@ static WINAPI const WCHAR *tt_SymSrvGetSupplementW(HANDLE process, const WCHAR *
 {
     (void)process;
     std::string sp, nd, fl, out;
-    if (!read_guest_wstr(sym_path, 4096, sp) || !read_guest_wstr(node, 4096, nd) || !read_guest_wstr(file, 4096, fl)) {
+    if (!read_guest_wstr(sym_path, sp) || !read_guest_wstr(node, nd) || !read_guest_wstr(file, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9933,7 +9917,7 @@ static WINAPI const char *tt_SymSrvStoreFile(HANDLE process, const char *srv_pat
 {
     (void)process;
     std::string sp, fl, out;
-    if (!read_guest_cstr(srv_path, 4096, sp) || !read_guest_cstr(file, 4096, fl)) {
+    if (!read_guest_cstr(srv_path, sp) || !read_guest_cstr(file, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9945,7 +9929,7 @@ static WINAPI const WCHAR *tt_SymSrvStoreFileW(HANDLE process, const WCHAR *srv_
 {
     (void)process;
     std::string sp, fl, out;
-    if (!read_guest_wstr(srv_path, 4096, sp) || !read_guest_wstr(file, 4096, fl)) {
+    if (!read_guest_wstr(srv_path, sp) || !read_guest_wstr(file, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9957,7 +9941,7 @@ static WINAPI const char *tt_SymSrvStoreSupplement(HANDLE process, const char *s
 {
     (void)process;
     std::string sp, nd, fl, out;
-    if (!read_guest_cstr(sym_path, 4096, sp) || !read_guest_cstr(node, 4096, nd) || !read_guest_cstr(file, 4096, fl)) {
+    if (!read_guest_cstr(sym_path, sp) || !read_guest_cstr(node, nd) || !read_guest_cstr(file, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -9969,7 +9953,7 @@ static WINAPI const WCHAR *tt_SymSrvStoreSupplementW(HANDLE process, const WCHAR
 {
     (void)process;
     std::string sp, nd, fl, out;
-    if (!read_guest_wstr(sym_path, 4096, sp) || !read_guest_wstr(node, 4096, nd) || !read_guest_wstr(file, 4096, fl)) {
+    if (!read_guest_wstr(sym_path, sp) || !read_guest_wstr(node, nd) || !read_guest_wstr(file, fl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -10002,7 +9986,7 @@ static bool wdbg_read_args(const char *args, std::string &out)
 {
     out.clear();
     if (!args) return true;
-    if (!read_guest_cstr(args, 2048, out)) return false;
+    if (!read_guest_cstr(args, out)) return false;
     size_t s = 0;
     while (s < out.size() && (out[s] == ' ' || out[s] == '\t' || out[s] == '\r' || out[s] == '\n')) s++;
     size_t e = out.size();

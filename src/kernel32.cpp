@@ -1556,7 +1556,7 @@ static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
     NTSTATUS st = tt_nt_query_info_process_internal(h, 7 /* ProcessDebugPort */, &port, (ULONG)sizeof port, nullptr);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     BOOL v = port != 0;
-    memcpy(p, &v, sizeof v);
+    if (!tt_poke_copy(p, &v, sizeof v)) { tt_set_last_nt_error(STATUS_ACCESS_VIOLATION); return FALSE; }
     return TRUE;
 }
 /* kernel32's: jumps to kernelbase's DebugBreak (loader.cpp raise_page_code), whose int3 is the exception's address for both exports, as on
