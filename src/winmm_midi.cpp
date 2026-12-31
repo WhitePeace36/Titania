@@ -1024,13 +1024,12 @@ struct Stream {
     pthread_cond_t cv;
     std::deque<StreamBuf> q;
     DWORD off = 0;                 /* next event in q.front() */
-    bool playing = false, quit = false, idle = true, self_close = false;
+    bool playing = false, quit = false, idle = true, self_close = false, worker_done = false;
     DWORD tempo = 500000, timediv = 24;
     double base_ticks = 0, base_ms = 0, last_tick = 0;
     uint64_t base_time = 0;
     BYTE running = 0;
     HANDLE thread = nullptr;
-    DWORD tid = 0;
     uint64_t worker_fid = 0;
 
     Stream()
@@ -1074,6 +1073,12 @@ void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
 DWORD WINAPI player(void *arg)
 {
     Stream *s = (Stream *)arg;
+    tt::UnwindUndo done_undo(s, [](void *p) {
+        auto *st = static_cast<Stream *>(p);
+        tt::PlainLock l(st->lock);
+        st->worker_done = true;
+        pthread_cond_broadcast(&st->cv);
+    }, /*at_end=*/true);
     __atomic_store_n(&s->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
     tt_mmcss_scope mmcss("Audio");
     struct UnlockGuard {
@@ -1165,6 +1170,11 @@ DWORD WINAPI player(void *arg)
         }
         self = s->self_close;
         o = s->out;
+        done_undo.end();
+        if (!self) {
+            s->worker_done = true;
+            pthread_cond_broadcast(&s->cv);
+        }
     }
     if (self) {
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
@@ -1250,7 +1260,6 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         o->strm = s;
         DWORD err = 0;
         s->thread = tt_thread_create_native((void *)player, s, &err);
-        if (s->thread) s->tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(s->thread);
         if (!s->thread) {
             delete s;
             if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
@@ -1394,18 +1403,20 @@ WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream 
     }
     if (Stream *s = o->strm) {
         uint64_t sfid = __atomic_load_n(&s->worker_fid, __ATOMIC_ACQUIRE);
-        bool self = (sfid && sfid == tt_fiber_id()) ||
-                    (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == s->tid);
+        bool self = sfid != 0 && sfid == tt_fiber_id();
+        bool done = false;
         {
             tt::ScopedLock l(s->lock);
             s->quit = true;
             if (self) s->self_close = true;
+            pthread_cond_broadcast(&s->cv);
+            if (self) return MMSYSERR_NOERROR;
+            while (!s->worker_done && !exiting && !tt_process_only_exiter())
+                tt_cond_wait_look(&s->cv, &s->lock);
+            done = s->worker_done;
         }
-        pthread_cond_broadcast(&s->cv);
-        if (self) return MMSYSERR_NOERROR;
         exiting = exiting || tt_process_only_exiter();
-        if (!exiting) {
-            api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);   /* never free under the player */
+        if (done && !exiting) {
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
             delete s;
         }
@@ -1498,13 +1509,13 @@ struct MidiIn {
     unsigned users = 0;
     bool closing = false;
     bool self_close = false;
+    bool worker_done = false;
     /* ALSA sequencer capture state */
     snd_seq_t *alsa_seq = nullptr;
     snd_midi_event_t *alsa_dec = nullptr;
     int alsa_port = -1;
     int wake_pipe[2] = { -1, -1 };
     HANDLE thread = nullptr;
-    DWORD tid = 0;
     uint64_t worker_fid = 0;
     std::atomic<bool> quit{false};
 };
@@ -1762,6 +1773,12 @@ void deliver_virtual_long(const uint8_t *data, DWORD len)
 DWORD WINAPI alsa_in_thread(void *arg)
 {
     MidiIn *m = (MidiIn *)arg;
+    tt::UnwindUndo done_undo(m, [](void *p) {
+        auto *mi = static_cast<MidiIn *>(p);
+        tt::PlainLock l(in_lock);
+        mi->worker_done = true;
+        pthread_cond_broadcast(&in_handles_idle);
+    }, /*at_end=*/true);
     __atomic_store_n(&m->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
     std::vector<uint8_t> sysex;
     uint8_t dec[1024];
@@ -1816,6 +1833,11 @@ DWORD WINAPI alsa_in_thread(void *arg)
     {
         tt::ScopedLock l(in_lock);
         self = m->self_close;
+        done_undo.end();
+        if (!self) {
+            m->worker_done = true;
+            pthread_cond_broadcast(&in_handles_idle);
+        }
     }
     if (self) {
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
@@ -2186,7 +2208,6 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
         alsa.p_snd_midi_event_no_status(m->alsa_dec, 1);
         DWORD err = 0;
         m->thread = tt_thread_create_native((void *)alsa_in_thread, m, &err);
-        if (m->thread) m->tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(m->thread);
         if (!m->thread) {
             close(m->wake_pipe[0]); close(m->wake_pipe[1]);
             alsa.p_snd_midi_event_free(m->alsa_dec);
@@ -2296,30 +2317,32 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
                            g_midi_conns.end());
         g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     }
+    bool done = true;
     if (m->thread) {
         uint64_t mfid = __atomic_load_n(&m->worker_fid, __ATOMIC_ACQUIRE);
-        bool self = (mfid && mfid == tt_fiber_id()) ||
-                    (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == m->tid);
+        bool self = mfid != 0 && mfid == tt_fiber_id();
         {
             tt::ScopedLock l(in_lock);
             if (self) m->self_close = true;
+            m->quit.store(true, std::memory_order_release);
+            char b = 1;
+            if (m->wake_pipe[1] >= 0) {
+                ssize_t r;
+                do { r = write(m->wake_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+                (void)r;
+            }
+            if (self) return MMSYSERR_NOERROR;
+            while (!m->worker_done && !exiting && !tt_process_only_exiter())
+                tt_cond_wait_look(&in_handles_idle, &in_lock);
+            done = m->worker_done;
         }
-        m->quit.store(true, std::memory_order_release);
-        char b = 1;
-        if (m->wake_pipe[1] >= 0) {
-            ssize_t r;
-            do { r = write(m->wake_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
-            (void)r;
-        }
-        if (self) return MMSYSERR_NOERROR;
         exiting = exiting || tt_process_only_exiter();
-        if (!exiting) {
-            api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
+        if (done && !exiting) {
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
         }
     }
     CbInfo cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
-    if (!exiting) {
+    if (done && !exiting) {
         if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
         if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
         if (m->alsa_seq) alsa.p_snd_seq_close(m->alsa_seq);

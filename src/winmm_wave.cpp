@@ -245,7 +245,7 @@ struct wave_out {
     std::vector<BYTE> raw;                   /* the encoded block being decoded */
     std::vector<int16_t> dec;                /* decoded frames of the current header not yet in the endpoint */
     DWORD dec_pos = 0, dec_frames = 0;
-    bool paused = false, quit = false, reset_req = false, self_close = false;
+    bool paused = false, quit = false, reset_req = false, self_close = false, worker_done = false;
     bool lost = false;                       /* the device went away: the worker renews the stream */
     UINT32 held = 0;                         /* frames the device had left to play when it was last asked */
     tt::AudioKeep keep;
@@ -253,7 +253,6 @@ struct wave_out {
     IAudioRenderClient_ *render = nullptr;
     UINT32 bufsize = 0;
     HANDLE thread = nullptr, event = nullptr;
-    DWORD tid = 0;
     uint64_t worker_fid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
@@ -743,6 +742,12 @@ void renew(wave_out *w)
 DWORD WINAPI worker(void *arg)
 {
     wave_out *w = (wave_out *)arg;
+    tt::UnwindUndo done_undo(w, [](void *p) {
+        auto *wo = static_cast<wave_out *>(p);
+        tt::PlainLock l(wo->lock);
+        wo->worker_done = true;
+        pthread_cond_broadcast(&wo->cv);
+    }, /*at_end=*/true);
     tt_mmcss_scope mmcss("Audio");
     HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     w->keep.spec.dur = 1000000;   /* 100 ms */
@@ -759,8 +764,12 @@ DWORD WINAPI worker(void *arg)
         __atomic_store_n(&w->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
         w->init_hr = hr;
         w->ready = true;
+        if (hr != S_OK) {
+            w->worker_done = true;
+            done_undo.end();
+        }
+        pthread_cond_broadcast(&w->cv);
     }
-    pthread_cond_broadcast(&w->cv);
     if (hr != S_OK) {
         if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
         return 1;
@@ -788,7 +797,17 @@ DWORD WINAPI worker(void *arg)
     if (w->render) { w->render->Release(); w->render = nullptr; }
     w->client->Release();
     w->client = nullptr;
-    if (w->self_close) {
+    bool do_self = false;
+    {
+        tt::ScopedLock l(w->lock);
+        do_self = w->self_close;
+        done_undo.end();
+        if (!do_self) {
+            w->worker_done = true;
+            pthread_cond_broadcast(&w->cv);
+        }
+    }
+    if (do_self) {
         CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         k32_close_handle(w->thread); k32_close_handle(w->event);
         tt::kill_magic(w->magic);
@@ -927,7 +946,6 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     DWORD err = 0;
     w->thread = w->event ? tt_thread_create_native((void *)worker, w, &err) : nullptr;
-    if (w->thread) w->tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(w->thread);
     if (!w->thread) {
         if (w->event) k32_close_handle(w->event);
         delete w;
@@ -1018,13 +1036,11 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     }
     if (exiting) return MMSYSERR_NOERROR;
     uint64_t wfid = __atomic_load_n(&w->worker_fid, __ATOMIC_ACQUIRE);
-    bool self = (wfid && wfid == tt_fiber_id()) ||
-                (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid);
+    bool self = wfid != 0 && wfid == tt_fiber_id();
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
         if (!w->queue.empty()) busy = true;
-        else { w->quit = true; if (self) w->self_close = true; }
     }
     if (busy) {
         tt::ScopedLock l(handles_lock);
@@ -1040,11 +1056,19 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
         __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
         close_undo.end();
     }
-    k32_set_event(w->event);
-    if (self) return MMSYSERR_NOERROR;
+    bool done = false;
+    {
+        tt::ScopedLock l(w->lock);
+        w->quit = true;
+        if (self) w->self_close = true;
+        k32_set_event(w->event);
+        if (self) return MMSYSERR_NOERROR;
+        while (!w->worker_done && !tt_process_only_exiter())
+            tt_cond_wait_look(&w->cv, &w->lock);
+        done = w->worker_done;
+    }
     CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-    if (!tt_process_only_exiter()) {
-        k32_wait_single(w->thread, 0xFFFFFFFF);
+    if (done && !tt_process_only_exiter()) {
         k32_close_handle(w->thread); k32_close_handle(w->event);
         tt::kill_magic(w->magic);
         delete w;
@@ -1369,13 +1393,12 @@ struct wave_in {
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::deque<queued> queue;      /* added, not yet returned (WHDR_INQUEUE), filled in order */
     uint64_t bytes = 0;            /* recorded since the last reset (waveInGetPosition) */
-    bool started = false, quit = false, self_close = false;
+    bool started = false, quit = false, self_close = false, worker_done = false;
     bool lost = false;             /* the device went away: the worker renews the stream */
     tt::AudioKeep keep;
     IAudioClient_ *client = nullptr;
     IAudioCaptureClient_ *capture = nullptr;
     HANDLE thread = nullptr, event = nullptr;
-    DWORD tid = 0;
     uint64_t worker_fid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
@@ -1464,6 +1487,12 @@ void in_renew(wave_in *w)
 DWORD WINAPI in_worker(void *arg)
 {
     wave_in *w = (wave_in *)arg;
+    tt::UnwindUndo done_undo(w, [](void *p) {
+        auto *wi = static_cast<wave_in *>(p);
+        tt::PlainLock l(wi->lock);
+        wi->worker_done = true;
+        pthread_cond_broadcast(&wi->cv);
+    }, /*at_end=*/true);
     tt_mmcss_scope mmcss("Capture");
     HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     w->keep.spec.flow = eCapture_;
@@ -1479,8 +1508,12 @@ DWORD WINAPI in_worker(void *arg)
         __atomic_store_n(&w->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
         w->init_hr = hr;
         w->ready = true;
+        if (hr != S_OK) {
+            w->worker_done = true;
+            done_undo.end();
+        }
+        pthread_cond_broadcast(&w->cv);
     }
-    pthread_cond_broadcast(&w->cv);
     if (hr != S_OK) {
         if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
         return 1;
@@ -1507,7 +1540,17 @@ DWORD WINAPI in_worker(void *arg)
     w->capture = nullptr;
     w->client->Release();
     w->client = nullptr;
-    if (w->self_close) {
+    bool do_self = false;
+    {
+        tt::ScopedLock l(w->lock);
+        do_self = w->self_close;
+        done_undo.end();
+        if (!do_self) {
+            w->worker_done = true;
+            pthread_cond_broadcast(&w->cv);
+        }
+    }
+    if (do_self) {
         CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         k32_close_handle(w->thread); k32_close_handle(w->event);
         tt::kill_magic(w->magic);
@@ -1601,7 +1644,6 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     DWORD err = 0;
     w->thread = w->event ? tt_thread_create_native((void *)in_worker, w, &err) : nullptr;
-    if (w->thread) w->tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(w->thread);
     if (!w->thread) {
         if (w->event) k32_close_handle(w->event);
         delete w;
@@ -1691,13 +1733,11 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     }
     if (exiting) return MMSYSERR_NOERROR;
     uint64_t wfid = __atomic_load_n(&w->worker_fid, __ATOMIC_ACQUIRE);
-    bool self = (wfid && wfid == tt_fiber_id()) ||
-                (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid);
+    bool self = wfid != 0 && wfid == tt_fiber_id();
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
         if (!w->queue.empty()) busy = true;
-        else { w->quit = true; if (self) w->self_close = true; }
     }
     if (busy) {
         tt::ScopedLock l(handles_lock);
@@ -1713,11 +1753,19 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
         close_undo.end();
     }
-    k32_set_event(w->event);
-    if (self) return MMSYSERR_NOERROR;
+    bool done = false;
+    {
+        tt::ScopedLock l(w->lock);
+        w->quit = true;
+        if (self) w->self_close = true;
+        k32_set_event(w->event);
+        if (self) return MMSYSERR_NOERROR;
+        while (!w->worker_done && !tt_process_only_exiter())
+            tt_cond_wait_look(&w->cv, &w->lock);
+        done = w->worker_done;
+    }
     CbInfo cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-    if (!tt_process_only_exiter()) {
-        k32_wait_single(w->thread, 0xFFFFFFFF);
+    if (done && !tt_process_only_exiter()) {
         k32_close_handle(w->thread); k32_close_handle(w->event);
         tt::kill_magic(w->magic);
         delete w;
