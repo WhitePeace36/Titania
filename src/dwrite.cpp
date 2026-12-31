@@ -2220,7 +2220,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     }
                 }
                 if (need_map_rd) {
-                    tt::ScopedRdLock rl(rcache->rw);
+                    tt::ScopedFastRdLock rl(rcache->rw);
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i] || gin[i] < 256u) continue;
                         auto it = rcache->hadv.find(gin[i]);
@@ -2229,7 +2229,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     }
                 }
             } else if (rcache && sideways) {
-                tt::ScopedRdLock rl(rcache->rw);
+                tt::ScopedFastRdLock rl(rcache->rw);
                 for (UINT32 i = 0; i < k; i++) {
                     auto it = rcache->vadv.find(gin[i]);
                     if (it != rcache->vadv.end()) { aout[i] = it->second; hit[i] = true; }
@@ -2264,7 +2264,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                         need_map_wr = true;
                     }
                     if (need_map_wr) {
-                        tt::ScopedWrLock wl(rcache->rw);
+                        tt::ScopedFastWrLock wl(rcache->rw);
                         auto &mp = sideways ? rcache->vadv : rcache->hadv;
                         for (UINT32 i = 0; i < k; i++) {
                             if (hit[i] || (!sideways && gin[i] < 256u)) continue;
