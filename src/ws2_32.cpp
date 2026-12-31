@@ -2645,6 +2645,7 @@ static void post_connected(tt_sock *s)
     __atomic_store_n(&s->errs[4], 0, __ATOMIC_RELEASE); s->connect_err = 0; s->errs[1] = 0;
     post_events(s, (s->type == SOCK_DGRAM && s->hwnd) ? WS_FD_WRITE : (WS_FD_CONNECT | WS_FD_WRITE));
 }
+namespace tt_ws2 { void afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_poll *> &out); }
 /* s->m held: readiness from epoll */
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
 {
@@ -2659,7 +2660,8 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if ((e & EPOLLOUT) && s->type == SOCK_DGRAM) { if (udp_readable_pending(s)) e |= EPOLLIN; e &= s->armed | ~(uint32_t)EPOLLOUT; }   /* (udp_reset_wake) */
     bool was_connecting = s->state == ST_CONNECTING;
     bool had_accept_op = (s->state == ST_LISTENING && !s->rq.empty());
-    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiting, out);
+    bool rq_ran = (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) && !s->rq.empty();
+    if (rq_ran) run_queue(s, s->rq, &s->rq_len, &s->rq_waiting, out);
     bool snd_drained = true;
     if ((e & EPOLLOUT) && s->snd_buf) snd_drained = drain_snd_buf_locked(s, fd);
     if ((e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && (snd_drained || (e & (EPOLLERR | EPOLLHUP)))) {
@@ -2669,6 +2671,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             shutdown(fd, SHUT_WR);
         }
     }
+    const bool sel = selected(s);
     LONG fire = 0;
     bool peek_eagain = false;
     if (s->state == ST_CONNECTING) {
@@ -2686,7 +2689,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             }
         }
     } else if (s->state == ST_LISTENING) {
-        if (e & EPOLLIN) {
+        if (sel && (e & EPOLLIN)) {
             if (!had_accept_op) fire |= WS_FD_ACCEPT;
             else {
                 pollfd pf = { fd, POLLIN, 0 };
@@ -2697,8 +2700,10 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             }
         }
     } else if (s->type != SOCK_STREAM) {
-        if (e & (EPOLLIN | EPOLLERR)) fire |= WS_FD_READ;   /* a pending ICMP error is read by recv */
-        if (e & EPOLLOUT) fire |= WS_FD_WRITE;
+        if (sel) {
+            if (e & (EPOLLIN | EPOLLERR)) fire |= WS_FD_READ;   /* a pending ICMP error is read by recv */
+            if (e & EPOLLOUT) fire |= WS_FD_WRITE;
+        }
     } else if (s->state == ST_CONNECTED) {
         if (e & EPOLLPRI) {
             __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
@@ -2707,33 +2712,35 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
                 __atomic_store_n(&s->enabled, s->enabled | WS_FD_OOB, __ATOMIC_RELAXED);
             fire |= WS_FD_OOB;
         }
-        if (e & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) {
-            char c; ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-            int err = r < 0 ? errno : 0;
-            if (r < 0 && err != EAGAIN && err != EINTR && !s->peek_err) s->peek_err = err;
-            if (r > 0) fire |= WS_FD_READ;
-            if (!r) s->eof_empty = true;
-            /* A reset is FD_CLOSE with WSAECONNABORTED on Windows (not the WSAECONNRESET the
-             * WSAAsyncSelect page suggests): Wine's test_close_events checks that against Windows. */
-            int re_rst = __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE);
-            if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (e & EPOLLERR)) || (!r && ((e & EPOLLERR) || s->peek_err || re_rst))) {
-                int ce = err ? err : s->peek_err ? s->peek_err : re_rst;
-                note_stream_rst(s, ce ? ce : (!r ? ECONNRESET : 0));
-                if (!s->dead) { s->dead = true; fire |= WS_FD_CLOSE; s->errs[5] = !ce || ce == ECONNRESET || ce == EPIPE ? WSAECONNABORTED : errno_to_wsa(ce); }
-            } else if (!s->rd_eof && (r == 0 || (e & (EPOLLRDHUP | EPOLLHUP)))) {
-                /* the FIN: FD_CLOSE at once, also while data is still unread (FD_READ comes first) */
-                s->rd_eof = true; fire |= WS_FD_CLOSE; s->errs[5] = 0;
-            } else if (r < 0 && err == EAGAIN) {
-                peek_eagain = true;
+        if (sel) {
+            if (e & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) {
+                char c; ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                int err = r < 0 ? errno : 0;
+                if (r < 0 && err != EAGAIN && err != EINTR && !s->peek_err) s->peek_err = err;
+                if (r > 0) fire |= WS_FD_READ;
+                if (!r) s->eof_empty = true;
+                /* A reset is FD_CLOSE with WSAECONNABORTED on Windows (not the WSAECONNRESET the
+                 * WSAAsyncSelect page suggests): Wine's test_close_events checks that against Windows. */
+                int re_rst = __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE);
+                if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (e & EPOLLERR)) || (!r && ((e & EPOLLERR) || s->peek_err || re_rst))) {
+                    int ce = err ? err : s->peek_err ? s->peek_err : re_rst;
+                    note_stream_rst(s, ce ? ce : (!r ? ECONNRESET : 0));
+                    if (!s->dead) { s->dead = true; fire |= WS_FD_CLOSE; s->errs[5] = !ce || ce == ECONNRESET || ce == EPIPE ? WSAECONNABORTED : errno_to_wsa(ce); }
+                } else if (!s->rd_eof && (r == 0 || (e & (EPOLLRDHUP | EPOLLHUP)))) {
+                    /* the FIN: FD_CLOSE at once, also while data is still unread (FD_READ comes first) */
+                    s->rd_eof = true; fire |= WS_FD_CLOSE; s->errs[5] = 0;
+                } else if (r < 0 && err == EAGAIN) {
+                    peek_eagain = true;
+                }
             }
-        }
-        if (e & EPOLLOUT) {
-            if (!s->snd_buf && !s->dead) fire |= WS_FD_WRITE;
+            if (e & EPOLLOUT) {
+                if (!s->snd_buf && !s->dead) fire |= WS_FD_WRITE;
+            }
         }
     }
     if (fire & WS_FD_WRITE) s->errs[1] = 0;
     if (fire & WS_FD_READ) s->errs[0] = 0;
-    if (selected(s)) {
+    if (sel) {
         if (__builtin_expect(tt_debug > 1, 0)) {
             static unsigned epoll_n;
             if (tt_trace_budget(&epoll_n, "winsock epoll"))
@@ -2746,7 +2753,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
         }
     }
     if (__builtin_expect(__atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE), 0))
-        afd_ready(s, e, pout);
+        tt_ws2::afd_ready_ex(s, e, rq_ran, pout);
     s->armed = 0;   /* EPOLLONESHOT disarmed this fd on event delivery */
     if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
 }
@@ -2938,10 +2945,24 @@ static void release_op_acc(sock_op *op)
     if (lo) tt_object_release(lo);
     tt_object_release(acc);
 }
+static constexpr uint64_t ISSUER_UNTRACKED = 1ULL << 63;
+struct issuer_key {
+    uint64_t issuer;
+    tt_object *owner;
+    bool operator==(const issuer_key &o) const noexcept { return issuer == o.issuer && owner == o.owner; }
+};
+struct issuer_key_hash {
+    size_t operator()(const issuer_key &k) const noexcept {
+        uint64_t x = k.issuer ^ ((uint64_t)(uintptr_t)k.owner * 0x9E3779B97F4A7C15ULL);
+        x ^= x >> 33; x *= 0xFF51AFD7ED558CCDULL; x ^= x >> 33;
+        return (size_t)x;
+    }
+};
 struct issuer_entry { uint64_t issuer; tt_object *owner; uint32_t count; };
 struct alignas(64) issuer_shard {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     std::vector<issuer_entry> entries;
+    std::unordered_map<issuer_key, size_t, issuer_key_hash> index;
     uint32_t total = 0;
 };
 static issuer_shard g_issuer_shards[64];
@@ -2950,11 +2971,17 @@ static bool sock_issuer_inc(uint64_t issuer, tt_object *owner)
     if (!issuer || !owner) return true;
     issuer_shard &sh = g_issuer_shards[issuer & 63u];
     tt::ScopedLock l(sh.m);
-    for (issuer_entry &e : sh.entries) {
-        if (e.issuer == issuer && e.owner == owner) { e.count++; __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE); return true; }
+    issuer_key k{ issuer, owner };
+    auto it = sh.index.find(k);
+    if (it != sh.index.end()) {
+        sh.entries[it->second].count++;
+        __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
+        return true;
     }
-    if (!tt::try_vec_grow(sh.entries, sh.entries.size() + 1)) return false;
+    if (!tt::try_vec_grow(sh.entries, sh.entries.size() + 1) || !tt::try_hash_insert_probe(sh.index)) return false;
+    size_t idx = sh.entries.size();
     sh.entries.push_back({ issuer, owner, 1u });
+    sh.index.emplace(k, idx);
     __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
     return true;
 }
@@ -2963,13 +2990,18 @@ static void sock_issuer_dec(uint64_t issuer, tt_object *owner)
     if (!issuer || !owner) return;
     issuer_shard &sh = g_issuer_shards[issuer & 63u];
     tt::ScopedLock l(sh.m);
-    for (size_t i = 0; i < sh.entries.size(); i++) {
-        if (sh.entries[i].issuer == issuer && sh.entries[i].owner == owner) {
-            if (--sh.entries[i].count == 0) {
-                sh.entries[i] = sh.entries.back();
-                sh.entries.pop_back();
+    issuer_key k{ issuer, owner };
+    auto it = sh.index.find(k);
+    if (it != sh.index.end()) {
+        size_t i = it->second;
+        if (--sh.entries[i].count == 0) {
+            sh.index.erase(it);
+            size_t last = sh.entries.size() - 1;
+            if (i != last) {
+                sh.entries[i] = sh.entries[last];
+                sh.index[{ sh.entries[i].issuer, sh.entries[i].owner }] = i;
             }
-            break;
+            sh.entries.pop_back();
         }
     }
     __atomic_sub_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
@@ -2979,7 +3011,7 @@ void tt_ws2::discard(sock_op *op)
     op_clear_busy(op);
     if (op->thread) tt_object_release(op->thread);
     release_op_acc(op);
-    sock_issuer_dec(op->issuer, op->owner);   /* remove while op still owns a ref to op->owner */
+    if (!(op->issuer & ISSUER_UNTRACKED)) sock_issuer_dec(op->issuer, op->owner);   /* remove while op still owns a ref to op->owner */
     tt_object_release(op->owner);
     free_op(op);
 }
@@ -3036,11 +3068,17 @@ sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex)
     if (!op) return nullptr;
     op->owner = owner; __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
     op->ov = ov;
-    op->issuer = tt_issuer();
-    if (!sock_issuer_inc(op->issuer, owner)) {
-        tt_object_release(owner);
-        free_op(op);
-        return nullptr;
+    uint64_t iss = tt_issuer();
+    if (__atomic_load_n(&owner->port, __ATOMIC_ACQUIRE) != nullptr) {
+        /* Win11 Vista+: IOCP-bound socket I/O survives thread exit, so skip g_issuer_shards tracking. */
+        op->issuer = iss | ISSUER_UNTRACKED;
+    } else {
+        op->issuer = iss;
+        if (!sock_issuer_inc(iss, owner)) {
+            tt_object_release(owner);
+            free_op(op);
+            return nullptr;
+        }
     }
     tt_object *th = tt_current()->handle_obj;
     if (cb && th) { op->cb = (ws_cb)cb; op->cb_ex = cb_ex; op->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
@@ -3720,7 +3758,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
 {
     for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
         sock_op *op = *it;
-        if ((ov && op->ov != ov) || (only && op->issuer != only->serial)) { ++it; continue; }
+        if ((ov && op->ov != ov) || (only && (op->issuer & ~ISSUER_UNTRACKED) != only->serial)) { ++it; continue; }
         if (!tt::try_vec_grow(out, out.size() + 1)) break;
         tt_sock *as = op->acc ? op->acc->u.file.sock : nullptr;
         bool found = false;
@@ -3754,7 +3792,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     pthread_mutex_lock(&s->m);
     for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
-            if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) {
+            if ((!ov || (*it)->ov == ov) && (!only || ((*it)->issuer & ~ISSUER_UNTRACKED) == only->serial)) {
                 if (!tt::try_vec_grow(c, c.size() + 1)) break;
                 c.push_back(*it);
                 it = q->erase(it);

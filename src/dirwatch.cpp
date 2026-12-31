@@ -1375,30 +1375,60 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
     complete_all_unlocked(comps);
 }
 
+static std::string below_root(const tt_dirwatch *w, const std::string &p)   /* relative to root; "": not below it */
+{
+    const size_t n = w->root == "/" ? 0 : w->root.size();
+    return p.size() > n + 1 && p[n] == '/' && !p.compare(0, n, w->root, 0, n) ? p.substr(n + 1) : std::string();
+}
+static std::string canonicalize_dirwatch_path(const char *path)
+{
+    if (!path || !*path) return {};
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    if (len == 1 && path[0] == '/') return "/";
+    std::string trimmed(path, len);
+    size_t sl = trimmed.rfind('/');
+    tt::Malloc<char> dir(realpath(sl == std::string::npos ? "." : sl == 0 ? "/" : trimmed.substr(0, sl).c_str(), nullptr));
+    if (!dir) return {};
+    return std::string(strcmp(dir.get(), "/") ? dir.get() : "") + "/" + (sl == std::string::npos ? trimmed : trimmed.substr(sl + 1));
+}
+static void drain_for_canon_path(const std::string &p, char *buf, size_t bufsz, bool flush, bool now)
+{
+    std::vector<uint64_t> ids;
+    pthread_mutex_lock(&dw_lock);
+    for (const auto &kv : live) {
+        const tt_dirwatch *w = kv.second;
+        if (p == w->root || !below_root(w, p).empty()) ids.push_back(kv.first);
+    }
+    pthread_mutex_unlock(&dw_lock);
+    for (uint64_t id : ids) drain_watch_by_id(id, buf, bufsz, flush, now);
+}
 extern "C" void tt_dirwatch_flush(bool now)
 {
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
     alignas(inotify_event) char buf[2048];
     drain_all(buf, sizeof buf, true, now);
 }
-
-static std::string below_root(const tt_dirwatch *w, const std::string &p)   /* relative to root; "": not below it */
+extern "C" void tt_dirwatch_flush_path(const char *unix_path, bool now)
 {
-    const size_t n = w->root == "/" ? 0 : w->root.size();
-    return p.size() > n + 1 && p[n] == '/' && !p.compare(0, n, w->root, 0, n) ? p.substr(n + 1) : std::string();
+    if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
+    const std::string p = canonicalize_dirwatch_path(unix_path);
+    alignas(inotify_event) char buf[2048];
+    if (p.empty()) { drain_all(buf, sizeof buf, true, now); return; }
+    drain_for_canon_path(p, buf, sizeof buf, true, now);
 }
 static std::string dirwatch_mark_begin(const char *path, std::vector<std::string> tt_dirwatch::*field)
 {
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED) || !path) return {};
-    const char *sl = strrchr(path, '/');
-    tt::Malloc<char> dir(realpath(!sl ? "." : sl == path ? "/" : std::string(path, (size_t)(sl - path)).c_str(), nullptr));
-    if (!dir) return {};
-    const std::string p = std::string(strcmp(dir.get(), "/") ? dir.get() : "") + "/" + (sl ? sl + 1 : path);
+    const std::string p = canonicalize_dirwatch_path(path);
+    if (p.empty()) return {};
+    std::vector<uint64_t> ids;
     pthread_mutex_lock(&dw_lock);
-    const bool seen = std::any_of(live.begin(), live.end(), [&](const auto &kv) { return !below_root(kv.second, p).empty(); });
+    for (const auto &kv : live) if (!below_root(kv.second, p).empty()) ids.push_back(kv.first);
     pthread_mutex_unlock(&dw_lock);
-    if (!seen) return {};   /* (both flushes read every watch) */
-    tt_dirwatch_flush(true);
+    if (ids.empty()) return {};
+    alignas(inotify_event) char buf[2048];
+    for (uint64_t id : ids) drain_watch_by_id(id, buf, sizeof buf, true, true);
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) (kv.second->*field).push_back(rel);
     pthread_mutex_unlock(&dw_lock);
@@ -1407,7 +1437,8 @@ static std::string dirwatch_mark_begin(const char *path, std::vector<std::string
 static void dirwatch_mark_end(const std::string &p, std::vector<std::string> tt_dirwatch::*field)
 {
     if (p.empty()) return;
-    tt_dirwatch_flush(true);
+    alignas(inotify_event) char buf[2048];
+    drain_for_canon_path(p, buf, sizeof buf, true, true);
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) {
         auto &r = kv.second->*field;

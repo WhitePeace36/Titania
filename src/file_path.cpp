@@ -460,10 +460,10 @@ static bool has_streams(const char *u, bool copying)
 {
     tt::KeepErrno ke;
     if (tt_has_streams(u)) return true;
-    const bool no_marks = errno == ENOTSUP;
+    const bool no_marks = (errno == ENOTSUP || errno == EOPNOTSUPP);
     struct stat st;
+    if (!lstat(u, &st) && S_ISLNK(st.st_mode)) return false;   /* symlinks carry no ADS; CreateFile resolves targets before checking */
     if (!in_prefix(u) && (copying || no_marks)) return false;   /* (there a stream has a mark of its own: tt_ads_sidecar_ours) */
-    if (no_marks || (!lstat(u, &st) && S_ISLNK(st.st_mode))) return true;   /* nothing here, and no link, can be marked: look each time */
     const char *sl = strrchr(u, '/'), *leaf = sl ? sl + 1 : u;
     const std::string dir = sl ? std::string(u, (size_t)(leaf - u)) : "./";
     struct DirIdHash {
@@ -472,22 +472,71 @@ static bool has_streams(const char *u, bool copying)
             return (size_t)tt_fnv1a_64(v, sizeof v);
         }
     };
+    struct DirCtim { int64_t sec; long nsec; };
     static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     static std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash> *read_before = nullptr;
+    static std::unordered_map<std::pair<dev_t, ino_t>, DirCtim, DirIdHash> *no_xattr_clean = nullptr;
     static uint32_t read_before_count = 0;
+    static uint32_t no_xattr_clean_count = 0;
     static uint64_t read_dirs_fast[256];
+    static pthread_mutex_t sf_lock = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t sf_cv = PTHREAD_COND_INITIALIZER;
+    static std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash> *in_flight = nullptr;
     if (stat(dir.c_str(), &st)) return true;
+    const std::pair<dev_t, ino_t> dkey{ st.st_dev, st.st_ino };
+    const DirCtim cur_ctim{ (int64_t)st.st_ctim.tv_sec, st.st_ctim.tv_nsec };
     const uint64_t dk_words[2] = { (uint64_t)st.st_dev, (uint64_t)st.st_ino };
     uint64_t dk = tt_fnv1a_64(dk_words, sizeof dk_words);
     if (!dk) dk = 1;
-    if (__atomic_load_n(&read_dirs_fast[dk & 255u], __ATOMIC_RELAXED) == dk) return false;
-    if (__atomic_load_n(&read_before_count, __ATOMIC_ACQUIRE) > 0) {
-        tt::ScopedRdLock l(lock);
-        if (read_before && read_before->count({ st.st_dev, st.st_ino })) {
-            __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
-            return false;
+    auto check_cached = [&](bool after_wait) -> int {
+        if (!no_marks) {
+            if (!after_wait && __atomic_load_n(&read_dirs_fast[dk & 255u], __ATOMIC_RELAXED) == dk) return 0;
+            if (__atomic_load_n(&read_before_count, __ATOMIC_ACQUIRE) > 0) {
+                tt::ScopedRdLock l(lock);
+                if (read_before && read_before->count(dkey)) {
+                    __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
+                    return after_wait ? (tt_has_streams(u) ? 1 : 0) : 0;
+                }
+            }
+        } else if (__atomic_load_n(&no_xattr_clean_count, __ATOMIC_ACQUIRE) > 0) {
+            tt::ScopedRdLock l(lock);
+            if (no_xattr_clean) {
+                auto it = no_xattr_clean->find(dkey);
+                if (it != no_xattr_clean->end() && it->second.sec == cur_ctim.sec && it->second.nsec == cur_ctim.nsec)
+                    return 0;
+            }
+        }
+        return -1;
+    };
+    if (int hit = check_cached(false); hit >= 0) return hit != 0;
+    /* Single-flight per (dev, ino) so concurrent threads in a new directory run at most one opendir/readdir scan. */
+    bool claimed = false;
+    {
+        tt::ScopedLock slk(sf_lock);
+        bool waited = false;
+        while (in_flight && in_flight->count(dkey)) {
+            waited = true;
+            pthread_cond_wait(&sf_cv, &sf_lock);
+        }
+        if (waited) {
+            if (int hit = check_cached(true); hit >= 0) return hit != 0;
+        }
+        if (!in_flight) in_flight = new (std::nothrow) std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash>();
+        if (in_flight && tt::try_hash_insert_probe(*in_flight)) {
+            in_flight->insert(dkey);
+            claimed = true;
         }
     }
+    struct SfRelease {
+        const std::pair<dev_t, ino_t> &k;
+        bool active;
+        ~SfRelease() {
+            if (!active) return;
+            tt::ScopedLock slk(sf_lock);
+            if (in_flight) in_flight->erase(k);
+            pthread_cond_broadcast(&sf_cv);
+        }
+    } sf_rel{ dkey, claimed };
     DIR *d = opendir(dir.c_str());
     if (!d) return errno != EACCES;
     std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
@@ -499,19 +548,35 @@ static bool has_streams(const char *u, bool copying)
     bool all = read;
     if (!with.empty()) {
         std::sort(with.begin(), with.end());
-        rewinddir(d);
-        while (struct dirent *e = tt_readdir(d))
-            if (std::binary_search(with.begin(), with.end(), tt_name_fold(e->d_name, strlen(e->d_name))) && !tt_mark_streams((dir + e->d_name).c_str())) all = false;
-        if (errno) all = false;
+        if (!no_marks) {
+            rewinddir(d);
+            while (struct dirent *e = tt_readdir(d))
+                if (std::binary_search(with.begin(), with.end(), tt_name_fold(e->d_name, strlen(e->d_name))) && !tt_mark_streams((dir + e->d_name).c_str())) all = false;
+            if (errno) all = false;
+        }
     }
     closedir(d);
-    if (all) {
+    if (!no_marks && all) {
         __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
         tt::ScopedWrLock l(lock);
         if (!read_before) read_before = new (std::nothrow) std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash>();
-        if (read_before && !read_before->count({ st.st_dev, st.st_ino })) {
-            if (tt::try_hash_insert_probe(*read_before) && read_before->insert({ st.st_dev, st.st_ino }).second)
+        if (read_before && !read_before->count(dkey)) {
+            if (tt::try_hash_insert_probe(*read_before) && read_before->insert(dkey).second)
                 __atomic_fetch_add(&read_before_count, 1u, __ATOMIC_RELEASE);
+        }
+    } else if (no_marks && read && with.empty()) {
+        tt::ScopedWrLock l(lock);
+        if (!no_xattr_clean) no_xattr_clean = new (std::nothrow) std::unordered_map<std::pair<dev_t, ino_t>, DirCtim, DirIdHash>();
+        if (no_xattr_clean) {
+            if (no_xattr_clean->size() >= 4096u) {
+                no_xattr_clean->clear();
+                __atomic_store_n(&no_xattr_clean_count, 0u, __ATOMIC_RELEASE);
+            }
+            if (tt::try_hash_insert_probe(*no_xattr_clean)) {
+                auto [it, ins] = no_xattr_clean->emplace(dkey, cur_ctim);
+                if (!ins) it->second = cur_ctim;
+                else __atomic_fetch_add(&no_xattr_clean_count, 1u, __ATOMIC_RELEASE);
+            }
         }
     }
     return !read || std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
@@ -740,7 +805,7 @@ static bool path_has_wildcards(const char *p)
         p += 4;
     return strpbrk(p, "*?") != nullptr;
 }
-extern "C" void tt_dirwatch_flush(bool now);
+extern "C" void tt_dirwatch_flush_path(const char *unix_path, bool now);
 void tt_dirwatch_root_removed(dev_t dev, ino_t ino);   /* dirwatch.cpp */
 
 static BOOL u8_RemoveDirectory(LPCSTR p)
@@ -756,9 +821,10 @@ static BOOL u8_RemoveDirectory(LPCSTR p)
     if (is_ads || (plen > 7 && strcasecmp(p + plen - 7, "::$DATA") == 0)) { free(u); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
     struct stat st;
     bool dir = u && !lstat(u, &st) && S_ISDIR(st.st_mode);
-    BOOL r = delete_path(p, u, true); free(u);
+    BOOL r = delete_path(p, u, true);
     if (r && dir) tt_dirwatch_root_removed(st.st_dev, st.st_ino);   /* a ReadDirectoryChangesW on it: STATUS_DELETE_PENDING */
-    if (r) tt_dirwatch_flush(false);
+    if (r) tt_dirwatch_flush_path(u, false);
+    free(u);
     return r;
 }
 PATH_API_W(RemoveDirectory)
@@ -864,7 +930,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
             return FALSE;
         }
         if (sd_denies_dir_write(sa)) chmod(u, 0555);
-        tt_dirwatch_flush(false);   /* (what is made in it before its watch is found later) */
+        tt_dirwatch_flush_path(u, false);   /* (what is made in it before its watch is found later) */
         if (out_unix) *out_unix = u;
     }
     free(u);
@@ -3396,7 +3462,9 @@ int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birt
 }
 #endif
 struct find_meta {
-    std::string full_path;
+    char full_sbuf[512];
+    std::string full_heap;
+    const char *full_path = nullptr;   /* points to full_sbuf, full_heap.c_str(), or nullptr */
     tt_btime birth{};
     ULONG tag = 0;
     DWORD err = 0;   /* nothing found: why, 0 at the end of the list */
@@ -3471,16 +3539,82 @@ static bool find_match_dos(const char *dir_path, const char *mask, const char *n
 struct find_list {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     DIR *dir = nullptr;                /* not read yet: "." and ".." come first and may be all the program wants */
+    int dfd = -1;                      /* O_PATH|O_DIRECTORY fd kept across FindNextFile for dirfd-relative statx */
     std::vector<std::string> names;
     size_t pos = 0;
     DWORD err = 0;                     /* the error that broke off the reading: told behind the names (bug: told as the end) */
     uint8_t dos_mode = 0;              /* FSR-5: 0 = check (learn ENOTSUP), 1 = skip user.DOSATTRIB getxattr, 2 = must check */
-    ~find_list() { if (dir) closedir(dir); }
+    ~find_list() { if (dir) closedir(dir); if (dfd >= 0) close(dfd); }
 };
+static void format_short_idx(const char *b6, const char *e3, unsigned idx, char out[16])
+{
+    char num[16];
+    int nl = snprintf(num, sizeof num, "~%u", idx);
+    size_t bl = strlen(b6);
+    size_t maxb = (nl > 0 && nl < 8) ? (size_t)(8 - nl) : 0;
+    if (bl > maxb) bl = maxb;
+    if (e3[0]) snprintf(out, 16, "%.*s%s.%s", (int)bl, b6, num, e3);
+    else snprintf(out, 16, "%.*s%s", (int)bl, b6, num);
+}
 static void find_read(const tt_object *o, find_list &l)
 {
     const char *path = o->u.find.dirpath, *mask = o->u.find.pattern, *tail = mask + strlen(mask);
     while (tail > mask && !strchr("*?<>\"", tail[-1])) tail--;
+    if (strchr(mask, '~')) {
+        /* Build exact per-directory 8.3 short names once from this readdir pass (O(N log N), zero per-entry CiDirCache lookups). */
+        struct short_cand { std::string fold, name; char b6[7], e3[4]; bool matched, hidden; };
+        std::vector<short_cand> cands;
+        std::unordered_set<std::string> taken;
+        auto lower_ascii = [](const char *s) {
+            std::string r(s);
+            for (char &c : r) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            return r;
+        };
+        while (struct dirent *e = tt_readdir(l.dir)) {
+            const char *n = e->d_name;
+            if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
+            const size_t nlen = strlen(n);
+            if (nlen <= 12 && strchr(n, '~')) taken.insert(lower_ascii(n));
+            const bool direct = !strchr(n, '\\') && tt_dos_wild_match_u8(mask, n, true, true);
+            bool hidden = false;
+            bool hidden_known = false;
+            if (direct) {
+                hidden = tt_dir_hides(path, e);
+                hidden_known = true;
+                if (!hidden) l.names.push_back(n);
+            }
+            char approx[16];
+            if (!tt_dos_short_approx(n, approx)) continue;
+            short_cand c{};
+            c.fold = tt_name_fold(n, nlen);
+            c.name.assign(n, nlen);
+            c.matched = direct;
+            c.hidden = hidden_known ? hidden : (strchr(n, '\\') != nullptr || tt_dir_hides(path, e));
+            const char *dot = strchr(approx, '.');
+            const size_t b_end = (dot ? (size_t)(dot - approx) : strlen(approx)) - 2u;
+            memcpy(c.b6, approx, b_end); c.b6[b_end] = '\0';
+            if (dot) { size_t el = strlen(dot + 1); if (el > 3) el = 3; memcpy(c.e3, dot + 1, el); c.e3[el] = '\0'; }
+            cands.push_back(std::move(c));
+        }
+        l.err = tt_errno_to_win(errno);
+        closedir(l.dir);
+        l.dir = nullptr;
+        std::sort(cands.begin(), cands.end(), [](const short_cand &a, const short_cand &b) {
+            return a.fold != b.fold ? a.fold < b.fold : a.name < b.name;
+        });
+        std::unordered_map<std::string, unsigned> last;
+        for (const short_cand &c : cands) {
+            unsigned &idx = last[std::string(c.b6) + '.' + c.e3];
+            char sh[16];
+            for (;;) {
+                format_short_idx(c.b6, c.e3, ++idx, sh);
+                if (taken.insert(lower_ascii(sh)).second) break;
+            }
+            if (!c.matched && !c.hidden && tt_dos_wild_match_u8(mask, sh, true, true)) l.names.push_back(c.name);
+        }
+        tt_dir_sort(l.names);
+        return;
+    }
     while (struct dirent *e = tt_readdir(l.dir)) {
         const char *n = e->d_name;
         if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
@@ -3493,28 +3627,48 @@ static void find_read(const tt_object *o, find_list &l)
     tt_dir_sort(l.names);
 }
 /* an entry found: its name, stat and the find_meta details fill_find_meta reads; false: it is gone */
-static bool find_entry(tt_object *o, const std::string &d_name, char *name, size_t n, struct stat *st, find_meta &m)
+static bool find_entry(tt_object *o, int dfd, const std::string &d_name, char *name, size_t n, struct stat *st, find_meta &m)
 {
     name[d_name.copy(name, n - 1)] = 0;
-    std::string full = std::string(o->u.find.dirpath) + "/" + d_name;
+    const char *dp = o->u.find.dirpath;
+    const size_t dlen = strlen(dp), nlen = d_name.size();
+    const size_t need = dlen + 1u + nlen + 1u;
+    if (need <= sizeof m.full_sbuf) {
+        memcpy(m.full_sbuf, dp, dlen);
+        m.full_sbuf[dlen] = '/';
+        memcpy(m.full_sbuf + dlen + 1u, d_name.data(), nlen + 1u);
+        m.full_path = m.full_sbuf;
+    } else {
+        m.full_heap.reserve(need - 1u);
+        m.full_heap.assign(dp, dlen);
+        m.full_heap.push_back('/');
+        m.full_heap.append(d_name);
+        m.full_path = m.full_heap.c_str();
+    }
     m.tag = 0;
     m.is_pipe = false;
-    if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, st, &m.birth)) {
+    if (tt_stat_birth(dfd >= 0 ? dfd : AT_FDCWD, dfd >= 0 ? d_name.c_str() : m.full_path, AT_SYMLINK_NOFOLLOW, st, &m.birth)) {
         if (errno == ENOENT) return false;
         memset(st, 0, sizeof *st); m.birth = st->st_ctim;
     } else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
         struct stat ls = *st;
         tt_btime lbirth = m.birth;
-        if (tt_link_reparse(full.c_str(), &ls, link_kind(full.c_str(), st, &m.birth), st, &m.tag))
+        if (tt_link_reparse(m.full_path, &ls, link_kind(m.full_path, st, &m.birth), st, &m.tag))
             m.birth = lbirth;
     }
     if (S_ISSOCK(st->st_mode)) m.tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */;
-    m.full_path = std::move(full);
     return true;
 }
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_meta &m)
 {
-    m = {};
+    m.full_heap.clear();
+    m.full_path = nullptr;
+    m.birth = {};
+    m.tag = 0;
+    m.err = 0;
+    m.is_pipe = false;
+    m.skip_dos = false;
+    m.dos_mode_ptr = nullptr;
     if (__atomic_load_n(&find_pipe_count, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock l(find_pipe_lock);
         if (find_pipe_map) {
@@ -3533,13 +3687,15 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
     auto *l = (find_list *)o->u.find.dir;   /* (none: a FindFirstStreamW handle) */
     while (l) {
         std::string next;
+        int dfd = -1;
         {
             tt::ScopedLock lk(l->lock);
             if (l->pos == l->names.size() && l->dir) { l->names.clear(); l->pos = 0; find_read(o, *l); }
             if (l->pos == l->names.size()) { m.err = l->err; return false; }
             next = std::move(l->names[l->pos++]);
+            dfd = l->dfd;
         }
-        if (find_entry(o, next, name, n, st, m)) {
+        if (find_entry(o, dfd, next, name, n, st, m)) {
             const uint8_t dm = __atomic_load_n(&l->dos_mode, __ATOMIC_RELAXED);
             m.skip_dos = (dm == 1);
             m.dos_mode_ptr = dm == 0 ? &l->dos_mode : nullptr;
@@ -3558,9 +3714,9 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
     }
     extern DWORD tt_file_attrs_from_stat_ex(const struct stat *st, const char *name, const char *full, tt_btime *birth, bool skip_dos_xattr, int *no_xattr_out);
     int no_xattr = 0;
-    fd->dwFileAttributes = tt_file_attrs_from_stat_ex(st, name, m.full_path.c_str(), &m.birth, m.skip_dos, m.dos_mode_ptr ? &no_xattr : nullptr);
+    fd->dwFileAttributes = tt_file_attrs_from_stat_ex(st, name, m.full_path ? m.full_path : "", &m.birth, m.skip_dos, m.dos_mode_ptr ? &no_xattr : nullptr);
     if (no_xattr && m.dos_mode_ptr) __atomic_store_n(m.dos_mode_ptr, 1, __ATOMIC_RELAXED);
-    if (!m.full_path.empty() && m.tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = m.tag; }
+    if (m.full_path && *m.full_path && m.tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = m.tag; }
     unix_to_ft(&m.birth, &fd->ftCreationTime); unix_to_ft(&tt_atime(*st, m.birth), &fd->ftLastAccessTime); unix_to_ft(&tt_mtime(*st, m.birth), &fd->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
     fd->nFileSizeHigh = (DWORD)(sz >> 32); fd->nFileSizeLow = (DWORD)sz;
@@ -3659,11 +3815,14 @@ static bool find_literal(const char *ud, const std::string &pat, std::string &fo
     } else {
         return false;
     }
-    if (S_ISLNK(st.st_mode)) return false;
     struct dirent de = {};
-    de.d_type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
-    if (disk_len >= sizeof de.d_name || (memcpy(de.d_name, disk_name, disk_len + 1), !tt_dir_hides(ud, &de)))
-        found.assign(disk_name, disk_len);
+    de.d_type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : S_ISLNK(st.st_mode) ? DT_LNK : DT_UNKNOWN;
+    const bool hidden = disk_len < sizeof de.d_name && (memcpy(de.d_name, disk_name, disk_len + 1), tt_dir_hides(ud, &de));
+    if (hidden) {
+        if (S_ISLNK(st.st_mode)) return false;   /* case-alias symlink: scan so real target casing is returned */
+        return true;
+    }
+    found.assign(disk_name, disk_len);
     return true;
 }
 static tt_object *find_open(const char *wpat)
@@ -3798,6 +3957,7 @@ static tt_object *find_open(const char *wpat)
         if (settled) { closedir(d); l->dir = nullptr; }
         else found.clear();
     }
+    if (l->dir) l->dfd = openat(dirfd(l->dir), ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (!found.empty()) l->names.push_back(std::move(found));   /* none: ERROR_FILE_NOT_FOUND */
     if (l->dir && !is_drive_root_dir(ud)) for (const char *dot : { ".", ".." }) if (find_match_dos(ud, o->u.find.pattern, dot)) l->names.push_back(dot);
     return o;

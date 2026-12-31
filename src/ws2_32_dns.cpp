@@ -321,7 +321,7 @@ static const char *unbracket(const char *node, char *buf, size_t cap)
  * shortcut: fixed lifetimes (the host resolver does not report record TTLs), use the records' TTL if one ever does */
 namespace {
 constexpr uint64_t DNS_POSITIVE_MS = 30000, DNS_NEGATIVE_MS = 2000, DNS_RESOLV_CHECK_MS = 100;
-struct dns_entry { std::string key; uint64_t expires; int err; ws_addrinfo *res; };
+struct dns_entry { std::string key; uint64_t expires; int err; std::shared_ptr<const ws_addrinfo> res; };
 struct resolv_stamp {
     bool valid, exists;
     dev_t dev; ino_t ino; off_t size;
@@ -334,9 +334,20 @@ struct resolv_stamp {
 };
 pthread_rwlock_t dns_lock = PTHREAD_RWLOCK_INITIALIZER;
 dns_entry dns_cache[256];
+std::unordered_map<std::string, uint16_t> dns_index;
 unsigned dns_next, dns_gen;   /* dns_gen: bumped by every flush, so a lookup that raced one is not stored */
 resolv_stamp dns_resolv_stamp;
 uint64_t dns_resolv_checked_ms;
+struct dns_inflight {
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    bool done = false;
+    bool valid = false;
+    int err = 0;
+    std::shared_ptr<const ws_addrinfo> res;
+    uint32_t waiters = 1;
+};
+pthread_mutex_t dns_sf_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::string, dns_inflight *> dns_sf_map;
 }
 static inline uint64_t dns_now_ms() { return tt_host_boottime_100ns() / 10000; }
 /* a copy of a result list in convert_ai's layout (node + sockaddr + canonical name in one block): tt_freeaddrinfo
@@ -358,7 +369,20 @@ static bool clone_ai(const ws_addrinfo *src, ws_addrinfo **out)
     *out = head;
     return true;
 }
-static void dns_drop(dns_entry &e) { tt_freeaddrinfo(e.res); e.res = nullptr; e.key.clear(); e.expires = 0; }
+static std::shared_ptr<const ws_addrinfo> make_shared_ai(ws_addrinfo *p)
+{
+    if (!p) return {};
+    return std::shared_ptr<const ws_addrinfo>(p, [](const ws_addrinfo *q) { tt_freeaddrinfo(const_cast<ws_addrinfo *>(q)); });
+}
+static void dns_drop(dns_entry &e)
+{
+    if (!e.key.empty()) {
+        dns_index.erase(e.key);
+        e.key.clear();
+    }
+    e.res.reset();
+    e.expires = 0;
+}
 static resolv_stamp stat_resolv()
 {
     struct stat st;
@@ -399,30 +423,42 @@ static int dns_lookup(const std::string &key, ws_addrinfo **out, unsigned *gen)
 {
     uint64_t now = dns_now_ms();
     dns_check_resolv(now);
-    tt::ScopedRdLock l(dns_lock);
-    *gen = dns_gen;
-    for (dns_entry &e : dns_cache) {
-        if (e.key != key) continue;
+    std::shared_ptr<const ws_addrinfo> ref;
+    {
+        tt::ScopedRdLock l(dns_lock);
+        *gen = dns_gen;
+        auto it = dns_index.find(key);
+        if (it == dns_index.end()) return -1;
+        const dns_entry &e = dns_cache[it->second];
         if (now >= e.expires) return -1;
         if (e.err) return e.err;
-        return clone_ai(e.res, out) ? 0 : -1;
+        ref = e.res;
     }
-    return -1;
+    return clone_ai(ref.get(), out) ? 0 : -1;
 }
-static void dns_store(const std::string &key, int err, const ws_addrinfo *res, unsigned gen)
+static std::shared_ptr<const ws_addrinfo> dns_store(const std::string &key, int err, const ws_addrinfo *res, unsigned gen)
 {
     ws_addrinfo *copy = nullptr;
-    if (!err && !clone_ai(res, &copy)) return;
+    if (!err && !clone_ai(res, &copy)) return {};
+    std::shared_ptr<const ws_addrinfo> sp = make_shared_ai(copy);
     uint64_t now = dns_now_ms();
     dns_check_resolv(now);
     tt::ScopedWrLock l(dns_lock);
-    if (gen != dns_gen) { tt_freeaddrinfo(copy); return; }   /* flushed while it was looked up */
-    dns_entry *slot = nullptr;
-    for (dns_entry &e : dns_cache) if (e.key == key) { slot = &e; break; }   /* a racing lookup stored it first */
-    if (!slot) slot = &dns_cache[dns_next++ % 256];
-    dns_drop(*slot);
-    slot->key = key; slot->err = err; slot->res = copy;
-    slot->expires = now + (err ? DNS_NEGATIVE_MS : DNS_POSITIVE_MS);
+    if (gen != dns_gen) return sp;   /* flushed while it was looked up */
+    uint16_t slot_idx = 0;
+    auto it = dns_index.find(key);
+    if (it != dns_index.end()) {
+        slot_idx = it->second;
+    } else {
+        if (!tt::try_hash_insert_probe(dns_index)) return sp;
+        slot_idx = (uint16_t)(dns_next++ % 256);
+    }
+    dns_entry &slot = dns_cache[slot_idx];
+    dns_drop(slot);
+    slot.key = key; slot.err = err; slot.res = sp;
+    slot.expires = now + (err ? DNS_NEGATIVE_MS : DNS_POSITIVE_MS);
+    dns_index.emplace(slot.key, slot_idx);
+    return sp;
 }
 void tt_dns_cache_flush(const char *host)
 {
@@ -469,6 +505,7 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
     bool cache = node && !(h.ai_flags & AI_NUMERICHOST) && !ipv6_literal(node) && !inet_aton(node, &v4) && !own_name(node);
     std::string key;
     unsigned gen = 0;
+    dns_inflight *sf_lead = nullptr;
     if (cache) {
         for (const char *c = node; *c; c++) key += (char)tolower((unsigned char)*c);
         key += '\0';
@@ -476,7 +513,78 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
         if (service) { key += '\0'; key += service; }
         int c = dns_lookup(key, out, &gen);
         if (c >= 0) return c;
+        /* Single-flight: coalesce concurrent misses for the same key into one host_getaddrinfo call. */
+        for (;;) {
+            dns_inflight *wait_inf = nullptr;
+            {
+                tt::ScopedLock lk(dns_sf_lock);
+                auto it = dns_sf_map.find(key);
+                if (it != dns_sf_map.end()) {
+                    wait_inf = it->second;
+                    wait_inf->waiters++;
+                } else {
+                    if (tt::try_hash_insert_probe(dns_sf_map)) {
+                        sf_lead = new (std::nothrow) dns_inflight();
+                        if (sf_lead) dns_sf_map.emplace(key, sf_lead);
+                    }
+                    break;
+                }
+            }
+            bool got_valid = false;
+            int got_err = 0;
+            std::shared_ptr<const ws_addrinfo> got_res;
+            {
+                tt::ScopedLock lk(dns_sf_lock);
+                while (!wait_inf->done) pthread_cond_wait(&wait_inf->cv, &dns_sf_lock);
+                got_valid = wait_inf->valid;
+                got_err = wait_inf->err;
+                got_res = wait_inf->res;
+                if (--wait_inf->waiters == 0) {
+                    pthread_cond_destroy(&wait_inf->cv);
+                    delete wait_inf;
+                }
+            }
+            if (got_valid) {
+                if (got_err) return got_err;
+                if (got_res && clone_ai(got_res.get(), out)) return 0;
+                if (got_res) return 8 /* WSA_NOT_ENOUGH_MEMORY */;
+            }
+            c = dns_lookup(key, out, &gen);
+            if (c >= 0) return c;
+        }
     }
+    struct SfGuard {
+        const std::string &key;
+        dns_inflight *inf;
+        void publish(int err, std::shared_ptr<const ws_addrinfo> sp) {
+            if (!inf) return;
+            tt::ScopedLock lk(dns_sf_lock);
+            inf->err = err;
+            inf->res = std::move(sp);
+            inf->valid = true;
+            inf->done = true;
+            auto it = dns_sf_map.find(key);
+            if (it != dns_sf_map.end() && it->second == inf) dns_sf_map.erase(it);
+            pthread_cond_broadcast(&inf->cv);
+            if (--inf->waiters == 0) {
+                pthread_cond_destroy(&inf->cv);
+                delete inf;
+            }
+            inf = nullptr;
+        }
+        ~SfGuard() {
+            if (!inf) return;
+            tt::ScopedLock lk(dns_sf_lock);
+            inf->done = true;
+            auto it = dns_sf_map.find(key);
+            if (it != dns_sf_map.end() && it->second == inf) dns_sf_map.erase(it);
+            pthread_cond_broadcast(&inf->cv);
+            if (--inf->waiters == 0) {
+                pthread_cond_destroy(&inf->cv);
+                delete inf;
+            }
+        }
+    } sf_guard{ key, sf_lead };
     int r = host_getaddrinfo(node, service, &h, &res);
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) {
@@ -526,20 +634,31 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
                 }
                 if (head) {
                     *out = head;
-                    if (cache) dns_store(key, 0, *out, gen);
+                    if (cache) sf_guard.publish(0, dns_store(key, 0, *out, gen));
                     return 0;
                 }
             }
         }
-        if (cache && (r == EAI_NONAME || r == EAI_NODATA)) dns_store(key, eai_to_wsa(r), nullptr, gen);   /* the name has no address */
-        return eai_to_wsa(r);
+        int wsa = eai_to_wsa(r);
+        if (cache && (r == EAI_NONAME || r == EAI_NODATA)) {
+            dns_store(key, wsa, nullptr, gen);   /* the name has no address */
+            sf_guard.publish(wsa, {});
+        } else if (cache) {
+            sf_guard.publish(wsa, {});
+        }
+        return wsa;
     }
     bool by_name = node && *node && !ipv6_literal(node) && !(h.ai_flags & AI_NUMERICHOST);
     int cr = convert_ai(res, by_name && h.ai_family != AF_INET && ipv6_out_of_reach(res), out);
-    if (cr || !*out) { freeaddrinfo(res); return cr ? cr : WSANO_DATA; }   /* !*out: only IPv6 addresses out of reach */
+    if (cr || !*out) {
+        freeaddrinfo(res);
+        int wsa = cr ? cr : WSANO_DATA;
+        if (cache) sf_guard.publish(wsa, {});
+        return wsa;
+    }   /* !*out: only IPv6 addresses out of reach */
     for (ws_addrinfo *a = *out; a; a = a->ai_next) { a->ai_socktype = type; a->ai_protocol = proto; }
     freeaddrinfo(res);
-    if (cache) dns_store(key, 0, *out, gen);
+    if (cache) sf_guard.publish(0, dns_store(key, 0, *out, gen));
     return 0;
 }
 static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)

@@ -420,6 +420,12 @@ struct tt_http_share_box {
      * end). One transfer borrows a whole multi. */
     pthread_mutex_t idle_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<std::string, CURLM *>> idle;
+    /* Shared multiplexing CURLM* for concurrent non-blocking strict-shared requests (HTTP/2 mux + 1 thread/box). */
+    pthread_mutex_t mux_mu = PTHREAD_MUTEX_INITIALIZER;
+    CURLM *mux_m = nullptr;
+    std::deque<tt_http_req *> mux_q;
+    bool mux_running = false;
+    bool mux_stop = false;
 };
 struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; unsigned long long set = 0; };
 struct tt_http_share {
@@ -469,10 +475,23 @@ static void box_unref(tt_http_share_box *b)
     if (!b) return;
     if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     for (auto &i : b->idle) cu.multi_cleanup(i.second);
+    if (b->mux_m) cu.multi_cleanup(b->mux_m);
     if (b->sh) cu.share_cleanup(b->sh);
     for (auto &s : b->locks) pthread_mutex_destroy(&s.m);
+    pthread_mutex_destroy(&b->mux_mu);
     pthread_mutex_destroy(&b->idle_mu);
     delete b;
+}
+static void box_stop_mux(tt_http_share_box *b)
+{
+    if (!b) return;
+    CURLM *wake = nullptr;
+    {
+        tt::ScopedLock lk(b->mux_mu);
+        b->mux_stop = true;
+        if (b->mux_running && b->mux_m) wake = b->mux_m;
+    }
+    if (wake && cu.multi_wakeup) cu.multi_wakeup(wake);
 }
 /* A name server that is silent holds a lookup for 10 s and more: no cleanup waits for it. The multi handle has the lookup threads from
  * libcurl 8.20 on, the easy handle before (CURLOPT_QUICK_EXIT) */
@@ -524,6 +543,7 @@ static tt_http_share_box *share_box_for(tt_http_share *s, unsigned trust_gen)
     }
     tt_http_share_box *b = box_ref(s->box);
     pthread_mutex_unlock(&s->sh_mu);
+    box_stop_mux(old);
     box_unref(old);
     return b;
 }
@@ -551,6 +571,7 @@ static void share_unref(tt_http_share *s)
 {
     if (!s || s->is_global) return;
     if (s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    box_stop_mux(s->box);
     box_unref(s->box);
     pthread_mutex_destroy(&s->sh_mu);
     pthread_mutex_destroy(&s->jar_mu);
@@ -1291,6 +1312,18 @@ struct HostSlots {
     int acquire(const std::string &origin, DWORD limit, tt_http_req *r, long wait_ms)
     {
         drain_retired_waiters();
+        /* Uncontended fast path: zero Waiter alloc, zero pthread_cond_init, zero clock_gettime, zero UnwindUndo. */
+        {
+            tt::ScopedLock lk(mu);
+            bool c;
+            { tt::ScopedLock rl(r->mu); c = r->cancel; }
+            if (c || tt_process_only_exiter()) return 0;
+            Origin &o = origins[origin];
+            if (o.active < limit) {
+                o.active++;
+                return 1;
+            }
+        }
         int64_t deadline_ns = -1;
         if (wait_ms > 0) {
             tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
@@ -2335,8 +2368,27 @@ long curl_auth(unsigned s)
     return (long)(((s & 1) ? CURLAUTH_BASIC : 0) | ((s & 2) ? CURLAUTH_NTLM : 0) | ((s & 8) ? CURLAUTH_DIGEST : 0) |
                   ((s & 0x10) ? CURLAUTH_NEGOTIATE : 0));   /* Passport alone: CURLAUTH_NONE, nothing is sent */
 }
-void transfer_one(tt_http_req *r)
+struct XferJob {
+    tt_http_req *r = nullptr;
+    tt_http_share *sh = nullptr;
+    tt_http_share_box *box = nullptr;
+    CURL *h = nullptr;
+    curl_slist *hl = nullptr;
+    unsigned trust_gen = 0;
+    bool strict_shared = false;
+    bool poolable = false;
+    tt_http_err early_err = TT_HTTP_OK;
+    const char *early_text = nullptr;
+    char errbuf[CURL_ERROR_SIZE] = "";
+    OsslCtxParm ossl_parm{ 0, nullptr };
+    tt::TryBuf post_buf;
+    xfer x{ nullptr, nullptr, nullptr };
+};
+/* Prepares an easy handle and job state for r (shared by dedicated XferPool and multiplexed MultiMux).
+ * Returns false if r was already finished (cancelled or curl_easy_init failed). */
+bool xfer_prepare(tt_http_req *r, tt_http_share_box *fixed_box, XferJob &job)
 {
+    job.r = r;
     pthread_mutex_lock(&r->mu);
     tt_http_share *sh = r->xfer_share;
     unsigned trust_gen = r->trust_gen;
@@ -2347,26 +2399,21 @@ void transfer_one(tt_http_req *r)
         r->headers_done = true; r->done = true; r->sent = true;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
+        box_unref(fixed_box);
         share_unref(sh);
         pthread_mutex_lock(&r->mu);
         r->joined = true;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
-        return;
+        return false;
     }
     pthread_mutex_unlock(&r->mu);
 
-    /* a connection or TLS session set up with checks skipped is never shared with strict requests (lax: a fresh,
-     * unpooled connection, no TLS session cache), but such requests still use the session's cookies and DNS;
-     * EasyPool is gated to cookie-enabled strict-shared non-WebSocket handles because libcurl's cookie engine
-     * (used before 7.80) stays enabled across curl_easy_reset(). When Windows' Root/Disallowed stores change, share_box_for()
-     * rotates the share's CURLSH so stale keep-alive sockets and TLS sessions are dropped
-     * immediately while full pooling continues afterward. */
     bool has_app_ck_hdr = false;
     for (auto &kv : r->headers) if (ieq(kv.first, "Cookie")) { has_app_ck_hdr = true; break; }
     bool lax = !r->verify || r->ignore_cert || has_client_cert;
     bool manual_ck = has_app_ck_hdr && r->cookies && sh;
-    tt_http_share_box *box = sh ? share_box_for(sh, trust_gen) : nullptr;
+    tt_http_share_box *box = fixed_box ? fixed_box : (sh ? share_box_for(sh, trust_gen) : nullptr);
     bool strict_shared = !lax && box && box->sh;
     bool poolable = strict_shared && r->cookies && !r->websocket && !manual_ck;
     CURL *h = poolable ? easy_pool().take() : cu.easy_init();
@@ -2382,9 +2429,16 @@ void transfer_one(tt_http_req *r)
         r->joined = true;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
-        return;
+        return false;
     }
-    xfer x{ r, h, sh };
+    job.sh = sh;
+    job.box = box;
+    job.h = h;
+    job.trust_gen = trust_gen;
+    job.strict_shared = strict_shared;
+    job.poolable = poolable;
+    job.x.r = r; job.x.h = h; job.x.sh = sh;
+    xfer &x = job.x;
     unsigned dmask = r->decompress_mask ? r->decompress_mask : (r->decompress ? (TT_HTTP_DECOMP_GZIP | TT_HTTP_DECOMP_DEFLATE) : 0u);
     x.decomp_mask = dmask;
     x.seen_https = !strncasecmp(r->url.c_str(), "https:", 6);
@@ -2393,9 +2447,6 @@ void transfer_one(tt_http_req *r)
     bool has_ua = false, has_ct = false, app_ck = false;
     std::string ae_val;
     bool use_prereq_ck = (x.jar_enabled || manual_ck) && sh && cu_version >= 0x075000;
-    /* the session's cookies and the caller's (manual_ck) share one Cookie line (RFC 6265 5.4), without libcurl's
-     * cookie engine: on_prereq makes it anew per hop so cookies never leak across redirects and
-     * redirect Set-Cookie headers apply to the next hop. */
     std::string lc = (x.jar_enabled && sh && !use_prereq_ck) ? long_cookies_for(sh, r->url.c_str()) : std::string();
     std::string manual_app_ck;
     for (auto &kv : r->headers) {
@@ -2441,13 +2492,11 @@ void transfer_one(tt_http_req *r)
     if (use_prereq_ck) {
         x.prereq_ck = true;
     } else if (manual_ck) {
-        /* fallback for libcurl < 7.80 (no PREREQFUNCTION): caller-supplied Cookie ahead of jar cookies */
         std::string jar_ck = get_cookies_impl(sh, r->url.c_str(), true, nullptr, true);
         std::string combined = manual_app_ck;
         if (!jar_ck.empty()) combined = combined.empty() ? jar_ck : combined + "; " + jar_ck;
         hl = cu.slist_append(hl, (combined.empty() ? "Cookie;" : "Cookie: " + combined).c_str());
     } else if (x.jar_enabled && sh && !app_ck && !lc.empty()) {
-        /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
         hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
     }
     if (dmask && r->decompress_inject_ae) {
@@ -2462,19 +2511,13 @@ void transfer_one(tt_http_req *r)
         if (!ae_val.empty()) hl = cu.slist_append(hl, ("Accept-Encoding: " + ae_val).c_str());
     }
     if (!has_ct) hl = cu.slist_append(hl, "Content-Type:");   /* suppress libcurl's default form-urlencoded on POST/PUT/PATCH */
-    x.hl = hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
-    char errbuf[CURL_ERROR_SIZE] = "";
+    job.hl = x.hl = hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
     std::string url = r->url, req_target;
     if (r->websocket) {   /* libcurl does the upgrade handshake (key, accept check) and leaves the connection to us */
         if (!strncasecmp(url.c_str(), "http", 4)) url = "ws" + url.substr(4);
         cu.easy_setopt(h, CURLOPT_CONNECT_ONLY, 2L);
-        /* FRESH_CONNECT prevents hijacking a pooled HTTP socket; FORBID_REUSE must NOT be set before
-         * perform() on CONNECT_ONLY=2 because libcurl closes the upgraded socket at end of perform().
-         * Instead ws_curl_cleanup()/tt_ws_free() sets FORBID_REUSE + shutdown() before easy_cleanup(). */
         cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
     } else {
-        /* WINHTTP_FLAG_ESCAPE_DISABLE* can leave raw control bytes (0x01-0x1f, 0x7f) in path/query, which
-         * libcurl's CURLOPT_URL rejects; pass the clean origin to CURLOPT_URL and raw path to CURLOPT_REQUEST_TARGET. */
         size_t sch = url.find("://");
         size_t ppos = sch != std::string::npos ? url.find('/', sch + 3) : std::string::npos;
         if (ppos != std::string::npos) {
@@ -2491,7 +2534,7 @@ void transfer_one(tt_http_req *r)
     }
     cu.easy_setopt(h, CURLOPT_URL, url.c_str());
     if (!req_target.empty()) cu.easy_setopt(h, CURLOPT_REQUEST_TARGET, req_target.c_str());
-    cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
+    cu.easy_setopt(h, CURLOPT_ERRORBUFFER, job.errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     if (cu_version >= 0x075700) cu.easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);   /* see multi_new */
     DWORD proto_flags = http_proto().get_enabled(r);
@@ -2508,45 +2551,38 @@ void transfer_one(tt_http_req *r)
     bool prereq_ok = cu_version >= 0x075000 &&
                      cu.easy_setopt(h, CURLOPT_PREREQFUNCTION, on_prereq) == CURLE_OK &&
                      cu.easy_setopt(h, CURLOPT_PREREQDATA, &x) == CURLE_OK;
-    tt_http_err early_err = TT_HTTP_OK;
-    const char *early_text = nullptr;
     if (!prereq_ok && r->check_revocation &&
         (!strncasecmp(url.c_str(), "https:", 6) || !strncasecmp(url.c_str(), "wss:", 4) || r->follow)) {
-        early_err = TT_HTTP_CERT_REV_UNKNOWN;
-        early_text = "revocation check unavailable (libcurl PREREQFUNCTION missing)";
+        job.early_err = TT_HTTP_CERT_REV_UNKNOWN;
+        job.early_text = "revocation check unavailable (libcurl PREREQFUNCTION missing)";
     }
     if (!has_ua && !r->agent.empty()) cu.easy_setopt(h, CURLOPT_USERAGENT, r->agent.c_str());
     cu.easy_setopt(h, CURLOPT_FOLLOWLOCATION, r->follow ? 1L : 0L);
-    cu.easy_setopt(h, CURLOPT_MAXREDIRS, r->max_redirects >= 0 ? r->max_redirects : 30L);   /* WinINet/WinHTTP's limits are 10-30 */
+    cu.easy_setopt(h, CURLOPT_MAXREDIRS, r->max_redirects >= 0 ? r->max_redirects : 30L);
     if (const DWORD sp = r->secure_protocols)
-        /* SSL 2 to TLS 1.1 are off in Windows 11: a list of nothing else fails before anything is sent (q1440.whr.protocols.*), here
-         * by a highest version below the lowest */
         cu.easy_setopt(h, CURLOPT_SSLVERSION, (long)(sp & 0x0800u ? CURL_SSLVERSION_TLSv1_2 : CURL_SSLVERSION_TLSv1_3) |
                                               (long)(sp & 0x2000u ? CURL_SSLVERSION_MAX_TLSv1_3 : CURL_SSLVERSION_MAX_TLSv1_2));
-    cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);    /* 301/302 turn POST into GET, like browsers and WinINet */
-    /* redirects stay on http(s); https -> http downgrade on any hop is blocked in on_header / on_prereq */
+    cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);
     cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    if (early_err == TT_HTTP_OK && r->verify && !ossl_ready() &&
-        ossl_trust_has_disallowed.load(std::memory_order_acquire)) {   /* no https/wss rather than one that takes what is disallowed */
-        /* allow plain ws:// for websocket requests; keep "http" for non-ws so libcurl builds without ws do not reject plain http */
+    if (job.early_err == TT_HTTP_OK && r->verify && !ossl_ready() &&
+        ossl_trust_has_disallowed.load(std::memory_order_acquire)) {
         const char *allow = r->websocket ? "http,ws" : "http";
         if (cu.easy_setopt(h, CURLOPT_PROTOCOLS_STR, allow) != CURLE_OK ||
             cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http") != CURLE_OK) {
-            early_err = TT_HTTP_CERT;
-            early_text = "disallowed certificate enforcement unavailable";
+            job.early_err = TT_HTTP_CERT;
+            job.early_text = "disallowed certificate enforcement unavailable";
         }
     }
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
     else if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
-    OsslCtxParm ossl_parm{ r->ignore_cert & (TT_CERT_IGNORE_UNKNOWN_CA | TT_CERT_IGNORE_DATE | TT_CERT_IGNORE_WRONG_USAGE), r };
+    job.ossl_parm = { r->ignore_cert & (TT_CERT_IGNORE_UNKNOWN_CA | TT_CERT_IGNORE_DATE | TT_CERT_IGNORE_WRONG_USAGE), r };
     if (r->verify || has_client_cert) {
-        /* every verified or mTLS request: Windows trust store + optional client cert/key via ossl_ctx_fn */
         if (ossl_ready()) {
             cu.easy_setopt(h, CURLOPT_SSL_CTX_FUNCTION, ossl_ctx_fn);
-            cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, &ossl_parm);
-        } else if (has_client_cert && early_err == TT_HTTP_OK) {
-            early_err = TT_HTTP_CERT;
-            early_text = "client certificate requires libcurl on OpenSSL";
+            cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, &job.ossl_parm);
+        } else if (has_client_cert && job.early_err == TT_HTTP_OK) {
+            job.early_err = TT_HTTP_CERT;
+            job.early_text = "client certificate requires libcurl on OpenSSL";
         }
     }
     cu.easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, r->connect_ms > 0 ? r->connect_ms : 0L);
@@ -2555,8 +2591,6 @@ void transfer_one(tt_http_req *r)
     else if (!r->proxy.empty()) cu.easy_setopt(h, CURLOPT_PROXY, r->proxy.c_str());
     if (!r->noproxy.empty()) cu.easy_setopt(h, CURLOPT_NOPROXY, r->noproxy.c_str());
     if (!r->user.empty() || !r->pass.empty()) {
-        /* a scheme libcurl lacks (NTLM, Negotiate) leaves its default Basic, which would send the password up front:
-         * then no credentials at all, and the app gets the server's 401 */
         if (cu.easy_setopt(h, CURLOPT_HTTPAUTH, curl_auth(r->auth)) == CURLE_OK) {
             cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
         } else TT_TRACE("HTTP: libcurl lacks auth scheme 0x%x, credentials not sent\n", r->auth);
@@ -2569,21 +2603,20 @@ void transfer_one(tt_http_req *r)
     if (box && box->sh) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
     if (lax) {
         cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
-        if (!r->websocket) cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);   /* (it would close the upgraded socket, see above) */
+        if (!r->websocket) cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
         cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
     }
     if (x.jar_enabled && !use_prereq_ck) {
         cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
-        if (sh) jar_load(&x);   /* no on_prereq: all cookies once, for every hop */
+        if (sh) jar_load(&x);
     }
     const std::string &m = r->method;
-    tt::TryBuf post_buf;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
     else if (r->chunked_upload || r->upload_total || m == "POST" || m == "PUT" || m == "PATCH") {
         pthread_mutex_lock(&r->mu);
         bool full_in_mem = !r->chunked_upload && r->upload_total > 0 && r->up_pos == 0 && r->up.size() == r->upload_total;
         if (full_in_mem) {
-            post_buf = std::move(r->up);
+            job.post_buf = std::move(r->up);
             x.full_in_mem = true;
             if (cu_version < 0x075000) r->up_sent = r->upload_total;
         }
@@ -2591,20 +2624,25 @@ void transfer_one(tt_http_req *r)
         cu.easy_setopt(h, CURLOPT_POST, 1L);
         if (!r->chunked_upload) cu.easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)r->upload_total);
         if (full_in_mem) {
-            cu.easy_setopt(h, CURLOPT_POSTFIELDS, post_buf.data());
+            cu.easy_setopt(h, CURLOPT_POSTFIELDS, job.post_buf.data());
         } else {
             cu.easy_setopt(h, CURLOPT_READFUNCTION, on_upload); cu.easy_setopt(h, CURLOPT_READDATA, &x);
             cu.easy_setopt(h, CURLOPT_SEEKFUNCTION, on_seek); cu.easy_setopt(h, CURLOPT_SEEKDATA, &x);
         }
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
-
-    CURLM *ws_m = nullptr;
-    CURLcode c = early_err != TT_HTTP_OK ? CURLE_ABORTED_BY_CALLBACK : perform(r, h, strict_shared ? box : nullptr, &x, &ws_m);
+    return true;
+}
+void xfer_finish(XferJob &job, CURLcode c, CURLM *ws_m)
+{
+    tt_http_req *r = job.r;
+    CURL *h = job.h;
+    curl_slist *hl = job.hl;
+    xfer &x = job.x;
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
     char *eff = nullptr;
-    if (early_err == TT_HTTP_OK) {
+    if (job.early_err == TT_HTTP_OK) {
         cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
         long hv = 0;
         cu.easy_getinfo(h, CURLINFO_HTTP_VERSION, &hv);
@@ -2613,60 +2651,286 @@ void transfer_one(tt_http_req *r)
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;
     if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; }   /* a final 401/407 without a body */
-    if (early_err != TT_HTTP_OK) {
-        r->err = early_err;
-        r->errtext = early_text;
+    if (job.early_err != TT_HTTP_OK) {
+        r->err = job.early_err;
+        r->errtext = job.early_text;
         r->headers_done = true;
     } else {
         r->err = map_error(c, r);
-        if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
-        if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
+        if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;
+        if (r->err != TT_HTTP_OK) r->errtext = job.errbuf[0] ? job.errbuf : cu.easy_strerror(c);
         if (c == CURLE_OK && r->err == TT_HTTP_OK && x.decomp_mode && x.zs_any_in && !x.zs_done && !x.zs_member_end) {
             r->err = TT_HTTP_PROTOCOL;
             r->errtext = "truncated compressed response";
         }
-        if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
+        if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }
     }
     const bool is_ws = r->websocket;
     const bool keep = is_ws && r->err == TT_HTTP_OK && r->status == 101;
     tt_http_err tr_err = TT_HTTP_OK;
     long tr_status = 0;
     uint64_t tr_received = 0;
-    std::string tr_url, tr_errtext;
+    std::string tr_method, tr_url, tr_errtext;
     const bool do_trace = __builtin_expect(tt_debug != 0, 0);
     if (do_trace) {
         tr_err = r->err;
         tr_status = r->status;
         tr_received = r->received;
+        tr_method = r->method;
         tr_url = r->url;
         tr_errtext = r->errtext;
     }
     if (keep) {
-        r->ws_curl = h; r->ws_hdrs = hl; r->ws_multi = ws_m; r->ws_share = sh; r->ws_box = box;
+        r->ws_curl = h; r->ws_hdrs = hl; r->ws_multi = ws_m; r->ws_share = job.sh; r->ws_box = job.box;
         r->joined = true;
     }
     r->done = true; r->sent = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     if (do_trace) {
-        if (tr_err != TT_HTTP_OK && tr_err != TT_HTTP_CANCELLED) TT_TRACE("HTTP %s %s: %s\n", m.c_str(), tr_url.c_str(), tr_errtext.c_str());
-        else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), tr_url.c_str(), tr_status, (unsigned long long)tr_received);
+        if (tr_err != TT_HTTP_OK && tr_err != TT_HTTP_CANCELLED) TT_TRACE("HTTP %s %s: %s\n", tr_method.c_str(), tr_url.c_str(), tr_errtext.c_str());
+        else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", tr_method.c_str(), tr_url.c_str(), tr_status, (unsigned long long)tr_received);
     }
     if (keep) return;
     if (is_ws) {
         ws_curl_cleanup(h, ws_m);
     } else {
         unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
-        bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
+        bool reusable = (c == CURLE_OK) && job.poolable && (!cur_eff || job.trust_gen == cur_eff);
         easy_pool().put(h, reusable);
     }
     cu.slist_free_all(hl);
-    box_unref(box);
-    share_unref(sh);
+    box_unref(job.box);
+    share_unref(job.sh);
     pthread_mutex_lock(&r->mu);
     r->joined = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
+}
+void transfer_one(tt_http_req *r)
+{
+    XferJob job;
+    if (!xfer_prepare(r, nullptr, job)) return;
+    CURLM *ws_m = nullptr;
+    CURLcode c = job.early_err != TT_HTTP_OK ? CURLE_ABORTED_BY_CALLBACK : perform(r, job.h, job.strict_shared ? job.box : nullptr, &job.x, &ws_m);
+    xfer_finish(job, c, ws_m);
+}
+/* Shared per-box CURLM event-loop thread: multiplexes concurrent non-blocking HTTP/HTTPS transfers
+ * onto one CURLM* (enabling HTTP/2 connection multiplexing and avoiding 1 thread + 1 CURLM per request). */
+void *mux_worker(void *arg)
+{
+    tt_http_share_box *box = (tt_http_share_box *)arg;
+    CURLM *m = box->mux_m;
+    std::unordered_map<CURL *, XferJob *> active;
+    uint64_t idle_since = 0;
+    constexpr uint64_t MUX_IDLE_MS = 30000;
+    for (;;) {
+        std::deque<tt_http_req *> incoming;
+        {
+            tt::ScopedLock lk(box->mux_mu);
+            if (!box->mux_q.empty()) incoming.swap(box->mux_q);
+            else if (active.empty()) {
+                if (box->mux_stop) {
+                    box->mux_running = false;
+                    break;
+                }
+                uint64_t now = now_ms();
+                if (!idle_since) idle_since = now ? now : 1;
+                else if (now - idle_since >= MUX_IDLE_MS) {
+                    box->mux_running = false;
+                    break;
+                }
+            }
+        }
+        if (!incoming.empty()) idle_since = 0;
+        while (!incoming.empty()) {
+            tt_http_req *r = incoming.front();
+            incoming.pop_front();
+            XferJob *job = new (std::nothrow) XferJob();
+            if (!job) {
+                pthread_mutex_lock(&r->mu);
+                tt_http_share *sh = r->xfer_share;
+                r->xfer_share = nullptr;
+                r->err = TT_HTTP_OTHER; r->errtext = "out of memory";
+                r->headers_done = true; r->done = true; r->sent = true; r->joined = true;
+                pthread_cond_broadcast(&r->cv);
+                pthread_mutex_unlock(&r->mu);
+                share_unref(sh);
+                continue;
+            }
+            box_ref(box);
+            if (!xfer_prepare(r, box, *job)) { delete job; continue; }
+            if (job->early_err != TT_HTTP_OK) {
+                xfer_finish(*job, CURLE_ABORTED_BY_CALLBACK, nullptr);
+                delete job;
+                continue;
+            }
+            job->x.start_ms = now_ms();
+            job->x.resp_hdr_ms = resp_tmo().get(r);
+            pthread_mutex_lock(&r->mu);
+            bool cancelled = r->cancel;
+            if (!cancelled) r->multi = m;
+            pthread_mutex_unlock(&r->mu);
+            if (cancelled) {
+                xfer_finish(*job, CURLE_ABORTED_BY_CALLBACK, nullptr);
+                delete job;
+                continue;
+            }
+            if (cu.multi_add_handle(m, job->h) != CURLM_OK) {
+                pthread_mutex_lock(&r->mu);
+                r->multi = nullptr;
+                pthread_mutex_unlock(&r->mu);
+                xfer_finish(*job, CURLE_FAILED_INIT, nullptr);
+                delete job;
+                continue;
+            }
+            active.emplace(job->h, job);
+        }
+        if (active.empty()) {
+            cu.multi_poll(m, nullptr, 0, 1000, nullptr);
+            continue;
+        }
+        idle_since = 0;
+        int running = 0, left = 0;
+        cu.multi_perform(m, &running);
+        while (CURLMsg *msg = cu.multi_info_read(m, &left)) {
+            if (msg->msg != CURLMSG_DONE) continue;
+            auto it = active.find(msg->easy_handle);
+            if (it == active.end()) continue;
+            XferJob *job = it->second;
+            CURLcode rc = msg->data.result;
+            active.erase(it);
+            pthread_mutex_lock(&job->r->mu);
+            job->r->multi = nullptr;
+            pthread_mutex_unlock(&job->r->mu);
+            cu.multi_remove_handle(m, job->h);
+            xfer_finish(*job, rc, nullptr);
+            delete job;
+        }
+        if (active.empty()) continue;
+        uint64_t now = now_ms();
+        int poll_ms = 1000;
+        bool need_perform = false;
+        std::vector<std::pair<XferJob *, CURLcode>> to_abort;
+        for (auto &kv : active) {
+            XferJob *job = kv.second;
+            tt_http_req *r = job->r;
+            pthread_mutex_lock(&r->mu);
+            bool cancel = r->cancel;
+            bool timed_out = check_timeouts(&job->x, now);
+            bool resume = !cancel && !timed_out && r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
+            if (resume) { r->paused = false; r->last_data_ms = now; }
+            pthread_mutex_unlock(&r->mu);
+            if (cancel) { to_abort.emplace_back(job, CURLE_ABORTED_BY_CALLBACK); continue; }
+            if (timed_out) { to_abort.emplace_back(job, CURLE_OPERATION_TIMEDOUT); continue; }
+            if (resume) { cu.easy_pause(job->h, CURLPAUSE_CONT); need_perform = true; continue; }
+            auto cap_ms = [&](long lim) { if (lim > 0) poll_ms = std::min(poll_ms, std::max(50, (int)std::min(lim / 4, 1000L))); };
+            if (!__atomic_load_n(&job->x.resolved, __ATOMIC_ACQUIRE) && r->resolve_ms > 0) {
+                int64_t rem = (int64_t)r->resolve_ms - (int64_t)(now - job->x.start_ms);
+                poll_ms = rem <= 0 ? 1 : (int)std::min<int64_t>(poll_ms, rem);
+            }
+            cap_ms(r->send_ms); cap_ms(r->data_send_ms); cap_ms(r->recv_ms); cap_ms(r->data_recv_ms); cap_ms(job->x.resp_hdr_ms);
+        }
+        for (auto &ab : to_abort) {
+            XferJob *job = ab.first;
+            active.erase(job->h);
+            pthread_mutex_lock(&job->r->mu);
+            job->r->multi = nullptr;
+            pthread_mutex_unlock(&job->r->mu);
+            cu.multi_remove_handle(m, job->h);
+            xfer_finish(*job, ab.second, nullptr);
+            delete job;
+        }
+        if (need_perform || active.empty()) continue;
+        cu.multi_poll(m, nullptr, 0, poll_ms, nullptr);
+    }
+    box_unref(box);
+    return nullptr;
+}
+static bool xfer_pool_submit(tt_http_req *r);
+bool mux_try_submit(tt_http_req *r)
+{
+    if (!cu_ready() || !cu.multi_init || !cu.multi_wakeup) return false;
+    if (r->websocket || r->check_revocation || r->hold_send || r->chunked_upload ||
+        r->decompress || r->decompress_mask || !r->verify || r->ignore_cert ||
+        !r->client_cert_der.empty() || !r->client_key_der.empty() || r->max_conns > 0)
+        return false;
+    tt_http_share *sh = nullptr;
+    unsigned trust_gen = 0;
+    {
+        tt::ScopedLock lk(r->mu);
+        if (r->upload_total > 0 && !(r->up_pos == 0 && r->up.size() == r->upload_total))
+            return false;
+        sh = r->xfer_share;
+        trust_gen = r->trust_gen;
+    }
+    if (!sh) return false;
+    tt_http_share_box *box = share_box_for(sh, trust_gen);
+    if (!box || !box->sh) { box_unref(box); return false; }
+    bool spawn = false, queued = false;
+    CURLM *wake_m = nullptr;
+    {
+        tt::ScopedLock lk(box->mux_mu);
+        if (!box->mux_stop) {
+            if (!box->mux_m) {
+                box->mux_m = multi_new();
+                if (box->mux_m && cu.multi_setopt)
+                    cu.multi_setopt(box->mux_m, CURLMOPT_PIPELINING, (long)CURLPIPE_MULTIPLEX);
+            }
+            if (box->mux_m && tt::try_deque_push_ok(box->mux_q)) {
+                box->mux_q.push_back(r);
+                queued = true;
+                if (!box->mux_running) {
+                    box->mux_running = true;
+                    box_ref(box);
+                    spawn = true;
+                } else {
+                    wake_m = box->mux_m;
+                }
+            }
+        }
+    }
+    if (!queued) {
+        box_unref(box);
+        return false;
+    }
+    if (spawn) {
+        pthread_t th;
+        pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 512 << 10);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        int e = pthread_create(&th, &a, mux_worker, box);
+        pthread_attr_destroy(&a);
+        if (e) {
+            bool removed = false;
+            std::deque<tt_http_req *> stranded;
+            {
+                tt::ScopedLock lk(box->mux_mu);
+                box->mux_running = false;
+                stranded.swap(box->mux_q);
+            }
+            box_unref(box);   /* worker's ref */
+            box_unref(box);   /* caller's ref */
+            for (tt_http_req *q : stranded) {
+                if (q == r && !removed) { removed = true; continue; }
+                if (!xfer_pool_submit(q)) {
+                    pthread_mutex_lock(&q->mu);
+                    tt_http_share *qsh = q->xfer_share;
+                    q->xfer_share = nullptr;
+                    q->err = TT_HTTP_OTHER; q->errtext = "worker thread start failed";
+                    q->headers_done = true; q->done = true; q->sent = true; q->joined = true;
+                    pthread_cond_broadcast(&q->cv);
+                    pthread_mutex_unlock(&q->mu);
+                    share_unref(qsh);
+                }
+            }
+            return !removed;
+        }
+    } else if (wake_m) {
+        cu.multi_wakeup(wake_m);
+    }
+    box_unref(box);
+    return true;
 }
 
 /* Host transfer thread pool: avoids spawning/joining a 1 MiB pthread per HTTP request. */
@@ -2707,7 +2971,7 @@ void *xfer_worker(void *)
     }
 }
 
-bool xfer_submit(tt_http_req *r)
+static bool xfer_pool_submit(tt_http_req *r)
 {
     XferPool &p = xfer_pool();
     tt::NoStop ns;
@@ -2726,7 +2990,7 @@ bool xfer_submit(tt_http_req *r)
 
     pthread_t th;
     pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 1 << 20);
+    pthread_attr_setstacksize(&a, 512 << 10);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     int e = pthread_create(&th, &a, xfer_worker, nullptr);
     pthread_attr_destroy(&a);
@@ -2742,6 +3006,10 @@ bool xfer_submit(tt_http_req *r)
     }
     p.q.erase(it);
     return false;
+}
+bool xfer_submit(tt_http_req *r)
+{
+    return mux_try_submit(r) || xfer_pool_submit(r);
 }
 } // namespace
 
@@ -3515,8 +3783,9 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
 {
     if (!n) return 0;
     if (!p) return -1;
-    char small[512];
+    char small[4096];
     std::unique_ptr<char[]> heap_chunk;
+    size_t heap_cap = 0;
     size_t got = 0;
     bool failed = false;
     while (got < n) {
@@ -3537,19 +3806,21 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
                 failed = !got && r->done && r->err != TT_HTTP_OK;
                 break;
             }
+            const bool was_full = (avail >= BODY_MAX);
             uint64_t read_off = r->received - avail;
             bool has_boundary = false;
             size_t limit = fill ? avail : chunk_track().clamp_avail(r, read_off, avail, &has_boundary);
             k = limit;
             if (k > n - got) k = n - got;
-            if (k > 16384) k = 16384;
+            if (k > 65536) k = 65536;
             bool hit_boundary = has_boundary && (k == limit);
             if (k > sizeof(small)) {
-                if (!heap_chunk) {
-                    size_t alloc_sz = (n - got) < 16384 ? (n - got) : 16384;
+                if (k > heap_cap) {
+                    size_t alloc_sz = (n - got) < 65536 ? (n - got) : 65536;
                     if (alloc_sz < k) alloc_sz = k;
                     heap_chunk.reset(new (std::nothrow) char[alloc_sz]);
                     if (!heap_chunk) return -1;
+                    heap_cap = alloc_sz;
                 }
                 dst = heap_chunk.get();
             }
@@ -3557,7 +3828,7 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
             r->body_pos += k;
             if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
                 cu.multi_wakeup((CURLM *)r->multi);
-            pthread_cond_broadcast(&r->cv);
+            if (was_full) pthread_cond_broadcast(&r->cv);
             more = !hit_boundary && (r->body.size() > r->body_pos);
         }
         if (!tt_mem_writable((char *)p + got, k) || !tt_poke_copy((char *)p + got, dst, k)) return -1;

@@ -278,6 +278,13 @@ static port *g_retired_ports = nullptr;
 static void *g_retired_pks = nullptr;
 static uint32_t g_iocp_retired_pending = 0;
 enum : uint8_t { PORT_ENDED = 1, PORT_SHARED = 2 };
+constexpr uint32_t ANN_WAIT = 0x80000000u;   /* bit 31 of port::announced: waiter sleeping in ms_announced_wait */
+static inline bool announced_has(const port *p) { return (__atomic_load_n(&p->announced, __ATOMIC_ACQUIRE) & ~ANN_WAIT) != 0u; }
+WINAPI __attribute__((noinline, cold)) void ms_announced_wake(port *p)
+{
+    __atomic_and_fetch(&p->announced, ~ANN_WAIT, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &p->announced, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
 TT_AI port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
 static void port_bind_obj(tt_object *o, port *p)
 {
@@ -878,10 +885,13 @@ WINAPI __attribute__((noinline, cold)) size_t ms_shared_take(port *p, packet *ou
 {
     tt::KeepErrno ke;
     if (!p->sh) return 0;
-    /* Windows gives a packet to a waiting thread as it is posted, never to one that looks later (at most 0.1 s: it may be stopped) */
-    for (int round = 0; round < 1000 && (has_runnable_waiter(p) || others_wait(p)) && pipe_some(p); round++) {
+    /* Windows gives a packet to a waiting thread as it is posted, never to one that looks later (at most 50 ms: it may be stopped) */
+    uint64_t wait_us = 0, step_us = 50;
+    while (wait_us < 50000 && (has_runnable_waiter(p) || others_wait(p)) && pipe_some(p)) {
         port_unlock(p);
-        usleep(50);
+        usleep((useconds_t)step_us);
+        wait_us += step_us;
+        if (step_us < 500) step_us *= 2;
         port_lock(p);
     }
     size_t n = pipe_take(p, out, max);
@@ -902,7 +912,8 @@ WINAPI __attribute__((noinline, cold)) int ms_call_sink(port *p, ULONG_PTR key, 
     bool ok = !p->sh->more.count && pipe_put(p, pk);
     if (!ok && (ok = ring_push(&p->sh->more, pk))) port_kick(p);
     shared_publish(p, &wake);
-    if (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
+    if (announced && (__atomic_fetch_sub(&p->announced, 1u, __ATOMIC_ACQ_REL) & ANN_WAIT))
+        ms_announced_wake(p);
     port_unlock(p);
     if (wake) { ms_obj_wake_port(wake); tt_object_release(wake); }
     return ok ? 1 : -1;
@@ -953,14 +964,32 @@ enum { PR_OK, PR_TIMEOUT, PR_ABANDONED, PR_ALERTED };
 WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const waiter *self)
 {
     tt::KeepErrno ke;
-    for (unsigned round = 0; round < 64 + 20000; round++) {
-        if (!__atomic_load_n(&p->announced, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) ||
+    for (unsigned round = 0; round < 64; round++) {
+        if (!announced_has(p) || __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&p->waiters, __ATOMIC_ACQUIRE) != self || (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) & PORT_ENDED)) return true;
         if (round < 32) for (int i = 0; i < 32; i++) __builtin_ia32_pause();
-        else if (round < 64) sched_yield();
-        else usleep(50);
+        else sched_yield();
     }
-    return false;
+    const uint64_t deadline = mono_ns() + 1000000000ULL;   /* 1 s cap */
+    for (;;) {
+        uint32_t cur = __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);
+        if (!(cur & ~ANN_WAIT) || __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->waiters, __ATOMIC_ACQUIRE) != self || (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) & PORT_ENDED)) return true;
+        uint64_t now = mono_ns();
+        if (now >= deadline) return false;
+        if (!(cur & ANN_WAIT)) {
+            if (!__atomic_compare_exchange_n(&p->announced, &cur, cur | ANN_WAIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+            cur |= ANN_WAIT;
+        }
+        if (__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->waiters, __ATOMIC_ACQUIRE) != self || (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) & PORT_ENDED)) return true;
+        uint64_t rem = deadline - now;
+        if (rem > 20000000ULL) rem = 20000000ULL;   /* 20 ms bounded slice in case waiters changed without announced_dec */
+        struct timespec rel = { (time_t)(rem / 1000000000ULL), (long)(rem % 1000000000ULL) };
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        syscall(SYS_futex, &p->announced, FUTEX_WAIT_PRIVATE, cur, &rel, NULL, 0);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
 }
 /* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */
 WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
@@ -1081,7 +1110,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         }
         if (cancelled || alerted || expired) {
             port_lock(p);
-            bool coming = !cancelled && !alerted && p->waiters == &w && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);
+            bool coming = !cancelled && !alerted && p->waiters == &w && announced_has(p);
             if (__builtin_expect(coming, 0)) {
                 port_unlock(p);
                 if (ms_announced_wait(p, &w)) continue;
@@ -1185,7 +1214,7 @@ again_lim:
     if (alertable && tt_apc_due(me)) { restore_running_locked(); port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
     if (timeout_100ns == 0) {
-        bool coming = p->count == 0 && !p->waiters && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);
+        bool coming = p->count == 0 && !p->waiters && announced_has(p);
         if (!coming) restore_running_locked();
         port_unlock(p);
         if (coming) {
@@ -1242,7 +1271,7 @@ again_lim:
         }
         if (cancelled || alerted || expired) {
             port_lock(p);
-            bool coming = !cancelled && !alerted && p->count == 0 && p->waiters == &w && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);
+            bool coming = !cancelled && !alerted && p->count == 0 && p->waiters == &w && announced_has(p);
             if (__builtin_expect(coming, 0)) {
                 port_unlock(p);
                 if (ms_announced_wait(p, &w)) continue;
@@ -1409,7 +1438,7 @@ again:
     if (__builtin_expect(alertable && tt_apc_due(me), 0)) { port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
     if (timeout_100ns == 0) {
-        bool coming = !p->waiters && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);   /* (a waiting thread gets it, not this one) */
+        bool coming = !p->waiters && announced_has(p);   /* (a waiting thread gets it, not this one) */
         port_unlock(p);
         if (__builtin_expect(coming, 0) && ms_announced_wait(p, nullptr)) goto again;
         return PR_TIMEOUT;
@@ -1425,13 +1454,20 @@ WINAPI __attribute__((noinline, cold)) int ms_post_special(tt_object *o, port *p
         return ms_call_sink(p, key, ov, status, bytes, wcp_tag, deferred_iosb, announced);
     packet pk = { key, ov, status, wcp_tag ? (uint32_t)tt_self_pid() : 0u, bytes, wcp_tag, deferred_iosb };
     port_lock(p);
-    if (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
     bool ok = front ? ring_push<true>(p, pk) : ring_push<false>(p, pk);
-    if (!ok) { port_unlock(p); return -1; }
+    if (!ok) {
+        bool ann_wake = announced && (__atomic_fetch_sub(&p->announced, 1u, __ATOMIC_ACQ_REL) & ANN_WAIT);
+        port_release(p);
+        if (ann_wake) ms_announced_wake(p);
+        port_region_leave();
+        return -1;
+    }
     publish_count(p);
+    bool ann_wake = announced && (__atomic_fetch_sub(&p->announced, 1u, __ATOMIC_ACQ_REL) & ANN_WAIT);
     bool first = p->count == 1;
     tt_thread *wt = lim_pick_wake_locked(p, true);
     port_release(p);
+    if (ann_wake) ms_announced_wake(p);
     if (wt) { wake_thread(wt); iocp_thread_unref(wt); }
     if (first && __builtin_expect(__atomic_load_n(&o->wait_head, __ATOMIC_SEQ_CST) != nullptr, 0))
         ms_obj_wake_port(o);
@@ -1448,21 +1484,34 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
         return ms_post_special(o, p, key, ov, status, bytes, wcp_tag, deferred_iosb, announced, front);
     packet pk = { key, ov, status, wcp_tag ? (uint32_t)tt_self_pid() : 0u, bytes, wcp_tag, deferred_iosb };
     port_lock(p);
-    if constexpr (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
+    bool ann_wake = false;
     tt_thread *t = p->waiters ? hand_over_first(p, pk) : nullptr;
     if (!t) {
-        if (__builtin_expect(!ring_push<front>(p, pk), 0)) { port_unlock(p); return -1; }
+        if (__builtin_expect(!ring_push<front>(p, pk), 0)) {
+            if constexpr (announced)
+                ann_wake = (__atomic_fetch_sub(&p->announced, 1u, __ATOMIC_ACQ_REL) & ANN_WAIT) != 0;
+            port_release(p);
+            if (__builtin_expect(ann_wake, 0)) ms_announced_wake(p);
+            port_region_leave();
+            return -1;
+        }
         publish_count(p);
+        if constexpr (announced)
+            ann_wake = (__atomic_fetch_sub(&p->announced, 1u, __ATOMIC_ACQ_REL) & ANN_WAIT) != 0;
         bool first = p->count == 1;
         port_release(p);
+        if (__builtin_expect(ann_wake, 0)) ms_announced_wake(p);
         if (first && __builtin_expect(__atomic_load_n(&o->wait_head, __ATOMIC_SEQ_CST) != nullptr, 0))
             ms_obj_wake_port(o);   /* threads waiting on the port object (in the region too, as below) */
         port_region_leave();
         return 1;
     }
+    if constexpr (announced)
+        ann_wake = (__atomic_fetch_sub(&p->announced, 1u, __ATOMIC_ACQ_REL) & ANN_WAIT) != 0;
     port_release(p);
     wake_thread(t);        /* (still in the region: a poster stopped or ended before it left the taker asleep with its packet) */
     iocp_thread_unref(t);
+    if (__builtin_expect(ann_wake, 0)) ms_announced_wake(p);
     port_region_leave();
     return 0;
 }
@@ -1833,6 +1882,8 @@ void tt_iocp_last_close(tt_object *o)
     for (;;) {
         port_lock(p);
         __atomic_or_fetch(&p->closed, PORT_ENDED, __ATOMIC_RELEASE);
+        if (__builtin_expect((__atomic_load_n(&p->announced, __ATOMIC_ACQUIRE) & ANN_WAIT) != 0, 0))
+            ms_announced_wake(p);
         while (p->waiters && n < 64) {
             waiter *w = p->waiters;
             p->waiters = w->next;
@@ -2824,6 +2875,8 @@ struct AsyncReactor {
     int kick_fd = -1;
     alignas(64) pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pending *inbox_head = nullptr, *inbox_tail = nullptr;
+    std::vector<int> cancel_fds;
+    bool cancel_all = false;
     alignas(64) uint32_t kicked = 0;
     uint32_t cancel_dirty = 0;
 };
@@ -3109,12 +3162,17 @@ void *reactor_main(void *)
             __atomic_store_n(&g_reactor.kicked, 0u, __ATOMIC_SEQ_CST);
             for (;;) {
                 pending *batch = nullptr;
+                std::vector<int> cfds;
+                bool scan_all = false;
                 {
                     tt::ScopedLock l(g_reactor.lock);
                     batch = g_reactor.inbox_head;
                     g_reactor.inbox_head = g_reactor.inbox_tail = nullptr;
+                    if (!g_reactor.cancel_fds.empty()) cfds.swap(g_reactor.cancel_fds);
+                    scan_all = g_reactor.cancel_all;
+                    g_reactor.cancel_all = false;
                 }
-                bool do_cancel = __atomic_exchange_n(&g_reactor.cancel_dirty, 0u, __ATOMIC_SEQ_CST) != 0;
+                bool do_cancel = (__atomic_exchange_n(&g_reactor.cancel_dirty, 0u, __ATOMIC_SEQ_CST) != 0) || !cfds.empty() || scan_all;
                 if (!batch && !do_cancel) break;
                 while (batch) {
                     pending *p = batch;
@@ -3124,35 +3182,46 @@ void *reactor_main(void *)
                 }
                 if (do_cancel) {
                     pending *clist = nullptr;
-                    for (size_t b = 0; b < BUCKETS; b++) {
-                        for (EpollSlot **pp = &buckets[b]; *pp; ) {
-                            EpollSlot *s = *pp;
-                            bool took = false;
-                            auto take_if = [&](pending *&sp) {
-                                if (sp && __atomic_load_n(&sp->cancelled, __ATOMIC_ACQUIRE)) {
-                                    sp->dispatch_next = clist;
-                                    clist = sp;
-                                    sp = nullptr;
-                                    took = true;
-                                }
-                            };
-                            take_if(s->rd); take_if(s->wr); take_if(s->acc);
-                            if (!took) { pp = &s->next; continue; }
-                            uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
-                            if (!want) {
-                                if (s->in_epoll) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
-                                idle_unlink(s);
-                                *pp = s->next;
-                                recycle_slot(s);
-                            } else {
-                                if (want != s->armed_events) {
-                                    struct epoll_event ev = {};
-                                    ev.events = want | EPOLLONESHOT;
-                                    ev.data.fd = s->fd;
-                                    if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->armed_events = want;
-                                }
-                                pp = &s->next;
+                    auto cancel_slot = [&](EpollSlot **pp) -> EpollSlot ** {
+                        EpollSlot *s = *pp;
+                        bool took = false;
+                        auto take_if = [&](pending *&sp) {
+                            if (sp && __atomic_load_n(&sp->cancelled, __ATOMIC_ACQUIRE)) {
+                                sp->dispatch_next = clist;
+                                clist = sp;
+                                sp = nullptr;
+                                took = true;
                             }
+                        };
+                        take_if(s->rd); take_if(s->wr); take_if(s->acc);
+                        if (!took) return &s->next;
+                        uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
+                        if (!want) {
+                            if (s->in_epoll) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                            idle_unlink(s);
+                            *pp = s->next;
+                            recycle_slot(s);
+                            return pp;
+                        }
+                        if (want != s->armed_events) {
+                            struct epoll_event ev = {};
+                            ev.events = want | EPOLLONESHOT;
+                            ev.data.fd = s->fd;
+                            if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->armed_events = want;
+                        }
+                        return &s->next;
+                    };
+                    if (!scan_all && !cfds.empty()) {
+                        for (int cfd : cfds) {
+                            size_t b = bucket_of(cfd);
+                            for (EpollSlot **pp = &buckets[b]; *pp; ) {
+                                if ((*pp)->fd == cfd) { cancel_slot(pp); break; }
+                                pp = &(*pp)->next;
+                            }
+                        }
+                    } else if (scan_all) {
+                        for (size_t b = 0; b < BUCKETS; b++) {
+                            for (EpollSlot **pp = &buckets[b]; *pp; ) pp = cancel_slot(pp);
                         }
                     }
                     while (clist) {
@@ -3406,25 +3475,34 @@ void *pool_worker_main(void *arg)
             }
             uint32_t seq = __atomic_load_n(&g_pool.wake_seq, __ATOMIC_ACQUIRE);
             g_pool.idle++;
+            const bool keep_warm = g_pool.total <= 2u;
             pthread_mutex_unlock(&g_pool.lock);
-            struct timespec end = {};
-            clock_gettime(CLOCK_MONOTONIC, &end);
-            end.tv_sec += 2;
             bool timed_out = false;
-            for (;;) {
-                if (__atomic_load_n(&g_pool.wake_seq, __ATOMIC_ACQUIRE) != seq) break;
-                struct timespec now = {};
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t left = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
-                if (left <= 0) { timed_out = true; break; }
-                struct timespec rel = { (time_t)(left / 1000000000LL), (long)(left % 1000000000LL) };
-                long fr = syscall(SYS_futex, &g_pool.wake_seq, FUTEX_WAIT_PRIVATE, seq, &rel, NULL, 0);
-                if (fr == 0 || errno == EAGAIN) break;
-                if (errno == ETIMEDOUT) { timed_out = true; break; }
+            if (keep_warm) {
+                for (;;) {
+                    if (__atomic_load_n(&g_pool.wake_seq, __ATOMIC_ACQUIRE) != seq) break;
+                    long fr = syscall(SYS_futex, &g_pool.wake_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0);
+                    if (fr == 0 || errno == EAGAIN) break;
+                }
+            } else {
+                struct timespec end = {};
+                clock_gettime(CLOCK_MONOTONIC, &end);
+                end.tv_sec += 20;
+                for (;;) {
+                    if (__atomic_load_n(&g_pool.wake_seq, __ATOMIC_ACQUIRE) != seq) break;
+                    struct timespec now = {};
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    int64_t left = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
+                    if (left <= 0) { timed_out = true; break; }
+                    struct timespec rel = { (time_t)(left / 1000000000LL), (long)(left % 1000000000LL) };
+                    long fr = syscall(SYS_futex, &g_pool.wake_seq, FUTEX_WAIT_PRIVATE, seq, &rel, NULL, 0);
+                    if (fr == 0 || errno == EAGAIN) break;
+                    if (errno == ETIMEDOUT) { timed_out = true; break; }
+                }
             }
             pthread_mutex_lock(&g_pool.lock);
             g_pool.idle--;
-            if (!g_pool.q_head && timed_out && g_pool.idle + g_pool.starting >= g_pool.reserved) {
+            if (!g_pool.q_head && timed_out && g_pool.total > 2u && g_pool.idle + g_pool.starting >= g_pool.reserved) {
                 g_pool.total--;
                 pthread_mutex_unlock(&g_pool.lock);
                 close(cancel_fd);
@@ -3928,6 +4006,10 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
 {
     bool any = false;
     bool kick_reactor = false;
+    int reactor_cfds[32];
+    size_t reactor_cfds_n = 0;
+    std::vector<int> reactor_cfds_ovf;
+    bool reactor_cancel_all = false;
     pending *cancel_now = nullptr;
     {
         tt::ScopedLock l(S.lock);
@@ -3953,6 +4035,14 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
                     p->dispatch_next = cancel_now;
                     cancel_now = p;
                 } else if (p->state == PS_REACTOR) {
+                    int rfd = p->listen_fd >= 0 ? p->listen_fd : p->fd;
+                    if (rfd >= 0) {
+                        if (reactor_cfds_n < 32) reactor_cfds[reactor_cfds_n++] = rfd;
+                        else if (tt::try_vec_grow(reactor_cfds_ovf, reactor_cfds_ovf.size() + 1)) reactor_cfds_ovf.push_back(rfd);
+                        else reactor_cancel_all = true;
+                    } else {
+                        reactor_cancel_all = true;
+                    }
                     kick_reactor = true;
                 } else if (p->state == PS_WORKER && p->worker_cancel_fd >= 0) {
                     (void)iocp_signal_eventfd(p->worker_cancel_fd);
@@ -3960,6 +4050,20 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
             }
     }
     if (kick_reactor) {
+        {
+            tt::ScopedLock rl(g_reactor.lock);
+            if (reactor_cancel_all) {
+                g_reactor.cancel_all = true;
+            } else {
+                const size_t add = reactor_cfds_n + reactor_cfds_ovf.size();
+                if (tt::try_vec_grow(g_reactor.cancel_fds, g_reactor.cancel_fds.size() + add)) {
+                    for (size_t i = 0; i < reactor_cfds_n; i++) g_reactor.cancel_fds.push_back(reactor_cfds[i]);
+                    for (int fd : reactor_cfds_ovf) g_reactor.cancel_fds.push_back(fd);
+                } else {
+                    g_reactor.cancel_all = true;
+                }
+            }
+        }
         __atomic_store_n(&g_reactor.cancel_dirty, 1u, __ATOMIC_SEQ_CST);
         reactor_kick();
     }

@@ -27339,3 +27339,15 @@ src/ntdll_workerfactory.cpp            ^test_ph1_syn_core_1440\b
 src/ntdll_obj.cpp                      ^test_ph1_syn_core_1440\b
 src/util/io_threads.h                  ^test_ph1_syn_core_1440\b
 tests/test_ph1_syn_core_1440.c         ^test_ph1_syn_core_1440\b
+src/file_path.cpp                      ^test_ph1_ion_file_net_1440\b
+src/file.cpp                           ^test_ph1_ion_file_net_1440\b
+src/ws2_32.cpp                         ^test_ph1_ion_file_net_1440\b
+src/ws2_32_afd.cpp                     ^test_ph1_ion_file_net_1440\b
+src/ws2_32_dns.cpp                     ^test_ph1_ion_file_net_1440\b
+src/uring.cpp                          ^test_ph1_ion_file_net_1440\b
+src/http.cpp                           ^test_ph1_ion_file_net_1440\b
+src/dirwatch.cpp                       ^test_ph1_ion_file_net_1440\b
+src/pipe.cpp                           ^test_ph1_ion_file_net_1440\b
+src/iocp.cpp                           ^test_ph1_ion_file_net_1440\b
+src/iphlpapi.cpp                       ^test_ph1_ion_file_net_1440\b
+tests/test_ph1_ion_file_net_1440.c     ^test_ph1_ion_file_net_1440\b

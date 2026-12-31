@@ -159,7 +159,7 @@ struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
 struct ns_page_ext {
     ns_page base;
-    uint8_t pad_ext[32];                    /* align ds[0][0] to a 64-byte cache line boundary */
+    uint8_t pad_ext[32];                    /* align ds[0][0] to 64B; first 4B hold atomic seq_waiters for bump() */
     dir_stream ds[NSLOTS][2];               /* 0 = server->client, 1 = client->server (PIB-3 in-socket serialization & void ranges) */
     alignas(8) uint64_t rd_pend_bytes[NSLOTS][2]; /* atomic SEQ_CST: pending reader buffer bytes (0=server, 1=client) */
 };
@@ -581,7 +581,32 @@ struct xpw_op {
     PipeIssuerTrack issuer_track;
 };
 /* a pipe name's namespace, mapped once per process */
-struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; pthread_mutex_t slab_lock; std::vector<ns_slab *> slabs; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
+struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; pthread_mutex_t slab_lock; std::vector<ns_slab *> slabs; std::vector<uint32_t> local_slot_refs; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
+static inline uint32_t *ns_seq_waiters(ns *n)
+{
+    static_assert((offsetof(ns_page_ext, pad_ext) % 4) == 0);
+    return reinterpret_cast<uint32_t *>(((ns_page_ext *)n->pg)->pad_ext);
+}
+static inline void ns_local_slot_inc(ns *n, int slot)
+{
+    if (!n || slot < 0) return;
+    size_t idx = (size_t)slot;
+    if (idx >= n->local_slot_refs.size()) {
+        if (!tt::try_vec_grow(n->local_slot_refs, idx + 1u)) return;
+        n->local_slot_refs.resize(idx + 1u, 0u);
+    }
+    n->local_slot_refs[idx]++;
+}
+static inline void ns_local_slot_dec(ns *n, int slot)
+{
+    if (!n || slot < 0) return;
+    size_t idx = (size_t)slot;
+    if (idx < n->local_slot_refs.size() && n->local_slot_refs[idx] > 0u) n->local_slot_refs[idx]--;
+}
+static inline bool ns_local_slot_has(const ns *n, int slot)
+{
+    return n && slot >= 0 && (size_t)slot < n->local_slot_refs.size() && n->local_slot_refs[(size_t)slot] > 0u;
+}
 static std::string pw_sidecar_path(const ns *n, int slot, uint64_t gen)
 {
     return n->base + ".pw." + std::to_string(slot) + "." + std::to_string((unsigned long long)gen);
@@ -675,6 +700,7 @@ bool lk(int fd, int cmd, short type, off_t byte)
 }
 bool slot_alive(ns *n, int i)
 {
+    if (ns_local_slot_has(n, i)) return true;   /* this process's own inst_fd holds F_RDLCK on byte 1 + i */
     struct flock f = {};
     f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + (off_t)i; f.l_len = 1;
     return !fcntl(n->fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK;
@@ -739,8 +765,9 @@ void guard(ns *n) { pthread_mutex_lock(&n->lock); tt_nosuspend_enter(); lk(n->fd
 void unguard(ns *n) { lk(n->fd, F_OFD_SETLK, F_UNLCK, 0); tt_nosuspend_leave(); pthread_mutex_unlock(&n->lock); }
 void bump(ns *n)
 {
-    __atomic_add_fetch(&n->pg->seq, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &n->pg->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);   /* shared: other processes wait too */
+    __atomic_add_fetch(&n->pg->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(ns_seq_waiters(n), __ATOMIC_SEQ_CST) > 0u)
+        syscall(SYS_futex, &n->pg->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);   /* shared: other processes wait too */
 }
 /* a slot in use: not freed, and its server still holds it (a crashed one does not); the scans stop
  * at the highest slot ever used */
@@ -1076,7 +1103,13 @@ static inline void slot_ext_reset(ns *n, int slot)
     if (uint32_t *q1 = slot_qw_bytes(n, slot, 1)) __atomic_store_n(q1, 0u, __ATOMIC_RELEASE);
     if (uint64_t *r0 = slot_rd_pend_bytes(n, slot, 0)) __atomic_store_n(r0, 0ull, __ATOMIC_RELEASE);
     if (uint64_t *r1 = slot_rd_pend_bytes(n, slot, 1)) __atomic_store_n(r1, 0ull, __ATOMIC_RELEASE);
-    if (dir_stream *ds = slot_ds(n, slot, 0)) memset(ds, 0, 2 * sizeof(dir_stream));
+    if (dir_stream *ds = slot_ds(n, slot, 0)) {
+        const bool w0 = (__atomic_load_n(&ds[0].wr_lock, __ATOMIC_ACQUIRE) & 0x80000000u) != 0;
+        const bool w1 = (__atomic_load_n(&ds[1].wr_lock, __ATOMIC_ACQUIRE) & 0x80000000u) != 0;
+        memset(ds, 0, 2 * sizeof(dir_stream));
+        if (w0) syscall(SYS_futex, &ds[0].wr_lock, FUTEX_WAKE, 0x7FFFFFFF, nullptr, nullptr, 0);
+        if (w1) syscall(SYS_futex, &ds[1].wr_lock, FUTEX_WAKE, 0x7FFFFFFF, nullptr, nullptr, 0);
+    }
 }
 uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : (uint32_t)S_CONNECTED; }
 /* the client end whose connection DisconnectNamedPipe ended */
@@ -3165,7 +3198,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                     cur |= WR_LOCK_CONT;
                 }
                 want_tid = my_tid | WR_LOCK_CONT;
-                struct timespec ts = { 0, 2000000L };   /* 2 ms bounded wait for cancel/peer-close recheck */
+                struct timespec ts = { 0, 50000000L };   /* 50 ms bounded wait (matches dead-TID liveness interval; disconnect wakes directly) */
                 waited = true;
                 syscall(SYS_futex, &ds->wr_lock, FUTEX_WAIT, cur, &ts, nullptr, 0);
             }
@@ -3658,7 +3691,11 @@ static void wait_accepted(ns *n, int slot, uint64_t gen, uint32_t pending)
             return;
         }
         struct timespec ts = { 0, 100000000 };
-        syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
+        uint32_t *sw = ns_seq_waiters(n);
+        __atomic_add_fetch(sw, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&n->pg->seq, __ATOMIC_SEQ_CST) == seq)
+            syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
+        __atomic_sub_fetch(sw, 1u, __ATOMIC_RELEASE);
     }
 }
 /* iocp.cpp: pin a pipe end's connected socket via refcounted PipeConnFd (zero fcntl/close per async op) */
@@ -5975,7 +6012,7 @@ static void release_instance(tt_pipe *p, bool writes_wait = false)
     if (p->slot >= 0) slot_accept_drop_locked(p, UINT32_MAX);   /* its pending connects no longer count (they complete or are cancelled later) */
     /* drops this process' hold on the slot. (writes_wait: the instance is gone, but its place, with their sidecar and counters, is kept
      * until they are over: tt_pipe_release) */
-    if (p->inst_fd >= 0 && !writes_wait) { close(p->inst_fd); p->inst_fd = -1; }
+    if (p->inst_fd >= 0 && !writes_wait) { close(p->inst_fd); p->inst_fd = -1; ns_local_slot_dec(p->n, p->slot); }
     if (p->slot >= 0 && (writes_wait || !slot_alive(p->n, p->slot))) {   /* (an inheriting process may hold it too) */
         if (p->listen_fd >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
         ns_slot *s = slot_of(p);
@@ -6005,6 +6042,12 @@ static void end_disconnect(tt_object *o, tt_pipe *p, bool writes_wait)
     __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);   /* a retired fd stays open (its number not reused) meanwhile */
     int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
     if (fd >= 0) shutdown(fd, writes_wait ? SHUT_RD : SHUT_RDWR);
+    if (p->n && p->slot >= 0) {
+        for (int d = 0; d < 2; d++) {
+            if (dir_stream *ds = slot_ds(p, d); ds && (__atomic_load_n(&ds->wr_lock, __ATOMIC_ACQUIRE) & 0x80000000u))
+                syscall(SYS_futex, &ds->wr_lock, FUTEX_WAKE, 0x7FFFFFFF, nullptr, nullptr, 0);
+        }
+    }
     if (ns_slot *sl = writes_wait ? slot_of(p) : nullptr) {
         guard(p->n);
         if (p->server || sl->gen == p->gen) __atomic_or_fetch(&sl->c_sqos, end_bit(WRITES_ON, p->server), __ATOMIC_SEQ_CST);
@@ -6131,27 +6174,45 @@ static void live_pipe_remove(tt_object *o)
 static tt_object *live_pipe_for_fd(int fd)
 {
     if (fd < 0 || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE)) return nullptr;
-    tt::ScopedLock l(g_live_pipes_lock);
-    for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next) {
-        if (__atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) == fd && tt_object_try_ref(o))
-            return o;
-    }
-    struct stat st = {};
-    if (fstat(fd, &st) != 0) return nullptr;
-    for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next) {
-        tt_pipe *p = o->u.file.pipe;
-        if (!p) continue;
-        __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
-        int ofd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
-        bool match = false;
-        if (ofd >= 0) {
-            struct stat ost = {};
-            match = (fstat(ofd, &ost) == 0 && ost.st_dev == st.st_dev && ost.st_ino == st.st_ino);
+    std::vector<tt_object *> snap;
+    {
+        tt::ScopedLock l(g_live_pipes_lock);
+        for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next) {
+            if (__atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) == fd && tt_object_try_ref(o))
+                return o;
         }
-        pipe_fd_unref(p);
-        if (match && tt_object_try_ref(o)) return o;
+        size_t n = __atomic_load_n(&g_live_pipes_n, __ATOMIC_RELAXED);
+        if (tt::try_vec_grow(snap, n)) {
+            for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next) {
+                if (o->u.file.pipe && tt_object_try_ref(o)) snap.push_back(o);
+            }
+        }
     }
-    return nullptr;
+    if (snap.empty()) return nullptr;
+    struct stat st = {};
+    tt_object *found = nullptr;
+    if (fstat(fd, &st) == 0) {
+        for (size_t i = 0; i < snap.size(); i++) {
+            tt_object *o = snap[i];
+            tt_pipe *p = o->u.file.pipe;
+            if (!p) continue;
+            __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+            int ofd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+            bool match = false;
+            if (ofd >= 0) {
+                struct stat ost = {};
+                match = (fstat(ofd, &ost) == 0 && ost.st_dev == st.st_dev && ost.st_ino == st.st_ino);
+            }
+            pipe_fd_unref(p);
+            if (match) {
+                found = o;
+                snap[i] = nullptr;
+                break;
+            }
+        }
+    }
+    for (tt_object *o : snap) if (o) tt_object_release(o);
+    return found;
 }
 void tt_pipe_thread_gone(tt_thread *t)
 {
@@ -6233,7 +6294,7 @@ void tt_pipe_release(tt_object *o)
                 unlink(tok_sidecar_path(p->n, p->slot, g).c_str());
                 spill_unlink_all(p->n, p->slot, g);
             }
-            close(p->inst_fd); p->inst_fd = -1;
+            close(p->inst_fd); p->inst_fd = -1; ns_local_slot_dec(p->n, p->slot);
             unguard(p->n);
         } else {
             close(p->inst_fd); p->inst_fd = -1;
@@ -6416,8 +6477,9 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     int slot = -1;
     ns_slab *slot_slab = nullptr;
     if (!err) {
+        const int end_slot = slot_end(n);
         for (int i = 0; i < INT_MAX - 1; i++) {
-            if (!slot_alive(n, i)) { slot = i; break; }   /* (S_FREE and alive: writes of a closed instance go on) */
+            if (i >= end_slot || !slot_alive(n, i)) { slot = i; break; }   /* (S_FREE and alive: writes of a closed instance go on) */
         }
         if (slot < 0) err = ERROR_PIPE_BUSY_;
         else if (slot >= NSLOTS) {
@@ -6486,6 +6548,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     __atomic_store_n(&s->c_rd_pend, 0u, __ATOMIC_RELEASE);
     slot_ext_reset(n, slot);
     __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
+    ns_local_slot_inc(n, slot);
     bump(n);
     unguard(n);
     o->u.file.fd = -1;
@@ -7037,7 +7100,10 @@ static BOOL wait_named_pipe_impl(const WCHAR *wname, DWORD timeout, bool use_def
         int live = 0; bool listening = false;
         for (int i = 0, e = slot_end(n); i < e; i++) {
             ns_slot *sl = ns_slot_at(n, i, false);
-            if (sl && sl->state != S_FREE && slot_alive(n, i)) { live++; if (sl->state == S_LISTENING) listening = true; }
+            if (sl && sl->state != S_FREE && slot_alive(n, i)) {
+                live++;
+                if (sl->state == S_LISTENING) { listening = true; break; }
+            }
         }
         if (first && use_default) timeout = n->pg->timeout ? n->pg->timeout : 50;
         unguard(n);
@@ -7048,7 +7114,11 @@ static BOOL wait_named_pipe_impl(const WCHAR *wname, DWORD timeout, bool use_def
         uint64_t left = timeout == INFINITE ? 100 : timeout - waited;
         if (left > 100) left = 100;   /* a server that died does not wake anyone: look again */
         struct timespec ts = { (time_t)(left / 1000), (long)(left % 1000) * 1000000 };
-        tt_wait_syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
+        uint32_t *sw = ns_seq_waiters(n);
+        __atomic_add_fetch(sw, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&n->pg->seq, __ATOMIC_SEQ_CST) == seq)
+            tt_wait_syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
+        __atomic_sub_fetch(sw, 1u, __ATOMIC_RELEASE);
     }
     ns_release(n);
     if (pipe_dbg_budget(ok ? 0 : tt_get_last_error())) {
@@ -8431,6 +8501,10 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
             p->inst_fd = tt_open_eintr((p->n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
             if (p->inst_fd >= 0) lk(p->inst_fd, F_OFD_SETLK, F_RDLCK, 1 + p->slot);
         }
+    }
+    if (p->inst_fd >= 0 && p->n && p->slot >= 0) {
+        tt::ScopedLock nl(p->n->lock);
+        ns_local_slot_inc(p->n, p->slot);
     }
     o->u.file.pipe = p;
     live_pipe_add(o);

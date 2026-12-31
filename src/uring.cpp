@@ -130,7 +130,7 @@ struct alignas(64) ring {
     op *by_obj[256] = {};      /* requests of this ring in lists by object address, newest first */
 };
 static_assert(alignof(ring) >= 64 && (sizeof(ring) % 64) == 0);
-enum { RINGS = 4, OP_POOL_CAP = 128 };
+enum { FILE_RINGS = 4, RINGS = 1 + FILE_RINGS, OP_POOL_CAP = 128 };
 op *op_alloc(ring &R, tt_object *o, OVERLAPPED_ *ov, HANDLE h, DWORD n, bool write, completion_t apc, tt_thread *th)
 {
     op *x = nullptr;
@@ -317,7 +317,13 @@ int setup_locked(ring &R)
         page_size = (uint64_t)sysconf(_SC_PAGESIZE);
     }
     io_uring_params p = {};
-    int fd = (int)syscall(SYS_io_uring_setup, 256, &p);
+    p.flags = IORING_SETUP_CQSIZE;
+    p.cq_entries = 2048;
+    int fd = (int)syscall(SYS_io_uring_setup, 1024, &p);
+    if (fd < 0 && (errno == EINVAL || errno == ENOMEM)) {
+        p = {};
+        fd = (int)syscall(SYS_io_uring_setup, 256, &p);
+    }
     if (fd < 0) { TT_TRACE("io_uring unavailable (%s): synchronous file I/O\n", strerror(errno)); return fail(); }
     size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
     bool single = p.features & IORING_FEAT_SINGLE_MMAP;
@@ -351,11 +357,11 @@ bool ring_ready(ring &R)
     if (__builtin_expect(st == 0, 0)) { tt::ScopedLock l(R.sq_lock); st = setup_locked(R); }
     return st > 0;
 }
-/* the calling thread's ring; NULL: no io_uring */
+/* the calling thread's file I/O ring (rings[0] is reserved for readiness polls); NULL: no io_uring */
 ring *my_ring(void)
 {
     if (!ring_ready(rings[0])) return nullptr;
-    ring &R = rings[tt_issuer() % RINGS];
+    ring &R = rings[1 + (tt_issuer() % FILE_RINGS)];
     return ring_ready(R) ? &R : rings;
 }
 
@@ -1040,14 +1046,74 @@ bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files)
 }
 /* CancelIo/CancelIoEx: true if a pending request of the object matched (only: issued by that thread). ST_PIPE_BROKEN: not the writes
  * (iocp.cpp's cancel_matching) */
+struct cancel_item { uint64_t id; bool waits; };
+/* R.sq_lock held on entry and exit: queue up to n cancel/NOP SQEs and submit in a single io_uring_enter. */
+static void submit_cancel_batch_locked(ring &R, const cancel_item *items, size_t n)
+{
+    size_t sent = 0;
+    while (sent < n) {
+        unsigned tail = *R.sq_tail;
+        unsigned head = __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE);
+        unsigned avail = R.sq_entries - (tail - head);
+        if (avail == 0) {
+            pthread_mutex_unlock(&R.sq_lock);
+            submit_backoff_sleep();
+            pthread_mutex_lock(&R.sq_lock);
+            continue;
+        }
+        unsigned take = (unsigned)((n - sent) < (size_t)avail ? (n - sent) : (size_t)avail);
+        for (unsigned k = 0; k < take; k++) {
+            unsigned idx = (tail + k) & R.sq_mask;
+            io_uring_sqe *s = &R.sqes[idx];
+            memset(s, 0, sizeof *s);
+            if (items[sent + k].waits) {
+                s->opcode = IORING_OP_NOP;
+                s->fd = -1;
+                s->user_data = items[sent + k].id;
+            } else {
+                s->opcode = IORING_OP_ASYNC_CANCEL;
+                s->fd = -1;
+                s->addr = items[sent + k].id;
+            }
+            R.sq_array[idx] = idx;
+        }
+        __atomic_store_n(R.sq_tail, tail + take, __ATOMIC_RELEASE);
+        int r = (int)syscall(SYS_io_uring_enter, R.fd, take, 0, 0, NULL, 0);
+        unsigned consumed = __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) - tail;
+        if (r > 0 && (unsigned)r > consumed) consumed = (unsigned)r;
+        if (consumed > take) consumed = take;
+        if (consumed == take) {
+            sent += take;
+            continue;
+        }
+        int err = r < 0 ? errno : EAGAIN;
+        for (unsigned k = consumed; k < take; k++) {
+            unsigned idx = (tail + k) & R.sq_mask;
+            io_uring_sqe *s = &R.sqes[idx];
+            memset(s, 0, sizeof *s);
+            s->opcode = IORING_OP_NOP;
+            s->user_data = 0;
+        }
+        __atomic_store_n(R.sq_tail, tail + consumed, __ATOMIC_RELEASE);
+        sent += consumed;
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EBUSY) {
+            pthread_mutex_unlock(&R.sq_lock);
+            submit_backoff_sleep();
+            pthread_mutex_lock(&R.sq_lock);
+            continue;
+        }
+        break;
+    }
+}
+
 bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status)
 {
     (void)h;
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
     tt::KeepErrno keep_errno;
-    struct found { ring *r; uint64_t id; bool waits; };
     constexpr size_t BATCH_MAX = 64;
-    found batch[BATCH_MAX];
+    cancel_item batch[BATCH_MAX];
     bool any = false;
     for (ring &R : rings) {
         if (__atomic_load_n(&R.state, __ATOMIC_ACQUIRE) <= 0) continue;
@@ -1061,7 +1127,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
                         !(status == ST_PIPE_BROKEN && x->events == POLLOUT)) {
                         __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
                         __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
-                        batch[n++] = { x->r, x->id, x->ahead != nullptr };
+                        batch[n++] = { x->id, x->ahead != nullptr };
                         if (n == BATCH_MAX) return true;
                     }
                     return false;
@@ -1069,10 +1135,9 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
             }
             if (!n) break;
             any = true;
-            for (size_t i = 0; i < n; i++) {
-                tt::ScopedLock l(batch[i].r->sq_lock);
-                if (batch[i].waits) submit_locked(*batch[i].r, IORING_OP_NOP, -1, 0, 0, 0, batch[i].id);   /* it has no poll yet: this wakes the reaper for it */
-                else submit_locked(*batch[i].r, IORING_OP_ASYNC_CANCEL, -1, batch[i].id, 0, 0, 0);
+            {
+                tt::ScopedLock l(R.sq_lock);
+                submit_cancel_batch_locked(R, batch, n);
             }
             if (n < BATCH_MAX) break;
         }
