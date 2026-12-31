@@ -10643,6 +10643,7 @@ finally:
 print("TEST_P0_BODYCAM_EAC_P25_1440 OK")
 '
 run "test_sj_p0_sched_wl_1440 (Smooth-strafe P0 Wayland/vblank/T-6: event_thread flush-before-prepare & single-lock repeat_fd, pres_rearm_due vblank-waiter backoff, CLOCK_MONOTONIC_RAW max-span rejection)" "TEST_SJ_P0_SCHED_WL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_sj_p0_sched_wl_1440.exe
+run "test_ph1_vml_p0_1440 (PerfHunt 1 VM P0/P1: off-lock vm_away & writewatch, ws_evict decay & direct mode, AWE coalesced off-lock remap, ENOMEM drain)" "TEST_PH1_VML_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ph1_vml_p0_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

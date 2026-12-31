@@ -33,6 +33,7 @@ uintptr_t tt_vm_place_top(void);   /* the highest address for what is placed wit
 void tt_memory_set_alloc_prot(void *alloc_base, DWORD prot);   /* kernel32_vm.cpp */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
+bool tt_vm_away_drain_sync(void);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);   /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 const void *tt_share_image_by_stat(const struct stat &st);   /* share.cpp */
@@ -374,9 +375,12 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
      * PROT_NONE until regions[] is registered, so concurrent VirtualProtect/UnmapViewOfFile on base
      * cannot fault fill_image() (e.g. on TEB-less tt-hbroker) or pollute hnoacc[]. */
     uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
+        tmp = (uint8_t *)mmap(NULL, img_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tmp == MAP_FAILED) { rollback_sec_base(); tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     tt_vm_hide_range(tmp, img_size);
-    if (mprotect(tmp, img_size, PROT_READ | PROT_WRITE) != 0) {
+    if (mprotect(tmp, img_size, PROT_READ | PROT_WRITE) != 0 &&
+        (errno != ENOMEM || !tt_vm_away_drain_sync() || mprotect(tmp, img_size, PROT_READ | PROT_WRITE) != 0)) {
         tt_vm_unhide_range(tmp, img_size);
         munmap(tmp, img_size);
         rollback_sec_base();
@@ -388,7 +392,8 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     if (reloc_failed) rollback_sec_base();
     if (!ok) { (void)mprotect(tmp, img_size, PROT_NONE); tt_vm_unhide_range(tmp, img_size); munmap(tmp, img_size); rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
     size_t off_sz = (size_t)off;
-    if (mprotect(tmp, img_size, PROT_NONE) != 0) {
+    if (mprotect(tmp, img_size, PROT_NONE) != 0 &&
+        (errno != ENOMEM || !tt_vm_away_drain_sync() || mprotect(tmp, img_size, PROT_NONE) != 0)) {
         tt_vm_unhide_range(tmp, img_size);
         munmap(tmp, img_size);
         rollback_sec_base();
@@ -397,7 +402,9 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         return NULL;
     }
     tt_vm_unhide_range(tmp, img_size);
-    if (mremap(tmp + off_sz, view_sz, view_sz, MREMAP_MAYMOVE | MREMAP_FIXED, base) == MAP_FAILED) {
+    if (mremap(tmp + off_sz, view_sz, view_sz, MREMAP_MAYMOVE | MREMAP_FIXED, base) == MAP_FAILED &&
+        (errno != ENOMEM || !tt_vm_away_drain_sync() ||
+         mremap(tmp + off_sz, view_sz, view_sz, MREMAP_MAYMOVE | MREMAP_FIXED, base) == MAP_FAILED)) {
         munmap(tmp, img_size);
         rollback_sec_base();
         tt_vm_unmap(base, view_sz);
@@ -1136,9 +1143,15 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     if (!space) return fail(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
     bool reserve = rsec != nullptr;
     void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
+    if (p == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
+        p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
     /* FUSE with direct_io shares no pages: a view that only reads has its own. shortcut: a page once read does not show later writes; and an older
      * kernel may have dropped the reservation, as before the unmap below */
-    if (p == MAP_FAILED && errno == ENODEV && !(prot & PROT_WRITE)) p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off);
+    if (p == MAP_FAILED && errno == ENODEV && !(prot & PROT_WRITE)) {
+        p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off);
+        if (p == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
+            p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off);
+    }
     if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); return fail(tt_errno_to_win(e)); }
     if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, rsec, off);
     else if (sec_prot & 0x800000u) tt_memory_register_file_view(p, (n + 0xFFF) & ~0xFFFul, wp, view_mark(sec_obj, fd));

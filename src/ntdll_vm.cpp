@@ -2814,11 +2814,8 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                     if (vit != p2v.end()) {
                         for (uintptr_t va : vit->second) {
                             v2p.erase(va);
-                            if (tt::try_vec_grow(unmap_vas, unmap_vas.size() + 1u) &&
-                                tt::try_vec_grow(unmap_ops, unmap_ops.size() + 1u)) {
+                            if (tt::try_vec_grow(unmap_vas, unmap_vas.size() + 1u))
                                 unmap_vas.push_back(va);
-                                unmap_ops.push_back({ (void *)va, 4096u, -1, 0, -1, 0 });
-                            }
                         }
                         p2v.erase(vit);
                     }
@@ -2829,6 +2826,9 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 rb_fd = g_awe_fd;
                 if (!unmap_vas.empty()) {
                     std::sort(unmap_vas.begin(), unmap_vas.end());
+                    unmap_ops.reserve(unmap_vas.size());
+                    for (uintptr_t va : unmap_vas)
+                        unmap_ops.push_back({ (void *)va, 4096u, -1, 0, -1, 0 });
                     awe_coalesce_vas(unmap_vas.data(), unmap_vas.size(), ivs);
                     owner = awe_busy_add_many_locked(ivs);
                     tt_nosuspend_enter();   /* protect VA busy pin across unlocked unmap */
@@ -3005,14 +3005,12 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
                 !freed_slots.alloc((size_t)count))
                 return ST_NO_MEMORY;
 
-            size_t ui = 0;
             for (size_t i = 0; i < (size_t)count; i++) {
                 auto vit = p2v.find(pfns.p[i]);
                 if (vit != p2v.end()) {
                     for (uintptr_t va : vit->second) {
                         v2p.erase(va);
                         unmap_vas.push_back(va);
-                        unmap_ops.p[ui++] = { (void *)va, 4096u, -1, 0, -1, 0 };
                     }
                     p2v.erase(vit);
                 }
@@ -3023,9 +3021,11 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
                     freed++;
                 }
             }
-            unmap_n = ui;
+            unmap_n = unmap_vas.size();
             if (unmap_n) {
                 std::sort(unmap_vas.begin(), unmap_vas.end());
+                for (size_t ui = 0; ui < unmap_n; ui++)
+                    unmap_ops.p[ui] = { (void *)unmap_vas[ui], 4096u, -1, 0, -1, 0 };
                 awe_coalesce_vas(unmap_vas.data(), unmap_vas.size(), ivs);
                 busy_owner = awe_busy_add_many_locked(ivs);
                 tt_nosuspend_enter();   /* protect VA busy pin across unlocked unmap */
@@ -3202,11 +3202,12 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     const size_t n = (size_t)num_pages;
     awe_buf<void *> vas;
     awe_buf<uintptr_t> sorted_vas;
+    awe_buf<size_t> order;
     awe_buf<ULONG_PTR> pfns, sorted_pfns, prev_pfns;
     awe_buf<uint8_t> has_slot;
     awe_buf<uint64_t> target_slot, gens;
     awe_buf<tt_awe_map_op> ops;
-    if (!vas.alloc(n) || !sorted_vas.alloc(n) || !prev_pfns.zalloc(n) || !ops.alloc(n))
+    if (!vas.alloc(n) || !sorted_vas.alloc(n) || !order.alloc(n) || !prev_pfns.zalloc(n) || !ops.alloc(n))
         return ST_NO_MEMORY;
     if (pfn_array && (!pfns.alloc(n) || !sorted_pfns.alloc(n) || !has_slot.zalloc(n) || !target_slot.zalloc(n) || !gens.zalloc(n)))
         return ST_NO_MEMORY;
@@ -3221,11 +3222,12 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     for (size_t i = 0; i < n; i++) {
         uintptr_t a = (uintptr_t)vas.p[i];
         if (!a || (a & 0xFFFu) != 0) return ST_INVALID_PARAMETER;
-        sorted_vas.p[i] = a;
+        order.p[i] = i;
     }
-    std::sort(sorted_vas.p, sorted_vas.p + n);
-    for (size_t i = 1; i < n; i++) {
-        if (sorted_vas.p[i] == sorted_vas.p[i - 1]) return ST_INVALID_PARAMETER;
+    std::sort(order.p, order.p + n, [&](size_t a, size_t b) { return (uintptr_t)vas.p[a] < (uintptr_t)vas.p[b]; });
+    for (size_t i = 0; i < n; i++) {
+        sorted_vas.p[i] = (uintptr_t)vas.p[order.p[i]];
+        if (i > 0 && sorted_vas.p[i] == sorted_vas.p[i - 1]) return ST_INVALID_PARAMETER;
     }
 
     size_t nz_pfns = 0;
@@ -3238,10 +3240,6 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         for (size_t i = 1; i < nz_pfns; i++) {
             if (sorted_pfns.p[i] == sorted_pfns.p[i - 1]) { dup_pfn = true; break; }
         }
-    }
-
-    for (size_t i = 0; i < n; i++) {
-        if (!tt_vm_awe_validate_range(vas.p[i], 4096u)) return ST_INVALID_ADDRESS;
     }
 
     std::vector<std::pair<uintptr_t, uintptr_t>> ivs;
@@ -3260,9 +3258,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
                 !tt::try_vec_grow(awe_busy_ranges(), busy_need))
                 return ST_NO_MEMORY;
             for (size_t i = 0; i < n; i++) {
+                uintptr_t va = sorted_vas.p[i];
                 int prev_fd = -1;
                 uint64_t prev_off = 0;
-                auto pit = v2p.find((uintptr_t)vas.p[i]);
+                auto pit = v2p.find(va);
                 if (pit != v2p.end()) {
                     auto sit = p2s.find(pit->second.pfn);
                     if (sit != p2s.end()) {
@@ -3272,7 +3271,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
                         prev_off = sit->second.slot * 4096ull;
                     }
                 }
-                ops.p[i] = { vas.p[i], 4096u, -1, 0, prev_fd, prev_off };
+                ops.p[i] = { (void *)va, 4096u, -1, 0, prev_fd, prev_off };
             }
         } else {
             if (dup_pfn) return ST_INVALID_PARAMETER;
@@ -3290,10 +3289,11 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
                 !tt::try_vec_grow(awe_busy_ranges(), busy_need))
                 return ST_NO_MEMORY;
             for (size_t i = 0; i < n; i++) {
-                if (has_slot.p[i]) p2s[pfns.p[i]].busy++;
+                size_t idx = order.p[i];
+                if (has_slot.p[idx]) p2s[pfns.p[idx]].busy++;
                 int prev_fd = -1;
                 uint64_t prev_off = 0;
-                auto pit = v2p.find((uintptr_t)vas.p[i]);
+                auto pit = v2p.find((uintptr_t)vas.p[idx]);
                 if (pit != v2p.end()) {
                     auto sit = p2s.find(pit->second.pfn);
                     if (sit != p2s.end()) {
@@ -3304,9 +3304,9 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
                     }
                 }
                 ops.p[i] = {
-                    vas.p[i], 4096u,
-                    has_slot.p[i] ? g_awe_fd : -1,
-                    has_slot.p[i] ? target_slot.p[i] * 4096ull : 0,
+                    vas.p[idx], 4096u,
+                    has_slot.p[idx] ? g_awe_fd : -1,
+                    has_slot.p[idx] ? target_slot.p[idx] * 4096ull : 0,
                     prev_fd, prev_off
                 };
             }
@@ -3322,13 +3322,15 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         auto &p2s = awe_pfn_to_slot();
         if (rc == 0) {
             for (size_t i = 0; i < n; i++) {
-                if (pfn_array && has_slot.p[i]) awe_va_bind_locked((uintptr_t)vas.p[i], pfns.p[i], gens.p[i]);
-                else awe_va_unbind_locked((uintptr_t)vas.p[i]);
+                size_t idx = order.p[i];
+                if (pfn_array && has_slot.p[idx]) awe_va_bind_locked((uintptr_t)vas.p[idx], pfns.p[idx], gens.p[i]);
+                else awe_va_unbind_locked((uintptr_t)vas.p[idx]);
             }
         }
         for (size_t i = 0; i < n; i++) {
-            if (pfn_array && has_slot.p[i]) {
-                auto it = p2s.find(pfns.p[i]);
+            size_t idx = order.p[i];
+            if (pfn_array && has_slot.p[idx]) {
+                auto it = p2s.find(pfns.p[idx]);
                 if (it != p2s.end() && it->second.busy) it->second.busy--;
             }
             if (prev_pfns.p[i]) {
