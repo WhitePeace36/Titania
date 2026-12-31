@@ -9,6 +9,7 @@
 #include "user.h"
 #include "util/win_path.h"
 #include <vector>
+#include "util/try_alloc.h"
 
 using namespace shl;
 
@@ -691,11 +692,20 @@ static BOOL is_content_type(const WCHAR *p, const WCHAR *type)
     if (!p || !type) return FALSE;
     const WCHAR *ext = find_extension(p);
     if (!*ext) return FALSE;
-    WCHAR v[256]; DWORD n = sizeof v;
-    if (SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(
-            (HANDLE)(ULONG_PTR)0x80000000, ext, (const WCHAR *)u"Content Type", 2 /* RRF_RT_REG_SZ */, nullptr, v, &n))
-        return FALSE;
-    return !sicmp(v, type);
+    auto rgv = SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    std::vector<WCHAR> v;
+    size_t cap = 256;
+    for (;;) {
+        if (!tt::try_vec_grow(v, cap)) return FALSE;
+        v.assign(cap, 0);
+        DWORD n = (DWORD)((cap - 1) * sizeof(WCHAR));
+        LONG rc = rgv((HANDLE)(ULONG_PTR)0x80000000, ext, (const WCHAR *)u"Content Type", 2 /* RRF_RT_REG_SZ */, nullptr, v.data(), &n);
+        if (rc == 0) return !sicmp(v.data(), type);
+        if (rc != 234 /* ERROR_MORE_DATA */) return FALSE;
+        size_t need = (size_t)(n / sizeof(WCHAR)) + 2u;
+        if (need <= cap) need = cap * 2u;
+        cap = need;
+    }
 }
 /* PathUnExpandEnvStrings: the longest of these variables' values that prefixes the path (whole
  * components) becomes %NAME% */
@@ -703,13 +713,22 @@ static BOOL unexpand_env(const WCHAR *p, WCHAR *buf, UINT len)
 {
     static const char16_t *const vars[] = { u"ALLUSERSPROFILE", u"APPDATA", u"USERPROFILE", u"ProgramFiles", u"SystemRoot", u"SystemDrive" };
     if (!p || !buf) return FALSE;
+    auto gev = SHL_API("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
     size_t best = 0; const char16_t *bv = nullptr;
+    std::vector<WCHAR> val;
     for (const char16_t *v : vars) {
-        WCHAR val[MAXP];
-        DWORD n = SHL_API("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD)((const WCHAR *)v, val, MAXP);
-        if (!n || n >= MAXP) continue;
+        size_t cap = MAXP;
+        DWORD n = 0;
+        for (;;) {
+            if (!tt::try_vec_grow(val, cap)) { n = 0; break; }
+            val.resize(cap);
+            n = gev((const WCHAR *)v, val.data(), (DWORD)cap);
+            if (!n || n < cap) break;
+            cap = (size_t)n + 1u;
+        }
+        if (!n) continue;
         if (val[n - 1] == '\\') val[--n] = 0;
-        if (n > best && !snicmp(p, val, n) && (val[n - 1] == ':' || p[n] == 0 || p[n] == '\\')) { best = n; bv = v; }
+        if (n > best && !snicmp(p, val.data(), n) && (val[n - 1] == ':' || p[n] == 0 || p[n] == '\\')) { best = n; bv = v; }
     }
     if (!bv) return FALSE;
     wstr r = (const WCHAR *)u"%"; r += (const WCHAR *)bv; r += '%'; r += p + best;

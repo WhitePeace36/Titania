@@ -1039,7 +1039,10 @@ static WINAPI NTST tt_NtAddAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
     if ((uintptr_t)name >= 0x10000 && bytes && !tt_probe_read_range(name, bytes, &pst)) return (NTST)pst;
     ATOM_ out = 0;
     NTST st = shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
-    if (st == ST_SUCCESS && atom) memcpy(atom, &out, sizeof out);
+    if (st == ST_SUCCESS && atom && !tt_poke_copy(atom, &out, sizeof out)) {
+        if (out >= MAXINTATOM_) shared_delete(0, out);
+        return (NTST)0xC0000005u;
+    }
     return st;
 }
 static WINAPI NTST tt_NtAddAtomEx(const WCHAR *name, ULONG bytes, ATOM_ *atom, ULONG flags) { (void)flags; return tt_NtAddAtom(name, bytes, atom); }
@@ -1050,7 +1053,7 @@ static WINAPI TT_NOSP NTST tt_NtFindAtom(const WCHAR *name, ULONG bytes, ATOM_ *
     if ((uintptr_t)name >= 0x10000 && bytes && !tt_probe_read_range(name, bytes, &pst)) return (NTST)pst;
     ATOM_ out = 0;
     NTST st = shared_find(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
-    if (st == ST_SUCCESS && atom) *atom = out;
+    if (st == ST_SUCCESS && atom && !tt_poke_copy(atom, &out, sizeof out)) return (NTST)0xC0000005u;
     return st;
 }
 static WINAPI TT_NOSP NTST tt_NtDeleteAtom(ATOM_ a) { return a < MAXINTATOM_ ? (a ? ST_SUCCESS : ST_INVALID_HANDLE) : shared_delete(0, a); }
@@ -1071,17 +1074,23 @@ static WINAPI NTST tt_NtQueryInformationAtom(ATOM_ a, int cls, void *buf, ULONG 
         } else if (!shared_info(0, a, name, &len, &refs, &pinned)) return ST_INVALID_HANDLE;
         if (cap <= 1) {
             RTL_ATOM_BASIC hdr = { (USHORT)refs, (USHORT)pinned, (USHORT)(len * 2), { 0 } };
-            memcpy(buf, &hdr, fixed);
-            if (cap) { WCHAR nul = 0; memcpy((char *)buf + fixed, &nul, 2); }
-            if (ret) { ULONG r = fixed + (ULONG)(len + 1) * 2; memcpy(ret, &r, sizeof r); }
+            WCHAR nul = 0;
+            ULONG r = fixed + (ULONG)(len + 1) * 2;
+            if (!tt_poke_copy(buf, &hdr, fixed) ||
+                (cap && !tt_poke_copy((char *)buf + fixed, &nul, 2)) ||
+                (ret && !tt_poke_copy(ret, &r, sizeof r)))
+                return (NTST)0xC0000005u;
             return ST_BUFFER_TOO_SMALL;
         }
         size_t k = len < cap ? len : cap - 1;
         RTL_ATOM_BASIC hdr = { (USHORT)refs, (USHORT)pinned, (USHORT)(k * 2), { 0 } };
-        memcpy(buf, &hdr, fixed);
-        memcpy((char *)buf + fixed, name, k * 2);
-        { WCHAR nul = 0; memcpy((char *)buf + fixed + k * 2, &nul, 2); }
-        if (ret) { ULONG r = fixed + (ULONG)(k + 1) * 2; memcpy(ret, &r, sizeof r); }
+        WCHAR nul = 0;
+        ULONG r = fixed + (ULONG)(k + 1) * 2;
+        if (!tt_poke_copy(buf, &hdr, fixed) ||
+            (k && !tt_poke_copy((char *)buf + fixed, name, k * 2)) ||
+            !tt_poke_copy((char *)buf + fixed + k * 2, &nul, 2) ||
+            (ret && !tt_poke_copy(ret, &r, sizeof r)))
+            return (NTST)0xC0000005u;
         return ST_SUCCESS;
     }
     if (cls == 1) {

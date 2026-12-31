@@ -5121,22 +5121,42 @@ static WINAPI HRESULT tt_OleRegEnumFormatEtc(const GUID *clsid, DWORD dir, IEnum
             (HANDLE)(uintptr_t)0x80000000u, key, 0, 0x20019, &hk) != 0 || !hk)
         return (HRESULT)0x80040154; /* REGDB_E_CLASSNOTREG */
     std::vector<FORMATETC_> list;
+    auto reg_enum = api<LONG (WINAPI *)(HANDLE, DWORD, char *, DWORD *, DWORD *, char *, DWORD *, void *)>("advapi32", "RegEnumKeyExA");
+    auto reg_get = api<LONG (WINAPI *)(HANDLE, const char *, const char *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueA");
+    std::vector<char> sub, val;
     for (DWORD i = 0;; i++) {
-        char sub[64] = {};
-        DWORD sl = sizeof sub;
-        if (api<LONG (WINAPI *)(HANDLE, DWORD, char *, DWORD *, DWORD *, char *, DWORD *, void *)>("advapi32", "RegEnumKeyExA")(
-                hk, i, sub, &sl, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        char val[256] = {};
-        DWORD vl = sizeof val, type = 0;
-        if (api<LONG (WINAPI *)(HANDLE, const char *, const char *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueA")(
-                hk, sub, nullptr, 2 /* RRF_RT_REG_SZ */, &type, val, &vl) == 0) {
+        size_t scap = 64;
+        LONG erc = 0;
+        for (;;) {
+            if (!tt::try_vec_grow(sub, scap)) { erc = 14; break; }
+            sub.assign(scap, 0);
+            DWORD sl = (DWORD)scap;
+            erc = reg_enum(hk, i, sub.data(), &sl, nullptr, nullptr, nullptr, nullptr);
+            if (erc != 234 /* ERROR_MORE_DATA */) break;
+            scap *= 2u;
+        }
+        if (erc != 0) break;
+        size_t vcap = 256;
+        LONG vrc = 0;
+        for (;;) {
+            if (!tt::try_vec_grow(val, vcap)) { vrc = 14; break; }
+            val.assign(vcap, 0);
+            DWORD vl = (DWORD)(vcap - 1), type = 0;
+            vrc = reg_get(hk, sub.data(), nullptr, 2 /* RRF_RT_REG_SZ */, &type, val.data(), &vl);
+            if (vrc != 234 /* ERROR_MORE_DATA */) break;
+            size_t need = (size_t)vl + 2u;
+            if (need <= vcap) need = vcap * 2u;
+            vcap = need;
+        }
+        if (vrc == 0) {
             /* Format: "<format>,<aspect>,<medium>,<direction>" */
-            char fmt_s[128] = {};
+            const char *comma = strchr(val.data(), ',');
             unsigned asp = 1, med = 1, d = 1;
-            if (sscanf(val, "%127[^,],%u,%u,%u", fmt_s, &asp, &med, &d) >= 4 && (d & dir)) {
+            if (comma && comma > val.data() && sscanf(comma + 1, "%u,%u,%u", &asp, &med, &d) == 3 && (d & dir)) {
+                std::string fmt_s(val.data(), (size_t)(comma - val.data()));
                 FORMATETC_ fe{};
-                if (fmt_s[0] >= '0' && fmt_s[0] <= '9') fe.cfFormat = (WORD)atoi(fmt_s);
-                else fe.cfFormat = (WORD)api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA")(fmt_s);
+                if (fmt_s[0] >= '0' && fmt_s[0] <= '9') fe.cfFormat = (WORD)atoi(fmt_s.c_str());
+                else fe.cfFormat = (WORD)api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA")(fmt_s.c_str());
                 fe.dwAspect = asp;
                 fe.lindex = -1;
                 fe.tymed = med;

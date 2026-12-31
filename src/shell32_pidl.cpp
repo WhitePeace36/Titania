@@ -1265,8 +1265,10 @@ public:
         }
         if (*piid == IID_IPersist_s32 || *piid == IID_IPersistIDList_s32) {
             auto *p = new (std::nothrow) ShellItemPersistIDList(this);
-            *out = static_cast<IPersistIDList_s32 *>(p);
-            return p ? S_OK : E_OUTOFMEMORY;
+            if (!p) { void *nil = nullptr; (void)tt_probe_poke_copy(out, &nil, sizeof nil); return E_OUTOFMEMORY; }
+            void *iface = static_cast<IPersistIDList_s32 *>(p);
+            if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { p->Release(); return E_POINTER; }
+            return S_OK;
         }
         if (*piid == IID_IShellItemImageFactory_s32) {
             struct ImgFactory final : public tt::Com<ImgFactory, IShellItemImageFactory_s32> {
@@ -1276,8 +1278,8 @@ public:
                 HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return owner_->QueryInterface(r, p); }
                 HRESULT WINAPI GetImage(SIZE_s32 sz, int, HANDLE *phbm) override
                 {
-                    if (!phbm || !tt_shell::can_write(phbm, sizeof(*phbm))) return E_INVALIDARG;
-                    *phbm = nullptr;
+                    HANDLE nil = nullptr;
+                    if (!phbm || !tt_probe_poke_copy(phbm, &nil, sizeof nil)) return E_INVALIDARG;
                     if (sz.cx <= 0 || sz.cy <= 0) return E_INVALIDARG;
                     struct { DWORD sz; LONG w, h; WORD pl, bpp; DWORD comp, img; LONG x, y; DWORD clr, imp; } bmi = {};
                     bmi.sz = sizeof(bmi);
@@ -1290,13 +1292,19 @@ public:
                     auto cds = TT_BUILTIN_FN("gdi32", CreateDIBSection, HANDLE, HANDLE, const void *, UINT, void **, HANDLE, DWORD);
                     HANDLE hbm = cds ? cds(nullptr, &bmi, 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0) : nullptr;
                     if (!hbm) return E_OUTOFMEMORY;
-                    *phbm = hbm;
+                    if (!tt_probe_poke_copy(phbm, &hbm, sizeof hbm)) {
+                        auto del = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
+                        if (del) del(hbm);
+                        return E_INVALIDARG;
+                    }
                     return S_OK;
                 }
             };
             auto *f = new (std::nothrow) ImgFactory(this);
-            *out = static_cast<IShellItemImageFactory_s32 *>(f);
-            return f ? S_OK : E_OUTOFMEMORY;
+            if (!f) { void *nil = nullptr; (void)tt_probe_poke_copy(out, &nil, sizeof nil); return E_OUTOFMEMORY; }
+            void *iface = static_cast<IShellItemImageFactory_s32 *>(f);
+            if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { f->Release(); return E_POINTER; }
+            return S_OK;
         }
         *out = nullptr;
         return E_NOINTERFACE;
@@ -3263,7 +3271,10 @@ static HRESULT create_item_from_parsing_name_host(const wstr &n, void *pbc, cons
     hr = item->QueryInterface(gi, &obj);
     item->Release();
     if (hr < 0) return hr;
-    *ppv = obj;
+    if (!tt_probe_poke_copy(ppv, &obj, sizeof obj)) {
+        if (obj) static_cast<tt::IUnknown *>(obj)->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 

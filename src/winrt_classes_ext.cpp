@@ -589,20 +589,17 @@ struct WeakRefSourceTearOff final : IWeakReferenceSource_ {
         WeakRefControl *c = __atomic_load_n(&ctrl, __ATOMIC_ACQUIRE);
         if (c) {
             c->AddRef();
-            *out = c;
-            return S_OK;
+            return wr_publish(out, c);
         }
         auto *fresh = new (std::nothrow) WeakRefControl(outer, strong_refs);
         if (!fresh) return E_OUTOFMEMORY;
         WeakRefControl *expected = nullptr;
         if (__atomic_compare_exchange_n(&ctrl, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            *out = fresh; /* fresh starts with weak_refs_ == 2 (1 owner + 1 caller) */
-            return S_OK;
+            return wr_publish(out, fresh); /* fresh starts with weak_refs_ == 2 (1 owner + 1 caller) */
         }
         fresh->destroy_unused();
         expected->AddRef();
-        *out = expected;
-        return S_OK;
+        return wr_publish(out, expected);
     }
 };
 
@@ -1411,10 +1408,7 @@ public:
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         std::vector<std::u16string> snap;
         { tt::ScopedLock l(mu_); snap = items_; }
-        auto *v = new (std::nothrow) StringVectorView(std::move(snap));
-        if (!v) return E_OUTOFMEMORY;
-        *value = v;
-        return S_OK;
+        return wr_publish(value, new (std::nothrow) StringVectorView(std::move(snap)));
     }
     HRESULT WINAPI IndexOf(HSTRING value, uint32_t *index, uint8_t *found) override
     {
@@ -2662,10 +2656,7 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        auto *obj = new (std::nothrow) DataWriterImpl();
-        if (!obj) return E_OUTOFMEMORY;
-        *out = obj;
-        return S_OK;
+        return wr_publish(out, new (std::nothrow) DataWriterImpl());
     }
 };
 
@@ -3641,19 +3632,13 @@ class KeyCredentialManagerFactory final : public tt::IActivationFactory {
         HRESULT WINAPI IsSupportedAsync(IAsyncOperation_<uint8_t> **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-            auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(
-                IID_IAsyncOp_Boolean, 0, S_OK, false, u"Windows.Foundation.IAsyncOperation`1<Boolean>");
-            if (!op) return E_OUTOFMEMORY;
-            *value = op;
-            return S_OK;
+            return wr_publish(value, new (std::nothrow) CompletedAsyncOp<uint8_t>(
+                IID_IAsyncOp_Boolean, 0, S_OK, false, u"Windows.Foundation.IAsyncOperation`1<Boolean>"));
         }
         HRESULT WINAPI RenewAttestationAsync(IAsyncAction_ **op) override
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            auto *a = new (std::nothrow) CompletedAsyncAction(S_OK);
-            if (!a) return E_OUTOFMEMORY;
-            *op = a;
-            return S_OK;
+            return wr_publish(op, new (std::nothrow) CompletedAsyncAction(S_OK));
         }
         HRESULT WINAPI RequestCreateAsync(HSTRING name, int32_t option, tt::IInspectable **val) override
         {
@@ -3666,9 +3651,7 @@ class KeyCredentialManagerFactory final : public tt::IActivationFactory {
                 IID_IAsyncOp_KeyCredentialRetrieval_, res, S_OK, true,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Security.Credentials.KeyCredentialRetrievalResult>");
             res->Release();
-            if (!op) return E_OUTOFMEMORY;
-            *val = op;
-            return S_OK;
+            return wr_publish(val, op);
         }
         HRESULT WINAPI OpenAsync(HSTRING name, tt::IInspectable **val) override
         {
@@ -3681,17 +3664,12 @@ class KeyCredentialManagerFactory final : public tt::IActivationFactory {
                 IID_IAsyncOp_KeyCredentialRetrieval_, res, S_OK, true,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Security.Credentials.KeyCredentialRetrievalResult>");
             res->Release();
-            if (!op) return E_OUTOFMEMORY;
-            *val = op;
-            return S_OK;
+            return wr_publish(val, op);
         }
         HRESULT WINAPI DeleteAsync(HSTRING, IAsyncAction_ **op) override
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            auto *a = new (std::nothrow) CompletedAsyncAction(S_OK);
-            if (!a) return E_OUTOFMEMORY;
-            *op = a;
-            return S_OK;
+            return wr_publish(op, new (std::nothrow) CompletedAsyncAction(S_OK));
         }
     };
     StaticsTearOff statics_;
@@ -3895,10 +3873,7 @@ class LanguageFactory final : public tt::IActivationFactory {
                     return E_INVALIDARG;
                 s.assign((const char16_t *)norm);
             }
-            auto *obj = new (std::nothrow) LanguageImpl(s);
-            if (!obj) return E_OUTOFMEMORY;
-            *value = obj;
-            return S_OK;
+            return wr_publish(value, new (std::nothrow) LanguageImpl(s));
         }
     };
     struct StaticsTearOff final : ILanguageStatics_ {
@@ -4078,10 +4053,7 @@ class GeographicRegionFactory final : public tt::IActivationFactory {
             if (!read_hstring_u16(code, s)) return E_INVALIDARG;
             std::string u8 = tt_u16_to_utf8(s);
             if (u8.empty() || !find_region(u8)) return E_INVALIDARG;
-            auto *obj = new (std::nothrow) GeographicRegionImpl(u8);
-            if (!obj) return E_OUTOFMEMORY;
-            *result = obj;
-            return S_OK;
+            return wr_publish(result, new (std::nothrow) GeographicRegionImpl(u8));
         }
     };
     struct StaticsTearOff final : IGeographicRegionStatics_ {
@@ -4126,10 +4098,7 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        auto *obj = new (std::nothrow) GeographicRegionImpl("US");
-        if (!obj) return E_OUTOFMEMORY;
-        *out = obj;
-        return S_OK;
+        return wr_publish(out, new (std::nothrow) GeographicRegionImpl("US"));
     }
 };
 
@@ -4181,18 +4150,12 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
                 if (!g_app_lang_override.empty()) langs.push_back(g_app_lang_override);
             }
             if (langs.empty() || langs[0] != u"en-US") langs.push_back(u"en-US");
-            auto *vec = new (std::nothrow) StringVectorView(std::move(langs));
-            if (!vec) return E_OUTOFMEMORY;
-            *value = vec;
-            return S_OK;
+            return wr_publish(value, new (std::nothrow) StringVectorView(std::move(langs)));
         }
         HRESULT WINAPI get_ManifestLanguages(IVectorView_<HSTRING> **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-            auto *vec = new (std::nothrow) StringVectorView({ u"en-US" });
-            if (!vec) return E_OUTOFMEMORY;
-            *value = vec;
-            return S_OK;
+            return wr_publish(value, new (std::nothrow) StringVectorView({ u"en-US" }));
         }
     };
     struct Statics2TearOff final : IApplicationLanguagesStatics2_ {
@@ -4553,12 +4516,9 @@ public:
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         static constexpr GUID kAsyncOpRas = { 0x430ecece, 0x1418, 0x5d19, { 0x81,0xb2,0x5d,0xdb,0x38,0x16,0x03,0xcc } };
         /* Win11 returns null IRandomAccessStream when no custom ICC profile is attached to the display. */
-        auto *a = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(
+        return wr_publish(op, new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(
             kAsyncOpRas, nullptr, S_OK, true,
-            u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
-        if (!a) return E_OUTOFMEMORY;
-        *op = a;
-        return S_OK;
+            u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>"));
     }
     HRESULT WINAPI add_ColorProfileChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_ColorProfileChanged(EventRegistrationToken) override { return S_OK; }

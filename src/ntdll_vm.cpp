@@ -1040,8 +1040,7 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
     if ((uint64_t)req_sz <= cur) {
         tt_obj_unlock(o.get());
         LONGLONG out_sz = (LONGLONG)cur;
-        memcpy(new_size, &out_sz, sizeof out_sz);
-        return ST_SUCCESS;
+        return tt_poke_copy(new_size, &out_sz, sizeof out_sz) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     }
     if (sizeof(off_t) == 4 && (uint64_t)req_sz > 0x7FFFFFFFull) {
         tt_obj_unlock(o.get());
@@ -1067,8 +1066,7 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
     __atomic_store_n(&o->u.mapping.size, (uint64_t)req_sz, __ATOMIC_RELEASE);
     tt_obj_unlock(o.get());
     LONGLONG out_sz = (LONGLONG)req_sz;
-    memcpy(new_size, &out_sz, sizeof out_sz);
-    return ST_SUCCESS;
+    return tt_poke_copy(new_size, &out_sz, sizeof out_sz) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 static int open_ci_in_dir(const char *dir, const char *name)
 {
@@ -1789,7 +1787,7 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x18 /* PROCESS_VM_OPERATION | PROCESS_VM_READ */, &self)) return st;
         ULONG flags = 0;
-        memcpy(&flags, info, sizeof flags);
+        if (!tt_peek_copy(&flags, info, sizeof flags)) return ST_ACCESS_VIOLATION;
         if (flags) return ST_INVALID_PARAMETER_5;
         VM_RANGE_ENTRY_ stack_ranges[16];
         VM_RANGE_ENTRY_ *ranges = stack_ranges;
@@ -1801,7 +1799,10 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         }
         for (ULONG_PTR i = 0; i < count; i++) {
             VM_RANGE_ENTRY_ e;
-            memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
+            if (!tt_peek_copy(&e, (const char *)addresses + i * sizeof e, sizeof e)) {
+                free(heap_ranges);
+                return ST_ACCESS_VIOLATION;
+            }
             if (!e.NumberOfBytes || e.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)e.VirtualAddress) {
                 free(heap_ranges);
                 return ST_INVALID_PARAMETER_4;
@@ -1829,11 +1830,11 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         ULONG prio = 0;
-        memcpy(&prio, info, sizeof prio);
+        if (!tt_peek_copy(&prio, info, sizeof prio)) return ST_ACCESS_VIOLATION;
         if (prio > 5) return ST_INVALID_PARAMETER_5;
         for (ULONG_PTR i = 0; i < count; i++) {
             VM_RANGE_ENTRY_ e;
-            memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
+            if (!tt_peek_copy(&e, (const char *)addresses + i * sizeof e, sizeof e)) return ST_ACCESS_VIOLATION;
             if (!e.NumberOfBytes || e.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)e.VirtualAddress)
                 return ST_INVALID_PARAMETER_4;
         }
@@ -1850,11 +1851,11 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         VM_RANGE_ENTRY_ range;
-        memcpy(&range, addresses, sizeof range);
+        if (!tt_peek_copy(&range, addresses, sizeof range)) return ST_ACCESS_VIOLATION;
         if (!range.NumberOfBytes || range.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)range.VirtualAddress)
             return ST_INVALID_PARAMETER_4;
         CFG_CALL_TARGET_LIST_INFO_ cfg = {};
-        memcpy(&cfg, info, info_len);
+        if (!tt_peek_copy(&cfg, info, info_len)) return ST_ACCESS_VIOLATION;
         if (cfg.Reserved) return ST_INVALID_PARAMETER_5;
         if (cfg.NumberOfEntriesProcessed && !tt_probe_write_range(cfg.NumberOfEntriesProcessed, sizeof(ULONG), &pst))
             return pst;
@@ -1865,17 +1866,21 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         }
         for (ULONG i = 0; i < cfg.NumberOfEntries; i++) {
             CFG_CALL_TARGET_INFO_ ent;
-            memcpy(&ent, (const char *)cfg.CallTargetInfo + i * sizeof ent, sizeof ent);
+            if (!tt_peek_copy(&ent, (const char *)cfg.CallTargetInfo + i * sizeof ent, sizeof ent))
+                return ST_ACCESS_VIOLATION;
             if (ent.Offset >= range.NumberOfBytes) {
-                if (cfg.NumberOfEntriesProcessed) memcpy(cfg.NumberOfEntriesProcessed, &i, sizeof i);
+                if (cfg.NumberOfEntriesProcessed && !tt_poke_copy(cfg.NumberOfEntriesProcessed, &i, sizeof i))
+                    return ST_ACCESS_VIOLATION;
                 return ST_INVALID_PARAMETER_5;
             }
             ent.Flags |= 0x2u; /* CFG_CALL_TARGET_PROCESSED */
-            memcpy((char *)cfg.CallTargetInfo + i * sizeof ent, &ent, sizeof ent);
+            if (!tt_poke_copy((char *)cfg.CallTargetInfo + i * sizeof ent, &ent, sizeof ent))
+                return ST_ACCESS_VIOLATION;
         }
         if (cfg.NumberOfEntriesProcessed) {
             ULONG done = cfg.NumberOfEntries;
-            memcpy(cfg.NumberOfEntriesProcessed, &done, sizeof done);
+            if (!tt_poke_copy(cfg.NumberOfEntriesProcessed, &done, sizeof done))
+                return ST_ACCESS_VIOLATION;
         }
         return ST_SUCCESS;
     }
@@ -3611,7 +3616,7 @@ static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, UL
         if (info_len < base_sz || !info_buf) return ST_INFO_LEN_MISMATCH_;
 
         MEMORY_PARTITION_CONFIGURATION_INFORMATION_ cfg = {};
-        memcpy(&cfg, info_buf, std::min<ULONG>(info_len, 12u)); /* Flags, NumaNode, Channel input fields */
+        if (!tt_peek_copy(&cfg, info_buf, std::min<ULONG>(info_len, 12u))) return ST_ACCESS_VIOLATION; /* Flags, NumaNode, Channel input fields */
         if (cfg.NumaNode != 0 && cfg.NumaNode != 0xFFFFFFFFu) return ST_INVALID_PARAMETER;
 
         long phys = sysconf(_SC_PHYS_PAGES);
@@ -3635,13 +3640,12 @@ static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, UL
             tt::ScopedLock lk(tmp->lock);
             cfg.PartitionId = tmp->id;
         }
-        memcpy(info_buf, &cfg, std::min<ULONG>(info_len, full_sz));
-        return ST_SUCCESS;
+        return tt_poke_copy(info_buf, &cfg, std::min<ULONG>(info_len, full_sz)) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     }
     if (info_class == 6 /* SetAttributes */ || info_class == 12 /* ClearAttributes */) {
         if (info_len != sizeof(ULONG) || !info_buf) return ST_INFO_LEN_MISMATCH_;
         ULONG bits = 0;
-        memcpy(&bits, info_buf, sizeof bits);
+        if (!tt_peek_copy(&bits, info_buf, sizeof bits)) return ST_ACCESS_VIOLATION;
         tt::ScopedLock lk(tmp->lock);
         if (info_class == 6) tmp->attributes |= bits;
         else tmp->attributes &= ~bits;
@@ -3687,20 +3691,20 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
     if (bulk_len < hdr_sz) {
         if (ret_len) {
             SIZE_T need = hdr_sz + sizeof(MBI);
-            memcpy(ret_len, &need, sizeof need);
+            if (!tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         }
         return ST_INFO_LEN_MISMATCH_;
     }
 
     NTPSS_MEMORY_BULK_INFORMATION_ hdr = {};
-    memcpy(&hdr, bulk_info, hdr_sz);
+    if (!tt_peek_copy(&hdr, bulk_info, hdr_sz)) return ST_ACCESS_VIOLATION;
     if (hdr.QueryFlags & ~0x7u) return ST_INVALID_PARAMETER;
 
     SIZE_T max_entries = (bulk_len - hdr_sz) / sizeof(MBI);
     if (max_entries == 0) {
         if (ret_len) {
             SIZE_T need = hdr_sz + sizeof(MBI);
-            memcpy(ret_len, &need, sizeof need);
+            if (!tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         }
         return ST_BUFFER_TOO_SMALL_;
     }
@@ -3710,8 +3714,11 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
     if (cur >= limit) {
         hdr.NumberOfEntries = 0;
         hdr.NextValidAddress = nullptr;
-        memcpy(bulk_info, &hdr, hdr_sz);
-        if (ret_len) { SIZE_T used = hdr_sz; memcpy(ret_len, &used, sizeof used); }
+        if (!tt_poke_copy(bulk_info, &hdr, hdr_sz)) return ST_ACCESS_VIOLATION;
+        if (ret_len) {
+            SIZE_T used = hdr_sz;
+            if (!tt_poke_copy(ret_len, &used, sizeof used)) return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
 
@@ -3728,7 +3735,7 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
         NTSTATUS qst = is_self ? (query((void *)cur, &m) ? ST_SUCCESS : ST_INVALID_PARAMETER)
                                : tt_nt_query_virtual_memory_internal(process, (void *)cur, 0 /* MemoryBasicInformation */, &m, sizeof m, &mret);
         if (qst != ST_SUCCESS || m.RegionSize == 0) break;
-        memcpy(dst + (size_t)count * sizeof(MBI), &m, sizeof m);
+        if (!tt_poke_copy(dst + (size_t)count * sizeof(MBI), &m, sizeof m)) return ST_ACCESS_VIOLATION;
         count++;
         uintptr_t adv = (uintptr_t)m.BaseAddress + m.RegionSize;
         if (adv <= cur || adv >= limit) break;
@@ -3737,10 +3744,10 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
 
     hdr.NumberOfEntries = count;
     hdr.NextValidAddress = next_va;
-    memcpy(bulk_info, &hdr, hdr_sz);
+    if (!tt_poke_copy(bulk_info, &hdr, hdr_sz)) return ST_ACCESS_VIOLATION;
     if (ret_len) {
         SIZE_T used = hdr_sz + (size_t)count * sizeof(MBI);
-        memcpy(ret_len, &used, sizeof used);
+        if (!tt_poke_copy(ret_len, &used, sizeof used)) return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }

@@ -404,7 +404,7 @@ public:
             return S_FALSE;
         }
         size_t blen = 0;
-        bool b_ok = tt_safe_cwcsnlen(b, 4096, &blen);
+        bool b_ok = tt_safe_cwcsnlen(b, SIZE_MAX / sizeof(WCHAR), &blen);
         bool eq = b_ok && (wstr(a) == wstr(b, blen));
         tt_CoTaskMemFree(a);
         if (b_ok) tt_CoTaskMemFree(b);

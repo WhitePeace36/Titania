@@ -859,7 +859,7 @@ NTSTATUS open_regular_pe_fd(HANDLE file, RegularPeFd *out)
         return ST_INVALID_HANDLE;
     struct stat st = {};
     if (fstat(obj->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode)) return ST_INVALID_IMAGE_FORMAT;
-    if (st.st_size < 0x40 || (uint64_t)st.st_size > 0xFFFFFFFFull) return ST_INVALID_IMAGE_FORMAT;
+    if (st.st_size < 0x40) return ST_INVALID_IMAGE_FORMAT;
     out->fd = obj->u.file.fd;
     out->size = (uint64_t)st.st_size;
     out->obj = std::move(obj);
@@ -950,12 +950,12 @@ NTSTATUS stream_pe_checksum_fd(int fd, uint64_t file_sz, uint32_t stored_checksu
         ssize_t got = tt_pread_some(fd, buf, want, off);
         if (got < 0) { free(buf); return ST_INVALID_IMAGE_FORMAT; }
         if (got == 0) break;
-        sum = tt_pe_checksum_update(sum, (size_t)off, buf, (size_t)got);
+        sum = tt_pe_checksum_update(sum, off, buf, (size_t)got);
         off += (uint64_t)got;
     }
     free(buf);
     if (off < 0x40u) return ST_INVALID_IMAGE_FORMAT;
-    *out_checksum = tt_pe_checksum_finalize(sum, (size_t)off, stored_checksum);
+    *out_checksum = tt_pe_checksum_finalize(sum, off, stored_checksum);
     return ST_SUCCESS;
 }
 
@@ -976,12 +976,12 @@ bool parse_pe_buffer(const uint8_t *b, size_t len, tt_pe_view *pe, bool probe_gu
         if (__builtin_add_overflow(opt_off, (size_t)opt_sz, &sec_off) ||
             __builtin_mul_overflow((size_t)nsec, (size_t)40u, &sec_bytes) ||
             __builtin_add_overflow(sec_off, sec_bytes, &hdr_end) ||
-            hdr_end > len || hdr_end > 4u * 1024u * 1024u ||
+            hdr_end > len ||
             !tt_probe_read_range(b, hdr_end, &pst))
             return false;
-        std::vector<uint8_t> snap(hdr_end);
-        if (!tt_peek_copy(snap.data(), b, hdr_end)) return false;
-        if (!tt_pe_parse(snap.data(), snap.size(), pe)) return false;
+        tt::TryBuf snap;
+        if (!snap.resize(hdr_end) || !tt_peek_copy(snap.bytes(), b, hdr_end)) return false;
+        if (!tt_pe_parse(snap.bytes(), snap.size(), pe)) return false;
         pe->base = nullptr;
         return true;
     }
@@ -1187,7 +1187,10 @@ NTSTATUS verify_image_checksum_impl(HANDLE file, void (WINAPI *cb)(void *, const
     if (!st_box) return ST_NO_MEMORY;
     if (NTSTATUS st = open_regular_pe_fd(file, &st_box->rpe)) { delete st_box; return st; }
     if (NTSTATUS st = parse_pe_fd(st_box->rpe.fd, st_box->rpe.size, &st_box->pe)) { delete st_box; return st; }
-    if (chars_out) *chars_out = st_box->pe.characteristics;
+    if (chars_out && !tt_poke_copy(chars_out, &st_box->pe.characteristics, sizeof(USHORT))) {
+        delete st_box;
+        return ST_ACCESS_VIOLATION;
+    }
     uint32_t computed = 0;
     if (NTSTATUS st = stream_pe_checksum_fd(st_box->rpe.fd, st_box->rpe.size, st_box->pe.checksum, &computed)) {
         delete st_box;
@@ -1218,8 +1221,10 @@ static WINAPI NTSTATUS tt_LdrVerifyImageMatchesChecksumEx(HANDLE file, LDR_VERIF
     if (!tt_probe_read_val(&info->Size, &sz, &pst)) return pst;
     if (sz < sizeof(LDR_VERIFY_IMAGE_INFO_)) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(info, sizeof(LDR_VERIFY_IMAGE_INFO_), &pst)) return pst;
-    return verify_image_checksum_impl(file, info->CallbackInfo.ImportCallbackRoutine,
-                                      info->CallbackInfo.ImportCallbackParameter, &info->ImageCharacteristics);
+    LDR_VERIFY_IMAGE_INFO_ local_info = {};
+    if (!tt_peek_copy(&local_info, info, sizeof local_info)) return ST_ACCESS_VIOLATION;
+    return verify_image_checksum_impl(file, local_info.CallbackInfo.ImportCallbackRoutine,
+                                      local_info.CallbackInfo.ImportCallbackParameter, &info->ImageCharacteristics);
 }
 
 static WINAPI NTSTATUS tt_RtlComputeImportTableHash(HANDLE file, char *hash16, ULONG revision)
@@ -1252,8 +1257,7 @@ static WINAPI NTSTATUS tt_RtlComputeImportTableHash(HANDLE file, char *hash16, U
         md5_upd(ctx, &nul, 1);
     }
     md5_fin(ctx);
-    memcpy(hash16, ctx + 88, 16);
-    return ST_SUCCESS;
+    return tt_poke_copy(hash16, ctx + 88, 16) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 /* ================================================================== resources & out-of-process images */

@@ -6133,12 +6133,11 @@ static WINAPI LONG tt_JetRemoveLogfileA(const char *szDb, const char *szLog, ULO
 
 static LONG jet_open_file_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh)
 {
-    if (!phf || !tt_mem_writable(phf, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
-    if (pulLow && !tt_mem_writable(pulLow, sizeof(ULONG))) return JET_errInvalidParameter;
-    if (pulHigh && !tt_mem_writable(pulHigh, sizeof(ULONG))) return JET_errInvalidParameter;
-    *phf = 0;
-    if (pulLow) *pulLow = 0;
-    if (pulHigh) *pulHigh = 0;
+    ULONG_PTR z_hf = 0;
+    ULONG z_ul = 0;
+    if (!phf || !tt_probe_poke_copy(phf, &z_hf, sizeof z_hf)) return JET_errInvalidParameter;
+    if (pulLow && !tt_probe_poke_copy(pulLow, &z_ul, sizeof z_ul)) return JET_errInvalidParameter;
+    if (pulHigh && !tt_probe_poke_copy(pulHigh, &z_ul, sizeof z_ul)) return JET_errInvalidParameter;
     std::string futf8;
     if (!szFile || !read_guest_wstr_ese(szFile, futf8) || futf8.empty()) return JET_errInvalidParameter;
     if (check_inst) {
@@ -6167,12 +6166,19 @@ static LONG jet_open_file_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *s
     ULONG_PTR h = 0;
     {
         tt::ScopedWrLock lk(g_ese_lock);
+        if (!tt::try_alloc_probe(sizeof(std::pair<const ULONG_PTR, EseRef<EseFileHandle>>) + 64u))
+            return JET_errOutOfMemory;
         h = g_next_file_h++;
         g_ese_files[h] = std::move(fh);
     }
-    *phf = h;
-    if (pulLow) *pulLow = (ULONG)(fsz & 0xFFFFFFFFull);
-    if (pulHigh) *pulHigh = (ULONG)(fsz >> 32);
+    ULONG lo = (ULONG)(fsz & 0xFFFFFFFFull), hi = (ULONG)(fsz >> 32);
+    if ((pulLow && !tt_probe_poke_copy(pulLow, &lo, sizeof lo)) ||
+        (pulHigh && !tt_probe_poke_copy(pulHigh, &hi, sizeof hi)) ||
+        !tt_probe_poke_copy(phf, &h, sizeof h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_ese_files.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 

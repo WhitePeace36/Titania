@@ -2261,7 +2261,11 @@ static WINAPI HRESULT tt_CoGetStdMarshalEx(tt::IUnknown *pUnkOuter, DWORD smexfl
         stdm->Release();
         return E_OUTOFMEMORY;
     }
-    *ppUnkInner = static_cast<tt::IUnknown *>(inner);
+    tt::IUnknown *out_unk = static_cast<tt::IUnknown *>(inner);
+    if (!tt_probe_poke_copy(ppUnkInner, &out_unk, sizeof out_unk)) {
+        inner->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

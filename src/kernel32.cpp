@@ -327,8 +327,11 @@ static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t tick_slow_ms(void)
 static WINAPI TT_K32_NOSP __attribute__((noinline)) NTSTATUS nt_qpc_slow_ms(LONGLONG *c, LONGLONG *f)
 {
     LONGLONG v = (LONGLONG)clock_slow_100ns<false>();
-    memcpy(c, &v, sizeof v);
-    if (f) { LONGLONG freq = 10000000; memcpy(f, &freq, sizeof freq); }
+    if (!tt_poke_copy(c, &v, sizeof v)) return STATUS_ACCESS_VIOLATION;
+    if (f) {
+        LONGLONG freq = 10000000;
+        if (!tt_poke_copy(f, &freq, sizeof freq)) return STATUS_ACCESS_VIOLATION;
+    }
     return 0;
 }
 /* Direct leaf WINAPI entry point for the other files, so that they and QueryPerformanceCounter enforce one per-thread
@@ -402,8 +405,7 @@ static WINAPI TT_K32_NOSP NTSTATUS tt_NtQuerySystemTime(LONGLONG *t)
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (__builtin_expect(!tt_probe_write_range(t, sizeof(LONGLONG), &pst), 0)) return pst;
     LONGLONG v = (LONGLONG)(tt_kuser_system_time());
-    memcpy(t, &v, sizeof v);
-    return 0;
+    return tt_poke_copy(t, &v, sizeof v) ? 0 : STATUS_ACCESS_VIOLATION;
 }
 /* the frequency is optional; NULL/unwritable pointers return STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION
  * before writing either output (Windows probes both). */
@@ -415,8 +417,11 @@ static WINAPI TT_K32_NOSP NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LON
     uint64_t v;
     if (__builtin_expect(clock_try_fast_100ns<false>(&v), 1)) {
         LONGLONG lv = (LONGLONG)v;
-        memcpy(c, &lv, sizeof lv);
-        if (f) { LONGLONG freq = 10000000; memcpy(f, &freq, sizeof freq); }
+        if (!tt_poke_copy(c, &lv, sizeof lv)) return STATUS_ACCESS_VIOLATION;
+        if (f) {
+            LONGLONG freq = 10000000;
+            if (!tt_poke_copy(f, &freq, sizeof freq)) return STATUS_ACCESS_VIOLATION;
+        }
         return 0;
     }
     return nt_qpc_slow_ms(c, f);

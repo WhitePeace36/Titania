@@ -590,8 +590,8 @@ static const GpProp *find_prop(const GpImage *img, UINT id)
 static WINAPI GpStatus tt_GdipGetPropertyCount(GpImage *img, UINT *n)
 {
     if (!img || !n) return InvalidParameter;
-    *n = (UINT)img->props.size();
-    return Ok;
+    UINT cnt = (UINT)img->props.size();
+    return tt_probe_poke_copy(n, &cnt, sizeof cnt) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetPropertyIdList(GpImage *img, UINT n, UINT *list)
 {
@@ -608,8 +608,8 @@ static WINAPI GpStatus tt_GdipGetPropertyItemSize(GpImage *img, UINT id, UINT *s
     if (img->type != ImageTypeBitmap) return NotImplemented;
     const GpProp *p = find_prop(img, id);
     if (!p) return PropertyNotFound;
-    *size = (UINT)(sizeof(PropertyItem_) + p->v.size());
-    return Ok;
+    UINT sz = (UINT)(sizeof(PropertyItem_) + p->v.size());
+    return tt_probe_poke_copy(size, &sz, sizeof sz) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetPropertyItem(GpImage *img, UINT id, UINT size, PropertyItem_ *item)
 {
@@ -628,9 +628,8 @@ static WINAPI GpStatus tt_GdipGetPropertySize(GpImage *img, UINT *size, UINT *n)
 {
     if (!img || !size || !n) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
-    *size = (UINT)props_total(img);
-    *n = (UINT)img->props.size();
-    return Ok;
+    UINT sz = (UINT)props_total(img), cnt = (UINT)img->props.size();
+    return (tt_probe_poke_copy(size, &sz, sizeof sz) && tt_probe_poke_copy(n, &cnt, sizeof cnt)) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetAllPropertyItems(GpImage *img, UINT size, UINT n, PropertyItem_ *items)
 {
@@ -788,7 +787,7 @@ static WINAPI GpStatus tt_GdipGetImageThumbnail(GpImage *img, UINT w, UINT h, Gp
     }
     if (st != Ok) { delete t; return st; }
     t->dpix = img->dpix; t->dpiy = img->dpiy;
-    *out = t;
+    if (!tt_probe_poke_copy(out, &t, sizeof t)) { delete t; return InvalidParameter; }
     return Ok;
 }
 
@@ -963,8 +962,8 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
 static WINAPI GpStatus tt_GdipCreateBitmapFromResource(HANDLE inst, const WCHAR *name, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
-    *out = nullptr;
+    GpBitmap *nil = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &nil, sizeof nil)) return InvalidParameter;
     if (!name) return InvalidParameter;
     auto load = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, UINT, int, int, UINT))gp_api("user32", "LoadImageW");
     auto del = (BOOL (WINAPI *)(HANDLE))gp_api("gdi32", "DeleteObject");
@@ -1204,8 +1203,8 @@ enum { HistogramFormatARGB, HistogramFormatPARGB, HistogramFormatRGB, HistogramF
 static WINAPI GpStatus tt_GdipBitmapGetHistogramSize(INT, UINT *n)
 {
     if (!n) return InvalidParameter;
-    *n = 256;
-    return Ok;
+    UINT cnt = 256;
+    return tt_probe_poke_copy(n, &cnt, sizeof cnt) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipBitmapGetHistogram(GpBitmap *b, INT format, UINT n, UINT *c0, UINT *c1, UINT *c2, UINT *c3)
 {

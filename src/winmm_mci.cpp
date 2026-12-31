@@ -3821,8 +3821,8 @@ static WINAPI BOOL tt_mciSetDriverData(UINT id, DWORD_PTR data)
 }
 /* command tables: an RCDATA resource of a driver module, kept loaded until freed. Titania's parser knows
  * the builtin devices' commands; a loaded table is held for its driver, which is all mciwave/mciseq do. */
-constexpr UINT MCI_NO_COMMAND_TABLE = 0xFFFFFFFF, MAX_TABLES = 32;
-static const void *cmd_tables[MAX_TABLES];
+constexpr UINT MCI_NO_COMMAND_TABLE = 0xFFFFFFFF;
+static std::vector<const void *> cmd_tables;
 static WINAPI UINT tt_mciLoadCommandResource(HMODULE inst, const WCHAR *name, UINT type)
 {
     (void)type;
@@ -3832,14 +3832,24 @@ static WINAPI UINT tt_mciLoadCommandResource(HMODULE inst, const WCHAR *name, UI
     const void *t = g ? K32(const void *(WINAPI *)(HANDLE), "LockResource")(g) : nullptr;
     if (!t) return MCI_NO_COMMAND_TABLE;
     tt::UnwindLock l(cmd_lock);
-    for (UINT i = 1; i < MAX_TABLES; i++) if (!cmd_tables[i])   /* 0 is the core table */
-        { cmd_tables[i] = t; return i; }
-    return MCI_NO_COMMAND_TABLE;
+    if (cmd_tables.empty()) {
+        if (!tt::try_vec_grow(cmd_tables, 1u)) return MCI_NO_COMMAND_TABLE;
+        cmd_tables.push_back(nullptr);   /* 0 is the core table */
+    }
+    for (size_t i = 1; i < cmd_tables.size(); i++) if (!cmd_tables[i]) {
+        cmd_tables[i] = t;
+        return (UINT)i;
+    }
+    if (cmd_tables.size() >= (size_t)MCI_NO_COMMAND_TABLE ||
+        !tt::try_vec_grow(cmd_tables, cmd_tables.size() + 1u))
+        return MCI_NO_COMMAND_TABLE;
+    cmd_tables.push_back(t);
+    return (UINT)(cmd_tables.size() - 1u);
 }
 static WINAPI BOOL tt_mciFreeCommandResource(UINT table)
 {
     tt::UnwindLock l(cmd_lock);
-    if (!table || table >= MAX_TABLES || !cmd_tables[table]) return FALSE;
+    if (!table || table >= cmd_tables.size() || !cmd_tables[table]) return FALSE;
     cmd_tables[table] = nullptr;
     return TRUE;
 }

@@ -2563,8 +2563,7 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
     Unref u2 = { t2 };
     if (t1 == t2) {
         BOOLEAN eq = 1;
-        memcpy(equal, &eq, sizeof eq);
-        return 0;
+        return tt_poke_copy(equal, &eq, sizeof eq) ? 0 : (NTSTATUS_S)0xC0000005;
     }
     bool same = false;
     {
@@ -2616,8 +2615,7 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
         }
     }
     BOOLEAN eq = same ? 1 : 0;
-    memcpy(equal, &eq, sizeof eq);
-    return 0;
+    return tt_poke_copy(equal, &eq, sizeof eq) ? 0 : (NTSTATUS_S)0xC0000005;
 }
 
 static WINAPI NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
@@ -2626,8 +2624,7 @@ static WINAPI NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
     if (!tt_probe_write_range(luid, sizeof(LUID_), &pst)) return (NTSTATUS_S)pst;
     uint64_t v = next_luid64();
     LUID_ out = { (DWORD)(v & 0xFFFFFFFFu), (LONG)(v >> 32) };
-    memcpy(luid, &out, sizeof out);
-    return 0;
+    return tt_poke_copy(luid, &out, sizeof out) ? 0 : (NTSTATUS_S)0xC0000005;
 }
 
 /* NtAllocateUuids' node id: random per process, or the one LocalSystem set with NtSetUuidSeed
@@ -2686,10 +2683,11 @@ static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out
         memcpy(seed, uuid_seed_given ? uuid_given_seed : uuid_seed, 6);
     }
     ULONG range = kUuidRange;
-    memcpy(time_out, &t, sizeof t);
-    memcpy(range_out, &range, sizeof range);
-    memcpy(seq_out, &seq, sizeof seq);
-    memcpy(seed_out, seed, 6);
+    if (!tt_poke_copy(time_out, &t, sizeof t) ||
+        !tt_poke_copy(range_out, &range, sizeof range) ||
+        !tt_poke_copy(seq_out, &seq, sizeof seq) ||
+        !tt_poke_copy(seed_out, seed, 6))
+        return (NTSTATUS_S)0xC0000005;
     return 0;
 }
 
@@ -2711,7 +2709,8 @@ static NTSTATUS_S probe_token_groups(const void *tg, tt::TryBuf &out)
     if (!tt_probe_read_range(tg, arr_bytes, &pst)) return (NTSTATUS_S)pst;
     for (DWORD i = 0; i < count; i++) {
         sid_attr_ sa = {};
-        tt_read_once(sa, (const BYTE *)tg + offsetof(tok_groups_, groups) + (size_t)i * sizeof(sid_attr_));
+        if (!tt_peek_copy(&sa, (const BYTE *)tg + offsetof(tok_groups_, groups) + (size_t)i * sizeof(sid_attr_), sizeof sa))
+            return (NTSTATUS_S)0xC0000005;
         sid_buf b;
         if (!sid_copy(b, sa.sid, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;   /* STATUS_INVALID_SID */
         if (!out.append(&b, sizeof b)) return (NTSTATUS_S)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
@@ -2745,7 +2744,8 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
             if (!tt_probe_read_range(privs_delete, pbytes, &pst)) return (NTSTATUS_S)pst;
             for (DWORD i = 0; i < pcount; i++) {
                 DWORD e[3];
-                memcpy(e, (const BYTE *)privs_delete + 4u + (size_t)i * 12u, 12);
+                if (!tt_peek_copy(e, (const BYTE *)privs_delete + 4u + (size_t)i * 12u, 12))
+                    return (NTSTATUS_S)0xC0000005;
                 if (!e[1] && !del_buf.append(&e[0], sizeof(DWORD))) return (NTSTATUS_S)0xC000009A;
             }
         }
@@ -2780,9 +2780,13 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
         for (size_t i = 0; i < del_n; i++) drop_priv(del_luids[i]);
     }
     DWORD out_acc = (have & 0x00FFFFFFu) ? have : 0xF01FFu;
-    HANDLE h_out = token_handle(n, out_acc);
+    tt::Ref hold;
+    HANDLE h_out = token_handle(n, out_acc, &hold);
     if (!h_out) return (NTSTATUS_S)0xC000009A;
-    memcpy(out, &h_out, sizeof h_out);
+    if (!tt_poke_copy(out, &h_out, sizeof h_out)) {
+        tt_handle_close_if(h_out, hold.get());
+        return (NTSTATUS_S)0xC0000005;
+    }
     return 0;
 }
 
@@ -2803,17 +2807,17 @@ static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWO
     if (!sid) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     if (!tt_probe_read_range(sid, 8, &pst)) return (NTSTATUS_S)pst;
     BYTE sid_hdr[8];
-    memcpy(sid_hdr, sid, 8);
+    if (!tt_peek_copy(sid_hdr, sid, 8)) return (NTSTATUS_S)0xC0000005;
     if (sid_hdr[0] != 1 || sid_hdr[1] > 15) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     DWORD slen = 8u + (DWORD)sid_hdr[1] * 4u;
     if (!tt_probe_read_range(sid, slen, &pst)) return (NTSTATUS_S)pst;
     BYTE sid_local[68];
-    memcpy(sid_local, sid, slen);
+    if (!tt_peek_copy(sid_local, sid, slen)) return (NTSTATUS_S)0xC0000005;
     if (sid_local[0] != 1 || sid_local[1] != sid_hdr[1]) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     if (!acl) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
     if (!tt_probe_write_range(acl, sizeof(ACL_), &pst)) return (NTSTATUS_S)pst;
     ACL_ hdr = {};
-    tt_read_once(hdr, acl);
+    if (!tt_peek_copy(&hdr, acl, sizeof hdr)) return (NTSTATUS_S)0xC0000005;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 2 || rev > 4)
         return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
     if (hdr.AclSize < sizeof(ACL_)) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
@@ -2822,7 +2826,7 @@ static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWO
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - e) < 4u) return (NTSTATUS_S)0xC0000077;
         WORD sz = 0;
-        tt_read_once(sz, e + 2);
+        if (!tt_peek_copy(&sz, e + 2, sizeof sz)) return (NTSTATUS_S)0xC0000005;
         if (sz < 4u || (size_t)(lim - e) < sz) return (NTSTATUS_S)0xC0000077;
         e += sz;
     }
@@ -2830,14 +2834,17 @@ static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWO
     DWORD ace_len = 8u + slen;
     size_t used = (size_t)(e - base);
     if (ace_len > (size_t)hdr.AclSize - used) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
-    e[0] = (BYTE)type;
-    e[1] = (BYTE)flags;
+    BYTE ace[76];
+    ace[0] = (BYTE)type;
+    ace[1] = (BYTE)flags;
     WORD wl = (WORD)ace_len;
-    memcpy(e + 2, &wl, 2);
-    memcpy(e + 4, &mask, 4);
-    memcpy(e + 8, sid_local, slen);
-    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
-    acl->AceCount = (WORD)(hdr.AceCount + 1);
+    memcpy(ace + 2, &wl, 2);
+    memcpy(ace + 4, &mask, 4);
+    memcpy(ace + 8, sid_local, slen);
+    if (rev > hdr.AclRevision) hdr.AclRevision = (BYTE)rev;
+    hdr.AceCount = (WORD)(hdr.AceCount + 1);
+    if (!tt_poke_copy(e, ace, ace_len) || !tt_poke_copy(acl, &hdr, sizeof hdr))
+        return (NTSTATUS_S)0xC0000005;
     return 0;
 }
 

@@ -1648,7 +1648,11 @@ HRESULT reflect_vkd3d20(const void *d, SIZE_T n, const GUID &iid, void **out)
     if (hr < 0 || !r) return hr < 0 ? hr : E_FAIL_;
     refl11 *w = new (std::nothrow) refl11(r);
     if (!w) { r->Release(); return E_OUTOFMEMORY_; }
-    *out = static_cast<ShaderRefl *>(w);
+    void *out_w = static_cast<ShaderRefl *>(w);
+    if (!tt_probe_poke_copy(out, &out_w, sizeof out_w)) {
+        w->Release();
+        return E_INVALIDARG_;
+    }
     return S_OK;
 }
 } // namespace

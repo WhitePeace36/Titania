@@ -1070,7 +1070,8 @@ static HRESULT snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::str
 
 static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eType, PVOID pvValue, ULONG *pulSize)
 {
-    if (!pvValue || !pulSize || !tt_mem_writable(pulSize, sizeof *pulSize)) return WS_E_INVALIDARG;
+    ULONG cur = 0;
+    if (!pulSize || !tt_probe_peek_copy(&cur, pulSize, sizeof cur)) return WS_E_INVALIDARG;
     ULONG val = 0;
     if (eType == WEB_SOCKET_SUPPORTED_VERSIONS_PROPERTY_TYPE) {
         val = WS_PROTOCOL_VERSION;
@@ -1079,13 +1080,14 @@ static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eTy
     } else {
         return WS_E_INVALIDARG;
     }
-    if (*pulSize < sizeof(ULONG)) {
-        *pulSize = sizeof(ULONG);
+    ULONG need = sizeof(ULONG);
+    if (cur < need) {
+        if (!tt_probe_poke_copy(pulSize, &need, sizeof need)) return WS_E_INVALIDARG;
         return WS_E_INSUFFICIENT_BUFFER;
     }
-    if (!tt_mem_writable(pvValue, sizeof(ULONG))) return WS_E_INVALIDARG;
-    memcpy(pvValue, &val, sizeof(ULONG));
-    *pulSize = sizeof(ULONG);
+    if (!pvValue || !tt_probe_poke_copy(pvValue, &val, sizeof val) ||
+        !tt_probe_poke_copy(pulSize, &need, sizeof need))
+        return WS_E_INVALIDARG;
     return WS_S_OK;
 }
 

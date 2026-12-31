@@ -2177,10 +2177,22 @@ static PDH_STATUS open_query_impl(bool has_src, const std::string &s, DWORD_PTR 
     q->user_data = user;
     {
         tt::ScopedLock l(pdh_lock);
+        if (!tt::try_hash_insert_probe(live_queries)) {
+            delete q;
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+        }
         q->id = ++next_query_id;
         live_queries.insert(q);
     }
-    *out = q;
+    if (!tt_probe_poke_copy(out, &q, sizeof q)) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(pdh_lock);
+            erased = live_queries.erase(q) > 0;
+        }
+        if (erased) delete q;
+        return PDH_INVALID_ARGUMENT_;
+    }
     return PDH_CSTATUS_VALID_DATA_;
 }
 

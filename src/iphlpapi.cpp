@@ -3483,19 +3483,28 @@ static WINAPI DWORD tt_AllocateAndGetTcpExTableFromStack(void **t, BOOL order, H
 static WINAPI DWORD tt_ConvertLengthToIpv4Mask(ULONG len, ULONG *mask)
 {
     if (!mask) return ERR_INVALID_PARAMETER;
-    if (len > 32) { *mask = 0xFFFFFFFF; return ERR_INVALID_PARAMETER; }   /* INADDR_NONE */
-    *mask = len ? htonl(0xFFFFFFFFu << (32 - len)) : 0;
-    return NO_ERROR_;
+    ULONG v = len > 32 ? 0xFFFFFFFFu : (len ? htonl(0xFFFFFFFFu << (32 - len)) : 0u);
+    if (!tt_probe_poke_copy(mask, &v, sizeof v)) return ERR_INVALID_PARAMETER;
+    return len > 32 ? ERR_INVALID_PARAMETER : NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *luid)
 {
     if (!alias || !luid) return ERR_INVALID_PARAMETER;
+    std::u16string aw;
+    tt_probe_str_status st = tt_peek_cstr_u16(alias, aw, SIZE_MAX, false);
+    if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
-    tt::U8 a(alias);
+    tt::U8 a((const WCHAR *)aw.c_str());
     if (!a.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<ifc> list = interfaces();
-    for (const ifc &i : list) if (!strcasecmp((i.alias.empty() ? i.name : i.alias).c_str(), a.c_str()) || i.name == a.c_str()) { *luid = luid_of(i); return NO_ERROR_; }
-    *luid = 0;
+    for (const ifc &i : list) {
+        if (!strcasecmp((i.alias.empty() ? i.name : i.alias).c_str(), a.c_str()) || i.name == a.c_str()) {
+            ULONG64 lv = luid_of(i);
+            return tt_probe_poke_copy(luid, &lv, sizeof lv) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
+        }
+    }
+    ULONG64 zero = 0;
+    (void)tt_probe_poke_copy(luid, &zero, sizeof zero);
     return ERR_INVALID_PARAMETER;
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToAlias(const ULONG64 *luid, WCHAR *alias, SIZE_T len)
@@ -4496,11 +4505,14 @@ static WINAPI DWORD tt_ConvertIpv4MaskToLength(ULONG mask, BYTE *len)
 {
     if (!len) return ERR_INVALID_PARAMETER;
     uint32_t h = ntohl(mask);
-    if (!h) { *len = 0; return NO_ERROR_; }
+    if (!h) {
+        BYTE z = 0;
+        return tt_probe_poke_copy(len, &z, sizeof z) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
+    }
     uint32_t inv = ~h;
     if (inv & (inv + 1u)) return ERR_INVALID_PARAMETER;   /* *len untouched (Win11 26100; bug: 0xFF) */
-    *len = (BYTE)__builtin_popcount(h);
-    return NO_ERROR_;
+    BYTE out = (BYTE)__builtin_popcount(h);
+    return tt_probe_poke_copy(len, &out, sizeof out) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
 }
 
 static WINAPI void tt_InitializeIpForwardEntry(IPFORWARD_ROW2 *row)
@@ -5012,16 +5024,22 @@ static const char *ip_error_text(DWORD code)
 /* MSDN: _Out_writes_opt_(*Size + 1) PWSTR Buffer — *Size is the length in WCHARs excluding the NUL on both input and output */
 static WINAPI DWORD tt_GetIpErrorString(DWORD code, WCHAR *buf, DWORD *size)
 {
-    if (!size) return ERR_INVALID_PARAMETER;
+    DWORD cap = 0;
+    if (!size || !tt_probe_peek_copy(&cap, size, sizeof cap)) return ERR_INVALID_PARAMETER;
     const char *msg = ip_error_text(code);
     if (!msg) return ERR_NOT_FOUND;
     DWORD len = (DWORD)strlen(msg);
-    if (!buf || *size < len) {
-        *size = len;
+    if (!buf || cap < len) {
+        if (!tt_probe_poke_copy(size, &len, sizeof len)) return ERR_INVALID_PARAMETER;
         return ERR_INSUFFICIENT_BUFFER;
     }
-    tt_utf8_to_utf16(msg, -1, buf, (int)(len + 1));
-    *size = len;
+    std::vector<WCHAR> wtmp;
+    if (!tt::try_vec_grow(wtmp, (size_t)len + 1u)) return ERR_NOT_ENOUGH_MEMORY;
+    wtmp.resize((size_t)len + 1u);
+    tt_utf8_to_utf16(msg, -1, wtmp.data(), (int)(len + 1u));
+    if (!tt_probe_poke_copy(buf, wtmp.data(), ((size_t)len + 1u) * sizeof(WCHAR)) ||
+        !tt_probe_poke_copy(size, &len, sizeof len))
+        return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 
@@ -5030,7 +5048,8 @@ static WINAPI DWORD tt_NotifyStableUnicastIpAddressTable(ULONG family, void **ta
     (void)ctx;
     if (!table || !family_arg(family)) return ERR_INVALID_PARAMETER;
     if (cb && !handle) return ERR_INVALID_PARAMETER;
-    if (handle) *handle = nullptr;
+    HANDLE zero_h = nullptr;
+    if (handle && !tt_probe_poke_copy(handle, &zero_h, sizeof zero_h)) return ERR_INVALID_PARAMETER;
     return tt_GetUnicastIpAddressTable(family, table);
 }
 
@@ -5076,17 +5095,27 @@ static WINAPI DWORD tt_GetTeredoPort(USHORT *port)
 
 static WINAPI DWORD tt_GetNetworkInformation(const IP_GUID *net_guid, DWORD *compartment_id, ULONG *site_id, WCHAR *name, ULONG len)
 {
-    if (!net_guid || !compartment_id || !site_id) return ERR_INVALID_PARAMETER;
+    IP_GUID req = {};
+    if (!net_guid || !compartment_id || !site_id || !tt_probe_peek_copy(&req, net_guid, sizeof req))
+        return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list) {
         IP_GUID ng = guid_of(i.name + "/network");
-        if (!memcmp(&ng, net_guid, 16)) {
-            *compartment_id = 1;
-            *site_id = 0;
+        if (!memcmp(&ng, &req, 16)) {
+            DWORD comp = 1;
+            ULONG site = 0;
+            if (!tt_probe_poke_copy(compartment_id, &comp, sizeof comp) ||
+                !tt_probe_poke_copy(site_id, &site, sizeof site))
+                return ERR_INVALID_PARAMETER;
             if (name) {
                 int need = tt_utf8_to_utf16(i.name.c_str(), -1, nullptr, 0);
                 if (need < 1 || len < (ULONG)need) return ERR_INSUFFICIENT_BUFFER;
-                tt_utf8_to_utf16(i.name.c_str(), -1, name, need);
+                std::vector<WCHAR> wtmp;
+                if (!tt::try_vec_grow(wtmp, (size_t)need)) return ERR_NOT_ENOUGH_MEMORY;
+                wtmp.resize((size_t)need);
+                tt_utf8_to_utf16(i.name.c_str(), -1, wtmp.data(), need);
+                if (!tt_probe_poke_copy(name, wtmp.data(), (size_t)need * sizeof(WCHAR)))
+                    return ERR_INVALID_PARAMETER;
             }
             return NO_ERROR_;
         }

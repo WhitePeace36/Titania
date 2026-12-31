@@ -4919,13 +4919,16 @@ int main(int argc, char **argv, char **envp)
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
             tt_win32u_init();
-            char line[512];
-            while (fgets(line, sizeof line, stdin)) {
-                line[strcspn(line, "\r\n")] = 0;
-                char *bang = strchr(line, '!');
-                if (!bang) continue;
-                *bang = 0;
-                if (!tt_builtin_lookup(line, bang + 1)) printf("%s!%s\n", line, bang + 1);
+            std::string line;
+            while (tt_getline_str(stdin, line)) {
+                size_t crlf = line.find_first_of("\r\n");
+                if (crlf != std::string::npos) line.resize(crlf);
+                size_t bang = line.find('!');
+                if (bang == std::string::npos) continue;
+                line[bang] = 0;
+                const char *dll = line.c_str();
+                const char *sym = line.c_str() + bang + 1;
+                if (!tt_builtin_lookup(dll, sym)) printf("%s!%s\n", dll, sym);
             }
             return 0;
         }
@@ -5290,9 +5293,10 @@ static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *
         !tt_probe_write_range(cur, sizeof(ULONG), &pst))
         return pst;
     ULONG v_min = 156250, v_max = 5000, v_cur = 5000;
-    memcpy(min, &v_min, sizeof v_min);
-    memcpy(max, &v_max, sizeof v_max);
-    memcpy(cur, &v_cur, sizeof v_cur);
+    if (!tt_poke_copy(min, &v_min, sizeof v_min) ||
+        !tt_poke_copy(max, &v_max, sizeof v_max) ||
+        !tt_poke_copy(cur, &v_cur, sizeof v_cur))
+        return STATUS_ACCESS_VIOLATION;
     return 0;
 }
 /* a request drives the KUSER clock period like timeBeginPeriod (misc.cpp); the reported resolution
@@ -5304,7 +5308,7 @@ static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *c
     if (!tt_probe_write_range(cur, sizeof(ULONG), &pst)) return pst;
     NTSTATUS st = (NTSTATUS)tt_timer_resolution_request(want, set != 0);
     ULONG v_cur = 5000;
-    memcpy(cur, &v_cur, sizeof v_cur);
+    if (!tt_poke_copy(cur, &v_cur, sizeof v_cur)) return STATUS_ACCESS_VIOLATION;
     return st;
 }
 TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlUserThreadStart), TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))

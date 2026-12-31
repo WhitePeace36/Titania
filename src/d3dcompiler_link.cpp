@@ -2378,16 +2378,16 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
     }
     HRESULT WINAPI CreateInstance(const char *ns, ID3D11ModuleInstance_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         std::string ns_copy;
         if (ns && !read_guest_str_unbounded(ns, ns_copy)) return E_INVALIDARG;
         auto *inst = new (std::nothrow) ModuleInstance();
         if (!inst) return E_OUTOFMEMORY;
         inst->mod = data;
         inst->ns = std::move(ns_copy);
-        inst->publish();
-        *out = static_cast<ID3D11ModuleInstance_ *>(inst);
+        if (!inst->publish()) { inst->Release(); return E_OUTOFMEMORY; }
+        ID3D11ModuleInstance_ *iface = static_cast<ID3D11ModuleInstance_ *>(inst);
+        if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { inst->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -3812,8 +3812,27 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             else output_node = nd;
             last_error.clear();
         }
-        node->publish();
-        *out_node = static_cast<ID3D11LinkingNode_ *>(node);
+        if (!node->publish()) {
+            {
+                tt::ScopedLock lk(lock);
+                if (kind == FlgNodeKind::Input && input_node == nd) input_node.reset();
+                else if (kind == FlgNodeKind::Output && output_node == nd) output_node.reset();
+            }
+            nd.reset();
+            node->Release();
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+        }
+        ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
+        if (!tt_probe_poke_copy(out_node, &out_iface, sizeof out_iface)) {
+            {
+                tt::ScopedLock lk(lock);
+                if (kind == FlgNodeKind::Input && input_node == nd) input_node.reset();
+                else if (kind == FlgNodeKind::Output && output_node == nd) output_node.reset();
+            }
+            nd.reset();
+            node->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -4350,7 +4369,11 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
         }
         lr->funcs.push_back(std::move(fo));
     }
-    *out = static_cast<ID3D11LibraryReflection_ *>(lr);
+    ID3D11LibraryReflection_ *out_lr = static_cast<ID3D11LibraryReflection_ *>(lr);
+    if (!tt_probe_poke_copy(out, &out_lr, sizeof out_lr)) {
+        lr->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

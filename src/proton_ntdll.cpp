@@ -677,7 +677,10 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (!TT_64 && is_invalid_token_info_class(cls)) {
-        if (cls == 49) { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); }
+        if (cls == 49) {
+            ULONG w = 0xFFFFFFF8u;
+            if (!tt_poke_copy(ret, &w, sizeof w)) return (NTSTATUS)0xC0000005u;
+        }
         return ST_INVALID_INFO_CLASS;
     }
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
@@ -687,7 +690,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
         /* Win11 10.0.26100 unconditionally writes *ReturnLength = 4 before handle validation
          * (even for bad handle + len == 4 -> STATUS_INVALID_HANDLE with retlen == 4). */
         ULONG need = 4;
-        memcpy(ret, &need, sizeof need);
+        if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
     }
     LONG_PTR v = (LONG_PTR)token;
@@ -698,9 +701,9 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
             if (!TT_64) {
                 /* WoW64 whNtQueryInformationToken writes its adjusted length on error for thunked classes. */
                 switch (cls) {
-                case 1: case 25: { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); break; }
-                case 4: case 5: case 6: case 19: case 31: case 41: { ULONG w = 0xFFFFFFFCu; memcpy(ret, &w, sizeof w); break; }
-                case 10: case 13: { ULONG w = 0; memcpy(ret, &w, sizeof w); break; }
+                case 1: case 25: { ULONG w = 0xFFFFFFF8u; if (!tt_poke_copy(ret, &w, sizeof w)) return (NTSTATUS)0xC0000005u; break; }
+                case 4: case 5: case 6: case 19: case 31: case 41: { ULONG w = 0xFFFFFFFCu; if (!tt_poke_copy(ret, &w, sizeof w)) return (NTSTATUS)0xC0000005u; break; }
+                case 10: case 13: { ULONG w = 0; if (!tt_poke_copy(ret, &w, sizeof w)) return (NTSTATUS)0xC0000005u; break; }
                 default: break;
                 }
             }
@@ -715,14 +718,14 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     }
     if (cls == 19 /* TokenLinkedToken */ && len != sizeof(HANDLE)) {
         ULONG need = (ULONG)sizeof(HANDLE);
-        memcpy(ret, &need, sizeof need);
+        if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         return ST_INFO_LENGTH_MISMATCH;
     }
     auto gti = api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
     auto emit_zero = [&](ULONG need) -> NTSTATUS {
-        memcpy(ret, &need, sizeof need);
+        if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         if (len < need) return ST_BUFFER_TOO_SMALL;
-        memset(info, 0, need);
+        if (!tt_poke_zero(info, need)) return (NTSTATUS)0xC0000005u;
         return ST_SUCCESS;
     };
     switch (cls) {
@@ -742,9 +745,9 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     case 43: { /* TokenSingletonAttributes */
         struct { WORD ver, res; DWORD cnt; void *attr; } hdr = { 1, 0, 0, nullptr };
         ULONG need = (ULONG)sizeof hdr;
-        memcpy(ret, &need, sizeof need);
+        if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         if (len < need) return ST_BUFFER_TOO_SMALL;
-        memcpy(info, &hdr, need);
+        if (!tt_poke_copy(info, &hdr, need)) return (NTSTATUS)0xC0000005u;
         return ST_SUCCESS;
     }
     case 21: { /* TokenHasRestrictions: 1-byte BOOLEAN in NtQueryInformationToken */
@@ -753,10 +756,10 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
         tt_set_last_error(saved);
         if (!ok) return ST_INVALID_PARAMETER;
         ULONG need = 1;
-        memcpy(ret, &need, sizeof need);
+        if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         if (len < 1) return ST_BUFFER_TOO_SMALL;
         BYTE b = val ? 1 : 0;
-        memcpy(info, &b, 1);
+        if (!tt_poke_copy(info, &b, 1)) return (NTSTATUS)0xC0000005u;
         return ST_SUCCESS;
     }
     case 40: { /* TokenIsRestricted (x64; WoW64 rejected above) */
@@ -764,10 +767,10 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
         gti(token, 11 /* TokenRestrictedSids */, nullptr, 0, &r);
         tt_set_last_error(saved);
         ULONG need = 4;
-        memcpy(ret, &need, sizeof need);
+        if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         if (len < 4) return ST_BUFFER_TOO_SMALL;
         DWORD is_r = r > sizeof(void *) ? 1u : 0u;
-        memcpy(info, &is_r, sizeof is_r);
+        if (!tt_poke_copy(info, &is_r, sizeof is_r)) return (NTSTATUS)0xC0000005u;
         return ST_SUCCESS;
     }
     /* TokenGroupsAndPrivileges (13) and TokenAccessInformation (22) forward directly to GetTokenInformation
@@ -782,12 +785,12 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     tt_set_last_error(saved);
     if (ok) {
         ULONG out_r = r;
-        memcpy(ret, &out_r, sizeof out_r);
+        if (!tt_poke_copy(ret, &out_r, sizeof out_r)) return (NTSTATUS)0xC0000005u;
         return ST_SUCCESS;
     }
     if (e == ERROR_INSUFFICIENT_BUFFER) {
         ULONG out_r = r;
-        memcpy(ret, &out_r, sizeof out_r);
+        if (!tt_poke_copy(ret, &out_r, sizeof out_r)) return (NTSTATUS)0xC0000005u;
         return ST_BUFFER_TOO_SMALL;
     }
     switch (e) {

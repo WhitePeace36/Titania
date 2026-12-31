@@ -420,8 +420,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         return return_him(other, out);
     }
@@ -690,8 +689,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         auto o = ours<FileMoniker>(other);
         if (!o) return return_him(other, out);
@@ -746,7 +744,8 @@ public:
             m->path += b[i];
         }
         if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
-        *out = m;
+        IMoniker *res = m;
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     ustr display() const
@@ -756,7 +755,12 @@ public:
         return d + path;
     }
     /* the path's hash plus the ".." count (Win11 26100: ..\up\file hashes as up\file + 1) */
-    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = hash_of(path) + anti; return S_OK; }
+    HRESULT WINAPI Hash(DWORD *h) override
+    {
+        if (!h) return E_POINTER;
+        DWORD hv = hash_of(path) + anti;
+        return tt_probe_poke_copy(h, &hv, sizeof hv) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
     {
         if (!bc || !t) return E_INVALIDARG;
@@ -765,13 +769,12 @@ public:
         struct WFAD { DWORD attr; FILETIME c, a, w; DWORD hi, lo; } d;
         if (!api<BOOL (WINAPI *)(const WCHAR *, int, WFAD *)>("kernel32", "GetFileAttributesExW")((const WCHAR *)path.c_str(), 0, &d))
             return MK_E_NOOBJECT;
-        *(FILETIME *)t = d.w;
-        return S_OK;
+        return tt_probe_poke_copy(t, &d.w, sizeof d.w) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!right) return E_INVALIDARG;
         if (auto r = ours<FileMoniker>(right)) {
             /* Windows CFileMoniker::ComposeWith rejects an absolute right-hand path with MK_E_SYNTAX. */
@@ -802,7 +805,8 @@ public:
             /* C:\dir\ + a: one separator; an empty right path adds none (Win11 26100: ..\rel\a.txt + "" is ..\rel\a.txt) */
             m->path = base.empty() || r->path.empty() ? base + r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;
             if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
-            *out = m;
+            IMoniker *res = m;
+            if (!tt_probe_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }
             return S_OK;
         }
         return MonikerBase<FileMoniker>::ComposeWith(right, only_not_generic, out);
@@ -810,10 +814,12 @@ public:
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *left, WCHAR **out) override
     {
         (void)left;
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!bc) return E_INVALIDARG;
-        return (*out = co_wstr(display())) ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = co_wstr(display());
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override;
     HRESULT get_comparison_data(BYTE *data, ULONG max, ULONG *got)
@@ -1150,8 +1156,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         return return_him(other, out);
     }
@@ -1624,8 +1629,7 @@ public:
     HRESULT WINAPI Enum(BOOL forward, IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
@@ -1701,8 +1705,7 @@ public:
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
         if (moniker_cp_depth >= 32) return MK_E_NOPREFIX;
@@ -1867,8 +1870,7 @@ public:
     HRESULT WINAPI Inverse(IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (parts.size() < 2) return E_UNEXPECTED_;
         tt::CallRefs refs;
         AddRef();
@@ -1900,8 +1902,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.empty() || !tt_probe_com_iface(parts[0], 20, true)) return E_UNEXPECTED_;
         /* Windows passes on the first piece's failure (item: MK_E_NOTBINDABLE, pointer: E_NOTIMPL).
@@ -1916,8 +1917,7 @@ public:
     {
         (void)left;
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         if (!bc || parts.size() < 2) return E_INVALIDARG;
         tt::CallRefs self;
         AddRef();
@@ -2097,18 +2097,27 @@ HRESULT FileMoniker::ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name,
 {
     (void)left;
     if (!out || !eaten) return E_INVALIDARG;
-    *out = nullptr; *eaten = 0;
+    IMoniker *nil = nullptr;
+    ULONG zero = 0;
+    if (!tt_probe_poke_copy(out, &nil, sizeof nil) || !tt_probe_poke_copy(eaten, &zero, sizeof zero)) return E_POINTER;
     if (!bc || !name) return E_INVALIDARG;
+    ustr full;
+    HRESULT phr = peek_guest_ustr(name, full);
+    if (phr < 0) return phr;
     /* "!item" after a file: the item names an object inside it */
-    if (name[0] == '!') {
-        ustr s = wz(name + 1);
+    if (!full.empty() && full[0] == u'!') {
+        ustr s = full.substr(1);
         size_t k = s.find(u'!');
         ItemMoniker *m = new (std::nothrow) ItemMoniker();
         if (!m) return E_OUTOFMEMORY;
         m->delim = u"!"; m->item = s.substr(0, k);
         if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
-        *out = m;
-        *eaten = (ULONG)(1 + m->item.size());
+        ULONG eat = (ULONG)(1 + m->item.size());
+        IMoniker *res = m;
+        if (!tt_probe_poke_copy(eaten, &eat, sizeof eat) || !tt_probe_poke_copy(out, &res, sizeof res)) {
+            m->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     return MK_E_SYNTAX;
@@ -2162,8 +2171,7 @@ static ustr collapse_dotdot(const ustr &p)
 static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     if (!path) return MK_E_SYNTAX;
     ustr p;
     HRESULT phr = peek_guest_ustr(path, p);
@@ -2179,15 +2187,15 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     if (off) p.erase(0, off);
     m->path = collapse_dotdot(p);
     if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
-    *out = m;
+    IMoniker *res = m;
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     ustr it, dl;
     HRESULT phr = S_OK;
     if (item && (phr = peek_guest_ustr(item, it)) < 0) return phr;
@@ -2197,7 +2205,8 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     m->delim = std::move(dl); m->item = std::move(it);
     m->has_delim = (delim != nullptr); m->has_item = (item != nullptr);
     if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
-    *out = m;
+    IMoniker *res = m;
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }
     return S_OK;
 }
 

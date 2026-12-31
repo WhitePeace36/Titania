@@ -738,11 +738,18 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
      * (Win11: WM_CANCELMODE precedes HCBT_CREATEWND). */
     if (modal && owner) {
         FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
-        HWND modal_owner = owner;
-        for (int depth = 0; modal_owner && depth < 64 && (style_of(modal_owner) & (WS_CHILD_ | WS_POPUP_)) == WS_CHILD_; depth++) {
-            HWND up = GetAncestor_(modal_owner, 1 /* GA_PARENT */);
-            if (!up || up == modal_owner || !is_window(up)) break;
+        auto step_up = [&](HWND cur) -> HWND {
+            if (!cur || (style_of(cur) & (WS_CHILD_ | WS_POPUP_)) != WS_CHILD_) return nullptr;
+            HWND up = GetAncestor_(cur, 1 /* GA_PARENT */);
+            return (up && up != cur && is_window(up)) ? up : nullptr;
+        };
+        HWND modal_owner = owner, slow = owner;
+        bool step_slow = false;
+        while (HWND up = step_up(modal_owner)) {
             modal_owner = up;
+            if (step_slow) slow = step_up(slow);
+            step_slow = !step_slow;
+            if (modal_owner == slow) break;
         }
         owner = modal_owner;
         d->owner = modal_owner;
@@ -920,11 +927,19 @@ INT_PTR modal_loop(HWND h, HWND owner)
     HWND idle_owner = d->owner;
     if (!idle_owner && owner) {
         FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
+        auto step_up = [&](HWND cur) -> HWND {
+            if (!cur || !(style_of(cur) & WS_CHILD_)) return nullptr;
+            HWND up = GetAncestor_(cur, 1 /* GA_PARENT */);
+            return (up && up != cur && is_window(up)) ? up : nullptr;
+        };
         idle_owner = owner;
-        for (int depth = 0; idle_owner && depth < 64 && (style_of(idle_owner) & WS_CHILD_); depth++) {
-            HWND up = GetAncestor_(idle_owner, 1 /* GA_PARENT */);
-            if (!up || up == idle_owner || !is_window(up)) break;
+        HWND slow = owner;
+        bool step_slow = false;
+        while (HWND up = step_up(idle_owner)) {
             idle_owner = up;
+            if (step_slow) slow = step_up(slow);
+            step_slow = !step_slow;
+            if (idle_owner == slow) break;
         }
     }
     FN("user32", BOOL (WINAPI *)(void), ReleaseCapture);

@@ -317,38 +317,36 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientCenterColor(GpBrush *b, ARG
 static WINAPI TT_NOSP GpStatus tt_GdipSetPathGradientCenterColor(GpBrush *b, ARGB c) { if (!is_path(b)) return InvalidParameter; b->color = c; return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientCenterPoint(GpBrush *b, GpPointF *p)
 {
-    if (!b || !p) return InvalidParameter;
-    if (!is_path(b) || !tt_mem_writable(p, sizeof(*p))) return InvalidParameter;
-    *p = b->center;
-    return Ok;
+    if (!b || !p || !is_path(b)) return InvalidParameter;
+    return tt_probe_poke_copy(p, &b->center, sizeof b->center) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientCenterPointI(GpBrush *b, GpPoint *p)
 {
-    if (!p || !b) return InvalidParameter;
-    if (!is_path(b) || !tt_mem_writable(p, sizeof(*p))) return InvalidParameter;
-    *p = GpPoint{ round_i(b->center.X), round_i(b->center.Y) };
-    return Ok;
+    if (!p || !b || !is_path(b)) return InvalidParameter;
+    GpPoint pt{ round_i(b->center.X), round_i(b->center.Y) };
+    return tt_probe_poke_copy(p, &pt, sizeof pt) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPathGradientCenterPoint(GpBrush *b, const GpPointF *p)
 {
-    if (!b || !p) return InvalidParameter;
-    if (!is_path(b) || !tt_mem_readable(p, sizeof(*p))) return InvalidParameter;
-    b->center = *p;
+    if (!b || !p || !is_path(b)) return InvalidParameter;
+    GpPointF pt{};
+    if (!tt_probe_peek_copy(&pt, p, sizeof pt)) return InvalidParameter;
+    b->center = pt;
     return Ok;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPathGradientCenterPointI(GpBrush *b, const GpPoint *p)
 {
-    if (!p || !b) return InvalidParameter;
-    if (!tt_mem_readable(p, sizeof(*p)) || !is_path(b)) return InvalidParameter;
-    b->center = GpPointF{ (REAL)p->X, (REAL)p->Y };
+    if (!p || !b || !is_path(b)) return InvalidParameter;
+    GpPoint pt{};
+    if (!tt_probe_peek_copy(&pt, p, sizeof pt)) return InvalidParameter;
+    b->center = GpPointF{ (REAL)pt.X, (REAL)pt.Y };
     return Ok;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientFocusScales(GpBrush *b, REAL *x, REAL *y)
 {
-    if (!b || !x || !y) return InvalidParameter;
-    if (!is_path(b) || !tt_mem_writable(x, sizeof(*x)) || !tt_mem_writable(y, sizeof(*y))) return InvalidParameter;
-    *x = b->focus_x; *y = b->focus_y;
-    return Ok;
+    if (!b || !x || !y || !is_path(b)) return InvalidParameter;
+    return (tt_probe_poke_copy(x, &b->focus_x, sizeof b->focus_x) &&
+            tt_probe_poke_copy(y, &b->focus_y, sizeof b->focus_y)) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetPathGradientFocusScales(GpBrush *b, REAL x, REAL y) { if (!is_path(b)) return InvalidParameter; b->focus_x = x; b->focus_y = y; return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientGammaCorrection(GpBrush *b, BOOL *on)
@@ -747,21 +745,29 @@ static WINAPI TT_NOSP GpStatus tt_GdipResetPageTransform(GpGraphics *g)
 }
 static WINAPI GpStatus tt_GdipGetNearestColor(GpGraphics *g, ARGB *c)
 {
-    if (!g || !c) return InvalidParameter;
-    GP_LOCK(g);
-    if (!g->hdc) {   /* a bitmap: its 16 bpp RGB formats keep the high bits of each channel, opaque (Windows) */
-        INT f = g->bmp ? (INT)g->bmp->fmt : 0;
-        if (f == PF_16bppRGB565) *c = 0xff000000 | (*c & 0xf8fcf8);
-        else if (f == PF_16bppRGB555) *c = 0xff000000 | (*c & 0xf8f8f8);
-        return Ok;   /* the other formats hold every colour */
+    ARGB cv = 0;
+    if (!g || !c || !tt_probe_peek_copy(&cv, c, sizeof cv)) return InvalidParameter;
+    bool write_back = false;
+    {
+        GP_LOCK(g);
+        if (!g->hdc) {   /* a bitmap: its 16 bpp RGB formats keep the high bits of each channel, opaque (Windows) */
+            INT f = g->bmp ? (INT)g->bmp->fmt : 0;
+            if (f == PF_16bppRGB565) { cv = 0xff000000 | (cv & 0xf8fcf8); write_back = true; }
+            else if (f == PF_16bppRGB555) { cv = 0xff000000 | (cv & 0xf8f8f8); write_back = true; }
+        } else {
+            auto caps = (int (WINAPI *)(HDC, int))gp_api("gdi32", "GetDeviceCaps");
+            auto nearest = (DWORD (WINAPI *)(HDC, DWORD))gp_api("gdi32", "GetNearestColor");
+            if (caps(g->hdc, 12 /* BITSPIXEL */) <= 8) {
+                DWORD cr = (cv >> 16 & 0xff) | (cv & 0xff00) | (cv & 0xff) << 16;
+                DWORD n = nearest(g->hdc, cr);
+                if (n != 0xffffffff /* CLR_INVALID */) {
+                    cv = (cv & 0xff000000) | (n & 0xff) << 16 | (n & 0xff00) | (n >> 16 & 0xff);
+                    write_back = true;
+                }
+            }
+        }
     }
-    auto caps = (int (WINAPI *)(HDC, int))gp_api("gdi32", "GetDeviceCaps");
-    auto nearest = (DWORD (WINAPI *)(HDC, DWORD))gp_api("gdi32", "GetNearestColor");
-    if (caps(g->hdc, 12 /* BITSPIXEL */) > 8) return Ok;
-    DWORD cr = (*c >> 16 & 0xff) | (*c & 0xff00) | (*c & 0xff) << 16;
-    DWORD n = nearest(g->hdc, cr);
-    if (n != 0xffffffff /* CLR_INVALID */) *c = (*c & 0xff000000) | (n & 0xff) << 16 | (n & 0xff00) | (n >> 16 & 0xff);
-    return Ok;
+    return (!write_back || tt_probe_poke_copy(c, &cv, sizeof cv)) ? Ok : InvalidParameter;
 }
 
 /* ================================================================== containers */

@@ -2765,7 +2765,17 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
         std::string rp = tt_resolve_mount_path(p);
         if (!rp.empty()) {
             /* Follow final symlink component(s) for GetVolumeInformation (e.g. symlink -> mount point). */
-            for (int hops = 0; hops < 16; hops++) {
+            struct DevIno {
+                dev_t d; ino_t i;
+                bool operator==(const DevIno &o) const { return d == o.d && i == o.i; }
+            };
+            struct DevInoHash {
+                size_t operator()(const DevIno &k) const {
+                    return std::hash<uint64_t>{}((uint64_t)k.d * 0x9E3779B97F4A7C15ull ^ (uint64_t)k.i);
+                }
+            };
+            std::unordered_set<DevIno, DevInoHash> seen;
+            for (;;) {
                 std::string vol;
                 if (tt_lookup_custom_vol_mount(rp.c_str(), vol)) {
                     size_t b = vol.find('{'), e = vol.find('}');
@@ -2781,8 +2791,12 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
                     return false;
                 }
                 char *lu = tt_win_to_unix(rp.substr(0, rp.size() - 1).c_str());
+                struct stat lst = {};
                 std::string lt;
-                if (!lu || !tt_readlink_str(lu, lt)) { free(lu); break; }
+                if (!lu || lstat(lu, &lst) != 0 || !S_ISLNK(lst.st_mode) || !tt_readlink_str(lu, lt)) { free(lu); break; }
+                DevIno key = { lst.st_dev, lst.st_ino };
+                if (seen.count(key) || !tt::try_hash_insert_probe(seen)) { free(lu); break; }
+                seen.insert(key);
                 size_t sl = std::string(lu).rfind('/');
                 std::string abs = lt[0] == '/' ? lt : std::string(lu, sl == std::string::npos ? 0 : sl + 1) + lt;
                 free(lu);

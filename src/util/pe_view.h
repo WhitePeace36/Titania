@@ -151,7 +151,7 @@ static inline size_t tt_pe_rva_to_off(const tt_pe_view *v, uint32_t rva, uint32_
 /* Standard Windows PE CheckSum (CheckSumMappedFile): 16-bit one's complement fold-with-carry + file length.
  * Added up 4 bytes at a time and folded at the end: 2^16 is 1 modulo 0xFFFF, so the result is that of folding after every
  * 16-bit word, and only a sum of zeros is 0. (64 bits hold the sum of 16 GB, a PE file has less than 4.) */
-static inline uint32_t tt_pe_checksum_update(uint32_t sum, size_t off, const void *data, size_t len)
+static inline uint32_t tt_pe_checksum_update(uint32_t sum, uint64_t off, const void *data, size_t len)
 {
     const uint8_t *p = static_cast<const uint8_t *>(data);
     uint64_t s = sum;
@@ -163,7 +163,7 @@ static inline uint32_t tt_pe_checksum_update(uint32_t sum, size_t off, const voi
     return static_cast<uint32_t>(s);
 }
 
-static inline uint32_t tt_pe_checksum_finalize(uint32_t sum, size_t file_size, uint32_t skip_checksum = 0)
+static inline uint32_t tt_pe_checksum_finalize(uint32_t sum, uint64_t file_size, uint32_t skip_checksum = 0)
 {
     sum = (sum & 0xFFFFu) + (sum >> 16);
     sum = (sum & 0xFFFFu) + (sum >> 16);
@@ -184,18 +184,18 @@ static inline uint32_t tt_pe_checksum(const void *data, size_t len, uint32_t ski
 }
 
 /* Streaming PE checksum update skipping [skip_off, skip_off + skip_len) (treated as zero bytes). */
-static inline uint32_t tt_pe_checksum_update_skip(uint32_t sum, size_t off, const void *data, size_t len,
-                                                  size_t skip_off, size_t skip_len)
+static inline uint32_t tt_pe_checksum_update_skip(uint32_t sum, uint64_t off, const void *data, size_t len,
+                                                  uint64_t skip_off, uint64_t skip_len)
 {
     const uint8_t *p = static_cast<const uint8_t *>(data);
-    size_t end = off + len;
-    size_t skip_end = skip_off + skip_len;
+    uint64_t end = off + len;
+    uint64_t skip_end = skip_off + skip_len;
     if (!skip_len || end <= skip_off || off >= skip_end)
         return tt_pe_checksum_update(sum, off, p, len);
     if (off < skip_off)
-        sum = tt_pe_checksum_update(sum, off, p, skip_off - off);
+        sum = tt_pe_checksum_update(sum, off, p, static_cast<size_t>(skip_off - off));
     if (end > skip_end)
-        sum = tt_pe_checksum_update(sum, skip_end, p + (skip_end - off), end - skip_end);
+        sum = tt_pe_checksum_update(sum, skip_end, p + static_cast<size_t>(skip_end - off), static_cast<size_t>(end - skip_end));
     return sum;
 }
 

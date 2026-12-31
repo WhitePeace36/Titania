@@ -2128,22 +2128,22 @@ static WINAPI GpStatus tt_GdipGetMetafileDownLevelRasterizationLimit(GpImage *im
     GpMeta *m = meta_of(img);
     if (!m || !dpi) return InvalidParameter;
     if (!m->recording) return WrongState;
-    *dpi = m->dl_limit;
-    return Ok;
+    return tt_probe_poke_copy(dpi, &m->dl_limit, sizeof m->dl_limit) ? Ok : InvalidParameter;
 }
 
 /* ================================================================== headers and handles */
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromMetafile(GpImage *img, MetafileHeader_ *h)
 {
     GpMeta *m = meta_of(img);
-    if (!m || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
-    *h = m->hdr;
-    return Ok;
+    if (!m || !h) return InvalidParameter;
+    return tt_probe_poke_copy(h, &m->hdr, sizeof m->hdr) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromEmf(HANDLE emf, MetafileHeader_ *h)
 {
-    if (!emf || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
-    return emf_header(emf, *h) ? Ok : InvalidParameter;
+    if (!emf || !h) return InvalidParameter;
+    MetafileHeader_ hdr{};
+    if (!emf_header(emf, hdr)) return InvalidParameter;
+    return tt_probe_poke_copy(h, &hdr, sizeof hdr) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlaceable_ *pl, MetafileHeader_ *h)
 {
@@ -2152,9 +2152,9 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlac
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromWmf(wmf, FALSE, pl, &b);
     if (st != Ok) return st;
-    *h = b->meta->hdr;
+    MetafileHeader_ hdr = b->meta->hdr;
     delete b;
-    return Ok;
+    return tt_probe_poke_copy(h, &hdr, sizeof hdr) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, MetafileHeader_ *h)
 {
@@ -2163,9 +2163,9 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, Metaf
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromFile(file, &b);
     if (st != Ok) return st;
-    *h = b->meta->hdr;
+    MetafileHeader_ hdr = b->meta->hdr;
     delete b;
-    return Ok;
+    return tt_probe_poke_copy(h, &hdr, sizeof hdr) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromStream(IStream_ *s, MetafileHeader_ *h)
 {
@@ -2182,7 +2182,8 @@ static WINAPI GpStatus tt_GdipGetHemfFromMetafile(GpImage *img, HANDLE *out)
 {
     GpMeta *m = meta_of(img);
     if (!m || !out || !m->emf) return InvalidParameter;
-    *out = m->emf;
+    HANDLE emf = m->emf;
+    if (!tt_probe_poke_copy(out, &emf, sizeof emf)) return InvalidParameter;
     m->emf = nullptr;
     return Ok;
 }

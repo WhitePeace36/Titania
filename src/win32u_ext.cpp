@@ -1066,21 +1066,24 @@ static WINAPI BOOL tt_NtGdiGetDCDword(HDC hdc, UINT method, DWORD *result)
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     DWORD ot = fn ? fn(hdc) : 0;
     if (!w32_is_dc_type(ot)) return FALSE;
+    DWORD val = 0;
     switch (method) {
-    case 0: { W32_FN(INT, "gdi32", GetArcDirection, HDC); *result = fn ? (DWORD)fn(hdc) : 1; return TRUE; }
-    case 1: { W32_FN(DWORD, "gdi32", GetBkColor, HDC); *result = fn ? fn(hdc) : 0xFFFFFFu; return TRUE; }
-    case 2: { W32_FN(INT, "gdi32", GetBkMode, HDC); *result = fn ? (DWORD)fn(hdc) : 2; return TRUE; }
-    case 3: { W32_FN(DWORD, "gdi32", GetDCBrushColor, HDC); *result = fn ? fn(hdc) : 0xFFFFFFu; return TRUE; }
-    case 4: { W32_FN(DWORD, "gdi32", GetDCPenColor, HDC); *result = fn ? fn(hdc) : 0u; return TRUE; }
-    case 5: { W32_FN(INT, "gdi32", GetGraphicsMode, HDC); *result = fn ? (DWORD)fn(hdc) : 1; return TRUE; }
-    case 6: { W32_FN(DWORD, "gdi32", GetLayout, HDC); *result = fn ? fn(hdc) : 0u; return TRUE; }
-    case 7: { W32_FN(INT, "gdi32", GetPolyFillMode, HDC); *result = fn ? (DWORD)fn(hdc) : 1; return TRUE; }
-    case 8: { W32_FN(INT, "gdi32", GetROP2, HDC); *result = fn ? (DWORD)fn(hdc) : 13; return TRUE; }
-    case 9: { W32_FN(DWORD, "gdi32", GetTextColor, HDC); *result = fn ? fn(hdc) : 0u; return TRUE; }
-    case 10: *result = (ot == W32_OBJ_MEMDC) ? 1u : 0u; return TRUE;
-    case 11: *result = 0u; return TRUE; /* NtGdiHasOpenGL */
+    case 0: { W32_FN(INT, "gdi32", GetArcDirection, HDC); val = fn ? (DWORD)fn(hdc) : 1; break; }
+    case 1: { W32_FN(DWORD, "gdi32", GetBkColor, HDC); val = fn ? fn(hdc) : 0xFFFFFFu; break; }
+    case 2: { W32_FN(INT, "gdi32", GetBkMode, HDC); val = fn ? (DWORD)fn(hdc) : 2; break; }
+    case 3: { W32_FN(DWORD, "gdi32", GetDCBrushColor, HDC); val = fn ? fn(hdc) : 0xFFFFFFu; break; }
+    case 4: { W32_FN(DWORD, "gdi32", GetDCPenColor, HDC); val = fn ? fn(hdc) : 0u; break; }
+    case 5: { W32_FN(INT, "gdi32", GetGraphicsMode, HDC); val = fn ? (DWORD)fn(hdc) : 1; break; }
+    case 6: { W32_FN(DWORD, "gdi32", GetLayout, HDC); val = fn ? fn(hdc) : 0u; break; }
+    case 7: { W32_FN(INT, "gdi32", GetPolyFillMode, HDC); val = fn ? (DWORD)fn(hdc) : 1; break; }
+    case 8: { W32_FN(INT, "gdi32", GetROP2, HDC); val = fn ? (DWORD)fn(hdc) : 13; break; }
+    case 9: { W32_FN(DWORD, "gdi32", GetTextColor, HDC); val = fn ? fn(hdc) : 0u; break; }
+    case 10: val = (ot == W32_OBJ_MEMDC) ? 1u : 0u; break;
+    case 11: val = 0u; break; /* NtGdiHasOpenGL */
     default: return FALSE;
     }
+    if (!tt_poke_copy(result, &val, sizeof val)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_NtGdiGetAndSetDCDword(HDC hdc, UINT method, DWORD value, DWORD *result)
@@ -1102,7 +1105,7 @@ static WINAPI BOOL tt_NtGdiGetAndSetDCDword(HDC hdc, UINT method, DWORD value, D
     case 107: { W32_FN(UINT, "gdi32", SetTextAlign, HDC, UINT); if (!fn) return FALSE; prev = fn(hdc, value); break; }
     default:  return FALSE;
     }
-    if (result) *result = prev;
+    if (result && !tt_poke_copy(result, &prev, sizeof prev)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -1350,24 +1353,30 @@ static WINAPI BOOL tt_NtGdiIcmBrushInfo(HDC hdc, HANDLE handle, void *info, void
     pthread_mutex_unlock(&w32_state_lock);
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!found || !entry.info_bytes.size()) return FALSE;
-    if (!w32_probe_w(info, entry.info_bytes.size())) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(info, entry.info_bytes.data(), entry.info_bytes.size());
-    if (usage) *usage = entry.usage;
-    if (unk) *unk = FALSE;
-    ULONG req_bits = (ULONG)entry.bits_bytes.size();
-    if (!bits) {
-        *bits_size = req_bits;
-        return TRUE;
-    }
-    if (*bits_size < req_bits) {
-        *bits_size = req_bits;
+    if (!w32_probe_w(info, entry.info_bytes.size()) ||
+        !tt_poke_copy(info, entry.info_bytes.data(), entry.info_bytes.size())) {
+        tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (req_bits) {
-        if (!w32_probe_w(bits, req_bits)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        memcpy(bits, entry.bits_bytes.data(), req_bits);
+    if (usage && !tt_poke_copy(usage, &entry.usage, sizeof entry.usage)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    BOOL f_unk = FALSE;
+    if (unk && !tt_poke_copy(unk, &f_unk, sizeof f_unk)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    ULONG req_bits = (ULONG)entry.bits_bytes.size();
+    if (!bits) {
+        if (!tt_poke_copy(bits_size, &req_bits, sizeof req_bits)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
     }
-    *bits_size = req_bits;
+    ULONG cur_bits = 0;
+    if (!tt_peek_copy(&cur_bits, bits_size, sizeof cur_bits)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (cur_bits < req_bits) {
+        if (!tt_poke_copy(bits_size, &req_bits, sizeof req_bits)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return FALSE;
+    }
+    if (req_bits && (!w32_probe_w(bits, req_bits) || !tt_poke_copy(bits, entry.bits_bytes.data(), req_bits))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (!tt_poke_copy(bits_size, &req_bits, sizeof req_bits)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -3199,18 +3208,23 @@ static WINAPI TT_NOSP BOOL tt_NtUserGetIconSize(HANDLE handle, UINT step, LONG *
     W32_FN2(INT, "gdi32", GetObjectW, HGDIOBJ, INT, void *);
     W32_FN2(BOOL, "gdi32", DeleteObject, HGDIOBJ);
     BOOL ok = FALSE;
+    LONG out_w = 0, out_h = 0;
     if (ii.hbmColor && p_GetObjectW && p_GetObjectW(ii.hbmColor, (INT)sizeof(bm), &bm) >= (INT)sizeof(bm)) {
-        *width = bm.bmWidth;
-        *height = bm.bmHeight * 2;
+        out_w = bm.bmWidth;
+        out_h = bm.bmHeight * 2;
         ok = TRUE;
     } else if (ii.hbmMask && p_GetObjectW && p_GetObjectW(ii.hbmMask, (INT)sizeof(bm), &bm) >= (INT)sizeof(bm)) {
-        *width = bm.bmWidth;
-        *height = bm.bmHeight;
+        out_w = bm.bmWidth;
+        out_h = bm.bmHeight;
         ok = TRUE;
     }
     if (p_DeleteObject) {
         if (ii.hbmColor) p_DeleteObject(ii.hbmColor);
         if (ii.hbmMask) p_DeleteObject(ii.hbmMask);
+    }
+    if (ok && (!tt_poke_copy(width, &out_w, sizeof out_w) || !tt_poke_copy(height, &out_h, sizeof out_h))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
     }
     return ok;
 }
@@ -3251,41 +3265,52 @@ static WINAPI BOOL tt_NtUserGetPointerInfoList(UINT32 id, DWORD type, UINT_PTR u
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (size != need_size || !pointer_info || !*entry_count || !*pointer_count) {
+    UINT32 ec = 0, pc = 0;
+    if (!tt_peek_copy(&ec, entry_count, sizeof ec) || !tt_peek_copy(&pc, pointer_count, sizeof pc)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (size != need_size || !pointer_info || !ec || !pc) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     size_t tot = 0, prod = 0;
-    if (!w32_mul_ok(*entry_count, *pointer_count, &prod) || !w32_mul_ok(prod, size, &tot) ||
+    if (!w32_mul_ok(ec, pc, &prod) || !w32_mul_ok(prod, size, &tot) ||
         tot < need_size || !w32_probe_w(pointer_info, tot)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    BYTE out_buf[144] = {};
+    bool got = false;
     if (type == 1 /* PT_POINTER */) {
         W32_FN(BOOL, "user32", GetPointerInfo, UINT32, void *);
-        if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
+        got = fn && fn(id, out_buf);
     } else if (type == 2 /* PT_TOUCH */ || type == 5 /* PT_TOUCHPAD */) {
         W32_FN(BOOL, "user32", GetPointerTouchInfo, UINT32, void *);
-        if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
-        W32_FN2(BOOL, "user32", GetPointerInfo, UINT32, void *);
-        BYTE tmp[96] = {};
-        size_t pi_sz = sizeof(void *) == 8 ? 96u : 88u;
-        if (p_GetPointerInfo && p_GetPointerInfo(id, tmp)) {
-            memset(pointer_info, 0, need_size);
-            memcpy(pointer_info, tmp, pi_sz);
-            *entry_count = 1; *pointer_count = 1; return TRUE;
+        if (fn && fn(id, out_buf)) {
+            got = true;
+        } else {
+            W32_FN2(BOOL, "user32", GetPointerInfo, UINT32, void *);
+            got = p_GetPointerInfo && p_GetPointerInfo(id, out_buf);
         }
     } else if (type == 3 /* PT_PEN */) {
         W32_FN(BOOL, "user32", GetPointerPenInfo, UINT32, void *);
-        if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
-        W32_FN2(BOOL, "user32", GetPointerInfo, UINT32, void *);
-        BYTE tmp[96] = {};
-        size_t pi_sz = sizeof(void *) == 8 ? 96u : 88u;
-        if (p_GetPointerInfo && p_GetPointerInfo(id, tmp)) {
-            memset(pointer_info, 0, need_size);
-            memcpy(pointer_info, tmp, pi_sz);
-            *entry_count = 1; *pointer_count = 1; return TRUE;
+        if (fn && fn(id, out_buf)) {
+            got = true;
+        } else {
+            W32_FN2(BOOL, "user32", GetPointerInfo, UINT32, void *);
+            got = p_GetPointerInfo && p_GetPointerInfo(id, out_buf);
         }
+    }
+    if (got) {
+        UINT32 one = 1;
+        if (!tt_poke_copy(pointer_info, out_buf, need_size) ||
+            !tt_poke_copy(entry_count, &one, sizeof one) ||
+            !tt_poke_copy(pointer_count, &one, sizeof one)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        return TRUE;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
@@ -5032,7 +5057,10 @@ static WINAPI BOOL tt_NtUserGetLatestInputMessageData(void *data W32_X64_ONLY(UL
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(data, 0, size);
+    if (!tt_poke_zero(data, size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5048,7 +5076,11 @@ static WINAPI BOOL tt_NtUserGetPointerIdForPromotion(HWND hwnd, uint32_t *pPoint
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *pPointerId = 0;
+    uint32_t zero = 0;
+    if (!tt_poke_copy(pPointerId, &zero, sizeof zero)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
     return FALSE;
 }

@@ -6973,11 +6973,24 @@ static BOOL hw_profile_friendly_name_impl(DWORD prof, void *buf, DWORD buf_size,
         auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
         auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
         static const WCHAR fn_name[] = { 'F','r','i','e','n','d','l','y','N','a','m','e',0 };
-        WCHAR val[260]{};
-        DWORD type = 0, sz = sizeof(val) - sizeof(WCHAR);
-        if (rqv && !rqv(hk, fn_name, NULL, &type, (BYTE *)val, &sz) && (type == 1 || type == 2) && sz >= 2) {
-            std::string s = w2s(val);
-            if (!s.empty()) friendly = s;
+        if (rqv) {
+            std::vector<WCHAR> val;
+            size_t cap = 260;
+            for (;;) {
+                if (!tt::try_vec_grow(val, cap)) break;
+                val.assign(cap, 0);
+                DWORD type = 0, sz = (DWORD)((cap - 1) * sizeof(WCHAR));
+                LONG rc = rqv(hk, fn_name, NULL, &type, (BYTE *)val.data(), &sz);
+                if (rc == 0 && (type == 1 || type == 2) && sz >= 2) {
+                    std::string s = w2s(val.data());
+                    if (!s.empty()) friendly = s;
+                    break;
+                }
+                if (rc != 234 /* ERROR_MORE_DATA */) break;
+                size_t need = (size_t)(sz / sizeof(WCHAR)) + 2u;
+                if (need <= cap) need = cap * 2u;
+                cap = need;
+            }
         }
         if (rclose) rclose(hk);
     }

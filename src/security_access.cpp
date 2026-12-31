@@ -667,8 +667,8 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token_h, DWORD *set, BOOLEAN
     if (!tt_probe_write_range(result, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(set, 8, &pst)) return (NTSTATUS_S)pst;
     DWORD count = 0, ctrl = 0;
-    tt_read_once(count, set);
-    tt_read_once(ctrl, set + 1);
+    if (!tt_peek_copy(&count, set, sizeof count) || !tt_peek_copy(&ctrl, set + 1, sizeof ctrl))
+        return (NTSTATUS_S)0xC0000005;
     if (count > ((size_t)-1 - 8) / 12) return (NTSTATUS_S)0xC0000005;
     if (count && !tt_probe_write_range(set, 8 + (size_t)count * 12, &pst)) return (NTSTATUS_S)pst;
     DWORD err;
@@ -679,16 +679,19 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token_h, DWORD *set, BOOLEAN
     bool need_all = (ctrl & 1) != 0 /* PRIVILEGE_SET_ALL_NECESSARY */, any = false, every = true;
     for (DWORD i = 0; i < count; i++) {
         size_t off = 2 + 3 * (size_t)i;
-        DWORD lo = 0, hi = 0, attrs = 0;
-        tt_read_once(lo, set + off);
-        tt_read_once(hi, set + off + 1);
-        tt_read_once(attrs, set + off + 2);
-        bool on = !hi && token_priv_enabled(k, lo);
-        if (on) { any = true; attrs |= 0x80000000u; memcpy(set + off + 2, &attrs, 4); }
-        else every = false;
+        DWORD ent[3] = {};
+        if (!tt_peek_copy(ent, set + off, sizeof ent)) return (NTSTATUS_S)0xC0000005;
+        bool on = !ent[1] && token_priv_enabled(k, ent[0]);
+        if (on) {
+            any = true;
+            ent[2] |= 0x80000000u;
+            if (!tt_poke_copy(set + off + 2, &ent[2], 4)) return (NTSTATUS_S)0xC0000005;
+        } else {
+            every = false;
+        }
     }
-    *result = (BOOLEAN)(need_all ? every : any);
-    return 0;
+    BOOLEAN res = (BOOLEAN)(need_all ? every : any);
+    return tt_poke_copy(result, &res, sizeof res) ? 0 : (NTSTATUS_S)0xC0000005;
 }
 bool tt_sec::sid_readable_valid(const void *s)
 {
@@ -2424,7 +2427,7 @@ static WINAPI NTSTATUS_S tt_NtAdjustGroupsToken(HANDLE token_h, BOOLEAN reset_to
     if (!reset_to_default && new_state) {
         if (!tt_probe_read_range(new_state, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
         DWORD cnt = 0;
-        tt_read_once(cnt, new_state);
+        if (!tt_peek_copy(&cnt, new_state, sizeof cnt)) return (NTSTATUS_S)0xC0000005;
         struct SID_ATTR_ { void *Sid; DWORD Attributes; };
         struct TOK_GRPS_ { DWORD c; SID_ATTR_ g[1]; };
         constexpr size_t hdr_off = offsetof(TOK_GRPS_, g);
@@ -2448,13 +2451,13 @@ static WINAPI NTSTATUS_S tt_NtAdjustGroupsToken(HANDLE token_h, BOOLEAN reset_to
 
     if (prev_state) {
         ULONG need = sizeof(DWORD);
-        memcpy(ret_len, &need, sizeof need);
+        if (!tt_poke_copy(ret_len, &need, sizeof need)) return (NTSTATUS_S)0xC0000005;
         if (buf_len < need) return (NTSTATUS_S)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
         DWORD zero = 0;
-        memcpy(prev_state, &zero, sizeof zero);
+        if (!tt_poke_copy(prev_state, &zero, sizeof zero)) return (NTSTATUS_S)0xC0000005;
     } else if (ret_len) {
         ULONG zero = 0;
-        memcpy(ret_len, &zero, sizeof zero);
+        if (!tt_poke_copy(ret_len, &zero, sizeof zero)) return (NTSTATUS_S)0xC0000005;
     }
     return 0;
 }
@@ -2749,7 +2752,7 @@ static WINAPI NTSTATUS_S tt_NtQuerySecurityAttributesToken(HANDLE token_h, const
         if (!tt_probe_read_range(names, bytes, &pst)) return (NTSTATUS_S)pst;
         for (ULONG i = 0; i < count; i++) {
             UNICODE_STRING u;
-            memcpy(&u, names + i, sizeof u);
+            if (!tt_peek_copy(&u, names + i, sizeof u)) return (NTSTATUS_S)0xC0000005;
             if (u.Length && !tt_probe_read_range(u.Buffer, u.Length, &pst)) return (NTSTATUS_S)pst;
         }
     }
@@ -2758,11 +2761,10 @@ static WINAPI NTSTATUS_S tt_NtQuerySecurityAttributesToken(HANDLE token_h, const
     if (!k) return token_err_to_nt(token_h, err);
     token_unref(k);
     ULONG need = sizeof(TOKEN_SECURITY_ATTRIBUTES_INFORMATION_);
-    memcpy(ret_len, &need, sizeof need);
+    if (!tt_poke_copy(ret_len, &need, sizeof need)) return (NTSTATUS_S)0xC0000005;
     if (len < need) return (NTSTATUS_S)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
     TOKEN_SECURITY_ATTRIBUTES_INFORMATION_ info = { 1 /* TOKEN_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 */, 0, 0, nullptr };
-    memcpy(buf, &info, sizeof info);
-    return 0;
+    return tt_poke_copy(buf, &info, sizeof info) ? 0 : (NTSTATUS_S)0xC0000005;
 }
 
 TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege), TT_X(RtlAcquirePrivilege), TT_X(RtlReleasePrivilege),

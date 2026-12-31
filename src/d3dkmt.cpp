@@ -2819,8 +2819,14 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromGdiDisplayName(void *p)
  * else its fullscreen monitor, else the primary; child windows use their toplevel */
 static int window_monitor(HWND h)
 {
-    tt_window *w = tt_window_get(h);
-    for (int depth = 0; w && !w->wl && w->parent && depth < 64; depth++) w = tt_window_get(w->parent);
+    tt_window *w = tt_window_get(h), *slow = w;
+    bool step_slow = false;
+    while (w && !w->wl && w->parent) {
+        w = tt_window_get(w->parent);
+        if (step_slow && slow && slow->parent) slow = tt_window_get(slow->parent);
+        step_slow = !step_slow;
+        if (w && w == slow) break;
+    }
     if (!w) return 0;
     int i = w->wl ? tt_wl_window_monitor(w->wl) : -1;
     if (i < 0 && w->fullscreen) i = w->fs_monitor;

@@ -591,14 +591,25 @@ static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserA(HANDLE token, const ch
  * with a length of 0. */
 static HRESULT accept_languages(wstr &out, bool &from_reg)
 {
-    WCHAR v[256]; DWORD n = sizeof v - 2;
-    from_reg = true;
-    if (!SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(
-            (HANDLE)(ULONG_PTR)0x80000001, (const WCHAR *)u"Software\\Microsoft\\Internet Explorer\\International", (const WCHAR *)u"AcceptLanguage",
-            2 /* RRF_RT_REG_SZ */, nullptr, v, &n)) { out = v; return S_OK; }
+    auto rgv = SHL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    std::vector<WCHAR> v;
+    size_t cap = 256;
+    for (;;) {
+        if (!tt::try_vec_grow(v, cap)) return E_OUTOFMEMORY;
+        v.assign(cap, 0);
+        DWORD n = (DWORD)((cap - 1) * sizeof(WCHAR));
+        LONG rc = rgv((HANDLE)(ULONG_PTR)0x80000001, (const WCHAR *)u"Software\\Microsoft\\Internet Explorer\\International",
+                      (const WCHAR *)u"AcceptLanguage", 2 /* RRF_RT_REG_SZ */, nullptr, v.data(), &n);
+        if (rc == 0) { from_reg = true; out = v.data(); return S_OK; }
+        if (rc != 234 /* ERROR_MORE_DATA */) break;
+        size_t need = (size_t)(n / sizeof(WCHAR)) + 2u;
+        if (need <= cap) need = cap * 2u;
+        cap = need;
+    }
     from_reg = false;
-    if (K32(GetLocaleInfoW, int, DWORD, DWORD, WCHAR *, int)(0x400, 0x5C /* LOCALE_SNAME */, v, 85) <= 1) return E_FAIL;
-    out = v;
+    WCHAR loc[85] = {};
+    if (K32(GetLocaleInfoW, int, DWORD, DWORD, WCHAR *, int)(0x400, 0x5C /* LOCALE_SNAME */, loc, 85) <= 1) return E_FAIL;
+    out = loc;
     return S_OK;
 }
 template <class C> static HRESULT put_accept_languages(const std::basic_string<C> &l, bool from_reg, C *buf, DWORD cap, DWORD *len)

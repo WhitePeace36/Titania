@@ -4407,8 +4407,18 @@ public:
                 return WBEM_E_OUT_OF_MEMORY;
             }
         }
-        if (in) *in = in_co;
-        if (out) *out = out_co;
+        IWbemClassObject *in_iface = in_co, *out_iface = out_co;
+        if (in && !tt_probe_poke_copy(in, &in_iface, sizeof in_iface)) {
+            if (in_co) in_co->Release();
+            if (out_co) out_co->Release();
+            return WBEM_E_INVALID_PARAMETER;
+        }
+        if (out && !tt_probe_poke_copy(out, &out_iface, sizeof out_iface)) {
+            if (in) { IWbemClassObject *nil = nullptr; (void)tt_probe_poke_copy(in, &nil, sizeof nil); }
+            if (in_co) in_co->Release();
+            if (out_co) out_co->Release();
+            return WBEM_E_INVALID_PARAMETER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetMethod(LPCWSTR name, LONG flags, IWbemClassObject **in, IWbemClassObject **out) override
@@ -6100,8 +6110,10 @@ public:
         if (!valid_namespace(full)) {
             if (semisync) {
                 CallResult *cr = new (std::nothrow) CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr);
-                *res = cr;
-                return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                if (!cr) return WBEM_E_OUT_OF_MEMORY;
+                IWbemCallResult *cr_iface = cr;
+                if (!tt_probe_poke_copy(res, &cr_iface, sizeof cr_iface)) { cr->Release(); return WBEM_E_INVALID_PARAMETER; }
+                return S_OK;
             }
             return WBEM_E_INVALID_NAMESPACE;
         }
@@ -6110,10 +6122,12 @@ public:
         if (semisync) {
             CallResult *cr = new (std::nothrow) CallResult(S_OK, nullptr, s);
             s->Release();
-            *res = cr;
             if (!cr) return WBEM_E_OUT_OF_MEMORY;
+            IWbemCallResult *cr_iface = cr;
+            if (!tt_probe_poke_copy(res, &cr_iface, sizeof cr_iface)) { cr->Release(); return WBEM_E_INVALID_PARAMETER; }
         } else {
-            *out = s;
+            IWbemServices *s_iface = s;
+            if (!tt_probe_poke_copy(out, &s_iface, sizeof s_iface)) { s->Release(); return WBEM_E_INVALID_PARAMETER; }
         }
         return S_OK;
     }

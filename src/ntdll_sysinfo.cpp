@@ -960,18 +960,18 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
      * every other class fails STATUS_INVALID_INFO_CLASS before checking InputBuffer. */
     switch (cls) {
     case 164:
-        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+        if (ret) { ULONG zero = 0; if (!tt_poke_copy(ret, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION; }
         return ST_INVALID_INFO_CLASS;
     case 8: case 61: case 141: case 210:
         if (!query || qlen == 0) {
-            if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+            if (ret) { ULONG zero = 0; if (!tt_poke_copy(ret, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION; }
             return ST_INVALID_PARAMETER;
         }
         break;
     case 42:
         if (!query || qlen == 0) {
             if (len == 0) {
-                if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+                if (ret) { ULONG zero = 0; if (!tt_poke_copy(ret, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION; }
                 return ST_INVALID_PARAMETER;
             }
             return (NTSTATUS)0xC0000017u;   /* STATUS_NO_MEMORY */
@@ -979,7 +979,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         break;
     case 211:
         if (!query || qlen == 0) {
-            if (ret) { ULONG r = 4; memcpy(ret, &r, sizeof r); }
+            if (ret) { ULONG r = 4; if (!tt_poke_copy(ret, &r, sizeof r)) return STATUS_ACCESS_VIOLATION; }
             return ST_INVALID_PARAMETER;
         }
         break;
@@ -996,21 +996,24 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     case 83: {   /* SystemProcessorIdleCycleTimeInformation: query = USHORT group (only group 0) */
         if (qlen != sizeof(USHORT)) return ST_INVALID_PARAMETER;
         USHORT grp = 0;
-        memcpy(&grp, query, sizeof grp);
+        if (!tt_peek_copy(&grp, query, sizeof grp)) return STATUS_ACCESS_VIOLATION;
         if (grp != 0) return ST_INVALID_PARAMETER;
         return proc_idle_cycle_time(buf, len, ret);
     }
     case 107: {   /* SystemLogicalProcessorAndGroupInformation: query = LOGICAL_PROCESSOR_RELATIONSHIP */
         if (qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
         int rel = 0;
-        memcpy(&rel, query, sizeof rel);
+        if (!tt_peek_copy(&rel, query, sizeof rel)) return STATUS_ACCESS_VIOLATION;
         API(glpiex, "kernel32", GetLogicalProcessorInformationEx, BOOL (WINAPI *GetLogicalProcessorInformationEx_t)(int, void *, DWORD *));
         KeepLastError keep;
         DWORD n = len;
-        if (glpiex(rel, len ? buf : NULL, &n)) { if (ret) memcpy(ret, &n, sizeof n); return ST_SUCCESS; }
+        if (glpiex(rel, len ? buf : NULL, &n)) {
+            if (ret && !tt_poke_copy(ret, &n, sizeof n)) return STATUS_ACCESS_VIOLATION;
+            return ST_SUCCESS;
+        }
         if (tt_get_last_error() == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
         if (tt_get_last_error() == 31 /* ERROR_GEN_FAILURE: an unknown relationship */) n = 0;
-        if (ret) memcpy(ret, &n, sizeof n);
+        if (ret && !tt_poke_copy(ret, &n, sizeof n)) return STATUS_ACCESS_VIOLATION;
         return n ? ST_INFO_LENGTH_MISMATCH : (NTSTATUS)0xC0000001 /* STATUS_UNSUCCESSFUL */;
     }
     case 149:
@@ -1019,14 +1022,14 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == sizeof(HANDLE)) */
         if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
-        memcpy(&proc, query, sizeof proc);
+        if (!tt_peek_copy(&proc, query, sizeof proc)) return STATUS_ACCESS_VIOLATION;
         return cpu_set_info(proc, buf, len, ret);
     }
     case 181:     /* SystemSupportedProcessorArchitectures: query = a process handle */
     case 230: {   /* ...Architectures2: the same list (they differ on ARM64 only, where 181 hides AMD64) */
         if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
-        memcpy(&proc, query, sizeof proc);
+        if (!tt_peek_copy(&proc, query, sizeof proc)) return STATUS_ACCESS_VIOLATION;
         return supported_architectures(proc, buf, len, ret);
     }
     default:

@@ -212,8 +212,9 @@ static WINAPI DWORD tt_MsiGetLastErrorRecord(void)
 
 static UINT open_database(const ustr &path, uintptr_t persist_raw, const ustr &persist_out, DWORD *ph)
 {
-    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
-    *ph = 0;
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    DWORD zero = 0;
+    if (!tt_probe_poke_copy(ph, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     int mode;
     if (persist_raw < 0x10000) {
         mode = (int)(persist_raw & ~(uintptr_t)(16 | 32));   /* MSIDBOPEN_PATCHFILE */
@@ -231,7 +232,11 @@ static UINT open_database(const ustr &path, uintptr_t persist_raw, const ustr &p
         if (mode == 3 || mode == 4) memcpy(db->clsid, CLSID_MSI_PATCH, 16);
         else if (memcmp(db->clsid, CLSID_MSI_PATCH, 16)) return E_OPEN_FAILED;
     }
-    *ph = handle_new(db.get());
+    DWORD h = handle_new(db.get());
+    if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiOpenDatabaseW(const WCHAR *path, const WCHAR *persist, DWORD *ph)
@@ -295,7 +300,8 @@ static Ptr<Database> db_of(DWORD h)
 static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
-    *ph = 0;
+    DWORD zero = 0;
+    if (!tt_probe_poke_copy(ph, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     if (DWORD rh = remote_of(hdb, O_DB)) return r_open_view(rh, q, ph);
     Ptr<Database> db = db_of(hdb);
     if (!db) return ERROR_INVALID_HANDLE;
@@ -308,7 +314,11 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
         r = sql_prepare(db.get(), q, v->q);
     }
     if (r) return r;
-    *ph = handle_new(v.get());
+    DWORD h = handle_new(v.get());
+    if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
@@ -572,8 +582,8 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
     DWORD rh = remote_of(hdb, O_DB);
     Ptr<Database> db = rh ? Ptr<Database>() : db_of(hdb);
     if (!rh && !db) return ERROR_INVALID_HANDLE;
-    if (!tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
-    *phrec = 0;
+    DWORD zero = 0;
+    if (!tt_probe_poke_copy(phrec, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     if (rh) return r_primary_keys(rh, table, phrec);
     Ptr<Record> r;
     {
@@ -587,7 +597,11 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
         UINT k = 1;
         for (auto &c : t->cols) if (c.type & T_KEY) r->f[k++] = Field::of(c.name);
     }
-    *phrec = handle_new(r.get());
+    DWORD h = handle_new(r.get());
+    if (!tt_probe_poke_copy(phrec, &h, sizeof h)) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysW(DWORD hdb, const WCHAR *table, DWORD *phrec)
@@ -1126,7 +1140,11 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
         s->path = db->unix_path;
     }
-    *ph = handle_new(s.get());
+    DWORD h = handle_new(s.get());
+    if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph)

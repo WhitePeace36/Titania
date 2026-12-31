@@ -743,8 +743,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
     case 12: { /* SystemPowerInformation: legacy idle/thermal fields, no idle detection or thermal throttling here */
         struct { ULONG MaxIdlenessAllowed, Idleness, TimeRemaining; UCHAR CoolingMode; } spi = {};
         if (outl < sizeof spi) return (LONG)0xC0000023u;
-        memcpy(out, &spi, sizeof spi);
-        return 0;
+        return tt_poke_copy(out, &spi, sizeof spi) ? 0 : (LONG)0xC0000005u;
     }
     case 14: case 15: { /* LastWakeTime, LastSleepTime */
         if (!out || outl < 8) return (LONG)0xC0000023u;
@@ -764,21 +763,18 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
                 val = (level == 14) ? last_wake_it : last_sleep_it;
             }
         }
-        memcpy(out, &val, sizeof val);
-        return 0;
+        return tt_poke_copy(out, &val, sizeof val) ? 0 : (LONG)0xC0000005u;
     }
     case 16: { /* SystemExecutionState */
         if (!out || outl < 4) return (LONG)0xC0000023u;
         ULONG state = 0x80000000u;
-        memcpy(out, &state, sizeof state);
-        return 0;
+        return tt_poke_copy(out, &state, sizeof state) ? 0 : (LONG)0xC0000005u;
     }
     case 4: { /* SystemPowerCapabilities */
         if (outl < sizeof(SYSTEM_POWER_CAPABILITIES_)) return (LONG)0xC0000023u;
         SYSTEM_POWER_CAPABILITIES_ cap;
         fill_capabilities(&cap);
-        memcpy(out, &cap, sizeof cap);
-        return 0;
+        return tt_poke_copy(out, &cap, sizeof cap) ? 0 : (LONG)0xC0000005u;
     }
     case 5: { /* SystemBatteryState */
         if (outl < 32) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
@@ -796,8 +792,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
             s.Rate = b.discharging ? 0u - (DWORD)(b.rate_uw / 1000) : (DWORD)(b.rate_uw / 1000);
             s.EstimatedTime = b.discharging && b.rate_uw ? (DWORD)(b.now_uwh * 3600 / b.rate_uw) : 0xFFFFFFFF;
         }
-        memcpy(out, &s, sizeof s);
-        return 0;
+        return tt_poke_copy(out, &s, sizeof s) ? 0 : (LONG)0xC0000005u;
     }
     }
     return (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
