@@ -206,7 +206,7 @@ template <class C> int WINAPI to_int(const C *s)
 }
 /* StrToInt(64)Ex: spaces, tabs and newlines, a sign, decimal digits or with STIF_SUPPORT_HEX "0x" and
  * hex digits (the sign does not apply to hex) */
-template <class C> BOOL WINAPI to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
+template <class C> BOOL WINAPI TT_NOSP to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
 {
     if (!s) return FALSE;   /* Win11 26100: a NULL string leaves the output alone (StrToIntEx still zeroes it) */
     if (out) *out = 0;      /* ...but a parse failure zeroes it */
@@ -227,7 +227,7 @@ template <class C> BOOL WINAPI to_int64_ex(const C *s, DWORD flags, LONGLONG *ou
     if (out) *out = neg ? -(LONGLONG)v : (LONGLONG)v;
     return TRUE;
 }
-template <class C> BOOL WINAPI to_int_ex(const C *s, DWORD flags, int *out)
+template <class C> BOOL WINAPI TT_NOSP to_int_ex(const C *s, DWORD flags, int *out)
 {
     if (out) *out = 0;
     LONGLONG v;
@@ -356,7 +356,7 @@ bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
     return false;
 }
 
-int WINAPI char_type(WCHAR c)
+int WINAPI TT_NOSP char_type(WCHAR c)
 {
     WORD t = 0;
     SHL_API("kernel32", GetStringTypeW, BOOL, DWORD, const WCHAR *, int, WORD *)(1 /* CT_CTYPE1 */, &c, 1, &t);
@@ -399,7 +399,7 @@ static WINAPI int tt_StrCmpNICW(const WCHAR *a, const WCHAR *b, int n) { return 
 static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int n) { return intl_equal(cs, a, b, n); }
 static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return intl_equal(cs, a, b, n); }
 /* ChrCmpI: 0 when the characters match, else their order (-1, 1), CompareString's as StrCmpI's */
-static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) {
+static WINAPI TT_NOSP BOOL tt_ChrCmpIA(WORD a, WORD b) {
     unsigned ca = ansi_char(a), cb = ansi_char(b);
     if (ca == cb) return 0;
     char sa[3] = { (char)ca, (char)(ca >> 8), 0 };
@@ -465,10 +465,10 @@ static WINAPI BOOL tt_StrTrimW(WCHAR *s, const WCHAR *set) { return trim(s, set)
 
 static WINAPI int tt_StrToIntA(const char *s) { return to_int(s); }
 static WINAPI int tt_StrToIntW(const WCHAR *s) { return to_int(s); }
-static WINAPI BOOL tt_StrToIntExA(const char *s, DWORD f, int *o) { return to_int_ex(s, f, o); }
-static WINAPI BOOL tt_StrToIntExW(const WCHAR *s, DWORD f, int *o) { return to_int_ex(s, f, o); }
-static WINAPI BOOL tt_StrToInt64ExA(const char *s, DWORD f, LONGLONG *o) { return to_int64_ex(s, f, o); }
-static WINAPI BOOL tt_StrToInt64ExW(const WCHAR *s, DWORD f, LONGLONG *o) { return to_int64_ex(s, f, o); }
+static WINAPI TT_NOSP BOOL tt_StrToIntExA(const char *s, DWORD f, int *o) { return to_int_ex(s, f, o); }
+static WINAPI TT_NOSP BOOL tt_StrToIntExW(const WCHAR *s, DWORD f, int *o) { return to_int_ex(s, f, o); }
+static WINAPI TT_NOSP BOOL tt_StrToInt64ExA(const char *s, DWORD f, LONGLONG *o) { return to_int64_ex(s, f, o); }
+static WINAPI TT_NOSP BOOL tt_StrToInt64ExW(const WCHAR *s, DWORD f, LONGLONG *o) { return to_int64_ex(s, f, o); }
 
 static WINAPI int tt_StrFromTimeIntervalW(WCHAR *buf, UINT cch, DWORD ms, int digits)
 {
@@ -653,13 +653,13 @@ static WINAPI TT_NOSP int tt_SHStringFromGUIDA(const GUID *g, char *s, int n) { 
 static WINAPI TT_NOSP int tt_SHStringFromGUIDW(const GUID *g, WCHAR *s, int n) { return string_from_guid(g, s, n); }
 
 /* IsChar*: the character's CT_CTYPE1 class */
-static WINAPI BOOL tt_IsCharBlankW(WCHAR c) { return (char_type(c) & C1_BLANK_) != 0; }
-static WINAPI BOOL tt_IsCharCntrlW(WCHAR c) { return (char_type(c) & C1_CNTRL_) != 0; }
-static WINAPI BOOL tt_IsCharDigitW(WCHAR c) { return (char_type(c) & C1_DIGIT_) != 0; }
-static WINAPI BOOL tt_IsCharPunctW(WCHAR c) { return (char_type(c) & C1_PUNCT_) != 0; }
-static WINAPI BOOL tt_IsCharSpaceW(WCHAR c) { return (char_type(c) & C1_SPACE_) != 0; }
-static WINAPI BOOL tt_IsCharXDigitW(WCHAR c) { return (char_type(c) & C1_XDIGIT_) != 0; }
-static WINAPI BOOL tt_IsCharSpaceA(char c) { return (unsigned char)c < 0x80 && tt_IsCharSpaceW((WCHAR)(unsigned char)c); }
+static WINAPI TT_NOSP BOOL tt_IsCharBlankW(WCHAR c) { return (char_type(c) & C1_BLANK_) != 0; }
+static WINAPI TT_NOSP BOOL tt_IsCharCntrlW(WCHAR c) { return (char_type(c) & C1_CNTRL_) != 0; }
+static WINAPI TT_NOSP BOOL tt_IsCharDigitW(WCHAR c) { return (char_type(c) & C1_DIGIT_) != 0; }
+static WINAPI TT_NOSP BOOL tt_IsCharPunctW(WCHAR c) { return (char_type(c) & C1_PUNCT_) != 0; }
+static WINAPI TT_NOSP BOOL tt_IsCharSpaceW(WCHAR c) { return (char_type(c) & C1_SPACE_) != 0; }
+static WINAPI TT_NOSP BOOL tt_IsCharXDigitW(WCHAR c) { return (char_type(c) & C1_XDIGIT_) != 0; }
+static WINAPI TT_NOSP BOOL tt_IsCharSpaceA(char c) { return (unsigned char)c < 0x80 && tt_IsCharSpaceW((WCHAR)(unsigned char)c); }
 
 /* SHFormatDateTime: the local date and/or time of a UTC FILETIME, GetDateFormat/GetTimeFormat style.
  * FDTF_SHORTTIME 1, SHORTDATE 2, LONGDATE 4, LONGTIME 8 (the long forms win); the reading-order

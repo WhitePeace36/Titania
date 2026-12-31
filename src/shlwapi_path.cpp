@@ -82,10 +82,14 @@ template <class C> static void WINAPI remove_args(C *p)
     if (*a) a[-1] = 0;                               /* the space before the arguments */
     else if (a > p && a[-1] == ' ') a[-1] = 0;       /* a trailing space and nothing after it */
 }
-template <class C> static BOOL WINAPI is_root(const C *p)
+template <class C> static BOOL WINAPI TT_NOSP is_root(const C *p)
 {
-    std::string tmp;
-    return tt_win_path_is_root<C, (sizeof(C) > 1)>(no_trails(p, tmp)) ? TRUE : FALSE;
+    if constexpr (sizeof(C) == 1) {
+        std::string tmp;
+        return tt_win_path_is_root<C, false>(no_trails(p, tmp)) ? TRUE : FALSE;
+    } else {
+        return tt_win_path_is_root<C, true>(p) ? TRUE : FALSE;
+    }
 }
 template <class C> static BOOL WINAPI is_relative(const C *p)
 {
@@ -186,7 +190,7 @@ template <class C> static C *WINAPI add_backslash(C *p)
     }
     return p + n;
 }
-template <class C> static C *WINAPI remove_backslash(C *p)
+template <class C> static C *WINAPI TT_NOSP remove_backslash(C *p)
 {
     if (!p) return nullptr;
     size_t n = slen(p);
@@ -856,7 +860,7 @@ static WINAPI WCHAR *tt_PathGetArgsW(const WCHAR *p) { return get_args(p); }
 static WINAPI void tt_PathRemoveArgsA(char *p) { remove_args(p); }
 static WINAPI void tt_PathRemoveArgsW(WCHAR *p) { remove_args(p); }
 static WINAPI BOOL tt_PathIsRootA(const char *p) { return is_root(p); }
-static WINAPI BOOL tt_PathIsRootW(const WCHAR *p) { return is_root(p); }
+static WINAPI TT_NOSP BOOL tt_PathIsRootW(const WCHAR *p) { return is_root(p); }
 static WINAPI BOOL tt_PathIsRelativeA(const char *p) { return is_relative(p); }
 static WINAPI BOOL tt_PathIsRelativeW(const WCHAR *p) { return is_relative(p); }
 static WINAPI BOOL tt_PathIsUNCA(const char *p) { return is_unc(p); }
@@ -874,7 +878,7 @@ static WINAPI WCHAR *tt_PathSkipRootW(const WCHAR *p) { return skip_root(p); }
 static WINAPI char *tt_PathAddBackslashA(char *p) { return add_backslash(p); }
 static WINAPI WCHAR *tt_PathAddBackslashW(WCHAR *p) { return add_backslash(p); }
 static WINAPI char *tt_PathRemoveBackslashA(char *p) { return remove_backslash(p); }
-static WINAPI WCHAR *tt_PathRemoveBackslashW(WCHAR *p) { return remove_backslash(p); }
+static WINAPI TT_NOSP WCHAR *tt_PathRemoveBackslashW(WCHAR *p) { return remove_backslash(p); }
 static WINAPI BOOL tt_PathAddExtensionA(char *p, const char *e) { return add_extension(p, e); }
 static WINAPI BOOL tt_PathAddExtensionW(WCHAR *p, const WCHAR *e) { return add_extension(p, e); }
 static WINAPI BOOL tt_PathRenameExtensionA(char *p, const char *e) { return rename_extension(p, e); }

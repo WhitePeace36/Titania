@@ -552,7 +552,7 @@ struct host_xstate_info {
 };
 static host_xstate_info g_xs_host;
 
-static inline ULONG xstate_feature_offset(const XSTATE_CONFIGURATION_ *cfg, ULONG64 comp_mask, ULONG feature_id)
+static WINAPI ULONG xstate_feature_offset(const XSTATE_CONFIGURATION_ *cfg, ULONG64 comp_mask, ULONG feature_id)
 {
     if (feature_id < 2 || feature_id >= 64) return 0xFFFFFFFFu;
     if (comp_mask & (1ull << 63)) {
@@ -601,7 +601,7 @@ static WINAPI __attribute__((noinline)) const XSTATE_CONFIGURATION_ *default_xst
     return &cfg;
 }
 
-static ULONG xstate_total_size(const XSTATE_CONFIGURATION_ *cfg, ULONG64 mask)
+static WINAPI ULONG xstate_total_size(const XSTATE_CONFIGURATION_ *cfg, ULONG64 mask)
 {
     ULONG sz = (ULONG)sizeof(XSAVE_AREA_HEADER_);
     mask &= cfg->EnabledFeatures & ~3ull;
@@ -2484,7 +2484,7 @@ static const ctx_layout *ctx_layout_of(ULONG flags)
     return nullptr;
 }
 
-static NTSTATUS rtl_get_extended_context_length2_impl(ULONG flags, ULONG *need_out, ULONG64 compaction_mask)
+static WINAPI TT_NOSP NTSTATUS rtl_get_extended_context_length2_impl(ULONG flags, ULONG *need_out, ULONG64 compaction_mask)
 {
     const ctx_layout *l = ctx_layout_of(flags);
     if (!need_out || !l) return ST_INVALID_PARAMETER;
@@ -2512,7 +2512,7 @@ static WINAPI NTSTATUS tt_RtlGetExtendedContextLength(ULONG flags, ULONG *len)
     return tt_RtlGetExtendedContextLength2(flags, len, ~0ull);
 }
 
-static NTSTATUS rtl_initialize_extended_context2_impl(void *buf, ULONG flags, CONTEXT_EX_ **ex_out, ULONG64 compaction_mask)
+static WINAPI TT_NOSP NTSTATUS rtl_initialize_extended_context2_impl(void *buf, ULONG flags, CONTEXT_EX_ **ex_out, ULONG64 compaction_mask)
 {
     NTSTATUS st = ST_SUCCESS;
     const ctx_layout *l = ctx_layout_of(flags);
@@ -2574,7 +2574,7 @@ static WINAPI TT_NOSP void *tt_RtlLocateLegacyContext(CONTEXT_EX_ *ex, ULONG *le
     return (BYTE *)ex + e.Legacy.Offset;
 }
 
-static void *rtl_locate_extended_feature_impl(CONTEXT_EX_ *ex, ULONG feature_id,
+static WINAPI TT_NOSP void *rtl_locate_extended_feature_impl(CONTEXT_EX_ *ex, ULONG feature_id,
     const XSTATE_CONFIGURATION_ *cfg, ULONG *len)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -2604,12 +2604,12 @@ static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_
     return rtl_locate_extended_feature_impl(ex, feature_id, &c, len);
 }
 
-static WINAPI void *tt_RtlLocateExtendedFeature(CONTEXT_EX_ *ex, ULONG feature_id, ULONG *len)
+static WINAPI TT_NOSP void *tt_RtlLocateExtendedFeature(CONTEXT_EX_ *ex, ULONG feature_id, ULONG *len)
 {
     return rtl_locate_extended_feature_impl(ex, feature_id, default_xstate_config(), len);
 }
 
-static WINAPI void tt_RtlSetExtendedFeaturesMask(CONTEXT_EX_ *ex, ULONG64 mask)
+static WINAPI TT_NOSP void tt_RtlSetExtendedFeaturesMask(CONTEXT_EX_ *ex, ULONG64 mask)
 {
     NTSTATUS st = ST_SUCCESS;
     CONTEXT_EX_ e = {};
@@ -2711,7 +2711,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlCopyContext(CONTEXT *dst, DWORD flags, CONT
 NTSTATUS tt_xstate_copy_context(CONTEXT *dst, DWORD flags, CONTEXT *src) { return tt_RtlCopyContext(dst, flags, src); }
 
 /* ---- kernel32's XState layer over these, as kernelbase's (Wine's ntdll exception tests describe Windows') */
-static BOOL xs_fail(NTSTATUS st)
+static WINAPI BOOL xs_fail(NTSTATUS st)
 {
     tt_set_last_error(st == ST_NOT_SUPPORTED ? ERROR_NOT_SUPPORTED : st == ST_BUFFER_OVERFLOW ? ERROR_MORE_DATA : st == ST_ACCESS_VIOLATION ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
     return FALSE;
@@ -2735,7 +2735,7 @@ static WINAPI __attribute__((no_stack_protector)) ULONG64 tt_RtlGetEnabledExtend
     return mask & f;
 }
 /* the buffer: an aligned CONTEXT, its CONTEXT_EX and (CONTEXT_XSTATE) the 64-aligned XSTATE; *len its size */
-static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask)
+static WINAPI TT_NOSP BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask)
 {
     ULONG need = 0;
     uint32_t cap = 0;
@@ -2759,7 +2759,7 @@ static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, 
     if (!tt_poke(len, (DWORD)need)) return xs_fail(ST_ACCESS_VIOLATION);
     return TRUE;
 }
-static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len) { return tt_InitializeContext2(buf, flags, ctx, len, ~0ull); }
+static WINAPI TT_NOSP BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len) { return tt_InitializeContext2(buf, flags, ctx, len, ~0ull); }
 /* feature 0: the x87 part of the FXSAVE image, 1: its XMM registers, 2 and up: the XSTATE (CONTEXT_XSTATE only) */
 static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
 {

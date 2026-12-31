@@ -304,7 +304,10 @@ bool sid_eq(const void *a, const void *b);
 DWORD sid_len(const void *s);
 char *sid_string(const void *s);
 bool sid_valid(const void *s);
-bool sid_readable_valid(const void *s);
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+WINAPI bool sid_readable_valid(const void *s);
 bool acl_readable_ok(const ACL_ *a, ACL_ *hdr = nullptr);   /* hdr: the header it was checked with */
 /* A second thread of the program can change a SID, ACL or descriptor between a check and its use, so each length is
  * read once: check, use and store these copies, never the original. False: not readable (*st says why) or not valid

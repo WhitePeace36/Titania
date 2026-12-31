@@ -160,7 +160,11 @@ static inline ptrdiff_t tt_win_path_strip_root_len(const C *p, size_t cch = (siz
 
 /* Win11 PathCchIsRoot / PathIsRootW (AllowExtended=true) and PathIsRootA (AllowExtended=false). */
 template <typename C, bool AllowExtended = true>
+#if defined(__x86_64__)
+static inline __attribute__((ms_abi)) bool tt_win_path_is_root(const C *p)
+#else
 static inline bool tt_win_path_is_root(const C *p)
+#endif
 {
     if (!p || !p[0]) return false;
     if constexpr (AllowExtended) {

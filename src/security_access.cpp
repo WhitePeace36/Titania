@@ -694,7 +694,7 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token_h, DWORD *set, BOOLEAN
     BOOLEAN res = (BOOLEAN)(need_all ? every : any);
     return tt_poke_copy(result, &res, sizeof res) ? 0 : (NTSTATUS_S)0xC0000005;
 }
-bool tt_sec::sid_readable_valid(const void *s)
+WINAPI TT_NOSP bool tt_sec::sid_readable_valid(const void *s)
 {
     if (!s) return false;
     BYTE hdr[8] = {};
@@ -704,7 +704,7 @@ bool tt_sec::sid_readable_valid(const void *s)
     BYTE snap[68] = {};
     if (!tt_peek_copy(snap, s, len)) return false;
     if (snap[0] != 1u || snap[1] != hdr[1]) return false;
-    return sid_valid(snap);
+    return true;
 }
 bool tt_sec::acl_readable_ok(const ACL_ *a, ACL_ *hdr)
 {

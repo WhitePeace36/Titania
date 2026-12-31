@@ -1211,7 +1211,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlTryConvertSRWLockSharedToExclusiveOrRelease(
     }
 }
 
-static WINAPI void tt_RtlUpdateClonedSRWLock(void *srw, ULONG shared)
+static WINAPI TT_NOSP void tt_RtlUpdateClonedSRWLock(void *srw, ULONG shared)
 {
     NTSTATUS pst = 0;
     if (!srw || !tt_probe_write_range(srw, sizeof(void *), &pst)) return;
@@ -1839,7 +1839,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlQueryFeatureConfiguration(ULONG feat_id, UL
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlQueryAllFeatureConfigurations(ULONG cfg_type, ULONG64 *stamp, void *cfgs, SIZE_T *count)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryAllFeatureConfigurations(ULONG cfg_type, ULONG64 *stamp, void *cfgs, SIZE_T *count)
 {
     (void)cfg_type; (void)cfgs;
     NTSTATUS pst = 0;
@@ -1911,11 +1911,11 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlQueryFeatureUsageNotificationSubscriptions(
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlQueryInternalFeatureConfiguration(ULONG id, ULONG type, ULONG64 *stamp, void *cfg)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryInternalFeatureConfiguration(ULONG id, ULONG type, ULONG64 *stamp, void *cfg)
 { return tt_RtlQueryFeatureConfiguration(id, type, stamp, cfg); }
-static WINAPI NTSTATUS tt_RtlQueryAllInternalFeatureConfigurations(ULONG type, ULONG64 *stamp, void *cfgs, SIZE_T *count)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryAllInternalFeatureConfigurations(ULONG type, ULONG64 *stamp, void *cfgs, SIZE_T *count)
 { return tt_RtlQueryAllFeatureConfigurations(type, stamp, cfgs, count); }
-static WINAPI NTSTATUS tt_RtlQueryAllInternalRuntimeFeatureConfigurations(ULONG64 *stamp, void *cfgs, SIZE_T *count)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryAllInternalRuntimeFeatureConfigurations(ULONG64 *stamp, void *cfgs, SIZE_T *count)
 { return tt_RtlQueryAllFeatureConfigurations(0, stamp, cfgs, count); }
 static WINAPI TT_NOSP NTSTATUS tt_RtlGetFeatureToggleConfiguration(const void *id, void *out)
 {

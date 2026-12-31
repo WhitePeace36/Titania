@@ -27351,3 +27351,15 @@ src/pipe.cpp                           ^test_ph1_ion_file_net_1440\b
 src/iocp.cpp                           ^test_ph1_ion_file_net_1440\b
 src/iphlpapi.cpp                       ^test_ph1_ion_file_net_1440\b
 tests/test_ph1_ion_file_net_1440.c     ^test_ph1_ion_file_net_1440\b
+src/ntdll_workerfactory.cpp            ^test_ph1_abi_wf_crypt_1440\b
+src/crypt32_ext.cpp                    ^test_ph1_abi_wf_crypt_1440\b
+src/ntdll_rtl_ext.cpp                  ^test_ph1_abi_wf_crypt_1440\b
+src/ntdll_proc_rtl.cpp                 ^test_ph1_abi_wf_crypt_1440\b
+src/shlwapi.cpp                        ^test_ph1_abi_wf_crypt_1440\b
+src/shlwapi_path.cpp                   ^test_ph1_abi_wf_crypt_1440\b
+src/shlwapi_str.cpp                    ^test_ph1_abi_wf_crypt_1440\b
+src/util/win_path.h                    ^test_ph1_abi_wf_crypt_1440\b
+src/security.cpp                       ^test_ph1_abi_wf_crypt_1440\b
+src/security_access.cpp                ^test_ph1_abi_wf_crypt_1440\b
+src/security_internal.h                ^test_ph1_abi_wf_crypt_1440\b
+tests/test_ph1_abi_wf_crypt_1440.c     ^test_ph1_abi_wf_crypt_1440\b

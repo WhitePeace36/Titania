@@ -2493,8 +2493,8 @@ static WINAPI DWORD tt_GetLengthSid(const void *s)
     BYTE cnt = ((const volatile BYTE *)s)[1];
     return 8u + 4u * (DWORD)cnt;
 }
-static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
-static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
+static WINAPI TT_NOSP BOOL tt_IsValidSid(const void *s) { if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
+static WINAPI TT_NOSP BOOL tt_EqualSid(const void *a, const void *b)
 {
     tt_set_last_error(0);
     if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
@@ -2505,9 +2505,11 @@ static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
     if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
     sid_buf sa = {}, sb = {};
     if (!tt_peek_copy(sa.b, a, len) || !tt_peek_copy(sb.b, b, len)) return FALSE;
-    return memcmp(sa.b, sb.b, len) == 0;
+    uint32_t diff = 0;
+    for (DWORD i = 0; i < len; i++) diff |= (uint32_t)(sa.b[i] ^ sb.b[i]);
+    return diff == 0;
 }
-static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
+static WINAPI TT_NOSP BOOL tt_EqualPrefixSid(const void *a, const void *b)
 {
     tt_set_last_error(0);
     if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
@@ -2517,10 +2519,14 @@ static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
     if (ha[0] != hb[0] || cnt != hb[1] || cnt > 15) return FALSE;
     DWORD len = 8u + 4u * cnt;
     if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
-    if (!cnt) return memcmp(ha + 2, hb + 2, 6) == 0;
+    uint32_t diff = 0;
+    for (int i = 2; i < 8; i++) diff |= (uint32_t)(ha[i] ^ hb[i]);
+    if (!cnt) return diff == 0;
     sid_buf sa = {}, sb = {};
     if (!tt_peek_copy(sa.b, a, len) || !tt_peek_copy(sb.b, b, len)) return FALSE;
-    return !memcmp(ha + 2, hb + 2, 6) && !memcmp(sa.b + 8, sb.b + 8, 4u * (cnt - 1));
+    DWORD sub_len = 4u * (cnt - 1);
+    for (DWORD i = 0; i < sub_len; i++) diff |= (uint32_t)(sa.b[8 + i] ^ sb.b[8 + i]);
+    return diff == 0;
 }
 static WINAPI BOOL tt_CopySid(DWORD len, void *dst, const void *src)
 {
@@ -2761,7 +2767,7 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
     return tt_poke_copy(equal, &eq, sizeof eq) ? 0 : (NTSTATUS_S)0xC0000005;
 }
 
-static WINAPI NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
+static WINAPI TT_NOSP NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(luid, sizeof(LUID_), &pst)) return (NTSTATUS_S)pst;
