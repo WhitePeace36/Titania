@@ -59,6 +59,14 @@ static int test_native(void)
         return 1;
     }
 
+    /* Verify dynamic tt_d3d_resolve fallback for an unlisted export (review #4463 item 1). */
+    typedef HRESULT (WINAPI *pfn_resolve_only)(void);
+    pfn_resolve_only pResOnly = (pfn_resolve_only)GetProcAddress(h, "D3D12MockResolveOnly1440");
+    if (!pResOnly || pResOnly() != (HRESULT)0x00D31299) {
+        printf("FAIL: D3D12MockResolveOnly1440 dynamic resolve failed (fn=%p)\n", (void *)pResOnly);
+        return 1;
+    }
+
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!ev) {
         printf("FAIL: CreateEventA failed\n");
@@ -96,6 +104,12 @@ static int test_native(void)
         return 1;
     }
     DWORD oldp = 0, oldp2 = 0;
+    /* Review #4463 item 7: PAGE_GUARD on native .so data pages must be rejected cleanly. */
+    if (VirtualProtect(vtbl, sizeof(void *), PAGE_READWRITE | PAGE_GUARD, &oldp)) {
+        printf("FAIL: VirtualProtect(PAGE_GUARD) on native .so COM vtable unexpectedly succeeded\n");
+        return 1;
+    }
+    oldp = 0;
     if (!VirtualProtect(vtbl, sizeof(void *), PAGE_READWRITE, &oldp)) {
         printf("FAIL: VirtualProtect(PAGE_READWRITE) on native .so COM vtable failed (%lu)\n", GetLastError());
         return 1;

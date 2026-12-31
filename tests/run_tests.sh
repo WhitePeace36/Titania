@@ -10528,10 +10528,14 @@ run "test_d3d_native_bridge_1440 (Phase 3a native-host D3D bridge: RTLD_LOCAL mo
   env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH=/nonexistent/no_such_vkd3d.so prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
   env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" TT_MOCK_FAIL_ABI=1 prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
   env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=0 TITANIA_NATIVE_VKD3D_PATH="$SO" prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" WINEDLLOVERRIDES="d3d12=n" prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe fallback || exit 1
   TD=$(mktemp -d) || exit 1
   trap "rm -rf \"\$TD\"" EXIT
   cp test_d3d_native_bridge_1440.exe "$TD/test_d3d_native_bridge_1440.exe" && cp d3d12_local_override_1440.dll "$TD/d3d12.dll" || exit 1
   env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" prlimit --core=1 ../titania "$TD/test_d3d_native_bridge_1440.exe" local || exit 1
+  TD2=$(mktemp -d) || exit 1
+  cp d3d12_local_override_1440.dll "$TD2/d3d12.dll" || { rm -rf "$TD2"; exit 1; }
+  env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" WINEDLLOVERRIDES="d3d12=n" TITANIA_DLL_PATH="$TD2" prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe local; R2=$?; rm -rf "$TD2"; [ $R2 -eq 0 ] || exit 1
   echo "TEST_D3D_NATIVE_BRIDGE_1440 ALL OK"
 '
 par_flush

@@ -1073,7 +1073,7 @@ $(BUILD)/tests/env_gpu_icd.so: tests/env_gpu_icd.c | $(BUILD)/tests
 $(BUILD)/tests/regfault.so: tests/regfault_unix.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -Wall -Wextra -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/d3d_native_mock.so: tests/d3d_native_mock.c include/titania_d3d_host.h | $(BUILD)/tests
-	$(UNIXCC) -std=c99 -O2 -Wall -Wextra -Iinclude -Ithird_party/vulkan -shared -fPIC -fvisibility=hidden -Wl,-z,relro,-z,now -o $@ $<
+	$(UNIXCC) -std=c99 -O2 -Wall -Wextra $(if $(filter i386,$(ARCH)),-mincoming-stack-boundary=2,-mincoming-stack-boundary=3) -Iinclude -Ithird_party/vulkan -shared -fPIC -fvisibility=hidden -Wl,-z,relro,-z,now -o $@ $<
 $(BUILD)/tests/d3d12_local_override_1440.dll: tests/d3d12_local_override_1440.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -Wl,--kill-at -o $@ $<
 $(BUILD)/tests/test_d3d_native_bridge_1440.exe: | $(BUILD)/tests/d3d_native_mock.so $(BUILD)/tests/d3d12_local_override_1440.dll

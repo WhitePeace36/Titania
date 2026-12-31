@@ -84,6 +84,7 @@ struct tt_d3d_host_api {
     void     (*close_handle)(void *h);
     int32_t  (*d3dkmt_share_fd)(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt); /* duplicates fd */
     int      (*d3dkmt_open_fd)(void *nt_or_kmt, void *meta_out, size_t *meta_sz); /* returns new FD_CLOEXEC fd or -1 */
+    void     (*d3dkmt_release_kmt)(void *kmt); /* releases global KMT handle created by TT_D3D_SHARE_*_KMT */
     int32_t  (*create_dxgi_factory1)(const void *iid, void **out);
     bool     (*get_env)(const char *name, char *buf, size_t cap);
     bool     (*get_exe_name)(char *buf, size_t cap);
@@ -94,6 +95,8 @@ struct tt_d3d_host_api {
  *   - libtitania_dxvk.so:         int tt_dxvk_init(const struct tt_d3d_host_api *api);
  *   - libtitania_vkd3d_proton.so: int tt_vkd3d_init(const struct tt_d3d_host_api *api);
  *   Return 0 on success; non-zero triggers clean fallback to PE DLLs.
+ *   Re-entrancy invariant: tt_dxvk_init / tt_vkd3d_init run under Titania's loader
+ *   and native-stack init locks and MUST NOT call create_dxgi_factory1() or LoadLibrary().
  *
  * Optional per-DLL export hooks (if absent, Titania resolves known Windows exports via dlsym):
  *   - void *tt_d3d_resolve(const char *dll_name, const char *sym_name);

@@ -17,7 +17,13 @@
 
 /* ------------------------------------------------------------------ builtin registry */
 
-void tt_register_exports(tt_export_table *t) { t->next = __atomic_load_n(&export_tables, __ATOMIC_RELAXED); __atomic_store_n(&export_tables, t, __ATOMIC_RELEASE); }
+void tt_register_exports(tt_export_table *t)
+{
+    tt_export_table *old = __atomic_load_n(&export_tables, __ATOMIC_RELAXED);
+    do {
+        t->next = old;
+    } while (!__atomic_compare_exchange_n(&export_tables, &old, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 tt_image_proc_table *tt_loader::image_proc_tables;
 void tt_register_image_procs(tt_image_proc_table *t) { t->next = image_proc_tables; image_proc_tables = t; }
 /* The test hooks (the Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp; msvcrt on i386) exist only with
@@ -808,11 +814,6 @@ char tt_loader::dll_override(const char *lname)
         g = *ge ? ge + 1 : ge;
     }
     return mode == 'b' || mode == 'n' ? mode : 0;
-}
-
-bool tt_d3d_native_override_is_native_only(const char *lname)
-{
-    return tt_loader::dll_override(lname) == 'n';
 }
 
 /* a builtin DLL name (lowercase, without .dll): version.dll synthesises version resources for these */
@@ -1788,7 +1789,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * Skip for the "msvcrt" group: CRT siblings (crtdll, msvcrtd, msvcr70, msvcr71, msvcrt40, msvcrt20, ucrtbase)
      * inherit only from "msvcrt" (loop 2 above) and must never leak private exports across siblings. */
     if (group && strcmp(group, "msvcrt") && !ord && !per_dll && !ntdll_block_k32)
-        return exp_grp_lookup(group, func);
+        if (void *gfn = exp_grp_lookup(group, func)) return gfn;
     if (!ord) {
         if (void *nfn = ::tt_d3d_native_resolve_sym(lname, func)) return nfn;
     }

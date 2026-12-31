@@ -41,6 +41,7 @@ void              *tt_vk_guest_gipa_ptr(void);
 VkResult           tt_vk_host_create_hwnd_surface(VkInstance inst, void *hwnd, uint8_t d3d_kind, VkSurfaceKHR *out);
 int32_t            tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt);
 int                tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *meta_sz);
+void               tt_d3dkmt_host_release_kmt(void *kmt);
 }
 
 namespace {
@@ -85,12 +86,6 @@ static std::unordered_map<uint32_t, CachedEdid *> *edid_cache(void)
     alignas(M) static unsigned char buf[sizeof(M)];
     static auto *m = new (buf) M();
     return m;
-}
-
-static bool env_enabled_default_off(const char *name)
-{
-    const char *v = getenv(name);
-    return v && *v && strcmp(v, "0") != 0;
 }
 
 static bool env_on_flag(const char *name)
@@ -308,18 +303,24 @@ static bool host_get_monitor_info(void *hmon, uint16_t name32[32], int32_t rect[
     return true;
 }
 
-static void host_resize_window(void *hwnd, uint32_t w, uint32_t h)
+typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+static swp_t cached_set_window_pos(void)
 {
-    if (!hwnd) return;
-    tt_ensure_thread();
-    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     static swp_t pSetWindowPos;
     swp_t fn = __atomic_load_n(&pSetWindowPos, __ATOMIC_ACQUIRE);
     if (!fn) {
         fn = (swp_t)tt_builtin_lookup("user32", "SetWindowPos");
         if (fn) __atomic_store_n(&pSetWindowPos, fn, __ATOMIC_RELEASE);
     }
-    if (fn) fn((HWND)hwnd, nullptr, 0, 0, (int)w, (int)h, 0x0002u /* SWP_NOMOVE */ | 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
+    return fn;
+}
+
+static void host_resize_window(void *hwnd, uint32_t w, uint32_t h)
+{
+    if (!hwnd) return;
+    tt_ensure_thread();
+    if (swp_t fn = cached_set_window_pos())
+        fn((HWND)hwnd, nullptr, 0, 0, (int)w, (int)h, 0x0002u /* SWP_NOMOVE */ | 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
 }
 
 static bool host_set_fullscreen(void *hwnd, void *hmon, bool enter,
@@ -338,14 +339,8 @@ static bool host_set_fullscreen(void *hwnd, void *hmon, bool enter,
         tt_monitor *m = tt_wl_monitor(mi);
         int mx = m ? m->x : 0;
         int my = m ? m->y : 0;
-        typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
-        static swp_t pSetWindowPos;
-        swp_t fn = __atomic_load_n(&pSetWindowPos, __ATOMIC_ACQUIRE);
-        if (!fn) {
-            fn = (swp_t)tt_builtin_lookup("user32", "SetWindowPos");
-            if (fn) __atomic_store_n(&pSetWindowPos, fn, __ATOMIC_RELEASE);
-        }
-        if (fn) fn((HWND)hwnd, nullptr, mx, my, (int)w, (int)h, 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
+        if (swp_t fn = cached_set_window_pos())
+            fn((HWND)hwnd, nullptr, mx, my, (int)w, (int)h, 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
     }
     return true;
 }
@@ -480,6 +475,7 @@ static tt_d3d_host_api make_host_api(void)
     api.close_handle         = host_close_handle;
     api.d3dkmt_share_fd      = tt_d3dkmt_host_share_fd;
     api.d3dkmt_open_fd       = tt_d3dkmt_host_open_fd;
+    api.d3dkmt_release_kmt   = tt_d3dkmt_host_release_kmt;
     api.create_dxgi_factory1 = host_create_dxgi_factory1;
     api.get_env              = host_get_env;
     api.get_exe_name         = host_get_exe_name;
@@ -487,12 +483,10 @@ static tt_d3d_host_api make_host_api(void)
 }
 
 /* Record PF_X (code) and non-PF_X (hookable COM vtable/data) PT_LOAD segments of a dlopen'd .so. */
-static void record_so_spans_locked(const void *any_sym, uint32_t *out_ncode_before, uint32_t *out_ndata_before)
+static void record_so_spans_locked(const void *any_sym)
 {
     uint32_t nc = __atomic_load_n(&g_spans.ncode, __ATOMIC_RELAXED);
     uint32_t nd = __atomic_load_n(&g_spans.ndata, __ATOMIC_RELAXED);
-    if (out_ncode_before) *out_ncode_before = nc;
-    if (out_ndata_before) *out_ndata_before = nd;
     struct dl_find_object o;
     if (!any_sym || _dl_find_object((void *)any_sym, &o) != 0) return;
     uintptr_t map_lo = (uintptr_t)o.dlfo_map_start;
@@ -558,7 +552,7 @@ static std::string native_so_path(int s)
 
 static bool stack_toggle_enabled(int s)
 {
-    return env_enabled_default_off(s == STACK_VKD3D ? "TITANIA_NATIVE_VKD3D" : "TITANIA_NATIVE_DXVK");
+    return env_on_flag(s == STACK_VKD3D ? "TITANIA_NATIVE_VKD3D" : "TITANIA_NATIVE_DXVK");
 }
 
 static bool dll_blocked_by_proton_no(const char *lname)
@@ -607,22 +601,20 @@ static bool load_stack_if_enabled(int s)
         return false;
     }
 
-    uint32_t nc_before = 0, nd_before = 0;
-    record_so_spans_locked((const void *)init_fn, &nc_before, &nd_before);
-
     tt_d3d_host_api api = make_host_api();
     int rc = init_fn(&api);
     if (rc != 0) {
         tt_log("d3d_native: %s %s() returned %d (ABI mismatch or init failure); falling back to PE\n",
                path.c_str(), init_sym, rc);
-        __atomic_store_n(&g_spans.ncode, nc_before, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_spans.ndata, nd_before, __ATOMIC_RELEASE);
         tt_nosuspend_enter();
         dlclose(so);
         tt_nosuspend_leave();
         __atomic_store_n(&g_stacks[s].state, -1, __ATOMIC_RELEASE);
         return false;
     }
+
+    /* Publish PF_X and hookable-data PT_LOAD spans only after init_fn succeeds (never before dlclose). */
+    record_so_spans_locked((const void *)init_fn);
 
     auto resolve_fn = (tt_d3d_native_resolve_fn)dlsym(so, "tt_d3d_resolve");
     auto exports_fn = (tt_d3d_native_exports_fn)dlsym(so, "tt_d3d_exports");

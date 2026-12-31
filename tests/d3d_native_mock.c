@@ -68,7 +68,8 @@ MOCK_WINAPI int32_t D3D12CreateDevice(void *pAdapter, uint32_t minFeatureLevel, 
         return (int32_t)0x80000001u;
     if (!g_api.create_hwnd_surface || !g_api.get_exe_name || !g_api.get_env ||
         !g_api.set_event || !g_api.create_semaphore || !g_api.release_semaphore ||
-        !g_api.close_handle || !g_api.d3dkmt_share_fd || !g_api.d3dkmt_open_fd)
+        !g_api.close_handle || !g_api.d3dkmt_share_fd || !g_api.d3dkmt_open_fd ||
+        !g_api.d3dkmt_release_kmt)
         return (int32_t)0x80000002u;
 
     /* 1. Verify get_exe_name returns Windows .exe basename. */
@@ -120,6 +121,31 @@ MOCK_WINAPI int32_t D3D12CreateDevice(void *pAdapter, uint32_t minFeatureLevel, 
     if (rn != (ssize_t)sizeof payload || memcmp(rbuf, payload, sizeof payload) != 0)
         return (int32_t)0x8000000Bu;
 
+    /* 5. Verify D3DKMT global KMT share/open + d3dkmt_release_kmt cleanup (review #4463 item 8). */
+    int kfd = memfd_create("tt_d3d_kmt", MFD_CLOEXEC);
+    if (kfd < 0) return (int32_t)0x8000000Cu;
+    void *kmt_h = NULL;
+    if (g_api.d3dkmt_share_fd(kfd, TT_D3D_SHARE_MEM_KMT, meta_in, sizeof meta_in, &kmt_h) != 0 || !kmt_h) {
+        close(kfd);
+        return (int32_t)0x8000000Du;
+    }
+    close(kfd);
+    meta_sz = sizeof meta_out;
+    memset(meta_out, 0, sizeof meta_out);
+    int kopened = g_api.d3dkmt_open_fd(kmt_h, meta_out, &meta_sz);
+    if (kopened < 0 || meta_sz != sizeof meta_in || memcmp(meta_out, meta_in, sizeof meta_in) != 0) {
+        if (kopened >= 0) close(kopened);
+        g_api.d3dkmt_release_kmt(kmt_h);
+        return (int32_t)0x8000000Eu;
+    }
+    close(kopened);
+    g_api.d3dkmt_release_kmt(kmt_h);
+    int after_rel = g_api.d3dkmt_open_fd(kmt_h, NULL, NULL);
+    if (after_rel >= 0) {
+        close(after_rel);
+        return (int32_t)0x8000000Fu;
+    }
+
     if (ppDevice) *ppDevice = &g_mock_obj;
     return 0x00D31242;
 }
@@ -130,4 +156,21 @@ MOCK_WINAPI int32_t D3D12GetDebugInterface(const void *riid, void **ppvDebug)
     (void)riid;
     if (ppvDebug) *ppvDebug = &g_mock_obj;
     return 0x00D31201;
+}
+
+static MOCK_WINAPI int32_t mock_resolve_only_fn(void)
+{
+    return 0x00D31299;
+}
+
+__attribute__((visibility("default")))
+void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
+{
+    if (!dll_name || !sym_name) return NULL;
+    if (strcmp(dll_name, "d3d12") == 0) {
+        if (strcmp(sym_name, "D3D12CreateDevice") == 0) return (void *)D3D12CreateDevice;
+        if (strcmp(sym_name, "D3D12GetDebugInterface") == 0) return (void *)D3D12GetDebugInterface;
+        if (strcmp(sym_name, "D3D12MockResolveOnly1440") == 0) return (void *)mock_resolve_only_fn;
+    }
+    return NULL;
 }

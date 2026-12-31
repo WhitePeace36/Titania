@@ -10281,3 +10281,14 @@ extern "C" int tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *m
     if (fd >= 0 && meta_sz) *meta_sz = 0;
     return fd;
 }
+
+extern "C" void tt_d3dkmt_host_release_kmt(void *kmt_handle)
+{
+    if (!kmt_handle) return;
+    uintptr_t raw = (uintptr_t)kmt_handle;
+    UINT h_global = (UINT)raw;
+    if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return;
+    tt_kmt_release_vk_memory_kmt(h_global);
+    tt_kmt_release_vk_semaphore_kmt(h_global);
+    tt_kmt_release_vk_fence_kmt(h_global);
+}

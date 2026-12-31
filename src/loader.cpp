@@ -7889,6 +7889,12 @@ static DllOverride dll_override_mode(const char *lname)
     }
     return res;
 }
+
+bool tt_d3d_native_override_is_native_only(const char *lname)
+{
+    DllOverride ovr = dll_override_mode(lname);
+    return ovr == OVR_NATIVE_ONLY || ovr == OVR_NATIVE_BUILTIN;
+}
 /* Mod-loader proxy-eligible builtins: native copy placed next to the game (outside system32) wins by default;
  * an explicit system32 path resolves to Titania's builtin so proxies can forward without infinite recursion. */
 static bool is_proxy_eligible_builtin(const char *lname)
@@ -11024,8 +11030,14 @@ after_eat_name_lookup:
             }
         }
         if (program && (ld || !__atomic_load_n(&lazy_dir_oom, __ATOMIC_ACQUIRE)) &&
-            !(name && (!strncmp(name, "Titania", 7) || wine_internal_name(name))))
+            !(name && (!strncmp(name, "Titania", 7) || wine_internal_name(name)))) {
+            if (name) {
+                extern void *tt_d3d_native_resolve_sym(const char *lname, const char *sym);
+                if (void *nfn = tt_d3d_native_resolve_sym(mlname, name))
+                    return relay_wrap(nfn, m->name, name, 0);
+            }
             return NULL;
+        }
         if (lookup && !strcmp(mlname, "shlwapi")) {
             if (!strcmp(lookup, "DelayLoadFailureHook"))
                 return resolve_forwarder(m, "kernel32.DelayLoadFailureHook", depth);
@@ -11086,7 +11098,8 @@ after_eat_name_lookup:
          * above; never leak raw host ELF code pointers to guest GetProcAddress/imports (only non-code data
          * exports like msvcrt!_iob, gated Wine internal plumbing, or TITANIA_TEST_HOOKS=1 Titania* hooks pass). */
         if (ld && is_code(fn)) {
-            bool allow_host = lookup && (!strncmp(lookup, "Titania", 7) || wine_internal_name(lookup));
+            bool allow_host = (lookup && (!strncmp(lookup, "Titania", 7) || wine_internal_name(lookup))) ||
+                              tt_d3d_native_is_code(fn);
             if (!allow_host) return NULL;
         }
         return name ? relay_wrap(fn, m->name, name, 0) : relay_wrap(fn, m->name, NULL, ordinal);

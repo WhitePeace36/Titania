@@ -1620,7 +1620,7 @@ void tt_vk_window_destroyed(HWND hwnd)
     if (changed) tt_wl_flush();
 }
 static HWND surface_hwnd(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.hwnd; return NULL; }
-static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { tt::ScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) { if (wls_out) *wls_out = e.wls; if (ww_out) *ww_out = e.ww; if (child_out) *child_out = e.child; if (e.blend) blend_next = e.hwnd; e = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); break; } }
+static bool surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { tt::ScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) { if (wls_out) *wls_out = e.wls; if (ww_out) *ww_out = e.ww; if (child_out) *child_out = e.child; if (e.blend) blend_next = e.hwnd; e = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; } return false; }
 /* a local surface (Wayland or headless) whose HWND is not (or no longer) a live window, or whose
  * kept wl_surface was orphaned by DestroyWindow: Windows drivers create a surface for a NULL or
  * dead HWND, then report it lost to capability queries and refuse swapchains on it */
@@ -12673,20 +12673,6 @@ static void vk_host_destroy_instance(VkInstance inst, const VkAllocationCallback
     if (live_instances()->empty()) dev_dispatch_reset_all_locked();
 }
 
-static VkResult vk_host_enumerate_physical_devices(VkInstance inst, uint32_t *count, VkPhysicalDevice *pds)
-{
-    PFN_vkEnumeratePhysicalDevices fn = __atomic_load_n(&tt_real_vkEnumeratePhysicalDevices, __ATOMIC_ACQUIRE);
-    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r;
-    { vk_nosuspend ns; r = fn(inst, count, pds); }
-    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && pds && count && *count) {
-        tt::ScopedLock l(vk_lock);
-        auto *pm = phys_dev_insts();
-        for (uint32_t i = 0; i < *count; i++) (*pm)[pds[i]] = inst;
-    }
-    return r;
-}
-
 static void vk_host_destroy_device(VkDevice dev, const VkAllocationCallbacks *a)
 {
     if (!dev) return;
@@ -12755,15 +12741,15 @@ static void vk_host_destroy_surface(VkInstance i, VkSurfaceKHR s, const VkAlloca
     void *wls = NULL;
     struct tt_wl_window *ww = NULL;
     struct tt_wl_child *child = NULL;
-    bool keep = false;
+    bool keep = false, mapped = false;
     if (s) {
         keep = keep_for && !kept_child && surface_hwnd(s) == keep_for;
         wsi_surface_destroyed(s);
-        surface_unmap(s, &wls, &ww, &child);
+        mapped = surface_unmap(s, &wls, &ww, &child);
     }
     if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) {
         vk_nosuspend ns;
-        fn(i, s, a);
+        fn(i, s, mapped ? NULL : a);
     }
     if (child) {
         if (keep && !tt_wl_vulkan_surface_dead(wls)) kept_child = child;
@@ -12945,6 +12931,195 @@ static VkResult vk_host_get_swapchain_images(VkDevice dev, VkSwapchainKHR s, uin
     return fn(dev, s, n, out);
 }
 
+static VkResult vk_host_release_swapchain_images_khr(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri)
+{
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0) && ri && rswap_of(ri->swapchain, dev))
+        return tt_vk_special_vkReleaseSwapchainImagesKHR(dev, ri);
+    PFN_vkReleaseSwapchainImagesKHR fn = __atomic_load_n(&tt_real_vkReleaseSwapchainImagesKHR, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    vk_nosuspend ns;
+    return fn(dev, ri);
+}
+
+static VkResult vk_host_release_swapchain_images_ext(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri)
+{
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0) && ri && rswap_of(ri->swapchain, dev))
+        return tt_vk_special_vkReleaseSwapchainImagesEXT(dev, ri);
+    PFN_vkReleaseSwapchainImagesKHR fn = __atomic_load_n(&tt_real_vkReleaseSwapchainImagesEXT, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    vk_nosuspend ns;
+    return fn(dev, ri);
+}
+
+static VkResult vk_host_wait_for_present(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
+{
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if (rswap_ref r = rswap_of(s, dev)) return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r.get(), id, timeout));
+    }
+    return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present(dev, s, id, timeout, NULL));
+}
+
+static VkResult vk_host_wait_for_present2(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
+{
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if (rswap_ref r = rswap_of(s, dev))
+            return !wi ? VK_SUCCESS : wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r.get(), wi->presentId, wi->timeout));
+    }
+    if (!wi) {
+        PFN_vkWaitForPresent2KHR fn = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE);
+        if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        vk_nosuspend ns;
+        return wsi_wait_result("vkWaitForPresent2KHR", fn(dev, s, wi));
+    }
+    return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present(dev, s, 0, wi->timeout, wi));
+}
+
+static VkResult vk_host_get_swapchain_status(VkDevice dev, VkSwapchainKHR s)
+{
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0) && rswap_of(s, dev))
+        return tt_vk_special_vkGetSwapchainStatusKHR(dev, s);
+    PFN_vkGetSwapchainStatusKHR fn = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult res;
+    { vk_nosuspend ns; res = fn(dev, s); }
+    if (res == VK_SUCCESS && wsi_extent_suboptimal(s, dev)) res = VK_SUBOPTIMAL_KHR;
+    return wsi_result("vkGetSwapchainStatusKHR", res);
+}
+
+static VkResult vk_host_set_swapchain_present_timing_queue_size(VkDevice dev, VkSwapchainKHR s, uint32_t size)
+{
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0) && rswap_of(s, dev))
+        return tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(dev, s, size);
+    PFN_vkSetSwapchainPresentTimingQueueSizeEXT fn = __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    vk_nosuspend ns;
+    return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", fn(dev, s, size));
+}
+
+static VkResult vk_host_get_swapchain_timing_properties(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
+{
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0) && rswap_of(s, dev))
+        return tt_vk_special_vkGetSwapchainTimingPropertiesEXT(dev, s, props, counter);
+    if (!props) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    PFN_vkGetSwapchainTimingPropertiesEXT fn = __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult raw;
+    { vk_nosuspend ns; raw = fn(dev, s, props, counter); }
+    VkResult res = wsi_result("vkGetSwapchainTimingPropertiesEXT", raw);
+    if (res == VK_SUCCESS && props->refreshDuration == 0) {
+        tt_vblank_info vb = {};
+        tt_vblank_query(vk_window_monitor(wsi_swapchain_hwnd(s, dev)), tt_vblank_now(), &vb);
+        if (vb.period_ns > 0) props->refreshDuration = (uint64_t)vb.period_ns;
+    }
+    return res;
+}
+
+static void vk_host_set_hdr_metadata(VkDevice dev, uint32_t count, const VkSwapchainKHR *scs, const VkHdrMetadataEXT *md)
+{
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0)) {
+        tt_vk_special_vkSetHdrMetadataEXT(dev, count, scs, md);
+        return;
+    }
+    PFN_vkSetHdrMetadataEXT fn = __atomic_load_n(&tt_real_vkSetHdrMetadataEXT, __ATOMIC_ACQUIRE);
+    if (!dev || !fn || !count || !scs || !md) return;
+    vk_nosuspend ns;
+    fn(dev, count, scs, md);
+}
+
+static void vk_host_get_pd_props2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
+{
+    if (!p) return;
+    PFN_vkGetPhysicalDeviceProperties2 fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    { vk_nosuspend ns; fn(pd, p); }
+    fix_device_luid(pd, p, fn);
+}
+
+static void vk_host_get_pd_props2_khr(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
+{
+    if (!p) return;
+    PFN_vkGetPhysicalDeviceProperties2KHR fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties2KHR, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    { vk_nosuspend ns; fn(pd, p); }
+    fix_device_luid(pd, p, fn);
+}
+
+static VkResult vk_host_get_pd_surface_support(VkPhysicalDevice pd, uint32_t qf, VkSurfaceKHR s, VkBool32 *sup)
+{
+    if (!sup) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceSupportKHR, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult r;
+    { vk_nosuspend ns; r = fn(pd, qf, s, sup); }
+    if (r == VK_SUCCESS && *sup && surface_is_wayland(s))
+        *sup = tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, qf);
+    return r;
+}
+
+/* Record an intercepted device command pointer into tt_real_vk* / dev_fns (mirroring tt_vk_special_vkGetDeviceProcAddr)
+ * so wrappers never observe a NULL/stale tt_real_vk* for newer device extensions or multi-ICD devices. */
+static void vk_host_record_dev_fn(VkDevice dev, const char *name, void *host)
+{
+    const tt_vk_func *f = find_func(name);
+    if (!f || !host) return;
+    tt::ScopedLock l(vk_lock);
+    int idx = (int)(f - tt_vk_funcs);
+    void *disp = disp_of(idx);
+    if (disp) {
+        void *key = *(void *const *)dev;
+        auto *df = dev_fns();
+        bool updated = false;
+        for (auto &e : *df) {
+            if (e.key == key && e.idx == idx) { e.fn = host; updated = true; break; }
+        }
+        if (!updated) df->push_back({ key, idx, host });
+        dev_cache_set(idx, key, host);
+        void *tramp = find_loader_trampoline(name);
+        if (tramp) {
+            dev_state[idx] = DEV_MULTI_TRAMP;
+            vk_store_real_locked(idx, tramp);
+        } else if (dev_state[idx] == DEV_INIT) {
+            if (!multi_icd_process) {
+                dev_direct_fn[idx] = host;
+                dev_state[idx] = DEV_DIRECT;
+                vk_store_real_locked(idx, host);
+            } else {
+                dev_downgrade_locked(idx);
+            }
+        } else if (dev_state[idx] == DEV_DIRECT && host != dev_direct_fn[idx]) {
+            dev_downgrade_locked(idx);
+        }
+    } else {
+        void *tramp = find_loader_trampoline(name);
+        vk_store_real_locked(idx, tramp ? tramp : host);
+    }
+}
+
+static PFN_vkVoidFunction vk_host_dev_intercept(const char *name)
+{
+    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)vk_host_destroy_device;
+    if (!strcmp(name, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)vk_host_create_swapchain;
+    if (!strcmp(name, "vkDestroySwapchainKHR")) return (PFN_vkVoidFunction)vk_host_destroy_swapchain;
+    if (!strcmp(name, "vkGetSwapchainImagesKHR")) return (PFN_vkVoidFunction)vk_host_get_swapchain_images;
+    if (!strcmp(name, "vkAcquireNextImageKHR")) return (PFN_vkVoidFunction)vk_host_acquire_next_image;
+    if (!strcmp(name, "vkAcquireNextImage2KHR")) return (PFN_vkVoidFunction)vk_host_acquire_next_image2;
+    if (!strcmp(name, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)vk_host_queue_present;
+    if (!strcmp(name, "vkReleaseSwapchainImagesKHR")) return (PFN_vkVoidFunction)vk_host_release_swapchain_images_khr;
+    if (!strcmp(name, "vkReleaseSwapchainImagesEXT")) return (PFN_vkVoidFunction)vk_host_release_swapchain_images_ext;
+    if (!strcmp(name, "vkWaitForPresentKHR")) return (PFN_vkVoidFunction)vk_host_wait_for_present;
+    if (!strcmp(name, "vkWaitForPresent2KHR")) return (PFN_vkVoidFunction)vk_host_wait_for_present2;
+    if (!strcmp(name, "vkGetSwapchainStatusKHR")) return (PFN_vkVoidFunction)vk_host_get_swapchain_status;
+    if (!strcmp(name, "vkSetSwapchainPresentTimingQueueSizeEXT")) return (PFN_vkVoidFunction)vk_host_set_swapchain_present_timing_queue_size;
+    if (!strcmp(name, "vkGetSwapchainTimingPropertiesEXT")) return (PFN_vkVoidFunction)vk_host_get_swapchain_timing_properties;
+    if (!strcmp(name, "vkGetSwapchainTimeDomainPropertiesEXT")) return (PFN_vkVoidFunction)vk_host_get_swapchain_time_domains;
+    if (!strcmp(name, "vkGetPastPresentationTimingEXT")) return (PFN_vkVoidFunction)vk_host_get_past_presentation_timing;
+    if (!strcmp(name, "vkSetHdrMetadataEXT")) return (PFN_vkVoidFunction)vk_host_set_hdr_metadata;
+    return NULL;
+}
+
 extern "C" PFN_vkVoidFunction tt_vk_host_gdpa(VkDevice dev, const char *name)
 {
     if (!dev || !name || !vk_load()) return NULL;
@@ -12953,15 +13128,10 @@ extern "C" PFN_vkVoidFunction tt_vk_host_gdpa(VkDevice dev, const char *name)
     if (!real_gdpa) return NULL;
     PFN_vkVoidFunction host = real_gdpa(dev, name);
     if (!host) return NULL;
-    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)vk_host_destroy_device;
-    if (!strcmp(name, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)vk_host_create_swapchain;
-    if (!strcmp(name, "vkDestroySwapchainKHR")) return (PFN_vkVoidFunction)vk_host_destroy_swapchain;
-    if (!strcmp(name, "vkGetSwapchainImagesKHR")) return (PFN_vkVoidFunction)vk_host_get_swapchain_images;
-    if (!strcmp(name, "vkAcquireNextImageKHR")) return (PFN_vkVoidFunction)vk_host_acquire_next_image;
-    if (!strcmp(name, "vkAcquireNextImage2KHR")) return (PFN_vkVoidFunction)vk_host_acquire_next_image2;
-    if (!strcmp(name, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)vk_host_queue_present;
-    if (!strcmp(name, "vkGetSwapchainTimeDomainPropertiesEXT")) return (PFN_vkVoidFunction)vk_host_get_swapchain_time_domains;
-    if (!strcmp(name, "vkGetPastPresentationTimingEXT")) return (PFN_vkVoidFunction)vk_host_get_past_presentation_timing;
+    if (PFN_vkVoidFunction w = vk_host_dev_intercept(name)) {
+        vk_host_record_dev_fn(dev, name, (void *)host);
+        return w;
+    }
     return host;
 }
 
@@ -12974,20 +13144,15 @@ extern "C" PFN_vkVoidFunction tt_vk_host_gipa(VkInstance inst, const char *name)
     if (!host || !inst) return host;
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)tt_vk_host_gdpa;
     if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)vk_host_destroy_instance;
-    if (!strcmp(name, "vkEnumeratePhysicalDevices")) return (PFN_vkVoidFunction)vk_host_enumerate_physical_devices;
+    if (!strcmp(name, "vkEnumeratePhysicalDevices")) return (PFN_vkVoidFunction)tt_wrap_vkEnumeratePhysicalDevices;
     if (!strcmp(name, "vkCreateDevice")) return (PFN_vkVoidFunction)vk_host_create_device;
-    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)vk_host_destroy_device;
     if (!strcmp(name, "vkDestroySurfaceKHR")) return (PFN_vkVoidFunction)vk_host_destroy_surface;
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return (PFN_vkVoidFunction)vk_host_get_pd_props2;
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) return (PFN_vkVoidFunction)vk_host_get_pd_props2_khr;
+    if (!strcmp(name, "vkGetPhysicalDeviceSurfaceSupportKHR")) return (PFN_vkVoidFunction)vk_host_get_pd_surface_support;
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return (PFN_vkVoidFunction)vk_host_get_surface_caps;
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR")) return (PFN_vkVoidFunction)vk_host_get_surface_caps2;
-    if (!strcmp(name, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)vk_host_create_swapchain;
-    if (!strcmp(name, "vkDestroySwapchainKHR")) return (PFN_vkVoidFunction)vk_host_destroy_swapchain;
-    if (!strcmp(name, "vkGetSwapchainImagesKHR")) return (PFN_vkVoidFunction)vk_host_get_swapchain_images;
-    if (!strcmp(name, "vkAcquireNextImageKHR")) return (PFN_vkVoidFunction)vk_host_acquire_next_image;
-    if (!strcmp(name, "vkAcquireNextImage2KHR")) return (PFN_vkVoidFunction)vk_host_acquire_next_image2;
-    if (!strcmp(name, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)vk_host_queue_present;
-    if (!strcmp(name, "vkGetSwapchainTimeDomainPropertiesEXT")) return (PFN_vkVoidFunction)vk_host_get_swapchain_time_domains;
-    if (!strcmp(name, "vkGetPastPresentationTimingEXT")) return (PFN_vkVoidFunction)vk_host_get_past_presentation_timing;
+    if (PFN_vkVoidFunction w = vk_host_dev_intercept(name)) return w;
     return host;
 }
 
