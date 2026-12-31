@@ -112,6 +112,7 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
 namespace tt_loader {
 void *module_base_by_addr(const void *addr);
 void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0);
+void release_snapshot_one(tt_module *m, void *base, bool collect);
 NTSTATUS ldr_find_resource_dir(HMODULE h, const ULONG_PTR *path, ULONG level, void **out);
 NTSTATUS ldr_access_resource(HMODULE h, const void *entry, void **ptr, ULONG *size);
 extern unsigned module_releases;
@@ -137,9 +138,12 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     return ldr_find_entry_for_address_internal(addr, out);
 }
 struct ldr_enum_walk {
+    struct pinned_mod { tt_module *m; void *base; };
     std::vector<LDR_DATA_TABLE_ENTRY *> all;
-    std::vector<tt_module *> pinned;
+    std::vector<pinned_mod> pinned;
     unsigned rel0;
+    bool collect_checked = false;
+    bool collect = false;
     ldr_enum_walk *retire_next = nullptr;
 };
 static ldr_enum_walk *g_ldr_enum_retired = nullptr;
@@ -161,9 +165,38 @@ static void ldr_enum_retire_at_end(void *p)
     ldr_enum_push_list(w);
     tt_retire_drain_mark(&g_ldr_enum_drain_hook);
 }
+/* Drain w->pinned one element at a time under tt_loader_lock while keeping end_u (at_end=true)
+ * armed until all pinned refs are dropped and refs_unsettled is decremented atomically under NoStop. */
+static void ldr_enum_release_walk_locked(ldr_enum_walk *w, tt::UnwindUndo &end_u)
+{
+    if (!w->collect_checked) {
+        w->collect_checked = true;
+        w->collect = (tt_loader::module_releases != w->rel0);
+    }
+    while (!w->pinned.empty()) {
+        ldr_enum_walk::pinned_mod pm;
+        {
+            tt::NoStop ns;
+            pm = w->pinned.back();
+            w->pinned.pop_back();
+        }
+        tt_loader::release_snapshot_one(pm.m, pm.base, w->collect);
+    }
+    {
+        tt::NoStop ns;
+        end_u.end();
+        __atomic_sub_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    }
+    delete w;
+}
 static void ldr_enum_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_ldr_enum_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        if (__atomic_load_n(&g_ldr_enum_retired, __ATOMIC_RELAXED))
+            tt_retire_drain_mark(&g_ldr_enum_drain_hook);
+        return;
+    }
     tt::UnwindUndo repush((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
     ldr_enum_walk *list = nullptr;
     {
@@ -172,21 +205,20 @@ static void ldr_enum_drain_retired(void)
         repush.held(list);
     }
     while (list) {
+        tt::UnwindUndo cur_end((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
         ldr_enum_walk *w = list;
         ldr_enum_walk *nxt = w->retire_next;
         {
             tt::NoStop ns;
             repush.held(nxt);
             w->retire_next = nullptr;
+            cur_end.held(w);
         }
         list = nxt;
-        tt::UnwindUndo w_del(w, [](void *p) { if (!tt_unwind_ending) delete static_cast<ldr_enum_walk *>(p); }, /*at_end=*/false);
         {
             tt::UnwindLock l(tt_loader_lock);
-            tt_loader::release_snapshot(w->pinned, w->rel0);
+            ldr_enum_release_walk_locked(w, cur_end);
         }
-        w_del.end();
-        delete w;
     }
     repush.end();
 }
@@ -202,13 +234,13 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     if (!peb || !tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
     PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
-    ldr_enum_walk *w = new (std::nothrow) ldr_enum_walk{ {}, {}, tt_loader::module_releases, nullptr };
+    ldr_enum_walk *w = new (std::nothrow) ldr_enum_walk{ {}, {}, tt_loader::module_releases, false, false, nullptr };
     if (!w) return ST_NO_MEMORY;
     tt::UnwindUndo w_seh((void *)nullptr, [](void *p) { if (p) ldr_enum_drain_retired(); }, /*at_end=*/false);
     tt::UnwindUndo w_end((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
     {
         tt::NoStop ns;
-        __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
+        __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_walk: over */
         w_end.held(w);
         w_seh.held((void *)1);
     }
@@ -232,7 +264,7 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
             if (pin) {
                 tt::NoStop ns;
                 __atomic_add_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST);
-                w->pinned.push_back(m);
+                w->pinned.push_back({ m, m->base });
             }
             w->all.push_back(d);
             cur = next;
@@ -245,18 +277,11 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
             if (cur && cur == slow) break;
         }
     }
-    auto release_now = [&]() {
-        {
-            tt::NoStop ns;
-            w_end.end();
-        }
+    if (oom) {
+        ldr_enum_release_walk_locked(w, w_end);
         w_seh.end();
-        tt::UnwindUndo w_del(w, [](void *p) { if (!tt_unwind_ending) delete static_cast<ldr_enum_walk *>(p); }, /*at_end=*/false);
-        tt_loader::release_snapshot(w->pinned, w->rel0);
-        w_del.end();
-        delete w;
-    };
-    if (oom) { release_now(); return ST_NO_MEMORY; }
+        return ST_NO_MEMORY;
+    }
     BOOLEAN stop = FALSE;
     NTSTATUS ret = ST_SUCCESS;
     for (LDR_DATA_TABLE_ENTRY *d : w->all) {
@@ -264,7 +289,8 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
         { tt::AppCall app; cb(d, ctx, &stop); }
         if (stop) break;
     }
-    release_now();
+    ldr_enum_release_walk_locked(w, w_end);
+    w_seh.end();
     return ret;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */

@@ -339,6 +339,39 @@ static DWORD WINAPI dlk03b_free_s2_thread(void *p)
     return 0;
 }
 
+/* Part 3c: ConvertFiberToThread + FlsFree(slot) inside own FLS callback MUST NOT self-deadlock! */
+static void *volatile g3c_main;
+static DWORD g3c_slot = FLS_OUT_OF_INDEXES;
+static volatile LONG g3c_freed;
+
+static void WINAPI dlk03c_cb(void *v)
+{
+    if (v != (void *)(uintptr_t)0x3303) return;
+    CHECK(ConvertFiberToThread());
+    CHECK(FlsFree(g3c_slot));
+    InterlockedExchange(&g3c_freed, 1);
+}
+
+static void WINAPI dlk03c_del_proc(void *p)
+{
+    (void)p;
+    CHECK(FlsSetValue(g3c_slot, (void *)(uintptr_t)0x3303));
+    SwitchToFiber(g3c_main);
+}
+
+static DWORD WINAPI dlk03c_thread(void *p)
+{
+    (void)p;
+    g3c_main = ConvertThreadToFiber(NULL);
+    CHECK(g3c_main != NULL);
+    void *fd = CreateFiber(0, dlk03c_del_proc, NULL);
+    CHECK(fd != NULL);
+    SwitchToFiber(fd);
+    /* DeleteFiber(fd) enters dlk03c_cb while g3c_main is a fiber; cb converts back to thread and frees g3c_slot! */
+    DeleteFiber(fd);
+    return 0;
+}
+
 static void test_h59_dlk_03(void)
 {
     /* 3a: cross-thread migration */
@@ -393,6 +426,15 @@ static void test_h59_dlk_03(void)
     CHECK(ConvertFiberToThread());
     CHECK(FlsFree(g3b_s1));
     CloseHandle(g3b_ev_start_free);
+
+    /* 3c: ConvertFiberToThread + FlsFree inside FLS callback */
+    g3c_freed = 0;
+    g3c_slot = FlsAlloc(dlk03c_cb);
+    CHECK(g3c_slot != FLS_OUT_OF_INDEXES);
+    HANDLE ht3 = CreateThread(NULL, 0, dlk03c_thread, NULL, 0, NULL);
+    CHECK(ht3 != NULL && WaitForSingleObject(ht3, 5000) == WAIT_OBJECT_0);
+    CloseHandle(ht3);
+    CHECK(g3c_freed == 1);
 }
 
 /* ================================================================== 4. H59-DLK-04: uring cancel/submit TerminateThread stress */

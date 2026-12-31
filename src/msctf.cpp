@@ -8061,6 +8061,7 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
     HRESULT hr = RequestEditSession(tid, sess, 0x6u /* TF_ES_READWRITE | TF_ES_ASYNCDONTCARE */, &hr_sess);
     bool ran = sess->did_run();
     sg.end();
+    sess->Release();
     bool need_reset = (hr < 0 || (hr_sess < 0 && hr_sess != TS_S_ASYNC_)) || (hr_sess != TS_S_ASYNC_ && !ran);
     if (need_reset) {
         pthread_mutex_lock(&lock_);
@@ -8076,7 +8077,6 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
             ThreadMgrImpl::sync_imm_for_current_focus();
         }
     }
-    sess->Release();
     return true;
 }
 

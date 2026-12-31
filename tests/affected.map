@@ -26131,6 +26131,7 @@ src/dshow_classes.cpp                  ^test_h59_p0_dlk_1440\b
 src/dxva2.cpp                          ^test_h59_p0_dlk_1440\b
 src/p2_launcher_ui_classes.cpp         ^test_h59_p0_dlk_1440\b
 src/loader.cpp                         ^test_h59_p0_dlk_1440\b
+src/loader_api.cpp                     ^test_h59_p0_dlk_1440\b
 src/ntdll_ldr.cpp                      ^test_h59_p0_dlk_1440\b
 src/file.cpp                           ^test_h59_p0_dlk_1440\b
 src/kernel32_vm.cpp                    ^test_h59_p0_dlk_1440\b

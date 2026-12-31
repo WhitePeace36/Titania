@@ -1244,6 +1244,17 @@ void tt_loader::release_snapshot(const std::vector<tt_module *> &snap, unsigned 
     }
     __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
 }
+namespace tt_loader {
+void release_snapshot_one(tt_module *m, void *base, bool collect)
+{
+    if (!collect) {
+        release_module(m);
+        return;
+    }
+    if (tt::find_module_by_addr_locked(base) == m)
+        release_and_collect(m);
+}
+}
 bool tt_loader::release_module(tt_module *m)
 {
     if (m->unloading) return false;

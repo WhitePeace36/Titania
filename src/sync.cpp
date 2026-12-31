@@ -8776,29 +8776,25 @@ static WINAPI TT_NOSP DWORD tt_FlsAlloc(fls_cb_t cb) { return fls_alloc_slow_ms(
 static constexpr ULONG_PTR FLS_CB_FREEING_ = ~(ULONG_PTR)1;
 /* The callbacks in progress of ending threads and deleted fibers (tls_lock): FlsFree waits for those of its slot (recorded,
  * q1440.fls.while_the_callback_runs.*; bug: a DLL unloaded right after its FlsFree was executed after its unmap) */
-struct fls_run { DWORD slot; uint64_t thread; uintptr_t fiber; TEB_FLS_DATA_ *data; uint64_t seq; };
+struct fls_run { DWORD slot; uint64_t thread; TEB_FLS_DATA_ *data; uint64_t seq; bool pinned; };
 static std::vector<fls_run> fls_runs;
 static uint64_t fls_run_seq;
 static uint32_t fls_runs_n, fls_waits;
 static pthread_cond_t fls_cond = PTHREAD_COND_INITIALIZER;
-static inline uintptr_t fls_cur_fiber(void)
+static inline void *fls_slot_pin_key(DWORD slot)
 {
-    uint8_t *teb = tt_thread_has_teb() ? (uint8_t *)tt_teb() : nullptr;
-    if (!teb) return 0;
-    if (!(__atomic_load_n((const uint16_t *)(teb + TEB_SameTebFlags), __ATOMIC_ACQUIRE) & TEB_STF_HAS_FIBER_DATA))
-        return 0;
-#ifdef __x86_64__
-    return *(uintptr_t *)(teb + 0x020);
-#else
-    return *(uintptr_t *)(teb + 0x010);
-#endif
+    unsigned in_c = 0, c = fls_chunk_of(slot, &in_c);
+    FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+    return ch ? (void *)&ch->callbacks[in_c] : nullptr;
 }
 static uint64_t fls_run_begin(DWORD slot, TEB_FLS_DATA_ *data)
 {
     if (!tt::try_vec_grow(fls_runs, fls_runs.size() + 1)) return 0;
+    void *key = fls_slot_pin_key(slot);
+    bool pinned = key && tt_pin_add(key);
     if (!(uintptr_t)++fls_run_seq) ++fls_run_seq;
     uint64_t seq = fls_run_seq;
-    fls_runs.push_back({ slot, tt_current()->serial, fls_cur_fiber(), data, seq });
+    fls_runs.push_back({ slot, tt_current()->serial, data, seq, pinned });
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
     return seq;
 }
@@ -8807,9 +8803,12 @@ static bool fls_run_active(DWORD slot, TEB_FLS_DATA_ *data)
     for (const fls_run &r : fls_runs) if (r.slot == slot && r.data == data) return true;
     return false;
 }
-static bool fls_run_pop_at(size_t k)
+static bool fls_run_pop_at(size_t k, bool drop_pin)
 {
     bool freed = false;
+    if (drop_pin && fls_runs[k].pinned) {
+        if (void *key = fls_slot_pin_key(fls_runs[k].slot)) tt_pin_drop(key);
+    }
     if (TEB_FLS_DATA_ *d = fls_runs[k].data) {
         unsigned in_c = 0, c = fls_chunk_of(fls_runs[k].slot, &in_c);
         if (void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE))
@@ -8826,7 +8825,7 @@ static bool fls_run_end_seq(uint64_t seq)   /* pop by exact seq; true if entry's
     bool freed = false;
     for (size_t k = 0; k < fls_runs.size(); k++) {
         if (fls_runs[k].seq == seq) {
-            freed = fls_run_pop_at(k);
+            freed = fls_run_pop_at(k, true);
             break;
         }
     }
@@ -8855,7 +8854,7 @@ void tt_fls_thread_gone(tt_thread *t)   /* it ended, perhaps in a callback */
     if (__builtin_expect(!__atomic_load_n(&fls_runs_n, __ATOMIC_ACQUIRE), 1)) return;
     tt::ScopedLock l(tls_lock);
     for (size_t k = 0; k < fls_runs.size(); ) {
-        if (!fls_runs[k].fiber && fls_runs[k].thread == t->serial) fls_run_pop_at(k);
+        if (!fls_runs[k].pinned && fls_runs[k].thread == t->serial) fls_run_pop_at(k, false);
         else k++;
     }
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
@@ -8871,14 +8870,16 @@ static void fls_wait_finish(void *p)
 static void fls_wait_runs(DWORD slot)
 {
     const uint64_t me = tt_current()->serial;
-    const uintptr_t my_fiber = fls_cur_fiber();
+    void *key = fls_slot_pin_key(slot);
     auto runs = [&] {
+        unsigned own = key ? tt_pin_count(key) : 0;
+        unsigned active = 0;
         for (const fls_run &r : fls_runs) {
             if (r.slot != slot) continue;
-            bool same = r.fiber ? (r.fiber == my_fiber) : (r.thread == me);
-            if (!same) return true;
+            if (!r.pinned && r.thread == me) continue;
+            active++;
         }
-        return false;
+        return active > own;
     };
     tt::UnwindUndo wait_u((void *)nullptr, fls_wait_finish, /*at_end=*/true);
     while (runs() && !tt_process_is_terminating()) {
