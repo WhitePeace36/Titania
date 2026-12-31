@@ -3493,7 +3493,7 @@ public:
     DirectMusicObj() : master_clock_(ComRef<DMReferenceClock>::adopt(new (std::nothrow) DmMasterClock())) {}
     ~DirectMusicObj()
     {
-        if (!ports_.empty()) {
+        {
             tt::ScopedLock l(g_dm_parent_mtx);
             for (auto *p : ports_) p->clear_parent_locked();
             ports_.clear();
@@ -3504,7 +3504,7 @@ public:
     {
         auto *self = static_cast<DirectMusicObj *>(p);
         if (!self || tt_unwind_ending) return;
-        if (!self->ports_.empty()) {
+        {
             tt::ScopedLock l(g_dm_parent_mtx);
             for (auto *pt : self->ports_) pt->clear_parent_locked();
             self->ports_.clear();

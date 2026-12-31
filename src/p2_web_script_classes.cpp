@@ -27910,7 +27910,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         }
         /* Guard against re-entrant AddRef/Release during Close()->OnStateChange */
         __atomic_store_n(&self->refs_, 1, __ATOMIC_RELEASE);
-        if (!self->close_tried_) {
+        if (self->rt_ && !self->close_tried_) {
             self->close_tried_ = true;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             pthread_mutex_lock(&self->mu_);
@@ -27927,16 +27927,19 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             for (;;) {
                 tt::ComBoxNode<ScriptDispatchObj> *cd = nullptr;
                 tt::ComBoxNode<IUnknown> *unk = nullptr;
+                bool empty = false;
                 {
                     pthread_mutex_lock(&rt->mu);
-                    if (!rt->named_items.empty()) {
+                    if (rt->named_items.empty()) {
+                        empty = true;
+                    } else {
                         auto &back = rt->named_items.back();
                         if (back.code_disp) cd = back.code_disp.detach();
                         else { unk = back.unk.detach(); rt->named_items.pop_back(); }
                     }
                     pthread_mutex_unlock(&rt->mu);
                 }
-                if (!cd && !unk) break;
+                if (empty) break;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 if (cd) {
                     tt::UnwindUndo cd_u(cd, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
@@ -27948,17 +27951,19 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             }
             for (;;) {
                 tt::ComBoxNode<IDispatch> *ws = nullptr;
+                bool empty = false;
                 {
                     pthread_mutex_lock(&rt->mu);
-                    if (!rt->js_with_stack.empty()) {
+                    if (rt->js_with_stack.empty()) {
+                        empty = true;
+                    } else {
                         ws = rt->js_with_stack.back().detach();
                         rt->js_with_stack.pop_back();
                     }
                     pthread_mutex_unlock(&rt->mu);
                 }
-                if (!ws) break;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                ws->release();
+                if (empty) break;
+                if (ws) { __atomic_signal_fence(__ATOMIC_SEQ_CST); ws->release(); }
             }
             {
                 tt::ComBoxNode<IInternetHostSecurityManager_> *sm = nullptr;
@@ -27983,20 +27988,25 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             }
             for (;;) {
                 tt::ComBoxNode<ScriptDispatchObj> *sp = nullptr;
+                bool empty = false;
                 {
                     pthread_mutex_lock(&rt->mu);
-                    if (!rt->sub_protos.empty()) {
+                    if (rt->sub_protos.empty()) {
+                        empty = true;
+                    } else {
                         sp = rt->sub_protos.back().detach();
                         rt->sub_protos.pop_back();
                     }
                     pthread_mutex_unlock(&rt->mu);
                 }
-                if (!sp) break;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                tt::UnwindUndo sp_u(sp, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
-                sp->ptr->clear_props();
-                sp_u.end();
-                sp->release();
+                if (empty) break;
+                if (sp) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt::UnwindUndo sp_u(sp, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
+                    sp->ptr->clear_props();
+                    sp_u.end();
+                    sp->release();
+                }
             }
             ComBox<ScriptDispatchObj> *protos[11] = {
                 &rt->obj_proto, &rt->arr_proto, &rt->fn_proto, &rt->str_proto,

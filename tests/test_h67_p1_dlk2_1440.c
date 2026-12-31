@@ -100,6 +100,10 @@ struct GuestMock {
     int state_closed_calls;
     const GUID *accept_iid;
     GuestMock *item_unk;        /* for IActiveScriptSite::GetItemInfo */
+    GuestMock *item_unk_b;      /* second named item ("hostB") */
+    GuestMock *item_unk_trig;   /* third named item ("hostTrig") */
+    int raise_on_invoke;        /* for IDispatch::Invoke during VBScript Class_Terminate */
+    int invoke_calls;
     GUID obj_guid;              /* for IDirectMusicObject::GetDescriptor */
 };
 
@@ -616,7 +620,48 @@ static void test_mf_ext_chained_seh(void)
  * 5. p2_web_script_classes.cpp: ActiveScriptEngineObj
  * ============================================================================ */
 static const GUID CLSID_JScript_t     = { 0xF414C260, 0x6AC0, 0x11CF, { 0xB6,0xD1,0x00,0xAA,0x00,0xBB,0xBB,0x58 } };
+static const GUID CLSID_VBScript_t    = { 0xB54F3741, 0x5B07, 0x11CF, { 0xA4,0xB0,0x00,0xAA,0x00,0x4A,0x55,0xE8 } };
 static const GUID IID_IActiveScript_t = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F,0x20,0x00,0x80,0x5F,0x2C,0xD0,0x64 } };
+#ifdef _WIN64
+static const GUID IID_IActiveScriptParse_t = { 0xC7EF7658, 0xE1EE, 0x480E, { 0x97,0xEA,0xD5,0x2C,0xB4,0xD7,0x6D,0x17 } };
+#else
+static const GUID IID_IActiveScriptParse_t = { 0xBB1A2AE2, 0xA4F9, 0x11CF, { 0x8F,0x20,0x00,0x80,0x5F,0x2C,0xD0,0x64 } };
+#endif
+
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *InitNew)(void *);
+    HRESULT (WINAPI *AddScriptlet)(void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, uintptr_t, ULONG, DWORD, BSTR *, EXCEPINFO *);
+    HRESULT (WINAPI *ParseScriptText)(void *, LPCWSTR, LPCWSTR, IUnknown *, LPCWSTR, uintptr_t, ULONG, DWORD, VARIANT *, EXCEPINFO *);
+} IActiveScriptParseVtbl_t;
+
+static HRESULT WINAPI trig_get_ids_full(GuestMock *self, REFIID riid, LPOLESTR *names, UINT cNames, LCID lcid, DISPID *rgDispId)
+{
+    (void)self; (void)riid; (void)names; (void)lcid;
+    if (cNames && rgDispId) rgDispId[0] = 1;
+    return S_OK;
+}
+static HRESULT WINAPI trig_invoke(GuestMock *self, DISPID id, REFIID riid, LCID lcid, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
+{
+    (void)id; (void)riid; (void)lcid; (void)flags; (void)dp; (void)res; (void)ei; (void)argerr;
+    if (self->raise_on_invoke) {
+        self->invoke_calls++;
+        self->raise_on_invoke = 0;
+        RaiseException(EXC_H67_SEH, 0, 0, NULL);
+    }
+    return S_OK;
+}
+static const GuestMockVtbl g_trig_disp_vtbl = {
+    mock_qi, mock_addref, mock_release,
+    mock_stub,                                 /* 3: GetTypeInfoCount */
+    mock_stub,                                 /* 4: GetTypeInfo */
+    (HRESULT (WINAPI *)(GuestMock *, void *, void *, void *, void *))trig_get_ids_full, /* 5: GetIDsOfNames */
+    (HRESULT (WINAPI *)(GuestMock *, void *, void *, void *, void *))trig_invoke,       /* 6: Invoke */
+    mock_stub, mock_stub, mock_stub, mock_stub, mock_stub,
+    mock_stub, mock_stub, mock_stub, mock_stub, mock_stub, mock_stub
+};
 
 typedef struct {
     HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
@@ -638,16 +683,21 @@ static HRESULT WINAPI site_get_lcid(GuestMock *self, void *a1, void *a2, void *a
 }
 static HRESULT WINAPI site_get_item_info(GuestMock *self, void *a1, void *a2, void *a3, void *a4)
 {
-    (void)a1;
+    LPCWSTR name = (LPCWSTR)a1;
     DWORD mask = (DWORD)(uintptr_t)a2;
     IUnknown **ppunk = (IUnknown **)a3;
     void **ppti = (void **)a4;
     if (ppunk) *ppunk = NULL;
     if (ppti) *ppti = NULL;
-    if ((mask & 1) && ppunk && self->item_unk) {
-        mock_addref(self->item_unk);
-        *ppunk = (IUnknown *)self->item_unk;
-        return S_OK;
+    if ((mask & 1) && ppunk) {
+        GuestMock *target = self->item_unk;
+        if (name && wcscmp(name, L"hostB") == 0 && self->item_unk_b) target = self->item_unk_b;
+        else if (name && wcscmp(name, L"hostTrig") == 0 && self->item_unk_trig) target = self->item_unk_trig;
+        if (target) {
+            mock_addref(target);
+            *ppunk = (IUnknown *)target;
+            return S_OK;
+        }
     }
     return E_NOTIMPL;
 }
@@ -697,6 +747,68 @@ static void test_activescript_chained_seh(void)
         CHECK(site.state_closed_calls == 1, "ActiveScript OnStateChange(CLOSED) called=%d", site.state_closed_calls);
         CHECK(site.refs == 1, "ActiveScript site drained refs=%ld", (long)site.refs);
         CHECK(named_item.refs == 1, "ActiveScript named_item drained refs=%ld", (long)named_item.refs);
+    }
+
+    /* 5b. Multi-item VBScript ActiveScriptEngineObj::destroy() drain:
+     *     Class_Terminate raises SEH inside Close() BEFORE rt_->named_items is swapped,
+     *     forcing destroy()'s retry loop to drain named_items directly:
+     *       [0] hostA (unk=item_a)
+     *       [1] hostB (unk=item_b, raises SEH in Release())
+     *       [2] hostTrig (unk=trig, raises SEH in Invoke() during Class_Terminate)
+     *       [3] hostCodeOnly (SCRIPTITEM_CODEONLY: code_disp != NULL, unk == NULL)
+     *     Verifies trailing null-unk item does NOT cause early loop exit, and item_a is
+     *     still drained after item_b's Release() raises SEH. */
+    void *vbs = NULL;
+    hr = CoCreateInstance(&CLSID_VBScript_t, NULL, CLSCTX_INPROC_SERVER, &IID_IActiveScript_t, &vbs);
+    CHECK(SUCCEEDED(hr) && vbs != NULL, "CoCreateInstance(VBScript) hr=0x%lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && vbs) {
+        IActiveScriptVtbl_t *vt = *(IActiveScriptVtbl_t **)vbs;
+        void *parse = NULL;
+        hr = vt->QueryInterface(vbs, &IID_IActiveScriptParse_t, &parse);
+        CHECK(SUCCEEDED(hr) && parse != NULL, "QI IActiveScriptParse hr=0x%lx", (unsigned long)hr);
+        if (SUCCEEDED(hr) && parse) {
+            IActiveScriptParseVtbl_t *pvt = *(IActiveScriptParseVtbl_t **)parse;
+            GuestMock site, item_a, item_b, trig;
+            mock_init(&site, &g_script_site_vtbl, NULL);
+            mock_init(&item_a, NULL, NULL);
+            mock_init(&item_b, NULL, NULL);
+            mock_init(&trig, &g_trig_disp_vtbl, &IID_IDispatch);
+            site.item_unk = &item_a;
+            site.item_unk_b = &item_b;
+            site.item_unk_trig = &trig;
+            CHECK(SUCCEEDED(vt->SetScriptSite(vbs, &site)), "VBScript SetScriptSite");
+            CHECK(SUCCEEDED(pvt->InitNew(parse)), "VBScript InitNew");
+            CHECK(SUCCEEDED(vt->AddNamedItem(vbs, L"hostA", 0x2 /* ISVISIBLE */)), "AddNamedItem hostA");
+            CHECK(SUCCEEDED(vt->AddNamedItem(vbs, L"hostB", 0x2 /* ISVISIBLE */)), "AddNamedItem hostB");
+            CHECK(SUCCEEDED(vt->AddNamedItem(vbs, L"hostTrig", 0x2 /* ISVISIBLE */)), "AddNamedItem hostTrig");
+            CHECK(SUCCEEDED(vt->AddNamedItem(vbs, L"hostCodeOnly", 0x200 /* SCRIPTITEM_CODEONLY */)), "AddNamedItem hostCodeOnly");
+            const WCHAR *code =
+                L"Class Boom\r\n"
+                L"  Private Sub Class_Terminate()\r\n"
+                L"    hostTrig.Ping\r\n"
+                L"  End Sub\r\n"
+                L"End Class\r\n"
+                L"Dim g_a, g_b, g_o\r\n"
+                L"g_a = IsObject(hostA)\r\n"
+                L"g_b = IsObject(hostB)\r\n"
+                L"Set g_o = New Boom\r\n";
+            CHECK(SUCCEEDED(pvt->ParseScriptText(parse, code, NULL, NULL, NULL, 0, 0, 0, NULL, NULL)), "VBScript ParseScriptText");
+            CHECK(SUCCEEDED(vt->SetScriptState(vbs, 1 /* STARTED */)), "VBScript SetScriptState(STARTED)");
+            pvt->Release(parse);
+            CHECK(item_a.refs >= 2 && item_b.refs >= 2, "VBScript resolved hostA/hostB refs=(%ld,%ld)", (long)item_a.refs, (long)item_b.refs);
+            trig.raise_on_invoke = 1;
+            item_b.raise_on_release = 1;
+            int caught = 0;
+            RUN_CATCH(caught, vt->Release(vbs));
+            CHECK(caught == 1, "VBScript multi-item SEH caught=%d", caught);
+            CHECK(trig.invoke_calls == 1, "VBScript Class_Terminate fired=%d", trig.invoke_calls);
+            CHECK(item_b.releases >= 1 && item_b.refs == 1, "VBScript item_b drained releases=%ld refs=%ld", (long)item_b.releases, (long)item_b.refs);
+            CHECK(item_a.releases >= 1 && item_a.refs == 1, "VBScript item_a drained past null-unk trailing item releases=%ld refs=%ld", (long)item_a.releases, (long)item_a.refs);
+            CHECK(trig.refs == 1, "VBScript trig drained refs=%ld", (long)trig.refs);
+            CHECK(site.refs == 1, "VBScript site drained refs=%ld", (long)site.refs);
+        } else {
+            vt->Release(vbs);
+        }
     }
 }
 
