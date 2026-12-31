@@ -665,8 +665,9 @@ static void test_mt_review_pins(void)
     ok(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory1, NULL, (void **)&fac1) == S_OK && fac1,
        "MT CreateFactory1");
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                   &fl, 1, D3D11_SDK_VERSION, &d3d, NULL, &d3dc);
+    PFN_D3D11_CREATE_DEVICE pCreate = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(LoadLibraryA("d3d11.dll"), "D3D11CreateDevice");
+    HRESULT hr = pCreate ? pCreate(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   &fl, 1, D3D11_SDK_VERSION, &d3d, NULL, &d3dc) : E_FAIL;
     ok(hr == S_OK && d3d, "MT D3D11CreateDevice: %#lx", hr);
     if (d3d) ok(QI(d3d, &IID_IDXGIDevice, &dxgi) == S_OK && dxgi, "MT QI IDXGIDevice");
     if (fac1 && dxgi) {

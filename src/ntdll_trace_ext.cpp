@@ -590,7 +590,7 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
         if (!tt::try_hash_insert_probe(g_trace_dbs)) {
             l.unlock();
             __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
-            pthread_mutex_destroy(&db->Lock);
+            db->Lock.~CallMutex();
             tt_heap_free(db->Buckets);
             tt_heap_free(db);
             return nullptr;

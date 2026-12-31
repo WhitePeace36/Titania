@@ -1718,7 +1718,7 @@ MCIERROR save_wave_file(Device *d, const str &path)
  * Drops cmd_lock (via lk) while joining the player/recorder thread so concurrent/re-entrant MCI calls
  * never deadlock on cmd_lock. Caller must keep d alive (d->waiters > 0). Returns false if ExitProcess
  * prevented joining the player thread (caller must not free d). */
-bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock *lk = nullptr, uint64_t only_gen = 0)
+bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock<tt::CallMutex> *lk = nullptr, uint64_t only_gen = 0)
 {
     for (;;) {
         HANDLE t = nullptr;
@@ -1999,7 +1999,7 @@ void reap(tt::UnwindLock<tt::CallMutex> *lk = nullptr)
 }
 /* Stops a device's player/recorder thread with cmd_lock released while pinning d via waiters,
  * then re-validates d by id. Returns false if the device was closed concurrently. */
-bool stop_player_cmd(Device *&d, UINT id, bool abort_notify, tt::UnwindLock *lk, uint64_t only_gen = 0)
+bool stop_player_cmd(Device *&d, UINT id, bool abort_notify, tt::UnwindLock<tt::CallMutex> *lk, uint64_t only_gen = 0)
 {
     tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
     {
