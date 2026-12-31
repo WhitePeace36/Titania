@@ -348,7 +348,7 @@ void draw_figures(gdi_dc *dc, const figures *fill_figs, bool winding, bool latti
     gdi_bitmap *db = dc->surface;
     HDC dst_h = (HDC)dc->handle;
     bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 &&
-                      db && db->handle && !db->window_surface && !db->kmt &&
+                      mem_bitmap_pinnable(db) &&
                       (!do_fill || br.solid || (br.brush && br.brush->style != 5));
     gdi_bitmap *pdb = (can_unlock && !db->stock) ? db : nullptr;
     gdi_brush *pbr = (can_unlock && do_fill && !br.solid && br.brush && !br.brush->stock) ? const_cast<gdi_brush *>(br.brush) : nullptr;

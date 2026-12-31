@@ -118,13 +118,17 @@ static void test_view(const char *name)
     CHECK(seen.ExceptionCode == 0xC0000005 && seen.NumberParameters == 2, "unmapped: " SHOW);
 }
 
-static HDC dc;
+static HDC dc, to_dc;
+static HRGN rgn_lock;
 static DWORD WINAPI draw_too(void *)
 {
     HDC d = CreateCompatibleDC(nullptr);
     HBITMAP b = CreateBitmap(8, 8, 1, 32, nullptr);
     SelectObject(d, b);
-    BOOL ok = PatBlt(d, 0, 0, 8, 8, WHITENESS) && GetPixel(d, 1, 1) == 0xFFFFFF && PatBlt(dc, 0, 0, 64, 1, WHITENESS);
+    RECT rc = {};
+    BOOL ok = PatBlt(d, 0, 0, 8, 8, WHITENESS) && GetPixel(d, 1, 1) == 0xFFFFFF && PatBlt(dc, 0, 0, 64, 1, WHITENESS) &&
+              GetTextCharacterExtra(dc) != (int)0x80000000 && GetTextCharacterExtra(to_dc) != (int)0x80000000 &&
+              GetRgnBox(rgn_lock, &rc) != 0;
     DeleteDC(d); DeleteObject(b);
     return ok;
 }
@@ -135,34 +139,43 @@ static void test_lock(const char *name)
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 64; bi.bmiHeader.biHeight = -256;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 24;
-    void *bits = nullptr;
+    void *bits = nullptr, *bits32 = nullptr;
     dc = CreateCompatibleDC(nullptr);
     HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, map, 0);
-    CHECK(bm && bits && SelectObject(dc, bm), "CreateDIBSection: %lu", GetLastError());
-    if (!bm || !cut()) return;
-    static HDC to;
+    BITMAPINFO bi32_sec = bi; bi32_sec.bmiHeader.biBitCount = 32;
+    HBITMAP bm32 = CreateDIBSection(dc, &bi32_sec, DIB_RGB_COLORS, &bits32, map, 0);
+    CHECK(bm && bits && bm32 && bits32 && SelectObject(dc, bm), "CreateDIBSection: %lu", GetLastError());
+    if (!bm || !bm32 || !cut()) return;
     static BITMAPINFO bi32;
     static char out[64 * 256 * 4];
-    to = CreateCompatibleDC(nullptr);
-    SelectObject(to, CreateBitmap(64, 64, 1, 32, nullptr));
+    to_dc = CreateCompatibleDC(nullptr);
+    SelectObject(to_dc, CreateBitmap(64, 64, 1, 32, nullptr));
+    rgn_lock = CreateRectRgn(5, 100, 50, 150);
     bi32 = bi; bi32.bmiHeader.biBitCount = 32;
     /* (Windows draws in the kernel; what these calls say there for such a bitmap is not recorded: the exception or an answer) */
     static void (*const draw[])(void) = {
         [] { GetPixel(dc, 5, 100); }, [] { SetPixel(dc, 5, 100, 0); }, [] { Ellipse(dc, 5, 100, 50, 150); }, [] { MoveToEx(dc, 5, 100, nullptr); LineTo(dc, 50, 150); },
         [] { TextOutA(dc, 5, 100, "text", 4); }, [] { PatBlt(dc, 0, 100, 64, 100, WHITENESS); }, [] { PatBlt(dc, 5, 100, 50, 50, DSTINVERT); },
-        [] { BitBlt(to, 0, 0, 64, 64, dc, 0, 100, SRCCOPY); }, [] { GetDIBits(dc, (HBITMAP)GetCurrentObject(dc, OBJ_BITMAP), 0, 256, out, &bi32, DIB_RGB_COLORS); } };
+        [] { BitBlt(to_dc, 0, 0, 64, 64, dc, 0, 100, SRCCOPY); }, [] { StretchBlt(to_dc, 0, 0, 64, 64, dc, 0, 100, 64, 64, SRCCOPY); },
+        [] { FillRgn(dc, rgn_lock, (HBRUSH)GetStockObject(WHITE_BRUSH)); }, [] { InvertRgn(dc, rgn_lock); },
+        [] { GetDIBits(dc, (HBITMAP)GetCurrentObject(dc, OBJ_BITMAP), 0, 256, out, &bi32, DIB_RGB_COLORS); } };
     int faulted = 0;
-    for (unsigned i = 0; i < sizeof draw / sizeof *draw; i++) {
-        const DWORD code = code_of(draw[i]);
-        printf("drawing call %u: %lx\n", i, code); fflush(stdout);
-        CHECK(!code || code == 0xC0000006, "drawing call: " SHOW);
-        faulted += code == 0xC0000006;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        SelectObject(dc, pass == 0 ? bm : bm32);
+        for (unsigned i = 0; i < sizeof draw / sizeof *draw; i++) {
+            const DWORD code = code_of(draw[i]);
+            printf("drawing call %u.%u: %lx\n", pass, i, code); fflush(stdout);
+            CHECK(!code || code == 0xC0000006, "drawing call: " SHOW);
+            faulted += code == 0xC0000006;
+        }
     }
+    SelectObject(dc, bm);
     CHECK(faulted, "no drawing call faulted: nothing was tested");
     HANDLE t = CreateThread(nullptr, 0, draw_too, nullptr, 0, nullptr);
     DWORD ok = 0;
     CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ok) && ok == 1, "another thread draws: %lu", ok);
     CHECK(PatBlt(dc, 0, 0, 64, 1, BLACKNESS) && GetPixel(dc, 1, 0) == 0, "this one draws");
+    DeleteObject(rgn_lock);
     if (auto region = (LONGLONG (WINAPI *)(int, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest"))
         CHECK(region(0, 0) == 0, "a no-suspend region is left");
 }

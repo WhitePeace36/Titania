@@ -262,11 +262,10 @@ static WINAPI __attribute__((noinline, cold)) COLORREF get_pixel_slow(HDC h, int
             int ty = (int)(meta & 0xFFu);
             if (ty == G_MEMDC) {
                 if (gdi_obj_fast_trylock(o)) {
+                    gdi_fast_mu_guard mu(o);
                     bool valid = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
                                  __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o;
-                    COLORREF res = valid ? get_pixel_core(static_cast<gdi_dc *>(o), x, y) : 0xFFFFFFFF;
-                    gdi_obj_fast_unlock(o);
-                    return res;
+                    return valid ? get_pixel_core(static_cast<gdi_dc *>(o), x, y) : 0xFFFFFFFF;
                 }
             } else {
                 gdi_dc *dc = static_cast<gdi_dc *>(o);
@@ -292,12 +291,13 @@ static WINAPI TT_NOSP COLORREF tt_GetPixel(HDC h, int x, int y)
             gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
             if (!o) return 0xFFFFFFFF;
             if ((int)(meta & 0xFFu) == G_MEMDC && gdi_obj_fast_trylock(o)) {
+                gdi_fast_mu_guard mu(o);
                 bool valid = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
                              __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o;
-                if (!valid) { gdi_obj_fast_unlock(o); return 0xFFFFFFFF; }
+                if (!valid) return 0xFFFFFFFF;
                 gdi_dc *dc = static_cast<gdi_dc *>(o);
                 gdi_bitmap *b = dc->surface;
-                if (!b || b == default_bitmap || dc->print) { gdi_obj_fast_unlock(o); return 0xFFFFFFFF; }
+                if (!b || b == default_bitmap || dc->print) return 0xFFFFFFFF;
                 if (__builtin_expect(b->argb() && b->top && !dc->visrgn && !dc->s.meta &&
                                      (!dc->s.clip || !dc->s.clip->r.data) && misc_dc_id_scale(dc), 1)) {
                     int64_t lx = (int64_t)x - dc->s.wnd_org.x + dc->s.vp_org.x;
@@ -318,10 +318,8 @@ static WINAPI TT_NOSP COLORREF tt_GetPixel(HDC h, int x, int y)
                             }
                         }
                     }
-                    gdi_obj_fast_unlock(o);
                     return res;
                 }
-                gdi_obj_fast_unlock(o);
             }
         }
     }

@@ -303,6 +303,10 @@ void tt_gdi::gdi_shared_leave_unwind(void *stripe_ptr)
         if (tt_nosuspend > 0) tt_nosuspend_leave();
     }
 }
+void tt_gdi::gdi_obj_fast_unlock_unwind(void *p)
+{
+    if (p) gdi_obj_fast_unlock(static_cast<gdi_obj *>(p));
+}
 
 /* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]):
  * 24 bytes on x64 and WOW64 i386 (64-bit win32k shared table; native 32-bit Windows uses 16 bytes) */

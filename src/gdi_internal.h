@@ -176,7 +176,8 @@ WINAPI int  gdi_shared_try_enter_ms(void);
 WINAPI void gdi_shared_leave_ms(int stripe);
 int  gdi_shared_try_enter(void);
 void gdi_shared_leave(int stripe);
-void gdi_shared_leave_unwind(void *stripe_ptr);
+void gdi_shared_leave_unwind(void *stripe_ptr);   /* the entry of gdi_shared_guard: the fault handler knows it by its address (seh_diag.h) */
+void gdi_obj_fast_unlock_unwind(void *p);
 WINAPI HGDIOBJ gdi_add_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
 WINAPI void gdi_remove_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
 void gdi_return_cached_slot_locked(uint32_t slot_idx, int stripe);
@@ -285,6 +286,32 @@ struct gdi_shared_guard_ms : gdi_shared_hold_ms {
     gdi_shared_guard_ms(const gdi_shared_guard_ms &) = delete;
     gdi_shared_guard_ms &operator=(const gdi_shared_guard_ms &) = delete;
 };
+/* Unwind-safe per-object fast_mu guard (must be declared after gdi_shared_guard* so unwind unlocks fast_mu before leaving the stripe). */
+struct gdi_fast_mu_hold {
+    gdi_obj *o = nullptr;
+    __attribute__((always_inline)) explicit gdi_fast_mu_hold(gdi_obj *obj = nullptr) : o(obj) {}
+    __attribute__((always_inline)) ~gdi_fast_mu_hold() { if (o) gdi_obj_fast_unlock(o); }
+    gdi_fast_mu_hold(const gdi_fast_mu_hold &) = delete;
+    gdi_fast_mu_hold &operator=(const gdi_fast_mu_hold &) = delete;
+};
+struct gdi_fast_mu_unwind : tt_unwind_entry {
+    __attribute__((always_inline)) explicit gdi_fast_mu_unwind(void *obj = nullptr) : tt_unwind_entry(obj, gdi_obj_fast_unlock_unwind) {}
+    __attribute__((always_inline)) void arm(void *obj)
+    {
+        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = obj;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+};
+struct gdi_fast_mu_guard {
+    gdi_fast_mu_hold hold;
+    gdi_fast_mu_unwind on_unwind;
+    __attribute__((always_inline)) gdi_fast_mu_guard() = default;
+    __attribute__((always_inline)) explicit gdi_fast_mu_guard(gdi_obj *obj) : hold(obj), on_unwind(obj) {}
+    __attribute__((always_inline)) void set(gdi_obj *obj) { hold.o = obj; on_unwind.arm(obj); }
+    __attribute__((always_inline)) ~gdi_fast_mu_guard() = default;
+    gdi_fast_mu_guard(const gdi_fast_mu_guard &) = delete;
+    gdi_fast_mu_guard &operator=(const gdi_fast_mu_guard &) = delete;
+};
 static inline uint32_t gdi_rop2(int r, uint32_t p, uint32_t d)
 {
     switch (r) {
@@ -312,6 +339,7 @@ static inline __attribute__((always_inline)) bool gdi_brush_shared_safe(HGDIOBJ 
  * + per-DC fast_mu via trylock (so contention or two-DC ordering falls back cleanly to exclusive gdi_lock). */
 struct memdc_shared_lock {
     gdi_shared_guard_ms sg;
+    gdi_fast_mu_guard mu;
     gdi_dc *dc = nullptr;
     __attribute__((always_inline)) explicit memdc_shared_lock(HDC h)
     {
@@ -322,20 +350,19 @@ struct memdc_shared_lock {
         if (__builtin_expect(gdi_get_shared(h, G_MEMDC) == o && d->kind == 0 && d->type == G_MEMDC &&
                              !d->mf && !d->print &&
                              (!d->surface || (d->surface != default_bitmap && !d->surface->window_surface && !d->surface->kmt)), 1)) {
+            mu.set(o);
             dc = d;
             return;
         }
         gdi_obj_fast_unlock(o);
     }
-    __attribute__((always_inline)) ~memdc_shared_lock()
-    {
-        if (dc) gdi_obj_fast_unlock(dc);
-    }
+    __attribute__((always_inline)) ~memdc_shared_lock() = default;
     memdc_shared_lock(const memdc_shared_lock &) = delete;
     memdc_shared_lock &operator=(const memdc_shared_lock &) = delete;
 };
 struct memdc_shared_pair {
     gdi_shared_guard_ms sg;
+    gdi_fast_mu_guard mu_d, mu_s;
     gdi_dc *dc = nullptr, *sdc = nullptr;
     __attribute__((always_inline)) memdc_shared_pair(HDC hd, HDC hs)
     {
@@ -350,6 +377,7 @@ struct memdc_shared_pair {
             return;
         }
         if ((uint32_t)(uintptr_t)hd == (uint32_t)(uintptr_t)hs) {
+            mu_d.set(od);
             dc = d; sdc = d;
             return;
         }
@@ -366,13 +394,11 @@ struct memdc_shared_pair {
             gdi_obj_fast_unlock(od);
             return;
         }
+        mu_d.set(od);
+        mu_s.set(os);
         dc = d; sdc = s;
     }
-    __attribute__((always_inline)) ~memdc_shared_pair()
-    {
-        if (sdc && sdc != dc) gdi_obj_fast_unlock(sdc);
-        if (dc) gdi_obj_fast_unlock(dc);
-    }
+    __attribute__((always_inline)) ~memdc_shared_pair() = default;
     memdc_shared_pair(const memdc_shared_pair &) = delete;
     memdc_shared_pair &operator=(const memdc_shared_pair &) = delete;
 };
@@ -411,7 +437,7 @@ extern "C" int tt_gdi_lock_depth(void);
 namespace tt_gdi {
 static inline bool mem_bitmap_pinnable(const gdi_bitmap *b)
 {
-    return b && b->handle && !b->window_surface && !b->kmt;
+    return b && b->handle && !b->window_surface && !b->kmt && !b->view;
 }
 /* Whether r (surface pixels) of a bitmap can be written: the program can protect or free memory of its own that it draws in
  * (D3DKMTCreateDCFromMemory; not a DIB section's bits). Row by row where a row spans pages: the pages beside r do not count. */

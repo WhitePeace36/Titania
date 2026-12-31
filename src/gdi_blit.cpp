@@ -393,13 +393,13 @@ static WINAPI BOOL fill_rgn_shared(gdi_dc *dc, HGDIOBJ rgn, HGDIOBJ hb, BOOL *re
     gdi_paint p; bool paint_ok = false;
     if (!paint_for_brush_shared(dc, hb, &p, &paint_ok)) return FALSE;
     if (!gdi_obj_fast_trylock(r)) return FALSE;
-    if (gdi_get_shared(rgn, G_REGION) != r) { gdi_obj_fast_unlock(r); return FALSE; }
+    gdi_fast_mu_guard rmu(r);
+    if (gdi_get_shared(rgn, G_REGION) != r) return FALSE;
     BOOL ok = TRUE;
     if (paint_ok) {
         p.rop2 = dc->s.rop2;
         ok = fill_region_logical(dc, &r->r, &p);
     }
-    gdi_obj_fast_unlock(r);
     *res_out = ok;
     return TRUE;
 }
@@ -445,13 +445,11 @@ static WINAPI TT_NOSP BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
             gdi_region *r = static_cast<gdi_region *>(gdi_get_shared(rgn, G_REGION));
             if (!r) return FALSE;
             if (gdi_obj_fast_trylock(r)) {
+                gdi_fast_mu_guard rmu(r);
                 if (gdi_get_shared(rgn, G_REGION) == r) {
                     gdi_paint p; p.rop2 = 6;
-                    BOOL ok = fill_region_logical(dc, &r->r, &p);
-                    gdi_obj_fast_unlock(r);
-                    return ok;
+                    return fill_region_logical(dc, &r->r, &p);
                 }
-                gdi_obj_fast_unlock(r);
             }
         }
     }
@@ -483,12 +481,9 @@ static WINAPI TT_NOSP BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, in
             if (!r || w <= 0 || hh <= 0) return FALSE;
             gdi_paint p; bool paint_ok = false;
             if (paint_for_brush_shared(dc, hb, &p, &paint_ok) && gdi_obj_fast_trylock(r)) {
-                if (gdi_get_shared(rgn, G_REGION) == r) {
-                    BOOL ok = paint_ok ? frame_rgn_dc(dc, r, &p, w, hh) : TRUE;
-                    gdi_obj_fast_unlock(r);
-                    return ok;
-                }
-                gdi_obj_fast_unlock(r);
+                gdi_fast_mu_guard rmu(r);
+                if (gdi_get_shared(rgn, G_REGION) == r)
+                    return paint_ok ? frame_rgn_dc(dc, r, &p, w, hh) : TRUE;
             }
         }
     }
