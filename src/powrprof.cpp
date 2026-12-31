@@ -1189,7 +1189,10 @@ static WINAPI DWORD tt_PowerGetActiveScheme(HANDLE root, GUID **out)
     GUID *p = (GUID *)tt_local_alloc(sizeof(GUID), false);
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
     *p = cur;
-    *out = p;
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
+        tt_LocalFree(p);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 

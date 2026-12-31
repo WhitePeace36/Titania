@@ -706,13 +706,24 @@ static bool prep_mii(const MII &in, bool ansi, MiiPrep *out)
         }
     }
     if ((f & MIIM_STRING_) && in.dwTypeData) {
-        size_t len = 0;
+        bool oom = false;
         if (ansi) {
-            if (!tt_safe_cstrnlen((const char *)in.dwTypeData, 65536, &len)) { tt_set_last_error(ERROR_NOACCESS); return false; }
-            out->text = (const char16_t *)tt::A16((const char *)in.dwTypeData).c_str();
+            std::string tmp;
+            if (!tt_peek_guest_astr((const char *)in.dwTypeData, tmp, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+                return false;
+            }
+            tt::A16 w(tmp.c_str());
+            if (!w.c_str()) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return false;
+            }
+            out->text = (const char16_t *)w.c_str();
         } else {
-            if (!tt_safe_cwcsnlen(in.dwTypeData, 65536, &len)) { tt_set_last_error(ERROR_NOACCESS); return false; }
-            out->text.assign((const char16_t *)in.dwTypeData, len);
+            if (!tt_peek_guest_wstr(in.dwTypeData, out->text, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+                return false;
+            }
         }
         out->has_text = true;
     }

@@ -2560,7 +2560,7 @@ static WINAPI void tt_RecordFeatureUsage(uint32_t feature_id, uint32_t kind, uin
     if (it != fs.usage.end()) {
         it->second.total_count += (addend ? addend : 1u);
         it->second.last_kind = kind;
-    } else if (fs.usage.size() < 4096 && tt::try_hash_insert_probe(fs.usage)) {
+    } else if (tt::try_hash_insert_probe(fs.usage)) {
         auto &rec = fs.usage[feature_id];
         rec.total_count += (addend ? addend : 1u);
         rec.last_kind = kind;
@@ -2637,7 +2637,7 @@ static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_
     auto it = fs.usage.find(feature_id);
     if (it != fs.usage.end())
         it->second.error_count++;
-    else if (fs.usage.size() < 4096 && tt::try_hash_insert_probe(fs.usage))
+    else if (tt::try_hash_insert_probe(fs.usage))
         fs.usage[feature_id].error_count++;
 }
 

@@ -7277,8 +7277,8 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStr(IPropertyBag_ps *bag, const WCHAR
 }
 static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const WCHAR *name, WCHAR **ppsz)
 {
-    if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_INVALIDARG;
-    *ppsz = nullptr;
+    WCHAR *nil = nullptr;
+    if (!ppsz || !tt_probe_poke_copy(ppsz, &nil, sizeof(nil))) return E_INVALIDARG;
     PROPVARIANT v{};
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
@@ -7291,10 +7291,17 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
     }
     WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(alloc_bytes);
     if (!out) { pb_var_clear(&v); return E_OUTOFMEMORY; }
-    if (n) memcpy(out, v.pwszVal, n * sizeof(WCHAR));
+    if (n && !tt_probe_peek_copy(out, v.pwszVal, n * sizeof(WCHAR))) {
+        tt_CoTaskMemFree(out);
+        pb_var_clear(&v);
+        return E_POINTER_;
+    }
     out[n] = 0;
     pb_var_clear(&v);
-    *ppsz = out;
+    if (!tt_probe_poke_copy(ppsz, &out, sizeof(out))) {
+        tt_CoTaskMemFree(out);
+        return E_POINTER_;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHAR *name, const WCHAR *val)

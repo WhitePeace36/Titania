@@ -3010,11 +3010,11 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
     xmlDocPtr d = xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!d) { if (unread) *unread = xml[0] != 0; return out; }   /* (a zero: an empty resource) */
     xmlNode *root = xmlDocGetRootElement(d);
-    for (xmlNode *c = root ? root->children : nullptr; c && out.size() < 4096; c = c->next) {
+    for (xmlNode *c = root ? root->children : nullptr; c; c = c->next) {
         if (c->type != XML_ELEMENT_NODE || strcmp((const char *)c->name, "compatibility") || !compat_ns(c)) continue;
-        for (xmlNode *app = c->children; app && out.size() < 4096; app = app->next) {
+        for (xmlNode *app = c->children; app; app = app->next) {
             if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application") || !compat_ns(app)) continue;
-            for (xmlNode *e = app->children; e && out.size() < 4096; e = e->next) {
+            for (xmlNode *e = app->children; e; e = e->next) {
                 if (e->type != XML_ELEMENT_NODE || !compat_ns(e)) continue;
                 if (!strcmp((const char *)e->name, "supportedOS")) {
                     GUID g = {};
@@ -3022,6 +3022,7 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
                         COMPAT_ELEM_ el = {};
                         el.Id = g;
                         el.Type = 1 /* ACTCTX_COMPATIBILITY_ELEMENT_TYPE_OS */;
+                        if (!tt::try_vec_grow(out, out.size() + 1)) goto compat_done;
                         out.push_back(el);
                     }
                 } else if (!strcmp((const char *)e->name, "maxversiontested")) {
@@ -3030,12 +3031,14 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
                         COMPAT_ELEM_ el = {};
                         el.Type = 3 /* ACTCTX_COMPATIBILITY_ELEMENT_TYPE_MAXVERSIONTESTED */;
                         el.MaxVersionTested = v;
+                        if (!tt::try_vec_grow(out, out.size() + 1)) goto compat_done;
                         out.push_back(el);
                     }
                 }
             }
         }
     }
+compat_done:
     xmlFreeDoc(d);
     return out;
 }

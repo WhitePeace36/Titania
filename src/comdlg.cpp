@@ -444,11 +444,10 @@ struct MinShellView_cd final : public tt::IUnknown {
     wstr folder;
     explicit MinShellView_cd(wstr f = wstr()) : folder(std::move(f)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         static constexpr GUID kIID_IShellView = { 0x000214e3, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-        if (p && (*p == IID_IUnknown_cd || *p == IID_IOleWindow_cd || *p == kIID_IShellView)) { AddRef(); *out = this; return S_OK; }
+        if (g == IID_IUnknown_cd || g == IID_IOleWindow_cd || g == kIID_IShellView) { AddRef(); return tt_com_qi_publish_ref(out, this, this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -485,11 +484,10 @@ struct MinShellBrowser_cd final : public tt::IUnknown {
     HWND hwnd = nullptr;
     wstr status;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         static constexpr GUID kIID_IShellBrowser = { 0x000214e2, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-        if (p && (*p == IID_IUnknown_cd || *p == IID_IOleWindow_cd || *p == kIID_IShellBrowser)) { *out = this; return S_OK; }
+        if (g == IID_IUnknown_cd || g == IID_IOleWindow_cd || g == kIID_IShellBrowser) { return tt_com_qi_publish(out, this) ? S_OK : E_POINTER; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }
@@ -521,12 +519,10 @@ struct MinShellBrowser_cd final : public tt::IUnknown {
     virtual HRESULT WINAPI GetControlWindow(UINT, HWND *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = nullptr; return E_FAIL; }
     virtual HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *r) { if (r && tt_mem_writable(r, sizeof *r)) *r = 0; return S_OK; }
     virtual HRESULT WINAPI QueryActiveShellView(void **ppshv) {
-        if (!ppshv || !tt_mem_writable(ppshv, sizeof *ppshv)) return E_POINTER;
-        *ppshv = nullptr;
+        if (!tt_com_qi_publish(ppshv, nullptr)) return E_POINTER;
         MinShellView_cd *v = new (std::nothrow) MinShellView_cd();
         if (!v) return E_OUTOFMEMORY;
-        *ppshv = v;
-        return S_OK;
+        return tt_com_qi_publish_ref(ppshv, v, v);
     }
     virtual HRESULT WINAPI OnViewWindowActive(void *) { return S_OK; }
     virtual HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) { return S_OK; }
@@ -590,12 +586,11 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
-        if (*p == IID_IUnknown_cd || *p == IID_IFolderView_cd || *p == IID_IFolderView2_cd) {
-            AddRef(); *out = this; return S_OK;
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown_cd || g == IID_IFolderView_cd || g == IID_IFolderView2_cd) {
+            AddRef(); return tt_com_qi_publish_ref(out, this, this);
         }
         return E_NOINTERFACE;
     }
@@ -2206,32 +2201,29 @@ protected:
 
     WINAPI HRESULT qi_common(const GUID &iid, void **out, const GUID &primary_iid)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
-        if (*p == IID_IUnknown_cd || *p == IID_IModalWindow || *p == IID_IFileDialog || *p == primary_iid) {
-            AddRef(); *out = static_cast<I *>(this); return S_OK;
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown_cd || g == IID_IModalWindow || g == IID_IFileDialog || g == primary_iid) {
+            iface = static_cast<I *>(this);
+        } else if (g == IID_IFileDialog2) {
+            iface = static_cast<IFileDialog2_ *>(&fd2_);
+        } else if (g == IID_IFileDialogCustomize || g == IID_IFileDialogCustomizeAlt) {
+            iface = static_cast<IFileDialogCustomize_ *>(this);
+        } else if (g == IID_IOleWindow_cd) {
+            iface = static_cast<IOleWindow_cd *>(this);
+        } else if (g == IID_IServiceProvider_cd) {
+            iface = static_cast<IServiceProvider_cd *>(this);
+        } else if (g == IID_IExplorerBrowserEvents_cd) {
+            iface = static_cast<IExplorerBrowserEvents_cd *>(this);
+        } else if (g == IID_ICommDlgBrowser_cd || g == IID_ICommDlgBrowser2_cd || g == IID_ICommDlgBrowser3_cd) {
+            iface = static_cast<ICommDlgBrowser3_cd *>(this);
+        } else {
+            return E_NOINTERFACE;
         }
-        if (*p == IID_IFileDialog2) {
-            AddRef(); *out = static_cast<IFileDialog2_ *>(&fd2_); return S_OK;
-        }
-        if (*p == IID_IFileDialogCustomize || *p == IID_IFileDialogCustomizeAlt) {
-            AddRef(); *out = static_cast<IFileDialogCustomize_ *>(this); return S_OK;
-        }
-        if (*p == IID_IOleWindow_cd) {
-            AddRef(); *out = static_cast<IOleWindow_cd *>(this); return S_OK;
-        }
-        if (*p == IID_IServiceProvider_cd) {
-            AddRef(); *out = static_cast<IServiceProvider_cd *>(this); return S_OK;
-        }
-        if (*p == IID_IExplorerBrowserEvents_cd) {
-            AddRef(); *out = static_cast<IExplorerBrowserEvents_cd *>(this); return S_OK;
-        }
-        if (*p == IID_ICommDlgBrowser_cd || *p == IID_ICommDlgBrowser2_cd || *p == IID_ICommDlgBrowser3_cd) {
-            AddRef(); *out = static_cast<ICommDlgBrowser3_cd *>(this); return S_OK;
-        }
-        return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<I *>(this));
     }
 
     struct EventSnap {

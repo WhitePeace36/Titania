@@ -834,11 +834,9 @@ static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_p
     set_bstr_err(err, nullptr);
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    NTSTATUS st = 0;
     if (!probe_istream_readable(ticket) || !cb_dm || !pp_dm || base_type > 1 || scope > 2 ||
-        !tt_probe_write_range(cb_dm, sizeof(ULONG), &st) ||
-        !tt_probe_write_range(pp_dm, sizeof(tt_devmodew *), &st)) return E_INVALIDARG;
-    *cb_dm = 0; *pp_dm = nullptr;
+        !tt_poke_zero(cb_dm, sizeof(*cb_dm)) ||
+        !tt_poke_zero(pp_dm, sizeof(*pp_dm))) return E_INVALIDARG;
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     tt_wstr().swap(pname);
@@ -851,8 +849,14 @@ static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_p
     tt_devmodew *out = (tt_devmodew *)tt_heap_alloc(sizeof(tt_devmodew), true);
     if (!out) return E_OUTOFMEMORY;
     *out = dm;
-    *cb_dm = (ULONG)sizeof(tt_devmodew);
-    *pp_dm = out;
+    ULONG out_cb = (ULONG)sizeof(tt_devmodew);
+    if (!tt_probe_poke_copy(cb_dm, &out_cb, sizeof(out_cb)) ||
+        !tt_probe_poke_copy(pp_dm, &out, sizeof(out))) {
+        ULONG zero_cb = 0;
+        (void)tt_probe_poke_copy(cb_dm, &zero_cb, sizeof(zero_cb));
+        tt_heap_free(out);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -925,12 +929,12 @@ static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk2(void *provider, BYTE 
         return HR_E_HANDLE;
     }
     if (!dm || !ticket || !length || size < offsetof(tt_devmodew, dmFormName) || scope > 2 ||
-        !tt_mem_readable(dm, size) ||
-        !tt_mem_writable(ticket, sizeof(BYTE *)) ||
-        !tt_mem_writable(length, sizeof(INT))) return E_INVALIDARG;
-    const tt_devmodew *dmw = (const tt_devmodew *)dm;
-    if (dmw->dmSize < offsetof(tt_devmodew, dmFormName) || dmw->dmSize > size) return E_INVALIDARG;
-    *ticket = nullptr; *length = 0;
+        !tt_mem_readable(dm, size)) return E_INVALIDARG;
+    WORD dm_size = 0;
+    if (!tt_probe_peek_copy(&dm_size, dm + offsetof(tt_devmodew, dmSize), sizeof(dm_size)) ||
+        dm_size < offsetof(tt_devmodew, dmFormName) || dm_size > size) return E_INVALIDARG;
+    if (!tt_poke_zero(ticket, sizeof(*ticket)) ||
+        !tt_poke_zero(length, sizeof(*length))) return E_INVALIDARG;
     tt_devmodew merged = {};
     if (!tt_printer_devmode(pname.c_str(), dm, true, &merged)) return E_FAIL;
     std::string xml = build_print_ticket_xml(merged, scope);
@@ -938,8 +942,14 @@ static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk2(void *provider, BYTE 
     if (!buf) return E_OUTOFMEMORY;
     memcpy(buf, xml.data(), xml.size());
     buf[xml.size()] = 0;
-    *ticket = buf;
-    *length = (INT)xml.size();
+    INT out_len = (INT)xml.size();
+    if (!tt_probe_poke_copy(length, &out_len, sizeof(out_len)) ||
+        !tt_probe_poke_copy(ticket, &buf, sizeof(buf))) {
+        INT zero_len = 0;
+        (void)tt_probe_poke_copy(length, &zero_len, sizeof(zero_len));
+        tt_heap_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -950,9 +960,8 @@ static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE 
     if (ticket_size >= (16u << 20) && !tt::try_alloc_probe((size_t)ticket_size)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
 #endif
     if (!ticket || !ticket_size || !pp_dm || !cb_dm || base_type > 1 || scope > 2 ||
-        !tt_mem_writable(pp_dm, sizeof(BYTE *)) ||
-        !tt_mem_writable(cb_dm, sizeof(ULONG))) return E_INVALIDARG;
-    *pp_dm = nullptr; *cb_dm = 0;
+        !tt_poke_zero(pp_dm, sizeof(*pp_dm)) ||
+        !tt_poke_zero(cb_dm, sizeof(*cb_dm))) return E_INVALIDARG;
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return E_INVALIDARG;
     if (!tt_mem_readable(ticket, ticket_size)) return E_INVALIDARG;
@@ -967,8 +976,14 @@ static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE 
     BYTE *out = (BYTE *)tt_heap_alloc(sizeof(tt_devmodew), true);
     if (!out) return E_OUTOFMEMORY;
     memcpy(out, &dm, sizeof(tt_devmodew));
-    *pp_dm = out;
-    *cb_dm = (ULONG)sizeof(tt_devmodew);
+    ULONG out_cb = (ULONG)sizeof(tt_devmodew);
+    if (!tt_probe_poke_copy(cb_dm, &out_cb, sizeof(out_cb)) ||
+        !tt_probe_poke_copy(pp_dm, &out, sizeof(out))) {
+        ULONG zero_cb = 0;
+        (void)tt_probe_poke_copy(cb_dm, &zero_cb, sizeof(zero_cb));
+        tt_heap_free(out);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -983,9 +998,8 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
     if (ticket && ticket_size >= (INT)(16u << 20) && !tt::try_alloc_probe((size_t)ticket_size)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
 #endif
     if (!caps || !caps_len ||
-        !tt_mem_writable(caps, sizeof(BYTE *)) ||
-        !tt_mem_writable(caps_len, sizeof(INT))) return E_INVALIDARG;
-    *caps = nullptr; *caps_len = 0;
+        !tt_poke_zero(caps, sizeof(*caps)) ||
+        !tt_poke_zero(caps_len, sizeof(*caps_len))) return E_INVALIDARG;
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return E_INVALIDARG;
     if (ticket && ticket_size < 0) return E_INVALIDARG;
@@ -1006,8 +1020,14 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
     if (!buf) return E_OUTOFMEMORY;
     memcpy(buf, xml.data(), xml.size());
     buf[xml.size()] = 0;
-    *caps = buf;
-    *caps_len = (INT)xml.size();
+    INT out_len = (INT)xml.size();
+    if (!tt_probe_poke_copy(caps_len, &out_len, sizeof(out_len)) ||
+        !tt_probe_poke_copy(caps, &buf, sizeof(buf))) {
+        INT zero_len = 0;
+        (void)tt_probe_poke_copy(caps_len, &zero_len, sizeof(zero_len));
+        tt_heap_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1025,18 +1045,21 @@ static WINAPI HRESULT tt_GetDeviceNamespacesThunk(void *provider, INT *pcb_names
 {
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    NTSTATUS st = 0;
     if (!pcb_namespaces || !pbstr_namespaces ||
-        !tt_probe_write_range(pcb_namespaces, sizeof(INT), &st) ||
-        !tt_probe_write_range(pbstr_namespaces, sizeof(WCHAR *), &st)) return E_INVALIDARG;
-    *pcb_namespaces = 0;
-    *pbstr_namespaces = nullptr;
+        !tt_poke_zero(pcb_namespaces, sizeof(*pcb_namespaces)) ||
+        !tt_poke_zero(pbstr_namespaces, sizeof(*pbstr_namespaces))) return E_INVALIDARG;
     static const char16_t kNs[] = u"http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords\n";
     UINT len = (UINT)(sizeof(kNs) / sizeof(kNs[0]) - 1);
     WCHAR *bstr = tt_SysAllocStringLen((const WCHAR *)kNs, len);
     if (!bstr) return E_OUTOFMEMORY;
-    *pbstr_namespaces = bstr;
-    *pcb_namespaces = (INT)(len * sizeof(WCHAR));
+    INT out_cb = (INT)(len * sizeof(WCHAR));
+    if (!tt_probe_poke_copy(pcb_namespaces, &out_cb, sizeof(out_cb)) ||
+        !tt_probe_poke_copy(pbstr_namespaces, &bstr, sizeof(bstr))) {
+        INT zero_cb = 0;
+        (void)tt_probe_poke_copy(pcb_namespaces, &zero_cb, sizeof(zero_cb));
+        tt_SysFreeString(bstr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1044,12 +1067,9 @@ static WINAPI HRESULT tt_GetDeviceDefaultPrintTicketThunk(void *provider, BYTE *
 {
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    NTSTATUS st = 0;
     if (!ppb_ticket || !pcb_ticket ||
-        !tt_probe_write_range(ppb_ticket, sizeof(BYTE *), &st) ||
-        !tt_probe_write_range(pcb_ticket, sizeof(INT), &st)) return E_INVALIDARG;
-    *ppb_ticket = nullptr;
-    *pcb_ticket = 0;
+        !tt_poke_zero(ppb_ticket, sizeof(*ppb_ticket)) ||
+        !tt_poke_zero(pcb_ticket, sizeof(*pcb_ticket))) return E_INVALIDARG;
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     std::string xml = build_print_ticket_xml(dm, 2);
@@ -1057,8 +1077,14 @@ static WINAPI HRESULT tt_GetDeviceDefaultPrintTicketThunk(void *provider, BYTE *
     if (!buf) return E_OUTOFMEMORY;
     memcpy(buf, xml.data(), xml.size());
     buf[xml.size()] = 0;
-    *ppb_ticket = buf;
-    *pcb_ticket = (INT)xml.size();
+    INT out_len = (INT)xml.size();
+    if (!tt_probe_poke_copy(pcb_ticket, &out_len, sizeof(out_len)) ||
+        !tt_probe_poke_copy(ppb_ticket, &buf, sizeof(buf))) {
+        INT zero_len = 0;
+        (void)tt_probe_poke_copy(pcb_ticket, &zero_len, sizeof(zero_len));
+        tt_heap_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

@@ -11,6 +11,7 @@
 #include "../dbus_dl.h"
 #include "ascii.h"
 #include "guid.h"
+#include "try_alloc.h"
 #include <dirent.h>
 #include <net/if.h>
 #include <pthread.h>
@@ -160,7 +161,7 @@ static inline void tt_bluez_read_str_array(DBusMessageIter_ *var_it, std::vector
     while (tt_dbus.iter_get_arg_type(&arr) == 's') {
         const char *s = nullptr;
         tt_dbus.iter_get_basic(&arr, &s);
-        if (s && *s && out.size() < 256) out.emplace_back(s);
+        if (s && *s && tt::try_vec_grow(out, out.size() + 1)) out.emplace_back(s);
         if (!tt_dbus.iter_next(&arr)) break;
     }
 }
@@ -173,7 +174,7 @@ static inline void tt_bluez_read_byte_array(DBusMessageIter_ *var_it, std::vecto
     while (tt_dbus.iter_get_arg_type(&arr) == 'y') {
         uint8_t b = 0;
         tt_dbus.iter_get_basic(&arr, &b);
-        if (out.size() < 4096) out.push_back(b);
+        if (tt::try_vec_grow(out, out.size() + 1)) out.push_back(b);
         if (!tt_dbus.iter_next(&arr)) break;
     }
 }
@@ -267,7 +268,7 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
                             }
                             a.name = !alias.empty() ? alias : raw_name;
                             if (a.powered) a.connectable = true;
-                            if (out.adapters.size() < 64) out.adapters.push_back(std::move(a));
+                            if (tt::try_vec_grow(out.adapters, out.adapters.size() + 1)) out.adapters.push_back(std::move(a));
                         } else if (strcmp(if_name, "org.bluez.Device1") == 0) {
                             tt_bt_device d;
                             d.path = obj_path;
@@ -309,7 +310,7 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
                                 if (!tt_dbus.iter_next(&prop_dict)) break;
                             }
                             d.name = !alias.empty() ? alias : raw_name;
-                            if (out.devices.size() < 512) out.devices.push_back(std::move(d));
+                            if (tt::try_vec_grow(out.devices, out.devices.size() + 1)) out.devices.push_back(std::move(d));
                         } else if (strcmp(if_name, "org.bluez.GattService1") == 0) {
                             tt_bt_gatt_service gs;
                             gs.path = obj_path;
@@ -332,7 +333,7 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
                                 }
                                 if (!tt_dbus.iter_next(&prop_dict)) break;
                             }
-                            if (out.gatt_services.size() < 512) out.gatt_services.push_back(std::move(gs));
+                            if (tt::try_vec_grow(out.gatt_services, out.gatt_services.size() + 1)) out.gatt_services.push_back(std::move(gs));
                         } else if (strcmp(if_name, "org.bluez.GattCharacteristic1") == 0) {
                             tt_bt_gatt_char gc;
                             gc.path = obj_path;
@@ -368,7 +369,7 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
                                 }
                                 if (!tt_dbus.iter_next(&prop_dict)) break;
                             }
-                            if (out.gatt_chars.size() < 1024) out.gatt_chars.push_back(std::move(gc));
+                            if (tt::try_vec_grow(out.gatt_chars, out.gatt_chars.size() + 1)) out.gatt_chars.push_back(std::move(gc));
                         } else if (strcmp(if_name, "org.bluez.GattDescriptor1") == 0) {
                             tt_bt_gatt_desc gd;
                             gd.path = obj_path;
@@ -389,7 +390,7 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
                                 }
                                 if (!tt_dbus.iter_next(&prop_dict)) break;
                             }
-                            if (out.gatt_descs.size() < 1024) out.gatt_descs.push_back(std::move(gd));
+                            if (tt::try_vec_grow(out.gatt_descs, out.gatt_descs.size() + 1)) out.gatt_descs.push_back(std::move(gd));
                         }
                     }
                     if (!tt_dbus.iter_next(&if_dict)) break;

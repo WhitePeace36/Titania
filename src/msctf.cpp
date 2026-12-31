@@ -870,10 +870,8 @@ static inline bool ctf_poke(T *dst, const T &val)
 /* Safe sink container: QI and Release and callbacks ALWAYS happen outside the lock. */
 static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-    memcpy(gid, p, sizeof(GUID));
+    if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+    if (!tt_probe_read_guid(p, gid)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -1632,13 +1630,11 @@ public:
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_ITfCompartment_) {
             AddRef();
-            *out = static_cast<ITfCompartment_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfCompartment_ *>(this), static_cast<ITfCompartment_ *>(this));
         }
         if (g == IID_ITfSource_) {
             AddRef();
-            *out = static_cast<ITfSource_ *>(&source_tearoff_);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfSource_ *>(&source_tearoff_), static_cast<ITfCompartment_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1948,8 +1944,7 @@ public:
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_ITfRange_ || g == IID_ITfRangeACP_) {
             AddRef();
-            *out = static_cast<ITfRangeACP_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfRangeACP_ *>(this), static_cast<ITfRangeACP_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2102,13 +2097,11 @@ public:
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_ITextStoreACPSink_) {
             AddRef();
-            *out = static_cast<ITextStoreACPSink_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITextStoreACPSink_ *>(this), static_cast<ITextStoreACPSink_ *>(this));
         }
         if (g == IID_ITextStoreACPServices_) {
             AddRef();
-            *out = static_cast<ITextStoreACPServices_ *>(&services_tearoff_);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITextStoreACPServices_ *>(&services_tearoff_), static_cast<ITextStoreACPSink_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2744,37 +2737,16 @@ public:
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
-        if (g == IID_IUnknown || g == IID_ITfContext_) {
-            AddRef();
-            *out = static_cast<ITfContext_ *>(this);
-            return S_OK;
-        }
-        if (g == IID_ITfSource_) {
-            AddRef();
-            *out = static_cast<ITfSource_ *>(&source_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfCompartmentMgr_ && comp_mgr_) {
-            AddRef();
-            *out = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfContextComposition_ || g == IID_ITfContextOwnerCompositionServices_) {
-            AddRef();
-            *out = static_cast<ITfContextOwnerCompositionServices_ *>(&comp_svc_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfContextOwnerServices_) {
-            AddRef();
-            *out = static_cast<ITfContextOwnerServices_ *>(&owner_svc_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfInsertAtSelection_) {
-            AddRef();
-            *out = static_cast<ITfInsertAtSelection_ *>(&insert_tearoff_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ITfContext_) iface = static_cast<ITfContext_ *>(this);
+        else if (g == IID_ITfSource_) iface = static_cast<ITfSource_ *>(&source_tearoff_);
+        else if (g == IID_ITfCompartmentMgr_ && comp_mgr_) iface = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
+        else if (g == IID_ITfContextComposition_ || g == IID_ITfContextOwnerCompositionServices_) iface = static_cast<ITfContextOwnerCompositionServices_ *>(&comp_svc_tearoff_);
+        else if (g == IID_ITfContextOwnerServices_) iface = static_cast<ITfContextOwnerServices_ *>(&owner_svc_tearoff_);
+        else if (g == IID_ITfInsertAtSelection_) iface = static_cast<ITfInsertAtSelection_ *>(&insert_tearoff_);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<ITfContext_ *>(this));
     }
 
     HRESULT WINAPI RequestEditSession(TfClientId tid, ITfEditSession_ *pes, DWORD dwFlags, HRESULT *phrSession) override
@@ -3225,22 +3197,13 @@ public:
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
-        if (g == IID_IUnknown || g == IID_ITfDocumentMgr_) {
-            AddRef();
-            *out = static_cast<ITfDocumentMgr_ *>(this);
-            return S_OK;
-        }
-        if (g == IID_ITfSource_) {
-            AddRef();
-            *out = static_cast<ITfSource_ *>(&source_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfCompartmentMgr_ && comp_mgr_) {
-            AddRef();
-            *out = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ITfDocumentMgr_) iface = static_cast<ITfDocumentMgr_ *>(this);
+        else if (g == IID_ITfSource_) iface = static_cast<ITfSource_ *>(&source_tearoff_);
+        else if (g == IID_ITfCompartmentMgr_ && comp_mgr_) iface = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<ITfDocumentMgr_ *>(this));
     }
 
     HRESULT WINAPI CreateContext(TfClientId tidOwner, DWORD dwFlags, IUnknown *punk,
@@ -4349,47 +4312,18 @@ public:
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
-        if (g == IID_IUnknown || g == IID_ITfThreadMgr_ || g == IID_ITfThreadMgrEx_) {
-            AddRef();
-            *out = static_cast<ITfThreadMgrEx_ *>(this);
-            return S_OK;
-        }
-        if (g == IID_ITfSource_) {
-            AddRef();
-            *out = static_cast<ITfSource_ *>(&source_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfSourceSingle_) {
-            AddRef();
-            *out = static_cast<ITfSourceSingle_ *>(&source_single_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfKeystrokeMgr_) {
-            AddRef();
-            *out = static_cast<ITfKeystrokeMgr_ *>(&keystroke_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfCompartmentMgr_ && comp_mgr_) {
-            AddRef();
-            *out = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfMessagePump_) {
-            AddRef();
-            *out = static_cast<ITfMessagePump_ *>(&msgpump_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfClientId_) {
-            AddRef();
-            *out = static_cast<ITfClientId_ *>(&clientid_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfUIElementMgr_) {
-            AddRef();
-            *out = static_cast<ITfUIElementMgr_ *>(&uielem_tearoff_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ITfThreadMgr_ || g == IID_ITfThreadMgrEx_) iface = static_cast<ITfThreadMgrEx_ *>(this);
+        else if (g == IID_ITfSource_) iface = static_cast<ITfSource_ *>(&source_tearoff_);
+        else if (g == IID_ITfSourceSingle_) iface = static_cast<ITfSourceSingle_ *>(&source_single_tearoff_);
+        else if (g == IID_ITfKeystrokeMgr_) iface = static_cast<ITfKeystrokeMgr_ *>(&keystroke_tearoff_);
+        else if (g == IID_ITfCompartmentMgr_ && comp_mgr_) iface = static_cast<ITfCompartmentMgr_ *>(&comp_tearoff_);
+        else if (g == IID_ITfMessagePump_) iface = static_cast<ITfMessagePump_ *>(&msgpump_tearoff_);
+        else if (g == IID_ITfClientId_) iface = static_cast<ITfClientId_ *>(&clientid_tearoff_);
+        else if (g == IID_ITfUIElementMgr_) iface = static_cast<ITfUIElementMgr_ *>(&uielem_tearoff_);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<ITfThreadMgrEx_ *>(this));
     }
 
     ULONG WINAPI AddRef() override
@@ -5161,13 +5095,11 @@ public:
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_ITfComposition_) {
             AddRef();
-            *out = static_cast<ITfComposition_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfComposition_ *>(this), static_cast<ITfComposition_ *>(this));
         }
         if (g == IID_ITfCompositionView_) {
             AddRef();
-            *out = static_cast<ITfCompositionView_ *>(&view_tearoff_);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfCompositionView_ *>(&view_tearoff_), static_cast<ITfComposition_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -5472,8 +5404,7 @@ public:
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_ITfReadOnlyProperty_ || (!read_only_ && g == IID_ITfProperty_)) {
             AddRef();
-            *out = static_cast<ITfProperty_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfProperty_ *>(this), static_cast<ITfProperty_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8490,22 +8421,13 @@ public:
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
-        if (g == IID_IUnknown || g == IID_ITfInputProcessorProfiles_) {
-            AddRef();
-            *out = static_cast<ITfInputProcessorProfiles_ *>(this);
-            return S_OK;
-        }
-        if (g == IID_ITfInputProcessorProfileMgr_) {
-            AddRef();
-            *out = static_cast<ITfInputProcessorProfileMgr_ *>(&mgr_tearoff_);
-            return S_OK;
-        }
-        if (g == IID_ITfSource_) {
-            AddRef();
-            *out = static_cast<ITfSource_ *>(&source_tearoff_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ITfInputProcessorProfiles_) iface = static_cast<ITfInputProcessorProfiles_ *>(this);
+        else if (g == IID_ITfInputProcessorProfileMgr_) iface = static_cast<ITfInputProcessorProfileMgr_ *>(&mgr_tearoff_);
+        else if (g == IID_ITfSource_) iface = static_cast<ITfSource_ *>(&source_tearoff_);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<ITfInputProcessorProfiles_ *>(this));
     }
 
     HRESULT WINAPI Register(const GUID &rclsid) override
@@ -9284,8 +9206,7 @@ public:
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_ITfLangBarItemMgr_) {
             AddRef();
-            *out = static_cast<ITfLangBarItemMgr_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<ITfLangBarItemMgr_ *>(this), static_cast<ITfLangBarItemMgr_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -10121,8 +10042,7 @@ public:
     }
     HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
         if (outer) return CLASS_E_NOAGGREGATION;
         return fn_(iid, out);
     }

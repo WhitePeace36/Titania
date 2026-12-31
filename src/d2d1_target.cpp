@@ -66,11 +66,7 @@ struct LookupTable3D final : Com<LookupTable3D, ID2D1LookupTable3D_> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1LookupTable3D_ });
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1LookupTable3D_ });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override
     {
@@ -4939,12 +4935,10 @@ struct DCTearOff final : DCFront {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (is_context_iid(*piid)) { AddRef(); *out = this; return S_OK; }
-        return outer->QueryInterface(iid, out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (is_context_iid(g)) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<ID2D1DeviceContext7 *>(this), static_cast<ID2D1DeviceContext7 *>(this)); }
+        return outer->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5159,12 +5153,10 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_ID2D1GdiInteropRenderTarget_) { AddRef(); *out = this; return S_OK; }
-        return outer->QueryInterface(iid, out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_ID2D1GdiInteropRenderTarget_) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<ID2D1GdiInteropRenderTarget *>(this), static_cast<ID2D1GdiInteropRenderTarget *>(this)); }
+        return outer->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5363,12 +5355,10 @@ struct ContextObj final : Com<ContextObj, DCFront> {
     ~ContextObj() { unpublish(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (is_context_iid(*piid)) { AddRef(); *out = static_cast<ID2D1DeviceContext7 *>(this); return S_OK; }
-        return rt_qi(this, &core, iid, out, {});
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (is_context_iid(g)) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<ID2D1DeviceContext7 *>(this), static_cast<ID2D1DeviceContext7 *>(this)); }
+        return rt_qi(this, &core, g, out, {});
     }
 };
 

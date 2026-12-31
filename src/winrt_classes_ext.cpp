@@ -20619,14 +20619,16 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
         tt::UnwindUndo it_undo(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_<HSTRING> *>(p)); });
         uint8_t has = 0;
         { tt::AppCall app; hr = it->get_HasCurrent(&has); }
-        size_t iters = 0;
-        while (hr >= 0 && has && out.size() < 64 && ++iters <= 1024) {
+        while (hr >= 0 && has) {
             HSTRING cur = nullptr;
             { tt::AppCall app; hr = it->get_Current(&cur); }
             if (hr < 0) break;
             std::u16string s;
             if (cur) { read_hstring_u16(cur, s); tt_hstring_delete(cur); }
-            if (!s.empty()) out.push_back(std::move(s));
+            if (!s.empty()) {
+                if (!tt::try_vec_grow(out, out.size() + 1)) { hr = E_OUTOFMEMORY; break; }
+                out.push_back(std::move(s));
+            }
             has = 0;
             { tt::AppCall app; hr = it->MoveNext(&has); }
         }

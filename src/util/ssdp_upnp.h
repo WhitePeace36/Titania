@@ -634,7 +634,7 @@ static inline bool tt_upnp_fetch_device_desc(const std::string &location, tt_upn
 
     size_t pos = 0;
     std::string svc_blk;
-    while (out.services.size() < 64 && tt_upnp_xml_find_tag(xml, "service", pos, svc_blk, &pos, false)) {
+    while (tt_upnp_xml_find_tag(xml, "service", pos, svc_blk, &pos, false)) {
         tt_upnp_service_desc s;
         tt_upnp_xml_find_tag(svc_blk, "serviceType", 0, s.service_type);
         tt_upnp_xml_find_tag(svc_blk, "serviceId", 0, s.service_id);
@@ -647,8 +647,10 @@ static inline bool tt_upnp_fetch_device_desc(const std::string &location, tt_upn
         }
         tt_upnp_xml_find_tag(svc_blk, "eventSubURL", 0, s.event_sub_url);
         tt_upnp_xml_find_tag(svc_blk, "SCPDURL", 0, s.scpd_url);
-        if (!s.service_type.empty() || !s.service_id.empty())
+        if (!s.service_type.empty() || !s.service_id.empty()) {
+            if (!tt::try_vec_grow(out.services, out.services.size() + 1)) break;
             out.services.push_back(std::move(s));
+        }
     }
     return !out.udn.empty() || !out.device_type.empty() || !out.services.empty();
 }

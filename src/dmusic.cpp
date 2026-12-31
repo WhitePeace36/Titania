@@ -1674,9 +1674,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IReferenceClock_)) {
-            AddRef();
-            *ppv = static_cast<DMReferenceClock *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMReferenceClock *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1806,14 +1804,10 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicSynth_) || tt_guid_eq(iid, IID_IDirectMusicSynth8_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusicSynth8_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicSynth8_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IKsControl_)) {
-            AddRef();
-            *ppv = static_cast<DMKsControl *>(&ks_tearoff_);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMKsControl *>(&ks_tearoff_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2451,14 +2445,10 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicSynthSink_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusicSynthSink_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicSynthSink_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IKsControl_)) {
-            AddRef();
-            *ppv = static_cast<DMKsControl *>(&ks_tearoff_);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMKsControl *>(&ks_tearoff_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2616,9 +2606,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicBuffer_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusicBuffer_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicBuffer_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2810,9 +2798,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicInstrument_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusicInstrument_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicInstrument_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2837,9 +2823,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicDownloadedInstrument_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusicDownloadedInstrument_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicDownloadedInstrument_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2864,9 +2848,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicDownload_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusicDownload_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicDownload_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3028,13 +3010,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicCollection_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicCollection_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicCollection_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3191,16 +3173,16 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicPort_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicPort_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicPort_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicPortDownload_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicPortDownload_ *>(&dl_tearoff_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicPortDownload_ *>(&dl_tearoff_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicThru_) && caps_.dwClass != DMUS_PC_OUTPUTCLASS_) {
-            AddRef(); *ppv = static_cast<IDirectMusicThru_ *>(&thru_tearoff_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicThru_ *>(&thru_tearoff_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IKsControl_)) {
-            AddRef(); *ppv = static_cast<DMKsControl *>(&ks_tearoff_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMKsControl *>(&ks_tearoff_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3560,9 +3542,7 @@ public:
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusic_) ||
             tt_guid_eq(iid, IID_IDirectMusic2_) || tt_guid_eq(iid, IID_IDirectMusic8_)) {
-            AddRef();
-            *ppv = static_cast<IDirectMusic8_ *>(this);
-            return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusic8_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -4217,10 +4197,10 @@ public:
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicTrack_) ||
             (has_dmt8 && tt_guid_eq(iid, IID_IDirectMusicTrack8_)) ||
             (kind_ == DmTrackKind::Band && tt_guid_eq(iid, IID_IDirectMusicBandTrackPrivate_))) {
-            AddRef(); *ppv = static_cast<IDirectMusicTrack8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicTrack8_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -4567,13 +4547,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicGraph_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicGraph_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicGraph_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -4761,15 +4741,15 @@ public:
         if (!read_guid(riid, iid)) return E_POINTER;
         if (is_config_) {
             if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-                AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+                AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
             }
             if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-                AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+                AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
             }
             return E_NOINTERFACE;
         }
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicAudioPath_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicAudioPath_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicAudioPath_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -4912,7 +4892,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicSegmentState_) || tt_guid_eq(iid, IID_IDirectMusicSegmentState8_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicSegmentState8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicSegmentState8_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -5254,13 +5234,13 @@ public:
         if (!read_guid(riid, iid)) return E_POINTER;
         /* Note: DX7 IDirectMusicSegment2 has different vtable slots than IDirectMusicSegment8; return E_NOINTERFACE (matching Wine). */
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicSegment_) || tt_guid_eq(iid, IID_IDirectMusicSegment8_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicSegment8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicSegment8_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (!tt_guid_eq(core_.clsid, CLSID_DirectMusicTemplate_) && tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -6428,13 +6408,13 @@ public:
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicPerformance_) ||
             tt_guid_eq(iid, IID_IDirectMusicPerformance2_) || tt_guid_eq(iid, IID_IDirectMusicPerformance8_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicPerformance8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicPerformance8_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicGraph_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicGraph_ *>(&graph_tearoff_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicGraph_ *>(&graph_tearoff_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicTool_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicTool8_ *>(&output_tool_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicTool8_ *>(&output_tool_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -7862,13 +7842,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicSong_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicSong_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicSong_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -7926,13 +7906,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicBand_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicBand_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicBand_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -7971,13 +7951,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicChordMap_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicChordMap_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicChordMap_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -7997,7 +7977,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicComposer_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicComposer_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicComposer_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8081,13 +8061,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicStyle_) || tt_guid_eq(iid, IID_IDirectMusicStyle8_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicStyle8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicStyle8_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8219,13 +8199,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicTrack_) || tt_guid_eq(iid, IID_IDirectMusicTrack8_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicTrack8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicTrack8_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicPatternTrack_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicPatternTrack_ *>(&pat_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicPatternTrack_ *>(&pat_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8342,10 +8322,10 @@ public:
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicObject_) ||
             (tt_guid_eq(core_.clsid, CLSID_DirectSoundWave_) && tt_guid_eq(iid, IID_IDirectMusicWavePRIVATE_))) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8487,13 +8467,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicScript_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicScript_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicScript_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8752,13 +8732,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDispatch_)) {
-            AddRef(); *ppv = static_cast<DMDispatch *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMDispatch *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -8828,13 +8808,13 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicContainer_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicContainer_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicContainer_ *>(this), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicObject_ *>(&dmobj_), static_cast<DMUnknown *>(this));
         }
         if (tt_guid_eq(iid, IID_IPersistStream_) || tt_guid_eq(iid, IID_IPersist_)) {
-            AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMPersistStream *>(&persist_), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -9003,7 +8983,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IDirectMusicLoader_) || tt_guid_eq(iid, IID_IDirectMusicLoader8_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicLoader8_ *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<IDirectMusicLoader8_ *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -9596,7 +9576,7 @@ public:
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
         if (tt_guid_eq(iid, IID_IUnknown) || tt_guid_eq(iid, IID_IClassFactory)) {
-            AddRef(); *ppv = static_cast<DMClassFactory *>(this); return S_OK;
+            AddRef(); return tt_com_qi_publish_ref(ppv, static_cast<DMClassFactory *>(this), static_cast<DMUnknown *>(this));
         }
         return E_NOINTERFACE;
     }

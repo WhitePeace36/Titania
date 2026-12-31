@@ -543,13 +543,12 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (tracked_ && guid_eq(*piid, IID_IMFTrackedSample)) { *out = &tracked_iface_; AddRef(); return S_OK; }
-        if (desired_ && guid_eq(*piid, IID_IMFDesiredSample_)) { *out = &desired_iface_; AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFSample });
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (tracked_ && guid_eq(g, IID_IMFTrackedSample)) { AddRef(); return tt_com_qi_publish_ref(out, &tracked_iface_, static_cast<IMFSample_ *>(this)); }
+        if (desired_ && guid_eq(g, IID_IMFDesiredSample_)) { AddRef(); return tt_com_qi_publish_ref(out, &desired_iface_, static_cast<IMFSample_ *>(this)); }
+        return qi(g, out, { &IID_IMFAttributes, &IID_IMFSample });
     }
     ULONG WINAPI Release() override;
     HRESULT set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state);
@@ -2146,10 +2145,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        return qi(*piid, out, { &IID_IMediaBuffer });
+        return qi(iid, out, { &IID_IMediaBuffer });
     }
     HRESULT WINAPI SetLength(DWORD len) override
     {
@@ -2977,14 +2973,11 @@ public:
     ~MFPropertyStore() { for (auto &e : items_) if (e.val) e.val->drop(); items_.clear(); pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IPropertyStore_mf) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IPropertyStore_mf) {
             AddRef();
-            *out = static_cast<IPropertyStore_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IPropertyStore_ *>(this), static_cast<IPropertyStore_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3393,12 +3386,11 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (guid_eq(*piid, IID_IMFD3D12SynchronizationObjectCommands_)) { *out = &cmds_; AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IMFD3D12SynchronizationObject_ });
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (guid_eq(g, IID_IMFD3D12SynchronizationObjectCommands_)) { AddRef(); return tt_com_qi_publish_ref(out, &cmds_, static_cast<IMFD3D12SynchronizationObject_ *>(this)); }
+        return qi(g, out, { &IID_IMFD3D12SynchronizationObject_ });
     }
     HRESULT WINAPI SignalEventOnFinalResourceRelease(HANDLE hEvent) override
     {

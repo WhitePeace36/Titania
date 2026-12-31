@@ -320,31 +320,26 @@ protected:
     tt::IUnknown *agg_owner() const { return owner_; }
     HRESULT agg_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        GUID g{};
-        const GUID *piid = probe_guid_ptr(iid);
-        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+        GUID gid{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &gid)) return E_INVALIDARG;
         if (owner_) {
-            if (g == IID_IUnknown) return owner_->QueryInterface(g, out);
-            for (const GUID *og : iids) {
-                if (g == *og) {
+            if (gid == IID_IUnknown) return owner_->QueryInterface(gid, out);
+            for (const GUID *g : iids) {
+                if (gid == *g) {
                     owner_->AddRef();
-                    void *p = static_cast<I *>(this);
-                    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { owner_->Release(); return E_POINTER; }
-                    return S_OK;
+                    return tt_com_qi_publish_ref(out, static_cast<I *>(this), owner_);
                 }
             }
-            return owner_->QueryInterface(g, out);
+            return owner_->QueryInterface(gid, out);
         }
-        bool match = (g == IID_IUnknown);
-        for (const GUID *og : iids) {
-            if (g == *og) { match = true; break; }
+        bool match = (gid == IID_IUnknown);
+        for (const GUID *g : iids) {
+            if (gid == *g) { match = true; break; }
         }
         if (!match) return E_NOINTERFACE;
         AddRef();
-        void *p = static_cast<I *>(this);
-        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
-        return S_OK;
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
     }
 };
 
@@ -3517,12 +3512,14 @@ public:
     explicit QualityAdvise(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IMFQualityAdviseLimits) { AddRef(); *out = &limits_; return S_OK; }
-        return agg_qi(*piid, out, { &IID_IMFQualityAdvise, &IID_IMFQualityAdvise2 });
+        if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IMFQualityAdviseLimits) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, &limits_, static_cast<IMFQualityAdvise2_ *>(this));
+        }
+        return agg_qi(g, out, { &IID_IMFQualityAdvise, &IID_IMFQualityAdvise2 });
     }
     HRESULT WINAPI SetDropMode(DWORD mode) override
     {
