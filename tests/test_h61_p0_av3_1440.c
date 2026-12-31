@@ -481,6 +481,34 @@ static void test_av04_oleaut_wlan_mf(void)
     }
 }
 
+static __attribute__((noinline)) DWORD call_gnphs_w_expect_av(
+    HANDLE h, DWORD *st, DWORD *cur, DWORD *mc, DWORD *to, WCHAR *user, DWORD ulen)
+{
+    void *vh = AddVectoredExceptionHandler(1, catch_av_veh);
+    g_veh_code = 0;
+    if (setjmp(g_veh_jmp) == 0) {
+        InterlockedExchange(&g_veh_armed, 1);
+        GetNamedPipeHandleStateW(h, st, cur, mc, to, user, ulen);
+        InterlockedExchange(&g_veh_armed, 0);
+    }
+    RemoveVectoredExceptionHandler(vh);
+    return g_veh_code;
+}
+
+static __attribute__((noinline)) DWORD call_gnphs_a_expect_av(
+    HANDLE h, DWORD *st, DWORD *cur, DWORD *mc, DWORD *to, char *user, DWORD ulen)
+{
+    void *vh = AddVectoredExceptionHandler(1, catch_av_veh);
+    g_veh_code = 0;
+    if (setjmp(g_veh_jmp) == 0) {
+        InterlockedExchange(&g_veh_armed, 1);
+        GetNamedPipeHandleStateA(h, st, cur, mc, to, user, ulen);
+        InterlockedExchange(&g_veh_armed, 0);
+    }
+    RemoveVectoredExceptionHandler(vh);
+    return g_veh_code;
+}
+
 static void test_av04_net_path_pipe_vol(void)
 {
     /* iphlpapi: InitializeIp*Entry, GetIpForwardEntry2, GetIpNetEntry2 */
@@ -581,12 +609,29 @@ static void test_av04_net_path_pipe_vol(void)
             HANDLE hCli = CreateFileW(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
             CHECK(hCli != INVALID_HANDLE_VALUE, "CreateFileW pipe client");
             if (hCli != INVALID_HANDLE_VALUE) {
-                CHECK(!GetNamedPipeHandleStateW(hSrv, (DWORD *)g_ro_page, NULL, NULL, NULL, NULL, 0) &&
-                      GetLastError() == ERROR_NOACCESS, "GetNamedPipeHandleStateW RO state");
-                CHECK(!GetNamedPipeHandleStateW(hSrv, NULL, (DWORD *)g_ro_page, NULL, NULL, NULL, 0) &&
-                      GetLastError() == ERROR_NOACCESS, "GetNamedPipeHandleStateW RO cur");
-                CHECK(!GetNamedPipeHandleStateA(hSrv, (DWORD *)g_ro_page, NULL, NULL, NULL, NULL, 0) &&
-                      GetLastError() == ERROR_NOACCESS, "GetNamedPipeHandleStateA RO state");
+                /* Win11 parity: GetNamedPipeHandleStateW/A raises STATUS_ACCESS_VIOLATION on RO
+                 * state/cur/user after dropping all locks & C++ RAII (zero handle/lock/heap leak). */
+                CHECK(call_gnphs_w_expect_av(hSrv, (DWORD *)g_ro_page, NULL, NULL, NULL, NULL, 0) == EXCEPTION_ACCESS_VIOLATION,
+                      "GetNamedPipeHandleStateW RO state AV");
+                CHECK(call_gnphs_w_expect_av(hSrv, NULL, (DWORD *)g_ro_page, NULL, NULL, NULL, 0) == EXCEPTION_ACCESS_VIOLATION,
+                      "GetNamedPipeHandleStateW RO cur AV");
+                CHECK(call_gnphs_a_expect_av(hSrv, (DWORD *)g_ro_page, NULL, NULL, NULL, NULL, 0) == EXCEPTION_ACCESS_VIOLATION,
+                      "GetNamedPipeHandleStateA RO state AV");
+                CHECK(call_gnphs_a_expect_av(hSrv, NULL, (DWORD *)g_ro_page, NULL, NULL, NULL, 0) == EXCEPTION_ACCESS_VIOLATION,
+                      "GetNamedPipeHandleStateA RO cur AV");
+                DWORD nw = 0, nr = 0;
+                char msg = 'x', rbuf = 0;
+                if (WriteFile(hCli, &msg, 1, &nw, NULL) && ReadFile(hSrv, &rbuf, 1, &nr, NULL)) {
+                    for (int k = 0; k < 16; k++) {
+                        CHECK(call_gnphs_w_expect_av(hSrv, NULL, NULL, NULL, NULL, (WCHAR *)g_ro_page, 128) == EXCEPTION_ACCESS_VIOLATION,
+                              "GetNamedPipeHandleStateW RO user AV");
+                        CHECK(call_gnphs_a_expect_av(hSrv, NULL, NULL, NULL, NULL, (char *)g_ro_page, 128) == EXCEPTION_ACCESS_VIOLATION,
+                              "GetNamedPipeHandleStateA RO user AV");
+                    }
+                }
+                DWORD st_ok = 99, cur_ok = 0;
+                CHECK(GetNamedPipeHandleStateW(hSrv, &st_ok, &cur_ok, NULL, NULL, NULL, 0) && cur_ok == 1,
+                      "GetNamedPipeHandleStateW post-AV valid (no stranded lock)");
                 typedef BOOL (WINAPI *gpid_t)(HANDLE, ULONG *);
                 gpid_t pCliPid = (gpid_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetNamedPipeClientProcessId");
                 gpid_t pSrvPid = (gpid_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetNamedPipeServerProcessId");
@@ -600,6 +645,11 @@ static void test_av04_net_path_pipe_vol(void)
                 CloseHandle(hCli);
             }
             CloseHandle(hSrv);
+            /* Zero tt::Ref leak check: recreating max_inst=1 pipe with same name must succeed */
+            HANDLE hRe = CreateNamedPipeW(pname, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 512, 512, 0, NULL);
+            CHECK(hRe != INVALID_HANDLE_VALUE, "CreateNamedPipeW recreate after AV (zero handle ref leak, gle=%lu)",
+                  (unsigned long)GetLastError());
+            if (hRe != INVALID_HANDLE_VALUE) CloseHandle(hRe);
         }
     }
 

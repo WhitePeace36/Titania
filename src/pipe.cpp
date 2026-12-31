@@ -7973,83 +7973,126 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
-    if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_pipe *p = ref->u.file.pipe;
-    if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* Not a named pipe: an anonymous one (CreatePipe: a Linux pipe; Windows makes its read end the server end of
-     * a byte pipe of one instance) answers, anything else fails as the file system fails a query for pipe
-     * information it has no answer to (STATUS_INVALID_PARAMETER, the FAT/NTFS default for an unknown
-     * FILE_INFORMATION_CLASS): ERROR_INVALID_PARAMETER, outputs untouched. Programs use this to tell pipes
-     * from files and consoles (bug: TRUE with made-up values for a disk file). */
-    bool anon_read = false;
-    if (!p) {
-        if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        anon_read = (fcntl(ref->u.file.fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+    DWORD f_v = 0, o_v = 0, i_v = 0, m_v = 0;
+    {
+        tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
+        if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        tt_pipe *p = ref->u.file.pipe;
+        if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        /* Not a named pipe: an anonymous one (CreatePipe: a Linux pipe; Windows makes its read end the server end of
+         * a byte pipe of one instance) answers, anything else fails as the file system fails a query for pipe
+         * information it has no answer to (STATUS_INVALID_PARAMETER, the FAT/NTFS default for an unknown
+         * FILE_INFORMATION_CLASS): ERROR_INVALID_PARAMETER, outputs untouched. Programs use this to tell pipes
+         * from files and consoles (bug: TRUE with made-up values for a disk file). */
+        bool anon_read = false;
+        if (!p) {
+            if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            anon_read = (fcntl(ref->u.file.fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+        }
+        ns_slot *s = p ? slot_of(p) : NULL;
+        DWORD def_sz = p ? 4096u : anon_pipe_size(ref.get());
+        f_v = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0) | (p && p->n ? p->n->pg->pipe_mode & 8 /* PIPE_REJECT_REMOTE_CLIENTS */ : 0);
+        o_v = s ? s->out_size : def_sz;
+        i_v = s ? s->in_size : def_sz;
+        m_v = p && p->n ? std::min<DWORD>(p->n->pg->max_inst, 255) : 1;
     }
-    ns_slot *s = p ? slot_of(p) : NULL;
-    DWORD def_sz = p ? 4096u : anon_pipe_size(ref.get());
-    if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0) | (p && p->n ? p->n->pg->pipe_mode & 8 /* PIPE_REJECT_REMOTE_CLIENTS */ : 0);
-    if (out_size) *out_size = s ? s->out_size : def_sz;
-    if (in_size) *in_size = s ? s->in_size : def_sz;
-    if (max_inst) *max_inst = p && p->n ? std::min<DWORD>(p->n->pg->max_inst, 255) : 1;
+    if ((flags && !tt_probe_poke_copy(flags, &f_v, sizeof f_v)) ||
+        (out_size && !tt_probe_poke_copy(out_size, &o_v, sizeof o_v)) ||
+        (in_size && !tt_probe_poke_copy(in_size, &i_v, sizeof i_v)) ||
+        (max_inst && !tt_probe_poke_copy(max_inst, &m_v, sizeof m_v))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 int tt_pipe_client_imp_level(tt_object *o, void **tok_out);
-static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, bool want_user, std::string *user)
+struct PipeStateQuery {
+    DWORD st_v = 0;
+    DWORD live = 0;
+    DWORD user_err = 0;
+    bool ok = false;
+};
+static PipeStateQuery handle_state_query(HANDLE h, bool want_state, bool want_cur, bool has_remote, bool want_user, std::string *user)
 {
-    if (!state && !cur && !max_coll && !timeout && !want_user) return TRUE;   /* Win11: all-NULL outputs perform no query */
+    PipeStateQuery res = {};
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
-    if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return res; }
     tt_pipe *p = ref->u.file.pipe;
-    if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!p && !anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* the collection count and timeout exist only for the client end of a remote pipe */
-    if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (state) {
-        DWORD st_v = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
-        if (!tt_probe_poke_copy(state, &st_v, sizeof st_v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
-    if (cur) {
+    if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return res; }
+    if (!p && !anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return res; }
+    if (want_state) res.st_v = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
+    if (want_cur) {
         DWORD live = 1;
         if (p && p->n) { guard(p->n); live = (DWORD)live_count(p->n); unguard(p->n); }
-        if (!tt_probe_poke_copy(cur, &live, sizeof live)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        res.live = live;
     }
-    if (want_user) {
+    if (!has_remote && want_user) {
         /* Win11 queries state/cur before FSCTL_PIPE_IMPERSONATE: client -> ERROR_INVALID_FUNCTION (1),
          * server without client read/static SQOS -> ERROR_CANNOT_IMPERSONATE (1368). */
-        if (!(p && p->server)) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return FALSE; }
-        if (tt_pipe_client_imp_level(ref.get(), nullptr) < 0) {
-            tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */);
-            return FALSE;
-        }
-        *user = tt_user_name();   /* the client is this user */
+        if (!(p && p->server)) res.user_err = ERROR_INVALID_FUNCTION_;
+        else if (tt_pipe_client_imp_level(ref.get(), nullptr) < 0) res.user_err = 1368 /* ERROR_CANNOT_IMPERSONATE */;
+        else *user = tt_user_name();   /* the client is this user */
     }
-    return TRUE;
+    res.ok = true;
+    return res;
+}
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static void pipe_raise_write_av(void *addr)
+{
+    ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)addr };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
 }
 static WINAPI BOOL tt_GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, WCHAR *user, DWORD user_len)
 {
-    std::string u;
-    if (!handle_state(h, state, cur, max_coll, timeout, user != NULL, &u)) return FALSE;
-    if (user) {
-        tt::U16 w(u.c_str());
-        size_t l = tt_wcslen(w);
-        if (l >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_probe_poke_copy(user, w.c_str(), (l + 1) * 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
-    return TRUE;
+    if (!state && !cur && !max_coll && !timeout && !user) return TRUE;   /* Win11: all-NULL outputs perform no query */
+    void *fault_addr = nullptr;
+    BOOL ret = FALSE;
+    {
+        std::string u;
+        PipeStateQuery q = handle_state_query(h, state != nullptr, cur != nullptr, max_coll || timeout, user != nullptr, &u);
+        if (!q.ok) return FALSE;
+        if (state && !tt_probe_poke_copy(state, &q.st_v, sizeof q.st_v)) { fault_addr = state; goto out; }
+        if (cur && !tt_probe_poke_copy(cur, &q.live, sizeof q.live)) { fault_addr = cur; goto out; }
+        /* the collection count and timeout exist only for the client end of a remote pipe */
+        if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (user) {
+            if (q.user_err) { tt_set_last_error(q.user_err); return FALSE; }
+            tt::U16 w(u.c_str());
+            size_t l = tt_wcslen(w);
+            if (l >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+            if (!tt_probe_poke_copy(user, w.c_str(), (l + 1) * 2)) { fault_addr = user; goto out; }
+        }
+        ret = TRUE;
+    out:;
+    }   /* all C++ RAII (tt::Ref already gone; u/w destroyed here) before raising Win11 AV */
+    if (fault_addr) { pipe_raise_write_av(fault_addr); return FALSE; }
+    return ret;
 }
 static WINAPI BOOL tt_GetNamedPipeHandleStateA(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, char *user, DWORD user_len)
 {
-    std::string u;
-    if (!handle_state(h, state, cur, max_coll, timeout, user != NULL, &u)) return FALSE;
-    if (user) {   /* the ANSI code page (bug: the UTF-8 name) */
-        tt::UA a(u.c_str());
-        size_t n = strlen(a.c_str());
-        if (n >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_probe_poke_copy(user, a.c_str(), n + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
-    return TRUE;
+    if (!state && !cur && !max_coll && !timeout && !user) return TRUE;   /* Win11: all-NULL outputs perform no query */
+    void *fault_addr = nullptr;
+    BOOL ret = FALSE;
+    {
+        std::string u;
+        PipeStateQuery q = handle_state_query(h, state != nullptr, cur != nullptr, max_coll || timeout, user != nullptr, &u);
+        if (!q.ok) return FALSE;
+        if (state && !tt_probe_poke_copy(state, &q.st_v, sizeof q.st_v)) { fault_addr = state; goto out; }
+        if (cur && !tt_probe_poke_copy(cur, &q.live, sizeof q.live)) { fault_addr = cur; goto out; }
+        /* the collection count and timeout exist only for the client end of a remote pipe */
+        if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (user) {   /* the ANSI code page (bug: the UTF-8 name) */
+            if (q.user_err) { tt_set_last_error(q.user_err); return FALSE; }
+            tt::UA a(u.c_str());
+            size_t n = strlen(a.c_str());
+            if (n >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+            if (!tt_probe_poke_copy(user, a.c_str(), n + 1)) { fault_addr = user; goto out; }
+        }
+        ret = TRUE;
+    out:;
+    }   /* all C++ RAII (tt::Ref already gone; u/a destroyed here) before raising Win11 AV */
+    if (fault_addr) { pipe_raise_write_av(fault_addr); return FALSE; }
+    return ret;
 }
 /* the process ids: the server end knows its client while connected (ERROR_NOT_FOUND otherwise),
  * a dropped client end knows nothing (ERROR_PIPE_NOT_CONNECTED) */
@@ -8098,7 +8141,8 @@ static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id)
     ULONG pid;
     if (!pipe_pid(h, &pid, true)) return FALSE;
     if (!id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *id = tt_process_session(pid);
+    ULONG sess = tt_process_session(pid);
+    if (!tt_probe_poke_copy(id, &sess, sizeof sess)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* no buffer: the server function fails with ERROR_INSUFFICIENT_BUFFER, the client function faults (both as Windows) */
@@ -8108,7 +8152,8 @@ static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id)
     ULONG pid;
     if (!pipe_pid(h, &pid, false)) return FALSE;
     if (!id) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    *id = tt_process_session(pid);
+    ULONG sess = tt_process_session(pid);
+    if (!tt_probe_poke_copy(id, &sess, sizeof sess)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetNamedPipeClientComputerNameW(HANDLE h, WCHAR *name, ULONG size)

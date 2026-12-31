@@ -565,9 +565,12 @@ static int run_cmd_capture(const char *cmdline, char *out, size_t out_cap)
     si.hStdOutput = wr;
     si.hStdError = wr;
     PROCESS_INFORMATION pi = {0};
-    char buf[2048];
-    snprintf(buf, sizeof(buf), "%s", cmdline);
+    size_t cl_len = strlen(cmdline) + 1;
+    char *buf = (char *)malloc(cl_len);
+    if (!buf) { CloseHandle(wr); CloseHandle(rd); return -1; }
+    memcpy(buf, cmdline, cl_len);
     BOOL ok = CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    free(buf);
     CloseHandle(wr);
     if (!ok) { CloseHandle(rd); return -1; }
 
@@ -649,7 +652,8 @@ static void test_cmd_batch_fixes(void)
     CHECK(strstr(out, "hello\r\nworld") != NULL || strstr(out, "hello\nworld") != NULL,
           "caret empty-line continuation failed in [%s]", out);
 
-    /* Deeply nested blocks (>256) must fail cleanly with syntax error (no stack overflow) */
+    /* 300 nested blocks must succeed (Win11 parity & no artificial depth cap),
+     * while stack-exhausting nesting (5000 parens) must fail cleanly with syntax error ec=255. */
     char deep_cmd[1024], deep_out[512];
     size_t p = (size_t)snprintf(deep_cmd, sizeof(deep_cmd), "cmd.exe /c \"");
     for (int k = 0; k < 300; k++) deep_cmd[p++] = '(';
@@ -658,8 +662,26 @@ static void test_cmd_batch_fixes(void)
     deep_cmd[p++] = '"';
     deep_cmd[p] = '\0';
     int deep_ec = run_cmd_capture(deep_cmd, deep_out, sizeof(deep_out));
-    CHECK(deep_ec == 255 && strstr(deep_out, "DEEP_OK") == NULL,
-          "deeply nested parens expected syntax error ec=255, got ec=%d out=[%s]", deep_ec, deep_out);
+    CHECK(deep_ec == 0 && strstr(deep_out, "DEEP_OK") != NULL,
+          "300 nested parens expected ec=0 and DEEP_OK, got ec=%d out=[%s]", deep_ec, deep_out);
+
+    const int ovf_depth = 5000;
+    size_t ovf_cap = (size_t)ovf_depth * 2 + 64;
+    char *ovf_cmd = (char *)malloc(ovf_cap);
+    CHECK(ovf_cmd != NULL, "malloc ovf_cmd");
+    if (ovf_cmd) {
+        size_t q = (size_t)snprintf(ovf_cmd, ovf_cap, "cmd.exe /c \"");
+        for (int k = 0; k < ovf_depth; k++) ovf_cmd[q++] = '(';
+        q += (size_t)snprintf(ovf_cmd + q, ovf_cap - q, "echo DEEP_OVF");
+        for (int k = 0; k < ovf_depth; k++) ovf_cmd[q++] = ')';
+        ovf_cmd[q++] = '"';
+        ovf_cmd[q] = '\0';
+        char ovf_out[512];
+        int ovf_ec = run_cmd_capture(ovf_cmd, ovf_out, sizeof(ovf_out));
+        free(ovf_cmd);
+        CHECK(ovf_ec == 255 && strstr(ovf_out, "DEEP_OVF") == NULL,
+              "5000 nested parens expected stack-guard syntax error ec=255, got ec=%d out=[%s]", ovf_ec, ovf_out);
+    }
 }
 
 int main(void)
