@@ -697,13 +697,31 @@ public:
     HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override { return seek_pos(lock_, pos_, origin, off, flags, pos); }
     HRESULT WINAPI Flush() override
     {
-        tt::ScopedLock l(lock_);
-        if (fd_ < 0) return E_INVALIDARG;
-        if (access_ & 2) {
-            if (int e = tt_fd_sync(fd_, true))
-                return (HRESULT)(0x80070000u | (tt_errno_to_win(e) & 0xFFFFu));
+        int dup_fd = -1;
+        int e = 0;
+        tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            int saved = errno;
+            close((int)(intptr_t)p - 1);
+            errno = saved;
+        }, /*at_end=*/true);
+        {
+            tt::ScopedLock l(lock_);
+            if (fd_ < 0) return E_INVALIDARG;
+            if (access_ & 2) {
+                dup_fd = fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+                if (dup_fd >= 0) fd_undo.held((void *)(intptr_t)(dup_fd + 1));
+                else e = tt_fd_sync(fd_, true);   /* no free descriptor */
+            }
         }
-        return S_OK;
+        if (dup_fd >= 0) {
+            e = tt_fd_sync(dup_fd, true);
+            tt_nosuspend_enter();
+            fd_undo.end();
+            close(dup_fd);
+            tt_nosuspend_leave();
+        }
+        return e ? (HRESULT)(0x80070000u | (tt_errno_to_win(e) & 0xFFFFu)) : S_OK;
     }
     HRESULT WINAPI Close() override
     {

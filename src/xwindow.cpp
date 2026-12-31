@@ -83,8 +83,51 @@ static_assert(sizeof(xw_slot) == 16, "one layout for 32- and 64-bit processes, a
 const uint64_t PENDING = 1ull << 63, INITIALIZING = ~0ull;
 xw_slot *table;
 int table_state;   /* 0 not tried, 1 mapped, -1 unavailable */
+uint64_t table_cookie;
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t my_tag;
+
+void close_fd_unwind(void *p)
+{
+    if (!p) return;
+    int saved = errno;
+    close((int)(intptr_t)p - 1);
+    errno = saved;
+}
+void unmap_table_unwind(void *p)
+{
+    if (!p) return;
+    int saved = errno;
+    munmap(p, sizeof(xw_slot) * TT_XWIN_MAX);
+    errno = saved;
+}
+int session_shm_open_unwind(const char *name, tt::UnwindUndo *fd_undo)
+{
+    for (int tries = 0; tries < 8; tries++) {
+        tt_nosuspend_enter();
+        int fd = shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0 && fd_undo) fd_undo->held((void *)(intptr_t)(fd + 1));
+        tt_nosuspend_leave();
+        if (fd < 0) return -1;
+        int r = tt_flock_eintr_blocked(fd, LOCK_SH);
+        struct stat a = {};
+        if (fstat(fd, &a) != 0 || !S_ISREG(a.st_mode) || a.st_uid != getuid() || (a.st_mode & 077) != 0) {
+            tt_nosuspend_enter();
+            if (fd_undo) fd_undo->held(nullptr);
+            close(fd);
+            tt_nosuspend_leave();
+            return -1;
+        }
+        char path[160]; snprintf(path, sizeof path, "/dev/shm%s", name);
+        struct stat b = {};
+        if (r || (!stat(path, &b) && a.st_ino == b.st_ino && a.st_nlink > 0)) return fd;   /* (no flock: as before) */
+        tt_nosuspend_enter();
+        if (fd_undo) fd_undo->held(nullptr);
+        close(fd);   /* unlinked meanwhile: the one at that name now */
+        tt_nosuspend_leave();
+    }
+    return -1;
+}
 
 /* is slot i's owner (pid from word w) alive: that process, not a namesake */
 bool slot_alive_as(uint64_t w, uint32_t tag)
@@ -144,7 +187,7 @@ void claim_table(uint64_t cookie)
             int hi = table_hi(), max_live = 0;
             for (int i = 1; i < hi; i++) {
                 uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-                uint32_t pid = (uint32_t)w, tag = table[i].tag;
+                uint32_t pid = (uint32_t)w, tag = __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE);
                 if (!pid) continue;
                 bool live = (w & PENDING) ? pid == tt_self_pid() || tt_pid_alive((pid_t)pid)
                           : tag ? (pid == tt_self_pid() ? tag == my_tag : tt_proc_alive_tag((pid_t)pid, tag)) : tt_pid_alive((pid_t)pid);
@@ -161,23 +204,91 @@ void claim_table(uint64_t cookie)
 
 static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
 {
-    tt::ScopedLock l(table_lock);
-    if (table_state) return table_state > 0;
-    char name[96]; uint64_t cookie = 0;
-    void *p = MAP_FAILED;
-    my_tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
-    if (tt_session_shm_name(name, sizeof name, "hwnd2", &cookie) && my_tag) {
-        int fd = tt_session_shm_open(name);
-        size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
-        if (fd >= 0) {
-            struct stat st;
-            if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077) || !tt_fd_fill(fd, size)) { close(fd); fd = -1; }
-            if (fd >= 0) p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the table is in use) */
-            if (fd >= 0 && p == MAP_FAILED) close(fd);
+    int s = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE);
+    if (s) return s > 0;
+    uint64_t cookie = 0;
+    bool need_open = false;
+    {
+        tt::ScopedLock l(table_lock);
+        if (table_state) return table_state > 0;
+        if (table) cookie = table_cookie;
+        else need_open = true;
+    }
+    if (need_open) {
+        tt::UnwindUndo fd_undo((void *)nullptr, close_fd_unwind, /*at_end=*/true);
+        tt::UnwindUndo map_undo((void *)nullptr, unmap_table_unwind, /*at_end=*/true);
+        char name[96];
+        void *p = MAP_FAILED;
+        int fd = -1;
+        uint32_t tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
+        if (tt_session_shm_name(name, sizeof name, "hwnd2", &cookie) && tag) {
+            fd = session_shm_open_unwind(name, &fd_undo);
+            size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
+            if (fd >= 0) {
+                struct stat st;
+                if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077) || !tt_fd_fill(fd, size)) {
+                    tt_nosuspend_enter();
+                    fd_undo.end();
+                    close(fd);
+                    fd = -1;
+                    tt_nosuspend_leave();
+                }
+                if (fd >= 0) {
+                    tt_nosuspend_enter();
+                    p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the table is in use) */
+                    if (p != MAP_FAILED) map_undo.held(p);
+                    tt_nosuspend_leave();
+                }
+                if (fd >= 0 && p == MAP_FAILED) {
+                    tt_nosuspend_enter();
+                    fd_undo.end();
+                    close(fd);
+                    fd = -1;
+                    tt_nosuspend_leave();
+                }
+            }
+        } else errno = ENOENT;
+        int open_err = errno;
+        bool adopted = false, failed = false, log_fail = false;
+        {
+            tt::ScopedLock l(table_lock);
+            if (table_state) {
+                failed = table_state < 0;
+                cookie = table_cookie;
+            } else if (table) {
+                cookie = table_cookie;
+            } else if (p == MAP_FAILED) {
+                __atomic_store_n(&table_state, -1, __ATOMIC_RELEASE);
+                failed = log_fail = true;
+            } else {
+                my_tag = tag;
+                table_cookie = cookie;
+                __atomic_store_n(&table, (xw_slot *)p, __ATOMIC_RELEASE);
+                map_undo.end();
+                fd_undo.end();
+                adopted = true;
+            }
         }
-    } else errno = ENOENT;
-    if (p == MAP_FAILED) { tt_log("windows: no shared HWND table (%s); HWNDs are per process\n", strerror(errno)); __atomic_store_n(&table_state, -1, __ATOMIC_RELEASE); return false; }
-    table = (xw_slot *)p;
+        if (!adopted) {
+            if (p != MAP_FAILED) {
+                tt_nosuspend_enter();
+                map_undo.end();
+                munmap(p, sizeof(xw_slot) * TT_XWIN_MAX);
+                tt_nosuspend_leave();
+            }
+            if (fd >= 0) {
+                tt_nosuspend_enter();
+                fd_undo.end();
+                close(fd);
+                tt_nosuspend_leave();
+            }
+        }
+        if (failed) {
+            if (log_fail) tt_log("windows: no shared HWND table (%s); HWNDs are per process\n", strerror(open_err));
+            return false;
+        }
+        if (__atomic_load_n(&table_state, __ATOMIC_ACQUIRE) > 0) return true;
+    }
     claim_table(cookie);
     __atomic_store_n(&table_state, 1, __ATOMIC_RELEASE);
     return true;
@@ -217,24 +328,7 @@ bool tt_session_shm_name(char *out, size_t n, const char *what, uint64_t *cookie
 /* A session table: opened (made when missing) with a shared flock held for the process's lifetime, so a sweep
  * never removes a table in use; one removed between open and lock is opened again (R3: a sweep could unlink a
  * table processes still used, and later ones made a second one: duplicate HWNDs in one namespace). */
-int tt_session_shm_open(const char *name)
-{
-    for (int tries = 0; tries < 8; tries++) {
-        int fd = shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0) return -1;
-        int r = tt_flock_eintr_blocked(fd, LOCK_SH);
-        struct stat a = {};
-        if (fstat(fd, &a) != 0 || !S_ISREG(a.st_mode) || a.st_uid != getuid() || (a.st_mode & 077) != 0) {
-            close(fd);
-            return -1;
-        }
-        char path[160]; snprintf(path, sizeof path, "/dev/shm%s", name);
-        struct stat b = {};
-        if (r || (!stat(path, &b) && a.st_ino == b.st_ino && a.st_nlink > 0)) return fd;   /* (no flock: as before) */
-        close(fd);   /* unlinked meanwhile: the one at that name now */
-    }
-    return -1;
-}
+int tt_session_shm_open(const char *name) { return session_shm_open_unwind(name, nullptr); }
 /* (dfd: /dev/shm) (unlinked under the lock: a new user reopens) */
 static void remove_unused_table(int dfd, const char *name)
 {

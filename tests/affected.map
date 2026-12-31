@@ -27437,3 +27437,7 @@ src/pipe.cpp                           ^test_sib_ph1_cap_bloom2_1440\b
 src/ntdll_vm.cpp                       ^test_sib_ph1_cap_bloom2_1440\b
 src/sync.cpp                           ^test_sib_ph1_cap_bloom2_1440\b
 tests/test_sib_ph1_cap_bloom2_1440.c   ^test_sib_ph1_cap_bloom2_1440\b
+src/mfsource.cpp                       ^test_sib_ph1_lck_rem_1440\b
+src/wmvcore.cpp                        ^test_sib_ph1_lck_rem_1440\b
+src/xwindow.cpp                        ^test_sib_ph1_lck_rem_1440\b
+tests/test_sib_ph1_lck_rem_1440.c      ^test_sib_ph1_lck_rem_1440\b

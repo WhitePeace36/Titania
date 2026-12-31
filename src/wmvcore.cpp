@@ -7693,12 +7693,35 @@ public:
     }
     HRESULT WINAPI Flush() override
     {
-        tt::ScopedLock ml(mux_lock_);
+        int dup_fd = -1;
+        int sync_err = 0;
+        bool had_err = false;
+        tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            int saved = errno;
+            close((int)(intptr_t)p - 1);
+            errno = saved;
+        }, /*at_end=*/true);
+        {
+            tt::ScopedLock ml(mux_lock_);
 #ifdef TT_HAVE_FFMPEG
-        if (mux_fmt_ && av.av_interleaved_write_frame(mux_fmt_, nullptr) < 0) return E_FAIL;
+            if (mux_fmt_ && av.av_interleaved_write_frame(mux_fmt_, nullptr) < 0) return E_FAIL;
 #endif
-        if (mux_io_state_.fd >= 0 && tt_fd_sync(mux_io_state_.fd, true) != 0) return E_FAIL;
-        return mux_io_state_.err ? E_FAIL : S_OK;
+            if (mux_io_state_.fd >= 0) {
+                dup_fd = fcntl(mux_io_state_.fd, F_DUPFD_CLOEXEC, 0);
+                if (dup_fd >= 0) fd_undo.held((void *)(intptr_t)(dup_fd + 1));
+                else sync_err = tt_fd_sync(mux_io_state_.fd, true);   /* no free descriptor */
+            }
+            had_err = mux_io_state_.err;
+        }
+        if (dup_fd >= 0) {
+            sync_err = tt_fd_sync(dup_fd, true);
+            tt_nosuspend_enter();
+            fd_undo.end();
+            close(dup_fd);
+            tt_nosuspend_leave();
+        }
+        return (sync_err != 0 || had_err) ? E_FAIL : S_OK;
     }
 };
 
