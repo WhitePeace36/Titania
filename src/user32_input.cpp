@@ -596,6 +596,7 @@ static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
         return;
     }
     for (auto &e : thread_hkls) if (e.first == ser) { e.second = hkl; return; }
+    if (!tt::try_vec_grow(thread_hkls, thread_hkls.size() + 1u)) return;
     thread_hkls.push_back({ ser, hkl });
     __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
@@ -830,7 +831,8 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
                 ++it;
             }
         }
-        if (!updated && still_present) kbd_replaced.push_back({ hkl, nh });
+        if (!updated && still_present && tt::try_vec_grow(kbd_replaced, kbd_replaced.size() + 1u))
+            kbd_replaced.push_back({ hkl, nh });
         for (auto &e : thread_hkls) if (e.second == hkl) e.second = nh;
     }
     return nh;

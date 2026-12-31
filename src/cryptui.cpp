@@ -1345,14 +1345,46 @@ struct SavedSignSubj {
     ~SavedSignSubj() { if (fd >= 0) close(fd); }
 };
 static SavedSignSubj *g_retired_sign_subjs = nullptr;
+static void drain_retired_sign_subjs();
+TT_RETIRE_DRAIN_HOOK(g_sign_subj_drain_hook, drain_retired_sign_subjs)
+static void repush_retired_sign_subjs(void *p)
+{
+    auto *rem = static_cast<SavedSignSubj *>(p);
+    if (!rem) return;
+    SavedSignSubj *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    SavedSignSubj *h = __atomic_load_n(&g_retired_sign_subjs, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sign_subjs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sign_subj_drain_hook);
+}
 static void drain_retired_sign_subjs()
 {
-    if (__builtin_expect(__atomic_load_n(&g_retired_sign_subjs, __ATOMIC_RELAXED) != nullptr, 0)) {
-        SavedSignSubj *list = __atomic_exchange_n(&g_retired_sign_subjs, (SavedSignSubj *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { SavedSignSubj *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(__atomic_load_n(&g_retired_sign_subjs, __ATOMIC_ACQUIRE) == nullptr, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_sign_subj_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, repush_retired_sign_subjs, /*at_end=*/true);
+    SavedSignSubj *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_sign_subjs, (SavedSignSubj *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        SavedSignSubj *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = list->next_retired;
+            repush.held(n);
+            list->next_retired = nullptr;
+        }
+        delete list;
+        list = n;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_sign_subj_drain_hook, drain_retired_sign_subjs)
 
 static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
                                             const CRYPTUI_WIZ_DIGITAL_SIGN_INFO_ *pDigitalSignInfo,

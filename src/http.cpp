@@ -496,8 +496,15 @@ static void box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
     constexpr size_t MAX_IDLE = 16;
     CURLM *drop = nullptr;
     pthread_mutex_lock(&b->idle_mu);
-    if (b->idle.size() >= MAX_IDLE) { drop = b->idle.front().second; b->idle.erase(b->idle.begin()); }
-    b->idle.emplace_back(std::move(origin), m);
+    if (b->idle.size() >= MAX_IDLE) {
+        drop = b->idle.front().second;
+        b->idle.erase(b->idle.begin());
+        b->idle.emplace_back(std::move(origin), m);
+    } else if (tt::try_vec_grow(b->idle, b->idle.size() + 1u)) {
+        b->idle.emplace_back(std::move(origin), m);
+    } else {
+        drop = m;
+    }
     pthread_mutex_unlock(&b->idle_mu);
     if (drop) cu.multi_cleanup(drop);   /* closes its connections */
 }
@@ -876,7 +883,7 @@ static bool cookie_matches(const jar_cookie &c, const std::string &host, bool se
     return match && (!c.secure || secure) && (!c.httponly || httponly_ok) && !expired(c, now);
 }
 /* sending, RFC 6265 5.1.4: cookie path "/a" matches "/a" and "/a/x", not "/ab" */
-static bool path_matches(const std::string &cp, const std::string &p)
+static bool path_matches(std::string_view cp, std::string_view p)
 {
     return !p.compare(0, cp.size(), cp) && (p.size() == cp.size() || cp.empty() || cp.back() == '/' || p[cp.size()] == '/');
 }
@@ -909,8 +916,12 @@ static std::string request_cookies(tt_http_share *s, const char *url)
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(s->jar_mu);
     std::vector<const jar_cookie *> v;
-    for (const jar_cookie &c : s->cookies)
-        if (cookie_matches(c, host, https, true, now) && path_matches(std::string(path_key(c.path)), path)) v.push_back(&c);
+    for (const jar_cookie &c : s->cookies) {
+        if (cookie_matches(c, host, https, true, now) && path_matches(path_key(c.path), path)) {
+            if (!tt::try_vec_grow(v, v.size() + 1u)) break;
+            v.push_back(&c);
+        }
+    }
     std::reverse(v.begin(), v.end());
     std::stable_sort(v.begin(), v.end(), [](const jar_cookie *a, const jar_cookie *b) {
         size_t pa = path_key(a->path).size(), pb = path_key(b->path).size();
@@ -918,7 +929,8 @@ static std::string request_cookies(tt_http_share *s, const char *url)
         return a->domain.size() != b->domain.size() ? a->domain.size() > b->domain.size() : a->name.size() > b->name.size();
     });
     for (const jar_cookie *c : v) {
-        if (r.size() + c->name.size() + c->value.size() + 3 > 180 * 5120) break;
+        const size_t add = (r.empty() ? 0u : 2u) + c->name.size() + 1u + c->value.size();
+        if (r.size() + c->name.size() + c->value.size() + 3 > 180 * 5120 || !tt::try_str_reserve(r, r.size() + add)) break;
         r.append(r.empty() ? "" : "; ").append(c->name).append("=").append(c->value);
         if (!s->is_global && r.size() > 5120) return "";
     }
@@ -958,9 +970,15 @@ struct ChunkTrack {
     void set_chunked(const tt_http_req *r)
     {
         pthread_mutex_lock(&mu);
-        auto &s = map[r];
-        s.chunked = true;
-        s.ends.clear();
+        auto it = map.find(r);
+        if (it != map.end()) {
+            it->second.chunked = true;
+            it->second.ends.clear();
+        } else if (tt::try_hash_insert_probe(map, 1024u)) {
+            auto &s = map[r];
+            s.chunked = true;
+            s.ends.clear();
+        }
         pthread_mutex_unlock(&mu);
     }
     void record(const tt_http_req *r, uint64_t end_off)
@@ -969,7 +987,7 @@ struct ChunkTrack {
         auto it = map.find(r);
         if (it != map.end() && it->second.chunked) {
             auto &e = it->second.ends;
-            if (e.empty() || end_off > e.back()) e.push_back(end_off);
+            if ((e.empty() || end_off > e.back()) && tt::try_deque_push_ok(e)) e.push_back(end_off);
         }
         pthread_mutex_unlock(&mu);
     }
@@ -2136,7 +2154,7 @@ struct EasyPool {
         cu.easy_reset(h);
         cu.easy_setopt(h, CURLOPT_COOKIELIST, "ALL");
         pthread_mutex_lock(&mu);
-        if (idle.size() < MAX_IDLE) { idle.push_back(h); h = nullptr; }
+        if (idle.size() < MAX_IDLE && tt::try_vec_grow(idle, idle.size() + 1u)) { idle.push_back(h); h = nullptr; }
         pthread_mutex_unlock(&mu);
         if (h) cu.easy_cleanup(h);
     }

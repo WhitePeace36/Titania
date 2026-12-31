@@ -1562,10 +1562,6 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
         if (!slot) return (HRESULT)0x8007000E;
         new_slot = true;
     }
-    if (!tt::try_vec_grow(slot->frames, slot->frames.size() + 1u)) {
-        if (new_slot) delete slot;
-        return (HRESULT)0x8007000E;
-    }
     uintptr_t key = 0;
     ULONG_PTR c = g_pvc_next_cookie++;
     if (!c) c = g_pvc_next_cookie++;
@@ -1578,7 +1574,8 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
             if (new_slot) delete slot;
             return (HRESULT)0x80070006;
         }
-        if (!tt::try_hash_insert_probe(g_pvc_map)) {
+        if (!tt::try_vec_grow(slot->frames, slot->frames.size() + 1u) ||
+            !tt::try_hash_insert_probe(g_pvc_map)) {
             if (new_slot) delete slot;
             return (HRESULT)0x8007000E;
         }

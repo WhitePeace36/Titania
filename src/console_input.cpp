@@ -1544,6 +1544,8 @@ void collect_line(DWORD mode, Wakeup *wake)
     WCHAR c; bool shown; DWORD state;
     auto echo = [&](std::initializer_list<WCHAR> t) {
         if (shown || !(mode & ENABLE_ECHO_INPUT)) return;
+        size_t need = 0;
+        if (__builtin_add_overflow(show.size(), t.size(), &need) || !tt::try_vec_grow(show, need)) return;
         show.insert(show.end(), t);
         __atomic_store_n(&showing, true, __ATOMIC_RELEASE);
     };
@@ -1551,10 +1553,14 @@ void collect_line(DWORD mode, Wakeup *wake)
     while (line_rem.empty() && pop_char(&c, &shown, &state)) {
         bool done = false;
         if (c < 32 && (wake->mask & (1u << c))) {
+            if (!tt::try_vec_grow(line_cur, line_cur.size() + 1u)) break;
             line_cur.push_back(c);
             wake->state = state;
             done = true;
         } else if (c == '\r') {
+            const size_t add = (mode & ENABLE_PROCESSED_INPUT) ? 2u : 1u;
+            size_t need = 0;
+            if (__builtin_add_overflow(line_cur.size(), add, &need) || !tt::try_vec_grow(line_cur, need)) break;
             line_cur.push_back('\r');
             if (mode & ENABLE_PROCESSED_INPUT) line_cur.push_back('\n');
             echo({ '\r', '\n' });
@@ -1566,6 +1572,7 @@ void collect_line(DWORD mode, Wakeup *wake)
             if (last >= 0xDC00 && last <= 0xDFFF && !line_cur.empty() && line_cur.back() >= 0xD800 && line_cur.back() <= 0xDBFF) line_cur.pop_back();
             for (int i = 0; i < width(last); i++) echo({ '\b', ' ', '\b' });
         } else {
+            if (!tt::try_vec_grow(line_cur, line_cur.size() + 1u)) break;
             line_cur.push_back(c);
             if (c < 32) echo({ '^', (WCHAR)('@' + c) }); else echo({ c });
         }
@@ -1851,8 +1858,11 @@ extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
     if (!wait_is_input(o)) return;
     {
         tt::ScopedLock l(waited_lock);
-        if (starts) waited.push_back(o);
-        else for (size_t i = waited.size(); i-- > 0;) if (waited[i] == o) { waited.erase(waited.begin() + (ptrdiff_t)i); break; }
+        if (starts) {
+            if (tt::try_vec_grow(waited, waited.size() + 1u)) waited.push_back(o);
+        } else {
+            for (size_t i = waited.size(); i-- > 0;) if (waited[i] == o) { waited.erase(waited.begin() + (ptrdiff_t)i); break; }
+        }
         __atomic_store_n(&waits, (uint32_t)waited.size(), __ATOMIC_SEQ_CST);
     }
     if (!starts) return;

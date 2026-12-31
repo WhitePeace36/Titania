@@ -876,7 +876,7 @@ static pthread_mutex_t proc_tok_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, token *> proc_tok_map;
 static size_t proc_tok_prune_at = 64;
 
-static void prune_dead_proc_tokens_locked(std::vector<token *> &evict)
+static void prune_dead_proc_tokens_locked(token **sbo, size_t &n_sbo, size_t sbo_cap, std::vector<token *> &evict)
 {
     if (proc_tok_map.size() < proc_tok_prune_at) return;
     tt::KeepErrno ke;
@@ -884,8 +884,13 @@ static void prune_dead_proc_tokens_locked(std::vector<token *> &evict)
     for (auto it = proc_tok_map.begin(); it != proc_tok_map.end(); ) {
         pid_t ep = (pid_t)it->first;
         if (it->first != self_pid && ep > 0 && kill(ep, 0) < 0 && errno == ESRCH) {
-            if (!tt::try_vec_grow(evict, evict.size() + 1u)) break;
-            evict.push_back(it->second);
+            if (n_sbo < sbo_cap) {
+                sbo[n_sbo++] = it->second;
+            } else if (tt::try_vec_grow(evict, evict.size() + 1u)) {
+                evict.push_back(it->second);
+            } else {
+                break;
+            }
             it = proc_tok_map.erase(it);
         } else {
             ++it;
@@ -975,12 +980,14 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
                       token_priv_enabled(caller.t, 3 /* SeAssignPrimaryTokenPrivilege */);
     if (!can_assign && !primary_token_is_subset(caller.t, tk))
         return (NTSTATUS)0xC0000061u;            /* STATUS_PRIVILEGE_NOT_HELD */
+    token *evict_sbo[32];
+    size_t n_evict = 0;
     std::vector<token *> evict;
     token *replaced = nullptr;
     NTSTATUS st = 0;
     {
         tt::ScopedLock l(proc_tok_map_lock);
-        prune_dead_proc_tokens_locked(evict);
+        prune_dead_proc_tokens_locked(evict_sbo, n_evict, 32u, evict);
         if (tk->primary_in_use) { st = (NTSTATUS)0xC000012Bu; }             /* STATUS_TOKEN_ALREADY_IN_USE */
         else {
             auto it = proc_tok_map.find(pid);
@@ -999,6 +1006,7 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
         }
     }
     if (replaced) token_unref(replaced);
+    for (size_t i = 0; i < n_evict; i++) token_unref(evict_sbo[i]);
     for (token *e : evict) token_unref(e);
     return st;
 }
@@ -1022,16 +1030,19 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
         }
         DWORD pid = (DWORD)r->u.process.pid;
         remote = (pid_t)pid != getpid();
+        token *evict_sbo[32];
+        size_t n_evict = 0;
+        token *dead_tok = nullptr;
         std::vector<token *> evict;
         {
             tt::ScopedLock l(proc_tok_map_lock);
-            prune_dead_proc_tokens_locked(evict);
+            prune_dead_proc_tokens_locked(evict_sbo, n_evict, 32u, evict);
             auto it = proc_tok_map.find(pid);
             if (it != proc_tok_map.end()) {
                 tt::KeepErrno ke;
                 pid_t ep = (pid_t)pid;
                 if (remote && ep > 0 && kill(ep, 0) < 0 && errno == ESRCH) {
-                    evict.push_back(it->second);
+                    dead_tok = it->second;
                     proc_tok_map.erase(it);
                     if (proc_tok_map.empty()) proc_tok_prune_at = 64;
                 } else {
@@ -1039,6 +1050,8 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
                 }
             }
         }
+        if (dead_tok) token_unref(dead_tok);
+        for (size_t i = 0; i < n_evict; i++) token_unref(evict_sbo[i]);
         for (token *e : evict) token_unref(e);
         if (!owned && remote && pid > 0 && !r->u.process.exited && !r->u.process.host && !tt_proc_stopped((pid_t)pid)) {
             extern tt_object *tt_hbroker_process_token(pid_t pid, bool query_only);
@@ -1506,16 +1519,39 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         return TRUE;
     }
     case 2: case 28: case 11: {   /* TokenGroups / TokenLogonSid / TokenRestrictedSids: { count, SID_AND_ATTRIBUTES[] } */
-        std::vector<group_def> g(MAX_GROUPS); int n = 0;
-        if (cls == 2) n = token_groups(tk, g.data());
-        else if (cls == 28) { group_def all[MAX_GROUPS]; int k = token_groups(tk, all); for (int i = 0; i < k; i++) if (all[i].attrs & 0xC0000000) g[n++] = all[i]; }
-        else { tt::ScopedLock l(tk->lock); g.resize(tk->nrestrict + 1); for (int i = 0; i < tk->nrestrict; i++) g[n++] = { tk->restrict_sids[i], 7 }; }
+        group_def g_sbo[MAX_GROUPS];
+        std::vector<group_def> g_dyn;
+        group_def *gp = g_sbo;
+        int n = 0;
+        if (cls == 2) n = token_groups(tk, gp);
+        else if (cls == 28) { group_def all[MAX_GROUPS]; int k = token_groups(tk, all); for (int i = 0; i < k; i++) if (all[i].attrs & 0xC0000000) gp[n++] = all[i]; }
+        else {
+            bool oom = false;
+            {
+                tt::ScopedLock l(tk->lock);
+                int nr = tk->nrestrict;
+                if (nr < 0) nr = 0;
+                if (nr > (int)tk->restrict_sids.size()) nr = (int)tk->restrict_sids.size();
+                if (nr > MAX_GROUPS) {
+                    if (!tt::try_vec_grow(g_dyn, (size_t)nr)) {
+                        oom = true;
+                    } else {
+                        g_dyn.resize((size_t)nr);
+                        gp = g_dyn.data();
+                    }
+                }
+                if (!oom) {
+                    for (int i = 0; i < nr; i++) gp[n++] = { tk->restrict_sids[i], 7 };
+                }
+            }
+            if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        }
         /* { DWORD count; SID_AND_ATTRIBUTES { PSID; DWORD } [] } at pointer alignment: 8 + 16n on x64, 4 + 8n on x86 */
         DWORD *count = (DWORD *)reserve(o, sizeof(void *) + 2 * sizeof(void *) * n);
         void **slots = count ? (void **)((BYTE *)count + sizeof(void *)) : nullptr;
         for (int i = 0; i < n; i++) {
-            void *s = put_sid(o, g[i].sid);
-            if (slots && s) { slots[2 * i] = s; slots[2 * i + 1] = 0; *(DWORD *)&slots[2 * i + 1] = g[i].attrs; }
+            void *s = put_sid(o, gp[i].sid);
+            if (slots && s) { slots[2 * i] = s; slots[2 * i + 1] = 0; *(DWORD *)&slots[2 * i + 1] = gp[i].attrs; }
         }
         if (count) *count = (DWORD)n;
         return TRUE;

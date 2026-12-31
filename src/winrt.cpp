@@ -963,7 +963,7 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
     {
         tt::ScopedLock l(reg_lock);
         if (!shutdowns) shutdowns = new (std::nothrow) std::vector<shutdown_reg>;
-        if (shutdowns) {
+        if (shutdowns && tt::try_vec_grow(*shutdowns, shutdowns->size() + 1u)) {
             shutdowns->push_back({ cb, apt, c });
             ok = true;
         }
@@ -1005,24 +1005,54 @@ static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
 void tt_winrt_apartment_ended(long apt)
 {
     tt::BoxVec<shutdown_reg> box;   /* lives across OnUninitialize */
-    if (!box.v) return;
-    std::vector<shutdown_reg> &run = *box.v;
-    {
-        tt::ScopedLock l(reg_lock);
-        if (shutdowns)
-            for (size_t i = 0; i < shutdowns->size(); )
-                { if ((*shutdowns)[i].apt == apt) { run.push_back((*shutdowns)[i]); shutdowns->erase(shutdowns->begin() + (long)i); } else i++; }
-        if (registered) {
-            for (size_t i = 0; i < registered->size(); )
-                { if ((*registered)[i].apt == apt) registered->erase(registered->begin() + (long)i); else i++; }
-            reg_count.store(registered->size(), std::memory_order_release);
+    bool did_reg = false;
+    for (;;) {
+        shutdown_reg sbo[8];
+        size_t n_sbo = 0;
+        if (box.v) box.v->clear();
+        bool more = false;
+        {
+            tt::ScopedLock l(reg_lock);
+            if (shutdowns) {
+                for (size_t i = 0; i < shutdowns->size(); ) {
+                    if ((*shutdowns)[i].apt == apt) {
+                        if (n_sbo < 8u) {
+                            sbo[n_sbo++] = (*shutdowns)[i];
+                            shutdowns->erase(shutdowns->begin() + (long)i);
+                        } else if (box.v && tt::try_vec_grow(*box.v, box.v->size() + 1u)) {
+                            box.v->push_back((*shutdowns)[i]);
+                            shutdowns->erase(shutdowns->begin() + (long)i);
+                        } else {
+                            more = true;
+                            break;
+                        }
+                    } else i++;
+                }
+            }
+            if (!did_reg) {
+                did_reg = true;
+                if (registered) {
+                    for (size_t i = 0; i < registered->size(); )
+                        { if ((*registered)[i].apt == apt) registered->erase(registered->begin() + (long)i); else i++; }
+                    reg_count.store(registered->size(), std::memory_order_release);
+                }
+            }
         }
-    }
-    tt::CallRefs refs;
-    for (auto &r : run) refs.hold(r.cb, tt_com_safe_release);
-    for (auto &r : run) {
-        if (tt_probe_com_iface(r.cb, 4, true)) { tt::AppCall call; r.cb->OnUninitialize(apartment_id(apt)); }
-        refs.undo(r.cb);
+        if (!n_sbo && (!box.v || box.v->empty())) break;
+        tt::CallRefs refs;
+        for (size_t i = 0; i < n_sbo; i++) refs.hold(sbo[i].cb, tt_com_safe_release);
+        if (box.v) for (auto &r : *box.v) refs.hold(r.cb, tt_com_safe_release);
+        for (size_t i = 0; i < n_sbo; i++) {
+            if (tt_probe_com_iface(sbo[i].cb, 4, true)) { tt::AppCall call; sbo[i].cb->OnUninitialize(apartment_id(apt)); }
+            refs.undo(sbo[i].cb);
+        }
+        if (box.v) {
+            for (auto &r : *box.v) {
+                if (tt_probe_com_iface(r.cb, 4, true)) { tt::AppCall call; r.cb->OnUninitialize(apartment_id(apt)); }
+                refs.undo(r.cb);
+            }
+        }
+        if (!more) break;
     }
 }
 

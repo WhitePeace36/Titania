@@ -782,6 +782,7 @@ struct Export {
     int32_t total;                   /* the references plus the holds */
     int32_t holds;                   /* calls and QueryInterfaces in flight (each also counts in total) */
     bool disconnected, released;     /* its apartment ended: out of the maps; its interfaces were released */
+    Export *teardown_next = nullptr;
 };
 struct ExpPinner { Export *e; uintptr_t fiber_id; pid_t tid; };
 pthread_mutex_t exp_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1161,11 +1162,24 @@ DWORD WINAPI dispatcher_thread(void *p)
 DWORD WINAPI listener_thread(void *)
 {
     for (;;) {
-        std::vector<pollfd> pf = { { listen_fd, POLLIN, 0 }, { wake_fd, POLLIN, 0 } };
+        std::vector<pollfd> pf;
         std::vector<DWORD> pids;
+        if (!tt::try_vec_grow(pf, 2u)) { usleep(100000); continue; }
+        pf.push_back({ listen_fd, POLLIN, 0 });
+        pf.push_back({ wake_fd, POLLIN, 0 });
         {
             tt::ScopedLock l(server_lock);
-            for (Watch &w : watches) { pf.push_back({ w.fd, POLLIN, 0 }); pids.push_back(w.pid); }
+            size_t need = 0;
+            if (!__builtin_add_overflow(watches.size(), (size_t)2u, &need) &&
+                tt::try_vec_grow(pf, need) && tt::try_vec_grow(pids, watches.size())) {
+                for (Watch &w : watches) { pf.push_back({ w.fd, POLLIN, 0 }); pids.push_back(w.pid); }
+            } else {
+                for (Watch &w : watches) {
+                    if (!tt::try_vec_grow(pf, pf.size() + 1u) || !tt::try_vec_grow(pids, pids.size() + 1u)) break;
+                    pf.push_back({ w.fd, POLLIN, 0 });
+                    pids.push_back(w.pid);
+                }
+            }
         }
         int r;
         { tt_known_wait known; r = poll(pf.data(), pf.size(), -1); }
@@ -1620,7 +1634,7 @@ struct ProxyMgr;
 struct ClientChannel;
 /* an interface of a proxy/stub DLL: ndr_itf is the DLL's proxy (aggregated by the manager), ndr_buf its IRpcProxyBuffer */
 struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; void *ndr_itf = nullptr; tt::IUnknown *ndr_buf = nullptr; ClientChannel *chan = nullptr; };
-struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; long apt; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; bool disconnected = false; bool remote_released = false; };
+struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; long apt; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; bool disconnected = false; bool remote_released = false; ProxyMgr *disc_next = nullptr; };
 struct ProxyKey {
     DWORD pid;
     uint64_t oid;
@@ -3803,62 +3817,110 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 }
 
 namespace {
-void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
+void teardown_exports(Export *gone, bool release_extconn)
 {
     uintptr_t self = exp_fiber_id.get();
     pid_t self_tid = tt_current()->tid;
-    for (Export *e : gone) {
-        std::vector<tt::IUnknown *> drop, drop_stubs;
-        std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
-        {
-            tt::ScopedLock l(exp_lock);
-            for (;;) {
-                bool wait_pin = false;
-                for (size_t i = 0; i < exp_pinners.size(); i++) {
-                    const ExpPinner &p = exp_pinners[i];
-                    bool same_tid_skip = (p.tid == self_tid && (e->apt > 0 || release_extconn));
-                    if (p.e == e && p.fiber_id != self && !same_tid_skip &&
-                        !(p.tid && tt_thread_tid_stopped(p.tid, false))) {
-                        wait_pin = true;
-                        break;
+    for (Export *e = gone; e; e = e->teardown_next) {
+        bool waited = false;
+        for (;;) {
+            tt::IUnknown *drop_sbo[16], *stub_sbo[16];
+            std::pair<tt::IUnknown *, GUID> ec_sbo[8];
+            size_t n_drop = 0, n_stub = 0, n_ec = 0;
+            std::vector<tt::IUnknown *> drop, drop_stubs;
+            std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
+            bool more = false;
+            auto push_u = [](tt::IUnknown *u, tt::IUnknown **sbo, size_t &ns, size_t cap, std::vector<tt::IUnknown *> &vec) -> bool {
+                if (ns < cap) { sbo[ns++] = u; return true; }
+                if (!tt::try_vec_grow(vec, vec.size() + 1u)) return false;
+                vec.push_back(u);
+                return true;
+            };
+            auto push_ec = [&](tt::IUnknown *u, const GUID &iid) -> bool {
+                if (n_ec < 8u) { ec_sbo[n_ec++] = { u, iid }; return true; }
+                if (!tt::try_vec_grow(drop_ec, drop_ec.size() + 1u)) return false;
+                drop_ec.push_back({ u, iid });
+                return true;
+            };
+            {
+                tt::ScopedLock l(exp_lock);
+                if (!waited) {
+                    for (;;) {
+                        bool wait_pin = false;
+                        for (size_t i = 0; i < exp_pinners.size(); i++) {
+                            const ExpPinner &p = exp_pinners[i];
+                            bool same_tid_skip = (p.tid == self_tid && (e->apt > 0 || release_extconn));
+                            if (p.e == e && p.fiber_id != self && !same_tid_skip &&
+                                !(p.tid && tt_thread_tid_stopped(p.tid, false))) {
+                                wait_pin = true;
+                                break;
+                            }
+                        }
+                        if (!wait_pin) break;
+                        tt_cond_wait_look(&exp_cv, &exp_lock);
+                    }
+                    waited = true;
+                }
+                for (ExportItf *x : e->itfs) {
+                    if (x->extconn && e->identity) {
+                        if (release_extconn && !push_ec(e->identity, x->iid)) { more = true; break; }
+                        x->extconn = false;
+                    }
+                    if (x->stub) {
+                        if (!push_u(x->stub, stub_sbo, n_stub, 16u, drop_stubs)) { more = true; break; }
+                        x->stub = nullptr;
+                    }
+                    if (x->itf && x->owns_itf) {
+                        if (!push_u(x->itf, drop_sbo, n_drop, 16u, drop)) { more = true; break; }
+                        x->itf = nullptr;
+                    } else {
+                        x->itf = nullptr;
                     }
                 }
-                if (!wait_pin) break;
-                tt_cond_wait_look(&exp_cv, &exp_lock);
-            }
-            for (ExportItf *x : e->itfs) {
-                if (x->extconn && e->identity) {
-                    if (release_extconn) drop_ec.push_back({ e->identity, x->iid });
-                    x->extconn = false;
+                if (!more && e->identity) {
+                    if (!push_u(e->identity, drop_sbo, n_drop, 16u, drop)) more = true;
+                    else e->identity = nullptr;
                 }
-                if (x->stub) drop_stubs.push_back(x->stub);
-                x->stub = nullptr;
-                if (x->itf && x->owns_itf) drop.push_back(x->itf);
-                x->itf = nullptr;
             }
-            if (e->identity) drop.push_back(e->identity);
-            e->identity = nullptr;
+            for (size_t i = 0; i < n_ec; i++) tt_extconn_release(ec_sbo[i].first, ec_sbo[i].second);
+            for (auto &ecp : drop_ec) tt_extconn_release(ecp.first, ecp.second);
+            for (size_t i = 0; i < n_stub; i++) {
+                safe_disconnect(stub_sbo[i]);
+                safe_release(stub_sbo[i]);
+            }
+            for (tt::IUnknown *s : drop_stubs) {
+                safe_disconnect(s);
+                safe_release(s);
+            }
+            for (size_t i = 0; i < n_drop; i++) safe_release(drop_sbo[i]);
+            for (tt::IUnknown *u : drop) safe_release(u);
+            if (!more) break;
         }
-        for (auto &ecp : drop_ec) tt_extconn_release(ecp.first, ecp.second);
-        for (tt::IUnknown *s : drop_stubs) {
-            safe_disconnect(s);
-            safe_release(s);
-        }
-        for (tt::IUnknown *u : drop) safe_release(u);
     }
-    std::vector<Export *> unheld;
+    Export *unheld = nullptr;
     {
         tt::ScopedLock lk(exp_lock);
-        for (Export *e : gone) { e->released = true; if (!e->holds) unheld.push_back(e); }
+        for (Export *e = gone; e; ) {
+            Export *next = e->teardown_next;
+            e->teardown_next = nullptr;
+            e->released = true;
+            if (!e->holds) { e->teardown_next = unheld; unheld = e; }
+            e = next;
+        }
     }
-    for (Export *e : unheld) free_export(e);
+    for (Export *e = unheld; e; ) {
+        Export *next = e->teardown_next;
+        e->teardown_next = nullptr;
+        free_export(e);
+        e = next;
+    }
 }
 }
 
 void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt)
 {
     if (!identity) return;
-    std::vector<Export *> gone;
+    Export *gone = nullptr;
     {
         tt::ScopedLock l(exp_lock);
         if (exports && by_identity) {
@@ -3871,19 +3933,20 @@ void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt)
                     exports->erase(eit);
                     e->disconnected = true;
                     record_disc_oid_locked(e->oid);
-                    gone.push_back(e);
+                    e->teardown_next = gone;
+                    gone = e;
                 }
             }
         }
     }
-    if (!gone.empty()) teardown_exports(gone, false);
+    if (gone) teardown_exports(gone, false);
 }
 
 void orpc::apartment_ended(long apt)
 {
     if (apt < 0) return;
     /* RCM-5: disconnect all client proxies belonging to this apartment (both STA and MTA) and return server refs */
-    std::vector<ProxyMgr *> disc_proxies;
+    ProxyMgr *disc_proxies = nullptr;
     {
         tt::ScopedLock l(prox_lock);
         for (auto it = proxies.begin(); it != proxies.end();) {
@@ -3891,13 +3954,16 @@ void orpc::apartment_ended(long apt)
             if (m->apt == apt) {
                 if (mgr_try_addref(m)) {
                     __atomic_store_n(&m->disconnected, true, __ATOMIC_RELEASE);
-                    disc_proxies.push_back(m);
+                    m->disc_next = disc_proxies;
+                    disc_proxies = m;
                 }
                 it = proxies.erase(it);
             } else ++it;
         }
     }
-    for (ProxyMgr *m : disc_proxies) {
+    for (ProxyMgr *m = disc_proxies; m; ) {
+        ProxyMgr *next = m->disc_next;
+        m->disc_next = nullptr;
         {
             tt::ScopedLock l(m->lock);
             for (ProxyItf *p : m->itfs)
@@ -3908,6 +3974,7 @@ void orpc::apartment_ended(long apt)
             rpc(m->pid, w, M_RELEASE_SYNC, m->oid, IID_IUnknown, (DWORD)getpid(), 1, &rh, &rr, nullptr);
         }
         mgr_release(m);
+        m = next;
     }
 
     Apt *a = nullptr;
@@ -3938,7 +4005,7 @@ void orpc::apartment_ended(long apt)
     }
     /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
      * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
-    std::vector<Export *> gone;
+    Export *gone = nullptr;
     {
         tt::ScopedLock lk(exp_lock);
         if (exports)
@@ -3949,10 +4016,11 @@ void orpc::apartment_ended(long apt)
                 record_disc_oid_locked(e->oid);
                 it = exports->erase(it);
                 e->disconnected = true;
-                gone.push_back(e);
+                e->teardown_next = gone;
+                gone = e;
             }
     }
-    if (!gone.empty()) teardown_exports(gone, true);
+    if (gone) teardown_exports(gone, true);
     if (a) {
         fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
         my_apt = nullptr;

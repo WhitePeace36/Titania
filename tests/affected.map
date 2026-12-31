@@ -27169,3 +27169,17 @@ src/p3_com_sat.cpp                     ^test_h67_p1_dlk2_1440\b
 src/marshal.cpp                        ^test_h67_p1_dlk2_1440\b
 src/mf_ext.cpp                         ^test_h67_p1_dlk2_1440\b
 tests/test_h67_p1_dlk2_1440.c          ^test_h67_p1_dlk2_1440\b
+src/cryptui.cpp                        ^test_h67_p2_dlk3_1440\b
+src/orpc.cpp                           ^test_h67_p2_dlk3_1440\b
+src/winrt.cpp                          ^test_h67_p2_dlk3_1440\b
+src/dirwatch.cpp                       ^test_h67_p2_dlk3_1440\b
+src/console_input.cpp                  ^test_h67_p2_dlk3_1440\b
+src/user32_input.cpp                   ^test_h67_p2_dlk3_1440\b
+src/security.cpp                       ^test_h67_p2_dlk3_1440\b
+src/ntdll_obj.cpp                      ^test_h67_p2_dlk3_1440\b
+src/kernel32_win10_txf.cpp             ^test_h67_p2_dlk3_1440\b
+src/http.cpp                           ^test_h67_p2_dlk3_1440\b
+src/winhttp.cpp                        ^test_h67_p2_dlk3_1440\b
+src/dwrite.cpp                         ^test_h67_p2_dlk3_1440\b
+src/winmm_mci.cpp                      ^test_h67_p2_dlk3_1440\b
+tests/test_h67_p2_dlk3_1440.c          ^test_h67_p2_dlk3_1440\b

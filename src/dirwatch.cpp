@@ -442,6 +442,15 @@ static void come_back(tt_dirwatch *w, const std::string &rel)
     }
 }
 
+template <typename C>
+static inline bool dw_rb_insert_probe(const C &, size_t extra_bytes = 0) noexcept
+{
+    size_t need = 0;
+    return !__builtin_add_overflow(sizeof(typename C::value_type), (size_t)64u, &need) &&
+           !__builtin_add_overflow(need, extra_bytes, &need) &&
+           tt::try_alloc_probe(need);
+}
+
 static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* its descriptor, -1: none (errno) */
 {
     (void)depth;
@@ -452,22 +461,30 @@ static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* i
         root_wd = watch_add_locked(w, root_path.c_str());
     }
     if (root_wd < 0) return -1;
+    if (w->wds.find(root_wd) == w->wds.end() && !tt::try_hash_insert_probe(w->wds, rel.size() + 1u)) return -1;
     w->wds[root_wd] = rel;
     if (!w->subtree) return root_wd;
     std::vector<std::pair<std::string, int>> stack;
+    if (!tt::try_vec_grow(stack, stack.size() + 1u) || !tt::try_alloc_probe(rel.size() + 1u)) { w->blind = true; return root_wd; }
     stack.push_back({ rel, root_wd });
     while (!stack.empty()) {
         auto [cur_rel, cur_wd] = std::move(stack.back());
         stack.pop_back();
         std::string path = cur_rel.empty() ? w->at : w->at + "/" + cur_rel;
         DIR *d = opendir(path.c_str());
-        if (!d) { w->unlisted.insert(cur_wd); continue; }
+        if (!d) {
+            if (w->unlisted.count(cur_wd) || tt::try_hash_insert_probe(w->unlisted)) w->unlisted.insert(cur_wd);
+            continue;
+        }
         std::vector<std::string> children;
         while (dirent *e = readdir(d)) {
             if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
             bool dir = e->d_type == DT_DIR;
             if (e->d_type == DT_UNKNOWN) { struct stat st; dir = !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode); }
-            if (dir) children.push_back(e->d_name);
+            if (dir) {
+                if (!tt::try_vec_grow(children, children.size() + 1u) || !tt::try_alloc_probe(strlen(e->d_name) + 1u)) { w->blind = true; break; }
+                children.push_back(e->d_name);
+            }
         }
         closedir(d);
         for (const std::string &name : children) {
@@ -480,10 +497,13 @@ static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* i
             }
             if (wd < 0) {
                 if (errno == ENOSPC || errno == ENOMEM) return root_wd;
-                if (errno == EACCES) w->unwatched[{ cur_wd, name }] = false;
+                if (errno == EACCES && (w->unwatched.find({ cur_wd, name }) != w->unwatched.end() || dw_rb_insert_probe(w->unwatched, name.size() + 1u)))
+                    w->unwatched[{ cur_wd, name }] = false;
                 continue;
             }
+            if (w->wds.find(wd) == w->wds.end() && !tt::try_hash_insert_probe(w->wds, crel.size() + 1u)) { w->blind = true; return root_wd; }
             w->wds[wd] = crel;
+            if (!tt::try_vec_grow(stack, stack.size() + 1u)) { w->blind = true; return root_wd; }
             stack.push_back({ std::move(crel), wd });
         }
     }
@@ -507,7 +527,8 @@ static std::vector<dw_dir> watch_new_dirs_unlocked(uint64_t id, char *buf, size_
         if (auto dir = w->wds.find(name.first); dir != w->wds.end() && w->unwatched.count(name)) {
             const std::string rel = join(dir->second, name.second);
             const int wd = watch_add_locked(w, (w->at + "/" + rel).c_str());
-            if (wd >= 0) got.push_back({ name, rel, wd });   /* (else an event will say where it is) */
+            if (wd >= 0 && tt::try_vec_grow(got, got.size() + 1u) && tt::try_alloc_probe(name.second.size() + rel.size() + 2u))
+                got.push_back({ name, rel, wd });   /* (else an event will say where it is) */
         }
         pthread_mutex_unlock(&dw_lock);
     }
@@ -530,9 +551,12 @@ static std::vector<dw_dir> watch_new_dirs_unlocked(uint64_t id, char *buf, size_
             set_path(w, g.wd, g.rel);
             if (news) {
                 w->unlisted.erase(g.wd);
-                w->fresh[g.wd];
-                w->to_list.insert(g.wd);
-            } else if (!w->fresh.count(g.wd)) scan.push_back({ g.rel, 1, g.wd });
+                if (w->fresh.count(g.wd) || tt::try_hash_insert_probe(w->fresh)) w->fresh[g.wd];
+                if (w->to_list.count(g.wd) || dw_rb_insert_probe(w->to_list)) w->to_list.insert(g.wd);
+            } else if (!w->fresh.count(g.wd)) {
+                if (tt::try_vec_grow(scan, scan.size() + 1u) && tt::try_alloc_probe(g.rel.size() + 1u))
+                    scan.push_back({ g.rel, 1, g.wd });
+            }
         }
     }
     pthread_mutex_unlock(&dw_lock);
@@ -570,7 +594,10 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, std::vect
             while (walked < w->held.size()) {
                 auto *e = (const inotify_event *)(w->held.data() + walked);
                 walked += sizeof *e + e->len;
-                if (e->len && (e->mask & IN_ISDIR) && (e->mask & (IN_CREATE | IN_MOVED_TO))) arrived.insert({ e->wd, e->name });
+                if (e->len && (e->mask & IN_ISDIR) && (e->mask & (IN_CREATE | IN_MOVED_TO))) {
+                    size_t nlen = strnlen(e->name, e->len);
+                    if (dw_rb_insert_probe(arrived, nlen + 1u)) arrived.insert({ e->wd, std::string(e->name, nlen) });
+                }
             }
             std::erase_if(subdirs, [&](const std::string &n) { return arrived.count({ dir_wd, n }) || w->unwatched.count({ dir_wd, n }); });
         }
@@ -592,7 +619,8 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, std::vect
                 whole = false;
                 int err = errno;
                 if (err == ENOSPC || err == ENOMEM) { pthread_mutex_unlock(&dw_lock); return; }
-                if (err == EACCES) w->unwatched[{ dir_wd, name }] = false;
+                if (err == EACCES && (w->unwatched.find({ dir_wd, name }) != w->unwatched.end() || dw_rb_insert_probe(w->unwatched, name.size() + 1u)))
+                    w->unwatched[{ dir_wd, name }] = false;
             }
             bool enter = wd >= 0 && w->unlisted.count(wd) && !w->fresh.count(wd);
             pthread_mutex_unlock(&dw_lock);
@@ -879,16 +907,31 @@ static void push_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, DWORD
 {
     if (!(w->filter & need)) return;
     if (w->event) { signal_locked(w); return; }
-    std::string p = rel.empty() ? std::string(name) : rel + "/" + name;
-    tt::U16 u(p.c_str());
-    std::u16string s((const char16_t *)u.c_str());
-    for (auto &c : s) if (c == u'/') c = u'\\';
-    /* a file written in many small pieces: one MODIFIED is enough */
-    if (act == ACT_MODIFIED && !w->queue.empty() && w->queue.back().first == ACT_MODIFIED && w->queue.back().second == s) return;
-    const size_t cap = w->reqs.empty() ? w->cap : std::max(w->cap, (size_t)w->reqs.front().len);
-    if (w->overflow) {}
-    else if (w->queued_bytes + 12 + s.size() * 2 > cap) { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; }
-    else { w->queued_bytes += rec_size(s); w->queue.emplace_back(act, std::move(s)); }
+    std::string p;
+    size_t nlen = strlen(name);
+    size_t plen = rel.empty() ? nlen : rel.size() + 1u + nlen;
+    if (!tt::try_str_reserve(p, plen)) {
+        w->overflow = true; w->queue.clear(); w->queued_bytes = 0;
+    } else {
+        if (rel.empty()) p.assign(name, nlen);
+        else { p.assign(rel); p.push_back('/'); p.append(name, nlen); }
+        tt::U16 u(p.c_str());
+        const char16_t *uc = (const char16_t *)u.c_str();
+        size_t ulen = std::char_traits<char16_t>::length(uc);
+        std::u16string s;
+        if (!tt::try_str_reserve(s, ulen)) {
+            w->overflow = true; w->queue.clear(); w->queued_bytes = 0;
+        } else {
+            s.assign(uc, ulen);
+            for (auto &c : s) if (c == u'/') c = u'\\';
+            /* a file written in many small pieces: one MODIFIED is enough */
+            if (act == ACT_MODIFIED && !w->queue.empty() && w->queue.back().first == ACT_MODIFIED && w->queue.back().second == s) return;
+            const size_t cap = w->reqs.empty() ? w->cap : std::max(w->cap, (size_t)w->reqs.front().len);
+            if (w->overflow) {}
+            else if (w->queued_bytes + 12 + s.size() * 2 > cap || !tt::try_deque_push_ok(w->queue)) { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; }
+            else { w->queued_bytes += rec_size(s); w->queue.emplace_back(act, std::move(s)); }
+        }
+    }
     /* a request that waits gets each change by itself; both names of a rename are one (recorded on 10.0.26100) */
     if (act != ACT_RENAMED_OLD) deliver_locked(w, comps, true);
 }
@@ -1077,8 +1120,11 @@ static size_t add_missed(uint64_t id, char *buf, size_t bufsz)   /* so many dire
         tt_dirwatch *w = it->second;
         while (!w->to_list.empty() && dirs.size() < LIST_AT_ONCE) {
             const int wd = *w->to_list.begin();
+            auto wdit = w->wds.find(wd);
+            if (wdit == w->wds.end()) { w->to_list.erase(w->to_list.begin()); continue; }
+            const std::string &rel = wdit->second;
+            if (!tt::try_vec_grow(dirs, dirs.size() + 1u) || !tt::try_alloc_probe(rel.size() * 2u + w->at.size() + 64u)) break;
             w->to_list.erase(w->to_list.begin());
-            const std::string &rel = w->wds[wd];
             dirs.push_back({ wd, rel, w->at + "/" + rel, false, {} });
         }
     }
@@ -1104,36 +1150,71 @@ static size_t add_missed(uint64_t id, char *buf, size_t bufsz)   /* so many dire
     pthread_mutex_lock(&dw_lock);
     if (auto it = live.find(id); it != live.end()) {
         tt_dirwatch *w = it->second;
-        for (; dirs.size() > done_dirs; dirs.pop_back()) { w->to_list.insert(dirs.back().wd); w->behind = true; }
+        for (; dirs.size() > done_dirs; dirs.pop_back()) {
+            if (w->to_list.count(dirs.back().wd) || dw_rb_insert_probe(w->to_list)) w->to_list.insert(dirs.back().wd);
+            w->behind = true;
+        }
         read_events_locked(w, buf, bufsz);
         const auto paths = moving(w);
         std::unordered_map<int, listed *> done;
-        for (auto &l : dirs) if (l.ok && !moves(paths, l.rel)) done[l.wd] = &l;   /* (else maybe another one: stays fresh, path_changed) */
+        for (auto &l : dirs) {
+            if (l.ok && !moves(paths, l.rel) && (done.count(l.wd) || tt::try_hash_insert_probe(done)))
+                done[l.wd] = &l;   /* (else maybe another one: stays fresh, path_changed) */
+        }
         std::unordered_map<int, std::vector<std::pair<std::string, bool>>> older;   /* and no longer there, or changed since */
         for (size_t o = w->found; o < w->held.size();) {
             auto *e = (const inotify_event *)(w->held.data() + o);
             o += sizeof *e + e->len;
-            if (e->len && e->mask && done.count(e->wd) && w->fresh[e->wd].insert(e->name).second && !(e->mask & (IN_CREATE | IN_MOVED_TO)))
-                older[e->wd].push_back({ e->name, e->mask & IN_ISDIR });
+            if (e->len && e->mask && done.count(e->wd)) {
+                auto fit = w->fresh.find(e->wd);
+                if (fit == w->fresh.end() && tt::try_hash_insert_probe(w->fresh))
+                    fit = w->fresh.emplace(e->wd, std::unordered_set<std::string>{}).first;
+                if (fit != w->fresh.end()) {
+                    size_t nlen = strnlen(e->name, e->len);
+                    std::string ename;
+                    if (tt::try_str_reserve(ename, nlen)) {
+                        ename.assign(e->name, nlen);
+                        bool ins = false;
+                        if (!fit->second.count(ename) && tt::try_hash_insert_probe(fit->second, nlen + 1u))
+                            ins = fit->second.insert(ename).second;
+                        if (ins && !(e->mask & (IN_CREATE | IN_MOVED_TO))) {
+                            auto oit = older.find(e->wd);
+                            if (oit == older.end() && tt::try_hash_insert_probe(older))
+                                oit = older.emplace(e->wd, std::vector<std::pair<std::string, bool>>{}).first;
+                            if (oit != older.end() && tt::try_vec_grow(oit->second, oit->second.size() + 1u))
+                                oit->second.push_back({ std::move(ename), (e->mask & IN_ISDIR) != 0 });
+                        }
+                    }
+                }
+            }
         }
         std::vector<char> add;
         for (const auto &l : dirs) {
             if (!done.count(l.wd)) continue;
             auto put = [&](const std::string &name, bool dir) {
                 const size_t len = (name.size() + 16) & ~(size_t)15;
+                size_t need = 0;
+                if (__builtin_add_overflow(add.size(), sizeof(inotify_event) + len, &need) || !tt::try_vec_grow(add, need)) return;
                 const inotify_event e = { l.wd, IN_CREATE | (dir ? (uint32_t)IN_ISDIR : 0u), 0, (uint32_t)len };
                 add.insert(add.end(), (const char *)&e, (const char *)(&e + 1));
                 add.insert(add.end(), name.begin(), name.end());
                 add.resize(add.size() + len - name.size());
             };
-            for (const auto &[name, dir] : older[l.wd]) put(name, dir);
-            for (const auto &[name, dir] : l.names) if (!w->fresh[l.wd].count(name)) put(name, dir);
+            if (auto oit = older.find(l.wd); oit != older.end())
+                for (const auto &[name, dir] : oit->second) put(name, dir);
+            auto fit = w->fresh.find(l.wd);
+            for (const auto &[name, dir] : l.names) if (fit == w->fresh.end() || !fit->second.count(name)) put(name, dir);
             w->fresh.erase(l.wd);
             w->unlisted.erase(l.wd);   /* the directories in it come as changes */
         }
-        w->held.insert(w->held.begin() + (ptrdiff_t)w->found, add.begin(), add.end());
-        w->found += add.size();
-        w->held_pos -= add.size();   /* the others keep their place in the stream (wraps around at its start: only compared after adding) */
+        size_t need_held = 0;
+        if (!add.empty() && !__builtin_add_overflow(w->held.size(), add.size(), &need_held) && tt::try_vec_grow(w->held, need_held)) {
+            w->held.insert(w->held.begin() + (ptrdiff_t)w->found, add.begin(), add.end());
+            w->found += add.size();
+            w->held_pos -= add.size();   /* the others keep their place in the stream (wraps around at its start: only compared after adding) */
+        } else if (!add.empty()) {
+            w->overflow = true;
+        }
     }
     pthread_mutex_unlock(&dw_lock);
     return done_dirs;
@@ -1231,7 +1312,10 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, 
             if (lister) w->behind = w->found > LATER;
             if (!w->to_list.empty() || !w->to_watch.empty() || !w->held.empty()) {
                 if (lister) more = true;
-                else if (!more) { pending.insert(id); wake_signal(); }
+                else if (!more) {
+                    if (pending.count(id) || dw_rb_insert_probe(pending)) pending.insert(id);
+                    wake_signal();
+                }
             }
         }
         pthread_mutex_unlock(&dw_lock);
@@ -1243,8 +1327,14 @@ static void drain_all(char *buf, size_t bufsz, bool flush, bool now = false)
 {
     std::vector<uint64_t> ids;
     pthread_mutex_lock(&dw_lock);
-    ids.reserve(live.size());
-    for (const auto &kv : live) ids.push_back(kv.first);
+    if (tt::try_vec_grow(ids, live.size())) {
+        for (const auto &kv : live) ids.push_back(kv.first);
+    } else {
+        for (const auto &kv : live) {
+            if (!tt::try_vec_grow(ids, ids.size() + 1u)) break;
+            ids.push_back(kv.first);
+        }
+    }
     pthread_mutex_unlock(&dw_lock);
     for (uint64_t id : ids) drain_watch_by_id(id, buf, bufsz, flush, now);
 }
@@ -1343,7 +1433,9 @@ static void *watcher(void *)
             auto it = inos.find(evs[i].data.u64);
             if (it == inos.end()) continue;
             const auto &users = it->second->users;
-            if (users.size() == 1 && users[0]->id) pending.insert(users[0]->id);   /* (it reads them itself) */
+            if (users.size() == 1 && users[0]->id) {
+                if (pending.count(users[0]->id) || dw_rb_insert_probe(pending)) pending.insert(users[0]->id);   /* (it reads them itself) */
+            }
             else read_instance_locked(it->second, nullptr, buf, bufsz);
         }
         ids.swap(pending);
@@ -1439,11 +1531,18 @@ static void *scanner(void *)
         timespec ts = { (time_t)(nap / 10000000), (long)(nap % 10000000) * 100 };
         while (nanosleep(&ts, &ts) && errno == EINTR) {}
         std::vector<uint64_t> ids;
+        bool any_blind = false;
         pthread_mutex_lock(&dw_lock);
-        for (const auto &kv : live) if (kv.second->blind) ids.push_back(kv.first);
-        if (ids.empty()) scanning = false;
+        for (const auto &kv : live) {
+            if (kv.second->blind) {
+                any_blind = true;
+                if (!tt::try_vec_grow(ids, ids.size() + 1u)) break;
+                ids.push_back(kv.first);
+            }
+        }
+        if (!any_blind) scanning = false;
         pthread_mutex_unlock(&dw_lock);
-        if (ids.empty()) return nullptr;
+        if (!any_blind) return nullptr;
         const uint64_t start = tt_monotonic_100ns();
         for (uint64_t id : ids) {
             std::string root;
@@ -1521,7 +1620,10 @@ static void watch_register_locked(tt_dirwatch *w)
         epoll_event e = {}; e.events = EPOLLIN; e.data.u64 = w->ino->id;
         w->ino->polled = !epoll_ctl(ep, EPOLL_CTL_ADD, w->ino->fd, &e);
     }
-    if (!w->held.empty()) { pending.insert(w->id); wake_signal(); }   /* read by others meanwhile */
+    if (!w->held.empty()) {
+        if (pending.count(w->id) || dw_rb_insert_probe(pending)) pending.insert(w->id);
+        wake_signal();
+    }   /* read by others meanwhile */
     if (w->blind) scanner_start_locked();
 }
 /* How a request ends that no change ended: with 995, but after the last CloseHandle (o->handles is 0 by then) with success

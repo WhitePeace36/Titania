@@ -2019,14 +2019,11 @@ Device *by_alias(const str &a) { for (auto *d : devices) if (ieq(d->alias, a)) r
 void reap(tt::UnwindLock *lk = nullptr)
 {
     drain_closed_orphans_lk(lk);
-    std::vector<UINT> z;
-    for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) z.push_back(d->id); }
-    for (UINT zid : z) {
-        Device *d = by_id(zid);
-        if (!d) continue;
-        bool ok;
-        { tt::ScopedLock l(d->lock); ok = d->zombie && !d->waiters; }
-        if (ok) destroy(d, lk);
+    for (;;) {
+        Device *hit = nullptr;
+        for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) { hit = d; break; } }
+        if (!hit) break;
+        destroy(hit, lk);
     }
 }
 /* Stops a device's player/recorder thread with cmd_lock released while pinning d via waiters,
@@ -2237,6 +2234,12 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
     UINT id = 1;
     while (by_id(id)) id++;
     d->id = id;
+    if (!tt::try_vec_grow(devices, devices.size() + 1u)) {
+        if (d->video_hwnd) destroy_video_hwnds(d->video_hwnd, nullptr, lk);
+        dev_undo.end();
+        delete d;
+        return MCIERR_OUT_OF_MEMORY;
+    }
     if (p) tt_guest_write(&p->wDeviceID, &id, sizeof id);   /* before the device exists for others: the write may fault */
     dev_undo.end();
     devices.push_back(d);

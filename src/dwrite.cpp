@@ -2056,6 +2056,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                             oom = true;
                         } else if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) {
                             tt_heap_free(buf);
+                        } else if (!tt::try_hash_insert_probe(data->tables)) {
+                            tt_heap_free(buf);
+                            oom = true;
                         } else {
                             it = data->tables.emplace(tag, FaceData::TableBuf(buf, (UINT32)len)).first;
                         }
@@ -4751,13 +4754,17 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     HRESULT reg(std::vector<tt::IUnknown *> &list, tt::IUnknown *l)
     {
         if (!l || !tt_probe_com_iface(l, 4, true) || !dwrite_addref_safe(l)) return E_INVALIDARG;
-        bool dup = false;
+        bool dup = false, oom = false;
         {
             tt::ScopedLock g(lock);
             dup = has_loader(list, l);
-            if (!dup) list.push_back(l);
+            if (!dup) {
+                if (!tt::try_vec_grow(list, list.size() + 1u)) oom = true;
+                else list.push_back(l);
+            }
         }
         if (dup) { dwrite_release_safe(l); return DWRITE_E_ALREADYREGISTERED; }
+        if (oom) { dwrite_release_safe(l); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT unreg(std::vector<tt::IUnknown *> &list, tt::IUnknown *l)
@@ -6328,9 +6335,17 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
         if (!l) {
             auto made = tt::try_wrap_shared<FallbackList>(make_fallback_list(d, fam, lang, weight, style));
             if (!made) return -1;
-            tt::ScopedFastWrLock g(fallback_lock);
-            auto [it, inserted] = fc.map.emplace(key, std::move(made));
-            l = it->second.get();
+            {
+                tt::ScopedFastWrLock g(fallback_lock);
+                auto it = fc.map.find(key);
+                if (it != fc.map.end()) {
+                    l = it->second.get();
+                } else if (tt::try_hash_insert_probe(fc.map, key.size() + 1u)) {
+                    auto [ins, inserted] = fc.map.emplace(std::move(key), std::move(made));
+                    l = ins->second.get();
+                }
+            }
+            if (!l) return -1;
         }
         if (tls) {
             auto &dst = tls->lists[tls->next_list++ % FallbackTls::kListSlots];
@@ -6364,7 +6379,8 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
     {
         tt::ScopedFastWrLock g(fallback_lock);
-        l->by_cp[cp] = fi;
+        if (l->by_cp.find(cp) != l->by_cp.end() || tt::try_hash_insert_probe(l->by_cp))
+            l->by_cp[cp] = fi;
     }
     if (tls) {
         auto &cs = tls->cps[(((uintptr_t)l >> 4) ^ cp) & FallbackTls::kCpMask];

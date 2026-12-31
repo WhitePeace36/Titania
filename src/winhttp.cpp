@@ -1609,7 +1609,18 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
             for (const char *n : { "Pragma", "Cache-Control" }) {
                 bool have = false;
                 for (auto &kv : r->headers) have = have || !strcasecmp(kv.first.c_str(), n);
-                if (!have) r->headers.emplace_back(n, "no-cache");
+                if (!have) {
+                    std::string k, v;
+                    if (!tt::try_vec_grow(r->headers, r->headers.size() + 1u) ||
+                        !tt::try_str_reserve(k, strlen(n)) || !tt::try_str_reserve(v, 8u)) {
+                        pthread_mutex_unlock(&r->start_mu);
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return false;
+                    }
+                    k.assign(n);
+                    v.assign("no-cache", 8u);
+                    r->headers.emplace_back(std::move(k), std::move(v));
+                }
             }
         }
     }
