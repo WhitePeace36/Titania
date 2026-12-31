@@ -1072,7 +1072,7 @@ struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWO
 static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
 void tt_dinput_keyboard(unsigned dik, bool down);
 void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down);
-static __thread bool in_remote_send_input;
+static tt::FiberVal<bool> in_remote_send_input;
 static inline tt_window *local_root_window(HWND h)
 {
     tt_window *w = tt_window_get(h);
@@ -1094,7 +1094,7 @@ static inline bool any_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down,
 }
 static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
 {
-    if (!in_remote_send_input && !synth_altgr) {
+    if (!in_remote_send_input.get() && !synth_altgr) {
         HWND rfg = NULL; pid_t rpid = 0;
         if (xproc_other_fg_active(&rfg, &rpid) && rpid > 0) {
             if (tt_xproc_send_input_key(rpid, rfg, k.wVk, k.wScan, k.dwFlags, k.time, (uint64_t)k.dwExtraInfo))
@@ -1289,7 +1289,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     bool have_pre = false;
     POINT pre_cur = {}, pre_dst = {};
     tt_window *pre_root = nullptr;
-    if (!in_remote_send_input && !w) {
+    if (!in_remote_send_input.get() && !w) {
         bool has_btn_or_wheel = (f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x800 | 0x1000)) != 0;
         tt_shm_cursor_sync(&pre_cur);
         pre_dst = compute_mouse_dest(m, pre_cur);
@@ -1344,7 +1344,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
                 if (under) w = tt_thread_has_teb() ? tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)) : local_root_window(under);
             }
             HWND rfg = NULL;
-            if (!in_remote_send_input && w && xproc_other_fg_active(&rfg)) {
+            if (!in_remote_send_input.get() && w && xproc_other_fg_active(&rfg)) {
                 tt_xwin_info xi = {};
                 if (tt_xwin_query(rfg, &xi) && xi.visible &&
                     nx >= xi.window.left && nx < xi.window.right && ny >= xi.window.top && ny < xi.window.bottom &&
@@ -1410,32 +1410,32 @@ static inline __attribute__((always_inline)) void with_remote_send_input(uint64_
         bool prev_in = false, prev_rem = false;
         ULONG_PTR prev_extra = 0;
         tt::UnwindUndo on_flags([&] {
-            prev_in = in_send_input; prev_rem = in_remote_send_input;
+            prev_in = in_send_input; prev_rem = in_remote_send_input.get();
             return (void *)(uintptr_t)((prev_in ? 1u : 0u) | (prev_rem ? 2u : 0u));
         }, [](void *p) {
             uintptr_t v = (uintptr_t)p;
             in_send_input = (v & 1u) != 0;
-            in_remote_send_input = (v & 2u) != 0;
+            in_remote_send_input.set((v & 2u) != 0);
         });
         tt::UnwindUndo on_extra([&] { return (void *)(prev_extra = injected_extra); }, [](void *p) { injected_extra = (ULONG_PTR)p; });
         in_send_input = true;
-        in_remote_send_input = true;
+        in_remote_send_input.set(true);
         injected_extra = (ULONG_PTR)extra;
         fn();
         on_extra.back();
         in_send_input = prev_in;
-        in_remote_send_input = prev_rem;
+        in_remote_send_input.set(prev_rem);
         injected_extra = prev_extra;
         return;
     }
-    bool prev_in = in_send_input, prev_rem = in_remote_send_input;
+    bool prev_in = in_send_input, prev_rem = in_remote_send_input.get();
     ULONG_PTR prev_extra = injected_extra;
     in_send_input = true;
-    in_remote_send_input = true;
+    in_remote_send_input.set(true);
     injected_extra = (ULONG_PTR)extra;
     fn();
     in_send_input = prev_in;
-    in_remote_send_input = prev_rem;
+    in_remote_send_input.set(prev_rem);
     injected_extra = prev_extra;
 }
 extern "C" bool tt_user_remote_send_input_key(HWND target, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra)

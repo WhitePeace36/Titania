@@ -26,6 +26,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
@@ -1052,7 +1053,7 @@ static void *g_ole_thunk_wow_ptr = nullptr;
 static volatile ULONG g_dd_active_global = 0;
 
 /* Tiny per-thread call-control / drag-drop state (12 bytes total — well within 48 KiB TLS budget) */
-static __thread DWORD t_active_callcat = 0;
+static tt::FiberVal<DWORD> t_active_callcat;
 static __thread DWORD t_dd_depth = 0;
 static __thread DWORD t_apt_call_ctrl_ready = 0;
 
@@ -1186,8 +1187,8 @@ static HRESULT read_std_or_handler_objref(const OBJREF_ *objref, OBJREF_HDR_ *hd
 struct CallCatGuard {
     DWORD prev;
     tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) explicit CallCatGuard(DWORD next) : on_unwind([this] { return (void *)(uintptr_t)(prev = t_active_callcat); }, [](void *callcat_id) { t_active_callcat = (DWORD)(uintptr_t)callcat_id; }) { t_active_callcat = next; }
-    __attribute__((always_inline)) ~CallCatGuard() { t_active_callcat = prev; }
+    __attribute__((always_inline)) explicit CallCatGuard(DWORD next) : on_unwind([this] { return (void *)(uintptr_t)(prev = t_active_callcat.get()); }, [](void *callcat_id) { t_active_callcat.set((DWORD)(uintptr_t)callcat_id); }) { t_active_callcat.set(next); }
+    __attribute__((always_inline)) ~CallCatGuard() { t_active_callcat.set(prev); }
 };
 
 } // namespace combase_internal_ext
@@ -1871,7 +1872,8 @@ static WINAPI HRESULT tt_InternalCanMakeOutCall(DWORD callcat)
 
     /* In an STA, synchronous outgoing calls are prohibited while dispatching an input-synchronous call */
     if (apt > 0 && callcat == CALLCAT_SYNCHRONOUS_) {
-        if (t_active_callcat == CALLCAT_INPUTSYNC_ || t_active_callcat == CALLCAT_INTERNALINPUTSYNC_)
+        DWORD active_cc = t_active_callcat.get();
+        if (active_cc == CALLCAT_INPUTSYNC_ || active_cc == CALLCAT_INTERNALINPUTSYNC_)
             return RPC_E_CANTCALLOUT_ININPUTSYNC_;
         auto in_send_ex = cb_api<DWORD (WINAPI *)(void *)>("user32", "InSendMessageEx");
         if (in_send_ex) {

@@ -1722,7 +1722,7 @@ void RT::begin_draw()
             HRESULT hr = E_INVALIDARG;
             tt::UnwindUndo lk_u(nullptr, [](void *p) {
                 if (p && !tt_unwind_ending) {
-                    FUnlock u(t_flock_factory);
+                    FUnlock u(t_flock_factory.get());
                     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); }
                 }
             });
@@ -1875,7 +1875,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             {
                 tt::CallRefs refs;
                 refs.hold(old, [](void *p) {
-                    FUnlock u(t_flock_factory);
+                    FUnlock u(t_flock_factory.get());
                     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((IWICBitmapLock_ *)p)->Release(); }
                 });
                 if (want_readback) {
@@ -2068,7 +2068,7 @@ struct RenderingParamsPin {
         auto *node = b->detach();
         delete b;
         if (node) {
-            FUnlock u(t_flock_factory);
+            FUnlock u(t_flock_factory.get());
             node->release();
         }
     }
@@ -2159,7 +2159,7 @@ void RT::draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_
         return;
     }
     tt::CallRefs refs;
-    refs.hold(layout, [](void *p) { FUnlock u(t_flock_factory); tt::com_release_safe((tt::IUnknown *)p); });
+    refs.hold(layout, [](void *p) { FUnlock u(t_flock_factory.get()); tt::com_release_safe((tt::IUnknown *)p); });
     if (options & D2D1_DRAW_TEXT_OPTIONS_CLIP) {
         { FLock l(factory); push_clip(&rv, aa); }
         refs.hold(this, [](void *p) { RT *rt = (RT *)p; FLock l(rt->factory); rt->pop_clip(); });

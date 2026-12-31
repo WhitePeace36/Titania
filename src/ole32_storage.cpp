@@ -29,6 +29,7 @@
 #include "util/istream_read.h"
 #include "util/keep_errno.h"
 #include "util/live_com.h"
+#include "util/fiber_tls.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
@@ -988,7 +989,19 @@ IEnumSTATSTG *make_stat_enum(Storage *s);
 
 /* ------------------------------------------------------------------ IStorage */
 
-__thread Storage *asked;   /* the storage this thread's last Stat went to (behind); only looked up, never followed */
+static tt::FiberVal<Storage *> asked;   /* the storage this fiber's last Stat went to (behind); only looked up, never followed */
+static tt::FiberVal<uintptr_t> copy_owner_id;
+static uintptr_t copy_owner_seq = 0;
+static inline const void *copy_owner_token()
+{
+    uintptr_t id = copy_owner_id.get();
+    if (!id) {
+        id = __atomic_add_fetch(&copy_owner_seq, 1, __ATOMIC_RELAXED);
+        if (!id) id = __atomic_add_fetch(&copy_owner_seq, 1, __ATOMIC_RELAXED);
+        copy_owner_id.set(id);
+    }
+    return reinterpret_cast<const void *>(id);
+}
 /* negative guard: never invoke foreign COM calls on an unregistered pointer carrying our own vtable */
 void *storage_vtbl;
 pthread_mutex_t live_storage_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1208,8 +1221,9 @@ public:
      * (A proxy that arrives on another thread is not told from a program that uses the source there: not refused) */
     bool in_a_copy() const
     {
+        const void *tok = copy_owner_token();
         return std::any_of(doc->copying.begin(), doc->copying.end(),
-                           [&](const Copied &c) { return c.in() == &asked && c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
+                           [&](const Copied &c) { return c.in() == tok && c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
     }
     /* This thread is in another call of a document, in a copy (then in the program's IStorage) or with a lock (in its ILockBytes): it must
      * not wait for a copy, which may want that lock or be the same one. The innermost entry is the Lock of the caller */
@@ -1719,7 +1733,7 @@ public:
                 Copied *c = copying(fc->src);
                 if (!c) { hr = cfb::STG_E_INSUFFICIENTMEMORY; }
                 else {
-                    { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
+                    { tt_unwind_entry u(c, copied); c->in(copy_owner_token()); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
                     copied(c);
                 }
             }
@@ -1776,7 +1790,7 @@ public:
                 else {
                     {
                         tt_unwind_entry u(c, copied);
-                        c->in(&asked);
+                        c->in(copy_owner_token());
                         hr = copy_one_foreign(fm->src.in, fm->src.tree, n, fm->src.gen, fm->in, dst, (const WCHAR *)fm->nn.c_str(), flags == 1 ? Over::replace : Over::no);
                         if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
                             Lock l(doc);
@@ -2025,7 +2039,7 @@ public:
     {
         if (!st || !tt_mem_writable(st, sizeof *st)) return cfb::STG_E_INVALIDPOINTER;
         if (flags & ~(DWORD)STATFLAG_NONAME) return cfb::STG_E_INVALIDFLAG;   /* STATFLAG_NOOPEN too (Win11 26100) */
-        asked = this;
+        asked.set(this);
         STATSTG tmp = {};
         ustr name;
         bool need_name = false;
@@ -2249,14 +2263,14 @@ tt::ComPtr<Storage> behind(IStorage *s)
     auto *st = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
     if (!st) return {};
     tt::UnwindUndo st_u(st, tt_heap_free);
-    asked = nullptr;
+    asked.set(nullptr);
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = s->Stat(st, STATFLAG_NONAME); }
     WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
     st_u.end();
     tt_heap_free(st);
     if (pwcs) tt_CoTaskMemFree(pwcs);
-    return as_ours(asked);
+    return as_ours(asked.get());
 }
 
 

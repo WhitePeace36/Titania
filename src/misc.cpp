@@ -5,6 +5,7 @@
 #include "user.h"
 #include "util/retire_drain.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/take_msg.h"
 #include "xwindow.h"
 #include "proclist.h"
@@ -1109,19 +1110,35 @@ static WINAPI void tt_CoUninitialize(void)
 #if !TT_64
 static __thread CONTEXT *i386_self_ctx_buf;
 #endif
-static void drain_init_spies(void * = nullptr)
+static void drain_init_spies_list(void *p)
 {
-    if (tt_unwind_ending) { init_spies = nullptr; return; }
-    if (!init_spies) return;
-    tt::UnwindUndo retry((void *)(uintptr_t)1, drain_init_spies);
-    while (init_spy *e = init_spies) {
-        if (tt_unwind_ending) { init_spies = nullptr; break; }
-        init_spies = e->next;
+    init_spy *head = static_cast<init_spy *>(p);
+    if (!head) return;
+    if (tt_unwind_ending) {
+        while (head) { init_spy *next = head->next; delete head; head = next; }
+        return;
+    }
+    tt::UnwindUndo retry(nullptr, drain_init_spies_list);
+    while (head) {
+        init_spy *e = head;
+        head = e->next;
         IInitializeSpy *spy = e->spy;
         delete e;
+        retry.held(head);
+        if (tt_unwind_ending) {
+            while (head) { init_spy *n = head->next; delete head; head = n; }
+            retry.end();
+            return;
+        }
         if (spy) tt_com_safe_release(spy);
     }
     retry.end();
+}
+static void drain_init_spies(void)
+{
+    init_spy *head = init_spies;
+    init_spies = nullptr;
+    drain_init_spies_list(head);
 }
 void tt_com_thread_exit(void)
 {
@@ -2180,17 +2197,17 @@ void tt_ole32_unpin_malloc_spy(tt::IUnknown *);
 bool tt_ole32_malloc_spy_is_spied(void *);
 void tt_ole32_malloc_spy_track_alloc(void *);
 void tt_ole32_malloc_spy_track_free(void *);
-static thread_local bool t_in_malloc_spy = false;
+static tt::FiberVal<bool> t_in_malloc_spy;
 struct MallocSpyGuard {
     tt::IUnknown *raw = nullptr;
     tt_misc_com::IMallocSpy_ *spy = nullptr;
     tt::UnwindUndo on_unwind;   /* an exception out of the program's spy */
     __attribute__((always_inline)) MallocSpyGuard()
-        : raw((tt_undo_left(), t_in_malloc_spy) ? nullptr : tt_ole32_pin_malloc_spy()), spy(static_cast<tt_misc_com::IMallocSpy_ *>(raw)), on_unwind(raw, unwound)
+        : raw((tt_undo_left(), t_in_malloc_spy.get()) ? nullptr : tt_ole32_pin_malloc_spy()), spy(static_cast<tt_misc_com::IMallocSpy_ *>(raw)), on_unwind(raw, unwound)
     {
-        if (raw) t_in_malloc_spy = true;
+        if (raw) t_in_malloc_spy.set(true);
     }
-    static void unwound(void *p) { if (p) { t_in_malloc_spy = false; tt_ole32_unpin_malloc_spy((tt::IUnknown *)p); } }
+    static void unwound(void *p) { if (p) { t_in_malloc_spy.set(false); tt_ole32_unpin_malloc_spy((tt::IUnknown *)p); } }
     ~MallocSpyGuard()
     {
         on_unwind.end();
@@ -2431,9 +2448,8 @@ static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown
  * of the calling process; Microsoft's GameInput service checks its callers with it). Outside a call the
  * calls fail with RPC_E_CALL_COMPLETE as on Windows (MicrosoftEdgeUpdate.exe delay-loads them). */
 #define RPC_E_CALL_COMPLETE_ ((LONG)0x80010117)
-extern __thread DWORD tt_com_call_client;
-extern __thread bool tt_com_call_impersonating;   /* src/orpc.cpp: cleared for each call (Windows reverts at its end) */
-#define call_impersonating tt_com_call_impersonating
+extern tt::FiberVal<DWORD> tt_com_call_client;
+extern tt::FiberVal<bool> tt_com_call_impersonating;   /* src/orpc.cpp: cleared for each call (Windows reverts at its end) */
 TT_GUID(IID_IServerSecurity_, 0x0000013E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ICallingProcessInfo_, 0x68C6A1B9, 0xDE39, 0x42C3, 0x8D, 0x28, 0xBF, 0x40, 0xA5, 0x12, 0x65, 0x41);
 struct IServerSecurity_ : tt::IUnknown {
@@ -2487,11 +2503,11 @@ struct CallContext final : tt::Com<CallContext, IServerSecurity_> {
         if (imp) *imp = 3;        /* RPC_C_IMP_LEVEL_IMPERSONATE */
         if (privs) *privs = nullptr;
         if (caps) *caps = 0;
-        return tt_com_call_client == pid ? S_OK : RPC_E_CALL_COMPLETE_;
+        return tt_com_call_client.get() == pid ? S_OK : RPC_E_CALL_COMPLETE_;
     }
-    HRESULT WINAPI ImpersonateClient() override { if (tt_com_call_client != pid) return RPC_E_CALL_COMPLETE_; call_impersonating = true; return S_OK; }
-    HRESULT WINAPI RevertToSelf() override { if (tt_com_call_client != pid) return RPC_E_CALL_COMPLETE_; call_impersonating = false; return S_OK; }
-    BOOL WINAPI IsImpersonating() override { return tt_com_call_client == pid && call_impersonating; }
+    HRESULT WINAPI ImpersonateClient() override { if (tt_com_call_client.get() != pid) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(true); return S_OK; }
+    HRESULT WINAPI RevertToSelf() override { if (tt_com_call_client.get() != pid) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(false); return S_OK; }
+    BOOL WINAPI IsImpersonating() override { return tt_com_call_client.get() == pid && tt_com_call_impersonating.get(); }
 };
 CallingProcess::CallingProcess(CallContext *o) : outer(o) { outer->AddRef(); }
 CallingProcess::~CallingProcess() { outer->Release(); }
@@ -2532,7 +2548,8 @@ static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
     if (!iid) { *out = NULL; return E_INVALIDARG; }
     GUID giid;
     if (!tt_probe_read_guid(iid, &giid)) return E_POINTER;
-    if (!t_switched_call_ctx && !tt_com_call_client) return RPC_E_CALL_COMPLETE_;   /* *out is left alone */
+    DWORD client = tt_com_call_client.get();
+    if (!t_switched_call_ctx && !client) return RPC_E_CALL_COMPLETE_;   /* *out is left alone */
     *out = NULL;
     if (t_switched_call_ctx) {
         tt::IUnknown *ctx = t_switched_call_ctx;
@@ -2546,14 +2563,14 @@ static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
         }
         return hr;
     }
-    CallContext *c = new (std::nothrow) CallContext(tt_com_call_client);
+    CallContext *c = new (std::nothrow) CallContext(client);
     if (!c) return E_OUTOFMEMORY;
     HRESULT hr = c->QueryInterface(giid, out);
     c->Release();
     return hr;
 }
-static WINAPI LONG tt_CoImpersonateClient(void) { if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_; call_impersonating = true; return S_OK; }
-static WINAPI LONG tt_CoRevertToSelf(void) { if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_; call_impersonating = false; return S_OK; }
+static WINAPI LONG tt_CoImpersonateClient(void) { if (!tt_com_call_client.get()) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(true); return S_OK; }
+static WINAPI LONG tt_CoRevertToSelf(void) { if (!tt_com_call_client.get()) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(false); return S_OK; }
 /* the server process reference count (CoAddRefServerProcess/CoReleaseServerProcess) */
 static volatile LONG server_refs;
 static WINAPI ULONG tt_CoAddRefServerProcess(void) { return (ULONG)__atomic_add_fetch(&server_refs, 1, __ATOMIC_ACQ_REL); }

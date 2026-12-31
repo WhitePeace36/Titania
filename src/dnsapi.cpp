@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -3414,7 +3415,7 @@ int sd_sock6 = -1;
 int sd_pump_state = 0; /* 0 = stopped, 1 = starting, 2 = running */
 pid_t sd_pump_starter_tid = 0;
 
-thread_local void *sd_in_cb_op = nullptr;
+static tt::FiberVal<void *> sd_in_cb_op;
 
 bool decode_cancel_token(const DNS_SERVICE_CANCEL_ *pCancelHandle, uint32_t expected_tag, uint32_t &tok)
 {
@@ -3824,9 +3825,9 @@ WINAPI DWORD browse_worker_thread(void *p)
         }
         sd_free_trash(trash);
         if (done) return 0;
-        tt::UnwindUndo u_cb([]() { return sd_in_cb_op; }, [](void *x) { sd_in_cb_op = x; }, /*at_end=*/false);
-        void *prev = sd_in_cb_op;
-        sd_in_cb_op = op;
+        void *prev = nullptr;
+        tt::UnwindUndo u_cb([&]() { return prev = sd_in_cb_op.get(); }, [](void *x) { sd_in_cb_op.set(x); }, /*at_end=*/false);
+        sd_in_cb_op.set(op);
         if (ver == DNS_QUERY_REQUEST_VERSION2_) {
             if (cb2 && tt_code_callable((const void *)cb2)) {
                 DNS_QUERY_RESULT_ qr = {};
@@ -3849,7 +3850,7 @@ WINAPI DWORD browse_worker_thread(void *p)
             }
         }
         u_cb.end();
-        sd_in_cb_op = prev;
+        sd_in_cb_op.set(prev);
     }
 }
 
@@ -3959,9 +3960,9 @@ WINAPI DWORD mdns_query_worker_thread(void *p)
         }
         sd_free_trash(trash);
         if (done) return 0;
-        tt::UnwindUndo u_cb([]() { return sd_in_cb_op; }, [](void *x) { sd_in_cb_op = x; }, /*at_end=*/false);
-        void *prev = sd_in_cb_op;
-        sd_in_cb_op = op;
+        void *prev = nullptr;
+        tt::UnwindUndo u_cb([&]() { return prev = sd_in_cb_op.get(); }, [](void *x) { sd_in_cb_op.set(x); }, /*at_end=*/false);
+        sd_in_cb_op.set(op);
         if (cb && tt_code_callable((const void *)cb)) {
             DNS_QUERY_RESULT_ qr = {};
             qr.Version = DNS_QUERY_RESULTS_VERSION1_;
@@ -3975,7 +3976,7 @@ WINAPI DWORD mdns_query_worker_thread(void *p)
             free_list(recs);
         }
         u_cb.end();
-        sd_in_cb_op = prev;
+        sd_in_cb_op.set(prev);
     }
 }
 
@@ -5652,7 +5653,7 @@ static WINAPI LONG tt_DnsStopMulticastQuery(MDNS_QUERY_HANDLE_ *pHandle)
         }
 
         /* Wait for any in-flight callback unless called from inside that callback or during shutdown. */
-        if (sd_in_cb_op != op && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
+        if (sd_in_cb_op.get() != op && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
             while (op->dispatching && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
                 if (op->dispatch_tid && tt_thread_tid_stopped(op->dispatch_tid, false)) break;
                 tt_cond_wait_look(&sd_cond, &sd_lock);

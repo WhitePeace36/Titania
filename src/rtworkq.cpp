@@ -22,6 +22,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/far_call.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
@@ -459,7 +460,7 @@ TT_FAR_FN uintptr_t AsyncResult::destroy_self(uintptr_t p, uintptr_t)
     rel_com(cb);
     return 0;
 }
-__thread int in_platform_transition = 0;
+tt::FiberVal<int> in_platform_transition;
 using PlatformEvBox = tt::ComBoxNode<IRtwqPlatformEvents_>;
 std::vector<PlatformEvBox *> platform_events;
 
@@ -717,11 +718,11 @@ struct ActiveQueueFrame {
     UserQueue *q;
     ActiveQueueFrame *prev;
 };
-__thread ActiveQueueFrame *active_queues = nullptr;
+tt::FiberVal<ActiveQueueFrame *> active_queues;
 
 bool is_current_queue(UserQueue *q)
 {
-    for (ActiveQueueFrame *f = active_queues; f; f = f->prev)
+    for (ActiveQueueFrame *f = active_queues.get(); f; f = f->prev)
         if (f->q == q) return true;
     return false;
 }
@@ -850,12 +851,12 @@ bool call_item(UserQueue *q, IMFAsyncResult_ *r)
     tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
     ActiveQueueFrame frame{ q, nullptr };
     {
-        tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues); },
-                               [](void *p) { active_queues = (ActiveQueueFrame *)p; });
-        active_queues = &frame;
+        tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues.get()); },
+                               [](void *p) { active_queues.set((ActiveQueueFrame *)p); });
+        active_queues.set(&frame);
         invoke_result(r);
         aq_undo.back();
-        active_queues = frame.prev;
+        active_queues.set(frame.prev);
     }
     if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
     tt::ScopedLock l(q->m);
@@ -1225,12 +1226,12 @@ public:
         tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
         ActiveQueueFrame frame{ sq_, nullptr };
         {
-            tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues); },
-                                   [](void *p) { active_queues = (ActiveQueueFrame *)p; });
-            active_queues = &frame;
+            tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues.get()); },
+                                   [](void *p) { active_queues.set((ActiveQueueFrame *)p); });
+            active_queues.set(&frame);
             invoke_result(inner);
             aq_undo.back();
-            active_queues = frame.prev;
+            active_queues.set(frame.prev);
         }
         if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
         serial_done(sq_, &host_ended, &guest_ended);
@@ -1410,12 +1411,12 @@ struct PeriodicFrame {
     TimedItem *it;
     PeriodicFrame *prev;
 };
-__thread PeriodicFrame *periodic_frames = nullptr;
+tt::FiberVal<PeriodicFrame *> periodic_frames;
 
 int current_thread_periodic_depth(void)
 {
     int n = 0;
-    for (PeriodicFrame *f = periodic_frames; f; f = f->prev) n++;
+    for (PeriodicFrame *f = periodic_frames.get(); f; f = f->prev) n++;
     return n;
 }
 
@@ -1611,9 +1612,9 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
     {
         bool com_ok = rtwq_com_mta_enter();
         tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
-        tt::UnwindUndo pf_undo([&] { return (void *)(frame.prev = periodic_frames); },
-                               [](void *p) { periodic_frames = (PeriodicFrame *)p; });
-        periodic_frames = &frame;
+        tt::UnwindUndo pf_undo([&] { return (void *)(frame.prev = periodic_frames.get()); },
+                               [](void *p) { periodic_frames.set((PeriodicFrame *)p); });
+        periodic_frames.set(&frame);
         { tt::AppCall app; invoke_periodic_callback(it->cb, it->ctx); }
         tt::UnwindUndo mem_u(nullptr, [](void *p) { if (p) periodic_mem_unref((TimedItem *)p); }, true);
         bool release_last = false;
@@ -1639,7 +1640,7 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
             drain_retired_periodic();
         }
         pf_undo.back();
-        periodic_frames = frame.prev;
+        periodic_frames.set(frame.prev);
         if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     }
     {
@@ -1827,7 +1828,7 @@ HRESULT tt_rtwq_startup(void)
     }, true);
     {
         tt::ScopedLock l(platform_lock_m);
-        if (!in_platform_transition) {
+        if (!in_platform_transition.get()) {
             while (platform_shutting_down && !tt_process_is_shutting_down()) tt::cond_wait_answering(&platform_cv, &platform_lock_m);
         }
         int prev = startup_count++;
@@ -1847,9 +1848,10 @@ HRESULT tt_rtwq_startup(void)
         sync_platform_active_locked();
     }
     if ((listeners && !listeners->empty()) || set_starting) {
-        tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
-                               [](void *p) { in_platform_transition = (int)(intptr_t)p; });
-        in_platform_transition++;
+        int prev_tr = 0;
+        tt::UnwindUndo tr_undo([&]() -> void * { return (void *)(intptr_t)(prev_tr = in_platform_transition.get()); },
+                               [](void *p) { in_platform_transition.set((int)(intptr_t)p); });
+        in_platform_transition.set(prev_tr + 1);
         if (listeners) {
             for (size_t i = 0; i < listeners->size(); i++) {
                 tt::ComBoxPin<IRtwqPlatformEvents_> ev((*listeners)[i]);
@@ -1858,7 +1860,7 @@ HRESULT tt_rtwq_startup(void)
             }
         }
         tr_undo.back();
-        in_platform_transition--;
+        in_platform_transition.set(prev_tr);
         if (set_starting) {
             tt::ScopedLock l(platform_lock_m);
             platform_starting_up = false;
@@ -1884,7 +1886,7 @@ HRESULT tt_rtwq_shutdown(void)
     }, true);
     {
         tt::ScopedLock l(platform_lock_m);
-        if (!in_platform_transition) {
+        if (!in_platform_transition.get()) {
             while ((platform_shutting_down || (platform_starting_up && startup_count == 1)) && !tt_process_is_shutting_down())
                 tt::cond_wait_answering(&platform_cv, &platform_lock_m);
         }
@@ -1909,9 +1911,10 @@ HRESULT tt_rtwq_shutdown(void)
         }
     }
     {
-        tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
-                               [](void *p) { in_platform_transition = (int)(intptr_t)p; });
-        in_platform_transition++;
+        int prev_tr = 0;
+        tt::UnwindUndo tr_undo([&]() -> void * { return (void *)(intptr_t)(prev_tr = in_platform_transition.get()); },
+                               [](void *p) { in_platform_transition.set((int)(intptr_t)p); });
+        in_platform_transition.set(prev_tr + 1);
         if (listeners) {
             for (auto *ev : *listeners)
                 if (ev && tt_probe_com_slots(ev->ptr, { 4 }, false)) { tt::AppCall app; ev->ptr->ShutdownStart(); }
@@ -1972,7 +1975,7 @@ HRESULT tt_rtwq_shutdown(void)
             }
         }
         tr_undo.back();
-        in_platform_transition--;
+        in_platform_transition.set(prev_tr);
         if (set_shutting) {
             tt::ScopedLock l(platform_lock_m);
             platform_shutting_down = false;

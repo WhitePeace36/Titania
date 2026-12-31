@@ -5,6 +5,7 @@
 #include "user.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "xwindow.h"
 #include "joystick.h"
 #include "display.h"
@@ -422,12 +423,18 @@ void pointer_defwndproc_touch(LPARAM lp);
 void pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id);
 void pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags, DWORD mouse_data = 0);
 bool hwnd_matches(HWND filter, HWND h);
-extern __thread ULONG_PTR injected_extra;
+template <class T>
+struct FiberProxy {
+    tt::FiberVal<T> v;
+    __attribute__((always_inline)) operator T() const { return v.get(); }
+    __attribute__((always_inline)) T operator=(T x) { v.set(x); return x; }
+};
+extern FiberProxy<ULONG_PTR> injected_extra;
 extern __thread LPARAM last_msg_extra;
-extern __thread bool in_send_input;
+extern FiberProxy<bool> in_send_input;
 extern __thread bool in_system_cursor_move;
-extern __thread uint32_t cur_input_src_device;
-extern __thread uint32_t cur_input_src_origin;
+extern FiberProxy<uint32_t> cur_input_src_device;
+extern FiberProxy<uint32_t> cur_input_src_origin;
 /* GetCurrentInputMessageSource's values while the program handles one message; the outer ones are back afterwards, also when
  * an exception or a longjmp leaves the handler. Only where one of them is not 0: the common send and dispatch have none. */
 static inline void input_src_restore(void *p) { cur_input_src_device = (uintptr_t)p & 0xFFFFu; cur_input_src_origin = (uint32_t)((uintptr_t)p >> 16); }
@@ -638,7 +645,7 @@ void sync_toplevel(tt_window *w);
 BOOL show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false);
 bool test_hooks_on(void);
 int text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi, bool term);
-extern __thread uint32_t thread_dpi_ctx;
+extern FiberProxy<uint32_t> thread_dpi_ctx;
 static inline uint32_t current_dpi_ctx_fast(void)
 {
     uint32_t t = thread_dpi_ctx;
@@ -808,7 +815,7 @@ static inline void cursor_pos_store(LONG x, LONG y)
 {
     uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
     __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
-    mouse_move_record(x, y, in_send_input ? injected_extra : 0);
+    mouse_move_record(x, y, in_send_input ? (ULONG_PTR)injected_extra : 0);
 }
 /* the end of a no-suspend region, inline up to the rare stop */
 static inline __attribute__((always_inline)) void msgq_region_leave(void)

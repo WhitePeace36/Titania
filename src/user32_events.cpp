@@ -225,7 +225,7 @@ HWND tt_user_menu_capture(HWND h, bool enter)
     return h;
 }
 /* Set around focus-driven SC_RESTORE so DefWindowProc restores without duplicate WM_ACTIVATE or leaking a sentinel lParam. */
-static thread_local HWND focus_restore_hwnd;
+static tt::FiberVal<HWND> focus_restore_hwnd;
 bool tt_wl_minimize_pending(struct tt_wl_window *ww);
 void tt_dinput_focus_lost(void);                                        /* dinput.cpp */
 void tt_dinput_foreground_lost(void);
@@ -666,8 +666,8 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         case 0xF030: if (w && (w->style & WS_DISABLED)) return 0; tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
         case 0xF120:   /* SC_RESTORE; focus-driven restore only while still minimized (activation follows in activation_run) */
             if (w && (w->style & WS_DISABLED)) return 0;
-            if (focus_restore_hwnd == h && lp == 0) {
-                focus_restore_hwnd = NULL;
+            if (focus_restore_hwnd.get() == h && lp == 0) {
+                focus_restore_hwnd.set(NULL);
                 if (w && w->minimized) show_window(h, SW_RESTORE, false, nullptr, false);
             } else {
                 tt_ShowWindow(h, SW_RESTORE);
@@ -1234,12 +1234,12 @@ static void activation_run(void *p)
     if (a.restore) {
         if (tt_window *rw = alive(tt_window_get(a.hwnd)); rw && rw->minimized) {
             HWND prev_fr = NULL;
-            tt::UnwindUndo fr_undo([&] { return (void *)(prev_fr = focus_restore_hwnd); },
-                                   [](void *old_h) { focus_restore_hwnd = (HWND)old_h; });
-            focus_restore_hwnd = a.hwnd;
+            tt::UnwindUndo fr_undo([&] { return (void *)(prev_fr = focus_restore_hwnd.get()); },
+                                   [](void *old_h) { focus_restore_hwnd.set((HWND)old_h); });
+            focus_restore_hwnd.set(a.hwnd);
             send_notify(a.hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, 0);
             fr_undo.back();
-            focus_restore_hwnd = prev_fr;
+            focus_restore_hwnd.set(prev_fr);
         }
         if (tt_window *rw = alive(tt_window_get(a.hwnd)); rw && rw->minimized) a.state |= 0x10000u;
     }
@@ -1727,10 +1727,10 @@ static inline uint8_t *raw_hid_store_locked(int i, const uint8_t *report, UINT l
 static uint32_t raw_next = 1;
 pthread_mutex_t tt_user32::raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread double raw_acc_x, raw_acc_y;   /* the sub-count remainder of the thread delivering the motion */
-__thread bool tt_user32::in_send_input;                         /* raw input from SendInput carries its dwExtraInfo */
+tt_user32::FiberProxy<bool> tt_user32::in_send_input;                         /* raw input from SendInput carries its dwExtraInfo */
 __thread bool tt_user32::in_system_cursor_move;                 /* SetCursorPos / ClipCursor generated WM_MOUSEMOVE */
-__thread uint32_t tt_user32::cur_input_src_device;              /* per-thread GetCurrentInputMessageSource deviceType */
-__thread uint32_t tt_user32::cur_input_src_origin;              /* per-thread GetCurrentInputMessageSource originId */
+tt_user32::FiberProxy<uint32_t> tt_user32::cur_input_src_device;              /* per-fiber GetCurrentInputMessageSource deviceType */
+tt_user32::FiberProxy<uint32_t> tt_user32::cur_input_src_origin;              /* per-fiber GetCurrentInputMessageSource originId */
 
 static inline __attribute__((always_inline)) HANDLE raw_push_locked(const RAWINPUT *ri)   /* raw_lock held */
 {

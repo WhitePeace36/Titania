@@ -33,6 +33,7 @@
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/io_threads.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
@@ -1952,17 +1953,17 @@ public:
             audio_only = (flags_ & CREATE_AUDIOONLY) != 0;
         }
         *answer = 0;
-        static thread_local bool in_ext = false;
+        static tt::FiberVal<bool> in_ext;
         if (ext_ref) {
             tt::CallRefs refs;
             refs.hold(ext_ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *>(p)->drop(); });
-            if (!in_ext) {
+            if (!in_ext.get()) {
                 if (!tt_probe_com_iface(ext_ref->ptr, 4, true)) return E_INVALIDARG;
-                tt::UnwindUndo ext_undo(nullptr, [](void *) { in_ext = false; });
-                in_ext = true;
+                tt::UnwindUndo ext_undo(nullptr, [](void *p) { if (p) in_ext.set(false); });
+                if (in_ext.set(true)) ext_undo.held((void *)1);
                 HRESULT ehr;
                 { tt::AppCall app; ehr = ext_ref->ptr->CanPlayType(audio_only, type, answer); }
-                in_ext = false;
+                in_ext.set(false);
                 ext_undo.end();
                 return ehr;
             }

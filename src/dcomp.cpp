@@ -43,6 +43,7 @@
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
 #include "util/guest_copy.h"
+#include "util/fiber_tls.h"
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guest_array.h"
@@ -2035,12 +2036,12 @@ void install_factory_hook(void)
  * itself. Two threads that come at once both look. */
 void factory_hook(void)
 {
-    static __thread bool looking;
-    if (__builtin_expect(__atomic_load_n(&hook_looked, __ATOMIC_ACQUIRE), 1) || looking) return;
-    tt::UnwindUndo left(nullptr, [](void *) { looking = false; });   /* an exception of dxgi.dll */
-    looking = true;
+    static tt::FiberVal<bool> looking;
+    if (__builtin_expect(__atomic_load_n(&hook_looked, __ATOMIC_ACQUIRE), 1) || looking.get()) return;
+    tt::UnwindUndo left(nullptr, [](void *p) { if (p) looking.set(false); });   /* an exception of dxgi.dll */
+    if (looking.set(true)) left.held((void *)1);
     install_factory_hook();
-    looking = false;
+    looking.set(false);
     __atomic_store_n(&hook_looked, true, __ATOMIC_RELEASE);
 }
 
@@ -2265,14 +2266,14 @@ void hook_glass_d3d(void)
 {
     unsigned seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!(seq & 1u) && seq == __atomic_load_n(&glass_hook_seq, __ATOMIC_ACQUIRE), 1)) return;
-    static __thread bool glass_hooking;
-    if (glass_hooking) return;
+    static tt::FiberVal<bool> glass_hooking;
+    if (glass_hooking.get()) return;
     DWORD saved_err = tt_get_last_error();
     tt::UnwindUndo left((void *)(uintptr_t)saved_err, [](void *e) {
-        glass_hooking = false;
+        glass_hooking.set(false);
         tt_set_last_error((DWORD)(uintptr_t)e);
     });
-    glass_hooking = true;
+    glass_hooking.set(true);
     auto free_mod = [](void *p) { if (p) k32_freelibrary((HMODULE)p); };
     {
         HMODULE m = NULL;
@@ -2407,7 +2408,7 @@ void hook_glass_d3d(void)
     if (!(seq & 1u) && __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE) == seq)
         __atomic_store_n(&glass_hook_seq, seq, __ATOMIC_RELEASE);
     left.end();
-    glass_hooking = false;
+    glass_hooking.set(false);
     tt_set_last_error(saved_err);
 }
 

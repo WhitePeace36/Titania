@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include <math.h>
 #include <vector>
 
@@ -386,7 +387,7 @@ bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol
 
 /* Reference-counted COM base with lock-free CAS try_addref() for safe live-map pinning. */
 struct Factory;
-extern __thread Factory *t_flock_factory;
+extern tt::FiberVal<Factory *> t_flock_factory;
 void WINAPI pin_release(tt::IUnknown *u);
 
 struct QiScope {
@@ -395,7 +396,7 @@ struct QiScope {
     void *released = nullptr;
     int net_refs = 0;
 };
-extern __thread QiScope *t_qi_top;
+extern tt::FiberVal<QiScope *> t_qi_top;
 void WINAPI __attribute__((noinline, cold)) qi_note_addref(void *iface);
 void WINAPI __attribute__((noinline, cold)) qi_note_release(void *iface);
 
@@ -424,12 +425,12 @@ public:
     void unpublish() {}
     ULONG WINAPI TT_NOSP AddRef() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<I *>(this)));
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<I *>(this)));
         return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
     }
     ULONG WINAPI TT_NOSP Release() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<I *>(this)));
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<I *>(this)));
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) destroy_cold();
         return (ULONG)r;

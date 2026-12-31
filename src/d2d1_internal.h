@@ -833,7 +833,7 @@ static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uint
 {
     unsigned at_out = 0xFFFFFFFFu;
     auto publish = [&]() {
-        Factory *prev = t_flock_factory;
+        Factory *prev = t_flock_factory.get();
         if (f->flock_depth == 0) {
             f->prev_flock = prev;
             if (!f->nested_prev.empty()) f->nested_prev.clear();
@@ -842,7 +842,7 @@ static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uint
                 f->nested_prev.push_back({ f->flock_depth, prev });
         }
         f->flock_depth++;
-        t_flock_factory = f;
+        t_flock_factory.set(f);
         unsigned n = tt_unwind_locks.n;
         at_out = n;
         if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
@@ -852,12 +852,12 @@ static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uint
                         Factory *ff = (Factory *)p;
                         std::vector<tt::IUnknown *> v;
                         if (!--ff->flock_depth) {
-                            if (t_flock_factory == ff) t_flock_factory = ff->prev_flock;
+                            if (t_flock_factory.get() == ff) t_flock_factory.set(ff->prev_flock);
                             ff->prev_flock = nullptr;
                             if (!tt_unwind_ending && !ff->nested_prev.empty()) ff->nested_prev.clear();
                             if (!tt_unwind_ending && !ff->dropped_faces.empty()) v.swap(ff->dropped_faces);
                         } else if (!tt_unwind_ending && !ff->nested_prev.empty() && ff->nested_prev.back().first == ff->flock_depth) {
-                            t_flock_factory = ff->nested_prev.back().second;
+                            t_flock_factory.set(ff->nested_prev.back().second);
                             ff->nested_prev.pop_back();
                         }
                         pthread_mutex_unlock(&ff->lock);
@@ -913,12 +913,12 @@ static void WINAPI __attribute__((noinline)) flock_leave_ms(Factory *f, unsigned
     {
         tt::NoStop ns;
         if (!--f->flock_depth) {
-            t_flock_factory = f->prev_flock;
+            t_flock_factory.set(f->prev_flock);
             f->prev_flock = nullptr;
             if (!f->nested_prev.empty()) f->nested_prev.clear();
             if (!f->dropped_faces.empty()) v.swap(f->dropped_faces);
         } else if (__builtin_expect(!f->nested_prev.empty() && f->nested_prev.back().first == f->flock_depth, 0)) {
-            t_flock_factory = f->nested_prev.back().second;
+            t_flock_factory.set(f->nested_prev.back().second);
             f->nested_prev.pop_back();
         }
         pthread_mutex_unlock(&f->lock);
@@ -933,7 +933,7 @@ struct FLock {
     Factory *f;
     unsigned at = 0xFFFFFFFFu;
     __attribute__((always_inline)) explicit FLock(Factory *f_)
-        : f(__builtin_expect(f_ && f_->mt && t_flock_factory != f_, 0) ? f_ : nullptr)
+        : f(__builtin_expect(f_ && f_->mt && t_flock_factory.get() != f_, 0) ? f_ : nullptr)
     {
         if (__builtin_expect(f != nullptr, 0)) at = flock_enter_ms(f, (uintptr_t)__builtin_frame_address(0));
     }
@@ -953,7 +953,7 @@ struct FUnlock {
     std::vector<std::pair<uint32_t, Factory *>> saved_nested;
     uint32_t saved_depth = 0;
     uint32_t mask = 0;
-    explicit FUnlock(Factory *f_) : f(f_ && f_->mt && t_flock_factory == f_ ? f_ : nullptr)
+    explicit FUnlock(Factory *f_) : f(f_ && f_->mt && t_flock_factory.get() == f_ ? f_ : nullptr)
     {
         if (!f) return;
         std::vector<tt::IUnknown *> v;
@@ -964,13 +964,13 @@ struct FUnlock {
             for (unsigned i = 0; i < lim; i++)
                 if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            prev_f = t_flock_factory;
+            prev_f = t_flock_factory.get();
             saved_prev_flock = f->prev_flock;
             f->prev_flock = nullptr;
             saved_nested.swap(f->nested_prev);
             saved_depth = f->flock_depth;
             f->flock_depth = 0;
-            t_flock_factory = nullptr;
+            t_flock_factory.set(nullptr);
             if (saved_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
             for (uint32_t k = 0; k < saved_depth; k++) pthread_mutex_unlock(&f->lock);
         }
@@ -984,7 +984,7 @@ struct FUnlock {
             f->flock_depth = saved_depth;
             f->prev_flock = saved_prev_flock;
             f->nested_prev.swap(saved_nested);
-            t_flock_factory = prev_f;
+            t_flock_factory.set(prev_f);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;
         };
@@ -1011,7 +1011,7 @@ struct FUnlock {
 inline ULONG d3d::release(void *p)
 {
     if (!p) return 0;
-    if (Factory *f = t_flock_factory) {
+    if (Factory *f = t_flock_factory.get()) {
         if (tt::try_vec_grow(f->dropped_faces, f->dropped_faces.size() + 1)) {
             f->dropped_faces.push_back(static_cast<tt::IUnknown *>(p));
             return 1;

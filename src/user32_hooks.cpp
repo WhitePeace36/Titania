@@ -505,12 +505,12 @@ static bool ll_call(int id, UINT msg, const void *data)
 __attribute__((noinline)) TT_NOSP bool tt_user32::ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt)
 {
     KBDLLHOOKSTRUCT_ k = { vk, scan, (ext ? 0x1u : 0) | (in_send_input ? 0x10u /* LLKHF_INJECTED */ : 0) | (alt ? 0x20u : 0) | (down ? 0 : 0x80u),
-                           msg_time(), in_send_input ? injected_extra : 0 };
+                           msg_time(), in_send_input ? (ULONG_PTR)injected_extra : 0 };
     return ll_call(WH_KEYBOARD_LL_, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), &k);
 }
 __attribute__((noinline)) TT_NOSP bool tt_user32::ll_mouse_eaten(UINT msg, POINT pt, WORD data)
 {
-    MSLLHOOKSTRUCT_ m = { pt, (DWORD)data << 16, in_send_input ? 1u /* LLMHF_INJECTED */ : 0, msg_time(), in_send_input ? injected_extra : 0 };
+    MSLLHOOKSTRUCT_ m = { pt, (DWORD)data << 16, in_send_input ? 1u /* LLMHF_INJECTED */ : 0, msg_time(), in_send_input ? (ULONG_PTR)injected_extra : 0 };
     return ll_call(WH_MOUSE_LL_, msg, &m);
 }
 extern "C" TT_NOSP bool tt_user_remote_ll_key(UINT msg, DWORD vk, DWORD scan, DWORD flags, DWORD time_ms, uint64_t extra)

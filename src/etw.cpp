@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
@@ -425,12 +426,12 @@ pthread_cond_t etw_trace_cv = PTHREAD_COND_INITIALIZER;
 uint32_t etw_multi_waiters = 0; /* under etw_lock: multi-session ProcessTrace waiters on etw_trace_cv */
 
 struct ActiveClassicCb {
-    bool active;
-    ULONG64 session_handle;
-    ULONG flags;
-    UCHAR level;
+    bool active = false;
+    ULONG64 session_handle = 0;
+    ULONG flags = 0;
+    UCHAR level = 0;
 };
-__thread ActiveClassicCb tls_classic_cb;
+static tt::FiberObj<ActiveClassicCb> tls_classic_cb;
 
 struct ProviderSlot {
     uint32_t tag;             /* atomic: 0 = free */
@@ -968,15 +969,22 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
                                       c.has_filter ? &f : nullptr, ctx);
             }
         } else {
-            ActiveClassicCb prev_classic, *outer;
+            ActiveClassicCb prev_classic{}, *outer = nullptr;
             tt::UnwindUndo classic_unwind([&] {
-                prev_classic = tls_classic_cb;
+                if (auto *cur = tls_classic_cb.peek()) prev_classic = *cur;
                 return (void *)(outer = new (std::nothrow) ActiveClassicCb(prev_classic));   /* (nothing on the stack for the undo) */
-            }, [](void *p) { auto *o = (ActiveClassicCb *)p; tls_classic_cb = o ? *o : ActiveClassicCb{}; delete o; });
-            tls_classic_cb.active = true;
-            tls_classic_cb.session_handle = c.session_handle;
-            tls_classic_cb.flags = c.classic_flags;
-            tls_classic_cb.level = c.level;
+            }, [](void *p) {
+                auto *o = (ActiveClassicCb *)p;
+                if (auto *cur = (o && o->active) ? tls_classic_cb.get() : tls_classic_cb.peek())
+                    *cur = o ? *o : ActiveClassicCb{};
+                delete o;
+            });
+            if (auto *cur = tls_classic_cb.get()) {
+                cur->active = true;
+                cur->session_handle = c.session_handle;
+                cur->flags = c.classic_flags;
+                cur->level = c.level;
+            }
 
             etw_wnode_header w = {};
             w.BufferSize = sizeof w;
@@ -993,7 +1001,8 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             }
 
             classic_unwind.back();
-            tls_classic_cb = prev_classic;
+            if (auto *cur = prev_classic.active ? tls_classic_cb.get() : tls_classic_cb.peek())
+                *cur = prev_classic;
             classic_unwind.end();
             delete outer;
         }
@@ -2491,9 +2500,9 @@ static WINAPI ULONG64 tt_GetTraceLoggerHandle(void *buf)
 }
 static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 logger)
 {
-    if (tls_classic_cb.active && tls_classic_cb.session_handle == logger) {
+    if (auto *c = tls_classic_cb.peek(); c && c->active && c->session_handle == logger) {
         tt_set_last_error(ERROR_SUCCESS);
-        return tls_classic_cb.flags;
+        return c->flags;
     }
     tt::ScopedLock lock(etw_lock);
     TraceSession *s = find_session_by_handle_locked(logger);
@@ -2503,9 +2512,9 @@ static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 logger)
 }
 static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 logger)
 {
-    if (tls_classic_cb.active && tls_classic_cb.session_handle == logger) {
+    if (auto *c = tls_classic_cb.peek(); c && c->active && c->session_handle == logger) {
         tt_set_last_error(ERROR_SUCCESS);
-        return tls_classic_cb.level;
+        return c->level;
     }
     tt::ScopedLock lock(etw_lock);
     TraceSession *s = find_session_by_handle_locked(logger);

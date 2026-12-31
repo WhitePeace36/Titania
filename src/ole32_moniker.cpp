@@ -21,6 +21,7 @@
 #include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/win_path.h"
 #include "util/com_cold.h"
 #include <climits>
@@ -270,7 +271,7 @@ static HRESULT return_him(IMoniker *other, IMoniker **out)
 }
 
 /* the shared parts of our monikers (IMoniker = IPersistStream) */
-static __thread int moniker_cp_depth = 0;
+static tt::FiberVal<int> moniker_cp_depth;
 
 template <class D> class MonikerBase : public IMoniker {
     LONG refs_ = 1;
@@ -404,13 +405,13 @@ public:
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         if (this->IsEqual(other) == S_OK) { this->AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
-        if (sys_of(other) == MKSYS_GENERICCOMPOSITE && moniker_cp_depth < 32 && tt_probe_com_iface(other, 19, true)) {
-            moniker_cp_depth++;
-            tt::UnwindUndo cp_u(nullptr, [](void *) { moniker_cp_depth--; }, false);
+        if (sys_of(other) == MKSYS_GENERICCOMPOSITE && moniker_cp_depth.get() < 32 && tt_probe_com_iface(other, 19, true)) {
+            bool bumped = moniker_cp_depth.inc();
+            tt::UnwindUndo cp_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) moniker_cp_depth.dec(); }, false);
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = other->CommonPrefixWith(static_cast<IMoniker *>(this), out); }
             cp_u.end();
-            moniker_cp_depth--;
+            if (bumped) moniker_cp_depth.dec();
             if (hr == MK_S_ME) return MK_S_HIM;
             if (hr == MK_S_HIM) return MK_S_ME;
             return hr;
@@ -1300,8 +1301,8 @@ public:
     }
 };
 
-thread_local int comp_load_depth = 0;
-thread_local int comp_unm_depth = 0;
+static tt::FiberVal<int> comp_load_depth;
+static tt::FiberVal<int> comp_unm_depth;
 
 class CompositeMoniker final : public MonikerBase<CompositeMoniker> {
 public:
@@ -1376,11 +1377,11 @@ public:
         refs.hold(old_parts, drain_moniker_vec);
         refs.undo(old_parts);
         /* nested composites in a hostile stream: bounded depth */
-        if (comp_load_depth >= 32) return E_INVALIDARG;
-        comp_load_depth++;
-        tt::UnwindUndo depth_u(nullptr, [](void *) { comp_load_depth--; }, false);
+        if (comp_load_depth.get() >= 32) return E_INVALIDARG;
+        bool bumped = comp_load_depth.inc();
+        tt::UnwindUndo depth_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) comp_load_depth.dec(); }, false);
         auto *loaded = new (std::nothrow) tt::TryBuf();
-        if (!loaded) { depth_u.end(); comp_load_depth--; return E_OUTOFMEMORY; }
+        if (!loaded) { depth_u.end(); if (bumped) comp_load_depth.dec(); return E_OUTOFMEMORY; }
         refs.hold(loaded, drain_moniker_trybuf);
         for (DWORD i = 0; i < n && hr >= 0; i++) {
             IMoniker *m = nullptr;
@@ -1393,7 +1394,7 @@ public:
             }
         }
         depth_u.end();
-        comp_load_depth--;
+        if (bumped) comp_load_depth.dec();
         if (hr < 0) return hr;
         const size_t cnt = loaded->size() / sizeof(IMoniker *);
         parts.clear();
@@ -1477,34 +1478,34 @@ public:
     HRESULT release_marshal_data(void *pstm)
     {
         if (!pstm) return E_INVALIDARG;
-        if (comp_unm_depth >= 32) return E_INVALIDARG;
-        comp_unm_depth++;
-        tt::UnwindUndo depth_u(nullptr, [](void *) { comp_unm_depth--; }, false);
+        if (comp_unm_depth.get() >= 32) return E_INVALIDARG;
+        bool bumped = comp_unm_depth.inc();
+        tt::UnwindUndo depth_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) comp_unm_depth.dec(); }, false);
         typedef HRESULT (WINAPI *crmd_t)(void *);
         crmd_t crmd = api<crmd_t>("ole32", "CoReleaseMarshalData");
         HRESULT hr1 = crmd(pstm);
         HRESULT hr2 = (hr1 >= 0) ? crmd(pstm) : hr1;
         depth_u.end();
-        comp_unm_depth--;
+        if (bumped) comp_unm_depth.dec();
         return hr1 < 0 ? hr1 : hr2;
     }
     HRESULT unmarshal_interface(void *pstm, const GUID &iid, void **out)
     {
         if (!pstm || !out) return E_INVALIDARG;
         *out = nullptr;
-        if (comp_unm_depth >= 32) return E_INVALIDARG;
-        comp_unm_depth++;
-        tt::UnwindUndo depth_u(nullptr, [](void *) { comp_unm_depth--; }, false);
+        if (comp_unm_depth.get() >= 32) return E_INVALIDARG;
+        bool bumped = comp_unm_depth.inc();
+        tt::UnwindUndo depth_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) comp_unm_depth.dec(); }, false);
         tt::CallRefs refs;
         typedef HRESULT (WINAPI *cui_t)(void *, const GUID *, void **);
         cui_t cui = api<cui_t>("ole32", "CoUnmarshalInterface");
         IMoniker *m1 = nullptr, *m2 = nullptr;
         HRESULT hr = cui(pstm, &IID_IMoniker, (void **)&m1);
-        if (hr < 0 || !m1) { depth_u.end(); comp_unm_depth--; return hr < 0 ? hr : E_FAIL; }
+        if (hr < 0 || !m1) { depth_u.end(); if (bumped) comp_unm_depth.dec(); return hr < 0 ? hr : E_FAIL; }
         refs.hold(m1, rel_moniker_safe);
         hr = cui(pstm, &IID_IMoniker, (void **)&m2);
         depth_u.end();
-        comp_unm_depth--;
+        if (bumped) comp_unm_depth.dec();
         if (hr < 0 || !m2) return hr < 0 ? hr : E_FAIL;
         refs.hold(m2, rel_moniker_safe);
         IMoniker *comp = nullptr;
@@ -1708,7 +1709,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
-        if (moniker_cp_depth >= 32) return MK_E_NOPREFIX;
+        if (moniker_cp_depth.get() >= 32) return MK_E_NOPREFIX;
         tt::CallRefs cp_refs;
         AddRef();
         cp_refs.hold(static_cast<IMoniker *>(this));
@@ -1760,8 +1761,8 @@ public:
         }
         bool all_a = true, all_b = true;
         size_t i = 0;
-        moniker_cp_depth++;
-        tt::UnwindUndo cp_u(nullptr, [](void *) { moniker_cp_depth--; }, false);
+        bool bumped = moniker_cp_depth.inc();
+        tt::UnwindUndo cp_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) moniker_cp_depth.dec(); }, false);
         for (; i < parts.size() && i < b.size(); i++) {
             if (!tt_probe_com_iface(parts[i], 19, true)) { all_a = false; all_b = false; break; }
             IMoniker *cp = nullptr;
@@ -1769,7 +1770,7 @@ public:
             { tt::AppCall app; hr = parts[i]->CommonPrefixWith(b[i], &cp); }
             if (hr < 0 || !cp) { all_a = false; all_b = false; break; }
             cp_refs.hold(cp, rel_moniker_safe);
-            if (!tt::try_vec_grow(prefix, prefix.size() + 1)) { cp_u.end(); moniker_cp_depth--; return E_OUTOFMEMORY; }
+            if (!tt::try_vec_grow(prefix, prefix.size() + 1)) { cp_u.end(); if (bumped) moniker_cp_depth.dec(); return E_OUTOFMEMORY; }
             prefix.push_back(cp);
             if (hr == MK_S_US) continue;
             if (hr == MK_S_ME) { all_a = (i + 1 == parts.size()); all_b = false; break; }
@@ -1777,7 +1778,7 @@ public:
             all_a = false; all_b = false; break;
         }
         cp_u.end();
-        moniker_cp_depth--;
+        if (bumped) moniker_cp_depth.dec();
         if (i == parts.size() || i == b.size()) {
             if (i < parts.size()) all_a = false;
             if (i < b.size()) all_b = false;

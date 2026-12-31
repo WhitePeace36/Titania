@@ -382,8 +382,8 @@ pthread_rwlock_t apts_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<long, Apt *> apts;
 __thread Apt *my_apt;
 }
-__thread DWORD tt_com_call_client;   /* the client process of the incoming call this thread runs, 0 outside one */
-__thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (src/misc.cpp) */
+tt::FiberVal<DWORD> tt_com_call_client;   /* the client process of the incoming call this fiber runs, 0 outside one */
+tt::FiberVal<bool> tt_com_call_impersonating;   /* CoImpersonateClient in that call (src/misc.cpp) */
 extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
 void apt_free(Apt *a);
@@ -1610,8 +1610,8 @@ void exec_call_cleanup(void *arg)
     tt::UnwindUndo self_undo(st, exec_call_cleanup);
     if (st->call_ctx_active) {
         st->call_ctx_active = false;
-        tt_com_call_client = st->outer_client;
-        tt_com_call_impersonating = st->outer_imp;
+        tt_com_call_client.set(st->outer_client);
+        tt_com_call_impersonating.set(st->outer_imp);
     }
     if (st->has_saved_ei) {
         st->has_saved_ei = false;
@@ -1823,11 +1823,11 @@ void exec_call(void *arg)
         if (!tt_peek_com_slot(call_itf, j.idx, &f, false)) {
             j.st = RPC_E_DISCONNECTED_;
         } else {
-            st->outer_client = tt_com_call_client;
-            st->outer_imp = tt_com_call_impersonating;
+            st->outer_client = tt_com_call_client.get();
+            st->outer_imp = tt_com_call_impersonating.get();
             st->call_ctx_active = true;
-            tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
-            tt_com_call_impersonating = false;
+            tt_com_call_client.set(j.client);   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
+            tt_com_call_impersonating.set(false);
             st->saved_ei = tt_com_ei_take();
             st->has_saved_ei = true;
             struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
@@ -1843,8 +1843,8 @@ void exec_call(void *arg)
                 safe_release(sei);
             }
             st->call_ctx_active = false;
-            tt_com_call_client = st->outer_client;
-            tt_com_call_impersonating = st->outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
+            tt_com_call_client.set(st->outer_client);
+            tt_com_call_impersonating.set(st->outer_imp);   /* a callee that did not revert: reverted with the call's end, as on Windows */
             if (!ok) {
                 if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
                 j.st = tt_com_seh_hresult(code);
@@ -2302,10 +2302,18 @@ void exec_ndr(CallJob &j)
     msg.ProcNum = j.idx;
     msg.DataRepresentation = 0x10;
     ServerChannel chan;
-    DWORD outer = tt_com_call_client;
-    bool outer_imp = tt_com_call_impersonating;
-    tt_com_call_client = j.client;   /* CoGetCallContext in the callee: the caller's process */
-    tt_com_call_impersonating = false;
+    DWORD outer = 0;
+    bool outer_imp = false;
+    tt::UnwindUndo call_ctx_u([&]() -> void * {
+        outer = tt_com_call_client.get();
+        outer_imp = tt_com_call_impersonating.get();
+        return (void *)(uintptr_t)outer;
+    }, [](void *client_pid) { tt_com_call_client.set((DWORD)(uintptr_t)client_pid); });
+    tt::UnwindUndo call_imp_u([&]() -> void * {
+        return (void *)(uintptr_t)outer_imp;
+    }, [](void *p) { tt_com_call_impersonating.set(p != nullptr); });
+    tt_com_call_client.set(j.client);   /* CoGetCallContext in the callee: the caller's process */
+    tt_com_call_impersonating.set(false);
     tt::IUnknown *saved_ei = tt_com_ei_take();
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
@@ -2321,8 +2329,11 @@ void exec_ndr(CallJob &j)
     tt::IUnknown *call_ei = tt_com_ei_take();
     tt_com_ei_set(saved_ei);
     if (saved_ei) safe_release(saved_ei);
-    tt_com_call_client = outer;
-    tt_com_call_impersonating = outer_imp;
+    call_imp_u.back();
+    tt_com_call_client.set(outer);
+    tt_com_call_impersonating.set(outer_imp);
+    call_imp_u.end();
+    call_ctx_u.end();
     if (disconnect_stub) safe_disconnect(stub);
     safe_release(stub);
     w.peer = j.client;
@@ -2515,7 +2526,9 @@ void serve(Conn &c, DWORD client)
 /* ------------------------------------------------------------------ object references */
 
 namespace {
-__thread long export_apt_override = -2;   /* set while a class object is exported for its registering apartment */
+tt::FiberVal<long> export_apt_override_slot;   /* biased +2 so 0 == -2 (unset) */
+static inline long get_export_apt_override() { long v = export_apt_override_slot.get(); return v ? v - 2 : -2; }
+static inline void set_export_apt_override(long a) { export_apt_override_slot.set(a == -2 ? 0 : a + 2); }
 ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 {
     auto it = proxies.find(ProxyKey{ pid, oid, apt });
@@ -2552,7 +2565,8 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     { tt::AppCall app; qhr = itf->QueryInterface(giid, (void **)&id); }
     if (qhr < 0 || !id) return E_NOINTERFACE;
     tt::UnwindUndo id_undo(id, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
-    long apt = export_apt_override != -2 ? export_apt_override : tt_com_apartment();
+    long ov = get_export_apt_override();
+    long apt = ov != -2 ? ov : tt_com_apartment();
     if (apt < 0) apt = 0;
     if (apt > 0 && apt == tt_com_apartment()) sta_here();
     Export *e = nullptr;
@@ -3241,7 +3255,7 @@ DWORD WINAPI mta_call_thread(void *p)
     c->unref();
     return 0;
 }
-void restore_export_apt_override(void *p) { export_apt_override = (long)(intptr_t)p; }
+void restore_export_apt_override(void *p) { set_export_apt_override((long)(intptr_t)p); }
 }
 HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 {
@@ -3494,12 +3508,12 @@ const char *orpc::com_directory(void) { return com_ok() ? com_dir() : nullptr; }
 /* the class object exported for the apartment that registered it */
 HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out, bool extconn, bool table)
 {
-    tt::UnwindUndo undo([]() -> void * { return (void *)(intptr_t)export_apt_override; }, restore_export_apt_override);
-    long prev = export_apt_override;
-    export_apt_override = apt;
+    long prev = -2;
+    tt::UnwindUndo undo([&]() -> void * { return (void *)(intptr_t)(prev = get_export_apt_override()); }, restore_export_apt_override);
+    set_export_apt_override(apt);
     HRESULT hr = export_itf(obj, iid, dest, out, extconn, table);
     undo.back();
-    export_apt_override = prev;
+    set_export_apt_override(prev);
     return hr;
 }
 

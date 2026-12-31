@@ -40,7 +40,7 @@ struct WicSrcHold {
     ~WicSrcHold()
     {
         if (!src) return;
-        if (Factory *f = t_flock_factory; f && f->mt && f->flock_depth) {
+        if (Factory *f = t_flock_factory.get(); f && f->mt && f->flock_depth) {
             if (tt::try_vec_grow(f->dropped_faces, f->dropped_faces.size() + 1)) {
                 f->dropped_faces.push_back(src);
                 return;
@@ -474,18 +474,18 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
                 auto *b = static_cast<std::shared_ptr<WicSrcHold> *>(p);
                 std::shared_ptr<WicSrcHold> hold = std::move(*b);
                 delete b;
-                if (hold) { FUnlock u(t_flock_factory); hold.reset(); }
+                if (hold) { FUnlock u(t_flock_factory.get()); hold.reset(); }
             });
             if (*hbox && (*hbox)->src) {
                 tt::IUnknown *src = (*hbox)->src;
-                FUnlock unl(t_flock_factory);
+                FUnlock unl(t_flock_factory.get());
                 if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->AddRef(); }
             }
             hu.end();
             {
                 std::shared_ptr<WicSrcHold> hold = std::move(*hbox);
                 delete hbox;
-                if (hold && !tt_unwind_ending) { FUnlock u(t_flock_factory); hold.reset(); }
+                if (hold && !tt_unwind_ending) { FUnlock u(t_flock_factory.get()); hold.reset(); }
             }
         } else {
             reinterpret_cast<tt::IUnknown *>(e->color)->AddRef();
@@ -630,35 +630,35 @@ Effect::~Effect()
 {
     unpublish();
 }
-static thread_local std::vector<Effect *> *t_effect_dying;
+static tt::FiberVal<std::vector<Effect *> *> t_effect_dying;
 static void effect_dying_unwind(void *p)
 {
     auto *q = static_cast<std::vector<Effect *> *>(p);
     if (!q) return;
-    if (t_effect_dying == q) t_effect_dying = nullptr;
+    if (t_effect_dying.get() == q) t_effect_dying.set(nullptr);
     if (!tt_unwind_ending) {
         tt::UnwindUndo again(q, effect_dying_unwind);
-        t_effect_dying = q;
+        t_effect_dying.set(q);
         while (!q->empty()) {
             Effect *e = q->back();
             q->pop_back();
             Effect::destroy(e);
         }
-        t_effect_dying = nullptr;
+        t_effect_dying.set(nullptr);
         again.end();
     }
     delete q;
 }
 ULONG Effect::Release()
 {
-    if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(&output);
+    if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(&output);
     ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     if (r) return r;
     unpublish();
     /* an effect holds its inputs: a long chain is freed here one by one, not one inside the other */
-    if (t_effect_dying) {
-        if (tt::try_vec_grow(*t_effect_dying, t_effect_dying->size() + 1)) {
-            t_effect_dying->push_back(this);
+    if (auto *cur = t_effect_dying.get()) {
+        if (tt::try_vec_grow(*cur, cur->size() + 1)) {
+            cur->push_back(this);
             return 0;
         }
         Effect::destroy(this);
@@ -672,13 +672,13 @@ ULONG Effect::Release()
     }
     q->push_back(this);
     tt::UnwindUndo dying_u(q, effect_dying_unwind);
-    t_effect_dying = q;
+    t_effect_dying.set(q);
     while (!q->empty()) {
         Effect *e = q->back();
         q->pop_back();
         Effect::destroy(e);
     }
-    t_effect_dying = nullptr;
+    t_effect_dying.set(nullptr);
     dying_u.end();
     delete q;
     return 0;
@@ -693,7 +693,7 @@ HRESULT Effect::QueryInterface(const GUID &iid, void **out)
     else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
     else return E_NOINTERFACE;
     AddRef();
-    if (*piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = &output; t_qi_top->net_refs = 1; }
+    if (QiScope *qs = t_qi_top.get(); *piid == IID_ID2D1Image && qs) { qs->token = &output; qs->net_refs = 1; }
     return S_OK;
 }
 /* a value of the program: only numbers, fields that exist, and the documented range */
@@ -2676,17 +2676,17 @@ public:
         else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
         else return E_NOINTERFACE;
         AddRef();
-        if (*piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = &output; t_qi_top->net_refs = 1; }
+        if (QiScope *qs = t_qi_top.get(); *piid == IID_ID2D1Image && qs) { qs->token = &output; qs->net_refs = 1; }
         return S_OK;
     }
     ULONG WINAPI AddRef() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(&output);
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(&output);
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
     ULONG WINAPI Release() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(&output);
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(&output);
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) destroy(this);
         return r;

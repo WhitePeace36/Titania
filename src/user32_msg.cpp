@@ -991,7 +991,7 @@ paint:
 /* A paint batch: from the first WM_PAINT a thread retrieves until no window of the thread needs
  * painting any more (looked at in EndPaint, at the end of DispatchMessage(WM_PAINT) and by the next retrieval), window DCs released
  * meanwhile present together (gdi.cpp, tt_gdi_defer). */
-static __thread bool paint_batch;
+static tt::FiberVal<bool> paint_batch;
 static bool paint_pending_locked(struct tt_msgq *q)
 {
     tt_paint_dirty *pd = q->paint_dirty;
@@ -1019,8 +1019,8 @@ static bool paint_pending(struct tt_msgq *q)
 /* bug: only the next retrieval ended the batch, and the picture of a program that loads for a second after it painted came a second late */
 void tt_user_painted(void)
 {
-    if (paint_batch && !paint_pending(my_queue())) {
-        paint_batch = false;
+    if (paint_batch.get() && !paint_pending(my_queue())) {
+        paint_batch.set(false);
         tt_gdi_defer(false);
         if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
             tt_gdi_flush_held_ms();
@@ -1032,9 +1032,9 @@ static bool peek(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, b
     bool r = peek_queue(quit_stays, out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
-        if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
-    } else if (paint_batch && (!r || !paint_pending(my_queue()))) {
-        paint_batch = false;
+        if (remove && !paint_batch.get()) { paint_batch.set(true); tt_gdi_defer(true); }
+    } else if (paint_batch.get() && (!r || !paint_pending(my_queue()))) {
+        paint_batch.set(false);
         tt_gdi_defer(false);
         if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
             tt_gdi_flush_held_ms();
@@ -1371,7 +1371,7 @@ static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, c
     return (int)(n | (nscan << 16));
 }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
-__thread ULONG_PTR tt_user32::injected_extra;             /* dwExtraInfo of the current SendInput event */
+tt_user32::FiberProxy<ULONG_PTR> tt_user32::injected_extra;             /* dwExtraInfo of the current SendInput event */
 __thread LPARAM tt_user32::last_msg_extra;                /* per-thread GetMessageExtraInfo / SetMessageExtraInfo value */
 static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return last_msg_extra; }
 static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
@@ -1555,7 +1555,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
         tt_gdi_flush_held_ms();
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
-    if (__builtin_expect(!h && q && q != &dead_queue && !paint_batch, 1)) {
+    if (__builtin_expect(!h && q && q != &dead_queue && !paint_batch.get(), 1)) {
         uint32_t qs = flags >> 16;
         uint32_t mask = qs ? qs : 0xFFFF;
         if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;
@@ -1693,32 +1693,34 @@ static WINAPI TT_NOSP BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
 /* MsgWaitForMultipleObjectsEx: what wakes it. New messages of the mask's classes (since GetQueueStatus /
  * PeekMessage last looked), or with MWMO_INPUTAVAILABLE any of them in the queue. Titania's internal
  * messages wake it too; they are handled here and the wait goes on. */
-static __thread uint32_t mw_mask;
-static __thread bool mw_available;
+static tt::FiberVal<uint32_t> mw_mask;
+static tt::FiberVal<bool> mw_available;
 static bool msgwait_ready_ex(bool internal)
 {
     struct tt_msgq *q = my_queue();
+    uint32_t cur_mask = mw_mask.get();
+    bool cur_avail = mw_available.get();
     /* Lock-free fast path when no timer is due (queue_wake_bits has no timer side effects):
      * avoids q->lock + ring scan on every MsgWaitForMultipleObjectsEx probe/wakeup. */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
     if (due == ~0ull || now_100ns() < due) {
         uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
-        if (ch & mw_mask) return true;
+        if (ch & cur_mask) return true;
         bool has_internal = internal && msgq_n(q, QS_INTERNAL_) > 0;
         if (!has_internal) {
-            if (!mw_available) return false;
+            if (!cur_avail) return false;
             if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
                 !quit_qs_sticky &&
-                (!(mw_mask & QS_PAINT_) || !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)))
+                (!(cur_mask & QS_PAINT_) || !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)))
                 return false;
         }
     }
     uint32_t wake = queue_wake_bits(q);
     if (internal && (wake & QS_INTERNAL_)) return true;
     uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
-    return (ch & mw_mask) || (mw_available && (wake & mw_mask));
+    return (ch & cur_mask) || (cur_avail && (wake & cur_mask));
 }
 static bool msgwait_ready(void) { return msgwait_ready_ex(true); }
 /* runs Titania's internal messages (MsgWaitForMultipleObjects), but not input-ordered ones behind a
@@ -1749,14 +1751,14 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
     bool idle_counted = ((mask & 0xFFFF & ~QS_INTERNAL_) != 0) && ms != 0;
     /* an exception out of an APC: the thread counted as waiting for messages for good */
     tt::UnwindUndo on_unwind([&] {
-        saved_mask = mw_mask; saved_avail = mw_available;
+        saved_mask = mw_mask.get(); saved_avail = mw_available.get();
         return (void *)(uintptr_t)(saved_mask | (saved_avail ? 0x10000u : 0) | (idle_counted ? 0x20000u : 0));
     }, [](void *p) {
         if ((uintptr_t)p & 0x20000u) msg_wait_left(&tt_current()->msg_waiting);
-        mw_mask = (uint32_t)(uintptr_t)p & 0xFFFFu; mw_available = (((uintptr_t)p >> 16) & 1u) != 0;
+        mw_mask.set((uint32_t)(uintptr_t)p & 0xFFFFu); mw_available.set((((uintptr_t)p >> 16) & 1u) != 0);
     });
     tt::UnwindUndo on_idle((void *)nullptr, idle_leave, true);   /* at_end=true: TerminateThread decrements s->waiters */
-    mw_mask = mask & 0xFFFF & ~QS_INTERNAL_; mw_available = (flags & 4 /* MWMO_INPUTAVAILABLE */) != 0;
+    mw_mask.set(mask & 0xFFFF & ~QS_INTERNAL_); mw_available.set((flags & 4 /* MWMO_INPUTAVAILABLE */) != 0);
     bool all = flags & 1 /* MWMO_WAITALL */, alertable = flags & 2 /* MWMO_ALERTABLE */;
     void *idle_s = nullptr;
     if (idle_counted) {
@@ -1793,7 +1795,7 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
                 ready = msgwait_ready_ex(false);
                 int before = queued();
                 drain_internal(q);
-                ready = ready || (queued() > before && (queue_wake_bits(q) & mw_mask));
+                ready = ready || (queued() > before && (queue_wake_bits(q) & mw_mask.get()));
             }
             if (!ready && !msgwait_ready_ex(false)) continue;   /* only Titania's own */
         }
@@ -1808,7 +1810,7 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         tt_nosuspend_leave();
     }
     if (idle_counted) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
-    mw_mask = saved_mask; mw_available = saved_avail;
+    mw_mask.set(saved_mask); mw_available.set(saved_avail);
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
     return r;
 }
@@ -2017,8 +2019,8 @@ static inline __attribute__((always_inline)) void dispatch_paint_done(HWND hwnd)
 static void dispatch_paint_unwind(void *h)
 {
     dispatch_paint_done((HWND)h);
-    if (paint_batch) {
-        paint_batch = false;
+    if (paint_batch.get()) {
+        paint_batch.set(false);
         tt_gdi_defer(false);
         if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
             tt_gdi_flush_held_ms();
@@ -2036,7 +2038,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) LRESULT dispatch_paint(tt_window
         dispatch_paint_done(hwnd);
     }
     if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);
-    if (paint_batch) paint_dispatched();   /* painted without EndPaint */
+    if (paint_batch.get()) paint_dispatched();   /* painted without EndPaint */
     return r;
 }
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */

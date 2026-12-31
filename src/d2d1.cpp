@@ -61,17 +61,17 @@ void WINAPI live_unreg(const void *iface)
     tt::ScopedWrLock l(s.lock);
     s.map.erase(iface);
 }
-__thread Factory *t_flock_factory = nullptr;
-__thread QiScope *t_qi_top = nullptr;
+tt::FiberVal<Factory *> t_flock_factory;
+tt::FiberVal<QiScope *> t_qi_top;
 
 void WINAPI __attribute__((noinline, cold)) qi_note_addref(void *iface)
 {
-    for (QiScope *s = t_qi_top; s; s = s->prev)
+    for (QiScope *s = t_qi_top.get(); s; s = s->prev)
         if (s->token == iface) s->net_refs++;
 }
 void WINAPI __attribute__((noinline, cold)) qi_note_release(void *iface)
 {
-    for (QiScope *s = t_qi_top; s; s = s->prev)
+    for (QiScope *s = t_qi_top.get(); s; s = s->prev)
         if (s->token == iface && --s->net_refs <= 0) {
             s->token = nullptr;
             s->released = iface;
@@ -121,21 +121,21 @@ HRESULT WINAPI TT_NOSP __attribute__((noinline)) d2d_qi_ms(tt::IUnknown *self, c
     if (!match) return E_NOINTERFACE;
     self->AddRef();
     if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<void *>(self))) { self->Release(); return E_POINTER; }
-    if (__builtin_expect(qi_token_iid != nullptr && t_qi_top != nullptr, 0) && gval == *qi_token_iid) {
-        t_qi_top->token = self;
-        t_qi_top->net_refs = 1;
+    if (QiScope *qs = t_qi_top.get(); __builtin_expect(qi_token_iid != nullptr && qs != nullptr, 0) && gval == *qi_token_iid) {
+        qs->token = self;
+        qs->net_refs = 1;
     }
     return S_OK;
 }
 void WINAPI pin_release(tt::IUnknown *u)
 {
     if (!u) return;
-    if (__builtin_expect(t_flock_factory != nullptr, 0)) {
-        if (tt::try_vec_grow(t_flock_factory->dropped_faces, t_flock_factory->dropped_faces.size() + 1)) {
-            t_flock_factory->dropped_faces.push_back(u);
+    if (Factory *ff = t_flock_factory.get(); __builtin_expect(ff != nullptr, 0)) {
+        if (tt::try_vec_grow(ff->dropped_faces, ff->dropped_faces.size() + 1)) {
+            ff->dropped_faces.push_back(u);
             return;
         }
-        FUnlock unl(t_flock_factory);
+        FUnlock unl(ff);
         u->Release();
         return;
     }
@@ -149,7 +149,7 @@ bool WINAPI live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
     auto it = s.map.find(iface);
     if (it == s.map.end() || it->second.kind != kind) return false;
     if (!it->second.try_ref(it->second.ref_obj)) return false;
-    if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(const_cast<void *>(iface));
+    if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(const_cast<void *>(iface));
     *out = it->second;
     return true;
 }
@@ -1181,7 +1181,7 @@ bool WINAPI live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind 
 {
     if (live_pin_raw(u, kind, out)) return true;
     /* Never invoke untrusted guest QI/Release while holding any Factory FLock. */
-    if (t_flock_factory) return false;
+    if (t_flock_factory.get()) return false;
     /* Standard COM delegating-wrapper fallback via public IID + intrusive TLS provenance stack. */
     if (!u || !tt_probe_com_iface(u, 3, true)) return false;
     QiScope scope{ nullptr, nullptr, nullptr, 0 };
@@ -1193,14 +1193,14 @@ bool WINAPI live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind 
     HRESULT qhr;
     {
         tt::UnwindUndo qb_undo(qb, tt_heap_free);
-        tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top); }, [](void *p) { t_qi_top = (QiScope *)p; });
-        t_qi_top = &scope;
+        tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top.get()); }, [](void *p) { t_qi_top.set((QiScope *)p); });
+        t_qi_top.set(&scope);
         tt::AppCall ac;
         qhr = u->QueryInterface(qb->iid, &qb->raw);
     }
     raw = qb->raw;
     tt_heap_free(qb);
-    t_qi_top = scope.prev;
+    t_qi_top.set(scope.prev);
     if (FAILED(qhr) || !raw) return false;
     if (raw == scope.token) {
         bool ok = live_pin_raw(raw, kind, out);
@@ -1231,7 +1231,7 @@ ID2D1Image *image_retain_or_qi(ID2D1Image *img)
 {
     if (!img) return nullptr;
     if (live_pin_image_direct(img)) return img;
-    if (t_flock_factory || !tt_probe_com_iface(img, 3, true)) return nullptr;
+    if (t_flock_factory.get() || !tt_probe_com_iface(img, 3, true)) return nullptr;
     QiScope scope{ nullptr, nullptr, nullptr, 0 };
     struct QiBuf { GUID iid; void *raw; };
     auto *qb = (QiBuf *)tt_heap_alloc(sizeof(QiBuf), true);
@@ -1241,14 +1241,14 @@ ID2D1Image *image_retain_or_qi(ID2D1Image *img)
     HRESULT qhr;
     {
         tt::UnwindUndo qb_undo(qb, tt_heap_free);
-        tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top); }, [](void *p) { t_qi_top = (QiScope *)p; });
-        t_qi_top = &scope;
+        tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top.get()); }, [](void *p) { t_qi_top.set((QiScope *)p); });
+        t_qi_top.set(&scope);
         tt::AppCall ac;
         qhr = img->QueryInterface(qb->iid, &qb->raw);
     }
     raw = qb->raw;
     tt_heap_free(qb);
-    t_qi_top = scope.prev;
+    t_qi_top.set(scope.prev);
     if (FAILED(qhr) || !raw) return nullptr;
     if (raw == scope.token && is_image(static_cast<ID2D1Image *>(raw)))
         return static_cast<ID2D1Image *>(raw);

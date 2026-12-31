@@ -252,7 +252,7 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     AddRef();
     tt::CallRefs self_ref;
     self_ref.hold(static_cast<ID2D1CommandList *>(this), [](void *p) {
-        FUnlock u(t_flock_factory);
+        FUnlock u(t_flock_factory.get());
         static_cast<ID2D1CommandList *>(p)->Release();
     });
     {

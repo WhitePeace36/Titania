@@ -116,7 +116,7 @@ struct Effect final : PropsT<ID2D1Effect> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(&output);
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(&output);
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
     ULONG WINAPI Release() override;

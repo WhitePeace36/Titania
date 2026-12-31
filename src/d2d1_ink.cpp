@@ -531,12 +531,12 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     }
     ULONG WINAPI TT_NOSP AddRef() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
         return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
     }
     ULONG WINAPI TT_NOSP Release() override
     {
-        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
@@ -552,7 +552,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
         }
         Bitmap *bm = nullptr;
         HRESULT hr;
-        if (dev->factory->mt && t_flock_factory == dev->factory) {
+        if (dev->factory->mt && t_flock_factory.get() == dev->factory) {
             FUnlock u(dev->factory);
             hr = bitmap_from_wic(dev, src, &pf, 96, 96, 0, &bm);
         } else {
@@ -580,7 +580,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (!wic && *piid == IID_ID2D1ImageSourceFromWic) return E_NOINTERFACE;
         HRESULT hr = qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1ImageSource, &IID_ID2D1ImageSourceFromWic });
-        if (SUCCEEDED(hr) && *piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
+        if (QiScope *qs = t_qi_top.get(); SUCCEEDED(hr) && *piid == IID_ID2D1Image && qs) { qs->token = *out; qs->net_refs = 1; }
         return hr;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
@@ -1007,7 +1007,7 @@ struct TransformedImageSource final : Com<TransformedImageSource, ID2D1Transform
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         HRESULT hr = qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1TransformedImageSource });
-        if (SUCCEEDED(hr) && *piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
+        if (QiScope *qs = t_qi_top.get(); SUCCEEDED(hr) && *piid == IID_ID2D1Image && qs) { qs->token = *out; qs->net_refs = 1; }
         return hr;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { src->GetFactory(f); }

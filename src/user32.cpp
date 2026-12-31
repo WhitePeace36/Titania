@@ -384,7 +384,7 @@ void tt_user32::win_unlink(tt_window *w)   /* win_lock held; w keeps its own nex
 WINAPI tt_window *(tt_window_get)(HWND h) { return window_get_inline(h); }   /* for the files outside user32_internal.h */
 
 /* Titania's own window procedures (builtin controls) are Unicode inside, whichever API made the window */
-__thread uint32_t tt_user32::thread_dpi_ctx;      /* 0: the process context (see "DPI & metrics") */
+tt_user32::FiberProxy<uint32_t> tt_user32::thread_dpi_ctx;      /* 0: the process context (see "DPI & metrics") */
 uint32_t tt_user32::proc_dpi_ctx;                 /* 0 until set (then never 0 again) */
 LRESULT tt_user32::call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
 {

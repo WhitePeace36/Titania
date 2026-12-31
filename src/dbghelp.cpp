@@ -16,6 +16,7 @@
 #include "titania.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/host_io.h"
@@ -6778,19 +6779,21 @@ static_assert(sizeof(STACKFRAME_) == 164, "STACKFRAME ABI");
 typedef BOOL (WINAPI *read_mem32_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
 typedef void *(WINAPI *fta32_t)(HANDLE, DWORD);
 typedef DWORD (WINAPI *gmb32_t)(HANDLE, DWORD);
-static thread_local read_mem32_t g_sw32_rd = nullptr;
-static thread_local gmb32_t g_sw32_gmb = nullptr;
+static tt::FiberVal<read_mem32_t> g_sw32_rd;
+static tt::FiberVal<gmb32_t> g_sw32_gmb;
 static WINAPI BOOL sw32_rd_thunk(HANDLE process, DWORD64 addr, void *buf, DWORD n, DWORD *got)
 {
-    if (!g_sw32_rd || !tt_code_callable((const void *)g_sw32_rd) || addr > 0xFFFFFFFFull) return FALSE;
+    read_mem32_t rd = g_sw32_rd.get();
+    if (!rd || !tt_code_callable((const void *)rd) || addr > 0xFFFFFFFFull) return FALSE;
     tt::AppCall ac;
-    return g_sw32_rd(process, (DWORD)addr, buf, n, got);
+    return rd(process, (DWORD)addr, buf, n, got);
 }
 static WINAPI DWORD64 sw32_gmb_thunk(HANDLE process, DWORD64 addr)
 {
-    if (!g_sw32_gmb || !tt_code_callable((const void *)g_sw32_gmb) || addr > 0xFFFFFFFFull) return 0;
+    gmb32_t gmb = g_sw32_gmb.get();
+    if (!gmb || !tt_code_callable((const void *)gmb) || addr > 0xFFFFFFFFull) return 0;
     tt::AppCall ac;
-    return (DWORD64)g_sw32_gmb(process, (DWORD)addr);
+    return (DWORD64)gmb(process, (DWORD)addr);
 }
 static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_ *f, void *ctx, read_mem32_t rd, void *fta, void *gmb, void *tr)
 {
@@ -6805,18 +6808,18 @@ static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, ST
     f64.Reserved[0] = f->Reserved[0];
     read_mem32_t prev_rd = nullptr;
     gmb32_t prev_gmb = nullptr;
-    tt::UnwindUndo rd_undo([&]() -> void * { return (void *)(prev_rd = g_sw32_rd); },
-                           [](void *p) { g_sw32_rd = (read_mem32_t)p; });
-    tt::UnwindUndo gmb_undo([&]() -> void * { return (void *)(prev_gmb = g_sw32_gmb); },
-                            [](void *p) { g_sw32_gmb = (gmb32_t)p; });
-    g_sw32_rd = rd;
-    g_sw32_gmb = (gmb32_t)gmb;
+    tt::UnwindUndo rd_undo([&]() -> void * { return (void *)(prev_rd = g_sw32_rd.get()); },
+                           [](void *p) { g_sw32_rd.set((read_mem32_t)p); });
+    tt::UnwindUndo gmb_undo([&]() -> void * { return (void *)(prev_gmb = g_sw32_gmb.get()); },
+                            [](void *p) { g_sw32_gmb.set((gmb32_t)p); });
+    g_sw32_rd.set(rd);
+    g_sw32_gmb.set((gmb32_t)gmb);
     BOOL r = walk(machine, process, thread, &f64, ctx,
                   rd ? sw32_rd_thunk : nullptr, nullptr,
                   gmb ? (void *)sw32_gmb_thunk : nullptr);
     gmb_undo.back();
-    g_sw32_gmb = prev_gmb;
-    g_sw32_rd = prev_rd;
+    g_sw32_gmb.set(prev_gmb);
+    g_sw32_rd.set(prev_rd);
     gmb_undo.end();
     rd_undo.end();
     f->AddrPC.Offset = (DWORD)f64.AddrPC.Offset; f->AddrFrame.Offset = (DWORD)f64.AddrFrame.Offset; f->AddrStack.Offset = (DWORD)f64.AddrStack.Offset;
