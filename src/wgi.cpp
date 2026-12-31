@@ -277,7 +277,7 @@ TT_GUID(IID_VV_Haptics, 0x5390F01E, 0xC701, 0x5382, 0x97, 0xCC, 0x94, 0xEA, 0xAC
 TT_GUID(IID_IT_Haptics, 0xB50DA692, 0x4A2B, 0x5C8A, 0x8E, 0x14, 0x04, 0x39, 0xC0, 0xB1, 0xDB, 0xA4);
 TT_GUID(IID_IR_Haptics, 0x3C501BA4, 0xEDA4, 0x5238, 0xBD, 0xB7, 0xD1, 0x0B, 0xA3, 0x50, 0xCD, 0x83);
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);
 }
@@ -2374,7 +2374,7 @@ static void wgi_mta_defer_drop(void *p)
 }
 void init()
 {
-    HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+    HANDLE ev = ((HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))TT_CACHED_FN("kernel32", "CreateEventW"))(nullptr, FALSE, FALSE, nullptr);
     if (ev) wake_obj = tt_handle_get(ev, TT_OBJ_EVENT);
     tt_joy_listen(on_joy, nullptr);
     /* populate the initial list before spawning the dispatcher so reconcile() never runs concurrently */
@@ -2383,7 +2383,7 @@ void init()
     DWORD err;   /* (not CreateThread and CloseHandle: they call a program's hooks on ntdll, which must not run inside the once) */
     HANDLE t = tt_thread_create_internal(
         0, [](void *p) WINAPI -> DWORD {
-            auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+            auto wait = (DWORD (WINAPI *)(HANDLE, DWORD))TT_CACHED_FN("kernel32", "WaitForSingleObject");
             tt_undo_left();
             tt::UnwindUndo mta_u(nullptr, wgi_mta_defer_drop, /*at_end=*/true);
             {

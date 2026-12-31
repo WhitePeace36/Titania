@@ -1,5 +1,6 @@
 /* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
 #include "user32_internal.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "controls_ref.h"
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
@@ -2898,7 +2899,7 @@ static void update_now(tt_window *root, UINT f)
             }
             if (do_erase) {
                 typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
-                static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
+                auto gdcex = (gdcex_t)TT_CACHED_FN("user32", "GetDCEx"); auto rdc = (rdc_t)TT_CACHED_FN("user32", "ReleaseDC");
                 if (HDC dc = gdcex(hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
                     if (send_message(hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) {
                         if (tt_window *w2 = tt_window_get(hwnd)) set_paint_flags(w2, false, false, true);

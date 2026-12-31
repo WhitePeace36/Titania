@@ -21,6 +21,7 @@
  *    IUIAutomationTreeWalker), DllGetClassObject, DllCanUnloadNow.
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "com.h"
 #include "com_server.h"
 #include "oleauto.h"
@@ -1079,7 +1080,7 @@ struct UiaReserved final : tt::IUnknown {
         if (id == IID_IMarshal_uia) {
             /* a fresh, not aggregated, free-threaded marshaler per query: Windows' IMarshal here counts its own
              * references, AddRef/Release 2/1/0 (Wine's uiautomation test_uia_reserved_value_ifaces, no todo_wine) */
-            auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))tt_builtin_lookup("ole32", "CoCreateFreeThreadedMarshaler");
+            auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))TT_CACHED_FN("ole32", "CoCreateFreeThreadedMarshaler");
             if (!fn) return E_NOINTERFACE;
             tt::IUnknown *ftm = nullptr;
             HRESULT hr = fn(nullptr, &ftm);

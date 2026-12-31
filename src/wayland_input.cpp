@@ -1,5 +1,6 @@
 /* wayland_input.cpp: the pointer, SetCursorPos (pointer warp), the keyboard, the input method (text-input-v3) (split from wayland.cpp) */
 #include "wayland_internal.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "tsf_ime_bridge.h"
 #include "user_focus.h"
 #include "util/try_alloc.h"
@@ -2073,7 +2074,7 @@ int tt_wl_test_h24_input(tt_window *w)
 {
     if (!w) return 0;
     typedef SHORT (WINAPI *gaks_t)(int);
-    auto gaks = (gaks_t)tt_builtin_lookup("user32", "GetAsyncKeyState");
+    auto gaks = (gaks_t)TT_CACHED_FN("user32", "GetAsyncKeyState");
     if (!gaks) return 0;
     int bits = 0;
     int sv[2] = { -1, -1 };

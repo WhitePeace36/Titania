@@ -3,6 +3,7 @@
  * and WMI status code text formatter (CLSID_WbemStatusCode: IWbemStatusCodeText).
  */
 #include "wmi_internal.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "fingerprint.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -319,7 +320,7 @@ public:
         if (*riid == IID_IMarshal_) {
             tt::IUnknown *ftm = __atomic_load_n(&ftm_, __ATOMIC_ACQUIRE);
             if (!ftm) {
-                auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))tt_builtin_lookup("ole32", "CoCreateFreeThreadedMarshaler");
+                auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))TT_CACHED_FN("ole32", "CoCreateFreeThreadedMarshaler");
                 tt::IUnknown *created = nullptr;
                 if (fn && SUCCEEDED(fn(static_cast<IWbemPath *>(this), &created)) && created) {
                     tt::IUnknown *expected = nullptr;

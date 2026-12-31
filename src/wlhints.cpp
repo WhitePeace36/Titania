@@ -11,7 +11,8 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
+#define U32_FN(name) TT_CACHED_FN("user32", name)
 
 /* ------------------------------------------------------------------ the window icon
  *
@@ -148,10 +149,10 @@ static HICON small_from_big(HICON big)
 {
     typedef HANDLE (WINAPI *ci_t)(HANDLE, UINT, int, int, UINT);
     typedef int (WINAPI *gsm_t)(int);
-    gsm_t gsm = u32<gsm_t>("GetSystemMetrics");
-    return (HICON)u32<ci_t>("CopyImage")(big, 1 /* IMAGE_ICON */, gsm(49 /* SM_CXSMICON */), gsm(50 /* SM_CYSMICON */), 0);
+    gsm_t gsm = (gsm_t)U32_FN("GetSystemMetrics");
+    return (HICON)((ci_t)U32_FN("CopyImage"))(big, 1 /* IMAGE_ICON */, gsm(49 /* SM_CXSMICON */), gsm(50 /* SM_CYSMICON */), 0);
 }
-static void destroy_icon(HICON h) { if (h) u32<BOOL (WINAPI *)(HICON)>("DestroyIcon")(h); }
+static void destroy_icon(HICON h) { if (h) ((BOOL (WINAPI *)(HICON))U32_FN("DestroyIcon"))(h); }
 LRESULT tt_wlhints_set_icon(tt_window *w, WPARAM type, HICON icon)
 {
     HICON ret;
@@ -197,7 +198,7 @@ static BOOL WINAPI class_icon_cb(HWND h, LPARAM lp)
 void tt_wlhints_class_icon(tt_class *c)
 {
     if (!c || !tt_wl_icon_supported()) return;
-    u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(class_icon_cb, (LPARAM)c);
+    ((BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM))U32_FN("EnumWindows"))(class_icon_cb, (LPARAM)c);
 }
 /* ------------------------------------------------------------------ owned windows
  * The owner's toplevel becomes the xdg parent; a dialog (#32770) or a window whose owner is disabled
@@ -232,7 +233,7 @@ static BOOL WINAPI owned_cb(HWND h, LPARAM lp)
 void tt_wlhints_enabled_changed(tt_window *w)
 {
     if (!w || tt_is_child(w) || !w->owns_windows || !tt_wl_available()) return;
-    u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(owned_cb, (LPARAM)w);
+    ((BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM))U32_FN("EnumWindows"))(owned_cb, (LPARAM)w);
 }
 static bool is_tooltip_class(const tt_window *w)
 {

@@ -69,7 +69,8 @@ static void tq_drain_retired();
 static void tp_drain_pin_free(bool force = false);
 namespace {
 
-template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
+#define K32_FN(name) TT_CACHED_FN("kernel32", name)
 typedef HANDLE (WINAPI *CreateEventW_fn)(void *, BOOL, BOOL, const WCHAR *);
 typedef BOOL (WINAPI *Handle_fn)(HANDLE);
 typedef BOOL (WINAPI *ReleaseSemaphore_fn)(HANDLE, LONG, LONG *);
@@ -776,11 +777,11 @@ int tp_wake_delay_ms(void)
 
 void run_instance_actions(instance &in)
 {
-    if (in.set_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(in.set_event); }
-    if (in.release_sem) { static ReleaseSemaphore_fn rs = k32<ReleaseSemaphore_fn>("ReleaseSemaphore"); rs(in.release_sem, in.sem_count, nullptr); }
-    if (in.release_mutex) { static Handle_fn rm = k32<Handle_fn>("ReleaseMutex"); rm(in.release_mutex); }
-    if (in.leave_cs) { static CS_fn lcs = k32<CS_fn>("LeaveCriticalSection"); lcs(in.leave_cs); }
-    if (in.free_lib) { static FreeLibrary_fn fl = k32<FreeLibrary_fn>("FreeLibrary"); fl(in.free_lib); }
+    if (in.set_event) { auto se = (Handle_fn)K32_FN("SetEvent"); se(in.set_event); }
+    if (in.release_sem) { auto rs = (ReleaseSemaphore_fn)K32_FN("ReleaseSemaphore"); rs(in.release_sem, in.sem_count, nullptr); }
+    if (in.release_mutex) { auto rm = (Handle_fn)K32_FN("ReleaseMutex"); rm(in.release_mutex); }
+    if (in.leave_cs) { auto lcs = (CS_fn)K32_FN("LeaveCriticalSection"); lcs(in.leave_cs); }
+    if (in.free_lib) { auto fl = (FreeLibrary_fn)K32_FN("FreeLibrary"); fl(in.free_lib); }
 }
 
 static void group_disassoc_done(struct cleanup_group *g, bool plain = false);
@@ -2336,9 +2337,9 @@ DWORD WINAPI waiter_main(void *arg)
     }
     tp_in_waiter.set(t);
     tt_thread_ref(t->thread = tt_current());
-    static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
-    static WaitMultiEx_fn wmo_ex = k32<WaitMultiEx_fn>("WaitForMultipleObjectsEx");
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+    auto wmo = (WaitMulti_fn)K32_FN("WaitForMultipleObjects");
+    auto wmo_ex = (WaitMultiEx_fn)K32_FN("WaitForMultipleObjectsEx");
+    auto ch = (Handle_fn)K32_FN("CloseHandle");
     HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
     fired fire[WAITER_MAX * 2]; int nfire = 0;
     std::vector<HANDLE> stale;
@@ -2524,8 +2525,8 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
         }
     }, /*at_end=*/true);
     tt::UnwindUndo fence_undo(nullptr, waiter_fence_undo, /*at_end=*/true);
-    static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
-    static Handle_fn se = k32<Handle_fn>("SetEvent");
+    auto ce = (CreateEventW_fn)K32_FN("CreateEventW");
+    auto se = (Handle_fn)K32_FN("SetEvent");
     auto drop_local = [&]() {
         sn_undo.end();
         delete sn;
@@ -2559,7 +2560,7 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
         DWORD res = WAIT_TIMEOUT;
         bool fired_now = false;
         if (h) {
-            static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
+            auto wmo = (WaitMulti_fn)K32_FN("WaitForMultipleObjects");
             DWORD s = wmo(1, &h, FALSE, 0);
             if (s == WAIT_OBJECT_0 || s == WAIT_ABANDONED_0) { res = s; fired_now = true; }
         }
@@ -4729,14 +4730,14 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     timer_queue *q = tp_pin_tqueue(queue);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool wait = completion == (HANDLE)(LONG_PTR)-1;
-    static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
+    auto wmo = (WaitMulti_fn)K32_FN("WaitForMultipleObjects");
     DWORD err = tt_get_last_error();   /* (a success leaves it: CreateEventW and the timers' deletes set it) */
     tt::UnwindUndo tq_undo(nullptr, tq_wait_undo, /*at_end=*/true);
     HANDLE ev = nullptr;
     tq_wait_retire *tr = nullptr;
     tt::Ref ev_pin;
     if (wait) {
-        ev = k32<CreateEventW_fn>("CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+        ev = ((CreateEventW_fn)K32_FN("CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
         if (!ev) { tq_unref(q); return FALSE; }   /* (CreateEventW's error; review 246 L3: TRUE without waiting) */
         ev_pin = tt::handle(ev, TT_OBJ_EVENT);
         tr = new (std::nothrow) tq_wait_retire{ q, ev, nullptr, nullptr };
@@ -4810,7 +4811,7 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
             if (wait) {
                 if (ev) tt_handle_close_if(ev, ev_pin.get());
                 ev_pin = tt::Ref();
-            } else if (completion) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+            } else if (completion) { auto se = (Handle_fn)K32_FN("SetEvent"); se(completion); }
         }
         tt_set_last_error(err);
         return TRUE;

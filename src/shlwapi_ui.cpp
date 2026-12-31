@@ -26,6 +26,7 @@ using namespace shl;
 using tt::IUnknown;
 
 namespace {
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #define U32(name, ret, ...) SHL_API("user32", name, ret, __VA_ARGS__)
 #define ADV(name, ret, ...) SHL_API("advapi32", name, ret, __VA_ARGS__)
 constexpr DWORD WS_POPUP_ = 0x80000000, WS_CHILD_ = 0x40000000;
@@ -70,7 +71,7 @@ template <bool W> static HWND create_worker(void *wndproc, HWND parent, DWORD ex
     static const char16_t wname[] = u"WorkerW";
     static const char aname[] = "WorkerA";
     WNDCLASS_ wc = {};
-    wc.proc = W ? (void *)tt_builtin_lookup("user32", "DefWindowProcW") : (void *)tt_builtin_lookup("user32", "DefWindowProcA");
+    wc.proc = W ? TT_CACHED_FN("user32", "DefWindowProcW") : TT_CACHED_FN("user32", "DefWindowProcA");
     wc.wnd_extra = sizeof(LONG_PTR);
     wc.inst = shlwapi_instance();
     wc.cursor = U32(LoadCursorW, HCURSOR, HINSTANCE, const WCHAR *)(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);

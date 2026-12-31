@@ -223,20 +223,9 @@ constexpr UINT W32_NTGDI_OBJ_SURF = 0x050000, W32_NTGDI_OBJ_PAL = 0x080000, W32_
                W32_NTGDI_OBJ_PEN = 0x300000, W32_NTGDI_OBJ_EXTPEN = 0x500000;
 
 /* ---- Lazy atomic builtin resolution ---- */
-template <typename Fn>
-static inline Fn w32_resolve(Fn *slot, const char *dll, const char *name)
-{
-    Fn fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        fn = (Fn)tt_builtin_lookup(dll, name);
-        if (fn) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
-    }
-    return fn;
-}
-
 #define W32_FN(ret, dll, name, ...) \
-    static ret (WINAPI *s_##name)(__VA_ARGS__) = nullptr; \
-    auto fn = w32_resolve(&s_##name, dll, #name)
+    static void *s_##name##_slot_ = nullptr; \
+    auto fn = (ret (WINAPI *)(__VA_ARGS__))tt_cached_builtin(&s_##name##_slot_, "" dll, #name)
 /* x86 takes the arguments off the stack, so there an export has as many as Windows' (tests/conformance/
  * windows-26100-i386-pops.tsv). Those behind Titania's own are not known: W32_X86_MORE takes them and ignores them.
  * Where Windows has fewer, x86 has W32_X64_ONLY's not. x64 is not recorded: it keeps the arguments it had. */
@@ -248,8 +237,8 @@ static inline Fn w32_resolve(Fn *slot, const char *dll, const char *name)
 #define W32_X64_ONLY(...)
 #endif
 #define W32_FN2(ret, dll, name, ...) \
-    static ret (WINAPI *s_##name)(__VA_ARGS__) = nullptr; \
-    auto p_##name = w32_resolve(&s_##name, dll, #name)
+    static void *s_##name##_slot_ = nullptr; \
+    auto p_##name = (ret (WINAPI *)(__VA_ARGS__))tt_cached_builtin(&s_##name##_slot_, "" dll, #name)
 
 static inline bool w32_probe_r(const void *p, size_t n) { NTSTATUS st = 0; return !n || tt_probe_read_range(p, n, &st); }
 static inline bool w32_probe_r_st(const void *p, size_t n, NTSTATUS *st) { return !n || tt_probe_read_range(p, n, st); }

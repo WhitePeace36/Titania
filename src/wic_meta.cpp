@@ -6,6 +6,7 @@
  * Values the API hands out are CoTaskMem copies (PropVariantClear frees them).
  */
 #include "wic.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "nls.h"
 #include "oleauto.h"
 #include "com_server.h"
@@ -1012,7 +1013,7 @@ public:
                     tt::UnwindUndo su(sps, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                     IStream_ *mem = nullptr;
                     typedef HRESULT (WINAPI *csohg_t)(HANDLE, BOOL, void **);
-                    auto fn_csohg = (csohg_t)tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
+                    auto fn_csohg = (csohg_t)TT_CACHED_FN("ole32", "CreateStreamOnHGlobal");
                     if (fn_csohg && SUCCEEDED(fn_csohg(nullptr, TRUE, (void **)&mem)) && mem) {
                         tt::UnwindUndo mu2(mem, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                         HRESULT whr = tt_istream_write_exact(mem, tiff_hdr, 8);

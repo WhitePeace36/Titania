@@ -17,6 +17,7 @@
  *  - CallNtPowerInformation (and ntdll!NtPowerInformation / ZwPowerInformation).
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "power_events.h"
 #include "util/ascii.h"
 #include "util/clock_sync.h"
@@ -1728,7 +1729,7 @@ static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID *
     if (*dst_out && tt_mem_readable(*dst_out, sizeof(GUID))) {
         dst = **dst_out;
     } else {
-        auto pCg = (HRESULT (WINAPI *)(GUID *))tt_builtin_lookup("ole32", "CoCreateGuid");
+        auto pCg = (HRESULT (WINAPI *)(GUID *))TT_CACHED_FN("ole32", "CoCreateGuid");
         if (pCg) pCg(&dst);
         else { static std::atomic<DWORD> seq{1}; dst = from; DWORD d1 = seq.fetch_add(1u, std::memory_order_relaxed); DWORD cur = 0; memcpy(&cur, &dst, 4); cur ^= d1; memcpy(&dst, &cur, 4); }
         if (!(made = (GUID *)tt_local_alloc(sizeof(GUID), false))) return ERROR_NOT_ENOUGH_MEMORY;

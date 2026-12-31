@@ -58,21 +58,7 @@ static pthread_mutex_t g_ux_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, DWORD> g_wta_nc_flags;
 static uint32_t g_wta_nc_live = 0;
 
-TT_COLD_FN uintptr_t ux_resolve_cold(uintptr_t dll, uintptr_t name)
-{
-    if (!dll || !name) return 0;
-    return (uintptr_t)tt_builtin_lookup((const char *)dll, (const char *)name);
-}
-
-template <class F> inline __attribute__((always_inline)) F ux_fn(void **slot, const char *dll, const char *name)
-{
-    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) {
-        p = (void *)TT_COLD_CALL(ux_resolve_cold, (uintptr_t)dll, (uintptr_t)name);
-        if (p) __atomic_store_n(slot, p, __ATOMIC_RELEASE);
-    }
-    return (F)p;
-}
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 
 static inline __attribute__((always_inline)) void ux_zero(void *dst, size_t n)
 {
@@ -152,16 +138,14 @@ WINAPI TT_NOSP bool ux_valid_dc(HDC dc)
 {
     if (!dc) return false;
     typedef DWORD (WINAPI *got_t)(HANDLE);
-    static void *slot_;
-    auto fn = ux_fn<got_t>(&slot_, "gdi32", "GetObjectType");
+    auto fn = (got_t)TT_CACHED_FN("gdi32", "GetObjectType");
     return fn && fn(dc) != 0;
 }
 
 WINAPI TT_NOSP int ux_sys_metric(int idx)
 {
     typedef int (WINAPI *gsm_t)(int);
-    static void *slot_;
-    auto fn = ux_fn<gsm_t>(&slot_, "user32", "GetSystemMetrics");
+    auto fn = (gsm_t)TT_CACHED_FN("user32", "GetSystemMetrics");
     return fn ? fn(idx) : 0;
 }
 
@@ -184,8 +168,7 @@ WINAPI TT_NOSP void ux_default_logfont(LOGFONTW_ *lf, int font_id)
 {
     ux_zero(lf, sizeof *lf);
     typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
-    static void *slot_;
-    auto spi = ux_fn<spi_t>(&slot_, "user32", "SystemParametersInfoW");
+    auto spi = (spi_t)TT_CACHED_FN("user32", "SystemParametersInfoW");
     if (font_id == 806 /* TMT_ICONTITLEFONT */ && spi) {
         if (spi(0x001F /* SPI_GETICONTITLELOGFONT */, sizeof(LOGFONTW_), lf, 0)) return;
     }
@@ -232,8 +215,7 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeEdge(HANDLE hTheme, HDC hdc, int iPart
     if (!ux_valid_dc(hdc)) return UX_E_INVALIDARG;
     if (pContentRect && !tt_mem_writable(pContentRect, sizeof(RECT))) return UX_E_POINTER;
     typedef BOOL (WINAPI *de_t)(HDC, RECT *, UINT, UINT);
-    static void *slot_;
-    auto fn = ux_fn<de_t>(&slot_, "user32", "DrawEdge");
+    auto fn = (de_t)TT_CACHED_FN("user32", "DrawEdge");
     if (fn) fn(hdc, &rc, uEdge, uFlags);
     if (pContentRect) *pContentRect = rc;
     return UX_S_OK;
@@ -247,8 +229,7 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeIcon(HANDLE hTheme, HDC hdc, int iPart
     if (!pRect || !ux_peek_copy(&rc, pRect, sizeof(RECT))) return UX_E_POINTER;
     if (!ux_valid_dc(hdc) || !himl) return UX_E_INVALIDARG;
     typedef BOOL (WINAPI *ild_t)(HANDLE, int, HDC, int, int, int, int, DWORD, DWORD, UINT);
-    static void *slot_;
-    auto fn = ux_fn<ild_t>(&slot_, "comctl32", "ImageList_DrawEx");
+    auto fn = (ild_t)TT_CACHED_FN("comctl32", "ImageList_DrawEx");
     if (!fn) return (HRESULT)0x80004005;
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
@@ -281,8 +262,7 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeBackgroundExtent(HANDLE hTheme, HDC hdc
     if (!ux_peek_copy(&content, pContentRect, sizeof(RECT)) || !tt_mem_writable(pExtentRect, sizeof(RECT)))
         return UX_E_POINTER;
     typedef HRESULT (WINAPI *cr_t)(HANDLE, HDC, int, int, const RECT *, RECT *);
-    static void *slot_;
-    auto fn = ux_fn<cr_t>(&slot_, "uxtheme", "GetThemeBackgroundContentRect");
+    auto fn = (cr_t)TT_CACHED_FN("uxtheme", "GetThemeBackgroundContentRect");
     RECT probe = { 100, 100, 200, 200 }, inner = probe;
     if (fn && fn(hTheme, hdc, iPartId, iStateId, &probe, &inner) == UX_S_OK) {
         pExtentRect->left = content.left - (inner.left - probe.left);
@@ -309,14 +289,12 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc
         return (HRESULT)0x8000FFFFu;   /* E_UNEXPECTED */
     (void)iStateId;
     typedef HANDLE (WINAPI *crr_t)(int, int, int, int);
-    static void *slot_;
-    auto fn = ux_fn<crr_t>(&slot_, "gdi32", "CreateRectRgn");
+    auto fn = (crr_t)TT_CACHED_FN("gdi32", "CreateRectRgn");
     HANDLE rgn = fn ? fn(rc.left, rc.top, rc.right, rc.bottom) : nullptr;
     if (!ux_poke_copy(pRegion, &rgn, sizeof(rgn))) {
         if (rgn) {
             typedef BOOL (WINAPI *do_t)(HANDLE);
-            static void *do_slot_;
-            if (auto pDo = ux_fn<do_t>(&do_slot_, "gdi32", "DeleteObject")) pDo(rgn);
+            if (auto pDo = (do_t)TT_CACHED_FN("gdi32", "DeleteObject")) pDo(rgn);
         }
         return UX_E_POINTER;
     }
@@ -338,13 +316,12 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int 
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
     typedef BOOL (WINAPI *ddc_t)(HDC);
-    static void *s1, *s2, *s3, *s4, *s5, *s6;
-    auto pGps = ux_fn<gps_t>(&s1, "uxtheme", "GetThemePartSize");
-    auto pDtb = ux_fn<dtb_t>(&s2, "uxtheme", "DrawThemeBackground");
-    auto pCcdc = ux_fn<ccdc_t>(&s3, "gdi32", "CreateCompatibleDC");
-    auto pCdib = ux_fn<cdib_t>(&s4, "gdi32", "CreateDIBSection");
-    auto pSo = ux_fn<so_t>(&s5, "gdi32", "SelectObject");
-    auto pDdc = ux_fn<ddc_t>(&s6, "gdi32", "DeleteDC");
+    auto pGps = (gps_t)TT_CACHED_FN("uxtheme", "GetThemePartSize");
+    auto pDtb = (dtb_t)TT_CACHED_FN("uxtheme", "DrawThemeBackground");
+    auto pCcdc = (ccdc_t)TT_CACHED_FN("gdi32", "CreateCompatibleDC");
+    auto pCdib = (cdib_t)TT_CACHED_FN("gdi32", "CreateDIBSection");
+    auto pSo = (so_t)TT_CACHED_FN("gdi32", "SelectObject");
+    auto pDdc = (ddc_t)TT_CACHED_FN("gdi32", "DeleteDC");
     SIZE sz = { 16, 16 };
     if (pGps) pGps(hTheme, nullptr, iPartId, iStateId, nullptr, 1 /* TS_TRUE */, &sz);
     if (sz.cx <= 0) sz.cx = 16;
@@ -367,8 +344,7 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int 
     pDdc(dc);
     if (!ux_poke_copy(phBitmap, &bmp, sizeof(bmp))) {
         typedef BOOL (WINAPI *do_t)(HANDLE);
-        static void *s7;
-        if (auto pDo = ux_fn<do_t>(&s7, "gdi32", "DeleteObject")) pDo(bmp);
+        if (auto pDo = (do_t)TT_CACHED_FN("gdi32", "DeleteObject")) pDo(bmp);
         return UX_E_POINTER;
     }
     return UX_S_OK;
@@ -502,8 +478,7 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeFont(HANDLE hTheme, HDC hdc, int iPartI
         ux_default_logfont(pFont, (iPropId >= 801 && iPropId <= 806) ? iPropId : 805);
         if (iPropId == 210 /* TMT_FONT */) {
             typedef int (WINAPI *gdc_t)(HDC, int);
-            static void *slot_;
-            auto gdc = ux_fn<gdc_t>(&slot_, "gdi32", "GetDeviceCaps");
+            auto gdc = (gdc_t)TT_CACHED_FN("gdi32", "GetDeviceCaps");
             int dpi_y = (hdc && gdc) ? gdc(hdc, 90 /* LOGPIXELSY */) : 96;
             if (dpi_y <= 0) dpi_y = 96;
             int pt = ((cls == UXC_TASKDIALOG && iPartId == 2 /* TDLG_MAININSTRUCTIONPANE */) ||
@@ -586,8 +561,7 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeMargins(HANDLE hTheme, HDC hdc, int iPa
     if (iPropId != 3601 /* TMT_SIZINGMARGINS */ && iPropId != 3602 /* TMT_CONTENTMARGINS */ && iPropId != 3603 /* TMT_CAPTIONMARGINS */)
         return UX_E_PROP_NOT_FOUND;
     typedef HRESULT (WINAPI *cr_t)(HANDLE, HDC, int, int, const RECT *, RECT *);
-    static void *slot_;
-    auto fn = ux_fn<cr_t>(&slot_, "uxtheme", "GetThemeBackgroundContentRect");
+    auto fn = (cr_t)TT_CACHED_FN("uxtheme", "GetThemeBackgroundContentRect");
     RECT inner = probe;
     if (fn && fn(hTheme, hdc, iPartId, iStateId, &probe, &inner) == UX_S_OK) {
         pMargins->cxLeftWidth = inner.left - probe.left;
@@ -651,8 +625,7 @@ static WINAPI TT_NOSP HRESULT tt_GetThemePropertyOrigin(HANDLE hTheme, int iPart
     if (!tt_mem_writable(pOrigin, sizeof(int))) return UX_E_POINTER;
     DWORD c = 0;
     typedef HRESULT (WINAPI *gtc_t)(HANDLE, int, int, int, DWORD *);
-    static void *slot_;
-    auto fn = ux_fn<gtc_t>(&slot_, "uxtheme", "GetThemeColor");
+    auto fn = (gtc_t)TT_CACHED_FN("uxtheme", "GetThemeColor");
     if (fn && fn(hTheme, iPartId, iStateId, iPropId, &c) == UX_S_OK) {
         *pOrigin = (iStateId > 0) ? 0 /* PO_STATE */ : (iPartId > 0 ? 1 /* PO_PART */ : 2 /* PO_CLASS */);
         return UX_S_OK;
@@ -724,9 +697,8 @@ static WINAPI TT_NOSP HANDLE tt_GetThemeSysColorBrush(HANDLE hTheme, int iColorI
     if (hTheme && !ux_valid_theme(hTheme)) { tt_set_last_error(0x80070006u /* E_HANDLE */); return nullptr; }
     typedef DWORD (WINAPI *gtsc_t)(HANDLE, int);
     typedef HANDLE (WINAPI *csb_t)(DWORD);
-    static void *s1, *s2;
-    auto pGtsc = ux_fn<gtsc_t>(&s1, "uxtheme", "GetThemeSysColor");
-    auto pCsb = ux_fn<csb_t>(&s2, "gdi32", "CreateSolidBrush");
+    auto pGtsc = (gtsc_t)TT_CACHED_FN("uxtheme", "GetThemeSysColor");
+    auto pCsb = (csb_t)TT_CACHED_FN("gdi32", "CreateSolidBrush");
     DWORD c = pGtsc ? pGtsc(hTheme, iColorID) : 0;
     return pCsb ? pCsb(c) : nullptr;
 }
@@ -795,10 +767,9 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeTextMetrics(HANDLE hTheme, HDC hdc, int
     typedef BOOL (WINAPI *gtm_t)(HDC, void *);
     typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
-    static void *s1, *s2, *s3;
-    auto pGtm = ux_fn<gtm_t>(&s1, "gdi32", "GetTextMetricsW");
-    auto pGdc = ux_fn<gdc_t>(&s2, "user32", "GetDC");
-    auto pRdc = ux_fn<rdc_t>(&s3, "user32", "ReleaseDC");
+    auto pGtm = (gtm_t)TT_CACHED_FN("gdi32", "GetTextMetricsW");
+    auto pGdc = (gdc_t)TT_CACHED_FN("user32", "GetDC");
+    auto pRdc = (rdc_t)TT_CACHED_FN("user32", "ReleaseDC");
     HDC use_dc = hdc;
     bool owned = false;
     if (!use_dc && pGdc) { use_dc = pGdc(nullptr); owned = (use_dc != nullptr); }
@@ -833,8 +804,7 @@ static WINAPI TT_NOSP HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, 
         return UX_E_POINTER;
     if (hrgn) {
         typedef BOOL (WINAPI *pir_t)(HANDLE, int, int);
-        static void *slot_;
-        auto pPir = ux_fn<pir_t>(&slot_, "gdi32", "PtInRegion");
+        auto pPir = (pir_t)TT_CACHED_FN("gdi32", "PtInRegion");
         if (pPir && !pPir(hrgn, ptTest.x, ptTest.y)) {
             *pwHitTestCode = 0 /* HTNOWHERE */;
             return UX_S_OK;
@@ -932,8 +902,7 @@ static WINAPI TT_NOSP DWORD tt_GetImmersiveUserColorSetPreference(BOOL bForceChe
     if (!bForceCheckRegistry && __atomic_load_n(&g_immersive_color_set_loaded, __ATOMIC_ACQUIRE))
         return __atomic_load_n(&g_immersive_color_set, __ATOMIC_ACQUIRE);
     typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    static void *slot_;
-    auto pRgv = ux_fn<rgv_t>(&slot_, "advapi32", "RegGetValueW");
+    auto pRgv = (rgv_t)TT_CACHED_FN("advapi32", "RegGetValueW");
     DWORD val = 0, cb = sizeof(val);
     bool ok = false;
     if (pRgv) {
@@ -1006,8 +975,7 @@ static WINAPI int tt_SetPreferredAppMode(int appMode)
 static WINAPI TT_NOSP BOOL read_personalize_dark(const char16_t *value_name)
 {
     typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    static void *slot_;
-    auto pRgv = ux_fn<rgv_t>(&slot_, "advapi32", "RegGetValueW");
+    auto pRgv = (rgv_t)TT_CACHED_FN("advapi32", "RegGetValueW");
     DWORD val = 1, cb = sizeof(val);
     if (pRgv && pRgv((HANDLE)(ULONG_PTR)0x80000001u /* HKEY_CURRENT_USER */,
                      (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -1276,11 +1244,10 @@ static WINAPI TT_NOSP void dtpb_ex_restore_ms(void)
     dtpb_ex_state_ *st = g_dtpb_ex_tls.peek();
     if (!st || st->depth <= 0) return;
     dtpb_ex_slot_ s = st->active[--st->depth];
-    static void *s_sel, *s_org, *s_del, *s_sbr;
-    auto sel_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_sel, "gdi32", "SelectClipRgn");
-    auto set_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_org, "gdi32", "SetViewportOrgEx");
-    auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
-    auto set_bounds = ux_fn<UINT (WINAPI *)(HDC, const RECT *, UINT)>(&s_sbr, "gdi32", "SetBoundsRect");
+    auto sel_clip = (int (WINAPI *)(HDC, HANDLE))TT_CACHED_FN("gdi32", "SelectClipRgn");
+    auto set_org = (BOOL (WINAPI *)(HDC, int, int, POINT *))TT_CACHED_FN("gdi32", "SetViewportOrgEx");
+    auto del_obj = (BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("gdi32", "DeleteObject");
+    auto set_bounds = (UINT (WINAPI *)(HDC, const RECT *, UINT))TT_CACHED_FN("gdi32", "SetBoundsRect");
     if (s.bounds_saved && set_bounds) {
         UINT rf = (s.prev_bounds & 4u) ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */;
         if (s.had_prev_bounds) set_bounds(s.dc, &s.prev_bounds_rc, 1u /* DCB_RESET */ | 2u /* DCB_ACCUMULATE */ | rf);
@@ -1301,26 +1268,23 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc,
     if (prc && !ux_peek_copy(&rc_copy, prc, sizeof(RECT)))
         return UX_E_POINTER;
     if (dwFlags == 0) {
-        static void *s_dtpb;
-        auto fn = ux_fn<HRESULT (WINAPI *)(HWND, HDC, const RECT *)>(&s_dtpb, "uxtheme", "DrawThemeParentBackground");
+        auto fn = (HRESULT (WINAPI *)(HWND, HDC, const RECT *))TT_CACHED_FN("uxtheme", "DrawThemeParentBackground");
         return fn ? fn(hwnd, hdc, prc) : UX_S_OK;
     }
-    static void *s_iw, *s_ga, *s_gdw, *s_gcr, *s_gwr, *s_mwp, *s_sm, *s_fr;
-    static void *s_got, *s_crr, *s_gclip, *s_icr, *s_ovo, *s_del;
-    auto is_win = ux_fn<BOOL (WINAPI *)(HWND)>(&s_iw, "user32", "IsWindow");
-    auto get_anc = ux_fn<HWND (WINAPI *)(HWND, UINT)>(&s_ga, "user32", "GetAncestor");
-    auto get_desk = ux_fn<HWND (WINAPI *)(void)>(&s_gdw, "user32", "GetDesktopWindow");
-    auto get_cr = ux_fn<BOOL (WINAPI *)(HWND, RECT *)>(&s_gcr, "user32", "GetClientRect");
-    auto get_wr = ux_fn<BOOL (WINAPI *)(HWND, RECT *)>(&s_gwr, "user32", "GetWindowRect");
-    auto map_pts = ux_fn<int (WINAPI *)(HWND, HWND, POINT *, UINT)>(&s_mwp, "user32", "MapWindowPoints");
-    auto send_msg = ux_fn<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>(&s_sm, "user32", "SendMessageW");
-    auto fill_rc = ux_fn<int (WINAPI *)(HDC, const RECT *, HANDLE)>(&s_fr, "user32", "FillRect");
-    auto get_ot = ux_fn<DWORD (WINAPI *)(HANDLE)>(&s_got, "gdi32", "GetObjectType");
-    auto create_rgn = ux_fn<HANDLE (WINAPI *)(int, int, int, int)>(&s_crr, "gdi32", "CreateRectRgn");
-    auto get_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_gclip, "gdi32", "GetClipRgn");
-    auto isect_clip = ux_fn<int (WINAPI *)(HDC, int, int, int, int)>(&s_icr, "gdi32", "IntersectClipRect");
-    auto off_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_ovo, "gdi32", "OffsetViewportOrgEx");
-    auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
+    auto is_win = (BOOL (WINAPI *)(HWND))TT_CACHED_FN("user32", "IsWindow");
+    auto get_anc = (HWND (WINAPI *)(HWND, UINT))TT_CACHED_FN("user32", "GetAncestor");
+    auto get_desk = (HWND (WINAPI *)(void))TT_CACHED_FN("user32", "GetDesktopWindow");
+    auto get_cr = (BOOL (WINAPI *)(HWND, RECT *))TT_CACHED_FN("user32", "GetClientRect");
+    auto get_wr = (BOOL (WINAPI *)(HWND, RECT *))TT_CACHED_FN("user32", "GetWindowRect");
+    auto map_pts = (int (WINAPI *)(HWND, HWND, POINT *, UINT))TT_CACHED_FN("user32", "MapWindowPoints");
+    auto send_msg = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_CACHED_FN("user32", "SendMessageW");
+    auto fill_rc = (int (WINAPI *)(HDC, const RECT *, HANDLE))TT_CACHED_FN("user32", "FillRect");
+    auto get_ot = (DWORD (WINAPI *)(HANDLE))TT_CACHED_FN("gdi32", "GetObjectType");
+    auto create_rgn = (HANDLE (WINAPI *)(int, int, int, int))TT_CACHED_FN("gdi32", "CreateRectRgn");
+    auto get_clip = (int (WINAPI *)(HDC, HANDLE))TT_CACHED_FN("gdi32", "GetClipRgn");
+    auto isect_clip = (int (WINAPI *)(HDC, int, int, int, int))TT_CACHED_FN("gdi32", "IntersectClipRect");
+    auto off_org = (BOOL (WINAPI *)(HDC, int, int, POINT *))TT_CACHED_FN("gdi32", "OffsetViewportOrgEx");
+    auto del_obj = (BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("gdi32", "DeleteObject");
     if (is_win && !is_win(hwnd)) return UX_E_HANDLE;
     if (get_ot && !get_ot(hdc)) return UX_E_HANDLE;
     HWND parent = get_anc ? get_anc(hwnd, 1 /* GA_PARENT */) : nullptr;
@@ -1382,9 +1346,8 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc,
 
     HRESULT hr = UX_S_OK;
     if (dwFlags & DTPB_USEERASEBKGND_) {
-        static void *s_sbr, *s_gbr;
-        auto set_bounds = ux_fn<UINT (WINAPI *)(HDC, const RECT *, UINT)>(&s_sbr, "gdi32", "SetBoundsRect");
-        auto get_bounds = ux_fn<UINT (WINAPI *)(HDC, RECT *, UINT)>(&s_gbr, "gdi32", "GetBoundsRect");
+        auto set_bounds = (UINT (WINAPI *)(HDC, const RECT *, UINT))TT_CACHED_FN("gdi32", "SetBoundsRect");
+        auto get_bounds = (UINT (WINAPI *)(HDC, RECT *, UINT))TT_CACHED_FN("gdi32", "GetBoundsRect");
         bool bounds_saved = false;
         if (set_bounds && get_bounds) {
             UINT st_b = get_bounds(hdc, &slot.prev_bounds_rc, 0);

@@ -1,5 +1,6 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
@@ -1145,7 +1146,7 @@ static WINAPI __attribute__((noinline, cold)) int wsa_async_select_slow(SOCKET h
     if (mask && !hwnd_ok) {
         auto is_win = __atomic_load_n(&g_wsa_is_window, __ATOMIC_ACQUIRE);
         if (!is_win) {
-            is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+            is_win = (BOOL (WINAPI *)(HWND))TT_CACHED_FN("user32", "IsWindow");
             if (is_win) __atomic_store_n(&g_wsa_is_window, is_win, __ATOMIC_RELEASE);
         }
         if (!is_win || !is_win(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -1232,7 +1233,7 @@ static WINAPI __attribute__((noinline, cold)) int wsa_enum_network_events_slow(S
     if (!ne) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!user_writable(ne, sizeof *ne)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     auto reset_ev = __atomic_load_n(&g_wsa_reset_event, __ATOMIC_ACQUIRE);
-    if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&g_wsa_reset_event, reset_ev, __ATOMIC_RELEASE); }
+    if (!reset_ev) { reset_ev = (BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "ResetEvent"); __atomic_store_n(&g_wsa_reset_event, reset_ev, __ATOMIC_RELEASE); }
     int errs[10] = {};
     pthread_mutex_lock(&r.s->m);
     if (ev && (!reset_ev || !reset_ev(ev))) {   /* validate/reset before mutating recorded events (H16F-9) */
@@ -1320,25 +1321,25 @@ static WINAPI TT_NOSP int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWOR
 }
 static WINAPI __attribute__((noinline, cold)) HANDLE wsa_create_event_slow(void)
 {
-    auto fn = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA");
+    auto fn = (HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR))TT_CACHED_FN("kernel32", "CreateEventA");
     __atomic_store_n(&g_wsa_create_event, fn, __ATOMIC_RELEASE);
     return fn(nullptr, TRUE, FALSE, nullptr);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL wsa_set_event_slow(HANDLE h)
 {
-    auto fn = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent");
+    auto fn = (BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "SetEvent");
     __atomic_store_n(&g_wsa_set_event, fn, __ATOMIC_RELEASE);
     return fn(h);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL wsa_reset_event_slow(HANDLE h)
 {
-    auto fn = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent");
+    auto fn = (BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "ResetEvent");
     __atomic_store_n(&g_wsa_reset_event, fn, __ATOMIC_RELEASE);
     return fn(h);
 }
 static WINAPI __attribute__((noinline, cold)) DWORD wsa_wfmoex_slow(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
 {
-    auto fn = k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx");
+    auto fn = (DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL))TT_CACHED_FN("kernel32", "WaitForMultipleObjectsEx");
     __atomic_store_n(&g_wsa_wfmoex, fn, __ATOMIC_RELEASE);
     return fn(n, evs, all, ms, alertable);
 }

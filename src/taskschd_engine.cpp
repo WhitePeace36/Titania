@@ -75,7 +75,7 @@ extern __thread bool tt_spawn_session1;       /* security_access.cpp: the next c
 using namespace ts;
 
 namespace {
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 std::string u8(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 
 /* H1/M3: the scheduler's socket is a file in the user's private runtime directory (tt_rt_dir: 0700, ours, as the handle
@@ -377,7 +377,7 @@ static WINAPI DWORD async_action_thread(void *param)
     HRESULT hr = S_OK;
 
     if (box->act->kind == AsyncAction::SHOW_MESSAGE) {
-        auto mb = fn<int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT)>("user32", "MessageBoxW");
+        auto mb = (int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT))TT_CACHED_FN("user32", "MessageBoxW");
         if (!mb) {
             hr = (HRESULT)0x80004001u;
         } else {
@@ -386,10 +386,10 @@ static WINAPI DWORD async_action_thread(void *param)
             mb(nullptr, box->wb, box->wt, 0 /* MB_OK */);
         }
     } else {
-        auto co_init = fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
-        auto co_uninit = fn<void (WINAPI *)(void)>("ole32", "CoUninitialize");
-        auto clsid_from_str = fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
-        auto co_create = fn<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+        auto co_init = (HRESULT (WINAPI *)(void *, DWORD))TT_CACHED_FN("ole32", "CoInitializeEx");
+        auto co_uninit = (void (WINAPI *)(void))TT_CACHED_FN("ole32", "CoUninitialize");
+        auto clsid_from_str = (HRESULT (WINAPI *)(const WCHAR *, GUID *))TT_CACHED_FN("ole32", "CLSIDFromString");
+        auto co_create = (HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **))TT_CACHED_FN("ole32", "CoCreateInstance");
         if (!co_init || !co_uninit || !clsid_from_str || !co_create) {
             hr = (HRESULT)0x80004001u;
         } else {
@@ -493,7 +493,7 @@ int64_t last_tick;
 std::string new_guid(void)
 {
     struct { DWORD d1; WORD d2, d3; BYTE d4[8]; } g{};
-    fn<LONG (WINAPI *)(void *)>("ole32", "CoCreateGuid")(&g);
+    ((LONG (WINAPI *)(void *))TT_CACHED_FN("ole32", "CoCreateGuid"))(&g);
     return tt_guid_format_a(g);
 }
 bool setting(Node *t, const char *leaf, bool def) { bool v = def; if (Node *e = find(t, std::string("Settings/") + leaf)) parse_bool(e->text, &v); return v; }
@@ -517,7 +517,7 @@ std::string expand(const std::string &s)
 {
     tt::U16 w(s.c_str());
     typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
-    exp_t e = fn<exp_t>("kernel32", "ExpandEnvironmentStringsW");
+    exp_t e = (exp_t)TT_CACHED_FN("kernel32", "ExpandEnvironmentStringsW");
     DWORD n = e(w.c_str(), nullptr, 0);
     if (!n) return s;
     std::vector<WCHAR> b(n + 1);
@@ -596,7 +596,7 @@ SubRes substitute(const std::string &s, const std::vector<std::string> &args,
     if (u16_out) *u16_out = out_u16;
     return SubRes::Ok;
 }
-void close_handle(HANDLE h) { if (h) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); }
+void close_handle(HANDLE h) { if (h) ((BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "CloseHandle"))(h); }
 bool is_local_domain(const std::string &dom)
 {
     return dom.empty() || dom == "." || !strcasecmp(dom.c_str(), "localhost") ||
@@ -622,11 +622,11 @@ bool resolve_group_sid(const std::string &ru, std::string *sid_out)
     if ((ru[0] == 'S' || ru[0] == 's') && ru[1] == '-') {
         if (!tt_sid_parse_a(ru.c_str(), sid)) return false;
         WCHAR nm[256]; DWORD nlen = 256;
-        auto lk = fn<BOOL (WINAPI *)(const WCHAR *, const void *, WCHAR *, DWORD *, WCHAR *, DWORD *, int *)>("advapi32", "LookupAccountSidW");
+        auto lk = (BOOL (WINAPI *)(const WCHAR *, const void *, WCHAR *, DWORD *, WCHAR *, DWORD *, int *))TT_CACHED_FN("advapi32", "LookupAccountSidW");
         if (!lk || !lk(nullptr, sid, nm, &nlen, dom, &dlen, &use)) return false;
     } else {
         tt::U16 wru(ru.c_str());
-        auto lk = fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *)>("advapi32", "LookupAccountNameW");
+        auto lk = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *))TT_CACHED_FN("advapi32", "LookupAccountNameW");
         if (!lk || !lk(nullptr, wru.c_str(), sid, &slen, dom, &dlen, &use)) return false;
     }
     if (use != 2 && use != 4 && use != 5) return false;
@@ -643,16 +643,16 @@ HANDLE task_job(bool user_session)
     static std::vector<HANDLE> jobs;
     std::erase_if(jobs, [](HANDLE h) {
         DWORD acct[12] = {};   /* JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: ActiveProcesses at 40 */
-        if (!fn<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("kernel32", "QueryInformationJobObject")(h, 1, acct, sizeof acct, nullptr) || acct[10]) return false;
+        if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *))TT_CACHED_FN("kernel32", "QueryInformationJobObject"))(h, 1, acct, sizeof acct, nullptr) || acct[10]) return false;
         close_handle(h);
         return true;
     });
-    HANDLE h = fn<HANDLE (WINAPI *)(void *, const WCHAR *)>("kernel32", "CreateJobObjectW")(nullptr, nullptr);
+    HANDLE h = ((HANDLE (WINAPI *)(void *, const WCHAR *))TT_CACHED_FN("kernel32", "CreateJobObjectW"))(nullptr, nullptr);
     if (!h) return h;
     struct alignas(8) { int64_t times[2]; DWORD flags; SIZE_T ws[2]; DWORD active; ULONG_PTR affinity; DWORD priority, sched; uint64_t io[6]; SIZE_T memory[4]; } lim = {};
     static_assert(sizeof lim == (TT_64 ? 144 : 112), "JOBOBJECT_EXTENDED_LIMIT_INFORMATION");
     lim.flags = user_session ? 0 : 0x1000 /* JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK */;
-    if (!fn<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("kernel32", "SetInformationJobObject")(h, 9, &lim, sizeof lim)) { close_handle(h); return nullptr; }
+    if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))TT_CACHED_FN("kernel32", "SetInformationJobObject"))(h, 9, &lim, sizeof lim)) { close_handle(h); return nullptr; }
     jobs.push_back(h);
     return h;
 }
@@ -690,7 +690,7 @@ bool start_action(Inst *in)
             auto *targ = new (std::nothrow) AsyncThreadArg{ act };
             if (!targ) { in->result = E_OUTOFMEMORY; return false; }
             typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-            HANDLE th = fn<ct_t>("kernel32", "CreateThread")(nullptr, 0, async_action_thread, targ, 0, nullptr);
+            HANDLE th = ((ct_t)TT_CACHED_FN("kernel32", "CreateThread"))(nullptr, 0, async_action_thread, targ, 0, nullptr);
             if (!th) {
                 delete targ;
                 in->result = TS_HR_WIN32(tt_get_last_error());
@@ -758,7 +758,7 @@ bool start_action(Inst *in)
         tt_spawn_session1 = sess1;
         HANDLE svc_tok = nullptr;
         if (in->admin && svc && svc_wname) {
-            auto lu = fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "LogonUserW");
+            auto lu = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD, HANDLE *))TT_CACHED_FN("advapi32", "LogonUserW");
             if (!lu || !lu(svc_wname, (const WCHAR *)u"NT AUTHORITY", nullptr, 5 /* LOGON32_LOGON_SERVICE */, 0, &svc_tok) || !svc_tok) {
                 DWORD e = tt_get_last_error();
                 if (!e) e = 1326;
@@ -777,9 +777,9 @@ bool start_action(Inst *in)
         typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
         typedef BOOL (WINAPI *cpau_t)(HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
         BOOL ok = svc_tok
-            ? fn<cpau_t>("advapi32", "CreateProcessAsUserW")(svc_tok, nullptr, cl_raw, nullptr, nullptr, FALSE, cflags, nullptr,
+            ? ((cpau_t)TT_CACHED_FN("advapi32", "CreateProcessAsUserW"))(svc_tok, nullptr, cl_raw, nullptr, nullptr, FALSE, cflags, nullptr,
                                                              dir.empty() ? nullptr : wd.c_str(), &si, &pi)
-            : fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl_raw, nullptr, nullptr, FALSE, cflags, nullptr,
+            : ((cp_t)TT_CACHED_FN("kernel32", "CreateProcessW"))(nullptr, cl_raw, nullptr, nullptr, FALSE, cflags, nullptr,
                                                      dir.empty() ? nullptr : wd.c_str(), &si, &pi);
         close_handle(svc_tok);
         tt_spawn_elevate = tt_spawn_deelevate = false;
@@ -791,12 +791,12 @@ bool start_action(Inst *in)
             return false;   /* Windows stops at the first action that cannot start */
         }
         HANDLE job = task_job(sess1);
-        if (!job || !fn<BOOL (WINAPI *)(HANDLE, HANDLE)>("kernel32", "AssignProcessToJobObject")(job, pi.process))
+        if (!job || !((BOOL (WINAPI *)(HANDLE, HANDLE))TT_CACHED_FN("kernel32", "AssignProcessToJobObject"))(job, pi.process))
             tt_log("task %s: its program runs in no job (error %u)\n", in->path.c_str(), tt_get_last_error());
         in->proc = pi.process; in->pid = tt_linux_id(pi.pid);
         if (in->pidfd >= 0) close(in->pidfd);
         in->pidfd = in->pid ? (int)syscall(SYS_pidfd_open, (pid_t)in->pid, 0) : -1;
-        fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread")(pi.thread);
+        ((DWORD (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "ResumeThread"))(pi.thread);
         close_handle(pi.thread);
         TT_TRACE("task %s: action %zu is pid %u: %s\n", in->path.c_str(), in->action + 1, pi.pid, line.c_str());
         record(in);
@@ -809,7 +809,7 @@ void finish(Inst *in)
     if (in->async_act) {
         in->async_act->request_stop();
         if (in->async_act->thread) {
-            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(in->async_act->thread, 5000);
+            ((DWORD (WINAPI *)(HANDLE, DWORD))TT_CACHED_FN("kernel32", "WaitForSingleObject"))(in->async_act->thread, 5000);
             close_handle(in->async_act->thread);
             in->async_act->thread = nullptr;
         }
@@ -827,7 +827,7 @@ void finish(Inst *in)
 }
 void terminate(Inst *in, HRESULT why)
 {
-    if (in->proc) fn<BOOL (WINAPI *)(HANDLE, UINT)>("kernel32", "TerminateProcess")(in->proc, (UINT)why);
+    if (in->proc) ((BOOL (WINAPI *)(HANDLE, UINT))TT_CACHED_FN("kernel32", "TerminateProcess"))(in->proc, (UINT)why);
     if (in->async_act) in->async_act->request_stop();
     in->result = why; in->stopping = true;
 }
@@ -1004,7 +1004,7 @@ void reap(void)
         if (in->async_act && in->async_act->done.load(std::memory_order_acquire)) {
             if (in->async_act->done_fd >= 0) { uint64_t v; (void)tt_read_some_fd(in->async_act->done_fd, &v, sizeof v); }
             if (in->async_act->thread) {
-                fn<wait_t>("kernel32", "WaitForSingleObject")(in->async_act->thread, 5000);
+                ((wait_t)TT_CACHED_FN("kernel32", "WaitForSingleObject"))(in->async_act->thread, 5000);
                 close_handle(in->async_act->thread);
                 in->async_act->thread = nullptr;
             }
@@ -1026,9 +1026,9 @@ void reap(void)
             k = 0;
             continue;
         }
-        if (in->proc && fn<wait_t>("kernel32", "WaitForSingleObject")(in->proc, 0) == 0) {
+        if (in->proc && ((wait_t)TT_CACHED_FN("kernel32", "WaitForSingleObject"))(in->proc, 0) == 0) {
             DWORD code = 0;
-            fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess")(in->proc, &code);
+            ((BOOL (WINAPI *)(HANDLE, DWORD *))TT_CACHED_FN("kernel32", "GetExitCodeProcess"))(in->proc, &code);
             close_handle(in->proc); in->proc = nullptr;
             if (in->pidfd >= 0) { close(in->pidfd); in->pidfd = -1; }
             if (!in->stopping) {
@@ -1163,7 +1163,7 @@ void set_status(DWORD state, DWORD exit_code)
     /* the controls Windows 26100's Schedule service reports while running (STOP | SHUTDOWN | POWEREVENT | SESSIONCHANGE |
      * TIMECHANGE | 0x1000); the handler answers what it does not act on with ERROR_CALL_NOT_IMPLEMENTED */
     DWORD st[7] = { 0x10, state, state == 4 ? 0x12C5u : 0u, exit_code, 0, 0, 0 };
-    fn<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus")(status_handle, st);
+    ((BOOL (WINAPI *)(void *, const DWORD *))TT_CACHED_FN("advapi32", "SetServiceStatus"))(status_handle, st);
 }
 int stop_ev_fd = -1;   /* eventfd: wakes service_main() immediately on STOP control */
 WINAPI DWORD control(DWORD code, DWORD, void *, void *)
@@ -1276,12 +1276,12 @@ struct NdrWriter {
 
 void rpc_raise(DWORD code)
 {
-    fn<void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *)>("kernel32", "RaiseException")(code, 0, 0, nullptr);
+    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))TT_CACHED_FN("kernel32", "RaiseException"))(code, 0, 0, nullptr);
 }
 void rpc_send_reply(RPC_MESSAGE_ *msg, const NdrWriter &w)
 {
     msg->BufferLength = (unsigned)w.buf.size();
-    if (fn<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcGetBuffer")(msg) != 0) {
+    if (((LONG (WINAPI *)(RPC_MESSAGE_ *))TT_CACHED_FN("rpcrt4", "I_RpcGetBuffer"))(msg) != 0) {
         rpc_raise(ndr::RPC_S_OUT_OF_MEMORY);
         return;
     }
@@ -1293,9 +1293,9 @@ bool rpc_valid_sddl(const std::string &sd)
     for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
     if (sd.find(':') == std::string::npos) return false;
     void *raw = nullptr; ULONG len = 0;
-    auto cvt = fn<BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *)>("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+    auto cvt = (BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *))TT_CACHED_FN("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
     if (!cvt || !cvt(sd.c_str(), 1, &raw, &len)) return false;
-    if (raw) fn<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(raw);
+    if (raw) ((void *(WINAPI *)(void *))TT_CACHED_FN("kernel32", "LocalFree"))(raw);
     return true;
 }
 void time_to_systime(int64_t t, SYSTEMTIME_ *out)
@@ -2304,12 +2304,12 @@ bool g_rpc_started = false;
 
 void sched_rpc_start()
 {
-    auto use_ep = fn<LONG (WINAPI *)(const char *, unsigned, const char *, void *)>("rpcrt4", "RpcServerUseProtseqEpA");
-    auto use_ps = fn<LONG (WINAPI *)(const char *, unsigned, void *)>("rpcrt4", "RpcServerUseProtseqA");
-    auto reg_if = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, const GUID *, void *)>("rpcrt4", "RpcServerRegisterIf");
-    auto inq_b  = fn<LONG (WINAPI *)(void **)>("rpcrt4", "RpcServerInqBindings");
-    auto ep_reg = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, void *, void *, const char *)>("rpcrt4", "RpcEpRegisterA");
-    auto listen_fn = fn<LONG (WINAPI *)(unsigned, unsigned, unsigned)>("rpcrt4", "RpcServerListen");
+    auto use_ep = (LONG (WINAPI *)(const char *, unsigned, const char *, void *))TT_CACHED_FN("rpcrt4", "RpcServerUseProtseqEpA");
+    auto use_ps = (LONG (WINAPI *)(const char *, unsigned, void *))TT_CACHED_FN("rpcrt4", "RpcServerUseProtseqA");
+    auto reg_if = (LONG (WINAPI *)(const RPC_INTERFACE_ *, const GUID *, void *))TT_CACHED_FN("rpcrt4", "RpcServerRegisterIf");
+    auto inq_b  = (LONG (WINAPI *)(void **))TT_CACHED_FN("rpcrt4", "RpcServerInqBindings");
+    auto ep_reg = (LONG (WINAPI *)(const RPC_INTERFACE_ *, void *, void *, const char *))TT_CACHED_FN("rpcrt4", "RpcEpRegisterA");
+    auto listen_fn = (LONG (WINAPI *)(unsigned, unsigned, unsigned))TT_CACHED_FN("rpcrt4", "RpcServerListen");
     if (!use_ep || !reg_if || !inq_b || !ep_reg || !listen_fn) return;
     LONG st = use_ep("ncalrpc", 20, "schedsvc", nullptr);
     if (st && use_ps) st = use_ps("ncalrpc", 20, nullptr);
@@ -2328,11 +2328,11 @@ void sched_rpc_stop()
 {
     if (!g_rpc_started) return;
     g_rpc_started = false;
-    auto ep_unreg = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, void *, void *)>("rpcrt4", "RpcEpUnregister");
-    auto free_bv  = fn<LONG (WINAPI *)(void **)>("rpcrt4", "RpcBindingVectorFree");
-    auto unreg_if = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, const GUID *, unsigned)>("rpcrt4", "RpcServerUnregisterIf");
-    auto stop_fn  = fn<LONG (WINAPI *)(void *)>("rpcrt4", "RpcMgmtStopServerListening");
-    auto wait_fn  = fn<LONG (WINAPI *)(void)>("rpcrt4", "RpcMgmtWaitServerListen");
+    auto ep_unreg = (LONG (WINAPI *)(const RPC_INTERFACE_ *, void *, void *))TT_CACHED_FN("rpcrt4", "RpcEpUnregister");
+    auto free_bv  = (LONG (WINAPI *)(void **))TT_CACHED_FN("rpcrt4", "RpcBindingVectorFree");
+    auto unreg_if = (LONG (WINAPI *)(const RPC_INTERFACE_ *, const GUID *, unsigned))TT_CACHED_FN("rpcrt4", "RpcServerUnregisterIf");
+    auto stop_fn  = (LONG (WINAPI *)(void *))TT_CACHED_FN("rpcrt4", "RpcMgmtStopServerListening");
+    auto wait_fn  = (LONG (WINAPI *)(void))TT_CACHED_FN("rpcrt4", "RpcMgmtWaitServerListen");
     if (g_rpc_bindings) {
         if (ep_unreg) {
             ep_unreg(&atsvc_ifspec, g_rpc_bindings, nullptr);
@@ -2357,7 +2357,7 @@ int64_t sched_now()
 }
 WINAPI void service_main(DWORD argc, WCHAR **argv)
 {
-    status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
+    status_handle = ((void *(WINAPI *)(const WCHAR *, void *, void *))TT_CACHED_FN("advapi32", "RegisterServiceCtrlHandlerExW"))((const WCHAR *)u"Schedule", (void *)control, nullptr);
     sched_rpc_start();
     /* Publish RUNNING before listen() so StartServiceW("Schedule") (which returns as soon as engine_running() connects)
      * never beats SetServiceStatus(SERVICE_RUNNING) in QueryServiceStatusEx; re-write after listen() so dir_watch wakes
@@ -2542,7 +2542,7 @@ int tt_svchost_main(void)
     if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
     if (nul > 2) close(nul);
     struct { const WCHAR *name; void *proc; } table[2] = { { (const WCHAR *)u"Schedule", (void *)service_main }, { nullptr, nullptr } };
-    BOOL ok = fn<BOOL (WINAPI *)(void *)>("advapi32", "StartServiceCtrlDispatcherW")(table);
+    BOOL ok = ((BOOL (WINAPI *)(void *))TT_CACHED_FN("advapi32", "StartServiceCtrlDispatcherW"))(table);
     int old_sfd = __atomic_exchange_n(&stop_ev_fd, -1, __ATOMIC_ACQ_REL);
     if (old_sfd >= 0) close(old_sfd);
     if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }

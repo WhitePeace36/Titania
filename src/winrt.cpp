@@ -32,7 +32,7 @@ bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 
 namespace {
 tt_winrt_class *classes;
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #define REGDB_E_CLASSNOTREG_ ((HRESULT)0x80040154)
 }
 #define FAILED_(hr) ((HRESULT)(hr) < 0)
@@ -57,7 +57,7 @@ HRESULT WINAPI tt_hstring_create(const char16_t *s, HSTRING *out)
     *out = nullptr;
     size_t n = 0;
     while (s[n]) n++;
-    return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)s, (uint32_t)n, out);
+    return ((HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *))TT_CACHED_FN("combase", "WindowsCreateString"))((const WCHAR *)s, (uint32_t)n, out);
 }
 const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRING h, uint32_t *len)
 {
@@ -89,7 +89,7 @@ const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRIN
     if (len) *len = hdr.len;
     return hdr.buf;
 }
-void WINAPI tt_hstring_delete(HSTRING h) { if (h) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(h); }
+void WINAPI tt_hstring_delete(HSTRING h) { if (h) ((HRESULT (WINAPI *)(HSTRING))TT_CACHED_FN("combase", "WindowsDeleteString"))(h); }
 
 HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids, size_t n)
 {
@@ -398,21 +398,21 @@ static HRESULT winrt_activate_from_dll(const char16_t *dll_path, size_t dll_len,
     HMODULE m = nullptr;
     {
         tt::UnwindUndo path_undo(wpath, tt_heap_free);
-        m = api<loadlib_t>("kernel32", "LoadLibraryExW")(
+        m = ((loadlib_t)TT_CACHED_FN("kernel32", "LoadLibraryExW"))(
             wpath, nullptr, has_sep ? 0x8u /* LOAD_WITH_ALTERED_SEARCH_PATH */ : 0u);
         path_undo.end();
     }
     tt_heap_free(wpath);
     if (!m) {
-        DWORD e = api<gle_t>("kernel32", "GetLastError")();
+        DWORD e = ((gle_t)TT_CACHED_FN("kernel32", "GetLastError"))();
         return winrt_hresult_from_win32(e ? e : 126u /* ERROR_MOD_NOT_FOUND */);
     }
     auto free_mod = [](void *mp) {
-        api<freelib_t>("kernel32", "FreeLibrary")((HMODULE)mp);
+        ((freelib_t)TT_CACHED_FN("kernel32", "FreeLibrary"))((HMODULE)mp);
     };
     tt::UnwindUndo mod_undo((void *)m, free_mod);
 
-    get_factory_t dgaf = (get_factory_t)api<getproc_t>("kernel32", "GetProcAddress")(m, "DllGetActivationFactory");
+    get_factory_t dgaf = (get_factory_t)((getproc_t)TT_CACHED_FN("kernel32", "GetProcAddress"))(m, "DllGetActivationFactory");
     if (!dgaf || !tt_code_callable((const void *)dgaf)) {
         mod_undo.end();
         free_mod((void *)m);
@@ -739,7 +739,7 @@ BSTR_ bstr(const std::u16string &s)
 std::u16string system_text(HRESULT hr)
 {
     WCHAR buf[512];
-    DWORD n = api<DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *)>("kernel32", "FormatMessageW")(
+    DWORD n = ((DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))TT_CACHED_FN("kernel32", "FormatMessageW"))(
         0x1000 | 0x200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, (DWORD)hr, 0, buf, 512, nullptr);
     return std::u16string((const char16_t *)buf, n);
 }
@@ -856,14 +856,14 @@ HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref)
     return S_OK;
 }
 
-void set_error_slot(tt::IUnknown *u) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, u); }
+void set_error_slot(tt::IUnknown *u) { ((HRESULT (WINAPI *)(ULONG, tt::IUnknown *))TT_CACHED_FN("ole32", "SetErrorInfo"))(0, u); }
 void winrt_rel_restricted(void *p) { if (p) static_cast<RestrictedError *>(p)->Release(); }
 /* the message is cut at 512 characters (Windows' limit) */
 BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *language = nullptr)
 {
     if (SUCCEEDED_(hr)) return FALSE;
     uint32_t flags = 0x4u; /* RO_ERROR_REPORTING_USESETERRORINFO */
-    if (auto get_flags = api<HRESULT (WINAPI *)(uint32_t *)>("combase", "RoGetErrorReportingFlags"))
+    if (auto get_flags = (HRESULT (WINAPI *)(uint32_t *))TT_CACHED_FN("combase", "RoGetErrorReportingFlags"))
         get_flags(&flags);
     if ((flags & 0x8u /* SUPPRESSSETERRORINFO */) || !(flags & 0x4u /* USESETERRORINFO */))
         return TRUE;   /* reported, but not kept */
@@ -911,13 +911,13 @@ static WINAPI BOOL tt_RoOriginateErrorW(HRESULT hr, uint32_t cch, const WCHAR *m
 static WINAPI BOOL tt_RoTransformError(HRESULT old_err, HRESULT new_err, HSTRING msg)
 {
     if (old_err == new_err || (SUCCEEDED_(old_err) && SUCCEEDED_(new_err))) return FALSE;
-    if (SUCCEEDED_(new_err)) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, nullptr); return TRUE; }
+    if (SUCCEEDED_(new_err)) { ((HRESULT (WINAPI *)(ULONG, tt::IUnknown *))TT_CACHED_FN("ole32", "SetErrorInfo"))(0, nullptr); return TRUE; }
     return tt_RoOriginateError(new_err, msg);
 }
 static WINAPI BOOL tt_RoTransformErrorW(HRESULT old_err, HRESULT new_err, uint32_t cch, const WCHAR *msg)
 {
     if (old_err == new_err || (SUCCEEDED_(old_err) && SUCCEEDED_(new_err))) return FALSE;
-    if (SUCCEEDED_(new_err)) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, nullptr); return TRUE; }
+    if (SUCCEEDED_(new_err)) { ((HRESULT (WINAPI *)(ULONG, tt::IUnknown *))TT_CACHED_FN("ole32", "SetErrorInfo"))(0, nullptr); return TRUE; }
     return tt_RoOriginateErrorW(new_err, cch, msg);
 }
 /* the thread's error object, shared with SetErrorInfo/GetErrorInfo as in combase. An object that is no
@@ -954,7 +954,7 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     tt::IUnknown *u = nullptr;
-    if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
+    if (((HRESULT (WINAPI *)(ULONG, tt::IUnknown **))TT_CACHED_FN("ole32", "GetErrorInfo"))(0, &u) != S_OK || !u) return S_FALSE;
     if (!tt_probe_com_iface(u, 3, true)) return S_FALSE;
     HRESULT hr;
     IRestrictedErrorInfo_ *ri = nullptr;

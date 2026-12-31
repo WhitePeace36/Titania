@@ -11,6 +11,7 @@
  * associated interfaces, overlapped results), and implements full USB descriptor parsing.
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "util/completing.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
@@ -1602,7 +1603,7 @@ static WINAPI BOOL tt_WinUsb_GetOverlappedResult(void *iface, void *ov, DWORD *t
         if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         dev = obj->dev_handle;
     }
-    auto gor = (BOOL (WINAPI *)(HANDLE, void *, DWORD *, BOOL))tt_builtin_lookup("kernel32", "GetOverlappedResult");
+    auto gor = (BOOL (WINAPI *)(HANDLE, void *, DWORD *, BOOL))TT_CACHED_FN("kernel32", "GetOverlappedResult");
     if (!gor || !dev) {
         *transferred = 0;
         tt_set_last_error(ERR_BAD_LENGTH);

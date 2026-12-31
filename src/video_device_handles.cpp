@@ -3,6 +3,7 @@
  * (src/video_device_handles.h).
  */
 #include "video_device_handles.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/io_threads.h"
@@ -33,9 +34,7 @@ template <class Box> static void unpin_dev_host_only(Box *b)
 static DWORD current_tid(void)
 {
     typedef DWORD (WINAPI *gcti_t)(void);
-    static gcti_t fn;   /* set once; a racing second lookup writes the same pointer */
-    gcti_t f = __atomic_load_n(&fn, __ATOMIC_ACQUIRE);
-    if (!f) { f = (gcti_t)tt_builtin_lookup("kernel32", "GetCurrentThreadId"); __atomic_store_n(&fn, f, __ATOMIC_RELEASE); }
+    auto f = (gcti_t)TT_CACHED_FN("kernel32", "GetCurrentThreadId");
     return f();
 }
 

@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/try_alloc.h"
+#define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "util/dib.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
@@ -1426,7 +1427,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     case MCI_WINDOW_: case MCI_REALIZE_: case MCI_UPDATE_:
         return 0;
     default: {
-        auto def_proc = (LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM))tt_builtin_lookup("winmm", "DefDriverProc");
+        auto def_proc = (LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM))TT_CACHED_FN("winmm", "DefDriverProc");
         return def_proc ? def_proc(id, hDrv, msg, lp1, lp2) : 0;
     }
     }
