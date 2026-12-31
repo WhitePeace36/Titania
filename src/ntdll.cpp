@@ -272,7 +272,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     if (n.empty() || n[0] != u'\\') return (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     if (n.size() >= 2 && n[1] == u'\\') return ST_OBJECT_NAME_INVALID;
     bool had_nt_prefix = false, resolved = false;
-    for (int depth = 0; depth < 8; depth++) {
+    for (int depth = 0; depth < 32; depth++) {
         bool stripped_dos = false;
         if (istarts(n, "\\??\\")) { n = n.substr(4); stripped_dos = true; }
         else if (istarts(n, "\\DosDevices\\")) { n = n.substr(12); stripped_dos = true; }
@@ -10409,7 +10409,7 @@ static bool md5_resume(md5_resume_state *st)
     return true;
 }
 
-extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_init_inner(void *ctx_raw)
+extern "C" __attribute__((used)) WINAPI TT_NOSP md5_resume_state *tt_md5_init_inner(void *ctx_raw)
 {
     md5_fault flt;
     size_t done = 0;

@@ -10214,17 +10214,21 @@ static VkResult wsi_local_acquire(VkDevice dev, VkSwapchainKHR s, uint64_t timeo
     };
     const uint64_t slice_max = 50000000ull;   /* 50 ms */
     if (timeout <= slice_max || !wsi_swapchain_hwnd(s, dev)) return call(timeout);
+    VkResult r = call(slice_max);
+    if (r != VK_TIMEOUT) return r;
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
+    const uint64_t rem_budget = timeout == UINT64_MAX ? UINT64_MAX : (timeout - slice_max);
     uint64_t start = timeout == UINT64_MAX ? 0 : clock_ns(CLOCK_MONOTONIC);
     for (bool first = true; ; first = false) {
-        uint64_t rem = timeout;
+        uint64_t rem = rem_budget;
         if (timeout != UINT64_MAX && !first) {
             uint64_t now = clock_ns(CLOCK_MONOTONIC);
             uint64_t spent = now >= start ? now - start : 0;
-            if (spent >= timeout) return VK_TIMEOUT;
-            rem = timeout - spent;
+            if (spent >= rem_budget) return VK_TIMEOUT;
+            rem = rem_budget - spent;
         }
         uint64_t slice = rem > slice_max ? slice_max : rem;
-        VkResult r = call(slice);
+        r = call(slice);
         if (r != VK_TIMEOUT) return r;
         if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
         if (timeout != UINT64_MAX && slice == rem) return VK_TIMEOUT;

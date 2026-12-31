@@ -8112,14 +8112,13 @@ class NsBindSink final : public IInternetProtocolSink_um {
         HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
         {
             if (!grfBINDF || !tt_mem_writable(grfBINDF, sizeof(DWORD))) return E_INVALIDARG_;
-            if (!pbindinfo || !tt_mem_readable(pbindinfo, sizeof(ULONG))) return E_INVALIDARG_;
             ULONG cb = 0;
-            memcpy(&cb, &pbindinfo->cbSize, sizeof cb);
+            if (!pbindinfo || !tt_peek_copy(&cb, &pbindinfo->cbSize, sizeof cb)) return E_INVALIDARG_;
             if (cb < sizeof(ULONG) || cb > sizeof(BINDINFO_) || !tt_mem_writable(pbindinfo, cb)) return E_INVALIDARG_;
-            memset(pbindinfo, 0, cb);
-            memcpy(&pbindinfo->cbSize, &cb, sizeof cb);
+            BINDINFO_ bi = {};
+            bi.cbSize = cb;
             if (p->obj_mode_ && cb >= offsetof(BINDINFO_, dwOptions) + sizeof(DWORD))
-                pbindinfo->dwOptions = 0x100000u;
+                bi.dwOptions = 0x100000u;
             bool std_stream_scheme =
                 (p->url_.size() >= 7 && ascii_lower((const WCHAR *)p->url_.c_str(), 7) == "http://") ||
                 (p->url_.size() >= 8 && ascii_lower((const WCHAR *)p->url_.c_str(), 8) == "https://") ||
@@ -8128,7 +8127,9 @@ class NsBindSink final : public IInternetProtocolSink_um {
                         !((p->bindf_ & 0x00000002u /* BINDF_ASYNCSTORAGE */) &&
                           (p->bindf_ & 0x00000080u /* BINDF_PULLDATA */)))
                 ? 0x00000040u /* BINDF_NEEDFILE */ : 0u;
-            *grfBINDF = p->bindf_ | 0x00100000u /* BINDF_FROMURLMON */ | nf;
+            DWORD bindf = p->bindf_ | 0x00100000u /* BINDF_FROMURLMON */ | nf;
+            if (!tt_poke_copy(pbindinfo, &bi, cb)) return E_INVALIDARG_;
+            if (!tt_poke_copy(grfBINDF, &bindf, sizeof bindf)) return E_INVALIDARG_;
             return S_OK;
         }
         HRESULT WINAPI GetBindString(ULONG ulStringType, WCHAR **ppwzStr, ULONG cEl, ULONG *pcElFetched) override
@@ -14414,15 +14415,14 @@ public:
             return hr;
         }
         if (grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
-            memcpy(grfBINDF, &bindf_, sizeof bindf_);
+            (void)tt_poke_copy(grfBINDF, &bindf_, sizeof bindf_);
         }
-        if (pbindinfo && tt_mem_readable(pbindinfo, sizeof(ULONG))) {
-            ULONG sz = 0;
-            memcpy(&sz, &pbindinfo->cbSize, sizeof sz);
-            if (sz >= sizeof(ULONG) && sz <= sizeof(BINDINFO_) && tt_mem_writable(pbindinfo, sz)) {
-                memset(pbindinfo, 0, sz);
-                memcpy(&pbindinfo->cbSize, &sz, sizeof sz);
-            }
+        ULONG sz = 0;
+        if (pbindinfo && tt_peek_copy(&sz, &pbindinfo->cbSize, sizeof sz) &&
+            sz >= sizeof(ULONG) && sz <= sizeof(BINDINFO_) && tt_mem_writable(pbindinfo, sz)) {
+            BINDINFO_ bi = {};
+            bi.cbSize = sz;
+            (void)tt_poke_copy(pbindinfo, &bi, sz);
         }
         return S_OK;
     }

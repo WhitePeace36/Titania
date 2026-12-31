@@ -84,6 +84,9 @@ extern __thread uint32_t tt_stops;   /* sync.cpp: incremented whenever a thread 
 extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
 extern WINAPI void tt_object_destroy_ms(tt_object *o);
 extern WINAPI bool tt_handle_iocp_empty_ms(HANDLE h, DWORD need_right, uint32_t slow_mask, uint64_t *id_out);
+extern WINAPI NTSTATUS tt_wcp_associate_ms(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj,
+                                           ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled);
+extern WINAPI NTSTATUS tt_wcp_cancel_ms(tt_object *wcp_obj, bool remove_signaled);
 static TT_AI void iocp_oref_drop(tt_object *o)
 {
     if (o && __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) tt_object_destroy_ms(o);
@@ -5436,7 +5439,6 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     return st;
 }
 /* Named IoCompletion registry + NtAllocateReserveObject ('RESV', distinct from KTM 'R') */
-static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o);
 extern NTSTATUS tt_nt_own_list_name(const void *oa);   /* ntdll_obj.cpp */
 namespace {
 constexpr int RESERVE_KIND = 0x52455356;
@@ -5754,16 +5756,6 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     return poked ? 0 : (LONG)0xC0000005;
 }
 
-static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
-{
-    if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;                           /* STATUS_OBJECT_TYPE_MISMATCH */
-    DWORD rights = 0;
-    o = tt_ref_rights(h, 0, &rights);
-    if (!o) return (LONG)0xC0000008;                                                    /* STATUS_INVALID_HANDLE */
-    if (o->type != TT_OBJ_IOCP) return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (need_right && rights && !(rights & need_right)) return (LONG)0xC0000022;        /* STATUS_ACCESS_DENIED */
-    return 0;
-}
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_nt_timeout_val_100ns(int64_t tv)
 {
     uint64_t d = tv > 0 ? tt_kuser_until_100ns((uint64_t)tv) : tt_due_100ns(tv, 0);
@@ -6157,18 +6149,28 @@ bool wcp_unregister_named_if_last(tt_object *o)
     if (drop) tt_object_release(drop);
     return true;
 }
-LONG wcp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
+struct wcp_ms_ref {
+    tt_object *p = nullptr;
+    TT_AI ~wcp_ms_ref() { iocp_oref_drop(p); }
+};
+TT_AI LONG wcp_ref_ms(HANDLE h, DWORD need_right, tt_object **out)
 {
-    if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (__builtin_expect(iocp_pseudo_handle(h, true), 0)) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
     DWORD rights = 0;
-    o = tt_ref_rights(h, 0, &rights);
-    if (!o) return (LONG)0xC0000008;                            /* STATUS_INVALID_HANDLE */
-    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_WCP_KIND)
-        return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (need_right && rights && !(rights & need_right)) return (LONG)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    tt_object *o = tt_handle_get_ms(h, 0, &rights);
+    if (__builtin_expect(!o, 0)) return (LONG)0xC0000008;                            /* STATUS_INVALID_HANDLE */
+    if (__builtin_expect(o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_WCP_KIND, 0)) {
+        iocp_oref_drop(o);
+        return (LONG)0xC0000024;                                                     /* STATUS_OBJECT_TYPE_MISMATCH */
+    }
+    if (need_right && __builtin_expect(rights && !(rights & need_right), 0)) {
+        iocp_oref_drop(o);
+        return (LONG)0xC0000022;                                                     /* STATUS_ACCESS_DENIED */
+    }
+    *out = o;
     return 0;
 }
-bool wcp_target_waitable(const tt_object *o)
+TT_AI bool wcp_target_waitable(const tt_object *o)
 {
     switch (o->type) {
     case TT_OBJ_EVENT:
@@ -6307,30 +6309,28 @@ static WINAPI LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
 
 static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, const void *oa) { return tt_wow64_out(create_wcp(out, access, oa), out, oa); }
 
-static WINAPI LONG tt_NtAssociateWaitCompletionPacket(HANDLE wcp_h, HANDLE iocp_h, HANDLE target_h,
-                                                     void *key_ctx, void *apc_ctx, LONG io_status,
-                                                     ULONG_PTR io_info, BOOLEAN *already_signaled)
+static WINAPI TT_NOSP LONG tt_NtAssociateWaitCompletionPacket(HANDLE wcp_h, HANDLE iocp_h, HANDLE target_h,
+                                                              void *key_ctx, void *apc_ctx, LONG io_status,
+                                                              ULONG_PTR io_info, BOOLEAN *already_signaled)
 {
     NTSTATUS pst = 0;
     if (already_signaled && !tt_probe_write_range(already_signaled, sizeof(BOOLEAN), &pst))
         return (LONG)pst;
-    tt::Ref wcp_obj;
-    if (LONG err = wcp_ref(wcp_h, 0x1 /* WAIT_COMPLETION_PACKET_MODIFY_STATE */, wcp_obj)) return err;
-    tt::Ref iocp_obj;
-    if (LONG err = iocp_ref(iocp_h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, iocp_obj)) return err;
+    wcp_ms_ref wcp_obj, iocp_obj, target_obj;
+    if (LONG err = wcp_ref_ms(wcp_h, 0x1 /* WAIT_COMPLETION_PACKET_MODIFY_STATE */, &wcp_obj.p)) return err;
+    if (LONG err = iocp_ref_ms(iocp_h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, &iocp_obj.p)) return err;
     LONG_PTR tv = (LONG_PTR)target_h;
     if (tv == -4 || tv == -5 || tv == -6) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref target_obj;
     if (tv != -1) {
         DWORD tr = 0;
-        target_obj = tt_ref_rights(target_h, 0, &tr);
-        if (!target_obj) return (LONG)0xC0000008;                     /* STATUS_INVALID_HANDLE */
-        if (!wcp_target_waitable(target_obj.get())) return (LONG)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+        target_obj.p = tt_handle_get_ms(target_h, 0, &tr);
+        if (!target_obj.p) return (LONG)0xC0000008;                     /* STATUS_INVALID_HANDLE */
+        if (!wcp_target_waitable(target_obj.p)) return (LONG)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
         if (tv != -2 && tr && !(tr & 0x00100000u /* SYNCHRONIZE */)) return (LONG)0xC0000022;
     }
     bool signaled = false;
-    NTSTATUS st = tt_wcp_associate(wcp_obj.get(), iocp_obj.get(), target_obj.get(),
-                                   (ULONG_PTR)key_ctx, apc_ctx, (NTSTATUS)io_status, io_info, &signaled);
+    NTSTATUS st = tt_wcp_associate_ms(wcp_obj.p, iocp_obj.p, target_obj.p,
+                                      (ULONG_PTR)key_ctx, apc_ctx, (NTSTATUS)io_status, io_info, &signaled);
     if (st) return (LONG)st;
     if (already_signaled) {
         BOOLEAN b = signaled ? 1 : 0;
@@ -6339,11 +6339,11 @@ static WINAPI LONG tt_NtAssociateWaitCompletionPacket(HANDLE wcp_h, HANDLE iocp_
     return 0;
 }
 
-static WINAPI LONG tt_NtCancelWaitCompletionPacket(HANDLE wcp_h, BOOLEAN remove_signaled)
+static WINAPI TT_NOSP LONG tt_NtCancelWaitCompletionPacket(HANDLE wcp_h, BOOLEAN remove_signaled)
 {
-    tt::Ref wcp_obj;
-    if (LONG err = wcp_ref(wcp_h, 0x1 /* WAIT_COMPLETION_PACKET_MODIFY_STATE */, wcp_obj)) return err;
-    return (LONG)tt_wcp_cancel(wcp_obj.get(), remove_signaled != 0);
+    wcp_ms_ref wcp_obj;
+    if (LONG err = wcp_ref_ms(wcp_h, 0x1 /* WAIT_COMPLETION_PACKET_MODIFY_STATE */, &wcp_obj.p)) return err;
+    return (LONG)tt_wcp_cancel_ms(wcp_obj.p, remove_signaled != 0);
 }
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */

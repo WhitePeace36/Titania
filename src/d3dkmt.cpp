@@ -4986,18 +4986,40 @@ TT_RETIRE_DRAIN_HOOK(g_kmt_mw_drain_hook, kmt_multi_waiter_drain_hook_fn)
 
 static void kmt_multi_waiter_drain_retired(kmt_state *st)
 {
-    if (!st || __builtin_expect(__atomic_load_n(&st->retired_multi_waiters, __ATOMIC_RELAXED) == nullptr, 1))
+    if (!st || __builtin_expect(__atomic_load_n(&st->retired_multi_waiters, __ATOMIC_ACQUIRE) == nullptr, 1))
         return;
-    if (tt_unwind_ending || tt_nosuspend) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_kmt_mw_drain_hook);
         return;
     }
-    kmt_multi_waiter *list = __atomic_exchange_n(&st->retired_multi_waiters, (kmt_multi_waiter *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        kmt_multi_waiter *n = list->next_retired;
-        delete list;
-        list = n;
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<kmt_multi_waiter *>(p);
+        if (!rem) return;
+        kmt_state *s = rem->st;
+        kmt_multi_waiter *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        kmt_multi_waiter *h = __atomic_load_n(&s->retired_multi_waiters, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&s->retired_multi_waiters, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_kmt_mw_drain_hook);
+    }, /*at_end=*/true);
+    kmt_multi_waiter *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&st->retired_multi_waiters, (kmt_multi_waiter *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
+    while (list) {
+        kmt_multi_waiter *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
 
 static void kmt_multi_waiter_drop(void *p)

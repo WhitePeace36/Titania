@@ -7365,8 +7365,8 @@ void tt_wcp_set_last_close_cb(tt_object *o, bool (*cb)(tt_object *))
     if (o && o->type == TT_OBJ_CUSTOM && o->u.custom.kind == TT_WCP_KIND && o->u.custom.data)
         ((tt_wcp *)o->u.custom.data)->last_close_cb = cb;
 }
-NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj,
-                          ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled)
+WINAPI NTSTATUS tt_wcp_associate_ms(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj,
+                                    ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled)
 {
     if (!wcp_obj) return (NTSTATUS)0xC0000008;
     if (wcp_obj->type != TT_OBJ_CUSTOM || wcp_obj->u.custom.kind != TT_WCP_KIND) return (NTSTATUS)0xC0000024;
@@ -7473,13 +7473,22 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
     *already_signaled = false;
     return 0;
 }
-NTSTATUS tt_wcp_cancel(tt_object *wcp_obj, bool remove_signaled)
+NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj,
+                          ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled)
+{
+    return tt_wcp_associate_ms(wcp_obj, iocp_obj, target_obj, key, apc, status, info, already_signaled);
+}
+WINAPI NTSTATUS tt_wcp_cancel_ms(tt_object *wcp_obj, bool remove_signaled)
 {
     if (!wcp_obj) return (NTSTATUS)0xC0000008;
     if (wcp_obj->type != TT_OBJ_CUSTOM || wcp_obj->u.custom.kind != TT_WCP_KIND) return (NTSTATUS)0xC0000024;
     tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
     if (!w) return (NTSTATUS)0xC0000008;
     return wcp_cancel_impl(w, remove_signaled, false);
+}
+NTSTATUS tt_wcp_cancel(tt_object *wcp_obj, bool remove_signaled)
+{
+    return tt_wcp_cancel_ms(wcp_obj, remove_signaled);
 }
 
 /* ------------------------------------------------------------------ CRITICAL_SECTION */
