@@ -66,7 +66,7 @@ build() {
         x86_64) host=x86_64-pc-linux-gnu m= march=$MARCH_X64 ffarch=x86_64 asm=${FFMPEG_X86ASM:-auto}
             [ "$asm" = auto ] && { asm=0; command -v nasm >/dev/null && asm=1 || echo "ffmpeg.sh: no nasm, x86_64 without SIMD asm" >&2; } ;;
     esac
-    # Keep FFmpeg/x264's own -O3 on default -O2; honor explicit non-default low/size levels; always -fno-lto.
+    # Keep FFmpeg/x264's own -O3 on default -O3/-O2; honor explicit low/size levels; always -fno-lto.
     ff_opt=
     case $OPT_LEVEL in -O0|-O1|-Os|-Oz) ff_opt=" $OPT_LEVEL" ;; esac
     ff_cflags="${m:+$m }-march=$march${ff_opt} -fno-lto"

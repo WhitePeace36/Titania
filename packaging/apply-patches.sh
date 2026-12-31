@@ -82,13 +82,14 @@ if [ "$mode" = check ]; then
         fi
         exit 0
     fi
-    # Multi-patch dry-run: stage only the touched paths into a temp dir so dependent patches apply sequentially.
+    # Multi-patch dry-run: stage only the touched paths into an isolated temp git dir so dependent patches apply sequentially.
     chk=$(mktemp -d)
     trap 'rm -rf "$chk"' EXIT
+    git -C "$chk" init -q
     OLDIFS=$IFS
     IFS='
 '
-    for f in $(sed -n 's|^--- a/||p; s|^+++ b/||p' "$@" | sed 's|\t.*||' | sort -u); do
+    for f in $(sed -n 's|^--- a/||p; s|^+++ b/||p; s|^rename from ||p' "$@" | sed 's|\t.*||' | sort -u); do
         [ -e "$src_dir/$f" ] || continue
         case $f in */*) mkdir -p "$chk/${f%/*}" ;; esac
         cp -p "$src_dir/$f" "$chk/$f"

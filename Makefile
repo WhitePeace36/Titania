@@ -18,18 +18,35 @@ MAKEFLAGS += -s
 endif
 CC      ?= gcc
 CXX     ?= g++
+# Precedence (highest -> lowest): command line > non-empty env > build.conf.local > build.conf > defaults.
+# Only export vars set via command line or non-empty env so `make arch PKG_FLAGS=--portable` is never polluted by build.conf.local.
+_TT_BC_VARS := OPT_LEVEL LTO MARCH_X64 MARCH_I386
+$(foreach v,$(_TT_BC_VARS),$(eval _TT_BC_ORIG_$(v) := $(origin $(v)))$(eval _TT_BC_ENV_$(v) := $(if $(filter environment%,$(origin $(v))),$($(v)))))
 -include build.conf
+ifeq ($(TT_BUILD_CONF_PORTABLE),)
 -include build.conf.local
+endif
+$(foreach v,$(_TT_BC_VARS),$(if $(_TT_BC_ENV_$(v)),$(eval $(v) := $(_TT_BC_ENV_$(v)))))
+$(foreach v,$(_TT_BC_VARS),$(if $(or $(filter command line,$(_TT_BC_ORIG_$(v))),$(_TT_BC_ENV_$(v))),$(eval export $(v))))
 OPT_LEVEL  ?= -O3
 LTO        ?= none
 MARCH_X64  ?= x86-64
 MARCH_I386 ?= i686
-export OPT_LEVEL LTO MARCH_X64 MARCH_I386
+ifneq ($(words $(OPT_LEVEL)),1)
+$(error OPT_LEVEL=$(OPT_LEVEL): expected a single token (-O0, -O1, -O2, -O3, -Os, or -Oz))
+endif
 ifeq ($(filter -O0 -O1 -O2 -O3 -Os -Oz,$(OPT_LEVEL)),)
 $(error OPT_LEVEL=$(OPT_LEVEL): expected -O0, -O1, -O2, -O3, -Os, or -Oz)
 endif
+ifneq ($(words $(LTO)),1)
+$(error LTO=$(LTO): expected a single token (none, auto, thin, or full))
+endif
 ifeq ($(filter none auto thin full,$(LTO)),)
 $(error LTO=$(LTO): expected none, auto, thin, or full)
+endif
+_TT_MARCH_BAD := $(shell for kv in 'MARCH_X64=$(subst ','\'',$(MARCH_X64))' 'MARCH_I386=$(subst ','\'',$(MARCH_I386))'; do printf '%s\n' "$${kv#*=}" | LC_ALL=C grep -qxE '[A-Za-z0-9._][A-Za-z0-9._-]*' || printf '%s ' "$${kv%%=*}"; done)
+ifneq ($(strip $(_TT_MARCH_BAD)),)
+$(error Invalid $(_TT_MARCH_BAD): must match [A-Za-z0-9._-]+ and not start with '-')
 endif
 IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -n1))
 # ARCH=i386 builds the 32-bit runtime (build32/titania) for 32-bit PE programs; the 64-bit
@@ -270,7 +287,7 @@ $(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS) $(HOSTLIB_FILES)
 $(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
 $(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL) $(DEPS_XKB) gen/sort_peek_table.py gen/gen_base_eat.py
-	$(CXX) $(LTO_LDFLAGS) $(OPT_LEVEL) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+	$(CXX) $(LTO_LDFLAGS) $(OPT_LEVEL) $(STACK_CLASH) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
 	python3 -I gen/sort_peek_table.py $@.tmp
 	python3 -I gen/gen_base_eat.py $@.tmp
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks

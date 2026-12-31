@@ -181,6 +181,25 @@ if printf '%s\n' "$dry_def" | grep -q -- '-flto='; then
     fail "default make -n must not pass -flto="
 fi
 
+# Env override (`OPT_LEVEL=-O2 make`) must win over tracked build.conf (`OPT_LEVEL=-O3`)
+dry_env=$(env -u LTO -u MARCH_X64 -u MARCH_I386 OPT_LEVEL=-O2 TT_BUILD_CONF_PORTABLE=1 \
+    make -C "$top" -n BUILD="$T/dry-env" "$T/dry-env/sync.o" 2>&1)
+printf '%s\n' "$dry_env" | grep -F " -o $T/dry-env/sync.o " | grep -q -- '-O2' || fail "env OPT_LEVEL=-O2 should override build.conf"
+if printf '%s\n' "$dry_env" | grep -F " -o $T/dry-env/sync.o " | grep -q -- '-O3'; then
+    fail "env OPT_LEVEL=-O2 leaked -O3"
+fi
+
+# Selective export: file-sourced build.conf vars are NOT exported; CLI/env overrides ARE exported
+exp_file=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 \
+    make -C "$top" -s --no-print-directory --eval='print-exp:; @printf "%s|%s\n" "$${OPT_LEVEL:-UNSET}" "$(OPT_LEVEL)"' print-exp)
+assert_eq "$exp_file" "UNSET|-O3" "file-sourced OPT_LEVEL must not be exported"
+exp_cli=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 \
+    make -C "$top" -s --no-print-directory OPT_LEVEL=-O1 --eval='print-exp:; @printf "%s|%s\n" "$${OPT_LEVEL:-UNSET}" "$(OPT_LEVEL)"' print-exp)
+assert_eq "$exp_cli" "-O1|-O1" "CLI OPT_LEVEL must be exported"
+exp_env=$(env -u LTO -u MARCH_X64 -u MARCH_I386 OPT_LEVEL=-Os TT_BUILD_CONF_PORTABLE=1 \
+    make -C "$top" -s --no-print-directory --eval='print-exp:; @printf "%s|%s\n" "$${OPT_LEVEL:-UNSET}" "$(OPT_LEVEL)"' print-exp)
+assert_eq "$exp_env" "-Os|-Os" "env OPT_LEVEL must be exported"
+
 dry_lto=$(make -C "$top" -n BUILD="$T/dry-lto" CC=gcc CXX=g++ OPT_LEVEL=-O3 LTO=auto MARCH_X64=x86-64-v3 \
     "$T/dry-lto/sync.o" "$T/dry-lto/seh.o" "$T/dry-lto/hostlibs.o" "$T/dry-lto/msvcrt_math32.o" "$T/dry-lto/process_suspend.o" \
     "$T/dry-lto/ntdll.so" "$T/dry-lto/wine64-preloader" "$T/dry-lto/glu/geom.o" \
@@ -194,7 +213,24 @@ done
 printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/ntdll.so.tmp " | grep -q -- '-fno-lto' || fail "LTO ntdll.so missing -fno-lto"
 printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/wine64-preloader.tmp " | grep -q -- '-fno-lto' || fail "LTO preloader missing -fno-lto"
 printf '%s\n' "$dry_lto" | grep -q -- 'gen/gen_hostlibs.py .* x86_64 gcc-nm ' || fail "LTO make -n should use gcc-nm"
-printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/titania.tmp " | grep -q -- '-flto=auto -O3' || fail "LTO link line missing -flto=auto -O3"
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/titania.tmp " | grep -q -- '-flto=auto -O3 -fstack-clash-protection' || fail "LTO link line missing -flto=auto -O3 -fstack-clash-protection"
+
+# Multi-word / injection validation in Makefile
+if make -C "$top" -n BUILD="$T/dry-bad" OPT_LEVEL="-O3 -ffast-math" "$T/dry-bad/sync.o" >/dev/null 2>&1; then
+    fail "Makefile should reject multi-word OPT_LEVEL"
+fi
+if make -C "$top" -n BUILD="$T/dry-bad" LTO="none auto" "$T/dry-bad/sync.o" >/dev/null 2>&1; then
+    fail "Makefile should reject multi-word LTO"
+fi
+if make -C "$top" -n BUILD="$T/dry-bad" MARCH_X64="x86-64 -O0" "$T/dry-bad/sync.o" >/dev/null 2>&1; then
+    fail "Makefile should reject multi-word MARCH_X64"
+fi
+if make -C "$top" -n BUILD="$T/dry-bad" MARCH_X64="-bad" "$T/dry-bad/sync.o" >/dev/null 2>&1; then
+    fail "Makefile should reject leading-dash MARCH_X64"
+fi
+if make -C "$top" -n BUILD="$T/dry-bad" MARCH_I386="i686;id" "$T/dry-bad/sync.o" >/dev/null 2>&1; then
+    fail "Makefile should reject metachar MARCH_I386"
+fi
 
 # GCC + LTO=thin must fail fast in Makefile
 if make -C "$top" -n BUILD="$T/dry-bad" CC=gcc CXX=g++ LTO=thin "$T/dry-bad/sync.o" >/dev/null 2>&1; then

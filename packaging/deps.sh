@@ -255,8 +255,6 @@ if want lsteamclient && stale_lsteamclient; then
     new=lsteamclient-new
     rm -rf lsteamclient-obj "$new"
     mkdir -p "$new"
-    lsc_lto_c=$(tt_lto_flags g++ "$LTO" cflags)
-    lsc_lto_ld=$(tt_lto_flags g++ "$LTO" ldflags)
     for t in "x86_64 x86_64-w64-mingw32 -m64 $MARCH_X64" "i386 i686-w64-mingw32 -m32 $MARCH_I386"; do
         set -- $t
         a=$1 mingw=$2 m=$3 march=$4 b=lsteamclient-obj/$1
@@ -273,9 +271,9 @@ if want lsteamclient && stale_lsteamclient; then
             lsc_cc "$b/pe" "$mingw-gcc" "$OPT_LEVEL" "-march=$march" -fno-lto -D__WINE_PE_BUILD -D_UCRT $defs -I"$wsrc/include/msvcrt"
         "$mingw-gcc" -shared -s -fno-lto -static-libgcc -mcrtdll=ucrt -o "$new/$a-windows/lsteamclient.dll" "$b/lsteamclient.def" "$b"/pe/*.o -lntdll -luser32 -lws2_32
         # Linux half: libstdc++ and libgcc linked in (no 32-bit libstdc++ on the host needed); Titania's ntdll.so has
-        # the Wine unix symbols it uses (src/unixlib.dynlist)
-        printf '%s\n' $ux | lsc_cc "$b/unix" g++ "$m" "$OPT_LEVEL" "-march=$march" ${lsc_lto_c:+$lsc_lto_c} -fPIC -DWINE_UNIX_LIB $defs
-        g++ "$m" "$OPT_LEVEL" ${lsc_lto_ld:+$lsc_lto_ld} -shared -s -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -o "$new/$a-unix/lsteamclient.so" "$b"/unix/*.o
+        # the Wine unix symbols it uses (src/unixlib.dynlist); always -fno-lto (thin IPC shim, g++ independent of CC=clang)
+        printf '%s\n' $ux | lsc_cc "$b/unix" g++ "$m" "$OPT_LEVEL" "-march=$march" -fno-lto -fPIC -DWINE_UNIX_LIB $defs
+        g++ "$m" "$OPT_LEVEL" -fno-lto -shared -s -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -o "$new/$a-unix/lsteamclient.so" "$b"/unix/*.o
         # a wrong source split or .def links fine but cannot bridge: check the entry points each half must export
         pex=$("$mingw-objdump" -p "$new/$a-windows/lsteamclient.dll")
         for e in CreateInterface Steam_BGetCallback; do
