@@ -1,0 +1,586 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 01:51:57 +0100
+Subject: [PATCH 1/3] wsi: add Titania native-host WSI backend
+
+
+diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+index 854de61e..47ca4684 100644
+--- a/src/wsi/meson.build
++++ b/src/wsi/meson.build
+@@ -15,6 +15,9 @@ wsi_src = [
+   'glfw/wsi_window_glfw.cpp',
+   'wayland/wsi_platform_wayland.cpp',
+   'xcb/wsi_platform_xcb.cpp',
++  'titania/wsi_monitor_titania.cpp',
++  'titania/wsi_platform_titania.cpp',
++  'titania/wsi_window_titania.cpp',
+ ]
+ 
+ wsi_deps = [ dep_displayinfo ]
+diff --git a/src/wsi/titania/wsi_monitor_titania.cpp b/src/wsi/titania/wsi_monitor_titania.cpp
+new file mode 100644
+index 00000000..946a0ce4
+--- /dev/null
++++ b/src/wsi/titania/wsi_monitor_titania.cpp
+@@ -0,0 +1,151 @@
++#if defined(DXVK_WSI_TITANIA)
++
++#include "wsi_platform_titania.h"
++
++#include <cstring>
++
++namespace dxvk::wsi {
++
++  static constexpr struct { uint32_t w, h; } s_stdModes[] = {
++    { 3840, 2160 },
++    { 2560, 1440 },
++    { 1920, 1200 },
++    { 1920, 1080 },
++    { 1680, 1050 },
++    { 1600,  900 },
++    { 1440,  900 },
++    { 1366,  768 },
++    { 1280, 1024 },
++    { 1280,  800 },
++    { 1280,  720 },
++    { 1024,  768 },
++    {  800,  600 },
++    {  640,  480 },
++  };
++
++  HMONITOR TitaniaWsiDriver::getDefaultMonitor() {
++    return enumMonitors(0);
++  }
++
++  HMONITOR TitaniaWsiDriver::enumMonitors(uint32_t index) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->enum_monitors)
++      return nullptr;
++    return reinterpret_cast<HMONITOR>(api->enum_monitors(index));
++  }
++
++  HMONITOR TitaniaWsiDriver::enumMonitors(const LUID* adapterLUID[], uint32_t numLUIDs, uint32_t index) {
++    return enumMonitors(index);
++  }
++
++  bool TitaniaWsiDriver::getDisplayName(
++          HMONITOR         hMonitor,
++          WCHAR            (&Name)[32]) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->get_monitor_info || !hMonitor)
++      return false;
++
++    uint16_t name32[32] = { };
++    if (!api->get_monitor_info(hMonitor, name32, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr))
++      return false;
++
++    static_assert(sizeof(WCHAR) == sizeof(uint16_t), "WCHAR must be 16-bit UTF-16");
++    std::memcpy(Name, name32, sizeof(Name));
++    Name[31] = 0;
++    return true;
++  }
++
++  bool TitaniaWsiDriver::getDesktopCoordinates(
++          HMONITOR         hMonitor,
++          RECT*            pRect) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->get_monitor_info || !hMonitor || !pRect)
++      return false;
++
++    int32_t rect[4] = { };
++    if (!api->get_monitor_info(hMonitor, nullptr, rect, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr))
++      return false;
++
++    pRect->left   = rect[0];
++    pRect->top    = rect[1];
++    pRect->right  = rect[2];
++    pRect->bottom = rect[3];
++    return true;
++  }
++
++  bool TitaniaWsiDriver::getDisplayMode(
++          HMONITOR         hMonitor,
++          uint32_t         modeNumber,
++          WsiMode*         pMode) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->get_monitor_info || !hMonitor || !pMode)
++      return false;
++
++    uint32_t w = 0, h = 0, hzNum = 60000, hzDen = 1000;
++    if (!api->get_monitor_info(hMonitor, nullptr, nullptr, &w, &h, &hzNum, &hzDen, nullptr, nullptr))
++      return false;
++
++    if (!w || !h)
++      return false;
++    if (!hzDen) {
++      hzNum = 60000;
++      hzDen = 1000;
++    }
++
++    if (modeNumber == 0) {
++      pMode->width        = w;
++      pMode->height       = h;
++      pMode->refreshRate  = WsiRational{ hzNum, hzDen };
++      pMode->bitsPerPixel = 32;
++      pMode->interlaced   = false;
++      return true;
++    }
++
++    uint32_t cur = 1;
++    for (const auto& m : s_stdModes) {
++      if (m.w > w || m.h > h || (m.w == w && m.h == h))
++        continue;
++      if (cur++ == modeNumber) {
++        pMode->width        = m.w;
++        pMode->height       = m.h;
++        pMode->refreshRate  = WsiRational{ hzNum, hzDen };
++        pMode->bitsPerPixel = 32;
++        pMode->interlaced   = false;
++        return true;
++      }
++    }
++
++    return false;
++  }
++
++  bool TitaniaWsiDriver::getCurrentDisplayMode(
++          HMONITOR         hMonitor,
++          WsiMode*         pMode) {
++    return getDisplayMode(hMonitor, 0, pMode);
++  }
++
++  bool TitaniaWsiDriver::getDesktopDisplayMode(
++          HMONITOR         hMonitor,
++          WsiMode*         pMode) {
++    return getDisplayMode(hMonitor, 0, pMode);
++  }
++
++  WsiEdidData TitaniaWsiDriver::getMonitorEdid(HMONITOR hMonitor) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->get_monitor_info || !hMonitor)
++      return { };
++
++    const uint8_t* edid = nullptr;
++    size_t edidLen = 0;
++    if (!api->get_monitor_info(hMonitor, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &edid, &edidLen))
++      return { };
++
++    if (!edid || !edidLen)
++      return { };
++
++    return WsiEdidData(edid, edid + edidLen);
++  }
++
++}
++
++#endif
+diff --git a/src/wsi/titania/wsi_platform_titania.cpp b/src/wsi/titania/wsi_platform_titania.cpp
+new file mode 100644
+index 00000000..78d595ae
+--- /dev/null
++++ b/src/wsi/titania/wsi_platform_titania.cpp
+@@ -0,0 +1,55 @@
++#if defined(DXVK_WSI_TITANIA)
++
++#include "wsi_platform_titania.h"
++
++#include <cstring>
++
++namespace dxvk::wsi {
++
++  std::vector<const char*> TitaniaWsiDriver::getInstanceExtensions() {
++    static const char* const candidates[] = {
++      VK_KHR_SURFACE_EXTENSION_NAME,
++      "VK_KHR_wayland_surface",
++      "VK_EXT_headless_surface",
++    };
++
++    Rc<vk::LibraryFn> vkl = new vk::LibraryFn();
++    std::vector<VkExtensionProperties> available;
++
++    if (vkl->vkEnumerateInstanceExtensionProperties) {
++      uint32_t count = 0;
++      vkl->vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
++      available.resize(count);
++      vkl->vkEnumerateInstanceExtensionProperties(nullptr, &count, available.data());
++      available.resize(count);
++    }
++
++    std::vector<const char*> result;
++    for (const char* name : candidates) {
++      for (const auto& ext : available) {
++        if (!std::strcmp(ext.extensionName, name)) {
++          result.push_back(name);
++          break;
++        }
++      }
++    }
++
++    if (result.empty())
++      result.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
++
++    return result;
++  }
++
++  static bool createTitaniaWsiDriver(WsiDriver** driver) {
++    *driver = new TitaniaWsiDriver();
++    return true;
++  }
++
++  WsiBootstrap TitaniaWSI = {
++    "Titania",
++    createTitaniaWsiDriver
++  };
++
++}
++
++#endif
+diff --git a/src/wsi/titania/wsi_platform_titania.h b/src/wsi/titania/wsi_platform_titania.h
+new file mode 100644
+index 00000000..6389709c
+--- /dev/null
++++ b/src/wsi/titania/wsi_platform_titania.h
+@@ -0,0 +1,115 @@
++#pragma once
++
++#include "../wsi_platform.h"
++
++#if defined(DXVK_WSI_TITANIA)
++
++#include <titania_d3d_host.h>
++
++namespace dxvk::titania {
++  const tt_d3d_host_api* getHostApi();
++}
++
++namespace dxvk::wsi {
++
++  class TitaniaWsiDriver : public WsiDriver {
++  public:
++    TitaniaWsiDriver() = default;
++    ~TitaniaWsiDriver() override = default;
++
++    // Platform
++    std::vector<const char*> getInstanceExtensions() override;
++
++    // Monitor
++    HMONITOR getDefaultMonitor() override;
++
++    HMONITOR enumMonitors(uint32_t index) override;
++
++    HMONITOR enumMonitors(const LUID* adapterLUID[], uint32_t numLUIDs, uint32_t index) override;
++
++    bool getDisplayName(
++            HMONITOR         hMonitor,
++            WCHAR            (&Name)[32]) override;
++
++    bool getDesktopCoordinates(
++            HMONITOR         hMonitor,
++            RECT*            pRect) override;
++
++    bool getDisplayMode(
++            HMONITOR         hMonitor,
++            uint32_t         modeNumber,
++            WsiMode*         pMode) override;
++
++    bool getCurrentDisplayMode(
++            HMONITOR         hMonitor,
++            WsiMode*         pMode) override;
++
++    bool getDesktopDisplayMode(
++            HMONITOR         hMonitor,
++            WsiMode*         pMode) override;
++
++    WsiEdidData getMonitorEdid(HMONITOR hMonitor) override;
++
++    // Window
++    void getWindowSize(
++            HWND      hWindow,
++            uint32_t* pWidth,
++            uint32_t* pHeight) override;
++
++    void resizeWindow(
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            uint32_t         width,
++            uint32_t         height) override;
++
++    void saveWindowState(
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            bool             saveStyle) override;
++
++    void restoreWindowState(
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            bool             restoreCoordinates) override;
++
++    bool setWindowMode(
++            HMONITOR         hMonitor,
++            HWND             hWindow,
++            DxvkWindowState* pState,
++      const WsiMode&         mode) override;
++
++    bool enterFullscreenMode(
++            HMONITOR         hMonitor,
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            bool             modeSwitch) override;
++
++    bool leaveFullscreenMode(
++            HWND             hWindow,
++            DxvkWindowState* pState) override;
++
++    bool restoreDisplayMode() override;
++
++    HMONITOR getWindowMonitor(HWND hWindow) override;
++
++    bool isWindow(HWND hWindow) override;
++
++    bool isMinimized(HWND hWindow) override;
++
++    bool isOccluded(HWND hWindow) override;
++
++    void updateFullscreenWindow(
++            HMONITOR hMonitor,
++            HWND     hWindow,
++            bool     forceTopmost) override;
++
++    VkResult createSurface(
++            HWND                      hWindow,
++            PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr,
++            VkInstance                instance,
++            VkSurfaceKHR*             pSurface) override;
++  };
++
++}
++
++#endif
+diff --git a/src/wsi/titania/wsi_window_titania.cpp b/src/wsi/titania/wsi_window_titania.cpp
+new file mode 100644
+index 00000000..6a0c5387
+--- /dev/null
++++ b/src/wsi/titania/wsi_window_titania.cpp
+@@ -0,0 +1,165 @@
++#if defined(DXVK_WSI_TITANIA)
++
++#include "wsi_platform_titania.h"
++
++namespace dxvk::wsi {
++
++  void TitaniaWsiDriver::getWindowSize(
++          HWND      hWindow,
++          uint32_t* pWidth,
++          uint32_t* pHeight) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->get_window_size) {
++      if (pWidth)  *pWidth  = 0;
++      if (pHeight) *pHeight = 0;
++      return;
++    }
++
++    api->get_window_size(hWindow, pWidth, pHeight);
++  }
++
++  void TitaniaWsiDriver::resizeWindow(
++          HWND             hWindow,
++          DxvkWindowState* pState,
++          uint32_t         width,
++          uint32_t         height) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->resize_window || !hWindow)
++      return;
++
++    api->resize_window(hWindow, width, height);
++  }
++
++  void TitaniaWsiDriver::saveWindowState(
++          HWND             hWindow,
++          DxvkWindowState* pState,
++          bool             saveStyle) {
++    if (!pState || !hWindow)
++      return;
++
++    getWindowSize(hWindow, &pState->titania.savedWidth, &pState->titania.savedHeight);
++  }
++
++  void TitaniaWsiDriver::restoreWindowState(
++          HWND             hWindow,
++          DxvkWindowState* pState,
++          bool             restoreCoordinates) {
++    if (!restoreCoordinates || !pState || !hWindow)
++      return;
++
++    if (pState->titania.savedWidth && pState->titania.savedHeight)
++      resizeWindow(hWindow, pState, pState->titania.savedWidth, pState->titania.savedHeight);
++  }
++
++  bool TitaniaWsiDriver::setWindowMode(
++          HMONITOR         hMonitor,
++          HWND             hWindow,
++          DxvkWindowState* pState,
++    const WsiMode&         mode) {
++    if (pState)
++      pState->titania.fullscreenMode = mode;
++
++    const auto* api = titania::getHostApi();
++    if (!api || !api->set_fullscreen || !hWindow)
++      return false;
++
++    if (pState && pState->titania.fullscreen) {
++      return api->set_fullscreen(
++        hWindow, hMonitor, true,
++        mode.width, mode.height,
++        mode.refreshRate.numerator, mode.refreshRate.denominator);
++    }
++
++    return true;
++  }
++
++  bool TitaniaWsiDriver::enterFullscreenMode(
++          HMONITOR         hMonitor,
++          HWND             hWindow,
++          DxvkWindowState* pState,
++          bool             modeSwitch) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->set_fullscreen || !hWindow)
++      return false;
++
++    WsiMode mode = pState ? pState->titania.fullscreenMode : WsiMode{ };
++    if (!mode.width || !mode.height) {
++      HMONITOR mon = hMonitor ? hMonitor : getWindowMonitor(hWindow);
++      if (mon)
++        getCurrentDisplayMode(mon, &mode);
++    }
++
++    bool ok = api->set_fullscreen(
++      hWindow, hMonitor, true,
++      mode.width, mode.height,
++      mode.refreshRate.numerator, mode.refreshRate.denominator);
++
++    if (ok && pState)
++      pState->titania.fullscreen = true;
++
++    return ok;
++  }
++
++  bool TitaniaWsiDriver::leaveFullscreenMode(
++          HWND             hWindow,
++          DxvkWindowState* pState) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->set_fullscreen || !hWindow)
++      return true;
++
++    bool ok = api->set_fullscreen(hWindow, nullptr, false, 0, 0, 0, 0);
++    if (pState)
++      pState->titania.fullscreen = false;
++    return ok;
++  }
++
++  bool TitaniaWsiDriver::restoreDisplayMode() {
++    return true;
++  }
++
++  HMONITOR TitaniaWsiDriver::getWindowMonitor(HWND hWindow) {
++    const auto* api = titania::getHostApi();
++    if (api && api->get_window_monitor && hWindow) {
++      HMONITOR hmon = reinterpret_cast<HMONITOR>(api->get_window_monitor(hWindow));
++      if (hmon)
++        return hmon;
++    }
++    return getDefaultMonitor();
++  }
++
++  bool TitaniaWsiDriver::isWindow(HWND hWindow) {
++    const auto* api = titania::getHostApi();
++    return api && api->is_window && hWindow && api->is_window(hWindow);
++  }
++
++  bool TitaniaWsiDriver::isMinimized(HWND hWindow) {
++    const auto* api = titania::getHostApi();
++    return api && api->is_minimized && hWindow && api->is_minimized(hWindow);
++  }
++
++  bool TitaniaWsiDriver::isOccluded(HWND hWindow) {
++    const auto* api = titania::getHostApi();
++    return api && api->is_occluded && hWindow && api->is_occluded(hWindow);
++  }
++
++  void TitaniaWsiDriver::updateFullscreenWindow(
++          HMONITOR hMonitor,
++          HWND     hWindow,
++          bool     forceTopmost) {
++  }
++
++  VkResult TitaniaWsiDriver::createSurface(
++          HWND                      hWindow,
++          PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr,
++          VkInstance                instance,
++          VkSurfaceKHR*             pSurface) {
++    const auto* api = titania::getHostApi();
++    if (!api || !api->create_hwnd_surface)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++    return api->create_hwnd_surface(instance, hWindow, TT_D3D_KIND_DXVK, pSurface);
++  }
++
++}
++
++#endif
+diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+index f5754622..9920dc1c 100644
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -26,6 +26,9 @@ namespace dxvk::wsi {
+ #endif
+ #if defined(DXVK_WSI_WAYLAND)
+     &WaylandWSI,
++#endif
++#if defined(DXVK_WSI_TITANIA)
++    &TitaniaWSI,
+ #endif
+   };
+ 
+@@ -39,6 +42,8 @@ namespace dxvk::wsi {
+         // for other platforms however we _need_ to know which WSI to use!
+ #if defined(DXVK_WSI_WIN32)
+         hint = "Win32";
++#elif defined(DXVK_WSI_TITANIA)
++        hint = "Titania";
+ #else
+         throw DxvkError("DXVK_WSI_DRIVER environment variable unset");
+ #endif
+diff --git a/src/wsi/wsi_platform.h b/src/wsi/wsi_platform.h
+index 2dfd9280..68ee4ff0 100644
+--- a/src/wsi/wsi_platform.h
++++ b/src/wsi/wsi_platform.h
+@@ -129,6 +129,9 @@ namespace dxvk::wsi {
+ #if defined(DXVK_WSI_WAYLAND)
+   extern WsiBootstrap WaylandWSI;
+ #endif
++#if defined(DXVK_WSI_TITANIA)
++  extern WsiBootstrap TitaniaWSI;
++#endif
+ 
+   void init();
+   void quit();
+diff --git a/src/wsi/wsi_window.h b/src/wsi/wsi_window.h
+index 7446039b..bcdf0896 100644
+--- a/src/wsi/wsi_window.h
++++ b/src/wsi/wsi_window.h
+@@ -35,6 +35,14 @@ namespace dxvk::wsi {
+ #endif
+ #if defined(DXVK_WSI_WAYLAND)
+     // Nothing to store
++#endif
++#if defined(DXVK_WSI_TITANIA)
++    struct {
++      WsiMode  fullscreenMode = { };
++      uint32_t savedWidth     = 0;
++      uint32_t savedHeight    = 0;
++      bool     fullscreen     = false;
++    } titania;
+ #endif
+   };
+ 
