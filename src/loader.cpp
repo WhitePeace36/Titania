@@ -2629,7 +2629,7 @@ extern "C" uintptr_t tt_ntb_stack_ensure(void)
     return tt_ntb_stack_cur;
 }
 extern "C" WINAPI bool tt_ntb_on_stack_fn(uintptr_t sp) { return tt_ntb_on_stack(sp); }
-extern "C" WINAPI void *tt_ntb_guest_scratch(size_t sz, size_t align)
+extern "C" WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_ntb_guest_scratch(size_t sz, size_t align)
 {
     tt_ntb_host_frame *h = tt_ntb_host_rec;
     if (!h || !h->guest_rec) return nullptr;
@@ -2641,7 +2641,12 @@ extern "C" WINAPI void *tt_ntb_guest_scratch(size_t sz, size_t align)
     if (off + sz > TT_NTB_SCRATCH_SZ) return nullptr;
     h->scratch_off = (uint32_t)(off + sz);
     uint8_t *p = (uint8_t *)(rec_aligned - TT_NTB_SCRATCH_SZ + off);
-    memset(p, 0, sz);
+    size_t i = 0;
+    for (; i + 8u <= sz; i += 8u) {
+        uint64_t z = 0;
+        __builtin_memcpy(p + i, &z, 8u);
+    }
+    for (; i < sz; i++) p[i] = 0;
     return p;
 }
 #endif

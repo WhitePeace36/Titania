@@ -124,7 +124,7 @@ struct CiDirEntry {
     bool twin = false;                                    /* two names differ only in case and names has one of them: not to be watched */
 };
 struct alignas(64) CiDirShard {
-    pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
+    tt::FastRwLock mu;
     std::list<CiDirEntry> lru;
     std::unordered_map<CiDirKey, std::list<CiDirEntry>::iterator, CiDirKeyHash> map;
     size_t total_entries = 0;
@@ -328,7 +328,7 @@ static void ci_rm_watch(CiDirCache &c, DroppedWatch dw)
 static void ci_drop_watched_key_locked(CiDirCache &c, const CiDirKey &key, uint64_t tok)
 {
     CiDirShard &s = c.shard_for(key);
-    tt::ScopedWrLock l(s.mu);
+    tt::ScopedFastWrLock l(s.mu);
     auto it = s.map.find(key);
     if (it != s.map.end() && it->second->watch_tok == tok)
         (void)ci_drop_shard(c, s, it->second);
@@ -478,7 +478,7 @@ static void ci_events_locked(CiDirCache &c)
             bool drop_self = false;
             {
                 CiDirShard &s = c.shard_for(ww.key);
-                tt::ScopedWrLock sl(s.mu);
+                tt::ScopedFastWrLock sl(s.mu);
                 auto it = s.map.find(ww.key);
                 if (it == s.map.end() || it->second->wd != ev_wd || it->second->watch_tok != ww.token) {
                     drop_self = true;
@@ -576,7 +576,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     int watched_wd = -1;
     uint64_t watched_tok = 0;
     {
-        tt::ScopedRdLock l(shard.mu);
+        tt::ScopedFastRdLock l(shard.mu);
         auto it = shard.map.find(key);
         known = it != shard.map.end();
         if (known && it->second->wd >= 0) {
@@ -589,7 +589,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (r == NEED_SHORTS) {
         auto sh = ci_short_names(*names_for_shorts);
         if (sh) {
-            tt::ScopedWrLock l(shard.mu);
+            tt::ScopedFastWrLock l(shard.mu);
             auto it = shard.map.find(key);
             if (it != shard.map.end() && it->second->names == names_for_shorts && !it->second->shorts)
                 it->second->shorts = sh;
@@ -619,7 +619,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             tt::ScopedLock il(c.ino_mu);
             if (c.ino >= 0) {
                 ci_events_locked(c);
-                tt::ScopedWrLock l(shard.mu);
+                tt::ScopedFastWrLock l(shard.mu);
                 auto it = shard.map.find(key);
                 if (it != shard.map.end() && it->second->wd == watched_wd &&
                     it->second->watch_tok == watched_tok && it->second->names) {
@@ -647,7 +647,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 ci_events_locked(c);
                 DroppedWatch drop_w;
                 {
-                    tt::ScopedWrLock l(shard.mu);
+                    tt::ScopedFastWrLock l(shard.mu);
                     auto it = shard.map.find(key);
                     if (it != shard.map.end() && it->second->wd == chk_wd &&
                         it->second->watch_tok == chk_tok && it->second->event_gen == chk_gen) {
@@ -667,7 +667,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (known && r == READ) {
         DroppedWatch drop_w;
         {
-            tt::ScopedWrLock l(shard.mu);
+            tt::ScopedFastWrLock l(shard.mu);
             auto it = shard.map.find(key);
             if (it != shard.map.end()) {
                 CiDirEntry &e = *it->second;
@@ -684,7 +684,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         if (r == NEED_SHORTS) {
             auto sh = ci_short_names(*names_for_shorts);
             if (sh) {
-                tt::ScopedWrLock l(shard.mu);
+                tt::ScopedFastWrLock l(shard.mu);
                 auto it = shard.map.find(key);
                 if (it != shard.map.end() && it->second->names == names_for_shorts && !it->second->shorts)
                     it->second->shorts = sh;
@@ -841,7 +841,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 if (wd >= 0) c.watched[wd] = { fkey, pub_tok };
                 std::vector<DroppedWatch> evicted;
                 {
-                    tt::ScopedWrLock sl(fshard.mu);
+                    tt::ScopedFastWrLock sl(fshard.mu);
                     insert_into_shard(more, wd, pub_tok, evicted);
                 }
                 for (DroppedWatch dw : evicted) ci_rm_watch_locked(c, dw.wd, dw.token);
@@ -855,7 +855,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 if (!skip) {
                     std::vector<DroppedWatch> evicted;
                     {
-                        tt::ScopedWrLock sl(fshard.mu);
+                        tt::ScopedFastWrLock sl(fshard.mu);
                         insert_into_shard(false, -1, 0, evicted);
                     }
                     for (DroppedWatch dw : evicted) ci_rm_watch_locked(c, dw.wd, dw.token);
@@ -863,7 +863,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             } else {
                 std::vector<DroppedWatch> evicted;
                 {
-                    tt::ScopedWrLock sl(fshard.mu);
+                    tt::ScopedFastWrLock sl(fshard.mu);
                     insert_into_shard(false, -1, 0, evicted);
                 }
                 if (!evicted.empty()) {
@@ -907,7 +907,7 @@ void tt_ci_cache_invalidate_dir(const char *unix_path)
             if (lw.key == key) lw.unsettled = true;
     }
     CiDirShard &shard = c.shard_for(key);
-    tt::ScopedWrLock l(shard.mu);
+    tt::ScopedFastWrLock l(shard.mu);
     auto it = shard.map.find(key);
     if (it == shard.map.end()) return;
     if (it->second->wd >= 0 || (it->second->names && it->second->names->size() >= CiDirCache::MIN_WATCH))
@@ -1231,7 +1231,7 @@ static bool wow64_redirect(char *rest)
  * C:\windows\system32 stays that, while the host directory is SysWOW64 under redirection) and the
  * host directory it led to. Valid while the host cwd is still that directory (a plain chdir() by
  * other code makes it stale: the host cwd converted is used then). */
-static pthread_rwlock_t cwd_lock = PTHREAD_RWLOCK_INITIALIZER;
+static tt::FastRwLock cwd_lock;
 static char *cwd_win, *cwd_host;
 static std::u16string cwd_published_w;   /* last CurrentDirectory.DosPath published by cwd_publish_impl (under cwd_lock) */
 static constexpr size_t CWD_PUB_FAST_CAP = 260;
@@ -1243,7 +1243,7 @@ void tt_cwd_set(const char *win, const char *host)
     if (!w || !h) { free(w); free(h); w = h = NULL; }   /* out of memory: tt_cwd_get converts the host cwd */
     char *ow, *oh;
     {
-        tt::ScopedWrLock l(cwd_lock);
+        tt::ScopedFastWrLock l(cwd_lock);
         ow = cwd_win; oh = cwd_host;
         cwd_win = w; cwd_host = h;
     }
@@ -1278,7 +1278,7 @@ static char *cwd_get_host(void)
     if (!cwd) return NULL;
     char *r = NULL;
     {
-        tt::ScopedRdLock l(cwd_lock);
+        tt::ScopedFastRdLock l(cwd_lock);
         if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
     }
     char *w = cwd_short_parts(r ? r : tt_unix_to_win(cwd), cwd);
@@ -1328,7 +1328,7 @@ bool tt_peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_
         if (__builtin_expect(__atomic_load_n(&cwd_peb_seq, __ATOMIC_RELAXED) == s, 1)) return ok;
         if (ok && *out_buf != sbuf) free(*out_buf);
     }
-    tt::ScopedRdLock l(cwd_lock);
+    tt::ScopedFastRdLock l(cwd_lock);
     return peb_cwd_read(sbuf, scap, out_buf, out_len);
 }
 static char *cwd_snap_to_utf8(WCHAR *buf, size_t len)
@@ -1423,7 +1423,7 @@ static void cwd_publish_impl(bool force_reopen)
             /* The parameters and the buffer are the program's: a write they refuse leaves the PEB as it is, no fault under
              * the lock (bug: that ended the process). The handle written back tells first whether they can be written (bug: the
              * new text with the old length). Buffer before the lengths (one store), for the program's own readers. */
-            tt::ScopedWrLock wl(cwd_lock);
+            tt::ScopedFastWrLock wl(cwd_lock);
             __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
             if (tt_peek_ptr(&pp->CurrentDirectoryHandle, &old) && tt_poke(&pp->CurrentDirectoryHandle, (HANDLE)old) &&
                 tt_poke_copy(buf, name.c_str(), (name.size() + 1) * sizeof(WCHAR)) && tt_poke(&pp->CurrentDirectoryPath.Buffer, buf) &&
@@ -1702,7 +1702,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
                     }
                 }
                 if (__builtin_expect(!checked, 0)) {
-                    tt::ScopedRdLock rl(cwd_lock);
+                    tt::ScopedFastRdLock rl(cwd_lock);
                     if (!cwd_published_w.empty() &&
                         (peb_nch != cwd_published_w.size() || memcmp(peb_buf, cwd_published_w.data(), peb_nch * sizeof(WCHAR)) != 0))
                         diverged = true;
@@ -1848,7 +1848,7 @@ char *tt_unix_to_win(const char *up)
         }
         struct dosdev_target { char drv; std::string target; };
         struct dosdev_cache {
-            pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
+            tt::FastRwLock mu;
             std::string prefix;
             struct timespec mtim = { -1, -1 };
             struct timespec ctim = { -1, -1 };
@@ -1883,7 +1883,7 @@ char *tt_unix_to_win(const char *up)
             uint64_t now_ns = mono_coarse_ns();
             bool fresh = false;
             {
-                tt::ScopedRdLock lk(cache.mu);
+                tt::ScopedFastRdLock lk(cache.mu);
                 uint64_t st_ns = __atomic_load_n(&cache.stamp_ns, __ATOMIC_ACQUIRE);
                 fresh = cache.valid && cache.dir_gen == cur_gen &&
                         cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
@@ -1904,7 +1904,7 @@ char *tt_unix_to_win(const char *up)
                 struct stat dst = {};
                 bool have_dir = (stat(dd_dir, &dst) == 0 && S_ISDIR(dst.st_mode));
                 {
-                    tt::ScopedRdLock lk(cache.mu);
+                    tt::ScopedFastRdLock lk(cache.mu);
                     fresh = cache.valid && cache.settled && cache.dir_gen == cur_gen &&
                             cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
                             cache.have_dir == have_dir &&
@@ -1948,7 +1948,7 @@ char *tt_unix_to_win(const char *up)
                         }
                     }
                     match_targets(scanned);
-                    tt::ScopedWrLock lk(cache.mu);
+                    tt::ScopedFastWrLock lk(cache.mu);
                     cache.targets = std::move(scanned);
                     cache.prefix.assign(tt_prefix, plen);
                     cache.have_dir = have_dir;
@@ -2758,7 +2758,7 @@ void tt_prefix_init_for(const char *canon_prefix)
 /* ------------------------------------------------------------------ environment */
 
 pthread_mutex_t tt_env_lock = PTHREAD_MUTEX_INITIALIZER;   /* external callers (msvcrt_str, process, spawn); lock order: tt_env_lock -> env_rwlock */
-static pthread_rwlock_t env_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static tt::FastRwLock env_rwlock;
 char **tt_env;      /* UTF-8 "NAME=value" */
 int tt_env_n;
 static bool peb_env_active;
@@ -2880,7 +2880,7 @@ void tt_process::peb_env_sync(void)
     void *evict;
     {
         tt::ScopedLock ml(tt_env_lock);
-        tt::ScopedWrLock wl(env_rwlock);
+        tt::ScopedFastWrLock wl(env_rwlock);
         peb_env_active = true;
         evict = peb_env_sync_locked();
     }
@@ -2946,7 +2946,7 @@ bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out)
     bool done;
     {
         tt::ScopedLock ml(tt_env_lock);
-        tt::ScopedWrLock wl(env_rwlock);
+        tt::ScopedFastWrLock wl(env_rwlock);
         RTL_USER_PROCESS_PARAMETERS *pp = peb_params_locked();
         void *prev = NULL;
         done = !pp || (tt_peek_ptr(&pp->Environment, &prev) && tt_poke<true>(&pp->Environment, (void *)env));
@@ -3071,7 +3071,7 @@ static bool env_set(const char *name, const char *value)
     bool fault = false;
     {
         tt::ScopedLock ml(tt_env_lock);
-        tt::ScopedWrLock wl(env_rwlock);
+        tt::ScopedFastWrLock wl(env_rwlock);
         evict = env_set_wrlocked(name, strlen(name), value, &fault);
     }
     tt_process::env_free_evict(evict);
@@ -3080,7 +3080,7 @@ static bool env_set(const char *name, const char *value)
 void tt_env_set(const char *name, const char *value) { env_set(name, value); }
 void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
 {
-    tt::ScopedWrLock wl(env_rwlock);
+    tt::ScopedFastWrLock wl(env_rwlock);
     bool fault = false;
     return env_set_wrlocked(name, nl, value, &fault);
 }
@@ -3095,7 +3095,7 @@ char *tt_env_get(const char *name)
     WCHAR *vw = NULL;
     bool from_peb = false;
     {
-        tt::ScopedRdLock rl(env_rwlock);
+        tt::ScopedFastRdLock rl(env_rwlock);
         if (nw) from_peb = peb_env_get_w_locked(nw, tt_wcslen(nw), &vw);
         if (!from_peb) {
             int i = env_find(name, strlen(name));
@@ -3284,7 +3284,7 @@ static void spawn_environment(void)
     if (spawn_service) e = end;
     else {
         tt::ScopedLock ml(tt_env_lock);
-        tt::ScopedWrLock wl(env_rwlock);
+        tt::ScopedFastWrLock wl(env_rwlock);
         for (int i = 0; i < tt_env_n; i++) free(tt_env[i]);
         tt_env_n = 0;
         if (tt_env) tt_env[0] = NULL;
@@ -3605,12 +3605,12 @@ static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
 /* ntdll's RtlQueryEnvironmentVariable(_U) on the process environment; false: no block in the PEB */
 bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
 {
-    tt::ScopedRdLock rl(env_rwlock);
+    tt::ScopedFastRdLock rl(env_rwlock);
     return peb_env_get_w_sbo_locked(name, nl, val_out, NULL, 0, NULL);
 }
 static bool env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out)
 {
-    tt::ScopedRdLock rl(env_rwlock);
+    tt::ScopedFastRdLock rl(env_rwlock);
     return peb_env_get_w_sbo_locked(name, nl, val_out, sbuf, scap, len_out);
 }
 static WINAPI __attribute__((noinline, cold)) void trace_env_a_cold(LPCSTR name, const void *caller, bool found)
@@ -3766,7 +3766,7 @@ static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 {
     WCHAR *w;
     {
-        tt::ScopedRdLock rl(env_rwlock);
+        tt::ScopedFastRdLock rl(env_rwlock);
         w = peb_env_copy_w_locked();
     }
     if (!w) return NULL;
@@ -3788,7 +3788,7 @@ static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 }
 static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
 {
-    tt::ScopedRdLock rl(env_rwlock);
+    tt::ScopedFastRdLock rl(env_rwlock);
     return peb_env_copy_w_locked();
 }
 /* SetEnvironmentStringsW: the process environment becomes the block ("NAME=value\0...\0\0"). Every entry needs a '='
@@ -3806,7 +3806,7 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
     void *evict = NULL;
     {
         tt::ScopedLock ml(tt_env_lock);
-        tt::ScopedWrLock wl(env_rwlock);
+        tt::ScopedFastWrLock wl(env_rwlock);
         old = tt_env;
         old_n = tt_env_n;
         tt_env = next;
@@ -3845,7 +3845,7 @@ static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p)
     if (!p) return TRUE;
     bool owned_by_peb = false;
     {
-        tt::ScopedRdLock rl(env_rwlock);
+        tt::ScopedFastRdLock rl(env_rwlock);
         void *env;
         RTL_USER_PROCESS_PARAMETERS *pp = peb_params_locked();
         owned_by_peb = pp && tt_peek_ptr(&pp->Environment, &env) && env == p;
@@ -3879,7 +3879,7 @@ static WINAPI DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
                 wname[len - 1] = 0;
                 bool from_peb = false;
                 {
-                    tt::ScopedRdLock rl(env_rwlock);
+                    tt::ScopedFastRdLock rl(env_rwlock);
                     from_peb = peb_env_get_w_locked(wname.data(), tt_wcslen(wname.data()), &val);
                 }
                 if (!from_peb) {
@@ -4505,7 +4505,7 @@ int tt_env_clone_peb_block(WCHAR **out_block)
     *out_block = NULL;
     tt::TryBuf snap;
     {
-        tt::ScopedRdLock rl(env_rwlock);
+        tt::ScopedFastRdLock rl(env_rwlock);
         const WCHAR *env = peb_env_ptr_locked();
         if (!env) return 0;
         uint16_t ch = 0;

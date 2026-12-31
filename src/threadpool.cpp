@@ -3069,7 +3069,7 @@ static_assert(sizeof(tp_iosb) == 2 * sizeof(void *), "IO_STATUS_BLOCK: 16 bytes 
 typedef void (WINAPI *TP_NATIVE_IO_CALLBACK)(instance *, void *, void *, tp_iosb *, tp_io *);
 typedef void (WINAPI *OVERLAPPED_COMPLETION)(DWORD, DWORD, void *);
 struct alignas(64) TpIoShard {
-    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    tt::FastRwLock lock;
     std::unordered_map<uint64_t, io_binding> *bindings = nullptr;   /* lock order: sh.lock -> o->lock */
 };
 static TpIoShard io_shards[64];
@@ -3159,7 +3159,7 @@ static item_owner legacy_io_owner = make_legacy_io_owner();
 static void io_erase_if_drained(tp_io *io)
 {
     TpIoShard &sh = io_shard(io->id);
-    tt::ScopedWrLock wl(sh.lock);
+    tt::ScopedFastWrLock wl(sh.lock);
     if (!sh.bindings) return;
     auto eit = sh.bindings->find(io->id);
     if (eit != sh.bindings->end() && eit->second.io == io) {
@@ -3174,7 +3174,7 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
     item_owner *o = nullptr;
     {
         TpIoShard &sh = io_shard((uint64_t)key);
-        tt::ScopedRdLock rl(sh.lock);
+        tt::ScopedFastRdLock rl(sh.lock);
         if (!sh.bindings) return;
         auto it = sh.bindings->find((uint64_t)key);
         if (it == sh.bindings->end()) return;
@@ -3224,7 +3224,7 @@ static void io_unbind(ULONG_PTR key)
     int unref_n = 0;
     {
         TpIoShard &sh = io_shard((uint64_t)key);
-        tt::ScopedWrLock wl(sh.lock);
+        tt::ScopedFastWrLock wl(sh.lock);
         if (sh.bindings) {
             auto it = sh.bindings->find((uint64_t)key);
             if (it != sh.bindings->end()) {
@@ -3253,7 +3253,7 @@ static WINAPI LONG tt_TitaniaTestIoBindings(void)
     if (!e || e[0] != '1') return -1;
     LONG total = 0;
     for (int i = 0; i < 64; i++) {
-        tt::ScopedRdLock rl(io_shards[i].lock);
+        tt::ScopedFastRdLock rl(io_shards[i].lock);
         if (io_shards[i].bindings) total += (LONG)io_shards[i].bindings->size();
     }
     return total;
@@ -3275,13 +3275,13 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
     uint64_t id = __atomic_fetch_add(&io_next_id, 1, __ATOMIC_RELAXED);
     TpIoShard &sh = io_shard(id);
     {
-        tt::ScopedWrLock wl(sh.lock);
+        tt::ScopedFastWrLock wl(sh.lock);
         if (!sh.bindings) sh.bindings = new (std::nothrow) std::unordered_map<uint64_t, io_binding>();
         if (!sh.bindings || !tt::try_hash_insert_probe(*sh.bindings)) return ERROR_NOT_ENOUGH_MEMORY;
         (*sh.bindings)[id] = b;   /* before the bind: a completion may come at once */
     }
     DWORD err = tt_iocp_bind(h, port, (ULONG_PTR)id);
-    if (err) { tt::ScopedWrLock wl(sh.lock); sh.bindings->erase(id); }
+    if (err) { tt::ScopedFastWrLock wl(sh.lock); sh.bindings->erase(id); }
     else if (id_out) *id_out = id;
     return err;
 }
@@ -3297,12 +3297,12 @@ static WINAPI void destroy_io(item_owner *o, bool plain)
     tp_unreg(io, TP_KIND_IO, plain);
     {
         TpIoShard &sh = io_shard(io->id);
-        if (plain) pthread_rwlock_wrlock(&sh.lock); else tt::tt_rwlock_wrlock_ns(&sh.lock);
+        if (plain) tt_fast_rwlock_wrlock_plain(&sh.lock); else tt_fast_rwlock_wrlock_ns(&sh.lock);
         if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
         io->destroyed = true;
         if (sh.bindings && io->pending_ops == 0) sh.bindings->erase(io->id);
         if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
-        if (plain) pthread_rwlock_unlock(&sh.lock); else tt::tt_rwlock_unlock_ns(&sh.lock);
+        if (plain) tt_fast_rwlock_unlock_plain(&sh.lock); else tt_fast_rwlock_wrunlock_ns(&sh.lock);
     }
     destroy_common(o, plain);
     owner_unref(o, plain);

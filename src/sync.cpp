@@ -3441,6 +3441,255 @@ WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(u
     }
 }
 
+/* H64-PRF-01: Compact 4-byte suspend-safe, 0-spill reader-writer lock (tt::FastRwLock).
+ * Bit layout of state:
+ *   bit  0      (FRW_EXCL):       exclusive writer holds the lock
+ *   bit  1      (FRW_RWAIT):      >= 1 reader may be sleeping on FRW_BIT_READ
+ *   bit  2      (FRW_RTURN):      readers' turn after exclusive unlock with both readers & writers queued
+ *   bits 3..14  (FRW_WWAIT_MASK): queued writer count (+FRW_WWAIT_ONE each, up to 4095)
+ *   bits 15..31 (FRW_RD_MASK):    active reader count (+FRW_RD_ONE each, up to 131071)
+ * Global invariant: FRW_RWAIT != 0 ==> (FRW_EXCL != 0 || FRW_WWAIT_MASK != 0).
+ * Contended sleeps run under nested tt_nosuspend_enter() + tt_ns_blocked++ so SuspendThread never
+ * parks a thread mid-wait (preventing leaked waiter counts or lock-holder deadlocks) and preserve errno. */
+#define FRW_EXCL        1u
+#define FRW_RWAIT       2u
+#define FRW_RTURN       4u
+#define FRW_WWAIT_ONE   (1u << 3)
+#define FRW_WWAIT_MASK  (0xFFFu << 3)
+#define FRW_RD_ONE      (1u << 15)
+#define FRW_RD_MASK     (0x1FFFFu << 15)
+#define FRW_BIT_EXCL    1u
+#define FRW_BIT_READ    2u
+
+static TT_AI void fast_rwlock_ns_leave(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
+}
+static TT_AI int fast_rwlock_spin_limit(void)
+{
+    int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+    if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
+    if (budget <= 0) return 0;
+    return budget < 64 ? budget : 64;
+}
+static WINAPI __attribute__((noinline, cold)) void fast_rwlock_rdlock_slow(tt::FastRwLock *l)
+{
+    int saved_errno = errno;
+    int spin = fast_rwlock_spin_limit();
+    for (int i = 0; i < spin; i++) {
+        uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+        if (__builtin_expect((v & (FRW_RWAIT | FRW_WWAIT_MASK)) != 0, 0)) break;
+        if (!(v & FRW_EXCL) && (v & FRW_RD_MASK) != FRW_RD_MASK) {
+            if (__atomic_compare_exchange_n(&l->state, &v, v + FRW_RD_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                errno = saved_errno;
+                return;
+            }
+            continue;
+        }
+        __builtin_ia32_pause();
+    }
+    tt_nosuspend_enter();
+    tt_ns_blocked++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    bool slept = false;
+    for (;;) {
+        uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+        bool can_enter = !(v & FRW_EXCL) && (!(v & FRW_WWAIT_MASK) || (slept && (v & FRW_RTURN)));
+        if (can_enter && (v & FRW_RD_MASK) != FRW_RD_MASK) {
+            if (__atomic_compare_exchange_n(&l->state, &v, v + FRW_RD_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+            continue;
+        }
+        if ((v & FRW_RD_MASK) == FRW_RD_MASK) { __builtin_ia32_pause(); continue; }
+        if (!(v & FRW_RWAIT)) {
+            if (!__atomic_compare_exchange_n(&l->state, &v, v | FRW_RWAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                continue;
+            v |= FRW_RWAIT;
+        }
+        tt_wait_syscall(SYS_futex, &l->state, FUTEX_WAIT_BITSET_PRIVATE, v, NULL, NULL, FRW_BIT_READ);
+        slept = true;
+    }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_ns_blocked--;
+    tt_nosuspend_leave();
+    errno = saved_errno;
+}
+static WINAPI __attribute__((noinline, cold)) void fast_rwlock_wrlock_slow(tt::FastRwLock *l, bool ns)
+{
+    int saved_errno = errno;
+    int spin = fast_rwlock_spin_limit();
+    for (int i = 0; i < spin; i++) {
+        uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+        if (__builtin_expect((v & FRW_WWAIT_MASK) != 0, 0)) break;
+        if ((v & (FRW_EXCL | FRW_RD_MASK | FRW_RTURN)) == 0) {
+            if (__atomic_compare_exchange_n(&l->state, &v, v | FRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                errno = saved_errno;
+                return;
+            }
+            continue;
+        }
+        __builtin_ia32_pause();
+    }
+    if (ns) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    bool registered = false;
+    for (;;) {
+        uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+        if ((v & (FRW_EXCL | FRW_RD_MASK | FRW_RTURN)) == 0) {
+            uint32_t nv = (registered ? (v - FRW_WWAIT_ONE) : v) | FRW_EXCL;
+            if (__atomic_compare_exchange_n(&l->state, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+            continue;
+        }
+        if (!registered) {
+            if ((v & FRW_WWAIT_MASK) == FRW_WWAIT_MASK) { __builtin_ia32_pause(); continue; }
+            uint32_t nv = v + FRW_WWAIT_ONE;
+            if (!__atomic_compare_exchange_n(&l->state, &v, nv, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                continue;
+            registered = true;
+            v = nv;
+        }
+        if ((v & (FRW_EXCL | FRW_RD_MASK | FRW_RTURN)) == FRW_RTURN) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 2000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            if (tt_wait_syscall(SYS_futex, &l->state, FUTEX_WAIT_BITSET_PRIVATE, v, &ts, NULL, FRW_BIT_EXCL) < 0 && errno == ETIMEDOUT)
+                __atomic_compare_exchange_n(&l->state, &v, v & ~FRW_RTURN, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            continue;
+        }
+        tt_wait_syscall(SYS_futex, &l->state, FUTEX_WAIT_BITSET_PRIVATE, v, NULL, NULL, FRW_BIT_EXCL);
+    }
+    if (ns) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+    errno = saved_errno;
+}
+static WINAPI __attribute__((noinline, cold)) void fast_rwlock_rdunlock_slow(tt::FastRwLock *l)
+{
+    int saved_errno = errno;
+    uint32_t v = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+    while ((v & FRW_RTURN) && !(v & (FRW_EXCL | FRW_RD_MASK))) {
+        if (__atomic_compare_exchange_n(&l->state, &v, v & ~FRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            v &= ~FRW_RTURN;
+            break;
+        }
+    }
+    if ((v & FRW_WWAIT_MASK) && !(v & (FRW_EXCL | FRW_RD_MASK)))
+        tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, FRW_BIT_EXCL);
+    errno = saved_errno;
+}
+static WINAPI __attribute__((noinline, cold)) void fast_rwlock_wrunlock_slow(tt::FastRwLock *l)
+{
+    int saved_errno = errno;
+    uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+    for (;;) {
+        if ((v & FRW_WWAIT_MASK) && (v & FRW_RWAIT)) {
+            if (__atomic_compare_exchange_n(&l->state, &v, (v & ~(FRW_EXCL | FRW_RWAIT)) | FRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, FRW_BIT_READ) <= 0) {
+                    v = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+                    while ((v & FRW_RTURN) && !(v & (FRW_EXCL | FRW_RD_MASK))) {
+                        if (__atomic_compare_exchange_n(&l->state, &v, v & ~FRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                            v &= ~FRW_RTURN;
+                            break;
+                        }
+                    }
+                    if ((v & FRW_WWAIT_MASK) && !(v & (FRW_EXCL | FRW_RD_MASK)))
+                        tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, FRW_BIT_EXCL);
+                }
+                break;
+            }
+        } else if (v & FRW_WWAIT_MASK) {
+            if (__atomic_compare_exchange_n(&l->state, &v, v & ~FRW_EXCL, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, FRW_BIT_EXCL);
+                break;
+            }
+        } else {
+            if (__atomic_compare_exchange_n(&l->state, &v, v & ~(FRW_EXCL | FRW_RWAIT), true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (v & FRW_RWAIT)
+                    tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, FRW_BIT_READ);
+                break;
+            }
+        }
+    }
+    errno = saved_errno;
+}
+WINAPI TT_NOSP void tt_fast_rwlock_rdlock_ns(tt::FastRwLock *l)
+{
+    tt_nosuspend_enter();
+    uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+    while (__builtin_expect(!(v & (FRW_EXCL | FRW_WWAIT_MASK)) && (v & FRW_RD_MASK) != FRW_RD_MASK, 1)) {
+        if (__builtin_expect(__atomic_compare_exchange_n(&l->state, &v, v + FRW_RD_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+            return;
+    }
+    fast_rwlock_rdlock_slow(l);
+}
+WINAPI TT_NOSP void tt_fast_rwlock_wrlock_ns(tt::FastRwLock *l)
+{
+    tt_nosuspend_enter();
+    uint32_t z = 0;
+    if (__builtin_expect(__atomic_load_n(&l->state, __ATOMIC_RELAXED) == 0 &&
+                         __atomic_compare_exchange_n(&l->state, &z, FRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+        return;
+    fast_rwlock_wrlock_slow(l, true);
+}
+WINAPI TT_NOSP void tt_fast_rwlock_rdunlock_ns(tt::FastRwLock *l)
+{
+    uint32_t v = __atomic_sub_fetch(&l->state, FRW_RD_ONE, __ATOMIC_RELEASE);
+    if (__builtin_expect((v & FRW_RD_MASK) == 0 && (v & (FRW_RTURN | FRW_WWAIT_MASK)) != 0, 0))
+        fast_rwlock_rdunlock_slow(l);
+    fast_rwlock_ns_leave();
+}
+WINAPI TT_NOSP void tt_fast_rwlock_wrunlock_ns(tt::FastRwLock *l)
+{
+    uint32_t exp = FRW_EXCL;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&l->state, &exp, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0))
+        fast_rwlock_wrunlock_slow(l);
+    fast_rwlock_ns_leave();
+}
+WINAPI TT_NOSP void tt_fast_rwlock_unlock_ns(tt::FastRwLock *l)
+{
+    if (__atomic_load_n(&l->state, __ATOMIC_RELAXED) & FRW_EXCL) {
+        uint32_t exp = FRW_EXCL;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&l->state, &exp, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0))
+            fast_rwlock_wrunlock_slow(l);
+    } else {
+        uint32_t v = __atomic_sub_fetch(&l->state, FRW_RD_ONE, __ATOMIC_RELEASE);
+        if (__builtin_expect((v & FRW_RD_MASK) == 0 && (v & (FRW_RTURN | FRW_WWAIT_MASK)) != 0, 0))
+            fast_rwlock_rdunlock_slow(l);
+    }
+    fast_rwlock_ns_leave();
+}
+WINAPI TT_NOSP void tt_fast_rwlock_wrlock_plain(tt::FastRwLock *l)
+{
+    uint32_t z = 0;
+    if (__builtin_expect(__atomic_load_n(&l->state, __ATOMIC_RELAXED) == 0 &&
+                         __atomic_compare_exchange_n(&l->state, &z, FRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+        return;
+    fast_rwlock_wrlock_slow(l, false);
+}
+WINAPI TT_NOSP void tt_fast_rwlock_unlock_plain(tt::FastRwLock *l)
+{
+    if (__atomic_load_n(&l->state, __ATOMIC_RELAXED) & FRW_EXCL) {
+        uint32_t exp = FRW_EXCL;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&l->state, &exp, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0))
+            fast_rwlock_wrunlock_slow(l);
+    } else {
+        uint32_t v = __atomic_sub_fetch(&l->state, FRW_RD_ONE, __ATOMIC_RELEASE);
+        if (__builtin_expect((v & FRW_RD_MASK) == 0 && (v & (FRW_RTURN | FRW_WWAIT_MASK)) != 0, 0))
+            fast_rwlock_rdunlock_slow(l);
+    }
+}
+
 /* lock all objects of a wait-all in address order, then the pages of those that are shared by now (SHE-4) in inode order */
 struct all_locks { tt_object *sorted[64]; tt_object *pages[64]; int n, npages; };
 static WINAPI __attribute__((noinline)) void all_lock(all_locks *l)

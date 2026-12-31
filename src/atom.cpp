@@ -152,11 +152,10 @@ struct local_table {
     uint32_t signature = TABLE_SIGNATURE;
     uint32_t refs = 1;
     uint64_t gen = 0;
-    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    tt::FastRwLock lock;
     std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
     std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
     std::vector<uint16_t> free_slots;                    /* O(1) free-slot stack; capacity >= slots.size() */
-    ~local_table() { pthread_rwlock_destroy(&lock); }
 };
 struct table_ref {
     local_table *t = nullptr;
@@ -175,7 +174,7 @@ struct table_ref {
     local_table *operator->() const { return t; }
     local_table *get() const { return t; }
 };
-pthread_rwlock_t g_atom_tables_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock g_atom_tables_lock;
 std::unordered_set<local_table *> g_atom_tables;
 uint64_t g_atom_tables_gen = 0;
 bool try_u16_copy(std::u16string &dst, const char16_t *s, size_t n) noexcept
@@ -194,7 +193,7 @@ bool try_upper_u16(std::u16string &dst, const char16_t *s, size_t n) noexcept
 table_ref acquire_table(local_table *t)
 {
     if (!t) return {};
-    tt::ScopedRdLock l(g_atom_tables_lock);
+    tt::ScopedFastRdLock l(g_atom_tables_lock);
     if (!g_atom_tables.count(t) || t->signature != TABLE_SIGNATURE) return {};
     __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED);
     return table_ref(t);
@@ -217,7 +216,7 @@ static WINAPI NTST local_add_ref(local_table *t, const WCHAR *name, size_t len, 
         return ST_NO_MEMORY;
     ATOM_ out = 0;
     {
-        tt::ScopedWrLock l(t->lock);
+        tt::ScopedFastWrLock l(t->lock);
         auto it = t->by_name.find(k);
         if (it != t->by_name.end()) {
             local_entry &e = t->slots[it->second - MAXINTATOM_];
@@ -264,7 +263,7 @@ static WINAPI NTST local_find_ref(local_table *t, const WCHAR *name, size_t len,
     if (!try_upper_u16(k, (const char16_t *)name, len)) return ST_NO_MEMORY;
     ATOM_ out = 0;
     {
-        tt::ScopedRdLock l(t->lock);
+        tt::ScopedFastRdLock l(t->lock);
         auto it = t->by_name.find(k);
         if (it == t->by_name.end()) return ST_OBJECT_NAME_NOT_FOUND;
         out = it->second;
@@ -287,7 +286,7 @@ static WINAPI NTST local_delete(local_table *t, ATOM_ a)
     if (!ref) return ST_INVALID_PARAMETER;
     if (!a) return ST_INVALID_HANDLE;
     if (a < MAXINTATOM_) return ST_SUCCESS;
-    tt::ScopedWrLock l(ref->lock);
+    tt::ScopedFastWrLock l(ref->lock);
     local_entry *e = local_slot(ref.get(), a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
@@ -314,7 +313,7 @@ static WINAPI NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, 
     if (a < MAXINTATOM_) {
         name_chars = int_name(a, snap_name, 16);
     } else {
-        tt::ScopedRdLock l(tref->lock);
+        tt::ScopedFastRdLock l(tref->lock);
         local_entry *e = local_slot(tref.get(), a);
         if (!e) return ST_INVALID_HANDLE;
         out_ref = e->refs;
@@ -359,7 +358,7 @@ static WINAPI __attribute__((noinline, cold)) local_table *get_local_table_slow(
 {
     local_table *n = new (std::nothrow) local_table;
     if (!n) return nullptr;
-    tt::ScopedWrLock l(g_atom_tables_lock);
+    tt::ScopedFastWrLock l(g_atom_tables_lock);
     local_table *t = __atomic_load_n(&local_atoms, __ATOMIC_RELAXED);
     if (t) { delete n; return t; }
     if (!tt::try_hash_insert_probe(g_atom_tables)) { delete n; return nullptr; }
@@ -966,7 +965,7 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
     if (!t) return ST_NO_MEMORY;
     uint64_t my_gen = 0;
     {
-        tt::ScopedWrLock l(g_atom_tables_lock);
+        tt::ScopedFastWrLock l(g_atom_tables_lock);
         if (!tt::try_hash_insert_probe(g_atom_tables)) { delete t; return ST_NO_MEMORY; }
         my_gen = ++g_atom_tables_gen;
         t->gen = my_gen;
@@ -975,7 +974,7 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
     if (!tt_poke(ret, t)) {
         bool owned = false;
         {
-            tt::ScopedWrLock l(g_atom_tables_lock);
+            tt::ScopedFastWrLock l(g_atom_tables_lock);
             auto it = g_atom_tables.find(t);
             if (it != g_atom_tables.end() && (*it)->gen == my_gen) {
                 g_atom_tables.erase(it);
@@ -994,7 +993,7 @@ static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)
 {
     table_ref ref = acquire_table(t);
     if (!ref) return ST_INVALID_PARAMETER;
-    tt::ScopedWrLock l(ref->lock);
+    tt::ScopedFastWrLock l(ref->lock);
     if (pinned_too) {
         ref->by_name.clear();
         ref->slots.clear();
@@ -1015,7 +1014,7 @@ static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
 {
     if (!t || t == __atomic_load_n(&local_atoms, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;   /* kernel32's own table stays */
     {
-        tt::ScopedWrLock l(g_atom_tables_lock);
+        tt::ScopedFastWrLock l(g_atom_tables_lock);
         if (!g_atom_tables.erase(t)) return ST_INVALID_PARAMETER;
     }
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -1070,7 +1069,7 @@ static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
     /* like delete (Win11 26100): atom 0 and unknown string atoms are invalid handles, integer atoms succeed */
     if (!a) return ST_INVALID_HANDLE;
     if (a < MAXINTATOM_) return ST_SUCCESS;
-    tt::ScopedWrLock l(ref->lock);
+    tt::ScopedFastWrLock l(ref->lock);
     local_entry *e = local_slot(ref.get(), a);
     if (!e) return ST_INVALID_HANDLE;
     e->pinned = true;

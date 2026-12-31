@@ -132,7 +132,7 @@ alignas(64) pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr size_t SEC_RELOC_SLOTS = 64;
 alignas(64) uint32_t sec_reloc_base_count;
 alignas(64) uint32_t sec_reloc_slots[SEC_RELOC_SLOTS];
-alignas(64) pthread_rwlock_t sec_reloc_lock = PTHREAD_RWLOCK_INITIALIZER;
+alignas(64) tt::FastRwLock sec_reloc_lock;
 std::unordered_map<tt_object *, uint64_t> sec_reloc_base;
 inline size_t sec_reloc_slot(const tt_object *o)
 {
@@ -246,7 +246,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     bool have_sec_base = false;
     if (dyn_reloc && sec_obj && __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&sec_reloc_slots[sec_reloc_slot(sec_obj)], __ATOMIC_ACQUIRE)) {
-        tt::ScopedRdLock lk(sec_reloc_lock);
+        tt::ScopedFastRdLock lk(sec_reloc_lock);
         auto it = sec_reloc_base.find(sec_obj);
         if (it != sec_reloc_base.end()) { pref_base = it->second; have_sec_base = true; }
     }
@@ -314,7 +314,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     if (dyn_reloc && !already_loaded && !want && !off && !have_sec_base &&
         (l.pe64 || base_u64 <= 0xFFFFFFFFull)) {
         if (sec_obj) {
-            tt::ScopedWrLock lk(sec_reloc_lock);
+            tt::ScopedFastWrLock lk(sec_reloc_lock);
             auto [it, ins] = sec_reloc_base.try_emplace(sec_obj, base_u64);
             if (ins) {
                 __atomic_add_fetch(&sec_reloc_slots[sec_reloc_slot(sec_obj)], 1u, __ATOMIC_RELEASE);
@@ -328,7 +328,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     }
     auto rollback_sec_base = [&]() {
         if (!inserted_sec_base) return;
-        tt::ScopedWrLock lk(sec_reloc_lock);
+        tt::ScopedFastWrLock lk(sec_reloc_lock);
         auto it = sec_reloc_base.find(sec_obj);
         if (it != sec_reloc_base.end() && it->second == base_u64) {
             sec_reloc_base.erase(it);
@@ -537,7 +537,7 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
 }
 /* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
  * CreateFileMapping handle stays open (even after the original file handle is closed). */
-alignas(64) static pthread_rwlock_t file_map_lock = PTHREAD_RWLOCK_INITIALIZER;
+alignas(64) static tt::FastRwLock file_map_lock;
 struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; };
 struct fm_dev_ino {
     dev_t dev; ino_t ino;
@@ -571,7 +571,7 @@ static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *
     const bool img = (prot & 0x1000000u /* SEC_IMAGE */) != 0;
     tt_map_hold dmark(!data_file(prot) ? nullptr : early ? std::exchange(*early, nullptr) : tt_share_map(st.st_dev, st.st_ino));
     tt_img_hold imark(img ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr);
-    tt::ScopedWrLock l(file_map_lock);
+    tt::ScopedFastWrLock l(file_map_lock);
     if (file_map_by_obj.count(o)) return;
     uint64_t gen = __atomic_add_fetch(&file_map_add_gen, 1u, __ATOMIC_ACQ_REL);
     file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
@@ -586,7 +586,7 @@ void tt_file_map_untrack(tt_object *o)
     if ((o->u.mapping.prot & 0x1000000u /* SEC_IMAGE */) &&
         __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&sec_reloc_slots[sec_reloc_slot(o)], __ATOMIC_ACQUIRE)) {
-        tt::ScopedWrLock rl(sec_reloc_lock);
+        tt::ScopedFastWrLock rl(sec_reloc_lock);
         if (sec_reloc_base.erase(o)) {
             __atomic_sub_fetch(&sec_reloc_slots[sec_reloc_slot(o)], 1u, __ATOMIC_RELEASE);
             __atomic_sub_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
@@ -597,7 +597,7 @@ void tt_file_map_untrack(tt_object *o)
         !__atomic_load_n(&file_map_slots[file_map_slot(o)], __ATOMIC_ACQUIRE)) return;
     tt_map_hold dmark;
     tt_img_hold imark;
-    tt::ScopedWrLock l(file_map_lock);
+    tt::ScopedFastWrLock l(file_map_lock);
     auto oit = file_map_by_obj.find(o);
     if (oit == file_map_by_obj.end()) return;
     if (oit->second.is_image) imark.s = oit->second.mark;
@@ -623,7 +623,7 @@ static tt_share *view_mark(tt_object *o, int fd)
         !__atomic_load_n(&file_map_slots[file_map_slot(o)], __ATOMIC_ACQUIRE)) return nullptr;
     tt_share *s = nullptr;   /* (stays while the caller has the section) */
     {
-        tt::ScopedRdLock l(file_map_lock);
+        tt::ScopedFastRdLock l(file_map_lock);
         if (auto it = file_map_by_obj.find(o); it != file_map_by_obj.end()) s = it->second.mark;
     }
     return s ? tt_share_map(s) : nullptr;
@@ -632,7 +632,7 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 {
     (void)disp;
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return 0;
-    tt::ScopedRdLock l(file_map_lock);
+    tt::ScopedFastRdLock l(file_map_lock);
     auto it = file_map_by_ino.find({ dev, ino });
     if (it == file_map_by_ino.end()) return 0;
     for (const auto &m : it->second) {
@@ -653,7 +653,7 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 bool tt_file_map_has_section(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedRdLock l(file_map_lock);
+    tt::ScopedFastRdLock l(file_map_lock);
     auto it = file_map_by_ino.find({ dev, ino });
     if (it == file_map_by_ino.end()) return false;
     for (const auto &m : it->second) {
@@ -664,7 +664,7 @@ bool tt_file_map_has_section(dev_t dev, ino_t ino)
 bool tt_file_map_has_image_section(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedRdLock l(file_map_lock);
+    tt::ScopedFastRdLock l(file_map_lock);
     auto it = file_map_by_ino.find({ dev, ino });
     if (it == file_map_by_ino.end()) return false;
     for (const auto &m : it->second) {
@@ -857,7 +857,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (S_ISREG(st.st_mode)) {
             bool need_restat = true;
             if (__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) {
-                tt::ScopedRdLock l(file_map_lock);
+                tt::ScopedFastRdLock l(file_map_lock);
                 auto it = file_map_by_ino.find({ st.st_dev, st.st_ino });
                 if (it != file_map_by_ino.end()) {
                     for (const auto &m : it->second) {

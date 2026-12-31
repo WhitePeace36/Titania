@@ -780,7 +780,7 @@ struct DCompLiveEntry {
     DCompKind kind;
 };
 struct DCompLiveMap {
-    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    tt::FastRwLock lock;
     std::unordered_map<const void *, DCompLiveEntry> map;
 };
 static DCompLiveMap *s_dcomp_live = nullptr;
@@ -800,7 +800,7 @@ void dcomp_live_reg(const void *iface, void *obj, LONG *refs, DCompKind kind)
     DCompLiveMap *live = __atomic_load_n(&s_dcomp_live, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!live, 0)) live = dcomp_live_init();
     if (!live) return;
-    tt::ScopedWrLock l(live->lock);
+    tt::ScopedFastWrLock l(live->lock);
     auto &m = live->map;
     auto it = m.find(iface);
     if (it != m.end()) { it->second = { obj, refs, kind }; return; }
@@ -811,7 +811,7 @@ void dcomp_live_unreg(const void *iface, const LONG *refs)
 {
     DCompLiveMap *live = __atomic_load_n(&s_dcomp_live, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!live, 0)) return;
-    tt::ScopedWrLock l(live->lock);
+    tt::ScopedFastWrLock l(live->lock);
     auto &m = live->map;
     auto it = m.find(iface);
     if (it != m.end() && it->second.refs == refs) m.erase(it);
@@ -821,7 +821,7 @@ template <class T> WINAPI TT_NOSP T *dcomp_live_ref(const void *iface, DCompKind
     if (!iface) return NULL;
     DCompLiveMap *live = __atomic_load_n(&s_dcomp_live, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!live, 0)) return NULL;
-    tt::ScopedRdLock l(live->lock);
+    tt::ScopedFastRdLock l(live->lock);
     auto &m = live->map;
     auto it = m.find(iface);
     if (it == m.end() || it->second.kind != kind) return NULL;

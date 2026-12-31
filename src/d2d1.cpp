@@ -39,7 +39,7 @@
 namespace d2d {
 
 struct alignas(64) LiveShard {
-    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    tt::FastRwLock lock;
     std::unordered_map<const void *, LiveEntry> map;
 };
 static LiveShard *s_live_shards = nullptr;
@@ -70,7 +70,7 @@ void WINAPI live_reg(const void *iface, LiveEntry e)
 {
     LiveShard *s = live_shard(iface, true);
     if (!s) return;
-    tt::ScopedWrLock l(s->lock);
+    tt::ScopedFastWrLock l(s->lock);
     auto it = s->map.find(iface);
     if (it != s->map.end()) { it->second = e; return; }
     if (!tt::try_hash_insert_probe(s->map)) return;
@@ -80,7 +80,7 @@ void WINAPI live_unreg(const void *iface)
 {
     LiveShard *s = live_shard(iface, false);
     if (!s) return;
-    tt::ScopedWrLock l(s->lock);
+    tt::ScopedFastWrLock l(s->lock);
     s->map.erase(iface);
 }
 tt::FiberVal<Factory *> t_flock_factory;
@@ -168,7 +168,7 @@ bool WINAPI TT_NOSP live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out
     if (!iface) return false;
     LiveShard *s = live_shard(iface, false);
     if (__builtin_expect(!s, 0)) return false;
-    tt::ScopedRdLock l(s->lock);
+    tt::ScopedFastRdLock l(s->lock);
     auto it = s->map.find(iface);
     if (it == s->map.end() || it->second.kind != kind) return false;
     if (!it->second.try_ref(it->second.ref_obj)) return false;
@@ -181,7 +181,7 @@ bool WINAPI TT_NOSP live_contains(const void *iface)
     if (!iface) return false;
     LiveShard *s = live_shard(iface, false);
     if (__builtin_expect(!s, 0)) return false;
-    tt::ScopedRdLock l(s->lock);
+    tt::ScopedFastRdLock l(s->lock);
     return s->map.count(iface) != 0;
 }
 

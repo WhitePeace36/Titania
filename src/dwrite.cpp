@@ -145,7 +145,7 @@ static WINAPI __attribute__((noinline)) void dwrite_guest_write(void *dst, const
     while (__builtin_expect(!tt_poke_copy(dst, src, n), 0)) TT_COLD_CALL(dwrite_raise_fault_cold, 1, 0);
 }
 struct FaceReadCache {
-    pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+    tt::FastRwLock rw;
     std::unordered_map<UINT32, std::pair<const void *, UINT32>> tables;
     std::unordered_map<UINT32, UINT16> cmap;
     std::unordered_map<UINT16, DWRITE_GLYPH_METRICS_> dmetrics;
@@ -169,9 +169,8 @@ struct FaceReadCache {
     {
         for (auto &e : ascii_cmap) e.store(-1, std::memory_order_relaxed);
     }
-    ~FaceReadCache() { pthread_rwlock_destroy(&rw); }
 };
-pthread_rwlock_t face_rcache_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock face_rcache_lock;
 std::unordered_map<const FaceData *, std::shared_ptr<FaceReadCache>> &face_rcache_map()
 {
     static auto *m = new std::unordered_map<const FaceData *, std::shared_ptr<FaceReadCache>>();
@@ -181,14 +180,14 @@ std::shared_ptr<FaceReadCache> face_read_cache_get(const FaceData *d)
 {
     if (!d) return nullptr;
     {
-        tt::ScopedRdLock l(face_rcache_lock);
+        tt::ScopedFastRdLock l(face_rcache_lock);
         auto &m = face_rcache_map();
         auto it = m.find(d);
         if (it != m.end()) return it->second;
     }
     auto created = tt::try_make_shared<FaceReadCache>();
     if (!created) return nullptr;
-    tt::ScopedWrLock l(face_rcache_lock);
+    tt::ScopedFastWrLock l(face_rcache_lock);
     auto &m = face_rcache_map();
     auto it = m.find(d);
     if (it != m.end()) return it->second;
@@ -200,7 +199,7 @@ void face_read_cache_drop(const FaceData *d)
 {
     std::shared_ptr<FaceReadCache> old;
     {
-        tt::ScopedWrLock l(face_rcache_lock);
+        tt::ScopedFastWrLock l(face_rcache_lock);
         auto &m = face_rcache_map();
         auto it = m.find(d);
         if (it != m.end()) { old = std::move(it->second); m.erase(it); }
@@ -260,7 +259,7 @@ struct FaceLiveEntry {
     bool in_lru = false;
     FaceLruList::iterator lru_it;
 };
-pthread_rwlock_t face_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock face_cache_lock;
 std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash> *face_live;
 size_t face_live_next_prune = 256;
 FaceLruList *face_lru;
@@ -295,7 +294,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
     std::shared_ptr<FaceData> hit;
     bool need_lru_promote = false;
     {
-        tt::ScopedRdLock cl(face_cache_lock);
+        tt::ScopedFastRdLock cl(face_cache_lock);
         if (face_live) {
             auto it = face_live->find(k);
             if (it != face_live->end()) {
@@ -308,7 +307,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         }
     }
     if (need_lru_promote) {
-        tt::ScopedWrLock cl(face_cache_lock);
+        tt::ScopedFastWrLock cl(face_cache_lock);
         if (face_live) {
             auto it = face_live->find(k);
             if (it != face_live->end()) face_lru_touch_locked(it, hit, evicted);
@@ -324,7 +323,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
     }
     FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_LIGHT);
     {
-        tt::ScopedWrLock cl(face_cache_lock);
+        tt::ScopedFastWrLock cl(face_cache_lock);
         if (!face_live) face_live = new (std::nothrow) std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>();
         if (!face_live) return d;
         auto it = face_live->find(k);
@@ -454,7 +453,7 @@ UINT16 face_glyph_index(FaceData *d, UINT32 cp, FaceReadCache *rc = nullptr)
             int32_t g = rc->ascii_cmap[cp].load(std::memory_order_acquire);
             if (g >= 0) return (UINT16)g;
         }
-        tt::ScopedRdLock rl(rc->rw);
+        tt::ScopedFastRdLock rl(rc->rw);
         auto it = rc->cmap.find(cp);
         if (it != rc->cmap.end()) {
             if (cp < 128u) rc->ascii_cmap[cp].store((int32_t)it->second, std::memory_order_release);
@@ -472,7 +471,7 @@ UINT16 face_glyph_index(FaceData *d, UINT32 cp, FaceReadCache *rc = nullptr)
     }
     if (rc) {
         if (cp < 128u) rc->ascii_cmap[cp].store((int32_t)out, std::memory_order_release);
-        tt::ScopedWrLock wl(rc->rw);
+        tt::ScopedFastWrLock wl(rc->rw);
         if (rc->cmap.find(cp) == rc->cmap.end() && tt::try_hash_insert_probe(rc->cmap))
             rc->cmap.emplace(cp, out);
     }
@@ -539,7 +538,7 @@ void face_metrics_compute(FaceData *d, DWRITE_FONT_METRICS_ *out, FaceReadCache 
         if (!tmp.strikethroughThickness) tmp.strikethroughThickness = tmp.underlineThickness;
     }
     if (rc) {
-        tt::ScopedWrLock wl(rc->rw);
+        tt::ScopedFastWrLock wl(rc->rw);
         if (!rc->have_metrics.load(std::memory_order_relaxed)) {
             rc->metrics = tmp;
             rc->have_metrics.store(true, std::memory_order_release);
@@ -659,7 +658,7 @@ static TT_COLD_FN uintptr_t face_palette_size_cold(uintptr_t d_ptr, uintptr_t rc
     UINT32 p = 0, e = 0;
     dwrite_palette_size(d, &p, &e);
     if (rc) {
-        tt::ScopedWrLock wl(rc->rw);
+        tt::ScopedFastWrLock wl(rc->rw);
         if (!rc->have_palette_size.load(std::memory_order_relaxed)) {
             rc->palette_count = p;
             rc->palette_entry_count = e;
@@ -684,7 +683,7 @@ struct FontEntry {
     mutable int8_t cached_color = -1;
     mutable std::weak_ptr<FaceData> live;   /* custom-loaded files: the opened face while a font or face uses it (custom_face_lock) */
 };
-pthread_rwlock_t custom_face_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock custom_face_lock;
 struct FamilyEntry { ws name; std::vector<int> fonts; };
 struct CollectionData {
     std::vector<FontEntry> fonts;
@@ -976,7 +975,7 @@ IDWriteLocalizedStrings *strings_of(const ws &s)
 }
 
 struct MappedStream;
-pthread_rwlock_t local_stream_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock local_stream_cache_lock;
 std::unordered_map<std::string, MappedStream *> &local_stream_cache()
 {
     static auto *m = new std::unordered_map<std::string, MappedStream *>();
@@ -1001,7 +1000,7 @@ struct MappedStream final : tt::Com<MappedStream, IDWriteFontFileStream> {
     {
         auto *self = (MappedStream *)self_ptr;
         if (!self->cache_key.empty()) {
-            tt::ScopedWrLock l(local_stream_cache_lock);
+            tt::ScopedFastWrLock l(local_stream_cache_lock);
             auto &m = local_stream_cache();
             auto it = m.find(self->cache_key);
             if (it != m.end() && it->second == self) m.erase(it);
@@ -1046,7 +1045,7 @@ std::string key_to_unix(const void *key, UINT32 size)
             return std::string();
         ws w(wlen, 0);
         if (wlen) memcpy(w.data(), p, wlen * sizeof(char16_t));
-        tt::ScopedRdLock l(local_stream_cache_lock);
+        tt::ScopedFastRdLock l(local_stream_cache_lock);
         auto it = local_paths().find(w);
         if (it != local_paths().end() && !access(it->second.c_str(), F_OK)) return it->second;
     }
@@ -1081,7 +1080,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         if (!ckey.empty()) {
             MappedStream *cached = nullptr;
             {
-                tt::ScopedRdLock l(local_stream_cache_lock);
+                tt::ScopedFastRdLock l(local_stream_cache_lock);
                 auto &m = local_stream_cache();
                 auto it = m.find(ckey);
                 if (it != m.end() && it->second->try_addref()) cached = it->second;
@@ -1109,7 +1108,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
             MappedStream *existing = nullptr;
             bool cache_oom = false;
             {
-                tt::ScopedWrLock l(local_stream_cache_lock);
+                tt::ScopedFastWrLock l(local_stream_cache_lock);
                 auto &m = local_stream_cache();
                 auto it = m.find(ckey);
                 if (it != m.end() && it->second->try_addref()) {
@@ -1239,7 +1238,7 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
 };
 GdiMemLoader gdi_mem_loader;
 
-pthread_rwlock_t custom_stream_face_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock custom_stream_face_lock;
 size_t custom_stream_faces_next_prune = 128;
 struct CustomFaceKey {
     IDWriteFontFileLoader *loader;
@@ -1284,7 +1283,7 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     std::unique_ptr<StreamFaceHold> hold_own(hold);
     tt::UnwindUndo hold_undo(hold, [](void *hp) { delete static_cast<StreamFaceHold *>(hp); });
     {
-        tt::ScopedRdLock l(custom_stream_face_lock);
+        tt::ScopedFastRdLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();
         auto it = m.find(hold->ck);
         if (it != m.end()) {
@@ -1329,7 +1328,7 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     }
     dwrite_release_safe(s);
     if (hold->d) {
-        tt::ScopedWrLock l(custom_stream_face_lock);
+        tt::ScopedFastWrLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();
         if (m.size() >= custom_stream_faces_next_prune) {
             for (auto it = m.begin(); it != m.end(); )
@@ -1482,7 +1481,7 @@ IDWriteFontFile *local_file(const std::string &unix_path)
     int64_t t = file_time(st);
     memcpy(f->key.mut_data(), &t, 8);
     memcpy(f->key.mut_data() + 8, wp.c_str(), (wp.size() + 1) * 2);
-    { tt::ScopedWrLock l(local_stream_cache_lock); local_paths()[wp] = unix_path; }
+    { tt::ScopedFastWrLock l(local_stream_cache_lock); local_paths()[wp] = unix_path; }
     f->publish();
     return f;
 }
@@ -1530,7 +1529,7 @@ void face_metrics(FaceData *d, DWRITE_FONT_METRICS1_ *m, FaceReadCache *rc = nul
     face_metrics_compute(d, &out.base, rc);
     dwrite_metrics1(d, &out);
     if (rc) {
-        tt::ScopedWrLock wl(rc->rw);
+        tt::ScopedFastWrLock wl(rc->rw);
         if (!rc->have_metrics1.load(std::memory_order_relaxed)) {
             rc->metrics1 = out;
             rc->have_metrics1.store(true, std::memory_order_release);
@@ -1575,7 +1574,7 @@ tt::LiveSet<FontFace, IDWriteFontFace> &font_face_live()
     static auto *s = new tt::LiveSet<FontFace, IDWriteFontFace>();
     return *s;
 }
-pthread_rwlock_t font_face_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock font_face_cache_lock;
 struct FaceCacheKey {
     FaceData *data;
     int sims;
@@ -1636,7 +1635,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         font_face_live().remove(this);
         if (cached && data) {
-            tt::ScopedWrLock l(font_face_cache_lock);
+            tt::ScopedFastWrLock l(font_face_cache_lock);
             auto &m = font_face_cache();
             auto it = m.find({ data.get(), sims, win32_family });
             if (it != m.end() && it->second == this) m.erase(it);
@@ -1869,7 +1868,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             dwrite_guest_read(gin, glyphs + off, (size_t)k * sizeof(UINT16));
             bool any_miss = false;
             if (rcache) {
-                tt::ScopedRdLock rl(rcache->rw);
+                tt::ScopedFastRdLock rl(rcache->rw);
                 for (UINT32 i = 0; i < k; i++) {
                     auto it = rcache->dmetrics.find(gin[i]);
                     if (it != rcache->dmetrics.end()) {
@@ -1905,7 +1904,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     }
                 }
                 if (rcache) {
-                    tt::ScopedWrLock wl(rcache->rw);
+                    tt::ScopedFastWrLock wl(rcache->rw);
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i]) continue;
                         if (rcache->dmetrics.find(gin[i]) == rcache->dmetrics.end()) {
@@ -1945,7 +1944,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             dwrite_guest_read(cpin, cps + off, (size_t)k * sizeof(UINT32));
             bool any_miss = false;
             if (rcache) {
-                tt::ScopedRdLock rl(rcache->rw);
+                tt::ScopedFastRdLock rl(rcache->rw);
                 for (UINT32 i = 0; i < k; i++) {
                     auto it = rcache->cmap.find(cpin[i]);
                     if (it != rcache->cmap.end()) {
@@ -1978,7 +1977,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                         if (!hit[i] && cpin[i] < 128u)
                             rcache->ascii_cmap[cpin[i]].store((int32_t)gout[i], std::memory_order_release);
                     }
-                    tt::ScopedWrLock wl(rcache->rw);
+                    tt::ScopedFastWrLock wl(rcache->rw);
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i]) continue;
                         if (rcache->cmap.find(cpin[i]) == rcache->cmap.end()) {
@@ -2035,7 +2034,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         bool found = false;
         bool cached_hit = false;
         if (rcache) {
-            tt::ScopedRdLock rl(rcache->rw);
+            tt::ScopedFastRdLock rl(rcache->rw);
             auto it = rcache->tables.find(tag);
             if (it != rcache->tables.end()) {
                 tbl_data = it->second.first;
@@ -2070,7 +2069,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             }
             if (oom) return E_OUTOFMEMORY;
             if (rcache) {
-                tt::ScopedWrLock wl(rcache->rw);
+                tt::ScopedFastWrLock wl(rcache->rw);
                 if (rcache->tables.find(tag) == rcache->tables.end() && tt::try_hash_insert_probe(rcache->tables))
                     rcache->tables.emplace(tag, std::make_pair(found ? tbl_data : (const void *)NULL, found ? tbl_size : 0u));
             }
@@ -3022,7 +3021,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
     if (use_cache) {
         FontFace *cached = nullptr;
         {
-            tt::ScopedRdLock l(font_face_cache_lock);
+            tt::ScopedFastRdLock l(font_face_cache_lock);
             auto &m = font_face_cache();
             auto it = m.find({ d.get(), sims, win32_family });
             if (it != m.end() && it->second->try_addref()) cached = it->second;
@@ -3061,7 +3060,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
     if (use_cache) {
         FontFace *existing = nullptr;
         {
-            tt::ScopedWrLock l(font_face_cache_lock);
+            tt::ScopedFastWrLock l(font_face_cache_lock);
             auto &m = font_face_cache();
             FaceCacheKey fkey{ d.get(), sims, win32_family };
             auto it = m.find(fkey);
@@ -3230,7 +3229,7 @@ struct Font final : tt::LiveCom<Font, IDWriteFont3> {
         if (!e().path.empty()) return open_face_file(e().path, e().index);
         std::shared_ptr<FaceData> res;
         {
-            tt::ScopedRdLock l(custom_face_lock);
+            tt::ScopedFastRdLock l(custom_face_lock);
             if (held) return held;
             res = e().live.lock();
         }
@@ -3240,7 +3239,7 @@ struct Font final : tt::LiveCom<Font, IDWriteFont3> {
         }
         std::shared_ptr<FaceData> ret;
         {
-            tt::ScopedWrLock l(custom_face_lock);
+            tt::ScopedFastWrLock l(custom_face_lock);
             if (!held) {
                 held = e().live.lock();   /* another thread may have been faster */
                 if (!held) e().live = held = res;
@@ -6149,7 +6148,7 @@ struct FallbackList {
 struct FallbackCache {
     std::unordered_map<std::string, std::shared_ptr<FallbackList>> map;
 };
-pthread_rwlock_t fallback_lock = PTHREAD_RWLOCK_INITIALIZER;
+tt::FastRwLock fallback_lock;
 FallbackCache &fallback_cache()
 {
     static auto *c = new FallbackCache();   /* never freed: lookups may run at exit */
@@ -6331,14 +6330,14 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
         if (!w16_to_u8(fstr, flen, false, fam) || !w16_to_u8(lstr, llen, true, lang)) return -1;
         std::string key = fam + "\n" + lang + "\n" + std::to_string(weight) + "/" + std::to_string(nstyle);
         {
-            tt::ScopedRdLock g(fallback_lock);
+            tt::ScopedFastRdLock g(fallback_lock);
             auto it = fc.map.find(key);
             if (it != fc.map.end()) l = it->second.get();
         }
         if (!l) {
             auto made = tt::try_wrap_shared<FallbackList>(make_fallback_list(d, fam, lang, weight, style));
             if (!made) return -1;
-            tt::ScopedWrLock g(fallback_lock);
+            tt::ScopedFastWrLock g(fallback_lock);
             auto [it, inserted] = fc.map.emplace(key, std::move(made));
             l = it->second.get();
         }
@@ -6360,7 +6359,7 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     /* l lives inside leaked fallback_cache().map (never erased), so raw pointer is immortal. */
     int fi = -1;
     {
-        tt::ScopedRdLock g(fallback_lock);
+        tt::ScopedFastRdLock g(fallback_lock);
         auto c = l->by_cp.find(cp);
         if (c != l->by_cp.end()) {
             fi = c->second;
@@ -6373,7 +6372,7 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     }
     for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
     {
-        tt::ScopedWrLock g(fallback_lock);
+        tt::ScopedFastWrLock g(fallback_lock);
         l->by_cp[cp] = fi;
     }
     if (tls) {

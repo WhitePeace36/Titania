@@ -6046,20 +6046,10 @@ static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entr
 #define MEM_HANDLES ((size_t)0x10000)   /* as many as Windows has: the next LocalAlloc fails */
 static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
 alignas(32) static mem_entry mem_free_sentinels[2];   /* &mem_free_sentinels[1] has non-zero low 16 bits and bit 0 clear */
-static pthread_rwlock_t mem_handle_lock = PTHREAD_RWLOCK_INITIALIZER;
-static WINAPI __attribute__((noinline)) void mem_handles_rdlock(void)
-{
-    tt_nosuspend_enter();
-    if (__builtin_expect(pthread_rwlock_tryrdlock(&mem_handle_lock) != 0, 0)) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_rwlock_rdlock(&mem_handle_lock);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    }
-}
-static inline void mem_handles_wrlock(void) { tt::tt_rwlock_wrlock_ns(&mem_handle_lock); }
-static WINAPI __attribute__((noinline)) void mem_handles_unlock(void) { tt::tt_rwlock_unlock_ns(&mem_handle_lock); }
+static tt::FastRwLock mem_handle_lock;
+static inline void mem_handles_rdlock(void) { tt_fast_rwlock_rdlock_ns(&mem_handle_lock); }
+static inline void mem_handles_wrlock(void) { tt_fast_rwlock_wrlock_ns(&mem_handle_lock); }
+static inline void mem_handles_unlock(void) { tt_fast_rwlock_unlock_ns(&mem_handle_lock); }
 
 /* could h be a moveable handle (by its alignment)? Fixed pointers never are. */
 static inline bool mem_handle_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == sizeof(void *); }
@@ -6119,7 +6109,7 @@ static mem_entry *mem_hash_find(const void *p)
 static inline void *mem_handle_of(mem_entry *m) { return &m->ptr; }
 static void *mem_lookup_moveable_handle(const void *ptr)
 {
-    tt::ScopedRdLock lk(mem_handle_lock);
+    tt::ScopedFastRdLock lk(mem_handle_lock);
     mem_entry *m = mem_hash_find(ptr);
     return (m && (m->flags & MEM_USED)) ? mem_handle_of(m) : NULL;
 }
@@ -6199,7 +6189,7 @@ static WINAPI __attribute__((noinline)) void *local_alloc_moveable(UINT f, SIZE_
     if (n && !(p = heap_alloc_moveable_backing(n, f & LMEM_ZEROINIT_))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     mem_entry *m;
     {
-        tt::ScopedWrLock lk(mem_handle_lock);
+        tt::ScopedFastWrLock lk(mem_handle_lock);
         m = mem_entry_new();
         if (m) {
             if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE;
@@ -6316,7 +6306,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL local_unlock_moveable(void *h
 {
     BOOL ret = FALSE; DWORD err = 0;
     {
-        tt::ScopedRdLock lk(mem_handle_lock);
+        tt::ScopedFastRdLock lk(mem_handle_lock);
         mem_entry *m = mem_from_handle(h);
         if (!m) err = ERROR_INVALID_HANDLE;
         else {
@@ -6587,7 +6577,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
 
             bool wake_idle = false;
             {
-                tt::ScopedWrLock lk(mem_handle_lock);
+                tt::ScopedFastWrLock lk(mem_handle_lock);
                 m = mem_from_handle(h);
                 if (m) {
                     m->flags &= ~MEM_BUSY;
@@ -6667,7 +6657,7 @@ static UINT mem_flags(void *h)
     }
     UINT r = GMEM_INVALID_HANDLE_;
     {
-        tt::ScopedRdLock lk(mem_handle_lock);
+        tt::ScopedFastRdLock lk(mem_handle_lock);
         if (mem_entry *m = mem_from_handle(h)) {
             r = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
             if (m->flags & MEM_DISCARDABLE) r |= GMEM_DISCARDABLE_;
@@ -6698,7 +6688,7 @@ static void *mem_handle_lookup(const void *p)
     if (heap_user_info_get_val(p, &uval, &uflags) && (uflags & 0x200u) && uval) return uval;
     void *h;
     {
-        tt::ScopedRdLock lk(mem_handle_lock);
+        tt::ScopedFastRdLock lk(mem_handle_lock);
         mem_entry *m = mem_hash_find(p);
         h = m ? mem_handle_of(m) : NULL;
     }
@@ -6742,7 +6732,7 @@ extern "C" WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
     if (!(f & LMEM_MODIFY_) && mem_handle_shaped(h)) {
         bool refuse;
         {
-            tt::ScopedRdLock lk(mem_handle_lock);
+            tt::ScopedFastRdLock lk(mem_handle_lock);
             mem_entry *m = mem_from_handle(h);
             refuse = m && __atomic_load_n(&m->lock, __ATOMIC_RELAXED) && (!n || (f & GMEM_DISCARDABLE_));
         }
@@ -6756,7 +6746,7 @@ extern "C" WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
         if (old_sz) memcpy(nb, h, old_sz);
         mem_entry *m;
         {
-            tt::ScopedWrLock lk(mem_handle_lock);
+            tt::ScopedFastWrLock lk(mem_handle_lock);
             m = mem_entry_new();
             if (m) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; mem_set_ptr(m, nb); }
         }

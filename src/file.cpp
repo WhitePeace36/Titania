@@ -562,6 +562,20 @@ static void retire_obj_push_list(tt_retire_obj_node *list)
     while (!__atomic_compare_exchange_n(&g_retire_obj_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 
+static WINAPI __attribute__((noinline, cold)) tt_retire_obj_node *retire_obj_alloc_slow(void)
+{
+    tt_retire_obj_node *n = nullptr;
+    {
+        tt::ScopedLock l(g_retire_obj_free_lock);
+        if (g_retire_obj_free_head) {
+            n = g_retire_obj_free_head;
+            g_retire_obj_free_head = n->next;
+            g_retire_obj_free_cnt--;
+        }
+    }
+    if (!n) n = new (std::nothrow) tt_retire_obj_node();
+    return n;
+}
 WINAPI TT_NOSP tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h)
 {
     tt_retire_obj_node *n = nullptr;
@@ -573,40 +587,19 @@ WINAPI TT_NOSP tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h)
             tls_retire_cnt--;
         }
     }
-    if (__builtin_expect(!n, 0)) {
-        {
-            tt::ScopedLock l(g_retire_obj_free_lock);
-            if (g_retire_obj_free_head) {
-                n = g_retire_obj_free_head;
-                g_retire_obj_free_head = n->next;
-                g_retire_obj_free_cnt--;
-            }
-        }
-        if (!n) n = new (std::nothrow) tt_retire_obj_node();
-    }
+    if (__builtin_expect(!n, 0)) n = retire_obj_alloc_slow();
     if (n) { n->obj = o; n->h = h; n->next = nullptr; }
     return n;
 }
-WINAPI TT_NOSP void tt_retire_obj_free(tt_retire_obj_node *n)
+static WINAPI __attribute__((noinline, cold)) void retire_obj_tls_init_slow(void)
 {
-    if (!n) return;
-    if (__builtin_expect(tls_retire_cnt < TLS_RETIRE_OBJ_CAP && tls_retire_state >= 0 && !tt_unwind_ending, 1)) {
-        tt::NoStop ns;
-        if (__builtin_expect(tls_retire_state == 0, 0)) {
-            if (tls_retire_key_ready && pthread_setspecific(tls_retire_key, (void *)1) == 0)
-                tls_retire_state = 1;
-            else
-                tls_retire_state = -1;
-        }
-        if (__builtin_expect(tls_retire_state > 0 && tls_retire_cnt < TLS_RETIRE_OBJ_CAP, 1)) {
-            n->obj = nullptr;
-            n->h = nullptr;
-            n->next = tls_retire_head;
-            tls_retire_head = n;
-            tls_retire_cnt++;
-            return;
-        }
-    }
+    if (tls_retire_key_ready && pthread_setspecific(tls_retire_key, (void *)1) == 0)
+        tls_retire_state = 1;
+    else
+        tls_retire_state = -1;
+}
+static WINAPI __attribute__((noinline, cold)) void retire_obj_free_slow(tt_retire_obj_node *n)
+{
     {
         tt::ScopedLock l(g_retire_obj_free_lock);
         if (g_retire_obj_free_cnt < 64) {
@@ -620,6 +613,23 @@ WINAPI TT_NOSP void tt_retire_obj_free(tt_retire_obj_node *n)
     }
     delete n;
 }
+WINAPI TT_NOSP void tt_retire_obj_free(tt_retire_obj_node *n)
+{
+    if (!n) return;
+    if (__builtin_expect(tls_retire_cnt < TLS_RETIRE_OBJ_CAP && tls_retire_state >= 0 && !tt_unwind_ending, 1)) {
+        tt::NoStop ns;
+        if (__builtin_expect(tls_retire_state == 0, 0)) retire_obj_tls_init_slow();
+        if (__builtin_expect(tls_retire_state > 0 && tls_retire_cnt < TLS_RETIRE_OBJ_CAP, 1)) {
+            n->obj = nullptr;
+            n->h = nullptr;
+            n->next = tls_retire_head;
+            tls_retire_head = n;
+            tls_retire_cnt++;
+            return;
+        }
+    }
+    retire_obj_free_slow(n);
+}
 WINAPI TT_NOSP void tt_retire_obj_push(tt_retire_obj_node *n)
 {
     if (!n) return;
@@ -628,7 +638,7 @@ WINAPI TT_NOSP void tt_retire_obj_push(tt_retire_obj_node *n)
     while (!__atomic_compare_exchange_n(&g_retire_obj_head, &head, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 void tt_retire_obj_at_end(void *p) { tt_retire_obj_push((tt_retire_obj_node *)p); }
-WINAPI void tt_retire_obj_drain(void)
+static WINAPI __attribute__((noinline, cold)) void retire_obj_drain_slow(void)
 {
     bool has_teb = false;
     DWORD saved_err = 0;
@@ -684,6 +694,12 @@ WINAPI void tt_retire_obj_drain(void)
         retire_drain_hooks_slow();
     }
     if (saved && has_teb) tt_set_last_error(saved_err);
+}
+WINAPI TT_NOSP void tt_retire_obj_drain(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE) != nullptr ||
+                         __atomic_load_n(&g_retire_drain_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        retire_obj_drain_slow();
 }
 
 void tt_file_last_close(tt_object *o)

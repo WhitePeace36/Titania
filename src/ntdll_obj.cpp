@@ -914,7 +914,7 @@ static NTSTATUS ntobj_sec_err_to_nt(DWORD e)
 {
     return !e ? 0 : e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : tt_sa_status(e, ST_INVALID_PARAMETER);
 }
-static pthread_rwlock_t dyn_ns_lock = PTHREAD_RWLOCK_INITIALIZER;
+static tt::FastRwLock dyn_ns_lock;
 static int dyn_next_id = 100;
 static std::unordered_map<int, dyn_ns_node> &dyn_ns_by_id()
 {
@@ -1009,7 +1009,7 @@ static bool dyn_dir_path(int id, int *root, std::u16string *path, bool anon_ok)
     size_t total = 0;
     std::u16string p;
     {
-        tt::ScopedRdLock l(dyn_ns_lock);
+        tt::ScopedFastRdLock l(dyn_ns_lock);
         const auto &by_id = dyn_ns_by_id();
         while (id >= 100) {
             auto it = by_id.find(id);
@@ -1085,7 +1085,7 @@ static bool dir_id_path(int id, std::u16string &out)
 /* one step down from *at: false when no such directory was made */
 static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path)
 {
-    tt::ScopedRdLock l(dyn_ns_lock);
+    tt::ScopedFastRdLock l(dyn_ns_lock);
     const auto &bp = dyn_ns_by_parent();
     auto pit = bp.find(*at);
     if (pit == bp.end()) return false;
@@ -1113,7 +1113,7 @@ static void dyn_ns_clear_permanent(int id, bool is_dir)
     if (id < 100) return;
     tt::Ref drop;
     {
-        tt::ScopedWrLock l(dyn_ns_lock);
+        tt::ScopedFastWrLock l(dyn_ns_lock);
         auto &by_id = dyn_ns_by_id();
         if (auto it = by_id.find(id); it != by_id.end() && it->second.is_dir == is_dir && it->second.permanent) {
             it->second.permanent = false;
@@ -1134,7 +1134,7 @@ struct dir_obj {
 static bool dir_refuses_all(int id)
 {
     if (id < 100) return false;
-    tt::ScopedRdLock l(dyn_ns_lock);
+    tt::ScopedFastRdLock l(dyn_ns_lock);
     const auto &by_id = dyn_ns_by_id();
     auto it = by_id.find(id);
     if (it == by_id.end() || !it->second.is_dir || !obj_alive(it->second.obj)) return false;
@@ -1167,12 +1167,12 @@ static void dir_destroy(void *p)
     dir_obj *d = (dir_obj *)p;
     if (d) {
         if (d->id >= 100) {
-            tt::ScopedWrLock l(dyn_ns_lock);
+            tt::ScopedFastWrLock l(dyn_ns_lock);
             auto &by_id = dyn_ns_by_id();
             if (auto it = by_id.find(d->id); it != by_id.end() && it->second.is_dir && it->second.obj == d->owner)
                 dyn_ns_erase_locked(d->id);
         } else if (d->id != -99) {
-            tt::ScopedWrLock l(dyn_ns_lock);
+            tt::ScopedFastWrLock l(dyn_ns_lock);
             auto &m = static_dir_objs();
             if (auto it = m.find(d->id); it != m.end() && it->second == d->owner)
                 m.erase(it);
@@ -1195,7 +1195,7 @@ static tt_object *dir_object_new(int dir_id)
 static tt_object *static_dir_get_or_create(int dir_id)
 {
     {
-        tt::ScopedRdLock l(dyn_ns_lock);
+        tt::ScopedFastRdLock l(dyn_ns_lock);
         auto &m = static_dir_objs();
         if (auto it = m.find(dir_id); it != m.end() && it->second && tt_object_try_ref(it->second))
             return it->second;
@@ -1204,7 +1204,7 @@ static tt_object *static_dir_get_or_create(int dir_id)
     if (!fresh) return nullptr;
     tt_object *winner = nullptr;
     {
-        tt::ScopedWrLock l(dyn_ns_lock);
+        tt::ScopedFastWrLock l(dyn_ns_lock);
         auto &m = static_dir_objs();
         auto it = m.find(dir_id);
         if (it != m.end()) {
@@ -1228,12 +1228,12 @@ static void symlink_destroy(void *p)
     symlink_obj *so = (symlink_obj *)p;
     if (so) {
         if (so->dyn_id >= 100) {
-            tt::ScopedWrLock l(dyn_ns_lock);
+            tt::ScopedFastWrLock l(dyn_ns_lock);
             auto &by_id = dyn_ns_by_id();
             if (auto it = by_id.find(so->dyn_id); it != by_id.end() && !it->second.is_dir && it->second.obj == so->owner)
                 dyn_ns_erase_locked(so->dyn_id);
         } else if (so->static_parent != -99) {
-            tt::ScopedWrLock l(dyn_ns_lock);
+            tt::ScopedFastWrLock l(dyn_ns_lock);
             auto &m = static_symlink_objs();
             static_link_key key{ so->static_parent, std::move(so->static_name) };
             if (auto it = m.find(key); it != m.end() && it->second == so->owner)
@@ -1259,7 +1259,7 @@ static tt_object *static_symlink_get_or_create(int parent_dir, const std::u16str
     if (!tt::try_str_reserve(key.name, name.size())) return nullptr;
     key.name.assign(name);
     {
-        tt::ScopedRdLock l(dyn_ns_lock);
+        tt::ScopedFastRdLock l(dyn_ns_lock);
         auto &m = static_symlink_objs();
         if (auto it = m.find(key); it != m.end() && it->second && tt_object_try_ref(it->second))
             return it->second;
@@ -1273,7 +1273,7 @@ static tt_object *static_symlink_get_or_create(int parent_dir, const std::u16str
     if (!fresh) return nullptr;
     tt_object *winner = nullptr;
     {
-        tt::ScopedWrLock l(dyn_ns_lock);
+        tt::ScopedFastWrLock l(dyn_ns_lock);
         auto &m = static_symlink_objs();
         auto it = m.find(key);
         if (it != m.end()) {
@@ -1472,7 +1472,7 @@ static std::vector<ns_entry> dir_entries(int dir, const std::u16string *want = n
     }
     }
     {
-        tt::ScopedRdLock l(dyn_ns_lock);
+        tt::ScopedFastRdLock l(dyn_ns_lock);
         const auto &bp = dyn_ns_by_parent();
         if (auto pit = bp.find(dir); pit != bp.end()) {
             const auto &by_id = dyn_ns_by_id();
@@ -1633,7 +1633,7 @@ static bool dyn_ns_name_collides(int parent_id, const std::u16string &leaf, bool
         if (u16_eq(leaf, u"Global", ci) || u16_eq(leaf, u"Local", ci) || u16_eq(leaf, u"Session", ci))
             return true;
     }
-    tt::ScopedRdLock l(dyn_ns_lock);
+    tt::ScopedFastRdLock l(dyn_ns_lock);
     const auto &bp = dyn_ns_by_parent();
     auto pit = bp.find(pid);
     if (pit == bp.end()) return false;
@@ -1650,7 +1650,7 @@ static bool names_device(int dir, const std::u16string &name, bool ci)
 {
     if (dir != DIR_DEVICE && dir != DIR_DOSDEVICES && dir != DIR_GLOBAL_DOSDEVICES) return false;
     if (dir != DIR_DEVICE && (u16_eq(name, u"Global", ci) || u16_eq(name, u"GLOBALROOT", ci) || u16_has_prefix(name, "PhysicalDrive"))) return false;
-    tt::ScopedRdLock l(dyn_ns_lock);
+    tt::ScopedFastRdLock l(dyn_ns_lock);
     const auto &bp = dyn_ns_by_parent();
     auto pit = bp.find(dir);
     if (pit == bp.end()) return true;
@@ -1933,7 +1933,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                     tt_object_sd_set_raw(fresh.get(), init_sd.data(), init_sd.size());
             }
             {
-                tt::ScopedWrLock l(dyn_ns_lock);
+                tt::ScopedFastWrLock l(dyn_ns_lock);
                 auto &bp = dyn_ns_by_parent();
                 auto &by_id = dyn_ns_by_id();
                 for (size_t i = 0; ; ) {
@@ -1984,7 +1984,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
     } else {
         if (!priv_sec) return (NTSTATUS)0xC0000061;
         {
-            tt::ScopedWrLock l(dyn_ns_lock);
+            tt::ScopedFastWrLock l(dyn_ns_lock);
             dir_id = dyn_next_id++;
         }
         obj = tt::Ref(dir_object_new(dir_id));
@@ -2123,7 +2123,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
                     tt_object_sd_set_raw(fresh.get(), init_sd.data(), init_sd.size());
             }
             {
-                tt::ScopedWrLock l(dyn_ns_lock);
+                tt::ScopedFastWrLock l(dyn_ns_lock);
                 auto &bp = dyn_ns_by_parent();
                 auto &by_id = dyn_ns_by_id();
                 for (size_t i = 0; ; ) {
@@ -2197,7 +2197,7 @@ static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
         bool is_dir = r->u.custom.kind == DIR_KIND;
         int id = is_dir ? dir_of(r.get()) : ((const symlink_obj *)r->u.custom.data)->dyn_id;
         if (id >= 100) {
-            tt::ScopedWrLock l(dyn_ns_lock);
+            tt::ScopedFastWrLock l(dyn_ns_lock);
             auto &by_id = dyn_ns_by_id();
             if (auto it = by_id.find(id); it != by_id.end() && it->second.is_dir == is_dir && !it->second.permanent) {
                 __atomic_add_fetch(&it->second.obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -2241,7 +2241,7 @@ static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const 
         return (NTSTATUS)0xC0000061;
     if (!obj) {
         if (dir >= 100) {
-            tt::ScopedRdLock l(dyn_ns_lock);
+            tt::ScopedFastRdLock l(dyn_ns_lock);
             auto &by_id = dyn_ns_by_id();
             auto it = by_id.find(dir);
             if (it == by_id.end() || !it->second.is_dir || !it->second.obj || !tt_object_try_ref(it->second.obj))
@@ -2422,7 +2422,7 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
         return (NTSTATUS)0xC0000061;
     if (!obj) {
         if (dyn_link_id >= 100) {
-            tt::ScopedRdLock l(dyn_ns_lock);
+            tt::ScopedFastRdLock l(dyn_ns_lock);
             auto &by_id = dyn_ns_by_id();
             auto it = by_id.find(dyn_link_id);
             if (it == by_id.end() || it->second.is_dir || !it->second.obj || !tt_object_try_ref(it->second.obj))
@@ -3883,7 +3883,7 @@ bool tt_ntobj_get_sd(const tt_object *o, std::vector<BYTE> *out)
     if (!is_dir && o->u.custom.kind != SYMLINK_KIND) return false;
     int id = is_dir ? dir_of(o) : ((const symlink_obj *)o->u.custom.data)->dyn_id;
     if (id < 100) return false;
-    tt::ScopedRdLock l(dyn_ns_lock);
+    tt::ScopedFastRdLock l(dyn_ns_lock);
     const auto &by_id = dyn_ns_by_id();
     auto it = by_id.find(id);
     if (it != by_id.end() && it->second.is_dir == is_dir && it->second.sd.size() >= 20) {
@@ -3905,7 +3905,7 @@ void tt_ntobj_set_sd(tt_object *o, const std::vector<BYTE> &sd)
         if (!tt::try_vec_grow(copy, sd.size())) return;
         copy.assign(sd.begin(), sd.end());
     }
-    tt::ScopedWrLock l(dyn_ns_lock);
+    tt::ScopedFastWrLock l(dyn_ns_lock);
     auto &by_id = dyn_ns_by_id();
     if (auto it = by_id.find(id); it != by_id.end() && it->second.is_dir == is_dir)
         it->second.sd = std::move(copy);

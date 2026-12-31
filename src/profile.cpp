@@ -119,7 +119,7 @@ struct IniEntry {
     ~IniEntry() { pthread_mutex_destroy(&io_mu); }
 };
 }
-static pthread_rwlock_t ini_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static tt::FastRwLock ini_rwlock;
 static constexpr size_t INI_CACHE_MAX = 64;
 static std::unordered_map<std::string, std::shared_ptr<IniEntry>> ini_cache;
 static std::atomic<uint64_t> ini_tick{1};
@@ -360,14 +360,14 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
 {
     uint64_t now = ini_tick.fetch_add(1, std::memory_order_relaxed);
     {
-        tt::ScopedRdLock rd(ini_rwlock);
+        tt::ScopedFastRdLock rd(ini_rwlock);
         auto it = ini_cache.find(key);
         if (it != ini_cache.end()) {
             it->second->last_use.store(now, std::memory_order_relaxed);
             return it->second;
         }
     }
-    tt::ScopedWrLock wr(ini_rwlock);
+    tt::ScopedFastWrLock wr(ini_rwlock);
     auto it = ini_cache.find(key);
     if (it != ini_cache.end()) {
         it->second->last_use.store(now, std::memory_order_relaxed);
@@ -407,7 +407,7 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
 static void flush_ini_cache(const ws *file)
 {
     if (!file) {
-        tt::ScopedWrLock wr(ini_rwlock);
+        tt::ScopedFastWrLock wr(ini_rwlock);
         for (auto it = ini_cache.begin(); it != ini_cache.end(); ) {
             it->second->snap.reset();
             it->second->flush_gen++;
@@ -420,7 +420,7 @@ static void flush_ini_cache(const ws *file)
     ws full = win_path(*file);
     std::string ck = cache_key(full);
     if (ck.empty()) return;
-    tt::ScopedWrLock wr(ini_rwlock);
+    tt::ScopedFastWrLock wr(ini_rwlock);
     auto it = ini_cache.find(ck);
     if (it != ini_cache.end()) {
         it->second->snap.reset();
@@ -561,7 +561,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     std::shared_ptr<IniEntry> entry;
     std::shared_ptr<const ini_file> snap;
     {
-        tt::ScopedRdLock rd(ini_rwlock);
+        tt::ScopedFastRdLock rd(ini_rwlock);
         auto it = ini_cache.find(key);
         if (it != ini_cache.end()) {
             entry = it->second;
@@ -578,7 +578,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     tt::ScopedLock io(entry->io_mu);
     uint64_t gen0 = 0;
     {
-        tt::ScopedRdLock rd(ini_rwlock);
+        tt::ScopedFastRdLock rd(ini_rwlock);
         snap = entry->snap;
         gen0 = entry->flush_gen;
     }
@@ -611,7 +611,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     parse_file_data(*nf, std::string_view(raw ? raw : "", got), st2);
     free(raw);
     {
-        tt::ScopedWrLock wr(ini_rwlock);
+        tt::ScopedFastWrLock wr(ini_rwlock);
         if (entry->flush_gen == gen0) {
             entry->snap = nf;
             entry->last_use.store(ini_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
@@ -686,7 +686,7 @@ template <class F> static BOOL edit_ini(const ws &file, F edit)
         if (ok && edit_text(std::string_view(old.data() ? old.data() : "", old.size()), out, edit)) {
             if (DWORD e = tt_save_over(fh.h, old.data() ? old.data() : "", old.size(), out.data(), out.size())) { tt_set_last_error(e); ok = false; }
             if (entry) {
-                tt::ScopedWrLock wr(ini_rwlock);
+                tt::ScopedFastWrLock wr(ini_rwlock);
                 entry->snap.reset();
                 entry->flush_gen++;
             }
@@ -863,14 +863,14 @@ bool open_ini_map(const ws &file, RegKey &out)
     if (base.empty()) return false;
     const uint64_t gen = tt_reg_generation();   /* before the look */
     {
-        tt::ScopedRdLock rd(ini_rwlock);
+        tt::ScopedFastRdLock rd(ini_rwlock);
         if (ini_unmapped_gen == gen && ini_unmapped.count(base)) return false;
     }
     ws path = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\" + base;
     LONG e = reg_open(HKLM_, path, K_READ | K_WOW64_64, out);
     /* (a key has no longer name; without the shared page changes of other processes do not move gen) */
     if (e == ERROR_FILE_NOT_FOUND && base.size() <= 256 && tt_reg_zone_page()) {
-        tt::ScopedWrLock wr(ini_rwlock);
+        tt::ScopedFastWrLock wr(ini_rwlock);
         if (ini_unmapped_gen != gen || ini_unmapped.size() >= INI_CACHE_MAX) ini_unmapped.clear();
         ini_unmapped_gen = gen;
         if (!ini_unmapped.count(base) && tt::try_hash_insert_probe(ini_unmapped))

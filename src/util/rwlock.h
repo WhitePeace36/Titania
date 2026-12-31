@@ -14,6 +14,46 @@ WINAPI void tt_rwlock_unlock_ns_ms(pthread_rwlock_t *l);
 
 namespace tt {
 
+/* Compact 4-byte suspend-safe, 0-spill reader-writer lock (in-process only, no condvar).
+ * Fast paths execute lock-free CAS under tt_nosuspend with zero XMM6-15 spills; contended waits
+ * enter nested tt_nosuspend_enter() + tt_ns_blocked++ around futex bitset sleeps (no writer or
+ * reader starvation, errno preserved). */
+struct FastRwLock {
+    uint32_t state = 0;
+};
+
+} // namespace tt
+
+WINAPI void tt_fast_rwlock_rdlock_ns(tt::FastRwLock *l);
+WINAPI void tt_fast_rwlock_wrlock_ns(tt::FastRwLock *l);
+WINAPI void tt_fast_rwlock_rdunlock_ns(tt::FastRwLock *l);
+WINAPI void tt_fast_rwlock_wrunlock_ns(tt::FastRwLock *l);
+WINAPI void tt_fast_rwlock_unlock_ns(tt::FastRwLock *l);
+WINAPI void tt_fast_rwlock_wrlock_plain(tt::FastRwLock *l);
+WINAPI void tt_fast_rwlock_unlock_plain(tt::FastRwLock *l);
+
+namespace tt {
+
+class ScopedFastRdLock {
+    FastRwLock *l_;
+public:
+    __attribute__((always_inline)) explicit ScopedFastRdLock(FastRwLock &l) : l_(&l) { ::tt_fast_rwlock_rdlock_ns(l_); }
+    __attribute__((always_inline)) ~ScopedFastRdLock() { if (l_) ::tt_fast_rwlock_rdunlock_ns(l_); }
+    __attribute__((always_inline)) void unlock() { if (l_) { ::tt_fast_rwlock_rdunlock_ns(l_); l_ = nullptr; } }
+    ScopedFastRdLock(const ScopedFastRdLock &) = delete;
+    ScopedFastRdLock &operator=(const ScopedFastRdLock &) = delete;
+};
+
+class ScopedFastWrLock {
+    FastRwLock *l_;
+public:
+    __attribute__((always_inline)) explicit ScopedFastWrLock(FastRwLock &l) : l_(&l) { ::tt_fast_rwlock_wrlock_ns(l_); }
+    __attribute__((always_inline)) ~ScopedFastWrLock() { if (l_) ::tt_fast_rwlock_wrunlock_ns(l_); }
+    __attribute__((always_inline)) void unlock() { if (l_) { ::tt_fast_rwlock_wrunlock_ns(l_); l_ = nullptr; } }
+    ScopedFastWrLock(const ScopedFastWrLock &) = delete;
+    ScopedFastWrLock &operator=(const ScopedFastWrLock &) = delete;
+};
+
 static inline __attribute__((always_inline)) void tt_rwlock_rdlock_ns(pthread_rwlock_t *l)
 {
     ::tt_rwlock_rdlock_ns_ms(l);
