@@ -356,9 +356,9 @@ static MOCK_WINAPI int32_t mock_h59_check_fn(void)
     if (!g_inited || !g_api.d3dkmt_share_fd || !g_api.d3dkmt_open_fd || !g_api.d3dkmt_release_kmt)
         return (int32_t)0x80005901u;
 
-    /* 1. H59-D3D-01 / H59-D3D-02: Verify exact metadata sizes (264 B D3D12, 104 B D3D11, 88 B D3D9, 44 B DXVK, 0 B sem)
+    /* 1. H59-D3D-01 / H59-D3D-02: Verify exact metadata sizes (264 B D3D12, 104 B D3D11, 88 B D3D9, 48 B DXVK, 0 B sem)
      *    over both NT and KMT handles, including short-buffer probe reporting full size without corrupting full read. */
-    static const size_t sizes[4] = { 0x108u, 0x68u, 0x58u, 0x2cu };
+    static const size_t sizes[4] = { 0x108u, 0x68u, 0x58u, 0x30u };
     for (int s = 0; s < 4; s++) {
         uint8_t in_buf[0x108];
         for (size_t i = 0; i < sizes[s]; i++)
@@ -375,8 +375,8 @@ static MOCK_WINAPI int32_t mock_h59_check_fn(void)
             }
             close(fd);
 
-            /* Short 44-byte probe must report the real full metadata size (e.g. 0x108 for D3D12). */
-            uint8_t short_buf[0x2c];
+            /* Short 48-byte probe must report the real full metadata size (e.g. 0x108 for D3D12). */
+            uint8_t short_buf[0x30];
             size_t short_sz = sizeof(short_buf);
             int fd1 = g_api.d3dkmt_open_fd(h, short_buf, &short_sz);
             if (fd1 < 0 || short_sz != sizes[s]) {

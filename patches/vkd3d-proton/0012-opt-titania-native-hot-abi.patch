@@ -56,7 +56,7 @@ diff --git a/include/private/vkd3d_debug.h b/include/private/vkd3d_debug.h
 index 90e7a36..c9feba6 100644
 --- a/include/private/vkd3d_debug.h
 +++ b/include/private/vkd3d_debug.h
-@@ -70,6 +70,11 @@ enum vkd3d_dbg_level vkd3d_dbg_get_level(enum vkd3d_dbg_channel channel);
+@@ -70,6 +70,12 @@ enum vkd3d_dbg_level vkd3d_dbg_get_level(enum vkd3d_dbg_channel channel);
  
  void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level, const char *function,
          const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
@@ -64,11 +64,12 @@ index 90e7a36..c9feba6 100644
 +void VKD3D_TITANIA_HOT_ABI vkd3d_dbg_printf_ms(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level,
 +        const char *function, const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
 +const char *VKD3D_TITANIA_HOT_ABI vkd3d_dbg_sprintf_ms(const char *fmt, ...) VKD3D_PRINTF_FUNC(1, 2);
++const char *VKD3D_TITANIA_HOT_ABI vkd3d_dbg_vsprintf_ms(const char *fmt, __builtin_ms_va_list args);
 +#endif
  void vkd3d_dbg_flush(void);
  
  #define VKD3D_DEBUG_BUFFER_SIZE 512
-@@ -77,8 +82,8 @@ char *vkd3d_dbg_get_buffer(void);
+@@ -77,8 +83,8 @@ char *vkd3d_dbg_get_buffer(void);
  
  const char *vkd3d_dbg_sprintf(const char *fmt, ...) VKD3D_PRINTF_FUNC(1, 2);
  const char *vkd3d_dbg_vsprintf(const char *fmt, va_list args);
@@ -79,7 +80,7 @@ index 90e7a36..c9feba6 100644
  
  #define VKD3D_DBG_LOG(level) \
          do { \
-@@ -95,9 +100,15 @@ const char *debugstr_w(const WCHAR *wstr);
+@@ -95,9 +101,15 @@ const char *debugstr_w(const WCHAR *wstr);
          vkd3d_dbg_next_time = true; \
          VKD3D_DBG_PRINTF
  
@@ -95,7 +96,7 @@ index 90e7a36..c9feba6 100644
  
  #ifndef TRACE
  #define TRACE VKD3D_DBG_LOG(TRACE)
-@@ -125,10 +136,17 @@ static inline const char *debugstr_guid(const GUID *guid)
+@@ -125,10 +137,17 @@ static inline const char *debugstr_guid(const GUID *guid)
      if (!guid)
          return "(null)";
  
@@ -130,7 +131,7 @@ diff --git a/libs/vkd3d-common/debug.c b/libs/vkd3d-common/debug.c
 index 32503a8..f2ce952 100644
 --- a/libs/vkd3d-common/debug.c
 +++ b/libs/vkd3d-common/debug.c
-@@ -263,6 +263,195 @@ void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level
+@@ -263,6 +263,200 @@ void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level
      va_end(args);
  }
  
@@ -195,9 +196,14 @@ index 32503a8..f2ce952 100644
 +            if (*p == '*')
 +            {
 +                int pr = __builtin_va_arg(ap, int);
-+                int pn = snprintf(spec + slen, sizeof(spec) - slen, "%d", pr);
-+                if (pn > 0 && slen + (size_t)pn < sizeof(spec))
-+                    slen += (size_t)pn;
++                if (pr < 0)
++                    slen--;
++                else
++                {
++                    int pn = snprintf(spec + slen, sizeof(spec) - slen, "%d", pr);
++                    if (pn > 0 && slen + (size_t)pn < sizeof(spec))
++                        slen += (size_t)pn;
++                }
 +                p++;
 +            }
 +            else
@@ -326,20 +332,28 @@ index 32503a8..f2ce952 100644
  static char *get_buffer(void)
  {
      static VKD3D_THREAD_LOCAL char buffers[VKD3D_DEBUG_BUFFER_COUNT][VKD3D_DEBUG_BUFFER_SIZE];
-@@ -299,7 +488,21 @@ const char *vkd3d_dbg_sprintf(const char *fmt, ...)
+@@ -299,7 +493,29 @@ const char *vkd3d_dbg_sprintf(const char *fmt, ...)
      return buffer;
  }
  
 -const char *debugstr_a(const char *str)
 +#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
-+const char *VKD3D_TITANIA_HOT_ABI __attribute__((cold)) vkd3d_dbg_sprintf_ms(const char *fmt, ...)
++const char *VKD3D_TITANIA_HOT_ABI __attribute__((cold)) vkd3d_dbg_vsprintf_ms(const char *fmt, __builtin_ms_va_list args)
 +{
 +    char *buffer;
-+    __builtin_ms_va_list args;
 +
 +    buffer = get_buffer();
-+    __builtin_ms_va_start(args, fmt);
 +    vkd3d_ms_vsnprintf(buffer, VKD3D_DEBUG_BUFFER_SIZE, fmt, args);
++    return buffer;
++}
++
++const char *VKD3D_TITANIA_HOT_ABI __attribute__((cold)) vkd3d_dbg_sprintf_ms(const char *fmt, ...)
++{
++    const char *buffer;
++    __builtin_ms_va_list args;
++
++    __builtin_ms_va_start(args, fmt);
++    buffer = vkd3d_dbg_vsprintf_ms(fmt, args);
 +    __builtin_ms_va_end(args);
 +    return buffer;
 +}
@@ -349,7 +363,7 @@ index 32503a8..f2ce952 100644
  {
      char *buffer, *ptr;
      char c;
-@@ -359,7 +562,7 @@ const char *debugstr_a(const char *str)
+@@ -359,7 +575,7 @@ const char *debugstr_a(const char *str)
      return buffer;
  }
  
@@ -431,7 +445,7 @@ index 8d94721..63b4d5b 100644
  static void d3d12_command_list_end_transfer_batch_if_trivial(struct d3d12_command_list *list);
  static void d3d12_command_list_end_wbi_batch(struct d3d12_command_list *list);
  static inline void d3d12_command_list_ensure_transfer_batch(struct d3d12_command_list *list, enum vkd3d_batch_type type);
-@@ -2132,7 +2132,7 @@ HRESULT d3d12_fence_iface_set_native_sync_handle_on_completion_explicit(ID3D12Fe
+@@ -2132,14 +2132,22 @@ HRESULT d3d12_fence_iface_set_native_sync_handle_on_completion_explicit(ID3D12Fe
  }
  
  /* Command buffers */
@@ -439,8 +453,23 @@ index 8d94721..63b4d5b 100644
 +static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_mark_as_invalid(struct d3d12_command_list *list,
          const char *message, ...)
  {
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++    __builtin_ms_va_list args;
++
++    __builtin_ms_va_start(args, message);
++    WARN("Command list %p is invalid: \"%s\".\n", list, vkd3d_dbg_vsprintf_ms(message, args));
++    __builtin_ms_va_end(args);
++#else
      va_list args;
-@@ -6168,7 +6168,7 @@ static void d3d12_command_list_end_rendering(struct d3d12_command_list *list)
+ 
+     va_start(args, message);
+     WARN("Command list %p is invalid: \"%s\".\n", list, vkd3d_dbg_vsprintf(message, args));
+     va_end(args);
++#endif
+ 
+     list->is_valid = false;
+ }
+@@ -6168,7 +6176,7 @@ static void d3d12_command_list_end_rendering(struct d3d12_command_list *list)
      list->rendering_info.state_flags &= ~VKD3D_RENDERING_NEW_INSTANCE_ON_END_RENDERING;
  }
  
@@ -449,7 +478,7 @@ index 8d94721..63b4d5b 100644
  {
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
      VkMemoryBarrier2 vk_barrier;
-@@ -6475,7 +6475,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6475,7 +6483,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
          FIXME("Unhandled resource state %#x.\n", unhandled_state);
  }
  
@@ -458,7 +487,7 @@ index 8d94721..63b4d5b 100644
  {
      bool skip;
      size_t i;
-@@ -7875,7 +7875,7 @@ static void vk_write_descriptor_set_from_scratch_push_ubo(VkWriteDescriptorSet *
+@@ -7875,7 +7883,7 @@ static void vk_write_descriptor_set_from_scratch_push_ubo(VkWriteDescriptorSet *
  }
  
  /* This is a big stall on some GPUs so need to track this separately. */
@@ -467,7 +496,7 @@ index 8d94721..63b4d5b 100644
  {
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
      VkDescriptorBufferBindingPushDescriptorBufferHandleEXT buffer_handle;
-@@ -11572,7 +11572,7 @@ static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
+@@ -11572,7 +11580,7 @@ static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
      }
  }
  
@@ -476,7 +505,7 @@ index 8d94721..63b4d5b 100644
  {
      struct d3d12_command_list_barrier_batch barriers;
      bool has_waw_skip = false;
-@@ -12990,7 +12990,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetViewports(d3d12_command_li
+@@ -12990,7 +12998,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetViewports(d3d12_command_li
      dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR;
  }
  
@@ -485,7 +514,7 @@ index 8d94721..63b4d5b 100644
          UINT rect_count, const D3D12_RECT *rects)
  {
      struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-@@ -13016,8 +13016,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command
+@@ -13016,8 +13024,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command
  
      if (dyn_state->scissor_count != rect_count)
      {
@@ -501,7 +530,7 @@ index 8d94721..63b4d5b 100644
          dyn_state->scissor_count = rect_count;
      }
  
-@@ -14863,16 +14868,20 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootDescriptorTable_
+@@ -14863,16 +14876,20 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootDescriptorTable_
              root_parameter_index, base_descriptor);
  }
  
@@ -525,7 +554,7 @@ index 8d94721..63b4d5b 100644
  
      bindings->root_constant_dirty_mask |= 1ull << index;
  
-@@ -14935,7 +14944,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRoot32BitConstants(d
+@@ -14935,7 +14952,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRoot32BitConstants(d
              root_parameter_index, dst_offset, constant_count, data);
  }
  
@@ -534,7 +563,7 @@ index 8d94721..63b4d5b 100644
          struct vkd3d_pipeline_bindings *bindings, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS gpu_address)
  {
      const struct d3d12_root_signature *root_signature = bindings->root_signature;
-@@ -15318,7 +15327,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
+@@ -15318,7 +15335,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
      }
  }
  
@@ -543,7 +572,7 @@ index 8d94721..63b4d5b 100644
  {
      const VkPhysicalDeviceLimits *limits = &list->device->vk_info.device_limits;
      const struct d3d12_rtv_desc *rtv_desc;
-@@ -15367,7 +15376,7 @@ static void d3d12_command_list_recompute_fb_size(struct d3d12_command_list *list
+@@ -15367,7 +15384,7 @@ static void d3d12_command_list_recompute_fb_size(struct d3d12_command_list *list
      }
  }
  
@@ -552,7 +581,7 @@ index 8d94721..63b4d5b 100644
  {
      const struct d3d12_graphics_pipeline_state *graphics;
      unsigned int next_dsv_plane_write_enable;
-@@ -18745,7 +18754,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
+@@ -18745,7 +18762,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
      }
  }
  
