@@ -5038,7 +5038,7 @@ pthread_mutex_t g_retired_chain_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 RetiredChain *g_retired_chain_pool = NULL;
 int g_retired_chain_pool_n = 0;
 TT_RETIRE_DRAIN_HOOK(g_dcomp_chain_drain_hook, dcomp_drain_retired_chains)
-RetiredChain *retired_chain_alloc(void *ch)
+[[gnu::noinline]] RetiredChain *retired_chain_alloc(void *ch)
 {
     RetiredChain *rc = NULL;
     {
@@ -5054,7 +5054,7 @@ RetiredChain *retired_chain_alloc(void *ch)
     if (rc) rc->chain = ch;
     return rc;
 }
-void retired_chain_recycle(RetiredChain *rc)
+[[gnu::noinline]] void retired_chain_recycle(RetiredChain *rc)
 {
     if (!rc) return;
     rc->chain = NULL;
@@ -5125,11 +5125,11 @@ void chain_guard_unwind(void *p)
 struct ChainGuard {
     RetiredChain *rc_ = NULL;
     tt::UnwindUndo u_;
-    explicit ChainGuard(void *init = NULL)
+    __attribute__((always_inline)) explicit ChainGuard(void *init = NULL)
         : rc_(retired_chain_alloc(init)),
           u_(rc_ ? (void *)rc_ : init, rc_ ? chain_guard_unwind : rel_chain_unwind, rc_ != NULL)
     {}
-    ~ChainGuard()
+    __attribute__((always_inline)) ~ChainGuard()
     {
         RetiredChain *rc = NULL;
         {

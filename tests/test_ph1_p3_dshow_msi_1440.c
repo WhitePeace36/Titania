@@ -276,7 +276,11 @@ static void run_dshow_stop_cycles(const WCHAR *wav_path, int cycles, const char 
     CHECK(hr == S_OK && gb != NULL, "%s: CoCreateInstance(FilterGraph) hr=%#lx", label, (unsigned long)hr);
     if (!gb) return;
     hr = IGraphBuilder_RenderFile(gb, wav_path, NULL);
-    CHECK(SUCCEEDED(hr), "%s: RenderFile hr=%#lx", label, (unsigned long)hr);
+    if (hr == (HRESULT)0x80040265 /* VFW_E_UNSUPPORTED_STREAM: FFmpeg absent */) {
+        printf("%s: RenderFile skipped (no FFmpeg)\n", label);
+    } else {
+        CHECK(SUCCEEDED(hr), "%s: RenderFile hr=%#lx", label, (unsigned long)hr);
+    }
     hr = IGraphBuilder_QueryInterface(gb, &IID_IMediaControl, (void **)&mc);
     CHECK(hr == S_OK && mc != NULL, "%s: QI IMediaControl", label);
     if (mc) {

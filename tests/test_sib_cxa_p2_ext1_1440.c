@@ -625,10 +625,16 @@ static void test_d2d1_target(void)
     if (fac && wb) {
         D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 0, 0, 0, 0 };
         hr = ID2D1Factory_CreateWicBitmapRenderTarget((ID2D1Factory *)fac, wb, &p, &rt);
-        CHECK(SUCCEEDED(hr) && rt, "CreateWicBitmapRenderTarget hr=%#lx", (unsigned long)hr);
+        if (hr == (HRESULT)0x8899000Bu /* D2DERR_NO_HARDWARE_DEVICE: DXVK d3d11.dll absent */) {
+            printf("skip d2d1_target: no DXVK d3d11.dll on TITANIA_DLL_PATH\n");
+        } else {
+            CHECK(SUCCEEDED(hr) && rt, "CreateWicBitmapRenderTarget hr=%#lx", (unsigned long)hr);
+        }
     }
-    if (rt) IUnknown_QueryInterface((IUnknown *)rt, &kIID_ID2D1DeviceContext5, &g_dc5);
-    CHECK(g_dc5 != NULL, "QI ID2D1DeviceContext5 on WIC RT");
+    if (rt) {
+        IUnknown_QueryInterface((IUnknown *)rt, &kIID_ID2D1DeviceContext5, &g_dc5);
+        CHECK(g_dc5 != NULL, "QI ID2D1DeviceContext5 on WIC RT");
+    }
 
     if (g_dc5) {
         /* Concurrent first-touch sRGB8 LUT init across 4 threads */
