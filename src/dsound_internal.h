@@ -15,6 +15,9 @@
 #include <string>
 #include <vector>
 
+#define TT_DS_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 /* Interfaces Titania calls on objects implemented elsewhere (WASAPI in src/audio.cpp) and the
@@ -910,7 +913,7 @@ inline void ds_drain_retired_mta_list(void *p)
     auto *list = static_cast<DsMtaCookieNode *>(p);
     if (!list) return;
     typedef HRESULT (WINAPI *dec_t)(void *);
-    auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage");
+    auto dec = (dec_t)TT_DS_CACHED_BUILTIN_("ole32", "CoDecrementMTAUsage");
     while (list) {
         DsMtaCookieNode *cur = list;
         list = cur->next;
@@ -968,7 +971,7 @@ public:
         auto drop_mta = [](void *c) {
             if (!c) return;
             typedef HRESULT (WINAPI *dec_t)(void *);
-            if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(c);
+            if (auto dec = (dec_t)TT_DS_CACHED_BUILTIN_("ole32", "CoDecrementMTAUsage")) dec(c);
         };
         DsMtaCookieNode *node = cookie ? new (std::nothrow) DsMtaCookieNode{ cookie, nullptr } : nullptr;
         if (node) tt_retire_drain_register(&g_ds_mta_drain_hook);
@@ -1038,3 +1041,5 @@ public:
     }
 };
 } // namespace tt_ds
+
+#undef TT_DS_CACHED_BUILTIN_

@@ -90,8 +90,6 @@ bool is_valid_unixlib_table(const unixlib_entry_t *t)
     return false;
 }
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-
 bool try_str_append2(std::string &out, const char *a, size_t alen, const char *b, size_t blen)
 {
     size_t tot = 0;
@@ -1110,8 +1108,10 @@ static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS st
 /* ================================================================== exports of Wine's unix ntdll (Linux ABI) */
 
 #define HOST extern "C" __attribute__((visibility("default"), used))
+#define UNIXLIB_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #define FWD(ret, name, params, args, ...) \
-    HOST ret name params { tt_ensure_thread(); static ret (WINAPI *fwd_) params; if (!fwd_) fwd_ = api<ret (WINAPI *) params>("ntdll", #name); return fwd_ args; }
+    HOST ret name params { tt_ensure_thread(); return ((ret (WINAPI *) params)UNIXLIB_CACHED_BUILTIN_("ntdll", #name)) args; }
 
 FWD(NTSTATUS, NtClose, (HANDLE h), (h))
 FWD(NTSTATUS, NtCreateKey, (HANDLE *k, DWORD a, void *oa, ULONG ti, void *cls, ULONG o, ULONG *d), (k, a, oa, ti, cls, o, d))

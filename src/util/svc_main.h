@@ -6,6 +6,9 @@
 #include "titania.h"
 #include <string.h>
 
+#define TT_SVC_MAIN_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 static WINAPI DWORD tt_svchost_ctrl_handler(DWORD ctrl, DWORD, void *, void *)
 {
     return (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 4 /* SERVICE_CONTROL_INTERROGATE */ ||
@@ -25,18 +28,8 @@ static inline void tt_svchost_service_main(const char16_t *def_name, DWORD argc,
     }
     using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);
     using set_stat_t = BOOL (WINAPI *)(void *, const DWORD *);
-    static reg_ctrl_t reg_ctrl_cache;
-    static set_stat_t set_stat_cache;
-    reg_ctrl_t reg_ctrl = __atomic_load_n(&reg_ctrl_cache, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!reg_ctrl, 0)) {
-        reg_ctrl = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");
-        if (reg_ctrl) __atomic_store_n(&reg_ctrl_cache, reg_ctrl, __ATOMIC_RELEASE);
-    }
-    set_stat_t set_stat = __atomic_load_n(&set_stat_cache, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!set_stat, 0)) {
-        set_stat = (set_stat_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
-        if (set_stat) __atomic_store_n(&set_stat_cache, set_stat, __ATOMIC_RELEASE);
-    }
+    auto reg_ctrl = (reg_ctrl_t)TT_SVC_MAIN_CACHED_BUILTIN_("advapi32", "RegisterServiceCtrlHandlerExW");
+    auto set_stat = (set_stat_t)TT_SVC_MAIN_CACHED_BUILTIN_("advapi32", "SetServiceStatus");
     if (!reg_ctrl || !set_stat) return;
     void *h = reg_ctrl(svc_name, tt_svchost_ctrl_handler, nullptr);
     if (!h) return;
@@ -47,3 +40,5 @@ static inline void tt_svchost_service_main(const char16_t *def_name, DWORD argc,
     st[1] = 1 /* SERVICE_STOPPED */; st[2] = 0;
     set_stat(h, st);
 }
+
+#undef TT_SVC_MAIN_CACHED_BUILTIN_

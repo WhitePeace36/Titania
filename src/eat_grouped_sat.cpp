@@ -68,6 +68,8 @@ extern DWORD tt_notify_service_status_change(HANDLE svc, DWORD mask, void *notif
 namespace {
 
 #define SAT_API(dll, sym, ret, ...) TT_BUILTIN_FN(dll, sym, ret __VA_OPT__(,) __VA_ARGS__)
+#define SAT_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 /* Common NTSTATUS / SECURITY_STATUS / Win32 / HRESULT constants */
 constexpr NTSTATUS ST_OK_                = (NTSTATUS)0x00000000;
@@ -5090,7 +5092,7 @@ static CDECL HRESULT tt_DtcGetTransactionManagerC(const char *host, const char *
     if (host && !read_astr(host, 512, tmp)) return E_INVALIDARG;
     if (tm && !read_astr(tm, 512, tmp)) return E_INVALIDARG;
     typedef HRESULT (CDECL *dtc_t)(const char *, const char *, const sat_guid *, DWORD, WORD, void *, void **);
-    auto fn_c = (dtc_t)tt_builtin_lookup("xolehlp", "DtcGetTransactionManager");
+    auto fn_c = (dtc_t)SAT_CACHED_BUILTIN_("xolehlp", "DtcGetTransactionManager");
     return fn_c ? fn_c(host, tm, riid, r1, r2, pv2, ppv) : E_FAIL;
 }
 
@@ -5104,7 +5106,7 @@ static CDECL HRESULT tt_DtcGetTransactionManagerEx(const char *host, const char 
     if (host && !read_astr(host, 512, tmp)) return E_INVALIDARG;
     if (tm && !read_astr(tm, 512, tmp)) return E_INVALIDARG;
     typedef HRESULT (CDECL *dtcex_t)(const char *, const char *, const sat_guid *, DWORD, void *, void **);
-    auto fn_c = (dtcex_t)tt_builtin_lookup("xolehlp", "DtcGetTransactionManagerExA");
+    auto fn_c = (dtcex_t)SAT_CACHED_BUILTIN_("xolehlp", "DtcGetTransactionManagerExA");
     return fn_c ? fn_c(host, tm, riid, opts, cfg, ppv) : E_FAIL;
 }
 

@@ -30,6 +30,9 @@
 #include <string_view>
 #include <vector>
 
+#define TT_SSDP_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 struct tt_upnp_url {
     std::string host;
     uint16_t port = 80;
@@ -249,7 +252,7 @@ static inline uint16_t tt_upnp_test_ssdp_port()
         snprintf(v, sizeof v, "%s", ev);
     } else if (tt_thread_has_teb()) {
         typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-        gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+        gev_t gev = (gev_t)TT_SSDP_CACHED_BUILTIN_("kernel32", "GetEnvironmentVariableA");
         DWORD n = gev ? gev("TITANIA_TEST_SSDP_PORT", v, sizeof v) : 0;
         if (!n || n >= sizeof v) return 0;
     } else {
@@ -806,3 +809,5 @@ static inline bool tt_upnp_igd_discover(tt_upnp_igd &out)
     }
     return false;
 }
+
+#undef TT_SSDP_CACHED_BUILTIN_

@@ -38,6 +38,9 @@
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
 #include <poll.h>
+
+#define TRAY_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include <pthread.h>
 #include <errno.h>
 #include <sys/eventfd.h>
@@ -755,7 +758,7 @@ void init_names()
 {
     if (!app_id.empty()) return;
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
-    gmf_t gmf = (gmf_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    gmf_t gmf = (gmf_t)TRAY_CACHED_BUILTIN_("kernel32", "GetModuleFileNameW");
     DWORD saved_err = tt_get_last_error();
     std::vector<WCHAR> path;
     DWORD len = 0;
@@ -781,7 +784,7 @@ void init_names()
     }
     if (n.size() > 4 && (n.compare(n.size() - 4, 4, u".exe") == 0 || n.compare(n.size() - 4, 4, u".EXE") == 0)) n.resize(n.size() - 4);
     typedef UINT (WINAPI *rwm_t)(const WCHAR *);
-    rwm_t rwm = (rwm_t)tt_builtin_lookup("user32", "RegisterWindowMessageW");
+    rwm_t rwm = (rwm_t)TRAY_CACHED_BUILTIN_("user32", "RegisterWindowMessageW");
     if (rwm) taskbar_created = rwm((const WCHAR *)u"TaskbarCreated");
     if (!n.empty()) {
         size_t max_u8 = 0;

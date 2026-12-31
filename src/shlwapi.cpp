@@ -33,6 +33,9 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 
+#define SHLWAPI_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 namespace {
 constexpr size_t MAXP = 260;
 typedef std::u16string ws;
@@ -757,7 +760,7 @@ static WINAPI LONG tt_SHLoadIndirectString(const WCHAR *src, WCHAR *out, UINT ca
 static WINAPI LONG tt_SHAutoComplete(HWND h, DWORD f)
 {
     if (!h) return E_INVALIDARG;
-    auto is_win = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+    auto is_win = (BOOL (WINAPI *)(HWND))SHLWAPI_CACHED_BUILTIN_("user32", "IsWindow");
     if (!is_win || !is_win(h)) return E_INVALIDARG;
     constexpr DWORD SHACF_AUTOSUGGEST_FORCE_ON_ = 0x10000000u;
     constexpr DWORD SHACF_AUTOSUGGEST_FORCE_OFF_ = 0x20000000u;
@@ -769,7 +772,7 @@ static WINAPI LONG tt_SHAutoComplete(HWND h, DWORD f)
         return E_INVALIDARG;
     DWORD eff = f;
     if ((eff & SHACF_SOURCES_MASK_) == 0) eff |= 0x00000007u; /* SHACF_FILESYSTEM | SHACF_URLALL */
-    auto set_prop = (BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE))tt_builtin_lookup("user32", "SetPropW");
+    auto set_prop = (BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE))SHLWAPI_CACHED_BUILTIN_("user32", "SetPropW");
     if (set_prop) {
         static const WCHAR prop_name[] = { 'T','i','t','a','n','i','a','A','u','t','o','C','o','m','p','l','e','t','e','F','l','a','g','s',0 };
         set_prop(h, prop_name, (HANDLE)(uintptr_t)eff);

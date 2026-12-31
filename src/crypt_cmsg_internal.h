@@ -66,7 +66,33 @@ struct CHAIN_ELEMENT_ { DWORD cbSize; const CERT_CONTEXT *pCertContext; };
 struct SIMPLE_CHAIN_ { DWORD cbSize, dwErrorStatus, dwInfoStatus, cElement; CHAIN_ELEMENT_ **rgpElement; };
 struct CHAIN_CONTEXT_ { DWORD cbSize, dwErrorStatus, dwInfoStatus, cChain; SIMPLE_CHAIN_ **rgpChain; };
 
-template <class T> T api(const char *dll, const char *fn) { return (T)tt_builtin_lookup(dll, fn); }
+struct api_lit_ {
+    const char *p;
+    template <size_t N> consteval api_lit_(const char (&s)[N]) : p(s) {}
+};
+struct api_slot_ { void *fn; const char *dll; const char *name; uint8_t state; };
+inline WINAPI __attribute__((noinline, cold)) void *api_slot_slow_(api_slot_ *s, const char *dll, const char *name)
+{
+    void *tmp = nullptr;
+    void *f = tt_builtin_lookup_slot(&tmp, dll, name);
+    if (f && __atomic_load_n(&s->state, __ATOMIC_RELAXED) == 0) {
+        uint8_t exp = 0;
+        if (__atomic_compare_exchange_n(&s->state, &exp, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            s->dll = dll; s->name = name; s->fn = f;
+            __atomic_store_n(&s->state, 2, __ATOMIC_RELEASE);
+        }
+    }
+    return f;
+}
+template <class T, class Tag = decltype([] {})>
+__attribute__((always_inline)) static inline T api(api_lit_ dll, api_lit_ fn)
+{
+    static api_slot_ slot_ = {};
+    if (__builtin_expect(__atomic_load_n(&slot_.state, __ATOMIC_ACQUIRE) == 2 &&
+                         slot_.dll == dll.p && slot_.name == fn.p, 1))
+        return (T)slot_.fn;
+    return (T)api_slot_slow_(&slot_, dll.p, fn.p);
+}
 
 struct algid_t { std::string oid; bytes par; };   /* par: the parameters' DER, empty when absent */
 struct attr_t { std::string oid; std::vector<bytes> vals; };

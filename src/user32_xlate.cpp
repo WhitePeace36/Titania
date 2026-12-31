@@ -15,6 +15,9 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 
+#define XLATE_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 /* ------------------------------------------------------------------ A/W message translation */
 /* Windows translates the parameters of character and text messages whenever the API that hands a message
  * over (SendMessageA/W & co., DispatchMessageA/W, CallWindowProcA/W, CreateWindowExA/W) and the procedure
@@ -123,11 +126,11 @@ static __attribute__((noinline)) void defproc_targets_init(void)
         defproc_targets[0][0] = (const void *)tt_DefWindowProcA;
         defproc_targets[0][1] = tt_defdlgproc_a;
         defproc_targets[0][2] = tt_defmdichildproc_a;
-        defproc_targets[0][3] = tt_builtin_thunk_target(tt_builtin_lookup("user32", "DefFrameProcA"));
+        defproc_targets[0][3] = tt_builtin_thunk_target(XLATE_CACHED_BUILTIN_("user32", "DefFrameProcA"));
         defproc_targets[1][0] = (const void *)tt_DefWindowProcW;
         defproc_targets[1][1] = tt_defdlgproc_w;
         defproc_targets[1][2] = tt_defmdichildproc_w;
-        defproc_targets[1][3] = tt_builtin_thunk_target(tt_builtin_lookup("user32", "DefFrameProcW"));
+        defproc_targets[1][3] = tt_builtin_thunk_target(XLATE_CACHED_BUILTIN_("user32", "DefFrameProcW"));
         __atomic_store_n(&defproc_targets_state, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&defprocs_lock);

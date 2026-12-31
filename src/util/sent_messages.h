@@ -3,6 +3,9 @@
 #pragma once
 #include "titania.h"
 
+#define TT_SENT_MSG_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 namespace tt {
 
 /* a thread without a message queue has no window: nobody can be sending to it */
@@ -14,8 +17,7 @@ static inline bool can_get_sent_messages()
 static inline void answer_sent_messages()
 {
     if (tt_nosuspend || !can_get_sent_messages()) return;
-    static void *s_peek;
-    auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_cached_builtin(&s_peek, "user32", "PeekMessageW");
+    auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))TT_SENT_MSG_CACHED_BUILTIN_("user32", "PeekMessageW");
     uint64_t msg[8];
     if (peek) peek(msg, nullptr, 0, 0, 0x0040u << 16 /* PM_NOREMOVE | PM_QS_SENDMESSAGE */);
 }
@@ -36,3 +38,5 @@ static inline void cond_wait_answering(pthread_cond_t *c, pthread_mutex_t *m, DW
 }
 
 }
+
+#undef TT_SENT_MSG_CACHED_BUILTIN_

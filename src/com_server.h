@@ -2,6 +2,9 @@
  * programs call, but without their demand that the thread has initialised COM */
 #pragma once
 #include "com.h"
+
+#define TT_COM_SRV_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 WINAPI HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out);   /* a builtin DLL's DllGetClassObject */
 HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out);   /* also where Windows loads the server itself (MFT activation) */
 /* Reusable FTM tear-off QueryInterface helper (marshal.cpp): handles IID_IMarshal / IID_IMarshal2
@@ -43,8 +46,10 @@ struct tt_com_mta_hold {
 /* OleInitialize around a call into a DLL's DllRegisterServer or DllInstall */
 struct tt_ole_scope {
     bool in;
-    tt_ole_scope() { auto f = (LONG (WINAPI *)(void *))tt_builtin_lookup("ole32", "OleInitialize"); in = f && f(nullptr) >= 0; }
-    ~tt_ole_scope() { if (in) if (auto f = (void (WINAPI *)(void))tt_builtin_lookup("ole32", "OleUninitialize")) f(); }
+    tt_ole_scope() { auto f = (LONG (WINAPI *)(void *))TT_COM_SRV_CACHED_BUILTIN_("ole32", "OleInitialize"); in = f && f(nullptr) >= 0; }
+    ~tt_ole_scope() { if (in) if (auto f = (void (WINAPI *)(void))TT_COM_SRV_CACHED_BUILTIN_("ole32", "OleUninitialize")) f(); }
     tt_ole_scope(const tt_ole_scope &) = delete;
     tt_ole_scope &operator=(const tt_ole_scope &) = delete;
 };
+
+#undef TT_COM_SRV_CACHED_BUILTIN_

@@ -362,7 +362,34 @@ static_assert(sizeof(WSAPROTOCOL_INFOW_) == 628, "WSAPROTOCOL_INFOW layout");
 typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS;
 typedef struct { LONG tv_sec, tv_usec; } WS_TIMEVAL;
 typedef struct { char *h_name; char **h_aliases; short h_addrtype, h_length; char **h_addr_list; } ws_hostent;
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+namespace tt_ws2 {
+struct k32_lit_ {
+    const char *p;
+    template <size_t N> consteval k32_lit_(const char (&s)[N]) : p(s) {}
+};
+struct k32_slot_ { void *fn; const char *name; uint8_t state; };
+inline WINAPI __attribute__((noinline, cold)) void *k32_slot_slow_(k32_slot_ *s, const char *name)
+{
+    void *tmp = nullptr;
+    void *f = tt_builtin_lookup_slot(&tmp, "kernel32", name);
+    if (f && __atomic_load_n(&s->state, __ATOMIC_RELAXED) == 0) {
+        uint8_t exp = 0;
+        if (__atomic_compare_exchange_n(&s->state, &exp, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            s->name = name; s->fn = f;
+            __atomic_store_n(&s->state, 2, __ATOMIC_RELEASE);
+        }
+    }
+    return f;
+}
+}
+template <class F, class Tag = decltype([] {})>
+__attribute__((always_inline)) static inline F k32(tt_ws2::k32_lit_ n)
+{
+    static tt_ws2::k32_slot_ slot_ = {};
+    if (__builtin_expect(__atomic_load_n(&slot_.state, __ATOMIC_ACQUIRE) == 2 && slot_.name == n.p, 1))
+        return (F)slot_.fn;
+    return (F)tt_ws2::k32_slot_slow_(&slot_, n.p);
+}
 struct udp_errs { int cls; bool icmp_match, local_match; };
 typedef struct { SOCKET fd; SHORT events, revents; } WSAPOLLFD;
 /* defined in one ws2_32*.cpp file and used by the others */

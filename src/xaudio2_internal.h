@@ -22,6 +22,9 @@
 #include <unordered_map>
 #include <vector>
 
+#define TT_XA2_CACHED_BUILTIN_(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 /* src/xaudio2_codec.cpp: xWMA/XMA2 packets -> interleaved float (nullptr/-1 without FFmpeg) */
@@ -193,7 +196,33 @@ inline constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRend
 inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_PCM_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_PCM;
 inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+struct api_lit_ {
+    const char *p;
+    template <size_t N> consteval api_lit_(const char (&s)[N]) : p(s) {}
+};
+struct api_slot_ { void *fn; const char *dll; const char *name; uint8_t state; };
+inline WINAPI __attribute__((noinline, cold)) void *api_slot_slow_(api_slot_ *s, const char *dll, const char *name)
+{
+    void *tmp = nullptr;
+    void *f = tt_builtin_lookup_slot(&tmp, dll, name);
+    if (f && __atomic_load_n(&s->state, __ATOMIC_RELAXED) == 0) {
+        uint8_t exp = 0;
+        if (__atomic_compare_exchange_n(&s->state, &exp, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            s->dll = dll; s->name = name; s->fn = f;
+            __atomic_store_n(&s->state, 2, __ATOMIC_RELEASE);
+        }
+    }
+    return f;
+}
+template <class F, class Tag = decltype([] {})>
+__attribute__((always_inline)) static inline F api(api_lit_ dll, api_lit_ name)
+{
+    static api_slot_ slot_ = {};
+    if (__builtin_expect(__atomic_load_n(&slot_.state, __ATOMIC_ACQUIRE) == 2 &&
+                         slot_.dll == dll.p && slot_.name == name.p, 1))
+        return (F)slot_.fn;
+    return (F)api_slot_slow_(&slot_, dll.p, name.p);
+}
 inline BOOL k32_set_event(HANDLE h)
 {
     static void *slot;
@@ -1055,7 +1084,7 @@ public:
     Engine() = default;
     bool init()
     {
-        auto create_ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+        auto create_ev = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))TT_XA2_CACHED_BUILTIN_("kernel32", "CreateEventW");
         if (!create_ev) return false;
         wake = create_ev(nullptr, FALSE, FALSE, nullptr);
         dev_event = create_ev(nullptr, FALSE, FALSE, nullptr);
@@ -1117,7 +1146,7 @@ public:
         auto *self = static_cast<Engine *>(p);
         if (!self || tt_unwind_ending) return;
         { EngineHold l(self->lock); self->quit = true; }
-        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto close_h = (BOOL (WINAPI *)(HANDLE))TT_XA2_CACHED_BUILTIN_("kernel32", "CloseHandle");
         if (HANDLE th = self->thread) {
             self->thread = nullptr;
             if (!self->self_delete) {
@@ -1141,7 +1170,7 @@ public:
     ~Engine()
     {
         { EngineHold l(lock); quit = true; }
-        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto close_h = (BOOL (WINAPI *)(HANDLE))TT_XA2_CACHED_BUILTIN_("kernel32", "CloseHandle");
         if (HANDLE th = thread) {
             thread = nullptr;
             if (!self_delete) {
@@ -1507,3 +1536,5 @@ public:
     UINT32 bytes_required(Voice *v, UINT32 need);
 };
 } // namespace tt_xa2
+
+#undef TT_XA2_CACHED_BUILTIN_
