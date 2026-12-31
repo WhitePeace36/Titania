@@ -736,8 +736,8 @@ void *tt_d3d_native_resolve_sym(const char *lname, const char *sym)
     return rfn ? rfn(lname, sym) : (g_stacks[s].so ? dlsym(g_stacks[s].so, sym) : nullptr);
 }
 
-/* Lock-free check for loader.cpp::is_code(fn): true if fn lies inside a loaded native D3D .so PF_X segment. */
-bool tt_d3d_native_is_code(const void *p)
+/* Lock-free check for loader.cpp::is_code(fn) / tt_code_callable(p): true if fn lies inside a loaded native D3D .so PF_X segment. */
+WINAPI __attribute__((no_stack_protector)) bool tt_d3d_native_is_code(const void *p)
 {
     uint32_t n = __atomic_load_n(&g_spans.ncode, __ATOMIC_ACQUIRE);
     if (!n) return false;
