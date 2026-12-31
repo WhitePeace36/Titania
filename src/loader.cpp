@@ -279,10 +279,8 @@ static void ldr64_sync_links(ldr_global_mem *g)
 static_assert(sizeof(ldr_global_mem) <= 0x1000, "ldr_global_mem fits one page");
 static ldr_global_mem *g_ldr_globals;
 static ldr_global_mem g_ldr_globals_fallback;
-static ldr_global_mem *ldr_globals(void)
+static WINAPI __attribute__((noinline, cold)) ldr_global_mem *ldr_globals_init(void)
 {
-    ldr_global_mem *p = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(p != NULL, 1)) return p;
     void *m = tt_vm_mmap_user(0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ldr_global_mem *cand = (m && m != MAP_FAILED) ? (ldr_global_mem *)m : &g_ldr_globals_fallback;
     cand->loader_lock = { NULL, -1, 0, NULL, NULL, 0 };
@@ -291,6 +289,11 @@ static ldr_global_mem *ldr_globals(void)
         return cand;
     if (cand != &g_ldr_globals_fallback) munmap(cand, 0x1000);
     return exp;
+}
+static inline ldr_global_mem *ldr_globals(void)
+{
+    ldr_global_mem *p = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != NULL, 1) ? p : ldr_globals_init();
 }
 static inline rtl_cs &loader_lock_mirror(void) { return ldr_globals()->loader_lock; }
 /* Relocate ldr_global_mem (PEB->Ldr, ldr_hash_table[32], PEB->LoaderLock) into ntdll.dll's
@@ -12779,13 +12782,21 @@ static bool init_module(tt_module *m, void *attach_reserved)
 
 /* After NtTerminateProcess(NULL, code) / ExitProcess terminates a thread that was holding LdrLockLoaderLock,
  * reset both the underlying recursive mutex and its PEB.LoaderLock mirror so the surviving thread never deadlocks. */
-static std::vector<ULONG_PTR> &ldr_lock_cookies(void)
+alignas(std::vector<ULONG_PTR>) static unsigned char g_ldr_lock_cookies_buf[sizeof(std::vector<ULONG_PTR>)];
+static std::vector<ULONG_PTR> *g_ldr_lock_cookies;
+static WINAPI __attribute__((noinline, cold)) std::vector<ULONG_PTR> *ldr_lock_cookies_init(void)
 {
-    static auto *v = new std::vector<ULONG_PTR>;
-    return *v;
+    static auto *v = new (g_ldr_lock_cookies_buf) std::vector<ULONG_PTR>();
+    __atomic_store_n(&g_ldr_lock_cookies, v, __ATOMIC_RELEASE);
+    return v;
+}
+static inline std::vector<ULONG_PTR> &ldr_lock_cookies(void)
+{
+    auto *p = __atomic_load_n(&g_ldr_lock_cookies, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *ldr_lock_cookies_init();
 }
 static ULONG_PTR ldr_cookie_seq;
-static void loader_mirror_inc(void)
+static WINAPI __attribute__((noinline)) void loader_mirror_inc(void)
 {
     HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));   /* ClientId.UniqueThread */
     rtl_cs &cs = loader_lock_mirror();
@@ -12794,7 +12805,7 @@ static void loader_mirror_inc(void)
         __atomic_store_n(&cs.LockCount, (LONG)-2, __ATOMIC_RELEASE);
     }
 }
-static void loader_mirror_dec(void)
+static WINAPI __attribute__((noinline)) void loader_mirror_dec(void)
 {
     rtl_cs &cs = loader_lock_mirror();
     if (!--cs.RecursionCount) {
@@ -12860,7 +12871,7 @@ void tt_loader_unlock_for_thread_exit(void)
     while (tt_loader_cm.owned_by_self())
         tt::loader_unlock_plain();
 }
-static NTSTATUS ldr_lock_fail(ULONG flags, NTSTATUS st)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS ldr_lock_fail(ULONG flags, NTSTATUS st)
 {
     if (flags & 1u /* LDR_LOCK_LOADER_LOCK_FLAG_RAISE_ON_ERRORS */) {
         typedef void (WINAPI *raise_st_t)(NTSTATUS);
@@ -12925,7 +12936,15 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
     }
     return 0;
 }
-static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI __attribute__((noinline)) void ldr_unlock_plain_ms(void)
+{
+    tt::loader_unlock_plain();
+    refs_left_check();
+}
+static WINAPI TT_NOSP NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
 {
     if (flags & ~1u) return ldr_lock_fail(flags, (NTSTATUS)0xC00000EF);
     if (!cookie) return 0;
@@ -12937,8 +12956,7 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
         return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);   /* forged/out-of-order/outer DllMain lock */
     ck.pop_back();
     loader_mirror_dec();
-    tt::loader_unlock_plain();
-    refs_left_check();
+    ldr_unlock_plain_ms();
     return 0;
 }
 void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loader_lock_mirror(); }

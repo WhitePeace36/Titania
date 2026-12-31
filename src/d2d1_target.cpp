@@ -251,7 +251,8 @@ struct GdiUserFns {
     int (WINAPI *SaveDC)(HDC);
     BOOL (WINAPI *RestoreDC)(HDC, int);
 };
-static const GdiUserFns &gdi_user()
+static const GdiUserFns *g_gdi_user_fns = nullptr;
+static WINAPI __attribute__((noinline, cold)) const GdiUserFns *gdi_user_init()
 {
     static const GdiUserFns f = {
         (void *(WINAPI *)(HDC, void *))tt_builtin_lookup("gdi32", "SelectObject"),
@@ -267,7 +268,13 @@ static const GdiUserFns &gdi_user()
         (int (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "SaveDC"),
         (BOOL (WINAPI *)(HDC, int))tt_builtin_lookup("gdi32", "RestoreDC"),
     };
-    return f;
+    __atomic_store_n(&g_gdi_user_fns, &f, __ATOMIC_RELEASE);
+    return &f;
+}
+static inline const GdiUserFns &gdi_user()
+{
+    const GdiUserFns *p = __atomic_load_n(&g_gdi_user_fns, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *gdi_user_init();
 }
 
 struct TextRenderer;
@@ -1347,7 +1354,7 @@ struct RT {
     void unwind_layer(ClipEntry &e, bool composite);
     void draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options);
     void draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options);
-    void begin_draw();
+    void WINAPI __attribute__((noipa)) begin_draw();
     HRESULT end_draw(D2D1_TAG *t1, D2D1_TAG *t2);
     HRESULT flush(D2D1_TAG *t1, D2D1_TAG *t2)
     {
@@ -1760,7 +1767,7 @@ static HRESULT wic_lock_fits(UINT w, UINT h, UINT stride, UINT size, const BYTE 
     uint64_t row = (uint64_t)w * bpp;
     return stride >= row && size >= (uint64_t)stride * (h - 1) + row ? S_OK : WINCODEC_ERR_INSUFFICIENTBUFFER_;
 }
-void RT::begin_draw()
+void WINAPI __attribute__((noipa)) RT::begin_draw()
 {
     if (drawing) { set_error(D2DERR_WRONG_STATE); return; }
     drawing = true;
@@ -3153,7 +3160,7 @@ static void WINAPI __attribute__((noinline)) rt_clear(RT *r, const D2D1_COLOR_F 
     r->clear(c);
 }
 
-static void WINAPI __attribute__((noinline)) rt_begin_draw(RT *r)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_begin_draw(RT *r)
 {
     ComPin pin(r->self);
     RTL;
@@ -5120,7 +5127,7 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     static void destroy(void *p) { rt_obj_destroy<HwndRTObj>(p); }
     ~HwndRTObj() { unpublish(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1HwndRenderTarget }); }
-    UINT32 WINAPI CheckWindowState() override
+    UINT32 WINAPI TT_NOSP CheckWindowState() override
     {
         auto iconic = gdi_user().IsIconic;
         return (iconic && iconic(core.hwnd)) || core.occluded ? 1 /* D2D1_WINDOW_STATE_OCCLUDED */ : 0;

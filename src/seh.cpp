@@ -1719,7 +1719,10 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
 }
 extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm);   /* process_suspend.cpp */
 static bool on_this_stack(uintptr_t a);
-extern "C" WINAPI __attribute__((noinline, cold)) void tt_pe_look(void)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+extern "C" WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_pe_look(void)
 {
     alignas(16) CONTEXT set;
     alignas(16) uint8_t ymmh[256];
@@ -6153,11 +6156,8 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 /* RtlWalkFrameChain / RtlGetCallersAddress (x64): asm entry captures the caller's CONTEXT with
  * Rip = return address and Rsp = post-return stack pointer, then unwinds through PE .pdata /
  * leaf return slots using zero-syscall probes so corrupt stacks or invalid caller buffers never fault. */
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
+static WINAPI __attribute__((noinline, cold)) bool pc_is_guest_code_slow(uintptr_t pc, tt_walk_module &in)
 {
-    if (pc < 0x10000) return false;
-    uint8_t b = 0;
-    if (!tt_peek_u8((const void *)pc, &b)) return false;
     if (in.find(pc)) return true;
     if (host_exec_code((DWORD64)pc)) return false;
     DWORD64 base = 0;
@@ -6167,7 +6167,15 @@ extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
     int prot = tt_vm_program_prot((const void *)pc);
     return prot > 0 && (prot & 0xF0);
 }
-extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi, tt_walk_module &in)
+extern "C" WINAPI TT_NOSP __attribute__((noipa)) bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
+{
+    if (pc < 0x10000) return false;
+    uint8_t b = 0;
+    if (!tt_peek_u8((const void *)pc, &b)) return false;
+    if (__builtin_expect(in.holds(pc), 1)) return true;
+    return pc_is_guest_code_slow(pc, in);
+}
+extern "C" WINAPI bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi, tt_walk_module &in)
 {
     DWORD64 pc = ctx->Rip, base = 0, frame = 0;
     void *data = nullptr;
@@ -6213,11 +6221,11 @@ static ULONG walk_frame_chain_from_impl(CONTEXT *ctx, void **callers, ULONG coun
     }
     return got;
 }
-extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, void **callers, ULONG count, ULONG flags)
+extern "C" [[gnu::used]] WINAPI TT_NOSP ULONG tt_walk_frame_chain_from(CONTEXT *ctx, void **callers, ULONG count, ULONG flags)
 {
     return walk_frame_chain_from_impl(ctx, callers, count, flags, true);
 }
-extern "C" [[gnu::used]] WINAPI void tt_get_callers_address_from(CONTEXT *ctx, void **caller, void **callers_caller)
+extern "C" [[gnu::used]] WINAPI TT_NOSP void tt_get_callers_address_from(CONTEXT *ctx, void **caller, void **callers_caller)
 {
     void *frames[2] = { nullptr, nullptr };
     ULONG n = walk_frame_chain_from_impl(ctx, frames, 3, 1u << 8, false);

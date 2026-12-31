@@ -24,7 +24,7 @@ struct tt_walk_module {
     }
 };
 
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in);   /* seh.cpp / seh32.cpp */
+extern "C" WINAPI bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in);   /* seh.cpp / seh32.cpp */
 #ifdef __x86_64__
-extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi, tt_walk_module &in);   /* seh.cpp */
+extern "C" WINAPI bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi, tt_walk_module &in);   /* seh.cpp */
 #endif

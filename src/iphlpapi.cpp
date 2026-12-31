@@ -19,6 +19,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/popcount.h"
 #include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "nt_io.h"
@@ -4510,7 +4511,7 @@ static WINAPI DWORD tt_PfUnBindInterface(HANDLE h)
 
 /* ------------------------------------------------------------------ additional NetIO / *2 APIs */
 
-static WINAPI DWORD tt_ConvertIpv4MaskToLength(ULONG mask, BYTE *len)
+static WINAPI TT_NOSP DWORD tt_ConvertIpv4MaskToLength(ULONG mask, BYTE *len)
 {
     if (!len) return ERR_INVALID_PARAMETER;
     uint32_t h = ntohl(mask);
@@ -4520,7 +4521,7 @@ static WINAPI DWORD tt_ConvertIpv4MaskToLength(ULONG mask, BYTE *len)
     }
     uint32_t inv = ~h;
     if (inv & (inv + 1u)) return ERR_INVALID_PARAMETER;   /* *len untouched (Win11 26100; bug: 0xFF) */
-    BYTE out = (BYTE)__builtin_popcount(h);
+    BYTE out = (BYTE)tt_popcount32(h);
     return tt_probe_poke_copy(len, &out, sizeof out) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
 }
 

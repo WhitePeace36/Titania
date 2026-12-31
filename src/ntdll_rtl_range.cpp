@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/base64.h"
+#include "util/popcount.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -737,9 +738,9 @@ static WINAPI ULONG tt_RtlNumberOfClearBitsInRange(const RTL_BITMAP_ *b, ULONG s
     return (end - start) - tt_RtlNumberOfSetBitsInRange(b, start, end - start);
 }
 
-static WINAPI SIZE_T tt_RtlNumberOfSetBitsUlongPtr(ULONG_PTR target)
+static WINAPI TT_NOSP SIZE_T tt_RtlNumberOfSetBitsUlongPtr(ULONG_PTR target)
 {
-    return (SIZE_T)__builtin_popcountll((unsigned long long)target);
+    return (SIZE_T)tt_popcount64((uint64_t)target);
 }
 
 static WINAPI void tt_RtlInitializeBitMapEx(RTL_BITMAP_EX_ *b, ULONG64 *buf, ULONG64 size)
@@ -854,18 +855,18 @@ static WINAPI ULONG64 tt_RtlFindSetBitsAndClearEx(RTL_BITMAP_EX_ *b, ULONG64 nee
     return pos;
 }
 
-static WINAPI ULONG64 tt_RtlNumberOfSetBitsEx(const RTL_BITMAP_EX_ *b)
+static WINAPI TT_NOSP ULONG64 tt_RtlNumberOfSetBitsEx(const RTL_BITMAP_EX_ *b)
 {
     if (!b || !b->Buffer || !b->SizeOfBitMap) return 0;
     ULONG64 full = b->SizeOfBitMap >> 6;
     ULONG64 cnt = 0;
-    for (ULONG64 i = 0; i < full; i++) cnt += (ULONG64)__builtin_popcountll(b->Buffer[i]);
+    for (ULONG64 i = 0; i < full; i++) cnt += (ULONG64)tt_popcount64(b->Buffer[i]);
     ULONG64 rem = b->SizeOfBitMap & 63ULL;
-    if (rem) cnt += (ULONG64)__builtin_popcountll(b->Buffer[full] & ((1ULL << rem) - 1ULL));
+    if (rem) cnt += (ULONG64)tt_popcount64(b->Buffer[full] & ((1ULL << rem) - 1ULL));
     return cnt;
 }
 
-static WINAPI ULONG64 tt_RtlNumberOfClearBitsEx(const RTL_BITMAP_EX_ *b)
+static WINAPI TT_NOSP ULONG64 tt_RtlNumberOfClearBitsEx(const RTL_BITMAP_EX_ *b)
 {
     if (!b || !b->Buffer) return 0;
     return b->SizeOfBitMap - tt_RtlNumberOfSetBitsEx(b);

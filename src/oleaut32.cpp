@@ -180,7 +180,7 @@ static WINAPI __attribute__((noinline, cold)) bool bstr_defer_free_ms(BSTR s)
 {
     return bstr_defer_free(s);
 }
-extern "C" WINAPI void tt_SysFreeString(BSTR s)
+extern "C" WINAPI __attribute__((noipa)) void tt_SysFreeString(BSTR s)
 {
     if (!s) return;
     if (__builtin_expect(__atomic_load_n(&g_bstr_pinned, __ATOMIC_ACQUIRE) != 0, 0) && bstr_defer_free_ms(s)) return;
@@ -1121,7 +1121,7 @@ template <VARTYPE VT, class T> static HRESULT var_from(const VARIANT &in, T *out
 #define VOFF 8
 static VARIANT vbstr(const WCHAR *s) { VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = (BSTR)s; return v; }
 /* the BSTR in vbstr() is borrowed: VariantChangeType copies its source first, so it is never freed */
-static WINAPI HRESULT tt_VarI4FromStr(const WCHAR *s, LCID l, ULONG f, LONG *o)
+static WINAPI TT_NOSP HRESULT tt_VarI4FromStr(const WCHAR *s, LCID l, ULONG f, LONG *o)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
@@ -1130,7 +1130,7 @@ static WINAPI HRESULT tt_VarI4FromStr(const WCHAR *s, LCID l, ULONG f, LONG *o)
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI HRESULT tt_VarI8FromStr(const WCHAR *s, LCID l, ULONG f, LONGLONG *o)
+static WINAPI TT_NOSP HRESULT tt_VarI8FromStr(const WCHAR *s, LCID l, ULONG f, LONGLONG *o)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
@@ -1139,7 +1139,7 @@ static WINAPI HRESULT tt_VarI8FromStr(const WCHAR *s, LCID l, ULONG f, LONGLONG 
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI HRESULT tt_VarUI4FromStr(const WCHAR *s, LCID l, ULONG f, ULONG *o)
+static WINAPI TT_NOSP HRESULT tt_VarUI4FromStr(const WCHAR *s, LCID l, ULONG f, ULONG *o)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
@@ -1148,7 +1148,7 @@ static WINAPI HRESULT tt_VarUI4FromStr(const WCHAR *s, LCID l, ULONG f, ULONG *o
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI HRESULT tt_VarR8FromStr(const WCHAR *s, LCID l, ULONG f, double *o)
+static WINAPI TT_NOSP HRESULT tt_VarR8FromStr(const WCHAR *s, LCID l, ULONG f, double *o)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
@@ -1157,7 +1157,7 @@ static WINAPI HRESULT tt_VarR8FromStr(const WCHAR *s, LCID l, ULONG f, double *o
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI HRESULT tt_VarBoolFromStr(const WCHAR *s, LCID l, ULONG f, VARIANT_BOOL *o)
+static WINAPI TT_NOSP HRESULT tt_VarBoolFromStr(const WCHAR *s, LCID l, ULONG f, VARIANT_BOOL *o)
 {
     if (!o) return E_INVALIDARG;
     if (!s) return DISP_E_TYPEMISMATCH;

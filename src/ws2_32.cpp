@@ -2751,13 +2751,127 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
 }
 
+static constexpr uint32_t WS2_APC_ARGS_POOL_CAP = 64;
+static pthread_mutex_t g_apc_args_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *g_apc_args_head = nullptr;
+static uint32_t g_apc_args_cnt = 0;
+static_assert(sizeof(apc_args) >= sizeof(void *) && alignof(apc_args) >= alignof(void *), "apc_args freelist");
+
+static apc_args *alloc_apc_args()
+{
+    void *p = nullptr;
+    {
+        tt::ScopedLock l(g_apc_args_lock);
+        if (g_apc_args_head) {
+            p = g_apc_args_head;
+            memcpy(&g_apc_args_head, p, sizeof g_apc_args_head);
+            g_apc_args_cnt--;
+        }
+    }
+    return p ? (apc_args *)p : (apc_args *)malloc(sizeof(apc_args));
+}
+static WINAPI __attribute__((noinline, cold)) void free_apc_args_cold_ms(void *p) { free(p); }
+static WINAPI __attribute__((noinline)) TT_NOSP void free_apc_args_ms(apc_args *a)
+{
+    if (!a) return;
+    bool pooled = false;
+    {
+        tt::ScopedLock l(g_apc_args_lock);
+        if (g_apc_args_cnt < WS2_APC_ARGS_POOL_CAP) {
+            memcpy((void *)a, &g_apc_args_head, sizeof g_apc_args_head);
+            g_apc_args_head = a;
+            g_apc_args_cnt++;
+            pooled = true;
+        }
+    }
+    if (__builtin_expect(!pooled, 0)) free_apc_args_cold_ms(a);
+}
+static void apc_args_drop(ULONG_PTR p) { free_apc_args_ms((apc_args *)p); }
+static void drain_apc_args_pool()
+{
+    void *head = nullptr;
+    {
+        tt::ScopedLock l(g_apc_args_lock);
+        head = g_apc_args_head;
+        g_apc_args_head = nullptr;
+        g_apc_args_cnt = 0;
+    }
+    while (head) {
+        void *next = nullptr;
+        memcpy(&next, head, sizeof next);
+        free(head);
+        head = next;
+    }
+}
+void tt_ws2::queue_apc_args(tt_thread *t, const apc_args &args)
+{
+    if (!t || tt_apc_closed(t)) return;
+    apc_args *a = alloc_apc_args();
+    if (!a) return;
+    *a = args;
+    tt_queue_apc(t, apc_tramp, (ULONG_PTR)a, apc_args_drop);
+}
+
+static constexpr uint32_t WS2_SOCK_OP_POOL_CAP = 128;
+static pthread_mutex_t g_sock_op_lock = PTHREAD_MUTEX_INITIALIZER;
+static sock_op *g_sock_op_head = nullptr;
+static uint32_t g_sock_op_cnt = 0;
+
+sock_op *tt_ws2::alloc_op()
+{
+    sock_op *op = nullptr;
+    {
+        tt::ScopedLock l(g_sock_op_lock);
+        if (g_sock_op_head) {
+            op = g_sock_op_head;
+            g_sock_op_head = op->free_next;
+            g_sock_op_cnt--;
+        }
+    }
+    if (op) {
+        op->~sock_op();
+        return new (op) sock_op();
+    }
+    return new (std::nothrow) sock_op();
+}
+void tt_ws2::free_op(sock_op *op)
+{
+    if (!op) return;
+    op->release_heap();
+    {
+        tt::ScopedLock l(g_sock_op_lock);
+        if (g_sock_op_cnt < WS2_SOCK_OP_POOL_CAP) {
+            op->free_next = g_sock_op_head;
+            g_sock_op_head = op;
+            g_sock_op_cnt++;
+            return;
+        }
+    }
+    delete op;
+}
+static void drain_sock_op_pool()
+{
+    sock_op *head = nullptr;
+    {
+        tt::ScopedLock l(g_sock_op_lock);
+        head = g_sock_op_head;
+        g_sock_op_head = nullptr;
+        g_sock_op_cnt = 0;
+    }
+    while (head) {
+        sock_op *next = head->free_next;
+        delete head;
+        head = next;
+    }
+}
+
 /* the error a completion routine gets: ReadFileEx's a code of the file calls (bug: a Winsock code), WSARecv's Winsock's */
 static DWORD routine_err(DWORD st, bool file_ex) { return file_ex ? tt_ntstatus_to_dos_error((NTSTATUS)st) : (DWORD)status_wsa(st); }
-WINAPI void tt_ws2::apc_tramp(ULONG_PTR p)
+WINAPI TT_NOSP void tt_ws2::apc_tramp(ULONG_PTR p)
 {
     apc_args *a = (apc_args *)p;
     apc_args c = *a;
-    free(a);
+    free_apc_args_ms(a);
     if (!c.cb || !tt_code_callable((const void *)c.cb)) return;
     if (c.file_ex) ((void (WINAPI *)(DWORD, DWORD, WSAOV *))(void *)c.cb)(c.err, c.bytes, c.ov);
     else c.cb(c.err, c.bytes, c.ov, 0);
@@ -2768,11 +2882,7 @@ void tt_ws2::complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD
     else {
         if (tt_poke(&ov->InternalHigh, (ULONG_PTR)bytes) && tt_poke<true>(&ov->Internal, (ULONG_PTR)st))
             tt_ov_wake_if_needed(ov);
-        apc_args *a = (apc_args *)malloc(sizeof *a);
-        if (a) {
-            *a = { (ws_cb)cb, routine_err(st, file_ex), bytes, ov, file_ex };
-            tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
-        }
+        queue_apc_args(tt_current(), { (ws_cb)cb, routine_err(st, file_ex), bytes, ov, file_ex });
     }
 }
 namespace tt_ws2 {
@@ -2871,7 +2981,7 @@ void tt_ws2::discard(sock_op *op)
     release_op_acc(op);
     sock_issuer_dec(op->issuer, op->owner);   /* remove while op still owns a ref to op->owner */
     tt_object_release(op->owner);
-    delete op;
+    free_op(op);
 }
 /* any thread (also the reactor): no TEB access */
 void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
@@ -2922,14 +3032,14 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
 }
 sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex)
 {
-    sock_op *op = new (std::nothrow) sock_op();
+    sock_op *op = alloc_op();
     if (!op) return nullptr;
     op->owner = owner; __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
     op->ov = ov;
     op->issuer = tt_issuer();
     if (!sock_issuer_inc(op->issuer, owner)) {
         tt_object_release(owner);
-        delete op;
+        free_op(op);
         return nullptr;
     }
     tt_object *th = tt_current()->handle_obj;
@@ -2981,8 +3091,7 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
             ov->InternalHigh = bytes;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
-            apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { cb, routine_err(status, cb_ex), bytes, ov, cb_ex }; tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
+            queue_apc_args(th->u.thread.t, { cb, routine_err(status, cb_ex), bytes, ov, cb_ex });
             return;
         }
     }
@@ -3689,6 +3798,8 @@ void tt_sock_cancel_thread(tt_thread *t)
         if (o->u.file.sock && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) tt_sock_cancel(o, nullptr, t);
         tt_object_release(o);
     }
+    drain_sock_op_pool();
+    drain_apc_args_pool();
 }
 void tt_sock_destroy(tt_object *o)
 {
@@ -3989,6 +4100,8 @@ static void close_all_sockets()
         }
         tt_object_release(o);
     }
+    drain_sock_op_pool();
+    drain_apc_args_pool();
 }
 /* Leaf lock mapping a WSAEventSelect event object -> bound tt_sock* list so waits/queries on the
  * event can flush deferred FD_READ/FD_OOB re-arms synchronously without per-packet epoll_ctl(MOD).
@@ -4140,6 +4253,8 @@ void tt_sock_ev_flush(tt_object *ev)
         }
         tt_object_release(o);
     }
+    drain_sock_op_pool();
+    drain_apc_args_pool();
 }
 /* WSAEventSelect: these calls re-enable the network events they consume.
  * consumed == true: data/event was actually consumed (clear s->recorded and re-enable bits).

@@ -2526,7 +2526,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 /* RtlWalkFrameChain / RtlGetCallersAddress (i386): asm entry passes {caller_ebp, ret_addr}
  * and walks the EBP frame chain with zero-syscall probes so corrupt stacks or invalid caller
  * buffers never fault. */
-extern "C" bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
+extern "C" WINAPI __attribute__((noipa)) bool tt_pc_is_guest_code(uintptr_t pc, tt_walk_module &in)
 {
     if (pc < 0x10000) return false;
     uint8_t b = 0;

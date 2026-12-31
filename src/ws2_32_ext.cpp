@@ -229,7 +229,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
         {
             SndSlowGuard sg(r.s);
             pthread_mutex_lock(&r.s->m);
-            if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
+            if (r.s->closed) { pthread_mutex_unlock(&r.s->m); free_op(op); set_wsa(WSAENOTSOCK); return FALSE; }
             wq_busy = !r.s->wq.empty();
             if (!wq_busy) {
                 tt::KeepErrno keep_errno;
@@ -238,20 +238,20 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             pthread_mutex_unlock(&r.s->m);
         }
         if (a) {
-            delete op;
+            free_op(op);
             if (st) { set_wsa(status_wsa(st)); return FALSE; }
             set_wsa(0);
             return TRUE;
         }
         if (wq_busy) {
             if (int e = wait_queue(r, false, 0, true, false); e && !__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) {
-                delete op;
+                free_op(op);
                 { tt::KeepErrno keep_errno; errno = e; fail(); }
                 return FALSE;
             }
             continue;
         }
-        if (!wait_fd(r, POLLOUT, 0)) { delete op; fail(); return FALSE; }
+        if (!wait_fd(r, POLLOUT, 0)) { free_op(op); fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)
@@ -302,20 +302,20 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
             if (bsnap.Tail && bsnap.TailLength && !user_readable(bsnap.Tail, bsnap.TailLength)) { set_wsa(WSAEFAULT); return FALSE; }
             has_b = true;
         }
-        op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
+        op = ov ? new_op(r.o.get(), ov, nullptr) : alloc_op();
         if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         op->kind = OP_XMIT; op->xflags = flags;
         if (has_b && bsnap.Head && bsnap.HeadLength) {
             xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength;
-            if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+            if (!op->segs_push(x)) { if (ov) discard(op); else free_op(op); set_wsa(WSAENOBUFS); return FALSE; }
         }
         if (file) {
             xmit_seg x;
             int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
-            if (!xmit_file_seg(file, off, n, &x, true)) { if (ov) discard(op); else delete op; return FALSE; }
+            if (!xmit_file_seg(file, off, n, &x, true)) { if (ov) discard(op); else free_op(op); return FALSE; }
             if (n && x.len < n) {
                 close(x.fd);
-                if (!ov) { delete op; set_wsa(WSAEINVAL); return FALSE; }
+                if (!ov) { free_op(op); set_wsa(WSAEINVAL); return FALSE; }
                 tt_overlapped_start(ov);
                 ov->InternalHigh = 0;
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
@@ -323,11 +323,11 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
                 set_wsa(WSA_IO_PENDING);
                 return FALSE;
             }
-            if (!op->segs_push(x)) { close(x.fd); if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+            if (!op->segs_push(x)) { close(x.fd); if (ov) discard(op); else free_op(op); set_wsa(WSAENOBUFS); return FALSE; }
         }
         if (has_b && bsnap.Tail && bsnap.TailLength) {
             xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength;
-            if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+            if (!op->segs_push(x)) { if (ov) discard(op); else free_op(op); set_wsa(WSAENOBUFS); return FALSE; }
         }
         if (ov) return submit_pending(r.s, op) == 0;
     }
@@ -355,21 +355,21 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
         if (!xmit_connected(r)) return FALSE;
         if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
         if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-        op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
+        op = ov ? new_op(r.o.get(), ov, nullptr) : alloc_op();
         if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (count && !op->segs_reserve(count)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+        if (count && !op->segs_reserve(count)) { if (ov) discard(op); else free_op(op); set_wsa(WSAENOBUFS); return FALSE; }
         op->kind = OP_XMIT; op->xflags = flags;
         for (DWORD i = 0; i < count; i++) {
             WS_TP_ELEMENT e;
             memcpy(&e, &els[i], sizeof e);
             bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
-            if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
+            if (mem == file) { if (ov) discard(op); else free_op(op); set_wsa(WSAEINVAL); return FALSE; }
             xmit_seg x;
             if (mem) {
                 x.buf = (const char *)e.pBuffer; x.len = e.cLength;
-                if (e.cLength && (!e.pBuffer || !user_readable(e.pBuffer, e.cLength))) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; }
+                if (e.cLength && (!e.pBuffer || !user_readable(e.pBuffer, e.cLength))) { if (ov) discard(op); else free_op(op); set_wsa(WSAEFAULT); return FALSE; }
             }
-            else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
+            else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else free_op(op); return FALSE; }
             x.eop = e.dwElFlags & TP_ELEMENT_EOP;
             op->segs_push(x);
         }
@@ -413,7 +413,7 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
             __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
             qlen_wake(r.s, &r.s->wq_waiting);
             pthread_mutex_unlock(&r.s->m);
-            sop = new (std::nothrow) sock_op();
+            sop = alloc_op();
             if (!sop) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             sop->kind = OP_XMIT;
             sop->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
@@ -515,8 +515,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (ov && cb) {
             ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
-            apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { (ws_cb)cb, 0, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
+            queue_apc_args(tt_current(), { (ws_cb)cb, 0, 0, ov, false });
         } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, 0, true);
         return 0;
     };
@@ -601,8 +600,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             if (cb) {
                 ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
-                apc_args *a = (apc_args *)malloc(sizeof *a);
-                if (a) { *a = { (ws_cb)cb, wsa_err, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
+                queue_apc_args(tt_current(), { (ws_cb)cb, wsa_err, n, ov, false });
             } else tt_overlapped_complete(r.o.get(), ov, st, n, false);
             set_wsa(WSA_IO_PENDING);
             return SOCKET_ERROR;
@@ -849,8 +847,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (cb) {
             ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC00000BB, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
-            apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { (ws_cb)cb, WSAEOPNOTSUPP, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
+            queue_apc_args(tt_current(), { (ws_cb)cb, WSAEOPNOTSUPP, 0, ov, false });
         } else tt_overlapped_complete(r.o.get(), ov, 0xC00000BB /* STATUS_NOT_SUPPORTED */, 0, false);
         set_wsa(WSA_IO_PENDING);
         return SOCKET_ERROR;

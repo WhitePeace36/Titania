@@ -22,6 +22,7 @@
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/peek_len.h"
+#include "util/popcount.h"
 #include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -1109,15 +1110,18 @@ static WINAPI void tt_RtlComplementAffinityEx(const KAFFINITY_EX_ *a, KAFFINITY_
     for (USHORT i = 0; i < n; i++) out->Bitmap[i] = ~a->Bitmap[i];
 }
 
-static WINAPI ULONG tt_RtlCountSetBitsAffinityEx(const KAFFINITY_EX_ *aff)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI TT_NOSP ULONG tt_RtlCountSetBitsAffinityEx(const KAFFINITY_EX_ *aff)
 {
     if (!aff) return 0;
     ULONG cnt = 0;
-    for (USHORT i = 0; i < aff->Count; i++) cnt += (ULONG)__builtin_popcountll((unsigned long long)aff->Bitmap[i]);
+    for (USHORT i = 0; i < aff->Count; i++) cnt += (ULONG)tt_popcount64((uint64_t)aff->Bitmap[i]);
     return cnt;
 }
 
-static WINAPI BOOLEAN tt_RtlIsEmptyAffinityEx(const KAFFINITY_EX_ *aff)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsEmptyAffinityEx(const KAFFINITY_EX_ *aff)
 {
     return tt_RtlCountSetBitsAffinityEx(aff) == 0 ? TRUE : FALSE;
 }
@@ -1152,7 +1156,7 @@ static WINAPI BOOLEAN tt_RtlIsSingleGroupAffinityEx(const KAFFINITY_EX_ *aff)
     return groups == 1 ? TRUE : FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsMultipleProcessorAffinityEx(const KAFFINITY_EX_ *aff)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsMultipleProcessorAffinityEx(const KAFFINITY_EX_ *aff)
 {
     return tt_RtlCountSetBitsAffinityEx(aff) > 1u ? TRUE : FALSE;
 }

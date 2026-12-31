@@ -152,6 +152,7 @@ enum op_kind { OP_RECV, OP_SEND, OP_ACCEPT, OP_CONNECT, OP_XMIT };
 /* TransmitFile/TransmitPackets: memory or a file range (fd owned by the operation) */
 struct xmit_seg { const char *buf = nullptr; int fd = -1; off_t off = 0; uint64_t len = 0; bool eop = false; };
 struct sock_op {
+    sock_op *free_next = nullptr;              /* intrusive freelist link (ws2_32.cpp) */
     op_kind kind = OP_RECV;
     WSAOV *ov = nullptr;
     tt_object *owner = nullptr;                /* the socket whose event/port gets the completion (a reference) */
@@ -207,12 +208,18 @@ struct sock_op {
         segs_buf[segs_n++] = x;
         return true;
     }
-    ~sock_op()
+    void release_heap()
     {
-        free(iov_heap); free(ctl_buf); free(send_buf);
-        for (size_t i = 0; i < segs_n; i++) if (segs_buf[i].fd >= 0) close(segs_buf[i].fd);
-        free(segs_buf);
+        if (iov_heap) { free(iov_heap); iov_heap = nullptr; iov_heap_n = 0; }
+        if (ctl_buf) { free(ctl_buf); ctl_buf = nullptr; ctl_len = 0; }
+        if (send_buf) { free(send_buf); send_buf = nullptr; }
+        if (segs_n) {
+            for (size_t i = 0; i < segs_n; i++) if (segs_buf[i].fd >= 0) close(segs_buf[i].fd);
+            segs_n = 0;
+        }
+        if (segs_buf) { free(segs_buf); segs_buf = nullptr; segs_cap = 0; }
     }
+    ~sock_op() { release_heap(); }
 };
 struct done_op { sock_op *op; DWORD status; };
 struct afd_ent; struct afd_poll;
@@ -430,7 +437,8 @@ inline void udp_peek_drop_locked(tt_sock *s, int fd, bool reset_opt)
         setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
     }
 }
-WINAPI void apc_tramp(ULONG_PTR p);
+WINAPI TT_NOSP void apc_tramp(ULONG_PTR p);
+void queue_apc_args(tt_thread *t, const apc_args &args);
 void complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD bytes, bool file_ex = false);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
@@ -481,6 +489,8 @@ inline uint64_t connected_elapsed_ms(const tt_sock *s)
     uint64_t start = v - 1u, now = mono_ms();
     return now >= start ? (now - start) : 0;
 }
+sock_op *alloc_op();
+void free_op(sock_op *op);
 sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex = false);
 WINAPI bool not_started();
 bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */
