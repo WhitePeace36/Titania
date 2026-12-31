@@ -28522,3 +28522,8 @@ src/kuser.cpp                          ^test_o3_clone_spills_1440\b
 src/process.cpp                        ^test_o3_clone_spills_1440\b
 src/user32_misc.cpp                    ^test_o3_clone_spills_1440\b
 tests/test_o3_clone_spills_1440.c      ^test_o3_clone_spills_1440\b
+include/titania_d3d_host.h             ^test_dxvk_vkd3d_p3_1440\b
+src/d3d_native.cpp                     ^test_dxvk_vkd3d_p3_1440\b
+src/d3dkmt.cpp                         ^test_dxvk_vkd3d_p3_1440\b
+tests/d3d_native_mock.c                ^test_dxvk_vkd3d_p3_1440\b
+tests/test_dxvk_vkd3d_p3_1440.c        ^test_dxvk_vkd3d_p3_1440\b

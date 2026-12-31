@@ -668,6 +668,166 @@ static MOCK_WINAPI int32_t mock_h68_set_wnd_rect_fn(void *hwnd, int32_t x, int32
     return 0;
 }
 
+static MOCK_WINAPI int32_t mock_vkd3d_p3_check_fn(void *hEv, const void *saInherit, const void *saDeny,
+                                                  const uint16_t *nameRes, const uint16_t *nameResCi,
+                                                  const uint16_t *nameSem, const uint16_t *nameDeny,
+                                                  const void *badPtr, void **outInheritHandle)
+{
+    if (!g_inited || !outInheritHandle) return (int32_t)0x80006301u;
+    *outInheritHandle = NULL;
+    if (g_api.struct_size < sizeof(struct tt_d3d_host_api)) return (int32_t)0x80006302u;
+    if (!g_api.wait_handle || !g_api.d3dkmt_share_fd_ex || !g_api.d3dkmt_open_nt_handle_from_name)
+        return (int32_t)0x80006303u;
+
+    /* 1. wait_handle on Win32 semaphore (acquire / timeout / release / invalid handle). */
+    if (g_api.wait_handle(NULL, 0) || g_api.wait_handle((void *)(uintptr_t)0xDEADBEE0u, 0))
+        return (int32_t)0x80006304u;
+    void *hSem = g_api.create_semaphore(1, 4);
+    if (!hSem) return (int32_t)0x80006305u;
+    if (!g_api.wait_handle(hSem, 0)) { g_api.close_handle(hSem); return (int32_t)0x80006306u; }
+    if (g_api.wait_handle(hSem, 0)) { g_api.close_handle(hSem); return (int32_t)0x80006307u; }
+    if (g_api.wait_handle(hSem, 5)) { g_api.close_handle(hSem); return (int32_t)0x80006308u; }
+    g_api.release_semaphore(hSem, 2);
+    if (!g_api.wait_handle(hSem, 0) || !g_api.wait_handle(hSem, 0) || g_api.wait_handle(hSem, 0)) {
+        g_api.close_handle(hSem);
+        return (int32_t)0x80006309u;
+    }
+    g_api.close_handle(hSem);
+
+    /* 2. Blocking INFINITE wait_handle on guest Event signaled by another Win32 thread. */
+    if (hEv && !g_api.wait_handle(hEv, 0xFFFFFFFFu))
+        return (int32_t)0x8000630Au;
+
+    /* 3. Named + inheritable TT_D3D_SHARE_MEM_NT round-trip via d3dkmt_share_fd_ex + open_nt_handle_from_name. */
+    int mfd = memfd_create("tt_p3_mem", MFD_CLOEXEC);
+    if (mfd < 0) return (int32_t)0x8000630Bu;
+    const char mem_payload[] = "P3_MEM_DATA_1440";
+    const char mem_meta[]    = "P3_MEM_META_1440";
+    if (write(mfd, mem_payload, sizeof mem_payload) != (ssize_t)sizeof mem_payload) {
+        close(mfd);
+        return (int32_t)0x8000630Cu;
+    }
+    void *hRes = NULL;
+    int32_t st = g_api.d3dkmt_share_fd_ex(mfd, TT_D3D_SHARE_MEM_NT, mem_meta, sizeof mem_meta,
+                                          saInherit, 0x10000000u /* GENERIC_ALL */, nameRes, &hRes);
+    if (st != 0 || !hRes) { close(mfd); return (int32_t)0x8000630Du; }
+
+    /* Collision with same name must fail STATUS_OBJECT_NAME_COLLISION (0xC0000035). */
+    void *hDupName = NULL;
+    st = g_api.d3dkmt_share_fd_ex(mfd, TT_D3D_SHARE_MEM_NT, mem_meta, sizeof mem_meta,
+                                  NULL, 0x10000000u, nameResCi, &hDupName);
+    close(mfd);
+    if ((uint32_t)st != 0xC0000035u || hDupName != NULL) {
+        if (hDupName) g_api.close_handle(hDupName);
+        g_api.close_handle(hRes);
+        return (int32_t)0x8000630Eu;
+    }
+
+    /* Zero access open must fail STATUS_ACCESS_DENIED (0xC0000022). */
+    void *hZero = NULL;
+    st = g_api.d3dkmt_open_nt_handle_from_name(nameResCi, 0u, &hZero);
+    if ((uint32_t)st != 0xC0000022u || hZero != NULL) {
+        if (hZero) g_api.close_handle(hZero);
+        g_api.close_handle(hRes);
+        return (int32_t)0x8000630Fu;
+    }
+
+    /* Case-insensitive open + FD/metadata verification. */
+    void *hOpen = NULL;
+    st = g_api.d3dkmt_open_nt_handle_from_name(nameResCi, 0x10000000u, &hOpen);
+    if (st != 0 || !hOpen) {
+        g_api.close_handle(hRes);
+        return (int32_t)0x80006310u;
+    }
+    char meta_out[32] = { 0 };
+    size_t meta_sz = sizeof meta_out;
+    int ofd = g_api.d3dkmt_open_fd(hOpen, meta_out, &meta_sz);
+    g_api.close_handle(hOpen);
+    if (ofd < 0 || meta_sz != sizeof mem_meta || memcmp(meta_out, mem_meta, sizeof mem_meta) != 0) {
+        if (ofd >= 0) close(ofd);
+        g_api.close_handle(hRes);
+        return (int32_t)0x80006311u;
+    }
+    char rbuf[32] = { 0 };
+    ssize_t rn = pread(ofd, rbuf, sizeof mem_payload, 0);
+    close(ofd);
+    if (rn != (ssize_t)sizeof mem_payload || memcmp(rbuf, mem_payload, sizeof mem_payload) != 0) {
+        g_api.close_handle(hRes);
+        return (int32_t)0x80006312u;
+    }
+    *outInheritHandle = hRes;
+
+    /* 4. Named TT_D3D_SHARE_SEM_NT round-trip + cleanup -> STATUS_OBJECT_NAME_NOT_FOUND. */
+    int sfd = memfd_create("tt_p3_sem", MFD_CLOEXEC);
+    if (sfd < 0) return (int32_t)0x80006313u;
+    const char sem_payload[] = "P3_SEM_DATA_1440";
+    if (write(sfd, sem_payload, sizeof sem_payload) != (ssize_t)sizeof sem_payload) {
+        close(sfd);
+        return (int32_t)0x80006314u;
+    }
+    void *hSemNt = NULL;
+    st = g_api.d3dkmt_share_fd_ex(sfd, TT_D3D_SHARE_SEM_NT, NULL, 0, NULL, 0x10000000u, nameSem, &hSemNt);
+    close(sfd);
+    if (st != 0 || !hSemNt) return (int32_t)0x80006315u;
+    void *hSemOpen = NULL;
+    st = g_api.d3dkmt_open_nt_handle_from_name(nameSem, 0x10000000u, &hSemOpen);
+    if (st != 0 || !hSemOpen) { g_api.close_handle(hSemNt); return (int32_t)0x80006316u; }
+    size_t sem_meta_sz = sizeof meta_out;
+    int sofd = g_api.d3dkmt_open_fd(hSemOpen, meta_out, &sem_meta_sz);
+    g_api.close_handle(hSemOpen);
+    g_api.close_handle(hSemNt);
+    if (sofd < 0 || sem_meta_sz != 0) {
+        if (sofd >= 0) close(sofd);
+        return (int32_t)0x80006317u;
+    }
+    memset(rbuf, 0, sizeof rbuf);
+    rn = pread(sofd, rbuf, sizeof sem_payload, 0);
+    close(sofd);
+    if (rn != (ssize_t)sizeof sem_payload || memcmp(rbuf, sem_payload, sizeof sem_payload) != 0)
+        return (int32_t)0x80006318u;
+    void *hGone = NULL;
+    st = g_api.d3dkmt_open_nt_handle_from_name(nameSem, 0x10000000u, &hGone);
+    if ((uint32_t)st != 0xC0000034u || hGone != NULL) {
+        if (hGone) g_api.close_handle(hGone);
+        return (int32_t)0x80006319u;
+    }
+
+    /* 5. Security descriptor (empty DACL) denies OpenSharedHandleByName with STATUS_ACCESS_DENIED. */
+    int dfd = memfd_create("tt_p3_deny", MFD_CLOEXEC);
+    if (dfd < 0) return (int32_t)0x8000631Au;
+    void *hDeny = NULL;
+    st = g_api.d3dkmt_share_fd_ex(dfd, TT_D3D_SHARE_MEM_NT, NULL, 0, saDeny, 0x10000000u, nameDeny, &hDeny);
+    if (st != 0 || !hDeny) { close(dfd); return (int32_t)0x8000631Bu; }
+    void *hDenyOpen = NULL;
+    st = g_api.d3dkmt_open_nt_handle_from_name(nameDeny, 0x10000000u, &hDenyOpen);
+    g_api.close_handle(hDeny);
+    if ((uint32_t)st != 0xC0000022u || hDenyOpen != NULL) {
+        if (hDenyOpen) g_api.close_handle(hDenyOpen);
+        close(dfd);
+        return (int32_t)0x8000631Cu;
+    }
+
+    /* 6. Guest-pointer AV safety + invalid/empty names. */
+    void *hBad = NULL;
+    st = g_api.d3dkmt_share_fd_ex(dfd, TT_D3D_SHARE_MEM_NT, NULL, 0, badPtr, 0x10000000u, NULL, &hBad);
+    if ((uint32_t)st != 0xC0000005u || hBad != NULL) { close(dfd); return (int32_t)0x8000631Du; }
+    st = g_api.d3dkmt_share_fd_ex(dfd, TT_D3D_SHARE_MEM_NT, NULL, 0, NULL, 0x10000000u, (const uint16_t *)badPtr, &hBad);
+    close(dfd);
+    if ((uint32_t)st != 0xC0000005u || hBad != NULL) return (int32_t)0x8000631Eu;
+    st = g_api.d3dkmt_open_nt_handle_from_name((const uint16_t *)badPtr, 0x10000000u, &hBad);
+    if ((uint32_t)st != 0xC0000005u || hBad != NULL) return (int32_t)0x8000631Fu;
+    uint16_t empty_w[1] = { 0 };
+    uint16_t bad_slash[] = { 'B', 'a', 'd', '\\', 'S', 'u', 'b', 0 };
+    st = g_api.d3dkmt_open_nt_handle_from_name(empty_w, 0x10000000u, &hBad);
+    if ((uint32_t)st != 0xC0000033u || hBad != NULL) return (int32_t)0x80006320u;
+    st = g_api.d3dkmt_open_nt_handle_from_name(bad_slash, 0x10000000u, &hBad);
+    if ((uint32_t)st != 0xC0000033u || hBad != NULL) return (int32_t)0x80006321u;
+    st = g_api.d3dkmt_open_nt_handle_from_name(NULL, 0x10000000u, &hBad);
+    if ((uint32_t)st != 0xC000000Du || hBad != NULL) return (int32_t)0x80006322u;
+
+    return 0x00630000;
+}
+
 __attribute__((visibility("default")))
 void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
 {
@@ -680,6 +840,7 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
         if (strcmp(sym_name, "D3D12MockH64WsiResize1440") == 0) return (void *)mock_h64_wsi_resize_fn;
         if (strcmp(sym_name, "D3D12MockH64WsiFullscreen1440") == 0) return (void *)mock_h64_wsi_fullscreen_fn;
         if (strcmp(sym_name, "D3D12MockH64WsiMonSize1440") == 0) return (void *)mock_h64_wsi_mon_size_fn;
+        if (strcmp(sym_name, "D3D12MockVkd3dP3Check1440") == 0) return (void *)mock_vkd3d_p3_check_fn;
     }
     if (strcmp(dll_name, "dxgi") == 0) {
         if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;

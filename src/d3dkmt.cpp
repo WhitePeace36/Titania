@@ -7875,29 +7875,25 @@ static bool kmt_same_fd_inode(int a, int b)
     return !fstat(a, &sa) && !fstat(b, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
-static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle,
-                                        const BYTE *sd_raw = nullptr, size_t sd_len = 0, tt_object **out_obj = nullptr)
+static NTSTATUS kmt_create_nt_bundle_handle_st(kmt_nt_bundle *bundle, const std::string *canon_name, DWORD access, bool inherit,
+                                               HANDLE *out_handle, const BYTE *sd_raw, size_t sd_len, tt_object **out_obj,
+                                               bool allow_same_inode_dup)
 {
     if (out_obj) *out_obj = nullptr;
-    std::string canon;
-    bool has_name = false;
-    if (host_name && host_name[0]) {
-        if (!kmt_canon_win32_name_host(host_name, &canon)) { delete bundle; return false; }
-        has_name = true;
-    }
+    bool has_name = canon_name && !canon_name->empty();
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) { delete bundle; return false; }
+    if (!o) { delete bundle; return KMT_STATUS_NO_MEMORY; }
     o->u.custom.kind = KMT_NT_KIND;
     o->u.custom.data = bundle;
     o->u.custom.destroy = kmt_nt_bundle_destroy;
     if (sd_raw && sd_len >= 20) tt_object_sd_set_raw(o, sd_raw, sd_len);
     DWORD eff_access = access ? access : 0x10000000u /* GENERIC_ALL */;
     if (has_name) {
-        NTSTATUS ins = kmt_insert_named_bundle(o, bundle, canon);
-        if (ins == KMT_STATUS_OBJECT_NAME_COLLISION) {
+        NTSTATUS ins = kmt_insert_named_bundle(o, bundle, *canon_name);
+        if (ins == KMT_STATUS_OBJECT_NAME_COLLISION && allow_same_inode_dup) {
             /* Re-exporting an already-named Vulkan object with the same name duplicates the existing named object. */
             bool ex_counted = false;
-            tt_object *ex = kmt_lookup_named_bundle_ci(canon, false, &ex_counted);
+            tt_object *ex = kmt_lookup_named_bundle_ci(*canon_name, false, &ex_counted);
             if (ex && ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KMT_NT_KIND && ex->u.custom.data) {
                 const kmt_nt_bundle *eb = (const kmt_nt_bundle *)ex->u.custom.data;
                 bool same = (bundle->resource && eb->resource && kmt_same_fd_inode(bundle->resource->opaque_fd, eb->resource->opaque_fd)) ||
@@ -7910,20 +7906,20 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
                     if (!h) {
                         if (hold) tt_object_release(hold);
                         tt_object_release(ex);
-                        return false;
+                        return KMT_STATUS_NO_MEMORY;
                     }
                     *out_handle = h;
                     if (out_obj) *out_obj = hold;
-                    return true;
+                    return KMT_STATUS_SUCCESS;
                 }
             }
             kmt_named_drop(ex, ex_counted);
             tt_object_release(o);
-            return false;
+            return KMT_STATUS_OBJECT_NAME_COLLISION;
         }
         if (ins != KMT_STATUS_SUCCESS) {
             tt_object_release(o);
-            return false;
+            return ins;
         }
     }
     tt_object *hold = (out_obj && tt_object_try_ref(o)) ? o : nullptr;
@@ -7931,11 +7927,24 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
     if (!h) {
         if (hold) tt_object_release(hold);
         tt_object_release(o);
-        return false;
+        return KMT_STATUS_NO_MEMORY;
     }
     *out_handle = h;
     if (out_obj) *out_obj = hold;
-    return true;
+    return KMT_STATUS_SUCCESS;
+}
+
+static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle,
+                                        const BYTE *sd_raw = nullptr, size_t sd_len = 0, tt_object **out_obj = nullptr)
+{
+    std::string canon;
+    bool has_name = false;
+    if (host_name && host_name[0]) {
+        if (!kmt_canon_win32_name_host(host_name, &canon)) { delete bundle; return false; }
+        has_name = true;
+    }
+    return kmt_create_nt_bundle_handle_st(bundle, has_name ? &canon : nullptr, access, inherit, out_handle,
+                                          sd_raw, sd_len, out_obj, true) == KMT_STATUS_SUCCESS;
 }
 
 static int kmt_dup_cloexec(int fd)
@@ -10556,40 +10565,98 @@ int tt_kmt_h14a_test(void)
     return ok;
 }
 
-/* Native-Host D3D bridge (include/titania_d3d_host.h): share/open opaque fds + metadata via D3DKMT tables. */
-extern "C" int32_t tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt)
+static NTSTATUS kmt_peek_guest_wstr(const uint16_t *src, std::u16string *out)
 {
-    if (fd < 0 || !out_nt_or_kmt || (meta_sz && !meta)) return (int32_t)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    out->clear();
+    if (!src) return KMT_STATUS_INVALID_PARAMETER;
+    uintptr_t a = (uintptr_t)src;
+    for (;;) {
+        if (a + sizeof(uint16_t) < a) return KMT_STATUS_ACCESS_VIOLATION;
+        uint16_t ch = 0;
+        if (!tt_peek_copy(&ch, (const void *)a, sizeof ch)) return KMT_STATUS_ACCESS_VIOLATION;
+        if (!ch) return KMT_STATUS_SUCCESS;
+        if (out->size() == out->capacity()) {
+            size_t want = out->capacity() ? out->capacity() * 2u : 64u;
+            if (want < out->size() + 1u || !tt::try_str_reserve(*out, want))
+                return KMT_STATUS_NO_MEMORY;
+        }
+        out->push_back((char16_t)ch);
+        a += sizeof(uint16_t);
+    }
+}
+
+/* Native-Host D3D bridge (include/titania_d3d_host.h): share/open opaque fds + metadata via D3DKMT tables. */
+extern "C" int32_t tt_d3dkmt_host_share_fd_ex(int fd, uint32_t kind, const void *meta, size_t meta_sz,
+                                              const void *sec_attr, uint32_t access, const uint16_t *name,
+                                              void **out_nt_or_kmt)
+{
+    tt_ensure_thread();
+    if (fd < 0 || !out_nt_or_kmt || (meta_sz && !meta) || kind < 1u || kind > 6u)
+        return (int32_t)KMT_STATUS_INVALID_PARAMETER;
     *out_nt_or_kmt = nullptr;
+
+    bool is_nt = (kind == 1u || kind == 3u || kind == 5u);
+    bool inherit = false;
+    std::vector<BYTE> init_sd;
+    if (sec_attr) {
+        struct KMT_SA_ { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+        static_assert(sizeof(KMT_SA_) == (TT_64 ? 24 : 12));
+        KMT_SA_ sa_snap = {};
+        if (!tt_peek_copy(&sa_snap, sec_attr, sizeof sa_snap))
+            return (int32_t)KMT_STATUS_ACCESS_VIOLATION;
+        tt_sa_copy own;
+        const void *sa_p = &sa_snap;
+        if (DWORD se = own.check(sa_p))
+            return (int32_t)tt_sa_status(se, KMT_STATUS_INVALID_PARAMETER);
+        inherit = own.own.inherit != 0;
+        if (own.own.sd)
+            tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, KMT_NT_KIND, sa_p, &init_sd);
+    }
+
+    std::string canon;
+    bool has_name = false;
+    if (name) {
+        std::u16string wname;
+        if (NTSTATUS st = kmt_peek_guest_wstr(name, &wname)) return (int32_t)st;
+        if (!wname.empty()) {
+            if (!is_nt) return (int32_t)KMT_STATUS_INVALID_PARAMETER;
+            if (!kmt_canon_win32_name_buf((const WCHAR *)wname.data(), wname.size(), &canon))
+                return (int32_t)KMT_STATUS_OBJECT_NAME_INVALID;
+            has_name = true;
+        }
+    }
+
     int dup_fd = kmt_dup_cloexec(fd);
     if (dup_fd < 0) return (int32_t)0xC0000008u; /* STATUS_INVALID_HANDLE */
+    DWORD eff_access = access ? (DWORD)access : 0x10000000u /* GENERIC_ALL */;
     HANDLE h = nullptr;
     switch (kind) {
     case 1u: /* TT_D3D_SHARE_MEM_NT */
     case 2u: /* TT_D3D_SHARE_MEM_KMT */ {
         bool nt_handle = (kind == 1u);
         auto res = tt::try_make_shared<kmt_resource_obj>();
-        if (!res) { close(dup_fd); return (int32_t)0xC0000017u; }
+        if (!res) { close(dup_fd); return (int32_t)KMT_STATUS_NO_MEMORY; }
         res->shared = true;
         res->nt_shared = nt_handle;
         res->adapter_luid = kmt_default_adapter_luid();
         res->opaque_fd = dup_fd;
-        if (!res->alloc_driver_data.alloc(1)) return (int32_t)0xC0000017u;
+        if (!res->alloc_driver_data.alloc(1)) return (int32_t)KMT_STATUS_NO_MEMORY;
         if (meta_sz) {
-            if (!res->private_runtime_data.alloc(meta_sz)) return (int32_t)0xC0000017u;
+            if (!res->private_runtime_data.alloc(meta_sz)) return (int32_t)KMT_STATUS_NO_MEMORY;
             memcpy(res->private_runtime_data.data(), meta, meta_sz);
             res->escape_rt_data = true;
         }
         if (nt_handle) {
             kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), nullptr, nullptr, nullptr };
-            if (!bundle) return (int32_t)0xC0000017u;
-            if (!kmt_create_nt_bundle_handle(bundle, nullptr, 0x10000000u /* GENERIC_ALL */, false, &h, nullptr, 0, nullptr))
-                return (int32_t)0xC0000017u;
+            if (!bundle) return (int32_t)KMT_STATUS_NO_MEMORY;
+            NTSTATUS st = kmt_create_nt_bundle_handle_st(bundle, has_name ? &canon : nullptr, eff_access, inherit, &h,
+                                                         init_sd.data(), init_sd.size(), nullptr, false);
+            if (st != KMT_STATUS_SUCCESS) return (int32_t)st;
         } else {
             kmt_state *st = kmt();
-            if (!st) return (int32_t)0xC0000017u;
+            if (!st) return (int32_t)KMT_STATUS_NO_MEMORY;
             UINT h_global = kmt_alloc_global_published(st);
-            if (!h_global) return (int32_t)0xC0000017u;
+            if (!h_global) return (int32_t)KMT_STATUS_NO_MEMORY;
             bool inserted = false;
             {
                 tt::ScopedWrLock l(st->lock);
@@ -10603,29 +10670,115 @@ extern "C" int32_t tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *me
             }
             if (!inserted) {
                 kmt_reg_unpublish_global(h_global);
-                return (int32_t)0xC0000017u;
+                return (int32_t)KMT_STATUS_NO_MEMORY;
             }
             h = (HANDLE)(uintptr_t)h_global;
         }
         *out_nt_or_kmt = (void *)h;
         return 0;
     }
-    case 3u: /* TT_D3D_SHARE_SEM_NT */
-    case 4u: /* TT_D3D_SHARE_SEM_KMT */
-        if (!tt_kmt_export_vk_semaphore(dup_fd, kind == 3u, nullptr, 0x10000000u, false, &h, nullptr))
-            return (int32_t)0xC0000017u;
+    case 3u: /* TT_D3D_SHARE_SEM_NT */ {
+        auto sync = tt::try_make_shared<kmt_sync_obj>();
+        if (!sync) { close(dup_fd); return (int32_t)KMT_STATUS_NO_MEMORY; }
+        sync->type = KMT_SYNC_MONITORED_FENCE;
+        sync->shared = true;
+        sync->nt_shared = true;
+        sync->sem_fd = dup_fd;
+        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
+        if (!bundle) return (int32_t)KMT_STATUS_NO_MEMORY;
+        NTSTATUS st = kmt_create_nt_bundle_handle_st(bundle, has_name ? &canon : nullptr, eff_access, inherit, &h,
+                                                     init_sd.data(), init_sd.size(), nullptr, false);
+        if (st != KMT_STATUS_SUCCESS) return (int32_t)st;
         *out_nt_or_kmt = (void *)h;
         return 0;
-    case 5u: /* TT_D3D_SHARE_FENCE_NT */
+    }
+    case 4u: /* TT_D3D_SHARE_SEM_KMT */
+        if (!tt_kmt_export_vk_semaphore(dup_fd, false, nullptr, 0x10000000u, false, &h, nullptr))
+            return (int32_t)KMT_STATUS_NO_MEMORY;
+        *out_nt_or_kmt = (void *)h;
+        return 0;
+    case 5u: /* TT_D3D_SHARE_FENCE_NT */ {
+        auto fence = tt::try_make_shared<kmt_fence_obj>();
+        if (!fence) { close(dup_fd); return (int32_t)KMT_STATUS_NO_MEMORY; }
+        fence->nt_shared = true;
+        fence->fence_fd = dup_fd;
+        kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, nullptr, std::move(fence) };
+        if (!bundle) return (int32_t)KMT_STATUS_NO_MEMORY;
+        NTSTATUS st = kmt_create_nt_bundle_handle_st(bundle, has_name ? &canon : nullptr, eff_access, inherit, &h,
+                                                     init_sd.data(), init_sd.size(), nullptr, false);
+        if (st != KMT_STATUS_SUCCESS) return (int32_t)st;
+        *out_nt_or_kmt = (void *)h;
+        return 0;
+    }
     case 6u: /* TT_D3D_SHARE_FENCE_KMT */
-        if (!tt_kmt_export_vk_fence(dup_fd, kind == 5u, nullptr, 0x10000000u, false, &h, nullptr))
-            return (int32_t)0xC0000017u;
+        if (!tt_kmt_export_vk_fence(dup_fd, false, nullptr, 0x10000000u, false, &h, nullptr))
+            return (int32_t)KMT_STATUS_NO_MEMORY;
         *out_nt_or_kmt = (void *)h;
         return 0;
     default:
         close(dup_fd);
-        return (int32_t)0xC000000Du;
+        return (int32_t)KMT_STATUS_INVALID_PARAMETER;
     }
+}
+
+extern "C" int32_t tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt)
+{
+    return tt_d3dkmt_host_share_fd_ex(fd, kind, meta, meta_sz, nullptr, 0x10000000u, nullptr, out_nt_or_kmt);
+}
+
+extern "C" int32_t tt_d3dkmt_host_open_nt_handle_from_name(const uint16_t *name, uint32_t access, void **out_handle)
+{
+    tt_ensure_thread();
+    if (!out_handle) return (int32_t)KMT_STATUS_INVALID_PARAMETER;
+    *out_handle = nullptr;
+    if (!name) return (int32_t)KMT_STATUS_INVALID_PARAMETER;
+
+    std::u16string wname;
+    if (NTSTATUS st = kmt_peek_guest_wstr(name, &wname)) return (int32_t)st;
+    if (wname.empty()) return (int32_t)KMT_STATUS_OBJECT_NAME_INVALID;
+    std::string canon;
+    if (!kmt_canon_win32_name_buf((const WCHAR *)wname.data(), wname.size(), &canon))
+        return (int32_t)KMT_STATUS_OBJECT_NAME_INVALID;
+
+    bool counted = false;
+    tt_object *o = kmt_lookup_named_bundle_ci(canon, true, &counted);
+    if (!o) return (int32_t)KMT_STATUS_OBJECT_NAME_NOT_FOUND;
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KMT_NT_KIND || !o->u.custom.data) {
+        kmt_named_drop(o, counted);
+        return (int32_t)KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    const kmt_nt_bundle *b = (const kmt_nt_bundle *)o->u.custom.data;
+    if (!b->resource && !b->sync && !b->fence && !b->mutex) {
+        kmt_named_drop(o, counted);
+        return (int32_t)KMT_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    if (!access) {
+        kmt_named_drop(o, counted);
+        return (int32_t)KMT_STATUS_ACCESS_DENIED;
+    }
+    DWORD mapped = map_kmt_nt_access((DWORD)access);
+    DWORD req = mapped & ~0x00800000u;
+    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
+        kmt_named_drop(o, counted);
+        return (int32_t)KMT_STATUS_ACCESS_DENIED;
+    }
+    DWORD check_mask = (access & 0x02000000u)
+        ? (DWORD)access
+        : (req | ((DWORD)access & 0x0DE00000u) | ((DWORD)access & ~0x001F0003u & 0x00FFFFFFu));
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
+        kmt_named_drop(o, counted);
+        return (int32_t)(se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : KMT_STATUS_ACCESS_DENIED);
+    }
+    if ((access & 0x02000000u) && granted_sd) mapped = granted_sd | 0x00800000u;
+    else if (access & 0x01000000u) mapped |= 0x01000000u;
+    HANDLE h = tt_handle_alloc_counted(o, mapped, false, counted);
+    if (!h) {
+        tt_object_release(o);
+        return (int32_t)KMT_STATUS_NO_MEMORY;
+    }
+    *out_handle = (void *)h;
+    return 0;
 }
 
 extern "C" int tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *meta_sz)

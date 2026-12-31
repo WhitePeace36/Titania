@@ -41,7 +41,11 @@ PFN_vkVoidFunction tt_vk_host_gdpa(VkDevice dev, const char *name);
 void              *tt_vk_guest_gipa_ptr(void);
 VkResult           tt_vk_host_create_hwnd_surface(VkInstance inst, void *hwnd, uint8_t d3d_kind, VkSurfaceKHR *out);
 int32_t            tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt);
+int32_t            tt_d3dkmt_host_share_fd_ex(int fd, uint32_t kind, const void *meta, size_t meta_sz,
+                                              const void *sec_attr, uint32_t access, const uint16_t *name,
+                                              void **out_nt_or_kmt);
 int                tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *meta_sz);
+int32_t            tt_d3dkmt_host_open_nt_handle_from_name(const uint16_t *name, uint32_t access, void **out_handle);
 void               tt_d3dkmt_host_release_kmt(void *kmt);
 }
 
@@ -490,6 +494,20 @@ static void *host_duplicate_handle(void *h, uint32_t access)
     return (void *)dup;
 }
 
+static bool host_wait_handle(void *h, uint32_t timeout_ms)
+{
+    if (!h) return false;
+    tt_ensure_thread();
+    typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+    static wfso_t pWaitForSingleObject;
+    wfso_t fn = __atomic_load_n(&pWaitForSingleObject, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        if (fn) __atomic_store_n(&pWaitForSingleObject, fn, __ATOMIC_RELEASE);
+    }
+    return fn && fn((HANDLE)h, (DWORD)timeout_ms) == 0u /* WAIT_OBJECT_0 */;
+}
+
 static int32_t host_create_dxgi_factory1(const void *iid, void **out)
 {
     if (!iid || !out) return (int32_t)0x80070057u; /* E_INVALIDARG */
@@ -575,6 +593,9 @@ static tt_d3d_host_api make_host_api(void)
     api.set_window_style     = host_set_window_style;
     api.get_window_rect      = host_get_window_rect;
     api.set_window_rect      = host_set_window_rect;
+    api.wait_handle          = host_wait_handle;
+    api.d3dkmt_share_fd_ex   = tt_d3dkmt_host_share_fd_ex;
+    api.d3dkmt_open_nt_handle_from_name = tt_d3dkmt_host_open_nt_handle_from_name;
     return api;
 }
 

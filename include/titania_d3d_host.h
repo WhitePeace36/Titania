@@ -96,6 +96,13 @@ struct tt_d3d_host_api {
     void     (*set_window_style)(void *hwnd, int32_t style, int32_t exstyle);
     bool     (*get_window_rect)(void *hwnd, int32_t rect[4]);
     void     (*set_window_rect)(void *hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool topmost, bool restore_coords);
+
+    /* 6. Win32 sync wait & named/secured D3DKMT shared-handle bridge (appended; ABI v1 compatible). */
+    bool     (*wait_handle)(void *h, uint32_t timeout_ms);
+    int32_t  (*d3dkmt_share_fd_ex)(int fd, uint32_t kind, const void *meta, size_t meta_sz,
+                                   const void *sec_attr, uint32_t access, const uint16_t *name,
+                                   void **out_nt_or_kmt);
+    int32_t  (*d3dkmt_open_nt_handle_from_name)(const uint16_t *name, uint32_t access, void **out_handle);
 };
 
 /* Minimum struct_size of original ABI v1 hosts (before optional trailing callbacks in section 5). */
