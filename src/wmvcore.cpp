@@ -3553,8 +3553,8 @@ public:
     }
     HRESULT WINAPI AdviseTime(LONGLONG base, LONGLONG off, HANDLE ev, DWORD_PTR *cookie) override
     {
-        if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
-        *cookie = 0;
+        DWORD_PTR z = 0;
+        if (!cookie || !tt_probe_poke_copy(cookie, &z, sizeof z)) return E_POINTER;
         if (!ev) return E_INVALIDARG;
         if (!st_) return E_OUTOFMEMORY;
         LONGLONG due = sat_add(base, off);
@@ -3562,34 +3562,55 @@ public:
         if (due <= now_100ns()) {
             signal_handle(ev, false);
             { tt::ScopedLock l(st_->lock); c = st_->next_cookie++; }
-            *cookie = c;
-            return S_OK;
+            return tt_probe_poke_copy(cookie, &c, sizeof c) ? S_OK : E_POINTER;
         }
         {
             tt::ScopedLock l(st_->lock);
             if (!ensure_thread_locked()) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(st_->items, st_->items.size() + 1)) return E_OUTOFMEMORY;
             c = st_->next_cookie++;
             st_->items.push_back({ c, due, 0, ev, false });
             pthread_cond_broadcast(&st_->cv);
         }
-        *cookie = c;
+        if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
+            tt::ScopedLock l(st_->lock);
+            for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
+                if (it->cookie == c) {
+                    st_->items.erase(it);
+                    pthread_cond_broadcast(&st_->cv);
+                    break;
+                }
+            }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI AdvisePeriodic(LONGLONG start, LONGLONG period, HANDLE sem, DWORD_PTR *cookie) override
     {
-        if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
-        *cookie = 0;
+        DWORD_PTR z = 0;
+        if (!cookie || !tt_probe_poke_copy(cookie, &z, sizeof z)) return E_POINTER;
         if (!sem || period <= 0) return E_INVALIDARG;
         if (!st_) return E_OUTOFMEMORY;
         DWORD_PTR c = 0;
         {
             tt::ScopedLock l(st_->lock);
             if (!ensure_thread_locked()) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(st_->items, st_->items.size() + 1)) return E_OUTOFMEMORY;
             c = st_->next_cookie++;
             st_->items.push_back({ c, start, period, sem, true });
             pthread_cond_broadcast(&st_->cv);
         }
-        *cookie = c;
+        if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
+            tt::ScopedLock l(st_->lock);
+            for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
+                if (it->cookie == c) {
+                    st_->items.erase(it);
+                    pthread_cond_broadcast(&st_->cv);
+                    break;
+                }
+            }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD_PTR cookie) override

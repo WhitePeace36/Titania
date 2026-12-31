@@ -1112,27 +1112,42 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     if (password && !tt_read_guest_wstr(password, wpass, 4096)) return E_INVALIDARG;
     if (wpath.empty()) return E_FAIL;
     size_t colon = wpath.find(u':');
-    if (colon == std::u16string::npos || !colon || colon > 64) return E_FAIL;
-    WCHAR key[128];
-    copy_trunc(key, 128, (const WCHAR *)u"Software\\Microsoft\\ADs\\Providers\\");
-    size_t kl = tt_wcslen(key);
-    for (size_t i = 0; i < colon; i++) key[kl + i] = (WCHAR)wpath[i];
-    key[kl + colon] = 0;
+    if (colon == std::u16string::npos || !colon) return E_FAIL;
+    const char16_t kAdsPre[] = u"Software\\Microsoft\\ADs\\Providers\\";
+    std::u16string key;
+    if (!tt::try_str_reserve(key, (sizeof(kAdsPre) / sizeof(char16_t) - 1u) + colon)) return E_OUTOFMEMORY;
+    key.append(kAdsPre);
+    key.append(wpath.data(), colon);
     auto open = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
     auto query = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
     auto close = api<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey");
-    WCHAR progid[128];
+    std::vector<WCHAR> progid_buf;
+    WCHAR progid_sbo[128] = {};
+    const WCHAR *progid = progid_sbo;
     void *k = nullptr;
-    if (open((void *)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, key, 0, 0x20019 /* KEY_READ */, &k) == 0) {
-        DWORD type = 0, sz = sizeof progid - sizeof(WCHAR);
-        LONG r = query(k, nullptr, nullptr, &type, (BYTE *)progid, &sz);
+    if (open((void *)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, (const WCHAR *)key.c_str(), 0, 0x20019 /* KEY_READ */, &k) == 0) {
+        DWORD type = 0, sz = sizeof(progid_sbo) - sizeof(WCHAR);
+        WCHAR *dst = progid_sbo;
+        LONG r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
+        while (r == 234 /* ERROR_MORE_DATA */ && sz > 0) {
+            size_t want_wchars = ((size_t)sz + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+            if (want_wchars > (size_t)UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(progid_buf, want_wchars)) {
+                close(k);
+                return E_OUTOFMEMORY;
+            }
+            progid_buf.assign(want_wchars, 0);
+            dst = progid_buf.data();
+            sz = (DWORD)((want_wchars - 1u) * sizeof(WCHAR));
+            r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
+        }
         close(k);
         if (r || type != 1 /* REG_SZ */) return E_FAIL;
-        progid[sz / sizeof(WCHAR)] = 0;
+        dst[sz / sizeof(WCHAR)] = 0;
+        progid = dst;
     } else if (colon == 4 &&
                (wpath[0] == 'L' || wpath[0] == 'l') && (wpath[1] == 'D' || wpath[1] == 'd') &&
                (wpath[2] == 'A' || wpath[2] == 'a') && (wpath[3] == 'P' || wpath[3] == 'p')) {
-        copy_trunc(progid, 128, (const WCHAR *)u"LDAPNamespace");
+        progid = (const WCHAR *)u"LDAPNamespace";
     } else {
         return E_FAIL;
     }

@@ -1064,16 +1064,17 @@ HRESULT copy_wstr_result(const std::u16string &src, WCHAR *dst, DWORD cchDst, DW
     if (src.size() >= (size_t)UINT32_MAX) return E_OUTOFMEMORY_;
     DWORD need = (DWORD)(src.size() + 1);
     if (!dst || cchDst < need) {
-        if (pcchOut) memcpy(pcchOut, &need, sizeof need);
+        if (pcchOut) (void)tt_probe_poke_copy(pcchOut, &need, sizeof need);
         return E_POINTER;
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY_;
-    if (!tt_mem_writable(dst, bytes)) return E_POINTER;
-    if (!src.empty()) memcpy(dst, src.data(), src.size() * sizeof(WCHAR));
-    dst[src.size()] = 0;
+    WCHAR nul = 0;
+    if ((!src.empty() && !tt_probe_poke_copy(dst, src.data(), src.size() * sizeof(WCHAR))) ||
+        !tt_probe_poke_copy(dst + src.size(), &nul, sizeof nul))
+        return E_POINTER;
     DWORD len = (DWORD)src.size();
-    if (pcchOut) memcpy(pcchOut, &len, sizeof len);
+    if (pcchOut && !tt_probe_poke_copy(pcchOut, &len, sizeof len)) return E_POINTER;
     return S_OK;
 }
 
@@ -3083,22 +3084,22 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof(GUID));
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         HRESULT hr = qi(g, out, { &IID_IUri_, &IID_IUriPriv_ });
         if (hr == S_OK) return S_OK;
         if (g == IID_IPersist_ || g == IID_IPersistStream_) {
+            void *p = static_cast<IPersistStream_um *>(&pstm_);
             AddRef();
-            *out = static_cast<IPersistStream_um *>(&pstm_);
+            if (!tt_probe_poke_copy(out, &p, sizeof p)) { Release(); return E_POINTER; }
             return S_OK;
         }
         if (g == IID_IMarshal_um) {
+            void *p = static_cast<IMarshal_um *>(&marshal_);
             AddRef();
-            *out = static_cast<IMarshal_um *>(&marshal_);
+            if (!tt_probe_poke_copy(out, &p, sizeof p)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return tt_p2_web_uri_qi(this, static_cast<IUri_ *>(this), g, out);
@@ -11204,48 +11205,65 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
 {
     (void)bc; (void)reserved;
     if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_INVALIDARG_;
-    if (buf || proposed || !url) *out = nullptr;   /* a failed lookup of the URL's extension alone leaves *out as it was */
+    if (buf || proposed || !url) {
+        WCHAR *null_w = nullptr;
+        if (!tt_probe_poke_copy(out, &null_w, sizeof null_w)) return E_INVALIDARG_;
+    }
     if (!url && !buf) return E_INVALIDARG_;
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    std::u16string url_s, prop_s;
-    const WCHAR *url_p = nullptr, *prop_p = nullptr;
-    if (url) {
-        if (!read_guest_wstr(url, url_s)) return E_INVALIDARG_;
-        url_p = (const WCHAR *)url_s.c_str();
-    }
-    if (proposed) {
-        if (!read_guest_wstr(proposed, prop_s)) return E_INVALIDARG_;
-        if (!size) {
-            size_t semi = prop_s.find(u';');
-            if (semi != std::u16string::npos) {
-                while (semi > 0 && (prop_s[semi - 1] == u' ' || prop_s[semi - 1] == u'\t')) semi--;
-                prop_s.resize(semi);
-            }
+    bool fault_ro = false;
+    ULONG_PTR fault_addr = 0;
+    HRESULT res = E_FAIL_;
+    {
+        std::u16string url_s, prop_s;
+        const WCHAR *url_p = nullptr, *prop_p = nullptr;
+        if (url) {
+            if (!read_guest_wstr(url, url_s)) return E_INVALIDARG_;
+            url_p = (const WCHAR *)url_s.c_str();
         }
-        if (!prop_s.empty()) prop_p = (const WCHAR *)prop_s.c_str();
+        if (proposed) {
+            if (!read_guest_wstr(proposed, prop_s)) return E_INVALIDARG_;
+            if (!size) {
+                size_t semi = prop_s.find(u';');
+                if (semi != std::u16string::npos) {
+                    while (semi > 0 && (prop_s[semi - 1] == u' ' || prop_s[semi - 1] == u'\t')) semi--;
+                    prop_s.resize(semi);
+                }
+            }
+            if (!prop_s.empty()) prop_p = (const WCHAR *)prop_s.c_str();
+        }
+        WCHAR reg[128];
+        if (!buf) {
+            if (prop_p) return dup_co_wstr(prop_p, out);
+            return type_of_extension(url_p, reg, sizeof reg / sizeof *reg) ? dup_co_wstr(reg, out) : E_FAIL_;
+        }
+        if (!size) return prop_p ? dup_co_wstr(prop_p, out) : E_FAIL_;
+        DWORD scan_len = size < SCAN_MAX ? size : SCAN_MAX;
+        if (!tt_mem_readable(buf, scan_len)) return E_INVALIDARG_;
+        if (!tt_mem_writable(const_cast<void *>(buf), scan_len)) {
+            /* Win11 26100 CContentAnalyzer::SampleData writes in-place to pBuffer[scan_len - 1]
+             * (sweep22 commit 723fd3570, sweep105 D1 case 0), faulting on read-only buffers.
+             * Destroy url_s/prop_s before raising so SEH unwinding does not leak them. */
+            fault_ro = true;
+            fault_addr = (ULONG_PTR)buf + (ULONG_PTR)(scan_len - 1);
+            res = E_INVALIDARG_;
+        } else if (prop_p && weq(prop_p, TEXT_PLAIN) && (flags & FMFD_RESPECTTEXTPLAIN)) {
+            res = dup_co_wstr(prop_p, out);
+        } else {
+            if (prop_p && (weq(prop_p, TEXT_PLAIN) || weq(prop_p, OCTET))) prop_p = nullptr;
+            const char16_t *t = sniff((const BYTE *)buf, scan_len, prop_p, flags);
+            if (!t) res = dup_co_wstr(prop_p, out);
+            else if ((t == TEXT_PLAIN || t == OCTET) && type_of_extension(url_p, reg, sizeof reg / sizeof *reg) && !sniffable(reg))
+                res = dup_co_wstr(reg, out);
+            else res = dup_co_wstr((const WCHAR *)t, out);
+        }
     }
-    WCHAR reg[128];
-    if (!buf) {
-        if (prop_p) return dup_co_wstr(prop_p, out);
-        return type_of_extension(url_p, reg, sizeof reg / sizeof *reg) ? dup_co_wstr(reg, out) : E_FAIL_;
-    }
-    if (!size) return prop_p ? dup_co_wstr(prop_p, out) : E_FAIL_;
-    DWORD scan_len = size < SCAN_MAX ? size : SCAN_MAX;
-    if (!tt_mem_readable(buf, scan_len)) return E_INVALIDARG_;
-    if (!tt_mem_writable(const_cast<void *>(buf), scan_len)) {
-        /* Win11 26100 CContentAnalyzer::SampleData writes in-place to pBuffer[scan_len - 1]
-         * (sweep22 commit 723fd3570, sweep105 D1 case 0), faulting on read-only buffers. */
-        ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)buf + (ULONG_PTR)(scan_len - 1) };
+    if (fault_ro) {
+        ULONG_PTR info[2] = { 1 /* write */, fault_addr };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return E_INVALIDARG_;
     }
-    if (prop_p && weq(prop_p, TEXT_PLAIN) && (flags & FMFD_RESPECTTEXTPLAIN)) return dup_co_wstr(prop_p, out);
-    if (prop_p && (weq(prop_p, TEXT_PLAIN) || weq(prop_p, OCTET))) prop_p = nullptr;
-    const char16_t *t = sniff((const BYTE *)buf, scan_len, prop_p, flags);
-    if (!t) return dup_co_wstr(prop_p, out);
-    if ((t == TEXT_PLAIN || t == OCTET) && type_of_extension(url_p, reg, sizeof reg / sizeof *reg) && !sniffable(reg))
-        return dup_co_wstr(reg, out);
-    return dup_co_wstr((const WCHAR *)t, out);
+    return res;
 }
 
 /* ---- IUri & IUriBuilder ---- */

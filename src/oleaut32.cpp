@@ -2513,20 +2513,27 @@ static WINAPI HRESULT tt_SetErrorInfo(ULONG reserved, IUnknown *ei)
 static WINAPI HRESULT tt_GetErrorInfo(ULONG reserved, IUnknown **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_poke_zero(out, sizeof *out)) return E_POINTER;
     if (reserved != 0) return E_INVALIDARG;
-    *out = thread_error_info;
+    IUnknown *ei = thread_error_info;
+    if (!tt_probe_poke_copy(out, &ei, sizeof ei)) return E_POINTER;
     thread_error_info = NULL;
-    return *out ? S_OK : S_FALSE;
+    return ei ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT tt_CreateErrorInfo(void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_poke_zero(out, sizeof *out)) return E_POINTER;
     ErrorInfoImpl *obj = new (std::nothrow) ErrorInfoImpl();
     if (!obj) return E_OUTOFMEMORY;
-    HRESULT hr = obj->QueryInterface(IID_ICreateErrorInfo_, out);
+    void *iface = NULL;
+    HRESULT hr = obj->QueryInterface(IID_ICreateErrorInfo_, &iface);
     obj->Release();
+    if (hr < 0) return hr;
+    if (!tt_probe_poke_copy(out, &iface, sizeof iface)) {
+        if (iface) ((IUnknown *)iface)->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 static ULONG g_var_locale_flags;

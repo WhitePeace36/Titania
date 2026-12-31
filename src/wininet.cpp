@@ -6170,8 +6170,8 @@ BOOL ftp_command_impl(HANDLE c, BOOL expect_resp, DWORD flags, const std::string
     if (!ch) return FALSE;
     if (cmd.empty() || has_crlf(cmd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (out_h) {
-        if (!tt_mem_writable(out_h, sizeof *out_h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *out_h = nullptr;
+        HANDLE null_h = nullptr;
+        if (!tt_probe_poke_copy(out_h, &null_h, sizeof null_h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     FtpCtrlLease lease;
     if (!lease.acquire(ch.get())) return FALSE;
@@ -6645,8 +6645,10 @@ static WINAPI BOOL tt_FtpCommandA(HANDLE c, BOOL expect_resp, DWORD flags, const
     }
     if (created_h) {
         void *ret = finish_created(created_h);
-        if (out_h) *out_h = ret;
-        else tt_InternetCloseHandle(ret);
+        if (!out_h || !tt_probe_poke_copy(out_h, &ret, sizeof ret)) {
+            tt_InternetCloseHandle(ret);
+            if (out_h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
     }
     return ok;
 }
@@ -6662,8 +6664,10 @@ static WINAPI BOOL tt_FtpCommandW(HANDLE c, BOOL expect_resp, DWORD flags, const
     }
     if (created_h) {
         void *ret = finish_created(created_h);
-        if (out_h) *out_h = ret;
-        else tt_InternetCloseHandle(ret);
+        if (!out_h || !tt_probe_poke_copy(out_h, &ret, sizeof ret)) {
+            tt_InternetCloseHandle(ret);
+            if (out_h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
     }
     return ok;
 }

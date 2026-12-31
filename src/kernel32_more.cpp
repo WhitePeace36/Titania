@@ -186,8 +186,10 @@ static WINAPI BOOL tt_FindNextVolumeA(HANDLE h, char *out, DWORD n)
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *out, DWORD n, DWORD *ret)
 {
     if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
-    if (vol[0] == '\\' && !vol[1]) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::U8 v(vol);
+    std::u16string vol_w;
+    if (!tt_peek_guest_wstr(vol, vol_w)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (vol_w.size() == 1 && vol_w[0] == u'\\') { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    tt::U8 v((const WCHAR *)vol_w.c_str());
     char drive = 0;
     bool valid_guid_fmt = false;
     size_t vl = strlen(v.c_str());
@@ -218,20 +220,32 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
         }
     }
     list.push_back(0);
-    if (ret) *ret = (DWORD)list.size();
-    if (!out || n < (DWORD)list.size()) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
-    memcpy(out, list.data(), list.size() * sizeof(WCHAR));
+    DWORD need = (DWORD)list.size();
+    if (ret && !tt_probe_poke_copy(ret, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!out || n < need) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
+    if (!tt_probe_poke_copy(out, list.data(), list.size() * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     tt_set_last_error(ERROR_MORE_DATA_);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *out, DWORD n, DWORD *ret)
 {
     if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
-    tt::A16 w(vol); DWORD need = 0;
+    std::string vol_a;
+    if (!tt_peek_guest_astr(vol, vol_a)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    tt::A16 w(vol_a.c_str()); DWORD need = 0;
     tt_GetVolumePathNamesForVolumeNameW(w.c_str(), nullptr, 0, &need);
-    if (!need) { if (ret) *ret = 0; return FALSE; }
-    std::vector<WCHAR> buf(need); DWORD r = 0;
-    if (!tt_GetVolumePathNamesForVolumeNameW(w.c_str(), buf.data(), need, &r)) { if (ret) *ret = r; return FALSE; }
+    if (!need) {
+        if (ret) { DWORD z = 0; if (!tt_probe_poke_copy(ret, &z, sizeof z)) tt_set_last_error(ERROR_NOACCESS_); }
+        return FALSE;
+    }
+    std::vector<WCHAR> buf;
+    if (!tt::try_vec_grow(buf, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    buf.resize(need);
+    DWORD r = 0;
+    if (!tt_GetVolumePathNamesForVolumeNameW(w.c_str(), buf.data(), need, &r)) {
+        if (ret && !tt_probe_poke_copy(ret, &r, sizeof r)) tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
     std::string abuf;
     for (size_t i = 0; i < r; ) {
         if (!buf[i]) { abuf.push_back(0); break; }
@@ -241,9 +255,10 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *ou
         while (i < r && buf[i]) i++;
         if (i < r) i++;
     }
-    if (ret) *ret = (DWORD)abuf.size();
-    if (!out || n < (DWORD)abuf.size()) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
-    memcpy(out, abuf.data(), abuf.size());
+    DWORD aneed = (DWORD)abuf.size();
+    if (ret && !tt_probe_poke_copy(ret, &aneed, sizeof aneed)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!out || n < aneed) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
+    if (!tt_probe_poke_copy(out, abuf.data(), abuf.size())) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
 /* DOS device names: the classic devices, every drive, PhysicalDriveN for each disk (diskdev.cpp) and Volume{G} for each
@@ -1682,7 +1697,8 @@ static WINAPI BOOL tt_GetConsoleDisplayMode(DWORD *flags)
     if (!console) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     extern DWORD tt_get_console_display_mode_state(void);
-    *flags = tt_get_console_display_mode_state();
+    DWORD mode = tt_get_console_display_mode_state();
+    if (!tt_probe_poke_copy(flags, &mode, sizeof mode)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
 

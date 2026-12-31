@@ -709,9 +709,7 @@ static_assert(sizeof(DSBUFFERDESC_dm) == (TT_64 ? 40 : 36));
 
 static inline bool read_guid(const GUID *p, GUID &out)
 {
-    if (!p || !tt_mem_readable(p, sizeof(GUID))) return false;
-    memcpy(&out, p, sizeof(GUID));
-    return true;
+    return p && tt_probe_peek_copy(&out, p, sizeof(GUID));
 }
 
 static bool read_wstr_safe(const WCHAR *ws, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(ws, out, max_chars); }
@@ -1275,7 +1273,7 @@ struct DmObjectCore {
         if (!pDesc || !tt_mem_writable(pDesc, sizeof(DWORD))) return E_POINTER;
         if (require_size) {
             DWORD sz = 0;
-            memcpy(&sz, pDesc, sizeof(DWORD));
+            if (!tt_probe_peek_copy(&sz, pDesc, sizeof(DWORD))) return E_POINTER;
             if (sz < sizeof(DMUS_OBJECTDESC_)) return E_INVALIDARG;
         }
         if (!tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
@@ -1288,21 +1286,19 @@ struct DmObjectCore {
             snap.dwValidData |= DMUS_OBJ_CLASS_ | extra_valid;
             snap.pStream = nullptr;
         }
-        memcpy(pDesc, &snap, sizeof(DMUS_OBJECTDESC_));
-        return S_OK;
+        return tt_probe_poke_copy(pDesc, &snap, sizeof(DMUS_OBJECTDESC_)) ? S_OK : E_POINTER;
     }
 
     HRESULT set_descriptor(DMUS_OBJECTDESC_ *pDesc, bool require_size = true)
     {
-        if (!pDesc || !tt_mem_readable(pDesc, sizeof(DWORD))) return E_POINTER;
+        if (!pDesc) return E_POINTER;
         if (require_size) {
             DWORD sz = 0;
-            memcpy(&sz, pDesc, sizeof(DWORD));
+            if (!tt_probe_peek_copy(&sz, pDesc, sizeof(DWORD))) return E_POINTER;
             if (sz < sizeof(DMUS_OBJECTDESC_)) return E_INVALIDARG;
         }
-        if (!tt_mem_readable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
         DMUS_OBJECTDESC_ in = {};
-        memcpy(&in, pDesc, sizeof(DMUS_OBJECTDESC_));
+        if (!tt_probe_peek_copy(&in, pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
 
         constexpr DWORD SUPPORTED = DMUS_OBJ_OBJECT_ | DMUS_OBJ_NAME_ | DMUS_OBJ_CATEGORY_ |
                                     DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_ | DMUS_OBJ_VERSION_ | DMUS_OBJ_DATE_;

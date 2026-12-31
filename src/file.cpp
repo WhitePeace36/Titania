@@ -4203,7 +4203,16 @@ std::string tt_resolve_mount_path(const WCHAR *mount)
     if (!full_path_name_w(mount, full)) return {};
     tt::U8 fu((const WCHAR *)full.c_str());
     std::string p = fu.c_str() ? fu.c_str() : "";
-    for (int hops = 0; hops < 32; hops++) {   /* a loop of links ends here */
+    std::vector<std::string> seen;
+    /* Win11 NTFS caps reparse traversal at 63 hops; visited-set stops cycles immediately. */
+    for (int hops = 0; hops < 63; hops++) {
+        std::string key = p;
+        for (char &ch : key) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + ('a' - 'A'));
+        for (const auto &prev : seen) {
+            if (prev == key) return {};
+        }
+        if (!tt::try_vec_grow(seen, seen.size() + 1)) return {};
+        seen.push_back(std::move(key));
         bool moved = false;
         for (size_t i = 3; i + 1 < p.size() && !moved; i++) {
             if (p[i] != '\\') continue;

@@ -1576,8 +1576,8 @@ static WINAPI HRESULT tt_WebAuthNGetPlatformCredentialList(
     WA_CRED_DETAILS_LIST **ppCredentialDetailsList)
 {
     if (!ppCredentialDetailsList) return HR_E_INVALIDARG_;
-    if (!tt_mem_writable(ppCredentialDetailsList, sizeof(*ppCredentialDetailsList))) return HR_NOACCESS_;
-    *ppCredentialDetailsList = nullptr;
+    WA_CRED_DETAILS_LIST *null_list = nullptr;
+    if (!tt_probe_poke_copy(ppCredentialDetailsList, &null_list, sizeof null_list)) return HR_NOACCESS_;
 
     std::string filter_rp_low;
     if (pGetCredentialsOptions) {
@@ -1688,7 +1688,21 @@ static WINAPI HRESULT tt_WebAuthNGetPlatformCredentialList(
         if (!tt::try_hash_insert_probe(g_live_credlist)) { l.unlock(); tt_heap_free(mem); return HR_E_OUTOFMEMORY_; }
         g_live_credlist.insert(list);
     }
-    *ppCredentialDetailsList = list;
+    if (!tt_probe_poke_copy(ppCredentialDetailsList, &list, sizeof list)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_wa_lock);
+            owned = g_live_credlist.erase(list) != 0;
+        }
+        if (owned) {
+            size_t sz = tt_heap_size(list);
+            if (sz != (size_t)-1) {
+                OPENSSL_cleanse(list, sz);
+                tt_heap_free(list);
+            }
+        }
+        return HR_NOACCESS_;
+    }
     return HR_OK_;
 }
 

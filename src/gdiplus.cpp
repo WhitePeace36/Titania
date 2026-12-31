@@ -1006,14 +1006,12 @@ static inline bool gp_is_meta_recording(const GpBitmap *b) { return __builtin_ex
 static WINAPI TT_NOSP GpStatus tt_GdipGetImageWidth(GpImage *img, UINT *w)
 {
     if (!img || !w || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
-    *w = ((GpBitmap *)img)->w;
-    return Ok;
+    return tt_poke(w, ((GpBitmap *)img)->w) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetImageHeight(GpImage *img, UINT *h)
 {
     if (!img || !h || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
-    *h = ((GpBitmap *)img)->h;
-    return Ok;
+    return tt_poke(h, ((GpBitmap *)img)->h) ? Ok : InvalidParameter;
 }
 static WINAPI __attribute__((noinline, cold)) GpStatus get_image_dim_slow(GpImage *img, REAL *w, REAL *h)
 {
@@ -1044,8 +1042,8 @@ static WINAPI GpStatus tt_GdipGetImageBounds(GpImage *img, GpRectF *r, INT *unit
     if (!tt_poke_copy(r, &rc, sizeof(rc)) || !tt_poke(unit, (INT)2 /* UnitPixel */)) return InvalidParameter;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetImagePixelFormat(GpImage *img, PixelFormat *f) { if (!img || !f) return InvalidParameter; *f = ((GpBitmap *)img)->fmt; return Ok; }
-static WINAPI GpStatus tt_GdipGetImageType(GpImage *img, INT *t) { if (!img || !t) return InvalidParameter; *t = img->type; return Ok; }
+static WINAPI GpStatus tt_GdipGetImagePixelFormat(GpImage *img, PixelFormat *f) { if (!img || !f) return InvalidParameter; return tt_poke(f, ((GpBitmap *)img)->fmt) ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetImageType(GpImage *img, INT *t) { if (!img || !t) return InvalidParameter; return tt_poke(t, img->type) ? Ok : InvalidParameter; }
 static WINAPI __attribute__((noinline, cold)) GpStatus poke_guid_slow(GUID *dst, const GUID *src)
 {
     if (!tt_mem_writable(dst, sizeof(*dst)) || !tt_poke_copy(dst, src, sizeof(*dst))) return InvalidParameter;
@@ -1058,18 +1056,16 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetImageRawFormat(GpImage *img, GUID *g)
         return tt_poke_copy(g, &img->raw, sizeof(*g)) ? Ok : InvalidParameter;
     return poke_guid_slow(g, &img->raw);
 }
-static WINAPI GpStatus tt_GdipGetImageFlags(GpImage *img, UINT *f) { if (!img || !f) return InvalidParameter; *f = img->flags; return Ok; }
+static WINAPI GpStatus tt_GdipGetImageFlags(GpImage *img, UINT *f) { if (!img || !f) return InvalidParameter; return tt_poke(f, img->flags) ? Ok : InvalidParameter; }
 static WINAPI TT_NOSP GpStatus tt_GdipGetImageHorizontalResolution(GpImage *img, REAL *r)
 {
     if (!img || !r || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
-    *r = img->dpix;
-    return Ok;
+    return tt_poke(r, img->dpix) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetImageVerticalResolution(GpImage *img, REAL *r)
 {
     if (!img || !r || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
-    *r = img->dpiy;
-    return Ok;
+    return tt_poke(r, img->dpiy) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipBitmapSetResolution(GpBitmap *b, REAL x, REAL y)
 {
@@ -1077,7 +1073,7 @@ static WINAPI GpStatus tt_GdipBitmapSetResolution(GpBitmap *b, REAL x, REAL y)
     b->dpix = x; b->dpiy = y;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipImageGetFrameDimensionsCount(GpImage *img, UINT *n) { if (!img || !n) return InvalidParameter; *n = 1; return Ok; }
+static WINAPI GpStatus tt_GdipImageGetFrameDimensionsCount(GpImage *img, UINT *n) { if (!img || !n) return InvalidParameter; return tt_poke(n, (UINT)1) ? Ok : InvalidParameter; }
 static const GUID &frame_dimension(GpImage *img) { return img->raw == ImageFormatGIF ? FrameDimensionTime : FrameDimensionPage; }
 static WINAPI TT_NOSP GpStatus tt_GdipImageGetFrameDimensionsList(GpImage *img, GUID *list, UINT n)
 {

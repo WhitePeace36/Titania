@@ -9289,8 +9289,8 @@ static WINAPI NTSTATUS tt_D3DKMTGetSharedResourceAdapterLuid(void *p)
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!kmt_probe_write(p, sizeof(KMT_GETSHAREDRESOURCEADAPTERLUID), &pst)) return pst;
-    KMT_GETSHAREDRESOURCEADAPTERLUID d;
-    memcpy(&d, p, sizeof d);
+    KMT_GETSHAREDRESOURCEADAPTERLUID d{};
+    if (!tt_probe_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     bool has_global = d.hGlobalShare != 0;
     bool has_nt = d.hNtHandle != nullptr;
     if (has_global == has_nt) return KMT_STATUS_INVALID_PARAMETER;
@@ -9321,8 +9321,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetSharedResourceAdapterLuid(void *p)
     KMT_LUID luid = res->adapter_luid;
     if (!luid.LowPart && !luid.HighPart) luid = kmt_default_adapter_luid();
     d.AdapterLuid = luid;
-    memcpy(p, &d, sizeof d);
-    return KMT_STATUS_SUCCESS;
+    return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
 }
 KMT_OK_1(D3DKMTInvalidateActiveVidPn)
 KMT_OK_1(D3DKMTInvalidateCache)
@@ -9821,22 +9820,20 @@ static WINAPI NTSTATUS tt_D3DKMTEnumProcesses(void *p)
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!kmt_probe_write(p, sizeof(KMT_ENUMPROCESSES), &pst)) return pst;
-    KMT_ENUMPROCESSES d;
-    memcpy(&d, p, sizeof d);
+    KMT_ENUMPROCESSES d{};
+    if (!tt_probe_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     tt_display_adapter ad = {};
     if (kmt_find_adapter_by_luid(d.AdapterLuid.LowPart, d.AdapterLuid.HighPart, &ad) < 0)
         return KMT_STATUS_INVALID_PARAMETER;
     ULONG pid = tt_win_id(tt_self_pid());
     if (!d.pBuffer || d.BufferCount == 0) {
         d.BufferCount = 1;
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_SUCCESS;
+        return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
     }
     if (!kmt_probe_write(d.pBuffer, sizeof(ULONG), &pst)) return pst;
-    memcpy(d.pBuffer, &pid, sizeof pid);
+    if (!tt_probe_poke_copy(d.pBuffer, &pid, sizeof pid)) return KMT_STATUS_ACCESS_VIOLATION;
     d.BufferCount = 1;
-    memcpy(p, &d, sizeof d);
-    return KMT_STATUS_SUCCESS;
+    return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
 }
 KMT_UNSUP_1(D3DKMTExtractBundleObject)
 KMT_UNSUP_1(D3DKMTGetAvailableTrackedWorkloadIndex)
@@ -9882,8 +9879,8 @@ static WINAPI NTSTATUS tt_D3DKMTGetDisplayModeList(void *p)
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!kmt_probe_write(p, sizeof(KMT_GETDISPLAYMODELIST), &pst)) return pst;
-    KMT_GETDISPLAYMODELIST d;
-    memcpy(&d, p, sizeof d);
+    KMT_GETDISPLAYMODELIST d{};
+    if (!tt_probe_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     kmt_adapter_entry ent;
     if (!kmt_find_open_adapter(d.hAdapter, &ent)) return KMT_STATUS_INVALID_PARAMETER;
     std::vector<KMT_DISPLAYMODE> modes;
@@ -9891,20 +9888,17 @@ static WINAPI NTSTATUS tt_D3DKMTGetDisplayModeList(void *p)
     if (modes.empty()) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.pModeList) {
         d.ModeCount = (UINT)modes.size();
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_SUCCESS;
+        return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
     }
     if (d.ModeCount < modes.size()) {
         d.ModeCount = (UINT)modes.size();
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_BUFFER_TOO_SMALL;
+        return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_BUFFER_TOO_SMALL : KMT_STATUS_ACCESS_VIOLATION;
     }
     size_t bytes = modes.size() * sizeof(KMT_DISPLAYMODE);
     if (!kmt_probe_write(d.pModeList, bytes, &pst)) return pst;
-    memcpy(d.pModeList, modes.data(), bytes);
+    if (!tt_probe_poke_copy(d.pModeList, modes.data(), bytes)) return KMT_STATUS_ACCESS_VIOLATION;
     d.ModeCount = (UINT)modes.size();
-    memcpy(p, &d, sizeof d);
-    return KMT_STATUS_SUCCESS;
+    return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTGetMultisampleMethodList(void *p)
 {
@@ -9918,26 +9912,23 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTGetMultisamp
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!kmt_probe_write(p, sizeof(KMT_GETMULTISAMPLEMETHODLIST), &pst)) return pst;
-    KMT_GETMULTISAMPLEMETHODLIST d;
-    memcpy(&d, p, sizeof d);
+    KMT_GETMULTISAMPLEMETHODLIST d{};
+    if (!tt_probe_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     kmt_adapter_entry ent;
     if (!kmt_find_open_adapter(d.hAdapter, &ent) || !d.Width || !d.Height) return KMT_STATUS_INVALID_PARAMETER;
     static const KMT_MULTISAMPLEMETHOD methods[4] = { { 1, 1, 0 }, { 2, 1, 0 }, { 4, 1, 0 }, { 8, 1, 0 } };
     if (!d.pMethodList) {
         d.MethodCount = 4u;
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_SUCCESS;
+        return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
     }
     if (d.MethodCount < 4u) {
         d.MethodCount = 4u;
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_BUFFER_TOO_SMALL;
+        return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_BUFFER_TOO_SMALL : KMT_STATUS_ACCESS_VIOLATION;
     }
     if (!kmt_probe_write(d.pMethodList, sizeof methods, &pst)) return pst;
-    memcpy(d.pMethodList, methods, sizeof methods);
+    if (!tt_probe_poke_copy(d.pMethodList, methods, sizeof methods)) return KMT_STATUS_ACCESS_VIOLATION;
     d.MethodCount = 4u;
-    memcpy(p, &d, sizeof d);
-    return KMT_STATUS_SUCCESS;
+    return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
 }
 KMT_UNSUP_1(D3DKMTGetNativeFenceLogDetail)
 static WINAPI NTSTATUS tt_D3DKMTGetPresentQueueEvent(uint32_t hAdapter, HANDLE *phEvent)

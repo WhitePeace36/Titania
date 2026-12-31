@@ -761,7 +761,11 @@ public:
             delete list;
             return E_OUTOFMEMORY;
         }
-        *ppvAdapterList = static_cast<dxcore_ifaces::IDXCoreAdapterList *>(list);
+        void *out_list = static_cast<dxcore_ifaces::IDXCoreAdapterList *>(list);
+        if (!tt_probe_poke_copy(ppvAdapterList, &out_list, sizeof out_list)) {
+            list->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetAdapterByLuid(const DXCoreLuid *adapterLUID, const GUID *riid, void **ppvAdapter) override

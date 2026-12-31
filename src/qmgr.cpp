@@ -3317,8 +3317,9 @@ public:
     {
         if (!DisplayName || !pJobId || !ppJob)
             return (HRESULT)0x800706F4u; /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER) */
-        if (!tt_mem_writable(pJobId, sizeof(*pJobId)) || !tt_mem_writable(ppJob, sizeof(*ppJob))) return E_POINTER;
-        *ppJob = nullptr;
+        if (!tt_mem_writable(pJobId, sizeof(*pJobId))) return E_POINTER;
+        IBackgroundCopyJob_ *null_job = nullptr;
+        if (!tt_probe_poke_copy(ppJob, &null_job, sizeof null_job)) return E_POINTER;
         if (Type > 2u) return E_INVALIDARG;
         std::u16string name;
         if (!probe_u16(DisplayName, name)) return E_INVALIDARG;
@@ -3341,6 +3342,11 @@ public:
         if (!job) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(g_jobs_lock);
+            if (!tt::try_vec_grow(g_jobs, g_jobs.size() + 1)) {
+                l.unlock();
+                job->Release();
+                return E_OUTOFMEMORY;
+            }
             g_jobs.push_back(jd);
         }
         if (!bits_persist_job_data(*jd, true)) {
@@ -3348,8 +3354,15 @@ public:
             job->Release();
             return E_FAIL;
         }
-        *pJobId = jd->id;
-        *ppJob = job;
+        GUID out_id = jd->id;
+        IBackgroundCopyJob_ *out_job = job;
+        if (!tt_probe_poke_copy(pJobId, &out_id, sizeof out_id) ||
+            !tt_probe_poke_copy(ppJob, &out_job, sizeof out_job)) {
+            remove_job_from_manager(jd->id);
+            job->Release();
+            (void)tt_probe_poke_copy(ppJob, &null_job, sizeof null_job);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetJob(const GUID &jobID, IBackgroundCopyJob_ **ppJob) override

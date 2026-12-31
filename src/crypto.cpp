@@ -2140,110 +2140,115 @@ template <class C, class VT>
 static WINAPI __attribute__((noinline)) BOOL cp_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwFlags, const VT *pVTable, bool is_base)
 {
     bool del = (dwFlags & CRYPT_DELETEKEYSET_) != 0;
+    ULONG_PTR z = 0;
     if (!del) {
-        if (!phProv || !tt_mem_writable(phProv, sizeof(ULONG_PTR)))
+        if (!phProv || !tt_probe_poke_copy(phProv, &z, sizeof(ULONG_PTR)))
             return fail(ERROR_INVALID_PARAMETER);
-        ULONG_PTR z = 0;
-        memcpy(phProv, &z, sizeof(ULONG_PTR));
     } else if (phProv) {
-        if (!tt_mem_writable(phProv, sizeof(ULONG_PTR)))
+        if (!tt_probe_poke_copy(phProv, &z, sizeof(ULONG_PTR)))
             return fail(ERROR_INVALID_PARAMETER);
-        ULONG_PTR z = 0;
-        memcpy(phProv, &z, sizeof(ULONG_PTR));
     }
 
-    std::string cont;
-    bool has_cont = false;
-    if (pszContainer) {
-        if constexpr (std::is_same_v<C, WCHAR>) {
-            std::u16string tmp;
-            if (!tt_peek_guest_wstr(pszContainer, tmp))
-                return fail(ERROR_INVALID_PARAMETER);
-            cont = cr::w2u((const WCHAR *)tmp.c_str());
-        } else {
-            std::string tmp;
-            if (!tt_peek_guest_astr(pszContainer, tmp))
-                return fail(ERROR_INVALID_PARAMETER);
-            if (!tmp.empty()) {
-                std::vector<WCHAR> w = acp_to_w(tmp.c_str(), tmp.size());
-                cont = cr::w2u(w.data());
-            }
-        }
-        has_cont = true;
-    }
-
-    if ((dwFlags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_ && has_cont && !cont.empty())
-        return fail(NTE_BAD_FLAGS);
-
-    DWORD prov_type = is_base ? 1 /* PROV_RSA_FULL */ : 24 /* PROV_RSA_AES */;
-    std::string prov_name;
-    bool has_prov_name = false;
-    bool vtable_set_type = false;
-
-    if (pVTable) {
-        if (!tt_mem_readable(pVTable, sizeof(DWORD)))
-            return fail(ERROR_INVALID_PARAMETER);
-        DWORD ver = 0;
-        memcpy(&ver, pVTable, sizeof(DWORD));
-        if (ver >= 3) {
-            if (!tt_mem_readable(pVTable, sizeof(VT)))
-                return fail(ERROR_INVALID_PARAMETER);
-            VT vt{};
-            memcpy(&vt, pVTable, sizeof(VT));
-            if (vt.dwProvType) {
-                prov_type = vt.dwProvType;
-                vtable_set_type = true;
-            }
-            /* Win11 26100 rsaenh needs the v3 provider name: CPAcquireContext reads the ANSI one blindly,
-             * CPAcquireContextW fails (error code unobserved) */
-            if (!is_base && !vt.pszProvName) {
-                if constexpr (std::is_same_v<C, WCHAR>) return fail(0x80090013 /* NTE_BAD_PROVIDER */);
-                ULONG_PTR info[2] = { 0, 0 };
-                tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-                return fail(ERROR_INVALID_PARAMETER);
-            }
-            if (vt.pszProvName) {
-                std::string raw_name;
-                if constexpr (std::is_same_v<C, WCHAR>) {
-                    std::u16string tmp;
-                    if (!tt_peek_guest_wstr(vt.pszProvName, tmp))
-                        return fail(ERROR_INVALID_PARAMETER);
-                    raw_name = cr::w2u((const WCHAR *)tmp.c_str());
-                } else {
-                    std::string tmp;
-                    if (!tt_peek_guest_astr(vt.pszProvName, tmp))
-                        return fail(ERROR_INVALID_PARAMETER);
-                    if (!tmp.empty()) {
-                        std::vector<WCHAR> w = acp_to_w(tmp.c_str(), tmp.size());
-                        raw_name = cr::w2u(w.data());
-                    }
+    bool raise_av = false;
+    BOOL ok = FALSE;
+    {
+        std::string cont;
+        bool has_cont = false;
+        if (pszContainer) {
+            if constexpr (std::is_same_v<C, WCHAR>) {
+                std::u16string tmp;
+                if (!tt_peek_guest_wstr(pszContainer, tmp))
+                    return fail(ERROR_INVALID_PARAMETER);
+                cont = cr::w2u((const WCHAR *)tmp.c_str());
+            } else {
+                std::string tmp;
+                if (!tt_peek_guest_astr(pszContainer, tmp))
+                    return fail(ERROR_INVALID_PARAMETER);
+                if (!tmp.empty()) {
+                    std::vector<WCHAR> w = acp_to_w(tmp.c_str(), tmp.size());
+                    cont = cr::w2u(w.data());
                 }
-                if (!raw_name.empty()) {
-                    for (const auto &pn : prov_names) {
-                        if (!strcasecmp(pn.name, raw_name.c_str())) {
-                            prov_name = pn.name;
-                            has_prov_name = true;
-                            if (!vtable_set_type) {
-                                prov_type = pn.type;
-                                vtable_set_type = true;
+            }
+            has_cont = true;
+        }
+
+        if ((dwFlags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_ && has_cont && !cont.empty())
+            return fail(NTE_BAD_FLAGS);
+
+        DWORD prov_type = is_base ? 1 /* PROV_RSA_FULL */ : 24 /* PROV_RSA_AES */;
+        std::string prov_name;
+        bool has_prov_name = false;
+        bool vtable_set_type = false;
+
+        if (pVTable) {
+            DWORD ver = 0;
+            if (!tt_probe_peek_copy(&ver, pVTable, sizeof(DWORD)))
+                return fail(ERROR_INVALID_PARAMETER);
+            if (ver >= 3) {
+                VT vt{};
+                if (!tt_probe_peek_copy(&vt, pVTable, sizeof(VT)))
+                    return fail(ERROR_INVALID_PARAMETER);
+                if (vt.dwProvType) {
+                    prov_type = vt.dwProvType;
+                    vtable_set_type = true;
+                }
+                /* Win11 26100 rsaenh needs the v3 provider name: CPAcquireContext reads the ANSI one blindly,
+                 * CPAcquireContextW fails (error code unobserved). Destroy cont/prov_name before raising. */
+                if (!is_base && !vt.pszProvName) {
+                    if constexpr (std::is_same_v<C, WCHAR>) return fail(0x80090013 /* NTE_BAD_PROVIDER */);
+                    raise_av = true;
+                } else if (vt.pszProvName) {
+                    std::string raw_name;
+                    if constexpr (std::is_same_v<C, WCHAR>) {
+                        std::u16string tmp;
+                        if (!tt_peek_guest_wstr(vt.pszProvName, tmp))
+                            return fail(ERROR_INVALID_PARAMETER);
+                        raw_name = cr::w2u((const WCHAR *)tmp.c_str());
+                    } else {
+                        std::string tmp;
+                        if (!tt_peek_guest_astr(vt.pszProvName, tmp))
+                            return fail(ERROR_INVALID_PARAMETER);
+                        if (!tmp.empty()) {
+                            std::vector<WCHAR> w = acp_to_w(tmp.c_str(), tmp.size());
+                            raw_name = cr::w2u(w.data());
+                        }
+                    }
+                    if (!raw_name.empty()) {
+                        for (const auto &pn : prov_names) {
+                            if (!strcasecmp(pn.name, raw_name.c_str())) {
+                                prov_name = pn.name;
+                                has_prov_name = true;
+                                if (!vtable_set_type) {
+                                    prov_type = pn.type;
+                                    vtable_set_type = true;
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
                 }
             }
         }
-    }
 
-    if (is_base && prov_type == 1 && !has_prov_name) {
-        prov_name = "Microsoft Base Cryptographic Provider v1.0";
-        has_prov_name = true;
-    }
+        if (!raise_av) {
+            if (is_base && prov_type == 1 && !has_prov_name) {
+                prov_name = "Microsoft Base Cryptographic Provider v1.0";
+                has_prov_name = true;
+            }
 
-    ULONG_PTR local_out = 0;
-    BOOL ok = acquire(&local_out, has_cont ? &cont : nullptr, has_prov_name ? &prov_name : nullptr, prov_type, dwFlags);
-    if (ok && phProv)
-        memcpy(phProv, &local_out, sizeof(ULONG_PTR));
+            ULONG_PTR local_out = 0;
+            ok = acquire(&local_out, has_cont ? &cont : nullptr, has_prov_name ? &prov_name : nullptr, prov_type, dwFlags);
+            if (ok && phProv && !tt_probe_poke_copy(phProv, &local_out, sizeof(ULONG_PTR))) {
+                if (!del && local_out) capi_release_prov(local_out, NTE_BAD_UID);
+                return fail(ERROR_INVALID_PARAMETER);
+            }
+        }
+    }
+    if (raise_av) {
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return ok;
 }
 } // namespace
@@ -3345,11 +3350,12 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_encapsulate_ms(void *hK
     if (cbSecretKey > ss_need || cbCipherText > ct_need) return ST_INVALID_BUFFER_SIZE;
     if (!tt_mem_writable(pbSecretKey, ss_need) || !tt_mem_writable(pbCipherText, ct_need)) return ST_INVALID_PARAMETER;
 
+    tt::TryBuf ct, ss;
+    if (!ct.resize(ct_need) || !ss.resize(ss_need)) return ST_NO_MEMORY;
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, ak->pk, NULL);
-    std::vector<BYTE> ct(ct_need), ss(ss_need);
     size_t ct_len = ct.size(), ss_len = ss.size();
     bool ok = ctx && EVP_PKEY_encapsulate_init(ctx, NULL) == 1 &&
-              EVP_PKEY_encapsulate(ctx, ct.data(), &ct_len, ss.data(), &ss_len) == 1 &&
+              EVP_PKEY_encapsulate(ctx, ct.bytes(), &ct_len, ss.bytes(), &ss_len) == 1 &&
               ct_len == ct_need && ss_len == ss_need;
     EVP_PKEY_CTX_free(ctx);
     ERR_clear_error();
@@ -3357,18 +3363,20 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_encapsulate_ms(void *hK
         OPENSSL_cleanse(ss.data(), ss.size());
         return ST_INTERNAL_ERROR;
     }
-    memcpy(pbSecretKey, ss.data(), ss_need);
-    memcpy(pbCipherText, ct.data(), ct_need);
+    bool wrote = tt_probe_poke_copy(pbSecretKey, ss.data(), ss_need) &&
+                 tt_probe_poke_copy(pbCipherText, ct.data(), ct_need);
     OPENSSL_cleanse(ss.data(), ss.size());
-    *pcbSecretKey = ss_need;
-    *pcbCipherText = ct_need;
+    if (!wrote || !tt_probe_poke_copy(pcbSecretKey, &ss_need, sizeof ss_need) ||
+        !tt_probe_poke_copy(pcbCipherText, &ct_need, sizeof ct_need))
+        return ST_INVALID_PARAMETER;
     return ST_OK;
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptEncapsulate(void *hKey, BYTE *pbSecretKey, ULONG cbSecretKey, ULONG *pcbSecretKey,
                                                      BYTE *pbCipherText, ULONG cbCipherText, ULONG *pcbCipherText, ULONG dwFlags)
 {
-    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(ULONG))) *pcbSecretKey = 0;
-    if (pcbCipherText && capi_probe_writable_ptr(pcbCipherText, sizeof(ULONG))) *pcbCipherText = 0;
+    ULONG zero = 0;
+    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(ULONG))) (void)tt_probe_poke_copy(pcbSecretKey, &zero, sizeof zero);
+    if (pcbCipherText && capi_probe_writable_ptr(pcbCipherText, sizeof(ULONG))) (void)tt_probe_poke_copy(pcbCipherText, &zero, sizeof zero);
     if (small_handle(hKey) || ((uintptr_t)hKey & 3u)) return ST_INVALID_HANDLE;
     return bcrypt_encapsulate_ms(hKey, pbSecretKey, cbSecretKey, pcbSecretKey, pbCipherText, cbCipherText, pcbCipherText, dwFlags);
 }
@@ -3389,39 +3397,41 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_decapsulate_ms(void *hK
     ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
     if (!ct_need) return ST_INTERNAL_ERROR;
     if (!pbSecretKey) {
-        *pcbSecretKey = ss_need;
-        return ST_OK;
+        return tt_probe_poke_copy(pcbSecretKey, &ss_need, sizeof ss_need) ? ST_OK : ST_INVALID_PARAMETER;
     }
     if (!pbCipherText || cbCipherText != ct_need) return ST_INVALID_PARAMETER;
     if (cbSecretKey < ss_need) {
-        *pcbSecretKey = ss_need;
-        return ST_BUFFER_TOO_SMALL;
+        return tt_probe_poke_copy(pcbSecretKey, &ss_need, sizeof ss_need) ? ST_BUFFER_TOO_SMALL : ST_INVALID_PARAMETER;
     }
     if (cbSecretKey > ss_need) return ST_INVALID_BUFFER_SIZE;
     if (!tt_mem_writable(pbSecretKey, ss_need)) return ST_INVALID_PARAMETER;
 
-    std::vector<BYTE> ct_snap(pbCipherText, pbCipherText + ct_need);
+    tt::TryBuf ct_snap, ss;
+    if (!ct_snap.resize(ct_need) || !ss.resize(ss_need)) return ST_NO_MEMORY;
+    if (!tt_probe_peek_copy(ct_snap.bytes(), pbCipherText, ct_need)) return ST_INVALID_PARAMETER;
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, ak->pk, NULL);
-    std::vector<BYTE> ss(ss_need);
     size_t ss_len = ss.size();
     bool ok = ctx && EVP_PKEY_decapsulate_init(ctx, NULL) == 1 &&
-              EVP_PKEY_decapsulate(ctx, ss.data(), &ss_len, ct_snap.data(), ct_snap.size()) == 1 &&
+              EVP_PKEY_decapsulate(ctx, ss.bytes(), &ss_len, ct_snap.bytes(), ct_snap.size()) == 1 &&
               ss_len == ss_need;
     EVP_PKEY_CTX_free(ctx);
     ERR_clear_error();
+    OPENSSL_cleanse(ct_snap.data(), ct_snap.size());
     if (!ok) {
         OPENSSL_cleanse(ss.data(), ss.size());
         return ST_INTERNAL_ERROR;
     }
-    memcpy(pbSecretKey, ss.data(), ss_need);
+    bool wrote = tt_probe_poke_copy(pbSecretKey, ss.data(), ss_need);
     OPENSSL_cleanse(ss.data(), ss.size());
-    *pcbSecretKey = ss_need;
+    if (!wrote || !tt_probe_poke_copy(pcbSecretKey, &ss_need, sizeof ss_need))
+        return ST_INVALID_PARAMETER;
     return ST_OK;
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULONG cbCipherText,
                                                      BYTE *pbSecretKey, ULONG cbSecretKey, ULONG *pcbSecretKey, ULONG dwFlags)
 {
-    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(ULONG))) *pcbSecretKey = 0;
+    ULONG zero = 0;
+    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(ULONG))) (void)tt_probe_poke_copy(pcbSecretKey, &zero, sizeof zero);
     if (small_handle(hKey) || ((uintptr_t)hKey & 3u)) return ST_INVALID_HANDLE;
     return bcrypt_decapsulate_ms(hKey, pbCipherText, cbCipherText, pbSecretKey, cbSecretKey, pcbSecretKey, dwFlags);
 }
@@ -3441,15 +3451,17 @@ static WINAPI __attribute__((noinline)) LONG ncrypt_encapsulate_ms(ULONG_PTR hKe
     if (!k->k || k->k->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
     ULONG ss_r = 0, ct_r = 0;
     NTSTATUS_ st = tt_BCryptEncapsulate(k->k, pbSecretKey, cbSecretKey, &ss_r, pbCipherText, cbCipherText, &ct_r, 0);
-    *pcbSecretKey = ss_r;
-    *pcbCipherText = ct_r;
+    DWORD ss_d = (DWORD)ss_r, ct_d = (DWORD)ct_r;
+    if (!tt_probe_poke_copy(pcbSecretKey, &ss_d, sizeof ss_d) || !tt_probe_poke_copy(pcbCipherText, &ct_d, sizeof ct_d))
+        return NTE_INVALID_PARAMETER__;
     return nt2nte(st);
 }
 static WINAPI TT_NOSP LONG tt_NCryptEncapsulate(ULONG_PTR hKey, BYTE *pbSecretKey, DWORD cbSecretKey, DWORD *pcbSecretKey,
                                                 BYTE *pbCipherText, DWORD cbCipherText, DWORD *pcbCipherText, DWORD dwFlags)
 {
-    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(DWORD))) *pcbSecretKey = 0;
-    if (pcbCipherText && capi_probe_writable_ptr(pcbCipherText, sizeof(DWORD))) *pcbCipherText = 0;
+    DWORD zero = 0;
+    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(DWORD))) (void)tt_probe_poke_copy(pcbSecretKey, &zero, sizeof zero);
+    if (pcbCipherText && capi_probe_writable_ptr(pcbCipherText, sizeof(DWORD))) (void)tt_probe_poke_copy(pcbCipherText, &zero, sizeof zero);
     if (!hKey) return NTE_INVALID_HANDLE__;
     return ncrypt_encapsulate_ms(hKey, pbSecretKey, cbSecretKey, pcbSecretKey, pbCipherText, cbCipherText, pcbCipherText, dwFlags);
 }
@@ -3466,13 +3478,15 @@ static WINAPI __attribute__((noinline)) LONG ncrypt_decapsulate_ms(ULONG_PTR hKe
     if (!k->k || k->k->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
     ULONG ss_r = 0;
     NTSTATUS_ st = tt_BCryptDecapsulate(k->k, pbCipherText, cbCipherText, pbSecretKey, cbSecretKey, &ss_r, 0);
-    *pcbSecretKey = ss_r;
+    DWORD ss_d = (DWORD)ss_r;
+    if (!tt_probe_poke_copy(pcbSecretKey, &ss_d, sizeof ss_d)) return NTE_INVALID_PARAMETER__;
     return nt2nte(st);
 }
 static WINAPI TT_NOSP LONG tt_NCryptDecapsulate(ULONG_PTR hKey, BYTE *pbCipherText, DWORD cbCipherText,
                                                 BYTE *pbSecretKey, DWORD cbSecretKey, DWORD *pcbSecretKey, DWORD dwFlags)
 {
-    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(DWORD))) *pcbSecretKey = 0;
+    DWORD zero = 0;
+    if (pcbSecretKey && capi_probe_writable_ptr(pcbSecretKey, sizeof(DWORD))) (void)tt_probe_poke_copy(pcbSecretKey, &zero, sizeof zero);
     if (!hKey) return NTE_INVALID_HANDLE__;
     return ncrypt_decapsulate_ms(hKey, pbCipherText, cbCipherText, pbSecretKey, cbSecretKey, pcbSecretKey, dwFlags);
 }

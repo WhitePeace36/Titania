@@ -723,7 +723,8 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     {
         if (!ZeroResOnErr || !res || !tt_mem_writable(res, sizeof(VARIANT))) return owner->Invoke(id, r, l, f, p, res, e, ae);
         tt::DispResult out(res);   /* it can be one of the arguments */
-        memset(res, 0, sizeof(VARIANT));
+        VARIANT z{};
+        if (!tt_probe_poke_copy(res, &z, sizeof z)) return E_POINTER;
         return owner->Invoke(id, r, l, f, p, res, e, ae);
     }
     HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
@@ -1707,11 +1708,10 @@ template <class I> struct NodeImpl : I {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (unk) {
             if (same(g, IID_IUnknown_)) { unk->AddRef(); *out = static_cast<IUnknown *>(unk); return S_OK; }
             if (!is_typed) {
@@ -4305,11 +4305,10 @@ struct NodeDispExObj final : IDispatchEx_ {
     ~NodeDispExObj() { unk->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = this; return S_OK; }
         return unk->QueryInterface(g, out);
     }
@@ -4488,11 +4487,10 @@ struct DocTearOff final : IXMLDOMDocument3 {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_)) { d->doc_unk.AddRef(); *out = static_cast<IUnknown *>(&d->doc_unk); return S_OK; }
         if (same(g, IID_IDispatch_) || same(g, IID_Node) || d->supports(g)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
@@ -4858,11 +4856,10 @@ struct NodeList final : IXMLDOMSelection {
     Document *cur_doc() const { return owner_unk ? owner_unk->doc : doc; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NodeList) || (is_selection && same(g, IID_Selection))) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (same(g, IID_IEnumVARIANT_)) {
@@ -5444,11 +5441,10 @@ template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
     void grab_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IEnumVARIANT_)) { AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK; }
         IUnknown *u = nullptr;
         { LOCK; if (outer && owner && owner->try_addref()) u = outer; }
@@ -5559,11 +5555,10 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     Document *cur_doc() const { return owner_unk ? owner_unk->doc : NULL; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
@@ -5873,11 +5868,10 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
@@ -6121,11 +6115,10 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_ParseErrorCollection_)) {
             AddRef(); *out = this; return S_OK;
         }
@@ -6200,11 +6193,10 @@ struct ParseError final : IXMLDOMParseError2 {
         : code(c), line(l), pos(p), reason(r), src(s), url(u), all_errs(std::move(errs)), allow_v2(v2) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_ParseError) ||
             (allow_v2 && same(g, IID_IXMLDOMParseError2))) {
             AddRef(); *out = this; return S_OK;
@@ -6292,11 +6284,10 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     void push(const std::string &name, IXMLDOMNode *n) { if (n) items.push_back({ name, n }); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
         if (same(g, IID_IEnumVARIANT_)) {
@@ -6476,11 +6467,10 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
           notation_name_(std::move(notn)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || same(g, IID_IXMLDOMEntity)) {
             AddRef(); *out = this; return S_OK;
         }
@@ -6514,11 +6504,10 @@ struct NotationNode final : DetachedDtdItemBase<IXMLDOMNotation> {
         : DetachedDtdItemBase<IXMLDOMNotation>(d, 12, std::move(n), "notation", std::move(pub), std::move(sys), "") {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || same(g, IID_IXMLDOMNotation)) {
             AddRef(); *out = this; return S_OK;
         }
@@ -6733,11 +6722,10 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
     ~XtlRuntimeTearOff() { owner->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IXTLRuntime)) { AddRef(); *out = this; return S_OK; }
         return owner->QueryInterface(g, out);
     }
@@ -6917,11 +6905,10 @@ struct Implementation final : IXMLDOMImplementation {
     MsxDispExTearOff<Implementation> dispex_to{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Implementation)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
@@ -9998,11 +9985,10 @@ struct XslTemplate final : IXSLTemplate {
     IXMLDOMNode *detach_locked() { compiled.reset(); IXMLDOMNode *old = sheet; sheet = NULL; return old; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLTemplate)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
@@ -10203,11 +10189,10 @@ struct XslProcessor final : IXSLProcessor {
     MsxDispExTearOff<XslProcessor> dispex_to{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLProcessor)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
@@ -10797,11 +10782,10 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     static std::unordered_set<const void *> *caches;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         /* MSXML 6 also answers its class id (an internal identity check, seen in Wine's tests) */
         static const GUID clsid60 = { 0x88d96a07, 0xf192, 0x11d4, { 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5 } };
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_SchemaCollection) || same(g, IID_SchemaCollection2) ||
@@ -11527,11 +11511,10 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_SchemaCollection)) {
             AddRef(); *out = this; return S_OK;
         }

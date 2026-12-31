@@ -7473,11 +7473,14 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
     if (!p && !anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* the collection count and timeout exist only for the client end of a remote pipe */
     if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (state) *state = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
+    if (state) {
+        DWORD st_v = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
+        if (!tt_probe_poke_copy(state, &st_v, sizeof st_v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     if (cur) {
         DWORD live = 1;
         if (p && p->n) { guard(p->n); live = (DWORD)live_count(p->n); unguard(p->n); }
-        *cur = live;
+        if (!tt_probe_poke_copy(cur, &live, sizeof live)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     if (want_user) {
         /* Win11 queries state/cur before FSCTL_PIPE_IMPERSONATE: client -> ERROR_INVALID_FUNCTION (1),
@@ -7499,7 +7502,7 @@ static WINAPI BOOL tt_GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *cu
         tt::U16 w(u.c_str());
         size_t l = tt_wcslen(w);
         if (l >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(user, w.c_str(), (l + 1) * 2);
+        if (!tt_probe_poke_copy(user, w.c_str(), (l + 1) * 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     return TRUE;
 }
@@ -7511,7 +7514,7 @@ static WINAPI BOOL tt_GetNamedPipeHandleStateA(HANDLE h, DWORD *state, DWORD *cu
         tt::UA a(u.c_str());
         size_t n = strlen(a.c_str());
         if (n >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(user, a.c_str(), n + 1);
+        if (!tt_probe_poke_copy(user, a.c_str(), n + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     return TRUE;
 }
@@ -7523,25 +7526,35 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
     /* no buffer: ERROR_INSUFFICIENT_BUFFER (the attribute query's STATUS_BUFFER_TOO_SMALL, Win11) */
     if (!p || !pid) { tt_set_last_error(!p ? not_pipe_error(ref) : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     ns_slot *s = slot_of(p);
+    ULONG val = 0;
     if (p->server) {
-        if (!want_client) { *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : (ULONG)tt_self_pid(); return TRUE; }
-        if (!s || __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_CONNECTED) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        *pid = __atomic_load_n(&s->client_pid, __ATOMIC_ACQUIRE);
-        return TRUE;
+        if (!want_client) { val = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : (ULONG)tt_self_pid(); }
+        else {
+            if (!s || __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_CONNECTED) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            val = __atomic_load_n(&s->client_pid, __ATOMIC_ACQUIRE);
+        }
+    } else {
+        if (client_dropped(p) || ref->u.file.fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+        if (want_client) { val = (ULONG)tt_self_pid(); }
+        else {
+            val = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : 0;
+            if (!val) {   /* an inherited end without the namespace: the peer of the socket */
+                struct ucred cr = {}; socklen_t l = sizeof cr;
+                if (!getsockopt(ref->u.file.fd, SOL_SOCKET, SO_PEERCRED, &cr, &l)) val = (ULONG)cr.pid;
+            }
+        }
     }
-    if (client_dropped(p) || ref->u.file.fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
-    if (want_client) { *pid = (ULONG)tt_self_pid(); return TRUE; }
-    *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : 0;
-    if (!*pid) {   /* an inherited end without the namespace: the peer of the socket */
-        struct ucred cr = {}; socklen_t l = sizeof cr;
-        if (!getsockopt(ref->u.file.fd, SOL_SOCKET, SO_PEERCRED, &cr, &l)) *pid = (ULONG)cr.pid;
-    }
+    if (!tt_probe_poke_copy(pid, &val, sizeof val)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static BOOL client_server_pid(HANDLE h, ULONG *pid, bool client)
 {
-    if (!pipe_pid(h, pid, client)) return FALSE;
-    *pid = tt_win_id(*pid);
+    ULONG raw = 0;
+    if (!pid) return pipe_pid(h, nullptr, client);
+    if (!tt_mem_writable(pid, sizeof *pid)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!pipe_pid(h, &raw, client)) return FALSE;
+    ULONG win = tt_win_id(raw);
+    if (!tt_probe_poke_copy(pid, &win, sizeof win)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return client_server_pid(h, pid, true); }

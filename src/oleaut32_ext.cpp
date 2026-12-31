@@ -3119,25 +3119,40 @@ HRESULT WINAPI OlePicPersistTearOff::GetSizeMax(uint64_t *pcbSize)
 
 static WINAPI HRESULT tt_OleCreateFontIndirect(FONTDESC_ *lpFontDesc, const GUID *riid, void **lplpvObj)
 {
-    if (!riid || !lplpvObj) return E_POINTER;
-    *lplpvObj = nullptr;
-    if (lpFontDesc && !lpFontDesc->lpstrName) return (HRESULT)0x800A017C;   /* CTL_E_INVALIDPROPERTYVALUE */
+    void *null_p = nullptr;
+    if (!riid || !lplpvObj || !tt_probe_poke_copy(lplpvObj, &null_p, sizeof null_p)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_peek_copy(&iid, riid, sizeof iid)) return E_POINTER;
+    FONTDESC_ fd{};
+    std::u16string font_name;
+    if (lpFontDesc) {
+        if (!tt_probe_peek_copy(&fd, lpFontDesc, sizeof fd)) return E_POINTER;
+        if (!fd.lpstrName) return (HRESULT)0x800A017C;   /* CTL_E_INVALIDPROPERTYVALUE */
+        if (!tt_peek_guest_wstr(fd.lpstrName, font_name)) return E_POINTER;
+    }
     OleFontImpl *f = new (std::nothrow) OleFontImpl();
     if (!f) return E_OUTOFMEMORY;
     if (lpFontDesc) {
-        if (lpFontDesc->lpstrName) f->name = lpFontDesc->lpstrName;
-        if (lpFontDesc->cySize.int64) f->size = lpFontDesc->cySize;
-        if (lpFontDesc->sWeight) f->weight = lpFontDesc->sWeight;
-        f->charset = lpFontDesc->sCharset;
-        f->italic = lpFontDesc->fItalic ? TRUE : FALSE;
-        f->underline = lpFontDesc->fUnderline ? TRUE : FALSE;
-        f->strikethrough = lpFontDesc->fStrikethrough ? TRUE : FALSE;
+        if (!tt::try_str_reserve(f->name, font_name.size())) { f->Release(); return E_OUTOFMEMORY; }
+        f->name.assign(reinterpret_cast<const WCHAR *>(font_name.data()), font_name.size());
+        if (fd.cySize.int64) f->size = fd.cySize;
+        if (fd.sWeight) f->weight = fd.sWeight;
+        f->charset = fd.sCharset;
+        f->italic = fd.fItalic ? TRUE : FALSE;
+        f->underline = fd.fUnderline ? TRUE : FALSE;
+        f->strikethrough = fd.fStrikethrough ? TRUE : FALSE;
     } else {
         static const WCHAR def[] = { 'S','y','s','t','e','m',0 };
         f->name = def;
     }
-    HRESULT hr = f->QueryInterface(*riid, lplpvObj);
+    void *iface = nullptr;
+    HRESULT hr = f->QueryInterface(iid, &iface);
     f->Release();
+    if (hr < 0) return hr;
+    if (!tt_probe_poke_copy(lplpvObj, &iface, sizeof iface)) {
+        if (iface) static_cast<tt::IUnknown *>(iface)->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 
@@ -3152,16 +3167,21 @@ static bool ole_picture_supports_iid(const GUID &iid)
 
 static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const GUID *riid, BOOL fOwn, void **lplpvObj)
 {
-    if (!riid || !lplpvObj || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
-    *lplpvObj = nullptr;
-    if (!ole_picture_supports_iid(*riid)) return E_NOINTERFACE;
+    void *null_p = nullptr;
+    GUID iid{};
+    if (!riid || !lplpvObj || !tt_probe_peek_copy(&iid, riid, sizeof iid) ||
+        !tt_probe_poke_copy(lplpvObj, &null_p, sizeof null_p))
+        return E_POINTER;
+    if (!ole_picture_supports_iid(iid)) return E_NOINTERFACE;
     PICTDESC_ safe_desc = {};
     safe_desc.cbSizeofstruct = sizeof(safe_desc);
     safe_desc.picType = PICTYPE_NONE;
     if (lpPictDesc) {
-        if (lpPictDesc->cbSizeofstruct < 8) return E_INVALIDARG;
+        struct { UINT cb; UINT type; } hdr{};
+        if (!tt_probe_peek_copy(&hdr, lpPictDesc, sizeof hdr)) return E_POINTER;
+        if (hdr.cb < 8) return E_INVALIDARG;
         size_t min_sz = 8;
-        switch (lpPictDesc->picType) {
+        switch (hdr.type) {
         case PICTYPE_NONE:        min_sz = 8; break;
         case PICTYPE_BITMAP:      min_sz = offsetof(PICTDESC_, bmp) + sizeof(safe_desc.bmp); break;
         case PICTYPE_METAFILE:    min_sz = offsetof(PICTDESC_, wmf) + sizeof(safe_desc.wmf); break;
@@ -3169,9 +3189,9 @@ static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const G
         case PICTYPE_ENHMETAFILE: min_sz = offsetof(PICTDESC_, emf) + sizeof(safe_desc.emf); break;
         default: return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
         }
-        if (lpPictDesc->cbSizeofstruct < min_sz) return E_INVALIDARG;
-        size_t copy_sz = lpPictDesc->cbSizeofstruct < sizeof(safe_desc) ? lpPictDesc->cbSizeofstruct : sizeof(safe_desc);
-        memcpy(&safe_desc, lpPictDesc, copy_sz);
+        if (hdr.cb < min_sz) return E_INVALIDARG;
+        size_t copy_sz = hdr.cb < sizeof(safe_desc) ? hdr.cb : sizeof(safe_desc);
+        if (!tt_probe_peek_copy(&safe_desc, lpPictDesc, copy_sz)) return E_POINTER;
         safe_desc.cbSizeofstruct = sizeof(safe_desc);
     }
     OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
@@ -3182,8 +3202,14 @@ static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const G
         p->own = fOwn ? TRUE : FALSE;
         p->measure_locked();
     }
-    HRESULT hr = p->QueryInterface(*riid, lplpvObj);
+    void *iface = nullptr;
+    HRESULT hr = p->QueryInterface(iid, &iface);
     p->Release();
+    if (hr < 0) return hr;
+    if (!tt_probe_poke_copy(lplpvObj, &iface, sizeof iface)) {
+        if (iface) static_cast<tt::IUnknown *>(iface)->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 
@@ -7827,13 +7853,17 @@ static WINAPI HRESULT tt_OleLoadPictureFileEx(VARIANT varFileName, DWORD xSizeDe
 static WINAPI HRESULT tt_CreateTypeLib2(int syskind, const WCHAR *szFile, ICreateTypeLib2_ **ppctlib)
 {
     if (!szFile || !ppctlib) return E_INVALIDARG;
-    if (!tt_mem_writable(ppctlib, sizeof(*ppctlib))) return E_POINTER;
-    *ppctlib = nullptr;
+    ICreateTypeLib2_ *null_p = nullptr;
+    if (!tt_probe_poke_copy(ppctlib, &null_p, sizeof null_p)) return E_POINTER;
     std::basic_string<WCHAR> path;
     if (!ctl_read_wstr(szFile, path)) return E_INVALIDARG;
     CreateTypeLib2Impl *lib = new (std::nothrow) CreateTypeLib2Impl(syskind, path.c_str());
     if (!lib) return E_OUTOFMEMORY;
-    *ppctlib = lib;
+    ICreateTypeLib2_ *out_p = lib;
+    if (!tt_probe_poke_copy(ppctlib, &out_p, sizeof out_p)) {
+        lib->Release();
+        return E_POINTER;
+    }
     tt_set_last_error(0);
     return S_OK;
 }
@@ -7841,9 +7871,17 @@ static WINAPI HRESULT tt_CreateTypeLib2(int syskind, const WCHAR *szFile, ICreat
 static WINAPI HRESULT tt_CreateTypeLib(int syskind, const WCHAR *szFile, ICreateTypeLib_ **ppctlib)
 {
     if (!szFile || !ppctlib) return E_INVALIDARG;
+    ICreateTypeLib_ *null_p = nullptr;
+    if (!tt_probe_poke_copy(ppctlib, &null_p, sizeof null_p)) return E_POINTER;
     ICreateTypeLib2_ *lib2 = nullptr;
     HRESULT hr = tt_CreateTypeLib2(syskind, szFile, &lib2);
-    if (hr >= 0) *ppctlib = lib2;
+    if (hr >= 0) {
+        ICreateTypeLib_ *out_p = lib2;
+        if (!tt_probe_poke_copy(ppctlib, &out_p, sizeof out_p)) {
+            if (lib2) lib2->Release();
+            return E_POINTER;
+        }
+    }
     return hr;
 }
 

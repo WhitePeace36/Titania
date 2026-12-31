@@ -4539,7 +4539,7 @@ static WINAPI TT_NOSP void tt_InitializeIpForwardEntry(IPFORWARD_ROW2 *row)
     tmp.Immortal = 1;             /* TRUE */
     tmp.Age = 0;
     tmp.Origin = 0;               /* NlroManual */
-    memcpy(row, &tmp, sizeof tmp);
+    (void)tt_probe_poke_copy(row, &tmp, sizeof tmp);
 }
 
 static WINAPI TT_NOSP void tt_InitializeIpInterfaceEntry(IPIFROW *row)
@@ -4571,7 +4571,7 @@ static WINAPI TT_NOSP void tt_InitializeIpInterfaceEntry(IPIFROW *row)
     tmp.Metric = 0xFFFFFFFF;
     tmp.NlMtu = 0xFFFFFFFF;
     tmp.DisableDefaultRoutes = 0xFF;
-    memcpy(row, &tmp, sizeof tmp);
+    (void)tt_probe_poke_copy(row, &tmp, sizeof tmp);
 }
 
 static WINAPI TT_NOSP void tt_InitializeUnicastIpAddressEntry(UNIROW *row)
@@ -4585,13 +4585,14 @@ static WINAPI TT_NOSP void tt_InitializeUnicastIpAddressEntry(UNIROW *row)
     tmp.OnLinkPrefixLength = 0xFF;
     tmp.SkipAsSource = 0;
     tmp.DadState = 0;             /* IpDadStateInvalid */
-    memcpy(row, &tmp, sizeof tmp);
+    (void)tt_probe_poke_copy(row, &tmp, sizeof tmp);
 }
 
 static WINAPI DWORD tt_GetIpForwardEntry2(IPFORWARD_ROW2 *row)
 {
     if (!row) return ERR_INVALID_PARAMETER;
-    IPFORWARD_ROW2 in; memcpy(&in, row, sizeof in);
+    IPFORWARD_ROW2 in;
+    if (!tt_probe_peek_copy(&in, row, sizeof in) || !tt_mem_writable(row, sizeof *row)) return ERR_INVALID_PARAMETER;
     int fam = in.DestinationPrefix.family == AF_INET ? AF_INET : in.DestinationPrefix.family == WS_AF_INET6 ? AF_INET6 : 0;
     if (!fam) return ERR_INVALID_PARAMETER;
     if (in.NextHop.family && in.NextHop.family != in.DestinationPrefix.family) return ERR_INVALID_PARAMETER;
@@ -4611,8 +4612,7 @@ static WINAPI DWORD tt_GetIpForwardEntry2(IPFORWARD_ROW2 *row)
         if (memcmp(rgw, want_nh, alen)) continue;
         IPFORWARD_ROW2 out;
         fill_fwdrow2(&out, *want, rr);
-        memcpy(row, &out, sizeof out);
-        return NO_ERROR_;
+        return tt_probe_poke_copy(row, &out, sizeof out) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
     }
     return ERR_NOT_FOUND;
 }
@@ -4620,7 +4620,8 @@ static WINAPI DWORD tt_GetIpForwardEntry2(IPFORWARD_ROW2 *row)
 static WINAPI DWORD tt_GetIpNetEntry2(NETROW2 *row)
 {
     if (!row) return ERR_INVALID_PARAMETER;
-    NETROW2 in; memcpy(&in, row, sizeof in);
+    NETROW2 in;
+    if (!tt_probe_peek_copy(&in, row, sizeof in) || !tt_mem_writable(row, sizeof *row)) return ERR_INVALID_PARAMETER;
     int fam = in.Address.family == AF_INET ? AF_INET : in.Address.family == WS_AF_INET6 ? AF_INET6 : 0;
     if (!fam) return ERR_INVALID_PARAMETER;
     if (!in.InterfaceLuid && !in.InterfaceIndex) return ERR_INVALID_PARAMETER;
@@ -4632,8 +4633,7 @@ static WINAPI DWORD tt_GetIpNetEntry2(NETROW2 *row)
         if (nr.ifindex == want->index && !memcmp(nr.addr, want_addr, alen)) {
             NETROW2 out;
             fill_netrow2(&out, *want, nr);
-            memcpy(row, &out, sizeof out);
-            return NO_ERROR_;
+            return tt_probe_poke_copy(row, &out, sizeof out) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
         }
     }
     return ERR_NOT_FOUND;

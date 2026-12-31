@@ -2776,6 +2776,8 @@ static WINAPI DWORD tt_WlanGetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
                                          DOT11_NETWORK_LIST_ **ppNetworkList)
 {
     if (!hClientHandle || pReserved || !ppNetworkList || wlanFilterListType > 3) return ERR_INVALID_PARAMETER_;
+    DOT11_NETWORK_LIST_ *null_list = nullptr;
+    if (!tt_probe_poke_copy(ppNetworkList, &null_list, sizeof null_list)) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
 
@@ -2783,11 +2785,11 @@ static WINAPI DWORD tt_WlanGetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
     {
         wlan_state &st = state();
         tt::ScopedLock l(st.lock);
+        if (!tt::try_vec_grow(copy, st.filters[wlanFilterListType].size())) return ERR_NOT_ENOUGH_MEMORY_;
         copy = st.filters[wlanFilterListType];
     }
     if (copy.empty()) {
-        *ppNetworkList = nullptr;
-        return ERR_SUCCESS_;
+        return tt_probe_poke_copy(ppNetworkList, &null_list, sizeof null_list) ? ERR_SUCCESS_ : ERR_INVALID_PARAMETER_;
     }
     size_t arr_bytes = 0, bytes = 0;
     if (copy.size() > UINT32_MAX ||
@@ -2799,7 +2801,10 @@ static WINAPI DWORD tt_WlanGetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
     list->dwNumberOfItems = (DWORD)copy.size();
     list->dwIndex = 0;
     memcpy(list->Network, copy.data(), copy.size() * sizeof(DOT11_NETWORK_));
-    *ppNetworkList = list;
+    if (!tt_probe_poke_copy(ppNetworkList, &list, sizeof list)) {
+        wlan_free(list);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -2841,6 +2846,13 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
 {
     if (!hClientHandle || SecurableObject >= 17 || !pstrCurrentSDDL)
         return ERR_INVALID_PARAMETER_;
+    WCHAR *null_sddl = nullptr;
+    if (!tt_probe_poke_copy(pstrCurrentSDDL, &null_sddl, sizeof null_sddl))
+        return ERR_INVALID_PARAMETER_;
+    if (pValueType && !tt_mem_writable(pValueType, sizeof *pValueType))
+        return ERR_INVALID_PARAMETER_;
+    if (pdwGrantedAccess && !tt_mem_writable(pdwGrantedAccess, sizeof *pdwGrantedAccess))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
 
@@ -2863,9 +2875,16 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
     memcpy(out, src, len * sizeof(WCHAR));
     out[len] = 0;
-    if (pValueType) *pValueType = user_set ? WLAN_OPCODE_VAL_USER : WLAN_OPCODE_VAL_QUERY_ONLY;
-    *pstrCurrentSDDL = out;
-    if (pdwGrantedAccess) *pdwGrantedAccess = 0x001200A9; /* WLAN_EXECUTE_ACCESS */
+    DWORD vtype = user_set ? WLAN_OPCODE_VAL_USER : WLAN_OPCODE_VAL_QUERY_ONLY;
+    DWORD access = 0x001200A9; /* WLAN_EXECUTE_ACCESS */
+    bool ok = (!pValueType || tt_probe_poke_copy(pValueType, &vtype, sizeof vtype)) &&
+              (!pdwGrantedAccess || tt_probe_poke_copy(pdwGrantedAccess, &access, sizeof access)) &&
+              tt_probe_poke_copy(pstrCurrentSDDL, &out, sizeof out);
+    if (!ok) {
+        wlan_free(out);
+        (void)tt_probe_poke_copy(pstrCurrentSDDL, &null_sddl, sizeof null_sddl);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 

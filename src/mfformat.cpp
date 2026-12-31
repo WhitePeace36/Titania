@@ -517,12 +517,15 @@ bool planar_420(DWORD code)
 
 static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width, LONG *stride)
 {
-    if (!stride) return E_POINTER;
+    if (!stride || !tt_mem_writable(stride, sizeof *stride)) return E_POINTER;
     const VideoFormat *f = find_code(code);
-    if (!f || !width) { *stride = 0; return MF_E_INVALIDMEDIATYPE; }
+    if (!f || !width) {
+        LONG z = 0;
+        return tt_probe_poke_copy(stride, &z, sizeof z) ? MF_E_INVALIDMEDIATYPE : E_POINTER;
+    }
     UINT s = stride_for(f, width);
-    *stride = f->bottom_up ? (LONG)(0u - s) : (LONG)s;
-    return S_OK;
+    LONG val = f->bottom_up ? (LONG)(0u - s) : (LONG)s;
+    return tt_probe_poke_copy(stride, &val, sizeof val) ? S_OK : E_POINTER;
 }
 
 uint64_t tt_mf_video_stride64(DWORD code, UINT width, bool *yuv)
@@ -541,9 +544,13 @@ UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv)
 
 static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
 {
-    if (!sub || !size) return E_POINTER;
-    const VideoFormat *f = find_format(*sub);
-    if (!f || !h) { *size = 0; return E_INVALIDARG; }
+    GUID g{};
+    if (!sub || !size || !tt_probe_peek_copy(&g, sub, sizeof g) || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+    const VideoFormat *f = find_format(g);
+    if (!f || !h) {
+        UINT z = 0;
+        return tt_probe_poke_copy(size, &z, sizeof z) ? E_INVALIDARG : E_POINTER;
+    }
     DWORD c = f->code;
     /* bytes = row * h * num / den, all in 64-bit: apps size buffers from this, it must never wrap */
     uint64_t row, w2 = ((uint64_t)w + 1) & ~1ull, num = 1, den = 1;
@@ -554,9 +561,12 @@ static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, U
     else row = stride_for64(f, w);
     uint64_t n = row <= 0xFFFFFFFFu ? row * h : ~0ull;   /* both below 2^32: no wrap */
     if (n <= 0xFFFFFFFFu) n = n * num / den;
-    if (n > 0xFFFFFFFFu) { *size = 0; return (HRESULT)0x80070216; }   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
-    *size = (UINT)n;
-    return S_OK;
+    if (n > 0xFFFFFFFFu) {
+        UINT z = 0;
+        return tt_probe_poke_copy(size, &z, sizeof z) ? (HRESULT)0x80070216 : E_POINTER;   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
+    }
+    UINT val = (UINT)n;
+    return tt_probe_poke_copy(size, &val, sizeof val) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MFGetPlaneSize(DWORD code, DWORD w, DWORD h, DWORD *size)
@@ -960,45 +970,45 @@ static WINAPI HRESULT tt_MFInitVideoFormat_RGB(MFVIDEOFORMAT_ *f, DWORD w, DWORD
     case D3DFMT_A2B10G10R10: case D3DFMT_A2R10G10B10: case D3DFMT_P8:
         transfer = TRANSFUNC_SRGB;
     }
-    memset(f, 0, sizeof *f);
-    f->size = sizeof *f;
-    f->info.width = w; f->info.height = h;
-    f->info.par = { 1, 1 };
-    f->info.interlace = INTERLACE_PROGRESSIVE;
-    f->info.transfer = transfer;
-    f->info.primaries = PRIMARIES_BT709;
-    f->info.lighting = LIGHTING_OFFICE;
-    f->info.fps = { 60, 1 };
-    f->info.range = RANGE_NORMAL;
-    f->info.geometric.cx = (LONG)w; f->info.geometric.cy = (LONG)h;
-    f->info.minimum = f->info.geometric;
-    f->format = mf_subtype(d3dfmt);
-    f->surface.format = d3dfmt;
-    return S_OK;
+    MFVIDEOFORMAT_ local = {};
+    local.size = sizeof local;
+    local.info.width = w; local.info.height = h;
+    local.info.par = { 1, 1 };
+    local.info.interlace = INTERLACE_PROGRESSIVE;
+    local.info.transfer = transfer;
+    local.info.primaries = PRIMARIES_BT709;
+    local.info.lighting = LIGHTING_OFFICE;
+    local.info.fps = { 60, 1 };
+    local.info.range = RANGE_NORMAL;
+    local.info.geometric.cx = (LONG)w; local.info.geometric.cy = (LONG)h;
+    local.info.minimum = local.info.geometric;
+    local.format = mf_subtype(d3dfmt);
+    local.surface.format = d3dfmt;
+    return tt_probe_poke_copy(f, &local, sizeof local) ? S_OK : E_POINTER;
 }
 
 /* DXVA2_ExtendedFormat bit fields */
 static WINAPI HRESULT tt_MFConvertColorInfoToDXVA(DWORD *dxva, const MFVIDEOFORMAT_ *f)
 {
-    if (!dxva || !f) return E_POINTER;
-    const MFVideoInfo_ &i = f->info;
+    MFVideoInfo_ i{};
+    if (!dxva || !f || !tt_probe_peek_copy(&i, &f->info, sizeof i)) return E_POINTER;
     DWORD sample = i.interlace == INTERLACE_MIXED ? 3 /* DXVA2_SampleFieldInterleavedEvenFirst */ : i.interlace;
-    *dxva = (sample & 0xff) | (i.chroma & 0xf) << 8 | (i.range & 7) << 12 | (i.matrix & 7) << 15 | (i.lighting & 0xf) << 18 |
-            (i.primaries & 0x1f) << 22 | (i.transfer & 0x1f) << 27;
-    return S_OK;
+    DWORD val = (sample & 0xff) | (i.chroma & 0xf) << 8 | (i.range & 7) << 12 | (i.matrix & 7) << 15 | (i.lighting & 0xf) << 18 |
+                (i.primaries & 0x1f) << 22 | (i.transfer & 0x1f) << 27;
+    return tt_probe_poke_copy(dxva, &val, sizeof val) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MFConvertColorInfoFromDXVA(MFVIDEOFORMAT_ *f, DWORD dxva)
 {
-    if (!f) return E_POINTER;
-    MFVideoInfo_ &i = f->info;
+    MFVideoInfo_ i{};
+    if (!f || !tt_probe_peek_copy(&i, &f->info, sizeof i)) return E_POINTER;
     i.chroma = (dxva >> 8) & 0xf;
     i.range = (dxva >> 12) & 0x7;
     i.matrix = (dxva >> 15) & 0x7;
     i.lighting = (dxva >> 18) & 0xf;
     i.primaries = (dxva >> 22) & 0x1f;
     i.transfer = (dxva >> 27) & 0x1f;
-    return S_OK;
+    return tt_probe_poke_copy(&f->info, &i, sizeof i) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MFInitVideoFormat(MFVIDEOFORMAT_ *f, DWORD std_type)
@@ -1022,24 +1032,24 @@ static WINAPI HRESULT tt_MFInitVideoFormat(MFVIDEOFORMAT_ *f, DWORD std_type)
     };
     if (std_type < 1 || std_type > 9) return E_INVALIDARG;
     const StdSpec &s = specs[std_type - 1];
-    memset(f, 0, sizeof *f);
-    f->size = sizeof *f;
-    f->info.width = s.w;
-    f->info.height = s.h;
-    f->info.par = { s.par_n, s.par_d };
-    f->info.chroma = s.chroma;
-    f->info.interlace = s.interlace;
-    f->info.transfer = 5 /* MFVideoTransFunc_709 */;
-    f->info.primaries = s.primaries;
-    f->info.matrix = s.matrix;
-    f->info.lighting = 3 /* MFVideoLighting_dim */;
-    f->info.fps = { s.fps_n, s.fps_d };
-    f->info.range = 2 /* MFNominalRange_16_235 */;
-    f->info.geometric.cx = (LONG)s.w;
-    f->info.geometric.cy = (LONG)s.h;
-    f->info.minimum = f->info.geometric;
-    f->info.panscan = f->info.geometric;
-    return S_OK;
+    MFVIDEOFORMAT_ local = {};
+    local.size = sizeof local;
+    local.info.width = s.w;
+    local.info.height = s.h;
+    local.info.par = { s.par_n, s.par_d };
+    local.info.chroma = s.chroma;
+    local.info.interlace = s.interlace;
+    local.info.transfer = 5 /* MFVideoTransFunc_709 */;
+    local.info.primaries = s.primaries;
+    local.info.matrix = s.matrix;
+    local.info.lighting = 3 /* MFVideoLighting_dim */;
+    local.info.fps = { s.fps_n, s.fps_d };
+    local.info.range = 2 /* MFNominalRange_16_235 */;
+    local.info.geometric.cx = (LONG)s.w;
+    local.info.geometric.cy = (LONG)s.h;
+    local.info.minimum = local.info.geometric;
+    local.info.panscan = local.info.geometric;
+    return tt_probe_poke_copy(f, &local, sizeof local) ? S_OK : E_POINTER;
 }
 
 /* ================================================================== media types from formats */
@@ -1047,13 +1057,19 @@ static WINAPI HRESULT tt_MFInitVideoFormat(MFVIDEOFORMAT_ *f, DWORD std_type)
 static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromSubtype(const GUID *sub, IMFMediaType_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!sub) return E_POINTER;
+    IMFMediaType_ *null_p = nullptr;
+    if (!tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_POINTER;
+    GUID g{};
+    if (!sub || !tt_probe_peek_copy(&g, sub, sizeof g)) return E_POINTER;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
     t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    t->SetGUID(MF_MT_SUBTYPE, *sub);
-    *out = t;   /* the media type object answers IMFVideoMediaType once the major type is video */
+    t->SetGUID(MF_MT_SUBTYPE, g);
+    if (!tt_probe_poke_copy(out, &t, sizeof t)) {   /* the media type object answers IMFVideoMediaType once the major type is video */
+        t->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

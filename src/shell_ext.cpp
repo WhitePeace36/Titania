@@ -737,23 +737,23 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
         auto resolve_wfii = [&]() -> wfii_t {
             HMODULE hsh = k32<HMODULE (WINAPI *)(const char *)>("GetModuleHandleA")("shell32.dll");
             const uint8_t *base = (const uint8_t *)hsh;
-            if (base && tt_mem_readable(base, 0x40)) {
+            if (base) {
                 uint16_t mz = 0; uint32_t lfanew = 0;
-                memcpy(&mz, base, 2); memcpy(&lfanew, base + 0x3C, 4);
-                if (mz == 0x5A4Du && lfanew >= 0x40u && lfanew <= 0x10000u && tt_mem_readable(base + lfanew, 0x98)) {
+                if (tt_probe_peek_copy(&mz, base, 2) && tt_probe_peek_copy(&lfanew, base + 0x3C, 4) &&
+                    mz == 0x5A4Du && lfanew >= 0x40u && lfanew <= 0x10000u) {
                     uint32_t sig = 0; uint16_t magic = 0;
-                    memcpy(&sig, base + lfanew, 4); memcpy(&magic, base + lfanew + 0x18, 2);
-                    uint32_t dd_off = (magic == 0x20Bu) ? 0x88u : (magic == 0x10Bu ? 0x78u : 0u);
-                    if (sig == 0x00004550u && dd_off && tt_mem_readable(base + lfanew + dd_off, 16)) {
+                    if (tt_probe_peek_copy(&sig, base + lfanew, 4) && tt_probe_peek_copy(&magic, base + lfanew + 0x18, 2)) {
+                        uint32_t dd_off = (magic == 0x20Bu) ? 0x88u : (magic == 0x10Bu ? 0x78u : 0u);
                         uint32_t num_dirs = 0, imp_rva = 0;
-                        memcpy(&num_dirs, base + lfanew + dd_off - 4u, 4);
-                        memcpy(&imp_rva, base + lfanew + dd_off + 8u, 4);
-                        if (num_dirs > 1u && imp_rva) {
+                        if (sig == 0x00004550u && dd_off &&
+                            tt_probe_peek_copy(&num_dirs, base + lfanew + dd_off - 4u, 4) &&
+                            tt_probe_peek_copy(&imp_rva, base + lfanew + dd_off + 8u, 4) &&
+                            num_dirs > 1u && imp_rva) {
                             for (uint32_t d = 0; d < 64u; ++d) {
                                 const uint8_t *dp = base + imp_rva + d * 20u;
-                                if (!tt_mem_readable(dp, 20)) break;
-                                uint32_t ilt_rva = 0, name_rva = 0, iat_rva = 0;
-                                memcpy(&ilt_rva, dp, 4); memcpy(&name_rva, dp + 12u, 4); memcpy(&iat_rva, dp + 16u, 4);
+                                uint32_t desc[5] = {};
+                                if (!tt_probe_peek_copy(desc, dp, sizeof desc)) break;
+                                uint32_t ilt_rva = desc[0], name_rva = desc[3], iat_rva = desc[4];
                                 if (!ilt_rva || !name_rva || !iat_rva) break;
                                 std::string dll;
                                 if (!tt_read_guest_astr((const char *)(base + name_rva), dll, 64)) continue;
@@ -762,15 +762,16 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
                                 for (uint32_t k = 0; k < 256u; ++k) {
                                     const uint8_t *ip = base + ilt_rva + k * sizeof(uintptr_t);
                                     const uint8_t *ap = base + iat_rva + k * sizeof(uintptr_t);
-                                    if (!tt_mem_readable(ip, sizeof(uintptr_t)) || !tt_mem_readable(ap, sizeof(uintptr_t))) break;
-                                    uintptr_t ilt = 0; memcpy(&ilt, ip, sizeof ilt);
+                                    uintptr_t ilt = 0;
+                                    if (!tt_probe_peek_copy(&ilt, ip, sizeof ilt)) break;
                                     if (!ilt) break;
                                     if (ilt & ORD_BIT) continue;
                                     std::string fn;
                                     if (!tt_read_guest_astr((const char *)(base + ilt + 2u), fn, 64)) continue;
                                     if (fn == "WaitForInputIdle") {
-                                        uintptr_t p = 0; memcpy(&p, ap, sizeof p);
-                                        if (p && p != ilt && tt_code_callable((const void *)p)) return (wfii_t)p;
+                                        uintptr_t p = 0;
+                                        if (tt_probe_peek_copy(&p, ap, sizeof p) && p && p != ilt && tt_code_callable((const void *)p))
+                                            return (wfii_t)p;
                                         break;
                                     }
                                 }

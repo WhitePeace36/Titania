@@ -10464,10 +10464,24 @@ class PackageObj final : public IOleObject_ {
             auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             auto del_f = api_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
             if (get_tmp && create_f && close_h && del_f) {
-                WCHAR tmpdir[512] = {};
-                DWORD n = get_tmp(512, tmpdir);
-                if (n > 0 && n < 512) {
-                    std::u16string full((const char16_t *)tmpdir, n);
+                WCHAR sbo[512] = {};
+                WCHAR *tp = sbo;
+                std::vector<WCHAR> heap_tp;
+                DWORD cap = 512;
+                DWORD n = get_tmp(cap, tp);
+                while (n >= cap) {
+                    if (n == UINT32_MAX) { n = 0; break; }
+                    size_t want = (size_t)n + 1u;
+                    if (!tt::try_vec_grow(heap_tp, want)) { n = 0; break; }
+                    heap_tp.resize(want);
+                    tp = heap_tp.data();
+                    cap = (DWORD)want;
+                    n = get_tmp(cap, tp);
+                }
+                if (n > 0 && n < cap) {
+                    std::u16string full;
+                    if (!tt::try_str_reserve(full, (size_t)n + 1u + base.size())) return E_OUTOFMEMORY;
+                    full.assign((const char16_t *)tp, n);
                     if (full.back() != u'\\') full += u'\\';
                     full += base;
                     HANDLE hf = create_f((const WCHAR *)full.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,

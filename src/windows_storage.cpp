@@ -5606,19 +5606,39 @@ static WINAPI BOOL tt_ws_AssocShouldProcessUseAppToAppLaunching(DWORD dwFlags)
 }
 static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **ppszProgId)
 {
-    if (!ppszProgId || !tt_mem_writable(ppszProgId, sizeof(*ppszProgId))) return E_POINTER;
-    *ppszProgId = nullptr;
+    WCHAR *null_p = nullptr;
+    if (!ppszProgId || !tt_probe_poke_copy(ppszProgId, &null_p, sizeof null_p)) return E_POINTER;
     std::u16string scheme;
-    if (!tt_windows_storage::read_wstr(pszScheme, scheme, 256) || scheme.empty()) return E_INVALIDARG;
-    std::u16string sub = u"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\" + scheme + u"\\UserChoice";
-    WCHAR buf[256] = {};
-    DWORD cb = sizeof(buf), type = 0;
+    if (!tt_windows_storage::read_wstr(pszScheme, scheme) || scheme.empty()) return E_INVALIDARG;
+    const char16_t kPre[] = u"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\";
+    const char16_t kSuf[] = u"\\UserChoice";
+    std::u16string sub;
+    if (!tt::try_str_reserve(sub, (sizeof(kPre) / sizeof(char16_t) - 1u) + scheme.size() + (sizeof(kSuf) / sizeof(char16_t) - 1u)))
+        return E_OUTOFMEMORY;
+    sub.append(kPre);
+    sub.append(scheme);
+    sub.append(kSuf);
+    WCHAR sbo[256] = {};
+    WCHAR *buf = sbo;
+    std::vector<WCHAR> heap_buf;
+    DWORD cb = sizeof(sbo), type = 0;
     auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
-    if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
-                         (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb) == 0 && buf[0]) {
+    LONG rc = reg_gv ? reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
+                              (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb) : -1;
+    while (reg_gv && rc == 234 /* ERROR_MORE_DATA */ && cb > 0) {
+        size_t want_wchars = ((size_t)cb + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+        if (want_wchars > (size_t)UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(heap_buf, want_wchars))
+            return E_OUTOFMEMORY;
+        heap_buf.assign(want_wchars, 0);
+        buf = heap_buf.data();
+        cb = (DWORD)(want_wchars * sizeof(WCHAR));
+        rc = reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
+                    (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb);
+    }
+    if (rc == 0 && buf[0]) {
         WCHAR *out = tt_windows_storage::cotask_dup((const char16_t *)buf);
         if (!out) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(ppszProgId, &out, sizeof out)) {
+        if (!tt_probe_poke_copy(ppszProgId, &out, sizeof out)) {
             tt_windows_storage::cotask_free(out);
             return E_POINTER;
         }
@@ -5727,23 +5747,31 @@ static WINAPI BOOL tt_ws_IsNameListedUnderKey(const WCHAR *pszName, HKEY_ws hkey
 static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags, const void *pidl, DWORD *pCookie)
 {
     (void)hwnd; (void)dwFlags;
-    if (!pCookie || !tt_mem_writable(pCookie, sizeof(*pCookie))) return E_POINTER;
-    *pCookie = 0;
+    DWORD zero = 0;
+    if (!pCookie || !tt_probe_poke_copy(pCookie, &zero, sizeof zero)) return E_POINTER;
     if (pidl && !tt_mem_readable(pidl, sizeof(WORD))) return E_INVALIDARG;
     DWORD cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
     if (cookie == 0) cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
+    bool inserted = false;
     {
         tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
         auto it = tt_windows_storage::g_change_reg_cookies.find(cookie);
         if (it == tt_windows_storage::g_change_reg_cookies.end()) {
-            if (!tt::try_alloc_probe(sizeof(decltype(tt_windows_storage::g_change_reg_cookies)::value_type) + 128u))
+            if (!tt::try_alloc_probe(sizeof(decltype(tt_windows_storage::g_change_reg_cookies)::value_type) + 64u))
                 return E_OUTOFMEMORY;
             tt_windows_storage::g_change_reg_cookies.emplace(cookie, 0u);
+            inserted = true;
         } else {
             it->second = 0u;
         }
     }
-    *pCookie = cookie;
+    if (!tt_probe_poke_copy(pCookie, &cookie, sizeof cookie)) {
+        if (inserted) {
+            tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+            tt_windows_storage::g_change_reg_cookies.erase(cookie);
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ws_UnregisterChangeNotifications(DWORD cookie)

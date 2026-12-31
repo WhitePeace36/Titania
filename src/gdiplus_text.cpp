@@ -511,14 +511,34 @@ static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
+    GpFontCollection *null_col = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &null_col, sizeof null_col)) return InvalidParameter;
     GpFontCollection *col = new (std::nothrow) GpFontCollection();
     if (!col) return OutOfMemory;
     {
         tt::ScopedLock lk(family_mu);
-        live_private().push_back(col);
+        auto &live = live_private();
+        if (!tt::try_vec_grow(live, live.size() + 1)) {
+            lk.unlock();
+            delete col;
+            return OutOfMemory;
+        }
+        live.push_back(col);
     }
-    *out = col;
+    if (!tt_probe_poke_copy(out, &col, sizeof col)) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(family_mu);
+            auto &live = live_private();
+            auto it = std::find(live.begin(), live.end(), col);
+            if (it != live.end()) {
+                live.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete col;
+        return InvalidParameter;
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)

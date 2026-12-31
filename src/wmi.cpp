@@ -601,9 +601,24 @@ static std::string reg_nt_sz(const char16_t *v)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    WCHAR b[128]; DWORD n = sizeof b;
-    if (((get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
-                                                              (const WCHAR *)v, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY */, nullptr, b, &n)) return "";
+    auto get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    if (!get) return "";
+    WCHAR sbo[128] = {};
+    WCHAR *b = sbo;
+    std::vector<WCHAR> heap_b;
+    DWORD n = sizeof sbo;
+    LONG rc = get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
+                  (const WCHAR *)v, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY */, nullptr, b, &n);
+    while (rc == 234 /* ERROR_MORE_DATA */ && n > 0) {
+        size_t want_wchars = ((size_t)n + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+        if (want_wchars > (size_t)UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(heap_b, want_wchars)) return "";
+        heap_b.assign(want_wchars, 0);
+        b = heap_b.data();
+        n = (DWORD)(want_wchars * sizeof(WCHAR));
+        rc = get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
+                 (const WCHAR *)v, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY */, nullptr, b, &n);
+    }
+    if (rc) return "";
     return u8(b);
 }
 static long long reg_nt_dword(const char16_t *v)

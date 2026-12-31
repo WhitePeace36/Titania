@@ -3288,20 +3288,21 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
 {
     if (!pContextParams || !tt_mem_readable(pContextParams, sizeof(*pContextParams)))
         return TBS_E_INVALID_CTX_PARAM_;
-    UINT32 ver = pContextParams->version;
+    UINT32 ver = 0;
+    if (!tt_probe_peek_copy(&ver, &pContextParams->version, sizeof ver))
+        return TBS_E_INVALID_CTX_PARAM_;
     UINT32 flags = 0;
     if (ver == 2) {
-        if (!tt_mem_readable(pContextParams, sizeof(TBS_CONTEXT_PARAMS2_)))
-            return TBS_E_INVALID_CTX_PARAM_;
         TBS_CONTEXT_PARAMS2_ p2 = {};
-        memcpy(&p2, pContextParams, sizeof p2);
+        if (!tt_probe_peek_copy(&p2, pContextParams, sizeof p2))
+            return TBS_E_INVALID_CTX_PARAM_;
         flags = p2.flags;
     } else if (ver != 1) {
         return TBS_E_INVALID_CTX_PARAM_;
     }
-    if (!phContext || !tt_mem_writable(phContext, sizeof(*phContext)))
+    void *null_ctx = nullptr;
+    if (!phContext || !tt_probe_poke_copy(phContext, &null_ctx, sizeof null_ctx))
         return TBS_E_BAD_PARAMETER_;
-    *phContext = nullptr;
     const tt_tpm_info &tpm = tt_host_tpm();
     if (!tpm.present) return TBS_E_TPM_NOT_FOUND_;
     /* Win11 TBS_CONTEXT_VERSION_TWO matches the host TPM generation via includeTpm12 (0x2) / includeTpm20 (0x4);
@@ -3312,11 +3313,15 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
     void *ctx = nullptr;
     {
         tt::ScopedLock l(g_tbs_lock);
-        if (!tt::try_alloc_probe(64)) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
+        if (!tt::try_alloc_probe(sizeof(decltype(g_tbs_contexts)::value_type) + 64u)) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
         ctx = (void *)(g_tbs_next += 4u);
         g_tbs_contexts.insert(ctx);
     }
-    *phContext = ctx;
+    if (!tt_probe_poke_copy(phContext, &ctx, sizeof ctx)) {
+        tt::ScopedLock l(g_tbs_lock);
+        g_tbs_contexts.erase(ctx);
+        return TBS_E_BAD_PARAMETER_;
+    }
     return TBS_SUCCESS_;
 }
 

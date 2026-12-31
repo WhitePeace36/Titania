@@ -7945,7 +7945,14 @@ HRESULT mf_build_string_vector_pv(const std::vector<std::u16string> &items, PROP
         pv.blob.cbSize = (ULONG)items.size();
         pv.blob.pBlobData = (BYTE *)elems;
     }
-    memcpy(dst, &pv, sizeof pv);
+    if (!tt_probe_poke_copy(dst, &pv, sizeof pv)) {
+        if (pv.blob.pBlobData) {
+            WCHAR **elems = (WCHAR **)pv.blob.pBlobData;
+            for (ULONG i = 0; i < pv.blob.cbSize; i++) tt_CoTaskMemFree(elems[i]);
+            tt_CoTaskMemFree(elems);
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -7977,50 +7984,57 @@ HRESULT add_audio_type(IMFCollection_ *col, const GUID &sub, UINT ch, UINT rate,
 
 static WINAPI HRESULT tt_MFCreateSimpleTypeHandler(IMFMediaTypeHandler_ **out)
 {
-    if (!out) return E_POINTER;
+    IMFMediaTypeHandler_ *null_p = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_POINTER;
     SimpleTypeHandler *h = new (std::nothrow) SimpleTypeHandler;
-    if (!h) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = h;
+    if (!h) return E_OUTOFMEMORY;
+    IMFMediaTypeHandler_ *p = h;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { h->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MFCreateSampleCopierMFT(IMFTransform_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    IMFTransform_ *null_p = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_POINTER;
     SampleCopierMFT *mft = new (std::nothrow) SampleCopierMFT;
     if (!mft) return E_OUTOFMEMORY;
     HRESULT hr = mft->init();
     if (hr < 0) { mft->Release(); return hr; }
-    *out = mft;
+    IMFTransform_ *p = mft;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { mft->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MFCreateStandardQualityManager(IMFQualityManager_ **out)
 {
-    if (!out) return E_POINTER;
+    IMFQualityManager_ *null_p = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_POINTER;
     StandardQualityManager *qm = new (std::nothrow) StandardQualityManager;
-    if (!qm) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = qm;
+    if (!qm) return E_OUTOFMEMORY;
+    IMFQualityManager_ *p = qm;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { qm->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MFCreateSequencerSegmentOffset(DWORD id, LONGLONG offset, PROPVARIANT *out)
 {
-    if (!out) return E_POINTER;
+    PROPVARIANT empty = {};
+    if (!out || !tt_probe_poke_copy(out, &empty, sizeof empty)) return E_POINTER;
     SequencerSegmentOffset *obj = new (std::nothrow) SequencerSegmentOffset(id, offset);
-    if (!obj) { memset(out, 0, sizeof *out); return E_OUTOFMEMORY; }
+    if (!obj) return E_OUTOFMEMORY;
     PROPVARIANT pv = {};
     pv.vt = VT_UNKNOWN;
     pv.punkVal = static_cast<tt::IUnknown *>(obj);
-    memcpy(out, &pv, sizeof pv);
+    if (!tt_probe_poke_copy(out, &pv, sizeof pv)) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *dst)
 {
-    if (!dst) return E_POINTER;
-    if (dst->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
+    PROPVARIANT cur = {};
+    if (!dst || !tt_probe_peek_copy(&cur, dst, sizeof cur) || !tt_mem_writable(dst, sizeof *dst)) return E_POINTER;
+    if (cur.vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
     static const char16_t *const builtins[] = {
         u"audio/aac", u"audio/flac", u"audio/mp3", u"audio/mp4", u"audio/mpeg", u"audio/ogg",
         u"audio/wav", u"audio/webm", u"audio/x-ms-wma", u"audio/x-wav",
@@ -8037,8 +8051,9 @@ static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *dst)
 
 static WINAPI HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *dst)
 {
-    if (!dst) return E_POINTER;
-    if (dst->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
+    PROPVARIANT cur = {};
+    if (!dst || !tt_probe_peek_copy(&cur, dst, sizeof cur) || !tt_mem_writable(dst, sizeof *dst)) return E_POINTER;
+    if (cur.vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
     static const char16_t *const builtins[] = {
         u"file:", u"http:", u"https:", u"mms:", u"rtmp:", u"rtsp:",
     };

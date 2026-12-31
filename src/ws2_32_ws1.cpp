@@ -926,7 +926,8 @@ static WINAPI int tt_NPLoadNameSpaces(DWORD *ver, void *buf, DWORD *len)
 {
     (void)buf;
     if (!ver || !len) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
-    *ver = 1;
+    DWORD v = 1;
+    if (!tt_mem_writable(len, sizeof *len) || !tt_probe_poke_copy(ver, &v, sizeof v)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return 0;
 }
 /* ------------------------------------------------------------------ name-space providers (RNR)
@@ -1603,7 +1604,10 @@ static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_
     (void)upcalls;   /* the sockets are file handles: nothing to create or post through ws2_32 */
     if (!data || !pi || !table) return WSAEFAULT;
     if ((ver & 0xFF) < 2 || ((ver & 0xFF) == 2 && (ver >> 8) < 2)) return 10092;   /* WSAVERNOTSUPPORTED */
-    if (!tt_guid_eq(&pi->ProviderId, &msafd)) return WSAEPROVIDERFAILEDINIT;
+    WS_GUID pid{};
+    if (!tt_probe_peek_copy(&pid, &pi->ProviderId, sizeof pid)) return WSAEFAULT;
+    if (!tt_guid_eq(&pid, &msafd)) return WSAEPROVIDERFAILEDINIT;
+    if (!tt_mem_writable(data, sizeof *data) || !tt_mem_writable(table, WSP_N_FNS * sizeof(void *))) return WSAEFAULT;
     static const char *const names[WSP_N_FNS] = {
 #define X(n) #n,
         WSP_FNS(X)
@@ -1617,15 +1621,19 @@ static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_
     alignas(8) char wd[408];   /* WSADATA */
     int r = ((int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup"))(0x0202, wd);
     if (r) return r;
-    data->wVersion = data->wHighVersion = 0x0202;
-    tt_utf8_to_utf16("Microsoft Windows Sockets Version 2.", -1, data->szDescription, 256);
+    WS_WSPDATA local_data{};
+    local_data.wVersion = local_data.wHighVersion = 0x0202;
+    tt_utf8_to_utf16("Microsoft Windows Sockets Version 2.", -1, local_data.szDescription, 256);
     void *fn[WSP_N_FNS] = { (void *)wsp_accept, (void *)wsp_address_to_string, (void *)wsp_async_select, (void *)wsp_bind, (void *)wsp_cancel_blocking_call,
         (void *)wsp_cleanup, (void *)wsp_closesocket, (void *)wsp_connect, (void *)wsp_duplicate_socket, (void *)wsp_enum_network_events,
         (void *)wsp_event_select, (void *)wsp_get_overlapped_result, (void *)wsp_getpeername, (void *)wsp_getsockname, (void *)wsp_getsockopt,
         (void *)wsp_get_qos_by_name, (void *)wsp_ioctl, (void *)wsp_join_leaf, (void *)wsp_listen, (void *)wsp_recv, (void *)wsp_recv_disconnect,
         (void *)wsp_recvfrom, (void *)wsp_select, (void *)wsp_send, (void *)wsp_send_disconnect, (void *)wsp_sendto, (void *)wsp_setsockopt,
         (void *)wsp_shutdown, (void *)wsp_socket, (void *)wsp_string_to_address };
-    memcpy(table, fn, sizeof fn);
+    if (!tt_probe_poke_copy(data, &local_data, sizeof local_data) || !tt_probe_poke_copy(table, fn, sizeof fn)) {
+        if (auto cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup")) cleanup();
+        return WSAEFAULT;
+    }
     return 0;
 }
 
@@ -1633,9 +1641,10 @@ static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_
 
 /* Installing or reordering providers and name spaces changes the machine's Winsock catalogue:
  * administrators only on Windows, and nothing a program can do here; Titania's catalogue is fixed. */
-static int wsc_denied(int *err) { if (err) *err = WSAEACCES; set_wsa(WSAEACCES); return SOCKET_ERROR; }
-static WINAPI int tt_WSCDeinstallProvider(WS_GUID *id, int *err) { if (!id) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
-static WINAPI int tt_WSCInstallProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { if (!id || !path || !info || !n) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
+static int wsc_poke_err(int *err, int e) { if (err) (void)tt_probe_poke_copy(err, &e, sizeof e); return SOCKET_ERROR; }
+static int wsc_denied(int *err) { set_wsa(WSAEACCES); return wsc_poke_err(err, WSAEACCES); }
+static WINAPI int tt_WSCDeinstallProvider(WS_GUID *id, int *err) { if (!id) return wsc_poke_err(err, WSAEFAULT); return wsc_denied(err); }
+static WINAPI int tt_WSCInstallProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { if (!id || !path || !info || !n) return wsc_poke_err(err, WSAEFAULT); return wsc_denied(err); }
 static WINAPI int tt_WSCInstallProvider64_32(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { return tt_WSCInstallProvider(id, path, info, n, err); }
 static WINAPI int tt_WSCInstallNameSpace(WCHAR *ident, WCHAR *path, DWORD ns, DWORD ver, WS_GUID *id) { (void)ns; (void)ver; if (!ident || !path || !id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
 static WINAPI int tt_WSCUnInstallNameSpace(WS_GUID *id)
@@ -1648,7 +1657,7 @@ static WINAPI int tt_WSCEnableNSProvider(WS_GUID *id, BOOL enable) { (void)enabl
 static WINAPI int tt_WSCWriteProviderOrder(DWORD *entries, DWORD n) { if (!entries || !n) return WSAEINVAL; return WSAEACCES; }
 static WINAPI int tt_WSCWriteNameSpaceOrder(WS_GUID *ids, DWORD n) { if (!ids || !n) return WSAEINVAL; return WSAEACCES; }
 static WINAPI int tt_WSCUpdateProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err)
-{ if (!id || !path || !info || !n) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
+{ if (!id || !path || !info || !n) return wsc_poke_err(err, WSAEFAULT); return wsc_denied(err); }
 static WINAPI int tt_WSCSetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD perm, DWORD *prev, int *err)
 {
     (void)pl; (void)extra; (void)el; (void)perm;

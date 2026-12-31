@@ -4237,19 +4237,40 @@ static WINAPI ULONG *tt_XLATEOBJ_piVector(void *pxlo) { (void)pxlo; return nullp
 /* ---- DirectDraw fullscreen sprites + visibility uniqueness + 57 DdEntry0..56 KM thunks ---- */
 static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE *phSprite, HDC *phdcSprite)
 {
-    if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = nullptr;
-    if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = nullptr;
+    if (phSprite) {
+        HANDLE z = nullptr;
+        if (!tt_probe_poke_copy(phSprite, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    }
+    if (phdcSprite) {
+        HDC z = nullptr;
+        if (!tt_probe_poke_copy(phdcSprite, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    }
     if (!hdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     (void)crKey;
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
+        if (!tt::try_hash_insert_probe(g_dd_sprites)) {
+            l.unlock();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         h = eng_alloc_handle_locked();
         if (h) g_dd_sprites[h] = { hdc, nullptr, 0 };
     }
     if (!h) return nullptr;
-    if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = h;
-    if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = hdc;
+    bool ok_h = !phSprite || tt_probe_poke_copy(phSprite, &h, sizeof h);
+    bool ok_dc = !phdcSprite || tt_probe_poke_copy(phdcSprite, &hdc, sizeof hdc);
+    if (!ok_h || !ok_dc) {
+        {
+            tt::ScopedLock l(g_eng_lock);
+            g_dd_sprites.erase(h);
+        }
+        if (phSprite) { HANDLE z = nullptr; (void)tt_probe_poke_copy(phSprite, &z, sizeof z); }
+        if (phdcSprite) { HDC z = nullptr; (void)tt_probe_poke_copy(phdcSprite, &z, sizeof z); }
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
     return h;
 }
 static WINAPI BOOL tt_DdDestroyFullscreenSprite(HDC hdc, HANDLE hSprite)

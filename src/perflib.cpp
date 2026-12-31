@@ -481,18 +481,45 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
 static WINAPI ULONG tt_PerfStartProviderEx(GUID *guid, PerfProviderContext *ctx, HANDLE *out)
 {
     if (!guid || !ctx || !out) return ERR_INVALID_PARAMETER;
-    if (!tt_mem_readable(guid, sizeof *guid) || !tt_mem_readable(ctx, sizeof *ctx) || !tt_mem_writable(out, sizeof *out))
+    GUID g{};
+    PerfProviderContext c{};
+    HANDLE null_h = nullptr;
+    if (!tt_probe_peek_copy(&g, guid, sizeof g) || !tt_probe_peek_copy(&c, ctx, sizeof c) || !tt_probe_poke_copy(out, &null_h, sizeof null_h))
         return 998 /* ERROR_NOACCESS */;
-    if (ctx->ContextSize < sizeof *ctx) return ERR_INVALID_PARAMETER;
+    if (c.ContextSize < sizeof c) return ERR_INVALID_PARAMETER;
     Provider *p = new (std::nothrow) Provider();
     if (!p) return ERR_OUTOFMEMORY;
     p->magic = PROVIDER_MAGIC;
-    p->guid = *guid;
+    p->guid = g;
     {
         tt::ScopedLock l(perf_lock);
+        if (!tt::try_vec_grow(providers, providers.size() + 1)) {
+            l.unlock();
+            tt::kill_magic(p->magic);
+            delete p;
+            return ERR_OUTOFMEMORY;
+        }
         providers.push_back(p);
     }
-    *out = (HANDLE)p;
+    HANDLE hp = (HANDLE)p;
+    if (!tt_probe_poke_copy(out, &hp, sizeof hp)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(perf_lock);
+            for (size_t i = 0; i < providers.size(); i++) {
+                if (providers[i] == p) {
+                    providers.erase(providers.begin() + i);
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if (owned) {
+            tt::kill_magic(p->magic);
+            delete p;
+        }
+        return 998 /* ERROR_NOACCESS */;
+    }
     return 0;
 }
 static WINAPI ULONG tt_PerfStartProvider(GUID *guid, void *callback, HANDLE *out)
@@ -738,17 +765,41 @@ static WINAPI ULONG tt_PerfDecrementULongLongCounterValue(HANDLE h, PerfCounters
 static WINAPI ULONG tt_PerfOpenQueryHandle(const WCHAR *szMachine, HANDLE *phQuery)
 {
     if (!phQuery) return ERR_INVALID_PARAMETER;
-    if (!tt_mem_writable(phQuery, sizeof *phQuery)) return 998 /* ERROR_NOACCESS */;
-    *phQuery = nullptr;
+    HANDLE null_q = nullptr;
+    if (!tt_probe_poke_copy(phQuery, &null_q, sizeof null_q)) return 998 /* ERROR_NOACCESS */;
     if (ULONG err = check_local_machine(szMachine)) return err;
     Query *q = new (std::nothrow) Query();
     if (!q) return ERR_OUTOFMEMORY;
     q->magic = QUERY_MAGIC;
     {
         tt::ScopedLock l(perf_lock);
+        if (!tt::try_vec_grow(queries, queries.size() + 1)) {
+            l.unlock();
+            tt::kill_magic(q->magic);
+            delete q;
+            return ERR_OUTOFMEMORY;
+        }
         queries.push_back(q);
     }
-    *phQuery = (HANDLE)q;
+    HANDLE hq = (HANDLE)q;
+    if (!tt_probe_poke_copy(phQuery, &hq, sizeof hq)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(perf_lock);
+            for (size_t i = 0; i < queries.size(); i++) {
+                if (queries[i] == q) {
+                    queries.erase(queries.begin() + i);
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if (owned) {
+            tt::kill_magic(q->magic);
+            delete q;
+        }
+        return 998 /* ERROR_NOACCESS */;
+    }
     return ERROR_SUCCESS;
 }
 

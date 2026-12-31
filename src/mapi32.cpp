@@ -507,14 +507,13 @@ struct IMalloc_ : tt::IUnknown {
 
 struct MapiDefaultMalloc final : IMalloc_ {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        *ppv = nullptr;
+        if (!ppv || !tt_poke_zero(ppv, sizeof *ppv)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(riid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
-        GUID g; memcpy(&g, p, sizeof g);
+        GUID g{};
+        if (!p || !tt_probe_peek_copy(&g, p, sizeof g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IMalloc_) {
-            *ppv = static_cast<IMalloc_ *>(this);
-            return S_OK;
+            void *self = static_cast<IMalloc_ *>(this);
+            return tt_probe_poke_copy(ppv, &self, sizeof self) ? S_OK : E_POINTER;
         }
         return E_NOINTERFACE;
     }
@@ -855,44 +854,55 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
     SCODE sc = count_props_impl(cValues, lpProps, &needed);
     if (sc != S_OK) return sc;
     if (needed > room) return MAPI_E_INVALID_PARAMETER;
-    if (lpcb) *lpcb = needed;
+    if (lpcb && !tt_probe_poke_copy(lpcb, &needed, sizeof needed)) return MAPI_E_INVALID_PARAMETER;
     if (cValues == 0) return S_OK;
     if (!lpDst || !tt_mem_writable(lpDst, needed)) return MAPI_E_INVALID_PARAMETER;
 
-    SPropValue *dst = (SPropValue *)lpDst;
-    memcpy(dst, lpProps, (size_t)cValues * sizeof(SPropValue));
-    BYTE *cur = (BYTE *)lpDst + align8((size_t)cValues * sizeof(SPropValue)), *const end = (BYTE *)lpDst + needed;
-    /* n bytes of p's data in the block; NULL: more than was counted (another thread changes the properties) */
-    auto put = [&](const void *p, size_t n) -> BYTE * {
-        if (!p || n > (size_t)(end - cur)) return nullptr;
-        BYTE *r = cur;
-        cur += std::min<size_t>(align8(n), (size_t)(end - cur));
-        memcpy(r, p, n);
-        return r;
+    tt::TryBuf scratch;
+    if (!scratch.resize(needed)) return MAPI_E_NOT_ENOUGH_MEMORY;
+    size_t head_bytes = (size_t)cValues * sizeof(SPropValue);
+    if (!tt_probe_peek_copy(scratch.bytes(), lpProps, head_bytes)) return MAPI_E_INVALID_PARAMETER;
+    SPropValue *dst = reinterpret_cast<SPropValue *>(scratch.bytes());
+    size_t cur_off = align8(head_bytes);
+    /* n bytes of p's data in the block; false: fault or more than was counted (concurrent guest mutation) */
+    auto put_off = [&](const void *p, size_t n, size_t *out_off) -> bool {
+        if (!p || n > needed - cur_off) return false;
+        size_t off = cur_off;
+        if (n && !tt_probe_peek_copy(scratch.bytes() + off, p, n)) return false;
+        cur_off += std::min<size_t>(align8(n), needed - cur_off);
+        *out_off = off;
+        return true;
     };
     auto put_a = [&](LPSTR &str) {
         const char *p = str;
-        const size_t l = strlen(p);
-        LPSTR r = (LPSTR)put(p, l + 1);
-        if (!r) return false;
-        r[l] = 0;
-        str = r;
+        size_t l = 0;
+        if (!tt_safe_cstrnlen(p, needed - cur_off, &l)) return false;
+        size_t off = 0;
+        if (!put_off(p, l + 1, &off)) return false;
+        scratch.bytes()[off + l] = 0;
+        str = (LPSTR)((BYTE *)lpDst + off);
         return true;
     };
     auto put_w = [&](LPWSTR &str) {
         const WCHAR *p = str;
-        const size_t l = tt_wcslen(p);
-        LPWSTR r = (LPWSTR)put(p, (l + 1) * sizeof(WCHAR));
-        if (!r) return false;
-        r[l] = 0;
-        str = r;
+        size_t l = 0;
+        if (!tt_safe_cwcsnlen(p, (needed - cur_off) / sizeof(WCHAR), &l)) return false;
+        size_t off = 0;
+        if (!put_off(p, (l + 1) * sizeof(WCHAR), &off)) return false;
+        reinterpret_cast<WCHAR *>(scratch.bytes() + off)[l] = 0;
+        str = (LPWSTR)((BYTE *)lpDst + off);
         return true;
     };
     auto put_bin = [&](SBinary &b) {
         const ULONG cb = b.cb;
-        BYTE *lpb = b.lpb;
-        if (cb && lpb && !(lpb = put(lpb, cb))) return false;
-        b.lpb = cb ? lpb : nullptr;
+        const BYTE *lpb = b.lpb;
+        if (cb && lpb) {
+            size_t off = 0;
+            if (!put_off(lpb, cb, &off)) return false;
+            b.lpb = (BYTE *)lpDst + off;
+        } else {
+            b.lpb = nullptr;
+        }
         return true;
     };
 
@@ -902,7 +912,11 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
         bool ok = true;
         switch (pt) {
         case PT_CLSID:
-            if (d.Value.lpguid) ok = (d.Value.lpguid = (GUID *)put(d.Value.lpguid, sizeof(GUID))) != nullptr;
+            if (d.Value.lpguid) {
+                size_t off = 0;
+                ok = put_off(d.Value.lpguid, sizeof(GUID), &off);
+                if (ok) d.Value.lpguid = (GUID *)((BYTE *)lpDst + off);
+            }
             break;
         case PT_STRING8: if (d.Value.lpszA) ok = put_a(d.Value.lpszA); break;
         case PT_UNICODE: if (d.Value.lpszW) ok = put_w(d.Value.lpszW); break;
@@ -912,9 +926,11 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
                 const ULONG c = d.Value.MVl.cValues;
                 USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
                 if (!c) { d.Value.MVl.lpl = nullptr; break; }
+                size_t arr_off = 0;
                 auto copy_arr = [&](size_t elem) {
                     size_t n = 0;
-                    ok = checked_mul_sz(c, elem, &n) && (d.Value.MVl.lpl = (LONG *)put(d.Value.MVl.lpl, n)) != nullptr;
+                    ok = checked_mul_sz(c, elem, &n) && put_off(d.Value.MVl.lpl, n, &arr_off);
+                    if (ok) d.Value.MVl.lpl = (LONG *)((BYTE *)lpDst + arr_off);
                     return ok;
                 };
                 switch (base) {
@@ -927,13 +943,22 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
                 case PT_CLSID: copy_arr(sizeof(GUID)); break;
                 /* the array first, then each element's data in its copy */
                 case PT_BINARY:
-                    if (copy_arr(sizeof(SBinary))) for (ULONG j = 0; ok && j < c; j++) ok = put_bin(d.Value.MVbin.lpbin[j]);
+                    if (copy_arr(sizeof(SBinary))) {
+                        auto *bins = reinterpret_cast<SBinary *>(scratch.bytes() + arr_off);
+                        for (ULONG j = 0; ok && j < c; j++) ok = put_bin(bins[j]);
+                    }
                     break;
                 case PT_STRING8:
-                    if (copy_arr(sizeof(LPSTR))) for (ULONG j = 0; ok && j < c; j++) ok = !d.Value.MVszA.lppszA[j] || put_a(d.Value.MVszA.lppszA[j]);
+                    if (copy_arr(sizeof(LPSTR))) {
+                        auto *strs = reinterpret_cast<LPSTR *>(scratch.bytes() + arr_off);
+                        for (ULONG j = 0; ok && j < c; j++) ok = !strs[j] || put_a(strs[j]);
+                    }
                     break;
                 case PT_UNICODE:
-                    if (copy_arr(sizeof(LPWSTR))) for (ULONG j = 0; ok && j < c; j++) ok = !d.Value.MVszW.lppszW[j] || put_w(d.Value.MVszW.lppszW[j]);
+                    if (copy_arr(sizeof(LPWSTR))) {
+                        auto *strs = reinterpret_cast<LPWSTR *>(scratch.bytes() + arr_off);
+                        for (ULONG j = 0; ok && j < c; j++) ok = !strs[j] || put_w(strs[j]);
+                    }
                     break;
                 default: break;
                 }
@@ -943,7 +968,7 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
         if (!ok) return MAPI_E_INVALID_PARAMETER;
         dst[i] = d;
     }
-    return S_OK;
+    return tt_probe_poke_copy(lpDst, scratch.data(), needed) ? S_OK : MAPI_E_INVALID_PARAMETER;
 }
 
 static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PFN_ALLOCATEMORE lpAllocMore, LPVOID lpObject)

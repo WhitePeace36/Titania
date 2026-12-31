@@ -832,12 +832,12 @@ static WINAPI LONG tt_DwmpRenderFlick(DWORD dwFlickAction, DWORD dwFlags, DWORD 
 static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
 {
     (void)a1;
-    if (!ppSD || !tt_mem_writable(ppSD, sizeof(*ppSD))) {
+    void *null_sd = nullptr;
+    if (!ppSD || !tt_probe_poke_copy(ppSD, &null_sd, sizeof null_sd)) {
         ULONG_PTR info[2] = { 1u, (ULONG_PTR)ppSD };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return DWM_E_INVALIDARG;
     }
-    *ppSD = nullptr;
     auto initsd = TT_BUILTIN_FN("advapi32", InitializeSecurityDescriptor, BOOL, void *, DWORD);
     if (!initsd) return (LONG)E_OUTOFMEMORY;
     void *sd = tt_LocalAlloc(0x0040u /* LPTR */, 40u);
@@ -848,9 +848,24 @@ static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
     }
     {
         tt::ScopedLock l(dwm_lock);
+        if (!tt::try_hash_insert_probe(g_dwm_sds)) {
+            l.unlock();
+            tt_LocalFree(sd);
+            return (LONG)E_OUTOFMEMORY;
+        }
         g_dwm_sds.insert(sd);
     }
-    *ppSD = sd;
+    if (!tt_probe_poke_copy(ppSD, &sd, sizeof sd)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(dwm_lock);
+            owned = g_dwm_sds.erase(sd) != 0;
+        }
+        if (owned) tt_LocalFree(sd);
+        ULONG_PTR info[2] = { 1u, (ULONG_PTR)ppSD };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return DWM_E_INVALIDARG;
+    }
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)

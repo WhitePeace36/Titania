@@ -261,14 +261,23 @@ static WINAPI HRESULT tt_PathCchCanonicalizeEx(WCHAR *out, size_t cch, const WCH
     return copy_out(r, out, cch);
 }
 static WINAPI HRESULT tt_PathCchCanonicalize(WCHAR *out, size_t cch, const WCHAR *in) { return tt_PathCchCanonicalizeEx(out, cch, in, 0); }
+extern "C" WINAPI void *tt_LocalFree(void *h);
+
 static WINAPI HRESULT tt_PathAllocCanonicalize(const WCHAR *in, ULONG flags, WCHAR **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    WCHAR *null_p = NULL;
+    if (!tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_POINTER;
     WStr r;
     HRESULT hr = canonicalize(in, flags, r);
     if (failed(hr)) return hr;
-    return (*out = local_dup(r)) ? S_OK : E_OUTOFMEMORY;
+    WCHAR *p = local_dup(r);
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) {
+        tt_LocalFree(p);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_PathCchCombineEx(WCHAR *out, size_t cch, const WCHAR *p1, const WCHAR *p2, ULONG flags)
@@ -284,11 +293,18 @@ static WINAPI HRESULT tt_PathCchCombine(WCHAR *out, size_t cch, const WCHAR *p1,
 static WINAPI HRESULT tt_PathAllocCombine(const WCHAR *p1, const WCHAR *p2, ULONG flags, WCHAR **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    WCHAR *null_p = NULL;
+    if (!tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_POINTER;
     WStr r;
     HRESULT hr = combine(p1, p2, flags, r);
     if (failed(hr)) return hr;
-    return (*out = local_dup(r)) ? S_OK : E_OUTOFMEMORY;
+    WCHAR *p = local_dup(r);
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) {
+        tt_LocalFree(p);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 /* a leading single '\' of p2 is appended, not root-relative; like CombineEx, a failure past the argument

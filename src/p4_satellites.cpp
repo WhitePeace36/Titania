@@ -3827,11 +3827,16 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI InsertBody(DWORD location, HANDLE hPivot, HANDLE *ph) override {
-        if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        *ph = nullptr;
+        HANDLE null_h = nullptr;
+        if (!ph || !tt_probe_poke_copy(ph, &null_h, sizeof null_h)) return E_INVALIDARG;
         auto *nb = new (std::nothrow) MimeBodyImpl();
         if (!nb) return E_OUTOFMEMORY;
         tt::ScopedLock lk2(mu_);
+        if (!tt::try_vec_grow(bodies_, bodies_.size() + 1)) {
+            lk2.unlock();
+            nb->Release();
+            return E_OUTOFMEMORY;
+        }
         HANDLE h = (HANDLE)(next_body_h_++);
         nb->handle_ = h;
         size_t pos = bodies_.size();
@@ -3849,7 +3854,20 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         bodies_.insert(bodies_.begin() + (ptrdiff_t)pos, adopt_body(nb));
         dirty_ = true;
         lk2.unlock();
-        *ph = h;
+        if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
+            BodyHold dropped;
+            {
+                tt::ScopedLock lk3(mu_);
+                for (auto it = bodies_.begin(); it != bodies_.end(); ++it) {
+                    if ((*it) && (*it)->handle_ == h) {
+                        dropped = std::move(*it);
+                        bodies_.erase(it);
+                        break;
+                    }
+                }
+            }
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetBody(DWORD location, HANDLE hPivot, HANDLE *ph) override {

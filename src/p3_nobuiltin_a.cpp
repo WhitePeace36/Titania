@@ -650,11 +650,27 @@ static WINAPI DWORD tt_WdsTempDir(WCHAR *pwszBuf, DWORD cchBuf)
     typedef DWORD (WINAPI *gtp_t)(DWORD, WCHAR *);
     static void *s_;
     auto gtp = (gtp_t)tt_cached_builtin(&s_, "kernel32", "GetTempPathW");
-    WCHAR tmp[512] = {};
-    DWORD len = gtp ? gtp(512, tmp) : 0;
+    WCHAR sbo[512] = {};
+    WCHAR *tp = sbo;
+    std::vector<WCHAR> heap_tp;
+    DWORD cap = 512;
+    DWORD len = gtp ? gtp(cap, tp) : 0;
+    while (gtp && len >= cap) {
+        if (len == UINT32_MAX) { len = 0; break; }
+        size_t want = (size_t)len + 1u;
+        if (!tt::try_vec_grow(heap_tp, want)) { len = 0; break; }
+        heap_tp.resize(want);
+        tp = heap_tp.data();
+        cap = (DWORD)want;
+        len = gtp(cap, tp);
+    }
     std::u16string dir;
-    if (len > 0 && len < 512) {
-        dir.assign(reinterpret_cast<const char16_t *>(tmp), len);
+    if (len > 0 && len < cap) {
+        if (!tt::try_str_reserve(dir, len)) {
+            tt_set_last_error(kErrNotEnoughMemory);
+            return 0;
+        }
+        dir.assign(reinterpret_cast<const char16_t *>(tp), len);
     } else {
         dir = u"C:\\Windows\\Temp\\";
     }
@@ -1093,8 +1109,8 @@ static WINAPI void *tt_WdsGetSetupLog(void)
 static WINAPI HRESULT tt_WdsLogCreate(const WCHAR *pwszLogFile, DWORD dwFlags, void **phLog)
 {
     if (!phLog) return S_OK;
-    if (!tt_mem_writable(phLog, sizeof(void *))) return E_INVALIDARG;
-    *phLog = nullptr;
+    void *null_h = nullptr;
+    if (!tt_probe_poke_copy(phLog, &null_h, sizeof(null_h))) return E_INVALIDARG;
     if (!pwszLogFile) return S_OK; /* Win11 26100: NULL log file -> S_OK with *phLog == NULL */
     std::u16string path;
     if (!read_wstr(pwszLogFile, 1024, &path)) return E_INVALIDARG;
@@ -1104,9 +1120,23 @@ static WINAPI HRESULT tt_WdsLogCreate(const WCHAR *pwszLogFile, DWORD dwFlags, v
     obj->log_dir = std::move(path);
     {
         tt::ScopedLock lk(g_wds_lock);
+        if (!tt::try_hash_insert_probe(g_wds_logs)) {
+            lk.unlock();
+            delete obj;
+            return E_OUTOFMEMORY;
+        }
         g_wds_logs.insert(obj);
     }
-    *phLog = obj;
+    void *out_h = obj;
+    if (!tt_probe_poke_copy(phLog, &out_h, sizeof(out_h))) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_wds_lock);
+            owned = g_wds_logs.erase(obj) != 0;
+        }
+        if (owned) delete obj;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -3281,8 +3311,9 @@ static WINAPI BOOL tt_EfsClientFileEncryptionStatus(const WCHAR *pwszFile, DWORD
 
 static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags, void **ppContext)
 {
-    if (!ppContext || !tt_mem_writable(ppContext, sizeof(void *))) return kErrInvalidParameter;
-    *ppContext = nullptr;
+    if (!ppContext) return kErrInvalidParameter;
+    void *null_ctx = nullptr;
+    if (!tt_probe_poke_copy(ppContext, &null_ctx, sizeof(null_ctx))) return kErrInvalidParameter;
     std::u16string path;
     if (!read_wstr(pwszFile, 32768, &path) || path.empty()) return kErrInvalidParameter;
     std::string utf8 = tt_u16_to_utf8(path);
@@ -3345,9 +3376,27 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     ctx->is_dir = is_dir;
     {
         tt::ScopedLock lk(g_fe_lock);
+        if (!tt::try_hash_insert_probe(g_fe_raw_ctxs)) {
+            lk.unlock();
+            close(fd);
+            delete ctx;
+            return kErrNotEnoughMemory;
+        }
         g_fe_raw_ctxs.insert(ctx);
     }
-    *ppContext = ctx;
+    void *out_ctx = ctx;
+    if (!tt_probe_poke_copy(ppContext, &out_ctx, sizeof(out_ctx))) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_fe_lock);
+            owned = g_fe_raw_ctxs.erase(ctx) != 0;
+        }
+        if (owned) {
+            close(ctx->fd);
+            delete ctx;
+        }
+        return kErrInvalidParameter;
+    }
     return kErrSuccess;
 }
 

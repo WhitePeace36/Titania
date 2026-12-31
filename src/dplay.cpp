@@ -568,32 +568,32 @@ static HRESULT WINAPI dp8addr_Clear(DP8AddressObj *self)
 }
 static HRESULT WINAPI dp8addr_GetURLW(DP8AddressObj *self, WCHAR *buf, DWORD *pNumChars)
 {
-    if (!pNumChars || !tt_mem_writable(pNumChars, sizeof(DWORD))) return E_POINTER;
-    if (!buf && *pNumChars) return E_POINTER;
+    DWORD have = 0;
+    if (!pNumChars || !tt_probe_peek_copy(&have, pNumChars, sizeof have) || !tt_probe_poke_copy(pNumChars, &have, sizeof have))
+        return E_POINTER;
+    if (!buf && have) return E_POINTER;
     std::string url;
     { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
     auto wv = utf8_to_wvec(url);
     DWORD need = (DWORD)wv.size();
-    DWORD have = *pNumChars;
-    *pNumChars = need;
+    if (!tt_probe_poke_copy(pNumChars, &need, sizeof need)) return E_POINTER;
     if (!buf || have < need) return DPNERR_BUFFERTOOSMALL_;
-    if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) return E_POINTER;
-    memcpy(buf, wv.data(), (size_t)need * sizeof(WCHAR));
+    if (!tt_probe_poke_copy(buf, wv.data(), (size_t)need * sizeof(WCHAR))) return E_POINTER;
     return DPN_OK_;
 }
 static HRESULT WINAPI dp8addr_GetURLA(DP8AddressObj *self, char *buf, DWORD *pNumChars)
 {
-    if (!pNumChars || !tt_mem_writable(pNumChars, sizeof(DWORD))) return E_POINTER;
-    if (!buf && *pNumChars) return E_POINTER;
+    DWORD have = 0;
+    if (!pNumChars || !tt_probe_peek_copy(&have, pNumChars, sizeof have) || !tt_probe_poke_copy(pNumChars, &have, sizeof have))
+        return E_POINTER;
+    if (!buf && have) return E_POINTER;
     std::string url;
     { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
     url = tt_u16_to_acp(tt_utf8_to_u16(url));
     DWORD need = (DWORD)url.size() + 1u;
-    DWORD have = *pNumChars;
-    *pNumChars = need;
+    if (!tt_probe_poke_copy(pNumChars, &need, sizeof need)) return E_POINTER;
     if (!buf || have < need) return DPNERR_BUFFERTOOSMALL_;
-    if (!tt_mem_writable(buf, need)) return E_POINTER;
-    memcpy(buf, url.c_str(), need);
+    if (!tt_probe_poke_copy(buf, url.c_str(), need)) return E_POINTER;
     return DPN_OK_;
 }
 static HRESULT WINAPI dp8addr_GetSP(DP8AddressObj *self, GUID *pguid)
@@ -5397,6 +5397,7 @@ static HRESULT WINAPI dpnh_RegisterPorts(NATHelpObj *s, const void *sa, DWORD sa
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
+        if (!tt::try_alloc_probe(sizeof(decltype(s->regs)::value_type) + 64u)) return E_OUTOFMEMORY;
         h = s->next_reg++;
         DPNHPortReg r = {};
         r.handle = h;
@@ -5406,7 +5407,11 @@ static HRESULT WINAPI dpnh_RegisterPorts(NATHelpObj *s, const void *sa, DWORD sa
         r.flags = flags;
         s->regs[h] = std::move(r);
     }
-    *pHandle = h;
+    if (!tt_probe_poke_copy(pHandle, &h, sizeof h)) {
+        tt::ScopedLock l(s->mtx);
+        s->regs.erase(h);
+        return E_POINTER;
+    }
     return DPNH_OK_;
 }
 static HRESULT WINAPI dpnh_GetRegisteredAddresses(NATHelpObj *s, DWORD_PTR h, void *out, DWORD *pOutSz,

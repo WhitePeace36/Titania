@@ -652,11 +652,11 @@ static WINAPI void tt_SslGenerateRandomBits(BYTE *buf, LONG len)
 static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD flags, void **pp_cert)
 {
     (void)flags;
-    if (!pp_cert || !tt_mem_writable(pp_cert, sizeof(*pp_cert))) {
+    void *null_cert = nullptr;
+    if (!pp_cert || !tt_probe_poke_copy(pp_cert, &null_cert, sizeof null_cert)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_cert = nullptr;
     if (!pb_cert || cb_cert == 0 || !tt_mem_readable(pb_cert, cb_cert)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -732,9 +732,31 @@ static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD fl
     }
     {
         tt::ScopedLock g(g_ssl_cert_mu);
+        if (!tt::try_alloc_probe(sizeof(decltype(g_ssl_certs)::value_type) + 64u)) {
+            g.unlock();
+            if (out->pszSubject) tt_heap_free(out->pszSubject);
+            if (out->pszIssuer) tt_heap_free(out->pszIssuer);
+            tt_heap_free(out);
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
         g_ssl_certs.insert(out);
     }
-    *pp_cert = out;
+    void *out_p = out;
+    if (!tt_probe_poke_copy(pp_cert, &out_p, sizeof out_p)) {
+        bool owned = false;
+        {
+            tt::ScopedLock g(g_ssl_cert_mu);
+            owned = g_ssl_certs.erase(out) != 0;
+        }
+        if (owned) {
+            if (out->pszIssuer) tt_heap_free(out->pszIssuer);
+            if (out->pszSubject) tt_heap_free(out->pszSubject);
+            tt_heap_free(out);
+        }
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     return TRUE;
 }
 

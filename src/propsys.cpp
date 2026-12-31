@@ -1097,8 +1097,7 @@ public:
         if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_POINTER_;
         DWORD n = 0;
         { tt::ScopedLock lk(lock_); n = (DWORD)items_.size(); }
-        memcpy(cProps, &n, sizeof n);
-        return S_OK;
+        return tt_probe_poke_copy(cProps, &n, sizeof n) ? S_OK : E_POINTER_;
     }
 
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
@@ -1113,7 +1112,7 @@ public:
                 hr = S_OK;
             }
         }
-        if (hr >= 0) memcpy(pkey, &k, sizeof k);
+        if (hr >= 0 && !tt_probe_poke_copy(pkey, &k, sizeof k)) return E_POINTER_;
         return hr;
     }
 
@@ -1121,8 +1120,8 @@ public:
     {
         if (!pv || !tt_mem_writable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PV empty = {};
-        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { write_pv(pv, empty); return E_POINTER_; }
-        PROPERTYKEY k = read_pkey(key);
+        PROPERTYKEY k{};
+        if (!try_read_pkey(key, &k)) { write_pv(pv, empty); return E_POINTER_; }
         if (k.fmtid == FMTID_NamedProperties_) { write_pv(pv, empty); return E_FAIL_; }
         PvBox *box = nullptr;
         {
@@ -1140,8 +1139,14 @@ public:
             box_undo.end();
             box->unpin();
         }
-        if (have) memcpy(pv, &tmp, sizeof tmp);
-        else write_pv(pv, empty);
+        if (have) {
+            if (!tt_probe_poke_copy(pv, &tmp, sizeof tmp)) {
+                pv_clear(&tmp);
+                return E_POINTER_;
+            }
+        } else {
+            if (!try_write_pv(pv, empty)) return E_POINTER_;
+        }
         return hr;
     }
 
