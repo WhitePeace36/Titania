@@ -2027,9 +2027,16 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
         o->free_list.pop_back();
         o->all_blocks[p] = false;
         from_free = true;
-    } else if (tt::try_hash_insert_probe(o->all_blocks)) {
+    } else {
         p = tt_heap_alloc(sz, true);
-        if (p) o->all_blocks.emplace(p, false);
+        if (p) {
+            if (!tt::try_hash_insert_probe(o->all_blocks)) {
+                pthread_mutex_unlock(&o->mu);
+                tt_heap_free(p);
+                return ST_INSUFFICIENT_RESOURCES;
+            }
+            o->all_blocks.emplace(p, false);
+        }
     }
     pthread_mutex_unlock(&o->mu);
     if (!p) return ST_INSUFFICIENT_RESOURCES;

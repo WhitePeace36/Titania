@@ -8253,6 +8253,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         if (g_next_event_handle < 0x2001u) g_next_event_handle = 0x2001u;
         if (g_events.find(h) == g_events.end()) {
             sub->handle = h;
+            sub->add_ref();
             g_events[h] = sub;
             __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             break;
@@ -8273,8 +8274,10 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (owned) owned->release();
+        sub->release();
         return E_INVALIDARG;
     }
+    sub->release();
     return S_OK;
 }
 

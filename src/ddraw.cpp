@@ -7486,8 +7486,13 @@ struct DSoundHelperEntry {
 };
 std::unordered_map<HWND, DSoundHelperEntry> g_dsound_helpers;
 uint32_t g_dsound_helpers_live = 0;
+struct D3dImAlloc {
+    size_t sz;
+    uint64_t gen;
+};
 pthread_mutex_t g_d3dim_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<void *, size_t> g_d3dim_allocs;
+std::unordered_map<void *, D3dImAlloc> g_d3dim_allocs;
+uint64_t g_d3dim_alloc_gen = 0;
 
 DirectDraw *to_ddraw_locked(void *p)
 {
@@ -7580,6 +7585,7 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
     size_t alloc_sz = size ? size : 1;
     void *p = tt_heap_alloc(alloc_sz, true);
     if (!p) return DDERR_OUTOFMEMORY;
+    uint64_t gen = 0;
     {
         tt::ScopedLock l(g_d3dim_alloc_mu);
         if (!tt::try_hash_insert_probe(g_d3dim_allocs)) {
@@ -7587,13 +7593,18 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
             tt_heap_free(p);
             return DDERR_OUTOFMEMORY;
         }
-        g_d3dim_allocs.emplace(p, alloc_sz);
+        gen = ++g_d3dim_alloc_gen;
+        g_d3dim_allocs.emplace(p, D3dImAlloc{ alloc_sz, gen });
     }
     if (!tt_probe_poke_copy(p_return, &p, sizeof p)) {
         bool owned = false;
         {
             tt::ScopedLock l(g_d3dim_alloc_mu);
-            owned = g_d3dim_allocs.erase(p) > 0;
+            auto it = g_d3dim_allocs.find(p);
+            if (it != g_d3dim_allocs.end() && it->second.gen == gen) {
+                g_d3dim_allocs.erase(it);
+                owned = true;
+            }
         }
         if (owned) tt_heap_free(p);
         return DDERR_OUTOFMEMORY;
@@ -7631,18 +7642,19 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
         tt::ScopedLock l(g_d3dim_alloc_mu);
         auto it = g_d3dim_allocs.find(old_p);
         if (it == g_d3dim_allocs.end()) return DDERR_INVALIDPARAMS;
-        size_t old_sz = it->second;
+        size_t old_sz = it->second.sz;
         np = tt_heap_realloc(old_p, size, true);
         if (!np) return DDERR_OUTOFMEMORY;
         if (size > old_sz) memset((BYTE *)np + old_sz, 0, size - old_sz);
         if (np != old_p) {
+            uint64_t gen = ++g_d3dim_alloc_gen;
             auto nh = g_d3dim_allocs.extract(it);
             nh.key() = np;
-            nh.mapped() = size;
+            nh.mapped() = { size, gen };
             auto res = g_d3dim_allocs.insert(std::move(nh));
-            if (!res.inserted) res.position->second = size;
+            if (!res.inserted) res.position->second = { size, gen };
         } else {
-            it->second = size;
+            it->second.sz = size;
         }
     }
     if (!tt_probe_poke_copy(p_return, &np, sizeof np)) {

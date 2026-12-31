@@ -957,10 +957,8 @@ static WINAPI BOOL tt_WdsEnumFirstCollectionValue(void *hCol, void *pEnumOut)
                 owned = true;
             }
         }
-        if (owned) {
-            wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
-            delete en;
-        }
+        wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+        if (owned) delete en;
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
@@ -1638,7 +1636,10 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
         tt_set_last_error(kErrInvalidParameter);
         return nullptr;
     }
-    if (pEnumOut) memset(pEnumOut, 0, sizeof(WdsBBEnumGuest));
+    if (pEnumOut && !tt_poke_zero(pEnumOut, sizeof(WdsBBEnumGuest))) {
+        tt_set_last_error(kErrInvalidParameter);
+        return nullptr;
+    }
     std::u16string ns, flt;
     bool has_ns = false;
     if (pwszNs) { if (!read_wstr(pwszNs, 512, &ns)) { tt_set_last_error(kErrInvalidParameter); return nullptr; } has_ns = true; ns = to_lower_w(ns); }
@@ -1651,15 +1652,25 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         for (const auto &kv : bb->entries) {
             if (has_ns && kv.first.first != ns) continue;
-            if (!tt::try_vec_grow(en->keys, en->keys.size() + 1u) ||
+            std::u16string k1, k2;
+            WdsDataStored v{};
+            v.type = kv.second.type;
+            v.num = kv.second.num;
+            if (!tt::try_str_reserve(k1, kv.first.first.size()) ||
+                !tt::try_str_reserve(k2, kv.first.second.size()) ||
+                !tt::try_vec_grow(v.bytes, kv.second.bytes.size()) ||
+                !tt::try_vec_grow(en->keys, en->keys.size() + 1u) ||
                 !tt::try_vec_grow(en->vals, en->vals.size() + 1u)) {
                 lk.unlock();
                 delete en;
                 tt_set_last_error(kErrNotEnoughMemory);
                 return nullptr;
             }
-            en->keys.push_back(kv.first);
-            en->vals.push_back(kv.second);
+            k1 = kv.first.first;
+            k2 = kv.first.second;
+            v.bytes = kv.second.bytes;
+            en->keys.push_back({ std::move(k1), std::move(k2) });
+            en->vals.push_back(std::move(v));
         }
     }
     if (en->vals.empty()) {
@@ -1700,10 +1711,8 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
                 owned = true;
             }
         }
-        if (owned) {
-            wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
-            delete en;
-        }
+        wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+        if (owned) delete en;
         tt_set_last_error(kErrInvalidParameter);
         return nullptr;
     }

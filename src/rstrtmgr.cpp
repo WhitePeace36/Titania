@@ -420,12 +420,14 @@ struct RmSession {
 struct RmHandleEntry {
     std::shared_ptr<RmSession> session;
     bool is_primary = false;
+    uint64_t gen = 0;
 };
 
 pthread_mutex_t rm_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<DWORD, RmHandleEntry> rm_handles;
 std::unordered_map<std::string, std::shared_ptr<RmSession>> rm_sessions_by_key;
 DWORD rm_next_handle = 1;
+uint64_t rm_handle_gen = 0;
 
 static std::string key_to_upper_ascii(const std::u16string &k)
 {
@@ -686,6 +688,7 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
     map_key = key_ascii;
 
     DWORD handle = 0;
+    uint64_t gen = 0;
     {
         tt::ScopedLock lock(rm_lock);
         if (rm_sessions_by_key.size() >= RM_MAX_SESSIONS)
@@ -695,7 +698,8 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
         if (!tt::try_hash_insert_probe(rm_handles) ||
             !tt::try_hash_insert_probe(rm_sessions_by_key))
             return RM_ERR_NOT_ENOUGH_MEMORY;
-        rm_handles.emplace(handle, RmHandleEntry{ sess, true });
+        gen = ++rm_handle_gen;
+        rm_handles.emplace(handle, RmHandleEntry{ sess, true, gen });
         rm_sessions_by_key.emplace(std::move(map_key), sess);
     }
 
@@ -703,7 +707,7 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
         !tt_poke_copy(strSessionKey, key_w, (CCH_RM_SESSION_KEY_ + 1) * sizeof(WCHAR))) {
         tt::ScopedLock lock(rm_lock);
         auto hit = rm_handles.find(handle);
-        if (hit != rm_handles.end() && hit->second.session == sess) {
+        if (hit != rm_handles.end() && hit->second.gen == gen && hit->second.session == sess) {
             rm_handles.erase(hit);
             if (sess->refcount > 0) sess->refcount--;
             sess->ended = true;
@@ -731,6 +735,7 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
     if (key_ascii.size() != CCH_RM_SESSION_KEY_) return RM_ERR_BAD_ARGUMENTS;
 
     DWORD handle = 0;
+    uint64_t gen = 0;
     std::shared_ptr<RmSession> joined;
     {
         tt::ScopedLock lock(rm_lock);
@@ -743,13 +748,14 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
             return RM_ERR_NOT_ENOUGH_MEMORY;
         joined = it->second;
         joined->refcount++;
-        rm_handles.emplace(handle, RmHandleEntry{ joined, false });
+        gen = ++rm_handle_gen;
+        rm_handles.emplace(handle, RmHandleEntry{ joined, false, gen });
     }
 
     if (!tt_poke_copy(pSessionHandle, &handle, sizeof(handle))) {
         tt::ScopedLock lock(rm_lock);
         auto hit = rm_handles.find(handle);
-        if (hit != rm_handles.end() && hit->second.session == joined && !hit->second.is_primary) {
+        if (hit != rm_handles.end() && hit->second.gen == gen && hit->second.session == joined && !hit->second.is_primary) {
             rm_handles.erase(hit);
             if (joined->refcount > 0) joined->refcount--;
             if (joined->refcount == 0) {

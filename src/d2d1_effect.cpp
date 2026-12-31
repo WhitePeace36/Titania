@@ -851,6 +851,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         if (!e) hr = D2DERR_INVALID_PROPERTY;
         else if (frozen) hr = D2DERR_WRONG_STATE;
         else if (ext_k == 30 && e->name == "WicBitmapSource") {
+            tt::IUnknown *new_wic_src = new_wic ? new_wic->src : nullptr;
             bool oom = false;
             {
                 tt::ScopedLock bl(g_bmpsrc_lock);
@@ -870,7 +871,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
             if (oom) {
                 hr = E_OUTOFMEMORY;
             } else {
-                e->color = reinterpret_cast<ColorContext *>(new_wic ? new_wic->src : nullptr);
+                e->color = reinterpret_cast<ColorContext *>(new_wic_src);
                 new_bmp = nullptr;
                 if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
             }

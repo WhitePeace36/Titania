@@ -1133,17 +1133,23 @@ public:
     bool attach_thread(DWORD tid, HWND hwnd)
     {
         {
+            tt::ScopedLock lk2(lock_);
+            owner_tid_ = tid;
+            msg_hwnd_ = hwnd;
+        }
+        {
             tt::ScopedLock lk3(g_dq_table_lock);
             if (!tt::try_vec_grow(g_hwnd_queues, g_hwnd_queues.size() + 1u) ||
-                !tt::try_vec_grow(g_tid_queues, g_tid_queues.size() + 1u))
+                !tt::try_vec_grow(g_tid_queues, g_tid_queues.size() + 1u)) {
+                lk3.unlock();
+                tt::ScopedLock lk2(lock_);
+                owner_tid_ = 0;
+                msg_hwnd_ = nullptr;
                 return false;
+            }
             g_hwnd_queues.push_back({ hwnd, this });
             g_tid_queues.push_back({ tid, this });
         }
-        tt::ScopedLock lk2(lock_);
-        owner_tid_ = tid;
-        msg_hwnd_ = hwnd;
-        lk2.unlock();
         return true;
     }
 

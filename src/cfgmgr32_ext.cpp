@@ -757,9 +757,9 @@ DWORD_PTR g_next_lc_handle = 1;
 DWORD_PTR g_next_rd_handle = 1;
 ULONG_PTR g_next_cl_handle = 1;
 
-LOG_CONF alloc_lc_handle_locked(LogConfObj *obj)
+LOG_CONF alloc_lc_handle_locked(LogConfObj *obj, bool probed = false)
 {
-    if (!tt::try_hash_insert_probe(g_lc_handles)) return 0;
+    if (!probed && !tt::try_hash_insert_probe(g_lc_handles)) return 0;
     LOG_CONF h = LC_HANDLE_BASE | (g_next_lc_handle++ & 0x0FFFFFFFu);
     while (h == LC_HANDLE_BASE || g_lc_handles.count(h))
         h = LC_HANDLE_BASE | (g_next_lc_handle++ & 0x0FFFFFFFu);
@@ -768,9 +768,9 @@ LOG_CONF alloc_lc_handle_locked(LogConfObj *obj)
     return h;
 }
 
-RES_DES alloc_rd_handle_locked(ResDesObj *obj)
+RES_DES alloc_rd_handle_locked(ResDesObj *obj, bool probed = false)
 {
-    if (!tt::try_hash_insert_probe(g_rd_handles)) return 0;
+    if (!probed && !tt::try_hash_insert_probe(g_rd_handles)) return 0;
     RES_DES h = RD_HANDLE_BASE | (g_next_rd_handle++ & 0x0FFFFFFFu);
     while (h == RD_HANDLE_BASE || g_rd_handles.count(h))
         h = RD_HANDLE_BASE | (g_next_rd_handle++ & 0x0FFFFFFFu);
@@ -840,14 +840,7 @@ static WINAPI CONFIGRET tt_CM_Add_Empty_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
                                [](PRIORITY p, const LogConfObj *c) { return p < c->priority; });
     }
     vec.insert(pos, obj);
-    LOG_CONF out_lc = alloc_lc_handle_locked(obj);
-    if (!out_lc) {
-        vec.erase(std::remove(vec.begin(), vec.end(), obj), vec.end());
-        if (vec.empty()) g_dev_logconfs.erase(dit);
-        l.unlock();
-        delete obj;
-        return CR_OUT_OF_MEMORY;
-    }
+    LOG_CONF out_lc = alloc_lc_handle_locked(obj, true);
     l.unlock();
     if (!tt_poke(plcLogConf, out_lc)) {
         tt::ScopedLock rl(g_lc_lock);
@@ -1029,7 +1022,7 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
     rd->res_id = ResourceID;
     rd->data = std::move(data);
     lc->res_list.push_back(rd);
-    RES_DES out_rd = prdResDes ? alloc_rd_handle_locked(rd) : 0;
+    RES_DES out_rd = prdResDes ? alloc_rd_handle_locked(rd, true) : 0;
     l.unlock();
     if (prdResDes && !tt_poke(prdResDes, out_rd)) {
         tt::ScopedLock rl(g_lc_lock);
@@ -1079,7 +1072,7 @@ static WINAPI CONFIGRET tt_CM_Modify_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdRe
     ResDesObj *rd = it->second;
     rd->res_id = ResourceID;
     rd->data = std::move(data);
-    RES_DES out_rd = alloc_rd_handle_locked(rd);
+    RES_DES out_rd = alloc_rd_handle_locked(rd, true);
     l.unlock();
     if (!tt_poke(prdResDes, out_rd)) {
         tt::ScopedLock rl(g_lc_lock);
@@ -1124,8 +1117,8 @@ static WINAPI CONFIGRET tt_CM_Free_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdResD
     list.erase(list.begin() + (ptrdiff_t)idx);
     rd->removed = true;
     rd->parent = nullptr;
-    RES_DES out_rd = (idx > 0) ? alloc_rd_handle_locked(list[idx - 1])
-                               : (RES_DES)alloc_lc_handle_locked(lc);
+    RES_DES out_rd = (idx > 0) ? alloc_rd_handle_locked(list[idx - 1], true)
+                               : (RES_DES)alloc_lc_handle_locked(lc, true);
     l.unlock();
     if (!tt_poke(prdResDes, out_rd)) {
         tt::ScopedLock rl(g_lc_lock);

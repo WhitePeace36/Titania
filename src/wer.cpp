@@ -280,7 +280,7 @@ LONG open_wer_store(DWORD store_type, HANDLE *phStore)
         uintptr_t cand = (uintptr_t)((id << 4) | 0x3u);
         if (cand != 0 && wer_store_table.find(cand) == wer_store_table.end()) {
             hval = cand;
-            wer_store_table.emplace(hval, std::move(st));
+            wer_store_table.emplace(hval, st);
             break;
         }
     }
@@ -595,7 +595,7 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
         uintptr_t cand = (uintptr_t)((id << 4) | 0x7u);
         if (cand != 0 && wer_table.find(cand) == wer_table.end()) {
             hval = cand;
-            wer_table.emplace(hval, std::move(rep));
+            wer_table.emplace(hval, rep);
             break;
         }
     }
