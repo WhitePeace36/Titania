@@ -1525,6 +1525,14 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_allocate_virtual_memory_slow
 #ifdef __x86_64__
 extern WINAPI void *tt_virtual_alloc_small_fast_ms(SIZE_T size, DWORD prot, SIZE_T *out_size);   /* kernel32_vm.cpp */
 #endif
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_alloc_fast_poke_fail_ms(void **base, void *old_base, void *r, bool release)
+{
+    if (release) {
+        (void)tt_poke(base, old_base);
+        tt_virtual_free(r, 0, 0x8000 /* MEM_RELEASE */);
+    }
+    return ST_ACCESS_VIOLATION;
+}
 static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
     if (__builtin_expect(process == (HANDLE)(LONG_PTR)-1 && zero_bits == 0, 1)) {
@@ -1555,7 +1563,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void *
                     if (__builtin_expect(r != NULL, 1)) {
                         if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
                             return ST_SUCCESS;
-                        return ST_ACCESS_VIOLATION;
+                        return nt_alloc_fast_poke_fail_ms(base, lb, r, !fast_commit);
                     }
                 }
             }
@@ -1640,7 +1648,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void
                     if (__builtin_expect(r != NULL, 1)) {
                         if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
                             return ST_SUCCESS;
-                        return ST_ACCESS_VIOLATION;
+                        return nt_alloc_fast_poke_fail_ms(base, lb, r, !fast_commit);
                     }
                 }
             }
