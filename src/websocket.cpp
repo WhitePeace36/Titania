@@ -1464,13 +1464,14 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
         if (accept.empty()) return WS_E_FAIL;
 
         std::vector<std::pair<std::string, std::string>> resp;
+        if (!tt::try_vec_grow(resp, 5u)) return WS_E_OUTOFMEMORY;
         resp.emplace_back("Upgrade", "websocket");
         resp.emplace_back("Connection", "Upgrade");
-        resp.emplace_back("Sec-WebSocket-Accept", accept);
+        resp.emplace_back("Sec-WebSocket-Accept", std::move(accept));
         if (!subproto_sel.empty())
-            resp.emplace_back("Sec-WebSocket-Protocol", subproto_sel);
+            resp.emplace_back("Sec-WebSocket-Protocol", std::move(subproto_sel));
         if (!ext_resp.empty())
-            resp.emplace_back("Sec-WebSocket-Extensions", ext_resp);
+            resp.emplace_back("Sec-WebSocket-Extensions", std::move(ext_resp));
 
         if (!build_header_array(h.get(), resp)) return WS_E_OUTOFMEMORY;
         h->state = WS_HANDSHAKE_STARTED;

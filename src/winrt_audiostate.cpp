@@ -7,11 +7,9 @@
  */
 #include "com.h"
 #include "util/guest_copy.h"
-#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <new>
 #include <pthread.h>
-#include <string>
 #include <vector>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -101,15 +99,13 @@ HRESULT create_checked(int category, int role, const WCHAR *device_id, bool want
     }
     /* Win11 26100 accepts any category/role and NULL device_id (default endpoint), while empty L"" -> E_OUTOFMEMORY. */
     if (want_id && device_id) {
-        std::u16string dev;
-        bool oom = false;
-        if (!tt_peek_guest_wstr(device_id, dev, false, &oom)) {
-            if (oom) return E_OUTOFMEMORY;
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(device_id, SIZE_MAX, &len)) {
             ULONG_PTR info[2] = { 0, (ULONG_PTR)device_id };
             tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
             return E_POINTER;
         }
-        if (dev.empty()) return E_OUTOFMEMORY;
+        if (!len) return E_OUTOFMEMORY;
     }
     return create(out);
 }

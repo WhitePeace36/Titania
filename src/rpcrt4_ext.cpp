@@ -25,6 +25,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/stack_room.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
@@ -1494,7 +1495,8 @@ static WINAPI LONG tt_RpcServerRegisterAuthInfoW(const WCHAR *princ, ULONG authn
     bool oom = false;
     if (princ && !tt_peek_guest_wstr(princ, pw, false, &oom))
         return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-    std::string p = princ ? rpc_from_w((const WCHAR *)pw.c_str()) : std::string();
+    std::string p;
+    if (princ && !tt_u16_to_utf8(pw, p)) return RPC_S_OUT_OF_MEMORY_;
     return tt_RpcServerRegisterAuthInfoA(princ ? p.c_str() : nullptr, authn_svc, get_key_fn, arg);
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpExA(const char *ps, unsigned max_calls, const char *ep, void *sd, void *policy)
@@ -1545,14 +1547,16 @@ static WINAPI LONG tt_TowerConstruct(const RPC_SYNTAX_IDENTIFIER_ *object, const
         return RPC_S_INVALID_ARG;
     std::string ep_s, ad_s;
     if (endpoint) {
-        if (!tt_peek_guest_astr(endpoint, ep_s, false, &oom))
-            return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-        if (ep_s.size() >= 0x10000u) return RPC_S_STRING_TOO_LONG;
+        tt_probe_str_status st = tt_peek_cstr_u8(endpoint, ep_s, 0x10000u, false);
+        if (st == TT_PROBE_STR_TOO_LONG) return RPC_S_STRING_TOO_LONG;
+        if (st == TT_PROBE_STR_OOM) return RPC_S_OUT_OF_MEMORY_;
+        if (st != TT_PROBE_STR_OK) return RPC_S_INVALID_ARG;
     }
     if (address) {
-        if (!tt_peek_guest_astr(address, ad_s, false, &oom))
-            return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-        if (ad_s.size() >= 0x10000u) return RPC_S_STRING_TOO_LONG;
+        tt_probe_str_status st = tt_peek_cstr_u8(address, ad_s, 0x10000u, false);
+        if (st == TT_PROBE_STR_TOO_LONG) return RPC_S_STRING_TOO_LONG;
+        if (st == TT_PROBE_STR_OOM) return RPC_S_OUT_OF_MEMORY_;
+        if (st != TT_PROBE_STR_OK) return RPC_S_INVALID_ARG;
     }
     std::string ps = rpc_lower(std::move(ps_raw));
     std::vector<uint8_t> data;
@@ -2784,7 +2788,6 @@ static LONG use_protseq_if_impl(const char *protseq, unsigned int max_calls, voi
     if (protseq) {
         if (!tt_peek_guest_astr(protseq, want, false, &oom))
             return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-        want = rpc_lower(std::move(want));
     }
     RPC_INTERFACE_ sp{};
     if (!if_spec || !tt_peek_copy(&sp, if_spec, sizeof sp)) return RPC_S_INVALID_ARG;
@@ -2794,6 +2797,16 @@ static LONG use_protseq_if_impl(const char *protseq, unsigned int max_calls, voi
     if (!tt::checked_mul((size_t)sp.RpcProtseqEndpointCount, sizeof(RPC_PROTSEQ_ENDPOINT_), &ep_bytes) ||
         !tt_mem_readable(sp.RpcProtseqEndpoint, ep_bytes))
         return RPC_S_INVALID_ARG;
+    auto ieq_ascii = [](const std::string &a, const std::string &b) {
+        if (a.size() != b.size()) return false;
+        for (size_t k = 0; k < a.size(); k++) {
+            unsigned char ca = (unsigned char)a[k], cb = (unsigned char)b[k];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
     bool any_ok = false;
     LONG last_err = RPC_S_PROTSEQ_NOT_SUPPORTED;
     for (unsigned i = 0; i < sp.RpcProtseqEndpointCount; i++) {
@@ -2804,7 +2817,7 @@ static LONG use_protseq_if_impl(const char *protseq, unsigned int max_calls, voi
         if (!tt_peek_guest_astr((const char *)pe.RpcProtocolSequence, ps_s, false, &oom) ||
             !tt_peek_guest_astr((const char *)pe.Endpoint, ep_s, false, &oom))
             return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-        if (protseq && rpc_lower(ps_s) != want) continue;
+        if (protseq && !ieq_ascii(ps_s, want)) continue;
         LONG st = tt_RpcServerUseProtseqEpExA(ps_s.c_str(), max_calls, ep_s.c_str(), sd, policy);
         if (!st) any_ok = true;
         else if (protseq || st != RPC_S_PROTSEQ_NOT_SUPPORTED) return st;
@@ -2824,7 +2837,8 @@ static WINAPI LONG tt_RpcServerUseProtseqIfW(WCHAR *protseq, unsigned int max_ca
     bool oom = false;
     if (!tt_peek_guest_wstr(protseq, pw, false, &oom))
         return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-    std::string ps = rpc_from_w((const WCHAR *)pw.c_str());
+    std::string ps;
+    if (!tt_u16_to_utf8(pw, ps)) return RPC_S_OUT_OF_MEMORY_;
     return use_protseq_if_impl(ps.c_str(), max_calls, if_spec, sd, nullptr);
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfExA(char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
@@ -2841,7 +2855,8 @@ static WINAPI LONG tt_RpcServerUseProtseqIfExW(WCHAR *protseq, unsigned int max_
     bool oom = false;
     if (!tt_peek_guest_wstr(protseq, pw, false, &oom))
         return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-    std::string ps = rpc_from_w((const WCHAR *)pw.c_str());
+    std::string ps;
+    if (!tt_u16_to_utf8(pw, ps)) return RPC_S_OUT_OF_MEMORY_;
     return use_protseq_if_impl(ps.c_str(), max_calls, if_spec, sd, policy);
 }
 static WINAPI TT_NOSP LONG tt_RpcServerUseAllProtseqs(unsigned int max_calls, void *sd)

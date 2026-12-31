@@ -19,6 +19,7 @@
 #include "util/peek_len.h"
 #include "util/io_threads.h"
 #include "util/take_msg.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
 #include "util/unwind_undo.h"
@@ -136,17 +137,17 @@ static constexpr tt::DispMember kIServerXMLHTTPRequest2[] = {
 static constexpr tt::DispTable kRequest = { kIXMLHTTPRequest, std::size(kIXMLHTTPRequest), nullptr, true };
 static constexpr tt::DispTable kServerRequest = { kIServerXMLHTTPRequest2, std::size(kIServerXMLHTTPRequest2), &kRequest, true };
 
-static std::string url_origin(const std::string &u)
+static bool url_origin_mismatch(const std::string &site, const std::string &req)
 {
-    size_t c = u.find("://");
-    if (c == std::string::npos || c == 0) return {};
-    std::string sc = u.substr(0, c);
-    for (char &ch : sc) ch = (char)tolower((unsigned char)ch);
-    size_t h0 = c + 3;
-    size_t h1 = u.find_first_of("/?#", h0);
-    std::string host = u.substr(h0, h1 == std::string::npos ? std::string::npos : h1 - h0);
-    for (char &ch : host) ch = (char)tolower((unsigned char)ch);
-    return sc + "://" + host;
+    size_t sc = site.find("://");
+    if (sc == std::string::npos || sc == 0) return false;
+    size_t rc = req.find("://");
+    if (rc == std::string::npos || rc != sc || strncasecmp(site.data(), req.data(), sc) != 0) return true;
+    size_t sh0 = sc + 3, sh1 = site.find_first_of("/?#", sh0);
+    size_t slen = (sh1 == std::string::npos ? site.size() : sh1) - sh0;
+    size_t rh0 = rc + 3, rh1 = req.find_first_of("/?#", rh0);
+    size_t rlen = (rh1 == std::string::npos ? req.size() : rh1) - rh0;
+    return slen != rlen || (slen && strncasecmp(site.data() + sh0, req.data() + rh0, slen) != 0);
 }
 
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
@@ -173,7 +174,7 @@ HRESULT peek_bstr_utf8(BSTR s, std::string &out, bool allow_null = false, bool w
         if (wipe_tmp && !tmp.empty()) tt_wipe(tmp);
         return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     }
-    bool cok = try_utf8((const WCHAR *)tmp.c_str(), out);
+    bool cok = tt_u16_to_utf8(tmp, out);
     if (wipe_tmp && !tmp.empty()) tt_wipe(tmp);
     return cok ? S_OK : E_OUTOFMEMORY;
 }
@@ -807,27 +808,39 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             size_t bcol = base.find("://");
             if (bcol != std::string::npos) {
                 size_t bq = base.find_first_of("?#");
-                std::string bpath = (bq == std::string::npos) ? base : base.substr(0, bq);
+                size_t bplen = (bq == std::string::npos) ? base.size() : bq;
+                size_t pfx_len = 0;
+                bool add_slash = false;
                 if (uu.size() >= 2 && uu[0] == '/' && uu[1] == '/') {
-                    uu = bpath.substr(0, bcol + 1) + uu;
+                    pfx_len = bcol + 1;
                 } else if (!uu.empty() && uu[0] == '/') {
-                    size_t sl = bpath.find('/', bcol + 3);
-                    uu = (sl == std::string::npos ? bpath : bpath.substr(0, sl)) + uu;
+                    size_t sl = base.find('/', bcol + 3);
+                    pfx_len = (sl == std::string::npos || sl >= bplen) ? bplen : sl;
                 } else {
-                    size_t sl = bpath.rfind('/');
-                    if (sl != std::string::npos && sl >= bcol + 3) uu = bpath.substr(0, sl + 1) + uu;
-                    else uu = bpath + "/" + uu;
+                    size_t sl = base.rfind('/', bplen ? bplen - 1 : 0);
+                    if (sl != std::string::npos && sl >= bcol + 3 && sl < bplen) pfx_len = sl + 1;
+                    else { pfx_len = bplen; add_slash = true; }
                 }
+                size_t total = 0;
+                if (!tt::checked_add(pfx_len, add_slash ? (size_t)1u : (size_t)0u, &total) ||
+                    !tt::checked_add(total, uu.size(), &total))
+                    return E_OUTOFMEMORY;
+                std::string joined;
+                if (!tt::try_str_reserve(joined, total)) return E_OUTOFMEMORY;
+                joined.append(base.data(), pfx_len);
+                if (add_slash) joined.push_back('/');
+                joined.append(uu);
+                uu.swap(joined);
                 colon = uu.find("://");
             }
         }
-        std::string scheme = colon == std::string::npos ? "" : uu.substr(0, colon);
-        for (char &c : scheme) c = (char)tolower((unsigned char)c);
         if (colon == std::string::npos || colon == 0) {
             if (has_scheme) return from_win32(12006);   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
             return from_win32(12005);                   /* ERROR_WINHTTP_INVALID_URL */
         }
-        if (scheme != "http" && scheme != "https") return from_win32(12006);      /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+        const bool is_http = (colon == 4 && strncasecmp(uu.data(), "http", 4) == 0) ||
+                             (colon == 5 && strncasecmp(uu.data(), "https", 5) == 0);
+        if (!is_http) return from_win32(12006);         /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
         bool check_origin = false, deny_no_site = false;
         std::string cur_site;
         {
@@ -843,10 +856,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         if (oom) return E_OUTOFMEMORY;
         if (deny_no_site) return (HRESULT)0x80070005u; /* E_ACCESSDENIED: untrusted data with unverified site origin */
-        if (check_origin) {
-            std::string orig_site = url_origin(cur_site), orig_req = url_origin(uu);
-            if (!orig_site.empty() && orig_site != orig_req) return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
-        }
+        if (check_origin && url_origin_mismatch(cur_site, uu))
+            return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
         VARIANT c; tt_VariantInit(&c);
         std::string un, pw;
         tt_wipe_on_exit<std::string> wipe_pw{ pw };

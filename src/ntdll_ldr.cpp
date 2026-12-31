@@ -2840,7 +2840,7 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
     if (!by_ord && !tt_peek_guest_astr(proc_name, proc_s, false, &oom))
         return oom ? ST_NO_MEMORY : ST_ACCESS_VIOLATION;
     std::u16string wdll;
-    if (!tt_acp_to_u16(dll_s.c_str(), wdll)) return ST_NO_MEMORY;
+    if (!tt_acp_to_u16(dll_s, wdll)) return ST_NO_MEMORY;
     if (wdll.size() >= 0x7FFFu || (!by_ord && proc_s.size() >= 0xFFFFu)) return ST_PROCEDURE_NOT_FOUND_;
     struct DelayAnsiStr { USHORT Length; USHORT MaximumLength; char *Buffer; };
     struct DelayScratch {
