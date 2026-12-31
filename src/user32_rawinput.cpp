@@ -645,6 +645,34 @@ static void reap_retired(void)
     while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
 }
 static DWORD tt_block_input_owner_tid = 0;
+struct tt_msgq *tt_user_thread_msgq_peek(tt_thread *t)
+{
+    if (!t) return nullptr;
+    struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+    return (q && q != &dead_queue) ? q : nullptr;
+}
+struct tt_msgq *tt_user_cur_msgq_peek(void)
+{
+    return tt_thread_has_teb() ? tt_user_thread_msgq_peek(tt_current()) : nullptr;
+}
+struct tt_msgq *tt_user_cur_msgq_pin_existing(void)
+{
+    struct tt_msgq *q = tt_user_cur_msgq_peek();
+    if (q) __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
+    return q;
+}
+void tt_user_msgq_unpin(struct tt_msgq *q)
+{
+    if (q) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+}
+void *tt_user_msgq_get_menu(struct tt_msgq *q)
+{
+    return q ? __atomic_load_n(&q->active_menu, __ATOMIC_ACQUIRE) : nullptr;
+}
+void tt_user_msgq_set_menu(struct tt_msgq *q, void *p)
+{
+    if (q) __atomic_store_n(&q->active_menu, p, __ATOMIC_RELEASE);
+}
 static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
 {
     if (t && t->tid) {
@@ -662,6 +690,7 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
     desktop_thread_exit(t);
     hooks_thread_exit(t);
     sent_frames_ended(t);
+    { extern void tt_menu_thread_ended(tt_thread *); tt_menu_thread_ended(t); }
     { extern void tt_user32_sent_tls_cleanup(void); tt_user32_sent_tls_cleanup(); }
     reap_retired();
     /* Remove attach edges after t->msgq becomes &dead_queue so no racing AttachThreadInput can insert a zombie edge */
@@ -702,6 +731,7 @@ void tt_user_thread_terminated(tt_thread *t)
     struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
     if (!q || q == &dead_queue) return;
     sent_frames_ended(t);
+    { extern void tt_menu_thread_ended(tt_thread *); tt_menu_thread_ended(t); }
     sent_drop_waiting(q, NULL);
 }
 static WINAPI BOOL tt_TitaniaTestXwinSteal(HWND h) { return test_hooks_on() && tt_xwin_test_steal(h); }

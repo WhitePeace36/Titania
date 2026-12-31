@@ -2063,6 +2063,9 @@ static WINAPI void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool call
     tt_set_last_error(saved_err);
 }
 
+struct dpi_save_frame { uint32_t saved; uint64_t owner; };
+static tt::FiberObj<std::vector<dpi_save_frame>> dpi_save_stack;
+
 WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx, tt_window *w)
 {
     void *wact = nullptr;
@@ -2073,11 +2076,37 @@ WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other
     union ActSlot { tt::UnwindUndo u; ActSlot() {} ~ActSlot() {} } act_undo;
     if (act_pushed) new (&act_undo.u) tt::UnwindUndo((void *)(uintptr_t)act_cookie, [](void *ck) { ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
     {
-        uint32_t saved;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
-        tt::UnwindUndo on_unwind([&] { return (void *)(uintptr_t)(saved = thread_dpi_ctx); }, [](void *ctx_id) { thread_dpi_ctx = (uint32_t)(uintptr_t)ctx_id; });
+        uint32_t saved = 0;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
+        uint64_t owner = tt_issuer();
+        size_t depth = 0;
+        bool pushed = false;
+        tt::UnwindUndo on_unwind([&]() -> void * {
+            saved = thread_dpi_ctx;
+            if (auto *st = dpi_save_stack.get()) {
+                depth = st->size();
+                if (tt::try_vec_grow(*st, depth + 1u)) {
+                    st->push_back({ saved, owner });
+                    pushed = true;
+                    return (void *)(uintptr_t)(depth + 1u);
+                }
+            }
+            return nullptr;
+        }, [](void *ctx_p) {
+            if (!ctx_p) return;
+            size_t target = (size_t)(uintptr_t)ctx_p - 1u;
+            if (auto *st = dpi_save_stack.peek(); st && st->size() > target) {
+                dpi_save_frame f = (*st)[target];
+                st->resize(target);
+                if (tt_issuer() == f.owner) thread_dpi_ctx = f.saved;
+            }
+        });
         thread_dpi_ctx = ctx;
         r = p(h, m, wp, lp);
-        thread_dpi_ctx = saved;
+        on_unwind.back();
+        if (pushed) {
+            if (auto *st = dpi_save_stack.peek(); st && st->size() > depth) st->resize(depth);
+        }
+        if (tt_issuer() == owner) thread_dpi_ctx = saved;
     }
     if (act_pushed) {
         act_undo.u.~UnwindUndo();

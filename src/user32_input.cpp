@@ -3011,8 +3011,9 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
     return out_n;
 }
 
-static WINAPI BOOL tt_GetCurrentInputMessageSource(INPUT_MESSAGE_SOURCE_ *src)
+static WINAPI __attribute__((noinline)) BOOL tt_GetCurrentInputMessageSource(INPUT_MESSAGE_SOURCE_ *src)
 {
+    tt_undo_left();
     if (!src) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3028,8 +3029,9 @@ static WINAPI BOOL tt_GetCurrentInputMessageSource(INPUT_MESSAGE_SOURCE_ *src)
 }
 
 /* as GetCurrentInputMessageSource, but only allowed while that one knows no device */
-static WINAPI BOOL tt_GetCIMSSM(INPUT_MESSAGE_SOURCE_ *src)
+static WINAPI __attribute__((noinline)) BOOL tt_GetCIMSSM(INPUT_MESSAGE_SOURCE_ *src)
 {
+    tt_undo_left();
     if (!src || cur_input_src_device) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return tt_GetCurrentInputMessageSource(src);
 }

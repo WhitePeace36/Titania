@@ -799,17 +799,18 @@ static void work_user32_dpi_ctx(void)
     CHECK(prev != NULL);
     CHECK(pAreDpiAwarenessContextsEqual(pGetThreadDpiAwarenessContext(), pmv2));
 
-    /* Sibling fiber on Thread A must NOT see Fiber 1's PMv2 context! */
+    /* Win11 (SIB-FIBER-EXIT-04): thread DPI awareness context is OS-thread-scoped (THREADINFO/TEB),
+     * so a sibling fiber on Thread A sees Thread A's PMv2 context, and migrating Fiber 1 to Thread B
+     * sees Thread B's OS-thread context (orig) without leaking Thread A's PMv2. */
     g_dpi_main_fib = GetCurrentFiber();
     g_dpi_sib_fib = CreateFiber(0, dpi_sib_proc, NULL);
     g_dpi_sib_saw = NULL;
     SwitchToFiber(g_dpi_sib_fib);
     DeleteFiber(g_dpi_sib_fib);
-    CHECK(pAreDpiAwarenessContextsEqual(g_dpi_sib_saw, orig));
+    CHECK(pAreDpiAwarenessContextsEqual(g_dpi_sib_saw, pmv2));
 
-    /* Migrate Fiber 1 to Thread B: Fiber 1 must STILL have PMv2! */
     mig_park_to_b();
-    CHECK(pAreDpiAwarenessContextsEqual(pGetThreadDpiAwarenessContext(), pmv2));
+    CHECK(pAreDpiAwarenessContextsEqual(pGetThreadDpiAwarenessContext(), orig));
     pSetThreadDpiAwarenessContext(prev);
 }
 

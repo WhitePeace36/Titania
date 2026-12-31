@@ -26893,3 +26893,11 @@ src/mshtml_internal.h                  ^test_sib_undo_left_1440\b
 src/mshtml_events.cpp                  ^test_sib_undo_left_1440\b
 src/vulkan.cpp                         ^test_sib_undo_left_1440\b
 tests/test_sib_undo_left_1440.c        ^test_sib_undo_left_1440\b
+src/menu.cpp                           ^test_sib_fiber_exit1_1440\b
+src/user32.cpp                         ^test_sib_fiber_exit1_1440\b
+src/user32_display.cpp                 ^test_sib_fiber_exit1_1440\b
+src/user32_events.cpp                  ^test_sib_fiber_exit1_1440\b
+src/user32_input.cpp                   ^test_sib_fiber_exit1_1440\b
+src/user32_rawinput.cpp                ^test_sib_fiber_exit1_1440\b
+src/user32_internal.h                  ^test_sib_fiber_exit1_1440\b
+tests/test_sib_fiber_exit1_1440.c      ^test_sib_fiber_exit1_1440\b

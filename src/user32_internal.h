@@ -241,6 +241,7 @@ struct tt_msgq {
     int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
     uint8_t sync_keys[256];    /* thread's synchronous key state (GetKeyState / GetKeyboardState / SetKeyboardState) */
     uint64_t sync_key_seq[256];/* last global key_async_seq[] observed or queued for this thread */
+    void *active_menu;         /* active menu tracker (menu.cpp, OS-thread-scoped under menu_lock) */
 };
 static_assert(alignof(tt_msgq) <= 8, "tt_msgq is calloc-allocated (8B i386 / 16B x64); do not over-align");
 static_assert(__builtin_offsetof(tt_msgq, head) - __builtin_offsetof(tt_msgq, qlock) >= 64, "tt_msgq::qlock must not share a cache line with head/tail/n_of");
@@ -437,17 +438,29 @@ extern FiberProxy<ULONG_PTR> injected_extra;
 extern __thread LPARAM last_msg_extra;
 extern FiberProxy<bool> in_send_input;
 extern __thread bool in_system_cursor_move;
-extern FiberProxy<uint32_t> cur_input_src_device;
-extern FiberProxy<uint32_t> cur_input_src_origin;
+extern __thread uint32_t cur_input_src_device;
+extern __thread uint32_t cur_input_src_origin;
 /* GetCurrentInputMessageSource's values while the program handles one message; the outer ones are back afterwards, also when
- * an exception or a longjmp leaves the handler. Only where one of them is not 0: the common send and dispatch have none. */
-static inline void input_src_restore(void *p) { cur_input_src_device = (uintptr_t)p & 0xFFFFu; cur_input_src_origin = (uint32_t)((uintptr_t)p >> 16); }
+ * an exception or a longjmp leaves the handler. Only where one of them is not 0: the common send and dispatch have none.
+ * Stored OS-thread-scoped (Win11 THREADINFO); restores are gated on originating thread serial so fiber migration cannot clobber another thread. */
+void *input_src_push(uint32_t *prev_dev, uint32_t *prev_orig, uint64_t owner, size_t *depth_out, bool *pushed_out);
+void input_src_restore(void *p);
+void input_src_pop(uint32_t prev_dev, uint32_t prev_orig, uint64_t owner, size_t depth, bool pushed);
 struct input_src_scope {
-    void *prev;
+    uint32_t prev_dev = 0, prev_orig = 0;
+    uint64_t owner = 0;
+    size_t depth = 0;
+    bool pushed = false;
     tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) explicit input_src_scope(uint16_t src) : on_unwind([this] { return prev = (void *)(uintptr_t)(cur_input_src_device | cur_input_src_origin << 16); }, input_src_restore)
+    __attribute__((always_inline)) explicit input_src_scope(uint16_t src)
+        : owner(tt_issuer()),
+          on_unwind([this] { return input_src_push(&prev_dev, &prev_orig, owner, &depth, &pushed); }, input_src_restore)
     { cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu; }
-    __attribute__((always_inline)) ~input_src_scope() { input_src_restore(prev); }
+    __attribute__((always_inline)) ~input_src_scope()
+    {
+        on_unwind.back();
+        input_src_pop(prev_dev, prev_orig, owner, depth, pushed);
+    }
 };
 void mouse_move_record(LONG x, LONG y, ULONG_PTR extra);
 bool is_descendant(const tt_window *c, HWND root);
@@ -651,7 +664,7 @@ void sync_toplevel(tt_window *w);
 BOOL show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false);
 bool test_hooks_on(void);
 int text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi, bool term);
-extern FiberProxy<uint32_t> thread_dpi_ctx;
+extern __thread uint32_t thread_dpi_ctx;
 static inline uint32_t current_dpi_ctx_fast(void)
 {
     uint32_t t = thread_dpi_ctx;
@@ -673,8 +686,10 @@ static inline __attribute__((always_inline)) LRESULT call_proc_in_ctx(tt_window 
     if (__builtin_expect(ctx != saved || (saved && tt_undos.top != tt_undos.e) ||
                          __atomic_load_n(&win_actctx_count, __ATOMIC_RELAXED) || ::tt_actctx_used, 0))
         return call_proc_in_other_ctx(h, m, wp, lp, p, ctx, w);
+    uint64_t owner = tt_issuer();
     LRESULT r = p(h, m, wp, lp);
-    thread_dpi_ctx = saved;
+    if (__builtin_expect(thread_dpi_ctx != saved && tt_issuer() == owner, 0))
+        thread_dpi_ctx = saved;
     return r;
 }
 extern __thread int thread_dpi_hosting;

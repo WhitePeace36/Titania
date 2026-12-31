@@ -30,6 +30,13 @@
 #include "util/fiber_tls.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
+extern void tt_user_ensure_gui_thread(void);            /* user32.cpp */
+extern struct tt_msgq *tt_user_thread_msgq_peek(tt_thread *t);   /* user32_rawinput.cpp */
+extern struct tt_msgq *tt_user_cur_msgq_peek(void);
+extern struct tt_msgq *tt_user_cur_msgq_pin_existing(void);
+extern void tt_user_msgq_unpin(struct tt_msgq *q);
+extern void *tt_user_msgq_get_menu(struct tt_msgq *q);
+extern void tt_user_msgq_set_menu(struct tt_msgq *q, void *p);
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <wctype.h>
@@ -1342,6 +1349,9 @@ struct MenuRefGuard {
         MenuRef r = win_menu_get(h, hm);
         if (r) { m = r.m; r.m = nullptr; u.held(m); }
     }
+    __attribute__((always_inline)) void acquire_locked(menu *p) {   /* caller holds menu_lock (and NoSuspend) */
+        if (p) { p->lock_refs++; m = p; u.held(m); }
+    }
     __attribute__((always_inline)) void reset() {
         if (!m) return;
         bool need_reap = false;
@@ -1767,7 +1777,9 @@ struct tracker {
     WPARAM exit_vk = 0;
     UINT cmd = 0; MenuRef cmd_menu; int cmd_pos = -1;
     RECT exclude = {};
-    tracker *outer = nullptr;      /* saved mode state on heap (never stack pointers in UnwindUndo) */
+    tracker *outer = nullptr;      /* saved per-fiber mode state on heap (never stack pointers in UnwindUndo) */
+    struct tt_msgq *owner_q = nullptr; /* owning OS thread's queue (pinned via q->users until unlinked under menu_lock) */
+    tracker *q_outer = nullptr;    /* previous active_menu on owner_q (under menu_lock) */
     DWORD my_tid = 0, prev_tid = 0, prev_flags = 0;
     bool prev_aborted = false;
     bool mode_restored = true;
@@ -1846,10 +1858,39 @@ struct tracker_ref {               /* pins a MenuRef on heap tracker under tt::N
 static DWORD menu_mode_tid;
 static DWORD menu_mode_flags;
 
+static inline bool tracker_done(const tracker *t) { return __atomic_load_n(&t->done, __ATOMIC_ACQUIRE); }
+static inline void tracker_set_done(tracker *t) { __atomic_store_n(&t->done, true, __ATOMIC_RELEASE); }
+static inline tracker *active_tracker()
+{
+    if (struct tt_msgq *q = tt_user_cur_msgq_peek()) {
+        if (tracker *c = (tracker *)tt_user_msgq_get_menu(q)) return c;
+    }
+    return cur_tls.get();
+}
+static void tracker_unlink_q_locked(tracker *t)
+{
+    struct tt_msgq *q = t->owner_q;
+    if (!q) return;
+    tracker *head = (tracker *)tt_user_msgq_get_menu(q);
+    tracker *prev = nullptr;
+    for (tracker *it = head; it; prev = it, it = it->q_outer) {
+        if (it == t) {
+            if (prev) prev->q_outer = t->q_outer;
+            else tt_user_msgq_set_menu(q, t->q_outer);
+            break;
+        }
+    }
+    t->q_outer = nullptr;
+    t->owner_q = nullptr;
+    tt_user_msgq_unpin(q);
+}
 void menu_mark_aborted()
 {
     menu_aborted_tls.set(true);
-    if (tracker *c = cur_tls.get()) c->done = true;
+    if (active_tracker()) {
+        tt::ScopedLock lk(menu_lock);
+        if (tracker *c = active_tracker()) tracker_set_done(c);
+    }
 }
 void cleanup_aborted(tracker *t)
 {
@@ -1857,13 +1898,13 @@ void cleanup_aborted(tracker *t)
         menu *mp;
         HWND wnd;
         {
-            tt::NoSuspend ns;
+            tt::ScopedLock lk(menu_lock);
             level &bk = t->pops.back();
             mp = bk.m.get(); wnd = bk.wnd;
             t->held.push_back(std::move(bk.m));
             t->pops.pop_back();
+            if (mp) mp->wnd = nullptr;
         }
-        if (mp) { tt::ScopedLock lk(menu_lock); mp->wnd = nullptr; }
         if (wnd) guarded_destroy_window(wnd);
     }
     if (t->pre_wnd) {
@@ -1875,7 +1916,7 @@ void cleanup_aborted(tracker *t)
         std::vector<std::pair<MenuRef, HWND>> drop_uninit;
         std::vector<MenuRef> drop_held;
         {
-            tt::NoSuspend ns;
+            tt::ScopedLock lk(menu_lock);
             drop_uninit.swap(t->uninit_stack);
             drop_held.swap(t->held);
         }
@@ -1886,11 +1927,11 @@ void cleanup_aborted(tracker *t)
         tt_seh_guard([](void *p) { tt_user_menu_capture((HWND)p, false); }, (void *)t->owner, nullptr, nullptr, &code);
     }
 }
-static void menu_mode_restore_globals(tracker *t)
+static void menu_mode_restore_globals_locked(tracker *t)
 {
     if (t->mode_restored) return;
     t->mode_restored = true;
-    if (t->outer) {
+    if (t->outer || t->q_outer) {
         if (__atomic_load_n(&menu_mode_tid, __ATOMIC_ACQUIRE) == t->my_tid) {
             __atomic_store_n(&menu_mode_flags, t->prev_flags, __ATOMIC_RELEASE);
             __atomic_store_n(&menu_mode_tid, t->prev_tid, __ATOMIC_RELEASE);
@@ -1906,7 +1947,12 @@ static void menu_tracker_unwind(void *p)
     tracker *t = (tracker *)p;
     if (!t) return;
     cur_tls.set(t->outer);
-    menu_mode_restore_globals(t);
+    {
+        tt::NoSuspend ns;
+        tt::PlainLock lk(menu_lock);
+        menu_mode_restore_globals_locked(t);
+        tracker_unlink_q_locked(t);
+    }
     menu_aborted_tls.set(t->prev_aborted);
     cleanup_aborted(t);
     {
@@ -1922,8 +1968,9 @@ static void menu_tracker_end_undo(void *p)
 {
     tracker *t = (tracker *)p;
     if (!t) return;
-    menu_mode_restore_globals(t);
     tt::PlainLock lk(menu_lock);
+    menu_mode_restore_globals_locked(t);
+    tracker_unlink_q_locked(t);
     for (level &l : t->pops)
         if (l.m) l.m->wnd = nullptr;
     t->next_retired = tracker_retired_head;
@@ -1947,8 +1994,15 @@ struct menu_mode_guard {
         t->prev_aborted = menu_aborted_tls.get();
         menu_aborted_tls.set(false);
         DWORD my_flags = 0x4 /* GUI_INMENUMODE */ | ((!t->bar && !t->sys_mode) ? 0x10u /* GUI_POPUPMENUMODE */ : 0u);
+        tt_user_ensure_gui_thread();
         tt_nosuspend_enter();
         t->mode_restored = false;
+        if (struct tt_msgq *q = tt_user_cur_msgq_pin_existing()) {
+            tt::PlainLock lk(menu_lock);
+            t->owner_q = q;
+            t->q_outer = (tracker *)tt_user_msgq_get_menu(q);
+            tt_user_msgq_set_menu(q, t);
+        }
         cur_tls.set(t);
         __atomic_store_n(&menu_mode_flags, my_flags, __ATOMIC_RELEASE);
         __atomic_store_n(&menu_mode_tid, t->my_tid, __ATOMIC_RELEASE);
@@ -1961,7 +2015,11 @@ struct menu_mode_guard {
         unwind_undo.end();
         end_undo.end();
         cur_tls.set(t->outer);
-        menu_mode_restore_globals(t);
+        {
+            tt::PlainLock lk(menu_lock);
+            menu_mode_restore_globals_locked(t);
+            tracker_unlink_q_locked(t);
+        }
         menu_aborted_tls.set(t->prev_aborted);
         tt_nosuspend_leave();
     }
@@ -2055,7 +2113,7 @@ void select_item(tracker *t, size_t lv, int idx, bool mouse)
     if (menu_aborted() || lv >= t->pops.size()) return;
     int prev = t->pops[lv].sel;
     if (prev == idx) return;
-    t->pops[lv].sel = idx;
+    __atomic_store_n(&t->pops[lv].sel, idx, __ATOMIC_RELAXED);
     tracker_ref mr(t, t->pops[lv].m.get());
     HWND wnd = t->pops[lv].wnd;
     {
@@ -2075,15 +2133,12 @@ void close_from(tracker *t, size_t lv)
         HWND wnd;
         int sel;
         {
-            tt::NoSuspend ns;
+            tt::ScopedLock lk(menu_lock);
             level &bk = t->pops.back();
             mp = bk.m.get(); wnd = bk.wnd; sel = bk.sel;
             /* Windows keeps hwndMenu visible to GetMenuBarInfo during WM_UNINITMENUPOPUP (Wine user32:menu) */
             t->uninit_stack.push_back({ std::move(bk.m), wnd });
             t->pops.pop_back();
-        }
-        {
-            tt::ScopedLock lk(menu_lock);
             if (sel >= 0 && (size_t)sel < mp->items.size()) mp->items[(size_t)sel].state &= ~MFS_HILITE_;
             mp->wnd = nullptr;
         }
@@ -2091,8 +2146,14 @@ void close_from(tracker *t, size_t lv)
         if (wnd) { guarded_destroy_window(wnd); any = true; }
         if (!menu_aborted() && notify_ok(t)) guarded_send(t->owner, 0x0125 /* WM_UNINITMENUPOPUP */, (WPARAM)hm, 0);
         {
-            tt::NoSuspend ns;
-            if (!t->uninit_stack.empty()) t->uninit_stack.pop_back();
+            MenuRef drop;
+            {
+                tt::ScopedLock lk(menu_lock);
+                if (!t->uninit_stack.empty()) {
+                    drop = std::move(t->uninit_stack.back().first);
+                    t->uninit_stack.pop_back();
+                }
+            }
         }
     }
     if (any && !menu_aborted()) repaint_under(t->owner);
@@ -2162,10 +2223,7 @@ bool open_popup(tracker *t, menu *m, int x, int y, const RECT *anchor, int paren
         m->wnd = wnd;
         m->last_rect = { x, y, x + w, y + h };
         m->laid_out = true;
-    }
-    {
-        tt::NoSuspend ns;
-        menu_add_lock(m);
+        m->lock_refs++;
         t->pops.push_back({ MenuRef(m), wnd, -1 });
         if (wnd == t->pre_wnd) t->pre_wnd = nullptr;
     }
@@ -2212,7 +2270,7 @@ void select_bar(tracker *t, int idx, bool open, bool first)
     if (idx != t->bar_sel || !open) close_from(t, 0);
     if (menu_aborted()) return;
     bool changed = idx != t->bar_sel;
-    t->bar_sel = idx;
+    __atomic_store_n(&t->bar_sel, idx, __ATOMIC_RELAXED);
     redraw_bar(t);
     if (changed) menu_select(t, t->bar.get(), idx, !first);
     if (menu_aborted() || !open || idx < 0 || !t->pops.empty()) return;
@@ -2231,14 +2289,14 @@ void execute(tracker *t, menu *m, int idx, bool from_mouse = false)
 {
     item i;
     if (!copy_item(m, idx, &i) || is_sep(i) || i.sub) return;
-    if (grayed(i)) { if (!from_mouse) t->done = true; return; }
+    if (grayed(i)) { if (!from_mouse) tracker_set_done(t); return; }
     bool nbp = false;
     {
         tt::ScopedLock lk(menu_lock);
         menu *root = t->bar ? t->bar.get() : (!t->pops.empty() && t->pops[0].m ? t->pops[0].m.get() : m);
         if (root && (root->style & 0x08000000 /* MNS_NOTIFYBYPOS */)) nbp = true;
     }
-    t->done = true;
+    tracker_set_done(t);
     t->execute = true; t->notify_by_pos = nbp; t->cmd = i.id; t->cmd_pos = idx;
     {
         tt::NoSuspend ns;
@@ -2280,7 +2338,7 @@ void mouse(tracker *t, UINT msg, POINT pt)
     bool up = msg == 0x0202 || msg == 0x00A2 || (right && (msg == 0x0205 || msg == 0x00A5));
     bool move = msg == 0x0200 || msg == 0x00A0;
     if (lv == -2) {
-        if (down) t->done = true;   /* a click elsewhere closes the menu */
+        if (down) tracker_set_done(t);   /* a click elsewhere closes the menu */
         else if (move && !t->pops.empty()) {
             int sel = t->pops.back().sel;
             item i;
@@ -2291,7 +2349,7 @@ void mouse(tracker *t, UINT msg, POINT pt)
     }
     if (lv == -1) {   /* the menu bar */
         if (idx < 0) return;
-        if (down && idx == t->bar_sel && !t->pops.empty()) { t->done = true; return; }   /* a second click closes */
+        if (down && idx == t->bar_sel && !t->pops.empty()) { tracker_set_done(t); return; }   /* a second click closes */
         if (down || (move && idx != t->bar_sel && !t->pops.empty())) select_bar(t, idx, true, false);
         else if (up) { item i; if (copy_item(t->bar.get(), idx, &i) && !i.sub) execute(t, t->bar.get(), idx, true); }
         return;
@@ -2330,7 +2388,7 @@ void key(tracker *t, WPARAM vk)
     bool popup_mode = !t->bar;
     switch (vk) {
     case 0x1B:   /* VK_ESCAPE */
-        if (t->pops.empty() || (t->pops.size() == 1 && popup_mode)) { t->done = true; return; }
+        if (t->pops.empty() || (t->pops.size() == 1 && popup_mode)) { tracker_set_done(t); return; }
         close_from(t, t->pops.size() - 1);
         if (!t->pops.empty()) {
             tracker_ref mr(t, t->pops.back().m.get());
@@ -2383,7 +2441,7 @@ void key(tracker *t, WPARAM vk)
             has_sub = (bool)sub;
         }
         if (has_sub) open_sub(t, t->pops.size() - 1, true);
-        else if (i.sub) t->done = true;   /* its submenu was destroyed */
+        else if (i.sub) tracker_set_done(t);   /* its submenu was destroyed */
         else execute(t, t->pops.back().m.get(), t->pops.back().sel);
         return;
     }
@@ -2404,7 +2462,7 @@ void character(tracker *t, WCHAR ch)
         LRESULT r = guarded_send(t->owner, 0x0120 /* WM_MENUCHAR */, (WPARAM)(DWORD)UI_MAKELONG(ch, t->pops.empty() ? 0 : MF_POPUP_), (LPARAM)menu_handle(mr.get()));
         if (menu_aborted()) return;
         switch (UI_HIWORD(r)) {
-        case 1: t->done = true; return;                                                          /* MNC_CLOSE */
+        case 1: tracker_set_done(t); return;                                                          /* MNC_CLOSE */
         case 2: case 3: {
             found = UI_LOWORD(r);
             item dummy;
@@ -2437,7 +2495,7 @@ bool run(tracker *t)
     tt::GuestScratch<MSG> m_buf;
     tt::UnwindUndo m_undo(m_buf.heap ? (void *)m_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     MSG *mp = m_buf ? m_buf.get() : &m_buf.local;
-    while (!t->done && !menu_aborted() && tt_window_get(t->owner)) {
+    while (!tracker_done(t) && !menu_aborted() && tt_window_get(t->owner)) {
         MSG &m = *mp;
         if (!peek(mp, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (!tt_window_get(t->owner) || get_capture() != t->owner) break;   /* someone else took the mouse or owner died */
@@ -2466,15 +2524,15 @@ bool run(tracker *t)
         }
         if (m.message == 0x0102 || m.message == 0x0106) { if (m.wParam != 0x1B && m.wParam != '\r') character(t, (WCHAR)m.wParam); continue; }
         if (m.message == 0x0101 || m.message == 0x0105) {
-            if (t->exit_vk && m.wParam == t->exit_vk) t->done = true;
+            if (t->exit_vk && m.wParam == t->exit_vk) tracker_set_done(t);
             continue;   /* key releases */
         }
         translate(&m);
         guarded_dispatch(&m);
         if (menu_aborted()) break;
-        if (m.message == 0x001F /* WM_CANCELMODE */ && m.hwnd == t->owner) { t->done = true; break; }
+        if (m.message == 0x001F /* WM_CANCELMODE */ && m.hwnd == t->owner) { tracker_set_done(t); break; }
         if (m.message == 0x000F /* WM_PAINT */ || m.message == 0x0113 /* WM_TIMER */) redraw_all(t);   /* the owner may have painted over them */
-        if ((!tt_window_get(t->owner) || get_capture() != t->owner) && !t->done) break;
+        if ((!tt_window_get(t->owner) || get_capture() != t->owner) && !tracker_done(t)) break;
     }
     if (menu_aborted()) {
         cleanup_aborted(t);
@@ -2483,7 +2541,7 @@ bool run(tracker *t)
     if (t->captured) { t->captured = false; tt_user_menu_capture(t->owner, false); }
     close_from(t, 0);
     int was = t->bar_sel;
-    t->bar_sel = -1;
+    __atomic_store_n(&t->bar_sel, -1, __ATOMIC_RELAXED);
     if (was >= 0) redraw_bar(t);
     if (!menu_aborted() && notify_ok(t) && tt_window_get(t->owner)) {
         guarded_send(t->owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(0, 0xFFFF), 0);
@@ -2519,24 +2577,55 @@ HWND menu_window(HWND h)
 }
 }   // namespace
 
-void tt_menu_owner_destroyed(HWND h)
+void tt_menu_thread_ended(tt_thread *th)
 {
-    if (cur_tls.get()) tt_undo_left();
-    if (tracker *c = cur_tls.get(); c && c->owner == h) c->done = true;
+    struct tt_msgq *q = tt_user_thread_msgq_peek(th);
+    if (!q || !tt_user_msgq_get_menu(q)) return;
+    tt::NoSuspend ns;
+    tt::PlainLock lk(menu_lock);
+    tracker *t = (tracker *)tt_user_msgq_get_menu(q);
+    if (!t) return;
+    tt_user_msgq_set_menu(q, nullptr);
+    while (t) {
+        tracker *next = t->q_outer;
+        menu_mode_restore_globals_locked(t);
+        t->q_outer = nullptr;
+        t->owner_q = nullptr;
+        tracker_set_done(t);
+        for (level &l : t->pops)
+            if (l.m) l.m->wnd = nullptr;
+        tt_user_msgq_unpin(q);
+        t = next;
+    }
 }
-void tt_menu_cancel_mode(HWND h)
+[[gnu::noinline]] void tt_menu_owner_destroyed(HWND h)
 {
-    if (cur_tls.get()) tt_undo_left();
-    if (tracker *c = cur_tls.get(); c && (!h || c->owner == h || c->barwnd == h)) { c->done = true; post(c->owner, 0, 0, 0); }
+    if (active_tracker()) tt_undo_left();
+    if (!active_tracker()) return;
+    tt::ScopedLock lk(menu_lock);
+    if (tracker *c = active_tracker(); c && c->owner == h) tracker_set_done(c);
 }
-bool tt_menu_in_mode(void)
+[[gnu::noinline]] void tt_menu_cancel_mode(HWND h)
 {
-    if (cur_tls.get()) tt_undo_left();
-    return cur_tls.get() != nullptr;
+    if (active_tracker()) tt_undo_left();
+    HWND owner = nullptr;
+    if (active_tracker()) {
+        tt::ScopedLock lk(menu_lock);
+        if (tracker *c = active_tracker(); c && (!h || c->owner == h || c->barwnd == h)) {
+            tracker_set_done(c);
+            owner = c->owner;
+        }
+    }
+    if (owner) post(owner, 0, 0, 0);
 }
-DWORD tt_menu_gui_flags(DWORD tid)
+[[gnu::noinline]] bool tt_menu_in_mode(void)
 {
-    if (cur_tls.get()) tt_undo_left();
+    if (active_tracker()) tt_undo_left();
+    return active_tracker() != nullptr;
+}
+[[gnu::noinline]] DWORD tt_menu_gui_flags(DWORD tid)
+{
+    if (active_tracker()) tt_undo_left();
     return tid && __atomic_load_n(&menu_mode_tid, __ATOMIC_ACQUIRE) == tid
         ? __atomic_load_n(&menu_mode_flags, __ATOMIC_ACQUIRE) : 0u;
 }
@@ -2550,22 +2639,44 @@ static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: return TRUE;                  /* WM_NCCREATE */
     case 0x0014: return 1;                     /* WM_ERASEBKGND */
     case 0x0021: return 3;                     /* WM_MOUSEACTIVATE: MA_NOACTIVATE */
-    case 0x001F: if (tracker *c = cur_tls.get()) { c->done = true; post(c->owner, 0, 0, 0); } return 0;   /* WM_CANCELMODE: the compositor dismissed the popup */
+    case 0x001F: {                             /* WM_CANCELMODE: the compositor dismissed the popup */
+        HWND owner = nullptr;
+        if (active_tracker()) {
+            tt::ScopedLock lk(menu_lock);
+            if (tracker *c = active_tracker()) { tracker_set_done(c); owner = c->owner; }
+        }
+        if (owner) post(owner, 0, 0, 0);
+        return 0;
+    }
     case 0x000F: {                             /* WM_PAINT */
         painter p(h);
-        if (tracker *c = cur_tls.get(); c && p.dc) {
-            menu *mp = nullptr; int sel = -1;
-            HWND owner = c->owner;
-            for (const level &l : c->pops) if (l.wnd == h) { mp = l.m.get(); sel = l.sel; break; }
-            if (mp) {
-                tracker_ref mr(c, mp);
-                paint_popup(mr.get(), owner, p.dc, sel);
+        if (p.dc && active_tracker()) {
+            MenuRefGuard mr;
+            HWND owner = nullptr;
+            int sel = -1;
+            {
+                tt::ScopedLock lk(menu_lock);
+                if (tracker *c = active_tracker()) {
+                    owner = c->owner;
+                    for (const level &l : c->pops) {
+                        if (l.wnd == h) {
+                            mr.acquire_locked(l.m.get());
+                            sel = __atomic_load_n(&l.sel, __ATOMIC_RELAXED);
+                            break;
+                        }
+                    }
+                }
             }
+            if (mr) paint_popup(mr.get(), owner, p.dc, sel);
         }
         return 0;
     }
     case 0x01E1:                               /* MN_GETHMENU */
-        if (tracker *c = cur_tls.get()) for (const level &l : c->pops) if (l.wnd == h) return (LRESULT)menu_handle(l.m.get());
+        if (active_tracker()) {
+            tt::ScopedLock lk(menu_lock);
+            if (tracker *c = active_tracker())
+                for (const level &l : c->pops) if (l.wnd == h) return (LRESULT)menu_handle(l.m.get());
+        }
         return 0;
     }
     return defproc(h, m, wp, lp);
@@ -2613,17 +2724,25 @@ void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r)
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted(); return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted_tls.set(false);
     layout_bar(m.get(), h, r.right - r.left);
-    if (!menu_aborted()) { tracker *c = cur_tls.get(); paint_bar_items(m.get(), h, dc, { r.left, r.top }, c && c->barwnd == h ? c->bar_sel : -1); }
+    if (!menu_aborted()) {
+        int bar_sel = -1;
+        if (active_tracker()) {
+            tt::ScopedLock lk(menu_lock);
+            if (tracker *c = active_tracker(); c && c->barwnd == h)
+                bar_sel = __atomic_load_n(&c->bar_sel, __ATOMIC_RELAXED);
+        }
+        paint_bar_items(m.get(), h, dc, { r.left, r.top }, bar_sel);
+    }
     ab_undo.back();
     menu_aborted_tls.set(prev || (cur_tls.get() && menu_aborted()));
 }
 /* SC_MOUSEMENU: a press on the menu bar */
-void tt_menu_track_bar(HWND h, POINT screen)
+[[gnu::noinline]] void tt_menu_track_bar(HWND h, POINT screen)
 {
-    if (cur_tls.get()) tt_undo_left();
+    if (active_tracker()) tt_undo_left();
     tt_window *w = tt_window_get(h);
     MenuRef m = w ? win_menu_get(h, w->menu) : MenuRef{};
-    if (!m || cur_tls.get()) return;
+    if (!m || active_tracker()) return;
     menu_hold hold;
     std::unique_ptr<tracker> tp(new (std::nothrow) tracker);
     if (!tp) return;
@@ -2638,17 +2757,17 @@ void tt_menu_track_bar(HWND h, POINT screen)
             cleanup_aborted(&t);
             return;
         }
-        if (t.bar_sel < 0) t.done = true;
+        if (t.bar_sel < 0) tracker_set_done(&t);
         run(&t);
         aborted = menu_aborted();
     }
     if (!aborted) deliver(&t);
 }
 /* SC_KEYMENU: Alt or F10 (ch 0) selects the first bar item (or system menu if no bar), Alt+letter opens the matching menu */
-void tt_menu_track_key(HWND h, WCHAR ch)
+[[gnu::noinline]] void tt_menu_track_key(HWND h, WCHAR ch)
 {
-    if (cur_tls.get()) tt_undo_left();
-    if (cur_tls.get()) return;
+    if (active_tracker()) tt_undo_left();
+    if (active_tracker()) return;
     HWND mw = (ch != ' ') ? menu_window(h) : nullptr;
     if (!mw) {
         /* No menu bar (or Alt+Space): track the top-level window's system menu when WS_SYSMENU is set (msg.c:10781, 10881, 10901, 10911). */
@@ -2667,7 +2786,7 @@ void tt_menu_track_key(HWND h, WCHAR ch)
             if (!menu_aborted()) {
                 if (ch && ch != ' ') {
                     LRESULT r = guarded_send(t.owner, 0x0120 /* WM_MENUCHAR */, (WPARAM)(DWORD)UI_MAKELONG((WORD)ch, 0x2000 /* MF_SYSMENU */), (LPARAM)sm);
-                    if (UI_HIWORD(r) != 2 && UI_HIWORD(r) != 3) t.done = true;
+                    if (UI_HIWORD(r) != 2 && UI_HIWORD(r) != 3) tracker_set_done(&t);
                 } else {
                     guarded_send(t.owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(0, 0x2000 | 0x0010 | 0x0080 /* MF_SYSMENU|MF_POPUP|MF_HILITE */), (LPARAM)sm);
                 }
@@ -2723,13 +2842,13 @@ void tt_menu_track_key(HWND h, WCHAR ch)
 /* ------------------------------------------------------------------ API */
 
 struct TPMPARAMS_ { UINT cbSize; RECT rcExclude; };
-static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w, const TPMPARAMS_ *tpm)
+static WINAPI __attribute__((noinline)) BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w, const TPMPARAMS_ *tpm)
 {
-    if (cur_tls.get()) tt_undo_left();
+    if (active_tracker()) tt_undo_left();
     MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
     if (!tt_window_get(w)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (cur_tls.get()) { tt_set_last_error(1446 /* ERROR_POPUP_ALREADY_ACTIVE */); return FALSE; }
+    if (active_tracker()) { tt_set_last_error(1446 /* ERROR_POPUP_ALREADY_ACTIVE */); return FALSE; }
     TPMPARAMS_ tpm_snap = {};
     if (tpm) {
         if (!tt_peek_copy(&tpm_snap, tpm, sizeof tpm_snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -2784,13 +2903,18 @@ static WINAPI BOOL tt_TrackPopupMenu(HMENU h, UINT flags, int x, int y, int r, H
     (void)r; (void)rc;
     return tt_TrackPopupMenuEx(h, flags, x, y, w, nullptr);
 }
-static WINAPI BOOL tt_EndMenu(void)
+static WINAPI __attribute__((noinline)) BOOL tt_EndMenu(void)
 {
-    if (cur_tls.get()) tt_undo_left();
-    tracker *c = cur_tls.get();
-    if (!c) return TRUE;
-    c->done = true;
-    post(c->owner, 0, 0, 0);   /* wake the loop */
+    if (active_tracker()) tt_undo_left();
+    HWND owner = nullptr;
+    if (active_tracker()) {
+        tt::ScopedLock lk(menu_lock);
+        if (tracker *c = active_tracker()) {
+            tracker_set_done(c);
+            owner = c->owner;
+        }
+    }
+    if (owner) post(owner, 0, 0, 0);   /* wake the loop */
     return TRUE;
 }
 /* the screen rectangle of an item of h's menu bar or of an open popup */
@@ -2925,18 +3049,23 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
         out_mbi.hMenu = menu_handle(m.get());
         item mi; MenuRef sub;
         bool has_mi = (id > 0) && copy_item(m.get(), (int)(id - 1), &mi, &sub);
-        tracker *c = cur_tls.get();
-        if (id > 0 && c && has_mi && sub) {
-            if (obj == -3 && c->barwnd == h) {
-                if (!c->pops.empty() && c->pops[0].m.get() == sub.get()) mwnd = c->pops[0].wnd;
-                else if (!c->uninit_stack.empty() && c->uninit_stack.back().first.get() == sub.get()) mwnd = c->uninit_stack.back().second;
-            } else if (obj == -4) {
-                for (size_t k = 0; k + 1 < c->pops.size(); k++)
-                    if (c->pops[k].wnd == h && c->pops[k + 1].m.get() == sub.get()) { mwnd = c->pops[k + 1].wnd; break; }
+        bool bar_focus = false;
+        if (active_tracker()) {
+            tt::ScopedLock lk(menu_lock);
+            if (tracker *c = active_tracker()) {
+                if (id > 0 && has_mi && sub) {
+                    if (obj == -3 && c->barwnd == h) {
+                        if (!c->pops.empty() && c->pops[0].m.get() == sub.get()) mwnd = c->pops[0].wnd;
+                        else if (!c->uninit_stack.empty() && c->uninit_stack.back().first.get() == sub.get()) mwnd = c->uninit_stack.back().second;
+                    } else if (obj == -4) {
+                        for (size_t k = 0; k + 1 < c->pops.size(); k++)
+                            if (c->pops[k].wnd == h && c->pops[k + 1].m.get() == sub.get()) { mwnd = c->pops[k + 1].wnd; break; }
+                    }
+                }
+                bar_focus = (obj == -3 && c->barwnd == h) || obj == -4;
             }
         }
         out_mbi.hwndMenu = mwnd;
-        bool bar_focus = c && ((obj == -3 && c->barwnd == h) || obj == -4);
         bool item_focus = (id == 0) ? bar_focus
                                     : (bar_focus && has_mi && (mi.state & MFS_HILITE_));
         out_mbi.fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
