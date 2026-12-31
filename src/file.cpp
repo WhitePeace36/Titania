@@ -37,6 +37,7 @@
 #include "util/open_eintr.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/vm_known.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "util/dos_attrib.h"
@@ -56,6 +57,187 @@
 #include <new>
 
 #define TT_NOSP __attribute__((no_stack_protector))
+extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* src/kernel32_vm.cpp */
+extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* src/kernel32_vm.cpp */
+extern size_t tt_write_watch_count;                               /* src/writewatch.cpp */
+extern uintptr_t tt_write_watch_min;                              /* src/writewatch.cpp */
+extern uintptr_t tt_write_watch_max;                              /* src/writewatch.cpp */
+extern bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n);
+
+struct file_mbi_t {
+    void *base;
+    void *alloc_base;
+    DWORD alloc_prot;
+    SIZE_T region_size;
+    DWORD state;
+    DWORD protect;
+    DWORD type;
+};
+static_assert(sizeof(file_mbi_t) == (sizeof(void *) == 8 ? 48 : 28), "MEMORY_BASIC_INFORMATION layout");
+
+static bool file_ww_overlaps(const void *p, size_t n)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    uintptr_t a = (uintptr_t)p, end = a + n;
+    uintptr_t wmin = __atomic_load_n(&tt_write_watch_min, __ATOMIC_ACQUIRE);
+    uintptr_t wmax = __atomic_load_n(&tt_write_watch_max, __ATOMIC_ACQUIRE);
+    if (end <= wmin || a >= wmax) return false;
+    struct iovec iov = { const_cast<void *>(p), n };
+    return tt_write_watch_overlaps_iov(&iov, 1);
+}
+
+static bool file_vq_walk(uintptr_t a, uintptr_t end, bool write, bool host_syscall, NTSTATUS *pst)
+{
+    const DWORD mask = write ? 0xCCu /* RW | WC | ERW | EWC */ : 0xFEu /* R..EWC */;
+    bool need_cow = false;
+    uintptr_t cur = a;
+    while (cur < end) {
+        file_mbi_t mbi = {};
+        DWORD err = 0;
+        if (!tt_virtual_query((const void *)cur, &mbi, sizeof(mbi), &err) || mbi.state != 0x1000u /* MEM_COMMIT */) {
+            if (pst) *pst = STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        if (mbi.protect & 0x100u /* PAGE_GUARD */) {
+            tt_peek_fault_vm = 0;
+            bool ok;
+            if (write) ok = tt_touch_write_byte((void *)cur);
+            else { uint8_t b; ok = tt_peek_u8((const void *)cur, &b); }
+            if (!ok) {
+                if (pst) *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+                return false;
+            }
+            uintptr_t next_pg = (cur | 4095u) + 1;
+            if (next_pg <= cur || next_pg >= end) break;
+            cur = next_pg;
+            continue;
+        }
+        if (!(mbi.protect & mask)) {
+            if (pst) *pst = STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        if (write && (mbi.protect & 0x88u /* WRITECOPY | EXECUTE_WRITECOPY */))
+            need_cow = true;
+        uintptr_t next = 0;
+        if (!mbi.region_size || __builtin_add_overflow((uintptr_t)mbi.base, (uintptr_t)mbi.region_size, &next) || next <= cur) {
+            if (pst) *pst = STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        cur = next < end ? next : end;
+    }
+    if (host_syscall) {
+        if (write && need_cow) tt_vm_cow_materialize((void *)a, end - a);
+        (void)tt_vm_ws_materialize((const void *)a, end - a);
+    }
+    return true;
+}
+
+static WINAPI __attribute__((noinline)) bool file_buf_writable_slow_ms(void *p, size_t n, bool host_syscall, bool user_only, NTSTATUS *pst)
+{
+    if (!n) return true;
+    if (!p) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    uintptr_t a = (uintptr_t)p, end = 0;
+    if (__builtin_add_overflow(a, n, &end)) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    if (user_only) {
+        uintptr_t max = tt_probe_user_max();
+        if (a > max || end - 1 > max) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    }
+    /* Preserve Win11 ProbeForWrite WriteWatch semantics when buffer overlaps a MEM_WRITE_WATCH range. */
+    if (file_ww_overlaps(p, n)) {
+        if (user_only) {
+            NTSTATUS st = 0;
+            bool ok = tt_probe_write_range(p, n, &st);
+            if (!ok && pst) *pst = st;
+            return ok;
+        }
+        tt_peek_fault_vm = 0;
+        bool ok = tt_mem_writable(p, n);
+        if (!ok && pst) *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+        return ok;
+    }
+    int w = tt_vm_range_writable(p, n);
+    if (w > 0) {
+        if (!host_syscall || tt_vm_known_as(p, n, TT_MEM_READY)) return true;
+        tt_vm_cow_materialize(p, n);
+        if (tt_vm_ws_materialize(p, n)) w = tt_vm_range_writable(p, n);
+        if (w > 0) return true;
+        if (pst) *pst = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (w < 0) {
+        if (user_only) {
+            NTSTATUS st = 0;
+            bool ok = tt_probe_write_range(p, n, &st);
+            if (!ok && pst) *pst = st;
+            return ok;
+        }
+        tt_peek_fault_vm = 0;
+        bool ok = tt_mem_writable(p, n);
+        if (!ok && pst) *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+        return ok;
+    }
+    if (tt_vm_ws_materialize(p, n) && tt_vm_range_writable(p, n) > 0) {
+        if (host_syscall) tt_vm_cow_materialize(p, n);
+        return true;
+    }
+    return file_vq_walk(a, end, true, host_syscall, pst);
+}
+
+static WINAPI __attribute__((noinline)) bool file_buf_readable_slow_ms(const void *p, size_t n, bool host_syscall, bool user_only, NTSTATUS *pst)
+{
+    if (!n) return true;
+    if (!p) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    uintptr_t a = (uintptr_t)p, end = 0;
+    if (__builtin_add_overflow(a, n, &end)) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    if (user_only) {
+        uintptr_t max = tt_probe_user_max();
+        if (a > max || end - 1 > max) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    }
+    int w = tt_vm_range_writable(p, n);
+    if (w > 0) {
+        if (!host_syscall || tt_vm_known_as(p, n, TT_MEM_READY)) return true;
+        (void)tt_vm_ws_materialize(p, n);
+        return true;
+    }
+    if (w < 0) {
+        if (user_only) {
+            NTSTATUS st = 0;
+            bool ok = tt_probe_read_range(p, n, &st);
+            if (!ok && pst) *pst = st;
+            return ok;
+        }
+        tt_peek_fault_vm = 0;
+        bool ok = tt_mem_readable(p, n);
+        if (!ok && pst) *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+        return ok;
+    }
+    return file_vq_walk(a, end, false, host_syscall, pst);
+}
+
+static inline __attribute__((always_inline)) bool file_buf_writable_fast(void *p, size_t n, bool user_only, NTSTATUS *pst)
+{
+    if (!n) return true;
+    if (!p) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1) &&
+        tt_vm_known_as(p, n, TT_MEM_READY)) {
+        if (!user_only) return true;
+        uintptr_t a = (uintptr_t)p, max = tt_probe_user_max();
+        if (__builtin_expect(a <= max && n - 1 <= max - a, 1)) return true;
+    }
+    return file_buf_writable_slow_ms(p, n, /*host_syscall=*/true, user_only, pst);
+}
+
+static inline __attribute__((always_inline)) bool file_buf_readable_fast(const void *p, size_t n, bool user_only, NTSTATUS *pst)
+{
+    if (!n) return true;
+    if (!p) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
+    if (tt_vm_known_as(p, n, TT_MEM_READY)) {
+        if (!user_only) return true;
+        uintptr_t a = (uintptr_t)p, max = tt_probe_user_max();
+        if (__builtin_expect(a <= max && n - 1 <= max - a, 1)) return true;
+    }
+    return file_buf_readable_slow_ms(p, n, /*host_syscall=*/true, user_only, pst);
+}
 #ifdef __x86_64__
 extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
 #endif
@@ -2445,7 +2627,7 @@ static unsigned char console_lead[3];
 static ssize_t console_write(int fd, const void *buf, DWORD n)
 {
     if (!n) return 0;
-    if (!buf || !tt_mem_readable(buf, n)) { errno = EFAULT; return -1; }
+    if (!buf || !file_buf_readable_fast(buf, n, /*user_only=*/false, nullptr)) { errno = EFAULT; return -1; }
     constexpr size_t CHUNK = 1u << 20;
     std::string staged;
     for (size_t done = 0; done < n;) {
@@ -2614,7 +2796,7 @@ static BOOL file_read_obj(HANDLE h, tt_object *o, DWORD ha, void *buf, DWORD n, 
     int fd = o ? o->u.file.fd : -1;
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* bad or partially unwritable buffer: ERROR_NOACCESS before touching the file (Win11 probes full range) */
-    if (__builtin_expect(o && n && (!buf || (!host_buf && !tt_mem_writable(buf, n))), 0)) { file_ov_submit(o, ov); if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (__builtin_expect(o && n && (!buf || (!host_buf && !file_buf_writable_fast(buf, n, /*user_only=*/false, nullptr))), 0)) { file_ov_submit(o, ov); if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
     if (o && o->u.file.hid) { tt_retire_obj_drain(); return tt_hid_read(o, buf, n, nread, ov); }
     if (o && o->u.file.disk) { tt_ov_submit(ov); if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }   /* no data access (diskdev.cpp) */
     extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov,
@@ -2898,8 +3080,7 @@ static WINAPI TT_NOSP BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nrea
                          (__atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & 3u) == 2u &&
                          (!ha || (ha & 1u)) && !__atomic_load_n(&time_freeze_count, __ATOMIC_ACQUIRE), 1)) {
         if (__builtin_expect(n == 0, 0)) return TRUE;
-        NTSTATUS pst = 0;
-        if (__builtin_expect(!buf || !tt_probe_write_range(buf, n, &pst), 0)) {
+        if (__builtin_expect(!buf || !file_buf_writable_fast(buf, n, /*user_only=*/true, nullptr), 0)) {
             set_file_win_err_ms(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
@@ -2985,7 +3166,7 @@ static WINAPI BOOL file_write_obj(HANDLE h, tt_object *o, DWORD ha, const void *
     if (o->u.file.hid) { tt_retire_obj_drain(); return tt_hid_write(o, buf, n, written, ov); }
     /* bad or partially unreadable buffer: ERROR_INVALID_USER_BUFFER at once (as NtWriteFile's STATUS_INVALID_USER_BUFFER); a named
      * pipe ERROR_NOACCESS (sweep411 q1440.sync.WriteFile.output_buffer_unreadable, q1440.over.*) */
-    if (__builtin_expect(n && (!buf || (!host_buf && !tt_mem_readable(buf, n))), 0)) { file_ov_submit(o, ov); if (written) *written = 0; set_file_win_err(o->u.file.pipe ? 998 /* ERROR_NOACCESS */ : 1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    if (__builtin_expect(n && (!buf || (!host_buf && !file_buf_readable_fast(buf, n, /*user_only=*/false, nullptr))), 0)) { file_ov_submit(o, ov); if (written) *written = 0; set_file_win_err(o->u.file.pipe ? 998 /* ERROR_NOACCESS */ : 1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     if (o->u.file.disk) { tt_ov_submit(ov); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov,
                               void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
@@ -3209,8 +3390,7 @@ static WINAPI TT_NOSP BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWOR
                          (!ha || (ha & 6u)) && !__atomic_load_n(&time_freeze_count, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE), 1)) {
         if (__builtin_expect(n == 0, 0)) return TRUE;
-        NTSTATUS pst = 0;
-        if (__builtin_expect(!buf || !tt_probe_read_range(buf, n, &pst), 0)) {
+        if (__builtin_expect(!buf || !file_buf_readable_fast(buf, n, /*user_only=*/true, nullptr), 0)) {
             set_file_win_err_ms(1784 /* ERROR_INVALID_USER_BUFFER */);
             return FALSE;
         }
@@ -3251,7 +3431,7 @@ static WINAPI BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_com
     DWORD ha = 0;
     tt::Ref o = file_handle(h, &ha);
     if (!o) return FALSE;
-    if (n && (!b || !(write ? tt_mem_readable(b, n) : tt_mem_writable(b, n)))) { tt_set_last_error(write && !o->u.file.pipe && !o->u.file.hid ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
+    if (n && (!b || !(write ? file_buf_readable_fast(b, n, /*user_only=*/false, nullptr) : file_buf_writable_fast(b, n, /*user_only=*/false, nullptr)))) { tt_set_last_error(write && !o->u.file.pipe && !o->u.file.hid ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
     if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int fd = o->u.file.fd;
     if (o->u.file.pipe) {
@@ -3395,7 +3575,7 @@ static WINAPI BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n,
     const size_t page = 4096;
     size_t pages = (size_t)(((uint64_t)n + page - 1) / page);
     size_t seg_bytes = 0;
-    if (pages && (__builtin_mul_overflow(pages, sizeof *seg, &seg_bytes) || !tt_probe_read_range(seg, seg_bytes, &pst))) {
+    if (pages && (__builtin_mul_overflow(pages, sizeof *seg, &seg_bytes) || !file_buf_readable_fast(seg, seg_bytes, /*user_only=*/true, &pst))) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
     struct iovec sbuf[64];
@@ -3411,9 +3591,9 @@ static WINAPI BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n,
         iov[i].iov_base = (void *)(uintptr_t)sb;
         iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
         if (!iov[i].iov_base || ((uintptr_t)iov[i].iov_base & (page - 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        /* Probe/materialize each segment (triggers CoW on untouched .bss/.data pages before preadv/pwritev). */
-        if (write ? !tt_probe_read_range(iov[i].iov_base, iov[i].iov_len, &pst)
-                  : !tt_probe_write_range(iov[i].iov_base, iov[i].iov_len, &pst)) {
+        /* Validate/materialize each segment (triggers CoW on untouched .bss/.data pages before preadv/pwritev). */
+        if (write ? !file_buf_readable_fast(iov[i].iov_base, iov[i].iov_len, /*user_only=*/true, &pst)
+                  : !file_buf_writable_fast(iov[i].iov_base, iov[i].iov_len, /*user_only=*/true, &pst)) {
             tt_set_last_error(ERROR_NOACCESS); return FALSE;
         }
     }
@@ -3770,7 +3950,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_write_slow(tt_object *fobj, 
     }
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     if (eobj) tt_event_reset(eobj.get());
-    if (len && !tt_probe_read_range(buf, len, &pst)) {   /* (a file's driver finds user-range faults out; ProbeForRead rejects above user range) */
+    if (len && !file_buf_readable_fast(buf, len, /*user_only=*/true, &pst)) {   /* (a file's driver finds user-range faults out; ProbeForRead rejects above user range) */
         uintptr_t a = (uintptr_t)buf, end;
         bool bad_range = __builtin_add_overflow(a, (uintptr_t)(len - 1), &end) || end > tt_probe_user_max();
         return !bad_range && fobj->type == TT_OBJ_FILE && !fobj->u.file.pipe && !fobj->u.file.sock
@@ -3833,7 +4013,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_write_file_ms(HANDLE
                          !__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE), 1)) {
         NTSTATUS pst = 0;
         if (__builtin_expect(!tt_probe_write_iosb(io, &pst), 0)) return pst;
-        if (__builtin_expect(len && !tt_probe_read_range(buf, len, &pst), 0)) {
+        if (__builtin_expect(len && !file_buf_readable_fast(buf, len, /*user_only=*/true, &pst), 0)) {
             uintptr_t a = (uintptr_t)buf, end;
             bool bad_range = __builtin_add_overflow(a, (uintptr_t)(len - 1), &end) || end > tt_probe_user_max();
             return !bad_range ? (NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */ : pst;
@@ -3927,7 +4107,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_read_slow(tt_object *fobj, H
         if (!tt_probe_read_range(key, sizeof *key, &pst)) return pst;
         if (!tt_peek_copy(&key_val, key, sizeof key_val)) return (NTSTATUS)0xC0000005;
     }
-    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    if (len && !file_buf_writable_fast(buf, len, /*user_only=*/true, &pst)) return pst;
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
         NTSTATUS mst = 0;
@@ -3995,7 +4175,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_read_file_ms(HANDLE 
                          tt_debug < 2, 1)) {
         NTSTATUS pst = 0;
         if (__builtin_expect(!tt_probe_write_iosb(io, &pst), 0)) return pst;
-        if (__builtin_expect(len && !tt_probe_write_range(buf, len, &pst), 0)) return pst;
+        if (__builtin_expect(len && !file_buf_writable_fast(buf, len, /*user_only=*/true, &pst), 0)) return pst;
         if (__builtin_expect(len == 0, 0)) {
             hold.reset();
             NTSTATUS z = 0;
@@ -5005,10 +5185,13 @@ static __attribute__((noinline)) uint8_t probe_net_dir_dosattrs(const char *path
 
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth)
 {
-    bool skip = false, tls_valid = false;
+    bool skip = false;
     int no_xattr = 0;
+    constexpr unsigned DIR_DOS_TLS_SLOTS = 8;
     struct dir_dos_tls { uint64_t hash; size_t len; uint64_t gen; int64_t until; uint8_t skip; };
-    static __thread dir_dos_tls tls;
+    static __thread dir_dos_tls tls[DIR_DOS_TLS_SLOTS];
+    static __thread uint8_t tls_rr;
+    dir_dos_tls *tls_hit = nullptr;
     if (path && st && !S_ISLNK(st->st_mode)) {
         bool rewritten_lnk = false;
         if ((st->st_mode & 0777) == 0777 && st->st_size == 0 && st->st_blocks == 0) {
@@ -5026,14 +5209,27 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
                     const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
                     const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
                     const int64_t now = (int64_t)tt_host_monotonic_100ns();
-                    if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
-                        skip = tls.skip != 0;
-                    } else {
-                        uint8_t s = probe_net_dir_dosattrs(path, dlen);
-                        tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
-                        skip = s != 0;
+                    dir_dos_tls *reuse = nullptr;
+                    for (unsigned i = 0; i < DIR_DOS_TLS_SLOTS; i++) {
+                        if (tls[i].hash == dh && tls[i].len == dlen) {
+                            if (tls[i].gen == gen && now <= tls[i].until) {
+                                skip = tls[i].skip != 0;
+                                tls_hit = &tls[i];
+                            } else {
+                                reuse = &tls[i];
+                            }
+                            break;
+                        }
+                        if (!reuse && (!tls[i].len || tls[i].gen != gen || now > tls[i].until))
+                            reuse = &tls[i];
                     }
-                    tls_valid = true;
+                    if (!tls_hit) {
+                        uint8_t s = probe_net_dir_dosattrs(path, dlen);
+                        dir_dos_tls *slot = reuse ? reuse : &tls[tls_rr++ & (DIR_DOS_TLS_SLOTS - 1)];
+                        *slot = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
+                        skip = s != 0;
+                        tls_hit = slot;
+                    }
                 }
             }
         }
@@ -5041,7 +5237,7 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
     DWORD r = tt_file_attrs_from_stat_ex(st, path, path, birth, skip, &no_xattr);
     if (no_xattr) {
         dev_fs_note_no_xattr(st);
-        if (tls_valid) tls.skip = 1;
+        if (tls_hit) tls_hit->skip = 1;
     }
     return r;
 }

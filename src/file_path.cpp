@@ -626,9 +626,15 @@ static bool drive_root_refused(const char *w, const char *u)
     if (w && (w[0] == '\\' || w[0] == '/') && (w[1] == '\\' || w[1] == '/') && (w[2] == '?' || w[2] == '.') && (w[3] == '\\' || w[3] == '/')) w += 4;
     return strcmp(u, "/") == 0 || !w || !((w[0] == 'z' || w[0] == 'Z') && w[1] == ':');
 }
+extern bool tt_dev_is_no_xattr(dev_t dev);
+extern void tt_dev_mark_no_xattr(dev_t dev);
 /* W19-98 (RUN20 DJ): parse mandatory integrity label from user.wine.sd (default Medium 0x2000, NO_WRITE_UP = 1). */
-static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has_sd_out)
+static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has_sd_out, dev_t dev)
 {
+    if (dev && tt_dev_is_no_xattr(dev)) {
+        *has_sd_out = false;
+        return 0x2000u > caller_il;   /* no stored SD: default Medium label, NO_WRITE_UP */
+    }
     BYTE sbuf[1024];
     std::vector<BYTE> big;
     const BYTE *b = sbuf;
@@ -642,6 +648,8 @@ static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has
         }
     }
     if (n < 0) {
+        if (dev && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS))
+            tt_dev_mark_no_xattr(dev);
         *has_sd_out = false;
         return 0x2000u > caller_il;   /* no stored SD: default Medium label, NO_WRITE_UP */
     }
@@ -679,13 +687,13 @@ static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has
 }
 /* W19-98 (RUN20 DJ): DeleteFileW requires DELETE; RemoveDirectoryW requires DELETE | SYNCHRONIZE.
  * Parent folder's FILE_DELETE_CHILD grants DELETE (not SYNCHRONIZE) when the parent's label allows the caller. */
-static DWORD delete_access_check(const char *u, bool dir)
+static DWORD delete_access_check(const char *u, bool dir, dev_t del_dev)
 {
     extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
     extern DWORD tt_caller_il(void);
     const DWORD caller_il = tt_caller_il();
     bool has_u_sd = false;
-    const bool u_mic_blocks = file_mic_blocks_delete(u, caller_il, &has_u_sd);
+    const bool u_mic_blocks = file_mic_blocks_delete(u, caller_il, &has_u_sd, del_dev);
     const DWORD needed = dir ? 0x00110000u /* DELETE | SYNCHRONIZE */ : 0x00010000u /* DELETE */;
     if (!u_mic_blocks && (!has_u_sd || tt_file_xattr_access_check(u, dir, needed, nullptr) == 0)) return 0;
     if (dir && has_u_sd && tt_file_xattr_access_check(u, true, 0x00100000u /* SYNCHRONIZE */, nullptr) != 0)
@@ -696,7 +704,9 @@ static DWORD delete_access_check(const char *u, bool dir)
     if (sl == std::string::npos) par = ".";
     else par.resize(sl ? sl : 1);
     bool has_p_sd = false;
-    if (file_mic_blocks_delete(par.c_str(), caller_il, &has_p_sd)) return ERROR_ACCESS_DENIED;
+    struct stat par_st{};
+    dev_t par_dev = !stat(par.c_str(), &par_st) ? par_st.st_dev : 0;
+    if (file_mic_blocks_delete(par.c_str(), caller_il, &has_p_sd, par_dev)) return ERROR_ACCESS_DENIED;
     if (!has_p_sd) return 0;   /* default folder: Medium label (checked above), grants FILE_DELETE_CHILD */
     return tt_file_xattr_access_check(par.c_str(), true, 0x00000040u /* FILE_DELETE_CHILD */, nullptr);
 }
@@ -707,7 +717,7 @@ static BOOL delete_path(const char *w, const char *u, bool dir, bool no_mark_str
     struct stat del_st{};
     bool has_del_st = !lstat(u, &del_st);
     if (has_del_st && !S_ISLNK(del_st.st_mode) && (dir ? S_ISDIR(del_st.st_mode) : S_ISREG(del_st.st_mode))) {
-        if (DWORD se = delete_access_check(u, dir)) {
+        if (DWORD se = delete_access_check(u, dir, del_st.st_dev)) {
             tt_set_last_error(se);
             return FALSE;
         }
