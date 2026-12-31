@@ -27,6 +27,7 @@
 #include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/str_conv.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <fcntl.h>
@@ -3632,6 +3633,8 @@ std::unordered_map<void *, std::shared_ptr<PdhLogObj>> pdh_logs;
 static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD *log_type,
                                       void *hq, void **ph_log)
 {
+    DWORD req_type = 0;
+    if (!tt_peek_copy(&req_type, log_type, sizeof(req_type))) return PDH_INVALID_ARGUMENT_;
     if (hq) {
         tt::ScopedLock l(pdh_lock);
         if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
@@ -3640,7 +3643,7 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
     if (!lo) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     lo->filename = std::move(fn);
     lo->access_flags = access_flags;
-    lo->log_type = (*log_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : *log_type;
+    lo->log_type = (req_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : req_type;
     lo->h_query = hq;
 
     char *upath = tt_win_to_unix(lo->filename.c_str());
@@ -3682,7 +3685,7 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
             }
             lo->fd = fd;
             lo->file_size = (LONGLONG)st.st_size;
-            if (*log_type == PDH_LOG_TYPE_UNDEFINED_ && st.st_size >= 4) {
+            if (req_type == PDH_LOG_TYPE_UNDEFINED_ && st.st_size >= 4) {
                 uint8_t hdr4[4] = {};
                 if (tt_pread_all(fd, hdr4, 4, 0) && memcmp(hdr4, "BLG1", 4) == 0)
                     lo->log_type = PDH_LOG_TYPE_BINARY_;
@@ -3717,13 +3720,36 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
             }
         }
     }
-    *log_type = lo->log_type;
+    if (!tt::try_alloc_probe(64u)) {
+        delete lo;
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    }
     std::shared_ptr<PdhLogObj> sp(lo);
+    DWORD out_type = lo->log_type;
+    void *out_h = lo;
+    bool inserted = false;
     {
         tt::ScopedLock l(pdh_lock);
-        pdh_logs[lo] = std::move(sp);
+        if (tt::try_hash_insert_probe(pdh_logs)) {
+            pdh_logs[lo] = sp;
+            inserted = true;
+        }
     }
-    *ph_log = lo;
+    if (!inserted) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    if (!tt_poke_copy(log_type, &out_type, sizeof(out_type)) ||
+        !tt_poke_copy(ph_log, &out_h, sizeof(out_h))) {
+        tt_poke_copy(log_type, &req_type, sizeof(req_type));
+        std::shared_ptr<PdhLogObj> drop;
+        {
+            tt::ScopedLock l(pdh_lock);
+            auto it = pdh_logs.find(out_h);
+            if (it != pdh_logs.end() && it->second.get() == sp.get()) {
+                drop = std::move(it->second);
+                pdh_logs.erase(it);
+            }
+        }
+        return PDH_INVALID_ARGUMENT_;
+    }
     return PDH_CSTATUS_VALID_DATA_;
 }
 

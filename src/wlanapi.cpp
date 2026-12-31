@@ -1634,9 +1634,12 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
         return 998 /* ERROR_NOACCESS */;
 
     HANDLE out_h = nullptr;
+    size_t out_slot = 0;
+    uint32_t out_gen = 0;
     {
         wlan_state &st = state();
         tt::ScopedLock l(st.lock);
+        if (!tt::try_hash_insert_probe(st.handle_map)) return ERR_NOT_ENOUGH_MEMORY_;
         size_t slot = st.handles.size();
         for (size_t i = 0; i < st.handles.size(); i++) {
             if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
@@ -1654,9 +1657,23 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
         e.gen = gen;
         e.version = dwClientVersion;
         st.handle_map[out_h] = slot;
+        out_slot = slot;
+        out_gen = gen;
     }
     if (!tt_poke(pdwNegotiatedVersion, dwClientVersion) || !tt_poke(phClientHandle, out_h)) {
-        tt_WlanCloseHandle(out_h, nullptr);
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        auto it = st.handle_map.find(out_h);
+        if (it != st.handle_map.end() && it->second == out_slot &&
+            out_slot < st.handles.size() && st.handles[out_slot].gen == out_gen) {
+            wlan_handle &e = st.handles[out_slot];
+            e.active = false;
+            e.notif_src = 0;
+            e.callback = nullptr;
+            e.callback_ctx = nullptr;
+            e.cb_epoch++;
+            st.handle_map.erase(it);
+        }
         return 998 /* ERROR_NOACCESS */;
     }
     return ERR_SUCCESS_;

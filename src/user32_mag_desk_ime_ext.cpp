@@ -1374,7 +1374,14 @@ static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
         if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
     }
     ULONG_PTR id = 1u;
+    bool inserted = false;
+    std::u16string rollback_key;
     if (name != u"default") {
+        if (!tt::try_str_reserve(rollback_key, name.size())) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        rollback_key = name;
         tt::ScopedLock l(g_u32_desk_lock);
         auto it = g_desktop_ids.find(name);
         if (it != g_desktop_ids.end()) {
@@ -1386,9 +1393,21 @@ static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
             }
             id = g_next_desktop_id++;
             g_desktop_ids.emplace(std::move(name), id);
+            inserted = true;
         }
     }
-    memcpy(pDesktopId, &id, sizeof(id));
+    if (!tt_poke_copy(pDesktopId, &id, sizeof(id))) {
+        if (inserted) {
+            tt::ScopedLock l(g_u32_desk_lock);
+            auto it = g_desktop_ids.find(rollback_key);
+            if (it != g_desktop_ids.end() && it->second == id) {
+                g_desktop_ids.erase(it);
+                if (g_next_desktop_id == id + 1u) g_next_desktop_id = id;
+            }
+        }
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return false;
+    }
     return true;
 }
 

@@ -2206,7 +2206,10 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     size_t in_len = 0;
     if (!tt_safe_cstrnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
-    tt::AU u(in, tt_file_cp());
+    std::string in_snap;
+    if (!tt::try_str_reset_resize(in_snap, in_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!tt_peek_copy(in_snap.data(), in, in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    tt::AU u(in_snap.c_str(), tt_file_cp());
     WCHAR *fpw = NULL, *w = tt_u2w(u, -1);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     WCHAR *f = full_path_w(w, &fpw);
@@ -2216,17 +2219,23 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
      * longPathAware program): a longer result fails (bug: ninja's IncludesNormalize got a path, not this error) */
     if (tt_wcslen(f) >= MAX_PATH) { free(f); tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return 0; }
     bool has_file = fpw != NULL;
-    char *full = tt_w2u(f, -1);
+    tt::Malloc<char> full(tt_w2u(f, -1));
     free(f);
     if (!full) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    DWORD r = copy_out_a(full, buf, n);
-    free(full);
-    if (file && r && r < n) {
-        char *s = NULL;
-        for (char *p = buf; *p; p = (char *)tt_cp_next_char(tt_file_cp(), p)) if (*p == '\\') s = p;
-        *file = has_file && s && s[1] ? s + 1 : NULL;   /* (none for a root, a device, "\\\\server\\share") */
+    tt::UA a(full, tt_file_cp());
+    const char *astr = a.c_str();
+    if (!astr) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD l = (DWORD)strlen(astr);
+    if (l >= n || !buf) return l + 1;
+    if (file && !tt_mem_writable(file, sizeof(*file))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!tt_poke_copy(buf, astr, (size_t)l + 1u)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (file) {
+        const char *s = NULL;
+        for (const char *p = astr; *p; p = tt_cp_next_char(tt_file_cp(), p)) if (*p == '\\') s = p;
+        LPSTR fp = (has_file && s && s[1]) ? (buf + (size_t)(s - astr) + 1u) : NULL;   /* (none for a root, a device, "\\\\server\\share") */
+        if (!tt_poke_copy(file, &fp, sizeof(fp))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     }
-    return r;
+    return l;
 }
 /* RtlGetFullPathName_U in characters */
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
@@ -2235,12 +2244,35 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
     size_t in_len = 0;
     if (!tt_safe_cwcsnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
-    ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
-    DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
-    if (!r) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
-    if (r >= n && n && buf && buf != in) buf[0] = 0;   /* too small: an empty string, as Windows writes the buffer */
-    if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
-    return r;
+    std::u16string in_snap;
+    if (!tt::try_str_reset_resize(in_snap, in_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!tt_peek_copy(in_snap.data(), in, in_len * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    size_t fo = (size_t)-1, raw = 0;
+    WCHAR *full = tt_rtl_full_alloc((const WCHAR *)in_snap.c_str(), &fo, &raw);
+    if (!full) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
+    size_t flen = tt_wcslen(full), need = raw > flen ? raw : flen;
+    if (need >= n || !buf) {
+        free(full);
+        if (file) {
+            LPWSTR zero = NULL;
+            if (!tt_poke_copy(file, &zero, sizeof(zero))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        }
+        if (n && buf && buf != in) {
+            WCHAR z = 0;
+            if (!tt_poke_copy(buf, &z, sizeof(z))) { tt_set_last_error(ERROR_NOACCESS); return 0; }   /* too small: an empty string, as Windows writes the buffer */
+        }
+        return (DWORD)(need + 1u);
+    }
+    if (file && !tt_mem_writable(file, sizeof(*file))) { free(full); tt_set_last_error(ERROR_NOACCESS); return 0; }
+    bool poke_ok = tt_poke_copy(buf, full, (flen + 1u) * sizeof(WCHAR));
+    if (tt_debug > 1 && poke_ok) { char *a = tt_w2u((const WCHAR *)in_snap.c_str(), -1), *b = tt_w2u(full, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
+    free(full);
+    if (!poke_ok) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (file) {
+        LPWSTR fp = (fo != (size_t)-1) ? (buf + fo) : NULL;
+        if (!tt_poke_copy(file, &fp, sizeof(fp))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    }
+    return (DWORD)flen;
 }
 extern bool tt_dos_short_approx(const char *name, char out[16]);
 extern bool tt_dir_short_name(const char *dir_path, const char *name, char out[16]);
@@ -3645,17 +3677,25 @@ static tt_object *find_open(const char *wpat)
         pctx pc = { mask.c_str(), &st.items };
         tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t, void *v) {
             pctx *p = (pctx *)v;
-            if (find_match_dos(nullptr, p->mask, nm)) p->out->push_back({ nm, cur });
+            if (find_match_dos(nullptr, p->mask, nm) && tt::try_vec_grow(*p->out, p->out->size() + 1u))
+                p->out->push_back({ nm, cur });
         }, &pc);
         std::sort(st.items.begin(), st.items.end(), [](const find_pipe_item &a, const find_pipe_item &b) {
             return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
         });
         tt_object *o = tt_object_new(TT_OBJ_FIND);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        tt::ScopedLock l(find_pipe_lock);
-        if (!find_pipe_map) find_pipe_map = new (std::nothrow) std::unordered_map<tt_object *, find_pipe_state>();
-        if (!find_pipe_map) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        if (find_pipe_map->emplace(o, std::move(st)).second) __atomic_add_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
+        bool inserted = false;
+        {
+            tt::ScopedLock l(find_pipe_lock);
+            if (!find_pipe_map) find_pipe_map = new (std::nothrow) std::unordered_map<tt_object *, find_pipe_state>();
+            if (find_pipe_map && tt::try_hash_insert_probe(*find_pipe_map)) {
+                if (find_pipe_map->emplace(o, std::move(st)).second)
+                    __atomic_add_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
+                inserted = true;
+            }
+        }
+        if (!inserted) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         return o;
     }
     /* ".", ".." and a bare "X:" name the folder their full path leads to (Windows splits the full path: "C:" in

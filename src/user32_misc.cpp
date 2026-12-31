@@ -4307,9 +4307,18 @@ static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
+    bool inserted = false;
     pthread_mutex_lock(&win_lock);
-    dwp_live.insert(s);
+    if (tt::try_hash_insert_probe(dwp_live)) {
+        dwp_live.insert(s);
+        inserted = true;
+    }
     pthread_mutex_unlock(&win_lock);
+    if (!inserted) {
+        delete s;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     return (HANDLE)s;
 }
 static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)

@@ -696,9 +696,8 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         break;
     }
     }
-    msg_t *r = m.release();
-    msg_register(r);
-    return r;
+    if (!msg_register(m.get())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return m.release();
 }
 
 /* ================================================================== CryptMsgUpdate */
@@ -871,7 +870,7 @@ WINAPI void *tt_cmsg::tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type
     m->flags = flags; m->type = m->open_type = type;
     if (stream) { m->streamed = true; m->si = si; }
     if (flags & F_RELEASE) m->release_prov = prov;
-    msg_register(m);
+    if (!msg_register(m)) { delete m; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return m;
 }
 WINAPI void *tt_cmsg::tt_CryptMsgDuplicate(void *h)

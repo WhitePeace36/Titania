@@ -297,7 +297,20 @@ static WINAPI DPA *tt_DPA_CreateEx(int grow, HANDLE heap)
     DPA *d = (DPA *)heap_alloc(h, sizeof *d);
     if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     d->grow = grow > 0 ? grow : 8; d->heap = h;
-    { tt::ScopedLock l(g_dpa_lock); dpa_sweep_locked(); g_dpa_live[d] = { 0, false, false }; }
+    bool inserted = false;
+    {
+        tt::ScopedLock l(g_dpa_lock);
+        dpa_sweep_locked();
+        if (g_dpa_live.find(d) != g_dpa_live.end() || tt::try_hash_insert_probe(g_dpa_live)) {
+            g_dpa_live[d] = { 0, false, false };
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        heap_free(h, d);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return d;
 }
 static WINAPI DPA *tt_DPA_Create(int grow) { return tt_DPA_CreateEx(grow, nullptr); }
@@ -743,7 +756,20 @@ static WINAPI DSA *tt_DSA_Create(int size, int grow)
     DSA *d = (DSA *)mem_alloc(sizeof *d);
     if (!d) return nullptr;
     d->item_size = size; d->grow = grow > 0 ? grow : 1;
-    { tt::ScopedLock l(g_dpa_lock); dsa_sweep_locked(); g_dsa_live[d] = { 0, false, false }; }
+    bool inserted = false;
+    {
+        tt::ScopedLock l(g_dpa_lock);
+        dsa_sweep_locked();
+        if (g_dsa_live.find(d) != g_dsa_live.end() || tt::try_hash_insert_probe(g_dsa_live)) {
+            g_dsa_live[d] = { 0, false, false };
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        mem_free(d);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return d;
 }
 static WINAPI BOOL tt_DSA_Destroy(DSA *d)

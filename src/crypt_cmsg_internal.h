@@ -186,7 +186,7 @@ struct msg_t {
 
 /* defined in one crypt_cmsg*.cpp file and used by the others */
 bytes algid_der(const algid_t &a);   /* AlgorithmIdentifier, NULL parameters when there are none */
-void msg_register(msg_t *m);
+bool msg_register(msg_t *m);
 msg_t *msg_get(void *h);
 void msg_put(msg_t *m);
 void *msg_dup(void *h);

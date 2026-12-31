@@ -1757,7 +1757,7 @@ static WINAPI CONFIGRET tt_CM_Disable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlag
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     tt::ScopedLock l(g_state_lock);
     if (g_dev_disabled.find(dnDevInst) == g_dev_disabled.end()) {
-        if (!tt::try_alloc_probe(64u)) return CR_OUT_OF_MEMORY;
+        if (!tt::try_hash_insert_probe(g_dev_disabled)) return CR_OUT_OF_MEMORY;
         g_dev_disabled.insert(dnDevInst);
     }
     return CR_SUCCESS;

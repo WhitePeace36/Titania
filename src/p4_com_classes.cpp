@@ -2447,8 +2447,8 @@ public:
     HRESULT WINAPI GetGameStatistics(const WCHAR *GDFBinaryPath, DWORD openType,
                                      DWORD *pOpenResult, IGameStatistics_ **ppiStats) override
     {
-        if (!ppiStats || !tt_mem_writable(ppiStats, sizeof(IGameStatistics_ *))) return E_INVALIDARG;
-        *ppiStats = nullptr;
+        if (!ppiStats || !tt_mem_writable(ppiStats, sizeof(IGameStatistics_ *)) ||
+            !tt_poke_zero(ppiStats, sizeof(*ppiStats))) return E_INVALIDARG;
         if (pOpenResult && !tt_mem_writable(pOpenResult, sizeof(DWORD))) return E_POINTER;
         std::u16string gdf;
         if (!safe_read_wstr(GDFBinaryPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
@@ -2470,22 +2470,35 @@ public:
             bool on_disk = gameux_load_stats_file(sfile, *loaded);
             if (!on_disk && openType == GAMESTATS_OPEN_OPENONLY_)
                 return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+            bool oom = false;
             pthread_mutex_lock(&g_gameux_mu);
             for (const auto &s : g_game_stats_store) {
                 if (ascii_ieq(s->gdf_path, gdf)) { found = s; break; }
             }
             if (!found) {
-                found = std::move(loaded);
-                g_game_stats_store.push_back(found);
-                result = on_disk ? GAMESTATS_OPEN_OPENED_ : GAMESTATS_OPEN_CREATED_;
+                if (!tt::try_vec_grow(g_game_stats_store, g_game_stats_store.size() + 1u)) {
+                    oom = true;
+                } else {
+                    found = std::move(loaded);
+                    g_game_stats_store.push_back(found);
+                    result = on_disk ? GAMESTATS_OPEN_OPENED_ : GAMESTATS_OPEN_CREATED_;
+                }
             }
             pthread_mutex_unlock(&g_gameux_mu);
+            if (oom) return E_OUTOFMEMORY;
         }
 
         auto *obj = new (std::nothrow) GameStatisticsObj(std::move(found));
         if (!obj) return E_OUTOFMEMORY;
-        if (pOpenResult) *pOpenResult = result;
-        *ppiStats = obj;
+        IGameStatistics_ *out_if = obj;
+        if (pOpenResult && !tt_poke_copy(pOpenResult, &result, sizeof(result))) {
+            obj->Release();
+            return E_POINTER;
+        }
+        if (!tt_poke_copy(ppiStats, &out_if, sizeof(out_if))) {
+            obj->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
 

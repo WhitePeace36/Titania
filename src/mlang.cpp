@@ -1279,6 +1279,8 @@ static HRESULT impl_get_font_codepages(HDC hdc, HFONT hfont, DWORD *out)
     return S_OK;
 }
 
+static HRESULT impl_release_font(HFONT hfont);
+
 static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, HFONT *phDestFont)
 {
     if (!hdc || !hSrcFont || !is_valid_hdc(hdc)) return E_FAIL;
@@ -1314,7 +1316,10 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
         }
     }
     if (hit) {
-        *phDestFont = hit;
+        if (!tt_poke_copy(phDestFont, &hit, sizeof(hit))) {
+            impl_release_font(hit);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -1378,7 +1383,10 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
         for (HFONT f : evict) del(f);
     }
     if (oom) return E_OUTOFMEMORY;
-    *phDestFont = hit;
+    if (!tt_poke_copy(phDestFont, &hit, sizeof(hit))) {
+        impl_release_font(hit);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1397,14 +1405,13 @@ static HRESULT impl_release_font(HFONT hfont)
 
 static HRESULT impl_reset_font_mapping()
 {
-    std::vector<HFONT> to_delete;
+    std::vector<MappedFontEntry> to_delete;
     {
         tt::ScopedLock l(g_font_lock);
-        for (auto &entry : g_font_cache) to_delete.push_back(entry.hfont);
-        g_font_cache.clear();
+        to_delete.swap(g_font_cache);
     }
     auto del = gdi<BOOL (WINAPI *)(HGDIOBJ)>("DeleteObject");
-    for (HFONT f : to_delete) del(f);
+    for (const auto &entry : to_delete) del(entry.hfont);
     return S_OK;
 }
 

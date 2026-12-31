@@ -1163,6 +1163,11 @@ static SQLRETURN push_diag_handle(SQLSMALLINT type, SQLHANDLE h, SQLRETURN rc, c
 
 static OdbcHandle *alloc_handle_locked(SQLSMALLINT type, SQLHANDLE parent, SQLSMALLINT desc_alloc_type = SQL_DESC_ALLOC_USER_)
 {
+    OdbcHandle *p = parent ? find_handle_any_locked(parent) : nullptr;
+    constexpr size_t kAttrProbe = 6u * (sizeof(std::map<SQLINTEGER, uintptr_t>::value_type) + 64u) + 64u;
+    if (!tt::try_hash_insert_probe(g_odbc_handles, kAttrProbe) ||
+        (p && !tt::try_vec_grow(p->children, p->children.size() + 1u)))
+        return nullptr;
     std::unique_ptr<OdbcHandle> obj(new (std::nothrow) OdbcHandle());
     if (!obj) return nullptr;
     SQLHANDLE id = reinterpret_cast<SQLHANDLE>(g_next_handle_id += 16);
@@ -1191,11 +1196,7 @@ static OdbcHandle *alloc_handle_locked(SQLSMALLINT type, SQLHANDLE parent, SQLSM
 
     OdbcHandle *raw = obj.get();
     g_odbc_handles[id] = std::move(obj);
-    if (parent) {
-        if (OdbcHandle *p = find_handle_any_locked(parent)) {
-            p->children.push_back(id);
-        }
-    }
+    if (p) p->children.push_back(id);
     return raw;
 }
 

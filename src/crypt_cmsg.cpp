@@ -462,12 +462,14 @@ bool read_recipient(const tlv &t, recipient_t &rc, DWORD *err)
 static pthread_mutex_t msg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> *msg_handles;
 
-void msg_register(msg_t *m)
+bool msg_register(msg_t *m)
 {
     tt::ScopedLock l(msg_lock);
     alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
     if (!msg_handles) msg_handles = new (buf) std::unordered_set<void *>();
+    if (!tt::try_hash_insert_probe(*msg_handles)) return false;
     msg_handles->insert(m);
+    return true;
 }
 msg_t *msg_get(void *h)
 {

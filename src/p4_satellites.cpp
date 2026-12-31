@@ -8560,6 +8560,10 @@ static WINAPI HANDLE tt_DevObjCreateDeviceInfoList(const GUID *ClassGuid, HWND h
         }
     }
     tt::ScopedLock l(tt_w21_sat::g_devobj_lock);
+    if (!tt::try_vec_grow(tt_w21_sat::g_devobj_handles, tt_w21_sat::g_devobj_handles.size() + 1u)) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return INVALID_HANDLE_VALUE;
+    }
     uintptr_t h = tt_w21_sat::g_devobj_next;
     tt_w21_sat::g_devobj_next += 4;
     tt_w21_sat::g_devobj_handles.push_back(h);

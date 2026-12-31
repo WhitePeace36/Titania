@@ -745,14 +745,14 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
         return nullptr;
     }
     hCli = alloc_conv_handle_locked();
-    if (!hCli) {
+    if (!hCli || (cl && !tt::try_vec_grow(cl->convs, cl->convs.size() + 1u))) {
         hsz_release_internal_ref_locked(hszService);
         hsz_release_internal_ref_locked(hszTopic);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
     std::unique_ptr<DdeConv> c_cli(new (std::nothrow) DdeConv());
-    if (!c_cli) {
+    if (!c_cli || !tt::try_hash_insert_probe(convs)) {
         hsz_release_internal_ref_locked(hszService);
         hsz_release_internal_ref_locked(hszTopic);
         pthread_mutex_unlock(&dde_lock);
@@ -761,15 +761,8 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
     c_cli->handle = hCli;
     convs[(uintptr_t)hCli] = std::move(c_cli);
     hSrv = alloc_conv_handle_locked();
-    if (!hSrv) {
-        convs.erase((uintptr_t)hCli);
-        hsz_release_internal_ref_locked(hszService);
-        hsz_release_internal_ref_locked(hszTopic);
-        pthread_mutex_unlock(&dde_lock);
-        return nullptr;
-    }
-    std::unique_ptr<DdeConv> c_srv(new (std::nothrow) DdeConv());
-    if (!c_srv) {
+    std::unique_ptr<DdeConv> c_srv(hSrv ? new (std::nothrow) DdeConv() : nullptr);
+    if (!c_srv || !tt::try_hash_insert_probe(convs)) {
         convs.erase((uintptr_t)hCli);
         hsz_release_internal_ref_locked(hszService);
         hsz_release_internal_ref_locked(hszTopic);
@@ -1083,7 +1076,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                 pthread_mutex_lock(&dde_lock);
                 if (find_inst_locked(inst_id)) {
                     std::unique_ptr<DdeConv> c(new (std::nothrow) DdeConv());
-                    if (c) hConv = alloc_conv_handle_locked();
+                    if (c && tt::try_hash_insert_probe(convs)) hConv = alloc_conv_handle_locked();
                     if (c && hConv) {
                         c->handle = hConv;
                         c->inst_id = inst_id;
@@ -1591,7 +1584,7 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
         return nullptr;
     }
     std::unique_ptr<DdeConv> c(new (std::nothrow) DdeConv());
-    if (!c) {
+    if (!c || !tt::try_hash_insert_probe(convs)) {
         pthread_mutex_unlock(&dde_lock);
         dw(cli);
         return nullptr;
