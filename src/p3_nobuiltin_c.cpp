@@ -5136,13 +5136,14 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
     if (!val.empty()) memcpy(gstr, val.data(), val.size());
     gstr[val.size()] = '\0';
     DWORD reg_err = NMERR_SUCCESS_;
+    uint64_t reg_gen = 0;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) reg_err = NMERR_INVALID_BLOB_;
         else if (!tt::try_vec_grow(b->guest_ptrs, b->guest_ptrs.size() + 1u)) reg_err = NMERR_OUT_OF_MEMORY_;
-        else b->guest_ptrs.push_back(gstr);
+        else { b->guest_ptrs.push_back(gstr); reg_gen = b->gen; }
     }
     if (reg_err != NMERR_SUCCESS_) { tt_heap_free(gstr); return reg_err; }
     const char *res = gstr;
@@ -5152,7 +5153,7 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
             NppToolsState &s = npp_state();
             tt::ScopedLock lk(s.mu);
             NppBlobObj *b = nullptr;
-            if (npp_valid_blob_locked(s, hBlob, &b)) {
+            if (npp_valid_blob_locked(s, hBlob, &b) && b->gen == reg_gen) {
                 for (size_t i = b->guest_ptrs.size(); i-- > 0; ) {
                     if (b->guest_ptrs[i] == (void *)gstr) {
                         b->guest_ptrs.erase(b->guest_ptrs.begin() + (ptrdiff_t)i);
@@ -5214,6 +5215,7 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
         owned.push_back(gs);
     }
     DWORD reg_err = NMERR_SUCCESS_;
+    uint64_t reg_gen = 0;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
@@ -5222,7 +5224,10 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
         if (!npp_valid_blob_locked(s, hBlob, &b)) reg_err = NMERR_INVALID_BLOB_;
         else if (!tt::checked_add(b->guest_ptrs.size(), owned.size(), &need) || !tt::try_vec_grow(b->guest_ptrs, need))
             reg_err = NMERR_OUT_OF_MEMORY_;
-        else for (void *p : owned) b->guest_ptrs.push_back(p);
+        else {
+            for (void *p : owned) b->guest_ptrs.push_back(p);
+            reg_gen = b->gen;
+        }
     }
     if (reg_err != NMERR_SUCCESS_) {
         for (void *p : owned) tt_heap_free(p);
@@ -5231,26 +5236,25 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     WORD cnt = (WORD)vals.size();
     if (!tt_poke_copy(pStringCount, &cnt, sizeof cnt) || !tt_poke_copy(ppStringArray, &arr, sizeof arr)) {
         (void)tt_poke_copy(pStringCount, &zcnt, sizeof zcnt);
-        std::vector<void *> to_free;
+        size_t keep = 0;
         {
             NppToolsState &s = npp_state();
             tt::ScopedLock lk(s.mu);
             NppBlobObj *b = nullptr;
-            if (npp_valid_blob_locked(s, hBlob, &b)) {
-                (void)tt::try_vec_grow(to_free, owned.size());
-                for (void *p : owned) {
+            if (npp_valid_blob_locked(s, hBlob, &b) && b->gen == reg_gen) {
+                for (size_t j = 0; j < owned.size(); j++) {
+                    void *p = owned[j];
                     for (size_t i = b->guest_ptrs.size(); i-- > 0; ) {
                         if (b->guest_ptrs[i] == p) {
                             b->guest_ptrs.erase(b->guest_ptrs.begin() + (ptrdiff_t)i);
-                            if (to_free.size() < to_free.capacity()) to_free.push_back(p);
-                            else tt_heap_free(p);
+                            owned[keep++] = p;
                             break;
                         }
                     }
                 }
             }
         }
-        for (void *p : to_free) tt_heap_free(p);
+        for (size_t k = 0; k < keep; k++) tt_heap_free(owned[k]);
         return NMERR_INVALID_PARAMETER_;
     }
     return NMERR_SUCCESS_;

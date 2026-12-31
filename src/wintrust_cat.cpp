@@ -6823,12 +6823,13 @@ static WINAPI BOOL tt_MsCatConstructHashTag(DWORD cbDigest, BYTE *pbDigest, WCHA
             return fail(ERROR_INVALID_PARAMETER);
         }
         for (DWORD i = 0; i < step; i++) {
-            out[(off + i) * 2] = (WCHAR)hex[chunk[i] >> 4];
-            out[(off + i) * 2 + 1] = (WCHAR)hex[chunk[i] & 0x0Fu];
+            size_t idx = ((size_t)off + i) * 2u;
+            out[idx] = (WCHAR)hex[chunk[i] >> 4];
+            out[idx + 1u] = (WCHAR)hex[chunk[i] & 0x0Fu];
         }
         off += step;
     }
-    out[cbDigest * 2] = 0;
+    out[(size_t)cbDigest * 2u] = 0;
     if (!tt_poke_copy(ppwszHashTag, &out, sizeof out)) {
         tt_LocalFree(out);
         return fail(ERROR_INVALID_PARAMETER);

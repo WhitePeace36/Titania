@@ -967,15 +967,15 @@ static HRESULT msx_dispex_props(const tt::DispTable *tbl, DISPID id, DWORD fetch
 }
 static HRESULT msx_dispex_name(const tt::DispTable *tbl, DISPID id, BSTR *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-    *out = NULL;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     std::vector<std::tuple<DISPID, std::string, DWORD>> members;
     msx_collect_disp_members(tbl, members);
     for (const auto &e : members) {
         if (std::get<0>(e) == id) {
             BSTR b = bstr8n(std::get<1>(e));
-            *out = b;
-            return b ? S_OK : E_OUTOFMEMORY;
+            if (!b) return E_OUTOFMEMORY;
+            if (!tt_poke_copy(out, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
+            return S_OK;
         }
     }
     return DISP_E_MEMBERNOTFOUND;
