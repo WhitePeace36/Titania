@@ -617,8 +617,10 @@ void signal_param_events(const std::string &adapter_key)
     {
         tt::ScopedLock l(g_state_lock);
         for (const param_reg &r : g_param_regs) {
-            if (adapter_key.empty() || r.adapter_key.empty() || r.adapter_key == adapter_key)
-                to_signal.push_back(r.event);
+            if (adapter_key.empty() || r.adapter_key.empty() || r.adapter_key == adapter_key) {
+                if (tt::try_vec_grow(to_signal, to_signal.size() + 1u))
+                    to_signal.push_back(r.event);
+            }
         }
     }
     for (HANDLE h : to_signal) k32_set_event(h);
@@ -630,13 +632,13 @@ bool resolve_dhcp4_option(const tt_net::ifc &i, const resolv_info &res,
 {
     out.clear();
     if (is_vendor) {
+        std::string akey = ascii_lower(i.name);
         tt::ScopedLock l(g_state_lock);
-        auto it = g_adapter4_state.find(ascii_lower(i.name));
+        auto it = g_adapter4_state.find(akey);
         if (it != g_adapter4_state.end() && !it->second.msft_vendor_opts.empty()) {
             const auto &src = it->second.msft_vendor_opts;
-            if (!tt::try_alloc_probe(src.size())) return false;
-            out.resize(src.size());
-            memcpy(out.data(), src.data(), src.size());
+            if (!tt::try_vec_grow(out, src.size())) return false;
+            out.assign(src.begin(), src.end());
         }
         return true;
     }
@@ -710,13 +712,13 @@ bool resolve_dhcp4_option(const tt_net::ifc &i, const resolv_info &res,
         break;
     }
     case OPT_VENDOR_SPEC_INFO: {
+        std::string akey = ascii_lower(i.name);
         tt::ScopedLock l(g_state_lock);
-        auto it = g_adapter4_state.find(ascii_lower(i.name));
+        auto it = g_adapter4_state.find(akey);
         if (it != g_adapter4_state.end() && !it->second.msft_vendor_opts.empty()) {
             const auto &src = it->second.msft_vendor_opts;
-            if (!tt::try_alloc_probe(src.size())) return false;
-            out.resize(src.size());
-            memcpy(out.data(), src.data(), src.size());
+            if (!tt::try_vec_grow(out, src.size())) return false;
+            out.assign(src.begin(), src.end());
         }
         break;
     }
@@ -794,13 +796,13 @@ bool resolve_dhcp6_option(const tt_net::ifc &i, const resolv_info &res, ULONG op
         }
         break;
     case DHCPV6_OPT_USER_CLASS: {
+        std::string akey = ascii_lower(i.name);
         tt::ScopedLock l(g_state_lock);
-        auto it = g_v6_user_classes.find(ascii_lower(i.name));
+        auto it = g_v6_user_classes.find(akey);
         if (it != g_v6_user_classes.end() && !it->second.empty()) {
             const auto &src = it->second;
-            if (!tt::try_alloc_probe(src.size())) return false;
-            out.resize(src.size());
-            memcpy(out.data(), src.data(), src.size());
+            if (!tt::try_vec_grow(out, src.size())) return false;
+            out.assign(src.begin(), src.end());
         }
         break;
     }
@@ -898,12 +900,16 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
         if (recd_params.nParams > 0 && !tt::try_vec_grow(ids, recd_params.nParams))
             return DHCP_ERR_OUTOFMEMORY;
         for (ULONG k = 0; k < recd_params.nParams; k++) ids.push_back(recd_params.Params[k].OptionId);
-        tt::ScopedLock l(g_state_lock);
         std::string akey = ascii_lower(ifc->name);
+        tt::ScopedLock l(g_state_lock);
         auto it = std::find_if(g_persistent_reqs.begin(), g_persistent_reqs.end(),
                                [&](const persistent_req &pr) { return pr.adapter_key == akey && pr.req_id == req_id_utf8; });
         if (it != g_persistent_reqs.end()) it->option_ids = std::move(ids);
-        else g_persistent_reqs.push_back({ akey, req_id_utf8, std::move(ids) });
+        else {
+            if (!tt::try_vec_grow(g_persistent_reqs, g_persistent_reqs.size() + 1u))
+                return DHCP_ERR_OUTOFMEMORY;
+            g_persistent_reqs.push_back({ std::move(akey), std::move(req_id_utf8), std::move(ids) });
+        }
     }
 
     size_t off = 0;
@@ -1018,22 +1024,34 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
         }
     }
 
+    active_ip4_lease rec;
+    if (!tt::try_vec_grow(rec.uid, uid_len)) {
+        if (oi) dhcp_tracked_free(oi);
+        dhcp_tracked_free(blk);
+        return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    }
+    rec.uid.assign(uid_copy, uid_copy + uid_len);
+    rec.adapter_ip = adapter_ip;
+    rec.ip_addr = ip;
+    rec.mask = mask;
+    rec.server_ip = srv;
+    rec.lease_secs = li->Lease;
+    rec.obtained = now;
+    rec.t1 = li->T1Time;
+    rec.t2 = li->T2Time;
+    rec.expires = li->LeaseExpires;
+
     uint64_t my_id = 0;
     {
         tt::ScopedLock l(g_state_lock);
-        active_ip4_lease rec;
+        if (!tt::try_vec_grow(g_ip4_leases, g_ip4_leases.size() + 1u)) {
+            l.unlock();
+            if (oi) dhcp_tracked_free(oi);
+            dhcp_tracked_free(blk);
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        }
         my_id = ++g_ip4_lease_seq;
         rec.id = my_id;
-        rec.uid.assign(uid_copy, uid_copy + uid_len);
-        rec.adapter_ip = adapter_ip;
-        rec.ip_addr = ip;
-        rec.mask = mask;
-        rec.server_ip = srv;
-        rec.lease_secs = li->Lease;
-        rec.obtained = now;
-        rec.t1 = li->T1Time;
-        rec.t2 = li->T2Time;
-        rec.expires = li->LeaseExpires;
         g_ip4_leases.push_back(std::move(rec));
     }
 
@@ -1206,15 +1224,18 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
     if (!tt_poke(time_to_wait, (DWORD)1800))
         return DHCP_ERR_INVALID_PARAMETER;
 
-    std::string akey = ascii_lower(ifc->name);
+    active_v6_prefix_lease rec = { ascii_lower(ifc->name), iaid, std::move(stored), now + 1800,
+                                   now + 2880, now + 7200, now };
     {
         tt::ScopedLock l(g_state_lock);
         auto it = std::find_if(g_v6_prefix_leases.begin(), g_v6_prefix_leases.end(),
-                               [&](const active_v6_prefix_lease &x) { return x.adapter_key == akey && x.iaid == iaid; });
-        active_v6_prefix_lease rec = { akey, iaid, std::move(stored), now + 1800,
-                                       now + 2880, now + 7200, now };
+                               [&](const active_v6_prefix_lease &x) { return x.adapter_key == rec.adapter_key && x.iaid == iaid; });
         if (it != g_v6_prefix_leases.end()) *it = std::move(rec);
-        else g_v6_prefix_leases.push_back(std::move(rec));
+        else {
+            if (!tt::try_vec_grow(g_v6_prefix_leases, g_v6_prefix_leases.size() + 1u))
+                return DHCP_ERR_NOT_ENOUGH_MEMORY;
+            g_v6_prefix_leases.push_back(std::move(rec));
+        }
     }
 
     return DHCP_ERR_SUCCESS;
@@ -1494,6 +1515,11 @@ static WINAPI DWORD tt_DhcpRegisterParamChange(
 
     {
         tt::ScopedLock l(g_state_lock);
+        if (!tt::try_vec_grow(g_param_regs, g_param_regs.size() + 1u)) {
+            l.unlock();
+            if (ev_obj) tt_handle_close_if(ev, ev_obj.get());
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        }
         g_param_regs.push_back({ ev, std::move(ev_obj), std::move(akey), std::move(ids) });
     }
     if (!tt_poke((HANDLE *)Handle, ev)) {
@@ -1565,18 +1591,29 @@ static WINAPI DWORD tt_DhcpAcquireParameters(WCHAR *AdapterName)
             akey = ascii_lower(ifc->name);
         }
     }
+    std::vector<std::string> akeys;
+    if (akey.empty()) {
+        if (!tt::try_vec_grow(akeys, list.size())) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        for (const tt_net::ifc &i : list) akeys.push_back(ascii_lower(i.name));
+    }
     {
         tt::ScopedLock l(g_state_lock);
         int64_t now = (int64_t)time(nullptr);
+        auto touch = [&](std::string &k) -> bool {
+            auto it = g_adapter4_state.find(k);
+            if (it == g_adapter4_state.end()) {
+                if (!tt::try_hash_insert_probe(g_adapter4_state)) return false;
+                it = g_adapter4_state.emplace(std::move(k), adapter_dhcp4_state{}).first;
+            }
+            it->second.released = false;
+            it->second.last_refresh = now;
+            return true;
+        };
         if (!akey.empty()) {
-            adapter_dhcp4_state &st = g_adapter4_state[akey];
-            st.released = false;
-            st.last_refresh = now;
+            if (!touch(akey)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
         } else {
-            for (const tt_net::ifc &i : list) {
-                adapter_dhcp4_state &st = g_adapter4_state[ascii_lower(i.name)];
-                st.released = false;
-                st.last_refresh = now;
+            for (std::string &k : akeys) {
+                if (!touch(k)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
             }
         }
     }
@@ -1601,13 +1638,28 @@ static WINAPI DWORD tt_DhcpReleaseParameters(WCHAR *AdapterName)
             akey = ascii_lower(ifc->name);
         }
     }
+    std::vector<std::string> akeys;
+    if (akey.empty()) {
+        if (!tt::try_vec_grow(akeys, list.size())) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        for (const tt_net::ifc &i : list) akeys.push_back(ascii_lower(i.name));
+    }
     {
         tt::ScopedLock l(g_state_lock);
+        auto mark = [&](std::string &k) -> bool {
+            auto it = g_adapter4_state.find(k);
+            if (it == g_adapter4_state.end()) {
+                if (!tt::try_hash_insert_probe(g_adapter4_state)) return false;
+                it = g_adapter4_state.emplace(std::move(k), adapter_dhcp4_state{}).first;
+            }
+            it->second.released = true;
+            return true;
+        };
         if (!akey.empty()) {
-            g_adapter4_state[akey].released = true;
+            if (!mark(akey)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
         } else {
-            for (const tt_net::ifc &i : list)
-                g_adapter4_state[ascii_lower(i.name)].released = true;
+            for (std::string &k : akeys) {
+                if (!mark(k)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+            }
         }
     }
     return DHCP_ERR_SUCCESS;
@@ -1672,7 +1724,11 @@ static WINAPI DWORD tt_DhcpPersistentRequestParams(
     auto it = std::find_if(g_persistent_reqs.begin(), g_persistent_reqs.end(),
                            [&](const persistent_req &pr) { return pr.adapter_key == akey && pr.req_id == req_id; });
     if (it != g_persistent_reqs.end()) it->option_ids = std::move(ids);
-    else g_persistent_reqs.push_back({ akey, req_id, std::move(ids) });
+    else {
+        if (!tt::try_vec_grow(g_persistent_reqs, g_persistent_reqs.size() + 1u))
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        g_persistent_reqs.push_back({ std::move(akey), std::move(req_id), std::move(ids) });
+    }
     return DHCP_ERR_SUCCESS;
 }
 
@@ -1704,9 +1760,18 @@ static WINAPI DWORD tt_DhcpNotifyConfigChangeEx(
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
+    std::string akey_copy;
+    if (!tt::try_str_reserve(akey_copy, akey.size())) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    akey_copy = akey;
     {
         tt::ScopedLock l(g_state_lock);
-        adapter_dhcp4_state &st = g_adapter4_state[akey];
+        auto it = g_adapter4_state.find(akey);
+        if (it == g_adapter4_state.end()) {
+            if (!tt::try_hash_insert_probe(g_adapter4_state))
+                return DHCP_ERR_NOT_ENOUGH_MEMORY;
+            it = g_adapter4_state.emplace(std::move(akey_copy), adapter_dhcp4_state{}).first;
+        }
+        adapter_dhcp4_state &st = it->second;
         if (DhcpAction == 1) st.dhcp_enabled = true;
         else if (DhcpAction == 2) st.dhcp_enabled = false;
         st.last_refresh = (int64_t)time(nullptr);
@@ -1849,6 +1914,11 @@ static WINAPI DWORD tt_DhcpRegisterOptions(
 
     {
         tt::ScopedLock l(g_state_lock);
+        if (!tt::try_vec_grow(g_param_regs, g_param_regs.size() + 1u)) {
+            l.unlock();
+            if (ev_obj) tt_handle_close_if(ev, ev_obj.get());
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        }
         g_param_regs.push_back({ ev, std::move(ev_obj), std::move(akey), std::move(ids) });
     }
     if (!tt_poke(Handle, ev)) {
@@ -2342,6 +2412,8 @@ static WINAPI DWORD tt_McastRequestAddress(
     BYTE first[16] = {};
     {
         tt::ScopedLock l(g_state_lock);
+        if (!tt::try_vec_grow(g_mcast_leases, g_mcast_leases.size() + 1u))
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
         if (is_v4) {
             uint32_t scope_base = ntohl(scope_ctx.ScopeID.IpAddrV4);
             if ((scope_base & 0xF0000000u) != 0xE0000000u) scope_base = 0xEFFF0001u;
@@ -2692,8 +2764,16 @@ static WINAPI DWORD tt_Dhcpv6EnableDhcp(WCHAR *adapterName, BOOL enable)
     const tt_net::ifc *ifc = find_adapter_by_name(list, a_utf8);
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
+    std::string akey = ascii_lower(ifc->name);
     tt::ScopedLock l(g_state_lock);
-    g_v6_enabled[ascii_lower(ifc->name)] = (enable != FALSE);
+    auto it = g_v6_enabled.find(akey);
+    if (it != g_v6_enabled.end()) {
+        it->second = (enable != FALSE);
+    } else {
+        if (!tt::try_hash_insert_probe(g_v6_enabled))
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        g_v6_enabled.emplace(std::move(akey), enable != FALSE);
+    }
     return DHCP_ERR_SUCCESS;
 }
 
@@ -2887,15 +2967,16 @@ static WINAPI DWORD tt_Dhcpv6GetUserClasses(
 
     DWORD cap = 0;
     if (!tt_peek_copy(&cap, BufferSize, sizeof cap)) return DHCP_ERR_INVALID_PARAMETER;
+    std::string akey = ascii_lower(ifc->name);
     size_t need = 0;
     std::vector<BYTE> data;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_v6_user_classes.find(ascii_lower(ifc->name));
+        auto it = g_v6_user_classes.find(akey);
         if (it != g_v6_user_classes.end() && !it->second.empty()) {
             need = it->second.size();
             if (Buffer && cap >= need) {
-                if (!tt::try_alloc_probe(need)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+                if (!tt::try_vec_grow(data, need)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
                 data.resize(need);
                 memcpy(data.data(), it->second.data(), need);
             }

@@ -431,6 +431,10 @@ static CapWindowState *get_or_create_state_locked(HWND hwnd)
     if (it != g_cap_windows.end()) return it->second;
     CapWindowState *st = new (std::nothrow) CapWindowState();
     if (!st) return nullptr;
+    if (!tt::try_hash_insert_probe(g_cap_windows)) {
+        delete st;
+        return nullptr;
+    }
     g_cap_windows[hwnd] = st;
     __atomic_store_n(&g_cap_windows_live, 1u, __ATOMIC_RELEASE);
     return st;

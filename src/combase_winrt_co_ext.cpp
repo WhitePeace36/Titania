@@ -3075,15 +3075,21 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
     std::vector<tt::IUnknown *> release_list;
     {
         tt::ScopedLock l(g_state_lock);
-        for (auto &kv : g_thread_err_ctx) {
-            if (kv.second) err_blks.push_back(kv.second);
+        for (auto it = g_thread_err_ctx.begin(); it != g_thread_err_ctx.end(); ) {
+            if (!it->second) {
+                it = g_thread_err_ctx.erase(it);
+            } else if (tt::try_vec_grow(err_blks, err_blks.size() + 1u)) {
+                err_blks.push_back(it->second);
+                it = g_thread_err_ctx.erase(it);
+            } else {
+                ++it;
+            }
         }
-        g_thread_err_ctx.clear();
         for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ) {
             auto &st = it->second.stack;
             for (size_t i = 0; i < st.size(); ) {
                 st[i].popped = true;
-                if (st[i].in_use == 0) {
+                if (st[i].in_use == 0 && tt::try_vec_grow(release_list, release_list.size() + 1u)) {
                     release_list.push_back(st[i].obj);
                     st.erase(st.begin() + (long)i);
                 } else {
@@ -3094,10 +3100,15 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
             if (st.empty()) it = g_cancel_threads.erase(it);
             else ++it;
         }
-        for (auto &kv : g_service_domains) {
-            for (tt::IUnknown *u : kv.second) release_list.push_back(u);
+        for (auto it = g_service_domains.begin(); it != g_service_domains.end(); ) {
+            auto &v = it->second;
+            while (!v.empty() && tt::try_vec_grow(release_list, release_list.size() + 1u)) {
+                release_list.push_back(v.back());
+                v.pop_back();
+            }
+            if (v.empty()) it = g_service_domains.erase(it);
+            else ++it;
         }
-        g_service_domains.clear();
         sync_thread_state_live_locked();
     }
     for (CapturedErrorBlock *b : err_blks) tt_heap_free(b);
@@ -3122,7 +3133,7 @@ extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
             auto &st = itc->second.stack;
             for (size_t i = 0; i < st.size(); ) {
                 st[i].popped = true;
-                if (st[i].in_use == 0) {
+                if (st[i].in_use == 0 && tt::try_vec_grow(release_list, release_list.size() + 1u)) {
                     release_list.push_back(st[i].obj);
                     st.erase(st.begin() + (long)i);
                 } else {

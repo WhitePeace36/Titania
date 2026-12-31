@@ -361,20 +361,27 @@ public:
             if (file_) {
                 hr = E_UNEXPECTED;
             } else {
-                file_ = h;
-                h = INVALID_HANDLE_VALUE;
-                path_ = dup_path;
-                dup_path = nullptr;
                 if (!out_) {
-                    out_ = new (std::nothrow) AsyncPin(this);
-                    if (out_) pins_.push_back(out_);
+                    if (!tt::try_vec_grow(pins_, pins_.size() + 1u)) {
+                        hr = E_OUTOFMEMORY;
+                    } else {
+                        out_ = new (std::nothrow) AsyncPin(this);
+                        if (!out_) hr = E_OUTOFMEMORY;
+                        else pins_.push_back(out_);
+                    }
                 }
-                memset(&type_, 0, sizeof type_);
-                if (mt) {
-                    type_ = tmp_mt;
-                    memset(&tmp_mt, 0, sizeof tmp_mt);
-                } else {
-                    type_ = detected;
+                if (hr == S_OK) {
+                    file_ = h;
+                    h = INVALID_HANDLE_VALUE;
+                    path_ = dup_path;
+                    dup_path = nullptr;
+                    memset(&type_, 0, sizeof type_);
+                    if (mt) {
+                        type_ = tmp_mt;
+                        memset(&tmp_mt, 0, sizeof tmp_mt);
+                    } else {
+                        type_ = detected;
+                    }
                 }
             }
         }
@@ -1134,8 +1141,11 @@ public:
             if (k) { name[j++] = ' '; name[j++] = (WCHAR)('0' + (k + 1) % 10); }
             name[j] = 0;
             SplitOut *o = new (std::nothrow) SplitOut(this, (int)i, st, name);
-            if (!o) {
-                for (auto *x : outs_) x->reset();
+            if (!o || !tt::try_vec_grow(outs_, outs_.size() + 1u) || !tt::try_vec_grow(pins_, pins_.size() + 1u)) {
+                delete o;
+                for (auto *x : outs_) { x->reset(); delete x; }
+                outs_.clear();
+                pins_.resize(1);
                 close();
                 return E_OUTOFMEMORY;
             }
@@ -1163,7 +1173,7 @@ public:
                 }
             }
             o->reset();
-            dead_.push_back(o);   /* the application may still hold the pin */
+            if (tt::try_vec_grow(dead_, dead_.size() + 1u)) dead_.push_back(o);   /* the application may still hold the pin */
         }
         outs_.clear();
         streams_.clear();
@@ -1174,6 +1184,7 @@ public:
     std::vector<SplitOut *> active()
     {
         std::vector<SplitOut *> v;
+        if (!tt::try_vec_grow(v, outs_.size())) return v;
         for (auto *o : outs_) if (o->peer_) v.push_back(o);
         return v;
     }
@@ -1271,7 +1282,11 @@ public:
     void snap_allocs(tt::CallRefs &refs, std::vector<IMemAllocator_ *> &out)
     {
         std::vector<SplitOut *> outs;
-        { tt::UnwindLock l(lock_); outs = outs_; }
+        {
+            tt::UnwindLock l(lock_);
+            if (!outs_.empty() && tt::try_vec_grow(outs, outs_.size()))
+                outs.assign(outs_.begin(), outs_.end());
+        }
         for (auto *o : outs) {
             tt::UnwindUndo u(nullptr, ds::weak_pin_undo, true);
             IMemAllocator_ *a = nullptr;
@@ -1318,6 +1333,12 @@ public:
                 }
             }
             streams_.clear();
+            if (!tt::try_vec_grow(streams_, act.size()) ||
+                !tt::try_vec_grow(dead_snap, act.size()) ||
+                !tt::try_vec_grow(streams_snap, act.size())) {
+                if (set_paused) { state_ = State_Paused; cond_broadcast(); }
+                return;
+            }
             for (auto *o : act) {
                 /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
                 if (!o->dec_ && !o->raw_ && !o->open_decoder()) { dead_snap.push_back(o); continue; }
@@ -1329,7 +1350,7 @@ public:
                 o->eof_ = false;
                 o->discont_ = true;
             }
-            streams_snap = streams_;
+            streams_snap.assign(streams_.begin(), streams_.end());
             seg_start = start_; seg_stop = stop_; seg_rate = rate_;
             quit_ = false;
             has_video_ = false;

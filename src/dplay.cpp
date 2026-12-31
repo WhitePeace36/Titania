@@ -317,9 +317,8 @@ static DP8AddressObj *dp8addr_from_ip(void *ip_iface)
 
 static int dp8addr_find_locked(const DP8AddressObj *o, const std::string &name)
 {
-    std::string low = to_lower_ascii(name);
     for (size_t i = 0; i < o->comps.size(); i++)
-        if (to_lower_ascii(o->comps[i].name) == low) return (int)i;
+        if (strcasecmp(o->comps[i].name.c_str(), name.c_str()) == 0) return (int)i;
     return -1;
 }
 
@@ -368,8 +367,11 @@ static HRESULT dp8addr_store_comp_locked(DP8AddressObj *o, const std::string &na
         o->comps[(size_t)idx].type = type;
         o->comps[(size_t)idx].data = std::move(buf);
     } else {
-        if (!tt::try_vec_grow(o->comps, o->comps.size() + 1)) return E_OUTOFMEMORY;
-        o->comps.push_back({ name, type, std::move(buf) });
+        std::string ncopy;
+        if (!tt::try_str_reserve(ncopy, name.size())) return E_OUTOFMEMORY;
+        ncopy.assign(name.data(), name.size());
+        if (!tt::try_vec_grow(o->comps, o->comps.size() + 1u)) return E_OUTOFMEMORY;
+        o->comps.push_back({ std::move(ncopy), type, std::move(buf) });
     }
     return DPN_OK_;
 }
@@ -386,7 +388,31 @@ static HRESULT dp8addr_add_comp_locked(DP8AddressObj *o, const std::string &name
     return dp8addr_store_comp_locked(o, name, std::move(buf), type);
 }
 
-static std::string dp8addr_build_url_locked(const DP8AddressObj *o)
+template <typename M>
+static inline bool dp_map_can_insert(const M &) noexcept
+{
+    return tt::try_alloc_probe(sizeof(typename M::value_type) + sizeof(void *) * 4u + 64u);
+}
+
+static bool dp_try_copy_comps(std::vector<DP8AddrComp> &dst, const std::vector<DP8AddrComp> &src) noexcept
+{
+    dst.clear();
+    if (src.empty()) return true;
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const auto &c : src) {
+        DP8AddrComp out;
+        out.type = c.type;
+        if (!tt::try_str_reserve(out.name, c.name.size()) ||
+            !tt::try_vec_grow(out.data, c.data.size()))
+            return false;
+        out.name = c.name;
+        out.data.assign(c.data.begin(), c.data.end());
+        dst.push_back(std::move(out));
+    }
+    return true;
+}
+
+static std::string dp8addr_build_url_from_snap(const std::vector<DP8AddrComp> &comps, const std::vector<BYTE> &user_data)
 {
     std::string url = "x-directplay:/";
     bool first = true;
@@ -417,32 +443,50 @@ static std::string dp8addr_build_url_locked(const DP8AddressObj *o)
         }
     };
     /* Provider first, per Windows DirectPlay8 URL ordering */
-    int sp = dp8addr_find_locked(o, "provider");
-    if (sp >= 0) emit_comp(o->comps[(size_t)sp]);
-    for (size_t i = 0; i < o->comps.size(); i++) {
-        if ((int)i == sp) continue;
-        emit_comp(o->comps[i]);
+    int sp = -1;
+    for (size_t i = 0; i < comps.size(); i++) {
+        if (comps[i].name == "provider") { sp = (int)i; break; }
     }
-    if (!o->user_data.empty()) {
+    if (sp >= 0) emit_comp(comps[(size_t)sp]);
+    for (size_t i = 0; i < comps.size(); i++) {
+        if ((int)i == sp) continue;
+        emit_comp(comps[i]);
+    }
+    if (!user_data.empty()) {
         url.push_back('#');
-        std::string raw((const char *)o->user_data.data(), o->user_data.size());
+        std::string raw((const char *)user_data.data(), user_data.size());
         url += url_escape(raw);
     }
     return url;
 }
 
-static HRESULT dp8addr_parse_url_locked(DP8AddressObj *o, const std::string &url)
+static bool dp8addr_snapshot_url(DP8AddressObj *o, std::string &out)
+{
+    std::vector<DP8AddrComp> comps;
+    std::vector<BYTE> ud;
+    {
+        tt::ScopedLock l(o->mtx);
+        if (!dp_try_copy_comps(comps, o->comps) ||
+            !tt::try_vec_grow(ud, o->user_data.size()))
+            return false;
+        ud.assign(o->user_data.begin(), o->user_data.end());
+    }
+    out = dp8addr_build_url_from_snap(comps, ud);
+    return true;
+}
+
+static HRESULT dp8addr_parse_url_unlocked(DP8AddressObj *o, const std::string &url)
 {
     constexpr const char *HDR = "x-directplay:/";
     if (url.size() < 14 || strncasecmp(url.c_str(), HDR, 14) != 0)
         return DPNERR_INVALIDURL_;
-    o->comps.clear();
-    o->user_data.clear();
+    DP8AddressObj tmp{};
     std::string body = url.substr(14);
     size_t hash = body.find('#');
     if (hash != std::string::npos) {
         std::string ud = url_unescape(body.substr(hash + 1));
-        o->user_data.assign(ud.begin(), ud.end());
+        if (!tt::try_vec_grow(tmp.user_data, ud.size())) return E_OUTOFMEMORY;
+        tmp.user_data.assign(ud.begin(), ud.end());
         body.resize(hash);
     }
     size_t pos = 0;
@@ -458,7 +502,8 @@ static HRESULT dp8addr_parse_url_locked(DP8AddressObj *o, const std::string &url
         if (key == "provider" || key == "device" || key == "applicationinstance" || key == "scope") {
             GUID g = {};
             if (tt_guid_parse_a(val.data(), val.size(), &g, TT_GUID_BRACES_OPT)) {
-                dp8addr_add_comp_locked(o, key, &g, sizeof(GUID), DPNA_DATATYPE_GUID_);
+                HRESULT hr = dp8addr_add_comp_locked(&tmp, key, &g, sizeof(GUID), DPNA_DATATYPE_GUID_);
+                if (hr < 0) return hr;
                 continue;
             }
         }
@@ -467,13 +512,18 @@ static HRESULT dp8addr_parse_url_locked(DP8AddressObj *o, const std::string &url
             unsigned long v = strtoul(val.c_str(), &endp, 10);
             if (endp && *endp == 0 && !val.empty()) {
                 DWORD dw = (DWORD)v;
-                dp8addr_add_comp_locked(o, key, &dw, sizeof(DWORD), DPNA_DATATYPE_DWORD_);
+                HRESULT hr = dp8addr_add_comp_locked(&tmp, key, &dw, sizeof(DWORD), DPNA_DATATYPE_DWORD_);
+                if (hr < 0) return hr;
                 continue;
             }
         }
         auto wv = utf8_to_wvec(val);
-        dp8addr_add_comp_locked(o, key, wv.data(), (DWORD)(wv.size() * sizeof(WCHAR)), DPNA_DATATYPE_STRING_);
+        HRESULT hr = dp8addr_add_comp_locked(&tmp, key, wv.data(), (DWORD)(wv.size() * sizeof(WCHAR)), DPNA_DATATYPE_STRING_);
+        if (hr < 0) return hr;
     }
+    tt::ScopedLock l(o->mtx);
+    o->comps.swap(tmp.comps);
+    o->user_data.swap(tmp.user_data);
     return DPN_OK_;
 }
 
@@ -508,16 +558,14 @@ static HRESULT WINAPI dp8addr_BuildFromURLW(DP8AddressObj *self, WCHAR *url)
 {
     std::string u;
     if (!read_safe_wstr(url, 8192, u)) return E_POINTER;
-    tt::ScopedLock l(self->mtx);
-    return dp8addr_parse_url_locked(self, u);
+    return dp8addr_parse_url_unlocked(self, u);
 }
 static HRESULT WINAPI dp8addr_BuildFromURLA(DP8AddressObj *self, char *url)
 {
     std::string u;
     if (!read_safe_astr(url, 8192, u)) return E_POINTER;
     u = tt_u16_to_utf8(tt_acp_to_u16(u));
-    tt::ScopedLock l(self->mtx);
-    return dp8addr_parse_url_locked(self, u);
+    return dp8addr_parse_url_unlocked(self, u);
 }
 static HRESULT WINAPI dp8addr_Duplicate(DP8AddressObj *self, void **ppNew)
 {
@@ -525,10 +573,18 @@ static HRESULT WINAPI dp8addr_Duplicate(DP8AddressObj *self, void **ppNew)
     *ppNew = nullptr;
     DP8AddressObj *dup = dp8addr_create_obj();
     if (!dup) return E_OUTOFMEMORY;
+    bool ok = false;
     {
         tt::ScopedLock l(self->mtx);
-        dup->comps = self->comps;
-        dup->user_data = self->user_data;
+        if (dp_try_copy_comps(dup->comps, self->comps) &&
+            tt::try_vec_grow(dup->user_data, self->user_data.size())) {
+            dup->user_data.assign(self->user_data.begin(), self->user_data.end());
+            ok = true;
+        }
+    }
+    if (!ok) {
+        dp8addr_Release(dup);
+        return E_OUTOFMEMORY;
     }
     *ppNew = dup;
     return DPN_OK_;
@@ -543,8 +599,10 @@ static HRESULT WINAPI dp8addr_SetEqual(DP8AddressObj *self, DP8AddressObj *other
     std::vector<BYTE> ud;
     {
         tt::ScopedLock l(oref->mtx);
-        c = oref->comps;
-        ud = oref->user_data;
+        if (!dp_try_copy_comps(c, oref->comps) ||
+            !tt::try_vec_grow(ud, oref->user_data.size()))
+            return E_OUTOFMEMORY;
+        ud.assign(oref->user_data.begin(), oref->user_data.end());
     }
     {
         tt::ScopedLock l(self->mtx);
@@ -560,8 +618,8 @@ static HRESULT WINAPI dp8addr_IsEqual(DP8AddressObj *self, DP8AddressObj *other)
     DP8AddrRef oref = dp8addr_acquire(other);
     if (!oref) return E_INVALIDARG;
     std::string u1, u2;
-    { tt::ScopedLock l(self->mtx); u1 = dp8addr_build_url_locked(self); }
-    { tt::ScopedLock l(oref->mtx); u2 = dp8addr_build_url_locked(oref.get()); }
+    if (!dp8addr_snapshot_url(self, u1) || !dp8addr_snapshot_url(oref.get(), u2))
+        return E_OUTOFMEMORY;
     return (u1 == u2) ? DPNSUCCESS_EQUAL_ : DPNSUCCESS_NOTEQUAL_;
 }
 static HRESULT WINAPI dp8addr_Clear(DP8AddressObj *self)
@@ -578,7 +636,7 @@ static HRESULT WINAPI dp8addr_GetURLW(DP8AddressObj *self, WCHAR *buf, DWORD *pN
         return E_POINTER;
     if (!buf && have) return E_POINTER;
     std::string url;
-    { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
+    if (!dp8addr_snapshot_url(self, url)) return E_OUTOFMEMORY;
     auto wv = utf8_to_wvec(url);
     DWORD need = (DWORD)wv.size();
     if (!tt_probe_poke_copy(pNumChars, &need, sizeof need)) return E_POINTER;
@@ -593,7 +651,7 @@ static HRESULT WINAPI dp8addr_GetURLA(DP8AddressObj *self, char *buf, DWORD *pNu
         return E_POINTER;
     if (!buf && have) return E_POINTER;
     std::string url;
-    { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
+    if (!dp8addr_snapshot_url(self, url)) return E_OUTOFMEMORY;
     url = tt_u16_to_acp(tt_utf8_to_u16(url));
     DWORD need = (DWORD)url.size() + 1u;
     if (!tt_probe_poke_copy(pNumChars, &need, sizeof need)) return E_POINTER;
@@ -621,7 +679,10 @@ static HRESULT WINAPI dp8addr_GetUserData(DP8AddressObj *self, void *buf, DWORD 
     std::vector<BYTE> ud;
     {
         tt::ScopedLock l(self->mtx);
-        ud = self->user_data;
+        if (!self->user_data.empty()) {
+            if (!tt::try_vec_grow(ud, self->user_data.size())) return E_OUTOFMEMORY;
+            ud.assign(self->user_data.begin(), self->user_data.end());
+        }
     }
     if (ud.empty()) { *pSize = 0; return DPNERR_DOESNOTEXIST_; }
     DWORD need = (DWORD)ud.size();
@@ -680,7 +741,12 @@ static HRESULT WINAPI dp8addr_GetComponentByName(DP8AddressObj *self, const WCHA
         tt::ScopedLock l(self->mtx);
         int idx = dp8addr_find_locked(self, name);
         if (idx < 0) return DPNERR_DOESNOTEXIST_;
-        c = self->comps[(size_t)idx];
+        const auto &src = self->comps[(size_t)idx];
+        c.type = src.type;
+        if (!src.data.empty()) {
+            if (!tt::try_vec_grow(c.data, src.data.size())) return E_OUTOFMEMORY;
+            c.data.assign(src.data.begin(), src.data.end());
+        }
     }
     *pType = c.type;
     DWORD need = (DWORD)c.data.size();
@@ -704,7 +770,12 @@ static HRESULT WINAPI dp8addr_GetComponentByIndex(DP8AddressObj *self, DWORD idx
     {
         tt::ScopedLock l(self->mtx);
         if (idx >= self->comps.size()) return DPNERR_DOESNOTEXIST_;
-        c = self->comps[idx];
+        const auto &src = self->comps[idx];
+        if (!tt::try_str_reserve(c.name, src.name.size())) return E_OUTOFMEMORY;
+        if (!src.data.empty() && !tt::try_vec_grow(c.data, src.data.size())) return E_OUTOFMEMORY;
+        c.name.assign(src.name.data(), src.name.size());
+        c.type = src.type;
+        if (!src.data.empty()) c.data.assign(src.data.begin(), src.data.end());
     }
     auto wv = utf8_to_wvec(c.name);
     DWORD need_name = (DWORD)wv.size();
@@ -832,11 +903,15 @@ static HRESULT WINAPI dp8addrip_GetSockAddress(void *iface, void *sa, DWORD *pSi
         }
         int hi = dp8addr_find_locked(o, "hostname");
         if (hi >= 0 && o->comps[(size_t)hi].data.size() >= 2) {
-            std::string h;
+            char h[64];
+            size_t hlen = 0;
             const WCHAR *wp = (const WCHAR *)o->comps[(size_t)hi].data.data();
-            for (size_t i = 0; i < o->comps[(size_t)hi].data.size() / 2 && wp[i]; i++) h.push_back((char)wp[i]);
+            size_t wcnt = o->comps[(size_t)hi].data.size() / 2;
+            for (size_t i = 0; i < wcnt && wp[i] && hlen + 1 < sizeof(h); i++)
+                h[hlen++] = (char)wp[i];
+            h[hlen] = 0;
             unsigned a = 0, b = 0, c = 0, d = 0;
-            if (sscanf(h.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4 && a < 256 && b < 256 && c < 256 && d < 256) {
+            if (sscanf(h, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 && a < 256 && b < 256 && c < 256 && d < 256) {
                 out[4] = (uint8_t)a; out[5] = (uint8_t)b; out[6] = (uint8_t)c; out[7] = (uint8_t)d;
             }
         }
@@ -1339,9 +1414,14 @@ static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD hAsyncHandle, DWORD
         if (hAsyncHandle != 0) {
             auto it = s->async_ops.find(hAsyncHandle);
             if (it == s->async_ops.end()) { delete cancelled; return (HRESULT)0x80158360; /* DPNERR_INVALIDHANDLE */ }
+            if (!tt::try_vec_grow(*cancelled, 1u)) { delete cancelled; return E_OUTOFMEMORY; }
             cancelled->push_back(*it);
             s->async_ops.erase(it);
         } else {
+            if (!s->async_ops.empty() && !tt::try_vec_grow(*cancelled, s->async_ops.size())) {
+                delete cancelled;
+                return E_OUTOFMEMORY;
+            }
             for (const auto &kv : s->async_ops) cancelled->push_back(kv);
             s->async_ops.clear();
         }
@@ -1756,11 +1836,15 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
             if (!t->initialized) { delete rbg; tt_heap_free(gbuf); continue; }
             th = (PFNDPNMESSAGEHANDLER_)t->msg_handler;
             tctx = t->user_ctx;
-            if (!th || !tt_code_callable((const void *)th)) { delete rbg; tt_heap_free(gbuf); continue; }
+            if (!th || !tt_code_callable((const void *)th) || !dp_map_can_insert(t->pending_bufs)) {
+                delete rbg;
+                tt_heap_free(gbuf);
+                continue;
+            }
             bh = ++t->next_id;
             rbg->bh = bh;
             /* Publish in pending_bufs before callback so ReturnBuffer from another thread never misses or leaks. */
-            t->pending_bufs[bh] = gbuf;
+            t->pending_bufs.emplace(bh, gbuf);
         }
         tt::UnwindUndo buf_undo(rbg, [](void *p) {
             auto *g = static_cast<RecvBufGuard *>(p);
@@ -1888,7 +1972,10 @@ static HRESULT WINAPI dp8net_GetAppDesc(DP8NetObj *s, void *buf, DWORD *pcb, DWO
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPNERR_UNINITIALIZED_;
-        desc = s->app_desc;
+        if (!s->app_desc.empty()) {
+            if (!tt::try_vec_grow(desc, s->app_desc.size())) return E_OUTOFMEMORY;
+            desc.assign(s->app_desc.begin(), s->app_desc.end());
+        }
     }
     if (desc.empty()) { *pcb = 0; return DPNERR_DOESNOTEXIST_; }
     DWORD need = (DWORD)desc.size();
@@ -1913,7 +2000,14 @@ static HRESULT WINAPI dp8net_SetAppDesc(DP8NetObj *s, const void *app, DWORD)
     if (!copy.empty()) s->app_desc = std::move(copy);
     return DPN_OK_;
 }
-static HRESULT WINAPI dp8net_CreateGroup(DP8NetObj *s, const void *, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->groups[s->next_id++] = {}; return DPN_OK_; }
+static HRESULT WINAPI dp8net_CreateGroup(DP8NetObj *s, const void *, void *, void *, DWORD *, DWORD)
+{
+    tt::ScopedLock l(s->mtx);
+    if (!s->initialized) return DPNERR_UNINITIALIZED_;
+    if (!dp_map_can_insert(s->groups)) return E_OUTOFMEMORY;
+    s->groups.emplace(s->next_id++, std::vector<BYTE>{});
+    return DPN_OK_;
+}
 static HRESULT WINAPI dp8net_DestroyGroup(DP8NetObj *s, DWORD id, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->groups.erase(id); return DPN_OK_; }
 static HRESULT WINAPI dp8net_GroupOp(DP8NetObj *s, DWORD, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_SetGroupInfo(DP8NetObj *s, DWORD, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
@@ -2540,6 +2634,58 @@ static void dp4_signal_events(const std::vector<HANDLE> &evs)
     if (!set_ev) return;
     for (HANDLE h : evs) if (h) set_ev(h);
 }
+static bool dp_try_copy_player(DPPlayer &dst, const DPPlayer &src) noexcept
+{
+    dst.id = src.id;
+    dst.flags = src.flags;
+    dst.is_local = src.is_local;
+    dst.is_sysplayer = src.is_sysplayer;
+    dst.event = src.event;
+    dst.tcp_addr_be = src.tcp_addr_be;
+    dst.tcp_port_be = src.tcp_port_be;
+    dst.udp_addr_be = src.udp_addr_be;
+    dst.udp_port_be = src.udp_port_be;
+    if (!tt::try_str_reserve(dst.short_name, src.short_name.size()) ||
+        !tt::try_str_reserve(dst.long_name, src.long_name.size()) ||
+        !tt::try_vec_grow(dst.short_name_w, src.short_name_w.size()) ||
+        !tt::try_vec_grow(dst.long_name_w, src.long_name_w.size()) ||
+        !tt::try_vec_grow(dst.data, src.data.size()) ||
+        !tt::try_vec_grow(dst.members, src.members.size()))
+        return false;
+    dst.short_name = src.short_name;
+    dst.long_name = src.long_name;
+    dst.short_name_w.assign(src.short_name_w.begin(), src.short_name_w.end());
+    dst.long_name_w.assign(src.long_name_w.begin(), src.long_name_w.end());
+    dst.data.assign(src.data.begin(), src.data.end());
+    dst.members.assign(src.members.begin(), src.members.end());
+    return true;
+}
+
+static bool dp_try_copy_msg(DP4Obj::Msg &dst, const DP4Obj::Msg &src) noexcept
+{
+    dst.kind = src.kind;
+    dst.from = src.from;
+    dst.to = src.to;
+    dst.player_type = src.player_type;
+    dst.target_id = src.target_id;
+    dst.group_id = src.group_id;
+    dst.cur_players = src.cur_players;
+    dst.parent_id = src.parent_id;
+    dst.flags = src.flags;
+    if (!tt::try_vec_grow(dst.body, src.body.size()) ||
+        !tt::try_str_reserve(dst.short_a, src.short_a.size()) ||
+        !tt::try_str_reserve(dst.long_a, src.long_a.size()) ||
+        !tt::try_vec_grow(dst.short_w, src.short_w.size()) ||
+        !tt::try_vec_grow(dst.long_w, src.long_w.size()))
+        return false;
+    dst.body.assign(src.body.begin(), src.body.end());
+    dst.short_a = src.short_a;
+    dst.long_a = src.long_a;
+    dst.short_w.assign(src.short_w.begin(), src.short_w.end());
+    dst.long_w.assign(src.long_w.begin(), src.long_w.end());
+    return true;
+}
+
 static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD groupId, DWORD playerId)
 {
     std::vector<HANDLE> evs;
@@ -2552,7 +2698,17 @@ static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD groupId, DWORD playe
         if (git == s->groups.end()) return DPERR_INVALIDGROUP_;
         if (!s->players.count(playerId)) return DPERR_INVALIDPLAYER_;
         auto &mem = git->second.members;
-        if (std::find(mem.begin(), mem.end(), playerId) == mem.end()) mem.push_back(playerId);
+        bool need_mem = (std::find(mem.begin(), mem.end(), playerId) == mem.end());
+        size_t n_notify = 0;
+        for (const auto &kv : s->players) {
+            if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+            n_notify++;
+        }
+        if ((need_mem && !tt::try_vec_grow(mem, mem.size() + 1u)) ||
+            (n_notify && !tt::try_vec_grow(evs, n_notify)) ||
+            (n_notify && !tt::try_deque_push_n_ok(s->inbox, n_notify)))
+            return E_OUTOFMEMORY;
+        if (need_mem) mem.push_back(playerId);
         for (const auto &kv : s->players) {
             if (!kv.second.is_local || kv.second.is_sysplayer) continue;
             DP4Obj::Msg m{};
@@ -2832,7 +2988,13 @@ static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, voi
             if (pit == s->players.end() || pit->second.is_sysplayer) continue;
             if (want_local && !want_remote && !pit->second.is_local) continue;
             if (want_remote && !want_local && pit->second.is_local) continue;
-            snap->push_back(pit->second);
+            DPPlayer cp;
+            if (!dp_try_copy_player(cp, pit->second) || !tt::try_vec_grow(*snap, snap->size() + 1u)) {
+                l.unlock();
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
+            snap->push_back(std::move(cp));
         }
     }
     size_t name_cap = 0;
@@ -2893,12 +3055,22 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
         if (!s->session_open) { delete snap; return DPERR_NOSESSIONS_; }
         bool want_local = (flags & 0x8u) != 0, want_remote = (flags & 0x10u) != 0;
         const auto &src = is_group ? s->groups : s->players;
-        snap->reserve(src.size());
+        if (!src.empty() && !tt::try_vec_grow(*snap, src.size())) {
+            l.unlock();
+            delete snap;
+            return E_OUTOFMEMORY;
+        }
         for (const auto &kv : src) {
             if (kv.second.is_sysplayer) continue;
             if (want_local && !want_remote && !kv.second.is_local) continue;
             if (want_remote && !want_local && kv.second.is_local) continue;
-            snap->push_back(kv.second);
+            DPPlayer cp;
+            if (!dp_try_copy_player(cp, kv.second)) {
+                l.unlock();
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
+            snap->push_back(std::move(cp));
         }
     }
     size_t name_cap = 0;
@@ -3487,11 +3659,25 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         std::vector<int> kept;
         dp4_collect_tcp_replies(lsock, wait_ms, nullptr, *found, use_temp_listener ? nullptr : &kept);
         if (use_temp_listener) close(lsock);
-        tt::ScopedLock l(s->mtx);
-        s->enum_cache = *found;
-        if (!use_temp_listener) {
-            for (int fd : kept) s->peer_fds.push_back(fd);
+        std::vector<DP4Obj::CachedSession> cache_copy = *found;
+        std::vector<int> drop_fds;
+        {
+            tt::ScopedLock l(s->mtx);
+            s->enum_cache.swap(cache_copy);
+            if (!use_temp_listener && !kept.empty()) {
+                size_t total = 0;
+                if (s->peer_fds.empty()) {
+                    s->peer_fds.swap(kept);
+                } else if (tt::checked_add(s->peer_fds.size(), kept.size(), &total) &&
+                           tt::try_vec_grow(s->peer_fds, total)) {
+                    for (int fd : kept) s->peer_fds.push_back(fd);
+                    kept.clear();
+                } else {
+                    drop_fds.swap(kept);
+                }
+            }
         }
+        for (int fd : drop_fds) if (fd >= 0) close(fd);
     }
     pkt.clear(); pkt.shrink_to_fit();
     pw_u16.clear(); pw_u16.shrink_to_fit();
@@ -3932,29 +4118,38 @@ static void dp4_parse_super_enum_players(DP4Obj *s, const uint8_t *payload, size
         return true;
     };
 
-    tt::ScopedLock l(s->mtx);
-    s->players.clear();
-    s->groups.clear();
-    s->cur_players = 0;
+    std::map<DWORD, DPPlayer> new_players;
+    std::map<DWORD, DPPlayer> new_groups;
+    DWORD new_cur_players = 0;
+    uint16_t found_udp_port = 0;
     for (uint32_t i = 0; i < hdr.playerCount; i++) {
         DPPlayer p;
         if (!parse_entry(false, p)) break;
-        if (p.udp_port_be && !s->host_udp_port_be) s->host_udp_port_be = p.udp_port_be;
-        if (!p.is_sysplayer) s->cur_players++;
-        s->players[p.id] = std::move(p);
+        if (p.udp_port_be && !found_udp_port) found_udp_port = p.udp_port_be;
+        if (!p.is_sysplayer) new_cur_players++;
+        new_players[p.id] = std::move(p);
     }
     for (uint32_t i = 0; i < hdr.groupCount; i++) {
         DPPlayer g;
         if (!parse_entry(true, g)) break;
-        s->groups[g.id] = std::move(g);
+        new_groups[g.id] = std::move(g);
+    }
+    {
+        tt::ScopedLock l(s->mtx);
+        s->players.swap(new_players);
+        s->groups.swap(new_groups);
+        s->cur_players = new_cur_players;
+        if (found_udp_port && !s->host_udp_port_be) s->host_udp_port_be = found_udp_port;
     }
 }
 
 static void dp4_deliver_game_msg(DP4Obj *s, DWORD from_id, DWORD to_id, const uint8_t *data, size_t data_len)
 {
     std::vector<HANDLE> evs;
+    std::vector<DP4Obj::Msg> staged;
     {
         tt::ScopedLock l(s->mtx);
+        bool oom = false;
         if (to_id == 0 /* DPID_ALLPLAYERS */) {
             for (const auto &kv : s->players) {
                 if (!kv.second.is_local || kv.second.is_sysplayer) continue;
@@ -3962,8 +4157,16 @@ static void dp4_deliver_game_msg(DP4Obj *s, DWORD from_id, DWORD to_id, const ui
                 m.kind = DP4Obj::MsgKind::Raw;
                 m.from = from_id;
                 m.to = kv.first;
-                if (data_len > 0) m.body.assign(data, data + data_len);
-                s->inbox.push_back(std::move(m));
+                if (data_len > 0) {
+                    if (!tt::try_vec_grow(m.body, data_len)) { oom = true; break; }
+                    m.body.assign(data, data + data_len);
+                }
+                if (!tt::try_vec_grow(staged, staged.size() + 1u) ||
+                    (kv.second.event && !tt::try_vec_grow(evs, evs.size() + 1u))) {
+                    oom = true;
+                    break;
+                }
+                staged.push_back(std::move(m));
                 if (kv.second.event) evs.push_back(kv.second.event);
             }
         } else {
@@ -3973,10 +4176,24 @@ static void dp4_deliver_game_msg(DP4Obj *s, DWORD from_id, DWORD to_id, const ui
                 m.kind = DP4Obj::MsgKind::Raw;
                 m.from = from_id;
                 m.to = to_id;
-                if (data_len > 0) m.body.assign(data, data + data_len);
-                s->inbox.push_back(std::move(m));
-                if (it->second.event) evs.push_back(it->second.event);
+                if (data_len > 0) {
+                    if (!tt::try_vec_grow(m.body, data_len)) oom = true;
+                    else m.body.assign(data, data + data_len);
+                }
+                if (!oom && (!tt::try_vec_grow(staged, staged.size() + 1u) ||
+                             (it->second.event && !tt::try_vec_grow(evs, evs.size() + 1u))))
+                    oom = true;
+                if (!oom) {
+                    staged.push_back(std::move(m));
+                    if (it->second.event) evs.push_back(it->second.event);
+                }
             }
+        }
+        if (oom || (!staged.empty() && !tt::try_deque_push_n_ok(s->inbox, staged.size()))) {
+            evs.clear();
+        } else {
+            for (auto &m : staged) s->inbox.push_back(std::move(m));
+            staged.clear();
         }
     }
     dp4_signal_events(evs);
@@ -4063,10 +4280,11 @@ static void dp4_handle_tcp_frame(DP4Obj *s, const std::vector<uint8_t> &frame)
             off += cp.playerInfo.playerDataSize;
         }
         std::vector<HANDLE> evs;
+        std::vector<DP4Obj::Msg> staged;
         {
             tt::ScopedLock l(s->mtx);
-            s->cur_players++;
-            DWORD curp = s->cur_players;
+            DWORD curp = s->cur_players + 1;
+            bool oom = false;
             for (const auto &kv : s->players) {
                 if (!kv.second.is_local || kv.second.is_sysplayer) continue;
                 DP4Obj::Msg m{};
@@ -4077,15 +4295,39 @@ static void dp4_handle_tcp_frame(DP4Obj *s, const std::vector<uint8_t> &frame)
                 m.target_id = p.id;
                 m.cur_players = curp;
                 m.flags = 0; /* remote player create notification has dwFlags == 0 */
-                m.body = p.data;
+                if (!tt::try_vec_grow(m.body, p.data.size()) ||
+                    !tt::try_str_reserve(m.short_a, p.short_name.size()) ||
+                    !tt::try_str_reserve(m.long_a, p.long_name.size()) ||
+                    !tt::try_vec_grow(m.short_w, p.short_name_w.size()) ||
+                    !tt::try_vec_grow(m.long_w, p.long_name_w.size()) ||
+                    !tt::try_vec_grow(staged, staged.size() + 1u) ||
+                    (kv.second.event && !tt::try_vec_grow(evs, evs.size() + 1u))) {
+                    oom = true;
+                    break;
+                }
+                m.body.assign(p.data.begin(), p.data.end());
                 m.short_a = p.short_name;
                 m.long_a = p.long_name;
-                m.short_w = p.short_name_w;
-                m.long_w = p.long_name_w;
-                s->inbox.push_back(std::move(m));
+                m.short_w.assign(p.short_name_w.begin(), p.short_name_w.end());
+                m.long_w.assign(p.long_name_w.begin(), p.long_name_w.end());
+                staged.push_back(std::move(m));
                 if (kv.second.event) evs.push_back(kv.second.event);
             }
-            s->players[p.id] = std::move(p);
+            auto pit = s->players.find(p.id);
+            size_t dq_b = 0, need_b = 0;
+            size_t map_b = (pit == s->players.end()) ? (sizeof(decltype(s->players)::value_type) + sizeof(void *) * 4u + 64u) : 0u;
+            if (oom ||
+                !tt::deque_push_probe_bytes(s->inbox, staged.size(), &dq_b) ||
+                __builtin_add_overflow(dq_b, map_b, &need_b) ||
+                (need_b && !tt::try_alloc_probe(need_b))) {
+                evs.clear();
+            } else {
+                s->cur_players = curp;
+                for (auto &m : staged) s->inbox.push_back(std::move(m));
+                staged.clear();
+                if (pit != s->players.end()) pit->second = std::move(p);
+                else s->players.emplace(p.id, std::move(p));
+            }
         }
         dp4_signal_events(evs);
         return;
@@ -4097,11 +4339,15 @@ static void dp4_handle_tcp_frame(DP4Obj *s, const std::vector<uint8_t> &frame)
         if (gd.dataOffset <= plen && gd.dataSize <= plen - gd.dataOffset && gd.dataSize > 0)
             ndata.assign(payload + gd.dataOffset, payload + gd.dataOffset + gd.dataSize);
         std::vector<HANDLE> evs;
+        std::vector<DP4Obj::Msg> staged;
         {
             tt::ScopedLock l(s->mtx);
             auto git = s->groups.find(gd.groupId);
-            if (git != s->groups.end()) git->second.data = ndata;
+            bool oom = false;
+            if (git != s->groups.end() && !ndata.empty() && !tt::try_vec_grow(git->second.data, ndata.size()))
+                oom = true;
             for (const auto &kv : s->players) {
+                if (oom) break;
                 if (!kv.second.is_local || kv.second.is_sysplayer) continue;
                 DP4Obj::Msg m{};
                 m.kind = DP4Obj::MsgKind::SetPlayerOrGroupData;
@@ -4109,9 +4355,22 @@ static void dp4_handle_tcp_frame(DP4Obj *s, const std::vector<uint8_t> &frame)
                 m.to = kv.first;
                 m.player_type = 0 /* DPPLAYERTYPE_GROUP */;
                 m.target_id = gd.groupId;
-                m.body = ndata;
-                s->inbox.push_back(std::move(m));
+                if (!tt::try_vec_grow(m.body, ndata.size()) ||
+                    !tt::try_vec_grow(staged, staged.size() + 1u) ||
+                    (kv.second.event && !tt::try_vec_grow(evs, evs.size() + 1u))) {
+                    oom = true;
+                    break;
+                }
+                m.body.assign(ndata.begin(), ndata.end());
+                staged.push_back(std::move(m));
                 if (kv.second.event) evs.push_back(kv.second.event);
+            }
+            if (oom || (!staged.empty() && !tt::try_deque_push_n_ok(s->inbox, staged.size()))) {
+                evs.clear();
+            } else {
+                if (git != s->groups.end()) git->second.data.assign(ndata.begin(), ndata.end());
+                for (auto &m : staged) s->inbox.push_back(std::move(m));
+                staged.clear();
             }
         }
         dp4_signal_events(evs);
@@ -4535,13 +4794,26 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
                     s->host_fd = csock;
                     s->has_host_conn.store(true, std::memory_order_release);
                 }
+                std::vector<int> drop_fds;
                 {
                     tt::ScopedLock l(s->mtx);
                     s->sys_player_id = id_rep.id;
                     s->host_addr_be = dst.sin_addr.s_addr;
                     s->host_port_be = dst.sin_port;
-                    for (int fd : peers) s->peer_fds.push_back(fd);
+                    if (!peers.empty()) {
+                        size_t total = 0;
+                        if (s->peer_fds.empty()) {
+                            s->peer_fds.swap(peers);
+                        } else if (tt::checked_add(s->peer_fds.size(), peers.size(), &total) &&
+                                   tt::try_vec_grow(s->peer_fds, total)) {
+                            for (int fd : peers) s->peer_fds.push_back(fd);
+                            peers.clear();
+                        } else {
+                            drop_fds.swap(peers);
+                        }
+                    }
                 }
+                for (int fd : drop_fds) if (fd >= 0) close(fd);
                 if (pipe2(s->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
                     s->wake_pipe[0] = s->wake_pipe[1] = -1;
                 }
@@ -4592,7 +4864,14 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
             for (const auto &cs : s->enum_cache) {
                 if ((want_inst && tt_guid_eq(cs.sd.guidInstance, req.guidInstance)) ||
                     (!want_inst && want_app && tt_guid_eq(cs.sd.guidApplication, req.guidApplication))) {
-                    match = cs;
+                    if (!tt::try_vec_grow(match.name_w, cs.name_w.size()) ||
+                        !tt::try_str_reserve(match.name_a, cs.name_a.size()))
+                        return E_OUTOFMEMORY;
+                    match.sd = cs.sd;
+                    match.name_w.assign(cs.name_w.begin(), cs.name_w.end());
+                    match.name_a = cs.name_a;
+                    match.host_addr = cs.host_addr;
+                    match.host_port = cs.host_port;
                     has_match = true;
                     break;
                 }
@@ -4614,13 +4893,19 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
         pw_u16.push_back(0);
         HRESULT hr = dp4_open_join_wire(s, match, pw_u16);
         if (hr != DP_OK_) return hr;
+        std::vector<BYTE> sd_bytes;
+        if (!tt::try_vec_grow(sd_bytes, sizeof(match.sd))) return E_OUTOFMEMORY;
+        sd_bytes.assign((const BYTE *)&match.sd, (const BYTE *)&match.sd + sizeof(match.sd));
         tt::ScopedLock l(s->mtx);
-        s->session_desc.assign((const BYTE *)&match.sd, (const BYTE *)&match.sd + sizeof(match.sd));
+        s->session_desc = std::move(sd_bytes);
         s->session_open = true;
         return DP_OK_;
     }
+    std::vector<BYTE> sd_bytes;
+    if (!tt::try_vec_grow(sd_bytes, sizeof(req))) return E_OUTOFMEMORY;
+    sd_bytes.assign((const BYTE *)&req, (const BYTE *)&req + sizeof(req));
     tt::ScopedLock l(s->mtx);
-    s->session_desc.assign((const BYTE *)&req, (const BYTE *)&req + sizeof(req));
+    s->session_desc = std::move(sd_bytes);
     s->session_open = true;
     return DP_OK_;
 }
@@ -4755,9 +5040,11 @@ static HRESULT dp4_receive_impl(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD flags
         need = dp4_msg_serialized_size(m, ansi);
         if (!buf || have < need) {
             too_small = true;
+        } else if (peek_only) {
+            if (!dp_try_copy_msg(msg_copy, m)) return E_OUTOFMEMORY;
         } else {
-            msg_copy = peek_only ? m : std::move(s->inbox[match_idx]);
-            if (!peek_only) s->inbox.erase(s->inbox.begin() + (long)match_idx);
+            msg_copy = std::move(s->inbox[match_idx]);
+            s->inbox.erase(s->inbox.begin() + (long)match_idx);
         }
     }
     *psz = need;
@@ -4765,7 +5052,8 @@ static HRESULT dp4_receive_impl(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD flags
     if (need > 0 && !tt_mem_writable(buf, need)) {
         if (!peek_only) {
             tt::ScopedLock l(s->mtx);
-            s->inbox.insert(s->inbox.begin(), std::move(msg_copy));
+            if (tt::try_deque_push_ok(s->inbox))
+                s->inbox.push_front(std::move(msg_copy));
         }
         return E_POINTER;
     }
@@ -4818,6 +5106,7 @@ static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD flags, voi
             }
         }
         if (!to_all && to == from) return DP_OK_;
+        std::vector<DP4Obj::Msg> staged;
         if (to_all) {
             for (const auto &kv : s->players) {
                 if (!kv.second.is_local || kv.second.is_sysplayer || kv.first == from) continue;
@@ -4825,19 +5114,33 @@ static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD flags, voi
                 m.kind = DP4Obj::MsgKind::Raw;
                 m.from = from;
                 m.to = kv.first;
-                m.body = data;
-                s->inbox.push_back(std::move(m));
+                if (!tt::try_vec_grow(m.body, data.size()) ||
+                    !tt::try_vec_grow(staged, staged.size() + 1u) ||
+                    (kv.second.event && !tt::try_vec_grow(evs, evs.size() + 1u)))
+                    return E_OUTOFMEMORY;
+                m.body.assign(data.begin(), data.end());
+                staged.push_back(std::move(m));
                 if (kv.second.event) evs.push_back(kv.second.event);
+            }
+            if (!staged.empty()) {
+                if (!tt::try_deque_push_n_ok(s->inbox, staged.size())) return E_OUTOFMEMORY;
+                for (auto &m : staged) s->inbox.push_back(std::move(m));
+                staged.clear();
             }
         } else if (to_local) {
             DP4Obj::Msg m{};
             m.kind = DP4Obj::MsgKind::Raw;
             m.from = from;
             m.to = to;
-            m.body = data;
-            s->inbox.push_back(std::move(m));
             auto tit = s->players.find(to);
-            if (tit != s->players.end() && tit->second.event) evs.push_back(tit->second.event);
+            HANDLE tev = (tit != s->players.end()) ? tit->second.event : nullptr;
+            if (!tt::try_vec_grow(m.body, data.size()) ||
+                (tev && !tt::try_vec_grow(evs, evs.size() + 1u)) ||
+                !tt::try_deque_push_ok(s->inbox))
+                return E_OUTOFMEMORY;
+            m.body.assign(data.begin(), data.end());
+            s->inbox.push_back(std::move(m));
+            if (tev) evs.push_back(tev);
         }
         lport_be = s->listen_port_be;
         if (s->has_host_conn.load(std::memory_order_acquire) && (to_all || to_remote)) {
@@ -5766,11 +6069,23 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
     /* AddRef off-lock for the internal map slot before taking s->mtx. */
     static_cast<tt::IUnknown *>(b3d)->AddRef();
     void *old = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(s->mtx);
         auto it = s->bufs_3d.find(dvid);
-        if (it != s->bufs_3d.end()) old = it->second;
-        s->bufs_3d[dvid] = b3d;
+        if (it != s->bufs_3d.end()) {
+            old = it->second;
+            it->second = b3d;
+        } else if (!dp_map_can_insert(s->bufs_3d)) {
+            oom = true;
+        } else {
+            s->bufs_3d.emplace(dvid, b3d);
+        }
+    }
+    if (oom) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(b3d));
+        tt::com_release_safe(static_cast<tt::IUnknown *>(b3d));
+        return E_OUTOFMEMORY;
     }
     if (old && tt_probe_com_slots(old, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(old)->Release(); }
     if (!tt_poke(pp, b3d)) {

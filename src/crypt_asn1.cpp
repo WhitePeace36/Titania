@@ -3583,7 +3583,13 @@ oid_set *find_set(const char *name, bool create)
     for (oid_set *s : *oid_sets) if (s->name == name) return s;   /* another thread made it meanwhile */
     oid_set *s = new (std::nothrow) oid_set();
     if (!s) return nullptr;
-    s->name = name;
+    size_t nlen = strlen(name);
+    if (!tt::try_str_reserve(s->name, nlen) ||
+        !tt::try_vec_grow(*oid_sets, oid_sets->size() + 1u)) {
+        delete s;
+        return nullptr;
+    }
+    s->name.assign(name, nlen);
     oid_sets->push_back(s);
     return s;
 }
@@ -3604,7 +3610,7 @@ oid_func_addr *alloc_func_addr(HMODULE lib, bool own_lib, int initial_refs = 1)
     a->own_lib = own_lib;
     tt::ScopedWrLock l(oid_lock);
     if (!oid_addrs) oid_addrs = new (std::nothrow) std::vector<oid_func_addr *>();
-    if (!oid_addrs) { delete a; return nullptr; }
+    if (!oid_addrs || !tt::try_vec_grow(*oid_addrs, oid_addrs->size() + 1u)) { delete a; return nullptr; }
     oid_addrs->push_back(a);
     return a;
 }

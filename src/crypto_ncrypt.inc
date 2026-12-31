@@ -879,8 +879,17 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
             else {
                 ULONG r = 0;
                 NTSTATUS_ st = put_ffc_params(a, nullptr, 0, &r);
-                if (!st) { staged.resize(r); st = put_ffc_params(a, staged.data(), r, &r); }
-                status = nt2nte(st);
+                if (!st) {
+                    if (!tt::try_vec_grow(staged, r)) {
+                        status = NTE_NO_MEMORY__;
+                    } else {
+                        staged.resize(r);
+                        st = put_ffc_params(a, staged.data(), r, &r);
+                        status = nt2nte(st);
+                    }
+                } else {
+                    status = nt2nte(st);
+                }
             }
         } else if (pn(prop, "HWND Handle")) { if (!k->has_hwnd) status = NTE_NOT_FOUND__; else status = stage_bytes(&k->hwnd, sizeof k->hwnd); }
         else if (pn(prop, "Use Context")) {
@@ -2427,41 +2436,143 @@ void cng_notify_unlock(CngCfgState &st, tt::ScopedLock &lk)
 {
     if (st.notify_events.empty()) { lk.unlock(); return; }
     std::vector<tt::Ref> evs;
-    evs.reserve(st.notify_events.size());
-    for (const auto &kv : st.notify_events) {
-        if (tt_object_try_ref(kv.second.get())) evs.emplace_back(kv.second.get());
+    if (tt::try_vec_grow(evs, st.notify_events.size())) {
+        for (const auto &kv : st.notify_events) {
+            if (tt_object_try_ref(kv.second.get())) evs.emplace_back(kv.second.get());
+        }
     }
     lk.unlock();
     for (auto &ev : evs) tt_event_set(ev.get());
 }
 
-void cng_cfg_init_locked(CngCfgState &st)
+bool cng_try_assign_cstr(std::string &dst, const char *s) noexcept
 {
-    if (st.initialized) return;
-    st.initialized = true;
+    size_t n = strlen(s);
+    if (!tt::try_str_reserve(dst, n)) return false;
+    dst.assign(s, n);
+    return true;
+}
+
+bool cng_try_copy_str(std::string &dst, const std::string &src) noexcept
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst = src;
+    return true;
+}
+
+bool cng_try_upper_str(std::string &dst, const std::string &src) noexcept
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst.assign(src.data(), src.size());
+    for (char &c : dst) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    return true;
+}
+
+bool cng_try_fp_key(std::string &dst, ULONG table, const std::string &ctx_u, ULONG iface, const std::string &fn) noexcept
+{
+    char hdr[48];
+    int hlen = snprintf(hdr, sizeof(hdr), "%u:%u:", (unsigned)table, (unsigned)iface);
+    if (hlen < 0) return false;
+    size_t need = 0;
+    if (!tt::checked_add((size_t)hlen, ctx_u.size(), &need) ||
+        !tt::checked_add(need, (size_t)1u, &need) ||
+        !tt::checked_add(need, fn.size(), &need) ||
+        !tt::try_str_reserve(dst, need))
+        return false;
+    dst.assign(hdr, (size_t)hlen);
+    dst.append(ctx_u);
+    dst.push_back('|');
+    size_t fstart = dst.size();
+    dst.append(fn);
+    for (size_t i = fstart; i < dst.size(); i++) {
+        if (dst[i] >= 'a' && dst[i] <= 'z') dst[i] = (char)(dst[i] - 'a' + 'A');
+    }
+    return true;
+}
+
+bool cng_try_copy_str_vec(std::vector<std::string> &dst, const std::vector<std::string> &src) noexcept
+{
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const auto &s : src) {
+        std::string c;
+        if (!cng_try_copy_str(c, s)) return false;
+        dst.push_back(std::move(c));
+    }
+    return true;
+}
+
+bool cng_cfg_init_locked(CngCfgState &st)
+{
+    if (st.initialized) return true;
     constexpr ULONG CRYPT_LOCAL_ = 1u;
     constexpr ULONG BCRYPT_CIPHER_IF_ = 1u, BCRYPT_HASH_IF_ = 2u, BCRYPT_ASYM_IF_ = 3u,
                     BCRYPT_SECRET_IF_ = 4u, BCRYPT_SIGN_IF_ = 5u, BCRYPT_RNG_IF_ = 6u,
                     NCRYPT_KSP_IF_ = 0x00010001u, NCRYPT_SCHANNEL_IF_ = 0x00010002u;
-    st.providers["MICROSOFT PRIMITIVE PROVIDER"] = { "Microsoft Primitive Provider", "bcryptprimitives.dll", {} };
-    st.providers["MICROSOFT SOFTWARE KEY STORAGE PROVIDER"] = { "Microsoft Software Key Storage Provider", "ncryptprov.dll", {} };
-    st.providers["MICROSOFT SSL PROTOCOL PROVIDER"] = { "Microsoft SSL Protocol Provider", "ncryptsslp.dll", {} };
-    st.contexts[cng_ctx_key(CRYPT_LOCAL_, "DEFAULT")] = { "Default", 0 };
-    st.contexts[cng_ctx_key(CRYPT_LOCAL_, "SSL")]     = { "SSL", 0 };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_CIPHER_IF_ }] = { "AES", "3DES", "DES", "RC4", "RC2" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_HASH_IF_ }]   = { "SHA256", "SHA384", "SHA512", "SHA1", "MD5" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_ASYM_IF_ }]   = { "RSA" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_SECRET_IF_ }] = { "ECDH_P256", "ECDH_P384", "ECDH_P521", "DH" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_SIGN_IF_ }]   = { "RSA", "ECDSA_P256", "ECDSA_P384", "ECDSA_P521", "DSA" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_RNG_IF_ }]    = { "RNG" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", NCRYPT_KSP_IF_ }]    = { "RSA", "ECDSA_P256", "ECDSA_P384", "ECDH_P256", "ECDH_P384" };
-    st.ctx_funcs[{ CRYPT_LOCAL_, "SSL", NCRYPT_SCHANNEL_IF_ }]   = {
+    auto add_prov = [&](const char *k, const char *dn, const char *img) -> bool {
+        std::string ks;
+        CngProvInfo pi;
+        if (!cng_try_assign_cstr(ks, k) || !cng_try_assign_cstr(pi.display_name, dn) ||
+            !cng_try_assign_cstr(pi.image_um, img) || !tt::try_hash_insert_probe(st.providers))
+            return false;
+        st.providers.emplace(std::move(ks), std::move(pi));
+        return true;
+    };
+    auto add_ctx = [&](const char *k, const char *dn) -> bool {
+        std::string ks;
+        CngCtxInfo ci;
+        if (!cng_try_assign_cstr(ks, k) || !cng_try_assign_cstr(ci.display_name, dn) ||
+            !tt::try_hash_insert_probe(st.contexts))
+            return false;
+        st.contexts.emplace(std::move(ks), std::move(ci));
+        return true;
+    };
+    auto add_funcs = [&](const char *ctx_name, ULONG iface, const char *const *arr, size_t cnt) -> bool {
+        CngCfgKey k{ CRYPT_LOCAL_, {}, iface };
+        std::vector<std::string> v;
+        if (!cng_try_assign_cstr(k.ctx, ctx_name) || !tt::try_vec_grow(v, cnt)) return false;
+        for (size_t i = 0; i < cnt; i++) {
+            std::string fs;
+            if (!cng_try_assign_cstr(fs, arr[i])) return false;
+            v.push_back(std::move(fs));
+        }
+        if (!tt::try_hash_insert_probe(st.ctx_funcs)) return false;
+        st.ctx_funcs.emplace(std::move(k), std::move(v));
+        return true;
+    };
+    static const char *const f_cipher[] = { "AES", "3DES", "DES", "RC4", "RC2" };
+    static const char *const f_hash[]   = { "SHA256", "SHA384", "SHA512", "SHA1", "MD5" };
+    static const char *const f_asym[]   = { "RSA" };
+    static const char *const f_secret[] = { "ECDH_P256", "ECDH_P384", "ECDH_P521", "DH" };
+    static const char *const f_sign[]   = { "RSA", "ECDSA_P256", "ECDSA_P384", "ECDSA_P521", "DSA" };
+    static const char *const f_rng[]    = { "RNG" };
+    static const char *const f_ksp[]    = { "RSA", "ECDSA_P256", "ECDSA_P384", "ECDH_P256", "ECDH_P384" };
+    static const char *const f_ssl[]    = {
         "TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256",
         "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
         "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
         "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
         "TLS_RSA_WITH_AES_256_GCM_SHA384", "TLS_RSA_WITH_AES_128_GCM_SHA256"
     };
+    if (!add_prov("MICROSOFT PRIMITIVE PROVIDER", "Microsoft Primitive Provider", "bcryptprimitives.dll") ||
+        !add_prov("MICROSOFT SOFTWARE KEY STORAGE PROVIDER", "Microsoft Software Key Storage Provider", "ncryptprov.dll") ||
+        !add_prov("MICROSOFT SSL PROTOCOL PROVIDER", "Microsoft SSL Protocol Provider", "ncryptsslp.dll") ||
+        !add_ctx("1:DEFAULT", "Default") ||
+        !add_ctx("1:SSL", "SSL") ||
+        !add_funcs("DEFAULT", BCRYPT_CIPHER_IF_, f_cipher, sizeof(f_cipher) / sizeof(f_cipher[0])) ||
+        !add_funcs("DEFAULT", BCRYPT_HASH_IF_, f_hash, sizeof(f_hash) / sizeof(f_hash[0])) ||
+        !add_funcs("DEFAULT", BCRYPT_ASYM_IF_, f_asym, sizeof(f_asym) / sizeof(f_asym[0])) ||
+        !add_funcs("DEFAULT", BCRYPT_SECRET_IF_, f_secret, sizeof(f_secret) / sizeof(f_secret[0])) ||
+        !add_funcs("DEFAULT", BCRYPT_SIGN_IF_, f_sign, sizeof(f_sign) / sizeof(f_sign[0])) ||
+        !add_funcs("DEFAULT", BCRYPT_RNG_IF_, f_rng, sizeof(f_rng) / sizeof(f_rng[0])) ||
+        !add_funcs("DEFAULT", NCRYPT_KSP_IF_, f_ksp, sizeof(f_ksp) / sizeof(f_ksp[0])) ||
+        !add_funcs("SSL", NCRYPT_SCHANNEL_IF_, f_ssl, sizeof(f_ssl) / sizeof(f_ssl[0]))) {
+        st.providers.clear();
+        st.contexts.clear();
+        st.ctx_funcs.clear();
+        return false;
+    }
+    st.initialized = true;
+    return true;
 }
 
 template <class ListStruct>
@@ -2510,19 +2621,35 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ct
     if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
     std::string ctx_s, func_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
+    std::string cu = cng_upper(ctx_s);
+    std::string ck = cng_ctx_key(table, cu);
+    CngCfgKey cfg_k{ table, std::move(cu), iface };
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string cu = cng_upper(ctx_s);
-    if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end())
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    if (st.contexts.find(ck) == st.contexts.end())
         return (NTSTATUS_)0xC0000225u /* STATUS_NOT_FOUND */;
-    auto &vec = st.ctx_funcs[{ table, cu, iface }];
-    std::string fu = cng_upper(func_s);
-    for (auto it = vec.begin(); it != vec.end(); ++it) {
-        if (cng_upper(*it) == fu) { vec.erase(it); break; }
+    auto fit = st.ctx_funcs.find(cfg_k);
+    if (fit == st.ctx_funcs.end()) {
+        std::vector<std::string> nv;
+        if (!tt::try_vec_grow(nv, 1u)) return ST_NO_MEMORY;
+        nv.push_back(std::move(func_s));
+        if (!tt::try_hash_insert_probe(st.ctx_funcs)) return ST_NO_MEMORY;
+        st.ctx_funcs.emplace(std::move(cfg_k), std::move(nv));
+    } else {
+        auto &vec = fit->second;
+        auto existing = vec.end();
+        for (auto it = vec.begin(); it != vec.end(); ++it) {
+            if (strcasecmp(it->c_str(), func_s.c_str()) == 0) { existing = it; break; }
+        }
+        if (existing != vec.end()) {
+            vec.erase(existing);
+        } else if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+            return ST_NO_MEMORY;
+        }
+        if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(std::move(func_s));
+        else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), std::move(func_s));
     }
-    if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(func_s);
-    else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), func_s);
     cng_notify_unlock(st, lk);
     return ST_OK;
 }
@@ -2534,14 +2661,14 @@ static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunction(ULONG table, const WCHAR 
     if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
     std::string ctx_s, func_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
+    CngCfgKey cfg_k{ table, cng_upper(ctx_s), iface };
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    auto it = st.ctx_funcs.find({ table, cng_upper(ctx_s), iface });
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    auto it = st.ctx_funcs.find(cfg_k);
     if (it == st.ctx_funcs.end()) return ST_NOT_FOUND_;
-    std::string fu = cng_upper(func_s);
     for (auto vit = it->second.begin(); vit != it->second.end(); ++vit) {
-        if (cng_upper(*vit) == fu) {
+        if (strcasecmp(vit->c_str(), func_s.c_str()) == 0) {
             it->second.erase(vit);
             cng_notify_unlock(st, lk);
             return ST_OK;
@@ -2559,19 +2686,35 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const W
     std::string ctx_s, func_s, prov_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cng_read_wstr(provider, prov_s))
         return ST_INVALID_PARAMETER;
+    std::string cu = cng_upper(ctx_s);
+    std::string ck = cng_ctx_key(table, cu);
+    std::string fpk = cng_fp_key(table, cu, iface, cng_upper(func_s));
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string cu = cng_upper(ctx_s);
-    if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end())
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    if (st.contexts.find(ck) == st.contexts.end())
         return (NTSTATUS_)0xC0000225u /* STATUS_NOT_FOUND */;
-    auto &vec = st.func_provs[cng_fp_key(table, cu, iface, cng_upper(func_s))];
-    std::string pu = cng_upper(prov_s);
-    for (auto it = vec.begin(); it != vec.end(); ++it) {
-        if (cng_upper(*it) == pu) { vec.erase(it); break; }
+    auto fit = st.func_provs.find(fpk);
+    if (fit == st.func_provs.end()) {
+        std::vector<std::string> nv;
+        if (!tt::try_vec_grow(nv, 1u)) return ST_NO_MEMORY;
+        nv.push_back(std::move(prov_s));
+        if (!tt::try_hash_insert_probe(st.func_provs)) return ST_NO_MEMORY;
+        st.func_provs.emplace(std::move(fpk), std::move(nv));
+    } else {
+        auto &vec = fit->second;
+        auto existing = vec.end();
+        for (auto it = vec.begin(); it != vec.end(); ++it) {
+            if (strcasecmp(it->c_str(), prov_s.c_str()) == 0) { existing = it; break; }
+        }
+        if (existing != vec.end()) {
+            vec.erase(existing);
+        } else if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+            return ST_NO_MEMORY;
+        }
+        if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(std::move(prov_s));
+        else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), std::move(prov_s));
     }
-    if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(prov_s);
-    else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), prov_s);
     cng_notify_unlock(st, lk);
     return ST_OK;
 }
@@ -2585,14 +2728,14 @@ static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunctionProvider(ULONG table, cons
     std::string ctx_s, func_s, prov_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cng_read_wstr(provider, prov_s))
         return ST_INVALID_PARAMETER;
+    std::string fpk = cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s));
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    auto it = st.func_provs.find(cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s)));
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    auto it = st.func_provs.find(fpk);
     if (it == st.func_provs.end()) return ST_NOT_FOUND_;
-    std::string pu = cng_upper(prov_s);
     for (auto vit = it->second.begin(); vit != it->second.end(); ++vit) {
-        if (cng_upper(*vit) == pu) {
+        if (strcasecmp(vit->c_str(), prov_s.c_str()) == 0) {
             it->second.erase(vit);
             cng_notify_unlock(st, lk);
             return ST_OK;
@@ -2611,14 +2754,15 @@ static WINAPI NTSTATUS_ tt_BCryptEnumContextFunctions(ULONG table, const WCHAR *
         return ST_INVALID_PARAMETER;
     std::string ctx_s;
     if (!cng_read_wstr(ctx, ctx_s)) return ST_INVALID_PARAMETER;
+    CngCfgKey cfg_k{ table, cng_upper(ctx_s), iface };
     std::vector<std::string> items;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        auto it = st.ctx_funcs.find({ table, cng_upper(ctx_s), iface });
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        auto it = st.ctx_funcs.find(cfg_k);
         if (it == st.ctx_funcs.end()) return ST_NOT_FOUND_;
-        items = it->second;
+        if (!cng_try_copy_str_vec(items, it->second)) return ST_NO_MEMORY;
     }
     return cng_pack_str_list(items, buflen, buffer);
 }
@@ -2649,13 +2793,18 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterProvider(const WCHAR *provider, ULONG f
         std::string tmp;
         if (cng_read_wstr(reg->pUM->pszImage, tmp)) img_um = std::move(tmp);
     }
+    std::string key = cng_upper(prov_s);
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string key = cng_upper(prov_s);
-    if (!(flags & CRYPT_OVERWRITE_) && st.providers.find(key) != st.providers.end())
-        return ST_OBJECT_NAME_COLLISION_;
-    st.providers[key] = { prov_s, img_um, std::move(aliases) };
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    auto it = st.providers.find(key);
+    if (it != st.providers.end()) {
+        if (!(flags & CRYPT_OVERWRITE_)) return ST_OBJECT_NAME_COLLISION_;
+        it->second = { std::move(prov_s), std::move(img_um), std::move(aliases) };
+    } else {
+        if (!tt::try_hash_insert_probe(st.providers)) return ST_NO_MEMORY;
+        st.providers.emplace(std::move(key), CngProvInfo{ std::move(prov_s), std::move(img_um), std::move(aliases) });
+    }
     cng_notify_unlock(st, lk);
     return ST_OK;
 }
@@ -2665,10 +2814,11 @@ static WINAPI NTSTATUS_ tt_BCryptUnregisterProvider(const WCHAR *provider)
     constexpr NTSTATUS_ ST_NOT_FOUND_ = (NTSTATUS_)0xC0000225u;
     std::string prov_s;
     if (!cng_read_wstr(provider, prov_s)) return ST_INVALID_PARAMETER;
+    std::string key = cng_upper(prov_s);
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    auto it = st.providers.find(cng_upper(prov_s));
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    auto it = st.providers.find(key);
     if (it == st.providers.end()) return ST_NOT_FOUND_;
     st.providers.erase(it);
     cng_notify_unlock(st, lk);
@@ -2707,9 +2857,13 @@ static WINAPI NTSTATUS_ tt_BCryptEnumRegisteredProviders(ULONG *buflen, CRYPT_PR
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        names.reserve(st.providers.size());
-        for (const auto &kv : st.providers) names.push_back(kv.second.display_name);
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        if (!tt::try_vec_grow(names, st.providers.size())) return ST_NO_MEMORY;
+        for (const auto &kv : st.providers) {
+            std::string dn;
+            if (!cng_try_copy_str(dn, kv.second.display_name)) return ST_NO_MEMORY;
+            names.push_back(std::move(dn));
+        }
     }
     return cng_pack_str_list(names, buflen, buffer);
 }
@@ -2724,24 +2878,35 @@ static WINAPI NTSTATUS_ tt_BCryptQueryProviderRegistration(const WCHAR *provider
         return ST_INVALID_PARAMETER;
     std::string prov_s;
     if (!cng_read_wstr(provider, prov_s)) return ST_INVALID_PARAMETER;
+    std::string prov_u = cng_upper(prov_s);
     CngProvInfo info;
     std::vector<std::pair<ULONG, std::vector<std::string>>> ifaces;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        auto it = st.providers.find(cng_upper(prov_s));
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        auto it = st.providers.find(prov_u);
         if (it == st.providers.end()) return ST_NOT_FOUND;
-        info = it->second;
+        if (!cng_try_copy_str(info.display_name, it->second.display_name) ||
+            !cng_try_copy_str(info.image_um, it->second.image_um) ||
+            !cng_try_copy_str_vec(info.aliases, it->second.aliases))
+            return ST_NO_MEMORY;
+        bool is_prim = strcasecmp(info.display_name.c_str(), "Microsoft Primitive Provider") == 0;
+        bool is_ksp  = strcasecmp(info.display_name.c_str(), "Microsoft Software Key Storage Provider") == 0;
+        bool is_ssl  = strcasecmp(info.display_name.c_str(), "Microsoft SSL Protocol Provider") == 0;
         for (const auto &kv : st.ctx_funcs) {
             if (iface != 0 && kv.first.iface != iface) continue;
             if (kv.first.table != 1u) continue;
-            bool match = false;
-            std::string pu = cng_upper(info.display_name);
-            if (pu == "MICROSOFT PRIMITIVE PROVIDER" && kv.first.iface <= 6u) match = true;
-            else if (pu == "MICROSOFT SOFTWARE KEY STORAGE PROVIDER" && kv.first.iface == 0x00010001u) match = true;
-            else if (pu == "MICROSOFT SSL PROTOCOL PROVIDER" && kv.first.iface == 0x00010002u) match = true;
-            if (match) ifaces.push_back({ kv.first.iface, kv.second });
+            bool match = (is_prim && kv.first.iface <= 6u) ||
+                         (is_ksp && kv.first.iface == 0x00010001u) ||
+                         (is_ssl && kv.first.iface == 0x00010002u);
+            if (match) {
+                std::vector<std::string> fns;
+                if (!cng_try_copy_str_vec(fns, kv.second) ||
+                    !tt::try_vec_grow(ifaces, ifaces.size() + 1u))
+                    return ST_NO_MEMORY;
+                ifaces.push_back({ kv.first.iface, std::move(fns) });
+            }
         }
     }
     std::vector<std::vector<WCHAR>> w_aliases;
@@ -2861,12 +3026,13 @@ static WINAPI NTSTATUS_ tt_BCryptCreateContext(ULONG table, const WCHAR *ctx, CR
         if (!tt_mem_readable(cfg, sizeof(*cfg))) return ST_INVALID_PARAMETER;
         flags = cfg->dwFlags;
     }
+    std::string k = cng_ctx_key(table, cng_upper(ctx_s));
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string k = cng_ctx_key(table, cng_upper(ctx_s));
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     if (st.contexts.find(k) != st.contexts.end()) return ST_OBJECT_NAME_COLLISION_;
-    st.contexts[k] = { ctx_s, flags };
+    if (!tt::try_hash_insert_probe(st.contexts)) return ST_NO_MEMORY;
+    st.contexts.emplace(std::move(k), CngCtxInfo{ std::move(ctx_s), flags });
     cng_notify_unlock(st, lk);
     return ST_OK;
 }
@@ -2877,11 +3043,12 @@ static WINAPI NTSTATUS_ tt_BCryptDeleteContext(ULONG table, const WCHAR *ctx)
     if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
     std::string ctx_s;
     if (!cng_read_wstr(ctx, ctx_s)) return ST_INVALID_PARAMETER;
+    std::string cu = cng_upper(ctx_s);
+    std::string ck = cng_ctx_key(table, cu);
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string cu = cng_upper(ctx_s);
-    auto it = st.contexts.find(cng_ctx_key(table, cu));
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    auto it = st.contexts.find(ck);
     if (it == st.contexts.end()) return ST_NOT_FOUND;
     st.contexts.erase(it);
     for (auto fit = st.ctx_funcs.begin(); fit != st.ctx_funcs.end();) {
@@ -2905,9 +3072,16 @@ static WINAPI NTSTATUS_ tt_BCryptEnumContexts(ULONG table, ULONG *buflen, CRYPT_
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        for (const auto &kv : st.contexts)
-            if (kv.first.compare(0, plen, prefix) == 0) items.push_back(kv.second.display_name);
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        for (const auto &kv : st.contexts) {
+            if (kv.first.compare(0, plen, prefix) == 0) {
+                std::string dn;
+                if (!cng_try_copy_str(dn, kv.second.display_name) ||
+                    !tt::try_vec_grow(items, items.size() + 1u))
+                    return ST_NO_MEMORY;
+                items.push_back(std::move(dn));
+            }
+        }
     }
     return cng_pack_str_list(items, buflen, buffer);
 }
@@ -2920,10 +3094,11 @@ static WINAPI NTSTATUS_ tt_BCryptConfigureContext(ULONG table, const WCHAR *ctx,
     if (!cng_read_wstr(ctx, ctx_s) || !cfg || !tt_mem_readable(cfg, sizeof(*cfg)))
         return ST_INVALID_PARAMETER;
     ULONG cfg_flags = cfg->dwFlags;
+    std::string ck = cng_ctx_key(table, cng_upper(ctx_s));
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    auto it = st.contexts.find(cng_ctx_key(table, cng_upper(ctx_s)));
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    auto it = st.contexts.find(ck);
     if (it == st.contexts.end()) return ST_NOT_FOUND;
     it->second.flags = cfg_flags;
     cng_notify_unlock(st, lk);
@@ -2938,12 +3113,13 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextConfiguration(ULONG table, const WC
         return ST_INVALID_PARAMETER;
     std::string ctx_s;
     if (!cng_read_wstr(ctx, ctx_s)) return ST_INVALID_PARAMETER;
+    std::string ck = cng_ctx_key(table, cng_upper(ctx_s));
     ULONG flags = 0;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        auto it = st.contexts.find(cng_ctx_key(table, cng_upper(ctx_s)));
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        auto it = st.contexts.find(ck);
         if (it == st.contexts.end()) return ST_NOT_FOUND;
         flags = it->second.flags;
     }
@@ -2972,12 +3148,19 @@ static WINAPI NTSTATUS_ tt_BCryptConfigureContextFunction(ULONG table, const WCH
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cfg || !tt_mem_readable(cfg, sizeof(*cfg)))
         return ST_INVALID_PARAMETER;
     ULONG cfg_flags = cfg->dwFlags;
+    std::string cu = cng_upper(ctx_s);
+    std::string ck = cng_ctx_key(table, cu);
+    std::string fpk = cng_fp_key(table, cu, iface, cng_upper(func_s));
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string cu = cng_upper(ctx_s);
-    if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end()) return ST_NOT_FOUND;
-    st.func_configs[cng_fp_key(table, cu, iface, cng_upper(func_s))] = cfg_flags;
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    if (st.contexts.find(ck) == st.contexts.end()) return ST_NOT_FOUND;
+    auto it = st.func_configs.find(fpk);
+    if (it != st.func_configs.end()) it->second = cfg_flags;
+    else {
+        if (!tt::try_hash_insert_probe(st.func_configs)) return ST_NO_MEMORY;
+        st.func_configs.emplace(std::move(fpk), cfg_flags);
+    }
     cng_notify_unlock(st, lk);
     return ST_OK;
 }
@@ -2991,21 +3174,24 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextFunctionConfiguration(ULONG table, 
         return ST_INVALID_PARAMETER;
     std::string ctx_s, func_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
+    std::string cu = cng_upper(ctx_s);
+    std::string ck = cng_ctx_key(table, cu);
+    std::string fpk = cng_fp_key(table, cu, iface, cng_upper(func_s));
+    CngCfgKey cfg_k{ table, std::move(cu), iface };
     ULONG flags = 0;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        std::string cu = cng_upper(ctx_s), fu = cng_upper(func_s);
-        if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end()) return ST_NOT_FOUND;
-        auto cit = st.func_configs.find(cng_fp_key(table, cu, iface, fu));
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        if (st.contexts.find(ck) == st.contexts.end()) return ST_NOT_FOUND;
+        auto cit = st.func_configs.find(fpk);
         if (cit != st.func_configs.end()) {
             flags = cit->second;
         } else {
-            auto fit = st.ctx_funcs.find({ table, cu, iface });
+            auto fit = st.ctx_funcs.find(cfg_k);
             bool found = false;
             if (fit != st.ctx_funcs.end())
-                for (const auto &x : fit->second) if (cng_upper(x) == fu) { found = true; break; }
+                for (const auto &x : fit->second) if (strcasecmp(x.c_str(), func_s.c_str()) == 0) { found = true; break; }
             if (!found) return ST_NOT_FOUND;
         }
     }
@@ -3034,25 +3220,31 @@ static WINAPI NTSTATUS_ tt_BCryptEnumContextFunctionProviders(ULONG table, const
         return ST_INVALID_PARAMETER;
     std::string ctx_s, func_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
+    std::string cu = cng_upper(ctx_s);
+    std::string fpk = cng_fp_key(table, cu, iface, cng_upper(func_s));
+    CngCfgKey cfg_k{ table, std::move(cu), iface };
     std::vector<std::string> provs;
+    bool use_default = false;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        std::string cu = cng_upper(ctx_s), fu = cng_upper(func_s);
-        auto it = st.func_provs.find(cng_fp_key(table, cu, iface, fu));
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        auto it = st.func_provs.find(fpk);
         if (it != st.func_provs.end() && !it->second.empty()) {
-            provs = it->second;
+            if (!cng_try_copy_str_vec(provs, it->second)) return ST_NO_MEMORY;
         } else {
-            auto fit = st.ctx_funcs.find({ table, cu, iface });
+            auto fit = st.ctx_funcs.find(cfg_k);
             bool found = false;
             if (fit != st.ctx_funcs.end())
-                for (const auto &x : fit->second) if (cng_upper(x) == fu) { found = true; break; }
+                for (const auto &x : fit->second) if (strcasecmp(x.c_str(), func_s.c_str()) == 0) { found = true; break; }
             if (!found) return ST_NOT_FOUND;
-            if (iface == 0x00010001u) provs = { "Microsoft Software Key Storage Provider" };
-            else if (iface == 0x00010002u) provs = { "Microsoft SSL Protocol Provider" };
-            else provs = { "Microsoft Primitive Provider" };
+            use_default = true;
         }
+    }
+    if (use_default) {
+        if (iface == 0x00010001u) provs = { "Microsoft Software Key Storage Provider" };
+        else if (iface == 0x00010002u) provs = { "Microsoft SSL Protocol Provider" };
+        else provs = { "Microsoft Primitive Provider" };
     }
     return cng_pack_str_list(provs, buflen, buffer);
 }
@@ -3078,16 +3270,22 @@ static WINAPI NTSTATUS_ tt_BCryptSetContextFunctionProperty(ULONG table, const W
             off += take;
         }
     }
+    std::string cu = cng_upper(ctx_s);
+    std::string ck = cng_ctx_key(table, cu);
+    std::string pk = cng_fp_key(table, cu, iface, cng_upper(func_s)) + "|" + cng_upper(prop_s);
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
-    cng_cfg_init_locked(st);
-    std::string cu = cng_upper(ctx_s);
-    if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end()) return ST_NOT_FOUND;
-    std::string pk = cng_fp_key(table, cu, iface, cng_upper(func_s)) + "|" + cng_upper(prop_s);
+    if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+    if (st.contexts.find(ck) == st.contexts.end()) return ST_NOT_FOUND;
     if (cbval == 0 && !pbval) {
         st.func_props.erase(pk);
     } else {
-        st.func_props[pk] = std::move(staged);
+        auto it = st.func_props.find(pk);
+        if (it != st.func_props.end()) it->second = std::move(staged);
+        else {
+            if (!tt::try_hash_insert_probe(st.func_props)) return ST_NO_MEMORY;
+            st.func_props.emplace(std::move(pk), std::move(staged));
+        }
     }
     cng_notify_unlock(st, lk);
     return ST_OK;
@@ -3103,12 +3301,12 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextFunctionProperty(ULONG table, const
     std::string ctx_s, func_s, prop_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cng_read_wstr(prop, prop_s))
         return ST_INVALID_PARAMETER;
+    std::string pk = cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s)) + "|" + cng_upper(prop_s);
     std::shared_ptr<tt::TryBuf> val;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
-        std::string pk = cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s)) + "|" + cng_upper(prop_s);
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         auto it = st.func_props.find(pk);
         if (it == st.func_props.end()) return ST_NOT_FOUND;
         val = it->second;
@@ -3163,27 +3361,36 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        cng_cfg_init_locked(st);
+        if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
+        std::string fpk, pr_u;
         for (const auto &kv : st.ctx_funcs) {
             if (kv.first.table != 1u || kv.first.ctx != ctx_u) continue;
             if (iface != 0 && kv.first.iface != iface) continue;
             for (const auto &fn : kv.second) {
-                if (!func_u.empty() && cng_upper(fn) != func_u) continue;
-                std::vector<std::string> provs;
-                auto pit = st.func_provs.find(cng_fp_key(1u, ctx_u, kv.first.iface, cng_upper(fn)));
-                if (pit != st.func_provs.end() && !pit->second.empty()) {
-                    provs = pit->second;
-                } else {
-                    if (kv.first.iface == 0x00010001u) provs = { "Microsoft Software Key Storage Provider" };
-                    else if (kv.first.iface == 0x00010002u) provs = { "Microsoft SSL Protocol Provider" };
-                    else provs = { "Microsoft Primitive Provider" };
-                }
-                for (const auto &pr : provs) {
-                    if (!prov_u.empty() && cng_upper(pr) != prov_u) continue;
-                    std::string img = "bcryptprimitives.dll";
-                    auto pi = st.providers.find(cng_upper(pr));
-                    if (pi != st.providers.end() && !pi->second.image_um.empty()) img = pi->second.image_um;
-                    out.push_back({ kv.first.iface, fn, pr, img });
+                if (!func_u.empty() && strcasecmp(fn.c_str(), func_u.c_str()) != 0) continue;
+                if (!cng_try_fp_key(fpk, 1u, ctx_u, kv.first.iface, fn)) return ST_NO_MEMORY;
+                auto pit = st.func_provs.find(fpk);
+                const char *def_prov = (kv.first.iface == 0x00010001u) ? "Microsoft Software Key Storage Provider"
+                                     : (kv.first.iface == 0x00010002u) ? "Microsoft SSL Protocol Provider"
+                                                                       : "Microsoft Primitive Provider";
+                const std::vector<std::string> *plist = (pit != st.func_provs.end() && !pit->second.empty()) ? &pit->second : nullptr;
+                size_t pcnt = plist ? plist->size() : 1u;
+                for (size_t idx = 0; idx < pcnt; idx++) {
+                    const char *pr_cstr = plist ? (*plist)[idx].c_str() : def_prov;
+                    size_t pr_len = plist ? (*plist)[idx].size() : strlen(def_prov);
+                    if (!prov_u.empty() && strcasecmp(pr_cstr, prov_u.c_str()) != 0) continue;
+                    std::string pr_tmp;
+                    if (!tt::try_str_reserve(pr_tmp, pr_len)) return ST_NO_MEMORY;
+                    pr_tmp.assign(pr_cstr, pr_len);
+                    if (!cng_try_upper_str(pr_u, pr_tmp)) return ST_NO_MEMORY;
+                    auto pi = st.providers.find(pr_u);
+                    const char *img_cstr = (pi != st.providers.end() && !pi->second.image_um.empty()) ? pi->second.image_um.c_str() : "bcryptprimitives.dll";
+                    std::string fn_c, img_c;
+                    if (!cng_try_copy_str(fn_c, fn) ||
+                        !cng_try_assign_cstr(img_c, img_cstr) ||
+                        !tt::try_vec_grow(out, out.size() + 1u))
+                        return ST_NO_MEMORY;
+                    out.push_back({ kv.first.iface, std::move(fn_c), std::move(pr_tmp), std::move(img_c) });
                     if (!(flags & CRYPT_ALL_PROVIDERS_)) break;
                 }
                 if (!(flags & CRYPT_ALL_FUNCTIONS_) && !out.empty()) break;
@@ -3803,7 +4010,7 @@ static WINAPI LONG tt_NCryptQueryProtectionDescriptorName(const WCHAR *name, WCH
         tt::ScopedLock lk(st.lock);
         auto it = st.named_descs.find(key);
         if (it == st.named_descs.end()) return NTE_NOT_FOUND__;
-        found = it->second;
+        if (!cng_try_copy_str(found, it->second)) return NTE_NO_MEMORY__;
     }
     std::vector<WCHAR> w = cr::u2w(found);
     SIZE_T need = (SIZE_T)w.size();
@@ -3833,12 +4040,12 @@ static WINAPI LONG tt_NCryptCreateProtectionDescriptor(const WCHAR *desc_str, DW
     if (!cng_read_wstr(desc_str, s, 4096)) return NTE_INVALID_PARAMETER__;
     std::string rule = s;
     if (flags & NCRYPT_NAMED_DESC_) {
+        std::string key = std::string((flags & NCRYPT_MACHINE_KEY_) ? "m:" : "u:") + cng_upper(s);
         auto &st = dpapi_ng();
         tt::ScopedLock lk(st.lock);
-        std::string key = std::string((flags & NCRYPT_MACHINE_KEY_) ? "m:" : "u:") + cng_upper(s);
         auto it = st.named_descs.find(key);
         if (it == st.named_descs.end()) return NTE_NOT_FOUND__;
-        rule = it->second;
+        if (!cng_try_copy_str(rule, it->second)) return NTE_NO_MEMORY__;
     }
     auto *d = new (std::nothrow) nc_prot_desc();
     if (!d) return NTE_NO_MEMORY__;

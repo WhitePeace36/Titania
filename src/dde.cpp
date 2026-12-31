@@ -412,7 +412,10 @@ static void hsz_release_internal_ref_locked(HANDLE h)
 
 static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool internal = false)
 {
-    std::u16string low = to_lower_u16(text);
+    std::u16string low;
+    if (!tt::try_str_reserve(low, text.size())) return nullptr;
+    low.assign(text.data(), text.size());
+    for (char16_t &c : low) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     auto it = strings_by_lower.find(low);
     if (it != strings_by_lower.end()) {
         auto sit = strings_by_handle.find(it->second);
@@ -420,8 +423,13 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool 
             if (internal) {
                 if (sit->second->internal_refs < UINT32_MAX) sit->second->internal_refs++;
             } else {
-                uint32_t &rc = sit->second->inst_refs[inst_id];
-                if (rc < UINT32_MAX) rc++;
+                auto rit = sit->second->inst_refs.find(inst_id);
+                if (rit != sit->second->inst_refs.end()) {
+                    if (rit->second < UINT32_MAX) rit->second++;
+                } else {
+                    if (!tt::try_hash_insert_probe(sit->second->inst_refs)) return nullptr;
+                    sit->second->inst_refs.emplace(inst_id, 1u);
+                }
             }
             return sit->second->handle;
         }
@@ -437,19 +445,37 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool 
     if (!hval) return nullptr;
     std::unique_ptr<DdeString> entry(new (std::nothrow) DdeString());
     if (!entry) return nullptr;
+    if (!tt::try_str_reserve(entry->text, text.size()) ||
+        !tt::try_str_reserve(entry->lower, low.size()))
+        return nullptr;
     entry->handle = (HANDLE)hval;
     entry->text = text;
     entry->lower = low;
+    if (internal) {
+        entry->internal_refs = 1;
+    } else {
+        if (!tt::try_hash_insert_probe(entry->inst_refs)) return nullptr;
+        entry->inst_refs.emplace(inst_id, 1u);
+    }
     {
         typedef WORD (WINAPI *aa_t)(const WCHAR *);
         if (auto aa = (aa_t)TT_BL_CACHED("kernel32", "AddAtomW"))
             entry->local_atom = aa(reinterpret_cast<const WCHAR *>(text.c_str()));
     }
-    if (internal) entry->internal_refs = 1;
-    else entry->inst_refs[inst_id] = 1;
+    size_t b_low = 0, b_hnd = 0, b_tot = 0;
+    if (!tt::hash_insert_probe_bytes(strings_by_lower, &b_low) ||
+        !tt::hash_insert_probe_bytes(strings_by_handle, &b_hnd) ||
+        __builtin_add_overflow(b_low, b_hnd, &b_tot) ||
+        !tt::try_alloc_probe(b_tot)) {
+        if (entry->local_atom) {
+            typedef WORD (WINAPI *da_t)(WORD);
+            if (auto da = (da_t)TT_BL_CACHED("kernel32", "DeleteAtom")) da(entry->local_atom);
+        }
+        return nullptr;
+    }
     HANDLE res = entry->handle;
-    strings_by_lower[low] = hval;
-    strings_by_handle[hval] = std::move(entry);
+    strings_by_lower.emplace(std::move(low), hval);
+    strings_by_handle.emplace(hval, std::move(entry));
     return res;
 }
 
@@ -473,8 +499,9 @@ static HANDLE data_alloc_locked(DWORD inst_id, const void *src, size_t cb, size_
     d->app_owned = app_owned;
     if (total > 0 && !d->bytes.resize_zero(total)) return nullptr;
     if (src && cb > 0) memcpy(d->bytes.data() + off, src, cb);
+    if (!tt::try_hash_insert_probe(data_handles)) return nullptr;
     HANDLE res = d->handle;
-    data_handles[hval] = std::move(d);
+    data_handles.emplace(hval, std::move(d));
     return res;
 }
 
@@ -838,17 +865,23 @@ static std::vector<DWORD> collect_candidate_servers_locked(DWORD client_inst_id,
         if (in->id == client_inst_id && (in->af_cmd & CBF_FAIL_SELFCONNECTIONS_)) continue;
         if (hszService) {
             if (inst_has_service_locked(in, hszService)) {
-                registered_matches.push_back(in->id);
+                if (tt::try_vec_grow(registered_matches, registered_matches.size() + 1u))
+                    registered_matches.push_back(in->id);
             } else if (!in->filter_on) {
-                open_servers.push_back(in->id);
+                if (tt::try_vec_grow(open_servers, open_servers.size() + 1u))
+                    open_servers.push_back(in->id);
             }
         } else {
-            if (!in->filter_on || !in->services.empty()) open_servers.push_back(in->id);
+            if ((!in->filter_on || !in->services.empty()) &&
+                tt::try_vec_grow(open_servers, open_servers.size() + 1u))
+                open_servers.push_back(in->id);
         }
     }
     std::sort(registered_matches.begin(), registered_matches.end());
     std::sort(open_servers.begin(), open_servers.end());
-    registered_matches.insert(registered_matches.end(), open_servers.begin(), open_servers.end());
+    if (!open_servers.empty() &&
+        tt::try_vec_grow(registered_matches, registered_matches.size() + open_servers.size()))
+        registered_matches.insert(registered_matches.end(), open_servers.begin(), open_servers.end());
     return registered_matches;
 }
 
@@ -1877,7 +1910,11 @@ static UINT dde_init_common(DWORD *pidInst, PFNCALLBACK_ pfnCallback, DWORD afCm
     in->cb_state = EC_ENABLEALL_;
     in->last_error = DMLERR_NO_ERROR_;
     in->tid = gettid();
-    instances[id] = std::move(in);
+    if (!tt::try_hash_insert_probe(instances)) {
+        pthread_mutex_unlock(&dde_lock);
+        return DMLERR_MEMORY_ERROR_;
+    }
+    instances.emplace(id, std::move(in));
     pthread_mutex_unlock(&dde_lock);
 
     if (!tt_probe_poke_copy(pidInst, &id, sizeof id)) {
@@ -1918,7 +1955,9 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
 
     /* Collect all conversations owned by this instance */
     for (const auto &kv : convs) {
-        if (kv.second && kv.second->inst_id == idInst) to_disconnect.push_back(kv.second->handle);
+        if (kv.second && kv.second->inst_id == idInst &&
+            tt::try_vec_grow(to_disconnect, to_disconnect.size() + 1u))
+            to_disconnect.push_back(kv.second->handle);
     }
 
     /* Collect service unregistration notifications for other instances (validated per-target on dispatch) */
@@ -1927,6 +1966,9 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
             DdeInstance *other = kv.second.get();
             if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
             if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
+            if (!tt::try_vec_grow(uc->held_hszs, uc->held_hszs.size() + 1u) ||
+                !tt::try_vec_grow(unreg_notes, unreg_notes.size() + 1u))
+                continue;
             hsz_add_internal_ref_locked(svc);
             uc->held_hszs.push_back(svc);
             PendingNotify n;
@@ -2566,8 +2608,14 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
         DdeString *ds = find_hsz_locked(svc);
         if (!ds) return svc;
         char suf[32];
-        snprintf(suf, sizeof suf, "(0x%0*llx)", (int)(2 * sizeof(ULONG_PTR)), (unsigned long long)(uintptr_t)srv_hwnd);
-        std::u16string inst_name = ds->text;
+        int slen = snprintf(suf, sizeof suf, "(0x%0*llx)", (int)(2 * sizeof(ULONG_PTR)), (unsigned long long)(uintptr_t)srv_hwnd);
+        if (slen < 0) return svc;
+        size_t need = 0;
+        std::u16string inst_name;
+        if (!tt::checked_add(ds->text.size(), (size_t)slen, &need) ||
+            !tt::try_str_reserve(inst_name, need))
+            return svc;
+        inst_name.assign(ds->text.data(), ds->text.size());
         for (const char *p = suf; *p; p++) inst_name.push_back((char16_t)(unsigned char)*p);
         HANDLE h = hsz_intern_locked(0, inst_name, true);
         return h ? h : svc;
@@ -2587,14 +2635,25 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
             return nullptr;
         }
         if (!inst_has_service_locked(in, hsz1)) {
+            if (!tt::try_vec_grow(in->services, in->services.size() + 1u)) {
+                in->last_error = DMLERR_MEMORY_ERROR_;
+                pthread_mutex_unlock(&dde_lock);
+                return nullptr;
+            }
             hsz_add_internal_ref_locked(hsz1);
             in->services.push_back(hsz1);
             HANDLE inst_hsz = make_inst_svc_hsz_locked(hsz1, in->srv_hwnd);
-            if (inst_hsz != hsz1) held_hszs.push_back(inst_hsz);
+            if (inst_hsz != hsz1) {
+                if (tt::try_vec_grow(held_hszs, held_hszs.size() + 1u)) held_hszs.push_back(inst_hsz);
+                else { hsz_release_internal_ref_locked(inst_hsz); inst_hsz = hsz1; }
+            }
             for (const auto &kv : instances) {
                 DdeInstance *other = kv.second.get();
                 if (!other || other->uninitializing || !other->cb) continue;
                 if (other->af_cmd & CBF_SKIP_REGISTRATIONS_) continue;
+                if (!tt::try_vec_grow(held_hszs, held_hszs.size() + 2u) ||
+                    !tt::try_vec_grow(notes, notes.size() + 1u))
+                    continue;
                 hsz_add_internal_ref_locked(hsz1);
                 held_hszs.push_back(hsz1);
                 hsz_add_internal_ref_locked(inst_hsz);
@@ -2617,17 +2676,28 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
         } else {
             auto it = std::find(in->services.begin(), in->services.end(), hsz1);
             if (it != in->services.end()) {
+                if (!tt::try_vec_grow(removed, 1u)) {
+                    in->last_error = DMLERR_MEMORY_ERROR_;
+                    pthread_mutex_unlock(&dde_lock);
+                    return nullptr;
+                }
                 removed.push_back(*it);
                 in->services.erase(it);
             }
         }
         for (HANDLE svc : removed) {
             HANDLE inst_hsz = make_inst_svc_hsz_locked(svc, in->srv_hwnd);
-            if (inst_hsz != svc) held_hszs.push_back(inst_hsz);
+            if (inst_hsz != svc) {
+                if (tt::try_vec_grow(held_hszs, held_hszs.size() + 1u)) held_hszs.push_back(inst_hsz);
+                else { hsz_release_internal_ref_locked(inst_hsz); inst_hsz = svc; }
+            }
             for (const auto &kv : instances) {
                 DdeInstance *other = kv.second.get();
                 if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
                 if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
+                if (!tt::try_vec_grow(held_hszs, held_hszs.size() + 2u) ||
+                    !tt::try_vec_grow(notes, notes.size() + 1u))
+                    continue;
                 hsz_add_internal_ref_locked(svc);
                 held_hszs.push_back(svc);
                 hsz_add_internal_ref_locked(inst_hsz);
@@ -2774,10 +2844,12 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
         pthread_mutex_lock(&dde_lock);
         std::unique_ptr<DdeConvList> cl(new (std::nothrow) DdeConvList());
         if (cl) list_h = alloc_list_handle_locked();
-        if (cl && list_h) {
+        if (cl && list_h && tt::try_hash_insert_probe(conv_lists)) {
             cl->handle = list_h;
             cl->inst_id = idInst;
-            conv_lists[(uintptr_t)list_h] = std::move(cl);
+            conv_lists.emplace((uintptr_t)list_h, std::move(cl));
+        } else {
+            list_h = nullptr;
         }
         pthread_mutex_unlock(&dde_lock);
         if (!list_h) {
@@ -2827,6 +2899,7 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
                         memcpy(&hp, pd->bytes.data() + i * sizeof(HSZPAIR_), sizeof hp);
                         if (!hp.hszSvc && !hp.hszTopic) break;
                         if ((!hp.hszSvc || find_hsz_locked(hp.hszSvc)) && (!hp.hszTopic || find_hsz_locked(hp.hszTopic))) {
+                            if (!tt::try_vec_grow(*pairs, pairs->size() + 1u)) break;
                             hsz_add_internal_ref_locked(hp.hszSvc);
                             hsz_add_internal_ref_locked(hp.hszTopic);
                             pairs->push_back(hp);
@@ -3202,8 +3275,14 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
                     }
                 }
                 if (!exists) {
-                    hsz_add_internal_ref_locked(hszItem);
-                    sc->advises.push_back({ hszItem, wFmt, (wType & XTYPF_NODATA_) != 0, (wType & XTYPF_ACKREQ_) != 0 });
+                    if (!tt::try_vec_grow(sc->advises, sc->advises.size() + 1u)) {
+                        if (cli) cli->last_error = DMLERR_MEMORY_ERROR_;
+                        result_handle = nullptr;
+                        out_flags = 0;
+                    } else {
+                        hsz_add_internal_ref_locked(hszItem);
+                        sc->advises.push_back({ hszItem, wFmt, (wType & XTYPF_NODATA_) != 0, (wType & XTYPF_ACKREQ_) != 0 });
+                    }
                 }
             }
         } else {
@@ -3328,7 +3407,9 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
         return FALSE;
     }
 
+    bool adv_oom = false;
     for (const auto &kv : convs) {
+        if (adv_oom) break;
         DdeConv *sc = kv.second.get();
         if (!sc || sc->is_client || sc->inst_id != idInst) continue;
         if (!(sc->status & ST_CONNECTED_)) continue;
@@ -3338,10 +3419,21 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
         if (!cc || !cli || !cli->cb) continue;
         for (const auto &a : sc->advises) {
             if (hszItem && a.hszItem != hszItem) continue;
+            if (!tt::try_vec_grow(batch->jobs, batch->jobs.size() + 1u)) { adv_oom = true; break; }
             hsz_add_internal_ref_locked(sc->hsz_topic);
             hsz_add_internal_ref_locked(a.hszItem);
             batch->jobs.push_back({ sc->handle, cc->handle, sc->hsz_topic, a.hszItem, a.fmt, a.nodata });
         }
+    }
+    if (adv_oom) {
+        for (const auto &j : batch->jobs) {
+            hsz_release_internal_ref_locked(j.topic);
+            hsz_release_internal_ref_locked(j.item);
+        }
+        srv->last_error = DMLERR_MEMORY_ERROR_;
+        pthread_mutex_unlock(&dde_lock);
+        delete batch;
+        return FALSE;
     }
     pthread_mutex_unlock(&dde_lock);
 
@@ -3533,8 +3625,17 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
         hwnd_qos_prune_at = next_at > 256 ? next_at : 256;
     }
     auto it = hwnd_qos.find(hwndClient);
-    if (it != hwnd_qos.end()) prev = it->second;
-    hwnd_qos[hwndClient] = next;
+    if (it != hwnd_qos.end()) {
+        prev = it->second;
+        it->second = next;
+    } else {
+        if (!tt::try_hash_insert_probe(hwnd_qos)) {
+            pthread_mutex_unlock(&dde_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        hwnd_qos.emplace(hwndClient, next);
+    }
     __atomic_store_n(&hwnd_qos_live, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&dde_lock);
 

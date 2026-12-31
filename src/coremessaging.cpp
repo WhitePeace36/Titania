@@ -1530,9 +1530,13 @@ public:
             fs->hwnd_to_destroy = hwnd_to_destroy;
             fs->tid_to_remove = tid_to_remove;
             fs->is_dedicated = is_dedicated;
-            for (auto *t : timers_) { if (t->try_addref()) fs->active_timers.push_back(t); }
-            for (auto *n : on_completed_) {
-                if (n) { n->addref(); fs->completed.push_back(n); }
+            if (tt::try_vec_grow(fs->active_timers, timers_.size())) {
+                for (auto *t : timers_) { if (t->try_addref()) fs->active_timers.push_back(t); }
+            }
+            if (tt::try_vec_grow(fs->completed, on_completed_.size())) {
+                for (auto *n : on_completed_) {
+                    if (n) { n->addref(); fs->completed.push_back(n); }
+                }
             }
             fs_undo.held(fs);
             fs_end.held(fs);
@@ -1648,6 +1652,11 @@ public:
             }
             act = new (std::nothrow) ShutdownAsyncAction(false);
             if (!act) { lk2.unlock(); return E_OUTOFMEMORY; }
+            if (!tt::try_vec_grow(shutdown_actions_, shutdown_actions_.size() + 1u)) {
+                lk2.unlock();
+                act->Release();
+                return E_OUTOFMEMORY;
+            }
             act->addref_internal();   /* queue holds one ref, caller gets the other */
             shutdown_actions_.push_back(act);
             lk2.unlock();

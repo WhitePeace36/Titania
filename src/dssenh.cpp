@@ -1485,22 +1485,26 @@ static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     std::vector<BYTE> out;
     {
         tt::CallLock klk(&k->mtx);
-        auto put_dw = [&](DWORD v) {
+        auto put_dw = [&](DWORD v) -> bool {
+            if (!tt::try_vec_grow(out, sizeof(DWORD))) return false;
             out.resize(sizeof(DWORD));
             memcpy(out.data(), &v, sizeof(DWORD));
+            return true;
         };
         switch (dwParam) {
-        case KP_ALGID_:             put_dw(k->algid); break;
-        case KP_KEYLEN_:            put_dw(k->bitlen); break;
-        case KP_EFFECTIVE_KEYLEN_:  put_dw(k->eff_bitlen ? k->eff_bitlen : k->bitlen); break;
-        case KP_BLOCKLEN_:          put_dw(sym_block_bytes(k->algid) * 8u); break;
-        case KP_MODE_:              put_dw(k->mode); break;
-        case KP_PADDING_:           put_dw(k->padding); break;
-        case KP_PERMISSIONS_:       put_dw(k->permissions); break;
+        case KP_ALGID_:             if (!put_dw(k->algid)) return fail(NTE_NO_MEMORY_); break;
+        case KP_KEYLEN_:            if (!put_dw(k->bitlen)) return fail(NTE_NO_MEMORY_); break;
+        case KP_EFFECTIVE_KEYLEN_:  if (!put_dw(k->eff_bitlen ? k->eff_bitlen : k->bitlen)) return fail(NTE_NO_MEMORY_); break;
+        case KP_BLOCKLEN_:          if (!put_dw(sym_block_bytes(k->algid) * 8u)) return fail(NTE_NO_MEMORY_); break;
+        case KP_MODE_:              if (!put_dw(k->mode)) return fail(NTE_NO_MEMORY_); break;
+        case KP_PADDING_:           if (!put_dw(k->padding)) return fail(NTE_NO_MEMORY_); break;
+        case KP_PERMISSIONS_:       if (!put_dw(k->permissions)) return fail(NTE_NO_MEMORY_); break;
         case KP_IV_: {
             DWORD blk = sym_block_bytes(k->algid);
             if (blk == 0) return fail(NTE_BAD_TYPE_);
-            out = k->iv.size() == blk ? k->iv : std::vector<BYTE>(blk, 0);
+            if (!tt::try_vec_grow(out, blk)) return fail(NTE_NO_MEMORY_);
+            if (k->iv.size() == blk) out.assign(k->iv.begin(), k->iv.end());
+            else out.assign(blk, 0);
             break;
         }
         case KP_P_:
@@ -1512,6 +1516,7 @@ static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
             BIGNUM *bn = nullptr;
             if (EVP_PKEY_get_bn_param(k->pkey, pname, &bn) != 1 || !bn) return fail_ossl(NTE_BAD_TYPE_);
             size_t sz = (dwParam == KP_Q_) ? 20u : (size_t)(k->bitlen / 8u);
+            if (!tt::try_vec_grow(out, sz)) { BN_free(bn); return fail(NTE_NO_MEMORY_); }
             out.assign(sz, 0);
             bool ok = bn_to_le_padded(bn, out.data(), sz);
             BN_free(bn);
@@ -1600,6 +1605,8 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         DWORD need_bytes = sym_key_bytes(new_alg, def_bits);
         tt::CallLock klk(&k->mtx);
         if (need_bytes == 0 || k->raw_key.size() < need_bytes) return fail(NTE_BAD_LEN_);
+        DWORD blk = sym_block_bytes(new_alg);
+        if (blk && !tt::try_vec_grow(k->iv, blk)) return fail(NTE_NO_MEMORY_);
         k->algid = new_alg;
         k->bitlen = def_bits;
         k->eff_bitlen = def_bits;
@@ -1607,7 +1614,6 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
             explicit_bzero(k->raw_key.data() + need_bytes, k->raw_key.size() - need_bytes);
             k->raw_key.resize(need_bytes);
         }
-        DWORD blk = sym_block_bytes(new_alg);
         k->iv.assign(blk, 0);
         k->enc_cipher = nullptr;
         k->dec_cipher = nullptr;
@@ -1646,7 +1652,9 @@ static WINAPI BOOL tt_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hPu
             if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
             DWORD want_len = sym_key_bytes(k->algid, k->bitlen);
             DWORD klen = (want_len > 0 && want_len <= k->raw_key.size()) ? want_len : (DWORD)k->raw_key.size();
-            blob.resize(sizeof(BLOBHEADER_) + sizeof(DWORD) + klen);
+            size_t bsz = sizeof(BLOBHEADER_) + sizeof(DWORD) + (size_t)klen;
+            if (!tt::try_vec_grow(blob, bsz)) return fail(NTE_NO_MEMORY_);
+            blob.resize(bsz);
             BLOBHEADER_ hdr{ (BYTE)dwBlobType, 2, 0, k->algid };
             memcpy(blob.data(), &hdr, sizeof(hdr));
             memcpy(blob.data() + sizeof(hdr), &klen, sizeof(DWORD));
@@ -1953,7 +1961,10 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
                 const EVP_CIPHER *ciph = fetch_sym_cipher(k->algid, k->mode);
                 if (!ciph) return fail_ossl(NTE_FAIL_);
                 DWORD eff_bits = (k->algid == CALG_RC2_) ? (k->eff_bitlen ? k->eff_bitlen : k->bitlen) : 0u;
-                if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
+                if (blk && k->iv.size() < blk) {
+                    if (!tt::try_vec_grow(k->iv, blk)) return fail(NTE_NO_MEMORY_);
+                    k->iv.assign(blk, 0);
+                }
                 const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
                 if (k->enc_ctx && k->enc_cipher == ciph && k->enc_eff_bits == eff_bits) {
                     const BYTE *kp = (k->algid == CALG_RC4_) ? k->raw_key.data() : nullptr;
@@ -2077,7 +2088,10 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             const EVP_CIPHER *ciph = fetch_sym_cipher(k->algid, k->mode);
             if (!ciph) return fail_ossl(NTE_FAIL_);
             DWORD eff_bits = (k->algid == CALG_RC2_) ? (k->eff_bitlen ? k->eff_bitlen : k->bitlen) : 0u;
-            if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
+            if (blk && k->iv.size() < blk) {
+                if (!tt::try_vec_grow(k->iv, blk)) return fail(NTE_NO_MEMORY_);
+                k->iv.assign(blk, 0);
+            }
             const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
             if (k->dec_ctx && k->dec_cipher == ciph && k->dec_eff_bits == eff_bits) {
                 const BYTE *kp = (k->algid == CALG_RC4_) ? k->raw_key.data() : nullptr;
@@ -2179,6 +2193,7 @@ static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey,
         h->hmac_algid = CALG_SHA1_;
         DWORD want_len = sym_key_bytes(k->algid, k->bitlen);
         size_t eff_len = (want_len > 0 && want_len <= k->raw_key.size()) ? (size_t)want_len : k->raw_key.size();
+        if (!tt::try_vec_grow(h->hmac_key, eff_len)) return fail(NTE_NO_MEMORY_);
         h->hmac_key.assign(k->raw_key.begin(), k->raw_key.begin() + eff_len);
     } else {
         if (hKey) return fail(NTE_BAD_KEY_);

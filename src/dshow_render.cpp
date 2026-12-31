@@ -4416,6 +4416,7 @@ HRESULT FilterConfig::SetNumberOfStreams(DWORD n)
     tt::UnwindLock l(r->lock_);
     if (n < 1 || n > 16) return E_INVALIDARG;
     if (r->streams_ || r->connected_()) return VFW_E_WRONG_STATE;
+    if (!tt::try_vec_grow(r->pins_, n)) return E_OUTOFMEMORY;
     r->streams_ = n;   /* mixing mode: create VMR Input1..Input{n-1} */
     size_t orig_pins = r->pins_.size();
     for (DWORD i = (DWORD)orig_pins; i < n; ++i) {
@@ -5066,7 +5067,15 @@ HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
     if (!n || !tt_mem_writable(n, sizeof(*n)) || !pal || !tt_mem_writable(pal, sizeof(*pal))) return E_POINTER;
     *n = 0; *pal = nullptr;
     std::vector<DWORD> copy;
-    { tt::ScopedLock l(r->frame_lock_); copy = r->overlay_pal_; }
+    bool oom = false;
+    {
+        tt::ScopedLock l(r->frame_lock_);
+        if (!r->overlay_pal_.empty()) {
+            if (!tt::try_vec_grow(copy, r->overlay_pal_.size())) oom = true;
+            else copy.assign(r->overlay_pal_.begin(), r->overlay_pal_.end());
+        }
+    }
+    if (oom) return E_OUTOFMEMORY;
     if (copy.empty()) return (HRESULT)0x8004023Du /* VFW_E_NO_PALETTE_SET */;
     void *buf = co_alloc(copy.size() * sizeof(DWORD));
     if (!buf) return E_OUTOFMEMORY;

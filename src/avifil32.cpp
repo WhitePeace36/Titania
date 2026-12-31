@@ -451,23 +451,25 @@ static inline int16_t rd_le16s(const uint8_t *p) { return (int16_t)rd_le16(p); }
 static inline void wr_le16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
 static inline void wr_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
-static void append_u16(std::vector<uint8_t> &v, uint16_t x)
+static bool append_u8(tt::TryBuf &v, uint8_t x) noexcept
+{
+    return v.append(&x, 1u);
+}
+static bool append_u16(tt::TryBuf &v, uint16_t x) noexcept
 {
     uint8_t b[2];
     wr_le16(b, x);
-    v.insert(v.end(), b, b + 2);
+    return v.append(b, 2u);
 }
-static void append_u32(std::vector<uint8_t> &v, uint32_t x)
+static bool append_u32(tt::TryBuf &v, uint32_t x) noexcept
 {
     uint8_t b[4];
     wr_le32(b, x);
-    v.insert(v.end(), b, b + 4);
+    return v.append(b, 4u);
 }
-static void append_bytes(std::vector<uint8_t> &v, const void *p, size_t n)
+static bool append_bytes(tt::TryBuf &v, const void *p, size_t n) noexcept
 {
-    if (n == 0) return;
-    const uint8_t *b = (const uint8_t *)p;
-    v.insert(v.end(), b, b + n);
+    return n == 0 || v.append(p, n);
 }
 
 
@@ -1007,7 +1009,8 @@ void AviFileImpl::reset_state_locked()
     for (auto &s : streams_) {
         if (!s.stream_obj) continue;
         s.stream_obj->detached_ = true;
-        retired_streams_.push_back(s.stream_obj);
+        if (tt::try_vec_grow(retired_streams_, retired_streams_.size() + 1u))
+            retired_streams_.push_back(s.stream_obj);
         s.stream_obj = nullptr;
     }
     streams_.clear();
@@ -1053,6 +1056,18 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
 
     /* (inferred, as the other AVIERR_FILEOPEN for a file held without sharing) */
     if (unix_path && tt_save_share_check(unix_path)) { free(unix_path); return AVIERR_FILEOPEN_; }
+    std::string next_unix;
+    std::vector<WCHAR> next_w;
+    if (pszFileName && fRemember) {
+        size_t ulen = strlen(unix_path);
+        if (!tt::try_str_reserve(next_unix, ulen) || !tt::try_vec_grow(next_w, fname_w.size() + 1u)) {
+            free(unix_path);
+            return AVIERR_MEMORY_;
+        }
+        next_unix.assign(unix_path, ulen);
+        const WCHAR *fw = (const WCHAR *)fname_w.c_str();
+        next_w.assign(fw, fw + fname_w.size() + 1u);
+    }
     MutexGuard lk(&parent_->mutex_);
     if (!pszFileName) {
         if (!parent_->writable_ || parent_->fd_ < 0) return AVIERR_READONLY_;
@@ -1087,9 +1102,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
                 parent_->fd_ = out_fd;
                 parent_->writable_ = true;
                 parent_->dirty_ = false;
-                parent_->cur_file_unix_ = unix_path;
-                const WCHAR *fw = (const WCHAR *)fname_w.c_str();
-                parent_->cur_file_w_.assign(fw, fw + fname_w.size() + 1);
+                parent_->cur_file_unix_ = std::move(next_unix);
+                parent_->cur_file_w_ = std::move(next_w);
             } else {
                 close(out_fd);
             }
@@ -1114,9 +1128,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
         parent_->fd_ = out_fd;
         parent_->writable_ = true;
         parent_->dirty_ = false;
-        parent_->cur_file_unix_ = unix_path;
-        const WCHAR *fw = (const WCHAR *)fname_w.c_str();
-        parent_->cur_file_w_.assign(fw, fw + fname_w.size() + 1);
+        parent_->cur_file_unix_ = std::move(next_unix);
+        parent_->cur_file_w_ = std::move(next_w);
     } else {
         close(out_fd);
     }
@@ -1127,11 +1140,17 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
 HRESULT WINAPI AviFileImpl::PersistTearOff::GetCurFile(WCHAR **ppszFileName)
 {
     if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(*ppszFileName))) return E_POINTER;
+    *ppszFileName = nullptr;
     std::vector<WCHAR> cur;
+    bool oom = false;
     {
         MutexGuard lk(&parent_->mutex_);
-        cur = parent_->cur_file_w_;
+        if (!parent_->cur_file_w_.empty()) {
+            if (!tt::try_vec_grow(cur, parent_->cur_file_w_.size())) oom = true;
+            else cur.assign(parent_->cur_file_w_.begin(), parent_->cur_file_w_.end());
+        }
     }
+    if (oom) return E_OUTOFMEMORY;
     if (cur.empty()) {
         *ppszFileName = nullptr;
         return S_FALSE;
@@ -1248,14 +1267,25 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
         return AVIERR_FILEOPEN_;
     }
 
+    std::string next_unix;
+    std::vector<WCHAR> next_w;
+    size_t ulen = strlen(unix_path);
+    if (!tt::try_str_reserve(next_unix, ulen) || !tt::try_vec_grow(next_w, path_w.size() + 1u)) {
+        close(fd);
+        free(unix_path);
+        return AVIERR_MEMORY_;
+    }
+    next_unix.assign(unix_path, ulen);
+    free(unix_path);
+    next_w.assign(pw, pw + path_w.size() + 1u);
+
     MutexGuard lk(&mutex_);
     reset_state_locked();
     fd_ = fd;
     file_size_ = (uint64_t)st.st_size;
     writable_ = write;
-    cur_file_unix_ = unix_path;
-    free(unix_path);
-    cur_file_w_.assign(pw, pw + path_w.size() + 1);
+    cur_file_unix_ = std::move(next_unix);
+    cur_file_w_ = std::move(next_w);
 
     if (create) {
         if (!is_wav_ && has_wav_extension(pw)) is_wav_ = true;
@@ -1373,6 +1403,7 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
             ec.fcc = fcc;
             if (!ec.data.alloc(sz)) return AVIERR_MEMORY_;
             if (sz == 0 || tt_pread_all(fd_, ec.data.data(), sz, payload)) {
+                if (!tt::try_vec_grow(sd.extra, sd.extra.size() + 1u)) return AVIERR_MEMORY_;
                 sd.extra.push_back(std::move(ec));
             }
         }
@@ -1399,6 +1430,7 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
         if (block_align > 0) sd.info.dwSampleSize = block_align;
     }
 
+    if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return AVIERR_MEMORY_;
     streams_.push_back(std::move(sd));
     return AVIERR_OK_;
 }
@@ -1447,6 +1479,7 @@ HRESULT AviFileImpl::parse_hdrl_locked(uint64_t start, uint64_t end)
             ec.fcc = fcc;
             if (!ec.data.alloc(sz)) return AVIERR_MEMORY_;
             if (sz == 0 || tt_pread_all(fd_, ec.data.data(), sz, payload)) {
+                if (!tt::try_vec_grow(file_extra_, file_extra_.size() + 1u)) return AVIERR_MEMORY_;
                 file_extra_.push_back(std::move(ec));
             }
         }
@@ -1488,6 +1521,8 @@ HRESULT AviFileImpl::scan_movi_locked(uint64_t start, uint64_t end, int depth)
             if (parse_avi_ckid(fcc, &sidx, &two) && sidx >= 0 && (size_t)sidx < streams_.size()) {
                 /* Skip palette-change 'pc' chunks from sample table */
                 if (two != (uint16_t)((uint16_t)'p' | ((uint16_t)'c' << 8))) {
+                    if (!tt::try_vec_grow(streams_[sidx].chunks, streams_[sidx].chunks.size() + 1u))
+                        return AVIERR_MEMORY_;
                     SampleChunk sc;
                     sc.file_offset = payload;
                     sc.size = sz;
@@ -1517,7 +1552,9 @@ HRESULT AviFileImpl::parse_idx1_locked(uint64_t start, uint64_t end, uint64_t mo
     /* Detect whether idx1 offsets are relative to 'movi' FourCC (standard) or absolute file offsets. */
     int offset_mode = 0; /* 0 = undecided, 1 = relative to movi_fourcc_off, 2 = absolute */
     const size_t BATCH = 256;
-    std::vector<uint8_t> buf(BATCH * 16);
+    std::vector<uint8_t> buf;
+    if (!tt::try_vec_grow(buf, BATCH * 16)) return AVIERR_MEMORY_;
+    buf.resize(BATCH * 16);
 
     uint64_t idx = 0;
     while (idx < count) {
@@ -1563,6 +1600,8 @@ HRESULT AviFileImpl::parse_idx1_locked(uint64_t start, uint64_t end, uint64_t mo
             uint64_t payload = chunk_pos + 8;
             if ((uint64_t)length > movi_end - payload) return AVIERR_BADFORMAT_;
 
+            if (!tt::try_vec_grow(streams_[sidx].chunks, streams_[sidx].chunks.size() + 1u))
+                return AVIERR_MEMORY_;
             SampleChunk sc;
             sc.file_offset = payload;
             sc.size = length;
@@ -1638,6 +1677,7 @@ HRESULT AviFileImpl::parse_avi_locked()
                 ec.fcc = fcc;
                 if (!ec.data.alloc(sz)) return AVIERR_MEMORY_;
                 if (sz == 0 || tt_pread_all(fd_, ec.data.data(), sz, payload)) {
+                    if (!tt::try_vec_grow(file_extra_, file_extra_.size() + 1u)) return AVIERR_MEMORY_;
                     file_extra_.push_back(std::move(ec));
                 }
             }
@@ -1712,6 +1752,7 @@ HRESULT AviFileImpl::parse_wav_locked()
             sd.info.dwSampleSize = align ? align : 1;
         } else if (fcc == FCC_DATA) {
             have_data = true;
+            if (!tt::try_vec_grow(sd.chunks, sd.chunks.size() + 1u)) return AVIERR_MEMORY_;
             SampleChunk sc;
             sc.file_offset = payload;
             sc.size = sz;
@@ -1727,6 +1768,7 @@ HRESULT AviFileImpl::parse_wav_locked()
             ec.fcc = fcc;
             if (!ec.data.alloc(sz)) return AVIERR_MEMORY_;
             if (sz == 0 || tt_pread_all(fd_, ec.data.data(), sz, payload)) {
+                if (!tt::try_vec_grow(file_extra_, file_extra_.size() + 1u)) return AVIERR_MEMORY_;
                 file_extra_.push_back(std::move(ec));
             }
         }
@@ -1740,6 +1782,7 @@ HRESULT AviFileImpl::parse_wav_locked()
     uint64_t samples = sd.total_bytes / (uint64_t)sd.info.dwSampleSize;
     sd.info.dwLength = samples > UINT32_MAX ? UINT32_MAX : (DWORD)samples;
     sd.info.dwSuggestedBufferSize = (DWORD)std::min<uint64_t>(sd.total_bytes, 65536ULL);
+    if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return AVIERR_MEMORY_;
     streams_.push_back(std::move(sd));
     return AVIERR_OK_;
 }
@@ -1772,6 +1815,7 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
 
     /* Collect active streams with compacted stream indices 0..N-1 */
     std::vector<size_t> active_map;
+    if (!tt::try_vec_grow(active_map, streams_.size())) return AVIERR_MEMORY_;
     bool has_chunks = false;
     for (size_t i = 0; i < streams_.size(); i++) {
         if (!streams_[i].deleted) {
@@ -1789,12 +1833,7 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
     }
 
     /* Build LIST 'hdrl' */
-    std::vector<uint8_t> hdrl;
-    append_u32(hdrl, FCC_HDRL);
-
-    /* 'avih' (56 bytes) */
-    append_u32(hdrl, FCC_AVIH);
-    append_u32(hdrl, 56);
+    tt::TryBuf hdrl;
     DWORD us_per_frame = 33333;
     if (file_info_.dwRate > 0 && file_info_.dwScale > 0) {
         uint64_t us = ((uint64_t)file_info_.dwScale * 1000000ULL) / (uint64_t)file_info_.dwRate;
@@ -1802,62 +1841,64 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
     }
     DWORD avih_flags = file_info_.dwFlags | AVIF_HASINDEX_;
     if (active_map.size() > 1) avih_flags |= AVIF_ISINTERLEAVED_;
-    append_u32(hdrl, us_per_frame);
-    append_u32(hdrl, file_info_.dwMaxBytesPerSec);
-    append_u32(hdrl, 0); /* dwPaddingGranularity */
-    append_u32(hdrl, avih_flags);
-    append_u32(hdrl, file_info_.dwLength);
-    append_u32(hdrl, 0); /* dwInitialFrames */
-    append_u32(hdrl, (DWORD)active_map.size());
-    append_u32(hdrl, file_info_.dwSuggestedBufferSize);
-    append_u32(hdrl, file_info_.dwWidth);
-    append_u32(hdrl, file_info_.dwHeight);
-    append_u32(hdrl, 0); append_u32(hdrl, 0); append_u32(hdrl, 0); append_u32(hdrl, 0);
+    bool ok = append_u32(hdrl, FCC_HDRL) &&
+              append_u32(hdrl, FCC_AVIH) &&
+              append_u32(hdrl, 56) &&
+              append_u32(hdrl, us_per_frame) &&
+              append_u32(hdrl, file_info_.dwMaxBytesPerSec) &&
+              append_u32(hdrl, 0) && /* dwPaddingGranularity */
+              append_u32(hdrl, avih_flags) &&
+              append_u32(hdrl, file_info_.dwLength) &&
+              append_u32(hdrl, 0) && /* dwInitialFrames */
+              append_u32(hdrl, (DWORD)active_map.size()) &&
+              append_u32(hdrl, file_info_.dwSuggestedBufferSize) &&
+              append_u32(hdrl, file_info_.dwWidth) &&
+              append_u32(hdrl, file_info_.dwHeight) &&
+              append_u32(hdrl, 0) && append_u32(hdrl, 0) && append_u32(hdrl, 0) && append_u32(hdrl, 0);
+    if (!ok) return AVIERR_MEMORY_;
 
     /* Each LIST 'strl' */
     for (size_t sidx : active_map) {
         const StreamData &s = streams_[sidx];
-        std::vector<uint8_t> strl;
-        append_u32(strl, FCC_STRL);
-
-        /* 'strh' (56 bytes) */
-        append_u32(strl, FCC_STRH);
-        append_u32(strl, 56);
-        append_u32(strl, s.info.fccType);
-        append_u32(strl, s.info.fccHandler);
-        append_u32(strl, s.info.dwFlags);
-        append_u16(strl, s.info.wPriority);
-        append_u16(strl, s.info.wLanguage);
-        append_u32(strl, s.info.dwInitialFrames);
-        append_u32(strl, s.info.dwScale ? s.info.dwScale : 1);
-        append_u32(strl, s.info.dwRate ? s.info.dwRate : 1);
-        append_u32(strl, s.info.dwStart);
-        append_u32(strl, s.info.dwLength);
-        append_u32(strl, s.info.dwSuggestedBufferSize);
-        append_u32(strl, s.info.dwQuality);
-        append_u32(strl, s.info.dwSampleSize);
+        tt::TryBuf strl;
         auto clamp16 = [](LONG v) -> uint16_t {
             if (v < INT16_MIN) v = INT16_MIN;
             if (v > INT16_MAX) v = INT16_MAX;
             return (uint16_t)(int16_t)v;
         };
-        append_u16(strl, clamp16(s.info.rcFrame.left));
-        append_u16(strl, clamp16(s.info.rcFrame.top));
-        append_u16(strl, clamp16(s.info.rcFrame.right));
-        append_u16(strl, clamp16(s.info.rcFrame.bottom));
-
-        /* 'strf' */
-        append_u32(strl, FCC_STRF);
-        append_u32(strl, (DWORD)s.format.size());
-        append_bytes(strl, s.format.data(), s.format.size());
-        if (s.format.size() & 1) strl.push_back(0);
+        ok = append_u32(strl, FCC_STRL) &&
+             append_u32(strl, FCC_STRH) &&
+             append_u32(strl, 56) &&
+             append_u32(strl, s.info.fccType) &&
+             append_u32(strl, s.info.fccHandler) &&
+             append_u32(strl, s.info.dwFlags) &&
+             append_u16(strl, s.info.wPriority) &&
+             append_u16(strl, s.info.wLanguage) &&
+             append_u32(strl, s.info.dwInitialFrames) &&
+             append_u32(strl, s.info.dwScale ? s.info.dwScale : 1) &&
+             append_u32(strl, s.info.dwRate ? s.info.dwRate : 1) &&
+             append_u32(strl, s.info.dwStart) &&
+             append_u32(strl, s.info.dwLength) &&
+             append_u32(strl, s.info.dwSuggestedBufferSize) &&
+             append_u32(strl, s.info.dwQuality) &&
+             append_u32(strl, s.info.dwSampleSize) &&
+             append_u16(strl, clamp16(s.info.rcFrame.left)) &&
+             append_u16(strl, clamp16(s.info.rcFrame.top)) &&
+             append_u16(strl, clamp16(s.info.rcFrame.right)) &&
+             append_u16(strl, clamp16(s.info.rcFrame.bottom)) &&
+             append_u32(strl, FCC_STRF) &&
+             append_u32(strl, (DWORD)s.format.size()) &&
+             append_bytes(strl, s.format.data(), s.format.size()) &&
+             (!(s.format.size() & 1) || append_u8(strl, 0));
+        if (!ok) return AVIERR_MEMORY_;
 
         /* optional 'strd' */
         if (!s.strd.empty()) {
-            append_u32(strl, FCC_STRD);
-            append_u32(strl, (DWORD)s.strd.size());
-            append_bytes(strl, s.strd.data(), s.strd.size());
-            if (s.strd.size() & 1) strl.push_back(0);
+            ok = append_u32(strl, FCC_STRD) &&
+                 append_u32(strl, (DWORD)s.strd.size()) &&
+                 append_bytes(strl, s.strd.data(), s.strd.size()) &&
+                 (!(s.strd.size() & 1) || append_u8(strl, 0));
+            if (!ok) return AVIERR_MEMORY_;
         }
 
         /* optional 'strn' */
@@ -1865,34 +1906,38 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
             char name_a[64];
             copy_wide_to_ascii_fixed(name_a, sizeof name_a, s.info.szName, 64);
             size_t nlen = strlen(name_a) + 1;
-            append_u32(strl, FCC_STRN);
-            append_u32(strl, (DWORD)nlen);
-            append_bytes(strl, name_a, nlen);
-            if (nlen & 1) strl.push_back(0);
+            ok = append_u32(strl, FCC_STRN) &&
+                 append_u32(strl, (DWORD)nlen) &&
+                 append_bytes(strl, name_a, nlen) &&
+                 (!(nlen & 1) || append_u8(strl, 0));
+            if (!ok) return AVIERR_MEMORY_;
         }
 
         /* optional extra stream chunks */
         for (const auto &ec : s.extra) {
-            append_u32(strl, ec.fcc);
-            append_u32(strl, (DWORD)ec.data.size());
-            append_bytes(strl, ec.data.data(), ec.data.size());
-            if (ec.data.size() & 1) strl.push_back(0);
+            ok = append_u32(strl, ec.fcc) &&
+                 append_u32(strl, (DWORD)ec.data.size()) &&
+                 append_bytes(strl, ec.data.data(), ec.data.size()) &&
+                 (!(ec.data.size() & 1) || append_u8(strl, 0));
+            if (!ok) return AVIERR_MEMORY_;
         }
 
         if (strl.size() > UINT32_MAX) return AVIERR_FILEWRITE_;
-        append_u32(hdrl, FCC_LIST);
-        append_u32(hdrl, (DWORD)strl.size());
-        append_bytes(hdrl, strl.data(), strl.size());
-        if (strl.size() & 1) hdrl.push_back(0);
+        ok = append_u32(hdrl, FCC_LIST) &&
+             append_u32(hdrl, (DWORD)strl.size()) &&
+             append_bytes(hdrl, strl.data(), strl.size()) &&
+             (!(strl.size() & 1) || append_u8(hdrl, 0));
+        if (!ok) return AVIERR_MEMORY_;
     }
 
     /* Extra file-level chunks */
-    std::vector<uint8_t> extra_buf;
+    tt::TryBuf extra_buf;
     for (const auto &ec : file_extra_) {
-        append_u32(extra_buf, ec.fcc);
-        append_u32(extra_buf, (DWORD)ec.data.size());
-        append_bytes(extra_buf, ec.data.data(), ec.data.size());
-        if (ec.data.size() & 1) extra_buf.push_back(0);
+        ok = append_u32(extra_buf, ec.fcc) &&
+             append_u32(extra_buf, (DWORD)ec.data.size()) &&
+             append_bytes(extra_buf, ec.data.data(), ec.data.size()) &&
+             (!(ec.data.size() & 1) || append_u8(extra_buf, 0));
+        if (!ok) return AVIERR_MEMORY_;
     }
 
     /* Gather all sample chunks ordered by write_seq */
@@ -1902,7 +1947,13 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
         size_t   orig_sidx;
         size_t   cidx;
     };
+    size_t total_chunks = 0;
+    for (size_t sidx : active_map) {
+        if (!tt::checked_add(total_chunks, streams_[sidx].chunks.size(), &total_chunks))
+            return AVIERR_MEMORY_;
+    }
     std::vector<ChunkRef> order;
+    if (total_chunks && !tt::try_vec_grow(order, total_chunks)) return AVIERR_MEMORY_;
     for (size_t oi = 0; oi < active_map.size(); oi++) {
         size_t sidx = active_map[oi];
         for (size_t ci = 0; ci < streams_[sidx].chunks.size(); ci++) {
@@ -1927,6 +1978,17 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
         + 8ULL + idx1_size;
     if (hdrl.size() > UINT32_MAX || movi_size > UINT32_MAX || idx1_size > UINT32_MAX || total_riff_payload > UINT32_MAX)
         return AVIERR_FILEWRITE_;
+
+    tt::TryBuf idx1_buf;
+    size_t idx1_bytes = 0;
+    if (!tt::checked_mul(order.size(), (size_t)16u, &idx1_bytes) ||
+        (idx1_bytes && !idx1_buf.reserve(idx1_bytes)))
+        return AVIERR_MEMORY_;
+    std::vector<uint64_t> new_offsets;
+    if (update_offsets && !order.empty()) {
+        if (!tt::try_vec_grow(new_offsets, order.size())) return AVIERR_MEMORY_;
+        new_offsets.resize(order.size(), 0);
+    }
 
     /* Write header & movi directly to out_fd */
     if (!reserve_space(out_fd, 8 + total_riff_payload)) return AVIERR_FILEWRITE_;
@@ -1963,11 +2025,6 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
     if (!tt_pwrite_all(out_fd, mh, 12, wpos)) return AVIERR_FILEWRITE_;
     uint64_t movi_fourcc_pos = wpos + 8;
     wpos += 12;
-
-    std::vector<uint8_t> idx1_buf;
-    idx1_buf.reserve(order.size() * 16);
-    std::vector<uint64_t> new_offsets;
-    if (update_offsets) new_offsets.resize(order.size(), 0);
 
     for (size_t k = 0; k < order.size(); k++) {
         const auto &r = order[k];
@@ -2079,6 +2136,12 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
     if (audio->format.size() > UINT32_MAX || data_bytes > UINT32_MAX || riff_payload > UINT32_MAX)
         return AVIERR_FILEWRITE_;
 
+    std::vector<uint64_t> new_offsets;
+    if (update_offsets && !audio->chunks.empty()) {
+        if (!tt::try_vec_grow(new_offsets, audio->chunks.size())) return AVIERR_MEMORY_;
+        new_offsets.resize(audio->chunks.size(), 0);
+    }
+
     if (!reserve_space(out_fd, 8 + riff_payload)) return AVIERR_FILEWRITE_;
     uint64_t wpos = 0;
     uint8_t top[12];
@@ -2107,8 +2170,6 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
     if (!tt_pwrite_all(out_fd, dh, 8, wpos)) return AVIERR_FILEWRITE_;
     wpos += 8;
 
-    std::vector<uint64_t> new_offsets;
-    if (update_offsets) new_offsets.resize(audio->chunks.size(), 0);
     for (size_t k = 0; k < audio->chunks.size(); k++) {
         const auto &c = audio->chunks[k];
         if (update_offsets) new_offsets[k] = wpos;
@@ -2218,6 +2279,7 @@ HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_
         if (sd.info.dwScale == 0) sd.info.dwScale = 1;
         if (sd.info.dwRate == 0)  sd.info.dwRate  = 1;
 
+        if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return AVIERR_MEMORY_;
         size_t idx = streams_.size();
         streams_.push_back(std::move(sd));
         dirty_ = true;
@@ -2254,6 +2316,7 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
             return AVIERR_OK_;
         }
     }
+    if (!tt::try_vec_grow(file_extra_, file_extra_.size() + 1u)) return AVIERR_MEMORY_;
     ExtraChunk ec;
     ec.fcc = ckid;
     ec.data = std::move(data);
@@ -2905,6 +2968,7 @@ HRESULT WINAPI AviStreamImpl::Write(LONG lStart, LONG lSamples, void *lpBuffer, 
             sc.mem_data = std::move(data);
         }
 
+        if (!tt::try_vec_grow(s.chunks, s.chunks.size() + 1u)) return AVIERR_MEMORY_;
         s.chunks.push_back(std::move(sc));
         s.total_bytes += (uint64_t)cbBuffer;
         if (s.info.dwSampleSize > 0) {
@@ -3012,6 +3076,7 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
             return AVIERR_OK_;
         }
     }
+    if (!tt::try_vec_grow(s.extra, s.extra.size() + 1u)) return AVIERR_MEMORY_;
     ExtraChunk ec;
     ec.fcc = fcc;
     ec.data = std::move(data);
@@ -5193,25 +5258,22 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
 #endif
     }
 
+    if (dbih.biBitCount == 8 && pal.empty()) {
+        if (!tt::try_vec_grow(pal, 256u)) return AVIERR_MEMORY_;
+        pal.resize(256u);
+        for (int i = 0; i < 256; i++) {
+            pal[(size_t)i] = { (BYTE)i, (BYTE)i, (BYTE)i, 0 };
+        }
+    }
+
     MutexGuard lk(&mutex_);
     src_fmt_ = std::move(fmt);
     src_bih_ = sbih;
     dst_bih_ = dbih;
     dst_stride_ = dstride;
     dst_img_size_ = dsize;
-    if (dbih.biBitCount == 8) {
-        palette_ = std::move(pal);
-        if (palette_.empty()) {
-            palette_.resize(256);
-            for (int i = 0; i < 256; i++) {
-                palette_[(size_t)i] = { (BYTE)i, (BYTE)i, (BYTE)i, 0 };
-            }
-        }
-        dst_bih_.biClrUsed = (DWORD)palette_.size();
-    } else {
-        palette_ = std::move(pal); /* kept for 8->24/32 conversion, not written into out_dib_ header */
-        dst_bih_.biClrUsed = 0;
-    }
+    palette_ = std::move(pal);
+    dst_bih_.biClrUsed = (dbih.biBitCount == 8) ? (DWORD)palette_.size() : 0;
 
     size_t pal_bytes = (dst_bih_.biBitCount == 8) ? (palette_.size() * sizeof(RGBQUAD_)) : 0;
     size_t need_dib = sizeof(BITMAPINFOHEADER_) + pal_bytes + (size_t)dst_img_size_;

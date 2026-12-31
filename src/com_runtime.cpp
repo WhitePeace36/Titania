@@ -275,7 +275,8 @@ void drain_retired_classes()
         bool any_revoked_left = false;
         for (auto it = classes.begin(); it != classes.end(); ) {
             if (it->second.revoked) {
-                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0 &&
+                    tt::try_vec_grow(drop, drop.size() + 1u)) {
                     drop.push_back(it->second.obj);
                     auto cur = it++;
                     classes_erase_locked(cur);
@@ -454,12 +455,17 @@ void tt_com_revoke_apartment(long apt)
                 it->second.revoked = true;
                 GUID g = it->second.clsid;
                 bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
-                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0 &&
+                    tt::try_vec_grow(drop, drop.size() + 1u)) {
                     drop.push_back(it->second.obj);
                     auto cur = it++;
                     classes_erase_locked(cur);
-                } else ++it;
-                if (local && !local_registered_locked(g)) unpublish.push_back(g);
+                } else {
+                    __atomic_store_n(&classes_retired_pending, 1, __ATOMIC_RELEASE);
+                    ++it;
+                }
+                if (local && !local_registered_locked(g) && tt::try_vec_grow(unpublish, unpublish.size() + 1u))
+                    unpublish.push_back(g);
             } else ++it;
         }
     }
@@ -568,8 +574,15 @@ static WINAPI HRESULT tt_CoResumeClassObjects(void)
         tt::ScopedWrLock l(classes_lock);
         /* no local server registered as suspended: Windows' request to the service control manager is empty and fails;
          * in-process registrations stay suspended, what CoSuspendClassObjects hid is back all the same */
-        for (auto &kv : classes)
-            if (!kv.second.revoked && (kv.second.ctx & CLSCTX_LOCAL_SERVER) && (kv.second.flags & REGCLS_SUSPENDED)) pending = true;
+        size_t pub_cnt = 0;
+        for (auto &kv : classes) {
+            const reg_class &c = kv.second;
+            if (c.revoked) continue;
+            if ((c.ctx & CLSCTX_LOCAL_SERVER) && (c.flags & REGCLS_SUSPENDED)) pending = true;
+            if ((c.ctx & CLSCTX_LOCAL_SERVER) && !c.used) pub_cnt++;
+        }
+        if (pub_cnt && !tt::try_vec_grow(pub, pub_cnt))
+            return E_OUTOFMEMORY;
         for (auto &kv : classes) {
             reg_class &c = kv.second;
             if (c.revoked) continue;
@@ -587,6 +600,11 @@ static WINAPI HRESULT tt_CoSuspendClassObjects(void)
     std::vector<GUID> pub;
     {
         tt::ScopedWrLock l(classes_lock);
+        size_t pub_cnt = 0;
+        for (auto &kv : classes)
+            if (!kv.second.revoked && (kv.second.ctx & CLSCTX_LOCAL_SERVER)) pub_cnt++;
+        if (pub_cnt && !tt::try_vec_grow(pub, pub_cnt))
+            return E_OUTOFMEMORY;
         local_suspended = true;
         for (auto &kv : classes) {
             reg_class &c = kv.second;
@@ -3119,8 +3137,11 @@ void tt_rot_clean_apartment(DWORD apt_id)
             auto cur = it++;
             if (cur->second.revoked || cur->second.apt_id != apt_id) continue;
             cur->second.revoked = true;
-            if (__atomic_load_n(&cur->second.in_use, __ATOMIC_SEQ_CST) == 0)
+            if (__atomic_load_n(&cur->second.in_use, __ATOMIC_SEQ_CST) == 0 &&
+                tt::try_vec_grow(dead, dead.size() + 1u))
                 dead.push_back(rot_take_and_erase_locked(cur));
+            else
+                __atomic_store_n(&rot_retired_pending, 1, __ATOMIC_RELEASE);
         }
     }
     for (rot_entry &d : dead) rot_destroy_unlocked(d);
@@ -3312,10 +3333,17 @@ HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE *
         auto it = rot.find(cookie);
         if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
         if (obj_out) {
-            if (it->second.irot_raw) { ob = it->second.raw_obj; have_obj = true; }
+            if (it->second.irot_raw) {
+                if (!tt::try_vec_grow(ob, it->second.raw_obj.size())) return E_OUTOFMEMORY;
+                ob.assign(it->second.raw_obj.begin(), it->second.raw_obj.end());
+                have_obj = true;
+            }
             else if (it->second.exported) { snap_exported = true; snap_ref = it->second.ref; snap_apt = it->second.reg_apt; }
         }
-        if (mk_out) mb = it->second.raw_mk;
+        if (mk_out) {
+            if (!tt::try_vec_grow(mb, it->second.raw_mk.size())) return E_OUTOFMEMORY;
+            mb.assign(it->second.raw_mk.begin(), it->second.raw_mk.end());
+        }
         it->second.revoked = true;
         if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
             dead = rot_take_and_erase_locked(it);
@@ -3389,6 +3417,7 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
         long reg_apt = 0;
         tt::IUnknown *obj = nullptr;
         std::vector<BYTE> data;
+        bool oom = false;
         tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
         {
             tt::ScopedRdLock l(rot_lock);
@@ -3400,7 +3429,10 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
                     exported = it->second.exported;
                     ref = it->second.ref;
                     reg_apt = it->second.reg_apt;
-                    if (irot_raw) data = it->second.raw_obj;
+                    if (irot_raw) {
+                        if (!tt::try_vec_grow(data, it->second.raw_obj.size())) { oom = true; ck = 0; }
+                        else data.assign(it->second.raw_obj.begin(), it->second.raw_obj.end());
+                    }
                     else if (!exported && it->second.obj) {
                         __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
                         pinned_e = &it->second;
@@ -3410,6 +3442,7 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
                 } else ck = 0;
             }
         }
+        if (oom) return E_OUTOFMEMORY;
         if (ck) {
             bool ok = true;
             if (!irot_raw) {
@@ -3496,13 +3529,23 @@ HRESULT tt_rot_irot_enum_running(void ***items_out, size_t *count_out)
     *items_out = nullptr;
     *count_out = 0;
     std::vector<std::vector<BYTE>> mks;
+    bool oom = false;
     {
         tt::ScopedRdLock l(rot_lock);
         for (const auto &kv : rot) {
-            if (!kv.second.revoked && !kv.second.raw_mk.empty())
-                mks.push_back(kv.second.raw_mk);
+            if (!kv.second.revoked && !kv.second.raw_mk.empty()) {
+                std::vector<BYTE> mk_copy;
+                if (!tt::try_vec_grow(mk_copy, kv.second.raw_mk.size()) ||
+                    !tt::try_vec_grow(mks, mks.size() + 1u)) {
+                    oom = true;
+                    break;
+                }
+                mk_copy.assign(kv.second.raw_mk.begin(), kv.second.raw_mk.end());
+                mks.push_back(std::move(mk_copy));
+            }
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     rot_remote_enum_mks(&mks);
     size_t n = mks.size();
     struct IrotList_ { ULONG size; IrotIfaceData_ *interfaces[1]; };

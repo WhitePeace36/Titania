@@ -9234,8 +9234,8 @@ public:
                     if (c != path_low[i]) same = false;
                 }
             }
-            if (it == search_dirs_.end() && !dm_map_can_insert(search_dirs_)) return E_OUTOFMEMORY;
             if (fClear && !tt::try_vec_grow(to_rel, cache_.size())) return E_OUTOFMEMORY;
+            if (it == search_dirs_.end() && !dm_map_can_insert(search_dirs_)) return E_OUTOFMEMORY;
             if (it != search_dirs_.end()) it->second.swap(path);
             else search_dirs_.emplace(cls, std::move(path));
             if (fClear) {

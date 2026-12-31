@@ -628,15 +628,30 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
     std::string key = u16_to_upper_key(realm);
     DWORD cm_err = save_to_credman(sso_target_name(realm), user, pass, true, bPersist != FALSE);
     if (!bPersist || !cm_err) {   /* a call that fails changes nothing; without bPersist the credential is for this session */
-        auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
-        auto it = st.sso.find(key);
-        if (it != st.sso.end()) it->second.wipe();
         SsoEntry e;
+        if (!tt::try_str_reserve(e.username, user.size()) ||
+            !tt::try_str_reserve(e.password, pass.size())) {
+            if (!pass.empty()) explicit_bzero(&pass[0], pass.size() * sizeof(char16_t));
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         e.username = user;
         e.password = pass;
         e.persisted = bPersist != FALSE;
-        st.sso[std::move(key)] = std::move(e);
+        auto &st = credui_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.sso.find(key);
+        if (it != st.sso.end()) {
+            it->second.wipe();
+            it->second = std::move(e);
+        } else {
+            if (!tt::try_hash_insert_probe(st.sso)) {
+                lk.unlock();
+                e.wipe();
+                if (!pass.empty()) explicit_bzero(&pass[0], pass.size() * sizeof(char16_t));
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+            st.sso.emplace(std::move(key), std::move(e));
+        }
     }
     if (!pass.empty()) explicit_bzero(&pass[0], pass.size() * sizeof(char16_t));
     return bPersist ? cm_err : ERROR_SUCCESS;

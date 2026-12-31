@@ -89,7 +89,10 @@ static DShowRef slot_swap(const void *key, DShowRef next)
                 if (nb) it->second = nb;
                 else m->erase(it);
             } else if (nb) {
-                m->emplace(key, nb);
+                if (tt::try_hash_insert_probe(*m))
+                    m->emplace(key, nb);
+                else
+                    old = nb;
             }
         } else if (nb) {
             old = nb;
@@ -800,6 +803,11 @@ public:
             if (props_.cBuffers <= 0 || props_.cbBuffer <= 0) return VFW_E_SIZENOTSET;
             if (decommit_pending_ && all_.size() != free_.size()) { committed_ = true; decommit_pending_ = false; return S_OK; }
             detach_buffers_locked(old_all, old_mem);
+            if (!tt::try_vec_grow(mem_, (size_t)props_.cBuffers) ||
+                !tt::try_vec_grow(all_, (size_t)props_.cBuffers) ||
+                !tt::try_vec_grow(free_, (size_t)props_.cBuffers)) {
+                hr = E_OUTOFMEMORY;
+            } else
             for (LONG i = 0; i < props_.cBuffers; i++) {
                 uint64_t n64 = (uint64_t)props_.cbBuffer + (uint64_t)props_.cbPrefix + (uint64_t)props_.cbAlign + GUARD;
                 if (props_.cbAlign <= 0 || props_.cbPrefix < 0 || n64 > SIZE_MAX) { detach_buffers_locked(old_all, old_mem); hr = E_OUTOFMEMORY; break; }
@@ -879,6 +887,7 @@ public:
             if (!owned) return E_INVALIDARG;
             for (Sample *f : free_) if (f == s) return E_INVALIDARG;
             check_guard(s);
+            if (!tt::try_vec_grow(free_, free_.size() + 1u)) return E_OUTOFMEMORY;
             free_.push_back(s);
             bool decommit_done = decommit_pending_ && free_.size() == all_.size();
             if (decommit_done) detach_buffers_locked(old_all, old_mem);
@@ -1040,6 +1049,7 @@ class EnumPins final : public tt::Com<EnumPins, IEnumPins_> {
     void snapshot()
     {
         tt::UnwindLock l(owner_->lock_);
+        if (!tt::try_vec_grow(pins_, owner_->pins_.size())) return;
         pins_.assign(owner_->pins_.begin(), owner_->pins_.end());
     }
 public:
@@ -2736,6 +2746,7 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
         DWORD_PTR id = 0;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(advises_, advises_.size() + 1u)) return E_OUTOFMEMORY;
             if (!thread_) { thread_ = thread_start(timer, this); if (!thread_) return E_OUTOFMEMORY; }
             id = next_id_++;
             advises_.push_back({ id, due, period, h });

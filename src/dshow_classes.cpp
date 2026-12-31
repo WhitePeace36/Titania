@@ -6469,8 +6469,14 @@ public:
                 }
                 while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
                     MpegBuf img;
-                    if (mpeg_convert_video_locked(mpeg_frm_, out_mt_snap.mt, &img))
+                    if (mpeg_convert_video_locked(mpeg_frm_, out_mt_snap.mt, &img)) {
+                        if (!tt::try_vec_grow(*frames, frames->size() + 1u)) {
+                            if (is_seq_end) av.avcodec_flush_buffers(mpeg_ctx_);
+                            pthread_mutex_unlock(&mpeg_mu_);
+                            return E_OUTOFMEMORY;
+                        }
                         frames->push_back(std::move(img));
+                    }
                 }
                 if (is_seq_end) av.avcodec_flush_buffers(mpeg_ctx_);
                 pthread_mutex_unlock(&mpeg_mu_);
@@ -9940,6 +9946,7 @@ public:
     {
         BYTE bounce[2048];
         while (!updates_.empty() && !recvs_.empty()) {
+            if (!tt::try_vec_grow(rel, rel.size() + 1u)) break;
             AMQueuedSample *s = updates_.front();
             Recv &r = recvs_.front();
             DWORD n = std::min(r.len - r.pos, s->len_ - s->pos_);
@@ -9977,8 +9984,10 @@ public:
     }
     void flush_recvs_locked(std::vector<IMediaSample_ *> &rel)
     {
-        for (auto &r : recvs_) rel.push_back(r.s);
-        recvs_.clear();
+        while (!recvs_.empty() && tt::try_vec_grow(rel, rel.size() + 1u)) {
+            rel.push_back(recvs_.front().s);
+            recvs_.pop_front();
+        }
     }
     static void release_all(std::vector<IMediaSample_ *> &rel) { for (auto *m : rel) m->Release(); }
     WINAPI HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc, DWORD apc_data = 0)
@@ -18089,7 +18098,15 @@ HRESULT WINAPI DvdInfo2TearOff::GetDVDDirectory(WCHAR *path, ULONG size, ULONG *
 {
     if (!ret_size || !tt_mem_writable(ret_size, sizeof(*ret_size))) return E_POINTER;
     std::u16string dir;
-    { tt::UnwindLock l(owner_->lock_); dir = owner_->dvd_dir_; }
+    bool oom = false;
+    {
+        tt::UnwindLock l(owner_->lock_);
+        if (!owner_->dvd_dir_.empty()) {
+            if (!tt::try_str_reserve(dir, owner_->dvd_dir_.size())) oom = true;
+            else dir = owner_->dvd_dir_;
+        }
+    }
+    if (oom) return E_OUTOFMEMORY;
     ULONG need = (ULONG)(dir.size() + 1);
     if (!ds_poke(ret_size, need)) return E_POINTER;
     if (!path || size == 0) return S_OK;
