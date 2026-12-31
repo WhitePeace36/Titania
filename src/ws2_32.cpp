@@ -764,7 +764,7 @@ void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *
     if (__builtin_expect(a->ss_family == AF_UNIX, 0) && alen > (socklen_t)offsetof(sockaddr_un, sun_path) &&
         ((const sockaddr_un *)a)->sun_path[0] && un_path_out(a, &alen, &un, un_own, un_whole)) a = &un;
     int cur = 0;
-    if (!tt_poke_copy(&cur, wlen, sizeof cur) || cur < 0) return;
+    if (!tt_peek_copy(&cur, wlen, sizeof cur) || cur < 0) return;
     size_t n = alen < (socklen_t)cur ? (size_t)alen : (size_t)cur;
     if (n > sizeof *a) n = sizeof *a;
     sockaddr_storage tmp;
@@ -1764,7 +1764,7 @@ static size_t wcm_align(size_t n) { return (n + sizeof(void *) - 1) & ~(sizeof(v
 ULONG tt_ws2::ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w)
 {
     WSABUF ctrl = {};
-    if (!tt_poke_copy(&ctrl, &w->Control, sizeof ctrl)) return 0;
+    if (!tt_peek_copy(&ctrl, &w->Control, sizeof ctrl)) return 0;
     char *out = ctrl.buf; size_t cap = out ? ctrl.len : 0, used = 0;
     ULONG flags = (m->msg_flags & MSG_CTRUNC) ? WMSG_CTRUNC : 0;
     auto copy = [&](size_t at, const void *d, size_t n) {   /* the part of [at, at + n) inside the buffer */
@@ -5109,7 +5109,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                         for (int i = 0; i < niov && dst_off < rem; i++) {
                             if (skip >= iov[i].iov_len) { skip -= iov[i].iov_len; continue; }
                             size_t take = std::min(iov[i].iov_len - skip, rem - dst_off);
-                            if (!tt_poke_copy(tail + dst_off, (const uint8_t *)iov[i].iov_base + skip, take)) { copy_ok = false; break; }
+                            if (!tt_peek_copy(tail + dst_off, (const uint8_t *)iov[i].iov_base + skip, take)) { copy_ok = false; break; }
                             dst_off += take;
                             skip = 0;
                         }

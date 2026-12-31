@@ -2494,7 +2494,7 @@ static void gl_bmp_upload_if_needed(bool force_if_kmt)
             uint8_t *dst = &rgba.p[(size_t)(bh - 1 - y) * (size_t)bw * 4u];
             /* the row as it is, then its pixels in place from the last to the first (they only grow). A guarded copy: the memory
              * is the program's (D3DKMTCreateDCFromMemory), another thread may take it away under our lock (bug: probed, then read) */
-            if (!tt_poke_copy(dst, b->top + (ptrdiff_t)y * b->pitch, (size_t)n * (size_t)px)) break;
+            if (!tt_peek_copy(dst, b->top + (ptrdiff_t)y * b->pitch, (size_t)n * (size_t)px)) break;
             for (int x = n - 1; x >= 0; x--) {
                 uint8_t *d = dst + x * 4;
                 const uint8_t *s = dst + x * px;

@@ -88,6 +88,18 @@ extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_peek_copy_ms(void 
     }
     return poke_copy_raw_impl(dst, src, n, done);
 }
+extern "C" WINAPI __attribute__((noinline, cold, no_stack_protector)) bool tt_copy_guest_backwards_ms(void *dst, const void *src, size_t n)
+{
+    uint8_t tmp[4096];
+    for (size_t rem = n; rem; ) {
+        size_t c = rem < sizeof tmp ? rem : sizeof tmp;
+        rem -= c;
+        if (!tt_peek_copy_ms(tmp, (const uint8_t *)src + rem, c, nullptr) ||
+            !poke_copy_raw_impl((uint8_t *)dst + rem, tmp, c, nullptr))
+            return false;
+    }
+    return true;
+}
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy_ms(dst, src, n, nullptr); }
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy_ms(dst, src, n, nullptr); }
 static inline __attribute__((always_inline)) bool peek_iunk_slot(const void *p, size_t slot, void **fn_out)

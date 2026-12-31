@@ -3378,14 +3378,19 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
         if (!src || pdr || psr || (flags & ~(DDBLT_WAIT | DDBLT_ASYNC | DDBLT_DONOTWAIT)) || src->fmt.kind != dst->fmt.kind || src->fmt.bpp != dst->fmt.bpp ||
             src->desc.dwWidth != dst->desc.dwWidth || src->desc.dwHeight != dst->desc.dwHeight) return DDERR_UNSUPPORTED;
         size_t n = std::min(dst->st->size, src->st->size);
-        if (dst->st->client || src->st->client) {
-            if (src->st == dst->st) {
-                if (!dd_writable(dst->st->bits, n)) return DDERR_INVALIDPARAMS;
-            } else if (!tt_poke_copy(dst->st->bits, src->st->bits, n)) {
-                return DDERR_INVALIDPARAMS;
+        if (n) {
+            if (dst->st->client && src->st->client) {
+                if (!tt_copy_guest(dst->st->bits, src->st->bits, n))
+                    return DDERR_INVALIDPARAMS;
+            } else if (src->st->client) {
+                if (!dd_readable(src->st->bits, n) || !tt_peek_copy(dst->st->bits, src->st->bits, n))
+                    return DDERR_INVALIDPARAMS;
+            } else if (dst->st->client) {
+                if (!tt_poke_copy(dst->st->bits, src->st->bits, n))
+                    return DDERR_INVALIDPARAMS;
+            } else if (src->st != dst->st) {
+                memcpy(dst->st->bits, src->st->bits, n);
             }
-        } else {
-            memcpy(dst->st->bits, src->st->bits, n);
         }
         dst->uniq++;
         return DD_OK;

@@ -5477,6 +5477,15 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
     return any;
 }
 /* In-process pipe_conn read/write transfer. Returns: 1 (completed TRUE), 0 (completed FALSE, LastError set), -1 (not handled, fall through). */
+/* Caller has pre-probed src readable via tt_mem_readable(src, n); pre-probe dst and copy overlap-safely. */
+static inline bool pipe_copy_guest_dst(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!dst || !tt_mem_writable(dst, n)) return false;
+    if (dst == src) return true;
+    return (uintptr_t)dst - (uintptr_t)src < n ? tt_copy_guest_backwards(dst, src, n) : tt_poke_copy_raw(dst, src, n);
+}
+
 static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWORD *done_out, OVERLAPPED_ *ov, bool write,
                        bool transact_write = false, DWORD *sync_woff_out = nullptr, HANDLE h = nullptr, pipe_apc_fn apc = nullptr,
                        NTSTATUS *st_out = nullptr)
@@ -5610,7 +5619,11 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                         }
                         DWORD rem = eff_n - woff;
                         DWORD k = pr->n < rem ? pr->n : rem;
-                        if (!tt_poke_copy(pr->buf, src + woff, k)) {
+                        if (!tt_mem_readable(src + woff, k)) {
+                            action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
+                            break;
+                        }
+                        if (!pipe_copy_guest_dst(pr->buf, src + woff, k)) {
                             if (!tt_mem_readable(src + woff, k)) {
                                 action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
                                 break;
@@ -5977,7 +5990,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                                 continue;
                             }
                             DWORD k = pr->n < (n - woff) ? pr->n : (n - woff);
-                            if (!tt_poke_copy(pr->buf, src + woff, k)) {
+                            if (!tt_mem_readable(src + woff, k)) { wst = (NTSTATUS)0xC0000005; break; }
+                            if (!pipe_copy_guest_dst(pr->buf, src + woff, k)) {
                                 if (!tt_mem_readable(src + woff, k)) { wst = (NTSTATUS)0xC0000005; break; }
                                 dq.reads.pop_front();
                                 done.items.push_back({ pr->reader_obj, pr->ov, (NTSTATUS)0xC0000005, 0, pr->apc, pr->apc_thread, false });

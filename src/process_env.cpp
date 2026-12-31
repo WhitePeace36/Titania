@@ -1387,7 +1387,7 @@ static bool peb_cwd_read(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_
     WCHAR *buf = len <= scap ? sbuf : (WCHAR *)malloc(len * sizeof(WCHAR));
     if (!buf) return false;
     const WCHAR *src = (const WCHAR *)p_raw;
-    if (!tt_poke_copy(buf, src, len * sizeof(WCHAR))) {   /* (a fault on either side ends it) */
+    if (!tt_peek_copy(buf, src, len * sizeof(WCHAR))) {
         if (buf != sbuf) free(buf);
         return false;
     }

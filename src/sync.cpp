@@ -9013,7 +9013,7 @@ static ULONG *tls_bitmap_words(uint8_t *peb, bool expansion, DWORD *bits_out)
     DWORD max_bits = expansion ? TLS_EXPANSION_SLOTS : TLS_MINIMUM_AVAILABLE;
     if (bm_ptr) {
         tt_peb_bitmap bm{};
-        if (!tt_poke_copy(&bm, bm_ptr, sizeof bm)) return NULL;
+        if (!tt_peek_copy(&bm, bm_ptr, sizeof bm)) return NULL;
         if (bm.buf && bm.bits) {
             if (bits_out) *bits_out = bm.bits < max_bits ? bm.bits : max_bits;
             return (ULONG *)bm.buf;

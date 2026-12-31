@@ -31,6 +31,7 @@ extern "C" WINAPI bool tt_poke_copy_raw_ms(void *dst, const void *src, size_t n,
 extern "C" WINAPI bool tt_poke_copy_ms(void *dst, const void *src, size_t n, size_t *done);
 extern "C" WINAPI bool tt_poke_zero_ms(void *dst, size_t n, size_t *done);
 extern "C" WINAPI bool tt_peek_copy_ms(void *dst, const void *src, size_t n, size_t *done);
+extern "C" WINAPI bool tt_copy_guest_backwards_ms(void *dst, const void *src, size_t n);
 
 /* Raw fault-safe copy without pre-probing dst; used by tt_peek_copy and done-tracking/pre-checked callers. */
 static inline __attribute__((always_inline)) bool tt_poke_copy_raw(void *dst, const void *src, size_t n, size_t *done = nullptr)
@@ -53,6 +54,19 @@ static inline __attribute__((always_inline)) bool tt_poke_zero(void *dst, size_t
 static inline __attribute__((always_inline)) bool tt_peek_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
 {
     return tt_peek_copy_ms(dst, src, n, done);
+}
+static inline __attribute__((always_inline)) bool tt_copy_guest_backwards(void *dst, const void *src, size_t n)
+{
+    return tt_copy_guest_backwards_ms(dst, src, n);
+}
+/* a copy between two program buffers: pre-probes both sides before writing so a mid-copy src fault
+ * cannot partially corrupt dst, and copies backwards in chunks when dst > src overlaps */
+static inline __attribute__((always_inline)) bool tt_copy_guest(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!dst || !src || !tt_mem_readable(src, n) || !tt_mem_writable(dst, n)) return false;
+    if (dst == src) return true;
+    return (uintptr_t)dst - (uintptr_t)src < n ? tt_copy_guest_backwards_ms(dst, src, n) : tt_poke_copy_raw_ms(dst, src, n, nullptr);
 }
 
 #endif

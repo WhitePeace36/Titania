@@ -2854,7 +2854,7 @@ static WINAPI HRESULT tt_PropVariantToBuffer(const PROPVARIANT *ppropvar, void *
             HRESULT hr = sa_access(psa, &data);
             if (hr < 0) return hr;
             if (!data) { sa_unaccess(psa); return E_FAIL_; }
-            bool ok = tt_poke_copy(pv, data, cb);
+            bool ok = tt_copy_guest(pv, data, cb);
             sa_unaccess(psa);
             if (!ok) return E_POINTER_;
         }
@@ -2864,7 +2864,7 @@ static WINAPI HRESULT tt_PropVariantToBuffer(const PROPVARIANT *ppropvar, void *
     if (v.ca.cElems < cb) return E_FAIL_;
     if (cb > 0) {
         if (!v.ca.pElems || !tt_mem_readable(v.ca.pElems, cb)) return E_FAIL_;
-        if (!tt_poke_copy(pv, v.ca.pElems, cb)) return E_POINTER_;
+        if (!tt_copy_guest(pv, v.ca.pElems, cb)) return E_POINTER_;
     }
     return S_OK;
 }
@@ -3253,8 +3253,7 @@ static WINAPI HRESULT tt_PropVariantToUInt32Vector(const PROPVARIANT *ppropvar, 
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &bytes)) return E_INVALIDARG_;
         if (n > crgn) return HRESULT_INSUFFICIENT_BUFFER_;
-        if (n > 0 && (!tt_mem_readable(v.ca.pElems, bytes) || !tt_mem_writable(prgn, bytes) ||
-                      !tt_mem_writable(pcElem, sizeof(*pcElem)) || !tt_poke_copy(prgn, v.ca.pElems, bytes)))
+        if (n > 0 && (!tt_mem_writable(pcElem, sizeof(*pcElem)) || !tt_copy_guest(prgn, v.ca.pElems, bytes)))
             return E_POINTER_;
         return tt_poke(pcElem, n) ? S_OK : E_POINTER_;
     }
@@ -3278,7 +3277,7 @@ static WINAPI HRESULT tt_PropVariantToUInt32Vector(const PROPVARIANT *ppropvar, 
             hr = sa_access(psa, &data);
             if (hr < 0) return hr;
             if (!data) { sa_unaccess(psa); return E_INVALIDARG_; }
-            bool ok = tt_poke_copy(prgn, data, bytes);
+            bool ok = tt_copy_guest(prgn, data, bytes);
             sa_unaccess(psa);
             if (!ok) return E_POINTER_;
         }

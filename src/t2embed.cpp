@@ -812,7 +812,7 @@ static CDECL ULONG tt_CreateFontPackage(const unsigned char *src, const ULONG sr
     unsigned char *out = nullptr;
     { tt::AppCall ac; out = (unsigned char *)allocfn(pkg_len); }
     if (!out || !tt_mem_writable(out, pkg_len)) { ex_undo.end(); free(extracted); return FS_ERR_MEM; }
-    bool copied = tt_poke_copy(out, pkg_src, pkg_len);
+    bool copied = extracted ? tt_poke_copy(out, pkg_src, pkg_len) : tt_copy_guest(out, pkg_src, pkg_len);
     ex_undo.end();
     free(extracted);
     ULONG out_len = (ULONG)pkg_len;

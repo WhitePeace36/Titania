@@ -903,7 +903,7 @@ public:
             refs.hold(sb, [](void *x) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(x)->Unlock(); });
             if (n > max - off) return MF_E_BUFFERTOOSMALL;
             if (n && (!p || !out)) return E_UNEXPECTED_;
-            if (n && !tt_poke_copy(out + off, p, n)) return E_INVALIDARG;
+            if (n && !tt_copy_guest(out + off, p, n)) return E_INVALIDARG;
             refs.undo(sb);
             off += n;
         }

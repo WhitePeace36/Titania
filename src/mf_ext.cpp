@@ -3712,7 +3712,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             BYTE *base = nullptr;
             HRESULT hr = o->lock_base(&base);
             if (hr >= 0) {
-                bool ok = tt_poke_copy(dst, base, o->total_bytes_);
+                bool ok = !o->total_bytes_ || (base && tt_copy_guest(dst, base, o->total_bytes_));
                 o->Unlock();
                 if (!ok) return E_POINTER;
             }
@@ -3728,7 +3728,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             BYTE *base = nullptr;
             HRESULT hr = o->lock_base(&base, true);
             if (hr >= 0) {
-                bool ok = tt_poke_copy(base, src, o->total_bytes_);
+                bool ok = !o->total_bytes_ || (base && tt_copy_guest(base, src, o->total_bytes_));
                 o->Unlock();
                 if (!ok) return E_POINTER;
             }

@@ -2304,8 +2304,8 @@ static inline bool probe_copy_context32(CONTEXT *dst, const CONTEXT *src, NTSTAT
 {
     uintptr_t a = (uintptr_t)src, max = tt_probe_user_max(), last = a + sizeof(CONTEXT) - 1u;
     if (!a || a > max || last < a || last > max) { *pst = STATUS_ACCESS_VIOLATION; return false; }
-    /* rep movsb via tt_poke_copy_raw: single-pass probe+copy with zero vzeroupper (preserves live YMM/ZMM). */
-    if (!tt_poke_copy_raw(dst, src, sizeof(CONTEXT))) {
+    /* rep movsb via tt_peek_copy: stack-guard pre-touch + single-pass probe+copy with zero vzeroupper (preserves live YMM/ZMM). */
+    if (!tt_peek_copy(dst, src, sizeof(CONTEXT))) {
         *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
         return false;
     }

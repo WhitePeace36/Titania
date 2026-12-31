@@ -410,11 +410,14 @@ static WINAPI BOOL tt_DPA_DeleteAllPtrs(DPA *d)
 static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
 {
     DPA s{};
+    size_t bytes = 0;
     if (!src || !tt_peek_copy(&s, src, sizeof s) || s.count < 0) return nullptr;
+    if (s.count && (!s.ptrs || !tt::checked_mul((size_t)s.count, sizeof(void *), &bytes) || !tt_mem_readable(s.ptrs, bytes)))
+        return nullptr;
     bool owned = !dst;
     if (owned) { dst = tt_DPA_CreateEx(s.grow, s.heap); if (!dst) return nullptr; }
     void **ptrs = nullptr;
-    if ((s.count && (!(ptrs = dpa_reserve(dst, s.count)) || !tt_poke_copy(ptrs, s.ptrs, (size_t)s.count * sizeof(void *)))) ||
+    if ((s.count && (!(ptrs = dpa_reserve(dst, s.count)) || !tt_copy_guest(ptrs, s.ptrs, bytes))) ||
         !tt_poke(&dst->count, s.count)) {
         if (owned) tt_DPA_Destroy(dst);
         return nullptr;
@@ -803,13 +806,14 @@ static WINAPI void *tt_DSA_GetItemPtr(DSA *d, int i)
         return nullptr;
     return (BYTE *)s.data + off;
 }
-static WINAPI BOOL tt_DSA_GetItem(DSA *d, int i, void *dst)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_DSA_GetItem(DSA *d, int i, void *dst)
 {
     DSA s{};
     size_t off = 0;
     if (!d || !dst || i < 0 || !tt_peek_copy(&s, d, sizeof s) || i >= s.count || s.item_size <= 0 || !s.data ||
-        !tt::checked_mul((size_t)i, (size_t)s.item_size, &off)) return FALSE;
-    return tt_poke_copy(dst, (BYTE *)s.data + off, (size_t)s.item_size);
+        !tt::checked_mul((size_t)i, (size_t)s.item_size, &off) ||
+        (uintptr_t)s.data > UINTPTR_MAX - off) return FALSE;
+    return tt_copy_guest(dst, (BYTE *)s.data + off, (size_t)s.item_size) ? TRUE : FALSE;
 }
 /* d's data, writable for n (> 0) items of sz bytes (the caller's snapshot of item_size), as dpa_reserve */
 static BYTE *dsa_reserve(DSA *d, int n, int sz)

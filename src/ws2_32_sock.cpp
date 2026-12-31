@@ -214,7 +214,7 @@ static WINAPI __attribute__((noinline, cold)) int stream_send_partial_slow(sref_
         if (!r.s->closed && !r.s->snd_buf && r.s->wq.empty() && !__atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE)) {
             uint8_t *tail = (uint8_t *)malloc(rem);
             if (tail) {
-                if (tt_poke_copy(tail, b + sent, rem)) {
+                if (tt_peek_copy(tail, b + sent, rem)) {
                     r.s->snd_buf = tail;
                     r.s->snd_len = rem;
                     r.s->snd_off = 0;
