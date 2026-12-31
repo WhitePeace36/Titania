@@ -7091,21 +7091,29 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             auto *t = static_cast<StartToken *>(x);
             if (!t) return;
             ProtocolObj *s = t->self;
+            bool claimed_in_undo = false;
             {
                 tt::PlainLock lk(s->mu_);
                 if (s->worker_gen_ == t->gen) {
+                    if (s->worker_owns_ref_) {
+                        s->worker_owns_ref_ = false;
+                        t->ref_held = true;
+                        t->use_outer = (s->outer() != nullptr);
+                        claimed_in_undo = true;
+                    }
                     s->worker_done_ = true;
                     s->worker_fid_ = 0;
                     s->worker_tid_ = 0;
                 }
                 pthread_cond_broadcast(&s->cv_);
             }
-            bool with_ref = (tt_unwind_ending != 0) && t->ref_held;
+            bool with_ref = t->ref_held && (tt_unwind_ending != 0 || claimed_in_undo);
             StartToken::retire(t, with_ref);
             if (!with_ref) tt_retire_drain_mark(&proto_drain_hook_);
         }, /*at_end=*/true);
         StartToken *wtok = new (std::nothrow) StartToken{};
         if (wtok) wtok->self = self;
+        uint64_t my_fid = tt_fiber_id();
         bool aborted = false, drop_ref = false;
         uint64_t my_gen = 0;
         {
@@ -7114,9 +7122,11 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             if (wtok) {
                 wtok->gen = my_gen;
                 worker_done_u.held(wtok);
+                self->worker_fid_ = my_fid;
+                self->worker_tid_ = 0;
+            } else {
+                self->worker_tid_ = tt_current() ? tt_current()->tid : 0;
             }
-            self->worker_fid_ = tt_fiber_id();
-            self->worker_tid_ = tt_current() ? tt_current()->tid : 0;
             pthread_cond_broadcast(&self->cv_);
             while (!self->worker_ready_ && !self->aborted_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&self->cv_, &self->mu_);
@@ -7198,7 +7208,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             tt::ScopedLock lk2(mu_);
             while (!worker_done_ && !tt_process_only_exiter()) {
                 if (worker_fid_ && worker_fid_ == self_fid) break;
-                if (worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
+                if (!worker_fid_ && worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
                 tt_cond_wait_look(&cv_, &mu_);
             }
             http_active_ = false;
@@ -8192,10 +8202,12 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 tok->th_obj = tt_handle_get(hTh, 0);
             }
             tt::ScopedLock lk(mu_);
-            tt::NoStop ns;
-            worker_owns_ref_ = true;
-            tok->ref_held = false;
-            start_ref_u.end();
+            if (!worker_done_) {
+                tt::NoStop ns;
+                worker_owns_ref_ = true;
+                tok->ref_held = false;
+                start_ref_u.end();
+            }
         } else {
             {
                 tt::ScopedLock lk(mu_);
@@ -8221,13 +8233,13 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         {
             tt::ScopedLock lk3(mu_);
             worker_ready_ = true;
-            if (!worker_tid_ && wtid) worker_tid_ = wtid;
+            if (!worker_fid_ && !worker_done_ && !worker_tid_ && wtid) worker_tid_ = wtid;
             pthread_cond_broadcast(&cv_);
-            if (aborted_) {
+            if (aborted_ || tok->ref_held) {
                 stale = true;
                 while (!worker_done_ && !tt_process_only_exiter()) {
                     if (worker_fid_ && worker_fid_ == self_fid) break;
-                    if (worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
+                    if (!worker_fid_ && worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
                     tt_cond_wait_look(&cv_, &mu_);
                 }
             } else {
@@ -8241,12 +8253,16 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             }
         }
         if (stale) {
+            bool drain_ref = false;
             {
                 tt::NoStop ns;
+                drain_ref = tok->ref_held;
+                start_ref_u.end();
                 start_undo.end();
-                StartToken::retire(tok, false);
-                tt_retire_drain_mark(&proto_drain_hook_);
+                StartToken::retire(tok, drain_ref);
+                if (!drain_ref) tt_retire_drain_mark(&proto_drain_hook_);
             }
+            if (drain_ref) StartToken::drain_refs();
         }
         StartToken::drain_plain();
         return S_OK;

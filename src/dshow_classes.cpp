@@ -5558,6 +5558,7 @@ public:
         if (th) ds::thread_join(th);
         for (HANDLE d : detached) ds::thread_join(d);
         if (ctx) rec_ctx_release(ctx);
+        rec_drain_retired_com();
     }
     void rec_release_held()
     {

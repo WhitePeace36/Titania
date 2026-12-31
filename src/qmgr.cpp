@@ -2777,7 +2777,6 @@ static TransferError transfer_file(Transfer &t, FileData &f)
 }
 
 /* ---- the end of a job is told to the program: its interface, or if that fails the command line ---- */
-static void cb_call_drain_retired();
 struct CallbackCall {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<NotifyRef> iface;
@@ -2992,20 +2991,26 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
         cb_call_drain_retired();
     };
     DWORD expected_state = BG_JOB_STATE_TRANSFERRED_;
+    bool skip = false;
     {
         tt::ScopedLock l(job->mu);
-        if (job->run != run) { finish_cb_call(); return; }
-        const bool ok = job->state == BG_JOB_STATE_TRANSFERRED_;
-        expected_state = job->state;
-        if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) {
-            finish_cb_call(); return;
+        if (job->run != run) {
+            skip = true;
+        } else {
+            const bool ok = job->state == BG_JOB_STATE_TRANSFERRED_;
+            expected_state = job->state;
+            if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) {
+                skip = true;
+            } else {
+                c->iface = job->notify_iface;
+                c->job = job;
+                if (!ok) { c->error = job->error; c->file = job->error_file; }
+                c->prog = job->notify_prog;
+                c->params = job->notify_params;
+            }
         }
-        c->iface = job->notify_iface;
-        c->job = job;
-        if (!ok) { c->error = job->error; c->file = job->error_file; }
-        c->prog = job->notify_prog;
-        c->params = job->notify_params;
     }
+    if (skip) { finish_cb_call(); return; }
     if (c->iface) {
         /* in the apartment the program gave it in, as COM would; hold MTA via tt_com_mta_usage so DeleteFiber/TerminateThread never leaks com_init */
         tt::UnwindUndo mta_undo((void *)nullptr, [](void *p) {
