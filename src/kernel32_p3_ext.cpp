@@ -38,6 +38,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/unwind_lock.h"
+#include "util/io_threads.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/exit_code.h"
@@ -376,9 +377,49 @@ struct VolMountEntry {
 };
 alignas(64) static pthread_rwlock_t g_dosdev_lock = PTHREAD_RWLOCK_INITIALIZER;
 alignas(64) static pthread_mutex_t g_dosdev_write_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_dosdev_write_cv = PTHREAD_COND_INITIALIZER;
+static bool g_dosdev_write_busy = false;
 alignas(64) static uint32_t g_dosdev_drive_mask = 0;   /* atomic bit (drive - 'a') set iff "X:" is in g_dosdev_map */
 static uint32_t g_dosdev_disk_present = 0;             /* atomic: 1 iff <tt_prefix>/.tt_dosdevices was present at last sync */
 static uint32_t g_dosdev_write_gen = 0;                /* atomic: odd while off-lock save is in flight, even when idle */
+static void dosdev_write_gate_unwind(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(g_dosdev_write_lock);
+    if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) & 1u)
+        __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);
+    g_dosdev_write_busy = false;
+    pthread_cond_broadcast(&g_dosdev_write_cv);
+}
+struct DosDevWriteGate {
+    tt::UnwindUndo undo_;
+    bool held_ = false;
+    DosDevWriteGate() : undo_(nullptr, dosdev_write_gate_unwind, /*at_end=*/true)
+    {
+        tt::ScopedLock l(g_dosdev_write_lock);
+        while (g_dosdev_write_busy) {
+            if (tt_process_only_exiter()) return;
+            tt_cond_wait_look(&g_dosdev_write_cv, &g_dosdev_write_lock);
+        }
+        g_dosdev_write_busy = true;
+        held_ = true;
+        undo_.held((void *)1);
+    }
+    bool locked() const { return held_; }
+    ~DosDevWriteGate()
+    {
+        if (!held_) return;
+        tt::ScopedLock l(g_dosdev_write_lock);
+        if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) & 1u)
+            __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);
+        held_ = false;
+        g_dosdev_write_busy = false;
+        undo_.end();
+        pthread_cond_broadcast(&g_dosdev_write_cv);
+    }
+    DosDevWriteGate(const DosDevWriteGate &) = delete;
+    DosDevWriteGate &operator=(const DosDevWriteGate &) = delete;
+};
 static uint32_t g_dosdev_reload_gen = 0;               /* atomic: bumped on each reload commit under g_dosdev_lock */
 static uint64_t g_dosdev_miss_ns = 0;                  /* atomic: CLOCK_MONOTONIC_COARSE ns of last negative lstat when unmapped */
 static uint64_t g_dosdev_miss_phash = 0;               /* atomic: prefix hash for g_dosdev_miss_ns */
@@ -939,7 +980,8 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         }
     }
 
-    tt::ScopedLock wlk(g_dosdev_write_lock);
+    DosDevWriteGate wlk;
+    if (!wlk.locked()) { tt_set_last_error(ERROR_BUSY); return FALSE; }
     tt::ScopedFlockFd flk;
     const char *pfx = tt_prefix;
     std::string spath;
@@ -1091,10 +1133,11 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         struct stat post_st{};
         bool post_exists = false;
         bool stat_valid = false;
+        bool need_dir_sync = false;
         if (!any) {
             struct stat ust{};
             if (lstat(spath.c_str(), &ust) == 0 && S_ISREG(ust.st_mode)) {
-                if (unlink(spath.c_str()) == 0) dosdev_sync_dir_offlock(pfx);
+                if (unlink(spath.c_str()) == 0) need_dir_sync = true;
             }
             post_exists = false;
             stat_valid = true;
@@ -1111,9 +1154,13 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
                 have_new_gen = true;
             }
         }
-        tt::ScopedWrLock lk(g_dosdev_lock);
-        if (stat_valid) dosdev_record_stat_locked(pfx, post_exists, post_st, have_new_gen, new_gen);
-        __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);   /* even: persist complete */
+        {
+            tt::ScopedWrLock lk(g_dosdev_lock);
+            if (stat_valid) dosdev_record_stat_locked(pfx, post_exists, post_st, have_new_gen, new_gen);
+            __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);   /* even: persist complete */
+        }
+        flk.unlock();
+        if (need_dir_sync) dosdev_sync_dir_offlock(pfx);
     }
     return TRUE;
 }

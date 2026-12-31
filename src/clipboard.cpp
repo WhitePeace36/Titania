@@ -90,10 +90,51 @@ struct clip_entry {
 };
 pthread_mutex_t clip_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void clip_lock_region(void) { tt_mutex_region(&clip_lock); }
-/* One thread at a time opens or closes the clipboard: what this process and the shared file say about it change together. Taken
- * before clip_lock, never in a call into the program. */
-pthread_mutex_t clip_open_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-__attribute__((constructor)) static void clip_open_lock_region(void) { tt_mutex_region(&clip_open_lock); }
+/* One thread at a time opens or closes the clipboard: what this process and the shared file say about it change together.
+ * Uses a suspend-safe single-flight gate so clip_open_lock is never held across F_OFD_SETLKW, wait_resend_locked, or SHM I/O. */
+pthread_mutex_t clip_open_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t clip_open_cv = PTHREAD_COND_INITIALIZER;
+DWORD clip_open_gate_tid = 0;
+unsigned clip_open_gate_depth = 0;
+void clip_open_gate_unwind(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(clip_open_lock);
+    if (clip_open_gate_depth && --clip_open_gate_depth == 0) {
+        clip_open_gate_tid = 0;
+        pthread_cond_broadcast(&clip_open_cv);
+    }
+}
+struct ClipOpenGate {
+    tt::UnwindUndo undo_;
+    bool held_ = false;
+    explicit ClipOpenGate(DWORD me) : undo_(nullptr, clip_open_gate_unwind, /*at_end=*/true)
+    {
+        tt::ScopedLock l(clip_open_lock);
+        while (clip_open_gate_tid && clip_open_gate_tid != me) {
+            if (tt_process_only_exiter()) return;
+            tt_cond_wait_look(&clip_open_cv, &clip_open_lock);
+        }
+        clip_open_gate_tid = me;
+        clip_open_gate_depth++;
+        held_ = true;
+        undo_.held((void *)1);
+    }
+    void unlock()
+    {
+        if (!held_) return;
+        tt::ScopedLock l(clip_open_lock);
+        held_ = false;
+        if (clip_open_gate_depth && --clip_open_gate_depth == 0) {
+            clip_open_gate_tid = 0;
+            pthread_cond_broadcast(&clip_open_cv);
+        }
+        undo_.end();
+    }
+    ~ClipOpenGate() { unlock(); }
+    ClipOpenGate(const ClipOpenGate &) = delete;
+    ClipOpenGate &operator=(const ClipOpenGate &) = delete;
+};
 std::vector<clip_entry> clip;
 std::vector<HANDLE> clip_deferred_free;   /* replaced local moveable handles freed at EmptyClipboard */
 std::vector<HWND> clip_listeners;
@@ -761,6 +802,74 @@ constexpr const char *CLIP_SHM_NAME = "clipboard2";   /* 2: never shorter than i
 constexpr const char *CLIP_LST_NAME = "clipboard2_listeners";
 const ShmClipHdr *clip_shm_page;   /* the file's header, for a look at seq without its lock */
 pthread_mutex_t clip_shm_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t clip_shm_cv = PTHREAD_COND_INITIALIZER;
+bool clip_shm_busy = false;
+int clip_shm_ofd_fd = -1;
+bool lock_clip_shm(int fd, short type);
+void clip_shm_gate_unwind(void *p)
+{
+    if (!p) return;
+    int fd = -1;
+    {
+        tt::ScopedLock l(clip_shm_lock);
+        fd = clip_shm_ofd_fd;
+        clip_shm_ofd_fd = -1;
+    }
+    if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
+    tt::ScopedLock l(clip_shm_lock);
+    clip_shm_busy = false;
+    pthread_cond_broadcast(&clip_shm_cv);
+}
+struct ClipShmGate {
+    tt::UnwindUndo undo_;
+    bool held_ = false;
+    ClipShmGate() : undo_(nullptr, clip_shm_gate_unwind, /*at_end=*/true)
+    {
+        tt::ScopedLock l(clip_shm_lock);
+        while (clip_shm_busy) {
+            if (tt_process_only_exiter()) return;
+            tt_cond_wait_look(&clip_shm_cv, &clip_shm_lock);
+        }
+        clip_shm_busy = true;
+        held_ = true;
+        undo_.held((void *)1);
+    }
+    bool locked() const { return held_; }
+    bool lock_ofd(int fd, short type)
+    {
+        if (!held_ || fd < 0) return false;
+        if (!lock_clip_shm(fd, type)) return false;
+        tt::ScopedLock l(clip_shm_lock);
+        clip_shm_ofd_fd = fd;
+        return true;
+    }
+    void unlock_ofd(int fd)
+    {
+        {
+            tt::ScopedLock l(clip_shm_lock);
+            if (clip_shm_ofd_fd == fd) clip_shm_ofd_fd = -1;
+        }
+        if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
+    }
+    ~ClipShmGate()
+    {
+        if (!held_) return;
+        int fd = -1;
+        {
+            tt::ScopedLock l(clip_shm_lock);
+            fd = clip_shm_ofd_fd;
+            clip_shm_ofd_fd = -1;
+        }
+        if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
+        tt::ScopedLock l(clip_shm_lock);
+        held_ = false;
+        clip_shm_busy = false;
+        undo_.end();
+        pthread_cond_broadcast(&clip_shm_cv);
+    }
+    ClipShmGate(const ClipShmGate &) = delete;
+    ClipShmGate &operator=(const ClipShmGate &) = delete;
+};
 int clip_shm_fd = -1;
 int clip_lst_fd = -1;
 
@@ -972,16 +1081,17 @@ bool rewrite_clip_shm(int fd, const void *buf, size_t n)
 bool shm_read_hdr(ShmClipHdr *out)
 {
     *out = {};
-    tt::ScopedLock sl(clip_shm_lock);
+    ClipShmGate sl;
+    if (!sl.locked()) return false;
     int fd = get_clip_shm_fd();
     if (fd < 0) return false;
     bool ok = false;
-    if (lock_clip_shm(fd, F_RDLCK)) {
-        if (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, out, sizeof *out) && out->magic == CLIP_SHM_MAGIC) {
+    if (sl.lock_ofd(fd, F_RDLCK)) {
+        if (tt_pread_all(fd, out, sizeof *out, 0) && out->magic == CLIP_SHM_MAGIC) {
             shm_sanitize_hdr(*out);
             ok = true;
         }
-        lock_clip_shm(fd, F_UNLCK);
+        sl.unlock_ofd(fd);
     }
     return ok;
 }
@@ -989,11 +1099,12 @@ bool shm_read_hdr(ShmClipHdr *out)
 template <class Fn>
 bool shm_update_hdr(Fn fn)
 {
-    tt::ScopedLock sl(clip_shm_lock);
+    ClipShmGate sl;
+    if (!sl.locked()) return false;
     int fd = get_clip_shm_fd();
     if (fd < 0) return false;
     bool ok = false;
-    if (lock_clip_shm(fd, F_WRLCK)) {
+    if (sl.lock_ofd(fd, F_WRLCK)) {
         ShmClipHdr hdr{};
         bool existed = (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &hdr, sizeof hdr) && hdr.magic == CLIP_SHM_MAGIC);
         if (!existed) {
@@ -1006,7 +1117,7 @@ bool shm_update_hdr(Fn fn)
         }
         fn(hdr);
         ok = existed ? lseek(fd, 0, SEEK_SET) == 0 && write_all_fd(fd, &hdr, sizeof hdr) : rewrite_clip_shm(fd, &hdr, sizeof hdr);
-        lock_clip_shm(fd, F_UNLCK);
+        sl.unlock_ofd(fd);
     }
     return ok;
 }
@@ -1014,11 +1125,12 @@ bool shm_update_hdr(Fn fn)
 bool shm_read_listeners(std::vector<uint32_t> &out)
 {
     out.clear();
-    tt::ScopedLock sl(clip_shm_lock);
+    ClipShmGate sl;
+    if (!sl.locked()) return false;
     int fd = get_clip_lst_fd();
     if (fd < 0) return false;
     bool ok = false;
-    if (lock_clip_shm(fd, F_RDLCK)) {
+    if (sl.lock_ofd(fd, F_RDLCK)) {
         struct stat st{};
         ShmLstHdr lh{};
         if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(lh) &&
@@ -1033,7 +1145,7 @@ bool shm_read_listeners(std::vector<uint32_t> &out)
                     out.clear();
             }
         }
-        lock_clip_shm(fd, F_UNLCK);
+        sl.unlock_ofd(fd);
     }
     return ok;
 }
@@ -1041,11 +1153,12 @@ bool shm_read_listeners(std::vector<uint32_t> &out)
 template <class Fn>
 bool shm_update_listeners(Fn fn)
 {
-    tt::ScopedLock sl(clip_shm_lock);
+    ClipShmGate sl;
+    if (!sl.locked()) return false;
     int fd = get_clip_lst_fd();
     if (fd < 0) return false;
     bool ok = false;
-    if (lock_clip_shm(fd, F_WRLCK)) {
+    if (sl.lock_ofd(fd, F_WRLCK)) {
         std::vector<uint32_t> lst;
         struct stat st{};
         ShmLstHdr lh{};
@@ -1054,7 +1167,7 @@ bool shm_update_listeners(Fn fn)
             uint64_t avail = ((uint64_t)st.st_size - sizeof(lh)) / sizeof(uint32_t);
             uint64_t cnt = std::min<uint64_t>(lh.count, avail);
             if (cnt > SIZE_MAX / sizeof(uint32_t)) {
-                lock_clip_shm(fd, F_UNLCK);
+                sl.unlock_ofd(fd);
                 return false;
             }
             if (cnt) {
@@ -1064,7 +1177,7 @@ bool shm_update_listeners(Fn fn)
                 }
                 lst.resize((size_t)cnt);
                 if (!read_all_fd(fd, lst.data(), (size_t)cnt * sizeof(uint32_t))) {
-                    lock_clip_shm(fd, F_UNLCK);
+                    sl.unlock_ofd(fd);
                     return false;
                 }
             }
@@ -1076,7 +1189,7 @@ bool shm_update_listeners(Fn fn)
         if (buf.append(&nh, sizeof nh) && (!bytes || buf.append(lst.data(), bytes))) {
             ok = lseek(fd, 0, SEEK_SET) == 0 && tt_ftruncate_eintr(fd, 0) == 0 && write_all_fd(fd, buf.data, buf.size);
         }
-        lock_clip_shm(fd, F_UNLCK);
+        sl.unlock_ofd(fd);
     }
     return ok;
 }
@@ -1218,12 +1331,13 @@ ShmBuf serialize_clip_shm()
 uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen, int64_t expect = -1, int seq_mode = 1, uint32_t seq_delta = 1, bool preserve_open = false)
 {
     if (payload.size < sizeof(ShmClipHdr)) return 0;
-    tt::ScopedLock sl(clip_shm_lock);
+    ClipShmGate sl;
+    if (!sl.locked()) return 0;
     if (gen && __atomic_load_n(&local_pub_gen, __ATOMIC_ACQUIRE) != gen) return 0;
     int fd = get_clip_shm_fd();
     if (fd < 0) return 0;
     uint32_t seq = 0;
-    if (lock_clip_shm(fd, F_WRLCK)) {
+    if (sl.lock_ofd(fd, F_WRLCK)) {
         ShmClipHdr old{};
         bool had = (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &old, sizeof old) && old.magic == CLIP_SHM_MAGIC);
         if (had) shm_sanitize_hdr(old);
@@ -1257,7 +1371,7 @@ uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen, int64_t expect = -1, int
         if ((expect >= 0 && cur != (uint32_t)expect) ||
             !rewrite_clip_shm(fd, payload.data, payload.size))
             seq = 0;
-        lock_clip_shm(fd, F_UNLCK);
+        sl.unlock_ofd(fd);
     }
     return seq;
 }
@@ -1269,11 +1383,12 @@ bool shm_merge_item(UINT fmt, HANDLE h, bool bump_seq, uint32_t *out_seq)
     ShmBuf item_buf;
     uint32_t one = 0;
     if (!serialize_one_item(item_buf, one, fmt, h, false, !h) || one != 1) return false;
-    tt::ScopedLock sl(clip_shm_lock);
+    ClipShmGate sl;
+    if (!sl.locked()) return false;
     int fd = get_clip_shm_fd();
     if (fd < 0) return false;
     bool ok = false;
-    if (lock_clip_shm(fd, F_WRLCK)) {
+    if (sl.lock_ofd(fd, F_WRLCK)) {
         ShmClipHdr hdr{};
         ShmBuf old_data;
         struct stat st{};
@@ -1320,7 +1435,7 @@ bool shm_merge_item(UINT fmt, HANDLE h, bool bump_seq, uint32_t *out_seq)
                 }
             }
         }
-        lock_clip_shm(fd, F_UNLCK);
+        sl.unlock_ofd(fd);
     }
     return ok;
 }
@@ -1342,12 +1457,12 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
     ShmClipHdr hdr{};
     bool newer = false, self_pub = false;
     {
-        tt::ScopedLock sl(clip_shm_lock);
-        int fd = get_clip_shm_fd();
-        if (fd >= 0 && lock_clip_shm(fd, F_RDLCK)) {
+        ClipShmGate sl;
+        int fd = sl.locked() ? get_clip_shm_fd() : -1;
+        if (fd >= 0 && sl.lock_ofd(fd, F_RDLCK)) {
             struct stat st{};
             if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(hdr) && (uint64_t)st.st_size - sizeof(hdr) <= SIZE_MAX &&
-                lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &hdr, sizeof hdr) &&
+                tt_pread_all(fd, &hdr, sizeof hdr, 0) &&
                 hdr.magic == CLIP_SHM_MAGIC && hdr.seq != 0) {
                 shm_sanitize_hdr(hdr);
                 bool seq_diff = hdr.seq != cur_seq;
@@ -1355,10 +1470,10 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
                     if (seq_diff) self_pub = true;
                 } else if (seq_diff || force_reload) {
                     size_t rem = (size_t)st.st_size - sizeof hdr;
-                    if (!rem || (data.resize(rem) && read_all_fd(fd, data.data, rem))) newer = true;
+                    if (!rem || (data.resize(rem) && tt_pread_all(fd, data.data, rem, sizeof hdr))) newer = true;
                 }
             }
-            lock_clip_shm(fd, F_UNLCK);
+            sl.unlock_ofd(fd);
         }
     }
     if (self_pub) {
@@ -2956,15 +3071,17 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
     if (h && !is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     DWORD me = k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")();
     { tt::ScopedLock l(clip_lock); if (!clip_open_tid) wait_resend_locked(); }   /* (before clip_open_lock: up to a second) */
-    tt::ScopedLock ol(clip_open_lock);
-    tt::ScopedLock l(clip_lock);
-    if (clip_open_tid && (h != clip_open_wnd || (!h && clip_open_tid != me))) {
-        tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
-        return FALSE;
+    ClipOpenGate ol(me);
+    bool again = false;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (clip_open_tid && (h != clip_open_wnd || (!h && clip_open_tid != me))) {
+            tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
+            return FALSE;
+        }
+        again = clip_open_tid != 0;
     }
-    bool again = clip_open_tid != 0;
     if (!again) {
-        pthread_mutex_unlock(&clip_lock);
         bool shm_busy = false;
         shm_update_hdr([&](ShmClipHdr &hdr) {
             if ((hdr.flags & CLIP_SHM_F_OPEN) && hdr.open_pid && hdr.open_pid != (uint32_t)getpid()) {
@@ -2979,8 +3096,8 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
             hdr.open_tid = me;
         });
         gap();
-        pthread_mutex_lock(&clip_lock);
         if (shm_busy) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
+        tt::ScopedLock l(clip_lock);
         apply_foreign();
         /* Win11: when clipboard is not owned by a window in this process (e.g. OpenClipboard(NULL)),
          * moveable handles placed before CloseClipboard are freed and returned as GMEM_FIXED on next open. */
@@ -3016,10 +3133,12 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
                 }
             }
         }
-    }
-    set_clip_open_locked(me, h);
-    pthread_mutex_unlock(&clip_lock);
-    if (again) {
+        set_clip_open_locked(me, h);
+    } else {
+        {
+            tt::ScopedLock l(clip_lock);
+            set_clip_open_locked(me, h);
+        }
         gap();
         shm_update_hdr([&](ShmClipHdr &hdr) {
             if (__atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) != me) return;   /* its window went meanwhile */
@@ -3029,7 +3148,6 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
             hdr.open_tid = me;
         });
     }
-    pthread_mutex_lock(&clip_lock);
     return TRUE;
 }
 static WINAPI BOOL tt_CloseClipboard(void)
@@ -3039,7 +3157,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
     uint64_t pub_gen = 0;
     std::vector<std::string> mimes;
     ShmBuf shm_blob;
-    tt::ScopedLock ol(clip_open_lock);
+    ClipOpenGate ol(cur_tid());
     {
         tt::ScopedLock l(clip_lock);
         DWORD me = cur_tid();
@@ -3171,26 +3289,31 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
         tt_window *ow = tt_window_get(clip_owner);
         return ow && ow->thread == tt_ensure_thread();
     };
+    bool need_shm_check = false;
     {
         tt::ScopedLock l(clip_lock);
         rendering = tid_is_rendering(tid);
         if (!can_set_local()) {
-            pthread_mutex_unlock(&clip_lock);
-            ShmClipHdr shdr{};
-            bool has_shdr = shm_read_hdr(&shdr);
-            pthread_mutex_lock(&clip_lock);
-            if (has_shdr && shdr.render_pid == (uint32_t)getpid() && shdr.open_pid != (uint32_t)getpid()) {
-                rendering = true;
-                xproc_render = true;
-            } else if (has_shdr && (shdr.flags & CLIP_SHM_F_OPEN) && shdr.open_pid && shdr.open_pid != (uint32_t)getpid() &&
-                       shdr.open_hwnd == shdr.owner_hwnd) {
-                /* Win11 win32k!_SetClipboardData: when open_hwnd == owner_hwnd (including NULL == NULL),
-                 * another process may set data (user32:clipboard set_clipboard_data 1..4). */
-                xproc_open = true;
-            } else {
-                tt_set_last_error(1418);
-                return nullptr;
-            }
+            need_shm_check = true;
+        } else if (!fmt) {
+            tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */);
+            return nullptr;
+        }
+    }
+    if (need_shm_check) {
+        ShmClipHdr shdr{};
+        bool has_shdr = shm_read_hdr(&shdr);
+        if (has_shdr && shdr.render_pid == (uint32_t)getpid() && shdr.open_pid != (uint32_t)getpid()) {
+            rendering = true;
+            xproc_render = true;
+        } else if (has_shdr && (shdr.flags & CLIP_SHM_F_OPEN) && shdr.open_pid && shdr.open_pid != (uint32_t)getpid() &&
+                   shdr.open_hwnd == shdr.owner_hwnd) {
+            /* Win11 win32k!_SetClipboardData: when open_hwnd == owner_hwnd (including NULL == NULL),
+             * another process may set data (user32:clipboard set_clipboard_data 1..4). */
+            xproc_open = true;
+        } else {
+            tt_set_last_error(1418);
+            return nullptr;
         }
         if (!fmt) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return nullptr; }
     }

@@ -4482,6 +4482,20 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
     }
     if (!any_xform) return E_PATCH_TARGET_NOT_FOUND;
 
+    struct StagedFile { std::string tmp, dst; };
+    std::vector<StagedFile> staged;
+    struct StageGuard {
+        std::vector<StagedFile> &v;
+        ~StageGuard() { for (auto &s : v) if (!s.tmp.empty()) unlink(s.tmp.c_str()); }
+    } stage_guard{ staged };
+    struct ExtractJob {
+        tt_cab cab;
+        std::vector<bool> want;
+        std::vector<ustr> dests;
+    };
+    std::vector<ExtractJob> extract_jobs;
+
+    {
     tt::ScopedLock l(db->lock);
     if (Table *pt = db->table(u"Patch")) {
         if (pt->rows.size() > old_patch_rows) return E_PATCH_PACKAGE_UNSUPPORTED;
@@ -4489,12 +4503,6 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
 
     int sum_wc = db->suminfo ? db->suminfo->integer(15, 0) : 0;
     bool is_uncompressed_admin = !(sum_wc & 2);
-    struct StagedFile { std::string tmp, dst; };
-    std::vector<StagedFile> staged;
-    struct StageGuard {
-        std::vector<StagedFile> &v;
-        ~StageGuard() { for (auto &s : v) if (!s.tmp.empty()) unlink(s.tmp.c_str()); }
-    } stage_guard{ staged };
 
     /* Renumber patch Media rows and CAB-backed File rows, and stage loose extracts or embed patch CABs */
     if (Table *m = db->table(u"Media")) {
@@ -4649,56 +4657,15 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             tt_cab &cab = cabs[k].cab;
 
             if (is_uncompressed_admin || explicit_target) {
-                std::vector<bool> want(cab.files.size(), false);
-                std::vector<ustr> dests(cab.files.size());
+                ExtractJob job;
+                job.want.assign(cab.files.size(), false);
+                job.dests.resize(cab.files.size());
                 for (size_t ci = 0; ci < cab.files.size(); ci++) {
                     auto it = file_targets.find(upper(u16(cab.files[ci].name.c_str())));
-                    if (it != file_targets.end()) { want[ci] = true; dests[ci] = it->second; }
+                    if (it != file_targets.end()) { job.want[ci] = true; job.dests[ci] = it->second; }
                 }
-                struct OutF { int fd = -1; std::string tmp, dst; ~OutF() { if (fd >= 0) close(fd); if (!tmp.empty()) unlink(tmp.c_str()); } };
-                std::map<size_t, OutF> active;
-                bool ok = cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool is_last) -> bool {
-                    if (dests[idx].empty()) return true;
-                    auto it = active.find(idx);
-                    if (it == active.end()) {
-                        size_t sl = dests[idx].find_last_of(u'\\');
-                        if (sl != ustr::npos) admin_mkdirs(dests[idx].substr(0, sl));
-                        std::string u = unix_path(dests[idx]);
-                        if (u.empty()) return false;
-                        uint64_t rtag = 0;
-                        if (!tt_getrandom_full(&rtag, sizeof rtag)) return false;
-                        char sfx[32];
-                        snprintf(sfx, sizeof sfx, ".tt-np-%016llx", (unsigned long long)rtag);
-                        std::string tmp = u + sfx;
-                        int wfd;
-                        do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
-                        if (wfd < 0) return false;
-                        auto ins = active.try_emplace(idx);
-                        ins.first->second.fd = wfd;
-                        ins.first->second.tmp = std::move(tmp);
-                        ins.first->second.dst = std::move(u);
-                        it = ins.first;
-                    }
-                    OutF &ao = it->second;
-                    size_t done = 0;
-                    while (done < n) {
-                        ssize_t w = write(ao.fd, d + done, n - done);
-                        if (w < 0) { if (errno == EINTR) continue; return false; }
-                        if (w == 0) return false;
-                        done += (size_t)w;
-                    }
-                    if (!is_last) return true;
-                    int cfd = ao.fd; ao.fd = -1;
-                    int se = tt_fd_sync(cfd, false);
-                    int ce = tt_fd_close_error(cfd);
-                    int cl = close(cfd);
-                    if (se || ce || cl != 0) return false;
-                    staged.push_back({ std::move(ao.tmp), std::move(ao.dst) });
-                    ao.tmp.clear();
-                    active.erase(it);
-                    return true;
-                }, want);
-                if (!ok) return E_INSTALL_FAILURE;
+                job.cab = std::move(cab);
+                extract_jobs.push_back(std::move(job));
             }
             if (is_uncompressed_admin) {
                 row.v[cc] = Field();   /* uncompressed admin image: files extracted into folder */
@@ -4729,7 +4696,61 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
     if (!new_pkg.empty() && valid_guid(new_pkg) && db->suminfo) {
         db->suminfo->props[9] = { 30 /* VT_LPSTR */, 0, 0, u8(new_pkg) };
     }
-    UINT cr = db->commit();
+    }
+
+    /* Extract and fsync CAB payloads completely off db->lock. */
+    for (auto &job : extract_jobs) {
+        struct OutF { int fd = -1; std::string tmp, dst; ~OutF() { if (fd >= 0) close(fd); if (!tmp.empty()) unlink(tmp.c_str()); } };
+        std::map<size_t, OutF> active;
+        bool ok = job.cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool is_last) -> bool {
+            if (job.dests[idx].empty()) return true;
+            auto it = active.find(idx);
+            if (it == active.end()) {
+                size_t sl = job.dests[idx].find_last_of(u'\\');
+                if (sl != ustr::npos) admin_mkdirs(job.dests[idx].substr(0, sl));
+                std::string u = unix_path(job.dests[idx]);
+                if (u.empty()) return false;
+                uint64_t rtag = 0;
+                if (!tt_getrandom_full(&rtag, sizeof rtag)) return false;
+                char sfx[32];
+                snprintf(sfx, sizeof sfx, ".tt-np-%016llx", (unsigned long long)rtag);
+                std::string tmp = u + sfx;
+                int wfd;
+                do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
+                if (wfd < 0) return false;
+                auto ins = active.try_emplace(idx);
+                ins.first->second.fd = wfd;
+                ins.first->second.tmp = std::move(tmp);
+                ins.first->second.dst = std::move(u);
+                it = ins.first;
+            }
+            OutF &ao = it->second;
+            size_t done = 0;
+            while (done < n) {
+                ssize_t w = write(ao.fd, d + done, n - done);
+                if (w < 0) { if (errno == EINTR) continue; return false; }
+                if (w == 0) return false;
+                done += (size_t)w;
+            }
+            if (!is_last) return true;
+            int cfd = ao.fd; ao.fd = -1;
+            int se = tt_fd_sync(cfd, false);
+            int ce = tt_fd_close_error(cfd);
+            int cl = close(cfd);
+            if (se || ce || cl != 0) return false;
+            staged.push_back({ std::move(ao.tmp), std::move(ao.dst) });
+            ao.tmp.clear();
+            active.erase(it);
+            return true;
+        }, job.want);
+        if (!ok) return E_INSTALL_FAILURE;
+    }
+
+    UINT cr;
+    {
+        tt::ScopedLock l(db->lock);
+        cr = db->commit();
+    }
     if (cr) return cr;
     std::unordered_set<std::string> synced_dirs;
     for (auto &s : staged) {

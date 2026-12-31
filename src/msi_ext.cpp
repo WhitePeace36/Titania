@@ -390,101 +390,110 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
     if (table_name.empty() || folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
     if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
 
-    tt::ScopedLock lock(db->lock);
-    if (table_name == u"_ForceCodepage") {
-        char buf[64];
-        int n = snprintf(buf, sizeof buf, "\r\n\r\n%u\t_ForceCodepage\r\n", (unsigned)db->codepage);
-        return n > 0 && !tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), buf, (size_t)n) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
-    }
-    if (!is_safe_table_name(table_name)) return E_FUNCTION_FAILED;
-    Table *t = db->table(table_name);
-    if (!t) return E_FUNCTION_FAILED;
-
-    std::vector<size_t> pcols;
-    for (size_t c = 0; c < t->cols.size(); c++) {
-        if (!(t->cols[c].type & T_TEMPORARY)) pcols.push_back(c);
-    }
-    if (pcols.empty()) return E_FUNCTION_FAILED;
-
     std::string out;
-    /* Line 1: column names */
-    for (size_t i = 0; i < pcols.size(); i++) {
-        if (i) out.push_back('\t');
-        out += cp_encode(t->cols[pcols[i]].name, db->codepage);
-    }
-    out += "\r\n";
-
-    /* Line 2: column type specifications */
-    for (size_t i = 0; i < pcols.size(); i++) {
-        if (i) out.push_back('\t');
-        out += u8(type_string(t->cols[pcols[i]].type));
-    }
-    out += "\r\n";
-
-    /* Line 3: [codepage\t]TableName\tKey1[\tKey2...] */
-    if (db->codepage && db->codepage != 1252) {
-        char cpbuf[32];
-        snprintf(cpbuf, sizeof cpbuf, "%u\t", (unsigned)db->codepage);
-        out += cpbuf;
-    }
-    out += cp_encode(table_name, db->codepage);
-    for (size_t c : pcols) {
-        if (t->cols[c].type & T_KEY) {
-            out.push_back('\t');
-            out += cp_encode(t->cols[c].name, db->codepage);
+    struct PendingBlob { std::shared_ptr<Blob> blob; std::string sub_unix, ibd_unix; };
+    std::vector<PendingBlob> pending_blobs;
+    {
+        tt::ScopedLock lock(db->lock);
+        if (table_name == u"_ForceCodepage") {
+            unsigned cp = (unsigned)db->codepage;
+            lock.unlock();
+            char buf[64];
+            int n = snprintf(buf, sizeof buf, "\r\n\r\n%u\t_ForceCodepage\r\n", cp);
+            return n > 0 && !tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), buf, (size_t)n) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
         }
-    }
-    out += "\r\n";
+        if (!is_safe_table_name(table_name)) return E_FUNCTION_FAILED;
+        Table *t = db->table(table_name);
+        if (!t) return E_FUNCTION_FAILED;
 
-    /* Line 4+: rows */
-    t->ensure_sorted(db.get());
-    for (const auto &r : t->rows) {
-        if (r->temporary) continue;
+        std::vector<size_t> pcols;
+        for (size_t c = 0; c < t->cols.size(); c++) {
+            if (!(t->cols[c].type & T_TEMPORARY)) pcols.push_back(c);
+        }
+        if (pcols.empty()) return E_FUNCTION_FAILED;
+
+        /* Line 1: column names */
         for (size_t i = 0; i < pcols.size(); i++) {
             if (i) out.push_back('\t');
-            size_t c = pcols[i];
-            int type = t->cols[c].type;
-            const Field &f = r->v[c];
-            if (f.null()) continue;
-            if (is_binary(type)) {
-                ustr sn = db->binary_stream_name(*t, *r);
-                auto blob = db->stream(sn);
-                if (blob) {
-                    /* Export stream bytes to <folder>/<TableName>/<key>.ibd */
-                    ustr key_part;
-                    for (size_t k : pcols) {
-                        if (t->cols[k].type & T_KEY) {
-                            if (!key_part.empty()) key_part.push_back(u'.');
-                            key_part += r->v[k].str();
-                        }
-                    }
-                    ustr ibd_name = key_part + u".ibd";
-                    if (!is_safe_filename_component(key_part) || !is_safe_filename_component(ibd_name))
-                        return E_FUNCTION_FAILED;
-                    std::string sub_unix = unix_path(join_win_path(folder, table_name));
-                    if (!ensure_dir_unix(sub_unix)) return E_FUNCTION_FAILED;
-                    std::string ibd_unix = unix_path(join_win_path(join_win_path(folder, table_name), ibd_name));
-                    int bfd = -1;
-                    uint64_t bsz = 0;
-                    if (blob->data.empty() && blob_fd_info(blob.get(), &bfd, &bsz)) {
-                        if (!export_fd_blob_to_file(bfd, bsz, ibd_unix))
-                            return E_FUNCTION_FAILED;
-                    } else if (tt_save_replace(ibd_unix.c_str(), blob->data.data(), blob->data.size())) {
-                        return E_FUNCTION_FAILED;
-                    }
-                    out += idt_escape(cp_encode(ibd_name, db->codepage));
-                }
-            } else if (is_string(type)) {
-                out += idt_escape(cp_encode(f.str(), db->codepage));
-            } else {
-                char nbuf[32];
-                snprintf(nbuf, sizeof nbuf, "%d", f.integer());
-                out += nbuf;
+            out += cp_encode(t->cols[pcols[i]].name, db->codepage);
+        }
+        out += "\r\n";
+
+        /* Line 2: column type specifications */
+        for (size_t i = 0; i < pcols.size(); i++) {
+            if (i) out.push_back('\t');
+            out += u8(type_string(t->cols[pcols[i]].type));
+        }
+        out += "\r\n";
+
+        /* Line 3: [codepage\t]TableName\tKey1[\tKey2...] */
+        if (db->codepage && db->codepage != 1252) {
+            char cpbuf[32];
+            snprintf(cpbuf, sizeof cpbuf, "%u\t", (unsigned)db->codepage);
+            out += cpbuf;
+        }
+        out += cp_encode(table_name, db->codepage);
+        for (size_t c : pcols) {
+            if (t->cols[c].type & T_KEY) {
+                out.push_back('\t');
+                out += cp_encode(t->cols[c].name, db->codepage);
             }
         }
         out += "\r\n";
+
+        /* Line 4+: rows */
+        t->ensure_sorted(db.get());
+        for (const auto &r : t->rows) {
+            if (r->temporary) continue;
+            for (size_t i = 0; i < pcols.size(); i++) {
+                if (i) out.push_back('\t');
+                size_t c = pcols[i];
+                int type = t->cols[c].type;
+                const Field &f = r->v[c];
+                if (f.null()) continue;
+                if (is_binary(type)) {
+                    ustr sn = db->binary_stream_name(*t, *r);
+                    auto blob = db->stream(sn);
+                    if (blob) {
+                        /* Stage stream export for off-lock write to <folder>/<TableName>/<key>.ibd */
+                        ustr key_part;
+                        for (size_t k : pcols) {
+                            if (t->cols[k].type & T_KEY) {
+                                if (!key_part.empty()) key_part.push_back(u'.');
+                                key_part += r->v[k].str();
+                            }
+                        }
+                        ustr ibd_name = key_part + u".ibd";
+                        if (!is_safe_filename_component(key_part) || !is_safe_filename_component(ibd_name))
+                            return E_FUNCTION_FAILED;
+                        std::string sub_unix = unix_path(join_win_path(folder, table_name));
+                        std::string ibd_unix = unix_path(join_win_path(join_win_path(folder, table_name), ibd_name));
+                        pending_blobs.push_back({ std::move(blob), std::move(sub_unix), std::move(ibd_unix) });
+                        out += idt_escape(cp_encode(ibd_name, db->codepage));
+                    }
+                } else if (is_string(type)) {
+                    out += idt_escape(cp_encode(f.str(), db->codepage));
+                } else {
+                    char nbuf[32];
+                    snprintf(nbuf, sizeof nbuf, "%d", f.integer());
+                    out += nbuf;
+                }
+            }
+            out += "\r\n";
+        }
     }
 
+    for (const auto &pb : pending_blobs) {
+        if (!ensure_dir_unix(pb.sub_unix)) return E_FUNCTION_FAILED;
+        int bfd = -1;
+        uint64_t bsz = 0;
+        if (pb.blob->data.empty() && blob_fd_info(pb.blob.get(), &bfd, &bsz)) {
+            if (!export_fd_blob_to_file(bfd, bsz, pb.ibd_unix))
+                return E_FUNCTION_FAILED;
+        } else if (tt_save_replace(pb.ibd_unix.c_str(), pb.blob->data.data(), pb.blob->data.size())) {
+            return E_FUNCTION_FAILED;
+        }
+    }
     return tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), out.data(), out.size()) ? E_FUNCTION_FAILED : ERROR_SUCCESS;
 }
 

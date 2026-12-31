@@ -27196,3 +27196,13 @@ src/nt_internal.h                      ^test_h67_p1_perf2_1440\b
 src/user32_window.cpp                  ^test_h67_p1_perf2_1440\b
 src/gdi_text.cpp                       ^test_h67_p1_perf2_1440\b
 tests/test_h67_p1_perf2_1440.c         ^test_h67_p1_perf2_1440\b
+src/clipboard.cpp                      ^test_sib_ph1_lck1_1440\b
+src/credman.cpp                        ^test_sib_ph1_lck1_1440\b
+src/devenum.cpp                        ^test_sib_ph1_lck1_1440\b
+src/ntdll.cpp                          ^test_sib_ph1_lck1_1440\b
+src/msi_ext.cpp                        ^test_sib_ph1_lck1_1440\b
+src/msi_product.cpp                    ^test_sib_ph1_lck1_1440\b
+src/kernel32_p3_ext.cpp                ^test_sib_ph1_lck1_1440\b
+src/crypt_msg.cpp                      ^test_sib_ph1_lck1_1440\b
+src/atom.cpp                           ^test_sib_ph1_lck1_1440\b
+tests/test_sib_ph1_lck1_1440.c         ^test_sib_ph1_lck1_1440\b

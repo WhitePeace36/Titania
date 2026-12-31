@@ -451,6 +451,7 @@ struct dir_cursor {
     std::vector<std::pair<uint32_t, uint32_t>> pipe_inst;
     size_t pos = 0;
     std::u16string mask;
+    uint64_t scan_gen = 0;
     bool started = false;
     uint8_t dos_mode = 0;   /* cached tt_dir_dosattrib_mode(o->u.file.fd): 1 skip getxattr */
     bool dos_mode_init = false;
@@ -2820,22 +2821,29 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
                 cur = it->second;
             }
         }
-        tt::ScopedLock cl(cur->mu);
-        dir_cursor *cp = cur.get();
-        bool first = !cp->started;
-        if (!cp->started || restart) {
-            std::u16string next_mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(cp->mask);
-            cp->names.clear();
-            cp->pipe_inst.clear();
-            cp->pos = 0;
-            cp->err = 0;
-            cp->started = true;
-            cp->mask = std::move(next_mask);
+        bool first = false, need_scan = false;
+        std::u16string scan_mask;
+        uint64_t scan_gen = 0;
+        {
+            tt::ScopedLock cl(cur->mu);
+            first = !cur->started;
+            if (!cur->started || restart) {
+                need_scan = true;
+                scan_mask = (has_mask && !mask_str.empty()) ? mask_str : cur->mask;
+                scan_gen = cur->scan_gen;
+            }
+        }
+        std::vector<std::string> local_names;
+        std::vector<std::pair<uint32_t, uint32_t>> local_pipe_inst;
+        NTSTATUS_ local_err = 0, scan_fail = 0;
+        uint8_t local_dos_mode = 0;
+        bool local_dos_mode_init = false;
+        if (need_scan) {
             if (is_pipe_dir) {
                 struct pe { std::string name; uint32_t cur, max; };
                 struct pctx { const std::u16string *mask; std::vector<pe> *out; };
                 std::vector<pe> entries;
-                pctx pc = { &cp->mask, &entries };
+                pctx pc = { &scan_mask, &entries };
                 tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t mx, void *v) {
                     pctx *p = (pctx *)v;
                     if (wild_match(*p->mask, nm)) p->out->push_back({ nm, cur, mx });
@@ -2844,83 +2852,114 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
                     return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
                 });
                 for (pe &e : entries) {
-                    cp->names.push_back(std::move(e.name));
-                    cp->pipe_inst.push_back({ e.cur, e.max });
+                    local_names.push_back(std::move(e.name));
+                    local_pipe_inst.push_back({ e.cur, e.max });
                 }
             } else if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
-                if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) { cp->started = false; res_st = ST_INVALID_PARAMETER; return; }   /* (as a file below: q1440.query.link_to_a_file.*) */
-                for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
-            } else if (std::string lit; !cp->mask.empty() &&
-                       cp->mask != u"." && cp->mask != u".." &&
-                       std::none_of(cp->mask.begin(), cp->mask.end(), [](char16_t c) {
+                if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) { scan_fail = ST_INVALID_PARAMETER; }   /* (as a file below: q1440.query.link_to_a_file.*) */
+                else for (const char *n : { ".", ".." }) if (wild_match(scan_mask, n)) local_names.push_back(n);
+            } else if (std::string lit; !scan_mask.empty() &&
+                       scan_mask != u"." && scan_mask != u".." &&
+                       std::none_of(scan_mask.begin(), scan_mask.end(), [](char16_t c) {
                            return c < 0x20 || c == u'*' || c == u'?' || c == u'<' || c == u'>' ||
                                   c == u'"' || c == u'~' || c == u'\\' || c == u'/' || c == u':' || c == u'|';
                        }) &&
-                       !(lit = utf8(cp->mask)).empty() &&
+                       !(lit = utf8(scan_mask)).empty() &&
                        [&] {
                            extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
                            extern int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1]);   /* process_env.cpp */
                            extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, .nfs/.fuse_hidden, case aliases */
-                           int dfd;
-                           do { dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK); } while (dfd < 0 && errno == EINTR);
-                           bool exact = tt_dir_case_exact(dfd);
+                           int dfd = o->u.file.fd;
+                           bool exact = dfd >= 0 && tt_dir_case_exact(dfd);
                            struct stat ls;
-                           auto there = [&] { return !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); };
+                           int lerr = 0;
+                           auto there = [&] {
+                               if (dfd >= 0 && !fstatat(dfd, lit.c_str(), &ls, AT_SYMLINK_NOFOLLOW)) { lerr = 0; return true; }
+                               lerr = errno;
+                               return false;
+                           };
                            bool ok = exact && there();
-                           if (!ok && dfd >= 0) {   /* there in another case, or not there: the kept list says so */
+                           if (!ok && dfd >= 0 && lerr != ENOTDIR) {   /* there in another case, or not there: the kept list says so */
                                char is[NAME_MAX + 1];
                                const int spelled = tt_dir_spelling(dirp, dfd, lit, is);
                                if (spelled == 1) { lit = is; ok = there(); }
                                else if (!spelled) { lit.clear(); ok = true; }
                            }
-                           if (dfd >= 0) close(dfd);
                            if (ok && !lit.empty() && lit.size() < sizeof(dirent::d_name)) {
                                struct dirent de = {};
-                               de.d_type = S_ISREG(ls.st_mode) ? DT_REG : S_ISDIR(ls.st_mode) ? DT_DIR : DT_UNKNOWN;
+                               de.d_type = S_ISREG(ls.st_mode) ? DT_REG : S_ISDIR(ls.st_mode) ? DT_DIR : S_ISLNK(ls.st_mode) ? DT_LNK : DT_UNKNOWN;
                                memcpy(de.d_name, lit.data(), lit.size() + 1);
-                               if (tt_dir_hides(dirp, &de)) lit.clear();
+                               if (tt_dir_hides(dirp, &de)) {
+                                   /* Hidden case-alias symlink: fall back so the real-case target in the dir is returned. */
+                                   if (S_ISLNK(ls.st_mode)) ok = false;
+                                   else lit.clear();
+                               }
                            }
                            return ok; }()) {
-                /* a literal name (not a link: a case alias is left out of listings): the entry itself, one stat instead of reading the whole
-                 * directory; what neither the file system nor the list tells takes the scan */
-                if (!lit.empty()) cp->names.push_back(lit);
+                /* a literal name (including non-alias symlinks): one fstatat on the open dir FD instead of scanning the directory */
+                if (!lit.empty()) local_names.push_back(std::move(lit));
             } else {
                 DIR *d = opendir(dirp);
                 const int no = d ? 0 : errno;
                 struct stat hs;
                 if (no == ENOENT && !fstat(o->u.file.fd, &hs) && !hs.st_nlink && S_ISDIR(hs.st_mode)) {
                     /* removed while this handle is open: an empty folder (Win11 26100: q1440.query.folder_removed_*) */
-                    for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
+                    for (const char *n : { ".", ".." }) if (wild_match(scan_mask, n)) local_names.push_back(n);
                 } else if (!d) {
-                    cp->started = false;   /* not begun: the next call tries again, it does not get "no more files" */
-                    if (no == ENOTDIR) res_st = ST_INVALID_PARAMETER;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
-                    else if (no == ENOENT) res_st = ST_NOT_A_DIRECTORY;   /* renamed, or a file that was deleted */
-                    else res_st = win32_to_status(tt_errno_to_win(no));
-                    return;
+                    if (no == ENOTDIR) scan_fail = ST_INVALID_PARAMETER;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
+                    else if (no == ENOENT) scan_fail = ST_NOT_A_DIRECTORY;   /* renamed, or a file that was deleted */
+                    else scan_fail = win32_to_status(tt_errno_to_win(no));
                 } else {
                     extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
                     while (struct dirent *e = tt_readdir(d)) {
                         if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
-                        bool matched = wild_match(cp->mask, e->d_name);
-                        if (!matched && !cp->mask.empty()) {
+                        bool matched = wild_match(scan_mask, e->d_name);
+                        if (!matched && !scan_mask.empty()) {
                             std::string sn = make_short_name(e->d_name);
-                            if (!sn.empty()) matched = wild_match(cp->mask, sn);
+                            if (!sn.empty()) matched = wild_match(scan_mask, sn);
                         }
-                        if (matched) cp->names.push_back(e->d_name);
+                        if (matched) local_names.push_back(e->d_name);
                     }
-                    cp->err = win32_to_status(tt_errno_to_win(errno));
+                    local_err = win32_to_status(tt_errno_to_win(errno));
                     closedir(d);
                 }
             }
-            if (!is_pipe_dir) {
-                tt_dir_sort(cp->names);
+            if (!scan_fail && !is_pipe_dir) {
+                tt_dir_sort(local_names);
                 if (o->u.file.fd >= 0 && o->u.file.link != TT_FILE_LINK) {
                     extern uint8_t tt_dir_dosattrib_mode(int dirfd);
-                    cp->dos_mode = tt_dir_dosattrib_mode(o->u.file.fd);
-                    cp->dos_mode_init = true;
-                } else {
-                    cp->dos_mode_init = false;
+                    local_dos_mode = tt_dir_dosattrib_mode(o->u.file.fd);
+                    local_dos_mode_init = true;
                 }
+            }
+        }
+        tt::ScopedLock cl(cur->mu);
+        dir_cursor *cp = cur.get();
+        if (need_scan) {
+            if (scan_fail) {
+                if (restart || !cp->started) {
+                    cp->names.clear();
+                    cp->pipe_inst.clear();
+                    cp->pos = 0;
+                    cp->err = 0;
+                    cp->started = false;
+                    cp->mask = std::move(scan_mask);
+                }
+                res_st = scan_fail;
+                return;
+            }
+            if (restart || !cp->started || cp->scan_gen == scan_gen) {
+                cp->names.swap(local_names);
+                cp->pipe_inst.swap(local_pipe_inst);
+                cp->pos = 0;
+                cp->err = local_err;
+                cp->started = true;
+                cp->mask = std::move(scan_mask);
+                cp->dos_mode = local_dos_mode;
+                cp->dos_mode_init = local_dos_mode_init;
+                cp->scan_gen++;
+            } else {
+                first = false;
             }
         }
         {

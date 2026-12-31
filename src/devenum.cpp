@@ -571,6 +571,13 @@ HwInfo nic_hw(const tt_devenum_nic_info &n, const char *ifname = nullptr)
     if (rev != std::string::npos) h.hwids.push_back(hw.substr(0, rev));
     return h;
 }
+static void sync_in_progress_unwind(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock sl(sync_lock);
+    sync_in_progress = false;
+    pthread_cond_broadcast(&sync_cv);
+}
 /* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
 void sync_nodes(bool force)
 {
@@ -585,6 +592,7 @@ void sync_nodes(bool force)
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
         }
     }
+    tt::UnwindUndo sync_undo(nullptr, sync_in_progress_unwind, /*at_end=*/true);
     uint32_t target = 0;
     {
         tt::ScopedLock sl(sync_lock);
@@ -599,7 +607,7 @@ void sync_nodes(bool force)
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
         }
         sync_in_progress = true;
-        tt_nosuspend_enter();   /* (bug: a thread terminated in the scan left every later device query waiting for it) */
+        sync_undo.held((void *)1);
     }
     /* Collect hardware/sysfs/HID/display snapshots off sync_lock so I/O never blocks lock waiters. */
     int n = tt_hid_refresh();
@@ -852,8 +860,8 @@ void sync_nodes(bool force)
         __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
         __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
         sync_in_progress = false;
+        sync_undo.end();
         pthread_cond_broadcast(&sync_cv);
-        tt_nosuspend_leave();
     }
 }
 static DWORD next_devinst_handle = 2;
@@ -2472,13 +2480,31 @@ int tt_devenum_driver_index(const std::string &id)
 bool tt_devenum_ensure_pnp_registry()
 {
     static bool done;
+    static bool in_progress;
     static __thread bool busy;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return true;
     if (busy) return false;
-    pthread_mutex_lock(&mu);
-    if (!done) {
-        busy = true;
+    auto pnp_unwind = [](void *p) {
+        if (!p) return;
+        tt::ScopedLock l(mu);
+        in_progress = false;
+        pthread_cond_broadcast(&cv);
+    };
+    tt::UnwindUndo undo(nullptr, pnp_unwind, /*at_end=*/true);
+    {
+        tt::ScopedLock l(mu);
+        while (in_progress && !__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+            if (tt_process_only_exiter()) return false;
+            tt_cond_wait_look(&cv, &mu);
+        }
+        if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return true;
+        in_progress = true;
+        undo.held((void *)1);
+    }
+    busy = true;
+    {
         tt_reg_system reg_sys_;
         auto rq = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
         auto rs = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
@@ -2615,11 +2641,15 @@ bool tt_devenum_ensure_pnp_registry()
         seed_node("ROOT\\BASICDISPLAY\\0000", "System", sys_guid, "Microsoft Basic Display Driver",
                   "(Standard display types)", "BasicDisplay", { "ROOT\\BasicDisplay" });
         seed_node("ROOT\\VOLMGR\\0000", "System", sys_guid, "Volume Manager", "Microsoft", "volmgr", { "ROOT\\VOLMGR" });
-
-        busy = false;
-        __atomic_store_n(&done, true, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&mu);
+    busy = false;
+    {
+        tt::ScopedLock l(mu);
+        __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+        in_progress = false;
+        undo.end();
+        pthread_cond_broadcast(&cv);
+    }
     return true;
 }
 

@@ -26,6 +26,8 @@
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
+#include "util/io_threads.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <errno.h>
@@ -404,16 +406,26 @@ int shared_state;   /* 0 not tried, 1 mapped */
  * older build holds no byte and counts by its pid (tt_pid_alive: signalable, no kernel thread). */
 int shared_fd = -1;
 const off_t TOKEN_BASE = (off_t)1 << 30;
-bool byte_lock(uint32_t pid, int cmd)
+bool byte_lock_fd(int fd, uint32_t pid, int cmd)
 {
     struct flock fl = {};
     fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = TOKEN_BASE + (off_t)pid; fl.l_len = 1;
     int r;
-    do r = fcntl(shared_fd, cmd, &fl); while (r < 0 && errno == EINTR);
+    do r = fcntl(fd, cmd, &fl); while (r < 0 && errno == EINTR);
     if (cmd == F_OFD_GETLK) return r == 0 && fl.l_type != F_UNLCK;   /* someone holds it */
     return r == 0;
 }
+bool byte_lock(uint32_t pid, int cmd) { return byte_lock_fd(shared_fd, pid, cmd); }
 pthread_mutex_t shared_init_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t shared_init_cv = PTHREAD_COND_INITIALIZER;
+bool shared_init_busy = false;
+void shared_init_unwind(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(shared_init_lock);
+    shared_init_busy = false;
+    pthread_cond_broadcast(&shared_init_cv);
+}
 const uint32_t TABLE_INIT = 0xFFFFFFFFu;
 uint32_t fold_cookie(uint64_t c) { uint32_t v = (uint32_t)(c ^ (c >> 32)); return v == 0 || v == TABLE_INIT ? 2 : v; }
 /* the table belongs to this namespace instance; one inherited from a dead namespace with the same inode has its
@@ -436,8 +448,18 @@ void claim_shared(shared_file *f, uint32_t cookie)
 
 static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
 {
-    tt::ScopedLock l(shared_init_lock);
-    if (shared_state) return shared;
+    tt::UnwindUndo undo(nullptr, shared_init_unwind, /*at_end=*/true);
+    {
+        tt::ScopedLock l(shared_init_lock);
+        while (shared_init_busy && !__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) {
+            if (tt_process_only_exiter()) return nullptr;
+            tt_cond_wait_look(&shared_init_cv, &shared_init_lock);
+        }
+        if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
+        shared_init_busy = true;
+        undo.held((void *)1);
+    }
+    /* Run /dev/shm sweep (tt_session_shm_open), mmap, and up to 1 s claim_shared usleep off shared_init_lock. */
     char name[96]; uint64_t cookie = 0;
     size_t size = sizeof(shared_file);
     void *p = MAP_FAILED;
@@ -449,24 +471,37 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size))
             p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        shared_fd = fd;
-        if (p == MAP_FAILED || !byte_lock(tt_self_pid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
+        if (p == MAP_FAILED || !byte_lock_fd(fd, tt_self_pid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
             e = p != MAP_FAILED ? ENOLCK : errno;
             if (p != MAP_FAILED) { munmap(p, size); p = MAP_FAILED; }
-            close(fd); shared_fd = -1;
+            close(fd); fd = -1;
         }
     }
     if (p == MAP_FAILED) {
         tt_log("atoms: no shared atom table (%s); global atoms are per process\n", strerror(e));
         p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
+        if (p == MAP_FAILED) {
+            tt::ScopedLock l(shared_init_lock);
+            shared_init_busy = false;
+            undo.end();
+            pthread_cond_broadcast(&shared_init_cv);
+            return nullptr;
+        }
     }
-    shared = (shared_file *)p;
-    if (shared_fd >= 0) claim_shared(shared, fold_cookie(cookie));
+    shared_file *sf = (shared_file *)p;
+    if (fd >= 0) claim_shared(sf, fold_cookie(cookie));
     uint32_t zero = 0;
-    __atomic_compare_exchange_n(&shared->magic, &zero, SHARED_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
-    return shared;
+    __atomic_compare_exchange_n(&sf->magic, &zero, SHARED_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    {
+        tt::ScopedLock l(shared_init_lock);
+        shared_fd = fd;
+        shared = sf;
+        __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
+        shared_init_busy = false;
+        undo.end();
+        pthread_cond_broadcast(&shared_init_cv);
+    }
+    return sf;
 }
 static inline __attribute__((always_inline)) shared_file *shared_map()
 {

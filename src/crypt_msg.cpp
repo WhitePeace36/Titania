@@ -7,6 +7,8 @@
 #include "util/endian.h"
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
+#include "util/io_threads.h"
+#include "util/unwind_undo.h"
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -678,23 +680,46 @@ bool fill_random(unsigned char *buf, size_t n)
 bool dpapi_key(unsigned char key[32], bool reload = false)
 {
     static unsigned char k[32]; static bool have;
+    static bool loading;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock g(l);
-    if (reload) have = false;   /* (read dpapi.key again: another process may have replaced it) */
-    if (!have) {
-        std::string path = std::string(tt_prefix) + "/dpapi.key";
-        if (read_dpapi_key_file(path, k)) {
-            have = true;
-        } else {
-            unsigned char cand[32];
-            if (!fill_random(cand, sizeof cand)) return false;
+    static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    auto dpapi_unwind = [](void *p) {
+        if (!p) return;
+        tt::ScopedLock g(l);
+        loading = false;
+        pthread_cond_broadcast(&cv);
+    };
+    tt::UnwindUndo undo(nullptr, dpapi_unwind, /*at_end=*/true);
+    {
+        tt::ScopedLock g(l);
+        while (loading) {
+            if (tt_process_only_exiter()) return false;
+            tt_cond_wait_look(&cv, &l);
+        }
+        if (reload) have = false;   /* (read dpapi.key again: another process may have replaced it) */
+        if (have) {
+            memcpy(key, k, 32);
+            return true;
+        }
+        loading = true;
+        undo.held((void *)1);
+    }
+    unsigned char local_k[32];
+    bool local_have = false;
+    std::string path = std::string(tt_prefix) + "/dpapi.key";
+    if (read_dpapi_key_file(path, local_k)) {
+        local_have = true;
+    } else {
+        unsigned char cand[32];
+        if (fill_random(cand, sizeof cand)) {
             /* Publish atomically via a unique temp file + link() so concurrent processes racing to
              * initialize dpapi.key never see a partial file and never fail permanently on EEXIST. */
             std::string tmp;
             int tfd = -1;
+            bool rnd_ok = true;
             for (int attempt = 0; attempt < 32 && tfd < 0; attempt++) {
                 unsigned char rnd[8];
-                if (!fill_random(rnd, sizeof rnd)) { OPENSSL_cleanse(cand, sizeof cand); return false; }
+                if (!fill_random(rnd, sizeof rnd)) { rnd_ok = false; break; }
                 char suf[32];
                 snprintf(suf, sizeof suf, ".tmp.%02x%02x%02x%02x%02x%02x%02x%02x",
                          rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
@@ -704,7 +729,7 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
             }
             bool linked = false;
             int link_err = 0;
-            if (tfd >= 0) {
+            if (rnd_ok && tfd >= 0) {
                 bool wok = write_full_fd(tfd, cand, sizeof cand) && tt_fd_sync(tfd, true) == 0 && tt_fd_close_error(tfd) == 0;
                 close(tfd);
                 if (wok) {
@@ -714,21 +739,21 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
                 unlink(tmp.c_str());
             }
             if (linked) {
-                memcpy(k, cand, 32);
-                have = true;
+                memcpy(local_k, cand, 32);
+                local_have = true;
             } else if (link_err == EEXIST) {
-                have = read_dpapi_key_file(path, k);
+                local_have = read_dpapi_key_file(path, local_k);
             } else if (link_err == EPERM || link_err == EOPNOTSUPP || link_err == ENOSYS || link_err == EXDEV) {
                 int fd;
                 do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
                 if (fd >= 0) {
                     bool wok = write_full_fd(fd, cand, sizeof cand) && tt_fd_sync(fd, true) == 0 && tt_fd_close_error(fd) == 0;
                     close(fd);
-                    if (wok) { memcpy(k, cand, 32); have = true; }
+                    if (wok) { memcpy(local_k, cand, 32); local_have = true; }
                     else unlink(path.c_str());
                 } else if (errno == EEXIST) {
                     for (int tries = 0; tries < 50; tries++) {
-                        if (read_dpapi_key_file(path, k)) { have = true; break; }
+                        if (read_dpapi_key_file(path, local_k)) { local_have = true; break; }
                         struct timespec ts = { 0, 1000000 };
                         while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
                     }
@@ -737,9 +762,19 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
             OPENSSL_cleanse(cand, sizeof cand);
         }
     }
-    if (!have) return false;
-    memcpy(key, k, 32);
-    return true;
+    {
+        tt::ScopedLock g(l);
+        if (local_have) {
+            memcpy(k, local_k, 32);
+            have = true;
+        }
+        loading = false;
+        undo.end();
+        pthread_cond_broadcast(&cv);
+    }
+    if (local_have) memcpy(key, local_k, 32);
+    OPENSSL_cleanse(local_k, sizeof local_k);
+    return local_have;
 }
 }
 bool tt_dpapi_key(unsigned char key[32], bool reload) { return dpapi_key(key, reload); }   /* the credential manager's file store (credman.cpp) */
