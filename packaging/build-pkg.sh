@@ -95,9 +95,11 @@ deps_ready() {
         [ -f "$1/$_f" ] || return 1
     done
     _abi=none
-    [ -f "$top/include/titania_d3d_host.h" ] && _abi=$(sha256sum <"$top/include/titania_d3d_host.h" | cut -d' ' -f1)
+    if [ -f "$top/include/titania_d3d_host.h" ]; then
+        _abi=$(sha256sum <"$top/include/titania_d3d_host.h" | cut -d' ' -f1)
+    fi
     for _c in dxvk vkd3d-proton; do
-        _ph=$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/$_c")
+        _ph=$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/$_c") || return 1
         _st=$(cat "$1/$_c/.stamp" 2>/dev/null || true)
         case " $_st " in
             *" patches=$_ph abi=$_abi "*) ;;

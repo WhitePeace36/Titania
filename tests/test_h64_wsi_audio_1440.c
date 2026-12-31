@@ -708,7 +708,67 @@ static void test_h64_wsi_bridge(void)
           "restoreDisplayMode did not restore desktop mode: got %lux%lu",
           (unsigned long)dm1.dmPelsWidth, (unsigned long)dm1.dmPelsHeight);
 
+    /* 4f: modeSwitch=false (w=0,h=0) must NOT alter display mode and must leave existing mode untouched on exit */
+    CHECK(ChangeDisplaySettingsExW(NULL, &dm_set, NULL, CDS_FULLSCREEN, NULL) == DISP_CHANGE_SUCCESSFUL,
+          "ChangeDisplaySettingsExW(1024x768) for 4f failed");
+    CHECK(pFs(hwnd, 1, 0, 0) == 0, "host_set_fullscreen(enter, 0, 0) failed");
+    memset(&dm1, 0, sizeof(dm1));
+    dm1.dmSize = sizeof(dm1);
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm1) &&
+          dm1.dmPelsWidth == 1024 && dm1.dmPelsHeight == 768,
+          "modeSwitch=false enter altered display mode: got %lux%lu (want 1024x768)",
+          (unsigned long)dm1.dmPelsWidth, (unsigned long)dm1.dmPelsHeight);
+    CHECK(pFs(hwnd, 0, 0, 0) == 0, "host_set_fullscreen(leave after modeSwitch=false) failed");
+    memset(&dm1, 0, sizeof(dm1));
+    dm1.dmSize = sizeof(dm1);
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm1) &&
+          dm1.dmPelsWidth == 1024 && dm1.dmPelsHeight == 768,
+          "modeSwitch=false leave unexpectedly reset display mode: got %lux%lu (want 1024x768)",
+          (unsigned long)dm1.dmPelsWidth, (unsigned long)dm1.dmPelsHeight);
+    CHECK(pFs(NULL, 0, 0, 0) == 0, "cleanup restoreDisplayMode failed");
+
     DestroyWindow(hwnd);
+
+    /* 4g: WS_EX_DLGMODALFRAME (fix_exstyle forces WS_EX_WINDOWEDGE) + initially-hidden window style restore */
+    HWND hw_dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"H64 DlgFrame",
+                                  WS_OVERLAPPEDWINDOW, /* initially hidden */
+                                  100, 100, 500, 400, NULL, NULL, wc.hInstance, NULL);
+    CHECK(hw_dlg != NULL, "CreateWindowExW(WS_EX_DLGMODALFRAME) failed");
+    if (hw_dlg) {
+        LONG dlg_ex0 = GetWindowLongW(hw_dlg, GWL_EXSTYLE);
+        CHECK(pFs(hw_dlg, 1, 1280, 720) == 0, "dlg enter fullscreen failed");
+        CHECK((GetWindowLongW(hw_dlg, GWL_STYLE) & WS_OVERLAPPEDWINDOW) == 0, "dlg fullscreen did not strip style");
+        CHECK(pFs(hw_dlg, 0, 0, 0) == 0, "dlg leave fullscreen failed");
+        LONG dlg_st_after = GetWindowLongW(hw_dlg, GWL_STYLE);
+        LONG dlg_ex_after = GetWindowLongW(hw_dlg, GWL_EXSTYLE);
+        CHECK((dlg_st_after & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW,
+              "WS_EX_DLGMODALFRAME broke style restore: style=0x%08lx", (unsigned long)dlg_st_after);
+        CHECK((dlg_st_after & WS_VISIBLE) != 0,
+              "leave hid initially-hidden window that was shown in fullscreen: style=0x%08lx", (unsigned long)dlg_st_after);
+        CHECK(dlg_ex_after == dlg_ex0,
+              "WS_EX_DLGMODALFRAME exstyle mismatch: got 0x%08lx want 0x%08lx",
+              (unsigned long)dlg_ex_after, (unsigned long)dlg_ex0);
+        DestroyWindow(hw_dlg);
+    }
+
+    /* 4h: DestroyWindow while fullscreen -> leaveFullscreenMode(destroyed_hwnd) must still restore display mode */
+    HWND hw_kill = CreateWindowExW(0, wc.lpszClassName, L"H64 DestroyFS",
+                                   WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                   80, 80, 500, 400, NULL, NULL, wc.hInstance, NULL);
+    CHECK(hw_kill != NULL, "CreateWindowExW(DestroyFS) failed");
+    if (hw_kill) {
+        CHECK(pFs(hw_kill, 1, 1280, 720) == 0, "DestroyFS enter fullscreen failed");
+        DestroyWindow(hw_kill);
+        /* Expected to return non-zero (invalid HWND), while still restoring the emulated display mode! */
+        (void)pFs(hw_kill, 0, 0, 0);
+        memset(&dm1, 0, sizeof(dm1));
+        dm1.dmSize = sizeof(dm1);
+        CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm1) &&
+              dm1.dmPelsWidth == dm0.dmPelsWidth && dm1.dmPelsHeight == dm0.dmPelsHeight,
+              "DestroyWindow-while-fullscreen leaked emulated display mode: got %lux%lu (want %lux%lu)",
+              (unsigned long)dm1.dmPelsWidth, (unsigned long)dm1.dmPelsHeight,
+              (unsigned long)dm0.dmPelsWidth, (unsigned long)dm0.dmPelsHeight);
+    }
 }
 
 int main(void)
