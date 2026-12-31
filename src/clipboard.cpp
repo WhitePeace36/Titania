@@ -40,6 +40,7 @@
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -2077,7 +2078,7 @@ static void render_tid_undo_fn(void *p)
 {
     uintptr_t tid = (uintptr_t)p;
     if (!tid) return;
-    tt::ScopedLock l(clip_lock);
+    tt::PlainLock l(clip_lock);
     for (size_t i = clip_render_tids.size(); i-- > 0;)
         if ((uintptr_t)clip_render_tids[i] == tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
 }
@@ -2560,10 +2561,12 @@ struct delayed_job : tt::OwnedCall { int fd; std::string mime; uint64_t gen; };
 tt::OwnedCalls delayed_jobs;   /* clip_lock */
 void render_delayed(void *p)
 {
+    tt_undo_left();
     delayed_job *j;
     { tt::ScopedLock l(clip_lock); j = static_cast<delayed_job *>(delayed_jobs.take(p)); }
     if (!j) return;
     export_item x{ j->mime, 0, SharedBytes(), false, std::string() };
+    tt_undo_left();
     {
         tt::ScopedLock l(clip_lock);
         if (j->gen == export_gen) {
@@ -2585,7 +2588,7 @@ void render_delayed(void *p)
 thread_local bool in_draw_clipboard;
 void draw_clipboard(HWND viewer, HWND owner)
 {
-    if (__builtin_expect(in_draw_clipboard, 0)) tt_undo_left();
+    tt_undo_left();
     if (in_draw_clipboard) return;
     tt::UnwindUndo on_unwind((void *)1, [](void *) { in_draw_clipboard = false; });   /* a viewer of this thread may not come back */
     in_draw_clipboard = true;
@@ -3311,7 +3314,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
 }
 static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
 {
-    if (__builtin_expect(in_render_format, 0)) tt_undo_left();
+    tt_undo_left();
     tt::ScopedLock l(clip_lock);
     DWORD me = cur_tid();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }

@@ -11,6 +11,7 @@
 #include <oleauto.h>
 #include <activscp.h>
 #include <rpc.h>
+#include <rpcndr.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -318,6 +319,10 @@ static volatile int g_ldr_do_jump;
 static volatile int g_ldr_jumped;
 static volatile DWORD g_ldr_exit_tid;
 static volatile LONG g_ldr_attach_ok;
+static volatile DWORD g_rpc_srv_tid;
+static volatile LONG g_rpc_detach_checked;
+static volatile LONG g_rpc_detach_tcall_ok;
+static volatile LONG g_rpc_detach_notok_ok;
 
 __declspec(dllexport) BOOL llk_note(HMODULE h, DWORD reason)
 {
@@ -333,6 +338,19 @@ __declspec(dllexport) BOOL llk_note(HMODULE h, DWORD reason)
             ExitThread(77);
         }
         InterlockedIncrement(&g_ldr_attach_ok);
+    } else if (reason == DLL_THREAD_DETACH) {
+        DWORD srv = g_rpc_srv_tid;
+        if (srv && GetCurrentThreadId() == srv) {
+            g_rpc_srv_tid = 0;
+            RPC_STATUS st = RpcImpersonateClient(NULL);
+            HANDLE tok = NULL;
+            BOOL ok_tok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
+            DWORD err = ok_tok ? 0 : GetLastError();
+            if (tok) CloseHandle(tok);
+            if (st == RPC_S_NO_CALL_ACTIVE) InterlockedExchange(&g_rpc_detach_tcall_ok, 1);
+            if (!ok_tok && err == ERROR_NO_TOKEN) InterlockedExchange(&g_rpc_detach_notok_ok, 1);
+            InterlockedExchange(&g_rpc_detach_checked, 1);
+        }
     }
     return TRUE;
 }
@@ -705,14 +723,233 @@ static void test_script_release_unwind(void)
 }
 
 /* =========================================================================
- * 5. rpc_rt.cpp t_call / impersonation sanity (#24)
+ * 5. rpc_rt.cpp in-process ncalrpc t_call & impersonation unwind (#24)
  * ========================================================================= */
-static void test_rpc_tcall_sanity(void)
+#define RPC_U16(x) (unsigned char)((x) & 0xFF), (unsigned char)(((x) >> 8) & 0xFF)
+#define RPC_PSZ ((unsigned)sizeof(void *))
+
+static void * __RPC_USER p0_midl_alloc(size_t n) { return malloc(n); }
+static void __RPC_USER p0_midl_free(void *p) { free(p); }
+
+static const GUID kP0RpcIf = { 0x62d91e40, 0x1440, 0x4b5c, { 0x91, 0x24, 0x52, 0xaa, 0xbb, 0xcc, 0xdd, 0x24 } };
+static const RPC_SYNTAX_IDENTIFIER kP0Ndr20 = {
+    { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 }
+};
+
+static volatile LONG g_rpc_mode;
+static volatile LONG g_rpc_sec_hits;
+static volatile LONG g_rpc_sec_imp_ok;
+static volatile LONG g_rpc_sec_prev_reverted;
+static volatile LONG g_rpc_mgr_hits;
+static volatile LONG g_rpc_mgr_imp_ok;
+static volatile LONG g_rpc_veh_armed;
+static volatile DWORD g_rpc_cli_tid;
+static volatile DWORD g_rpc_veh_code;
+static jmp_buf g_rpc_veh_jb;
+
+static LONG CALLBACK p0_rpc_veh(EXCEPTION_POINTERS *ep)
 {
-    RPC_STATUS st1 = RpcImpersonateClient(NULL);
-    RPC_STATUS st2 = RpcRevertToSelf();
-    CHECK(st1 == RPC_S_NO_CALL_ACTIVE, "RpcImpersonateClient(NULL)=%ld expected %ld", (long)st1, (long)RPC_S_NO_CALL_ACTIVE);
-    CHECK(st2 == RPC_S_NO_CALL_ACTIVE, "RpcRevertToSelf()=%ld expected %ld", (long)st2, (long)RPC_S_NO_CALL_ACTIVE);
+    if (g_rpc_veh_armed && GetCurrentThreadId() == g_rpc_cli_tid && ep && ep->ExceptionRecord &&
+        (ep->ExceptionRecord->ExceptionCode == 0xE0002401u ||
+         ep->ExceptionRecord->ExceptionCode == 0xE0002402u ||
+         ep->ExceptionRecord->ExceptionCode == RPC_S_ACCESS_DENIED)) {
+        g_rpc_veh_code = ep->ExceptionRecord->ExceptionCode;
+        g_rpc_veh_armed = 0;
+        longjmp(g_rpc_veh_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static BOOL rpc_has_thread_token(DWORD *err_out)
+{
+    HANDLE tok = NULL;
+    BOOL ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
+    if (err_out) *err_out = ok ? 0 : GetLastError();
+    if (tok) CloseHandle(tok);
+    return ok;
+}
+
+static RPC_STATUS RPC_ENTRY p0_rpc_sec_cb(RPC_IF_HANDLE ifh, void *ctx)
+{
+    (void)ifh; (void)ctx;
+    g_rpc_srv_tid = GetCurrentThreadId();
+    InterlockedIncrement(&g_rpc_sec_hits);
+    LONG m = g_rpc_mode;
+    if (m >= 2) {
+        DWORD err = 0;
+        if (!rpc_has_thread_token(&err) && err == ERROR_NO_TOKEN)
+            InterlockedIncrement(&g_rpc_sec_prev_reverted);
+    }
+    if (m == 1) {
+        /* Impersonate, verify active token, then raise SEH without reverting! */
+        if (RpcImpersonateClient(NULL) == RPC_S_OK && rpc_has_thread_token(NULL))
+            InterlockedIncrement(&g_rpc_sec_imp_ok);
+        RaiseException(0xE0002401u, 0, 0, NULL);
+    } else if (m == 2) {
+        /* Impersonate and allow manager routine to run (manager raises SEH without reverting). */
+        if (RpcImpersonateClient(NULL) == RPC_S_OK && rpc_has_thread_token(NULL))
+            InterlockedIncrement(&g_rpc_sec_imp_ok);
+        return RPC_S_OK;
+    } else if (m == 3) {
+        /* Impersonate + local longjmp & __builtin_longjmp inside sec callback, then allow manager (returns without reverting). */
+        if (RpcImpersonateClient(NULL) == RPC_S_OK && rpc_has_thread_token(NULL))
+            InterlockedIncrement(&g_rpc_sec_imp_ok);
+        jmp_buf jb;
+        if (!setjmp(jb)) longjmp(jb, 1);
+        void *bjb[5];
+        if (!__builtin_setjmp(bjb)) __builtin_longjmp(bjb, 1);
+        return RPC_S_OK;
+    }
+    return RPC_S_OK;
+}
+
+static LONG __stdcall p0_rpc_srv_op(handle_t h, LONG mode, LONG val, LONG *out_v)
+{
+    (void)h;
+    InterlockedIncrement(&g_rpc_mgr_hits);
+    if (mode == 2) {
+        if (rpc_has_thread_token(NULL)) InterlockedIncrement(&g_rpc_mgr_imp_ok);
+        RaiseException(0xE0002402u, 0, 0, NULL);
+    }
+    *out_v = val + 24;
+    return 240;
+}
+
+static const unsigned char kP0RpcTypeFmt[] = { 0x00, 0x00 };
+static const unsigned char kP0RpcProcFmt[] = {
+    0x00, 0x00, RPC_U16(0), RPC_U16(4 * RPC_PSZ),
+    0x32, 0x00, RPC_U16(0),
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x04,
+    RPC_U16(0x0048), RPC_U16(1 * RPC_PSZ), 0x08, 0x00,
+    RPC_U16(0x0048), RPC_U16(2 * RPC_PSZ), 0x08, 0x00,
+    RPC_U16(0x0150), RPC_U16(3 * RPC_PSZ), 0x08, 0x00,
+    RPC_U16(0x0070), RPC_U16(4 * RPC_PSZ), 0x08, 0x00,
+};
+static const unsigned short kP0RpcOffsets[] = { 0 };
+static const SERVER_ROUTINE kP0RpcRoutines[] = { (SERVER_ROUTINE)p0_rpc_srv_op };
+static RPC_DISPATCH_FUNCTION kP0RpcDispFns[] = { NdrServerCall2 };
+static RPC_DISPATCH_TABLE kP0RpcDisp = { 1, kP0RpcDispFns, 0 };
+static RPC_SERVER_INTERFACE kP0RpcSrvIf;
+static RPC_CLIENT_INTERFACE kP0RpcCliIf;
+static MIDL_STUB_DESC kP0RpcSrvDesc, kP0RpcCliDesc;
+static MIDL_SERVER_INFO kP0RpcSrvInfo;
+
+static LONG p0_rpc_call(handle_t h, LONG mode, LONG val, LONG *out_v)
+{
+#ifdef _WIN64
+    return (LONG)NdrClientCall2(&kP0RpcCliDesc, kP0RpcProcFmt, h, mode, val, out_v).Simple;
+#else
+    void *frame[4] = { h, (void *)(intptr_t)mode, (void *)(intptr_t)val, out_v };
+    return (LONG)NdrClientCall2(&kP0RpcCliDesc, kP0RpcProcFmt, frame).Simple;
+#endif
+}
+
+static void test_rpc_tcall_unwind(void)
+{
+    /* Outside any RPC call: t_call must be NULL and no thread token active. */
+    CHECK(RpcImpersonateClient(NULL) == RPC_S_NO_CALL_ACTIVE, "outer RpcImpersonateClient(NULL)");
+    CHECK(RpcRevertToSelf() == RPC_S_NO_CALL_ACTIVE, "outer RpcRevertToSelf()");
+
+    /* Keep test_loader_lock_dll.dll loaded so conn_thread exit fires llk_note(DLL_THREAD_DETACH) on conn_thread. */
+    char exe[MAX_PATH], dir[MAX_PATH], dll_path[MAX_PATH * 2];
+    GetModuleFileNameA(NULL, exe, sizeof(exe));
+    strcpy(dir, exe);
+    char *sl = strrchr(dir, '\\');
+    if (sl) *sl = 0;
+    snprintf(dll_path, sizeof(dll_path), "%s\\test_loader_lock_dll.dll", dir);
+    HMODULE detach_probe = LoadLibraryA(dll_path);
+
+    kP0RpcSrvIf.Length = sizeof(kP0RpcSrvIf);
+    kP0RpcSrvIf.InterfaceId.SyntaxGUID = kP0RpcIf;
+    kP0RpcSrvIf.InterfaceId.SyntaxVersion.MajorVersion = 1;
+    kP0RpcSrvIf.TransferSyntax = kP0Ndr20;
+    kP0RpcSrvIf.DispatchTable = &kP0RpcDisp;
+    kP0RpcSrvIf.InterpreterInfo = &kP0RpcSrvInfo;
+    kP0RpcCliIf.Length = sizeof(kP0RpcCliIf);
+    kP0RpcCliIf.InterfaceId = kP0RpcSrvIf.InterfaceId;
+    kP0RpcCliIf.TransferSyntax = kP0Ndr20;
+    kP0RpcSrvDesc.RpcInterfaceInformation = &kP0RpcSrvIf;
+    kP0RpcSrvDesc.pfnAllocate = p0_midl_alloc;
+    kP0RpcSrvDesc.pfnFree = p0_midl_free;
+    kP0RpcSrvDesc.pFormatTypes = kP0RpcTypeFmt;
+    kP0RpcSrvDesc.Version = 0x50002;
+    kP0RpcSrvDesc.MIDLVersion = 0x8000253;
+    kP0RpcCliDesc = kP0RpcSrvDesc;
+    kP0RpcCliDesc.RpcInterfaceInformation = &kP0RpcCliIf;
+    kP0RpcSrvInfo.pStubDesc = &kP0RpcSrvDesc;
+    kP0RpcSrvInfo.DispatchTable = kP0RpcRoutines;
+    kP0RpcSrvInfo.ProcString = kP0RpcProcFmt;
+    kP0RpcSrvInfo.FmtStringOffset = kP0RpcOffsets;
+
+    char ep[64];
+    snprintf(ep, sizeof(ep), "p0_fib_rpc_%lu", (unsigned long)GetCurrentProcessId());
+    CHECK(RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)ep, NULL) == RPC_S_OK, "RpcServerUseProtseqEpA");
+    CHECK(RpcServerRegisterIfEx(&kP0RpcSrvIf, NULL, NULL, 0, 10, p0_rpc_sec_cb) == RPC_S_OK, "RpcServerRegisterIfEx");
+    CHECK(RpcServerListen(1, 10, TRUE) == RPC_S_OK, "RpcServerListen");
+
+    RPC_CSTR sb = NULL;
+    RPC_BINDING_HANDLE bh = NULL;
+    CHECK(RpcStringBindingComposeA(NULL, (RPC_CSTR)"ncalrpc", NULL, (RPC_CSTR)ep, NULL, &sb) == RPC_S_OK, "Compose");
+    CHECK(RpcBindingFromStringBindingA(sb, &bh) == RPC_S_OK, "FromStringBinding");
+
+    g_rpc_cli_tid = GetCurrentThreadId();
+    PVOID veh = AddVectoredExceptionHandler(1, p0_rpc_veh);
+    if (bh) {
+        LONG out_v = 0;
+
+        /* Call 1: security callback impersonates and raises SEH without reverting. */
+        g_rpc_mode = 1;
+        g_rpc_veh_code = 0;
+        if (!setjmp(g_rpc_veh_jb)) {
+            g_rpc_veh_armed = 1;
+            (void)p0_rpc_call(bh, 1, 10, &out_v);
+            g_rpc_veh_armed = 0;
+        }
+        CHECK(g_rpc_veh_code == 0xE0002401u, "RPC call 1 SEH code=0x%08lx", (unsigned long)g_rpc_veh_code);
+
+        /* Call 2: same conn_thread must have reverted impersonation; manager impersonates & raises SEH. */
+        g_rpc_mode = 2;
+        g_rpc_veh_code = 0;
+        if (!setjmp(g_rpc_veh_jb)) {
+            g_rpc_veh_armed = 1;
+            (void)p0_rpc_call(bh, 2, 10, &out_v);
+            g_rpc_veh_armed = 0;
+        }
+        CHECK(g_rpc_veh_code == 0xE0002402u, "RPC call 2 manager SEH code=0x%08lx", (unsigned long)g_rpc_veh_code);
+
+        /* Call 3: same conn_thread must have reverted; sec_cb impersonates + longjmp/__builtin_longjmp, manager returns. */
+        g_rpc_mode = 3;
+        out_v = 0;
+        LONG r3 = p0_rpc_call(bh, 3, 10, &out_v);
+        CHECK(r3 == 240 && out_v == 34, "RPC call 3 r=%ld out=%ld", (long)r3, (long)out_v);
+
+        /* Call 4: verifies Call 3's un-reverted impersonation was reverted cleanly. */
+        g_rpc_mode = 4;
+        out_v = 0;
+        LONG r4 = p0_rpc_call(bh, 4, 20, &out_v);
+        CHECK(r4 == 240 && out_v == 44, "RPC call 4 r=%ld out=%ld", (long)r4, (long)out_v);
+
+        CHECK(g_rpc_sec_hits == 4, "rpc sec hits=%ld expected 4", (long)g_rpc_sec_hits);
+        CHECK(g_rpc_sec_imp_ok == 3, "rpc sec imp ok=%ld expected 3", (long)g_rpc_sec_imp_ok);
+        CHECK(g_rpc_sec_prev_reverted == 3, "rpc prev reverted=%ld expected 3", (long)g_rpc_sec_prev_reverted);
+        CHECK(g_rpc_mgr_hits == 3 && g_rpc_mgr_imp_ok == 1, "rpc mgr hits=%ld imp=%ld", (long)g_rpc_mgr_hits, (long)g_rpc_mgr_imp_ok);
+
+        RpcBindingFree(&bh);
+    }
+    if (veh) RemoveVectoredExceptionHandler(veh);
+    if (sb) RpcStringFreeA(&sb);
+
+    RpcMgmtStopServerListening(NULL);
+    RpcServerUnregisterIf(&kP0RpcSrvIf, NULL, TRUE);
+
+    /* Wait briefly for conn_thread exit DLL_THREAD_DETACH check (t_call == NULL & ERROR_NO_TOKEN on conn_thread). */
+    for (int i = 0; i < 100 && !g_rpc_detach_checked; i++) Sleep(10);
+    if (detach_probe) {
+        CHECK(g_rpc_detach_checked == 1, "conn_thread DLL_THREAD_DETACH probe did not fire");
+        CHECK(g_rpc_detach_tcall_ok == 1, "conn_thread t_call not cleared on exit");
+        CHECK(g_rpc_detach_notok_ok == 1, "conn_thread impersonation token leaked on exit");
+        FreeLibrary(detach_probe);
+    }
 }
 
 int main(void)
@@ -721,7 +958,7 @@ int main(void)
     test_hooks_unwind_and_migration();
     test_loader_dllmain_unwind();
     test_script_release_unwind();
-    test_rpc_tcall_sanity();
+    test_rpc_tcall_unwind();
 
     if (fails) {
         printf("TEST_P0_FIB_UNGUARDED_1440 FAILED (%d)\n", fails);

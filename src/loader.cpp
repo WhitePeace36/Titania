@@ -12267,10 +12267,18 @@ static void tls_callbacks_run(void *p)
  * ProcessAttachFailed and gets DLL_PROCESS_DETACH when the failed load unloads it, in the unload's order: after the
  * dependencies of the same load that attached before it (Windows 11: fail_dep.dm0, then fail_init.dm0; bug: at once,
  * before them). It counts as not attached (no thread calls) and LoadLibrary fails with ERROR_DLL_INIT_FAILED. */
-struct tls_attaching_frame { tt_module *m; tls_attaching_frame *prev; };
-struct tls_snap_frame { std::vector<tt_module *> snap; unsigned rel0 = 0; bool released = false; tls_snap_frame *prev = NULL; };
+struct tls_attaching_frame { tt_module *m; tls_attaching_frame *prev; uint32_t owners; };
+struct tls_snap_frame { std::vector<tt_module *> snap; unsigned rel0 = 0; bool released = false; tls_snap_frame *prev = NULL; uint32_t owners = 2u; };
 static __thread tls_attaching_frame *tl_attaching_top = NULL;
 static __thread tls_snap_frame *tl_snap_top = NULL;
+static inline void put_attaching_frame(tls_attaching_frame *f)
+{
+    if (f && __atomic_sub_fetch(&f->owners, 1u, __ATOMIC_ACQ_REL) == 0) delete f;
+}
+static inline void put_snap_frame(tls_snap_frame *f)
+{
+    if (f && __atomic_sub_fetch(&f->owners, 1u, __ATOMIC_ACQ_REL) == 0) delete f;
+}
 static bool unlink_attaching_frame(tls_attaching_frame *target)
 {
     if (!target) return false;
@@ -12285,9 +12293,11 @@ static bool unlink_attaching_frame(tls_attaching_frame *target)
 static void undo_attaching_frame(void *p)
 {
     tls_attaching_frame *target = (tls_attaching_frame *)p;
-    if (!unlink_attaching_frame(target)) return;
-    if (target->m) target->m->attaching = false;
-    delete target;
+    if (!target) return;
+    tt_module *m = __atomic_exchange_n(&target->m, (tt_module *)nullptr, __ATOMIC_ACQ_REL);
+    if (m) m->attaching = false;
+    if (unlink_attaching_frame(target)) put_attaching_frame(target);
+    put_attaching_frame(target);
 }
 static bool unlink_snap_frame(tls_snap_frame *target)
 {
@@ -12300,16 +12310,22 @@ static bool unlink_snap_frame(tls_snap_frame *target)
     }
     return false;
 }
+static void release_snap_frame_once(tls_snap_frame *f)
+{
+    if (!f || __atomic_exchange_n(&f->released, true, __ATOMIC_ACQ_REL)) return;
+    std::vector<tt_module *> tmp;
+    tmp.swap(f->snap);
+    unsigned rel0 = f->rel0;
+    tt::UnwindLock lk(tt_loader_lock);
+    release_snapshot(tmp, rel0);
+}
 static void undo_snap_frame(void *p)
 {
     tls_snap_frame *target = (tls_snap_frame *)p;
-    if (!unlink_snap_frame(target)) return;
-    bool first = !__atomic_exchange_n(&target->released, true, __ATOMIC_ACQ_REL);
-    std::vector<tt_module *> tmp;
-    if (first) tmp.swap(target->snap);
-    unsigned rel0 = target->rel0;
-    delete target;
-    if (first) release_snapshot(tmp, rel0);
+    if (!target) return;
+    release_snap_frame_once(target);
+    if (unlink_snap_frame(target)) put_snap_frame(target);
+    put_snap_frame(target);
 }
 
 static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, void *attach_reserved)
@@ -12331,7 +12347,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
     }
     m->attaching = true;
     tt::UnwindUndo af_undo((void *)nullptr, undo_attaching_frame);
-    tls_attaching_frame *af = new (std::nothrow) tls_attaching_frame{ m, tl_attaching_top };
+    tls_attaching_frame *af = new (std::nothrow) tls_attaching_frame{ m, tl_attaching_top, 2u };
     if (af) {
         tl_attaching_top = af;
         af_undo.held(af);
@@ -12340,8 +12356,9 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         af_undo.back();
         af_undo.end();
         if (af) {
-            if (unlink_attaching_frame(af)) delete af;
-            else __atomic_store_n(&af->m, (tt_module *)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&af->m, (tt_module *)nullptr, __ATOMIC_RELEASE);
+            if (unlink_attaching_frame(af)) put_attaching_frame(af);
+            put_attaching_frame(af);
             af = nullptr;
         }
     };
@@ -12472,18 +12489,14 @@ void tt_loader_unlock_for_thread_exit(void)
     tt_actctx_thread_ends();
     while (tls_attaching_frame *af = tl_attaching_top) {
         tl_attaching_top = af->prev;
-        tt_module *m = __atomic_load_n(&af->m, __ATOMIC_ACQUIRE);
+        tt_module *m = __atomic_exchange_n(&af->m, (tt_module *)nullptr, __ATOMIC_ACQ_REL);
         if (m) m->attaching = false;
-        delete af;
+        put_attaching_frame(af);
     }
     while (tls_snap_frame *sf = tl_snap_top) {
         tl_snap_top = sf->prev;
-        bool first = !__atomic_exchange_n(&sf->released, true, __ATOMIC_ACQ_REL);
-        std::vector<tt_module *> tmp;
-        if (first) tmp.swap(sf->snap);
-        unsigned rel0 = sf->rel0;
-        delete sf;
-        if (first) release_snapshot(tmp, rel0);
+        release_snap_frame_once(sf);
+        put_snap_frame(sf);
     }
     if (!owns_lock) {
         pthread_mutex_unlock(&tt_loader_lock);
@@ -12583,6 +12596,7 @@ void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loa
 void tt_process_attach_module(tt_module *m)
 {
     if (!m) return;
+    tt_undo_left();
     tt::UnwindLock lk(tt_loader_lock);
     loader_mirror_enter();
     {
@@ -12632,6 +12646,7 @@ void tt_process_attach_all(void)
 #endif
     }
     tt_actctx_thread_init();   /* the first thread */
+    tt_undo_left();
     {
         tt::UnwindLock lk(tt_loader_lock);
         tt::UnwindUndo sf_undo((void *)nullptr, undo_snap_frame);
@@ -12670,12 +12685,9 @@ void tt_process_attach_all(void)
         sf_undo.back();
         sf_undo.end();
         if (sf) {
-            bool unlinked = unlink_snap_frame(sf);
-            bool first = !__atomic_exchange_n(&sf->released, true, __ATOMIC_ACQ_REL);
-            std::vector<tt_module *> tmp;
-            if (first) tmp.swap(sf->snap);
-            if (unlinked) delete sf;
-            if (first) release_snapshot(tmp, rel0);
+            release_snap_frame_once(sf);
+            if (unlink_snap_frame(sf)) put_snap_frame(sf);
+            put_snap_frame(sf);
         } else {
             release_snapshot(snap, rel0);
         }
@@ -12740,6 +12752,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     }
     if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
     else tt_actctx_thread_ends();
+    tt_undo_left();
     {
         tt::UnwindLock lk(tt_loader_lock);
         tt::UnwindUndo sf_undo((void *)nullptr, undo_snap_frame);
@@ -12807,12 +12820,9 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
         sf_undo.back();
         sf_undo.end();
         if (sf) {
-            bool unlinked = unlink_snap_frame(sf);
-            bool first = !__atomic_exchange_n(&sf->released, true, __ATOMIC_ACQ_REL);
-            std::vector<tt_module *> tmp;
-            if (first) tmp.swap(sf->snap);
-            if (unlinked) delete sf;
-            if (first) release_snapshot(tmp, rel0);
+            release_snap_frame_once(sf);
+            if (unlink_snap_frame(sf)) put_snap_frame(sf);
+            put_snap_frame(sf);
         } else {
             release_snapshot(snap, rel0);
         }
