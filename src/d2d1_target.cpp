@@ -5365,7 +5365,6 @@ struct PlayState {
     size_t active_prev = 0;
     std::vector<PlayFrame> frames;
     int active_tiles = 0;
-    bool cleaned = false;
 };
 static void play_release_prebaked(PlayFrame &fr, RT *pool_rt, bool recycle)
 {
@@ -5377,8 +5376,11 @@ static void play_release_prebaked(PlayFrame &fr, RT *pool_rt, bool recycle)
         Bitmap *t = fr.prebaked[i].tile;
         fr.prebaked[i].tile = nullptr;
         if (!t) continue;
-        if (recycle && pool_rt && pool_rt->tiles.size() < 4) pool_rt->tiles.push_back(t);
-        else t->Release();
+        if (recycle && pool_rt && pool_rt->tiles.size() < 4 &&
+            tt::try_vec_grow(pool_rt->tiles, pool_rt->tiles.size() + 1u))
+            pool_rt->tiles.push_back(t);
+        else
+            pin_release(static_cast<ID2D1Bitmap1 *>(t));
     }
     fr.prebaked_count = 0;
 }
@@ -5397,11 +5399,13 @@ static void play_pop_frame(PlayState *st, bool unwinding)
     cur_r->xf = fr.saved_xf;
     tt::ComBox<IDWriteRenderingParams> replaced = std::move(cur_r->params);
     cur_r->params = std::move(fr.saved_params);
+    Bitmap *drop_t = nullptr, *prev_t = nullptr, *done_tile = nullptr;
     if (fr.is_tile) {
         HRESULT tile_hr = cur_r->error;
         cur_r->clips.swap(fr.prev_clips);
-        cur_r->set_target(fr.prev_target);
-        if (fr.prev_target) { fr.prev_target->Release(); fr.prev_target = nullptr; }
+        prev_t = fr.prev_target;
+        fr.prev_target = nullptr;
+        drop_t = cur_r->swap_target(prev_t);
         if (fr.pushed_tile_target && !st->tile_targets.empty()) st->tile_targets.pop_back();
         cur_r->prebaked = fr.prev_prebaked;
         cur_r->prebaked_count = fr.prev_prebaked_count;
@@ -5413,62 +5417,68 @@ static void play_pop_frame(PlayState *st, bool unwinding)
             tt::NoStop ns;
             __atomic_store_n(&cur_r->drawing, fr.prev_drawing, __ATOMIC_RELEASE);
             __atomic_store_n(&cur_r->outer, fr.prev_outer, __ATOMIC_RELEASE);
-            __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
-            st->active_tiles--;
+            if (__atomic_load_n(&st->active_tiles, __ATOMIC_ACQUIRE) > 0) {
+                __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
+                __atomic_sub_fetch(&st->active_tiles, 1, __ATOMIC_ACQ_REL);
+            }
         }
-        Bitmap *done_tile = fr.tile_bmp;
+        done_tile = fr.tile_bmp;
         fr.tile_bmp = nullptr;
         if (!unwinding && st->frames.size() >= 2) {
             PlayFrame &parent = st->frames[st->frames.size() - 2];
             if (FAILED(tile_hr)) {
                 parent.dc->r->set_error(tile_hr);
-                if (done_tile) done_tile->Release();
             } else if (done_tile && parent.prebaked_count < 2) {
                 parent.prebaked[parent.prebaked_count++] = { fr.tile_brush, done_tile, fr.tile_to_brush };
-            } else if (done_tile) {
-                done_tile->Release();
+                done_tile = nullptr;
             }
-        } else if (done_tile) {
-            done_tile->Release();
         }
     }
     CommandList *cl = fr.cl;
     fr.cl = nullptr;
     st->frames.pop_back();
     if (st->active && st->active->size() > st->active_prev) st->active->pop_back();
+    if (drop_t) pin_release(static_cast<ID2D1Bitmap1 *>(drop_t));
+    if (prev_t) pin_release(static_cast<ID2D1Bitmap1 *>(prev_t));
+    if (done_tile) pin_release(static_cast<ID2D1Bitmap1 *>(done_tile));
     if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
     if (replaced) { FUnlock u(cur_r->factory); replaced.reset(); }
 }
 static void play_state_cleanup(void *raw)
 {
     auto *st = static_cast<PlayState *>(raw);
-    if (!st || st->cleaned) return;
-    st->cleaned = true;
+    if (!st) return;
     if (!tt_unwind_ending) {
-        FLock fl(st->root_r->factory);
-        while (!st->frames.empty()) play_pop_frame(st, true);
-        if (st->scratch) {
-            st->scratch->core.tile_targets = st->prev_tile_targets;
-            ContextObj *sc = st->scratch;
-            st->scratch = nullptr;
-            sc->Release();
+        tt::UnwindUndo again(st, play_state_cleanup);
+        {
+            FLock fl(st->root_r->factory);
+            while (!st->frames.empty()) play_pop_frame(st, true);
+            if (st->scratch) {
+                st->scratch->core.tile_targets = st->prev_tile_targets;
+                ContextObj *sc = st->scratch;
+                st->scratch = nullptr;
+                pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
+            }
         }
+        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
+        again.end();
+    } else {
+        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
     }
-    if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
     delete st;
 }
 static void play_state_end_cleanup(void *raw)
 {
     auto *st = static_cast<PlayState *>(raw);
-    if (!st) return;
-    int n = st->active_tiles;
+    if (!st || !tt_unwind_ending) return;
+    int n = __atomic_exchange_n(&st->active_tiles, 0, __ATOMIC_ACQ_REL);
     if (n > 0) {
-        st->active_tiles = 0;
         __atomic_sub_fetch(&st->dev->tiles, n, __ATOMIC_ACQ_REL);
-    }
-    if (st->scratch) {
-        __atomic_store_n(&st->scratch->core.drawing, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&st->scratch->core.outer, (const RT *)nullptr, __ATOMIC_RELEASE);
+        if (st->scratch) {
+            __atomic_store_n(&st->scratch->core.drawing, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->scratch->core.outer, (const RT *)nullptr, __ATOMIC_RELEASE);
+            st->scratch->core.tile_targets = st->prev_tile_targets;
+        }
     }
 }
 void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 composite)
@@ -5531,12 +5541,13 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         fr.saved_t2 = tr->tag2;
         fr.saved_xf = tr->xf;
         fr.saved_params = tr->params;
-        if (!as_image_enter(tr, world, sub_rect, &bounds, sub->group || comp, comp, &fr.clip_depth)) {
-            fr.idx = sub->ops.size();
-            st->frames.push_back(std::move(fr));
+        fr.clip_depth = tr->clips.size();
+        st->frames.push_back(std::move(fr));
+        size_t entered_depth = 0;
+        if (!as_image_enter(tr, world, sub_rect, &bounds, sub->group || comp, comp, &entered_depth)) {
+            st->frames.back().idx = sub->ops.size();
             return;
         }
-        st->frames.push_back(std::move(fr));
         target_dc->SetTextRenderingParams(nullptr);
         Mat x = st->frames.back().base[0];
         target_dc->SetTransform(&x);
@@ -5587,7 +5598,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         }
         if (!r->scratch) {
             r->scratch = new (std::nothrow) ContextObj();
-            if (!r->scratch) { tile->Release(); tr->set_error(E_OUTOFMEMORY); return -1; }
+            if (!r->scratch) { pin_release(static_cast<ID2D1Bitmap1 *>(tile)); tr->set_error(E_OUTOFMEMORY); return -1; }
             dev->AddRef();
             rt_setup(r->scratch->core, r->factory, dev, RT_CONTEXT, 96, 96);
             r->scratch->core.pool_max = 4;
@@ -5602,7 +5613,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         if (!tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u) ||
             !tt::try_vec_grow(st->frames, st->frames.size() + 1u) ||
             !tt::try_vec_grow(st->tile_targets, st->tile_targets.size() + 1u)) {
-            tile->Release();
+            pin_release(static_cast<ID2D1Bitmap1 *>(tile));
             tr->set_error(E_OUTOFMEMORY);
             return -1;
         }
@@ -5631,11 +5642,15 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         fr.saved_aa = s.aa;
         fr.saved_text_aa = s.text_aa;
         fr.saved_blend = s.blend;
-        fr.saved_unit = tr->unit;
+        fr.saved_unit = s.unit;
         fr.saved_t1 = s.tag1;
         fr.saved_t2 = s.tag2;
         fr.saved_xf = s.xf;
         fr.saved_params = s.params;
+        fr.clip_depth = 0;
+        s.aa = 0;
+        s.text_aa = 0;
+        s.blend = 0;
         s.dpix = tr->dpix;
         s.dpiy = tr->dpiy;
         s.unit = tr->unit;
@@ -5647,24 +5662,24 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
             __atomic_store_n(&s.drawing, true, __ATOMIC_RELEASE);
             __atomic_store_n(&s.outer, r, __ATOMIC_RELEASE);
             __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
-            st->active_tiles++;
+            __atomic_add_fetch(&st->active_tiles, 1, __ATOMIC_ACQ_REL);
         }
-        sub->AddRef();
-        tl_list_replay.push_back(sub);
-        s.clear(nullptr);
         bool px = tr->unit == D2D1_UNIT_MODE_PIXELS;
         double ux = px ? 1 : 96 / tr->dpix, uy = px ? 1 : 96 / tr->dpiy;
         Mat tile_xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy),
                         (float)((-bc->src.left * x.k - x.first) * ux), (float)((-bc->src.top * y.k - y.first) * uy) };
         s.xf = tile_xf;
         st->scratch->list_bases(tile_xf, fr.base);
+        sub->AddRef();
+        tl_list_replay.push_back(sub);
+        st->frames.push_back(std::move(fr));
+        s.clear(nullptr);
         D2D1_RECT_F dummy = { 0, 0, 0, 0 };
-        if (!as_image_enter(&s, tile_xf, nullptr, &dummy, sub->group, D2D1_COMPOSITE_MODE_SOURCE_OVER, &fr.clip_depth)) {
-            fr.idx = sub->ops.size();
-            st->frames.push_back(std::move(fr));
+        size_t entered_depth = 0;
+        if (!as_image_enter(&s, tile_xf, nullptr, &dummy, sub->group, D2D1_COMPOSITE_MODE_SOURCE_OVER, &entered_depth)) {
+            st->frames.back().idx = sub->ops.size();
             return 1;
         }
-        st->frames.push_back(std::move(fr));
         st->scratch->SetTextRenderingParams(nullptr);
         Mat xf0 = st->frames.back().base[0];
         st->scratch->SetTransform(&xf0);

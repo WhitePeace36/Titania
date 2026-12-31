@@ -728,7 +728,13 @@ struct Measure final : SinkT<Measure> {
             acc = { fminf(acc.left, r.left), fminf(acc.top, r.top), fmaxf(acc.right, r.right), fmaxf(acc.bottom, r.bottom) };
         return S_OK;
     }
-    HRESULT push(D2D1_RECT_F r) { if (!clips.empty()) r = cut(r, clips.back()); clips.push_back(r); return S_OK; }
+    HRESULT push(D2D1_RECT_F r)
+    {
+        if (!clips.empty()) r = cut(r, clips.back());
+        if (!tt::try_vec_grow(clips, clips.size() + 1u)) return E_OUTOFMEMORY;
+        clips.push_back(r);
+        return S_OK;
+    }
     HRESULT stroked(ID2D1Geometry *g, float w, ID2D1StrokeStyle *s)
     {
         D2D1_RECT_F r;
@@ -933,20 +939,26 @@ static void bounds_state_cleanup(void *raw)
 {
     auto *st = static_cast<BoundsState *>(raw);
     if (!st) return;
-    if (st->measure) {
-        if (st->measure->pending_sub) {
-            CommandList *sub = st->measure->pending_sub;
-            st->measure->pending_sub = nullptr;
-            if (!tt_unwind_ending) pin_release(static_cast<ID2D1CommandList *>(sub));
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo again(st, bounds_state_cleanup);
+        if (Measure *m = st->measure) {
+            if (CommandList *sub = m->pending_sub) {
+                m->pending_sub = nullptr;
+                pin_release(static_cast<ID2D1CommandList *>(sub));
+            }
+            st->measure = nullptr;
+            pin_release(static_cast<ID2D1CommandSink4 *>(m));
         }
-        if (!tt_unwind_ending) st->measure->Release();
+        while (!st->frames.empty()) {
+            CommandList *cl = st->frames.back().cl;
+            st->frames.pop_back();
+            if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
+        }
+        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
+        again.end();
+    } else {
+        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
     }
-    while (!st->frames.empty()) {
-        CommandList *cl = st->frames.back().cl;
-        st->frames.pop_back();
-        if (cl && !tt_unwind_ending) pin_release(static_cast<ID2D1CommandList *>(cl));
-    }
-    if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
     delete st;
 }
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)

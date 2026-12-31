@@ -2535,7 +2535,8 @@ bool tt_ntdll_hooked_qip_slow(HANDLE h, int cls, void *buf, ULONG len, ULONG *re
 #endif
     tt::UnwindUndo qip_undo((void *)nullptr, qip_dec_undo);
     bool bumped = tl_in_ntdll_qip.inc();
-    if (bumped) qip_undo.held((void *)1);
+    if (!bumped) return false;
+    qip_undo.held((void *)1);
     NTSTATUS st = tt_ntdll_call5(fn, (uintptr_t)h, (uintptr_t)(ULONG)cls, (uintptr_t)buf, (uintptr_t)len, (uintptr_t)ret);
     qip_undo.back();
     qip_undo.end();

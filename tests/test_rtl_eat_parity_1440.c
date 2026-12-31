@@ -113,14 +113,18 @@ static void test_ntdll_eat_parity(void)
 #endif
 }
 
+typedef BOOLEAN (WINAPI *in_callout_t)(void);
 static LPVOID g_main_fib, g_sub_fib;
+static in_callout_t g_in_callout;
 static int g_notif_hits, g_sub_fib_ran;
 
 static VOID WINAPI sub_fiber_proc(LPVOID param)
 {
     (void)param;
     g_sub_fib_ran++;
-    /* Running on a separate fiber while main fiber is inside LdrRegisterDllNotification callback */
+    /* Running on a separate fiber while main fiber is inside LdrRegisterDllNotification callback:
+     * tl_loader_callout_depth is per-fiber, so RtlIsThreadWithinLoaderCallout() MUST be 0 here. */
+    CHECK(g_in_callout && g_in_callout() == 0, "sub fiber RtlIsThreadWithinLoaderCallout != 0");
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     CHECK(k32 != NULL, "sub fiber GetModuleHandleA");
     SwitchToFiber(g_main_fib);
@@ -129,8 +133,11 @@ static VOID WINAPI sub_fiber_proc(LPVOID param)
 static void WINAPI dll_notif_cb(ULONG reason, const void *data, void *ctx)
 {
     (void)reason; (void)data; (void)ctx;
-    if (g_notif_hits++ == 0 && g_sub_fib)
+    if (g_notif_hits++ == 0 && g_sub_fib) {
+        CHECK(g_in_callout && g_in_callout() == 1, "notif before SwitchToFiber RtlIsThreadWithinLoaderCallout != 1");
         SwitchToFiber(g_sub_fib);
+        CHECK(g_in_callout && g_in_callout() == 1, "notif after SwitchToFiber RtlIsThreadWithinLoaderCallout != 1");
+    }
 }
 
 static void test_loader_callout_fiber_tls(void)
@@ -138,9 +145,11 @@ static void test_loader_callout_fiber_tls(void)
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     ldr_reg_notif_t p_reg = (ldr_reg_notif_t)(void *)GetProcAddress(nt, "LdrRegisterDllNotification");
     ldr_unreg_notif_t p_unreg = (ldr_unreg_notif_t)(void *)GetProcAddress(nt, "LdrUnregisterDllNotification");
-    CHECK(p_reg && p_unreg, "Ldr*DllNotification exports");
-    if (!p_reg || !p_unreg) return;
+    g_in_callout = (in_callout_t)(void *)GetProcAddress(nt, "RtlIsThreadWithinLoaderCallout");
+    CHECK(p_reg && p_unreg && g_in_callout, "Ldr*DllNotification + RtlIsThreadWithinLoaderCallout exports");
+    if (!p_reg || !p_unreg || !g_in_callout) return;
 
+    CHECK(g_in_callout() == 0, "before LoadLibraryA RtlIsThreadWithinLoaderCallout != 0");
     g_main_fib = ConvertThreadToFiber(NULL);
     CHECK(g_main_fib != NULL, "ConvertThreadToFiber");
     if (!g_main_fib) return;
@@ -150,6 +159,7 @@ static void test_loader_callout_fiber_tls(void)
     if (g_sub_fib && p_reg(0, dll_notif_cb, NULL, &cookie) == 0 && cookie) {
         HMODULE m = LoadLibraryA("version.dll");
         CHECK(m != NULL, "LoadLibraryA(version.dll) with fiber-switching notif");
+        CHECK(g_in_callout() == 0, "after LoadLibraryA RtlIsThreadWithinLoaderCallout != 0");
         if (m) FreeLibrary(m);
         p_unreg(cookie);
     }
