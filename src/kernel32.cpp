@@ -2226,7 +2226,8 @@ static WINAPI __attribute__((noinline)) BOOL cycle_time_slow(bool thread, HANDLE
     NTSTATUS st = thread ? tt_nt_query_info_thread_internal(h, 23, v, sizeof v, nullptr)
                          : tt_nt_query_info_process_internal(h, 38, v, sizeof v, nullptr);
     if (st) { tt_set_last_nt_error(st); return FALSE; }
-    *c = v[0];
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!tt_probe_write_val(c, v[0], &pst), 0)) { tt_set_last_nt_error(pst); return FALSE; }
     return TRUE;
 }
 static inline __attribute__((always_inline)) BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)
@@ -2244,7 +2245,8 @@ static inline __attribute__((always_inline)) BOOL cycle_time(bool thread, HANDLE
             if (__builtin_expect(!mhz, 0)) mhz = cycle_mhz_init();
             cyc = (uint64_t)ts.tv_sec * (uint64_t)mhz * 1000000ull + (uint64_t)ts.tv_nsec * (uint64_t)mhz / 1000ull;
         }
-        *c = cyc;
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_write_val(c, cyc, &pst), 0)) { tt_set_last_nt_error(pst); return FALSE; }
         return TRUE;
     }
 #endif

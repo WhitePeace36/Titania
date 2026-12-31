@@ -362,7 +362,7 @@ static void k32_exercise(void *vp)
         CloseHandle(hpr);
     }
 
-    /* NULL / invalid handle + RtlGetLastNtStatus parity */
+    /* NULL / invalid handle / unmapped & PAGE_READONLY output pointer + RtlGetLastNtStatus parity */
     SetLastError(0);
     CHECK(!QueryThreadCycleTime(GetCurrentThread(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "QTCT NULL out");
     SetLastError(0);
@@ -373,6 +373,51 @@ static void k32_exercise(void *vp)
     SetLastError(0);
     CHECK(!QueryProcessCycleTime((HANDLE)(ULONG_PTR)0xdead0, &pc0) && GetLastError() == ERROR_INVALID_HANDLE, "QPCT bad handle");
     if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000008, "QPCT bad handle LastNtStatus");
+
+    ULONG64 *unmapped_out = (ULONG64 *)(ULONG_PTR)0x10;
+    ULONG64 *ro_page = (ULONG64 *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    CHECK(ro_page != NULL, "VirtualAlloc(PAGE_READONLY) for cycle time probe");
+    /* Pseudo-handle fast path */
+    SetLastError(0);
+    CHECK(!QueryThreadCycleTime(GetCurrentThread(), unmapped_out) && GetLastError() == ERROR_NOACCESS, "QTCT(-2, unmapped)");
+    if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QTCT(-2, unmapped) LastNtStatus");
+    SetLastError(0);
+    CHECK(!QueryProcessCycleTime(GetCurrentProcess(), unmapped_out) && GetLastError() == ERROR_NOACCESS, "QPCT(-1, unmapped)");
+    if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QPCT(-1, unmapped) LastNtStatus");
+    if (ro_page) {
+        SetLastError(0);
+        CHECK(!QueryThreadCycleTime(GetCurrentThread(), ro_page) && GetLastError() == ERROR_NOACCESS, "QTCT(-2, RO)");
+        if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QTCT(-2, RO) LastNtStatus");
+        SetLastError(0);
+        CHECK(!QueryProcessCycleTime(GetCurrentProcess(), ro_page) && GetLastError() == ERROR_NOACCESS, "QPCT(-1, RO)");
+        if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QPCT(-1, RO) LastNtStatus");
+    }
+    /* Real handle slow path */
+    HANDLE hth_p = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+    if (hth_p) {
+        SetLastError(0);
+        CHECK(!QueryThreadCycleTime(hth_p, unmapped_out) && GetLastError() == ERROR_NOACCESS, "QTCT(real, unmapped)");
+        if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QTCT(real, unmapped) LastNtStatus");
+        if (ro_page) {
+            SetLastError(0);
+            CHECK(!QueryThreadCycleTime(hth_p, ro_page) && GetLastError() == ERROR_NOACCESS, "QTCT(real, RO)");
+            if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QTCT(real, RO) LastNtStatus");
+        }
+        CloseHandle(hth_p);
+    }
+    HANDLE hpr_p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    if (hpr_p) {
+        SetLastError(0);
+        CHECK(!QueryProcessCycleTime(hpr_p, unmapped_out) && GetLastError() == ERROR_NOACCESS, "QPCT(real, unmapped)");
+        if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QPCT(real, unmapped) LastNtStatus");
+        if (ro_page) {
+            SetLastError(0);
+            CHECK(!QueryProcessCycleTime(hpr_p, ro_page) && GetLastError() == ERROR_NOACCESS, "QPCT(real, RO)");
+            if (fn_glns) CHECK(fn_glns() == (NTSTATUS)0xC0000005, "QPCT(real, RO) LastNtStatus");
+        }
+        CloseHandle(hpr_p);
+    }
+    if (ro_page) VirtualFree(ro_page, 0, MEM_RELEASE);
 }
 
 static void test_ph1_abi08_k32(void)

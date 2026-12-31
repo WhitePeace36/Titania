@@ -3784,17 +3784,6 @@ static WINAPI bool res_root(HMODULE h, res_ctx *c)
     uint8_t *base = res_image(h, &size);
     return base && res_root_at(base, size, c, ((uintptr_t)h & 3u) == 1u);
 }
-extern "C" bool tt_res_resolve_module(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
-{
-    if (!h) return false;
-    size_t sz = 0;
-    uint8_t *b = res_image(h, &sz);
-    if (!b || !sz) return false;
-    if (base_out) *base_out = b;
-    if (size_out) *size_out = sz;
-    if (raw_file_out) *raw_file_out = (((uintptr_t)h & 3u) == 1u);
-    return true;
-}
 extern "C" WINAPI TT_NOSP bool tt_res_resolve_module_ms(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
 {
     if (!h) return false;
@@ -3805,6 +3794,10 @@ extern "C" WINAPI TT_NOSP bool tt_res_resolve_module_ms(HMODULE h, uint8_t **bas
     if (size_out) *size_out = sz;
     if (raw_file_out) *raw_file_out = (((uintptr_t)h & 3u) == 1u);
     return true;
+}
+extern "C" bool tt_res_resolve_module(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
+{
+    return tt_res_resolve_module_ms(h, base_out, size_out, raw_file_out);
 }
 extern "C" bool tt_res_root(HMODULE h, tt_pe_res_ctx *out)
 {

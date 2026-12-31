@@ -12182,6 +12182,29 @@ bool deferred_iat_page_prot(uintptr_t page, void *exe_base, int *restore_prot, b
     return true;
 }
 
+/* Commit a single deferred IAT slot using 1-page mprotect pair(s) (handles page-straddling and partial-mprotect fallback). */
+void commit_deferred_iat_slot_single(const deferred_iat_slot &slot, void *exe_base)
+{
+    uintptr_t lo = (uintptr_t)slot.iat & ~(uintptr_t)0xFFFu;
+    uintptr_t hi = ((uintptr_t)slot.iat + sizeof(PE_ULONG_PTR) - 1) & ~(uintptr_t)0xFFFu;
+    int prot_lo = 0, prot_hi = 0;
+    bool rw_lo = false, rw_hi = false;
+    if (!deferred_iat_page_prot(lo, exe_base, &prot_lo, &rw_lo)) return;
+    if (hi != lo && !deferred_iat_page_prot(hi, exe_base, &prot_hi, &rw_hi)) return;
+    bool chg_lo = !rw_lo, chg_hi = (hi != lo && !rw_hi);
+    if (chg_lo && mprotect((void *)lo, 0x1000u, PROT_READ | PROT_WRITE) != 0) return;
+    if (chg_hi && mprotect((void *)hi, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
+        if (chg_lo) mprotect((void *)lo, 0x1000u, prot_lo);
+        return;
+    }
+    PE_ULONG_PTR cur = 0;
+    memcpy(&cur, slot.iat, sizeof cur);
+    if (cur == slot.orig)
+        memcpy(slot.iat, &slot.fn, sizeof slot.fn);
+    if (chg_hi) mprotect((void *)hi, 0x1000u, prot_hi);
+    if (chg_lo) mprotect((void *)lo, 0x1000u, prot_lo);
+}
+
 void commit_deferred_iat_slots(const std::vector<deferred_iat_slot> &slots, void *exe_base)
 {
     if (slots.empty() || !exe_base) return;
@@ -12195,22 +12218,7 @@ void commit_deferred_iat_slots(const std::vector<deferred_iat_slot> &slots, void
         if (!deferred_iat_page_prot(lo, exe_base, &prot, &rw, &reg_end)) { i++; continue; }
         /* Rare page-straddling slot crossing a protection/region boundary: handle its two pages directly. */
         if (hi != lo && hi >= reg_end) {
-            int prot_hi = 0;
-            bool rw_hi = false;
-            if (!deferred_iat_page_prot(hi, exe_base, &prot_hi, &rw_hi)) { i++; continue; }
-            bool chg_lo = !rw, chg_hi = !rw_hi;
-            if (chg_lo && mprotect((void *)lo, 0x1000u, PROT_READ | PROT_WRITE) != 0) { i++; continue; }
-            if (chg_hi && mprotect((void *)hi, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
-                if (chg_lo) mprotect((void *)lo, 0x1000u, prot);
-                i++;
-                continue;
-            }
-            PE_ULONG_PTR cur = 0;
-            memcpy(&cur, slots[i].iat, sizeof cur);
-            if (cur == slots[i].orig)
-                memcpy(slots[i].iat, &slots[i].fn, sizeof slots[i].fn);
-            if (chg_hi) mprotect((void *)hi, 0x1000u, prot_hi);
-            if (chg_lo) mprotect((void *)lo, 0x1000u, prot);
+            commit_deferred_iat_slot_single(slots[i], exe_base);
             i++;
             continue;
         }
@@ -12237,7 +12245,16 @@ void commit_deferred_iat_slots(const std::vector<deferred_iat_slot> &slots, void
             j++;
         }
         size_t run_len = (size_t)(run_end - run_lo);
-        if (!rw && mprotect((void *)run_lo, run_len, PROT_READ | PROT_WRITE) != 0) { i = j; continue; }
+        if (!rw && mprotect((void *)run_lo, run_len, PROT_READ | PROT_WRITE) != 0) {
+            if (run_len > 0x1000u) {
+                /* Restore any prefix pages Linux modified before failing, then commit per-page safely. */
+                mprotect((void *)run_lo, run_len, prot);
+                for (size_t k = i; k < j; k++)
+                    commit_deferred_iat_slot_single(slots[k], exe_base);
+            }
+            i = j;
+            continue;
+        }
         for (size_t k = i; k < j; k++) {
             PE_ULONG_PTR cur = 0;
             memcpy(&cur, slots[k].iat, sizeof cur);
