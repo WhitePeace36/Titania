@@ -13,3 +13,4 @@
 0010-opt-cs-gate-sync-notify.patch
 0011-opt-desc-worker-skip-zero.patch
 0012-opt-queue-offload-timed-tasks.patch
+0013-opt-titania-native-hot-abi.patch

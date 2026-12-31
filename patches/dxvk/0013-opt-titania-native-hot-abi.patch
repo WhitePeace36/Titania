@@ -1,0 +1,2911 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 03:54:48 +0100
+Subject: [PATCH] opt: eliminate BB0 XMM6-15 ABI spills in hot native-host DXVK
+ paths
+
+Annotate hot D3D8/D3D9/D3D11 internal helpers, thread_id/spinlock/CS-chunk
+paths, and COM/Rc cold destroy outlines with DXVK_TITANIA_HOT_ABI (ms_abi on
+x86_64 DXVK_TITANIA_NATIVE, empty on Win32 PE and i386), enable GNU2 TLSDESC
+on x86_64 native builds, and mark hot COM overrides noexcept so GCC emits
+zero BB0 movaps xmm6-15 ABI spills on draw and state-setting hot paths.
+---
+ meson.build                      |   2 +-
+ src/d3d11/d3d11_context.cpp      | 156 +++++++++++++++---------------
+ src/d3d11/d3d11_context.h        | 160 +++++++++++++++----------------
+ src/d3d11/d3d11_context_def.cpp  |   2 +-
+ src/d3d11/d3d11_context_def.h    |   2 +-
+ src/d3d11/d3d11_context_imm.cpp  |  24 ++---
+ src/d3d11/d3d11_context_imm.h    |  24 ++---
+ src/d3d11/d3d11_device.h         |   2 +-
+ src/d3d11/d3d11_input_layout.cpp |   2 +-
+ src/d3d11/d3d11_input_layout.h   |   4 +-
+ src/d3d11/d3d11_state.h          |   2 +-
+ src/d3d11/d3d11_texture.cpp      |   2 +-
+ src/d3d11/d3d11_texture.h        |   4 +-
+ src/d3d11/d3d11_view.h           |   2 +-
+ src/d3d8/d3d8_device.cpp         |  10 +-
+ src/d3d8/d3d8_device.h           |  10 +-
+ src/d3d9/d3d9_device.cpp         | 129 +++++++++++++++----------
+ src/d3d9/d3d9_device.h           | 105 +++++++++++---------
+ src/d3d9/d3d9_stateblock.cpp     |  26 ++---
+ src/d3d9/d3d9_stateblock.h       |  28 +++---
+ src/d3d9/d3d9_util.cpp           |   4 +-
+ src/d3d9/d3d9_util.h             |   4 +-
+ src/dxvk/dxvk_cs.cpp             |   4 +-
+ src/dxvk/dxvk_cs.h               |   6 +-
+ src/dxvk/dxvk_sparse.h           |   6 +-
+ src/util/com/com_object.h        |  13 ++-
+ src/util/rc/util_rc_ptr.h        |  10 +-
+ src/util/sync/sync_recursive.cpp |  13 ++-
+ src/util/sync/sync_recursive.h   |   9 +-
+ src/util/sync/sync_scoped.cpp    |   2 +-
+ src/util/sync/sync_scoped.h      |   2 +-
+ src/util/thread.cpp              |   2 +-
+ src/util/thread.h                |   3 +-
+ src/util/util_likely.h           |   8 ++
+ titania-inc/titania_d3d_host.h   | 114 ++++++++++++++++++++++
+ 35 files changed, 542 insertions(+), 354 deletions(-)
+ create mode 100644 titania-inc/titania_d3d_host.h
+
+diff --git a/meson.build b/meson.build
+index ef2dc8b0..a6b1a19f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -176,7 +176,7 @@ else
+     if cpu_family == 'x86'
+       compiler_args += ['-mincoming-stack-boundary=2']
+     elif cpu_family == 'x86_64'
+-      compiler_args += ['-mincoming-stack-boundary=3']
++      compiler_args += ['-mincoming-stack-boundary=3', '-mtls-dialect=gnu2']
+       if cpp.get_id() == 'gcc'
+         compiler_args += ['-maccumulate-outgoing-args']
+       endif
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index 6fd48cc2..3a361e96 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -1256,7 +1256,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::IASetInputLayout(ID3D11InputLayout* pInputLayout) {
++  void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::IASetInputLayout(ID3D11InputLayout* pInputLayout) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto inputLayout = static_cast<D3D11InputLayout*>(pInputLayout);
+@@ -1295,7 +1295,7 @@ namespace dxvk {
+           UINT                              NumBuffers,
+           ID3D11Buffer* const*              ppVertexBuffers,
+     const UINT*                             pStrides,
+-    const UINT*                             pOffsets) {
++    const UINT*                             pOffsets) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     for (uint32_t i = 0; i < NumBuffers; i++) {
+@@ -1325,7 +1325,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::IASetIndexBuffer(
+           ID3D11Buffer*                     pIndexBuffer,
+           DXGI_FORMAT                       Format,
+-          UINT                              Offset) {
++          UINT                              Offset) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto newBuffer = static_cast<D3D11Buffer*>(pIndexBuffer);
+@@ -1417,7 +1417,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::VSSetShader(
+           ID3D11VertexShader*               pVertexShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto shader = static_cast<D3D11VertexShader*>(pVertexShader);
+@@ -1475,7 +1475,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::VSSetSamplers(
+           UINT                              StartSlot,
+           UINT                              NumSamplers,
+-          ID3D11SamplerState* const*        ppSamplers) {
++          ID3D11SamplerState* const*        ppSamplers) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     SetSamplers<D3D11ShaderType::eVertex>(
+@@ -1553,7 +1553,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::HSSetShader(
+           ID3D11HullShader*                 pHullShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto shader = static_cast<D3D11HullShader*>(pHullShader);
+@@ -1689,7 +1689,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::DSSetShader(
+           ID3D11DomainShader*               pDomainShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto shader = static_cast<D3D11DomainShader*>(pDomainShader);
+@@ -1825,7 +1825,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::GSSetShader(
+           ID3D11GeometryShader*             pShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto shader = static_cast<D3D11GeometryShader*>(pShader);
+@@ -1961,7 +1961,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::PSSetShader(
+           ID3D11PixelShader*                pPixelShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto shader = static_cast<D3D11PixelShader*>(pPixelShader);
+@@ -2019,7 +2019,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::PSSetSamplers(
+           UINT                              StartSlot,
+           UINT                              NumSamplers,
+-          ID3D11SamplerState* const*        ppSamplers) {
++          ID3D11SamplerState* const*        ppSamplers) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     SetSamplers<D3D11ShaderType::ePixel>(
+@@ -2097,7 +2097,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::CSSetShader(
+           ID3D11ComputeShader*              pComputeShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto shader = static_cast<D3D11ComputeShader*>(pComputeShader);
+@@ -2336,7 +2336,7 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::OMSetBlendState(
+           ID3D11BlendState*                 pBlendState,
+     const FLOAT                             BlendFactor[4],
+-          UINT                              SampleMask) {
++          UINT                              SampleMask) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto blendState = static_cast<D3D11BlendState*>(pBlendState);
+@@ -2361,7 +2361,7 @@ namespace dxvk {
+   template<typename ContextType>
+   void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::OMSetDepthStencilState(
+           ID3D11DepthStencilState*          pDepthStencilState,
+-          UINT                              StencilRef) {
++          UINT                              StencilRef) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto depthStencilState = static_cast<D3D11DepthStencilState*>(pDepthStencilState);
+@@ -2457,7 +2457,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::RSSetState(ID3D11RasterizerState* pRasterizerState) {
++  void STDMETHODCALLTYPE D3D11CommonContext<ContextType>::RSSetState(ID3D11RasterizerState* pRasterizerState) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     auto newRasterizerState = static_cast<D3D11RasterizerState*>(pRasterizerState);
+@@ -3183,7 +3183,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  DxvkCsChunkRef D3D11CommonContext<ContextType>::AllocCsChunk() {
++  DXVK_TITANIA_HOT_ABI DxvkCsChunkRef D3D11CommonContext<ContextType>::AllocCsChunk() noexcept {
+     return m_parent->AllocCsChunk(m_csFlags);
+   }
+ 
+@@ -3196,10 +3196,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyDirtyConstantBuffers(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyDirtyConstantBuffers(
+           D3D11ShaderType                   Stage,
+     const D3D11BindingMask&                 BoundMask,
+-          D3D11BindingMask&                 DirtyMask) {
++          D3D11BindingMask&                 DirtyMask) noexcept {
+     uint32_t bindMask = BoundMask.cbvMask & DirtyMask.cbvMask;
+ 
+     if (!bindMask)
+@@ -3219,10 +3219,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyDirtySamplers(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyDirtySamplers(
+           D3D11ShaderType                   Stage,
+     const D3D11BindingMask&                 BoundMask,
+-          D3D11BindingMask&                 DirtyMask) {
++          D3D11BindingMask&                 DirtyMask) noexcept {
+     uint32_t bindMask = BoundMask.samplerMask & DirtyMask.samplerMask;
+ 
+     if (!bindMask)
+@@ -3238,10 +3238,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyDirtyShaderResources(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyDirtyShaderResources(
+           D3D11ShaderType                   Stage,
+     const D3D11BindingMask&                 BoundMask,
+-          D3D11BindingMask&                 DirtyMask) {
++          D3D11BindingMask&                 DirtyMask) noexcept {
+     const auto& state = m_state.srv[Stage];
+ 
+     for (uint32_t i = 0; i < state.maxCount; i += 64u) {
+@@ -3283,7 +3283,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyDirtyGraphicsBindings() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyDirtyGraphicsBindings() noexcept {
+     auto dirtyMask = m_state.lazy.shadersDirty & m_state.lazy.shadersUsed;
+     dirtyMask.clr(D3D11ShaderType::eCompute);
+ 
+@@ -3312,7 +3312,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyDirtyComputeBindings() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyDirtyComputeBindings() noexcept {
+     D3D11ShaderType stage = D3D11ShaderType::eCompute;
+ 
+     auto& boundMask = m_state.lazy.bindingsUsed[stage];
+@@ -3328,7 +3328,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyInputLayout() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyInputLayout() noexcept {
+     if (likely(m_state.ia.inputLayout != nullptr)) {
+       uint32_t attributeCount = m_state.ia.inputLayout->GetAttributeCount();
+       uint32_t bindingCount = m_state.ia.inputLayout->GetBindingCount();
+@@ -3352,7 +3352,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyPrimitiveTopology() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyPrimitiveTopology() noexcept {
+     D3D11_PRIMITIVE_TOPOLOGY topology = m_state.ia.primitiveTopology;
+     DxvkInputAssemblyState iaState(VK_PRIMITIVE_TOPOLOGY_MAX_ENUM, false);
+ 
+@@ -3392,7 +3392,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyBlendState() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyBlendState() noexcept {
+     if (m_state.om.cbState != nullptr) {
+       EmitCs([
+         cBlendState = m_state.om.cbState->GetBlendState(),
+@@ -3422,7 +3422,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyBlendFactor() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyBlendFactor() noexcept {
+     EmitCs([
+       cBlendConstants = DxvkBlendConstants {
+         m_state.om.blendFactor[0], m_state.om.blendFactor[1],
+@@ -3434,7 +3434,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyDepthStencilState() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyDepthStencilState() noexcept {
+     if (m_state.om.dsState != nullptr) {
+       EmitCs([
+         cState = m_state.om.dsState->GetState()
+@@ -3450,7 +3450,7 @@ namespace dxvk {
+   
+   
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyStencilRef() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyStencilRef() noexcept {
+     EmitCs([
+       cStencilRef = m_state.om.stencilRef
+     ] (DxvkContext* ctx) {
+@@ -3460,7 +3460,7 @@ namespace dxvk {
+   
+   
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyRasterizerState() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyRasterizerState() noexcept {
+     if (m_state.rs.state != nullptr) {
+       EmitCs([
+         cState      = m_state.rs.state->GetState(),
+@@ -3479,7 +3479,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyRasterizerSampleCount() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyRasterizerSampleCount() noexcept {
+     D3D11SpecData specData = {};
+     specData.sampleCount = m_state.om.sampleCount;
+ 
+@@ -3502,7 +3502,7 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::ApplyViewportState() {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::ApplyViewportState() noexcept {
+     uint32_t viewportCount = m_state.rs.numViewports;
+ 
+     if (likely(viewportCount)) {
+@@ -3555,8 +3555,8 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BatchDraw(
+-    const VkDrawIndirectCommand&            draw) {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BatchDraw(
++    const VkDrawIndirectCommand&            draw) noexcept {
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
+@@ -3580,8 +3580,8 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BatchDrawIndexed(
+-    const VkDrawIndexedIndirectCommand&     draw) {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BatchDrawIndexed(
++    const VkDrawIndexedIndirectCommand&     draw) noexcept {
+     if (unlikely(HasDirtyGraphicsBindings()))
+       ApplyDirtyGraphicsBindings();
+ 
+@@ -3606,8 +3606,8 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<D3D11ShaderType ShaderStage>
+-  void D3D11CommonContext<ContextType>::BindShader(
+-    const D3D11CommonShader*    pShaderModule) {
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindShader(
++    const D3D11CommonShader*    pShaderModule) noexcept {
+     uint64_t oldUavMask = m_state.lazy.bindingsUsed[ShaderStage].uavMask;
+ 
+     if (pShaderModule) {
+@@ -3750,9 +3750,9 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindDrawBuffers(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindDrawBuffers(
+           D3D11Buffer*                     pBufferForArgs,
+-          D3D11Buffer*                     pBufferForCount) {
++          D3D11Buffer*                     pBufferForCount) noexcept {
+     EmitCs([
+       cArgBuffer = pBufferForArgs  ? pBufferForArgs->GetBufferSlice()  : DxvkBufferSlice(),
+       cCntBuffer = pBufferForCount ? pBufferForCount->GetBufferSlice() : DxvkBufferSlice()
+@@ -3765,11 +3765,11 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindVertexBuffer(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindVertexBuffer(
+           UINT                              Slot,
+           D3D11Buffer*                      pBuffer,
+           UINT                              Offset,
+-          UINT                              Stride) {
++          UINT                              Stride) noexcept {
+     if (pBuffer) {
+       EmitCs([
+         cSlotId       = Slot,
+@@ -3791,11 +3791,11 @@ namespace dxvk {
+   
+   
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindVertexBufferRange(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindVertexBufferRange(
+           UINT                              Slot,
+           D3D11Buffer*                      pBuffer,
+           UINT                              Offset,
+-          UINT                              Stride) {
++          UINT                              Stride) noexcept {
+     if (pBuffer) {
+       VkDeviceSize offset = Offset;
+       VkDeviceSize length = pBuffer->GetRemainingSize(Offset);
+@@ -3814,10 +3814,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindIndexBuffer(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindIndexBuffer(
+           D3D11Buffer*                      pBuffer,
+           UINT                              Offset,
+-          DXGI_FORMAT                       Format) {
++          DXGI_FORMAT                       Format) noexcept {
+     VkIndexType indexType = Format == DXGI_FORMAT_R16_UINT
+       ? VK_INDEX_TYPE_UINT16
+       : VK_INDEX_TYPE_UINT32;
+@@ -3842,10 +3842,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindIndexBufferRange(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindIndexBufferRange(
+           D3D11Buffer*                      pBuffer,
+           UINT                              Offset,
+-          DXGI_FORMAT                       Format) {
++          DXGI_FORMAT                       Format) noexcept {
+     if (pBuffer) {
+       VkIndexType indexType = Format == DXGI_FORMAT_R16_UINT
+         ? VK_INDEX_TYPE_UINT16
+@@ -3904,12 +3904,12 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindConstantBuffer(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindConstantBuffer(
+           D3D11ShaderType                   ShaderStage,
+           UINT                              Slot,
+           D3D11Buffer*                      pBuffer,
+           UINT                              Offset,
+-          UINT                              Length) {
++          UINT                              Length) noexcept {
+     uint32_t slotId = D3D11ShaderResourceMapping::computeCbvBinding(ShaderStage, Slot);
+ 
+     if (pBuffer) {
+@@ -3933,11 +3933,11 @@ namespace dxvk {
+   
+   
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindConstantBufferRange(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindConstantBufferRange(
+           D3D11ShaderType                   ShaderStage,
+           UINT                              Slot,
+           UINT                              Offset,
+-          UINT                              Length) {
++          UINT                              Length) noexcept {
+     uint32_t slotId = D3D11ShaderResourceMapping::computeCbvBinding(ShaderStage, Slot);
+ 
+     EmitCs([
+@@ -3952,10 +3952,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindSampler(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindSampler(
+           D3D11ShaderType                   ShaderStage,
+           UINT                              Slot,
+-          D3D11SamplerState*                pSampler) {
++          D3D11SamplerState*                pSampler) noexcept {
+     uint32_t slotId = D3D11ShaderResourceMapping::computeSamplerBinding(ShaderStage, Slot);
+ 
+     if (pSampler) {
+@@ -3979,10 +3979,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::BindShaderResource(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::BindShaderResource(
+           D3D11ShaderType                   ShaderStage,
+           UINT                              Slot,
+-          D3D11ShaderResourceView*          pResource) {
++          D3D11ShaderResourceView*          pResource) noexcept {
+     uint32_t slotId = D3D11ShaderResourceMapping::computeSrvBinding(ShaderStage, Slot);
+ 
+     if (pResource) {
+@@ -4573,12 +4573,12 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<typename T>
+-  bool D3D11CommonContext<ContextType>::DirtyBindingGeneric(
++  DXVK_TITANIA_HOT_ABI bool D3D11CommonContext<ContextType>::DirtyBindingGeneric(
+           D3D11ShaderType                   ShaderStage,
+           T                                 BoundMask,
+           T&                                DirtyMask,
+           T                                 DirtyBit,
+-          bool                              IsNull) {
++          bool                              IsNull) noexcept {
+     // Forward immediately if lazy binding is forced off
+     if (DebugLazyBinding == Tristate::False)
+       return false;
+@@ -4606,10 +4606,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  bool D3D11CommonContext<ContextType>::DirtyConstantBuffer(
++  DXVK_TITANIA_HOT_ABI bool D3D11CommonContext<ContextType>::DirtyConstantBuffer(
+           D3D11ShaderType                   ShaderStage,
+           uint32_t                          Slot,
+-          bool                              IsNull) {
++          bool                              IsNull) noexcept {
+     return DirtyBindingGeneric(ShaderStage,
+       m_state.lazy.bindingsUsed[ShaderStage].cbvMask,
+       m_state.lazy.bindingsDirty[ShaderStage].cbvMask,
+@@ -4618,10 +4618,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  bool D3D11CommonContext<ContextType>::DirtySampler(
++  DXVK_TITANIA_HOT_ABI bool D3D11CommonContext<ContextType>::DirtySampler(
+           D3D11ShaderType                   ShaderStage,
+           uint32_t                          Slot,
+-          bool                              IsNull) {
++          bool                              IsNull) noexcept {
+     return DirtyBindingGeneric(ShaderStage,
+       m_state.lazy.bindingsUsed[ShaderStage].samplerMask,
+       m_state.lazy.bindingsDirty[ShaderStage].samplerMask,
+@@ -4630,10 +4630,10 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  bool D3D11CommonContext<ContextType>::DirtyShaderResource(
++  DXVK_TITANIA_HOT_ABI bool D3D11CommonContext<ContextType>::DirtyShaderResource(
+           D3D11ShaderType                   ShaderStage,
+           uint32_t                          Slot,
+-          bool                              IsNull) {
++          bool                              IsNull) noexcept {
+     uint32_t idx = Slot / 64u;
+ 
+     return DirtyBindingGeneric(ShaderStage,
+@@ -5205,10 +5205,10 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<D3D11ShaderType ShaderStage>
+-  void D3D11CommonContext<ContextType>::SetConstantBuffers(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::SetConstantBuffers(
+           UINT                              StartSlot,
+           UINT                              NumBuffers,
+-          ID3D11Buffer* const*              ppConstantBuffers) {
++          ID3D11Buffer* const*              ppConstantBuffers) noexcept {
+     auto& bindings = m_state.cbv[ShaderStage];
+ 
+     for (uint32_t i = 0; i < NumBuffers; i++) {
+@@ -5238,12 +5238,12 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<D3D11ShaderType ShaderStage>
+-  void D3D11CommonContext<ContextType>::SetConstantBuffers1(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::SetConstantBuffers1(
+           UINT                              StartSlot,
+           UINT                              NumBuffers,
+           ID3D11Buffer* const*              ppConstantBuffers,
+     const UINT*                             pFirstConstant,
+-    const UINT*                             pNumConstants) {
++    const UINT*                             pNumConstants) noexcept {
+     auto& bindings = m_state.cbv[ShaderStage];
+ 
+     for (uint32_t i = 0; i < NumBuffers; i++) {
+@@ -5304,10 +5304,10 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<D3D11ShaderType ShaderStage>
+-  void D3D11CommonContext<ContextType>::SetShaderResources(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::SetShaderResources(
+           UINT                              StartSlot,
+           UINT                              NumResources,
+-          ID3D11ShaderResourceView* const*  ppResources) {
++          ID3D11ShaderResourceView* const*  ppResources) noexcept {
+     auto& bindings = m_state.srv[ShaderStage];
+ 
+     for (uint32_t i = 0; i < NumResources; i++) {
+@@ -5340,10 +5340,10 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<D3D11ShaderType ShaderStage>
+-  void D3D11CommonContext<ContextType>::SetSamplers(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::SetSamplers(
+           UINT                              StartSlot,
+           UINT                              NumSamplers,
+-          ID3D11SamplerState* const*        ppSamplers) {
++          ID3D11SamplerState* const*        ppSamplers) noexcept {
+     auto& bindings = m_state.samplers[ShaderStage];
+ 
+     for (uint32_t i = 0; i < NumSamplers; i++) {
+@@ -5363,14 +5363,14 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::SetRenderTargetsAndUnorderedAccessViews(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::SetRenderTargetsAndUnorderedAccessViews(
+           UINT                              NumRTVs,
+           ID3D11RenderTargetView* const*    ppRenderTargetViews,
+           ID3D11DepthStencilView*           pDepthStencilView,
+           UINT                              UAVStartSlot,
+           UINT                              NumUAVs,
+           ID3D11UnorderedAccessView* const* ppUnorderedAccessViews,
+-    const UINT*                             pUAVInitialCounts) {
++    const UINT*                             pUAVInitialCounts) noexcept {
+     if (TestRtvUavHazards(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
+       return;
+ 
+@@ -5790,14 +5790,14 @@ namespace dxvk {
+ 
+ 
+   template<typename ContextType>
+-  void D3D11CommonContext<ContextType>::UpdateResource(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::UpdateResource(
+           ID3D11Resource*                   pDstResource,
+           UINT                              DstSubresource,
+     const D3D11_BOX*                        pDstBox,
+     const void*                             pSrcData,
+           UINT                              SrcRowPitch,
+           UINT                              SrcDepthPitch,
+-          UINT                              CopyFlags) {
++          UINT                              CopyFlags) noexcept {
+     auto context = static_cast<ContextType*>(this);
+     D3D10DeviceLock lock = context->LockContext();
+ 
+@@ -5931,10 +5931,10 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   template<D3D11ShaderType ShaderStage>
+-  void D3D11CommonContext<ContextType>::SetClassInstances(
++  DXVK_TITANIA_HOT_ABI void D3D11CommonContext<ContextType>::SetClassInstances(
+     const D3D11CommonShader*                pShader,
+           ID3D11ClassInstance* const*       ppClassInstances,
+-          UINT                              NumClassInstances) {
++          UINT                              NumClassInstances) noexcept {
+     auto& state = m_state.instances[ShaderStage];
+ 
+     if (likely(!NumClassInstances) && likely(!state.instanceCount))
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index 666ae132..771448fd 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -247,7 +247,7 @@ namespace dxvk {
+             UINT            AlignedByteOffsetForArgs);
+ 
+     void STDMETHODCALLTYPE IASetInputLayout(
+-            ID3D11InputLayout*                pInputLayout);
++            ID3D11InputLayout*                pInputLayout) noexcept;
+ 
+     void STDMETHODCALLTYPE IASetPrimitiveTopology(
+             D3D11_PRIMITIVE_TOPOLOGY          Topology);
+@@ -257,12 +257,12 @@ namespace dxvk {
+             UINT                              NumBuffers,
+             ID3D11Buffer* const*              ppVertexBuffers,
+       const UINT*                             pStrides,
+-      const UINT*                             pOffsets);
++      const UINT*                             pOffsets) noexcept;
+ 
+     void STDMETHODCALLTYPE IASetIndexBuffer(
+             ID3D11Buffer*                     pIndexBuffer,
+             DXGI_FORMAT                       Format,
+-            UINT                              Offset);
++            UINT                              Offset) noexcept;
+ 
+     void STDMETHODCALLTYPE IAGetInputLayout(
+             ID3D11InputLayout**               ppInputLayout);
+@@ -285,7 +285,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE VSSetShader(
+             ID3D11VertexShader*               pVertexShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     void STDMETHODCALLTYPE VSSetConstantBuffers(
+             UINT                              StartSlot,
+@@ -307,7 +307,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE VSSetSamplers(
+             UINT                              StartSlot,
+             UINT                              NumSamplers,
+-            ID3D11SamplerState* const*        ppSamplers);
++            ID3D11SamplerState* const*        ppSamplers) noexcept;
+ 
+     void STDMETHODCALLTYPE VSGetShader(
+             ID3D11VertexShader**              ppVertexShader,
+@@ -339,7 +339,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE HSSetShader(
+             ID3D11HullShader*                 pHullShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     void STDMETHODCALLTYPE HSSetConstantBuffers(
+             UINT                              StartSlot,
+@@ -393,7 +393,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE DSSetShader(
+             ID3D11DomainShader*               pDomainShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     void STDMETHODCALLTYPE DSSetConstantBuffers(
+             UINT                              StartSlot,
+@@ -447,7 +447,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE GSSetShader(
+             ID3D11GeometryShader*             pShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     void STDMETHODCALLTYPE GSSetConstantBuffers(
+             UINT                              StartSlot,
+@@ -501,7 +501,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE PSSetShader(
+             ID3D11PixelShader*                pPixelShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     void STDMETHODCALLTYPE PSSetConstantBuffers(
+             UINT                              StartSlot,
+@@ -523,7 +523,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE PSSetSamplers(
+             UINT                              StartSlot,
+             UINT                              NumSamplers,
+-            ID3D11SamplerState* const*        ppSamplers);
++            ID3D11SamplerState* const*        ppSamplers) noexcept;
+ 
+     void STDMETHODCALLTYPE PSGetShader(
+             ID3D11PixelShader**               ppPixelShader,
+@@ -555,7 +555,7 @@ namespace dxvk {
+     void STDMETHODCALLTYPE CSSetShader(
+             ID3D11ComputeShader*              pComputeShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     void STDMETHODCALLTYPE CSSetConstantBuffers(
+             UINT                              StartSlot,
+@@ -634,11 +634,11 @@ namespace dxvk {
+     void STDMETHODCALLTYPE OMSetBlendState(
+             ID3D11BlendState*                 pBlendState,
+       const FLOAT                             BlendFactor[4],
+-            UINT                              SampleMask);
++            UINT                              SampleMask) noexcept;
+ 
+     void STDMETHODCALLTYPE OMSetDepthStencilState(
+             ID3D11DepthStencilState*          pDepthStencilState,
+-            UINT                              StencilRef);
++            UINT                              StencilRef) noexcept;
+ 
+     void STDMETHODCALLTYPE OMGetRenderTargets(
+             UINT                              NumViews,
+@@ -663,7 +663,7 @@ namespace dxvk {
+             UINT*                             pStencilRef);
+ 
+     void STDMETHODCALLTYPE RSSetState(
+-            ID3D11RasterizerState*            pRasterizerState);
++            ID3D11RasterizerState*            pRasterizerState) noexcept;
+ 
+     void STDMETHODCALLTYPE RSSetViewports(
+             UINT                              NumViewports,
+@@ -804,118 +804,118 @@ namespace dxvk {
+ 
+     D3D11ShaderStageState<Rc<DxvkBuffer>> m_instanceData;
+ 
+-    DxvkCsChunkRef AllocCsChunk();
++    DXVK_TITANIA_HOT_ABI DxvkCsChunkRef AllocCsChunk() noexcept;
+     
+     DxvkBufferSlice AllocStagingBuffer(
+             VkDeviceSize                      Size);
+ 
+-    void ApplyDirtyConstantBuffers(
++    DXVK_TITANIA_HOT_ABI void ApplyDirtyConstantBuffers(
+             D3D11ShaderType                   Stage,
+       const D3D11BindingMask&                 BoundMask,
+-            D3D11BindingMask&                 DirtyMask);
++            D3D11BindingMask&                 DirtyMask) noexcept;
+ 
+-    void ApplyDirtySamplers(
++    DXVK_TITANIA_HOT_ABI void ApplyDirtySamplers(
+             D3D11ShaderType                   Stage,
+       const D3D11BindingMask&                 BoundMask,
+-            D3D11BindingMask&                 DirtyMask);
++            D3D11BindingMask&                 DirtyMask) noexcept;
+ 
+-    void ApplyDirtyShaderResources(
++    DXVK_TITANIA_HOT_ABI void ApplyDirtyShaderResources(
+             D3D11ShaderType                   Stage,
+       const D3D11BindingMask&                 BoundMask,
+-            D3D11BindingMask&                 DirtyMask);
++            D3D11BindingMask&                 DirtyMask) noexcept;
+ 
+     void ApplyDirtyUnorderedAccessViews(
+             D3D11ShaderType                   Stage,
+       const D3D11BindingMask&                 BoundMask,
+             D3D11BindingMask&                 DirtyMask);
+ 
+-    void ApplyDirtyGraphicsBindings();
++    DXVK_TITANIA_HOT_ABI void ApplyDirtyGraphicsBindings() noexcept;
+ 
+-    void ApplyDirtyComputeBindings();
++    DXVK_TITANIA_HOT_ABI void ApplyDirtyComputeBindings() noexcept;
+ 
+-    void ApplyInputLayout();
++    DXVK_TITANIA_HOT_ABI void ApplyInputLayout() noexcept;
+     
+-    void ApplyPrimitiveTopology();
++    DXVK_TITANIA_HOT_ABI void ApplyPrimitiveTopology() noexcept;
+     
+-    void ApplyBlendState();
++    DXVK_TITANIA_HOT_ABI void ApplyBlendState() noexcept;
+     
+-    void ApplyBlendFactor();
++    DXVK_TITANIA_HOT_ABI void ApplyBlendFactor() noexcept;
+     
+-    void ApplyDepthStencilState();
++    DXVK_TITANIA_HOT_ABI void ApplyDepthStencilState() noexcept;
+     
+-    void ApplyStencilRef();
++    DXVK_TITANIA_HOT_ABI void ApplyStencilRef() noexcept;
+     
+-    void ApplyRasterizerState();
++    DXVK_TITANIA_HOT_ABI void ApplyRasterizerState() noexcept;
+     
+-    void ApplyRasterizerSampleCount();
++    DXVK_TITANIA_HOT_ABI void ApplyRasterizerSampleCount() noexcept;
+ 
+-    void ApplyViewportState();
++    DXVK_TITANIA_HOT_ABI void ApplyViewportState() noexcept;
+ 
+-    void BatchDraw(
+-      const VkDrawIndirectCommand&            draw);
++    DXVK_TITANIA_HOT_ABI void BatchDraw(
++      const VkDrawIndirectCommand&            draw) noexcept;
+ 
+-    void BatchDrawIndexed(
+-      const VkDrawIndexedIndirectCommand&     draw);
++    DXVK_TITANIA_HOT_ABI void BatchDrawIndexed(
++      const VkDrawIndexedIndirectCommand&     draw) noexcept;
+ 
+     template<D3D11ShaderType ShaderStage>
+-    void BindShader(
+-      const D3D11CommonShader*                pShaderModule);
++    DXVK_TITANIA_HOT_ABI void BindShader(
++      const D3D11CommonShader*                pShaderModule) noexcept;
+ 
+     void BindFramebuffer();
+ 
+-    void BindDrawBuffers(
++    DXVK_TITANIA_HOT_ABI void BindDrawBuffers(
+             D3D11Buffer*                      pBufferForArgs,
+-            D3D11Buffer*                      pBufferForCount);
++            D3D11Buffer*                      pBufferForCount) noexcept;
+ 
+-    void BindVertexBuffer(
++    DXVK_TITANIA_HOT_ABI void BindVertexBuffer(
+             UINT                              Slot,
+             D3D11Buffer*                      pBuffer,
+             UINT                              Offset,
+-            UINT                              Stride);
++            UINT                              Stride) noexcept;
+ 
+-    void BindVertexBufferRange(
++    DXVK_TITANIA_HOT_ABI void BindVertexBufferRange(
+             UINT                              Slot,
+             D3D11Buffer*                      pBuffer,
+             UINT                              Offset,
+-            UINT                              Stride);
++            UINT                              Stride) noexcept;
+ 
+-    void BindIndexBuffer(
++    DXVK_TITANIA_HOT_ABI void BindIndexBuffer(
+             D3D11Buffer*                      pBuffer,
+             UINT                              Offset,
+-            DXGI_FORMAT                       Format);
++            DXGI_FORMAT                       Format) noexcept;
+ 
+-    void BindIndexBufferRange(
++    DXVK_TITANIA_HOT_ABI void BindIndexBufferRange(
+             D3D11Buffer*                      pBuffer,
+             UINT                              Offset,
+-            DXGI_FORMAT                       Format);
++            DXGI_FORMAT                       Format) noexcept;
+ 
+     void BindXfbBuffer(
+             UINT                              Slot,
+             D3D11Buffer*                      pBuffer,
+             UINT                              Offset);
+ 
+-    void BindConstantBuffer(
++    DXVK_TITANIA_HOT_ABI void BindConstantBuffer(
+             D3D11ShaderType                   ShaderStage,
+             UINT                              Slot,
+             D3D11Buffer*                      pBuffer,
+             UINT                              Offset,
+-            UINT                              Length);
++            UINT                              Length) noexcept;
+ 
+-    void BindConstantBufferRange(
++    DXVK_TITANIA_HOT_ABI void BindConstantBufferRange(
+             D3D11ShaderType                   ShaderStage,
+             UINT                              Slot,
+             UINT                              Offset,
+-            UINT                              Length);
++            UINT                              Length) noexcept;
+ 
+-    void BindSampler(
++    DXVK_TITANIA_HOT_ABI void BindSampler(
+             D3D11ShaderType                   ShaderStage,
+             UINT                              Slot,
+-            D3D11SamplerState*                pSampler);
++            D3D11SamplerState*                pSampler) noexcept;
+ 
+-    void BindShaderResource(
++    DXVK_TITANIA_HOT_ABI void BindShaderResource(
+             D3D11ShaderType                   ShaderStage,
+             UINT                              Slot,
+-            D3D11ShaderResourceView*          pResource);
++            D3D11ShaderResourceView*          pResource) noexcept;
+ 
+     void BindUnorderedAccessView(
+             D3D11ShaderType                   ShaderStage,
+@@ -966,27 +966,27 @@ namespace dxvk {
+             UINT                              Flags);
+ 
+     template<typename T>
+-    bool DirtyBindingGeneric(
++    DXVK_TITANIA_HOT_ABI bool DirtyBindingGeneric(
+             D3D11ShaderType                   ShaderStage,
+             T                                 BoundMask,
+             T&                                DirtyMask,
+             T                                 DirtyBit,
+-            bool                              IsNull);
++            bool                              IsNull) noexcept;
+ 
+-    bool DirtyConstantBuffer(
++    DXVK_TITANIA_HOT_ABI bool DirtyConstantBuffer(
+             D3D11ShaderType                   ShaderStage,
+             uint32_t                          Slot,
+-            bool                              IsNull);
++            bool                              IsNull) noexcept;
+ 
+-    bool DirtySampler(
++    DXVK_TITANIA_HOT_ABI bool DirtySampler(
+             D3D11ShaderType                   ShaderStage,
+             uint32_t                          Slot,
+-            bool                              IsNull);
++            bool                              IsNull) noexcept;
+ 
+-    bool DirtyShaderResource(
++    DXVK_TITANIA_HOT_ABI bool DirtyShaderResource(
+             D3D11ShaderType                   ShaderStage,
+             uint32_t                          Slot,
+-            bool                              IsNull);
++            bool                              IsNull) noexcept;
+ 
+     bool DirtyComputeUnorderedAccessView(
+             uint32_t                          Slot,
+@@ -1072,39 +1072,39 @@ namespace dxvk {
+             D3D11ShaderType                   Stage);
+ 
+     template<D3D11ShaderType ShaderStage>
+-    void SetConstantBuffers(
++    DXVK_TITANIA_HOT_ABI void SetConstantBuffers(
+             UINT                              StartSlot,
+             UINT                              NumBuffers,
+-            ID3D11Buffer* const*              ppConstantBuffers);
++            ID3D11Buffer* const*              ppConstantBuffers) noexcept;
+ 
+     template<D3D11ShaderType ShaderStage>
+-    void SetConstantBuffers1(
++    DXVK_TITANIA_HOT_ABI void SetConstantBuffers1(
+             UINT                              StartSlot,
+             UINT                              NumBuffers,
+             ID3D11Buffer* const*              ppConstantBuffers,
+       const UINT*                             pFirstConstant,
+-      const UINT*                             pNumConstants);
++      const UINT*                             pNumConstants) noexcept;
+ 
+     template<D3D11ShaderType ShaderStage>
+-    void SetShaderResources(
++    DXVK_TITANIA_HOT_ABI void SetShaderResources(
+             UINT                              StartSlot,
+             UINT                              NumResources,
+-            ID3D11ShaderResourceView* const*  ppResources);
++            ID3D11ShaderResourceView* const*  ppResources) noexcept;
+ 
+     template<D3D11ShaderType ShaderStage>
+-    void SetSamplers(
++    DXVK_TITANIA_HOT_ABI void SetSamplers(
+             UINT                              StartSlot,
+             UINT                              NumSamplers,
+-            ID3D11SamplerState* const*        ppSamplers);
++            ID3D11SamplerState* const*        ppSamplers) noexcept;
+ 
+-    void SetRenderTargetsAndUnorderedAccessViews(
++    DXVK_TITANIA_HOT_ABI void SetRenderTargetsAndUnorderedAccessViews(
+             UINT                              NumRTVs,
+             ID3D11RenderTargetView* const*    ppRenderTargetViews,
+             ID3D11DepthStencilView*           pDepthStencilView,
+             UINT                              UAVStartSlot,
+             UINT                              NumUAVs,
+             ID3D11UnorderedAccessView* const* ppUnorderedAccessViews,
+-      const UINT*                             pUAVInitialCounts);
++      const UINT*                             pUAVInitialCounts) noexcept;
+ 
+     void SetDrawBuffers(
+             ID3D11Buffer*                     pBufferForArgs,
+@@ -1150,14 +1150,14 @@ namespace dxvk {
+             VkExtent3D                        DstExtent,
+             DxvkBufferSlice                   StagingBuffer);
+ 
+-    void UpdateResource(
++    DXVK_TITANIA_HOT_ABI void UpdateResource(
+             ID3D11Resource*                   pDstResource,
+             UINT                              DstSubresource,
+       const D3D11_BOX*                        pDstBox,
+       const void*                             pSrcData,
+             UINT                              SrcRowPitch,
+             UINT                              SrcDepthPitch,
+-            UINT                              CopyFlags);
++            UINT                              CopyFlags) noexcept;
+ 
+     void UpdateUnorderedAccessViewCounter(
+             D3D11UnorderedAccessView*         pUav,
+@@ -1169,10 +1169,10 @@ namespace dxvk {
+             ID3D11DepthStencilView*           pDepthStencilView);
+ 
+     template<D3D11ShaderType ShaderStage>
+-    void SetClassInstances(
++    DXVK_TITANIA_HOT_ABI void SetClassInstances(
+       const D3D11CommonShader*                pShader,
+             ID3D11ClassInstance* const*       ppClassInstances,
+-            UINT                              NumClassInstances);
++            UINT                              NumClassInstances) noexcept;
+ 
+     template<D3D11ShaderType ShaderStage>
+     void GetClassInstances(
+@@ -1200,7 +1200,7 @@ namespace dxvk {
+     static DxvkBlendMode InitDefaultBlendState();
+ 
+     template<bool AllowFlush = true, typename Cmd>
+-    void EmitCs(Cmd&& command) {
++    DXVK_TITANIA_HOT_ABI void EmitCs(Cmd&& command) noexcept {
+       if (unlikely(m_csDataType != D3D11CmdType::None)) {
+         m_csData = nullptr;
+         m_csDataType = D3D11CmdType::None;
+@@ -1218,7 +1218,7 @@ namespace dxvk {
+     }
+ 
+     template<typename M, bool AllowFlush = true, typename Cmd>
+-    void EmitCsCmd(D3D11CmdType type, size_t count, Cmd&& command) {
++    DXVK_TITANIA_HOT_ABI void EmitCsCmd(D3D11CmdType type, size_t count, Cmd&& command) noexcept {
+       m_csDataType = type;
+       m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
+ 
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index d58774c3..39ada2d1 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -395,7 +395,7 @@ namespace dxvk {
+   }
+   
+   
+-  void D3D11DeferredContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
++  DXVK_TITANIA_HOT_ABI void D3D11DeferredContext::EmitCsChunk(DxvkCsChunkRef&& chunk) noexcept {
+     m_chunkId = m_commandList->AddChunk(std::move(chunk), m_estimatedCost);
+     m_estimatedCost = 0u;
+   }
+diff --git a/src/d3d11/d3d11_context_def.h b/src/d3d11/d3d11_context_def.h
+index feabf448..d48f7d0b 100644
+--- a/src/d3d11/d3d11_context_def.h
++++ b/src/d3d11/d3d11_context_def.h
+@@ -116,7 +116,7 @@ namespace dxvk {
+ 
+     Com<D3D11CommandList> CreateCommandList();
+     
+-    void EmitCsChunk(DxvkCsChunkRef&& chunk);
++    DXVK_TITANIA_HOT_ABI void EmitCsChunk(DxvkCsChunkRef&& chunk) noexcept;
+ 
+     uint64_t GetCurrentChunkId() const;
+ 
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 303eacdd..408ff7f0 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -288,7 +288,7 @@ namespace dxvk {
+           UINT                        Subresource,
+           D3D11_MAP                   MapType,
+           UINT                        MapFlags,
+-          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
++          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     if (unlikely(!pResource))
+@@ -326,11 +326,11 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D11ImmediateContext::MapBuffer(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D11ImmediateContext::MapBuffer(
+           D3D11Buffer*                pResource,
+           D3D11_MAP                   MapType,
+           UINT                        MapFlags,
+-          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
++          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) noexcept {
+     if (unlikely(!pMappedResource))
+       return E_INVALIDARG;
+ 
+@@ -429,12 +429,12 @@ namespace dxvk {
+   }
+   
+   
+-  HRESULT D3D11ImmediateContext::MapImage(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D11ImmediateContext::MapImage(
+           D3D11CommonTexture*         pResource,
+           UINT                        Subresource,
+           D3D11_MAP                   MapType,
+           UINT                        MapFlags,
+-          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
++          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) noexcept {
+     auto mapMode = pResource->GetMapMode();
+ 
+     if (pMappedResource)
+@@ -627,9 +627,9 @@ namespace dxvk {
+   }
+   
+   
+-  void D3D11ImmediateContext::UnmapImage(
++  DXVK_TITANIA_HOT_ABI void D3D11ImmediateContext::UnmapImage(
+           D3D11CommonTexture*         pResource,
+-          UINT                        Subresource) {
++          UINT                        Subresource) noexcept {
+     auto mapType = pResource->GetMapType(Subresource);
+     auto mapMode = pResource->GetMapMode();
+ 
+@@ -930,7 +930,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
++  DXVK_TITANIA_HOT_ABI void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) noexcept {
+     // Flush init commands so that the CS thread
+     // can processe them before the first use.
+     m_parent->FlushInitCommands();
+@@ -1065,8 +1065,8 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D11ImmediateContext::ConsiderFlush(
+-          GpuFlushType                FlushType) {
++  DXVK_TITANIA_HOT_ABI void D3D11ImmediateContext::ConsiderFlush(
++          GpuFlushType                FlushType) noexcept {
+     // In stress test mode, behave as if this would always flush
+     if (DebugLazyBinding == Tristate::True)
+       ApplyDirtyNullBindings();
+@@ -1203,9 +1203,9 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D11ImmediateContext::RequestFlush(
++  DXVK_TITANIA_HOT_ABI void D3D11ImmediateContext::RequestFlush(
+           D3D11_CONTEXT_TYPE          ContextType,
+-          HANDLE                      hEvent) {
++          HANDLE                      hEvent) noexcept {
+     D3D10DeviceLock lock = LockContext();
+ 
+     // If we're in tiler mode and a render pass hasn't been resolved yet,
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 15286b28..a3ad79e1 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -68,7 +68,7 @@ namespace dxvk {
+             UINT                        Subresource,
+             D3D11_MAP                   MapType,
+             UINT                        MapFlags,
+-            D3D11_MAPPED_SUBRESOURCE*   pMappedResource);
++            D3D11_MAPPED_SUBRESOURCE*   pMappedResource) noexcept;
+     
+     void STDMETHODCALLTYPE Unmap(
+             ID3D11Resource*             pResource,
+@@ -146,22 +146,22 @@ namespace dxvk {
+ 
+     bool                    m_hasPendingUnresolvedPass = false;
+ 
+-    HRESULT MapBuffer(
++    DXVK_TITANIA_HOT_ABI HRESULT MapBuffer(
+             D3D11Buffer*                pResource,
+             D3D11_MAP                   MapType,
+             UINT                        MapFlags,
+-            D3D11_MAPPED_SUBRESOURCE*   pMappedResource);
++            D3D11_MAPPED_SUBRESOURCE*   pMappedResource) noexcept;
+     
+-    HRESULT MapImage(
++    DXVK_TITANIA_HOT_ABI HRESULT MapImage(
+             D3D11CommonTexture*         pResource,
+             UINT                        Subresource,
+             D3D11_MAP                   MapType,
+             UINT                        MapFlags,
+-            D3D11_MAPPED_SUBRESOURCE*   pMappedResource);
++            D3D11_MAPPED_SUBRESOURCE*   pMappedResource) noexcept;
+     
+-    void UnmapImage(
++    DXVK_TITANIA_HOT_ABI void UnmapImage(
+             D3D11CommonTexture*         pResource,
+-            UINT                        Subresource);
++            UINT                        Subresource) noexcept;
+     
+     void ReadbackImageBuffer(
+             D3D11CommonTexture*         pResource,
+@@ -189,7 +189,7 @@ namespace dxvk {
+             D3D11_MAP                   MapType,
+             UINT                        MapFlags);
+     
+-    void EmitCsChunk(DxvkCsChunkRef&& chunk);
++    DXVK_TITANIA_HOT_ABI void EmitCsChunk(DxvkCsChunkRef&& chunk) noexcept;
+ 
+     void TrackTextureSequenceNumber(
+             D3D11CommonTexture*         pResource,
+@@ -204,8 +204,8 @@ namespace dxvk {
+ 
+     void ApplyDirtyNullBindings();
+ 
+-    void ConsiderFlush(
+-            GpuFlushType                FlushType);
++    DXVK_TITANIA_HOT_ABI void ConsiderFlush(
++            GpuFlushType                FlushType) noexcept;
+ 
+     void ThrottleAllocation();
+ 
+@@ -217,9 +217,9 @@ namespace dxvk {
+ 
+     void NotifyResolve();
+ 
+-    void RequestFlush(
++    DXVK_TITANIA_HOT_ABI void RequestFlush(
+             D3D11_CONTEXT_TYPE          ContextType,
+-            HANDLE                      hEvent);
++            HANDLE                      hEvent) noexcept;
+ 
+     DxvkStagingBufferStats GetStagingMemoryStatistics();
+ 
+diff --git a/src/d3d11/d3d11_device.h b/src/d3d11/d3d11_device.h
+index 9024930b..730bf371 100644
+--- a/src/d3d11/d3d11_device.h
++++ b/src/d3d11/d3d11_device.h
+@@ -450,7 +450,7 @@ namespace dxvk {
+             DXGI_FORMAT           Format,
+             DXGI_VK_FORMAT_MODE   Mode) const;
+     
+-    DxvkCsChunkRef AllocCsChunk(DxvkCsChunkFlags flags) {
++    DXVK_TITANIA_HOT_ABI DxvkCsChunkRef AllocCsChunk(DxvkCsChunkFlags flags) noexcept {
+       DxvkCsChunk* chunk = m_csChunkPool.allocChunk(flags);
+       return DxvkCsChunkRef(chunk, &m_csChunkPool);
+     }
+diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
+index bec658df..3e3dac3f 100644
+--- a/src/d3d11/d3d11_input_layout.cpp
++++ b/src/d3d11/d3d11_input_layout.cpp
+@@ -60,7 +60,7 @@ namespace dxvk {
+   }
+   
+   
+-  bool D3D11InputLayout::Compare(const D3D11InputLayout* pOther) const {
++  DXVK_TITANIA_HOT_ABI bool D3D11InputLayout::Compare(const D3D11InputLayout* pOther) const noexcept {
+     if (m_attributeCount != pOther->m_attributeCount || m_bindingCount != pOther->m_bindingCount)
+       return false;
+ 
+diff --git a/src/d3d11/d3d11_input_layout.h b/src/d3d11/d3d11_input_layout.h
+index 93c9040d..53e97c26 100644
+--- a/src/d3d11/d3d11_input_layout.h
++++ b/src/d3d11/d3d11_input_layout.h
+@@ -37,8 +37,8 @@ namespace dxvk {
+       return m_inputs[Index];
+     }
+ 
+-    bool Compare(
+-      const D3D11InputLayout*     pOther) const;
++    DXVK_TITANIA_HOT_ABI bool Compare(
++      const D3D11InputLayout*     pOther) const noexcept;
+     
+     D3D10InputLayout* GetD3D10Iface() {
+       return &m_d3d10;
+diff --git a/src/d3d11/d3d11_state.h b/src/d3d11/d3d11_state.h
+index 1c4a4eda..76ebcc7d 100644
+--- a/src/d3d11/d3d11_state.h
++++ b/src/d3d11/d3d11_state.h
+@@ -71,7 +71,7 @@ namespace dxvk {
+      * removed from the look-up table.
+      * \param [in] object Pointer to object to destroy
+      */
+-    void Destroy(T* object, uint32_t version) {
++    DXVK_TITANIA_HOT_NOINLINE void Destroy(T* object, uint32_t version) noexcept {
+       std::unique_ptr<T> allocation;
+ 
+       // This code can re-enter via destruction notifier callbacks,
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 683e3316..6dce1d31 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -1707,7 +1707,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  D3D11CommonTexture* GetCommonTexture(ID3D11Resource* pResource) {
++  DXVK_TITANIA_HOT_ABI D3D11CommonTexture* GetCommonTexture(ID3D11Resource* pResource) noexcept {
+     D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+     pResource->GetType(&dimension);
+     
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 589603cf..23ba6b6f 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -926,7 +926,7 @@ namespace dxvk {
+    * \param [in] pResource The resource to query
+    * \returns Pointer to texture info, or \c nullptr
+    */
+-  D3D11CommonTexture* GetCommonTexture(
+-          ID3D11Resource*       pResource);
++  DXVK_TITANIA_HOT_ABI D3D11CommonTexture* GetCommonTexture(
++          ID3D11Resource*       pResource) noexcept;
+   
+ }
+diff --git a/src/d3d11/d3d11_view.h b/src/d3d11/d3d11_view.h
+index dbd54d3e..62108b2f 100644
+--- a/src/d3d11/d3d11_view.h
++++ b/src/d3d11/d3d11_view.h
+@@ -55,7 +55,7 @@ namespace dxvk {
+    * \param [in] b Second view to check
+    * \returns \c true if the views overlap
+    */
+-  inline bool CheckViewOverlap(const D3D11_VK_VIEW_INFO& a, const D3D11_VK_VIEW_INFO& b) {
++  DXVK_TITANIA_HOT_ABI inline bool CheckViewOverlap(const D3D11_VK_VIEW_INFO& a, const D3D11_VK_VIEW_INFO& b) noexcept {
+     if (likely(a.pResource != b.pResource))
+       return false;
+     
+diff --git a/src/d3d8/d3d8_device.cpp b/src/d3d8/d3d8_device.cpp
+index df610df8..1894c75c 100644
+--- a/src/d3d8/d3d8_device.cpp
++++ b/src/d3d8/d3d8_device.cpp
+@@ -1080,7 +1080,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D8Device::DrawPrimitive(
+           D3DPRIMITIVETYPE PrimitiveType,
+           UINT             StartVertex,
+-          UINT             PrimitiveCount) {
++          UINT             PrimitiveCount) noexcept {
+     D3D8DeviceLock lock = LockDevice();
+ 
+     return GetD3D9()->DrawPrimitive(
+@@ -1094,7 +1094,7 @@ namespace dxvk {
+           UINT             MinVertexIndex,
+           UINT             NumVertices,
+           UINT             StartIndex,
+-          UINT             PrimitiveCount) {
++          UINT             PrimitiveCount) noexcept {
+     D3D8DeviceLock lock = LockDevice();
+ 
+     return GetD3D9()->DrawIndexedPrimitive(
+@@ -1111,7 +1111,7 @@ namespace dxvk {
+           D3DPRIMITIVETYPE PrimitiveType,
+           UINT             PrimitiveCount,
+     const void*            pVertexStreamZeroData,
+-          UINT             VertexStreamZeroStride) {
++          UINT             VertexStreamZeroStride) noexcept {
+     D3D8DeviceLock lock = LockDevice();
+ 
+     // Stream 0 is set to null by this call
+@@ -1132,7 +1132,7 @@ namespace dxvk {
+     const void*            pIndexData,
+           D3DFORMAT        IndexDataFormat,
+     const void*            pVertexStreamZeroData,
+-          UINT             VertexStreamZeroStride) {
++          UINT             VertexStreamZeroStride) noexcept {
+     D3D8DeviceLock lock = LockDevice();
+ 
+     // Stream 0 and the index buffer are set to null by this call
+@@ -1184,7 +1184,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D8Device::SetStreamSource(
+           UINT                    StreamNumber,
+           IDirect3DVertexBuffer8* pStreamData,
+-          UINT                    Stride) {
++          UINT                    Stride) noexcept {
+     D3D8DeviceLock lock = LockDevice();
+ 
+     if (unlikely(StreamNumber >= d8caps::MAX_STREAMS))
+diff --git a/src/d3d8/d3d8_device.h b/src/d3d8/d3d8_device.h
+index 823e2947..e5286c20 100644
+--- a/src/d3d8/d3d8_device.h
++++ b/src/d3d8/d3d8_device.h
+@@ -257,20 +257,20 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE DrawPrimitive(
+             D3DPRIMITIVETYPE PrimitiveType,
+             UINT             StartVertex,
+-            UINT             PrimitiveCount);
++            UINT             PrimitiveCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(
+             D3DPRIMITIVETYPE PrimitiveType,
+             UINT             MinVertexIndex,
+             UINT             NumVertices,
+             UINT             StartIndex,
+-            UINT             PrimitiveCount);
++            UINT             PrimitiveCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(
+             D3DPRIMITIVETYPE PrimitiveType,
+             UINT             PrimitiveCount,
+       const void*            pVertexStreamZeroData,
+-            UINT             VertexStreamZeroStride);
++            UINT             VertexStreamZeroStride) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUP(
+             D3DPRIMITIVETYPE PrimitiveType,
+@@ -280,7 +280,7 @@ namespace dxvk {
+       const void*            pIndexData,
+             D3DFORMAT        IndexDataFormat,
+       const void*            pVertexStreamZeroData,
+-            UINT             VertexStreamZeroStride);
++            UINT             VertexStreamZeroStride) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE ProcessVertices(
+         UINT                         SrcStartIndex,
+@@ -315,7 +315,7 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE SetStreamSource(
+             UINT                    StreamNumber,
+             IDirect3DVertexBuffer8* pStreamData,
+-            UINT                    Stride);
++            UINT                    Stride) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetStreamSource(
+             UINT                     StreamNumber,
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 6de0072d..136500db 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -2153,7 +2153,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetViewport(const D3DVIEWPORT9* pViewport) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetViewport(const D3DVIEWPORT9* pViewport) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     // Outright crashes on native, but let's be
+@@ -2355,7 +2355,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     // D3D9 only allows reading for values 0 and 7-255 so we don't need to do anything but return OK
+@@ -2658,8 +2658,12 @@ namespace dxvk {
+                          vendorId == nvidiaVendorId)) {
+               static bool s_copmErrorShown;
+ 
+-              if (!std::exchange(s_copmErrorShown, true))
+-                Logger::info("D3D9DeviceEx::SetRenderState: MinimalNVIDIADriverShaderOptimization is unsupported");
++              if (!std::exchange(s_copmErrorShown, true)) {
++                auto logCopm = []() DXVK_TITANIA_HOT_NOINLINE {
++                  Logger::info("D3D9DeviceEx::SetRenderState: MinimalNVIDIADriverShaderOptimization is unsupported");
++                };
++                logCopm();
++              }
+ 
+               break;
+             }
+@@ -2669,8 +2673,12 @@ namespace dxvk {
+                          vendorId == nvidiaVendorId)) {
+               static bool s_ssaaErrorShown;
+ 
+-              if (!std::exchange(s_ssaaErrorShown, true))
+-                Logger::warn("D3D9DeviceEx::SetRenderState: Transparency supersampling (SSAA) is unsupported");
++              if (!std::exchange(s_ssaaErrorShown, true)) {
++                auto logSsaa = []() DXVK_TITANIA_HOT_NOINLINE {
++                  Logger::warn("D3D9DeviceEx::SetRenderState: Transparency supersampling (SSAA) is unsupported");
++                };
++                logSsaa();
++              }
+ 
+               break;
+             }
+@@ -2704,8 +2712,12 @@ namespace dxvk {
+         default:
+           static bool s_errorShown[256];
+ 
+-          if (!std::exchange(s_errorShown[State], true))
+-            Logger::warn(str::format("D3D9DeviceEx::SetRenderState: Unhandled render state ", State));
++          if (!std::exchange(s_errorShown[State], true)) {
++            auto logUnhandled = [](D3DRENDERSTATETYPE s) DXVK_TITANIA_HOT_NOINLINE {
++              Logger::warn(str::format("D3D9DeviceEx::SetRenderState: Unhandled render state ", s));
++            };
++            logUnhandled(State);
++          }
+           break;
+       }
+     }
+@@ -2994,7 +3006,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetScissorRect(const RECT* pRect) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetScissorRect(const RECT* pRect) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(pRect == nullptr))
+@@ -3067,7 +3079,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::DrawPrimitive(
+           D3DPRIMITIVETYPE PrimitiveType,
+           UINT             StartVertex,
+-          UINT             PrimitiveCount) {
++          UINT             PrimitiveCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(m_state.vertexDecl == nullptr))
+@@ -3119,7 +3131,7 @@ namespace dxvk {
+           UINT             MinVertexIndex,
+           UINT             NumVertices,
+           UINT             StartIndex,
+-          UINT             PrimitiveCount) {
++          UINT             PrimitiveCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(m_state.vertexDecl == nullptr))
+@@ -3473,7 +3485,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexDeclaration(IDirect3DVertexDeclaration9* pDecl) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexDeclaration(IDirect3DVertexDeclaration9* pDecl) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     D3D9VertexDecl* decl = static_cast<D3D9VertexDecl*>(pDecl);
+@@ -3592,7 +3604,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexShader(IDirect3DVertexShader9* pShader) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexShader(IDirect3DVertexShader9* pShader) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     D3D9VertexShader* shader = static_cast<D3D9VertexShader*>(pShader);
+@@ -3649,7 +3661,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexShaderConstantF(
+           UINT   StartRegister,
+     const float* pConstantData,
+-          UINT   Vector4fCount) {
++          UINT   Vector4fCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     return SetShaderConstants<
+@@ -3679,7 +3691,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexShaderConstantI(
+           UINT StartRegister,
+     const int* pConstantData,
+-          UINT Vector4iCount) {
++          UINT Vector4iCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     return SetShaderConstants<
+@@ -3709,7 +3721,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetVertexShaderConstantB(
+           UINT  StartRegister,
+     const BOOL* pConstantData,
+-          UINT  BoolCount) {
++          UINT  BoolCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     return SetShaderConstants<
+@@ -3740,7 +3752,7 @@ namespace dxvk {
+           UINT                    StreamNumber,
+           IDirect3DVertexBuffer9* pStreamData,
+           UINT                    OffsetInBytes,
+-          UINT                    Stride) {
++          UINT                    Stride) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(StreamNumber >= caps::MaxStreams))
+@@ -3830,7 +3842,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetStreamSourceFreq(UINT StreamNumber, UINT Setting) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetStreamSourceFreq(UINT StreamNumber, UINT Setting) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(StreamNumber >= caps::MaxStreams))
+@@ -3887,7 +3899,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetIndices(IDirect3DIndexBuffer9* pIndexData) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetIndices(IDirect3DIndexBuffer9* pIndexData) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     D3D9IndexBuffer* buffer = static_cast<D3D9IndexBuffer*>(pIndexData);
+@@ -3950,7 +3962,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetPixelShader(IDirect3DPixelShader9* pShader) {
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetPixelShader(IDirect3DPixelShader9* pShader) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     D3D9PixelShader* shader = static_cast<D3D9PixelShader*>(pShader);
+@@ -4022,7 +4034,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetPixelShaderConstantF(
+     UINT   StartRegister,
+     const float* pConstantData,
+-    UINT   Vector4fCount) {
++    UINT   Vector4fCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     return SetShaderConstants <
+@@ -4052,7 +4064,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetPixelShaderConstantI(
+     UINT StartRegister,
+     const int* pConstantData,
+-    UINT Vector4iCount) {
++    UINT Vector4iCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     return SetShaderConstants<
+@@ -4082,7 +4094,7 @@ namespace dxvk {
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetPixelShaderConstantB(
+     UINT  StartRegister,
+     const BOOL* pConstantData,
+-    UINT  BoolCount) {
++    UINT  BoolCount) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     return SetShaderConstants<
+@@ -4599,10 +4611,10 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9DeviceEx::SetStateSamplerState(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9DeviceEx::SetStateSamplerState(
+     DWORD               StateSampler,
+     D3DSAMPLERSTATETYPE Type,
+-    DWORD               Value) {
++    DWORD               Value) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(ShouldRecord()))
+@@ -4641,7 +4653,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9DeviceEx::SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9DeviceEx::SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(ShouldRecord()))
+@@ -4700,7 +4712,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9DeviceEx::SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9DeviceEx::SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix) noexcept {
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(ShouldRecord()))
+@@ -4721,10 +4733,10 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9DeviceEx::SetStateTextureStageState(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9DeviceEx::SetStateTextureStageState(
+           DWORD                      Stage,
+           D3D9TextureStageStateTypes Type,
+-          DWORD                      Value) {
++          DWORD                      Value) noexcept {
+ 
+     // Clamp values instead of checking and returning INVALID_CALL
+     // Matches tests + Dawn of Magic 2 relies on it.
+@@ -5681,7 +5693,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::UploadPerDrawData(
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::UploadPerDrawData(
+           UINT&                   FirstVertexIndex,
+           UINT                    NumVertices,
+           UINT&                   FirstIndex,
+@@ -5704,6 +5716,25 @@ namespace dxvk {
+     if (likely(!dynamicSysmemVBOs && !dynamicSysmemIBO))
+       return;
+ 
++    UploadPerDrawDataSlow(FirstVertexIndex, NumVertices, FirstIndex, NumIndices,
++      BaseVertexIndex, pDynamicVBOs, pDynamicIBO, usedBuffersMask, dynamicSysmemVBOs, dynamicSysmemIBO, ibo);
++  }
++
++
++  DXVK_TITANIA_HOT_NOINLINE void D3D9DeviceEx::UploadPerDrawDataSlow(
++          UINT&                   FirstVertexIndex,
++          UINT                    NumVertices,
++          UINT&                   FirstIndex,
++          UINT                    NumIndices,
++          INT&                    BaseVertexIndex,
++          bool*                   pDynamicVBOs,
++          bool*                   pDynamicIBO,
++          uint32_t                usedBuffersMask,
++          bool                    dynamicSysmemVBOs,
++          bool                    dynamicSysmemIBO,
++          D3D9CommonBuffer*       ibo
++  ) {
++
+     uint32_t vertexBuffersToUpload;
+     if (likely(dynamicSysmemVBOs))
+       vertexBuffersToUpload = m_vbSlotTracking.uploadPerDraw & usedBuffersMask;
+@@ -5902,7 +5933,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::EmitCsChunk(DxvkCsChunkRef&& chunk) {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::EmitCsChunk(DxvkCsChunkRef&& chunk) {
+     // Flush init commands so that the CS thread
+     // can processe them before the first use.
+     m_initializer->FlushCsChunk();
+@@ -5920,7 +5951,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::ConsiderFlush(GpuFlushType FlushType) {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::ConsiderFlush(GpuFlushType FlushType) {
+     uint64_t chunkId = GetCurrentSequenceNumber();
+     uint64_t submissionId = m_submissionFence->value();
+ 
+@@ -6288,7 +6319,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  inline void D3D9DeviceEx::UpdateActiveHazardsRT(uint32_t texMask) {
++  DXVK_TITANIA_HOT_ABI inline void D3D9DeviceEx::UpdateActiveHazardsRT(uint32_t texMask) {
+     uint32_t oldHazardMask             = m_textureSlotTracking.hazardRT;
+     uint32_t oldUnresolvableHazardMask = m_textureSlotTracking.unresolvableHazardRT;
+     m_textureSlotTracking.hazardRT             &= ~texMask;
+@@ -6347,7 +6378,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  inline void D3D9DeviceEx::UpdateActiveHazardsDS(uint32_t texMask) {
++  DXVK_TITANIA_HOT_ABI inline void D3D9DeviceEx::UpdateActiveHazardsDS(uint32_t texMask) {
+     uint32_t oldHazardMask             = m_textureSlotTracking.hazardDS;
+     uint32_t oldUnresolvableHazardMask = m_textureSlotTracking.unresolvableHazardDS;
+     m_textureSlotTracking.hazardDS             &= ~texMask;
+@@ -6456,7 +6487,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::UpdateActiveFetch4(uint32_t stateSampler) {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::UpdateActiveFetch4(uint32_t stateSampler) {
+     auto& state = m_state.samplerStates;
+ 
+     const uint32_t samplerBit = 1u << stateSampler;
+@@ -6890,7 +6921,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::UpdateAlphaToCoverangeAndAlphaTest() {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::UpdateAlphaToCoverangeAndAlphaTest() {
+     if (likely(!m_d3dCompatibility.test(D3DCompatibility::D3D8))) {
+       // ATOC is not supported by D3D8
+       bool alphaToCoverageEnabled = true;
+@@ -7016,7 +7047,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::BindBlendFactor() {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindBlendFactor() {
+     DxvkBlendConstants blendConstants;
+     DecodeD3DCOLOR(
+       D3DCOLOR(m_state.renderStates[D3DRS_BLENDFACTOR]),
+@@ -7174,7 +7205,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::BindDepthStencilReference() {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindDepthStencilReference() {
+     auto& rs = m_state.renderStates;
+ 
+     uint32_t ref = uint32_t(rs[D3DRS_STENCILREF]) & 0xff;
+@@ -7323,7 +7354,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool D3D9DeviceEx::SamplerUsesBorderColor(DWORD Sampler) const {
++  DXVK_TITANIA_HOT_ABI bool D3D9DeviceEx::SamplerUsesBorderColor(DWORD Sampler) const {
+     const auto& sampler = m_state.samplerStates[Sampler];
+ 
+     return sampler[D3DSAMP_ADDRESSU] == D3DTADDRESS_BORDER
+@@ -7345,13 +7376,13 @@ namespace dxvk {
+   }
+ 
+ 
+-  uint32_t D3D9DeviceEx::GetInstanceCount() const {
++  DXVK_TITANIA_HOT_ABI uint32_t D3D9DeviceEx::GetInstanceCount() const {
+     uint32_t instanceCount = std::max(m_state.streamFreq[0] & 0x7FFFFFu, 1u);
+     return m_vbSlotTracking.instanced ? instanceCount : 1u;
+   }
+ 
+ 
+-  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBO) {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBO) {
+     // Need to update texture masks for FFPS early so that we properly track hazards
+     if (unlikely(!UseProgrammablePS()) && m_dirty.test(D3D9DeviceDirtyFlag::FFPixelShader))
+       UpdateFixedFunctionPS();
+@@ -7602,7 +7633,7 @@ namespace dxvk {
+ 
+ 
+   template <D3D9ShaderType ShaderStage>
+-  void D3D9DeviceEx::BindShader(
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindShader(
+   const D3D9CommonShader*                 pShaderModule) {
+     auto shader = pShaderModule->GetShader();
+ 
+@@ -7619,7 +7650,7 @@ namespace dxvk {
+ 
+ 
+   template <D3D9ShaderType ShaderStage>
+-  void D3D9DeviceEx::BindFFUbershader() {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindFFUbershader() {
+     constexpr VkShaderStageFlagBits Stage = ShaderStage == D3D9ShaderType::VertexShader
+       ? VK_SHADER_STAGE_VERTEX_BIT
+       : VK_SHADER_STAGE_FRAGMENT_BIT;
+@@ -7753,7 +7784,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::BindVertexBuffer(
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindVertexBuffer(
+         UINT                              Slot,
+         D3D9VertexBuffer*                 pBuffer,
+         UINT                              Offset,
+@@ -7780,7 +7811,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::BindVertexBufferRange(
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindVertexBufferRange(
+           UINT                              Slot,
+           UINT                              Offset,
+           UINT                              Length,
+@@ -7800,7 +7831,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::BindIndices() {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::BindIndices() {
+     if (likely(m_state.indices)) {
+       D3D9CommonBuffer* buffer = m_state.indices->GetCommonBuffer();
+       VkIndexType indexType = DecodeIndexType(buffer->Desc()->Format);
+@@ -8035,7 +8066,7 @@ namespace dxvk {
+ 
+ 
+   template<D3D9ShaderType ShaderType, D3D9ConstantType ConstantType, typename T>
+-  HRESULT D3D9DeviceEx::SetShaderConstants(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9DeviceEx::SetShaderConstants(
+           UINT  StartRegister,
+     const T*    pConstantData,
+           UINT  Count) {
+@@ -8482,7 +8513,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool D3D9DeviceEx::UseProgrammableVS() {
++  DXVK_TITANIA_HOT_ABI bool D3D9DeviceEx::UseProgrammableVS() {
+     return m_state.vertexShader != nullptr
+       && m_state.vertexDecl != nullptr
+       && !m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT);
+@@ -8512,7 +8543,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::ResolveZ() {
++  DXVK_TITANIA_HOT_ABI void D3D9DeviceEx::ResolveZ() {
+     D3D9Surface*           src = m_state.depthStencil.ptr();
+     IDirect3DBaseTexture9* dst = m_state.textures[0];
+ 
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index ce621835..5d640085 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -430,7 +430,7 @@ namespace dxvk {
+ 
+     HRESULT STDMETHODCALLTYPE MultiplyTransform(D3DTRANSFORMSTATETYPE TransformState, const D3DMATRIX* pMatrix);
+ 
+-    HRESULT STDMETHODCALLTYPE SetViewport(const D3DVIEWPORT9* pViewport);
++    HRESULT STDMETHODCALLTYPE SetViewport(const D3DVIEWPORT9* pViewport) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetViewport(D3DVIEWPORT9* pViewport);
+ 
+@@ -450,7 +450,7 @@ namespace dxvk {
+ 
+     HRESULT STDMETHODCALLTYPE GetClipPlane(DWORD Index, float* pPlane);
+ 
+-    HRESULT STDMETHODCALLTYPE SetRenderState(D3DRENDERSTATETYPE State, DWORD Value);
++    HRESULT STDMETHODCALLTYPE SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetRenderState(D3DRENDERSTATETYPE State, DWORD* pValue);
+ 
+@@ -500,7 +500,7 @@ namespace dxvk {
+ 
+     HRESULT STDMETHODCALLTYPE GetCurrentTexturePalette(UINT *PaletteNumber);
+ 
+-    HRESULT STDMETHODCALLTYPE SetScissorRect(const RECT* pRect);
++    HRESULT STDMETHODCALLTYPE SetScissorRect(const RECT* pRect) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetScissorRect(RECT* pRect);
+ 
+@@ -515,7 +515,7 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE DrawPrimitive(
+             D3DPRIMITIVETYPE PrimitiveType,
+             UINT             StartVertex,
+-            UINT             PrimitiveCount);
++            UINT             PrimitiveCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(
+             D3DPRIMITIVETYPE PrimitiveType,
+@@ -523,7 +523,7 @@ namespace dxvk {
+             UINT             MinVertexIndex,
+             UINT             NumVertices,
+             UINT             StartIndex,
+-            UINT             PrimitiveCount);
++            UINT             PrimitiveCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(
+             D3DPRIMITIVETYPE PrimitiveType,
+@@ -553,7 +553,7 @@ namespace dxvk {
+       const D3DVERTEXELEMENT9*            pVertexElements,
+             IDirect3DVertexDeclaration9** ppDecl);
+ 
+-    HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9* pDecl);
++    HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9* pDecl) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetVertexDeclaration(IDirect3DVertexDeclaration9** ppDecl);
+ 
+@@ -565,14 +565,14 @@ namespace dxvk {
+       const DWORD*                   pFunction,
+             IDirect3DVertexShader9** ppShader);
+ 
+-    HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9* pShader);
++    HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9* pShader) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetVertexShader(IDirect3DVertexShader9** ppShader);
+ 
+     HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(
+             UINT   StartRegister,
+       const float* pConstantData,
+-            UINT   Vector4fCount);
++            UINT   Vector4fCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetVertexShaderConstantF(
+             UINT   StartRegister,
+@@ -582,7 +582,7 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE SetVertexShaderConstantI(
+             UINT StartRegister,
+       const int* pConstantData,
+-            UINT Vector4iCount);
++            UINT Vector4iCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetVertexShaderConstantI(
+             UINT StartRegister,
+@@ -592,7 +592,7 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE SetVertexShaderConstantB(
+             UINT  StartRegister,
+       const BOOL* pConstantData,
+-            UINT  BoolCount);
++            UINT  BoolCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetVertexShaderConstantB(
+             UINT  StartRegister,
+@@ -603,7 +603,7 @@ namespace dxvk {
+             UINT                    StreamNumber,
+             IDirect3DVertexBuffer9* pStreamData,
+             UINT                    OffsetInBytes,
+-            UINT                    Stride);
++            UINT                    Stride) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetStreamSource(
+             UINT                     StreamNumber,
+@@ -611,11 +611,11 @@ namespace dxvk {
+             UINT*                    pOffsetInBytes,
+             UINT*                    pStride);
+ 
+-    HRESULT STDMETHODCALLTYPE SetStreamSourceFreq(UINT StreamNumber, UINT Setting);
++    HRESULT STDMETHODCALLTYPE SetStreamSourceFreq(UINT StreamNumber, UINT Setting) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetStreamSourceFreq(UINT StreamNumber, UINT* pSetting);
+ 
+-    HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9* pIndexData);
++    HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9* pIndexData) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetIndices(IDirect3DIndexBuffer9** ppIndexData);
+ 
+@@ -623,14 +623,14 @@ namespace dxvk {
+       const DWORD*                  pFunction,
+             IDirect3DPixelShader9** ppShader);
+ 
+-    HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9* pShader);
++    HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9* pShader) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetPixelShader(IDirect3DPixelShader9** ppShader);
+ 
+     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(
+             UINT   StartRegister,
+       const float* pConstantData,
+-            UINT   Vector4fCount);
++            UINT   Vector4fCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetPixelShaderConstantF(
+             UINT   StartRegister,
+@@ -640,7 +640,7 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantI(
+             UINT StartRegister,
+       const int* pConstantData,
+-            UINT Vector4iCount);
++            UINT Vector4iCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetPixelShaderConstantI(
+             UINT StartRegister,
+@@ -650,7 +650,7 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantB(
+             UINT  StartRegister,
+       const BOOL* pConstantData,
+-            UINT  BoolCount);
++            UINT  BoolCount) noexcept;
+ 
+     HRESULT STDMETHODCALLTYPE GetPixelShaderConstantB(
+             UINT  StartRegister,
+@@ -762,10 +762,10 @@ namespace dxvk {
+      * @param Type Sampler state type to change
+      * @param Value State value
+      */
+-    HRESULT SetStateSamplerState(
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateSamplerState(
+         DWORD               StateSampler,
+         D3DSAMPLERSTATETYPE Type,
+-        DWORD               Value);
++        DWORD               Value) noexcept;
+ 
+     /**
+      * @brief Sets the given sampler texture
+@@ -773,7 +773,7 @@ namespace dxvk {
+      * @param StateSampler Sampler index (according to our internal way of storing samplers)
+      * @param pTexture Texture to use
+      */
+-    HRESULT SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture);
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture) noexcept;
+ 
+     /**
+      * @brief Sets the transform for the given sampler
+@@ -781,7 +781,7 @@ namespace dxvk {
+      * @param idx Sampler index (according to our internal way of storing samplers)
+      * @param pMatrix Transform matrix
+      */
+-    HRESULT SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix);
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix) noexcept;
+ 
+     /**
+      * @brief Sets the fixed function texture processing state
+@@ -790,10 +790,10 @@ namespace dxvk {
+      * @param Type Fixed function texture stage type
+      * @param Value Value for the state
+      */
+-    HRESULT SetStateTextureStageState(
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateTextureStageState(
+             DWORD                      Stage,
+             D3D9TextureStageStateTypes Type,
+-            DWORD                      Value);
++            DWORD                      Value) noexcept;
+ 
+     VkPipelineStageFlags GetEnabledShaderStages() const {
+       return m_dxvkDevice->getShaderPipelineStages();
+@@ -905,7 +905,7 @@ namespace dxvk {
+      * @param FirstIndex The first index
+      * @param NumIndices The number of indices that will be drawn. If this is 0, the index buffer binding will not be modified.
+      */
+-    void UploadPerDrawData(
++    DXVK_TITANIA_HOT_ABI void UploadPerDrawData(
+             UINT&                   FirstVertexIndex,
+             UINT                    NumVertices,
+             UINT&                   FirstIndex,
+@@ -914,6 +914,19 @@ namespace dxvk {
+             bool*                   pDynamicVBOs,
+             bool*                   pDynamicIBO);
+ 
++    DXVK_TITANIA_HOT_NOINLINE void UploadPerDrawDataSlow(
++            UINT&                   FirstVertexIndex,
++            UINT                    NumVertices,
++            UINT&                   FirstIndex,
++            UINT                    NumIndices,
++            INT&                    BaseVertexIndex,
++            bool*                   pDynamicVBOs,
++            bool*                   pDynamicIBO,
++            uint32_t                usedBuffersMask,
++            bool                    dynamicSysmemVBOs,
++            bool                    dynamicSysmemIBO,
++            D3D9CommonBuffer*       ibo);
++
+ 
+     void SetupFPU();
+ 
+@@ -931,13 +944,13 @@ namespace dxvk {
+ 
+     void UpdateTextureBitmasks(uint32_t index, DWORD combinedUsage);
+ 
+-    void UpdateActiveHazardsRT(uint32_t texMask);
++    DXVK_TITANIA_HOT_ABI void UpdateActiveHazardsRT(uint32_t texMask);
+ 
+-    void UpdateActiveHazardsDS(uint32_t texMask);
++    DXVK_TITANIA_HOT_ABI void UpdateActiveHazardsDS(uint32_t texMask);
+ 
+     void EmitFeedbackLoopBarriers();
+ 
+-    void UpdateActiveFetch4(uint32_t stateSampler);
++    DXVK_TITANIA_HOT_ABI void UpdateActiveFetch4(uint32_t stateSampler);
+ 
+     void UploadManagedTexture(D3D9CommonTexture* pResource);
+ 
+@@ -969,7 +982,7 @@ namespace dxvk {
+       return m_state.renderStates[D3DRS_ADAPTIVETESS_X] == uint32_t(D3D9Format::NVDB);
+     }
+ 
+-    void UpdateAlphaToCoverangeAndAlphaTest();
++    DXVK_TITANIA_HOT_ABI void UpdateAlphaToCoverangeAndAlphaTest();
+ 
+     inline bool IsZTestEnabled() {
+       return m_state.renderStates[D3DRS_ZENABLE] && m_state.depthStencil != nullptr;
+@@ -979,11 +992,11 @@ namespace dxvk {
+ 
+     void BindBlendState();
+ 
+-    void BindBlendFactor();
++    DXVK_TITANIA_HOT_ABI void BindBlendFactor();
+ 
+     void BindDepthStencilState();
+ 
+-    void BindDepthStencilReference();
++    DXVK_TITANIA_HOT_ABI void BindDepthStencilReference();
+ 
+     void BindRasterizerState();
+ 
+@@ -1011,7 +1024,7 @@ namespace dxvk {
+ 
+     void MarkTextureBindingDirty(IDirect3DBaseTexture9* texture);
+ 
+-    bool SamplerUsesBorderColor(DWORD Sampler) const;
++    DXVK_TITANIA_HOT_ABI bool SamplerUsesBorderColor(DWORD Sampler) const;
+ 
+     HRESULT STDMETHODCALLTYPE SetRenderTargetInternal(
+             DWORD              RenderTargetIndex,
+@@ -1022,35 +1035,35 @@ namespace dxvk {
+       UINT             PrimitiveCount,
+       UINT             InstanceCount);
+ 
+-    uint32_t GetInstanceCount() const;
++    DXVK_TITANIA_HOT_ABI uint32_t GetInstanceCount() const;
+ 
+-    void PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBOs);
++    DXVK_TITANIA_HOT_ABI void PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBOs);
+ 
+     void EnsureSamplerLimit();
+ 
+     template <D3D9ShaderType ShaderStage>
+-    void BindShader(
++    DXVK_TITANIA_HOT_ABI void BindShader(
+     const D3D9CommonShader*                 pShaderModule);
+ 
+     template <D3D9ShaderType ShaderStage>
+-    void BindFFUbershader();
++    DXVK_TITANIA_HOT_ABI void BindFFUbershader();
+ 
+     void BindInputLayout();
+ 
+-    void BindVertexBuffer(
++    DXVK_TITANIA_HOT_ABI void BindVertexBuffer(
+             UINT                              Slot,
+             D3D9VertexBuffer*                 pBuffer,
+             UINT                              Offset,
+             UINT                              Length,
+             UINT                              Stride);
+ 
+-    void BindVertexBufferRange(
++    DXVK_TITANIA_HOT_ABI void BindVertexBufferRange(
+             UINT                              Slot,
+             UINT                              Offset,
+             UINT                              Length,
+             UINT                              Stride);
+ 
+-    void BindIndices();
++    DXVK_TITANIA_HOT_ABI void BindIndices();
+ 
+     D3D9DeviceLock LockDevice() {
+       return m_multithread.acquire();
+@@ -1070,7 +1083,7 @@ namespace dxvk {
+     void SetVertexBoolBitfield(uint32_t idx, uint32_t mask, uint32_t bits);
+     void SetPixelBoolBitfield (uint32_t idx, uint32_t mask, uint32_t bits);
+ 
+-    void ConsiderFlush(GpuFlushType FlushType);
++    DXVK_TITANIA_HOT_ABI void ConsiderFlush(GpuFlushType FlushType);
+ 
+     bool ChangeReportedMemory(int64_t delta) {
+       if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
+@@ -1081,7 +1094,7 @@ namespace dxvk {
+       return !m_d3d9Options.memoryTrackTest || availableMemory >= delta;
+     }
+ 
+-    void ResolveZ();
++    DXVK_TITANIA_HOT_ABI void ResolveZ();
+ 
+     void TransformImage(
+             D3D9CommonTexture*       pResource,
+@@ -1200,7 +1213,7 @@ namespace dxvk {
+       InjectCsChunk(std::move(chunk), false);
+     }
+ 
+-    DxvkCsChunkRef AllocCsChunk() {
++    DXVK_TITANIA_HOT_ABI DxvkCsChunkRef AllocCsChunk() {
+       DxvkCsChunk* chunk = m_csChunkPool.allocChunk(DxvkCsChunkFlag::SingleUse);
+       return DxvkCsChunkRef(chunk, &m_csChunkPool);
+     }
+@@ -1225,7 +1238,7 @@ namespace dxvk {
+   private:
+ 
+     template<bool AllowFlush = true, typename Cmd>
+-    void EmitCs(Cmd&& command) {
++    DXVK_TITANIA_HOT_ABI void EmitCs(Cmd&& command) noexcept {
+       if (unlikely(m_csDataType != D3D9CmdType::None)) {
+         m_csData = nullptr;
+         m_csDataType = D3D9CmdType::None;
+@@ -1243,7 +1256,7 @@ namespace dxvk {
+     }
+ 
+     template<typename M, bool AllowFlush = true, typename Cmd>
+-    DxvkCsDataBlock* EmitCsCmd(D3D9CmdType type, size_t count, Cmd&& command) {
++    DXVK_TITANIA_HOT_ABI DxvkCsDataBlock* EmitCsCmd(D3D9CmdType type, size_t count, Cmd&& command) noexcept {
+       m_csDataType = type;
+       m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
+ 
+@@ -1262,7 +1275,7 @@ namespace dxvk {
+       return m_csData;
+     }
+ 
+-    void EmitCsChunk(DxvkCsChunkRef&& chunk);
++    DXVK_TITANIA_HOT_ABI void EmitCsChunk(DxvkCsChunkRef&& chunk);
+ 
+     void FlushCsChunk() {
+       if (likely(!m_csChunk->empty())) {
+@@ -1369,7 +1382,7 @@ namespace dxvk {
+       D3D9ShaderType   ShaderType,
+       D3D9ConstantType ConstantType,
+       typename         T>
+-      HRESULT SetShaderConstants(
++      DXVK_TITANIA_HOT_ABI HRESULT SetShaderConstants(
+               UINT  StartRegister,
+         const T*    pConstantData,
+               UINT  Count);
+@@ -1439,7 +1452,7 @@ namespace dxvk {
+ 
+     void ApplyPrimitiveType(D3DPRIMITIVETYPE PrimType);
+ 
+-    bool UseProgrammableVS();
++    DXVK_TITANIA_HOT_ABI bool UseProgrammableVS();
+ 
+     bool UseProgrammablePS();
+ 
+diff --git a/src/d3d9/d3d9_stateblock.cpp b/src/d3d9/d3d9_stateblock.cpp
+index b6c7ff26..1943ef9b 100644
+--- a/src/d3d9/d3d9_stateblock.cpp
++++ b/src/d3d9/d3d9_stateblock.cpp
+@@ -77,7 +77,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetVertexDeclaration(D3D9VertexDecl* pDecl) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetVertexDeclaration(D3D9VertexDecl* pDecl) {
+     m_state.vertexDecl = pDecl;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::VertexDecl);
+@@ -85,7 +85,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetIndices(D3D9IndexBuffer* pIndexData) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetIndices(D3D9IndexBuffer* pIndexData) {
+     m_state.indices = pIndexData;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::Indices);
+@@ -93,7 +93,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) {
+     m_state.renderStates[State] = Value;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::RenderStates);
+@@ -102,7 +102,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetStateSamplerState(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetStateSamplerState(
+           DWORD               StateSampler,
+           D3DSAMPLERSTATETYPE Type,
+           DWORD               Value) {
+@@ -115,7 +115,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetStreamSource(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetStreamSource(
+           UINT                StreamNumber,
+           D3D9VertexBuffer*   pStreamData,
+           UINT                OffsetInBytes,
+@@ -145,7 +145,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetStreamSourceFreq(UINT StreamNumber, UINT Setting) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetStreamSourceFreq(UINT StreamNumber, UINT Setting) {
+     m_state.streamFreq[StreamNumber] = Setting;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::StreamFreq);
+@@ -154,7 +154,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture) {
+     TextureChangePrivate(m_state.textures[StateSampler], pTexture);
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::Textures);
+@@ -163,7 +163,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetVertexShader(D3D9VertexShader* pShader) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetVertexShader(D3D9VertexShader* pShader) {
+     m_state.vertexShader = pShader;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::VertexShader);
+@@ -171,7 +171,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetPixelShader(D3D9PixelShader* pShader) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetPixelShader(D3D9PixelShader* pShader) {
+     m_state.pixelShader = pShader;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::PixelShader);
+@@ -218,7 +218,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix) {
+     m_state.transforms[idx] = ConvertMatrix(pMatrix);
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::Transforms);
+@@ -227,7 +227,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetStateTextureStageState(
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetStateTextureStageState(
+           DWORD                      Stage,
+           D3D9TextureStageStateTypes Type,
+           DWORD                      Value) {
+@@ -243,7 +243,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetViewport(const D3DVIEWPORT9* pViewport) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetViewport(const D3DVIEWPORT9* pViewport) {
+     m_state.viewport = *pViewport;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::Viewport);
+@@ -251,7 +251,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  HRESULT D3D9StateBlock::SetScissorRect(const RECT* pRect) {
++  DXVK_TITANIA_HOT_ABI HRESULT D3D9StateBlock::SetScissorRect(const RECT* pRect) {
+     m_state.scissorRect = *pRect;
+ 
+     m_captures.flags.set(D3D9CapturedStateFlag::ScissorRect);
+diff --git a/src/d3d9/d3d9_stateblock.h b/src/d3d9/d3d9_stateblock.h
+index d6a7eba9..687f0e24 100644
+--- a/src/d3d9/d3d9_stateblock.h
++++ b/src/d3d9/d3d9_stateblock.h
+@@ -107,18 +107,18 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE Capture() final;
+     HRESULT STDMETHODCALLTYPE Apply() final;
+ 
+-    HRESULT SetVertexDeclaration(D3D9VertexDecl* pDecl);
++    DXVK_TITANIA_HOT_ABI HRESULT SetVertexDeclaration(D3D9VertexDecl* pDecl);
+ 
+-    HRESULT SetIndices(D3D9IndexBuffer* pIndexData);
++    DXVK_TITANIA_HOT_ABI HRESULT SetIndices(D3D9IndexBuffer* pIndexData);
+ 
+-    HRESULT SetRenderState(D3DRENDERSTATETYPE State, DWORD Value);
++    DXVK_TITANIA_HOT_ABI HRESULT SetRenderState(D3DRENDERSTATETYPE State, DWORD Value);
+ 
+-    HRESULT SetStateSamplerState(
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateSamplerState(
+             DWORD               StateSampler,
+             D3DSAMPLERSTATETYPE Type,
+             DWORD               Value);
+ 
+-    HRESULT SetStreamSource(
++    DXVK_TITANIA_HOT_ABI HRESULT SetStreamSource(
+             UINT               StreamNumber,
+             D3D9VertexBuffer*  pStreamData,
+             UINT               OffsetInBytes,
+@@ -129,13 +129,13 @@ namespace dxvk {
+             D3D9VertexBuffer*  pStreamData,
+             UINT               Stride);
+ 
+-    HRESULT SetStreamSourceFreq(UINT StreamNumber, UINT Setting);
++    DXVK_TITANIA_HOT_ABI HRESULT SetStreamSourceFreq(UINT StreamNumber, UINT Setting);
+ 
+-    HRESULT SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture);
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateTexture(DWORD StateSampler, IDirect3DBaseTexture9* pTexture);
+ 
+-    HRESULT SetVertexShader(D3D9VertexShader* pShader);
++    DXVK_TITANIA_HOT_ABI HRESULT SetVertexShader(D3D9VertexShader* pShader);
+ 
+-    HRESULT SetPixelShader(D3D9PixelShader* pShader);
++    DXVK_TITANIA_HOT_ABI HRESULT SetPixelShader(D3D9PixelShader* pShader);
+ 
+     HRESULT SetMaterial(const D3DMATERIAL9* pMaterial);
+ 
+@@ -143,16 +143,16 @@ namespace dxvk {
+ 
+     HRESULT LightEnable(DWORD Index, BOOL Enable);
+ 
+-    HRESULT SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix);
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateTransform(uint32_t idx, const D3DMATRIX* pMatrix);
+ 
+-    HRESULT SetStateTextureStageState(
++    DXVK_TITANIA_HOT_ABI HRESULT SetStateTextureStageState(
+             DWORD                      Stage,
+             D3D9TextureStageStateTypes Type,
+             DWORD                      Value);
+ 
+-    HRESULT SetViewport(const D3DVIEWPORT9* pViewport);
++    DXVK_TITANIA_HOT_ABI HRESULT SetViewport(const D3DVIEWPORT9* pViewport);
+ 
+-    HRESULT SetScissorRect(const RECT* pRect);
++    DXVK_TITANIA_HOT_ABI HRESULT SetScissorRect(const RECT* pRect);
+ 
+     HRESULT SetClipPlane(DWORD Index, const float* pPlane);
+ 
+@@ -354,7 +354,7 @@ namespace dxvk {
+       D3D9ShaderType   ShaderType,
+       D3D9ConstantType ConstantType,
+       typename         T>
+-    HRESULT SetShaderConstants(
++    DXVK_TITANIA_HOT_NOINLINE HRESULT SetShaderConstants(
+             UINT  StartRegister,
+       const T*    pConstantData,
+             UINT  Count) {
+diff --git a/src/d3d9/d3d9_util.cpp b/src/d3d9/d3d9_util.cpp
+index 602bed5b..b99c543d 100644
+--- a/src/d3d9/d3d9_util.cpp
++++ b/src/d3d9/d3d9_util.cpp
+@@ -123,7 +123,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  uint32_t GetVertexCount(D3DPRIMITIVETYPE type, UINT count) {
++  DXVK_TITANIA_HOT_ABI uint32_t GetVertexCount(D3DPRIMITIVETYPE type, UINT count) noexcept {
+     switch (type) {
+       default:
+       case D3DPT_TRIANGLELIST:  return count * 3;
+@@ -246,7 +246,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  VkIndexType DecodeIndexType(D3D9Format Format) {
++  DXVK_TITANIA_HOT_ABI VkIndexType DecodeIndexType(D3D9Format Format) noexcept {
+     return Format == D3D9Format::INDEX16
+                    ? VK_INDEX_TYPE_UINT16
+                    : VK_INDEX_TYPE_UINT32;
+diff --git a/src/d3d9/d3d9_util.h b/src/d3d9/d3d9_util.h
+index 94352125..743ae0ab 100644
+--- a/src/d3d9/d3d9_util.h
++++ b/src/d3d9/d3d9_util.h
+@@ -157,7 +157,7 @@ namespace dxvk {
+     return Matrix4(Matrix->m);
+   }
+ 
+-  uint32_t GetVertexCount(D3DPRIMITIVETYPE type, UINT count);
++  DXVK_TITANIA_HOT_ABI uint32_t GetVertexCount(D3DPRIMITIVETYPE type, UINT count) noexcept;
+ 
+   DxvkInputAssemblyState DecodeInputAssemblyState(D3DPRIMITIVETYPE type);
+ 
+@@ -194,7 +194,7 @@ namespace dxvk {
+ 
+   VkPolygonMode DecodeFillMode(D3DFILLMODE Mode);
+ 
+-  VkIndexType DecodeIndexType(D3D9Format Format);
++  DXVK_TITANIA_HOT_ABI VkIndexType DecodeIndexType(D3D9Format Format) noexcept;
+ 
+   VkFormat DecodeDecltype(D3DDECLTYPE Type);
+ 
+diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
+index 52e0bc41..e4db18b8 100644
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -68,7 +68,7 @@ namespace dxvk {
+   }
+   
+   
+-  DxvkCsChunk* DxvkCsChunkPool::allocChunk(DxvkCsChunkFlags flags) {
++  DXVK_TITANIA_HOT_ABI DxvkCsChunk* DxvkCsChunkPool::allocChunk(DxvkCsChunkFlags flags) {
+     DxvkCsChunk* chunk = nullptr;
+ 
+     { std::lock_guard<dxvk::mutex> lock(m_mutex);
+@@ -87,7 +87,7 @@ namespace dxvk {
+   }
+   
+   
+-  void DxvkCsChunkPool::freeChunk(DxvkCsChunk* chunk) {
++  DXVK_TITANIA_HOT_ABI void DxvkCsChunkPool::freeChunk(DxvkCsChunk* chunk) noexcept {
+     chunk->reset();
+     
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
+index a669ecdf..cfa5fcf0 100644
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -376,7 +376,7 @@ namespace dxvk {
+      * \param [in] flags Chunk flags
+      * \returns Allocated chunk object
+      */
+-    DxvkCsChunk* allocChunk(DxvkCsChunkFlags flags);
++    DXVK_TITANIA_HOT_ABI DxvkCsChunk* allocChunk(DxvkCsChunkFlags flags);
+     
+     /**
+      * \brief Releases a chunk
+@@ -384,7 +384,7 @@ namespace dxvk {
+      * Resets the chunk and adds it to the pool.
+      * \param [in] chunk Chunk to release
+      */
+-    void freeChunk(DxvkCsChunk* chunk);
++    DXVK_TITANIA_HOT_ABI void freeChunk(DxvkCsChunk* chunk) noexcept;
+     
+   private:
+     
+@@ -466,7 +466,7 @@ namespace dxvk {
+         m_chunk->incRef();
+     }
+     
+-    void decRef() const {
++    DXVK_TITANIA_HOT_ABI void decRef() const noexcept {
+       if (m_chunk != nullptr && m_chunk->decRef() == 0)
+         m_pool->freeChunk(m_chunk);
+     }
+diff --git a/src/dxvk/dxvk_sparse.h b/src/dxvk/dxvk_sparse.h
+index 82341206..77a24114 100644
+--- a/src/dxvk/dxvk_sparse.h
++++ b/src/dxvk/dxvk_sparse.h
+@@ -494,7 +494,11 @@ namespace dxvk {
+       uint64_t remaining = m_useCount.fetch_sub(increment);
+ 
+       if (unlikely(remaining == increment))
+-        delete this;
++        destroySelf();
++    }
++
++    DXVK_TITANIA_HOT_NOINLINE void destroySelf() noexcept {
++      delete this;
+     }
+ 
+     /**
+diff --git a/src/util/com/com_object.h b/src/util/com/com_object.h
+index f42fbcc3..f5942ce6 100644
+--- a/src/util/com/com_object.h
++++ b/src/util/com/com_object.h
+@@ -60,12 +60,15 @@ namespace dxvk {
+     }
+ 
+ 
+-    void ReleasePrivate() {
++    void ReleasePrivate() noexcept {
+       uint32_t refPrivate = --m_refPrivate;
+-      if (unlikely(!refPrivate)) {
+-        m_refPrivate += 0x80000000;
+-        delete this;
+-      }
++      if (unlikely(!refPrivate))
++        DestroyPrivate();
++    }
++
++    DXVK_TITANIA_HOT_NOINLINE void DestroyPrivate() noexcept {
++      m_refPrivate += 0x80000000;
++      delete this;
+     }
+ 
+     ULONG GetPrivateRefCount() const {
+diff --git a/src/util/rc/util_rc_ptr.h b/src/util/rc/util_rc_ptr.h
+index ac465758..c55c5f71 100644
+--- a/src/util/rc/util_rc_ptr.h
++++ b/src/util/rc/util_rc_ptr.h
+@@ -87,7 +87,7 @@ namespace dxvk {
+       return *this;
+     }
+ 
+-    ~Rc() {
++    force_inline ~Rc() {
+       this->decRef();
+     }
+ 
+@@ -160,12 +160,16 @@ namespace dxvk {
+           m_object->decRef();
+         } else {
+           // Deprecated, objects should manage themselves now.
+-          if (!m_object->decRef())
+-            delete m_object;
++          if (unlikely(!m_object->decRef()))
++            destroy(m_object);
+         }
+       }
+     }
+ 
++    DXVK_TITANIA_HOT_NOINLINE static void destroy(T* object) noexcept {
++      delete object;
++    }
++
+   };
+ 
+   template<typename Tx, typename Ty>
+diff --git a/src/util/sync/sync_recursive.cpp b/src/util/sync/sync_recursive.cpp
+index 85af6137..6f952d7d 100644
+--- a/src/util/sync/sync_recursive.cpp
++++ b/src/util/sync/sync_recursive.cpp
+@@ -3,12 +3,19 @@
+ 
+ namespace dxvk::sync {
+ 
+-  void RecursiveSpinlock::lock() {
++  DXVK_TITANIA_HOT_ABI void RecursiveSpinlock::lock() noexcept {
++    if (likely(try_lock()))
++      return;
++    lockSlow();
++  }
++
++
++  DXVK_TITANIA_HOT_NOINLINE void RecursiveSpinlock::lockSlow() noexcept {
+     spin(2000, [this] { return try_lock(); });
+   }
+ 
+ 
+-  void RecursiveSpinlock::unlock() {
++  DXVK_TITANIA_HOT_ABI void RecursiveSpinlock::unlock() noexcept {
+     if (likely(m_counter == 0))
+       m_owner.store(0, std::memory_order_release);
+     else
+@@ -16,7 +23,7 @@ namespace dxvk::sync {
+   }
+ 
+ 
+-  bool RecursiveSpinlock::try_lock() {
++  DXVK_TITANIA_HOT_ABI bool RecursiveSpinlock::try_lock() noexcept {
+     uint32_t threadId = dxvk::this_thread::get_id();
+     uint32_t expected = 0;
+ 
+diff --git a/src/util/sync/sync_recursive.h b/src/util/sync/sync_recursive.h
+index 1bb64db1..772beb21 100644
+--- a/src/util/sync/sync_recursive.h
++++ b/src/util/sync/sync_recursive.h
+@@ -3,6 +3,7 @@
+ #include <atomic>
+ 
+ #include "../com/com_include.h"
++#include "../util_likely.h"
+ 
+ namespace dxvk::sync {
+ 
+@@ -16,14 +17,16 @@ namespace dxvk::sync {
+ 
+   public:
+ 
+-    void lock();
++    DXVK_TITANIA_HOT_ABI void lock() noexcept;
+ 
+-    void unlock();
++    DXVK_TITANIA_HOT_ABI void unlock() noexcept;
+ 
+-    bool try_lock();
++    DXVK_TITANIA_HOT_ABI bool try_lock() noexcept;
+ 
+   private:
+ 
++    DXVK_TITANIA_HOT_NOINLINE void lockSlow() noexcept;
++
+     std::atomic<uint32_t> m_owner   = { 0u };
+     uint32_t              m_counter = { 0u };
+     
+diff --git a/src/util/sync/sync_scoped.cpp b/src/util/sync/sync_scoped.cpp
+index 57bc6fab..492f059a 100644
+--- a/src/util/sync/sync_scoped.cpp
++++ b/src/util/sync/sync_scoped.cpp
+@@ -2,7 +2,7 @@
+ 
+ namespace dxvk::sync {
+ 
+-  ScopedDeviceGuard ScopedDeviceLock::lockContested(uint32_t threadId) {
++  DXVK_TITANIA_HOT_ABI ScopedDeviceGuard ScopedDeviceLock::lockContested(uint32_t threadId) noexcept {
+     // Spin until we can take ownership of the lock.
+     sync::spin(2000, [this, threadId] {
+       uint32_t expected = 0u;
+diff --git a/src/util/sync/sync_scoped.h b/src/util/sync/sync_scoped.h
+index 9fc521f6..6709b6b2 100644
+--- a/src/util/sync/sync_scoped.h
++++ b/src/util/sync/sync_scoped.h
+@@ -91,7 +91,7 @@ namespace dxvk::sync {
+     std::atomic<uint32_t> m_owner = { 0u };
+     bool                  m_enable = false;
+ 
+-    ScopedDeviceGuard lockContested(uint32_t threadId);
++    DXVK_TITANIA_HOT_ABI ScopedDeviceGuard lockContested(uint32_t threadId) noexcept;
+ 
+     void unlock() {
+       m_owner.store(0u);
+diff --git a/src/util/thread.cpp b/src/util/thread.cpp
+index 7e85b9fd..966996b5 100644
+--- a/src/util/thread.cpp
++++ b/src/util/thread.cpp
+@@ -102,7 +102,7 @@ namespace dxvk::this_thread {
+   //
+   // This isn't an issue for us, as it is only used by the spinlock implementation,
+   // but may be for you if you use this elsewhere.
+-  uint32_t get_id() {
++  DXVK_TITANIA_HOT_ABI uint32_t get_id() noexcept {
+     if (unlikely(!g_threadId))
+       g_threadId = ++g_threadCtr;
+ 
+diff --git a/src/util/thread.h b/src/util/thread.h
+index ae6f01d0..4d28cddd 100644
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ #include "util_error.h"
++#include "util_likely.h"
+ 
+ #include "./com/com_include.h"
+ 
+@@ -386,7 +387,7 @@ namespace dxvk {
+       std::this_thread::yield();
+     }
+ 
+-    uint32_t get_id();
++    DXVK_TITANIA_HOT_ABI uint32_t get_id() noexcept;
+ 
+     inline bool isInModuleDetachment() {
+       return false;
+diff --git a/src/util/util_likely.h b/src/util/util_likely.h
+index 84795ba7..385adcec 100644
+--- a/src/util/util_likely.h
++++ b/src/util/util_likely.h
+@@ -9,3 +9,11 @@
+ #define unlikely(x) (x)
+ #define force_inline inline
+ #endif
++
++#if defined(DXVK_TITANIA_NATIVE) && defined(__x86_64__) && defined(__GNUC__)
++#define DXVK_TITANIA_HOT_ABI __attribute__((ms_abi))
++#define DXVK_TITANIA_HOT_NOINLINE __attribute__((ms_abi, noinline))
++#else
++#define DXVK_TITANIA_HOT_ABI
++#define DXVK_TITANIA_HOT_NOINLINE
++#endif
+diff --git a/titania-inc/titania_d3d_host.h b/titania-inc/titania_d3d_host.h
+new file mode 100644
+index 00000000..46876b08
+--- /dev/null
++++ b/titania-inc/titania_d3d_host.h
+@@ -0,0 +1,114 @@
++/*
++ * Titania Native-Host D3D Bridge C ABI Contract (pure C99, zero C++ dependencies).
++ *
++ * Shared by Titania (src/d3d_native.cpp, src/vulkan.cpp, src/d3dkmt.cpp) and
++ * native-host ELF builds of DXVK (libtitania_dxvk.so) and vkd3d-proton
++ * (libtitania_vkd3d_proton.so).
++ *
++ * Calling convention:
++ *   - All callbacks in struct tt_d3d_host_api and the native .so init/resolve
++ *     entrypoints use the host C ABI (System V AMD64 / i386 cdecl).
++ *   - Only vk_guest_gipa_winapi and the exported Windows D3D/DXGI DLL functions
++ *     and COM vtable methods use Windows ABI (ms_abi on x86_64, stdcall on i386).
++ */
++#ifndef TITANIA_D3D_HOST_H
++#define TITANIA_D3D_HOST_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifndef VK_VERSION_1_0
++#ifndef VK_NO_PROTOTYPES
++#define VK_NO_PROTOTYPES
++#endif
++#include <vulkan/vulkan_core.h>
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define TT_D3D_HOST_ABI_VERSION 1u
++
++/* Stack tag passed to create_hwnd_surface (matches src/vulkan.cpp live_inst_entry::d3d). */
++enum tt_d3d_stack_kind {
++    TT_D3D_KIND_UNKNOWN = 0,
++    TT_D3D_KIND_DXVK    = 1,
++    TT_D3D_KIND_VKD3D   = 2,
++};
++
++/* Handle/object kinds for d3dkmt_share_fd. */
++enum tt_d3d_share_kind {
++    TT_D3D_SHARE_MEM_NT    = 1,
++    TT_D3D_SHARE_MEM_KMT   = 2,
++    TT_D3D_SHARE_SEM_NT    = 3,
++    TT_D3D_SHARE_SEM_KMT   = 4,
++    TT_D3D_SHARE_FENCE_NT  = 5,
++    TT_D3D_SHARE_FENCE_KMT = 6,
++};
++
++/* Versioned pure-SysV host callback table passed to tt_dxvk_init / tt_vkd3d_init. */
++struct tt_d3d_host_api {
++    uint32_t abi_version;   /* must equal TT_D3D_HOST_ABI_VERSION */
++    uint32_t struct_size;   /* sizeof(struct tt_d3d_host_api) */
++
++    /* 1. Pure-SysV Vulkan dispatch: ~99% returns direct host libvulkan/ICD pointers;
++     *    only ~12 lifecycle/WSI commands route through thin SysV wrappers in Titania. */
++    PFN_vkGetInstanceProcAddr vk_host_gipa;
++    PFN_vkGetDeviceProcAddr   vk_host_gdpa;
++
++    /* 2. Guest Windows-ABI (ms_abi / stdcall) vkGetInstanceProcAddr for PE interop
++     *    (dxvk-nvapi, nvngx/DLSS, Streamline). */
++    void *vk_guest_gipa_winapi;
++
++    /* 3. WSI / HWND / Monitor callbacks (real Win32 HWND / HMONITOR handles). */
++    VkResult (*create_hwnd_surface)(VkInstance inst, void *hwnd, uint8_t d3d_kind, VkSurfaceKHR *out);
++    void     (*get_window_size)(void *hwnd, uint32_t *w, uint32_t *h);
++    bool     (*is_window)(void *hwnd);
++    bool     (*is_minimized)(void *hwnd);
++    bool     (*is_occluded)(void *hwnd);
++    void    *(*get_window_monitor)(void *hwnd);
++    void    *(*enum_monitors)(uint32_t index);
++    bool     (*get_monitor_info)(void *hmon, uint16_t name32[32], int32_t rect[4],
++                                 uint32_t *w, uint32_t *h, uint32_t *hz_num, uint32_t *hz_den,
++                                 const uint8_t **edid, size_t *edid_len);
++    bool     (*set_fullscreen)(void *hwnd, void *hmon, bool enter,
++                               uint32_t w, uint32_t h, uint32_t hz_num, uint32_t hz_den);
++    void     (*resize_window)(void *hwnd, uint32_t w, uint32_t h);
++
++    /* 4. Win32 sync handles, D3DKMT FD sharing, DXGI factory & process metadata. */
++    void     (*set_event)(void *hEvent);
++    void    *(*create_semaphore)(int32_t init, int32_t max);
++    void     (*release_semaphore)(void *hSem, int32_t count);
++    void     (*close_handle)(void *h);
++    void    *(*duplicate_handle)(void *h, uint32_t access); /* access == 0 -> DUPLICATE_SAME_ACCESS; bInheritHandle = FALSE */
++    int32_t  (*d3dkmt_share_fd)(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt); /* duplicates fd */
++    int      (*d3dkmt_open_fd)(void *nt_or_kmt, void *meta_out, size_t *meta_sz); /* returns new FD_CLOEXEC fd or -1 */
++    void     (*d3dkmt_release_kmt)(void *kmt); /* releases global KMT handle created by TT_D3D_SHARE_*_KMT */
++    int32_t  (*create_dxgi_factory1)(const void *iid, void **out);
++    bool     (*get_env)(const char *name, char *buf, size_t cap);
++    bool     (*get_exe_name)(char *buf, size_t cap);
++};
++
++/*
++ * Native .so entrypoints (loaded via dlopen(..., RTLD_LOCAL | RTLD_NOW)):
++ *   - libtitania_dxvk.so:         int tt_dxvk_init(const struct tt_d3d_host_api *api);
++ *   - libtitania_vkd3d_proton.so: int tt_vkd3d_init(const struct tt_d3d_host_api *api);
++ *   Return 0 on success; non-zero triggers clean fallback to PE DLLs.
++ *   Re-entrancy invariant: tt_dxvk_init / tt_vkd3d_init run under Titania's loader
++ *   and native-stack init locks and MUST NOT call create_dxgi_factory1() or LoadLibrary().
++ *
++ * Optional per-DLL export hooks (if absent, Titania resolves known Windows exports via dlsym):
++ *   - void *tt_d3d_resolve(const char *dll_name, const char *sym_name);
++ *   - const char *const *tt_d3d_exports(const char *dll_name);  (NULL-terminated array)
++ */
++typedef int (*tt_d3d_native_init_fn)(const struct tt_d3d_host_api *api);
++typedef void *(*tt_d3d_native_resolve_fn)(const char *dll_name, const char *sym_name);
++typedef const char *const *(*tt_d3d_native_exports_fn)(const char *dll_name);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TITANIA_D3D_HOST_H */
