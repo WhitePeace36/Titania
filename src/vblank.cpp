@@ -72,6 +72,9 @@ slot_block first_slots;
 pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event and mode change */
 uint32_t vblank_waiters;           /* threads currently blocked in tt_vblank_wait (Dekker-ordered with wake_word) */
+pthread_mutex_t ev_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+tt_vblank_ev_reg *ev_wait_head = nullptr;
+uint32_t ev_wait_count = 0;        /* D3DKMTWaitForVerticalBlankEvent2 waiters needing event wakeup on re-anchor */
 /* Lock-free per-monitor snapshot for 0-spill WINAPI tt_vblank_scanline_ms (invalidated on mode/remove/forget). */
 struct ScanlineSnap {
     uint32_t seq;
@@ -154,6 +157,14 @@ void wake_waiters(void)
     __atomic_add_fetch(&wake_word, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&vblank_waiters, __ATOMIC_SEQ_CST) > 0)
         syscall(SYS_futex, &wake_word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    if (__builtin_expect(__atomic_load_n(&ev_wait_count, __ATOMIC_SEQ_CST) > 0, 0)) {
+        tt_nosuspend_enter();
+        pthread_mutex_lock(&ev_wait_lock);
+        for (tt_vblank_ev_reg *n = ev_wait_head; n; n = (tt_vblank_ev_reg *)n->next)
+            if (n->ev) tt_event_set((tt_object *)n->ev);
+        pthread_mutex_unlock(&ev_wait_lock);
+        tt_nosuspend_leave();
+    }
 }
 
 /* under write_lock: the output's mode changed. The vblanks counted so far stay counted: the grid
@@ -382,6 +393,39 @@ void tt_vblank_wait(int mon, int64_t after_ns)
     tt_nosuspend_enter();
     waiter_undo.end();
     __atomic_sub_fetch(&vblank_waiters, 1, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+}
+
+void tt_vblank_ev_register(tt_vblank_ev_reg *node, void *ev_obj)
+{
+    if (!node || !ev_obj) return;
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&ev_wait_lock);
+    node->ev = ev_obj;
+    node->prev = nullptr;
+    node->next = ev_wait_head;
+    if (ev_wait_head) ev_wait_head->prev = node;
+    ev_wait_head = node;
+    __atomic_add_fetch(&ev_wait_count, 1u, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&ev_wait_lock);
+    tt_nosuspend_leave();
+}
+
+void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
+{
+    if (!node) return;
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&ev_wait_lock);
+    if (node->ev) {
+        auto *p = (tt_vblank_ev_reg *)node->prev;
+        auto *nx = (tt_vblank_ev_reg *)node->next;
+        if (p) p->next = nx;
+        else if (ev_wait_head == node) ev_wait_head = nx;
+        if (nx) nx->prev = p;
+        node->ev = node->prev = node->next = nullptr;
+        __atomic_sub_fetch(&ev_wait_count, 1u, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&ev_wait_lock);
     tt_nosuspend_leave();
 }
 

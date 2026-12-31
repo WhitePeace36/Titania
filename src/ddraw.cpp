@@ -1455,9 +1455,47 @@ void *dd_iface(DirectDraw *d, int ver)
 /* ------------------------------------------------------------------ display modes */
 
 struct Mode { DWORD w, h; };
+/* SJ-WSI-08: Resolve the active monitor for a DirectDraw window instead of hardcoding monitor 0. */
+static int dd_monitor_hwnd(HWND h)
+{
+    int nmon = tt_wl_monitor_count();
+    if (nmon <= 1) return 0;
+    if (h) {
+        tt_window *w = tt_window_get(h), *slow = w;
+        bool step = false;
+        while (w && !__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) && w->parent) {
+            w = tt_window_get(w->parent);
+            if (step && slow && slow->parent) slow = tt_window_get(slow->parent);
+            step = !step;
+            if (w && w == slow) break;
+        }
+        if (w) {
+            struct tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE);
+            int i = wl ? tt_wl_window_monitor(wl) : -1;
+            if (i < 0 && w->fullscreen) i = w->fs_monitor;
+            if (i >= 0 && i < nmon) return i;
+            RECT r = tt_rect_load(&w->rect);
+            LONG cx = r.left + (r.right - r.left) / 2;
+            LONG cy = r.top + (r.bottom - r.top) / 2;
+            for (int k = 0; k < nmon; k++) {
+                RECT mr = tt_user_monitor_rect(k);
+                if (cx >= mr.left && cx < mr.right && cy >= mr.top && cy < mr.bottom) return k;
+            }
+        }
+    }
+    int f = tt_wl_focus_monitor();
+    return (f >= 0 && f < nmon) ? f : 0;
+}
+static int dd_monitor(const DirectDraw *d)
+{
+    HWND h = d ? d->hwnd : nullptr;
+    if (d && !(d->coop & DDSCL_EXCLUSIVE) && !h && d->primary && d->primary->clip && d->primary->clip->hwnd)
+        h = d->primary->clip->hwnd;
+    return dd_monitor_hwnd(h);
+}
 DWORD native_w() { int w = 0, h = 0; tt_user_monitor_native_size(0, &w, &h); return (DWORD)(w > 0 ? w : 1920); }
 DWORD native_h() { int w = 0, h = 0; tt_user_monitor_native_size(0, &w, &h); return (DWORD)(h > 0 ? h : 1080); }
-DWORD refresh_hz() { tt_monitor *m = tt_wl_monitor(0); DWORD r = (DWORD)((m->refresh_mhz + 500) / 1000); return r ? r : 60; }
+DWORD refresh_hz(int mon = 0) { tt_monitor *m = tt_wl_monitor(mon); DWORD r = (DWORD)((m->refresh_mhz + 500) / 1000); return r ? r : 60; }
 /* user32's emulated modes plus the low resolutions DirectDraw games ask for, all no larger than the output */
 std::vector<Mode> mode_list()
 {
@@ -3859,7 +3897,7 @@ static void flip_wait_cleanup(void *x)
 HRESULT SurfIface::Flip(void *target, DWORD flags)
 {
     int64_t wait_from = 0, due = 0;
-    int intervals = 0;
+    int intervals = 0, flip_mon = 0;
     bool do_wait = false;
     DirectDraw *d = nullptr;
     Surface *r = nullptr;
@@ -3914,6 +3952,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
         if (!primary) return DD_OK;
         /* one flip per refresh (DDFLIP_INTERVALn: n), unless DDFLIP_NOVSYNC */
         d = s->dd;
+        flip_mon = dd_monitor(d);
         if (!(flags & DDFLIP_NOVSYNC)) {
             intervals = (int)((flags & DDFLIP_INTERVALMASK) >> 24);
             if (intervals < 1) intervals = 1;
@@ -3921,7 +3960,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
         }
         if (wait_from) {
             due = wait_from;
-            for (int i = 0; i < intervals; i++) due = tt_vblank_next(0, due);
+            for (int i = 0; i < intervals; i++) due = tt_vblank_next(flip_mon, due);
             if (now_ns() < due) {
                 /* Wait off-lock so other threads keep blitting; pin s and d across the wait. */
                 surf_addref(s);
@@ -3939,7 +3978,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
         if (wst) {
             tt::UnwindUndo wait_undo(wst, flip_wait_cleanup);
             tp.reset();
-            for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(0, i ? now_ns() : wait_from);
+            for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(flip_mon, i ? now_ns() : wait_from);
             {
                 Guard g;
                 if (d->primary == r && !s->lost) {
@@ -3956,7 +3995,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
             dd_internal_release(d);
         } else {
             tp.reset();
-            for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(0, i ? now_ns() : wait_from);
+            for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(flip_mon, i ? now_ns() : wait_from);
             {
                 Guard g;
                 if (d->primary == r && !s->lost) {
@@ -6513,8 +6552,11 @@ template <class B> HRESULT DDImpl<B>::EnumDisplayModes(DWORD flags, DDSD2 *filte
     }
     DWORD size = ver >= 4 ? SD2_SIZE : SD1_SIZE;
     /* DDEDM_REFRESHRATES: every mode at 60 Hz and at the output's rate (the modes are emulated, any rate works) */
+    int mon = 0;
+    { Guard g; mon = dd_monitor(d); }
+    DWORD mon_hz = refresh_hz(mon);
     DWORD rates[2] = { 0, 0 }; int nrates = 1;
-    if (flags & DDEDM_REFRESHRATES) { rates[0] = 60; if (refresh_hz() != 60) rates[nrates++] = refresh_hz(); }
+    if (flags & DDEDM_REFRESHRATES) { rates[0] = 60; if (mon_hz != 60) rates[nrates++] = mon_hz; }
     static const DWORD depths[] = { 8, 16, 32 };
     GuestHeapBuf<DDSD2> go;
     if (!go.p) return DDERR_OUTOFMEMORY;
@@ -6530,7 +6572,7 @@ template <class B> HRESULT DDImpl<B>::EnumDisplayModes(DWORD flags, DDSD2 *filte
                     if ((filt.dwFlags & DDSD_REFRESHRATE) && filt.dwMipMapCount) {
                         if (flags & DDEDM_REFRESHRATES) {
                             if (filt.dwMipMapCount != rate) continue;
-                        } else if (filt.dwMipMapCount != 60 && filt.dwMipMapCount != refresh_hz()) {
+                        } else if (filt.dwMipMapCount != 60 && filt.dwMipMapCount != mon_hz) {
                             continue;
                         }
                     }
@@ -6751,7 +6793,7 @@ template <class B> HRESULT DDImpl<B>::GetDisplayMode(DDSD2 *o)
     {
         Guard g;
         current_mode(d, &w, &h, &bpp);
-        rate = g_mode.set && g_mode.rate ? g_mode.rate : refresh_hz();
+        rate = g_mode.set && g_mode.rate ? g_mode.rate : refresh_hz(dd_monitor(d));
     }
     DDSD2 tmp = {};
     fill_mode_desc(&tmp, in_sz, w, h, bpp, rate);
@@ -6794,7 +6836,9 @@ template <class B> HRESULT DDImpl<B>::GetGDISurface(void **out)
 template <class B> HRESULT DDImpl<B>::GetMonitorFrequency(DWORD *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return DDERR_INVALIDPARAMS;
-    return tt_poke(f, refresh_hz()) ? DD_OK : DDERR_INVALIDPARAMS;
+    int mon = 0;
+    { Guard g; mon = dd_monitor(d); }
+    return tt_poke(f, refresh_hz(mon)) ? DD_OK : DDERR_INVALIDPARAMS;
 }
 /* scan lines from the unified vblank grid helper (vblank.cpp, TIME-11) */
 WINAPI void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
@@ -6802,7 +6846,7 @@ WINAPI void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
     DWORD w, h, bpp;
     current_mode(d, &w, &h, &bpp);
     uint32_t l = 0;
-    tt_vblank_scanline(0, h, &l, in_vb);
+    tt_vblank_scanline(dd_monitor(d), h, &l, in_vb);
     *line = l;
 }
 template <class B> __attribute__((no_stack_protector)) HRESULT DDImpl<B>::GetScanLine(DWORD *l)
@@ -7059,7 +7103,9 @@ template <class B> HRESULT DDImpl<B>::WaitForVerticalBlank(DWORD flags, HANDLE e
     (void)ev;
     if (flags == DDWAITVB_BLOCKBEGINEVENT) return DDERR_UNSUPPORTED;
     if (flags != DDWAITVB_BLOCKBEGIN && flags != DDWAITVB_BLOCKEND) return DDERR_INVALIDPARAMS;
-    tt_vblank_wait(0, now_ns());
+    int mon = 0;
+    { Guard g; mon = dd_monitor(d); }
+    tt_vblank_wait(mon, now_ns());
     if (flags == DDWAITVB_BLOCKEND) {   /* to the first visible line after the blank */
         DWORD l; bool vb = true;
         for (int i = 0; i < 1000 && vb; i++) {

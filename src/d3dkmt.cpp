@@ -4253,20 +4253,109 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent(void *p)
     return kmt_wait_vblank_slow(d.hAdapter, d.VidPnSourceId);
 }
 
+struct KmtVblank2Cleanup {
+    tt_vblank_ev_reg reg;
+    bool registered;
+    HANDLE ev_h;
+    tt_object *ev_obj;
+};
+
+static void kmt_vblank2_cleanup(void *p)
+{
+    auto *c = (KmtVblank2Cleanup *)p;
+    if (!c) return;
+    if (c->registered) {
+        c->registered = false;
+        tt_vblank_ev_unregister(&c->reg);
+    }
+    if (c->ev_h) {
+        HANDLE h = c->ev_h;
+        c->ev_h = nullptr;
+        tt_handle_close_if(h, c->ev_obj);
+    }
+    if (c->ev_obj) {
+        tt_object *o = c->ev_obj;
+        c->ev_obj = nullptr;
+        tt_object_release(o);
+    }
+}
+
+/* T-5: Wait simultaneously on ObjectHandleArray and the wp_presentation-anchored vblank grid at
+ * 100 ns precision without integer-ms truncation, double wakeups, or missed earlier re-anchors. */
 static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_vblank2_slow(const KMT_WAITVBLANK2 *dp)
 {
     KMT_WAITVBLANK2 d = *dp;
     if (NTSTATUS st = vblank_args(d.hAdapter, d.VidPnSourceId)) return st;
     int mon = (int)d.VidPnSourceId;
-    int64_t now = tt_vblank_now(), next = tt_vblank_next(mon, now);
-    if (d.NumObjects) {
-        int64_t ms = next > now ? (next - now) / 1000000 : 0;
-        DWORD r = tt_wait(d.NumObjects, d.ObjectHandleArray, false, (DWORD)ms, false);
-        if (r == 0xFFFFFFFF) return KMT_STATUS_INVALID_HANDLE;
-        if (r != 0x102 /* WAIT_TIMEOUT */) return KMT_STATUS_SUCCESS;
+    int64_t now = tt_vblank_now();
+    if (!d.NumObjects) {
+        tt_vblank_wait(mon, now);
+        return KMT_STATUS_SUCCESS;
     }
-    tt_vblank_wait(mon, now);
-    return KMT_STATUS_SUCCESS;
+    tt::GuestScratch<long long> due_sc;
+    if (!due_sc) return KMT_STATUS_NO_MEMORY;
+
+    /* Fast non-blocking check: validates caller handles and satisfies any already-signaled object. */
+    *due_sc.get() = 0;
+    NTSTATUS st = tt_wait_multi_nt(d.NumObjects, d.ObjectHandleArray, false, false, (const LONGLONG *)due_sc.get());
+    if (st != 0x102 /* STATUS_TIMEOUT */) return st < 0 ? st : KMT_STATUS_SUCCESS;
+
+    void *orig_out = __atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE);
+    tt_vblank_info v;
+    tt_vblank_query(mon, now, &v);
+    const uint64_t count0 = v.count;
+
+    KmtVblank2Cleanup cl = {};
+    tt::UnwindUndo undo(&cl, kmt_vblank2_cleanup, /*at_end=*/true);
+    tt_nosuspend_enter();
+    tt_object *ev = tt_object_new(TT_OBJ_EVENT);
+    if (ev) {
+        ev->u.event.manual = true;
+        ev->u.event.signaled = false;
+        cl.ev_obj = ev;
+        __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
+        cl.ev_h = tt_handle_alloc(ev);
+        if (cl.ev_h) {
+            tt_vblank_ev_register(&cl.reg, ev);
+            cl.registered = true;
+        } else {
+            tt_object_release(ev);
+        }
+    }
+    tt_nosuspend_leave();
+    if (!cl.ev_h) {
+        tt_nosuspend_enter();
+        undo.end();
+        kmt_vblank2_cleanup(&cl);
+        tt_nosuspend_leave();
+        return KMT_STATUS_NO_MEMORY;
+    }
+
+    HANDLE hs[9];
+    for (UINT i = 0; i < d.NumObjects; i++) hs[i] = d.ObjectHandleArray[i];
+    hs[d.NumObjects] = cl.ev_h;
+
+    NTSTATUS ret = KMT_STATUS_SUCCESS;
+    for (;;) {
+        tt_event_reset(cl.ev_obj);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE) != orig_out) break;
+        now = tt_vblank_now();
+        tt_vblank_query(mon, now, &v);
+        if (v.count > count0) break;
+        int64_t next = v.last_ns + v.period_ns;
+        int64_t rem_ns = next > now ? next - now : 0;
+        *due_sc.get() = rem_ns > 0 ? -((rem_ns + 99) / 100) : -1;
+        st = tt_wait_multi_nt(d.NumObjects + 1u, hs, false, false, (const LONGLONG *)due_sc.get());
+        if (st < 0) { ret = st; break; }
+        if (st == 0x102 /* STATUS_TIMEOUT */ || (UINT)st == d.NumObjects) continue;
+        break;
+    }
+    tt_nosuspend_enter();
+    undo.end();
+    kmt_vblank2_cleanup(&cl);
+    tt_nosuspend_leave();
+    return ret;
 }
 
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent2(void *p)

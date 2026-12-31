@@ -70,6 +70,9 @@ typedef struct tt_window {
     int fs_monitor;            /* monitor index when fullscreen */
     bool fs_pending;           /* Titania asked the compositor for a (non-)fullscreen state no configure has confirmed */
     uint32_t fs_req;           /* that request's number (tt_wl_set_fullscreen) */
+    bool fs_emu_mode;          /* tt_user_set_fullscreen applied display mode emulation on fs_emu_mon */
+    int fs_emu_mon;            /* monitor index emulated by tt_user_set_fullscreen */
+    DWORD fs_stripped_style;   /* WS_CAPTION|WS_THICKFRAME stripped by tt_user_set_fullscreen when caller left them set */
     struct tt_wl_window *wl;   /* Wayland backend state (NULL for child/message-only windows) */
     struct tt_prop *props;     /* SetProp/GetProp list (see user32.cpp) */
     int64_t zorder;            /* sibling order, smaller = higher (GetWindow, tab order); see user32.cpp */
@@ -245,6 +248,9 @@ void    tt_vblank_test_forget(void *wl_output);            /* test hook: as if n
 void    tt_vblank_query(int mon, int64_t now_ns, tt_vblank_info *out);
 int64_t tt_vblank_next(int mon, int64_t after_ns);   /* the first vblank after after_ns */
 void    tt_vblank_wait(int mon, int64_t after_ns);   /* sleeps until then (futex; new feedback re-aims it) */
+struct tt_vblank_ev_reg { void *ev, *prev, *next; };
+void    tt_vblank_ev_register(tt_vblank_ev_reg *node, void *ev_obj);
+void    tt_vblank_ev_unregister(tt_vblank_ev_reg *node);
 int64_t tt_vblank_now(void);                         /* CLOCK_MONOTONIC */
 int     tt_wl_focus_monitor(void);                   /* the monitor of this process's focus window, -1 none */
 int     tt_wl_window_monitor(struct tt_wl_window *ww);   /* the output its surface is on, -1 unknown */
@@ -386,6 +392,7 @@ void  tt_wl_popup_reposition_children(struct tt_wl_window *parent);   /* the own
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated, bool sized, uint32_t settled);
 void tt_user_monitor_size(int mon, int *w, int *h);   /* a monitor's size in the process's pixels (display mode, DPI awareness) */
 RECT tt_user_monitor_rect(int mon);                   /* a monitor's virtual-screen rectangle as GetMonitorInfo reports it */
+bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h);   /* native-host D3D fullscreen sync + mode emulation */
 void tt_user_set_cursor_pos_hint(int x, int y);       /* update GetCursorPos() from compositor logical desktop coordinates (tray clicks) */
 void tt_user_on_close(tt_window *w);
 void tt_user_on_focus(tt_window *w, bool focused);

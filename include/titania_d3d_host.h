@@ -89,6 +89,13 @@ struct tt_d3d_host_api {
     int32_t  (*create_dxgi_factory1)(const void *iid, void **out);
     bool     (*get_env)(const char *name, char *buf, size_t cap);
     bool     (*get_exe_name)(char *buf, size_t cap);
+
+    /* 5. Anchored vertical-blank sync & fullscreen window state helpers (appended; ABI v1 compatible). */
+    void     (*wait_vblank)(void *hmon);
+    bool     (*get_window_style)(void *hwnd, int32_t *style, int32_t *exstyle);
+    void     (*set_window_style)(void *hwnd, int32_t style, int32_t exstyle);
+    bool     (*get_window_rect)(void *hwnd, int32_t rect[4]);
+    void     (*set_window_rect)(void *hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool topmost, bool restore_coords);
 };
 
 /*

@@ -26673,3 +26673,15 @@ src/shlwapi.cpp                       ^test_h63_p1_perf_1440\b
 tests/test_h63_p1_perf_1440.c         ^test_h63_p1_perf_1440\b
 src/d3dkmt.cpp                         ^test_h64_wsi_d3dkmt_1440\b
 tests/test_h64_wsi_d3dkmt_1440.c       ^test_h64_wsi_d3dkmt_1440\b
+include/titania_d3d_host.h             ^test_sj_p1_dxvk_vblank_1440\b
+include/user.h                         ^test_sj_p1_dxvk_vblank_1440\b
+src/d3d_native.cpp                     ^test_sj_p1_dxvk_vblank_1440\b
+src/user32.cpp                         ^test_sj_p1_dxvk_vblank_1440\b
+src/user32_display.cpp                 ^test_sj_p1_dxvk_vblank_1440\b
+src/vblank.cpp                         ^test_sj_p1_dxvk_vblank_1440\b
+src/d3dkmt.cpp                         ^test_sj_p1_dxvk_vblank_1440\b
+src/ddraw.cpp                          ^test_sj_p1_dxvk_vblank_1440\b
+src/dcomp_clock.cpp                    ^test_sj_p1_dxvk_vblank_1440\b
+patches/dxvk/                          ^test_sj_p1_dxvk_vblank_1440\b
+tests/d3d_native_mock.c                ^test_sj_p1_dxvk_vblank_1440\b
+tests/test_sj_p1_dxvk_vblank_1440.c    ^test_sj_p1_dxvk_vblank_1440\b

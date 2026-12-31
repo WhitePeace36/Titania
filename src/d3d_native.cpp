@@ -334,22 +334,82 @@ static bool host_set_fullscreen(void *hwnd, void *hmon, bool enter,
                                 uint32_t w, uint32_t h, uint32_t hz_num, uint32_t hz_den)
 {
     (void)hz_num; (void)hz_den;
+    tt_ensure_thread();
+    int mi = hmon ? hmon_to_index(hmon) : -1;
+    return tt_user_set_fullscreen((HWND)hwnd, mi, enter, (int)w, (int)h);
+}
+
+static void host_wait_vblank(void *hmon)
+{
+    int idx = hmon ? hmon_to_index(hmon) : 0;
+    if (idx < 0 || idx >= tt_wl_monitor_count()) idx = 0;
+    tt_vblank_wait(idx, tt_vblank_now());
+}
+
+static bool host_get_window_style(void *hwnd, int32_t *style, int32_t *exstyle)
+{
     if (!hwnd) return false;
     tt_ensure_thread();
-    tt_window *win = tt_window_get((HWND)hwnd);
-    if (!win) return false;
-    int mi = hmon ? hmon_to_index(hmon) : 0;
-    if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
-    if (struct tt_wl_window *ww = __atomic_load_n(&win->wl, __ATOMIC_ACQUIRE))
-        tt_wl_set_fullscreen(ww, enter, mi);
-    if (enter && w && h) {
-        tt_monitor *m = tt_wl_monitor(mi);
-        int mx = m ? m->x : 0;
-        int my = m ? m->y : 0;
-        if (swp_t fn = cached_set_window_pos())
-            fn((HWND)hwnd, nullptr, mx, my, (int)w, (int)h, 0x0004u /* SWP_NOZORDER */ | 0x0010u /* SWP_NOACTIVATE */);
+    typedef LONG (WINAPI *gwl_t)(HWND, int);
+    static gwl_t pGetWindowLongW;
+    gwl_t fn = __atomic_load_n(&pGetWindowLongW, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (gwl_t)tt_builtin_lookup("user32", "GetWindowLongW");
+        if (fn) __atomic_store_n(&pGetWindowLongW, fn, __ATOMIC_RELEASE);
     }
+    if (!fn || !host_is_window(hwnd)) return false;
+    if (style) *style = (int32_t)fn((HWND)hwnd, -16 /* GWL_STYLE */);
+    if (exstyle) *exstyle = (int32_t)fn((HWND)hwnd, -20 /* GWL_EXSTYLE */);
     return true;
+}
+
+static void host_set_window_style(void *hwnd, int32_t style, int32_t exstyle)
+{
+    if (!hwnd) return;
+    tt_ensure_thread();
+    typedef LONG (WINAPI *swl_t)(HWND, int, LONG);
+    static swl_t pSetWindowLongW;
+    swl_t fn = __atomic_load_n(&pSetWindowLongW, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (swl_t)tt_builtin_lookup("user32", "SetWindowLongW");
+        if (fn) __atomic_store_n(&pSetWindowLongW, fn, __ATOMIC_RELEASE);
+    }
+    if (!fn) return;
+    fn((HWND)hwnd, -16 /* GWL_STYLE */, (LONG)style);
+    fn((HWND)hwnd, -20 /* GWL_EXSTYLE */, (LONG)exstyle);
+}
+
+static bool host_get_window_rect(void *hwnd, int32_t rect[4])
+{
+    if (!hwnd || !rect) return false;
+    tt_ensure_thread();
+    typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+    static gwr_t pGetWindowRect;
+    gwr_t fn = __atomic_load_n(&pGetWindowRect, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
+        if (fn) __atomic_store_n(&pGetWindowRect, fn, __ATOMIC_RELEASE);
+    }
+    RECT r = {};
+    if (!fn || !fn((HWND)hwnd, &r)) return false;
+    rect[0] = (int32_t)r.left;
+    rect[1] = (int32_t)r.top;
+    rect[2] = (int32_t)r.right;
+    rect[3] = (int32_t)r.bottom;
+    return true;
+}
+
+static void host_set_window_rect(void *hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
+                                 bool topmost, bool restore_coords)
+{
+    if (!hwnd) return;
+    tt_ensure_thread();
+    swp_t fn = cached_set_window_pos();
+    if (!fn) return;
+    UINT flags = 0x0020u /* SWP_FRAMECHANGED */ | 0x0010u /* SWP_NOACTIVATE */;
+    if (!restore_coords) flags |= 0x0001u /* SWP_NOSIZE */ | 0x0002u /* SWP_NOMOVE */;
+    HWND after = topmost ? (HWND)(LONG_PTR)-1 /* HWND_TOPMOST */ : (HWND)(LONG_PTR)-2 /* HWND_NOTOPMOST */;
+    fn((HWND)hwnd, after, (int)x, (int)y, (int)w, (int)h, flags);
 }
 
 static void host_set_event(void *hEvent)
@@ -499,6 +559,11 @@ static tt_d3d_host_api make_host_api(void)
     api.create_dxgi_factory1 = host_create_dxgi_factory1;
     api.get_env              = host_get_env;
     api.get_exe_name         = host_get_exe_name;
+    api.wait_vblank          = host_wait_vblank;
+    api.get_window_style     = host_get_window_style;
+    api.set_window_style     = host_set_window_style;
+    api.get_window_rect      = host_get_window_rect;
+    api.set_window_rect      = host_set_window_rect;
     return api;
 }
 

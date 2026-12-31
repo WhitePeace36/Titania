@@ -362,12 +362,17 @@ new file mode 100644
 index 00000000..a489a6a8
 --- /dev/null
 +++ b/src/wsi/titania/wsi_window_titania.cpp
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,226 @@
 +#if defined(DXVK_WSI_TITANIA)
 +
 +#include "wsi_platform_titania.h"
 +
 +namespace dxvk::wsi {
++
++  static constexpr int32_t kWsVisible          = 0x10000000;
++  static constexpr int32_t kWsOverlappedWindow = 0x00CF0000;
++  static constexpr int32_t kWsExTopmost        = 0x00000008;
++  static constexpr int32_t kWsExOverlappedWin  = 0x00000300;
 +
 +  void TitaniaWsiDriver::getWindowSize(
 +          HWND      hWindow,
@@ -402,6 +407,20 @@ index 00000000..a489a6a8
 +    if (!pState || !hWindow)
 +      return;
 +
++    const auto* api = titania::getHostApi();
++    if (saveStyle && api && api->get_window_style) {
++      if (api->get_window_style(hWindow, &pState->titania.savedStyle, &pState->titania.savedExstyle))
++        pState->titania.hasSavedStyle = true;
++    }
++
++    if (api && api->get_window_rect) {
++      int32_t r[4] = { };
++      if (api->get_window_rect(hWindow, r)) {
++        pState->titania.savedRect = { r[0], r[1], r[2], r[3] };
++        pState->titania.hasSavedRect = true;
++      }
++    }
++
 +    getWindowSize(hWindow, &pState->titania.savedWidth, &pState->titania.savedHeight);
 +  }
 +
@@ -409,7 +428,21 @@ index 00000000..a489a6a8
 +          HWND             hWindow,
 +          DxvkWindowState* pState,
 +          bool             restoreCoordinates) {
-+    if (!restoreCoordinates || !pState || !hWindow)
++    if (!pState || !hWindow)
++      return;
++
++    const auto* api = titania::getHostApi();
++    if (api && api->set_window_rect && pState->titania.hasSavedRect) {
++      const RECT& r = pState->titania.savedRect;
++      bool topmost = pState->titania.hasSavedStyle && (pState->titania.savedExstyle & kWsExTopmost) != 0;
++      api->set_window_rect(
++        hWindow, r.left, r.top,
++        r.right - r.left, r.bottom - r.top,
++        topmost, restoreCoordinates);
++      return;
++    }
++
++    if (!restoreCoordinates)
 +      return;
 +
 +    if (pState->titania.savedWidth && pState->titania.savedHeight)
@@ -449,6 +482,26 @@ index 00000000..a489a6a8
 +
 +    HMONITOR mon = hMonitor ? hMonitor : getWindowMonitor(hWindow);
 +
++    if (pState && api->get_window_rect) {
++      int32_t r[4] = { };
++      if (api->get_window_rect(hWindow, r)) {
++        pState->titania.savedRect = { r[0], r[1], r[2], r[3] };
++        pState->titania.hasSavedRect = true;
++      }
++    }
++
++    if (api->get_window_style && api->set_window_style) {
++      int32_t style = 0, exstyle = 0;
++      if (api->get_window_style(hWindow, &style, &exstyle)) {
++        if (pState && !pState->titania.hasSavedStyle) {
++          pState->titania.savedStyle    = style;
++          pState->titania.savedExstyle  = exstyle;
++          pState->titania.hasSavedStyle = true;
++        }
++        api->set_window_style(hWindow, style & ~kWsOverlappedWindow, exstyle & ~kWsExOverlappedWin);
++      }
++    }
++
 +    WsiMode mode = pState ? pState->titania.fullscreenMode : WsiMode{ };
 +    if (!mode.width || !mode.height) {
 +      if (mon)
@@ -473,6 +526,16 @@ index 00000000..a489a6a8
 +    if (!api || !api->set_fullscreen || !hWindow)
 +      return true;
 +
++    if (pState && pState->titania.hasSavedStyle && api->get_window_style && api->set_window_style) {
++      int32_t curStyle = 0, curExstyle = 0;
++      if (api->get_window_style(hWindow, &curStyle, &curExstyle)) {
++        if ((curStyle & ~kWsVisible) == (pState->titania.savedStyle & ~(kWsVisible | kWsOverlappedWindow))
++         && (curExstyle & ~kWsExTopmost) == (pState->titania.savedExstyle & ~(kWsExTopmost | kWsExOverlappedWin))) {
++          api->set_window_style(hWindow, pState->titania.savedStyle, pState->titania.savedExstyle);
++        }
++      }
++    }
++
 +    bool ok = api->set_fullscreen(hWindow, nullptr, false, 0, 0, 0, 0);
 +    if (pState)
 +      pState->titania.fullscreen = false;
@@ -480,6 +543,9 @@ index 00000000..a489a6a8
 +  }
 +
 +  bool TitaniaWsiDriver::restoreDisplayMode() {
++    const auto* api = titania::getHostApi();
++    if (api && api->set_fullscreen)
++      return api->set_fullscreen(nullptr, nullptr, false, 0, 0, 0, 0);
 +    return true;
 +  }
 +
@@ -512,6 +578,17 @@ index 00000000..a489a6a8
 +          HMONITOR hMonitor,
 +          HWND     hWindow,
 +          bool     forceTopmost) {
++    const auto* api = titania::getHostApi();
++    if (!api || !hWindow)
++      return;
++
++    RECT bounds = { };
++    if (hMonitor && getDesktopCoordinates(hMonitor, &bounds) && api->set_window_rect) {
++      api->set_window_rect(
++        hWindow, bounds.left, bounds.top,
++        bounds.right - bounds.left, bounds.bottom - bounds.top,
++        forceTopmost, true);
++    }
 +  }
 +
 +  VkResult TitaniaWsiDriver::createSurface(
@@ -570,7 +647,7 @@ diff --git a/src/wsi/wsi_window.h b/src/wsi/wsi_window.h
 index 7446039b..bcdf0896 100644
 --- a/src/wsi/wsi_window.h
 +++ b/src/wsi/wsi_window.h
-@@ -35,6 +35,14 @@ namespace dxvk::wsi {
+@@ -35,6 +35,19 @@ namespace dxvk::wsi {
  #endif
  #if defined(DXVK_WSI_WAYLAND)
      // Nothing to store
@@ -578,8 +655,13 @@ index 7446039b..bcdf0896 100644
 +#if defined(DXVK_WSI_TITANIA)
 +    struct {
 +      WsiMode  fullscreenMode = { };
++      int32_t  savedStyle     = 0;
++      int32_t  savedExstyle   = 0;
++      RECT     savedRect      = { 0, 0, 0, 0 };
 +      uint32_t savedWidth     = 0;
 +      uint32_t savedHeight    = 0;
++      bool     hasSavedStyle  = false;
++      bool     hasSavedRect   = false;
 +      bool     fullscreen     = false;
 +    } titania;
  #endif

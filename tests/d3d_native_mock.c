@@ -501,6 +501,89 @@ static MOCK_WINAPI int32_t mock_h59_check_fn(void)
     return 0x00590000;
 }
 
+static MOCK_WINAPI int32_t mock_sj_p1_check_fn(void *hwnd, uint32_t mon_idx, uint32_t emu_w, uint32_t emu_h)
+{
+    if (!g_inited || !hwnd) return (int32_t)0x80005101u;
+    if (!g_api.wait_vblank || !g_api.set_fullscreen || !g_api.enum_monitors || !g_api.get_monitor_info ||
+        !g_api.get_window_size || !g_api.get_window_style || !g_api.set_window_style ||
+        !g_api.get_window_rect || !g_api.set_window_rect)
+        return (int32_t)0x80005102u;
+
+    void *hmon = g_api.enum_monitors(mon_idx);
+    if (!hmon) return (int32_t)0x80005103u;
+
+    uint32_t nat_w = 0, nat_h = 0, hn = 0, hd = 0;
+    if (!g_api.get_monitor_info(hmon, NULL, NULL, &nat_w, &nat_h, &hn, &hd, NULL, NULL) || !nat_w || !nat_h)
+        return (int32_t)0x80005104u;
+
+    /* 1. SJ-WSI-01: wait_vblank paces on the requested monitor's anchored vblank grid. */
+    struct timespec t0, t1;
+    g_api.wait_vblank(hmon);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 6; i++) g_api.wait_vblank(hmon);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t dt_ns = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000LL + (int64_t)(t1.tv_nsec - t0.tv_nsec);
+    /* On 144 Hz monitor (6.94 ms/frame), 6 vblanks ~= 41.7 ms (well under 80 ms, >= 25 ms). */
+    if (hn >= 120000u && (dt_ns < 25000000LL || dt_ns > 80000000LL))
+        return (int32_t)0x80005105u;
+
+    /* 2. SJ-WSI-04: host_set_fullscreen strips WS_CAPTION|WS_THICKFRAME, emulates non-native mode, and restores. */
+    int32_t orig_s = 0, orig_ex = 0;
+    int32_t orig_r[4] = { 0 };
+    if (!g_api.get_window_style(hwnd, &orig_s, &orig_ex)) return (int32_t)0x80005106u;
+    if (!g_api.get_window_rect(hwnd, orig_r)) return (int32_t)0x80005107u;
+
+    if (!g_api.set_fullscreen(hwnd, hmon, true, emu_w, emu_h, hn, hd))
+        return (int32_t)0x80005108u;
+
+    int32_t fs_s = 0, fs_ex = 0;
+    if (!g_api.get_window_style(hwnd, &fs_s, &fs_ex)) return (int32_t)0x80005109u;
+    if ((fs_s & 0x00C00000) == 0x00C00000 || (fs_s & 0x00040000) != 0)
+        return (int32_t)0x8000510Au;
+
+    uint32_t cur_mw = 0, cur_mh = 0;
+    if (!g_api.get_monitor_info(hmon, NULL, NULL, &cur_mw, &cur_mh, NULL, NULL, NULL, NULL))
+        return (int32_t)0x8000510Bu;
+    if (cur_mw != emu_w || cur_mh != emu_h)
+        return (int32_t)0x8000510Cu;
+
+    uint32_t cw = 0, ch = 0;
+    g_api.get_window_size(hwnd, &cw, &ch);
+    if (cw != emu_w || ch != emu_h)
+        return (int32_t)0x8000510Du;
+
+    if (!g_api.set_fullscreen(hwnd, NULL, false, 0, 0, 0, 0))
+        return (int32_t)0x8000510Eu;
+
+    uint32_t rest_mw = 0, rest_mh = 0;
+    if (!g_api.get_monitor_info(hmon, NULL, NULL, &rest_mw, &rest_mh, NULL, NULL, NULL, NULL))
+        return (int32_t)0x8000510Fu;
+    if (rest_mw != nat_w || rest_mh != nat_h)
+        return (int32_t)0x80005110u;
+
+    int32_t post_s = 0, post_ex = 0;
+    if (!g_api.get_window_style(hwnd, &post_s, &post_ex)) return (int32_t)0x80005111u;
+    if ((post_s & 0x00C40000) != (orig_s & 0x00C40000))
+        return (int32_t)0x80005112u;
+
+    /* 3. Explicit TitaniaWsiDriver style/rect save-strip-restore cycle. */
+    g_api.set_window_style(hwnd, orig_s & ~0x00CF0000, orig_ex & ~0x00000300);
+    if (!g_api.set_fullscreen(hwnd, hmon, true, emu_w, emu_h, hn, hd))
+        return (int32_t)0x80005113u;
+    g_api.set_window_style(hwnd, orig_s, orig_ex);
+    if (!g_api.set_fullscreen(hwnd, NULL, false, 0, 0, 0, 0))
+        return (int32_t)0x80005114u;
+    g_api.set_window_rect(hwnd, orig_r[0], orig_r[1], orig_r[2] - orig_r[0], orig_r[3] - orig_r[1],
+                          (orig_ex & 0x00000008) != 0, true);
+    int32_t end_r[4] = { 0 };
+    if (!g_api.get_window_rect(hwnd, end_r) ||
+        end_r[0] != orig_r[0] || end_r[1] != orig_r[1] ||
+        end_r[2] != orig_r[2] || end_r[3] != orig_r[3])
+        return (int32_t)0x80005115u;
+
+    return 0x00510000;
+}
+
 __attribute__((visibility("default")))
 void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
 {
@@ -513,6 +596,7 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
     }
     if (strcmp(dll_name, "dxgi") == 0) {
         if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;
+        if (strcmp(sym_name, "DXGIMockSjP1Check1440") == 0) return (void *)mock_sj_p1_check_fn;
     }
     return NULL;
 }

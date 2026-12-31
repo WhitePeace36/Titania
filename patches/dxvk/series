@@ -10,6 +10,7 @@
 0001-titania-wsi-backend.patch
 0002-titania-win32-abi-msabi.patch
 0003-titania-host-vulkan-interop.patch
+0004-titania-vblank-wait.patch
 0010-opt-cs-gate-sync-notify.patch
 0011-opt-desc-worker-skip-zero.patch
 0012-opt-queue-offload-timed-tasks.patch

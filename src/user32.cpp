@@ -1902,6 +1902,112 @@ bool tt_user32::sync_backend(tt_window *w)
     return client_changed;
 }
 
+/* Native-host D3D fullscreen transition (SJ-WSI-04): routes through user32's window-state,
+ * borderless-style, and display-mode emulation paths so win->fullscreen/fs_monitor/fs_req,
+ * SSD suppression, and content_offset stay aligned for direct scanout & VRR. */
+bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h)
+{
+    using namespace tt_user32;
+    typedef LONG (WINAPI *swl_t)(HWND, int, LONG);
+    auto set_win_long = []() -> swl_t {
+        static swl_t pSwl;
+        swl_t fn = __atomic_load_n(&pSwl, __ATOMIC_ACQUIRE);
+        if (!fn) {
+            fn = (swl_t)tt_builtin_lookup("user32", "SetWindowLongW");
+            if (fn) __atomic_store_n(&pSwl, fn, __ATOMIC_RELEASE);
+        }
+        return fn;
+    };
+    if (!hwnd) {
+        if (!enter) { restore_fs_mode(-1); return true; }
+        return false;
+    }
+    tt_window *win = tt_window_get(hwnd);
+    if (!win || win->destroyed || tt_is_child(win)) return false;
+    int nmon = tt_wl_monitor_count();
+    if (nmon < 1) nmon = 1;
+    if (enter) {
+        if (mon < 0 || mon >= nmon) mon = 0;
+        if (w > 0 && h > 0) {
+            win->fs_emu_mode = set_fs_mode(mon, w, h);
+            win->fs_emu_mon = mon;
+        }
+        /* Strip WS_CAPTION | WS_THICKFRAME if caller didn't already so rect_covers_monitor() holds. */
+        DWORD cur_style = win->style;
+        DWORD strip = 0;
+        if ((cur_style & WS_CAPTION) == WS_CAPTION) strip |= WS_CAPTION;
+        if (cur_style & WS_THICKFRAME) strip |= WS_THICKFRAME;
+        if (strip) {
+            if (swl_t fn = set_win_long()) {
+                win->fs_stripped_style |= strip;
+                fn(hwnd, GWL_STYLE, (LONG)(cur_style & ~strip));
+                win = tt_window_get(hwnd);
+                if (!win || win->destroyed) return false;
+            }
+        }
+        RECT mr = monitor_rect(mon);
+        int tw = (int)(mr.right - mr.left);
+        int th = (int)(mr.bottom - mr.top);
+        if (tw <= 0 && w > 0) tw = w;
+        if (th <= 0 && h > 0) th = h;
+        set_window_pos_internal(hwnd, (HWND)(LONG_PTR)-1 /* HWND_TOPMOST */,
+                                (int)mr.left, (int)mr.top, tw, th,
+                                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE, false);
+        win = tt_window_get(hwnd);
+        if (!win || win->destroyed) return false;
+        if (!win->fullscreen && !win->minimized) {
+            win->fullscreen = true;
+            win->fs_monitor = mon;
+            if (win->wl && !win->wl_parked) {
+                win->fs_pending = true;
+                win->fs_req = tt_wl_set_fullscreen(win->wl, true, mon);
+                tt_wl_set_decorated(win->wl, tt_window_wants_ssd(win));
+                RECT sr = surface_of(win);
+                tt_wl_set_app_size(win->wl, sr.right - sr.left, sr.bottom - sr.top, true);
+                tt_wl_set_content_offset(win->wl, std::max<LONG>(0, win->client.left - sr.left),
+                                         std::max<LONG>(0, win->client.top - sr.top));
+            }
+        }
+        return true;
+    }
+    int emu_mon = win->fs_emu_mode ? win->fs_emu_mon : (mon >= 0 && mon < nmon ? mon : win->fs_monitor);
+    if (win->fs_emu_mode) {
+        win->fs_emu_mode = false;
+        restore_fs_mode(emu_mon);
+    }
+    if (DWORD restore = win->fs_stripped_style) {
+        win->fs_stripped_style = 0;
+        if (swl_t fn = set_win_long()) {
+            fn(hwnd, GWL_STYLE, (LONG)((DWORD)win->style | restore));
+            win = tt_window_get(hwnd);
+            if (!win || win->destroyed) return true;
+        }
+    }
+    if (win->fullscreen) {
+        RECT old_client = tt_rect_load(&win->client);
+        win->fullscreen = false;
+        if (win->style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME))
+            update_client(win, true, true, &win->rect, &old_client, nullptr);
+        win = tt_window_get(hwnd);
+        if (!win || win->destroyed) return true;
+        if (win->wl && !win->wl_parked) {
+            win->fs_pending = true;
+            win->fs_req = tt_wl_set_fullscreen(win->wl, false, win->fs_monitor);
+            if (win->maximized && !win->minimized &&
+                ((win->style & WS_CAPTION) == WS_CAPTION || (win->style & WS_THICKFRAME)))
+                tt_wl_set_maximized(win->wl, true);
+            if (!win->minimized) {
+                tt_wl_set_decorated(win->wl, tt_window_wants_ssd(win));
+                RECT sr = surface_of(win);
+                tt_wl_set_app_size(win->wl, sr.right - sr.left, sr.bottom - sr.top, (win->style & WS_THICKFRAME) != 0);
+                tt_wl_set_content_offset(win->wl, std::max<LONG>(0, win->client.left - sr.left),
+                                         std::max<LONG>(0, win->client.top - sr.top));
+            }
+        }
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------------ CreateWindow */
 
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags)

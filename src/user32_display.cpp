@@ -841,6 +841,39 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
             send_notify(ch, WM_DISPLAYCHANGE, (WPARAM)eff_bpp, dc_lp);
     }
 }
+bool tt_user32::set_fs_mode(int mon, int w, int h)
+{
+    int n = tt_wl_monitor_count();
+    if (mon < 0 || mon >= n || w <= 0 || h <= 0) return false;
+    tt_monitor *m = tt_wl_monitor(mon);
+    int nw = proc_dpi_aware() ? m->native_w : m->logical_w;
+    int nh = proc_dpi_aware() ? m->native_h : m->logical_h;
+    int bpp = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
+    apply_emu_mode(mon, w, h, bpp, get_mon_orient(mon), true);
+    return w != nw || h != nh;
+}
+void tt_user32::restore_fs_mode(int mon)
+{
+    int n = tt_wl_monitor_count();
+    if (mon < 0) {
+        for (int i = 0; i < n; i++) restore_fs_mode(i);
+        return;
+    }
+    if (mon >= n) return;
+    tt_monitor *m = tt_wl_monitor(mon);
+    if (!__atomic_load_n(&m->emu_w, __ATOMIC_RELAXED) && !__atomic_load_n(&m->emu_h, __ATOMIC_RELAXED)) return;
+    int rw = 0, rh = 0, rbpp = 0;
+    DWORD rorient = 0;
+    {
+        disp_shm_guard g;
+        disp_sync_mon_locked(mon);
+        if (disp_shm_mon *sm = disp_shm_slot_locked(mon); sm && sm->reg_valid) {
+            rw = sm->reg_w; rh = sm->reg_h; rbpp = sm->reg_bpp;
+            rorient = sm->reg_orient <= 3 ? sm->reg_orient : 0;
+        }
+    }
+    apply_emu_mode(mon, rw, rh, rbpp, rorient, false);
+}
 static LONG change_display_settings_ex_w_inner(LPCWSTR dev, const DEVMODEW *dm, DWORD flags)
 {
     int mon = device_monitor(dev);
