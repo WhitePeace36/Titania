@@ -70,6 +70,8 @@ int main(void)
             CHECK((bits & 0x080) != 0, "H66-WSI-03a: primary vk_surface release with active extra failed to unmap/update top_content/migrate lock (bits=0x%x)", bits);
             CHECK((bits & 0x100) != 0, "H66-WSI-03b: confinement mis-targeted or covered gdi_commit not suppressed by active extra (bits=0x%x)", bits);
             CHECK((bits & 0x200) != 0, "H66-WSI-03c: releasing final extra failed to flush deferred GDI or preserve confinement (bits=0x%x)", bits);
+            CHECK((bits & 0x400) != 0, "H66-WSI-03d: releasing opaque primary vk_surface under non-opaque vk_extra failed to flush deferred GDI (bits=0x%x)", bits);
+            CHECK((bits & 0x800) != 0, "H66-WSI-03e: detaching already-released primary vk_surface undercounted local_presenters or left vk_stale (bits=0x%x)", bits);
         }
     }
 

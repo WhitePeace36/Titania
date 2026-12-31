@@ -2583,6 +2583,7 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
                     ww->fb_content = NULL;
                     pres_request(ww, true);
                 }
+                gdi_flush_deferred_locked(ww);
             } else {
                 ww->vk_stale = true;
             }
@@ -2735,7 +2736,8 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         wl_surface_set_user_data(s, NULL);
         ww->vk_surface = NULL;
         ww->vk_opaque_state = -1;
-        if (ww->local_presenters > 0) ww->local_presenters--;
+        ww->vk_stale = false;
+        if (vk_primary_active(ww)) ww->local_presenters--;
     }
     bool flushed = gdi_flush_deferred_locked(ww);
     if (!flushed && had_sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* the subsurface's removal is the parent's state */
@@ -3210,6 +3212,7 @@ struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_wind
         ww->vk_ctype = NULL;
         ww->syncobj = NULL;
         ww->vk_opaque_state = -1;
+        ww->vk_stale = false;
         dmabuf_fb_end(ww->content_fb);
         if (!ww->vk_extras) {
             pres_defer_remove(ww);
@@ -3219,7 +3222,7 @@ struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_wind
         if (wl.confined && wl.confined_surface == r->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
         if (wl.idle_inhibitor && wl.inhibit_surface == r->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
         if (wl.locked && wl.locked_surface == r->s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
-        if (ww->local_presenters > 0) ww->local_presenters--;
+        if (vk_primary_active(ww)) ww->local_presenters--;
     }
     if (r->s && (dropped_constraint || (!ww->local_presenters && !ww->remote_content))) update_constraint();
     if (dropped_inhibit) sync_idle_inhibit_locked();
@@ -3260,7 +3263,7 @@ void *tt_wl_finish_deferred_detach(struct tt_wl_detached_role *r)
         bool had_sub = c->sub != NULL;
         gl_child_teardown_role_locked(c);
         bool flushed = ww && gdi_flush_deferred_locked(ww);
-    if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
         struct wl_surface *s = c->s;
         if (s) wl_surface_set_user_data(s, NULL);
         delete c;
@@ -3923,6 +3926,39 @@ int tt_wl_test_h66_wsi(void)
                 wl.confined != NULL && wl.confined_surface == s_top &&
                 !tmp.gdi_deferred && wc.top_attach == 1 && wc.top_commit == 1)
                 bits |= 0x200;
+            tmp.gdi[0].busy = 0;
+
+            /* H66-WSI-03d (review #1): releasing opaque primary vk_surface while a non-opaque vk_extra remains flushes deferred GDI */
+            tt_wl_unlock();
+            void *p2 = tt_wl_vulkan_surface(&tmp, &dpy_out);
+            tt_wl_vulkan_set_opaque(&tmp, p2, true);
+            void *ex_tr = tt_wl_vulkan_surface(&tmp, &dpy_out);
+            tt_wl_vulkan_set_opaque(&tmp, ex_tr, false);
+            tt_wl_lock();
+            if (p2 == s_vk && ex_tr && tmp.vk_extras && tmp.vk_extras->s == ex_tr) {
+                tmp.vk_z = tmp.vk_extras->z + 1;
+                tmp.vk_z_next = tmp.vk_z;
+                bool c6 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+                drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                tt_wl_unlock();
+                tt_wl_vulkan_surface_release(&tmp, s_vk);
+                tt_wl_lock();
+                drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                if (!c6 && !tmp.gdi_deferred && !tmp.vk_stale && tmp.local_presenters == 1 &&
+                    wc.vk_attach_null == 1 && wc.vk_commit == 1 &&
+                    wc.top_attach == 1 && wc.top_commit == 1)
+                    bits |= 0x400;
+                tmp.gdi[0].busy = 0;
+
+                /* H66-WSI-03e (review #2): primary detach after prior release does not undercount local_presenters and clears vk_stale */
+                tmp.vk_stale = true;
+                tt_wl_unlock();
+                void *det = tt_wl_detach_content_surface(&tmp, s_vk);
+                tt_wl_lock();
+                if (det == s_vk && tmp.vk_surface == NULL && tmp.local_presenters == 1 && !tmp.vk_stale)
+                    bits |= 0x800;
+                vk_sub = NULL; /* destroyed by tt_wl_detach_content_surface */
+            }
         }
 
         if (wl.locked) drop_lock(false);
