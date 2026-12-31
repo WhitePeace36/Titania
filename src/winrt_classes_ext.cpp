@@ -14488,9 +14488,29 @@ class MediaTranscoderImpl final : public IMediaTranscoder_ {
     }
     ~MediaTranscoderImpl()
     {
-        ClearEffects();
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaTranscoderImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->audio_effects_.empty()) {
+            tt::IInspectable *cfg = self->audio_effects_.back().cfg;
+            self->audio_effects_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (cfg) tt::com_release_safe(cfg);
+        }
+        while (!self->video_effects_.empty()) {
+            tt::IInspectable *cfg = self->video_effects_.back().cfg;
+            self->video_effects_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (cfg) tt::com_release_safe(cfg);
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(MediaTranscoderImpl *self) { destroy(self); }
 public:
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -14502,7 +14522,12 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMediaTranscoder_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.Transcoding.MediaTranscoder", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

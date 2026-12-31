@@ -9,6 +9,7 @@
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -498,6 +499,7 @@ class StdHlink;
 TT_GUID(IID_IBindStatusCallback_hl, 0x79EAC9C1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 
 class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl> {
+    LONG own_refs_ = 1;
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
     StdHlink *hlink_ = nullptr;
     tt::ComBoxNode<IHlinkBrowseContext_hl> *bc_ctx_ = nullptr;
@@ -529,6 +531,14 @@ public:
                   tt::ComBoxNode<IHlinkSite_hl> *site, DWORD site_data,
                   DWORD grf, std::u16string loc, bool has_loc, uint32_t nav_seq);
     ~HlinkAsyncBSC();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     void detach(bool *start_handled = nullptr, bool *obj_handled = nullptr, bool *stop_handled = nullptr);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1406,8 +1416,43 @@ void HlinkAsyncBSC::detach(bool *start_handled, bool *obj_handled, bool *stop_ha
 
 HlinkAsyncBSC::~HlinkAsyncBSC()
 {
-    detach();
     pthread_mutex_destroy(&cb_lock_);
+}
+
+[[gnu::noinline, gnu::cold]] void HlinkAsyncBSC::destroy(void *p)
+{
+    auto *self = static_cast<HlinkAsyncBSC *>(p);
+    if (!self || tt_unwind_ending) return;
+    tt::UnwindUndo retry(self, destroy, false, true);
+    if (auto *bc = self->bc_ctx_) {
+        self->bc_ctx_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        bc->release();
+    }
+    if (auto *in = self->inner_) {
+        self->inner_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        in->release();
+    }
+    if (auto *site = self->site_) {
+        self->site_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        site->release();
+    }
+    if (StdHlink *hl = self->hlink_) {
+        bool was_active = self->active_;
+        self->active_ = false;
+        self->hlink_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (was_active) {
+            tt::UnwindUndo hl_u(hl, [](void *q) { if (q && !tt_unwind_ending) static_cast<StdHlink *>(q)->Release(); }, false, true);
+            hl->clear_async_nav(self->nav_seq_);
+            hl_u.end();
+        }
+        hl->Release();
+    }
+    retry.end();
+    delete self;
 }
 
 HRESULT WINAPI HlinkAsyncBSC::OnStopBinding(HRESULT hresult, const WCHAR *szError)

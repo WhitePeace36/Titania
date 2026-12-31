@@ -3807,14 +3807,34 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
         return S_OK;
     }
 
+    LONG own_refs_ = 1;
 public:
     TwoDOnOneDBuffer(GuestObjRef<IMFMediaBuffer_> *inner, DWORD offset, DWORD row_bytes, DWORD height, DWORD total_bytes, bool bottom_up)
         : inner_(inner), offset_(offset), row_bytes_(row_bytes),
           height_(height), total_bytes_(total_bytes), cur_len_(total_bytes), bottom_up_(bottom_up) {}
     ~TwoDOnOneDBuffer()
     {
-        if (inner_) inner_->drop();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TwoDOnOneDBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            in->drop();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3889,6 +3909,7 @@ public:
 };
 
 class ReusableByteStream final : public tt::Com<ReusableByteStream, IMFByteStream_> {
+    LONG own_refs_ = 1;
     GuestObjRef<IMFByteStream_> *inner_;
     template <typename F> HRESULT fwd(F &&fn)
     {
@@ -3902,7 +3923,27 @@ class ReusableByteStream final : public tt::Com<ReusableByteStream, IMFByteStrea
     }
 public:
     explicit ReusableByteStream(GuestObjRef<IMFByteStream_> *bs) : inner_(bs) {}
-    ~ReusableByteStream() { if (inner_) inner_->drop(); }
+    ~ReusableByteStream() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ReusableByteStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *in = self->inner_) {
+            self->inner_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            in->drop();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4956,15 +4997,40 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
         mem_ = (BYTE *)calloc(1, max_len_);
         return mem_ != nullptr;
     }
+    LONG own_refs_ = 1;
 public:
     StagingSurfaceWrapperObj(GuestObjRef<tt::IUnknown> *res, DWORD stride, DWORD height, DWORD max_len)
         : res_(res), stride_(stride), height_(height), max_len_(max_len) {}
     ~StagingSurfaceWrapperObj()
     {
-        for (auto &kv : unk_map_) kv.second->drop();
-        if (res_) res_->drop();
         free(mem_);
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StagingSurfaceWrapperObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->unk_map_.empty()) {
+            auto *u = self->unk_map_.back().second;
+            self->unk_map_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (u) u->drop();
+        }
+        if (auto *r = self->res_) {
+            self->res_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            r->drop();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

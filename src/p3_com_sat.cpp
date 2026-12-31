@@ -2481,8 +2481,22 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     std::map<std::u16string, InspRef> entries;
     ~RoPropertySetImpl()
     {
-        entries.clear();
         pthread_mutex_destroy(&lock);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RoPropertySetImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->entries.empty()) {
+            auto it = self->entries.begin();
+            InspBox *b = it->second.detach();
+            self->entries.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        retry.end();
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2496,7 +2510,12 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
         return tt_winrt_iids(count, iids, { &IID_IPropertySet_wt_, &IID_IMap_HSTRING_Object_wt_ });

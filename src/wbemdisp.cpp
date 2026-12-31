@@ -2575,6 +2575,7 @@ static void release_disp_guarded(IDispatch *d)
 }
 
 class SWbemSinkBridge final : public tt::Com<SWbemSinkBridge, IWbemObjectSink> {
+    LONG own_refs_ = 1;
     IDispatch *sink_;
     IDispatch *ctx_;
     IWbemServices *svc_;
@@ -2585,11 +2586,36 @@ public:
     {
         if (svc_) svc_->AddRef();
     }
-    ~SWbemSinkBridge()
+    ~SWbemSinkBridge() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        release_disp_guarded(sink_);
-        release_disp_guarded(ctx_);
-        if (svc_) svc_->Release();
+        auto *self = static_cast<SWbemSinkBridge *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IDispatch *s = self->sink_) {
+            self->sink_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_disp_guarded(s);
+        }
+        if (IDispatch *c = self->ctx_) {
+            self->ctx_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_disp_guarded(c);
+        }
+        if (IWbemServices *sv = self->svc_) {
+            self->svc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(sv);
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
     HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override;

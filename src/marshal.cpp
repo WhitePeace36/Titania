@@ -300,7 +300,21 @@ class DispatchExProxy final : public IDispatchEx_m {
     long src_apt_;
 public:
     explicit DispatchExProxy(IDispatchEx_m *owned, long src_apt = 0) : target_(owned), src_apt_(src_apt) {}
-    ~DispatchExProxy() { marshal_release_on_apt(target_, src_apt_); }
+    ~DispatchExProxy() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DispatchExProxy *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IDispatchEx_m *t = self->target_) {
+            long apt = self->src_apt_;
+            self->target_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            marshal_release_on_apt(t, apt);
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -319,7 +333,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetTypeInfoCount(n); }); }
@@ -552,7 +566,21 @@ class DataObjectProxy final : public IDataObject_m {
     long src_apt_;
 public:
     explicit DataObjectProxy(IDataObject_m *owned, long src_apt = 0) : target_(owned), src_apt_(src_apt) {}
-    ~DataObjectProxy() { marshal_release_on_apt(target_, src_apt_); }
+    ~DataObjectProxy() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DataObjectProxy *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IDataObject_m *t = self->target_) {
+            long apt = self->src_apt_;
+            self->target_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            marshal_release_on_apt(t, apt);
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -571,7 +599,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetData(f, m); }); }

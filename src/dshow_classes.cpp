@@ -12737,12 +12737,34 @@ public:
         return S_OK;
     }
     class AMStreamEnumPins final : public tt::Com<AMStreamEnumPins, IEnumPins_> {
+        LONG own_refs_ = 1;
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<AMStreamEnumPins *>(p);
+            if (!self || tt_unwind_ending) return;
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->pins_.empty()) {
+                std::shared_ptr<IPin_> pin = std::move(self->pins_.back());
+                self->pins_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pin.reset();
+            }
+            retry.end();
+            delete self;
+        }
     public:
         pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
         std::vector<std::shared_ptr<IPin_>> pins_;
         size_t pos_ = 0;
         AMStreamEnumPins(std::vector<std::shared_ptr<IPin_>> p, size_t pos = 0) : pins_(std::move(p)), pos_(pos) {}
         ~AMStreamEnumPins() { pthread_mutex_destroy(&lock_); }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override
+        {
+            LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+            return (ULONG)r;
+        }
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
             GUID g{};
@@ -20362,13 +20384,35 @@ TT_GUID(IID_IEnumConnections_wmp,      0xb196b287, 0xbab4, 0x101a, 0xb6, 0x9c, 0
 TT_GUID(IID_IEnumConnectionPoints_wmp, 0xb196b285, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
 
 class WmpEnumConnectionsImpl final : public tt::Com<WmpEnumConnectionsImpl, IEnumConnections_wmp> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> items_;
     size_t pos_ = 0;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WmpEnumConnectionsImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->items_.empty()) {
+            std::shared_ptr<tt::IUnknown> u = std::move(self->items_.back().second);
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            u.reset();
+        }
+        retry.end();
+        delete self;
+    }
 public:
     WmpEnumConnectionsImpl(std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
     ~WmpEnumConnectionsImpl() { pthread_mutex_destroy(&lock_); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};

@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1091,6 +1092,7 @@ struct IDirect3DDeviceManager9_ : tt::IUnknown {
 
 namespace {
 class DeviceManager9 final : public tt::Com<DeviceManager9, IDirect3DDeviceManager9_> {
+    LONG own_refs_ = 1;
     VideoDeviceHandles h_{true};   /* locked per handle, not per thread */
     pthread_mutex_t svc_lock_ = PTHREAD_MUTEX_INITIALIZER;
     uint64_t svc_gen_ = 0;
@@ -1116,7 +1118,34 @@ class DeviceManager9 final : public tt::Com<DeviceManager9, IDirect3DDeviceManag
 public:
     const UINT token;
     explicit DeviceManager9(UINT t) : token(t) {}
-    ~DeviceManager9() { clear_services(); pthread_mutex_destroy(&svc_lock_); }
+    ~DeviceManager9() { pthread_mutex_destroy(&svc_lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DeviceManager9 *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (ProcessorService *ps = self->proc_svc_) {
+            self->proc_svc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ps->Release();
+        }
+        if (DecoderService *ds = self->dec_svc_) {
+            self->dec_svc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ds->Release();
+        }
+        self->svc_dev_ = nullptr;
+        self->h_.reset(nullptr);
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;

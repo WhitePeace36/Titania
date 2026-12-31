@@ -1766,22 +1766,38 @@ public:
     DirectMusicSynthObj() : ks_tearoff_(this) {}
     ~DirectMusicSynthObj()
     {
-        tt::ComBoxPin<IDirectMusicSynthSink_> sk;
-        tt_midi::Engine *eng = nullptr;
-        {
-            tt::ScopedLock l(mtx_);
-            open_ = false;
-            sk.set(std::move(sink_));
-            eng = engine_;
-            engine_ = nullptr;
-            downloads_.clear();
-            active_voices_map_.clear();
-            chan_priority_.clear();
-        }
-        if (eng) delete eng;
-        if (sk && tt_probe_com_slots(sk.get(), { 3 })) { tt::AppCall app; (void)sk.get()->Init(nullptr); }
-        sk.reset();
+        if (engine_) { delete engine_; engine_ = nullptr; }
         pthread_mutex_destroy(&mtx_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicSynthObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *eng = self->engine_) {
+            self->engine_ = nullptr;
+            delete eng;
+        }
+        if (auto *sk = self->sink_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo sk_u(sk, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<IDirectMusicSynthSink_> *>(q)->release(); }, false, true);
+            if (sk->ptr && tt_probe_com_slots(sk->ptr, { 3 })) { tt::AppCall app; (void)sk->ptr->Init(nullptr); }
+            sk_u.end();
+            sk->release();
+        }
+        if (auto *mc = self->master_clock_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            mc->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicSynthObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
@@ -2410,6 +2426,24 @@ class DirectMusicSynthSinkObj final : public DMComBase<DirectMusicSynthSinkObj, 
 public:
     DirectMusicSynthSinkObj() : ks_tearoff_(this) {}
     ~DirectMusicSynthSinkObj() { pthread_mutex_destroy(&mtx_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicSynthSinkObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->dsbuf_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->dsound_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->master_clock_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicSynthSinkObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -3459,12 +3493,34 @@ public:
     DirectMusicObj() : master_clock_(ComRef<DMReferenceClock>::adopt(new (std::nothrow) DmMasterClock())) {}
     ~DirectMusicObj()
     {
-        {
+        if (!ports_.empty()) {
             tt::ScopedLock l(g_dm_parent_mtx);
             for (auto *p : ports_) p->clear_parent_locked();
             ports_.clear();
         }
         pthread_mutex_destroy(&mtx_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->ports_.empty()) {
+            tt::ScopedLock l(g_dm_parent_mtx);
+            for (auto *pt : self->ports_) pt->clear_parent_locked();
+            self->ports_.clear();
+        }
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->dsound_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->master_clock_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
     }
 
     bool register_port_locked(DirectMusicPortObj *p)
@@ -4483,6 +4539,27 @@ class DirectMusicGraphObj final : public DMComBase<DirectMusicGraphObj, IDirectM
 public:
     DirectMusicGraphObj() : core_(CLSID_DirectMusicGraph_), dmobj_(this, &core_), persist_(this, &core_, nullptr, nullptr, true, false) {}
     ~DirectMusicGraphObj() { pthread_mutex_destroy(&mtx_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicGraphObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->tools_.empty()) {
+            auto *n = self->tools_.back().tool.detach();
+            self->tools_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicGraphObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -4642,10 +4719,24 @@ public:
         unreg();
         pthread_mutex_destroy(&mtx_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicAudioPathObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->ds_buffer_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->port_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->graph_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->perf_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicAudioPathObj *self) { destroy(self); }
     ULONG WINAPI Release() override
     {
         uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) tt_com_delete_ms(this);
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
         return r;
     }
 
@@ -4791,6 +4882,23 @@ public:
         }
     }
     ~DirectMusicSegmentStateObj() { pthread_mutex_destroy(&mtx_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicSegmentStateObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->audiopath_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->segment_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicSegmentStateObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     IDirectMusicSegment8_ *raw_segment() const { return segment_.get(); }
     IDirectMusicAudioPath_ *raw_audiopath() const { return audiopath_.get(); }
@@ -7710,6 +7818,27 @@ class DirectMusicSongObj final : public DMComBase<DirectMusicSongObj, IDirectMus
 public:
     DirectMusicSongObj() : core_(CLSID_DirectMusicSong_), dmobj_(this, &core_), persist_(this, &core_) {}
     ~DirectMusicSongObj() { pthread_mutex_destroy(&mtx_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicSongObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->segments_.empty()) {
+            auto *n = self->segments_.back().detach();
+            self->segments_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicSongObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -8830,6 +8959,27 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
 public:
     DirectMusicLoaderObj() = default;
     ~DirectMusicLoaderObj() { pthread_mutex_destroy(&mtx_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicLoaderObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->cache_.empty()) {
+            auto *n = self->cache_.back().obj.detach();
+            self->cache_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicLoaderObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {

@@ -33,6 +33,7 @@
 #include "util/io_threads.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/com_cold.h"
 #include "util/istream_read.h"
 #include "util/host_io.h"
 #include "util/peek_len.h"
@@ -3289,8 +3290,27 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             return E_NOINTERFACE;
         }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<EnumConnectionsObj *>(p);
+            if (!self || tt_unwind_ending) return;
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                std::shared_ptr<tt::IUnknown> u = std::move(self->items_.back().second);
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                u.reset();
+            }
+            retry.end();
+            delete self;
+        }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        ULONG WINAPI Release() override
+        {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+            return (ULONG)r;
+        }
         HRESULT WINAPI Next(ULONG celt, CONNECTDATA_m *rgcd, ULONG *pcFetched) override
         {
             if (pcFetched) { if (!tt_mem_writable(pcFetched, sizeof(ULONG))) return E_POINTER; *pcFetched = 0; }

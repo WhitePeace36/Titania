@@ -28,6 +28,7 @@
 #include "util/fiber_tls.h"
 #include "util/box_vec.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/call_refs.h"
 
 /* ================================================================== COM interfaces
@@ -595,8 +596,25 @@ public:
     ~XmlReaderInputObj()
     {
         unpublish();
-        release_xl(input_);
-        release_xl(malloc_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<XmlReaderInputObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (tt::IUnknown *in = self->input_) {
+            self->input_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_xl(in);
+        }
+        if (IMalloc_xl *mal = self->malloc_) {
+            self->malloc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_xl(mal);
+        }
+        retry.end();
+        delete self;
     }
 
     bool publish()
@@ -623,17 +641,7 @@ public:
         if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0))
             xml_qi_note(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)), -1);
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unpublish();
-            tt::IUnknown *in = input_;
-            IMalloc_xl *mal = malloc_;
-            input_ = nullptr;
-            malloc_ = nullptr;
-            delete this;
-            tt::CallRefs refs;
-            if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
-            if (in) refs.hold(in, [](void *p) { release_xl((tt::IUnknown *)p); });
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     bool try_addref()
@@ -712,8 +720,25 @@ public:
     ~XmlWriterOutputObj()
     {
         unpublish();
-        release_xl(output_);
-        release_xl(malloc_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<XmlWriterOutputObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (tt::IUnknown *out = self->output_) {
+            self->output_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_xl(out);
+        }
+        if (IMalloc_xl *mal = self->malloc_) {
+            self->malloc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_xl(mal);
+        }
+        retry.end();
+        delete self;
     }
 
     bool publish()
@@ -746,17 +771,7 @@ public:
         if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0))
             xml_qi_note(static_cast<const void *>(this), -1);
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unpublish();
-            tt::IUnknown *out = output_;
-            IMalloc_xl *mal = malloc_;
-            output_ = nullptr;
-            malloc_ = nullptr;
-            delete this;
-            tt::CallRefs refs;
-            if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
-            if (out) refs.hold(out, [](void *p) { release_xl((tt::IUnknown *)p); });
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     bool try_addref()

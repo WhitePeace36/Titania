@@ -27294,6 +27294,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     };
     LONG state_ = 0; /* SCRIPTSTATE_UNINITIALIZED */
     bool init_new_called_ = false;
+    bool close_tried_ = false;
+    bool gc_tried_ = false;
     std::vector<QueuedScript> persistent_scripts_;
     std::vector<QueuedScript> pending_scripts_;
     DWORD safety_opts_ = SAFETY_DISPEX;
@@ -27891,32 +27893,145 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
 
     ~ActiveScriptEngineObj()
     {
-        ComBox<IActiveScriptSite_> old_site;
-        ComBox<IInternetHostSecurityManager_> old_sm;
-        std::vector<ScriptNamedItem> old_items;
-        if (rt_) {
-            pthread_mutex_lock(&rt_->mu);
-            __atomic_store_n(&rt_->closed, true, __ATOMIC_RELEASE);
-            rt_->vct = nullptr;
-            rt_->vct_refs = nullptr;
-            old_site.swap(rt_->site);
-            old_sm.swap(rt_->secmgr);
-            old_items.swap(rt_->named_items);
-            pthread_mutex_unlock(&rt_->mu);
-        }
-        for (auto &it : old_items) {
-            if (it.code_disp) it.code_disp->ptr->clear_props();
-        }
-        old_items.clear();
-        old_sm.reset();
-        old_site.reset();
-        clear_runtime_protos();
-        ComBox<ScriptDispatchObj> gd;
-        gd.swap(global_disp_);
-        if (gd) gd->ptr->clear_tree();
-        gd.reset();
-        if (rt_ && !rt_->is_vbscript) script_collect_garbage(rt_);
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ActiveScriptEngineObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (self->rt_) {
+            /* Clear tear-off back-pointers before auto-Close()/delete so QueryService can never hand out &vct_ */
+            pthread_mutex_lock(&self->rt_->mu);
+            self->rt_->vct = nullptr;
+            self->rt_->vct_refs = nullptr;
+            pthread_mutex_unlock(&self->rt_->mu);
+        }
+        /* Guard against re-entrant AddRef/Release during Close()->OnStateChange */
+        __atomic_store_n(&self->refs_, 1, __ATOMIC_RELEASE);
+        if (!self->close_tried_) {
+            self->close_tried_ = true;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_mutex_lock(&self->mu_);
+            bool need_close = (self->state_ != 4 /* CLOSED */);
+            pthread_mutex_unlock(&self->mu_);
+            if (need_close) self->Close();
+        }
+        if (auto *rt = self->rt_.get()) {
+            pthread_mutex_lock(&rt->mu);
+            __atomic_store_n(&rt->closed, true, __ATOMIC_RELEASE);
+            rt->vct = nullptr;
+            rt->vct_refs = nullptr;
+            pthread_mutex_unlock(&rt->mu);
+            for (;;) {
+                tt::ComBoxNode<ScriptDispatchObj> *cd = nullptr;
+                tt::ComBoxNode<IUnknown> *unk = nullptr;
+                {
+                    pthread_mutex_lock(&rt->mu);
+                    if (!rt->named_items.empty()) {
+                        auto &back = rt->named_items.back();
+                        if (back.code_disp) cd = back.code_disp.detach();
+                        else { unk = back.unk.detach(); rt->named_items.pop_back(); }
+                    }
+                    pthread_mutex_unlock(&rt->mu);
+                }
+                if (!cd && !unk) break;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (cd) {
+                    tt::UnwindUndo cd_u(cd, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
+                    cd->ptr->clear_props();
+                    cd_u.end();
+                    cd->release();
+                }
+                if (unk) unk->release();
+            }
+            for (;;) {
+                tt::ComBoxNode<IDispatch> *ws = nullptr;
+                {
+                    pthread_mutex_lock(&rt->mu);
+                    if (!rt->js_with_stack.empty()) {
+                        ws = rt->js_with_stack.back().detach();
+                        rt->js_with_stack.pop_back();
+                    }
+                    pthread_mutex_unlock(&rt->mu);
+                }
+                if (!ws) break;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                ws->release();
+            }
+            {
+                tt::ComBoxNode<IInternetHostSecurityManager_> *sm = nullptr;
+                pthread_mutex_lock(&rt->mu);
+                sm = rt->secmgr.detach();
+                pthread_mutex_unlock(&rt->mu);
+                if (sm) { __atomic_signal_fence(__ATOMIC_SEQ_CST); sm->release(); }
+            }
+            {
+                tt::ComBoxNode<IActiveScriptSite_> *site = nullptr;
+                pthread_mutex_lock(&rt->mu);
+                site = rt->site.detach();
+                pthread_mutex_unlock(&rt->mu);
+                if (site) { __atomic_signal_fence(__ATOMIC_SEQ_CST); site->release(); }
+            }
+            {
+                VarHolder *pt = nullptr;
+                pthread_mutex_lock(&rt->mu);
+                pt = rt->pending_throw_val.detach();
+                pthread_mutex_unlock(&rt->mu);
+                if (pt) { __atomic_signal_fence(__ATOMIC_SEQ_CST); pt->release(); }
+            }
+            for (;;) {
+                tt::ComBoxNode<ScriptDispatchObj> *sp = nullptr;
+                {
+                    pthread_mutex_lock(&rt->mu);
+                    if (!rt->sub_protos.empty()) {
+                        sp = rt->sub_protos.back().detach();
+                        rt->sub_protos.pop_back();
+                    }
+                    pthread_mutex_unlock(&rt->mu);
+                }
+                if (!sp) break;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::UnwindUndo sp_u(sp, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
+                sp->ptr->clear_props();
+                sp_u.end();
+                sp->release();
+            }
+            ComBox<ScriptDispatchObj> *protos[11] = {
+                &rt->obj_proto, &rt->arr_proto, &rt->fn_proto, &rt->str_proto,
+                &rt->num_proto, &rt->bool_proto, &rt->err_proto, &rt->date_proto,
+                &rt->regexp_proto, &rt->enum_proto, &rt->vbarray_proto
+            };
+            for (auto *pr : protos) {
+                tt::ComBoxNode<ScriptDispatchObj> *pn = nullptr;
+                pthread_mutex_lock(&rt->mu);
+                pn = pr->detach();
+                pthread_mutex_unlock(&rt->mu);
+                if (pn) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt::UnwindUndo pn_u(pn, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
+                    pn->ptr->clear_props();
+                    pn_u.end();
+                    pn->release();
+                }
+            }
+        }
+        if (auto *gd = self->global_disp_.detach()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo gd_u(gd, [](void *q) { if (q && !tt_unwind_ending) static_cast<tt::ComBoxNode<ScriptDispatchObj> *>(q)->release(); }, false, true);
+            gd->ptr->clear_tree();
+            gd_u.end();
+            gd->release();
+        }
+        if (self->rt_ && !self->rt_->is_vbscript && !self->gc_tried_) {
+            self->gc_tried_ = true;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            script_collect_garbage(self->rt_);
+        }
+        self->rt_.reset();
+        retry.end();
+        delete self;
     }
 
     HRESULT do_init_new()
@@ -29232,21 +29347,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            /* Clear tear-off back-pointers before auto-Close()/delete so QueryService can never hand out &vct_ */
-            pthread_mutex_lock(&rt_->mu);
-            rt_->vct = nullptr;
-            rt_->vct_refs = nullptr;
-            pthread_mutex_unlock(&rt_->mu);
-            /* Guard against re-entrant AddRef/Release during Close()->OnStateChange */
-            __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
-            pthread_mutex_lock(&mu_);
-            bool need_close = (state_ != 4 /* CLOSED */);
-            pthread_mutex_unlock(&mu_);
-            if (need_close) Close();
-            delete this;
-            return 0;
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
