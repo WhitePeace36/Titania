@@ -265,20 +265,15 @@ public:
     explicit ShutdownDeferralObj(DispatcherQueueImpl *q);
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDeferral_CM) {
-            *out = static_cast<IDeferral_CM *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDeferral_CM *>(this), static_cast<IDeferral_CM *>(this));
         }
         if (g == IID_IClosable_CM) {
-            *out = static_cast<IClosable_CM *>(&closable_);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IClosable_CM *>(&closable_), static_cast<IDeferral_CM *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -440,20 +435,15 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncAction_CM) {
-            *out = static_cast<IAsyncAction_CM *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IAsyncAction_CM *>(this), static_cast<IAsyncAction_CM *>(this));
         }
         if (g == IID_IAsyncInfo_CM) {
-            *out = static_cast<IAsyncInfo_CM *>(&info_iface_);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IAsyncInfo_CM *>(&info_iface_), static_cast<IAsyncAction_CM *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -724,15 +714,11 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDispatcherQueueTimer_CM) {
-            *out = static_cast<IDispatcherQueueTimer_CM *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDispatcherQueueTimer_CM *>(this), static_cast<IDispatcherQueueTimer_CM *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1678,20 +1664,15 @@ public:
     /* IUnknown / IInspectable */
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDispatcherQueue_CM) {
-            *out = static_cast<IDispatcherQueue_CM *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDispatcherQueue_CM *>(this), static_cast<IDispatcherQueue_CM *>(this));
         }
         if (g == IID_IDispatcherQueue2_CM) {
-            *out = static_cast<IDispatcherQueue2_CM *>(&q2_iface_);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDispatcherQueue2_CM *>(&q2_iface_), static_cast<IDispatcherQueue_CM *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2445,15 +2426,11 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDispatcherQueueController_CM) {
-            *out = static_cast<IDispatcherQueueController_CM *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDispatcherQueueController_CM *>(this), static_cast<IDispatcherQueueController_CM *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2681,20 +2658,15 @@ public:
     ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) {
-            *out = static_cast<tt::IActivationFactory *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<tt::IActivationFactory *>(this), static_cast<tt::IActivationFactory *>(this));
         }
         if (g == IID_IDispatcherQueueStatics_CM) {
-            *out = static_cast<IDispatcherQueueStatics_CM *>(&statics_);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDispatcherQueueStatics_CM *>(&statics_), static_cast<tt::IActivationFactory *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2762,20 +2734,15 @@ public:
     ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) {
-            *out = static_cast<tt::IActivationFactory *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<tt::IActivationFactory *>(this), static_cast<tt::IActivationFactory *>(this));
         }
         if (g == IID_IDispatcherQueueControllerStatics_CM) {
-            *out = static_cast<IDispatcherQueueControllerStatics_CM *>(&statics_);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDispatcherQueueControllerStatics_CM *>(&statics_), static_cast<tt::IActivationFactory *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3049,20 +3016,16 @@ public:
     DWORD flags() const { return flags_; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IAgileObject) {
-            *out = static_cast<IUnknown *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IUnknown *>(this), static_cast<IUnknown *>(this));
         }
         if ((g == IID_IDispatcherQueue_CM || g == IID_IDispatcherQueue2_CM || g == IID_IInspectable) && queue_)
-            return queue_->QueryInterface(iid, out);
+            return queue_->QueryInterface(g, out);
         if (g == IID_IDispatcherQueueController_CM && ctrl_)
-            return ctrl_->QueryInterface(iid, out);
+            return ctrl_->QueryInterface(g, out);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
@@ -3176,15 +3139,11 @@ public:
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IAgileObject) {
-            *out = static_cast<IUnknown *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IUnknown *>(this), static_cast<IUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
