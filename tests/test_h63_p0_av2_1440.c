@@ -21,6 +21,7 @@
 #include <objbase.h>
 #include <oleauto.h>
 #include <oaidl.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -290,6 +291,23 @@ static void test_av02_ntdll_core(void)
     }
 }
 
+static jmp_buf g_crypto_race_jb;
+static DWORD g_crypto_race_tid = 0;
+static void *volatile g_crypto_race_pg = NULL;
+static volatile LONG g_crypto_race_active = 0;
+
+static LONG CALLBACK crypto_race_veh(EXCEPTION_POINTERS *e)
+{
+    if (!g_crypto_race_active || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        GetCurrentThreadId() != g_crypto_race_tid)
+        return EXCEPTION_CONTINUE_SEARCH;
+    ULONG_PTR at = e->ExceptionRecord->ExceptionInformation[1];
+    ULONG_PTR pg = (ULONG_PTR)g_crypto_race_pg;
+    if (at < pg || at >= pg + 4096) return EXCEPTION_CONTINUE_SEARCH;
+    g_crypto_race_active = 0;
+    longjmp(g_crypto_race_jb, 1);
+}
+
 static void test_av02_sync_proc_crypto(void)
 {
     /* 1. SetWaitableTimerEx (src/sync.cpp) */
@@ -347,20 +365,44 @@ static void test_av02_sync_proc_crypto(void)
             CHECK(CryptDecrypt(key, 0, TRUE, 0, buf, &len) && len == 16 && memcmp(buf, "Hunt63CryptoTest", 16) == 0,
                   "CryptDecrypt valid AES round-trip");
 
-            /* Race CryptEncrypt/CryptDecrypt against concurrent PAGE_NOACCESS on pbData */
+            /* Race CryptEncrypt/CryptDecrypt against concurrent PAGE_NOACCESS on pbData.
+             * Win11 rsaenh operates in-place on pbData, so a mid-call PAGE_NOACCESS transition
+             * may raise EXCEPTION_ACCESS_VIOLATION; verify clean unwind and usable key after. */
             void *pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            g_crypto_race_tid = GetCurrentThreadId();
+            g_crypto_race_pg = pg;
+            void *veh = AddVectoredExceptionHandler(1, crypto_race_veh);
             FlipArg fa = { pg, PAGE_NOACCESS, 0 };
             HANDLE th = CreateThread(NULL, 0, flip_prot_thread, &fa, 0, NULL);
-            for (int i = 0; i < 150; i++) {
+            for (volatile int i = 0; i < 150; i++) {
                 DWORD dl = 16;
-                CryptEncrypt(key, 0, TRUE, 0, (BYTE *)pg, &dl, 64);
+                if (!setjmp(g_crypto_race_jb)) {
+                    g_crypto_race_active = 1;
+                    CryptEncrypt(key, 0, TRUE, 0, (BYTE *)pg, &dl, 64);
+                    g_crypto_race_active = 0;
+                }
                 dl = 32;
-                CryptDecrypt(key, 0, TRUE, 0, (BYTE *)pg, &dl);
+                if (!setjmp(g_crypto_race_jb)) {
+                    g_crypto_race_active = 1;
+                    CryptDecrypt(key, 0, TRUE, 0, (BYTE *)pg, &dl);
+                    g_crypto_race_active = 0;
+                }
             }
+            g_crypto_race_active = 0;
             InterlockedExchange(&fa.stop, 1);
             WaitForSingleObject(th, INFINITE);
             CloseHandle(th);
+            RemoveVectoredExceptionHandler(veh);
             VirtualFree(pg, 0, MEM_RELEASE);
+
+            /* Key must remain unlocked and usable after concurrent AV unwinds */
+            BYTE iv0[16] = { 0 };
+            CHECK(CryptSetKeyParam(key, KP_IV, iv0, 0), "CryptSetKeyParam KP_IV post-race");
+            memcpy(buf, "Hunt63PostRaceOK", 16);
+            len = 16;
+            CHECK(CryptEncrypt(key, 0, TRUE, 0, buf, &len, sizeof(buf)) && len == 32, "CryptEncrypt post-race");
+            CHECK(CryptDecrypt(key, 0, TRUE, 0, buf, &len) && len == 16 && memcmp(buf, "Hunt63PostRaceOK", 16) == 0,
+                  "CryptDecrypt post-race round-trip");
             CryptDestroyKey(key);
         }
         CryptReleaseContext(prov, 0);

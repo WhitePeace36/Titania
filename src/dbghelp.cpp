@@ -4290,6 +4290,7 @@ HANDLE find_file_in_path_open(find_file_state &st,
 
         if (cb) {
             tt_retire_obj_drain();
+            tt::UnwindUndo drain_h((void *)nullptr, [](void *) { tt_retire_obj_drain(); }, /*at_end=*/false);
             tt::ObjRetireGuard close_h(hold.get(), h);
             DbgGuestBuf gbuf;
             BOOL accepted = FALSE;
@@ -4305,6 +4306,7 @@ HANDLE find_file_in_path_open(find_file_state &st,
                 if (gp) { tt::AppCall ac; accepted = cb(h, gp, caller_data); }
             }
             close_h.disarm();
+            drain_h.end();
             if (!accepted) {
                 if (hold) tt_handle_close_if(h, hold.get());
                 return NULL;
