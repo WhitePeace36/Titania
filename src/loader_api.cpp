@@ -530,6 +530,11 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     tt_map_hold map_mark(tt_share_map(st.st_dev, st.st_ino));
     stat_ok = !fstat(fd, &st);   /* re-read size after tt_share_map waited for any in-flight cut */
     bool empty = stat_ok && !st.st_size;
+    if (stat_ok && (uint64_t)st.st_size > (uint64_t)SIZE_MAX - 0xFFFu) {
+        close(fd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)tt_vm_mmap_user((size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     /* an empty file cannot be mapped: ERROR_FILE_INVALID (Windows' NtCreateSection), not a bad format */
     if (file == MAP_FAILED) { close(fd); tt_set_last_error(empty && !(flags & 0x20) ? 1006 /* ERROR_FILE_INVALID */ : ERROR_BAD_EXE_FORMAT); return NULL; }
@@ -3322,8 +3327,21 @@ static WINAPI __attribute__((noinline)) DWORD get_module_file_name_a_ms(HMODULE 
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     size_t l = strlen(s);
     if (!buf) { free(s); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (l >= size) { memcpy(buf, s, size - 1); buf[size - 1] = 0; free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
-    memcpy(buf, s, l + 1); free(s);
+    size_t write_len = l >= size ? (size_t)size : l + 1;
+    if (!tt_mem_writable(buf, write_len)) { free(s); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (l >= size) {
+        char z = 0;
+        if ((size > 1 && !tt_probe_poke_copy(buf, s, size - 1)) || !tt_probe_poke_copy(buf + size - 1, &z, 1)) {
+            free(s);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return 0;
+        }
+        free(s);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return size;
+    }
+    if (!tt_probe_poke_copy(buf, s, l + 1)) { free(s); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    free(s);
     tt_set_last_error(0);
     return (DWORD)l;
 }

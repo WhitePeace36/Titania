@@ -964,10 +964,17 @@ struct Stream final : IStream_ {
             tt::ScopedLock l(mb->m);
             return mb->is_hglobal ? E_INVALIDARG : E_POINTER;
         }
+        if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = NULL; return E_POINTER; }
-        if (*piid == IID_IUnknown_ || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(g))) return E_POINTER;
+        if (g == IID_IUnknown_ || g == IID_ISequentialStream_ || g == IID_IStream_) {
+            AddRef();
+            void *self = this;
+            if (!tt_probe_poke_copy(out, &self, sizeof(self))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI TT_NOSP Release() override
@@ -1280,11 +1287,11 @@ namespace {
 struct DummyStream final : IStream_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = NULL; return E_POINTER; }
-        if (*piid == IID_IUnknown_ || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) { *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown_ || g == IID_ISequentialStream_ || g == IID_IStream_)
+            return tt_com_qi_publish(out, this) ? S_OK : E_POINTER;
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }

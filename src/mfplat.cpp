@@ -188,19 +188,16 @@ public:
     ~MediaType() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IMFVideoMediaType || *piid == IID_IMFAudioMediaType) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IMFVideoMediaType || g == IID_IMFAudioMediaType) {
             GUID major;
-            *out = nullptr;
-            if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (*piid == IID_IMFVideoMediaType ? MFMediaType_Video : MFMediaType_Audio)))
+            if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (g == IID_IMFVideoMediaType ? MFMediaType_Video : MFMediaType_Audio)))
                 return E_NOINTERFACE;
-            *out = static_cast<IMFFormatMediaType_ *>(this);
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IMFFormatMediaType_ *>(this), static_cast<IMFFormatMediaType_ *>(this));
         }
-        return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFMediaType });
+        return qi(g, out, { &IID_IMFAttributes, &IID_IMFMediaType });
     }
     const void *WINAPI GetFormat() override;
     HRESULT WINAPI GetVideoRepresentation(GUID, void **out, LONG) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_REPRESENTATION; }

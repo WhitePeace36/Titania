@@ -734,7 +734,8 @@ void tt_object_sd_import(tt_object *o, const char *b64)
             unlink(p.c_str());
             int fl = fcntl(fd, F_GETFL, 0);
             if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-            if (st.st_size >= 20 && (size_t)st.st_size <= TT_SD_MAX) {
+            if (st.st_size >= 20 && (uint64_t)st.st_size <= (uint64_t)TT_SD_MAX &&
+                tt::try_vec_grow(raw, (size_t)st.st_size)) {
                 raw.resize((size_t)st.st_size);
                 size_t off = 0;
                 while (off < raw.size()) {
@@ -747,8 +748,8 @@ void tt_object_sd_import(tt_object *o, const char *b64)
         }
         if (fd >= 0) close(fd);
     } else if (!tt_base64_decode(b64, strlen(b64), raw, TT_B64_STRICT)) raw.clear();
-    raw.reserve(1);   /* (a pointer also when it is empty: it then refuses everybody) */
-    tt_object_sd_set_raw(o, raw.data(), raw.size());
+    static const uint8_t empty_sd = 0;   /* non-NULL even when empty: tt_object_sd_set_raw maps it to TT_SD_NOBODY */
+    tt_object_sd_set_raw(o, raw.empty() ? &empty_sd : raw.data(), raw.size());
 }
 static bool is_unnamed_sync_no_sd(tt_object *o)
 {

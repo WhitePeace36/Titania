@@ -1968,17 +1968,17 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (len < 2 * sizeof(void *)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         if (!info || !tt_mem_readable(info, 2 * sizeof(void *))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         const BYTE *sid = nullptr;
-        tt_read_once(sid, info);
+        if (!tt_peek_copy(&sid, info, sizeof sid)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (!sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_mem_readable(sid, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         BYTE shdr[8];
-        tt_read_once(shdr, sid);
+        if (!tt_peek_copy(shdr, sid, sizeof shdr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         /* a mandatory label SID: S-1-16-<rid> (bug: any SID was accepted and the level never changed) */
         if (!sid_valid(shdr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD sl = sid_len(shdr);
         if (!tt_mem_readable(sid, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         sid_buf local_sid = {};
-        memcpy(local_sid.b, sid, sl);
+        if (!tt_peek_copy(local_sid.b, sid, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (!sid_valid(local_sid.b) || local_sid.b[1] != 1 || memcmp(local_sid.b + 2, "\0\0\0\0\0\x10", 6)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -1998,7 +1998,8 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (len < sizeof(DWORD)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         if (!info || !tt_mem_readable(info, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
-        DWORD s; memcpy(&s, info, sizeof s);
+        DWORD s = 0;
+        if (!tt_peek_copy(&s, info, sizeof s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         tt::ScopedLock l(tk->lock); tk->other_session = s != 0; token_changed(tk.t);
         return TRUE;
     }
@@ -2373,9 +2374,9 @@ WINAPI BOOL tt_sec::tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    DWORD count = 0, ctrl = 0;
-    tt_read_once(count, set);
-    tt_read_once(ctrl, set + 1);
+    DWORD hdr[2] = {};
+    if (!tt_peek_copy(hdr, set, sizeof hdr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DWORD count = hdr[0], ctrl = hdr[1];
     if (count > ((size_t)-1 - 8u) / 12u || (count && !tt_mem_writable(set, 8u + (size_t)count * 12u))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
@@ -2386,15 +2387,18 @@ WINAPI BOOL tt_sec::tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
     bool need_all = (ctrl & 1) != 0 /* PRIVILEGE_SET_ALL_NECESSARY */, any = false, every = true;
     for (DWORD i = 0; i < count; i++) {
         size_t off = 2u + 3u * (size_t)i;
-        DWORD lo = 0, hi = 0, attrs = 0;
-        tt_read_once(lo, set + off);
-        tt_read_once(hi, set + off + 1);
-        tt_read_once(attrs, set + off + 2);
-        bool on = !hi && token_priv_enabled(k.t, lo);
-        if (on) { any = true; attrs |= 0x80000000u; memcpy(set + off + 2, &attrs, 4); }
+        DWORD ent[3] = {};
+        if (!tt_peek_copy(ent, set + off, sizeof ent)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        bool on = !ent[1] && token_priv_enabled(k.t, ent[0]);
+        if (on) {
+            any = true;
+            ent[2] |= 0x80000000u;
+            if (!tt_poke_copy(set + off + 2, &ent[2], 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        }
         else every = false;
     }
-    *result = need_all ? every : any;
+    BOOL res = need_all ? every : any;
+    if (!tt_poke_copy(result, &res, sizeof res)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 
@@ -2405,20 +2409,29 @@ static WINAPI BOOL tt_AllocateAndInitializeSid(const BYTE *auth, BYTE count, DWO
     if (!auth || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(auth, 6) || !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (count > 8) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    BYTE auth_snap[6];
+    if (!tt_peek_copy(auth_snap, auth, 6)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BYTE *s = (BYTE *)tt_heap_alloc(8 + 4 * count, true);
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6);
+    s[0] = 1; s[1] = count; memcpy(s + 2, auth_snap, 6);
     DWORD v[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
     memcpy(s + 8, v, 4 * count);
-    *out = s;
+    if (!tt_poke_copy(out, &s, sizeof s)) { tt_heap_free(s); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI void *tt_FreeSid(void *s) { tt_heap_free(s); return NULL; }
 static WINAPI BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count)
 {
     if (!s || !auth || count > 15) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(auth, 6) || !tt_mem_writable(s, 8u + 4u * count)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6); memset(s + 8, 0, 4 * count); return TRUE;
+    DWORD sl = 8u + 4u * count;
+    if (!tt_mem_readable(auth, 6) || !tt_mem_writable(s, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    sid_buf local = {};
+    local.b[0] = 1; local.b[1] = count;
+    if (!tt_peek_copy(local.b + 2, auth, 6) || !tt_poke_copy(s, local.b, sl)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    return TRUE;
 }
 static WINAPI DWORD tt_GetSidLengthRequired(BYTE count) { return 8 + 4 * count; }
 static WINAPI DWORD tt_GetLengthSid(const void *s)
@@ -2434,36 +2447,43 @@ static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
     tt_set_last_error(0);
     if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
     BYTE ha[8], hb[8];
-    tt_read_once(ha, a); tt_read_once(hb, b);
+    if (!tt_peek_copy(ha, a, 8) || !tt_peek_copy(hb, b, 8)) return FALSE;
     if (ha[0] != hb[0] || ha[1] != hb[1] || ha[1] > 15) return FALSE;
     DWORD len = 8u + 4u * ha[1];
     if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
-    return memcmp(a, b, len) == 0;
+    sid_buf sa = {}, sb = {};
+    if (!tt_peek_copy(sa.b, a, len) || !tt_peek_copy(sb.b, b, len)) return FALSE;
+    return memcmp(sa.b, sb.b, len) == 0;
 }
 static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
 {
     tt_set_last_error(0);
     if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
     BYTE ha[8], hb[8];
-    tt_read_once(ha, a); tt_read_once(hb, b);
+    if (!tt_peek_copy(ha, a, 8) || !tt_peek_copy(hb, b, 8)) return FALSE;
     BYTE cnt = ha[1];
     if (ha[0] != hb[0] || cnt != hb[1] || cnt > 15) return FALSE;
     DWORD len = 8u + 4u * cnt;
     if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
-    return !memcmp(ha + 2, hb + 2, 6) && (!cnt || !memcmp((const BYTE *)a + 8, (const BYTE *)b + 8, 4u * (cnt - 1)));
+    if (!cnt) return memcmp(ha + 2, hb + 2, 6) == 0;
+    sid_buf sa = {}, sb = {};
+    if (!tt_peek_copy(sa.b, a, len) || !tt_peek_copy(sb.b, b, len)) return FALSE;
+    return !memcmp(ha + 2, hb + 2, 6) && !memcmp(sa.b + 8, sb.b + 8, 4u * (cnt - 1));
 }
 static WINAPI BOOL tt_CopySid(DWORD len, void *dst, const void *src)
 {
     if (!src || !tt_mem_readable(src, 8)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     BYTE hdr[8];   /* any revision is copied, so not sid_copy */
-    tt_read_once(hdr, src);
+    if (!tt_peek_copy(hdr, src, 8)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     BYTE cnt = hdr[1];
     DWORD sl = 8u + 4u * cnt;
     if (cnt > 15 || !tt_mem_readable(src, sl) || len < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(dst, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memmove(dst, src, sl);   /* dst may overlap src */
-    memcpy(dst, hdr, 8);
+    sid_buf tmp = {};
+    if (!tt_peek_copy(tmp.b, src, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    memcpy(tmp.b, hdr, 8);
+    if (!tt_poke_copy(dst, tmp.b, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI DWORD *tt_GetSidSubAuthority(void *s, DWORD i) { tt_set_last_error(0); return (DWORD *)((BYTE *)s + 8 + 4 * i); }
@@ -2507,11 +2527,10 @@ static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid
     if (domain) {
         if (!tt_mem_readable(domain, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         BYTE hdr[8];
-        tt_read_once(hdr, domain);
+        if (!tt_peek_copy(hdr, domain, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (hdr[0] != 1 || hdr[1] > 15) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD dl = 8u + 4u * hdr[1];
-        if (!tt_mem_readable(domain, dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(dom_snap.b, domain, dl);
+        if (!tt_mem_readable(domain, dl) || !tt_peek_copy(dom_snap.b, domain, dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         dom_snap.b[0] = hdr[0]; dom_snap.b[1] = hdr[1];
         have_dom = true;
     }
@@ -2528,11 +2547,22 @@ static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid
     else for (const wk &w : known) if (w.type == type) { b = wk_sid(w); found = true; break; }
     if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD l = sid_len(b.b);
-    DWORD cap = *len;
-    if (cap < l) { *len = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!sid) { *len = l; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* Win11 26100: writes required size even when pSid == NULL */
-    if (!tt_mem_writable(sid, l)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memcpy(sid, b.b, l); *len = l;
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, len, sizeof cap)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (cap < l) {
+        if (!tt_poke_copy(len, &l, sizeof l)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!sid) {
+        if (!tt_poke_copy(len, &l, sizeof l)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }   /* Win11 26100: writes required size even when pSid == NULL */
+    if (!tt_mem_writable(sid, l) || !tt_poke_copy(sid, b.b, l) || !tt_poke_copy(len, &l, sizeof l)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 char *tt_sec::sid_string(const void *s)
@@ -2553,7 +2583,8 @@ static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
     WCHAR *w = (WCHAR *)tt_local_alloc((n + 1) * 2, false);
     if (!w) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)a[i];
-    free(a); *out = w;
+    free(a);
+    if (!tt_poke_copy(out, &w, sizeof w)) { tt_heap_free(w); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt_set_last_error(0);   /* the SDDL converters report ERROR_SUCCESS too */
     return TRUE;
 }
@@ -2569,7 +2600,7 @@ static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
     char *r = (char *)tt_local_alloc(n + 1, false);
     if (!r) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(r, a, n + 1); free(a);
-    *out = r;
+    if (!tt_poke_copy(out, &r, sizeof r)) { tt_heap_free(r); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }

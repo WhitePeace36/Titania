@@ -26745,3 +26745,15 @@ src/p4_satellites.cpp                  ^test_h64_p0_av1_1440\b
 src/pipe.cpp                           ^test_h64_p0_av1_1440\b
 src/spawn.cpp                          ^test_h64_p0_av1_1440\b
 tests/test_h64_p0_av1_1440.c           ^test_h64_p0_av1_1440\b
+src/shlwapi.cpp                        ^test_h64_p0_av2_1440\b
+src/mfplat.cpp                         ^test_h64_p0_av2_1440\b
+src/wgi.cpp                            ^test_h64_p0_av2_1440\b
+src/loader_api.cpp                     ^test_h64_p0_av2_1440\b
+src/file_path.cpp                      ^test_h64_p0_av2_1440\b
+src/kernel32_ext.cpp                   ^test_h64_p0_av2_1440\b
+src/security.cpp                       ^test_h64_p0_av2_1440\b
+src/security_access.cpp                ^test_h64_p0_av2_1440\b
+src/security_objects.cpp               ^test_h64_p0_av2_1440\b
+src/comdlg.cpp                         ^test_h64_p0_av2_1440\b
+src/crypto.cpp                         ^test_h64_p0_av2_1440\b
+tests/test_h64_p0_av2_1440.c           ^test_h64_p0_av2_1440\b

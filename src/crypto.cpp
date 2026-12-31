@@ -2665,10 +2665,8 @@ static WINAPI NTSTATUS_ tt_SystemFunction001(const BYTE *data, const BYTE *key, 
 {
     if (!sf_rd(data, 8) || !sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
     BYTE k[7], in[8], out[8];
-    memcpy(k, key, sizeof k);
-    memcpy(in, data, sizeof in);
-    bool ok = sf_des_block(k, in, out, true);
-    if (ok) memcpy(output, out, sizeof out);
+    bool ok = tt_peek_copy(k, key, sizeof k) && tt_peek_copy(in, data, sizeof in) &&
+              sf_des_block(k, in, out, true) && tt_poke_copy(output, out, sizeof out);
     explicit_bzero(k, sizeof k);
     explicit_bzero(in, sizeof in);
     explicit_bzero(out, sizeof out);
@@ -2679,10 +2677,8 @@ static WINAPI NTSTATUS_ tt_SystemFunction002(const BYTE *data, const BYTE *key, 
 {
     if (!sf_rd(data, 8) || !sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
     BYTE k[7], in[8], out[8];
-    memcpy(k, key, sizeof k);
-    memcpy(in, data, sizeof in);
-    bool ok = sf_des_block(k, in, out, false);
-    if (ok) memcpy(output, out, sizeof out);
+    bool ok = tt_peek_copy(k, key, sizeof k) && tt_peek_copy(in, data, sizeof in) &&
+              sf_des_block(k, in, out, false) && tt_poke_copy(output, out, sizeof out);
     explicit_bzero(k, sizeof k);
     explicit_bzero(in, sizeof in);
     explicit_bzero(out, sizeof out);
@@ -2694,9 +2690,8 @@ static WINAPI NTSTATUS_ tt_SystemFunction003(const BYTE *key, BYTE *output)
     if (!sf_rd(key, 7) || !sf_wr(output, 8)) return ST_UNSUCCESSFUL;
     static const BYTE magic[8] = { 'K', 'G', 'S', '!', '@', '#', '$', '%' };
     BYTE k[7], out[8];
-    memcpy(k, key, sizeof k);
-    bool ok = sf_des_block(k, magic, out, true);
-    if (ok) memcpy(output, out, sizeof out);
+    bool ok = tt_peek_copy(k, key, sizeof k) && sf_des_block(k, magic, out, true) &&
+              tt_poke_copy(output, out, sizeof out);
     explicit_bzero(k, sizeof k);
     explicit_bzero(out, sizeof out);
     return ok ? ST_OK : ST_UNSUCCESSFUL;
@@ -2933,9 +2928,9 @@ static WINAPI NTSTATUS_ tt_SystemFunction006(const char *password, BYTE *hash)
     if (!tt_safe_strnlen(password, 1, 14, &len) || !sf_wr(hash, 16)) return ST_UNSUCCESSFUL;
     static const BYTE magic[8] = { 'K', 'G', 'S', '!', '@', '#', '$', '%' };
     BYTE pwd[14] = {}, out[16];
-    memcpy(pwd, password, len);
-    bool ok = sf_des_block(pwd, magic, out, true) && sf_des_block(pwd + 7, magic, out + 8, true);
-    if (ok) memcpy(hash, out, sizeof out);
+    bool ok = (!len || tt_peek_copy(pwd, password, len)) &&
+              sf_des_block(pwd, magic, out, true) && sf_des_block(pwd + 7, magic, out + 8, true) &&
+              tt_poke_copy(hash, out, sizeof out);
     explicit_bzero(pwd, sizeof pwd);
     explicit_bzero(out, sizeof out);
     return ok ? ST_OK : ST_UNSUCCESSFUL;
@@ -2944,13 +2939,23 @@ static WINAPI NTSTATUS_ tt_SystemFunction006(const char *password, BYTE *hash)
 /* NT one-way function: MD4 of the UTF-16 password bytes */
 static WINAPI NTSTATUS_ tt_SystemFunction007(const UNICODE_STRING *string, BYTE *hash)
 {
-    if (!sf_rd(string, sizeof *string) || !sf_wr(hash, 16)) return ST_UNSUCCESSFUL;
-    USHORT n = string->Length;
-    const WCHAR *buf = string->Buffer;
-    if (n && !sf_rd(buf, n)) return ST_UNSUCCESSFUL;
+    UNICODE_STRING us{};
+    if (!sf_rd(string, sizeof us) || !sf_wr(hash, 16) || !tt_peek_copy(&us, string, sizeof us))
+        return ST_UNSUCCESSFUL;
+    USHORT n = us.Length;
+    if (n && !sf_rd(us.Buffer, n)) return ST_UNSUCCESSFUL;
+    BYTE sbo[256];
+    tt::TryBuf dyn;
+    BYTE *staged = sbo;
+    if (n > sizeof sbo) {
+        if (!dyn.resize(n)) return ST_NO_MEMORY;
+        staged = dyn.bytes();
+    }
     BYTE out[16];
-    bool ok = sf_md4(n ? (const void *)buf : (const void *)"", n, out);
-    if (ok) memcpy(hash, out, sizeof out);
+    bool ok = (!n || tt_peek_copy(staged, us.Buffer, n)) &&
+              sf_md4(n ? (const void *)staged : (const void *)"", n, out) &&
+              tt_poke_copy(hash, out, sizeof out);
+    if (n) explicit_bzero(staged, n);
     explicit_bzero(out, sizeof out);
     return ok ? ST_OK : ST_UNSUCCESSFUL;
 }
@@ -2961,12 +2966,12 @@ static WINAPI NTSTATUS_ tt_SystemFunction008(const BYTE *challenge, const BYTE *
 {
     if (!sf_rd(challenge, 8) || !sf_rd(hash, 16) || !sf_wr(response, 24)) return ST_UNSUCCESSFUL;
     BYTE key[21] = {}, chal[8], out[24];
-    memcpy(key, hash, 16);
-    memcpy(chal, challenge, 8);
-    bool ok = sf_des_block(key, chal, out, true) && sf_des_block(key + 7, chal, out + 8, true) &&
-              sf_des_block(key + 14, chal, out + 16, true);
-    if (ok) memcpy(response, out, sizeof out);
+    bool ok = tt_peek_copy(key, hash, 16) && tt_peek_copy(chal, challenge, 8) &&
+              sf_des_block(key, chal, out, true) && sf_des_block(key + 7, chal, out + 8, true) &&
+              sf_des_block(key + 14, chal, out + 16, true) &&
+              tt_poke_copy(response, out, sizeof out);
     explicit_bzero(key, sizeof key);
+    explicit_bzero(chal, sizeof chal);
     explicit_bzero(out, sizeof out);
     return ok ? ST_OK : ST_UNSUCCESSFUL;
 }
@@ -2977,9 +2982,8 @@ static WINAPI NTSTATUS_ tt_SystemFunction010(void *unknown, const BYTE *data, BY
     (void)unknown;
     if (!sf_rd(data, 16) || !sf_wr(hash, 16)) return ST_UNSUCCESSFUL;
     BYTE in[16], out[16];
-    memcpy(in, data, sizeof in);
-    bool ok = sf_md4(in, sizeof in, out);
-    if (ok) memcpy(hash, out, sizeof out);
+    bool ok = tt_peek_copy(in, data, sizeof in) && sf_md4(in, sizeof in, out) &&
+              tt_poke_copy(hash, out, sizeof out);
     explicit_bzero(in, sizeof in);
     explicit_bzero(out, sizeof out);
     return ok ? ST_OK : ST_UNSUCCESSFUL;

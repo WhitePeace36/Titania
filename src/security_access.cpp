@@ -2814,19 +2814,22 @@ static void hw_profile(HW_PROFILE_INFOW_ *info)
 static WINAPI BOOL tt_GetCurrentHwProfileW(HW_PROFILE_INFOW_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    hw_profile(info);
+    HW_PROFILE_INFOW_ w;
+    hw_profile(&w);
+    if (!tt_poke_copy(info, &w, sizeof w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCurrentHwProfileA(HW_PROFILE_INFOA_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     HW_PROFILE_INFOW_ w; hw_profile(&w);
-    memset(info, 0, sizeof *info);
-    info->dwDockInfo = w.dwDockInfo;
-    for (int i = 0; i < 38 && w.szHwProfileGuid[i]; i++) info->szHwProfileGuid[i] = (char)w.szHwProfileGuid[i];
+    HW_PROFILE_INFOA_ a = {};
+    a.dwDockInfo = w.dwDockInfo;
+    for (int i = 0; i < 38 && w.szHwProfileGuid[i]; i++) a.szHwProfileGuid[i] = (char)w.szHwProfileGuid[i];
     char *n = tt_w2acp(w.szHwProfileName, -1);
-    snprintf(info->szHwProfileName, sizeof info->szHwProfileName, "%s", n ? n : "");
+    snprintf(a.szHwProfileName, sizeof a.szHwProfileName, "%s", n ? n : "");
     free(n);
+    if (!tt_poke_copy(info, &a, sizeof a)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 /* InitiateSystemShutdown(Ex)/InitiateShutdown: like ExitWindowsEx, a Windows program cannot shut the

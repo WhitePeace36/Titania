@@ -154,7 +154,8 @@ static WINAPI void *tt_ILClone(const void *pidl)
     UINT n = pidl_size(pidl);
     if (!n) return nullptr;
     void *p = co_alloc(n);
-    if (p) memcpy(p, pidl, n);
+    if (!p) return nullptr;
+    if (!tt_peek_copy(p, pidl, n)) { tt_CoTaskMemFree(p); return nullptr; }
     return p;
 }
 static WINAPI void *tt_ILFindLastID(const void *pidl)

@@ -10,6 +10,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/dos_wild.h"
 #include "util/drive_links.h"
 #include "util/close_error.h"
@@ -3778,13 +3779,28 @@ static HANDLE find_handle(tt_object *o)
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
     tt::KeepErrno ke;
-    if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    std::string pat_s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pat, pat_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (pat_s.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    tt::AU u8pat(pat, tt_file_cp());
+    if (!tt_mem_writable(fd, sizeof *fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    tt::AU u8pat(pat_s.c_str(), tt_file_cp());
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool dev;
-    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); fill_find_a(fd, name, &st, fm); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return FIND_DEVICE_HANDLE; }
+    if (find_device(u8pat, name, sizeof name, &dev)) {
+        WIN32_FIND_DATAA local_fd;
+        memset(&st, 0, sizeof st);
+        fill_find_a(&local_fd, name, &st, fm);
+        local_fd.dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&local_fd.ftCreationTime, 0, 3 * sizeof(FILETIME));
+        if (!tt_poke_copy(fd, &local_fd, sizeof local_fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+        return FIND_DEVICE_HANDLE;
+    }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
@@ -3797,7 +3813,12 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
         tt_set_last_error(fm.err ? fm.err : find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
-    fill_find_a(fd, name, &st, fm);
+    WIN32_FIND_DATAA local_fd;
+    fill_find_a(&local_fd, name, &st, fm);
+    if (!tt_poke_copy(fd, &local_fd, sizeof local_fd)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return INVALID_HANDLE_VALUE;
+    }
     return find_handle(o.release());
 }
 extern void tt_code_name(const void *pc, char *out, size_t n);

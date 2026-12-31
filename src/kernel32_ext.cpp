@@ -591,16 +591,22 @@ static WINAPI DWORD tt_GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
     DWORD mask = gld ? gld() : (1u << 2), need = 0;
     for (int i = 0; i < 26; i++) if (mask & (1u << i)) need += 4;
     if (len < need + 1) return need + 1;
+    if (!buf || !tt_mem_writable(buf, (size_t)(need + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_NOACCESS, 0);
+    WCHAR tmp[26 * 4 + 1];
     DWORD o = 0;
-    for (int i = 0; i < 26; i++) if (mask & (1u << i)) { buf[o++] = (WCHAR)('A' + i); buf[o++] = ':'; buf[o++] = '\\'; buf[o++] = 0; }
-    buf[o] = 0;
+    for (int i = 0; i < 26; i++) if (mask & (1u << i)) { tmp[o++] = (WCHAR)('A' + i); tmp[o++] = ':'; tmp[o++] = '\\'; tmp[o++] = 0; }
+    tmp[o] = 0;
+    if (!tt_poke_copy(buf, tmp, (size_t)(need + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_NOACCESS, 0);
     return need;
 }
 static WINAPI TT_NOSP DWORD tt_GetLogicalDriveStringsA(DWORD len, char *buf)
 {
     WCHAR w[26 * 4 + 1]; DWORD n = tt_GetLogicalDriveStringsW(sizeof w / 2, w);
     if (len < n + 1) return n + 1;
-    for (DWORD i = 0; i <= n; i++) buf[i] = (char)w[i];
+    if (!buf || !tt_mem_writable(buf, n + 1)) return set_error_ret(ERROR_NOACCESS, 0);
+    char a[26 * 4 + 1];
+    for (DWORD i = 0; i <= n; i++) a[i] = (char)w[i];
+    if (!tt_poke_copy(buf, a, n + 1)) return set_error_ret(ERROR_NOACCESS, 0);
     return n;
 }
 
@@ -896,8 +902,16 @@ static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
     const std::u16string text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
     size_t n = text.size();
     tt_set_last_error(0);
-    if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)(n + 1); }
-    memcpy(buf, text.c_str(), (n + 1) * 2);
+    if (len < n + 1) {
+        if (buf && len) {
+            WCHAR z = 0;
+            if (!tt_mem_writable(buf, sizeof z) || !tt_poke_copy(buf, &z, sizeof z))
+                return set_error_ret(ERROR_NOACCESS, 0);
+        }
+        return (DWORD)(n + 1);
+    }
+    if (!buf || !tt_mem_writable(buf, (n + 1) * sizeof(WCHAR)) || !tt_poke_copy(buf, text.c_str(), (n + 1) * sizeof(WCHAR)))
+        return set_error_ret(ERROR_NOACCESS, 0);
     return (DWORD)n;
 }
 /* the same in the ANSI code page: lengths in bytes */
@@ -908,11 +922,19 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
     size_t n = a ? strlen(a) : 0;
     if (len < n + 1) {
         free(a);
-        if (buf && len) buf[0] = 0;
+        if (buf && len) {
+            char z = 0;
+            if (!tt_mem_writable(buf, 1) || !tt_poke_copy(buf, &z, 1))
+                return set_error_ret(ERROR_NOACCESS, 0);
+        }
         return (DWORD)(n + 1);
     }
-    if (a) memcpy(buf, a, n + 1);
-    else buf[0] = 0;
+    char z = 0;
+    const char *src = a ? a : &z;
+    if (!buf || !tt_mem_writable(buf, n + 1) || !tt_poke_copy(buf, src, n + 1)) {
+        free(a);
+        return set_error_ret(ERROR_NOACCESS, 0);
+    }
     bool trail = n && a && a[n - 1] == '\\';
     free(a);
     /* the whole path is copied, but a trailing backslash is not counted (Win8 and later, Win11 26100; Wine's
@@ -3668,9 +3690,15 @@ static __attribute__((noinline)) DWORD get_proc_image_filename_via_nt(void *fn, 
     memcpy(&us, qbuf, sizeof us);
     size_t n = us.Length / 2u;
     if (!buf || n >= len) { tt_heap_free(qbuf); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
-    if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u)) memcpy(buf, us.Buffer, n * 2u);
-    else n = 0;
-    buf[n] = 0;
+    if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) { tt_heap_free(qbuf); return set_error_ret(ERROR_NOACCESS, 0); }
+    std::u16string staged;
+    if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u)) {
+        if (!tt::try_str_reset_resize(staged, n)) { tt_heap_free(qbuf); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+        if (!tt_peek_copy(&staged[0], us.Buffer, n * 2u)) { staged.clear(); n = 0; }
+    } else {
+        n = 0;
+    }
+    if (!tt_poke_copy(buf, staged.c_str(), (n + 1) * sizeof(WCHAR))) { tt_heap_free(qbuf); return set_error_ret(ERROR_NOACCESS, 0); }
     tt_heap_free(qbuf);
     tt_set_last_error(saved);
     return (DWORD)n;
@@ -3701,7 +3729,8 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
     if (!n) return 0;
     std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)w, n));
     if (!buf || nt.size() >= len) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
-    memcpy(buf, nt.c_str(), (nt.size() + 1) * 2);
+    if (!tt_mem_writable(buf, (nt.size() + 1) * 2) || !tt_poke_copy(buf, nt.c_str(), (nt.size() + 1) * 2))
+        return set_error_ret(ERROR_NOACCESS, 0);
     tt_set_last_error(saved);
     return (DWORD)nt.size();
 }
@@ -3735,7 +3764,8 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
     if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     size_t l = strlen(u);
     if (!buf || l >= len) { free(u); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
-    memcpy(buf, u, l + 1); free(u);
+    if (!tt_mem_writable(buf, l + 1) || !tt_poke_copy(buf, u, l + 1)) { free(u); return set_error_ret(ERROR_NOACCESS, 0); }
+    free(u);
     return (DWORD)l;
 }
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
@@ -3793,11 +3823,16 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
     }
     DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(HMODULE), (DWORD)list.size()) * (DWORD)sizeof(HMODULE);
     if (fill) {
-        if (!mods || !tt_mem_writable(mods, fill)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
-        memcpy(mods, list.data(), fill);
+        if (!mods || !tt_mem_writable(mods, fill) || !tt_poke_copy(mods, list.data(), fill)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000005u);
+            return FALSE;
+        }
     }
-    if (!needed || !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
-    *needed = (DWORD)(list.size() * sizeof(HMODULE));
+    DWORD need = (DWORD)(list.size() * sizeof(HMODULE));
+    if (!needed || !tt_mem_writable(needed, sizeof *needed) || !tt_poke_copy(needed, &need, sizeof need)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005u);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed) { return tt_K32EnumProcessModulesEx(p, mods, cb, needed, 0); }
@@ -3842,8 +3877,7 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
         found = target ? tt::with_module_by_addr(target, copy_info) : copy_info(tt_main_module);
     }
     if (!found || !mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_HANDLE, FALSE);
-    if (!tt_mem_writable(mi, sizeof *mi)) return set_error_ret(ERROR_NOACCESS, FALSE);
-    *mi = info;
+    if (!tt_mem_writable(mi, sizeof *mi) || !tt_poke_copy(mi, &info, sizeof info)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
@@ -3857,12 +3891,14 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
     std::vector<DWORD> ids = tt_visible_pids();
     for (DWORD &id : ids) id = tt_win_id(id);
     DWORD n = std::min<DWORD>(cb / sizeof(DWORD), (DWORD)ids.size()), filled = n * (DWORD)sizeof(DWORD);
-    if (filled && (!pids || !tt_mem_writable(pids, filled))) {
+    if (filled && (!pids || !tt_mem_writable(pids, filled) || !tt_poke_copy(pids, ids.data(), filled))) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
-    if (filled) memcpy(pids, ids.data(), filled);
-    memcpy(needed, &filled, sizeof filled);
+    if (!tt_poke_copy(needed, &filled, sizeof filled)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
+        return FALSE;
+    }
     return TRUE;
 }
 struct PROCESS_MEMORY_COUNTERS_EX2_ {
@@ -3958,7 +3994,7 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     m.PeakPagefileUsage = (SIZE_T)private_peak(!pid, m.PagefileUsage + (v[0] > v[1] ? v[0] - v[1] : 0));
     m.PrivateWorkingSetSize = v[2];
     m.SharedCommitUsage = (uint64_t)v[3];
-    memcpy(c, &m, m.cb);
+    if (!tt_poke_copy(c, &m, m.cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 struct PERFORMANCE_INFORMATION_ { DWORD cb; SIZE_T CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache,
@@ -3973,21 +4009,22 @@ struct PERFORMANCE_INFORMATION_ { DWORD cb; SIZE_T CommitTotal, CommitLimit, Com
 static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD cb)
 {
     if (!pi || cb < sizeof *pi) { tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */); return FALSE; }
+    if (!tt_mem_writable(pi, sizeof *pi)) return set_error_ret(ERROR_NOACCESS, FALSE);
     const SIZE_T pg = 4096;
     auto pages = [](long long kb) { return kb > 0 ? (SIZE_T)(kb / 4) : (SIZE_T)0; };
-    memset(pi, 0, sizeof *pi);
-    pi->cb = sizeof *pi; pi->PageSize = pg;
+    PERFORMANCE_INFORMATION_ out = {};
+    out.cb = sizeof out; out.PageSize = pg;
     tt_mem mem; tt_mem_snapshot(&mem);   /* one read of meminfo, the values GlobalMemoryStatusEx reports */
-    pi->PhysicalTotal = (SIZE_T)(mem.total / pg);
-    pi->PhysicalAvailable = (SIZE_T)(mem.avail / pg);
-    pi->SystemCache = pages((long long)mem.cache_kb);
-    pi->KernelPaged = pages((long long)mem.paged_kb); pi->KernelNonpaged = pages((long long)mem.nonpaged_kb);
-    pi->KernelTotal = pi->KernelPaged + pi->KernelNonpaged;
+    out.PhysicalTotal = (SIZE_T)(mem.total / pg);
+    out.PhysicalAvailable = (SIZE_T)(mem.avail / pg);
+    out.SystemCache = pages((long long)mem.cache_kb);
+    out.KernelPaged = pages((long long)mem.paged_kb); out.KernelNonpaged = pages((long long)mem.nonpaged_kb);
+    out.KernelTotal = out.KernelPaged + out.KernelNonpaged;
     unsigned long long charge = mem.charge_kb, limit = mem.limit_kb;
     /* the same charge and limit as SystemPerformanceInformation (bug: RAM + swap from sysinfo next to
      * a charge of its own, the limit could stand below the charge) */
-    pi->CommitLimit = (SIZE_T)(limit * 1024 / pg);
-    pi->CommitTotal = pi->CommitPeak = (SIZE_T)(charge * 1024 / pg);
+    out.CommitLimit = (SIZE_T)(limit * 1024 / pg);
+    out.CommitTotal = out.CommitPeak = (SIZE_T)(charge * 1024 / pg);
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static DWORD p, t, h; static int64_t at;   /* lk; kept for a second: overlays and performance HUDs poll this */
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
@@ -3998,7 +4035,8 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
         if (!p || now - at >= 1000) { tt_visible_totals(&p, &t, &h); at = now; }
         out_p = p; out_t = t; out_h = h;
     }
-    pi->ProcessCount = out_p; pi->ThreadCount = out_t; pi->HandleCount = out_h;
+    out.ProcessCount = out_p; out.ThreadCount = out_t; out.HandleCount = out_h;
+    if (!tt_poke_copy(pi, &out, sizeof out)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 /* EmptyWorkingSet is SetProcessWorkingSetSizeEx(-1, -1): the same handle and PROCESS_SET_QUOTA checks (rtl.cpp) */
@@ -5942,13 +5980,15 @@ static int machine_attributes(USHORT machine)
 static WINAPI LONG tt_IsWow64GuestMachineSupported(USHORT machine, BOOL *supported)
 {
     if (!supported) return (LONG)0x80070057;   /* E_INVALIDARG */
-    *supported = machine == 0x14C && tt_wow64_i386_supported();
+    BOOL v = machine == 0x14C && tt_wow64_i386_supported();
+    if (!tt_mem_writable(supported, sizeof *supported) || !tt_poke_copy(supported, &v, sizeof v)) return (LONG)0x80004003;   /* E_POINTER */
     return 0;   /* S_OK */
 }
 static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
 {
     if (!attrs) return (LONG)0x80070057;
-    *attrs = machine_attributes(machine);
+    int v = machine_attributes(machine);
+    if (!tt_mem_writable(attrs, sizeof *attrs) || !tt_poke_copy(attrs, &v, sizeof v)) return (LONG)0x80004003;   /* E_POINTER */
     return 0;   /* S_OK */
 }
 
@@ -5957,19 +5997,39 @@ static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
 extern WINAPI ULONG tt_numa_highest(void);                /* kernel32_sysinfo.cpp */
 extern ULONGLONG tt_numa_mask(ULONG node), tt_numa_avail(ULONG node);
 static UCHAR node_of_cpu(int cpu) { for (ULONG n = tt_numa_highest(); n; n--) if (tt_numa_mask(n) >> cpu & 1) return (UCHAR)n; return 0; }
-static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n) { if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *n = tt_numa_highest(); return TRUE; }
+static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n)
+{
+    if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    ULONG v = tt_numa_highest();
+    if (!tt_mem_writable(n, sizeof *n) || !tt_poke_copy(n, &v, sizeof v)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    return TRUE;
+}
 static WINAPI BOOL tt_GetNumaProcessorNode(UCHAR cpu, UCHAR *node)
 {
     if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (cpu >= tt_ncpus()) { *node = 0xFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
-    *node = node_of_cpu(cpu);
+    if (!tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (cpu >= tt_ncpus()) {
+        UCHAR bad = 0xFF;
+        if (!tt_poke_copy(node, &bad, sizeof bad)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    UCHAR v = node_of_cpu(cpu);
+    if (!tt_poke_copy(node, &v, sizeof v)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *p, USHORT *node)
 {
     if (!p || !node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (p->Group || p->Number >= tt_ncpus() || p->Reserved) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
-    *node = node_of_cpu(p->Number);
+    PROCESSOR_NUMBER_ pn{};
+    if (!tt_mem_readable(p, sizeof *p) || !tt_peek_copy(&pn, p, sizeof pn) || !tt_mem_writable(node, sizeof *node))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (pn.Group || pn.Number >= tt_ncpus() || pn.Reserved) {
+        USHORT bad = 0xFFFF;
+        if (!tt_poke_copy(node, &bad, sizeof bad)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    USHORT v = node_of_cpu(pn.Number);
+    if (!tt_poke_copy(node, &v, sizeof v)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMask(UCHAR node, ULONGLONG *mask)
@@ -5977,7 +6037,7 @@ static WINAPI BOOL tt_GetNumaNodeProcessorMask(UCHAR node, ULONGLONG *mask)
     if (!mask || node > tt_numa_highest()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(mask, sizeof *mask)) return set_error_ret(ERROR_NOACCESS, FALSE);
     ULONGLONG v = tt_numa_mask(node);
-    memcpy(mask, &v, sizeof v);
+    if (!tt_poke_copy(mask, &v, sizeof v)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *ga)
@@ -5986,7 +6046,7 @@ static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *g
     if (!tt_mem_writable(ga, sizeof *ga)) return set_error_ret(ERROR_NOACCESS, FALSE);
     GROUP_AFFINITY_ v = {};
     v.Mask = (ULONG_PTR)tt_numa_mask(node);
-    memcpy(ga, &v, sizeof v);
+    if (!tt_poke_copy(ga, &v, sizeof v)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes)
@@ -5994,7 +6054,7 @@ static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes
     if (!bytes || node > tt_numa_highest()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(bytes, sizeof *bytes)) return set_error_ret(ERROR_NOACCESS, FALSE);
     ULONGLONG v = tt_numa_avail(node);   /* the only node's: GlobalMemoryStatusEx's ullAvailPhys (bug: sysinfo's MemFree) */
-    memcpy(bytes, &v, sizeof v);
+    if (!tt_poke_copy(bytes, &v, sizeof v)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) { return tt_GetNumaAvailableMemoryNodeEx(node, bytes); }
@@ -6006,14 +6066,14 @@ static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
     if (!ret) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(ret, sizeof *ret)) return set_error_ret(ERROR_NOACCESS, FALSE);
     ULONG zero = 0;
-    memcpy(ret, &zero, sizeof zero);
+    if (!tt_poke_copy(ret, &zero, sizeof zero)) return set_error_ret(ERROR_NOACCESS, FALSE);
     if (len < sizeof(ULONG)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(map, len, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
     ULONG n = 0;
     LONG st = (LONG)tt_nt_query_system_info_internal(cls, map, len, &n);
     if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
-    memcpy(ret, &n, sizeof n);
+    if (!tt_poke_copy(ret, &n, sizeof n)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaProcessorMap(void *map, ULONG len, ULONG *ret) { return numa_map(55 /* SystemNumaProcessorMap */, map, len, ret); }
@@ -6858,12 +6918,17 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
     DWORD write_chars = len >= size ? size : (len + 1);
     if (!tt_mem_writable(buf, (size_t)write_chars * sizeof(WCHAR)))
         return set_error_ret(ERROR_NOACCESS, 0);
+    WCHAR z = 0;
     if (len >= size) {
-        memcpy(buf, us->Buffer, (size - 1) * sizeof(WCHAR)); buf[size - 1] = 0;
+        if ((size > 1 && !tt_poke_copy(buf, us->Buffer, (size - 1) * sizeof(WCHAR))) ||
+            !tt_poke_copy(buf + (size - 1), &z, sizeof z))
+            return set_error_ret(ERROR_NOACCESS, 0);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return size;
     }
-    memcpy(buf, us->Buffer, len * sizeof(WCHAR)); buf[len] = 0;
+    if ((len && !tt_poke_copy(buf, us->Buffer, len * sizeof(WCHAR))) ||
+        !tt_poke_copy(buf + len, &z, sizeof z))
+        return set_error_ret(ERROR_NOACCESS, 0);
     tt_set_last_error(0);
     return len;
 }
@@ -6891,13 +6956,19 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
     char *u = tt_w2acp(w, -1);
     if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     DWORD l = (DWORD)strlen(u);
+    DWORD write_bytes = l >= size ? size : (l + 1);
+    if (!tt_mem_writable(buf, write_bytes)) { free(u); return set_error_ret(ERROR_NOACCESS, 0); }
     if (l >= size) {
-        memcpy(buf, u, size - 1); buf[size - 1] = 0;
+        char za = 0;
+        if ((size > 1 && !tt_poke_copy(buf, u, size - 1)) || !tt_poke_copy(buf + (size - 1), &za, 1)) {
+            free(u);
+            return set_error_ret(ERROR_NOACCESS, 0);
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         free(u);
         return size;
     }
-    memcpy(buf, u, l + 1);
+    if (!tt_poke_copy(buf, u, l + 1)) { free(u); return set_error_ret(ERROR_NOACCESS, 0); }
     free(u);
     return l;
 }
