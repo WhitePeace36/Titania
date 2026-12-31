@@ -614,6 +614,37 @@ static void test_ph1_aud_03_wmvcore(const BYTE *avi, size_t avi_len)
         SetEvent(stm->ev_release);
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
         CHECK(cx.got_samples >= 1);
+
+        /* Review item 5: concurrent Close() + OpenStream(new_stm) while read thread is blocked
+         * inside IStream::Read must reject stale open_gen without touching the newly opened stream. */
+        BlockIStream *stm2 = (BlockIStream *)calloc(1, sizeof *stm2);
+        stm2->iface.lpVtbl = &g_bistm_vtbl;
+        stm2->refs = 1;
+        stm2->data = avi;
+        stm2->size = avi_len;
+        stm2->ev_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        stm2->ev_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+        ResetEvent(stm->ev_entered);
+        ResetEvent(stm->ev_release);
+        InterlockedExchange(&stm->blocked_once, 0);
+        InterlockedExchange(&stm->arm_block, 1);
+        WmReadCtx cx2 = { rdr, stm, 0 };
+        HANDLE th2 = CreateThread(NULL, 0, wm_read_thread, &cx2, 0, NULL);
+        CHECK(th2 != NULL);
+        if (WaitForSingleObject(stm->ev_entered, 5000) == WAIT_OBJECT_0) {
+            CHECK_HR(rdr->lpVtbl->Close(rdr), S_OK);
+            CHECK_HR(rdr->lpVtbl->OpenStream(rdr, &stm2->iface), S_OK);
+        }
+        SetEvent(stm->ev_release);
+        if (th2) { WaitForSingleObject(th2, 5000); CloseHandle(th2); }
+        /* Newly opened stream must cleanly yield its first sample at timestamp 0 */
+        IUnknown *sbuf = NULL; QWORD sts = 1, sdur = 0; DWORD sfl = 0, sout = 0; WORD snum2 = 0;
+        CHECK_HR(rdr->lpVtbl->GetNextSample(rdr, 0, &sbuf, &sts, &sdur, &sfl, &sout, &snum2), S_OK);
+        CHECK(sbuf != NULL && sts == 0);
+        if (sbuf) IUnknown_Release(sbuf);
+        IStream_Release(&stm2->iface);
+
         CHECK_HR(rdr->lpVtbl->Close(rdr), S_OK);
         rdr->lpVtbl->Release(rdr);
     }
@@ -631,6 +662,7 @@ struct SpyDev {
     SpyCtx *ctx;
     LONG create_tex_cnt;
     LONG create_query_cnt;
+    LONG live_query_cnt;
     LONG update_cnt;
     LONG end_cnt;
     LONG flush_cnt;
@@ -641,7 +673,13 @@ static void *g_spyq_vtbl[8], *g_spyt_vtbl[12], *g_spyc_vtbl[116], *g_spyd_vtbl[4
 
 static HRESULT WINAPI spyq_QI(void *s, REFIID r, void **o) { (void)r; *o = s; InterlockedIncrement(&((SpyQuery *)s)->refs); return S_OK; }
 static ULONG WINAPI spyq_AddRef(void *s) { return (ULONG)InterlockedIncrement(&((SpyQuery *)s)->refs); }
-static ULONG WINAPI spyq_Release(void *s) { SpyQuery *q = (SpyQuery *)s; ULONG r = (ULONG)InterlockedDecrement(&q->refs); if (!r) free(q); return r; }
+static ULONG WINAPI spyq_Release(void *s)
+{
+    SpyQuery *q = (SpyQuery *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&q->refs);
+    if (!r) { InterlockedDecrement(&q->dev->live_query_cnt); free(q); }
+    return r;
+}
 
 static HRESULT WINAPI spyt_QI(void *s, REFIID r, void **o)
 {
@@ -699,6 +737,7 @@ static HRESULT WINAPI spyd_CreateQuery(void *s, const D3D11_QUERY_DESC *qd, void
     (void)qd;
     SpyDev *dev = (SpyDev *)s;
     InterlockedIncrement(&dev->create_query_cnt);
+    InterlockedIncrement(&dev->live_query_cnt);
     SpyQuery *q = (SpyQuery *)calloc(1, sizeof *q);
     q->vtbl = g_spyq_vtbl; q->refs = 1; q->dev = dev;
     *out = q;
@@ -728,7 +767,7 @@ static void test_ph1_aud_04_dxgi_query_pool(const BYTE *avi, size_t avi_len)
     g_spyd_vtbl[40] = (void *)spyd_GetImmCtx;
 
     SpyCtx sctx = { g_spyc_vtbl, 1, NULL };
-    SpyDev sdev = { g_spyd_vtbl, 1, &sctx, 0, 0, 0, 0, 0, 0 };
+    SpyDev sdev = { g_spyd_vtbl, 1, &sctx, 0, 0, 0, 0, 0, 0, 0 };
     sctx.dev = &sdev;
 
     UINT token = 0;
@@ -785,6 +824,8 @@ static void test_ph1_aud_04_dxgi_query_pool(const BYTE *avi, size_t avi_len)
     IMFSourceReader_Release(sr);
     IMFByteStream_Release(&bs->iface);
     IMFDXGIDeviceManager_Release(mgr);
+    /* Review item 3: pooled D3D11 query must be cleanly released with zero leaks */
+    CHECK(sdev.live_query_cnt == 0);
 }
 
 /* ---- Test 5: PH1-AUD-09 Direct plane copy, narrow sws scratch reuse, and zero-copy swr audio ---- */
@@ -1028,6 +1069,16 @@ static void test_ph1_aud_13_dshow_streaming(void)
             CHECK_HR(IPin_QueryInterface(pin, &IID_IMemInputPin, (void **)&mip), S_OK);
             CHECK_HR(IBaseFilter_Run(flt, 0), S_OK);
             if (mip) {
+                /* Review item 7: first push 20 small 512-byte samples + flush (filling all 16 WaveOut
+                 * hdr_pool_ slots with small buffers), then push 12 larger 16 KiB samples to exercise
+                 * undersized header eviction & pool replacement. */
+                for (int s = 0; s < 20; s++) {
+                    DsDummySample smp = { { &ds_vtbl }, 1, pcm, 512, 512,
+                                          (REFERENCE_TIME)s * 26666LL, (REFERENCE_TIME)(s + 1) * 26666LL };
+                    CHECK_HR(IMemInputPin_Receive(mip, &smp.iface), S_OK);
+                }
+                CHECK_HR(IPin_BeginFlush(pin), S_OK);
+                CHECK_HR(IPin_EndFlush(pin), S_OK);
                 for (int s = 0; s < 12; s++) {
                     DsDummySample smp = { { &ds_vtbl }, 1, pcm, (LONG)chunk_bytes, (LONG)chunk_bytes,
                                           (REFERENCE_TIME)s * 853333LL, (REFERENCE_TIME)(s + 1) * 853333LL };
@@ -1114,9 +1165,15 @@ static void test_ph1_aud_14_mf_sar(void)
             CHECK_HR(IMFStreamSink_ProcessSample(ss, smp), S_OK);
             IMFSample_Release(smp);
         }
-        Sleep(40);
-        CHECK_HR(IMFPresentationClock_Pause(clk), S_OK);
-        CHECK_HR(IMFPresentationClock_Start(clk, 0x7fffffffffffffffLL), S_OK);
+        /* Review item 1: rapid Pause/Restart/Stop/Start cycles during active off-lock Start()
+         * must neither silence a restarted stream nor hang ~AudioRenderer() on start_in_flight_. */
+        for (int cyc = 0; cyc < 4; cyc++) {
+            CHECK_HR(IMFPresentationClock_Pause(clk), S_OK);
+            CHECK_HR(IMFPresentationClock_Start(clk, 0x7fffffffffffffffLL), S_OK);
+        }
+        Sleep(20);
+        CHECK_HR(IMFPresentationClock_Stop(clk), S_OK);
+        CHECK_HR(IMFPresentationClock_Start(clk, 0), S_OK);
         CHECK_HR(IMFPresentationClock_Stop(clk), S_OK);
     }
 

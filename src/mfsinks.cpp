@@ -2583,6 +2583,13 @@ public:
         if (attrs) shr = with_sg(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, [&](const GUID &g) { tt::AppCall app; return attrs->GetGUID(g, &spec.session); });
         if (shr < 0) spec.session = GUID{};
         hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
+        if (hr < 0 && wasapi_ev_) {
+            fn_close_ev_(wasapi_ev_);
+            wasapi_ev_ = nullptr;
+            spec.event = nullptr;
+            spec.flags &= ~0x00040000u;
+            hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
+        }
         if (hr >= 0 && wasapi_ev_) hr = client_->SetEventHandle(wasapi_ev_);
         if (hr >= 0) tt_audio_client_rests(client_);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
@@ -2816,6 +2823,13 @@ public:
             bool stop = false, paused = false, use_event_wait = false;
             IAudioClient_ *start_cl = nullptr;
             unsigned start_gen = 0;
+            tt::UnwindUndo start_undo((void *)nullptr, [](void *arg) {
+                if (!arg) return;
+                auto *self = static_cast<AudioRenderer *>(arg);
+                tt::PlainLock pl(self->lock_);
+                self->start_in_flight_ = false;
+                pthread_cond_broadcast(&self->cond_);
+            }, /*at_end=*/true);
             {
                 tt::ScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_) { stop = true; }
@@ -2882,6 +2896,7 @@ public:
                                         playing_ = true;
                                         start_in_flight_ = true;
                                         start_gen = gen_;
+                                        start_undo.held(this);
                                     }
                                     done += n;
                                     end_ = t + (LONGLONG)done * 10000000 / rate_;
@@ -2909,7 +2924,7 @@ public:
                     tt::ScopedLock l(lock_);
                     if (shr < 0) {
                         if (gen_ == start_gen && client_ == start_cl) playing_ = false;
-                    } else if (shut_down_ || gen_ != start_gen || ts_state_ != MFCLOCK_STATE_RUNNING || client_ != start_cl) {
+                    } else if (shut_down_ || client_ != start_cl || !playing_ || ts_state_ != MFCLOCK_STATE_RUNNING) {
                         need_stop = true;
                     }
                 }
@@ -2918,6 +2933,7 @@ public:
                     tt::ScopedLock l(lock_);
                     start_in_flight_ = false;
                     pthread_cond_broadcast(&cond_);
+                    start_undo.end();
                 }
             }
             if (stop) break;

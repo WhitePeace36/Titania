@@ -389,24 +389,26 @@ static bool sync_shared_write_ex(void *dev, void *ctx, UINT misc, void **cached_
     if (!(misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_) &&
         dev && tt_probe_com_slots(dev, { 24 }) && tt_probe_com_slots(ctx, { 28, 29, 111 })) {
         void *q = cached_query ? *cached_query : nullptr;
-        bool own_q = false;
+        bool own_q = false, created = false;
         if (!q) {
             D3D11_QUERY_DESC_ qd = { 0 /* D3D11_QUERY_EVENT */, 0 };
             if (tt_d3d::create_query(dev, &qd, &q) >= 0 && q) {
+                created = true;
                 if (cached_query) *cached_query = q;
                 else own_q = true;
             }
         }
         if (q) {
-            tt::UnwindUndo q_undo(own_q ? q : nullptr, unwind_d3d_release);
+            tt::UnwindUndo q_undo(created ? q : nullptr, unwind_d3d_release);
             tt_d3d::end_query(ctx, q);
             tt_d3d::flush(ctx);
-            if (defer_wait && !own_q) return true;
-            wait_event_query(ctx, q);
-            if (own_q) {
+            if (defer_wait && !own_q) {
                 q_undo.end();
-                tt_d3d::release(q);
+                return true;
             }
+            wait_event_query(ctx, q);
+            q_undo.end();
+            if (own_q) tt_d3d::release(q);
             return false;
         }
     }
@@ -1085,11 +1087,11 @@ public:
                 D3D11_TEXTURE2D_DESC_ d = {};
                 tt_d3d::tex_desc(tex_, &d);
                 void *sq = nullptr;
+                tt::UnwindUndo sq_undo(nullptr, unwind_d3d_release);
                 {
                     tt::ScopedLock l(lock_);
-                    if (!syncing_) { sq = sync_query_; sync_query_ = nullptr; sync_pending_ = false; }
+                    if (!syncing_) { sq = sync_query_; sync_query_ = nullptr; sync_pending_ = false; sq_undo.held(sq); }
                 }
-                tt::UnwindUndo sq_undo(sq, unwind_d3d_release);
                 sync_shared_write_ex(dev, ctx, d.MiscFlags, &sq, false);
                 sq_undo.held(sq);
                 if (sq) {
@@ -1111,6 +1113,15 @@ public:
     void flush_pending_sync()
     {
         void *q = nullptr;
+        tt::UnwindUndo q_undo(nullptr, unwind_d3d_release);
+        tt::UnwindUndo sync_undo(nullptr, [](void *p) {
+            auto *self = static_cast<DxgiBuffer *>(p);
+            if (!self) return;
+            tt_mutex_lock_plain(&self->lock_);
+            self->syncing_ = false;
+            pthread_cond_broadcast(&self->map_cv_);
+            tt_mutex_unlock_plain(&self->lock_);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
             while (syncing_ && !tt_process_only_exiter())
@@ -1120,16 +1131,9 @@ public:
             sync_query_ = nullptr;
             sync_pending_ = false;
             syncing_ = true;
+            q_undo.held(q);
+            sync_undo.held(this);
         }
-        tt::UnwindUndo q_undo(q, unwind_d3d_release);
-        tt::UnwindUndo sync_undo(this, [](void *p) {
-            auto *self = static_cast<DxgiBuffer *>(p);
-            if (!self) return;
-            tt_mutex_lock_plain(&self->lock_);
-            self->syncing_ = false;
-            pthread_cond_broadcast(&self->map_cv_);
-            tt_mutex_unlock_plain(&self->lock_);
-        }, /*at_end=*/true);
         void *dev = tt_d3d::device_of(tex_);
         if (dev) {
             tt::UnwindUndo dev_undo(dev, unwind_d3d_release);

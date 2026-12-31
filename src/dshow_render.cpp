@@ -6147,14 +6147,35 @@ public:
         if ((uint64_t)wf->nSamplesPerSec * wf->nBlockAlign > 0x0FFFFFFFull) return S_FALSE;
         return S_OK;
     }
+    static void pool_return_hdr(const WinMM &mm, HANDLE wo, std::vector<WAVEHDR_ *> &pool, WAVEHDR_ *h)
+    {
+        if (pool.size() < 16 && tt::try_vec_grow(pool, pool.size() + 1u)) {
+            pool.push_back(h);
+            return;
+        }
+        if (!pool.empty()) {
+            size_t min_i = 0;
+            for (size_t i = 1; i < pool.size(); i++)
+                if ((size_t)pool[i]->dwUser < (size_t)pool[min_i]->dwUser) min_i = i;
+            if ((size_t)pool[min_i]->dwUser < (size_t)h->dwUser) {
+                WAVEHDR_ *evict = pool[min_i];
+                pool[min_i] = h;
+                mm.waveOutUnprepareHeader(wo, evict, sizeof *evict);
+                tt_heap_free(evict);
+                return;
+            }
+        }
+        mm.waveOutUnprepareHeader(wo, h, sizeof *h);
+        tt_heap_free(h);
+    }
     static void reclaim_list(const WinMM &mm, HANDLE wo, std::deque<WAVEHDR_ *> &hdrs, bool all, LONGLONG *queued = nullptr, std::vector<WAVEHDR_ *> *pool = nullptr)
     {
         while (!hdrs.empty() && (all || (hdrs.front()->dwFlags & 1 /* WHDR_DONE */))) {
             WAVEHDR_ *h = hdrs.front();
             hdrs.pop_front();
             if (queued) *queued -= h->dwBufferLength;
-            if (pool && pool->size() < 16 && tt::try_vec_grow(*pool, pool->size() + 1u)) {
-                pool->push_back(h);
+            if (pool) {
+                pool_return_hdr(mm, wo, *pool, h);
             } else {
                 mm.waveOutUnprepareHeader(wo, h, sizeof *h);
                 tt_heap_free(h);
@@ -6447,8 +6468,8 @@ public:
             h->dwUser = (DWORD_PTR)n;
         }
         if (!tt_peek_copy(h->lpData, src, n)) {
-            if (was_prepared && hdr_pool_.size() < 16 && tt::try_vec_grow(hdr_pool_, hdr_pool_.size() + 1u)) hdr_pool_.push_back(h);
-            else { if (was_prepared) mm_.waveOutUnprepareHeader(wo_, h, sizeof *h); tt_heap_free(h); }
+            if (was_prepared) pool_return_hdr(mm_, wo_, hdr_pool_, h);
+            else tt_heap_free(h);
             return;
         }
         h->dwBufferLength = n;
@@ -6458,8 +6479,7 @@ public:
             h->dwFlags &= ~1u /* WHDR_DONE */;
         }
         if (mm_.waveOutWrite(wo_, h, sizeof *h)) {
-            if (hdr_pool_.size() < 16 && tt::try_vec_grow(hdr_pool_, hdr_pool_.size() + 1u)) hdr_pool_.push_back(h);
-            else { mm_.waveOutUnprepareHeader(wo_, h, sizeof *h); tt_heap_free(h); }
+            pool_return_hdr(mm_, wo_, hdr_pool_, h);
             return;
         }
         hdrs_.push_back(h);

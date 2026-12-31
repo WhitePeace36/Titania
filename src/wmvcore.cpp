@@ -1163,21 +1163,7 @@ public:
     WmStream *by_number(WORD n) { for (auto &s : streams) if (s.number == n) return &s; return nullptr; }
     WmStream *by_output(DWORD o) { return o < outputs.size() ? &streams[outputs[o]] : nullptr; }
 
-    void close()
-    {
-        open_gen++;
-        for (auto &s : streams) {
-            s.clear_peek();
-            if (s.alloc_stream) s.alloc_stream->release();
-            if (s.alloc_output) s.alloc_output->release();
-        }
-        streams.clear(); outputs.clear(); attrs.clear(); attr_stream_counts.clear(); markers.clear(); scripts.clear(); extra_codecs.clear();
-        if (mf) mf->Release();
-        mf = nullptr;
-        editor_open = false;
-        duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
-        asf_rates = {};
-    }
+    void close() { if (IMFSourceReader_ *m = close_detach()) m->Release(); }
     /* detaches mf and stream refs under lock so caller releases mf (and guest IStream) off lock */
     IMFSourceReader_ *close_detach()
     {
@@ -1461,18 +1447,17 @@ public:
     }
 
     /* ---- reading (io_lock held, lock NOT held on entry) ---- */
-    HRESULT fill_peek_idx(size_t si)
+    HRESULT fill_peek_idx(size_t si, uint64_t ogen)
     {
         for (;;) {
             DWORD mf_idx = 0, gen = 0;
             bool compressed = false, video = false;
             int sel = 0;
             LONGLONG rstart = 0, rend = -1, asf_dur = 0;
-            uint64_t ogen = 0;
             IMFSourceReader_ *rdr = nullptr;
             {
                 tt::UnwindLock l(lock);
-                if (!is_open() || !mf || si >= streams.size()) return NS_E_NO_MORE_SAMPLES;
+                if (!is_open() || open_gen != ogen || !mf || si >= streams.size()) return NS_E_NO_MORE_SAMPLES;
                 WmStream &x = streams[si];
                 if (x.peek_smp && (x.peek_gen != x.gen || (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !x.peek_key)))
                     x.clear_peek();
@@ -1488,7 +1473,6 @@ public:
                 rstart = range_start;
                 rend = range_end;
                 asf_dur = asf_rates.duration_100ns;
-                ogen = open_gen;
                 rdr = mf;
                 rdr->AddRef();
             }
@@ -1545,9 +1529,11 @@ public:
         tt::UnwindLock io(io_lock);
         size_t want_idx = (size_t)-1;
         size_t n_streams = 0;
+        uint64_t ogen = 0;
         {
             tt::UnwindLock l(lock);
             if (!is_open()) return NS_E_INVALID_REQUEST;
+            ogen = open_gen;
             n_streams = streams.size();
             if (stream_num) {
                 WmStream *w = by_number(stream_num);
@@ -1557,22 +1543,22 @@ public:
             }
         }
         if (want_idx != (size_t)-1) {
-            HRESULT hr = fill_peek_idx(want_idx);
+            HRESULT hr = fill_peek_idx(want_idx, ogen);
             if (hr < 0) return hr;
         } else {
             for (size_t i = 0; i < n_streams; i++) {
                 bool need = false;
                 {
                     tt::UnwindLock l(lock);
-                    if (!is_open() || i >= streams.size()) break;
+                    if (!is_open() || open_gen != ogen || i >= streams.size()) break;
                     const WmStream &x = streams[i];
                     need = x.selection != WMT_OFF && !x.eos && x.type_hr >= 0;
                 }
-                if (need) (void)fill_peek_idx(i);
+                if (need) (void)fill_peek_idx(i, ogen);
             }
         }
         tt::UnwindLock l(lock);
-        if (!is_open()) return NS_E_NO_MORE_SAMPLES;
+        if (!is_open() || open_gen != ogen) return NS_E_INVALID_REQUEST;
         WmStream *s = nullptr;
         if (want_idx != (size_t)-1) {
             if (want_idx >= streams.size() || !streams[want_idx].peek_smp) return NS_E_NO_MORE_SAMPLES;

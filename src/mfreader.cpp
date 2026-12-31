@@ -663,11 +663,15 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
      * Runs outside io_lock_ & lock_ (never nests lock_ -> LockDevice). */
     void to_texture(TexSpec &o, IMFSample_ *smp)
     {
+        tt::UnwindUndo stage_undo(&o.stage, [](void *x) {
+            if (x && !tt_unwind_ending) static_cast<tt::TryBuf *>(x)->reset();
+        });
         auto give_back_stage = [&]() {
             if (o.stage.capacity()) {
                 tt::ScopedLock tl(tex_lock_);
                 if (o.stage.capacity() > dxgi_stage_.capacity()) dxgi_stage_.swap(o.stage);
             }
+            stage_undo.end();
         };
         auto attach_cpu_fallback = [&]() {
             if (o.stage.empty()) return;
@@ -711,14 +715,14 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             p = o.stage.bytes();
         } else {
             BYTE *mp = nullptr; DWORD len = 0;
-            if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
+            if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) { stage_undo.end(); return; }
             refs.hold(mem);
-            if (mem->Lock(&mp, nullptr, &len) < 0) return;
+            if (mem->Lock(&mp, nullptr, &len) < 0) { stage_undo.end(); return; }
             refs.locked(mem);
             p = mp;
         }
         DxgiLockState *ds = new (std::nothrow) DxgiLockState{ dxgi_, nullptr, nullptr, false };
-        if (!ds) { if (from_stage) { attach_cpu_fallback(); give_back_stage(); } return; }
+        if (!ds) { if (from_stage) attach_cpu_fallback(); give_back_stage(); return; }
         refs.hold(ds, DxgiLockState::cleanup);
         GUID d3d11_iid = IID_ID3D11Device;
         HANDLE h = nullptr;
@@ -773,12 +777,13 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             refs.undo(mem);   /* Release */
         }
         if (!tex) {
-            if (from_stage) { attach_cpu_fallback(); give_back_stage(); }
+            if (from_stage) attach_cpu_fallback();
+            give_back_stage();
             return;
         }
         if (!from_stage) smp->RemoveAllBuffers();
         smp->AddBuffer(tex);
-        if (from_stage) give_back_stage();
+        give_back_stage();
     }
 
     /* runs under io_lock_ (lock_ taken only briefly for stream selection / flags) */

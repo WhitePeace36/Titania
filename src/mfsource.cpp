@@ -2072,6 +2072,7 @@ public:
     tt::IUnknown *d3d_mgr_ = nullptr;
     tt_mf_ifaces::SourceExtState *ext_ = nullptr;
     bool demux_eof_ = false, rewind_ = false, worker_ = false, ended_ = false;
+    uint64_t stop_gen_ = 0;
     float rate_ = 1.0f;
     bool thin_ = false;
     class Services;
@@ -2614,61 +2615,63 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMFMediaSource_ *>(this));
-        bool need_seek = false;
         {
-            UnwindLock l(lock_);
-            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            UINT64 pd_dur = 0;
-            if (has_pos && start > 0 && pd_ && pd_->GetUINT64(MF_PD_DURATION, &pd_dur) >= 0 && pd_dur > 0 && (UINT64)start > pd_dur)
-                return (HRESULT)0xC00D36E5 /* MF_E_INVALID_POSITION */;
-            need_seek = has_pos || (state_ == STOPPED && rewind_);
-        }
-        if (need_seek) {
             UnwindLock iol(io_lock_);
-            seek_io(start < 0 ? 0 : start);
-        }
-        {
-            UnwindLock l(lock_);
-            if (state_ == SHUTDOWN) {
-                start_hr = MF_E_SHUTDOWN;
-            } else {
-                State was = state_;
-                bool seeked = has_pos && was != STOPPED;
-                rewind_ = false;
-                DWORD n = 0;
-                { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
-                for (auto *s : streams_) s->was_active = s->active, s->active = false;
-                for (DWORD i = 0; i < n; i++) {
-                    BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
-                    if (ghr < 0 || !sd) continue;
-                    if (!tt_probe_com_iface(sd, 34, true)) { tt::com_release_safe(sd); continue; }
-                    refs.hold(sd);
-                    DWORD id = 0;
-                    { tt::AppCall app; sd->GetStreamIdentifier(&id); }
-                    SourceStream *s = by_id(id);
-                    if (s && sel) s->active = true;
-                }
-                for (size_t si = 0; si < streams_.size(); ++si) {
-                    SourceStream *s = streams_[si];
-                    if (pd_) {
-                        if (s->active) pd_->SelectStream((DWORD)si);
-                        else pd_->DeselectStream((DWORD)si);
+            bool need_seek = false;
+            uint64_t sgen = 0;
+            {
+                UnwindLock l(lock_);
+                if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+                UINT64 pd_dur = 0;
+                if (has_pos && start > 0 && pd_ && pd_->GetUINT64(MF_PD_DURATION, &pd_dur) >= 0 && pd_dur > 0 && (UINT64)start > pd_dur)
+                    return (HRESULT)0xC00D36E5 /* MF_E_INVALID_POSITION */;
+                need_seek = has_pos || (state_ == STOPPED && rewind_);
+                sgen = stop_gen_;
+            }
+            if (need_seek) seek_io(start < 0 ? 0 : start);
+            {
+                UnwindLock l(lock_);
+                if (state_ == SHUTDOWN) {
+                    start_hr = MF_E_SHUTDOWN;
+                } else {
+                    State was = state_;
+                    bool seeked = has_pos && was != STOPPED;
+                    if (stop_gen_ == sgen) rewind_ = false;
+                    DWORD n = 0;
+                    { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
+                    for (auto *s : streams_) s->was_active = s->active, s->active = false;
+                    for (DWORD i = 0; i < n; i++) {
+                        BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
+                        if (ghr < 0 || !sd) continue;
+                        if (!tt_probe_com_iface(sd, 34, true)) { tt::com_release_safe(sd); continue; }
+                        refs.hold(sd);
+                        DWORD id = 0;
+                        { tt::AppCall app; sd->GetStreamIdentifier(&id); }
+                        SourceStream *s = by_id(id);
+                        if (s && sel) s->active = true;
                     }
-                    if (!s->active) { s->clear(); continue; }
-                    if (was == STOPPED) s->eos = false;
-                    { tt::AppCall app; event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s)); }   /* on the source's queue */
+                    for (size_t si = 0; si < streams_.size(); ++si) {
+                        SourceStream *s = streams_[si];
+                        if (pd_) {
+                            if (s->active) pd_->SelectStream((DWORD)si);
+                            else pd_->DeselectStream((DWORD)si);
+                        }
+                        if (!s->active) { s->clear(); continue; }
+                        if (was == STOPPED) s->eos = false;
+                        { tt::AppCall app; event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s)); }   /* on the source's queue */
+                    }
+                    state_ = STARTED;
+                    PROPVARIANT v; memset(&v, 0, sizeof v);
+                    if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
+                    {
+                        tt::AppCall app;
+                        event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
+                        for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
+                    }
+                    do_kick = claim_worker_locked();
                 }
-                state_ = STARTED;
-                PROPVARIANT v; memset(&v, 0, sizeof v);
-                if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
-                {
-                    tt::AppCall app;
-                    event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
-                    for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
-                }
-                do_kick = claim_worker_locked();
             }
         }
         drain_pending_close();
@@ -2682,6 +2685,7 @@ public:
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         state_ = STOPPED;
         rewind_ = true;
+        stop_gen_++;
         for (auto *s : streams_) if (s->active) { s->clear(); s->event(MEStreamStopped); }
         event(MESourceStopped);
         return S_OK;
