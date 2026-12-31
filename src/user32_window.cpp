@@ -96,9 +96,21 @@ static void implicit_attach_update(HWND h, DWORD child_tid, DWORD parent_tid)
     implicit_attach_detach(h);
     DWORD saved_err = tt_get_last_error();
     if (attach_thread_input_internal(child_tid, parent_tid, TRUE)) {
-        tt::ScopedLock g(implicit_attach_lock);
-        implicit_attach_map[h] = { child_tid, parent_tid };
-        __atomic_store_n(&implicit_attach_count, (uint32_t)implicit_attach_map.size(), __ATOMIC_RELEASE);
+        bool tracked = false;
+        {
+            tt::ScopedLock g(implicit_attach_lock);
+            auto it = implicit_attach_map.find(h);
+            if (it != implicit_attach_map.end()) {
+                it->second = { child_tid, parent_tid };
+                tracked = true;
+            } else if (tt::try_hash_insert_probe(implicit_attach_map)) {
+                implicit_attach_map.emplace(h, std::make_pair(child_tid, parent_tid));
+                tracked = true;
+            }
+            if (tracked)
+                __atomic_store_n(&implicit_attach_count, (uint32_t)implicit_attach_map.size(), __ATOMIC_RELEASE);
+        }
+        if (!tracked) attach_thread_input_internal(child_tid, parent_tid, FALSE);
     }
     tt_set_last_error(saved_err);
 }

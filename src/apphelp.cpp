@@ -1046,15 +1046,17 @@ PDB pdb_register(PdbEntry &&entry)
 {
     pthread_mutex_lock(&pdb_lock);
     uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = pdb_next_id++;
-        if (id == 0) id = pdb_next_id++;
-        uintptr_t cand = (uintptr_t)(0x50440000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x51000000u | (id & 0x00FFFFFFu));
-        if (cand && pdb_handles.find(cand) == pdb_handles.end()) {
-            pdb_handles.emplace(cand, std::move(entry));
-            token = cand;
-            break;
+    if (tt::try_hash_insert_probe(pdb_handles)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = pdb_next_id++;
+            if (id == 0) id = pdb_next_id++;
+            uintptr_t cand = (uintptr_t)(0x50440000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x51000000u | (id & 0x00FFFFFFu));
+            if (cand && pdb_handles.find(cand) == pdb_handles.end()) {
+                pdb_handles.emplace(cand, std::move(entry));
+                token = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&pdb_lock);
@@ -2416,19 +2418,21 @@ static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
 
     pthread_mutex_lock(&sdb_lock);
     uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = sdb_next_id++;
-        if (id == 0) id = sdb_next_id++;
-        uintptr_t cand = (uintptr_t)(0x53440000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x54000000u | (id & 0x00FFFFFFu));
-        if (cand && sdb_handles.find(cand) == sdb_handles.end()) {
-            SdbEntry se;
-            se.flags = flags;
-            se.path = std::move(db_path);
-            se.main_pdb = main_pdb;
-            sdb_handles.emplace(cand, std::move(se));
-            token = cand;
-            break;
+    if (tt::try_hash_insert_probe(sdb_handles)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = sdb_next_id++;
+            if (id == 0) id = sdb_next_id++;
+            uintptr_t cand = (uintptr_t)(0x53440000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x54000000u | (id & 0x00FFFFFFu));
+            if (cand && sdb_handles.find(cand) == sdb_handles.end()) {
+                SdbEntry se;
+                se.flags = flags;
+                se.path = std::move(db_path);
+                se.main_pdb = main_pdb;
+                sdb_handles.emplace(cand, std::move(se));
+                token = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&sdb_lock);
@@ -3513,7 +3517,17 @@ static WINAPI BOOL tt_SdbSetEntryFlags(const GUID *pguidID, DWORD dwFlags)
     if (!read_guid(pguidID, &g)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::u16string key = format_guid_u16(g);
     pthread_mutex_lock(&se_lock);
-    g_entry_flags[key] = dwFlags;
+    auto it = g_entry_flags.find(key);
+    if (it == g_entry_flags.end()) {
+        if (!tt::try_hash_insert_probe(g_entry_flags)) {
+            pthread_mutex_unlock(&se_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_entry_flags.emplace(std::move(key), dwFlags);
+    } else {
+        it->second = dwFlags;
+    }
     pthread_mutex_unlock(&se_lock);
     return TRUE;
 }
@@ -3714,18 +3728,20 @@ static WINAPI HANDLE tt_SdbOpenApphelpInformation(const GUID *pguidDB, const GUI
     if (!read_guid(pguidDB, &gdb) || !read_guid(pguidID, &gid)) return nullptr;
     pthread_mutex_lock(&apphelp_info_lock);
     uintptr_t tok = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = apphelp_info_next_id++;
-        if (!id) id = apphelp_info_next_id++;
-        uintptr_t cand = (uintptr_t)(0x41480000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x42000000u | (id & 0x00FFFFFFu));
-        if (cand && apphelp_info_handles.find(cand) == apphelp_info_handles.end()) {
-            ApphelpInfoHandle h{};
-            h.guid_db = gdb;
-            h.guid_id = gid;
-            apphelp_info_handles.emplace(cand, std::move(h));
-            tok = cand;
-            break;
+    if (tt::try_hash_insert_probe(apphelp_info_handles)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = apphelp_info_next_id++;
+            if (!id) id = apphelp_info_next_id++;
+            uintptr_t cand = (uintptr_t)(0x41480000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x42000000u | (id & 0x00FFFFFFu));
+            if (cand && apphelp_info_handles.find(cand) == apphelp_info_handles.end()) {
+                ApphelpInfoHandle h{};
+                h.guid_db = gdb;
+                h.guid_id = gid;
+                apphelp_info_handles.emplace(cand, std::move(h));
+                tok = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&apphelp_info_lock);

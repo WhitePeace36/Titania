@@ -3303,8 +3303,10 @@ static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, D
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
-        h = eng_alloc_handle_locked();
-        if (h) { s->hsurf = h; g_eng_surfs[h] = { s, owns }; }
+        if (tt::try_hash_insert_probe(g_eng_surfs)) {
+            h = eng_alloc_handle_locked();
+            if (h) { s->hsurf = h; g_eng_surfs.emplace(h, EngSurfRec{ s, owns }); }
+        }
     }
     if (!h) {
         if (owns && s->pvBits) tt_heap_free(s->pvBits);
@@ -3322,8 +3324,10 @@ static WINAPI HANDLE tt_EngCreateDeviceBitmap(void *dhsurf, SIZE sizl, ULONG iFo
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
-        h = eng_alloc_handle_locked();
-        if (h) { s->hsurf = h; g_eng_surfs[h] = { s, false }; }
+        if (tt::try_hash_insert_probe(g_eng_surfs)) {
+            h = eng_alloc_handle_locked();
+            if (h) { s->hsurf = h; g_eng_surfs.emplace(h, EngSurfRec{ s, false }); }
+        }
     }
     if (!h) delete s;
     return h;
@@ -3338,8 +3342,10 @@ static WINAPI HANDLE tt_EngCreateDeviceSurface(void *dhsurf, SIZE sizl, ULONG iF
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
-        h = eng_alloc_handle_locked();
-        if (h) { s->hsurf = h; g_eng_surfs[h] = { s, false }; }
+        if (tt::try_hash_insert_probe(g_eng_surfs)) {
+            h = eng_alloc_handle_locked();
+            if (h) { s->hsurf = h; g_eng_surfs.emplace(h, EngSurfRec{ s, false }); }
+        }
     }
     if (!h) delete s;
     return h;
@@ -3386,8 +3392,15 @@ static WINAPI void *tt_EngCreateClip(void)
     auto *c = new (std::nothrow) EngClipObj{};
     if (!c) return nullptr;
     c->iUniq = 1u; c->iDComplexity = 0 /* DC_TRIVIAL */;
-    tt::ScopedLock l(g_eng_lock);
-    g_eng_clips.insert(c);
+    {
+        tt::ScopedLock l(g_eng_lock);
+        if (!tt::try_hash_insert_probe(g_eng_clips)) {
+            l.unlock();
+            delete c;
+            return nullptr;
+        }
+        g_eng_clips.insert(c);
+    }
     return c;
 }
 static WINAPI void tt_EngDeleteClip(void *pco)
@@ -3425,8 +3438,10 @@ static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
-        h = eng_alloc_handle_locked();
-        if (h) g_eng_pals[h] = p;
+        if (tt::try_hash_insert_probe(g_eng_pals)) {
+            h = eng_alloc_handle_locked();
+            if (h) g_eng_pals.emplace(h, p);
+        }
     }
     if (!h) delete p;
     return h;
@@ -4114,29 +4129,34 @@ static WINAPI ULONG tt_CLIPOBJ_cEnumStart(void *pco, BOOL bAll, ULONG iType, ULO
     (void)bAll; (void)iType; (void)iDir; (void)cLimit;
     if (pco && tt_mem_readable(pco, sizeof(EngClipObj))) {
         tt::ScopedLock l(g_eng_lock);
-        g_clip_enum_done[pco] = false;
+        auto it = g_clip_enum_done.find(pco);
+        if (it != g_clip_enum_done.end()) it->second = false;
+        else if (tt::try_hash_insert_probe(g_clip_enum_done)) g_clip_enum_done.emplace(pco, false);
     }
     return 1u;
 }
 static WINAPI BOOL tt_CLIPOBJ_bEnum(void *pco, ULONG cj, ULONG *pul)
 {
     if (!pul || cj < sizeof(ULONG) || !tt_mem_writable(pul, cj)) return FALSE;
-    *pul = 0;
+    ULONG zero = 0;
+    if (!tt_poke_copy(pul, &zero, sizeof zero)) return FALSE;
     if (!pco || !tt_mem_readable(pco, sizeof(EngClipObj))) return FALSE;
     EngClipObj c{};
-    memcpy(&c, pco, sizeof c);
+    if (!tt_peek_copy(&c, pco, sizeof c)) return FALSE;
     bool already_done = false;
     {
         tt::ScopedLock l(g_eng_lock);
         auto it = g_clip_enum_done.find(pco);
         if (it != g_clip_enum_done.end() && it->second) already_done = true;
         else if (cj >= sizeof(ULONG) + sizeof(RECT)) {
-            g_clip_enum_done[pco] = true;
+            if (it != g_clip_enum_done.end()) it->second = true;
+            else if (tt::try_hash_insert_probe(g_clip_enum_done)) g_clip_enum_done.emplace(pco, true);
         }
     }
     if (!already_done && cj >= sizeof(ULONG) + sizeof(RECT)) {
-        *pul = 1u;
-        memcpy((BYTE *)pul + sizeof(ULONG), &c.rclBounds, sizeof(RECT));
+        ULONG one = 1u;
+        if (tt_poke_copy((BYTE *)pul + sizeof(ULONG), &c.rclBounds, sizeof(RECT)))
+            (void)tt_poke_copy(pul, &one, sizeof one);
     }
     return FALSE;
 }

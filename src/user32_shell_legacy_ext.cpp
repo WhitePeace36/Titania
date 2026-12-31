@@ -729,7 +729,17 @@ static WINAPI BOOL tt_ShellForegroundBoostProcess(HANDLE hProcess, DWORD dwBoost
     if (pid == 0) pid = current_pid();
 
     pthread_mutex_lock(&g_u32_sh_lock);
-    g_shell_fg_boost[pid] = dwBoostFlags;
+    auto it = g_shell_fg_boost.find(pid);
+    if (it == g_shell_fg_boost.end()) {
+        if (!tt::try_hash_insert_probe(g_shell_fg_boost)) {
+            pthread_mutex_unlock(&g_u32_sh_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_shell_fg_boost.emplace(pid, dwBoostFlags);
+    } else {
+        it->second = dwBoostFlags;
+    }
     pthread_mutex_unlock(&g_u32_sh_lock);
 
     __atomic_store_n(&g_fg_activation_allowed, 1u, __ATOMIC_RELEASE);
@@ -973,12 +983,19 @@ static WINAPI BOOL tt_RegisterGhostWindow(HWND hwndHung, HWND hwndGhost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
+    if (wGhost &&
+        (!tt::try_hash_insert_probe(g_hung_to_ghost) ||
+         !tt::try_hash_insert_probe(g_ghost_to_hung))) {
+        pthread_mutex_unlock(&g_u32_sh_lock);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     /* Evict any existing hung or ghost role for wHung (and wGhost if non-NULL) */
     evict_bijection_window_locked(g_hung_to_ghost, g_ghost_to_hung, wHung);
     if (wGhost) {
         evict_bijection_window_locked(g_hung_to_ghost, g_ghost_to_hung, wGhost);
-        g_hung_to_ghost[wHung] = wGhost;
-        g_ghost_to_hung[wGhost] = wHung;
+        g_hung_to_ghost.emplace(wHung, wGhost);
+        g_ghost_to_hung.emplace(wGhost, wHung);
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;
@@ -1058,11 +1075,18 @@ static WINAPI BOOL tt_RegisterFrostWindow(HWND hwndCrashed, HWND hwndFrost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
+    if (wFrost &&
+        (!tt::try_hash_insert_probe(g_crashed_to_frost) ||
+         !tt::try_hash_insert_probe(g_frost_to_crashed))) {
+        pthread_mutex_unlock(&g_u32_sh_lock);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wCrashed);
     if (wFrost) {
         evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wFrost);
-        g_crashed_to_frost[wCrashed] = wFrost;
-        g_frost_to_crashed[wFrost] = wCrashed;
+        g_crashed_to_frost.emplace(wCrashed, wFrost);
+        g_frost_to_crashed.emplace(wFrost, wCrashed);
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;

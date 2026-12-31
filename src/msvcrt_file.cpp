@@ -519,6 +519,13 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true, 
         return NULL;
     }
     pthread_mutex_lock(&popen_lock);
+    if (!tt::try_vec_grow(popen_list, popen_list.size() + 1u)) {
+        pthread_mutex_unlock(&popen_lock);
+        ((int (CDECL *)(void *))tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "fclose"))(f);
+        tt_CloseHandle(pi.p);
+        errno = ENOMEM;
+        return NULL;
+    }
     popen_list.push_back({ f, pi.p });
     pthread_mutex_unlock(&popen_lock);
     return f;

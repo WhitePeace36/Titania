@@ -177,6 +177,7 @@ struct SLLicenseEntry {
     std::vector<BYTE> blob;
     std::u16string name;
     std::u16string description;
+    uint64_t gen = 0;
 };
 
 struct SLPKeyEntry {
@@ -188,6 +189,7 @@ struct SLPKeyEntry {
     std::u16string partial_key;
     std::u16string channel;
     std::vector<BYTE> specific_data;
+    uint64_t gen = 0;
 };
 
 struct SLPolicyCtxEntry {
@@ -223,6 +225,7 @@ uint32_t sl_next_id = 1;
 std::unordered_map<GUID, SLLicenseEntry, tt::GuidHash> sl_licenses;
 std::unordered_map<GUID, SLPKeyEntry, tt::GuidHash> sl_pkeys;
 std::unordered_map<GUID, SLID, tt::GuidHash> sl_current_pkey;
+uint64_t sl_entry_gen = 0;
 bool sl_default_pkey_uninstalled = false;
 
 std::unordered_map<uintptr_t, SLPolicyCtxEntry> sl_policy_handles;
@@ -826,11 +829,40 @@ static WINAPI HRESULT tt_SLInstallLicense(HSLC hSLC, UINT cbLicenseBlob, const B
     entry.name        = u"Installed License";
     entry.description = u"Software Licensing XML License";
 
+    bool existed = false;
+    uint64_t gen = 0;
+    SLLicenseEntry prev_entry;
     pthread_mutex_lock(&sl_lock);
-    sl_licenses[id] = std::move(entry);
+    auto it = sl_licenses.find(id);
+    if (it == sl_licenses.end()) {
+        if (!tt::try_hash_insert_probe(sl_licenses)) {
+            pthread_mutex_unlock(&sl_lock);
+            return E_OUTOFMEMORY;
+        }
+        gen = ++sl_entry_gen;
+        entry.gen = gen;
+        sl_licenses.emplace(id, std::move(entry));
+    } else {
+        existed = true;
+        gen = ++sl_entry_gen;
+        entry.gen = gen;
+        prev_entry = std::move(it->second);
+        it->second = std::move(entry);
+    }
     pthread_mutex_unlock(&sl_lock);
 
-    if (pLicenseFileId) memcpy(pLicenseFileId, &id, sizeof(SLID));
+    if (pLicenseFileId && !tt_poke_copy(pLicenseFileId, &id, sizeof(SLID))) {
+        SLLicenseEntry drop;
+        pthread_mutex_lock(&sl_lock);
+        auto rit = sl_licenses.find(id);
+        if (rit != sl_licenses.end() && rit->second.gen == gen) {
+            drop = std::move(rit->second);
+            if (existed) rit->second = std::move(prev_entry);
+            else sl_licenses.erase(rit);
+        }
+        pthread_mutex_unlock(&sl_lock);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -889,7 +921,7 @@ static WINAPI HRESULT tt_SLGetLicenseFileId(HSLC hSLC, UINT cbLicenseBlob, const
     pthread_mutex_unlock(&sl_lock);
     if (!found) return SL_E_LICENSE_FILE_NOT_INSTALLED;
 
-    memcpy(pLicenseFileId, &id, sizeof(SLID));
+    if (!tt_poke_copy(pLicenseFileId, &id, sizeof(SLID))) return E_POINTER;
     return S_OK;
 }
 
@@ -978,13 +1010,56 @@ static WINAPI HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId
     entry.channel       = u"Retail";
     entry.specific_data = std::move(extra);
 
+    bool existed_pk = false, had_cur = false, prev_uninstalled = false;
+    SLID prev_cur = {};
+    uint64_t gen = 0;
+    SLPKeyEntry prev_pk;
     pthread_mutex_lock(&sl_lock);
-    sl_pkeys[pkid] = std::move(entry);
-    sl_current_pkey[sku_id] = pkid;
+    auto pit = sl_pkeys.find(pkid);
+    auto cit = sl_current_pkey.find(sku_id);
+    if ((pit == sl_pkeys.end() && !tt::try_hash_insert_probe(sl_pkeys)) ||
+        (cit == sl_current_pkey.end() && !tt::try_hash_insert_probe(sl_current_pkey))) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_OUTOFMEMORY;
+    }
+    gen = ++sl_entry_gen;
+    entry.gen = gen;
+    if (pit == sl_pkeys.end()) {
+        sl_pkeys.emplace(pkid, std::move(entry));
+    } else {
+        existed_pk = true;
+        prev_pk = std::move(pit->second);
+        pit->second = std::move(entry);
+    }
+    if (cit == sl_current_pkey.end()) {
+        sl_current_pkey.emplace(sku_id, pkid);
+    } else {
+        had_cur = true;
+        prev_cur = cit->second;
+        cit->second = pkid;
+    }
+    prev_uninstalled = sl_default_pkey_uninstalled;
     if (pkid == WINDOWS_PRO_PKEY_ID) sl_default_pkey_uninstalled = false;
     pthread_mutex_unlock(&sl_lock);
 
-    memcpy(pPkeyId, &pkid, sizeof(SLID));
+    if (!tt_poke_copy(pPkeyId, &pkid, sizeof(SLID))) {
+        SLPKeyEntry drop;
+        pthread_mutex_lock(&sl_lock);
+        auto rpit = sl_pkeys.find(pkid);
+        if (rpit != sl_pkeys.end() && rpit->second.gen == gen) {
+            drop = std::move(rpit->second);
+            if (existed_pk) rpit->second = std::move(prev_pk);
+            else sl_pkeys.erase(rpit);
+            auto rcit = sl_current_pkey.find(sku_id);
+            if (rcit != sl_current_pkey.end() && rcit->second == pkid) {
+                if (had_cur) rcit->second = prev_cur;
+                else sl_current_pkey.erase(rcit);
+            }
+            if (pkid == WINDOWS_PRO_PKEY_ID) sl_default_pkey_uninstalled = prev_uninstalled;
+        }
+        pthread_mutex_unlock(&sl_lock);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

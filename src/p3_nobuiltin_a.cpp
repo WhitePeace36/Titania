@@ -284,13 +284,16 @@ std::unordered_set<void *> g_wds_partial_msgs;
 std::unordered_set<void *> g_wds_data_allocs;
 std::unordered_set<void *> g_wds_seq_allocs;
 std::unordered_set<void *> g_wds_collections;
-std::unordered_set<void *> g_wds_col_enums;
+std::unordered_map<void *, uint64_t> g_wds_col_enums;
 std::unordered_set<void *> g_wds_blackboards;
-std::unordered_set<void *> g_wds_bb_enums;
+std::unordered_map<void *, uint64_t> g_wds_bb_enums;
+uint64_t g_wds_enum_gen = 0;
 std::vector<WdsSubscriber> g_wds_subscribers;
 std::vector<WdsQueuedEvent> g_wds_queue;
 std::vector<WdsQueuedEvent> g_wds_offline_queue;
 ULONG_PTR g_wds_next_cookie = 0x57440001u;
+static void wds_free_owned_ptr(void *ptr);
+static void *wds_guest_owned_ptr(const WdsDataGuest &g);
 
 static bool wds_read_guest_data(const void *pData, WdsDataStored *out)
 {
@@ -908,7 +911,10 @@ static WINAPI BOOL tt_WdsEnumFirstCollectionValue(void *hCol, void *pEnumOut)
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    memset(pEnumOut, 0, sizeof(WdsColEnumGuest));
+    if (!tt_poke_zero(pEnumOut, sizeof(WdsColEnumGuest))) {
+        tt_set_last_error(kErrInvalidParameter);
+        return FALSE;
+    }
     WdsDataStored first;
     {
         tt::ScopedLock lk(g_wds_lock);
@@ -927,12 +933,37 @@ static WINAPI BOOL tt_WdsEnumFirstCollectionValue(void *hCol, void *pEnumOut)
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
+    uint64_t gen = 0;
     {
         tt::ScopedLock lk(g_wds_lock);
-        g_wds_col_enums.insert(en);
+        if (!tt::try_hash_insert_probe(g_wds_col_enums)) {
+            lk.unlock();
+            wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+            delete en;
+            tt_set_last_error(kErrNotEnoughMemory);
+            return FALSE;
+        }
+        gen = ++g_wds_enum_gen;
+        g_wds_col_enums.emplace(en, gen);
     }
     g.hInternal = en;
-    memcpy(pEnumOut, &g, sizeof(g));
+    if (!tt_poke_copy(pEnumOut, &g, sizeof(g))) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_wds_lock);
+            auto it = g_wds_col_enums.find(en);
+            if (it != g_wds_col_enums.end() && it->second == gen) {
+                g_wds_col_enums.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+            delete en;
+        }
+        tt_set_last_error(kErrInvalidParameter);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -943,7 +974,10 @@ static WINAPI BOOL tt_WdsEnumNextCollectionValue(void *pEnum)
         return FALSE;
     }
     WdsColEnumGuest g{};
-    memcpy(&g, pEnum, sizeof(g));
+    if (!tt_peek_copy(&g, pEnum, sizeof(g))) {
+        tt_set_last_error(kErrInvalidParameter);
+        return FALSE;
+    }
     void *hEnum = g.hInternal;
     WdsDataStored item;
     bool done = false;
@@ -963,12 +997,16 @@ static WINAPI BOOL tt_WdsEnumNextCollectionValue(void *pEnum)
     if (done) {
         delete static_cast<WdsColEnum *>(hEnum);
         g.hInternal = nullptr;
-        memcpy(pEnum, &g, sizeof(g));
+        (void)tt_poke_copy(pEnum, &g, sizeof(g));
         tt_set_last_error(kErrNoMoreItems);
         return FALSE;
     }
     if (!wds_write_guest_data(item, &g.current)) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
-    memcpy(pEnum, &g, sizeof(g));
+    if (!tt_poke_copy(pEnum, &g, sizeof(g))) {
+        wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+        tt_set_last_error(kErrInvalidParameter);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1320,8 +1358,16 @@ static WINAPI void *tt_WdsCreateBlackboard(const WCHAR *pwszFile, DWORD dwFlags,
     if (!bb) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
     bb->file_path = std::move(path);
     bb->flags = dwFlags;
-    tt::ScopedLock lk(g_wds_lock);
-    g_wds_blackboards.insert(bb);
+    {
+        tt::ScopedLock lk(g_wds_lock);
+        if (!tt::try_hash_insert_probe(g_wds_blackboards)) {
+            lk.unlock();
+            delete bb;
+            tt_set_last_error(kErrNotEnoughMemory);
+            return nullptr;
+        }
+        g_wds_blackboards.insert(bb);
+    }
     return bb;
 }
 
@@ -1601,10 +1647,17 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
     if (!en) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
     {
         tt::ScopedLock lk(g_wds_lock);
-        if (!g_wds_blackboards.count(hBB)) { delete en; tt_set_last_error(kErrInvalidHandle); return nullptr; }
+        if (!g_wds_blackboards.count(hBB)) { lk.unlock(); delete en; tt_set_last_error(kErrInvalidHandle); return nullptr; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         for (const auto &kv : bb->entries) {
             if (has_ns && kv.first.first != ns) continue;
+            if (!tt::try_vec_grow(en->keys, en->keys.size() + 1u) ||
+                !tt::try_vec_grow(en->vals, en->vals.size() + 1u)) {
+                lk.unlock();
+                delete en;
+                tt_set_last_error(kErrNotEnoughMemory);
+                return nullptr;
+            }
             en->keys.push_back(kv.first);
             en->vals.push_back(kv.second);
         }
@@ -1622,12 +1675,37 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
             return nullptr;
         }
         g.hInternal = en;
-        memcpy(pEnumOut, &g, sizeof(g));
     }
     en->idx = 1;
+    uint64_t gen = 0;
     {
         tt::ScopedLock lk(g_wds_lock);
-        g_wds_bb_enums.insert(en);
+        if (!tt::try_hash_insert_probe(g_wds_bb_enums)) {
+            lk.unlock();
+            if (pEnumOut) wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+            delete en;
+            tt_set_last_error(kErrNotEnoughMemory);
+            return nullptr;
+        }
+        gen = ++g_wds_enum_gen;
+        g_wds_bb_enums.emplace(en, gen);
+    }
+    if (pEnumOut && !tt_poke_copy(pEnumOut, &g, sizeof(g))) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_wds_lock);
+            auto it = g_wds_bb_enums.find(en);
+            if (it != g_wds_bb_enums.end() && it->second == gen) {
+                g_wds_bb_enums.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+            delete en;
+        }
+        tt_set_last_error(kErrInvalidParameter);
+        return nullptr;
     }
     return en;
 }
@@ -1643,11 +1721,10 @@ static WINAPI BOOL tt_WdsEnumNextBlackboardItem(void *pEnum)
     }
     WdsBBEnumGuest g{};
     if (is_guest_struct) {
-        if (!tt_mem_writable(pEnum, sizeof(WdsBBEnumGuest))) {
+        if (!tt_mem_writable(pEnum, sizeof(WdsBBEnumGuest)) || !tt_peek_copy(&g, pEnum, sizeof(g))) {
             tt_set_last_error(kErrInvalidHandle);
             return FALSE;
         }
-        memcpy(&g, pEnum, sizeof(g));
         hEnum = g.hInternal;
     }
     WdsDataStored item;
@@ -1662,7 +1739,11 @@ static WINAPI BOOL tt_WdsEnumNextBlackboardItem(void *pEnum)
     if (done) { tt_set_last_error(kErrNoMoreItems); return FALSE; }
     if (is_guest_struct) {
         if (!wds_write_guest_data(item, &g.current)) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
-        memcpy(pEnum, &g, sizeof(g));
+        if (!tt_poke_copy(pEnum, &g, sizeof(g))) {
+            wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
+            tt_set_last_error(kErrInvalidParameter);
+            return FALSE;
+        }
     }
     return TRUE;
 }
@@ -1674,7 +1755,7 @@ static WINAPI BOOL tt_WdsAbortBlackboardItemEnum(void *hEnum)
         tt::ScopedLock lk(g_wds_lock);
         auto it = g_wds_bb_enums.find(hEnum);
         if (it != g_wds_bb_enums.end()) {
-            en = static_cast<WdsBBEnum *>(*it);
+            en = static_cast<WdsBBEnum *>(it->first);
             g_wds_bb_enums.erase(it);
         }
     }
@@ -1692,14 +1773,22 @@ static WINAPI BOOL tt_WdsInitialize(const WCHAR *pwszConfig, DWORD dwFlags, cons
     if (pwszLogDir && !read_wstr(pwszLogDir, 1024, &ldir)) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
     if (pwszBBFile && !read_wstr(pwszBBFile, 1024, &bbf)) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
     (void)dwFlags; (void)pReserved1; (void)pReserved2; (void)pReserved3;
-    tt::ScopedLock lk(g_wds_lock);
-    g_wds_initialized = true;
-    g_wds_exit_requested = false;
-    g_wds_exit_code = 0;
-    if (!g_wds_default_bb) {
-        g_wds_default_bb = new (std::nothrow) WdsBlackboard();
-        if (g_wds_default_bb) g_wds_blackboards.insert(g_wds_default_bb);
+    WdsBlackboard *new_bb = nullptr;
+    {
+        tt::ScopedLock lk(g_wds_lock);
+        g_wds_initialized = true;
+        g_wds_exit_requested = false;
+        g_wds_exit_code = 0;
+        if (!g_wds_default_bb) {
+            new_bb = new (std::nothrow) WdsBlackboard();
+            if (new_bb && tt::try_hash_insert_probe(g_wds_blackboards)) {
+                g_wds_default_bb = new_bb;
+                g_wds_blackboards.insert(g_wds_default_bb);
+                new_bb = nullptr;
+            }
+        }
     }
+    delete new_bb;
     return TRUE;
 }
 
@@ -1727,6 +1816,10 @@ static WINAPI BOOL tt_WdsAddModule(const WCHAR *pwszModule, DWORD dwFlags, const
     }
     (void)dwFlags; (void)pReserved;
     tt::ScopedLock lk(g_wds_lock);
+    if (!tt::try_vec_grow(g_wds_modules, g_wds_modules.size() + 1u)) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     g_wds_modules.push_back(std::move(mod));
     return TRUE;
 }
@@ -1966,6 +2059,10 @@ static WINAPI BOOL tt_WdsPublishOffline(const WCHAR *pwszEvent, const void *pDat
         return FALSE;
     }
     tt::ScopedLock lk(g_wds_lock);
+    if (!tt::try_vec_grow(g_wds_offline_queue, g_wds_offline_queue.size() + 1u)) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     g_wds_offline_queue.push_back(std::move(q));
     return TRUE;
 }

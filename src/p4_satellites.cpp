@@ -7073,6 +7073,12 @@ static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerNa
     }
     if (mi->names.empty()) mi->names.push_back(u"Local Port");
     tt::ScopedLock lk2(g_misc_mu);
+    if (!tt::try_hash_insert_probe(g_ntprint_handles)) {
+        lk2.unlock();
+        delete mi;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     g_ntprint_handles.insert(mi);
     lk2.unlock();
     return (HANDLE)mi;

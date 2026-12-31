@@ -668,10 +668,12 @@ struct BandwidthReservation {
     BOOL  discardable = FALSE;
     DWORD transfer_size = 4096;
     DWORD num_outstanding = 1;
+    uint64_t gen = 0;
 };
 
 static pthread_mutex_t g_file_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<FileInodeKey, BandwidthReservation, FileInodeHash> g_bw_res;
+static uint64_t g_bw_res_gen = 0;
 static std::unordered_map<FileInodeKey, std::u16string, FileInodeHash> g_short_names;
 
 static bool file_handle_inode(HANDLE h, FileInodeKey *key_out, DWORD *err_out, DWORD *rights = nullptr)
@@ -726,6 +728,9 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
 
     DWORD xfer = 4096u;
     DWORD outs = 1u;
+    bool did_set = false, had_prev = false;
+    BandwidthReservation prev{};
+    uint64_t gen = 0;
     if (period_ms == 0 && bytes_per_period == 0) {
         tt::ScopedLock lk(g_file_meta_lock);
         g_bw_res.erase(key);
@@ -735,12 +740,37 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
         xfer = (bpp <= 4096ull) ? 4096u
              : (DWORD)std::min<uint64_t>(65536ull, (bpp + 4095ull) & ~4095ull);
         outs = (DWORD)std::clamp<uint64_t>((bpp + xfer - 1ull) / xfer, 1ull, 64ull);
-        BandwidthReservation r{ period_ms, bytes_per_period, discardable ? TRUE : FALSE, xfer, outs };
         tt::ScopedLock lk(g_file_meta_lock);
-        g_bw_res[key] = r;
+        auto it = g_bw_res.find(key);
+        if (it == g_bw_res.end() && !tt::try_hash_insert_probe(g_bw_res)) {
+            lk.unlock();
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        gen = ++g_bw_res_gen;
+        BandwidthReservation r{ period_ms, bytes_per_period, discardable ? TRUE : FALSE, xfer, outs, gen };
+        if (it == g_bw_res.end()) {
+            g_bw_res.emplace(key, r);
+        } else {
+            had_prev = true;
+            prev = it->second;
+            it->second = r;
+        }
+        did_set = true;
     }
-    *transfer_size = xfer;
-    *num_outstanding = outs;
+    if (!tt_poke_copy(transfer_size, &xfer, sizeof(xfer)) ||
+        !tt_poke_copy(num_outstanding, &outs, sizeof(outs))) {
+        if (did_set) {
+            tt::ScopedLock lk(g_file_meta_lock);
+            auto it = g_bw_res.find(key);
+            if (it != g_bw_res.end() && it->second.gen == gen) {
+                if (had_prev) it->second = prev;
+                else g_bw_res.erase(it);
+            }
+        }
+        tt_set_last_error(ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

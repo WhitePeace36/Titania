@@ -581,7 +581,9 @@ CtxRef create(Ver v, unsigned pub, int *err)
         if (i == 0 && nd) {   /* Titania composites on one GPU: the first, which DXGI also lists first */
             size_t ds = v >= V600 ? sizeof(Display600) : sizeof(Display511);
             void *arr = calloc((size_t)nd, ds);
-            if (!arr) { free_disp(); destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
+            if (!arr || !tt::try_vec_grow(c->displays, c->displays.size() + 1u)) {
+                free(arr); free_disp(); destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef();
+            }
             for (int k = 0; k < nd; k++) fill_display(v, (uint8_t *)arr + ds * (size_t)k, disp[k], k, adl + (tt_gpu_is_amd(g[i]) ? k : 0));
             c->displays.push_back(arr);
             set_displays(c, i, nd, arr);
@@ -589,12 +591,21 @@ CtxRef create(Ver v, unsigned pub, int *err)
         if (tt_gpu_is_amd(g[i])) { adl += first_amd && i == 0 && nd ? nd : 1; first_amd = false; }
     }
     free_disp();
-    *err = 0;
+    bool pushed = false;
     {
         AgsLock l;
-        ags_live_ctxs.push_back(c);
-        update_sole_tag_locked();
+        if (tt::try_vec_grow(ags_live_ctxs, ags_live_ctxs.size() + 1u)) {
+            ags_live_ctxs.push_back(c);
+            update_sole_tag_locked();
+            pushed = true;
+        }
     }
+    if (!pushed) {
+        destroy(c);
+        *err = rc(v, OUT_OF_MEMORY);
+        return CtxRef();
+    }
+    *err = 0;
     return CtxRef(c);
 }
 void destroy(AGSContext *c)

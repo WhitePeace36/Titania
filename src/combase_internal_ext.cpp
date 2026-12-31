@@ -339,11 +339,19 @@ struct StdIdentityHandler final : tt::IUnknown {
         __atomic_store_n(&g_std_id_tearoff_vtbl, *(void **)static_cast<IMarshal_ *>(&marshal_tearoff), __ATOMIC_RELEASE);
     }
 
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(g_live_id_lock);
-        g_live_std_ids[static_cast<const void *>(static_cast<tt::IUnknown *>(this))] = this;
-        g_live_std_ids[static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff))] = this;
+        const void *k1 = static_cast<const void *>(static_cast<tt::IUnknown *>(this));
+        const void *k2 = static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff));
+        if (!tt::try_hash_insert_probe(g_live_std_ids)) return false;
+        g_live_std_ids.emplace(k1, this);
+        if (!tt::try_hash_insert_probe(g_live_std_ids)) {
+            g_live_std_ids.erase(k1);
+            return false;
+        }
+        g_live_std_ids.emplace(k2, this);
+        return true;
     }
 
     void unpublish()
@@ -584,11 +592,19 @@ struct AggIdHandler final : tt::IUnknown {
         __atomic_store_n(&g_agg_id_tearoff_vtbl, *(void **)static_cast<IMarshal_ *>(&marshal_tearoff), __ATOMIC_RELEASE);
     }
 
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(g_live_id_lock);
-        g_live_agg_ids[static_cast<const void *>(static_cast<tt::IUnknown *>(this))] = this;
-        g_live_agg_ids[static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff))] = this;
+        const void *k1 = static_cast<const void *>(static_cast<tt::IUnknown *>(this));
+        const void *k2 = static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff));
+        if (!tt::try_hash_insert_probe(g_live_agg_ids)) return false;
+        g_live_agg_ids.emplace(k1, this);
+        if (!tt::try_hash_insert_probe(g_live_agg_ids)) {
+            g_live_agg_ids.erase(k1);
+            return false;
+        }
+        g_live_agg_ids.emplace(k2, this);
+        return true;
     }
 
     void unpublish()
@@ -1788,7 +1804,7 @@ static WINAPI HRESULT tt_InternalCreateIdentityHandler(tt::IUnknown *pUnkOuter, 
 
     StdIdentityHandler *obj = new (std::nothrow) StdIdentityHandler(pUnkOuter, flags, nullptr, current_tid());
     if (!obj) return E_OUTOFMEMORY;
-    obj->publish();
+    if (!obj->publish()) { obj->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(IID_IUnknown, ppv);
     obj->Release();
     return hr;
@@ -1803,7 +1819,7 @@ static WINAPI HRESULT tt_InternalCreateCAggId(const GUID *rclsid, void **ppv)
 
     AggIdHandler *obj = new (std::nothrow) AggIdHandler(gclsid, 0, nullptr);
     if (!obj) return E_OUTOFMEMORY;
-    obj->publish();
+    if (!obj->publish()) { obj->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(IID_IUnknown, ppv);
     obj->Release();
     return hr;

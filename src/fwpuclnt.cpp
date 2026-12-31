@@ -5670,7 +5670,8 @@ struct FwpFilterListObj {
 constexpr UINT32 FWP_REPLICA_MAGIC_     = 0x524C5057u;
 constexpr UINT32 FWP_FILTER_LIST_MAGIC_ = 0x4C465057u;
 static std::unordered_map<void *, UINT16> g_layer_replicas;
-static std::unordered_set<void *> g_wfp_filter_lists;
+static std::unordered_map<void *, uint64_t> g_wfp_filter_lists;
+static uint64_t g_wfp_filter_list_gen = 0;
 
 static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **replica)
 {
@@ -5931,21 +5932,41 @@ static DWORD wfp_filter_list_create_impl(UINT32 family, void *a1, void *a2, void
     if (a3 && !tt_mem_readable(a3, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
     if (!tt_mem_writable(a4, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
     void *nullp = nullptr;
-    memcpy(a4, &nullp, sizeof(nullp));
+    if (!tt_poke_copy(a4, &nullp, sizeof(nullp))) return FWP_E_INVALID_PARAMETER_;
+    UINT32 flags = 0;
+    if (!tt_peek_copy(&flags, a1, sizeof(flags))) return FWP_E_INVALID_PARAMETER_;
     auto *obj = (FwpFilterListObj *)tt_heap_alloc(sizeof(FwpFilterListObj), true);
     if (!obj) return 14u /* ERROR_OUTOFMEMORY */;
-    UINT32 flags = 0;
-    memcpy(&flags, a1, sizeof(flags));
     obj->magic = FWP_FILTER_LIST_MAGIC_;
     obj->family = family;
     obj->flags = flags;
     obj->count = 0;
+    uint64_t gen = 0;
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
-        g_wfp_filter_lists.insert(obj);
+        if (!tt::try_hash_insert_probe(g_wfp_filter_lists)) {
+            g.unlock();
+            tt_heap_free(obj);
+            return 14u /* ERROR_OUTOFMEMORY */;
+        }
+        gen = ++g_wfp_filter_list_gen;
+        g_wfp_filter_lists.emplace(obj, gen);
     }
-    memcpy(a4, &obj, sizeof(obj));
+    if (!tt_poke_copy(a4, &obj, sizeof(obj))) {
+        bool owned = false;
+        {
+            FwpEngine &eng = engine();
+            tt::ScopedLock g(eng.lock);
+            auto it = g_wfp_filter_lists.find(obj);
+            if (it != g_wfp_filter_lists.end() && it->second == gen) {
+                g_wfp_filter_lists.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) tt_heap_free(obj);
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 

@@ -759,20 +759,22 @@ ULONG_PTR g_next_cl_handle = 1;
 
 LOG_CONF alloc_lc_handle_locked(LogConfObj *obj)
 {
+    if (!tt::try_hash_insert_probe(g_lc_handles)) return 0;
     LOG_CONF h = LC_HANDLE_BASE | (g_next_lc_handle++ & 0x0FFFFFFFu);
     while (h == LC_HANDLE_BASE || g_lc_handles.count(h))
         h = LC_HANDLE_BASE | (g_next_lc_handle++ & 0x0FFFFFFFu);
-    g_lc_handles[h] = obj;
+    g_lc_handles.emplace(h, obj);
     obj->handles++;
     return h;
 }
 
 RES_DES alloc_rd_handle_locked(ResDesObj *obj)
 {
+    if (!tt::try_hash_insert_probe(g_rd_handles)) return 0;
     RES_DES h = RD_HANDLE_BASE | (g_next_rd_handle++ & 0x0FFFFFFFu);
     while (h == RD_HANDLE_BASE || g_rd_handles.count(h))
         h = RD_HANDLE_BASE | (g_next_rd_handle++ & 0x0FFFFFFFu);
-    g_rd_handles[h] = obj;
+    g_rd_handles.emplace(h, obj);
     obj->handles++;
     return h;
 }
@@ -811,7 +813,24 @@ static WINAPI CONFIGRET tt_CM_Add_Empty_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     obj->priority = Priority;
 
     tt::ScopedLock l(g_lc_lock);
-    auto &vec = g_dev_logconfs[{ dnDevInst, type }];
+    auto dkey = std::make_pair(dnDevInst, type);
+    auto dit = g_dev_logconfs.find(dkey);
+    if ((dit == g_dev_logconfs.end() &&
+         !tt::try_alloc_probe(sizeof(std::pair<const std::pair<DEVINST, ULONG>, std::vector<LogConfObj *>>) + 64u)) ||
+        !tt::try_hash_insert_probe(g_lc_handles)) {
+        l.unlock();
+        delete obj;
+        return CR_OUT_OF_MEMORY;
+    }
+    if (dit == g_dev_logconfs.end())
+        dit = g_dev_logconfs.emplace(dkey, std::vector<LogConfObj *>{}).first;
+    auto &vec = dit->second;
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+        if (vec.empty()) g_dev_logconfs.erase(dit);
+        l.unlock();
+        delete obj;
+        return CR_OUT_OF_MEMORY;
+    }
     auto pos = vec.end();
     if (ulFlags & PRIORITY_EQUAL_FIRST) {
         pos = std::lower_bound(vec.begin(), vec.end(), Priority,
@@ -822,6 +841,13 @@ static WINAPI CONFIGRET tt_CM_Add_Empty_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     }
     vec.insert(pos, obj);
     LOG_CONF out_lc = alloc_lc_handle_locked(obj);
+    if (!out_lc) {
+        vec.erase(std::remove(vec.begin(), vec.end(), obj), vec.end());
+        if (vec.empty()) g_dev_logconfs.erase(dit);
+        l.unlock();
+        delete obj;
+        return CR_OUT_OF_MEMORY;
+    }
     l.unlock();
     if (!tt_poke(plcLogConf, out_lc)) {
         tt::ScopedLock rl(g_lc_lock);
@@ -905,6 +931,7 @@ static WINAPI CONFIGRET tt_CM_Get_First_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     auto dit = g_dev_logconfs.find({ dnDevInst, ulFlags });
     if (dit == g_dev_logconfs.end() || dit->second.empty()) return CR_NO_MORE_LOG_CONF;
     LOG_CONF out_lc = plcLogConf ? alloc_lc_handle_locked(dit->second[0]) : 0;
+    if (plcLogConf && !out_lc) return CR_OUT_OF_MEMORY;
     l.unlock();
     if (plcLogConf && !tt_poke(plcLogConf, out_lc)) {
         tt_CM_Free_Log_Conf_Handle(out_lc);
@@ -935,6 +962,7 @@ static WINAPI CONFIGRET tt_CM_Get_Next_Log_Conf_Ex(LOG_CONF *plcLogConf, LOG_CON
         if (vec[i] == cur) {
             if (i + 1 >= vec.size()) return CR_NO_MORE_LOG_CONF;
             LOG_CONF out_lc = plcLogConf ? alloc_lc_handle_locked(vec[i + 1]) : 0;
+            if (plcLogConf && !out_lc) return CR_OUT_OF_MEMORY;
             l.unlock();
             if (plcLogConf && !tt_poke(plcLogConf, out_lc)) {
                 tt_CM_Free_Log_Conf_Handle(out_lc);
@@ -1090,6 +1118,9 @@ static WINAPI CONFIGRET tt_CM_Free_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdResD
         if (list[i] == rd) { idx = i; break; }
     }
     if (idx == list.size()) return CR_INVALID_RES_DES;
+    if ((idx > 0 && !tt::try_hash_insert_probe(g_rd_handles)) ||
+        (idx == 0 && !tt::try_hash_insert_probe(g_lc_handles)))
+        return CR_OUT_OF_MEMORY;
     list.erase(list.begin() + (ptrdiff_t)idx);
     rd->removed = true;
     rd->parent = nullptr;
@@ -1180,6 +1211,7 @@ static WINAPI CONFIGRET tt_CM_Get_Next_Res_Des_Ex(RES_DES *prdResDes, RES_DES rd
         if (ForResource == ResType_All || cand->res_id == ForResource) {
             RESOURCEID out_id = cand->res_id;
             RES_DES out_rd = prdResDes ? alloc_rd_handle_locked(cand) : 0;
+            if (prdResDes && !out_rd) return CR_OUT_OF_MEMORY;
             l.unlock();
             if ((pResourceID && !tt_poke(pResourceID, out_id)) || (prdResDes && !tt_poke(prdResDes, out_rd))) {
                 if (out_rd) tt_CM_Free_Res_Des_Handle(out_rd);
@@ -2035,8 +2067,14 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Problem_Ex(DEVINST dnDevInst, ULONG ul
     auto it = g_dev_problems.find(dnDevInst);
     if (it != g_dev_problems.end() && it->second != 0 && ulProblem != 0 && !(ulFlags & CM_SET_DEVNODE_PROBLEM_OVERRIDE))
         return CR_FAILURE;
-    if (ulProblem == 0) g_dev_problems.erase(dnDevInst);
-    else g_dev_problems[dnDevInst] = ulProblem;
+    if (ulProblem == 0) {
+        g_dev_problems.erase(dnDevInst);
+    } else if (it != g_dev_problems.end()) {
+        it->second = ulProblem;
+    } else {
+        if (!tt::try_hash_insert_probe(g_dev_problems)) return CR_OUT_OF_MEMORY;
+        g_dev_problems.emplace(dnDevInst, ulProblem);
+    }
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Set_DevNode_Problem(DEVINST dnDevInst, ULONG ulProblem, ULONG ulFlags)
@@ -2418,8 +2456,16 @@ static WINAPI CONFIGRET tt_CM_Register_Device_Interface_ExW(DEVINST dnDevInst, c
         !tt_poke(pulLength, need))
         return CR_INVALID_POINTER;
 
+    std::u16string low = u16_lower_ascii(path);
     tt::ScopedLock l(g_dq_lock);
-    g_reg_interfaces[u16_lower_ascii(path)] = RegisteredDevIface{ dnDevInst, g, path, true };
+    auto it = g_reg_interfaces.find(low);
+    if (it == g_reg_interfaces.end()) {
+        if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, RegisteredDevIface>) + 64u))
+            return CR_OUT_OF_MEMORY;
+        g_reg_interfaces.emplace(std::move(low), RegisteredDevIface{ dnDevInst, g, std::move(path), true });
+    } else {
+        it->second = RegisteredDevIface{ dnDevInst, g, std::move(path), true };
+    }
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Register_Device_InterfaceW(DEVINST dn, const GUID_ *g, const WCHAR *ref, WCHAR *out, ULONG *len, ULONG f)
@@ -2696,7 +2742,13 @@ static WINAPI CONFIGRET tt_CM_Add_Driver_Package_ExW(const WCHAR *inf_path, cons
     std::string key = upper_ascii(inf_u8);
     {
         tt::ScopedLock lk(g_drvpkg_lock);
-        g_drvpkgs[key] = StagedDriverPkg{ pkg_dir, dst_file };
+        auto it = g_drvpkgs.find(key);
+        if (it == g_drvpkgs.end()) {
+            if (!tt::try_hash_insert_probe(g_drvpkgs)) return CR_OUT_OF_MEMORY;
+            g_drvpkgs.emplace(std::move(key), StagedDriverPkg{ std::move(pkg_dir), std::move(dst_file) });
+        } else {
+            it->second = StagedDriverPkg{ std::move(pkg_dir), std::move(dst_file) };
+        }
     }
     return CR_SUCCESS;
 }
@@ -4375,24 +4427,39 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
         }
         SwDeviceEntry e;
         e.enumerator = std::move(en);
+        std::u16string inst_id_local;
+        const size_t est_len = 4u + e.enumerator.size() + 4u + 16u;
+        if (!tt::try_str_reserve(e.instance_id, est_len) ||
+            !tt::try_str_reserve(inst_id_local, est_len)) {
+            delete inst_box;
+            return E_OUTOFMEMORY;
+        }
         {
             tt::ScopedLock l(g_sw_lock);
+            if (!tt::try_hash_insert_probe(g_sw_devices)) {
+                l.unlock();
+                delete inst_box;
+                return E_OUTOFMEMORY;
+            }
             h = (HANDLE)(g_sw_next++);
             char suffix[32];
             snprintf(suffix, sizeof suffix, "%u", (unsigned)(g_sw_seq++));
-            e.instance_id = u"SWD\\" + e.enumerator + u"\\TT_";
-            for (const char *p = suffix; *p; p++) e.instance_id.push_back((char16_t)(unsigned char)*p);
-            g_sw_devices[h] = e;
+            inst_id_local.assign(u"SWD\\");
+            inst_id_local.append(e.enumerator);
+            inst_id_local.append(u"\\TT_");
+            for (const char *p = suffix; *p; p++) inst_id_local.push_back((char16_t)(unsigned char)*p);
+            e.instance_id.assign(inst_id_local);
+            g_sw_devices.emplace(h, std::move(e));
         }
         if (!staged.empty()) {
-            std::u16string id_low = u16_lower_ascii(e.instance_id);
+            std::u16string id_low = u16_lower_ascii(inst_id_local);
             tt::ScopedLock l(g_dq_lock);
             for (auto &sp : staged) {
                 set_custom_prop_locked(3 /* DevObjectTypeDevice */, id_low, sp.key, sp.store, sp.locale, sp.type,
                                        nullptr, 0, &sp.data);
             }
         }
-        if (inst_box) *inst_box = std::move(e.instance_id);
+        if (inst_box) *inst_box = std::move(inst_id_local);
     }
     struct InstGuard { std::u16string *p; ~InstGuard() { delete p; } } inst_guard{ inst_box };
     if (!tt_poke(out_handle, h)) {

@@ -1658,8 +1658,18 @@ static int sysv_vtab_create(sqlite3 *db, void *pAux, int argc, const char *const
     int r;
     { tt::AppCall app; r = mw->guest_mod.xCreate(db, mw->guest_client, argc, argv, ppVTab, pzErr); }
     if (r == SQLITE_OK_ && ppVTab && *ppVTab) {
-        tt::ScopedLock lk(g_vtab_mutex);
-        g_vtab_map[*ppVTab] = mw;
+        bool ok = false;
+        {
+            tt::ScopedLock lk(g_vtab_mutex);
+            auto it = g_vtab_map.find(*ppVTab);
+            if (it != g_vtab_map.end()) { it->second = mw; ok = true; }
+            else if (tt::try_hash_insert_probe(g_vtab_map)) { g_vtab_map.emplace(*ppVTab, mw); ok = true; }
+        }
+        if (!ok) {
+            if (mw->guest_mod.xDestroy) { tt::AppCall app; mw->guest_mod.xDestroy(*ppVTab); }
+            *ppVTab = nullptr;
+            return SQLITE_NOMEM_;
+        }
     }
     return r;
 }
@@ -1671,8 +1681,18 @@ static int sysv_vtab_connect(sqlite3 *db, void *pAux, int argc, const char *cons
     int r;
     { tt::AppCall app; r = mw->guest_mod.xConnect(db, mw->guest_client, argc, argv, ppVTab, pzErr); }
     if (r == SQLITE_OK_ && ppVTab && *ppVTab) {
-        tt::ScopedLock lk(g_vtab_mutex);
-        g_vtab_map[*ppVTab] = mw;
+        bool ok = false;
+        {
+            tt::ScopedLock lk(g_vtab_mutex);
+            auto it = g_vtab_map.find(*ppVTab);
+            if (it != g_vtab_map.end()) { it->second = mw; ok = true; }
+            else if (tt::try_hash_insert_probe(g_vtab_map)) { g_vtab_map.emplace(*ppVTab, mw); ok = true; }
+        }
+        if (!ok) {
+            if (mw->guest_mod.xDisconnect) { tt::AppCall app; mw->guest_mod.xDisconnect(*ppVTab); }
+            *ppVTab = nullptr;
+            return SQLITE_NOMEM_;
+        }
     }
     return r;
 }
@@ -1732,8 +1752,18 @@ static int sysv_vtab_open(sqlite3_vtab *vt, sqlite3_vtab_cursor **ppCur)
     int r;
     { tt::AppCall app; r = mw->guest_mod.xOpen(vt, ppCur); }
     if (r == SQLITE_OK_ && ppCur && *ppCur) {
-        tt::ScopedLock lk(g_vtab_mutex);
-        g_vtab_cursor_map[*ppCur] = mw;
+        bool ok = false;
+        {
+            tt::ScopedLock lk(g_vtab_mutex);
+            auto it = g_vtab_cursor_map.find(*ppCur);
+            if (it != g_vtab_cursor_map.end()) { it->second = mw; ok = true; }
+            else if (tt::try_hash_insert_probe(g_vtab_cursor_map)) { g_vtab_cursor_map.emplace(*ppCur, mw); ok = true; }
+        }
+        if (!ok) {
+            if (mw->guest_mod.xClose) { tt::AppCall app; mw->guest_mod.xClose(*ppCur); }
+            *ppCur = nullptr;
+            return SQLITE_NOMEM_;
+        }
     }
     return r;
 }
@@ -4362,7 +4392,8 @@ static WINAPI sqlite3_vfs *tt_sqlite3_vfs_find(const char *zVfsName)
     sqlite3_vfs *vfs = h->vfs_find(name);
     if (vfs) {
         tt::ScopedLock lk(g_vfs_mutex);
-        g_host_vfs_set.insert(vfs);
+        if (!g_host_vfs_set.count(vfs) && tt::try_hash_insert_probe(g_host_vfs_set))
+            g_host_vfs_set.insert(vfs);
     }
     return vfs;
 }

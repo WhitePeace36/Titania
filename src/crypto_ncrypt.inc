@@ -3245,6 +3245,11 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
             stale = std::move(it->second);
             it->second = std::move(ev);
         } else {
+            if (!tt::try_hash_insert_probe(st.notify_events)) {
+                lk.unlock();
+                tt_handle_close_if(h, hold.get());
+                return ST_NO_MEMORY;
+            }
             st.notify_events.emplace(h, std::move(ev));
         }
     }

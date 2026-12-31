@@ -12,6 +12,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/poll_eintr.h"
 #include "util/readlink_str.h"
@@ -676,8 +677,13 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
     generate_session_key(key_w, key_ascii);
 
     auto sess = tt::try_make_shared<RmSession>();
-    if (!sess) return RM_ERR_NOT_ENOUGH_MEMORY;
+    if (!sess || !tt::try_str_reserve(sess->key, CCH_RM_SESSION_KEY_))
+        return RM_ERR_NOT_ENOUGH_MEMORY;
     sess->key.assign((const char16_t *)key_w, CCH_RM_SESSION_KEY_);
+    std::string map_key;
+    if (!tt::try_str_reserve(map_key, key_ascii.size()))
+        return RM_ERR_NOT_ENOUGH_MEMORY;
+    map_key = key_ascii;
 
     DWORD handle = 0;
     {
@@ -686,12 +692,29 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
             return RM_ERR_MAX_SESSIONS_REACHED;
         handle = alloc_handle_locked();
         if (handle == 0) return RM_ERR_NOT_ENOUGH_MEMORY;
-        rm_handles[handle] = { sess, true };
-        rm_sessions_by_key[key_ascii] = sess;
+        if (!tt::try_hash_insert_probe(rm_handles) ||
+            !tt::try_hash_insert_probe(rm_sessions_by_key))
+            return RM_ERR_NOT_ENOUGH_MEMORY;
+        rm_handles.emplace(handle, RmHandleEntry{ sess, true });
+        rm_sessions_by_key.emplace(std::move(map_key), sess);
     }
 
-    memcpy(pSessionHandle, &handle, sizeof(handle));
-    memcpy(strSessionKey, key_w, (CCH_RM_SESSION_KEY_ + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(pSessionHandle, &handle, sizeof(handle)) ||
+        !tt_poke_copy(strSessionKey, key_w, (CCH_RM_SESSION_KEY_ + 1) * sizeof(WCHAR))) {
+        tt::ScopedLock lock(rm_lock);
+        auto hit = rm_handles.find(handle);
+        if (hit != rm_handles.end() && hit->second.session == sess) {
+            rm_handles.erase(hit);
+            if (sess->refcount > 0) sess->refcount--;
+            sess->ended = true;
+            auto kit = rm_sessions_by_key.find(key_ascii);
+            if (kit != rm_sessions_by_key.end() && kit->second == sess)
+                rm_sessions_by_key.erase(kit);
+            for (auto h2 = rm_handles.begin(); h2 != rm_handles.end(); )
+                h2 = (h2->second.session == sess) ? rm_handles.erase(h2) : std::next(h2);
+        }
+        return RM_ERR_NOACCESS;
+    }
     return RM_ERR_SUCCESS;
 }
 
@@ -708,6 +731,7 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
     if (key_ascii.size() != CCH_RM_SESSION_KEY_) return RM_ERR_BAD_ARGUMENTS;
 
     DWORD handle = 0;
+    std::shared_ptr<RmSession> joined;
     {
         tt::ScopedLock lock(rm_lock);
         auto it = rm_sessions_by_key.find(key_ascii);
@@ -715,11 +739,28 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
             return RM_ERR_INVALID_HANDLE;
         handle = alloc_handle_locked();
         if (handle == 0) return RM_ERR_NOT_ENOUGH_MEMORY;
-        it->second->refcount++;
-        rm_handles[handle] = { it->second, false };
+        if (!tt::try_hash_insert_probe(rm_handles))
+            return RM_ERR_NOT_ENOUGH_MEMORY;
+        joined = it->second;
+        joined->refcount++;
+        rm_handles.emplace(handle, RmHandleEntry{ joined, false });
     }
 
-    memcpy(pSessionHandle, &handle, sizeof(handle));
+    if (!tt_poke_copy(pSessionHandle, &handle, sizeof(handle))) {
+        tt::ScopedLock lock(rm_lock);
+        auto hit = rm_handles.find(handle);
+        if (hit != rm_handles.end() && hit->second.session == joined && !hit->second.is_primary) {
+            rm_handles.erase(hit);
+            if (joined->refcount > 0) joined->refcount--;
+            if (joined->refcount == 0) {
+                joined->ended = true;
+                auto kit = rm_sessions_by_key.find(key_ascii);
+                if (kit != rm_sessions_by_key.end() && kit->second == joined)
+                    rm_sessions_by_key.erase(kit);
+            }
+        }
+        return RM_ERR_NOACCESS;
+    }
     return RM_ERR_SUCCESS;
 }
 

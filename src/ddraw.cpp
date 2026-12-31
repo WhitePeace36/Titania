@@ -7559,7 +7559,13 @@ static HRESULT WINAPI tt_DSoundHelp(HWND hwnd, void *wndproc, DWORD pid)
     if (!hwnd || (w32.IsWindow && !w32.IsWindow(hwnd))) return DDERR_NOHWND;
     if (!wndproc || !dd_code_ptr_ok(wndproc)) return DDERR_INVALIDPARAMS;
     Guard g;
-    g_dsound_helpers[hwnd] = { wndproc, pid };
+    auto it = g_dsound_helpers.find(hwnd);
+    if (it == g_dsound_helpers.end()) {
+        if (!tt::try_hash_insert_probe(g_dsound_helpers)) return DDERR_OUTOFMEMORY;
+        g_dsound_helpers.emplace(hwnd, DSoundHelperEntry{ wndproc, pid });
+    } else {
+        it->second = { wndproc, pid };
+    }
     __atomic_store_n(&g_dsound_helpers_live, 1u, __ATOMIC_RELEASE);
     return DD_OK;
 }
@@ -7581,7 +7587,7 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
             tt_heap_free(p);
             return DDERR_OUTOFMEMORY;
         }
-        g_d3dim_allocs[p] = alloc_sz;
+        g_d3dim_allocs.emplace(p, alloc_sz);
     }
     if (!tt_probe_poke_copy(p_return, &p, sizeof p)) {
         bool owned = false;

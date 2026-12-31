@@ -558,8 +558,19 @@ Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.des
     if (ext_effect_kind(o) == 30) {
         Bitmap *bm = ext_bitmap_source_pin(o);
         if (bm) {
-            tt::ScopedLock l(g_bmpsrc_lock);
-            g_bmpsrc_map[static_cast<const void *>(this)] = { nullptr, bm };
+            bool inserted = false;
+            {
+                tt::ScopedLock l(g_bmpsrc_lock);
+                auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
+                if (it != g_bmpsrc_map.end()) {
+                    it->second = { nullptr, bm };
+                    inserted = true;
+                } else if (tt::try_hash_insert_probe(g_bmpsrc_map)) {
+                    g_bmpsrc_map.emplace(static_cast<const void *>(this), BitmapSourceSlot{ nullptr, bm });
+                    inserted = true;
+                }
+            }
+            if (!inserted) bm->Release();
         }
         if (!entries.empty()) entries[0].color = nullptr;
     }
@@ -840,7 +851,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         if (!e) hr = D2DERR_INVALID_PROPERTY;
         else if (frozen) hr = D2DERR_WRONG_STATE;
         else if (ext_k == 30 && e->name == "WicBitmapSource") {
-            e->color = reinterpret_cast<ColorContext *>(new_wic ? new_wic->src : nullptr);
+            bool oom = false;
             {
                 tt::ScopedLock bl(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
@@ -849,11 +860,20 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
                     if (!new_wic && !new_bmp) g_bmpsrc_map.erase(it);
                     else it->second = { std::move(new_wic), new_bmp };
                 } else if (new_wic || new_bmp) {
-                    g_bmpsrc_map[static_cast<const void *>(this)] = { std::move(new_wic), new_bmp };
+                    if (!tt::try_hash_insert_probe(g_bmpsrc_map)) {
+                        oom = true;
+                    } else {
+                        g_bmpsrc_map.emplace(static_cast<const void *>(this), BitmapSourceSlot{ std::move(new_wic), new_bmp });
+                    }
                 }
             }
-            new_bmp = nullptr;
-            if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
+            if (oom) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                e->color = reinterpret_cast<ColorContext *>(new_wic ? new_wic->src : nullptr);
+                new_bmp = nullptr;
+                if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
+            }
         } else {
             old_unk = reinterpret_cast<tt::IUnknown *>(e->color);
             e->color = reinterpret_cast<ColorContext *>(new_unk);

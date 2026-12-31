@@ -8175,9 +8175,10 @@ static WINAPI void tt_UiaRegisterProviderCallback(UiaProviderCallback_ pCallback
 static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallback_ callback, int scope,
                                      int *prop_ids, int prop_ids_count, UiaCacheRequest_ *cache_req, void **huiaevent)
 {
-    if (!huiaevent || !tt_mem_writable(huiaevent, sizeof *huiaevent))
+    void *nullp = nullptr;
+    if (!huiaevent || !tt_mem_writable(huiaevent, sizeof *huiaevent) ||
+        !tt_poke_copy(huiaevent, &nullp, sizeof nullp))
         return E_INVALIDARG;
-    *huiaevent = nullptr;
     if (!huianode || !callback || !tt_code_callable((const void *)callback) || !cache_req || !tt_mem_readable(cache_req, sizeof *cache_req))
         return E_INVALIDARG;
     size_t pbytes = 0;
@@ -8186,7 +8187,8 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         return E_INVALIDARG;
 
     UiaCacheRequest_ cr = {};
-    memcpy(&cr, cache_req, sizeof cr);
+    if (!tt_peek_copy(&cr, cache_req, sizeof cr))
+        return E_INVALIDARG;
     size_t cbytes = 0;
     bool copy_cache_props = cr.cProperties > 0 && cr.pProperties &&
         !__builtin_mul_overflow((size_t)cr.cProperties, sizeof(int), &cbytes) &&
@@ -8240,6 +8242,12 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
 
     uintptr_t h = 0;
     pthread_mutex_lock(&g_uia_lock);
+    if (!tt::try_hash_insert_probe(g_events)) {
+        pthread_mutex_unlock(&g_uia_lock);
+        sub_undo.end();
+        sub->release();
+        return E_OUTOFMEMORY;
+    }
     for (;;) {
         h = g_next_event_handle++;
         if (g_next_event_handle < 0x2001u) g_next_event_handle = 0x2001u;
@@ -8253,7 +8261,20 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     pthread_mutex_unlock(&g_uia_lock);
     sub_undo.end();
 
-    *huiaevent = (void *)h;
+    void *out_h = (void *)h;
+    if (!tt_poke_copy(huiaevent, &out_h, sizeof out_h)) {
+        UiaEventSub *owned = nullptr;
+        pthread_mutex_lock(&g_uia_lock);
+        auto it = g_events.find(h);
+        if (it != g_events.end() && it->second == sub) {
+            owned = it->second;
+            g_events.erase(it);
+            __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
+        }
+        pthread_mutex_unlock(&g_uia_lock);
+        if (owned) owned->release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

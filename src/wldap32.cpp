@@ -959,7 +959,13 @@ static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
     m->lm_returncode = data->result_code;
     {
         tt::ScopedLock l(g_allocs.lock);
-        g_allocs.msg_nodes[m] = data;
+        if (!tt::try_hash_insert_probe(g_allocs.msg_nodes)) {
+            l.unlock();
+            msg_data_release(data);
+            tt_heap_free(m);
+            return nullptr;
+        }
+        g_allocs.msg_nodes.emplace(m, data);
     }
     return m;
 }

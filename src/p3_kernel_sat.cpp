@@ -4147,10 +4147,15 @@ static WINAPI DWORD tt_AttachVirtualDisk(HANDLE h, void *sd, DWORD flags, ULONG 
     if (!obj) return ERROR_INVALID_HANDLE;
     tt::ScopedLock lk(g_vd_lock);
     if (obj->attached) return ERROR_SUCCESS;
-    obj->attached = true;
     char pbuf[64];
-    snprintf(pbuf, sizeof pbuf, "\\\\.\\PhysicalDrive%u", (unsigned)(g_vd_next_drive_num++));
-    obj->physical_path = tt_utf8_to_u16(pbuf);
+    int nch = snprintf(pbuf, sizeof pbuf, "\\\\.\\PhysicalDrive%u", (unsigned)g_vd_next_drive_num);
+    if (nch <= 0 || !tt::try_str_reserve(obj->physical_path, (size_t)nch) ||
+        !tt::try_alloc_probe(sizeof(VirtDiskObj *) + 64u))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    g_vd_next_drive_num++;
+    obj->attached = true;
+    obj->physical_path.clear();
+    for (int i = 0; i < nch; i++) obj->physical_path.push_back((char16_t)(unsigned char)pbuf[i]);
     g_vd_attached.insert(obj);
     return ERROR_SUCCESS;
 }

@@ -8,6 +8,7 @@
 #include "util/host_clock.h"
 #include "util/time64.h"
 #include "util/clock_sync.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/code_ptr.h"
@@ -1124,7 +1125,8 @@ struct NetState {
     std::vector<UseRec> uses;
     std::vector<SchedJobRec> jobs;
     std::vector<std::vector<NbNameRec>> nb_names;
-    std::vector<void *> dc_ctxs;   /* live DsGetDcOpen contexts */
+    std::vector<std::pair<void *, uint64_t>> dc_ctxs;   /* live DsGetDcOpen contexts */
+    uint64_t next_dc_ctx_gen = 0;
     std::vector<std::u16string> server_aliases;
     std::vector<std::u16string> emulated_names;
     std::u16string server_comment;
@@ -4822,14 +4824,40 @@ static WINAPI DWORD tt_DsEnumerateDomainTrustsA(LPSTR server, ULONG flags, void 
 }
 
 /* DsGetDcOpen context: a heap block whose address is the handle, so DsGetDcNext/DsGetDcClose see only live ones */
-static HANDLE dc_ctx_open()
+static HANDLE dc_ctx_open(uint64_t *gen_out)
 {
     void *h = malloc(1);
     if (!h) return nullptr;
     auto &st = net_state();
-    tt::ScopedLock lk(st.mu);
-    st.dc_ctxs.push_back(h);
+    {
+        tt::ScopedLock lk(st.mu);
+        if (!tt::try_vec_grow(st.dc_ctxs, st.dc_ctxs.size() + 1u)) {
+            lk.unlock();
+            free(h);
+            return nullptr;
+        }
+        uint64_t gen = ++st.next_dc_ctx_gen;
+        st.dc_ctxs.push_back({ h, gen });
+        if (gen_out) *gen_out = gen;
+    }
     return h;
+}
+
+static void dc_ctx_rollback(HANDLE ctx, uint64_t gen)
+{
+    bool owned = false;
+    {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        for (auto it = st.dc_ctxs.begin(); it != st.dc_ctxs.end(); ++it) {
+            if (it->first == ctx && it->second == gen) {
+                st.dc_ctxs.erase(it);
+                owned = true;
+                break;
+            }
+        }
+    }
+    if (owned) free(ctx);
 }
 
 static WINAPI DWORD tt_DsGetDcOpenW(LPCWSTR dns_name, ULONG option_flags, LPCWSTR site_name,
@@ -4837,14 +4865,20 @@ static WINAPI DWORD tt_DsGetDcOpenW(LPCWSTR dns_name, ULONG option_flags, LPCWST
 {
     (void)option_flags; (void)domain_guid; (void)dc_flags;
     if (!dns_name || !ret_ctx) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(ret_ctx, sizeof(HANDLE))) return ERROR_NOACCESS;
-    *ret_ctx = nullptr;
+    HANDLE null_h = nullptr;
+    if (!tt_mem_writable(ret_ctx, sizeof(HANDLE)) || !tt_poke_copy(ret_ctx, &null_h, sizeof(HANDLE)))
+        return ERROR_NOACCESS;
     std::u16string dns, tmp;
     if (!read_guest_wstr(dns_name, dns, 256) || !read_guest_wstr(site_name, tmp, 256) ||
         !read_guest_wstr(dns_forest_name, tmp, 256)) return ERROR_NOACCESS;
     if (dns.empty()) return ERROR_INVALID_PARAMETER;
-    *ret_ctx = dc_ctx_open();
-    if (!*ret_ctx) return ERROR_NOT_ENOUGH_MEMORY;
+    uint64_t gen = 0;
+    HANDLE h = dc_ctx_open(&gen);
+    if (!h) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt_poke_copy(ret_ctx, &h, sizeof(HANDLE))) {
+        dc_ctx_rollback(h, gen);
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 
@@ -4853,14 +4887,20 @@ static WINAPI DWORD tt_DsGetDcOpenA(LPCSTR dns_name, ULONG option_flags, LPCSTR 
 {
     (void)option_flags; (void)domain_guid; (void)dc_flags;
     if (!dns_name || !ret_ctx) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(ret_ctx, sizeof(HANDLE))) return ERROR_NOACCESS;
-    *ret_ctx = nullptr;
+    HANDLE null_h = nullptr;
+    if (!tt_mem_writable(ret_ctx, sizeof(HANDLE)) || !tt_poke_copy(ret_ctx, &null_h, sizeof(HANDLE)))
+        return ERROR_NOACCESS;
     std::string dns, tmp;
     if (!read_guest_astr(dns_name, dns, 256) || !read_guest_astr(site_name, tmp, 256) ||
         !read_guest_astr(dns_forest_name, tmp, 256)) return ERROR_NOACCESS;
     if (dns.empty()) return ERROR_INVALID_PARAMETER;
-    *ret_ctx = dc_ctx_open();
-    if (!*ret_ctx) return ERROR_NOT_ENOUGH_MEMORY;
+    uint64_t gen = 0;
+    HANDLE h = dc_ctx_open(&gen);
+    if (!h) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt_poke_copy(ret_ctx, &h, sizeof(HANDLE))) {
+        dc_ctx_rollback(h, gen);
+        return ERROR_NOACCESS;
+    }
     tt_set_last_error(0);
     return NERR_Success_;
 }
@@ -6305,21 +6345,30 @@ DWORD netbios_api_status(DWORD nb_status) { return tt_NetpNetBiosStatusToApiStat
 
 bool WINAPI dc_ctx_valid(HANDLE ctx)
 {
+    if (!ctx) return false;
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
-    return ctx && std::find(st.dc_ctxs.begin(), st.dc_ctxs.end(), ctx) != st.dc_ctxs.end();
+    for (const auto &e : st.dc_ctxs)
+        if (e.first == ctx) return true;
+    return false;
 }
 
 void dc_ctx_close(HANDLE ctx)
 {
+    if (!ctx) return;
+    bool owned = false;
     {
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
-        auto it = std::find(st.dc_ctxs.begin(), st.dc_ctxs.end(), ctx);
-        if (!ctx || it == st.dc_ctxs.end()) return;   /* not ours (or already closed): nothing to free */
-        st.dc_ctxs.erase(it);
+        for (auto it = st.dc_ctxs.begin(); it != st.dc_ctxs.end(); ++it) {
+            if (it->first == ctx) {
+                st.dc_ctxs.erase(it);
+                owned = true;
+                break;
+            }
+        }
     }
-    free(ctx);
+    if (owned) free(ctx);
 }
 
 } // namespace tt_netapi

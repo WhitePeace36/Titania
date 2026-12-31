@@ -101,9 +101,9 @@ constexpr NTSTATUS ST_BUFFER_OVERFLOW_KB3  = (NTSTATUS)0x80000005;
 using SaveLastError = tt::KeepLastError;
 
 template <typename T>
-static inline void write_guest(T *dst, const T &val)
+static inline bool write_guest(T *dst, const T &val)
 {
-    memcpy(dst, &val, sizeof(T));
+    return tt_poke_copy(dst, &val, sizeof(T));
 }
 
 static std::u16string fold_ascii_lower(const std::u16string &s)
@@ -147,10 +147,13 @@ static bool write_wstr_buf(const std::u16string &src, WCHAR *buf, UINT32 *cch_in
         if (err_out) *err_out = ERR_NOACCESS_KB3;
         return false;
     }
-    if (!src.empty()) memcpy(buf, src.data(), src.size() * sizeof(WCHAR));
     WCHAR nul = 0;
-    memcpy((uint8_t *)buf + src.size() * sizeof(WCHAR), &nul, sizeof(WCHAR));
-    write_guest(cch_inout, need);
+    if ((!src.empty() && !tt_poke_copy(buf, src.data(), src.size() * sizeof(WCHAR))) ||
+        !tt_poke_copy((uint8_t *)buf + src.size() * sizeof(WCHAR), &nul, sizeof(WCHAR)) ||
+        !write_guest(cch_inout, need)) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
     return true;
 }
 
@@ -591,18 +594,27 @@ static bool pack_enum_items(const std::vector<std::tuple<DWORD, DWORD, UINT32, s
     for (size_t i = 0; i < items.size(); i++) {
         const auto &name = std::get<3>(items[i]);
         uint8_t *dst_name_bytes = base + str_off;
-        if (!name.empty()) memcpy(dst_name_bytes, name.data(), name.size() * sizeof(WCHAR));
         WCHAR nul = 0;
-        memcpy(dst_name_bytes + name.size() * sizeof(WCHAR), &nul, sizeof(WCHAR));
+        if ((!name.empty() && !tt_poke_copy(dst_name_bytes, name.data(), name.size() * sizeof(WCHAR))) ||
+            !tt_poke_copy(dst_name_bytes + name.size() * sizeof(WCHAR), &nul, sizeof(WCHAR))) {
+            if (err_out) *err_out = ERR_NOACCESS_KB3;
+            return false;
+        }
         STATE_ENUM_ITEM_KB3 item = {};
         item.ItemType  = std::get<0>(items[i]);
         item.ValueType = std::get<1>(items[i]);
         item.DataSize  = std::get<2>(items[i]);
         item.Name      = (WCHAR *)dst_name_bytes;
-        memcpy(base + i * sizeof(STATE_ENUM_ITEM_KB3), &item, sizeof(item));
+        if (!tt_poke_copy(base + i * sizeof(STATE_ENUM_ITEM_KB3), &item, sizeof(item))) {
+            if (err_out) *err_out = ERR_NOACCESS_KB3;
+            return false;
+        }
         str_off += (name.size() + 1) * sizeof(WCHAR);
     }
-    write_guest(buf_size, total32);
+    if (!write_guest(buf_size, total32)) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
     return true;
 }
 
@@ -913,7 +925,10 @@ static WINAPI BOOL tt_GetRoamingLastObservedChangeTime(HANDLE state, FILETIME *c
     FILETIME ft;
     ft.dwLowDateTime = (DWORD)(t & 0xFFFFFFFFu);
     ft.dwHighDateTime = (DWORD)(t >> 32);
-    memcpy(change_time, &ft, sizeof(ft));
+    if (!tt_poke_copy(change_time, &ft, sizeof(ft))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3539,6 +3554,13 @@ static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL m
     std::vector<tt_object *> to_release;
     {
         tt::ScopedLock lk(g_gp_mu);
+        if (!tt::try_vec_grow(to_release, g_gp_notifies.size() + 1u) ||
+            !tt::try_vec_grow(g_gp_notifies, g_gp_notifies.size() + 1u)) {
+            lk.unlock();
+            tt_object_release(o);
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
         bool updated = false;
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
             if (it->ev == event_handle) {
@@ -3570,6 +3592,12 @@ static WINAPI BOOL tt_UnregisterGPNotificationInternal(HANDLE event_handle)
     bool found = false;
     {
         tt::ScopedLock lk(g_gp_mu);
+        if (!tt::try_vec_grow(to_release, g_gp_notifies.size())) {
+            lk.unlock();
+            if (cur) tt_object_release(cur);
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
             if (it->ev == event_handle) {
                 if (cur != nullptr && it->obj == cur) {
@@ -3901,12 +3929,20 @@ static WINAPI HANDLE tt_TestCreate(DWORD testId, DWORD options, DWORD flags, DWO
     TestObj o{};
     o.test_id = testId; o.options = options;
     pthread_mutex_lock(&g_test_lock);
-    uintptr_t k = g_test_next; g_test_next += 4;
-    if (!g_test_next) g_test_next = 0x54530001u;
+    if (!tt::try_hash_insert_probe(g_test_map)) {
+        pthread_mutex_unlock(&g_test_lock);
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    uintptr_t k = 0;
+    do {
+        k = g_test_next; g_test_next += 4;
+        if (!g_test_next) g_test_next = 0x54530001u;
+    } while (g_test_map.find(k) != g_test_map.end());
     memcpy(o.guid, &k, sizeof(k));
-    g_test_map[k] = o;
+    g_test_map.emplace(k, o);
     pthread_mutex_unlock(&g_test_lock);
-    if (guidOut && tt_mem_writable(guidOut, 16)) memcpy(guidOut, o.guid, 16);
+    if (guidOut && tt_mem_writable(guidOut, 16)) (void)tt_poke_copy(guidOut, o.guid, 16);
     return (HANDLE)k;
 }
 
@@ -3925,7 +3961,7 @@ static WINAPI HANDLE tt_TestOpen(DWORD testId, DWORD options, DWORD flags, DWORD
             }
         }
     }
-    if (h && guidOut && tt_mem_writable(guidOut, 16)) memcpy(guidOut, guid, 16);
+    if (h && guidOut && tt_mem_writable(guidOut, 16)) (void)tt_poke_copy(guidOut, guid, 16);
     return h;
 }
 
@@ -3944,7 +3980,7 @@ static WINAPI BOOL tt_TestQueryData(HANDLE hTest, DWORD options, DWORD idx, void
     pthread_mutex_lock(&g_test_lock);
     bool ok = g_test_map.find((uintptr_t)hTest) != g_test_map.end();
     pthread_mutex_unlock(&g_test_lock);
-    if (ok) memset(dataOut, 0, 16);
+    if (ok && !tt_poke_zero(dataOut, 16)) return FALSE;
     return ok ? TRUE : FALSE;
 }
 
@@ -3961,10 +3997,12 @@ struct WilWatcher {
     void (WINAPI *cb)(void *, const void *);
     void *ctx;
     bool suspended;
+    uint64_t gen;
 };
 static pthread_mutex_t g_wil_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, WilWatcher> g_wil_map;
 static uintptr_t g_wil_next = 0x57490001u;
+static uint64_t g_wil_gen = 0;
 
 static WINAPI HRESULT_W705 tt_WilFailureWatcherSubscribe(void (WINAPI *cb)(void *, const void *), void *ctx, DWORD flags, void **subOut)
 {
@@ -3972,11 +4010,26 @@ static WINAPI HRESULT_W705 tt_WilFailureWatcherSubscribe(void (WINAPI *cb)(void 
     if (!cb || !tt_code_callable((const void *)cb) || !subOut || !tt_mem_writable(subOut, sizeof(void *)))
         return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wil_lock);
-    uintptr_t k = g_wil_next; g_wil_next += 4;
-    if (!g_wil_next) g_wil_next = 0x57490001u;
-    g_wil_map[k] = { cb, ctx, false };
+    if (!tt::try_hash_insert_probe(g_wil_map)) {
+        pthread_mutex_unlock(&g_wil_lock);
+        return (HRESULT_W705)0x8007000E;
+    }
+    uintptr_t k = 0;
+    do {
+        k = g_wil_next; g_wil_next += 4;
+        if (!g_wil_next) g_wil_next = 0x57490001u;
+    } while (g_wil_map.find(k) != g_wil_map.end());
+    uint64_t gen = ++g_wil_gen;
+    g_wil_map.emplace(k, WilWatcher{ cb, ctx, false, gen });
     pthread_mutex_unlock(&g_wil_lock);
-    *subOut = (void *)k;
+    void *out_k = (void *)k;
+    if (!tt_poke_copy(subOut, &out_k, sizeof(void *))) {
+        pthread_mutex_lock(&g_wil_lock);
+        auto it = g_wil_map.find(k);
+        if (it != g_wil_map.end() && it->second.gen == gen) g_wil_map.erase(it);
+        pthread_mutex_unlock(&g_wil_lock);
+        return (HRESULT_W705)0x80070057;
+    }
     return 0;
 }
 

@@ -4385,14 +4385,24 @@ static WINAPI HRESULT tt_CoRegisterActivationFilter(tt::IUnknown *filter)
 static WINAPI HRESULT tt_CoRegisterChannelHook(const GUID *ext_uuid, tt::IUnknown *hook)
 {
     if (!ext_uuid || !hook || !tt_mem_readable(ext_uuid, sizeof(GUID)) || !tt_probe_com_iface(hook, 3, true)) return E_INVALIDARG;
-    GUID id = *ext_uuid;
+    GUID id{};
+    if (!tt_peek_copy(&id, ext_uuid, sizeof(GUID))) return E_INVALIDARG;
     { tt::AppCall app; hook->AddRef(); }
     tt::IUnknown *old = nullptr;
     {
         tt::ScopedLock l(g_com_ext_lock);
         auto it = g_channel_hooks.find(id);
-        if (it != g_channel_hooks.end()) old = it->second;
-        g_channel_hooks[id] = hook;
+        if (it != g_channel_hooks.end()) {
+            old = it->second;
+            it->second = hook;
+        } else {
+            if (!tt::try_hash_insert_probe(g_channel_hooks)) {
+                l.unlock();
+                tt::com_release_safe(hook);
+                return E_OUTOFMEMORY;
+            }
+            g_channel_hooks.emplace(id, hook);
+        }
     }
     if (old) { tt::AppCall app; old->Release(); }
     return S_OK;
@@ -4463,7 +4473,7 @@ void tt_ole32_malloc_spy_track_alloc(void *p)
 {
     if (!p) return;
     tt::ScopedLock l(g_com_ext_lock);
-    if (g_malloc_spy) g_malloc_spy_ptrs.insert(p);
+    if (g_malloc_spy && tt::try_hash_insert_probe(g_malloc_spy_ptrs)) g_malloc_spy_ptrs.insert(p);
 }
 void tt_ole32_malloc_spy_track_free(void *p)
 {

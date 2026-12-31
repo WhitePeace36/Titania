@@ -3396,8 +3396,15 @@ WINAPI void *ras_node_alloc(DWORD kind, DWORD type)
 {
     auto *n = new (std::nothrow) RasPbNode{ kind, type, {}, {} };
     if (!n) return nullptr;
-    tt::ScopedLock g(g_ras_nodes_mu);
-    g_ras_nodes[n] = kind;
+    {
+        tt::ScopedLock g(g_ras_nodes_mu);
+        if (!tt::try_hash_insert_probe(g_ras_nodes)) {
+            g.unlock();
+            delete n;
+            return nullptr;
+        }
+        g_ras_nodes.emplace(n, kind);
+    }
     return n;
 }
 void ras_node_free(void *node, DWORD kind)

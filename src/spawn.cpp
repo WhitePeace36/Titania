@@ -376,7 +376,8 @@ tt_object *process_object(pid_t pid)
         uint64_t cft = 0, ut = 0, kt = 0, start = 0;
         if (!read_pid_stat_times(pid, &ut, &kt, &cft, 0, &start)) cft = tt_now_ft100();
         tt::ScopedLock lk(proc_times_lock);
-        proc_times_map[o] = { cft, 0, kt, ut, tt_proc_ours() ? start : 0, nullptr };
+        if (proc_times_map.find(o) != proc_times_map.end() || tt::try_hash_insert_probe(proc_times_map))
+            proc_times_map[o] = { cft, 0, kt, ut, tt_proc_ours() ? start : 0, nullptr };
     }
     return o;
 }
@@ -2082,7 +2083,12 @@ void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel
 {
     if (!o) return;
     tt::ScopedLock lk(proc_times_lock);
-    proc_times_rec &rec = proc_times_map[o];
+    auto it = proc_times_map.find(o);
+    if (it == proc_times_map.end()) {
+        if (!tt::try_hash_insert_probe(proc_times_map)) return;
+        it = proc_times_map.emplace(o, proc_times_rec{}).first;
+    }
+    proc_times_rec &rec = it->second;
     if (create_ft && !rec.create_ft) rec.create_ft = create_ft;
     if (kernel_100ns > rec.kernel_100ns) rec.kernel_100ns = kernel_100ns;
     if (user_100ns > rec.user_100ns) rec.user_100ns = user_100ns;
@@ -2097,7 +2103,15 @@ bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, ui
     auto it = proc_times_map.find(o);
     if (it == proc_times_map.end()) {
         if (!exited) return false;
-        it = proc_times_map.emplace(o, proc_times_rec{ tt_now_ft100(), 0, 0, 0 }).first;
+        uint64_t now = tt_now_ft100();
+        if (!tt::try_hash_insert_probe(proc_times_map)) {
+            if (create_ft) *create_ft = now;
+            if (exit_ft) *exit_ft = now;
+            if (kernel_100ns) *kernel_100ns = 0;
+            if (user_100ns) *user_100ns = 0;
+            return true;
+        }
+        it = proc_times_map.emplace(o, proc_times_rec{ now, 0, 0, 0 }).first;
     }
     if (exited && !it->second.exit_ft) it->second.exit_ft = tt_now_ft100();   /* (nobody saw it end; the same at every query) */
     if (create_ft) *create_ft = it->second.create_ft;

@@ -1537,8 +1537,17 @@ static WINAPI HRESULT tt_RoCaptureErrorContext(HRESULT hr)
     {
         tt::ScopedLock l(g_state_lock);
         auto it = g_thread_err_ctx.find(serial);
-        if (it != g_thread_err_ctx.end()) old_blk = it->second;
-        g_thread_err_ctx[serial] = blk;
+        if (it != g_thread_err_ctx.end()) {
+            old_blk = it->second;
+            it->second = blk;
+        } else {
+            if (!tt::try_hash_insert_probe(g_thread_err_ctx)) {
+                l.unlock();
+                tt_heap_free(blk);
+                return E_OUTOFMEMORY;
+            }
+            g_thread_err_ctx.emplace(serial, blk);
+        }
         sync_thread_state_live_locked();
     }
     if (old_blk) tt_heap_free(old_blk);

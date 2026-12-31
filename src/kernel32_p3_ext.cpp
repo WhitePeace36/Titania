@@ -3678,6 +3678,15 @@ tt_object *tt_mailslot_import(int fd, const char *path, uint32_t flags, DWORD ac
     o->u.file.access = access;
     {
         tt::ScopedLock lk(g_mailslot_lock);
+        if (g_mailslot_objs.find(o) == g_mailslot_objs.end() &&
+            !tt::try_hash_insert_probe(g_mailslot_objs)) {
+            lk.unlock();
+            if (is_srv && mh->srv_lock_fd >= 0) close(mh->srv_lock_fd);
+            delete mh;
+            mailslot_core_release(c);
+            tt_object_release(o);
+            return nullptr;
+        }
         g_mailslot_objs[o] = mh;
         __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
     }
@@ -3858,6 +3867,18 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
     o->u.file.access = mapped;
     {
         tt::ScopedLock lk(g_mailslot_lock);
+        if (g_mailslot_objs.find(o) == g_mailslot_objs.end() &&
+            !tt::try_hash_insert_probe(g_mailslot_objs)) {
+            lk.unlock();
+            delete mh;
+            close(srv_lock_fd);
+            unlink(shm_path.c_str());
+            mailslot_core_release(c);
+            tt_object_release(o);
+            if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
+            else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_HANDLE_VALUE;
+        }
         g_mailslot_objs[o] = mh;
         __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
     }

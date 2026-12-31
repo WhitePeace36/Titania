@@ -1130,17 +1130,21 @@ private:
 public:
     explicit DispatcherQueueImpl(bool dedicated) : dedicated_(dedicated) {}
 
-    void attach_thread(DWORD tid, HWND hwnd)
+    bool attach_thread(DWORD tid, HWND hwnd)
     {
+        {
+            tt::ScopedLock lk3(g_dq_table_lock);
+            if (!tt::try_vec_grow(g_hwnd_queues, g_hwnd_queues.size() + 1u) ||
+                !tt::try_vec_grow(g_tid_queues, g_tid_queues.size() + 1u))
+                return false;
+            g_hwnd_queues.push_back({ hwnd, this });
+            g_tid_queues.push_back({ tid, this });
+        }
         tt::ScopedLock lk2(lock_);
         owner_tid_ = tid;
         msg_hwnd_ = hwnd;
         lk2.unlock();
-
-        tt::ScopedLock lk3(g_dq_table_lock);
-        g_hwnd_queues.push_back({ hwnd, this });
-        g_tid_queues.push_back({ tid, this });
-        lk3.unlock();
+        return true;
     }
 
     DWORD owner_tid()
@@ -2274,7 +2278,15 @@ DWORD WINAPI dq_worker_main(void *arg)
         return 1;
     }
 
-    q->attach_thread(cm_current_tid(), hwnd);
+    if (!q->attach_thread(cm_current_tid(), hwnd)) {
+        cm_destroy_window(hwnd);
+        __atomic_store_n(&ctx->hr, E_OUTOFMEMORY, __ATOMIC_RELEASE);
+        cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+        ctx->release();
+        if (com_inited) cm_api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        q->Release();
+        return 1;
+    }
     __atomic_store_n(&ctx->hr, S_OK, __ATOMIC_RELEASE);
     cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
     ctx->release();
@@ -2432,7 +2444,11 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         if (!hwnd) return E_FAIL;
         DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(false);
         if (!q) { cm_destroy_window(hwnd); return E_OUTOFMEMORY; }
-        q->attach_thread(tid, hwnd);
+        if (!q->attach_thread(tid, hwnd)) {
+            q->Release();
+            cm_destroy_window(hwnd);
+            return E_OUTOFMEMORY;
+        }
         DispatcherQueueControllerImpl *ctrl = new (std::nothrow) DispatcherQueueControllerImpl(q, nullptr);
         q->Release();
         if (!ctrl) return E_OUTOFMEMORY;
@@ -3355,9 +3371,15 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
     auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), size);
     if (!b) return E_OUTOFMEMORY;
     buf.release();
-    tt::ScopedLock lk2(g_msg_lock);
-    g_msg_bufs.push_back(b);
-    lk2.unlock();
+    {
+        tt::ScopedLock lk2(g_msg_lock);
+        if (!tt::try_vec_grow(g_msg_bufs, g_msg_bufs.size() + 1u)) {
+            lk2.unlock();
+            delete b;
+            return E_OUTOFMEMORY;
+        }
+        g_msg_bufs.push_back(b);
+    }
     if (!tt_poke(out, (void *)b)) {
         tt_MsgRelease(b);
         return E_POINTER;
@@ -3427,9 +3449,15 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
     auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), total);
     if (!b) return E_OUTOFMEMORY;
     buf.release();
-    tt::ScopedLock lk2(g_msg_lock);
-    g_msg_bufs.push_back(b);
-    lk2.unlock();
+    {
+        tt::ScopedLock lk2(g_msg_lock);
+        if (!tt::try_vec_grow(g_msg_bufs, g_msg_bufs.size() + 1u)) {
+            lk2.unlock();
+            delete b;
+            return E_OUTOFMEMORY;
+        }
+        g_msg_bufs.push_back(b);
+    }
     if (!tt_poke(out, (void *)b)) {
         tt_MsgRelease(b);
         return E_POINTER;
@@ -3560,6 +3588,8 @@ static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *c
         return 87 /* ERROR_INVALID_PARAMETER */;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
     tt::ScopedLock lk2(g_appstate_lock);
+    if (!tt::try_vec_grow(g_appstate_regs, g_appstate_regs.size() + 1u))
+        return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     uintptr_t h = g_appstate_next++;
     if (g_appstate_next == 0) g_appstate_next = 0x41530001u;
     g_appstate_regs.push_back({ (void *)h, routine, context });
@@ -3591,6 +3621,8 @@ static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, v
         return 87 /* ERROR_INVALID_PARAMETER */;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
     tt::ScopedLock lk2(g_appconstrain_lock);
+    if (!tt::try_vec_grow(g_appconstrain_regs, g_appconstrain_regs.size() + 1u))
+        return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     uintptr_t h = g_appconstrain_next++;
     if (g_appconstrain_next == 0) g_appconstrain_next = 0x41430001u;
     g_appconstrain_regs.push_back({ (void *)h, routine, context });
@@ -3822,6 +3854,8 @@ static WINAPI NTSTATUS tt_BiPtCreateEvent(const GUID *trigger_id, DWORD flags, G
     if (!tt_mem_readable(trigger_id, sizeof(*trigger_id)) || !tt_mem_writable(out_id, sizeof(*out_id)))
         return (NTSTATUS)0xC000000D;
     tt::ScopedLock lk2(g_bi_psm_lock);
+    if (!tt::try_vec_grow(g_bi_evts, g_bi_evts.size() + 1u))
+        return (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */;
     uintptr_t n = g_bi_next_evt++;
     g_bi_evts.push_back(n);
     lk2.unlock();
@@ -3979,14 +4013,19 @@ static WINAPI void tt_PsmUnregisterAppStateChangeNotification(void *registration
 static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
 {
     if (!timer || !tt_mem_writable(timer, sizeof(*timer))) return (NTSTATUS)0xC000000D;
-    *timer = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(timer, &nil, sizeof nil)) return (NTSTATUS)0xC000000D;
     uintptr_t h = (uintptr_t)timer;
     tt::ScopedLock lk2(g_bi_psm_lock);
     bool found = false;
     for (auto &p : g_psm_timers) {
         if (p.first == h) { p.second = PsmTimerRec{}; found = true; break; }
     }
-    if (!found) g_psm_timers.push_back({ h, PsmTimerRec{} });
+    if (!found) {
+        if (!tt::try_vec_grow(g_psm_timers, g_psm_timers.size() + 1u))
+            return (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */;
+        g_psm_timers.push_back({ h, PsmTimerRec{} });
+    }
     lk2.unlock();
     return 0;
 }

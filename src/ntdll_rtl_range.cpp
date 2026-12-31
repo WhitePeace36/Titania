@@ -2027,7 +2027,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
         o->free_list.pop_back();
         o->all_blocks[p] = false;
         from_free = true;
-    } else {
+    } else if (tt::try_hash_insert_probe(o->all_blocks)) {
         p = tt_heap_alloc(sz, true);
         if (p) o->all_blocks.emplace(p, false);
     }
@@ -2038,7 +2038,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
         pthread_mutex_lock(&o->mu);
         auto bit = o->all_blocks.find(p);
         if (bit != o->all_blocks.end() && !bit->second) {
-            if (from_free) {
+            if (from_free && tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
                 bit->second = true;
                 o->free_list.push_back(p);
             } else {
@@ -2062,15 +2062,22 @@ static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
     if (it != g_mla_map.end()) o = it->second;
     pthread_mutex_unlock(&g_mla_mu);
     if (!o) return ST_INVALID_PARAMETER;
+    bool free_now = false;
     pthread_mutex_lock(&o->mu);
     auto bit = o->all_blocks.find(block);
     if (bit == o->all_blocks.end() || bit->second) {
         pthread_mutex_unlock(&o->mu);
         return ST_INVALID_PARAMETER;
     }
-    bit->second = true;
-    o->free_list.push_back(block);
+    if (tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
+        bit->second = true;
+        o->free_list.push_back(block);
+    } else {
+        o->all_blocks.erase(bit);
+        free_now = true;
+    }
     pthread_mutex_unlock(&o->mu);
+    if (free_now) tt_heap_free(block);
     return ST_SUCCESS;
 }
 
@@ -2084,8 +2091,11 @@ static WINAPI NTSTATUS tt_RtlResetMemoryBlockLookaside(void *h)
     pthread_mutex_unlock(&g_mla_mu);
     if (!o) return ST_INVALID_PARAMETER;
     pthread_mutex_lock(&o->mu);
+    if (!tt::try_vec_grow(o->free_list, o->all_blocks.size())) {
+        pthread_mutex_unlock(&o->mu);
+        return ST_INSUFFICIENT_RESOURCES;
+    }
     o->free_list.clear();
-    o->free_list.reserve(o->all_blocks.size());
     for (auto &kv : o->all_blocks) {
         kv.second = true;
         o->free_list.push_back(kv.first);
@@ -2108,8 +2118,12 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
     if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->seg_size = std::max<SIZE_T>(init_size, 4096u);
     pthread_mutex_lock(&g_mzone_mu);
+    if (!tt::try_hash_insert_probe(g_mzone_map)) {
+        pthread_mutex_unlock(&g_mzone_mu);
+        return ST_INSUFFICIENT_RESOURCES;
+    }
     uintptr_t id = (g_mzone_next += 4u) | 2u;
-    g_mzone_map[id] = std::move(o);
+    g_mzone_map.emplace(id, std::move(o));
     pthread_mutex_unlock(&g_mzone_mu);
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
@@ -2152,6 +2166,10 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     pthread_mutex_lock(&o->mu);
     bool pushed_seg = false;
     if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
+        if (!tt::try_vec_grow(o->segs, o->segs.size() + 1u)) {
+            pthread_mutex_unlock(&o->mu);
+            return ST_INSUFFICIENT_RESOURCES;
+        }
         SIZE_T cap = std::max(o->seg_size, need);
         uint8_t *base = (uint8_t *)tt_heap_alloc(cap, true);
         if (!base) { pthread_mutex_unlock(&o->mu); return ST_INSUFFICIENT_RESOURCES; }
@@ -2217,11 +2235,22 @@ static WINAPI NTSTATUS tt_RtlCompareExchangePointerMapping(void *key, void *new_
     auto it = g_pmap.find((uintptr_t)key);
     void *prev = (it != g_pmap.end()) ? it->second : nullptr;
     if (prev == expected) {
-        if (new_val) g_pmap[(uintptr_t)key] = new_val;
-        else if (it != g_pmap.end()) g_pmap.erase(it);
+        if (new_val) {
+            if (it == g_pmap.end()) {
+                if (!tt::try_hash_insert_probe(g_pmap)) {
+                    pthread_mutex_unlock(&g_pmap_mu);
+                    return ST_INSUFFICIENT_RESOURCES;
+                }
+                g_pmap.emplace((uintptr_t)key, new_val);
+            } else {
+                it->second = new_val;
+            }
+        } else if (it != g_pmap.end()) {
+            g_pmap.erase(it);
+        }
     }
     pthread_mutex_unlock(&g_pmap_mu);
-    if (old_val) *old_val = prev;
+    if (old_val && !tt_poke_copy(old_val, &prev, sizeof prev)) return ST_ACCESS_VIOLATION;
     return (prev == expected) ? ST_SUCCESS : ST_UNSUCCESSFUL;
 }
 
@@ -2230,14 +2259,15 @@ static WINAPI NTSTATUS tt_RtlQueryPointerMapping(void *key, void **val)
     NTSTATUS pst = 0;
     if (!val) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(val, sizeof *val, &pst)) return pst;
-    *val = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(val, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     void *out = nullptr;
     pthread_mutex_lock(&g_pmap_mu);
     auto it = g_pmap.find((uintptr_t)key);
     bool found = (it != g_pmap.end());
     if (found) out = it->second;
     pthread_mutex_unlock(&g_pmap_mu);
-    if (found) *val = out;
+    if (found && !tt_poke_copy(val, &out, sizeof out)) return ST_ACCESS_VIOLATION;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
@@ -2245,7 +2275,10 @@ static WINAPI NTSTATUS tt_RtlRemovePointerMapping(void *key, void **val)
 {
     NTSTATUS pst = 0;
     if (val && !tt_probe_write_range(val, sizeof *val, &pst)) return pst;
-    if (val) *val = nullptr;
+    if (val) {
+        void *nil = nullptr;
+        if (!tt_poke_copy(val, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
+    }
     void *out = nullptr;
     pthread_mutex_lock(&g_pmap_mu);
     auto it = g_pmap.find((uintptr_t)key);
@@ -2255,7 +2288,7 @@ static WINAPI NTSTATUS tt_RtlRemovePointerMapping(void *key, void **val)
         g_pmap.erase(it);
     }
     pthread_mutex_unlock(&g_pmap_mu);
-    if (found && val) *val = out;
+    if (found && val && !tt_poke_copy(val, &out, sizeof out)) return ST_ACCESS_VIOLATION;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
@@ -2270,11 +2303,22 @@ static WINAPI NTSTATUS tt_RtlCompareExchangePropertyStore(const ULONG *key, void
     auto it = g_pstore.find(k);
     void *prev = (it != g_pstore.end()) ? it->second : nullptr;
     if (prev == expected) {
-        if (new_val) g_pstore[k] = new_val;
-        else if (it != g_pstore.end()) g_pstore.erase(it);
+        if (new_val) {
+            if (it == g_pstore.end()) {
+                if (!tt::try_hash_insert_probe(g_pstore)) {
+                    pthread_mutex_unlock(&g_pstore_mu);
+                    return ST_INSUFFICIENT_RESOURCES;
+                }
+                g_pstore.emplace(k, new_val);
+            } else {
+                it->second = new_val;
+            }
+        } else if (it != g_pstore.end()) {
+            g_pstore.erase(it);
+        }
     }
     pthread_mutex_unlock(&g_pstore_mu);
-    if (old_val) *old_val = prev;
+    if (old_val && !tt_poke_copy(old_val, &prev, sizeof prev)) return ST_ACCESS_VIOLATION;
     return (prev == expected) ? ST_SUCCESS : ST_UNSUCCESSFUL;
 }
 
@@ -2285,14 +2329,15 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyStore(const ULONG *key, void **val)
     ULONG k = 0;
     if (!tt_probe_read_val(key, &k, &pst)) return pst;
     if (!tt_probe_write_range(val, sizeof *val, &pst)) return pst;
-    *val = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(val, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     void *out = nullptr;
     pthread_mutex_lock(&g_pstore_mu);
     auto it = g_pstore.find(k);
     bool found = (it != g_pstore.end());
     if (found) out = it->second;
     pthread_mutex_unlock(&g_pstore_mu);
-    if (found) *val = out;
+    if (found && !tt_poke_copy(val, &out, sizeof out)) return ST_ACCESS_VIOLATION;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
@@ -2303,7 +2348,10 @@ static WINAPI NTSTATUS tt_RtlRemovePropertyStore(const ULONG *key, void **val)
     ULONG k = 0;
     if (!tt_probe_read_val(key, &k, &pst)) return pst;
     if (val && !tt_probe_write_range(val, sizeof *val, &pst)) return pst;
-    if (val) *val = nullptr;
+    if (val) {
+        void *nil = nullptr;
+        if (!tt_poke_copy(val, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
+    }
     void *out = nullptr;
     pthread_mutex_lock(&g_pstore_mu);
     auto it = g_pstore.find(k);
@@ -2313,7 +2361,7 @@ static WINAPI NTSTATUS tt_RtlRemovePropertyStore(const ULONG *key, void **val)
         g_pstore.erase(it);
     }
     pthread_mutex_unlock(&g_pstore_mu);
-    if (found && val) *val = out;
+    if (found && val && !tt_poke_copy(val, &out, sizeof out)) return ST_ACCESS_VIOLATION;
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 

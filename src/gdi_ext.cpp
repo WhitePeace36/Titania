@@ -14,6 +14,7 @@
 #include <vector>
 #include "util/close_error.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/host_io.h"
 #include "util/lru_map.h"
@@ -702,16 +703,33 @@ static WINAPI HANDLE tt_GdiGetSpoolFileHandle(LPWSTR pwszPrinterName, void *pDev
     s->printer = std::move(printer);
     s->doc = std::move(doc);
     if (pDevmode && tt_mem_readable(pDevmode, 72)) {
-        const WORD *w = (const WORD *)pDevmode;
-        WORD dmSize = w[34]; /* offset 68 in DEVMODEW */
-        WORD dmExtra = w[35];
-        if (dmSize >= 72 && dmSize <= 4096 && tt_mem_readable(pDevmode, (size_t)dmSize + dmExtra)) {
-            s->devmode_bytes.resize((size_t)dmSize + dmExtra);
-            memcpy(s->devmode_bytes.data(), pDevmode, s->devmode_bytes.size());
+        WORD dm_hdr[2] = {};
+        if (tt_peek_copy(dm_hdr, (const uint8_t *)pDevmode + 68, sizeof(dm_hdr))) {
+            WORD dmSize = dm_hdr[0]; /* offset 68 in DEVMODEW */
+            WORD dmExtra = dm_hdr[1];
+            size_t total = (size_t)dmSize + dmExtra;
+            if (dmSize >= 72 && dmSize <= 4096 && tt_mem_readable(pDevmode, total)) {
+                if (!tt::try_vec_grow(s->devmode_bytes, total)) {
+                    delete s;
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
+                s->devmode_bytes.resize(total);
+                if (!tt_peek_copy(s->devmode_bytes.data(), pDevmode, total))
+                    s->devmode_bytes.clear();
+            }
         }
     }
-    tt::ScopedLock l(gdi_ext_lock);
-    spool_table[(HANDLE)s] = s;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        if (!tt::try_hash_insert_probe(spool_table)) {
+            l.unlock();
+            delete s;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        spool_table.emplace((HANDLE)s, s);
+    }
     return (HANDLE)s;
 }
 

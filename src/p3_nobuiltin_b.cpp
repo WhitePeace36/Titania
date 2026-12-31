@@ -1873,6 +1873,8 @@ static WINAPI BOOL tt_sc_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hK
     if (Algid == SC_CALG_HMAC) {
         auto k = sc_get_key(hProv, hKey);
         if (!k || k->is_rsa()) return sc_fail(SC_NTE_BAD_KEY);
+        if (!tt::try_vec_grow(h->hmac_key, k->key_bytes.size()))
+            return sc_fail(ERROR_OUTOFMEMORY_);
         h->hmac_key = k->key_bytes;
     } else if (Algid == SC_CALG_SSL3_SHAMD5) {
         if (hKey) return sc_fail(SC_NTE_BAD_KEY);
@@ -1888,10 +1890,26 @@ static WINAPI BOOL tt_sc_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hK
     ULONG_PTR hh = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
-        hh = g_sc_next_handle++;
-        g_sc_hashes[hh] = h;
+        if (!tt::try_hash_insert_probe(g_sc_hashes))
+            return sc_fail(ERROR_OUTOFMEMORY_);
+        do {
+            hh = g_sc_next_handle++;
+            if (!hh) hh = g_sc_next_handle++;
+        } while (g_sc_hashes.find(hh) != g_sc_hashes.end());
+        g_sc_hashes.emplace(hh, h);
     }
-    memcpy(phHash, &hh, sizeof(ULONG_PTR));
+    if (!tt_poke_copy(phHash, &hh, sizeof(ULONG_PTR))) {
+        std::shared_ptr<ScHashObj> drop;
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            auto it = g_sc_hashes.find(hh);
+            if (it != g_sc_hashes.end() && it->second.get() == h.get()) {
+                drop = std::move(it->second);
+                g_sc_hashes.erase(it);
+            }
+        }
+        return sc_fail(ERROR_INVALID_PARAM_);
+    }
     return TRUE;
 }
 
@@ -1905,7 +1923,8 @@ static WINAPI BOOL tt_sc_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE
         return sc_fail(ERROR_INVALID_PARAM_);
     ScWipedBuf tmp;
     if (!tmp.alloc(dwDataLen)) return sc_fail(ERROR_OUTOFMEMORY_);
-    memcpy(tmp.p, pbData, dwDataLen);
+    if (!tt_peek_copy(tmp.p, pbData, dwDataLen))
+        return sc_fail(ERROR_INVALID_PARAM_);
     return sc_hash_data_sync(*h, tmp.p, dwDataLen);
 }
 
@@ -2003,14 +2022,19 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
         return sc_fail(ERROR_INVALID_PARAM_);
 
     ULONG_PTR hh = 0;
+    std::shared_ptr<ScHashObj> dup;
     {
         tt::ScopedLock lk(g_sc_lock);
         if (g_sc_provs.find(hProv) == g_sc_provs.end()) return sc_fail(SC_NTE_BAD_HASH);
         auto it = g_sc_hashes.find(hHash);
         if (it == g_sc_hashes.end() || it->second->prov_handle != hProv) return sc_fail(SC_NTE_BAD_HASH);
         auto &h = it->second;
-        auto dup = tt::try_make_shared<ScHashObj>();
-        if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
+        dup = tt::try_make_shared<ScHashObj>();
+        if (!dup ||
+            !tt::try_vec_grow(dup->hmac_key, h->hmac_key.size()) ||
+            !tt::try_vec_grow(dup->digest, h->digest.size()) ||
+            !tt::try_hash_insert_probe(g_sc_hashes))
+            return sc_fail(ERROR_OUTOFMEMORY_);
         dup->prov_handle = hProv;
         dup->algid = h->algid;
         dup->hmac_algid = h->hmac_algid;
@@ -2024,10 +2048,24 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
             if (!dup->ctx || EVP_MD_CTX_copy_ex(dup->ctx, h->ctx) != 1)
                 return sc_fail(SC_NTE_FAIL);
         }
-        hh = g_sc_next_handle++;
-        g_sc_hashes[hh] = dup;
+        do {
+            hh = g_sc_next_handle++;
+            if (!hh) hh = g_sc_next_handle++;
+        } while (g_sc_hashes.find(hh) != g_sc_hashes.end());
+        g_sc_hashes.emplace(hh, dup);
     }
-    memcpy(phHash, &hh, sizeof(ULONG_PTR));
+    if (!tt_poke_copy(phHash, &hh, sizeof(ULONG_PTR))) {
+        std::shared_ptr<ScHashObj> drop;
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            auto it = g_sc_hashes.find(hh);
+            if (it != g_sc_hashes.end() && it->second.get() == dup.get()) {
+                drop = std::move(it->second);
+                g_sc_hashes.erase(it);
+            }
+        }
+        return sc_fail(ERROR_INVALID_PARAM_);
+    }
     return TRUE;
 }
 

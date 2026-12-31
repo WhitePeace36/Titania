@@ -2476,23 +2476,45 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
             if (pr == 1) {
                 status = KMT_STATUS_OBJECT_NAME_COLLISION;
             } else {
-                {
-                    tt::ScopedWrLock l(st->lock);
-                    auto it = st->named_ci_map.find(lc);
-                    if (it != st->named_ci_map.end() && it->second.first != canon) {
-                        drop_ex = tt_named_open(it->second.first.c_str());
-                    }
-                    if (!drop_ex) {
-                        drop_ex = tt_named_insert(o);
+                std::string ci_copy, map_key, map_canon;
+                if (!tt::try_str_reserve(ci_copy, lc.size()) ||
+                    !tt::try_str_reserve(map_key, lc.size()) ||
+                    !tt::try_str_reserve(map_canon, canon.size())) {
+                    if (pr == 0) kmt_reg_unpublish_name(lc);
+                    status = KMT_STATUS_NO_MEMORY;
+                } else {
+                    ci_copy = lc;
+                    map_key = lc;
+                    map_canon = canon;
+                    bool map_oom = false;
+                    {
+                        tt::ScopedWrLock l(st->lock);
+                        auto it = st->named_ci_map.find(lc);
+                        if (it != st->named_ci_map.end() && it->second.first != canon) {
+                            drop_ex = tt_named_open(it->second.first.c_str());
+                        }
                         if (!drop_ex) {
-                            b->ci_key = lc;
-                            st->named_ci_map[lc] = { canon, b };
+                            if (it == st->named_ci_map.end() && !tt::try_hash_insert_probe(st->named_ci_map)) {
+                                map_oom = true;
+                            } else {
+                                drop_ex = tt_named_insert(o);
+                                if (!drop_ex) {
+                                    b->ci_key = std::move(ci_copy);
+                                    if (it != st->named_ci_map.end())
+                                        it->second = { std::move(map_canon), b };
+                                    else
+                                        st->named_ci_map.emplace(std::move(map_key), std::make_pair(std::move(map_canon), b));
+                                }
+                            }
                         }
                     }
-                }
-                if (drop_ex) {
-                    if (pr == 0) kmt_reg_unpublish_name(lc);
-                    status = KMT_STATUS_OBJECT_NAME_COLLISION;
+                    if (map_oom) {
+                        if (pr == 0) kmt_reg_unpublish_name(lc);
+                        status = KMT_STATUS_NO_MEMORY;
+                    } else if (drop_ex) {
+                        if (pr == 0) kmt_reg_unpublish_name(lc);
+                        status = KMT_STATUS_OBJECT_NAME_COLLISION;
+                    }
                 }
             }
         }

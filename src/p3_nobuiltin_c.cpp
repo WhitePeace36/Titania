@@ -1980,8 +1980,9 @@ static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
 
 static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextRef *newContext)
 {
-    if (!newContext || !tt_mem_writable(newContext, sizeof(*newContext))) return JsErrorNullArgument;
-    *newContext = nullptr;
+    JsContextRef null_ctx = nullptr;
+    if (!newContext || !tt_mem_writable(newContext, sizeof(*newContext)) || !tt_poke(newContext, null_ctx))
+        return JsErrorNullArgument;
     if (!runtime) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsRuntimeObj *rt = nullptr;
@@ -1997,10 +1998,41 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     auto *ctx = new (std::nothrow) JsContextObj();
     if (!ctx) return JsErrorOutOfMemory;
     ctx->rt = rt;
-    {
-        tt::ScopedLock rlk(rt->mu);
-        rt->contexts.push_back(ctx);
-    }
+    auto rollback_ctx = [&](bool inserted_ctx) {
+        JsValueObj *init_vals[9] = {
+            ctx->val_undef, ctx->val_null, ctx->val_true, ctx->val_false,
+            ctx->obj_proto, ctx->arr_proto, ctx->fn_proto, ctx->err_proto, ctx->global_obj
+        };
+        JsValueObj *owned_vals[9] = {};
+        size_t n_owned = 0;
+        bool ctx_owned = !inserted_ctx;
+        {
+            JsState &st = js_state();
+            tt::ScopedLock lk(st.mu);
+            tt::ScopedLock rlk(rt->mu);
+            if (inserted_ctx) {
+                ctx_owned = (st.contexts.erase(ctx) != 0);
+                if (ctx_owned) {
+                    auto cit = std::find(rt->contexts.begin(), rt->contexts.end(), ctx);
+                    if (cit != rt->contexts.end()) rt->contexts.erase(cit);
+                }
+            }
+            if (ctx_owned) {
+                for (JsValueObj *v : init_vals) {
+                    if (v && st.values.erase(v) != 0) {
+                        owned_vals[n_owned++] = v;
+                        auto vit = std::find(rt->values.begin(), rt->values.end(), v);
+                        if (vit != rt->values.end()) rt->values.erase(vit);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < n_owned; ++i) {
+            js_account_free(rt, sizeof(JsValueObj));
+            delete owned_vals[i];
+        }
+        if (ctx_owned) delete ctx;
+    };
     ctx->val_undef = js_alloc_value(ctx, JsUndefined);
     ctx->val_null  = js_alloc_value(ctx, JsNull);
     ctx->val_true  = js_alloc_value(ctx, JsBoolean);
@@ -2011,8 +2043,10 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     ctx->err_proto = js_alloc_value(ctx, JsObject);
     ctx->global_obj = js_alloc_value(ctx, JsObject);
     if (!ctx->val_undef || !ctx->val_null || !ctx->val_true || !ctx->val_false ||
-        !ctx->obj_proto || !ctx->arr_proto || !ctx->fn_proto || !ctx->err_proto || !ctx->global_obj)
+        !ctx->obj_proto || !ctx->arr_proto || !ctx->fn_proto || !ctx->err_proto || !ctx->global_obj) {
+        rollback_ctx(false);
         return JsErrorOutOfMemory;
+    }
     ctx->val_true->bool_val = true;
     ctx->val_false->bool_val = false;
     ctx->obj_proto->prototype = ctx->val_null;
@@ -2023,9 +2057,21 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
+        tt::ScopedLock rlk(rt->mu);
+        if (!tt::try_hash_insert_probe(st.contexts) ||
+            !tt::try_vec_grow(rt->contexts, rt->contexts.size() + 1u)) {
+            rlk.unlock();
+            lk.unlock();
+            rollback_ctx(false);
+            return JsErrorOutOfMemory;
+        }
+        rt->contexts.push_back(ctx);
         st.contexts.insert(ctx);
     }
-    if (!tt_poke(newContext, (JsContextRef)ctx)) return JsErrorNullArgument;
+    if (!tt_poke(newContext, (JsContextRef)ctx)) {
+        rollback_ctx(true);
+        return JsErrorNullArgument;
+    }
     return JsNoError;
 }
 

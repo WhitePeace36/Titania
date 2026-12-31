@@ -271,7 +271,9 @@ static WINAPI HANDLE tt_DeferWindowPosAndBand(HANDLE hdwp, HWND hwnd, HWND after
         if (lw && !tt_is_child(lw)) {
             tt::ScopedLock l(g_u32_ext_lock);
             prune_dead_windows_locked();
-            g_window_bands[lw] = band;
+            auto it = g_window_bands.find(lw);
+            if (it != g_window_bands.end()) it->second = band;
+            else if (tt::try_hash_insert_probe(g_window_bands)) g_window_bands.emplace(lw, band);
         }
     }
     return res;
@@ -688,7 +690,16 @@ static WINAPI BOOL tt_SetWindowBand(HWND hwnd, HWND hwndInsertAfter, DWORD dwBan
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_window_bands[w] = dwBand;
+    auto it = g_window_bands.find(w);
+    if (it == g_window_bands.end()) {
+        if (!tt::try_hash_insert_probe(g_window_bands)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_window_bands.emplace(w, dwBand);
+    } else {
+        it->second = dwBand;
+    }
     return TRUE;
 }
 
@@ -702,7 +713,16 @@ static WINAPI BOOL tt_SetWindowCompositionTransition(HWND hwnd, DWORD a2, DWORD 
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_comp_transitions[w] = { a2, a3, a4, a5, a6, a7 };
+    auto it = g_comp_transitions.find(w);
+    if (it == g_comp_transitions.end()) {
+        if (!tt::try_hash_insert_probe(g_comp_transitions)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_comp_transitions.emplace(w, TransitionState{ a2, a3, a4, a5, a6, a7 });
+    } else {
+        it->second = { a2, a3, a4, a5, a6, a7 };
+    }
     return TRUE;
 }
 
@@ -734,14 +754,22 @@ static WINAPI BOOL tt_AddVisualIdentifier(HWND hwnd, const U32_GUID_ *pVisualId)
         return FALSE;
     }
     U32_GUID_ id{};
-    if (!tt_probe_read(pVisualId, sizeof(id))) {
+    if (!tt_probe_read(pVisualId, sizeof(id)) || !tt_peek_copy(&id, pVisualId, sizeof(id))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    memcpy(&id, pVisualId, sizeof(id));
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_visual_ids[w] = id;
+    auto it = g_visual_ids.find(w);
+    if (it == g_visual_ids.end()) {
+        if (!tt::try_hash_insert_probe(g_visual_ids)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_visual_ids.emplace(w, id);
+    } else {
+        it->second = id;
+    }
     return TRUE;
 }
 
@@ -1179,11 +1207,10 @@ static WINAPI BOOL tt_ApplyWindowAction(HWND hwnd, const void *pAction)
         return FALSE;
     }
     DWORD action_kind = 0u;
-    if (!tt_probe_read(pAction, sizeof(DWORD))) {
+    if (!tt_probe_read(pAction, sizeof(DWORD)) || !tt_peek_copy(&action_kind, pAction, sizeof(action_kind))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    memcpy(&action_kind, pAction, sizeof(action_kind));
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_suppressed_actions.find(w);
@@ -1191,7 +1218,16 @@ static WINAPI BOOL tt_ApplyWindowAction(HWND hwnd, const void *pAction)
         tt_set_last_error(U32_ERR_ACCESS_DENIED);
         return FALSE;
     }
-    g_last_window_action[w] = action_kind;
+    auto lit = g_last_window_action.find(w);
+    if (lit == g_last_window_action.end()) {
+        if (!tt::try_hash_insert_probe(g_last_window_action)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_last_window_action.emplace(w, action_kind);
+    } else {
+        lit->second = action_kind;
+    }
     return TRUE;
 }
 
@@ -1204,9 +1240,16 @@ static WINAPI BOOL tt_EnableWindowShellWindowManagementBehavior(HWND hwnd, DWORD
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    DWORD &bits = g_shell_mgmt_behavior[w];
-    if (bEnable) bits |= dwBehavior;
-    else bits &= ~dwBehavior;
+    auto it = g_shell_mgmt_behavior.find(w);
+    if (it == g_shell_mgmt_behavior.end()) {
+        if (!tt::try_hash_insert_probe(g_shell_mgmt_behavior)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        it = g_shell_mgmt_behavior.emplace(w, 0u).first;
+    }
+    if (bEnable) it->second |= dwBehavior;
+    else it->second &= ~dwBehavior;
     return TRUE;
 }
 
@@ -1274,7 +1317,16 @@ static WINAPI BOOL tt_SuppressWindowActions(HWND hwnd, DWORD dwActions)
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_suppressed_actions[w] = dwActions;
+    auto it = g_suppressed_actions.find(w);
+    if (it == g_suppressed_actions.end()) {
+        if (!tt::try_hash_insert_probe(g_suppressed_actions)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_suppressed_actions.emplace(w, dwActions);
+    } else {
+        it->second = dwActions;
+    }
     return TRUE;
 }
 
@@ -1287,7 +1339,16 @@ static WINAPI BOOL tt_InternalStartMoveSize(HWND hwnd, UINT uMode, LPARAM lParam
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_move_size_state[w] = { uMode, lParam };
+    auto it = g_move_size_state.find(w);
+    if (it == g_move_size_state.end()) {
+        if (!tt::try_hash_insert_probe(g_move_size_state)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_move_size_state.emplace(w, MoveSizeState{ uMode, lParam });
+    } else {
+        it->second = { uMode, lParam };
+    }
     return TRUE;
 }
 
@@ -1312,7 +1373,13 @@ static WINAPI BOOL tt_SuppressWindowDisplayChange(HWND hwnd, BOOL bSuppress)
     tt::ScopedLock l(g_u32_ext_lock);
     if (bSuppress) {
         prune_dead_windows_locked();
-        g_display_change_suppressed.insert(w);
+        if (!g_display_change_suppressed.count(w)) {
+            if (!tt::try_hash_insert_probe(g_display_change_suppressed)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_display_change_suppressed.insert(w);
+        }
     } else {
         g_display_change_suppressed.erase(w);
     }
@@ -1347,7 +1414,13 @@ static WINAPI BOOL tt_RegisterCloakedNotification(HWND hwnd, BOOL bRegister)
     tt::ScopedLock l(g_u32_ext_lock);
     if (bRegister) {
         prune_dead_windows_locked();
-        g_cloaked_notify.insert(w);
+        if (!g_cloaked_notify.count(w)) {
+            if (!tt::try_hash_insert_probe(g_cloaked_notify)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_cloaked_notify.insert(w);
+        }
     } else {
         g_cloaked_notify.erase(w);
     }
@@ -1364,7 +1437,13 @@ static WINAPI BOOL tt_RegisterForCustomDockTargets(HWND hwnd)
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_custom_dock_targets.insert(w);
+    if (!g_custom_dock_targets.count(w)) {
+        if (!tt::try_hash_insert_probe(g_custom_dock_targets)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_custom_dock_targets.insert(w);
+    }
     return TRUE;
 }
 
@@ -1378,7 +1457,13 @@ static WINAPI BOOL tt_SetCoreWindow(HWND hwnd, BOOL bCoreWindow)
     tt::ScopedLock l(g_u32_ext_lock);
     if (bCoreWindow) {
         prune_dead_windows_locked();
-        g_core_windows.insert(w);
+        if (!g_core_windows.count(w)) {
+            if (!tt::try_hash_insert_probe(g_core_windows)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_core_windows.insert(w);
+        }
     } else {
         g_core_windows.erase(w);
     }

@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
@@ -213,6 +214,7 @@ public:
         p_ = raw;
         if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) delete old;
     }
+    T *get() const { return p_; }
     T *operator->() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }
 };
@@ -265,7 +267,12 @@ LONG open_wer_store(DWORD store_type, HANDLE *phStore)
     WerRef<WerStoreObj> st(new (std::nothrow) WerStoreObj());
     if (!st) return WER_E_OUTOFMEMORY_;
     st->store_type = store_type;
+    WerStoreObj *raw = st.get();
     pthread_mutex_lock(&wer_table_lock);
+    if (!tt::try_hash_insert_probe(wer_store_table)) {
+        pthread_mutex_unlock(&wer_table_lock);
+        return WER_E_OUTOFMEMORY_;
+    }
     uintptr_t hval = 0;
     for (;;) {
         uint64_t id = wer_next_id++;
@@ -278,7 +285,18 @@ LONG open_wer_store(DWORD store_type, HANDLE *phStore)
         }
     }
     pthread_mutex_unlock(&wer_table_lock);
-    *phStore = (HANDLE)hval;
+    HANDLE out_h = (HANDLE)hval;
+    if (!tt_poke_copy(phStore, &out_h, sizeof(HANDLE))) {
+        WerRef<WerStoreObj> drop;
+        pthread_mutex_lock(&wer_table_lock);
+        auto it = wer_store_table.find(hval);
+        if (it != wer_store_table.end() && it->second.get() == raw) {
+            drop = std::move(it->second);
+            wer_store_table.erase(it);
+        }
+        pthread_mutex_unlock(&wer_table_lock);
+        return WER_E_INVALIDARG;
+    }
     return WER_S_OK;
 }
 
@@ -524,8 +542,10 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
 {
     auto bad = [&]() -> LONG { tt_set_last_error(ERROR_SUCCESS); return WER_E_INVALIDARG; };
     if (phReportHandle) {
-        if (!tt_mem_writable(phReportHandle, sizeof(HANDLE))) return bad();
-        *phReportHandle = nullptr;
+        HANDLE nullh = nullptr;
+        if (!tt_mem_writable(phReportHandle, sizeof(HANDLE)) ||
+            !tt_poke_copy(phReportHandle, &nullh, sizeof(HANDLE)))
+            return bad();
     }
     if (!phReportHandle || !pwzEventType) return bad();
     if (repType < 0 || repType >= WER_REPORT_INVALID_) return bad();
@@ -534,16 +554,21 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
     if (!read_guest_wstr(pwzEventType, WER_MAX_EVENT_NAME_LEN, ev, nullptr) || ev.empty())
         return bad();
 
+    WER_REPORT_INFORMATION_ info_snap{};
     if (pReportInformation) {
-        if (!tt_mem_readable(pReportInformation, sizeof(DWORD))) return bad();
-        DWORD sz = pReportInformation->dwSize;
+        DWORD sz = 0;
+        if (!tt_mem_readable(pReportInformation, sizeof(DWORD)) ||
+            !tt_peek_copy(&sz, &pReportInformation->dwSize, sizeof(DWORD)))
+            return bad();
         if (sz != sizeof(WER_REPORT_INFORMATION_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V3_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V4_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V5_)) {
             return bad();
         }
-        if (!tt_mem_readable(pReportInformation, sz)) return bad();
+        if (!tt_mem_readable(pReportInformation, sz) ||
+            !tt_peek_copy(&info_snap, pReportInformation, sizeof(WER_REPORT_INFORMATION_)))
+            return bad();
     }
     /* 64 characters pass the length check but not the copy into WCHAR[64] (Win11: STRSAFE_E_INSUFFICIENT_BUFFER) */
     if (ev.size() == WER_MAX_EVENT_NAME_LEN) return (LONG)0x8007007Au;
@@ -553,11 +578,16 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
     rep->event_type = std::move(ev);
     rep->report_type = repType;
     if (pReportInformation) {
-        memcpy(&rep->info, pReportInformation, sizeof(WER_REPORT_INFORMATION_));
+        rep->info = info_snap;
         rep->has_info = true;
     }
 
+    WerReport *raw = rep.get();
     pthread_mutex_lock(&wer_table_lock);
+    if (!tt::try_hash_insert_probe(wer_table)) {
+        pthread_mutex_unlock(&wer_table_lock);
+        return WER_E_OUTOFMEMORY_;
+    }
     uintptr_t hval = 0;
     for (;;) {
         uint64_t id = wer_next_id++;
@@ -571,7 +601,18 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
     }
     pthread_mutex_unlock(&wer_table_lock);
 
-    *phReportHandle = (HANDLE)hval;
+    HANDLE out_h = (HANDLE)hval;
+    if (!tt_poke_copy(phReportHandle, &out_h, sizeof(HANDLE))) {
+        WerRef<WerReport> drop;
+        pthread_mutex_lock(&wer_table_lock);
+        auto it = wer_table.find(hval);
+        if (it != wer_table.end() && it->second.get() == raw) {
+            drop = std::move(it->second);
+            wer_table.erase(it);
+        }
+        pthread_mutex_unlock(&wer_table_lock);
+        return bad();
+    }
     return WER_S_OK;
 }
 

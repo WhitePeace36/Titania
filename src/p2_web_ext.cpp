@@ -172,7 +172,8 @@ struct NpInstanceState {
     tt::TryBuf stream_buf;
 };
 static pthread_mutex_t g_npp_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<NpInstanceState *> g_npp_states;
+static std::unordered_map<NpInstanceState *, uint64_t> g_npp_states;
+static uint64_t g_npp_state_gen = 0;
 
 static int16_t CDECL npp_new(char *pluginType, NPP_t_ *instance, uint16_t mode, int16_t argc,
                              char **argn, char **argv, NPSavedData_ *saved)
@@ -182,8 +183,31 @@ static int16_t CDECL npp_new(char *pluginType, NPP_t_ *instance, uint16_t mode, 
     auto *st = new (std::nothrow) NpInstanceState();
     if (!st) return NPERR_GENERIC_ERROR_;
     if (pluginType) read_guest_astr_web(pluginType, st->mime_type);
-    { tt::ScopedLock l(g_npp_lock); g_npp_states.insert(st); }
-    instance->pdata = st;
+    uint64_t gen = 0;
+    {
+        tt::ScopedLock l(g_npp_lock);
+        if (!tt::try_hash_insert_probe(g_npp_states)) {
+            l.unlock();
+            delete st;
+            return NPERR_GENERIC_ERROR_;
+        }
+        gen = ++g_npp_state_gen;
+        g_npp_states.emplace(st, gen);
+    }
+    void *pdata = st;
+    if (!tt_poke_copy(&instance->pdata, &pdata, sizeof(pdata))) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_npp_lock);
+            auto it = g_npp_states.find(st);
+            if (it != g_npp_states.end() && it->second == gen) {
+                g_npp_states.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete st;
+        return NPERR_INVALID_INSTANCE_;
+    }
     return NPERR_NO_ERROR_;
 }
 

@@ -1429,6 +1429,12 @@ static WINAPI void *tt_ImmCreateContext(void)
     DWORD saved_err = tt_get_last_error();
     {
         tt::ScopedLock l(imm_lock);
+        if (!tt::try_hash_insert_probe(live_imcs)) {
+            l.unlock();
+            delete c;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         ensure_imc_imccs_locked(c);
         if (live_imcs.insert(c).second) g_imm_thr_bloom.add_locked(c->tid);
     }

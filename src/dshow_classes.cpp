@@ -11292,13 +11292,17 @@ public:
     bool sync_point_ = true;
     bool discontinuity_ = false;
     bool received_ = false;
+    bool reg_ok_ = false;
 
     DDAllocatorSample(DDStreamSampleImpl *ds, BYTE *ptr, LONG sz, const AM_MEDIA_TYPE *mt, bool expose_mt)
         : ds_(ds), ptr_(ptr), size_(sz), has_mt_(expose_mt)
     {
         if (mt) safe_mt_copy(&mt_, mt);
         tt::ScopedLock l(ddas_live_lock);
-        live_ddas.insert(static_cast<IMediaSample_ *>(this));
+        if (tt::try_hash_insert_probe(live_ddas)) {
+            live_ddas.insert(static_cast<IMediaSample_ *>(this));
+            reg_ok_ = true;
+        }
     }
     void unreg()
     {
@@ -11736,7 +11740,10 @@ public:
             if (mhr < 0) return abort_lock(mhr);
             auto *ms = new (std::nothrow) DDAllocatorSample(ds, (BYTE *)ddsd.lpSurface, sz, &mt, expose_mt);
             ds::mt_free(&mt);
-            if (!ms) return abort_lock(E_OUTOFMEMORY);
+            if (!ms || !ms->reg_ok_) {
+                if (ms) { ms->ds_ = nullptr; ms->Release(); }
+                return abort_lock(E_OUTOFMEMORY);
+            }
             if (!ds_poke(out, static_cast<IMediaSample_ *>(ms))) {
                 ms->ds_ = nullptr;
                 ms->Release();

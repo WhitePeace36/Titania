@@ -6087,6 +6087,10 @@ static uint32_t g_live_pipes_n;
 static void live_pipe_add(tt_object *o)
 {
     tt::ScopedLock l(g_live_pipes_lock);
+    if (!tt::try_vec_grow(g_live_pipes, g_live_pipes.size() + 1u)) {
+        if (o->u.file.pipe) o->u.file.pipe->live_idx = SIZE_MAX;
+        return;
+    }
     if (o->u.file.pipe) o->u.file.pipe->live_idx = g_live_pipes.size();
     g_live_pipes.push_back(o);
     __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);

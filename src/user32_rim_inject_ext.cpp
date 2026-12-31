@@ -2173,7 +2173,17 @@ static WINAPI BOOL tt_HandleDelegatedInput(HANDLE hInput, DWORD dwFlags)
     if (w) {
         pthread_mutex_lock(&g_rim_lock);
         prune_dead_windows_locked();
-        g_delegated_windows[w] = dwFlags;
+        auto it = g_delegated_windows.find(w);
+        if (it == g_delegated_windows.end()) {
+            if (!tt::try_hash_insert_probe(g_delegated_windows)) {
+                pthread_mutex_unlock(&g_rim_lock);
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_delegated_windows.emplace(w, dwFlags);
+        } else {
+            it->second = dwFlags;
+        }
         pthread_mutex_unlock(&g_rim_lock);
         return TRUE;
     }
@@ -2477,7 +2487,17 @@ static WINAPI BOOL tt_ShellHandwritingDelegateInput(HWND hwnd, DWORD dwTargetThr
     }
     pthread_mutex_lock(&g_rim_lock);
     prune_dead_windows_locked();
-    g_handwriting_delegations[w] = { eff_tid, dwFlags, 0u };
+    auto it = g_handwriting_delegations.find(w);
+    if (it == g_handwriting_delegations.end()) {
+        if (!tt::try_hash_insert_probe(g_handwriting_delegations)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_handwriting_delegations.emplace(w, HandwritingDelegation{ eff_tid, dwFlags, 0u });
+    } else {
+        it->second = { eff_tid, dwFlags, 0u };
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }

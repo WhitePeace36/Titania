@@ -12,6 +12,7 @@
 #include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -215,7 +216,8 @@ static pthread_mutex_t g_ntprint_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<NtPrintDevList *> g_ntprint_devlists;
 static std::unordered_map<NtPrintSelectedDrvInfo *, NtPrintSelRecord> g_ntprint_selinfos;
 static std::unordered_map<NtPrintDriverInfo3W *, NtPrintDi3Record> g_ntprint_di3s;
-static std::unordered_set<void *> g_ntprint_drv_fields;
+static std::unordered_map<void *, uint64_t> g_ntprint_drv_fields;
+static uint64_t g_ntprint_drv_field_gen = 0;
 
 struct NtPrintGuestBuf {
     void *ptr = nullptr;
@@ -1025,22 +1027,50 @@ static WINAPI BOOL tt_PSetupGetLocalDataField(void *pLocalData, DWORD dwField, v
             return FALSE;
         }
         const NtPrintDriverEntry &e = it->second.entry;
+        const std::u16string *src = nullptr;
         switch (dwField) {
-        case 0: val = e.model; break;
-        case 1: val = e.inf_path; break;
-        case 2: val = e.manufacturer; break;
-        case 3: val = e.hw_id; break;
-        default: val = e.model; break;
+        case 0: src = &e.model; break;
+        case 1: src = &e.inf_path; break;
+        case 2: src = &e.manufacturer; break;
+        case 3: src = &e.hw_id; break;
+        default: src = &e.model; break;
         }
+        if (!tt::try_str_reserve(val, src->size())) {
+            lk.unlock();
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return FALSE;
+        }
+        val = *src;
     }
     WCHAR *copy = alloc_wstr_copy(val);
     if (!copy) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    uint64_t gen = 0;
     {
         tt::ScopedLock lk(g_ntprint_mu);
-        g_ntprint_drv_fields.insert(copy);
+        if (!tt::try_hash_insert_probe(g_ntprint_drv_fields)) {
+            lk.unlock();
+            tt_heap_free(copy);
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return FALSE;
+        }
+        gen = ++g_ntprint_drv_field_gen;
+        g_ntprint_drv_fields.emplace(copy, gen);
     }
     NtPrintDrvField out{ 1 /* REG_SZ */, copy };
-    memcpy(pBuffer, &out, sizeof(out));
+    if (!tt_poke_copy(pBuffer, &out, sizeof(out))) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_ntprint_mu);
+            auto it = g_ntprint_drv_fields.find(copy);
+            if (it != g_ntprint_drv_fields.end() && it->second == gen) {
+                g_ntprint_drv_fields.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) tt_heap_free(copy);
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     return TRUE;
 }
 

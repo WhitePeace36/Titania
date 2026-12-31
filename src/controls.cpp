@@ -1144,7 +1144,16 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (b->style & LBS_EXTENDEDSEL) b->style &= ~LBS_MULTIPLESEL;
         if (b->orig_hscroll && !(b->style & LBS_DISABLENOSCROLL) && w) w->style &= ~WS_HSCROLL_;
         b->refs = 2;   /* 1 for lb_map, 1 for local br */
-        { tt::ScopedLock l(lb_lock); lb_map[h] = b; lb_bloom_add_locked(h); }
+        {
+            tt::ScopedLock l(lb_lock);
+            if (lb_map.find(h) == lb_map.end() && !tt::try_hash_insert_probe(lb_map)) {
+                l.unlock();
+                delete b;
+                return m == 0x0081 ? FALSE : -1;
+            }
+            lb_map[h] = b;
+            lb_bloom_add_locked(h);
+        }
         br = lb_ref(b, lb_ref::adopt_t{});
         font_height(b);
         if (b->orig_hscroll && (b->style & LBS_DISABLENOSCROLL)) update_hscroll(b);
@@ -1925,6 +1934,8 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             mdi_info init;
             init.has_scroll = w && (w->style & (WS_HSCROLL_ | WS_VSCROLL_)) != 0;
             tt::ScopedLock l(mdi_lock);
+            if (mdi_map.find(h) == mdi_map.end() && !tt::try_hash_insert_probe(mdi_map))
+                return FALSE;
             mdi_map[h] = std::move(init);
             mdi_bloom_add_locked(h);
         }
