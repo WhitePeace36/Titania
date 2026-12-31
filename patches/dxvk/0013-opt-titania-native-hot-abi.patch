@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Timon <timon2201@gmail.com>
-Date: Thu, 31 Dec 2026 03:54:48 +0100
+Date: Thu, 31 Dec 2026 04:10:17 +0100
 Subject: [PATCH] opt: eliminate BB0 XMM6-15 ABI spills in hot native-host DXVK
  paths
 
@@ -10,7 +10,7 @@ x86_64 DXVK_TITANIA_NATIVE, empty on Win32 PE and i386), enable GNU2 TLSDESC
 on x86_64 native builds, and mark hot COM overrides noexcept so GCC emits
 zero BB0 movaps xmm6-15 ABI spills on draw and state-setting hot paths.
 ---
- meson.build                      |   2 +-
+ meson.build                      |   1 +
  src/d3d11/d3d11_context.cpp      | 156 +++++++++++++++---------------
  src/d3d11/d3d11_context.h        | 160 +++++++++++++++----------------
  src/d3d11/d3d11_context_def.cpp  |   2 +-
@@ -26,8 +26,8 @@ zero BB0 movaps xmm6-15 ABI spills on draw and state-setting hot paths.
  src/d3d11/d3d11_view.h           |   2 +-
  src/d3d8/d3d8_device.cpp         |  10 +-
  src/d3d8/d3d8_device.h           |  10 +-
- src/d3d9/d3d9_device.cpp         | 129 +++++++++++++++----------
- src/d3d9/d3d9_device.h           | 105 +++++++++++---------
+ src/d3d9/d3d9_device.cpp         | 128 +++++++++++++++----------
+ src/d3d9/d3d9_device.h           | 104 +++++++++++---------
  src/d3d9/d3d9_stateblock.cpp     |  26 ++---
  src/d3d9/d3d9_stateblock.h       |  28 +++---
  src/d3d9/d3d9_util.cpp           |   4 +-
@@ -44,23 +44,20 @@ zero BB0 movaps xmm6-15 ABI spills on draw and state-setting hot paths.
  src/util/thread.cpp              |   2 +-
  src/util/thread.h                |   3 +-
  src/util/util_likely.h           |   8 ++
- titania-inc/titania_d3d_host.h   | 114 ++++++++++++++++++++++
- 35 files changed, 542 insertions(+), 354 deletions(-)
- create mode 100644 titania-inc/titania_d3d_host.h
+ 34 files changed, 426 insertions(+), 353 deletions(-)
 
 diff --git a/meson.build b/meson.build
-index ef2dc8b0..a6b1a19f 100644
+index 2cdcda92..fb8666ee 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -176,7 +176,7 @@ else
-     if cpu_family == 'x86'
-       compiler_args += ['-mincoming-stack-boundary=2']
-     elif cpu_family == 'x86_64'
--      compiler_args += ['-mincoming-stack-boundary=3']
-+      compiler_args += ['-mincoming-stack-boundary=3', '-mtls-dialect=gnu2']
-       if cpp.get_id() == 'gcc'
-         compiler_args += ['-maccumulate-outgoing-args']
+@@ -180,6 +180,7 @@ else
+         compiler_args += ['-mstackrealign']
        endif
+     elif cpu_family == 'x86_64'
++      compiler_args += ['-mtls-dialect=gnu2']
+       if cpp.get_id() == 'gcc'
+         compiler_args += ['-mincoming-stack-boundary=3', '-maccumulate-outgoing-args']
+       elif cpp.get_id() == 'clang'
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
 index 6fd48cc2..3a361e96 100644
 --- a/src/d3d11/d3d11_context.cpp
@@ -1441,7 +1438,7 @@ index 823e2947..e5286c20 100644
      HRESULT STDMETHODCALLTYPE GetStreamSource(
              UINT                     StreamNumber,
 diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
-index 6de0072d..136500db 100644
+index 6de0072d..d98012de 100644
 --- a/src/d3d9/d3d9_device.cpp
 +++ b/src/d3d9/d3d9_device.cpp
 @@ -2153,7 +2153,7 @@ namespace dxvk {
@@ -1695,12 +1692,12 @@ index 6de0072d..136500db 100644
            UINT&                   FirstVertexIndex,
            UINT                    NumVertices,
            UINT&                   FirstIndex,
-@@ -5704,6 +5716,25 @@ namespace dxvk {
+@@ -5704,6 +5716,24 @@ namespace dxvk {
      if (likely(!dynamicSysmemVBOs && !dynamicSysmemIBO))
        return;
  
 +    UploadPerDrawDataSlow(FirstVertexIndex, NumVertices, FirstIndex, NumIndices,
-+      BaseVertexIndex, pDynamicVBOs, pDynamicIBO, usedBuffersMask, dynamicSysmemVBOs, dynamicSysmemIBO, ibo);
++      BaseVertexIndex, pDynamicVBOs, pDynamicIBO, usedBuffersMask, dynamicSysmemVBOs, dynamicSysmemIBO);
 +  }
 +
 +
@@ -1714,14 +1711,13 @@ index 6de0072d..136500db 100644
 +          bool*                   pDynamicIBO,
 +          uint32_t                usedBuffersMask,
 +          bool                    dynamicSysmemVBOs,
-+          bool                    dynamicSysmemIBO,
-+          D3D9CommonBuffer*       ibo
++          bool                    dynamicSysmemIBO
 +  ) {
 +
      uint32_t vertexBuffersToUpload;
      if (likely(dynamicSysmemVBOs))
        vertexBuffersToUpload = m_vbSlotTracking.uploadPerDraw & usedBuffersMask;
-@@ -5902,7 +5933,7 @@ namespace dxvk {
+@@ -5902,7 +5932,7 @@ namespace dxvk {
    }
  
  
@@ -1730,7 +1726,7 @@ index 6de0072d..136500db 100644
      // Flush init commands so that the CS thread
      // can processe them before the first use.
      m_initializer->FlushCsChunk();
-@@ -5920,7 +5951,7 @@ namespace dxvk {
+@@ -5920,7 +5950,7 @@ namespace dxvk {
    }
  
  
@@ -1739,7 +1735,7 @@ index 6de0072d..136500db 100644
      uint64_t chunkId = GetCurrentSequenceNumber();
      uint64_t submissionId = m_submissionFence->value();
  
-@@ -6288,7 +6319,7 @@ namespace dxvk {
+@@ -6288,7 +6318,7 @@ namespace dxvk {
    }
  
  
@@ -1748,7 +1744,7 @@ index 6de0072d..136500db 100644
      uint32_t oldHazardMask             = m_textureSlotTracking.hazardRT;
      uint32_t oldUnresolvableHazardMask = m_textureSlotTracking.unresolvableHazardRT;
      m_textureSlotTracking.hazardRT             &= ~texMask;
-@@ -6347,7 +6378,7 @@ namespace dxvk {
+@@ -6347,7 +6377,7 @@ namespace dxvk {
    }
  
  
@@ -1757,7 +1753,7 @@ index 6de0072d..136500db 100644
      uint32_t oldHazardMask             = m_textureSlotTracking.hazardDS;
      uint32_t oldUnresolvableHazardMask = m_textureSlotTracking.unresolvableHazardDS;
      m_textureSlotTracking.hazardDS             &= ~texMask;
-@@ -6456,7 +6487,7 @@ namespace dxvk {
+@@ -6456,7 +6486,7 @@ namespace dxvk {
    }
  
  
@@ -1766,7 +1762,7 @@ index 6de0072d..136500db 100644
      auto& state = m_state.samplerStates;
  
      const uint32_t samplerBit = 1u << stateSampler;
-@@ -6890,7 +6921,7 @@ namespace dxvk {
+@@ -6890,7 +6920,7 @@ namespace dxvk {
    }
  
  
@@ -1775,7 +1771,7 @@ index 6de0072d..136500db 100644
      if (likely(!m_d3dCompatibility.test(D3DCompatibility::D3D8))) {
        // ATOC is not supported by D3D8
        bool alphaToCoverageEnabled = true;
-@@ -7016,7 +7047,7 @@ namespace dxvk {
+@@ -7016,7 +7046,7 @@ namespace dxvk {
    }
  
  
@@ -1784,7 +1780,7 @@ index 6de0072d..136500db 100644
      DxvkBlendConstants blendConstants;
      DecodeD3DCOLOR(
        D3DCOLOR(m_state.renderStates[D3DRS_BLENDFACTOR]),
-@@ -7174,7 +7205,7 @@ namespace dxvk {
+@@ -7174,7 +7204,7 @@ namespace dxvk {
    }
  
  
@@ -1793,7 +1789,7 @@ index 6de0072d..136500db 100644
      auto& rs = m_state.renderStates;
  
      uint32_t ref = uint32_t(rs[D3DRS_STENCILREF]) & 0xff;
-@@ -7323,7 +7354,7 @@ namespace dxvk {
+@@ -7323,7 +7353,7 @@ namespace dxvk {
    }
  
  
@@ -1802,7 +1798,7 @@ index 6de0072d..136500db 100644
      const auto& sampler = m_state.samplerStates[Sampler];
  
      return sampler[D3DSAMP_ADDRESSU] == D3DTADDRESS_BORDER
-@@ -7345,13 +7376,13 @@ namespace dxvk {
+@@ -7345,13 +7375,13 @@ namespace dxvk {
    }
  
  
@@ -1818,7 +1814,7 @@ index 6de0072d..136500db 100644
      // Need to update texture masks for FFPS early so that we properly track hazards
      if (unlikely(!UseProgrammablePS()) && m_dirty.test(D3D9DeviceDirtyFlag::FFPixelShader))
        UpdateFixedFunctionPS();
-@@ -7602,7 +7633,7 @@ namespace dxvk {
+@@ -7602,7 +7632,7 @@ namespace dxvk {
  
  
    template <D3D9ShaderType ShaderStage>
@@ -1827,7 +1823,7 @@ index 6de0072d..136500db 100644
    const D3D9CommonShader*                 pShaderModule) {
      auto shader = pShaderModule->GetShader();
  
-@@ -7619,7 +7650,7 @@ namespace dxvk {
+@@ -7619,7 +7649,7 @@ namespace dxvk {
  
  
    template <D3D9ShaderType ShaderStage>
@@ -1836,7 +1832,7 @@ index 6de0072d..136500db 100644
      constexpr VkShaderStageFlagBits Stage = ShaderStage == D3D9ShaderType::VertexShader
        ? VK_SHADER_STAGE_VERTEX_BIT
        : VK_SHADER_STAGE_FRAGMENT_BIT;
-@@ -7753,7 +7784,7 @@ namespace dxvk {
+@@ -7753,7 +7783,7 @@ namespace dxvk {
    }
  
  
@@ -1845,7 +1841,7 @@ index 6de0072d..136500db 100644
          UINT                              Slot,
          D3D9VertexBuffer*                 pBuffer,
          UINT                              Offset,
-@@ -7780,7 +7811,7 @@ namespace dxvk {
+@@ -7780,7 +7810,7 @@ namespace dxvk {
    }
  
  
@@ -1854,7 +1850,7 @@ index 6de0072d..136500db 100644
            UINT                              Slot,
            UINT                              Offset,
            UINT                              Length,
-@@ -7800,7 +7831,7 @@ namespace dxvk {
+@@ -7800,7 +7830,7 @@ namespace dxvk {
    }
  
  
@@ -1863,7 +1859,7 @@ index 6de0072d..136500db 100644
      if (likely(m_state.indices)) {
        D3D9CommonBuffer* buffer = m_state.indices->GetCommonBuffer();
        VkIndexType indexType = DecodeIndexType(buffer->Desc()->Format);
-@@ -8035,7 +8066,7 @@ namespace dxvk {
+@@ -8035,7 +8065,7 @@ namespace dxvk {
  
  
    template<D3D9ShaderType ShaderType, D3D9ConstantType ConstantType, typename T>
@@ -1872,7 +1868,7 @@ index 6de0072d..136500db 100644
            UINT  StartRegister,
      const T*    pConstantData,
            UINT  Count) {
-@@ -8482,7 +8513,7 @@ namespace dxvk {
+@@ -8482,7 +8512,7 @@ namespace dxvk {
    }
  
  
@@ -1881,7 +1877,7 @@ index 6de0072d..136500db 100644
      return m_state.vertexShader != nullptr
        && m_state.vertexDecl != nullptr
        && !m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT);
-@@ -8512,7 +8543,7 @@ namespace dxvk {
+@@ -8512,7 +8542,7 @@ namespace dxvk {
    }
  
  
@@ -1891,7 +1887,7 @@ index 6de0072d..136500db 100644
      IDirect3DBaseTexture9* dst = m_state.textures[0];
  
 diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
-index ce621835..5d640085 100644
+index ce621835..f02d33e6 100644
 --- a/src/d3d9/d3d9_device.h
 +++ b/src/d3d9/d3d9_device.h
 @@ -430,7 +430,7 @@ namespace dxvk {
@@ -2094,7 +2090,7 @@ index ce621835..5d640085 100644
              UINT&                   FirstVertexIndex,
              UINT                    NumVertices,
              UINT&                   FirstIndex,
-@@ -914,6 +914,19 @@ namespace dxvk {
+@@ -914,6 +914,18 @@ namespace dxvk {
              bool*                   pDynamicVBOs,
              bool*                   pDynamicIBO);
  
@@ -2108,13 +2104,12 @@ index ce621835..5d640085 100644
 +            bool*                   pDynamicIBO,
 +            uint32_t                usedBuffersMask,
 +            bool                    dynamicSysmemVBOs,
-+            bool                    dynamicSysmemIBO,
-+            D3D9CommonBuffer*       ibo);
++            bool                    dynamicSysmemIBO);
 +
  
      void SetupFPU();
  
-@@ -931,13 +944,13 @@ namespace dxvk {
+@@ -931,13 +943,13 @@ namespace dxvk {
  
      void UpdateTextureBitmasks(uint32_t index, DWORD combinedUsage);
  
@@ -2131,7 +2126,7 @@ index ce621835..5d640085 100644
  
      void UploadManagedTexture(D3D9CommonTexture* pResource);
  
-@@ -969,7 +982,7 @@ namespace dxvk {
+@@ -969,7 +981,7 @@ namespace dxvk {
        return m_state.renderStates[D3DRS_ADAPTIVETESS_X] == uint32_t(D3D9Format::NVDB);
      }
  
@@ -2140,7 +2135,7 @@ index ce621835..5d640085 100644
  
      inline bool IsZTestEnabled() {
        return m_state.renderStates[D3DRS_ZENABLE] && m_state.depthStencil != nullptr;
-@@ -979,11 +992,11 @@ namespace dxvk {
+@@ -979,11 +991,11 @@ namespace dxvk {
  
      void BindBlendState();
  
@@ -2154,7 +2149,7 @@ index ce621835..5d640085 100644
  
      void BindRasterizerState();
  
-@@ -1011,7 +1024,7 @@ namespace dxvk {
+@@ -1011,7 +1023,7 @@ namespace dxvk {
  
      void MarkTextureBindingDirty(IDirect3DBaseTexture9* texture);
  
@@ -2163,7 +2158,7 @@ index ce621835..5d640085 100644
  
      HRESULT STDMETHODCALLTYPE SetRenderTargetInternal(
              DWORD              RenderTargetIndex,
-@@ -1022,35 +1035,35 @@ namespace dxvk {
+@@ -1022,35 +1034,35 @@ namespace dxvk {
        UINT             PrimitiveCount,
        UINT             InstanceCount);
  
@@ -2206,7 +2201,7 @@ index ce621835..5d640085 100644
  
      D3D9DeviceLock LockDevice() {
        return m_multithread.acquire();
-@@ -1070,7 +1083,7 @@ namespace dxvk {
+@@ -1070,7 +1082,7 @@ namespace dxvk {
      void SetVertexBoolBitfield(uint32_t idx, uint32_t mask, uint32_t bits);
      void SetPixelBoolBitfield (uint32_t idx, uint32_t mask, uint32_t bits);
  
@@ -2215,7 +2210,7 @@ index ce621835..5d640085 100644
  
      bool ChangeReportedMemory(int64_t delta) {
        if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
-@@ -1081,7 +1094,7 @@ namespace dxvk {
+@@ -1081,7 +1093,7 @@ namespace dxvk {
        return !m_d3d9Options.memoryTrackTest || availableMemory >= delta;
      }
  
@@ -2224,7 +2219,7 @@ index ce621835..5d640085 100644
  
      void TransformImage(
              D3D9CommonTexture*       pResource,
-@@ -1200,7 +1213,7 @@ namespace dxvk {
+@@ -1200,7 +1212,7 @@ namespace dxvk {
        InjectCsChunk(std::move(chunk), false);
      }
  
@@ -2233,7 +2228,7 @@ index ce621835..5d640085 100644
        DxvkCsChunk* chunk = m_csChunkPool.allocChunk(DxvkCsChunkFlag::SingleUse);
        return DxvkCsChunkRef(chunk, &m_csChunkPool);
      }
-@@ -1225,7 +1238,7 @@ namespace dxvk {
+@@ -1225,7 +1237,7 @@ namespace dxvk {
    private:
  
      template<bool AllowFlush = true, typename Cmd>
@@ -2242,7 +2237,7 @@ index ce621835..5d640085 100644
        if (unlikely(m_csDataType != D3D9CmdType::None)) {
          m_csData = nullptr;
          m_csDataType = D3D9CmdType::None;
-@@ -1243,7 +1256,7 @@ namespace dxvk {
+@@ -1243,7 +1255,7 @@ namespace dxvk {
      }
  
      template<typename M, bool AllowFlush = true, typename Cmd>
@@ -2251,7 +2246,7 @@ index ce621835..5d640085 100644
        m_csDataType = type;
        m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
  
-@@ -1262,7 +1275,7 @@ namespace dxvk {
+@@ -1262,7 +1274,7 @@ namespace dxvk {
        return m_csData;
      }
  
@@ -2260,7 +2255,7 @@ index ce621835..5d640085 100644
  
      void FlushCsChunk() {
        if (likely(!m_csChunk->empty())) {
-@@ -1369,7 +1382,7 @@ namespace dxvk {
+@@ -1369,7 +1381,7 @@ namespace dxvk {
        D3D9ShaderType   ShaderType,
        D3D9ConstantType ConstantType,
        typename         T>
@@ -2269,7 +2264,7 @@ index ce621835..5d640085 100644
                UINT  StartRegister,
          const T*    pConstantData,
                UINT  Count);
-@@ -1439,7 +1452,7 @@ namespace dxvk {
+@@ -1439,7 +1451,7 @@ namespace dxvk {
  
      void ApplyPrimitiveType(D3DPRIMITIVETYPE PrimType);
  
@@ -2789,123 +2784,3 @@ index 84795ba7..385adcec 100644
 +#define DXVK_TITANIA_HOT_ABI
 +#define DXVK_TITANIA_HOT_NOINLINE
 +#endif
-diff --git a/titania-inc/titania_d3d_host.h b/titania-inc/titania_d3d_host.h
-new file mode 100644
-index 00000000..46876b08
---- /dev/null
-+++ b/titania-inc/titania_d3d_host.h
-@@ -0,0 +1,114 @@
-+/*
-+ * Titania Native-Host D3D Bridge C ABI Contract (pure C99, zero C++ dependencies).
-+ *
-+ * Shared by Titania (src/d3d_native.cpp, src/vulkan.cpp, src/d3dkmt.cpp) and
-+ * native-host ELF builds of DXVK (libtitania_dxvk.so) and vkd3d-proton
-+ * (libtitania_vkd3d_proton.so).
-+ *
-+ * Calling convention:
-+ *   - All callbacks in struct tt_d3d_host_api and the native .so init/resolve
-+ *     entrypoints use the host C ABI (System V AMD64 / i386 cdecl).
-+ *   - Only vk_guest_gipa_winapi and the exported Windows D3D/DXGI DLL functions
-+ *     and COM vtable methods use Windows ABI (ms_abi on x86_64, stdcall on i386).
-+ */
-+#ifndef TITANIA_D3D_HOST_H
-+#define TITANIA_D3D_HOST_H
-+
-+#include <stdbool.h>
-+#include <stddef.h>
-+#include <stdint.h>
-+
-+#ifndef VK_VERSION_1_0
-+#ifndef VK_NO_PROTOTYPES
-+#define VK_NO_PROTOTYPES
-+#endif
-+#include <vulkan/vulkan_core.h>
-+#endif
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define TT_D3D_HOST_ABI_VERSION 1u
-+
-+/* Stack tag passed to create_hwnd_surface (matches src/vulkan.cpp live_inst_entry::d3d). */
-+enum tt_d3d_stack_kind {
-+    TT_D3D_KIND_UNKNOWN = 0,
-+    TT_D3D_KIND_DXVK    = 1,
-+    TT_D3D_KIND_VKD3D   = 2,
-+};
-+
-+/* Handle/object kinds for d3dkmt_share_fd. */
-+enum tt_d3d_share_kind {
-+    TT_D3D_SHARE_MEM_NT    = 1,
-+    TT_D3D_SHARE_MEM_KMT   = 2,
-+    TT_D3D_SHARE_SEM_NT    = 3,
-+    TT_D3D_SHARE_SEM_KMT   = 4,
-+    TT_D3D_SHARE_FENCE_NT  = 5,
-+    TT_D3D_SHARE_FENCE_KMT = 6,
-+};
-+
-+/* Versioned pure-SysV host callback table passed to tt_dxvk_init / tt_vkd3d_init. */
-+struct tt_d3d_host_api {
-+    uint32_t abi_version;   /* must equal TT_D3D_HOST_ABI_VERSION */
-+    uint32_t struct_size;   /* sizeof(struct tt_d3d_host_api) */
-+
-+    /* 1. Pure-SysV Vulkan dispatch: ~99% returns direct host libvulkan/ICD pointers;
-+     *    only ~12 lifecycle/WSI commands route through thin SysV wrappers in Titania. */
-+    PFN_vkGetInstanceProcAddr vk_host_gipa;
-+    PFN_vkGetDeviceProcAddr   vk_host_gdpa;
-+
-+    /* 2. Guest Windows-ABI (ms_abi / stdcall) vkGetInstanceProcAddr for PE interop
-+     *    (dxvk-nvapi, nvngx/DLSS, Streamline). */
-+    void *vk_guest_gipa_winapi;
-+
-+    /* 3. WSI / HWND / Monitor callbacks (real Win32 HWND / HMONITOR handles). */
-+    VkResult (*create_hwnd_surface)(VkInstance inst, void *hwnd, uint8_t d3d_kind, VkSurfaceKHR *out);
-+    void     (*get_window_size)(void *hwnd, uint32_t *w, uint32_t *h);
-+    bool     (*is_window)(void *hwnd);
-+    bool     (*is_minimized)(void *hwnd);
-+    bool     (*is_occluded)(void *hwnd);
-+    void    *(*get_window_monitor)(void *hwnd);
-+    void    *(*enum_monitors)(uint32_t index);
-+    bool     (*get_monitor_info)(void *hmon, uint16_t name32[32], int32_t rect[4],
-+                                 uint32_t *w, uint32_t *h, uint32_t *hz_num, uint32_t *hz_den,
-+                                 const uint8_t **edid, size_t *edid_len);
-+    bool     (*set_fullscreen)(void *hwnd, void *hmon, bool enter,
-+                               uint32_t w, uint32_t h, uint32_t hz_num, uint32_t hz_den);
-+    void     (*resize_window)(void *hwnd, uint32_t w, uint32_t h);
-+
-+    /* 4. Win32 sync handles, D3DKMT FD sharing, DXGI factory & process metadata. */
-+    void     (*set_event)(void *hEvent);
-+    void    *(*create_semaphore)(int32_t init, int32_t max);
-+    void     (*release_semaphore)(void *hSem, int32_t count);
-+    void     (*close_handle)(void *h);
-+    void    *(*duplicate_handle)(void *h, uint32_t access); /* access == 0 -> DUPLICATE_SAME_ACCESS; bInheritHandle = FALSE */
-+    int32_t  (*d3dkmt_share_fd)(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt); /* duplicates fd */
-+    int      (*d3dkmt_open_fd)(void *nt_or_kmt, void *meta_out, size_t *meta_sz); /* returns new FD_CLOEXEC fd or -1 */
-+    void     (*d3dkmt_release_kmt)(void *kmt); /* releases global KMT handle created by TT_D3D_SHARE_*_KMT */
-+    int32_t  (*create_dxgi_factory1)(const void *iid, void **out);
-+    bool     (*get_env)(const char *name, char *buf, size_t cap);
-+    bool     (*get_exe_name)(char *buf, size_t cap);
-+};
-+
-+/*
-+ * Native .so entrypoints (loaded via dlopen(..., RTLD_LOCAL | RTLD_NOW)):
-+ *   - libtitania_dxvk.so:         int tt_dxvk_init(const struct tt_d3d_host_api *api);
-+ *   - libtitania_vkd3d_proton.so: int tt_vkd3d_init(const struct tt_d3d_host_api *api);
-+ *   Return 0 on success; non-zero triggers clean fallback to PE DLLs.
-+ *   Re-entrancy invariant: tt_dxvk_init / tt_vkd3d_init run under Titania's loader
-+ *   and native-stack init locks and MUST NOT call create_dxgi_factory1() or LoadLibrary().
-+ *
-+ * Optional per-DLL export hooks (if absent, Titania resolves known Windows exports via dlsym):
-+ *   - void *tt_d3d_resolve(const char *dll_name, const char *sym_name);
-+ *   - const char *const *tt_d3d_exports(const char *dll_name);  (NULL-terminated array)
-+ */
-+typedef int (*tt_d3d_native_init_fn)(const struct tt_d3d_host_api *api);
-+typedef void *(*tt_d3d_native_resolve_fn)(const char *dll_name, const char *sym_name);
-+typedef const char *const *(*tt_d3d_native_exports_fn)(const char *dll_name);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif /* TITANIA_D3D_HOST_H */

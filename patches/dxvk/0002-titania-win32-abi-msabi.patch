@@ -1,13 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Timon <timon2201@gmail.com>
-Date: Thu, 31 Dec 2026 03:54:47 +0100
+Date: Thu, 31 Dec 2026 04:10:16 +0100
 Subject: [PATCH] build: add Titania native-host Win32 ABI, ms_abi, and unified
  libtitania_dxvk.so target
 
 ---
  include/native/windows/unknwn.h       |   6 +-
  include/native/windows/windows_base.h |  37 +++-
- meson.build                           |  69 +++++--
+ meson.build                           |  74 ++++++--
  meson_options.txt                     |   2 +
  src/d3d10/d3d10_core.cpp              |  56 +++---
  src/d3d10/meson.build                 |   4 +
@@ -30,7 +30,7 @@ Subject: [PATCH] build: add Titania native-host Win32 ABI, ms_abi, and unified
  src/titania/titania_dxvk.map          |  49 +++++
  src/titania/titania_exports.cpp       | 183 +++++++++++++++++++
  src/wsi/meson.build                   |   2 +-
- 25 files changed, 663 insertions(+), 216 deletions(-)
+ 25 files changed, 668 insertions(+), 216 deletions(-)
  create mode 100644 src/titania/meson.build
  create mode 100644 src/titania/titania_dxvk.map
  create mode 100644 src/titania/titania_exports.cpp
@@ -151,7 +151,7 @@ index 261d2953..7e67a393 100644
  #define STDMETHOD(name) HRESULT (STDMETHODCALLTYPE *name)
  #define STDMETHOD_(type, name) type (STDMETHODCALLTYPE *name)
 diff --git a/meson.build b/meson.build
-index 27e7098a..ef2dc8b0 100644
+index 27e7098a..2cdcda92 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -48,9 +48,16 @@ elif not cpp.check_header('spirv/unified1/spirv.hpp')
@@ -174,7 +174,7 @@ index 27e7098a..ef2dc8b0 100644
  
  if platform == 'windows'
    dxvk_so_version = {'name_prefix': ''}
-@@ -155,23 +162,45 @@ else
+@@ -155,23 +162,50 @@ else
      './include/native/directx'
    ]
  
@@ -207,11 +207,16 @@ index 27e7098a..ef2dc8b0 100644
 +      '-fno-stack-protector',
 +    ]
 +    if cpu_family == 'x86'
-+      compiler_args += ['-mincoming-stack-boundary=2']
-+    elif cpu_family == 'x86_64'
-+      compiler_args += ['-mincoming-stack-boundary=3']
 +      if cpp.get_id() == 'gcc'
-+        compiler_args += ['-maccumulate-outgoing-args']
++        compiler_args += ['-mincoming-stack-boundary=2']
++      elif cpp.get_id() == 'clang'
++        compiler_args += ['-mstackrealign']
++      endif
++    elif cpu_family == 'x86_64'
++      if cpp.get_id() == 'gcc'
++        compiler_args += ['-mincoming-stack-boundary=3', '-maccumulate-outgoing-args']
++      elif cpp.get_id() == 'clang'
++        compiler_args += ['-mstackrealign']
 +      endif
 +    endif
 +    link_args += ['-Wl,--exclude-libs,ALL']
