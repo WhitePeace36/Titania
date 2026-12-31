@@ -1083,7 +1083,7 @@ static WINAPI BOOL tt_sc_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PT
     if (dwKeySpec != SC_AT_KEYEXCHANGE && dwKeySpec != SC_AT_SIGNATURE)
         return sc_fail(SC_NTE_BAD_KEY);
 
-    ULONG_PTR kh = 0;
+    std::shared_ptr<ScKeyObj> dup;
     {
         tt::ScopedLock lk(g_sc_lock);
         std::shared_ptr<ScContainer> cont = p->ephemeral_cont;
@@ -1095,18 +1095,11 @@ static WINAPI BOOL tt_sc_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PT
         std::shared_ptr<ScKeyObj> src;
         if (cont) src = (dwKeySpec == SC_AT_SIGNATURE) ? cont->sign : cont->keyx;
         if (!src) return sc_fail(SC_NTE_NO_KEY);
-        auto dup = src->clone();
+        dup = src->clone();
         if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
         dup->prov_handle = hProv;
-        kh = g_sc_next_handle++;
-        g_sc_keys[kh] = dup;
     }
-    if (!tt_poke_copy(phUserKey, &kh, sizeof(ULONG_PTR))) {
-        tt::ScopedLock lk(g_sc_lock);
-        g_sc_keys.erase(kh);
-        return sc_fail(ERROR_INVALID_PARAM_);
-    }
-    return TRUE;
+    return sc_publish_key(phUserKey, dup);
 }
 
 static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHash, DWORD dwFlags, ULONG_PTR *phKey)
@@ -1200,23 +1193,16 @@ static WINAPI BOOL tt_sc_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *
     if (pdwReserved || dwFlags) return sc_fail(ERROR_INVALID_PARAM_);
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
-    ULONG_PTR kh = 0;
+    std::shared_ptr<ScKeyObj> dup;
     {
         tt::ScopedLock lk(g_sc_lock);
         if (g_sc_provs.find(hProv) == g_sc_provs.end()) return sc_fail(SC_NTE_BAD_KEY);
         auto it = g_sc_keys.find(hKey);
         if (it == g_sc_keys.end() || it->second->prov_handle != hProv) return sc_fail(SC_NTE_BAD_KEY);
-        auto dup = it->second->clone();
+        dup = it->second->clone();
         if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
-        kh = g_sc_next_handle++;
-        g_sc_keys[kh] = dup;
     }
-    if (!tt_poke_copy(phKey, &kh, sizeof(ULONG_PTR))) {
-        tt::ScopedLock lk(g_sc_lock);
-        g_sc_keys.erase(kh);
-        return sc_fail(ERROR_INVALID_PARAM_);
-    }
-    return TRUE;
+    return sc_publish_key(phKey, dup);
 }
 
 static WINAPI BOOL tt_sc_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)

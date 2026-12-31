@@ -1396,6 +1396,10 @@ static WINAPI BOOL tt_BeginGdiRendering(HGDIOBJ hbm, BOOL bDiscard, ULONG_PTR re
     prune_stale_gdi_map(g_dx_surface_bitmaps, g_dx_surface_bitmaps_prune_at, G_BITMAP);
     {
         tt::ScopedLock l(g_opm_icm_lock);
+        if (!g_dx_surface_bitmaps.count(hbm) && !tt::try_hash_insert_probe(g_dx_surface_bitmaps)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         auto &st = g_dx_surface_bitmaps[hbm];
         __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
         if (st.obj != bm_obj) {

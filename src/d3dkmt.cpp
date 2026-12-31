@@ -9176,6 +9176,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateHwQueue(void *p)
     uint32_t h = 0;
     {
         tt::ScopedLock l(g_kmt_ext_lock);
+        if (!tt::try_hash_insert_probe(g_kmt_aux_handles)) return KMT_STATUS_NO_MEMORY;
         auto it = g_kmt_aux_handles.find(hHwCtx);
         uint32_t hDev = (it != g_kmt_aux_handles.end()) ? it->second.device : 0u;
         h = ++g_kmt_ext_next_h;

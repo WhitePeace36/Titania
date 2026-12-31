@@ -5010,7 +5010,7 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
         HDC v = nullptr;
         HRESULT hr = r->get_dc(mode, &v);
         if (!tt_probe_poke_copy(dc, &v, sizeof v)) {
-            if (SUCCEEDED(hr)) r->release_dc(nullptr);
+            if (SUCCEEDED(hr)) { RECT empty = {}; r->release_dc(&empty); }
             return E_POINTER;
         }
         return hr;

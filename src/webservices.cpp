@@ -463,8 +463,9 @@ HRESULT WINAPI WsCreateHeap(SIZE_T maxSize, SIZE_T trimSize, const WS_HEAP_PROPE
     h->maxSize = maxSize;
     h->trimSize = trimSize;
     if (!ws_obj_try_register(h, MAGIC_HEAP)) { destroy_heap(h); return E_OUTOFMEMORY; }
+    HeapRef pin(h);
     if (!tt_probe_poke_copy(heap, &h, sizeof h)) {
-        if (ws_obj_unregister(h, MAGIC_HEAP)) destroy_heap(h);
+        if (pin) WsFreeHeap(h);
         return E_INVALIDARG;
     }
     return S_OK;
@@ -759,8 +760,9 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
     if (!e) return E_OUTOFMEMORY;
     e->langId = langId;
     if (!ws_obj_try_register(e, MAGIC_ERROR)) { destroy_error(e); return E_OUTOFMEMORY; }
+    ErrorRef pin(e);
     if (!tt_probe_poke_copy(error, &e, sizeof e)) {
-        if (ws_obj_unregister(e, MAGIC_ERROR)) destroy_error(e);
+        if (pin) WsFreeError(e);
         return E_INVALIDARG;
     }
     return S_OK;

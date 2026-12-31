@@ -1917,6 +1917,24 @@ void write_wstr_fixed(WCHAR *dst, size_t cap, const std::string &src)
 
 } /* anonymous namespace */
 
+static bool ese_copy_global_params_locked(EseInstance &inst)
+{
+    for (const auto &kv : g_global_num_params) {
+        if (!tt::try_alloc_probe(sizeof(decltype(inst.num_params)::value_type) + sizeof(void *) * 4u + 64u))
+            return false;
+        inst.num_params.emplace(kv.first, kv.second);
+    }
+    for (const auto &kv : g_global_str_params) {
+        std::string vcopy;
+        if (!tt::try_str_reserve(vcopy, kv.second.size()) ||
+            !tt::try_alloc_probe(sizeof(decltype(inst.str_params)::value_type) + sizeof(void *) * 4u + 64u))
+            return false;
+        vcopy = kv.second;
+        inst.str_params.emplace(kv.first, std::move(vcopy));
+    }
+    return true;
+}
+
 static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szInstanceName)
 {
     if (!pinstance || !tt_mem_writable(pinstance, sizeof(*pinstance)))
@@ -1931,11 +1949,10 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
             return JET_errOutOfMemory;
         std::unique_ptr<EseInstance> inst(new (std::nothrow) EseInstance());
         if (!inst) return JET_errOutOfMemory;
+        if (!ese_copy_global_params_locked(*inst)) return JET_errOutOfMemory;
         inst->handle = g_next_inst++;
         inst->name = std::move(inst_name);
         inst->multi_instance = true;
-        inst->num_params = g_global_num_params;
-        inst->str_params = g_global_str_params;
         h = inst->handle;
         g_instances[h] = std::move(inst);
     }
@@ -1971,14 +1988,26 @@ static WINAPI LONG tt_JetSetSystemParameterW(ULONG_PTR *pinstance, ULONG_PTR ses
         return JET_errInvalidParameter;
     tt::ScopedWrLock lk(g_ese_lock);
     if (!pinstance || inst_val == 0) {
+        if (!g_global_num_params.count(paramid) &&
+            !tt::try_alloc_probe(sizeof(decltype(g_global_num_params)::value_type) + sizeof(void *) * 4u + 64u))
+            return JET_errOutOfMemory;
+        if (szParam && !g_global_str_params.count(paramid) &&
+            !tt::try_alloc_probe(sizeof(decltype(g_global_str_params)::value_type) + sizeof(void *) * 4u + 64u))
+            return JET_errOutOfMemory;
         g_global_num_params[paramid] = lParam;
-        if (szParam) g_global_str_params[paramid] = sval;
+        if (szParam) g_global_str_params[paramid] = std::move(sval);
         return JET_errSuccess;
     }
     EseInstance *inst = find_instance(inst_val);
     if (!inst) return JET_errInvalidInstance;
+    if (!inst->num_params.count(paramid) &&
+        !tt::try_alloc_probe(sizeof(decltype(inst->num_params)::value_type) + sizeof(void *) * 4u + 64u))
+        return JET_errOutOfMemory;
+    if (szParam && !inst->str_params.count(paramid) &&
+        !tt::try_alloc_probe(sizeof(decltype(inst->str_params)::value_type) + sizeof(void *) * 4u + 64u))
+        return JET_errOutOfMemory;
     inst->num_params[paramid] = lParam;
-    if (szParam) inst->str_params[paramid] = sval;
+    if (szParam) inst->str_params[paramid] = std::move(sval);
     return JET_errSuccess;
 }
 
@@ -2047,24 +2076,26 @@ static WINAPI LONG tt_JetInit2(ULONG_PTR *pinstance, ULONG grbit)
                 existing->initialized = true;
                 return JET_errSuccess;
             }
+            if (!tt::try_alloc_probe(sizeof(decltype(g_instances)::value_type) + sizeof(void *) * 4u + 64u))
+                return JET_errOutOfMemory;
             std::unique_ptr<EseInstance> inst(new (std::nothrow) EseInstance());
             if (!inst) return JET_errOutOfMemory;
+            if (!ese_copy_global_params_locked(*inst)) return JET_errOutOfMemory;
             inst->handle = 0;
             inst->name = "default";
             inst->initialized = true;
-            inst->num_params = g_global_num_params;
-            inst->str_params = g_global_str_params;
             g_instances[0] = std::move(inst);
             return JET_errSuccess;
         }
         if (in_inst == 0) {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_instances)::value_type) + sizeof(void *) * 4u + 64u))
+                return JET_errOutOfMemory;
             std::unique_ptr<EseInstance> inst(new (std::nothrow) EseInstance());
             if (!inst) return JET_errOutOfMemory;
+            if (!ese_copy_global_params_locked(*inst)) return JET_errOutOfMemory;
             inst->handle = g_next_inst++;
             inst->name = "default";
             inst->initialized = true;
-            inst->num_params = g_global_num_params;
-            inst->str_params = g_global_str_params;
             out_inst = inst->handle;
             g_instances[out_inst] = std::move(inst);
             write_out = true;

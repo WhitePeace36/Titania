@@ -1214,61 +1214,64 @@ static WINAPI __attribute__((noinline)) BOOL crypt_create_hash_ms(ULONG_PTR prov
     if (!keyed && key) return fail(NTE_BAD_KEY);
     auto k = keyed ? as_ckey(key) : capi_ref<capi_key>();
     if (keyed && !k) return fail(key ? (HRESULT)ERROR_INVALID_PARAMETER : NTE_BAD_KEY);
-    obj_lock kl(k.get());
-    if (algid == 0x8005 && (k->pk || !sym_block(k->algid) || k->key.empty() ||
-                            (k->algid != 0x6602 && k->key.size() != sym_keylen(k->algid, 0, false)))) return fail(NTE_BAD_KEY);
-    if (is_schannel_master) {
-        /* shortcut: CALG_SSL3_MASTER reuses TLS 1.0 PRF; split into SSL 3.0 MD5/SHA1 KDF if a caller needs SSLv3 */
-        if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */) return fail(NTE_BAD_KEY);
-        if (k->client_random.empty() || k->server_random.empty() || k->key.empty()) return fail(ERROR_INVALID_PARAMETER);
-    }
-    if (is_tls1prf && k->key.empty() && k->master_secret.empty()) return fail(NTE_BAD_KEY);
-    capi_hash *h = new (std::nothrow) capi_hash();
-    if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    h->algid = algid;
-    if (algid == 0x8009 && k) { h->hmac_key = k->key; h->has_hmac_key = true; }
-    if (algid == 0x8005 && k) {
-        h->mac_key = k->clone();
-        if (!h->mac_key) { delete h; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        sym_reset(h->mac_key);
-    }
-    if (is_schannel_master && k) {
-        if (k->master_secret.empty()) {
-            std::vector<unsigned char> seed = k->client_random;
-            seed.insert(seed.end(), k->server_random.begin(), k->server_random.end());
-            k->master_secret.resize(48);
-            if (!tls1_prf(k->key.data(), k->key.size(), (const unsigned char *)"master secret", 13,
-                          seed.data(), seed.size(), k->master_secret.data(), 48)) {
-                k->master_secret.clear();
+    capi_hash *h = nullptr;
+    {
+        obj_lock kl(k.get());
+        if (algid == 0x8005 && (k->pk || !sym_block(k->algid) || k->key.empty() ||
+                                (k->algid != 0x6602 && k->key.size() != sym_keylen(k->algid, 0, false)))) return fail(NTE_BAD_KEY);
+        if (is_schannel_master) {
+            /* shortcut: CALG_SSL3_MASTER reuses TLS 1.0 PRF; split into SSL 3.0 MD5/SHA1 KDF if a caller needs SSLv3 */
+            if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */) return fail(NTE_BAD_KEY);
+            if (k->client_random.empty() || k->server_random.empty() || k->key.empty()) return fail(ERROR_INVALID_PARAMETER);
+        }
+        if (is_tls1prf && k->key.empty() && k->master_secret.empty()) return fail(NTE_BAD_KEY);
+        h = new (std::nothrow) capi_hash();
+        if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        h->algid = algid;
+        if (algid == 0x8009 && k) { h->hmac_key = k->key; h->has_hmac_key = true; }
+        if (algid == 0x8005 && k) {
+            h->mac_key = k->clone();
+            if (!h->mac_key) { delete h; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            sym_reset(h->mac_key);
+        }
+        if (is_schannel_master && k) {
+            if (k->master_secret.empty()) {
+                std::vector<unsigned char> seed = k->client_random;
+                seed.insert(seed.end(), k->server_random.begin(), k->server_random.end());
+                k->master_secret.resize(48);
+                if (!tls1_prf(k->key.data(), k->key.size(), (const unsigned char *)"master secret", 13,
+                              seed.data(), seed.size(), k->master_secret.data(), 48)) {
+                    k->master_secret.clear();
+                    delete h;
+                    return fail(NTE_BAD_HASH);
+                }
+            }
+            DWORD enc_alg = k->schannel_enc_alg, enc_bits = k->schannel_enc_bits, mac_alg = k->schannel_mac_alg, mac_bits = k->schannel_mac_bits;
+            std::vector<unsigned char> kseed = k->server_random;
+            kseed.insert(kseed.end(), k->client_random.begin(), k->client_random.end());
+            size_t mac_len = mac_bits / 8u;
+            size_t enc_len = schannel_enc_key_bytes(enc_alg, enc_bits);
+            size_t iv_len = enc_alg ? sym_block(enc_alg) : 0u;
+            size_t kb_need = std::min<size_t>(512u, std::max<size_t>(256u, 2u * (mac_len + enc_len + iv_len)));
+            h->tls_key_block.resize(kb_need);
+            bool ok = tls1_prf(k->master_secret.data(), k->master_secret.size(), (const unsigned char *)"key expansion", 13,
+                               kseed.data(), kseed.size(), h->tls_key_block.data(), h->tls_key_block.size());
+            if (!ok) {
                 delete h;
                 return fail(NTE_BAD_HASH);
             }
-        }
-        DWORD enc_alg = k->schannel_enc_alg, enc_bits = k->schannel_enc_bits, mac_alg = k->schannel_mac_alg, mac_bits = k->schannel_mac_bits;
-        std::vector<unsigned char> kseed = k->server_random;
-        kseed.insert(kseed.end(), k->client_random.begin(), k->client_random.end());
-        size_t mac_len = mac_bits / 8u;
-        size_t enc_len = schannel_enc_key_bytes(enc_alg, enc_bits);
-        size_t iv_len = enc_alg ? sym_block(enc_alg) : 0u;
-        size_t kb_need = std::min<size_t>(512u, std::max<size_t>(256u, 2u * (mac_len + enc_len + iv_len)));
-        h->tls_key_block.resize(kb_need);
-        bool ok = tls1_prf(k->master_secret.data(), k->master_secret.size(), (const unsigned char *)"key expansion", 13,
-                           kseed.data(), kseed.size(), h->tls_key_block.data(), h->tls_key_block.size());
-        if (!ok) {
+            h->schannel_enc_alg = enc_alg;
+            h->schannel_enc_bits = enc_bits;
+            h->schannel_mac_alg = mac_alg;
+            h->schannel_mac_bits = mac_bits;
+            h->started = true;
+        } else if (is_tls1prf && k) {
+            h->tls_secret = !k->master_secret.empty() ? k->master_secret : k->key;
+            h->started = true;
+        } else if (algid != 0x8009 && !capi_start(h)) {
             delete h;
-            return fail(NTE_BAD_HASH);
+            return fail(NTE_BAD_ALGID);
         }
-        h->schannel_enc_alg = enc_alg;
-        h->schannel_enc_bits = enc_bits;
-        h->schannel_mac_alg = mac_alg;
-        h->schannel_mac_bits = mac_bits;
-        h->started = true;
-    } else if (is_tls1prf && k) {
-        h->tls_secret = !k->master_secret.empty() ? k->master_secret : k->key;
-        h->started = true;
-    } else if (algid != 0x8009 && !capi_start(h)) {
-        delete h;
-        return fail(NTE_BAD_ALGID);
     }
     h->prov = pv.get();
     h->prov_id = pv->id;
