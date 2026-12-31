@@ -305,20 +305,29 @@ static DWORD WINAPI shlwapi_worker(void *arg)
     typedef DWORD (WINAPI *pfn_SWA)(DWORD, const char *, DWORD, DWORD, DWORD);
     typedef DWORD (WINAPI *pfn_SWW)(DWORD, const WCHAR *, DWORD, DWORD, DWORD);
     typedef BOOL  (WINAPI *pfn_MLIs)(HMODULE);
+    typedef HRESULT (WINAPI *pfn_SHGetInvCmap)(BYTE *, ULONG);
 
     pfn_SWMode pMode = (pfn_SWMode)(void *)GetProcAddress(g_hShlwapi, "StopWatchMode");
     pfn_SWFlush pFlush = (pfn_SWFlush)(void *)GetProcAddress(g_hShlwapi, "StopWatchFlush");
     pfn_SWA pA = (pfn_SWA)(void *)GetProcAddress(g_hShlwapi, "StopWatchA");
     pfn_SWW pW = (pfn_SWW)(void *)GetProcAddress(g_hShlwapi, "StopWatchW");
     pfn_MLIs pML = (pfn_MLIs)(void *)GetProcAddress(g_hShlwapi, "MLIsMLHInstance");
-    CHECK(pMode && pFlush && pA && pW && pML, "shlwapi_ext procs");
-    if (!pMode || !pFlush || !pA || !pW || !pML) return 0;
+    pfn_SHGetInvCmap pCmap = (pfn_SHGetInvCmap)(void *)GetProcAddress(g_hShlwapi, "SHGetInverseCMAP");
+    CHECK(pMode && pFlush && pA && pW && pML && pCmap, "shlwapi_ext procs");
+    if (!pMode || !pFlush || !pA || !pW || !pML || !pCmap) return 0;
 
     (void)pMode();
     CHECK(pA(1, "cxa_a", 0, 0, 0) == 0, "StopWatchA");
     CHECK(pW(2, L"cxa_w", 0, 0, 0) == 0, "StopWatchW");
     CHECK(pFlush() == 0, "StopWatchFlush");
     CHECK(pML(GetModuleHandleW(NULL)) == FALSE, "MLIsMLHInstance non-ML");
+    BYTE *cmap = NULL;
+    HRESULT hr_cm = pCmap((BYTE *)&cmap, (ULONG)sizeof(cmap));
+    CHECK(hr_cm == S_OK && cmap != NULL, "SHGetInverseCMAP ptr hr=%#lx", (unsigned long)hr_cm);
+    if (cmap) {
+        /* 32768-byte 5-5-5 inverse colormap: entry 0 (black) != entry 0x7FFF (white) */
+        CHECK(cmap[0] != cmap[0x7FFF], "SHGetInverseCMAP black!=white");
+    }
     return 0;
 }
 
@@ -406,6 +415,8 @@ static DWORD WINAPI chakra_worker(void *arg)
 typedef void *HSTRING_t;
 static const GUID kIID_IThreadPoolStatics = { 0xb6bf67dd, 0x84bd, 0x44f8, { 0xac,0x1c, 0x93,0xeb,0xcb,0x9d,0xba,0x91 } };
 static const GUID kIID_IPackageManager2 = { 0xf7aad08d, 0x0840, 0x46f2, { 0xb5,0xd8, 0xca,0xd4,0x76,0x93,0xa0,0x95 } };
+static const GUID kIID_IGraphicsCaptureItemInterop = { 0x3628e81b, 0x3cac, 0x4c60, { 0xb7,0xf4, 0x23,0xce,0x0e,0x0c,0x33,0x56 } };
+static const GUID kIID_IGraphicsCaptureItem = { 0x79c3f95b, 0x31f7, 0x4ec2, { 0xa4,0x64, 0x63,0x2e,0xf5,0xd3,0x07,0x60 } };
 
 typedef struct {
     const void *vtbl;
@@ -521,6 +532,34 @@ static void test_winrt_classes_ext(void)
             IUnknown_Release((IUnknown *)pm2);
         }
         IUnknown_Release(pm);
+    }
+
+    /* GraphicsCaptureItemInterop (exercises make_item_for_hwnd & make_item_for_monitor non-static lookup_api) */
+    HSTRING_t hwgc = NULL;
+    static const WCHAR kWgcName[] = L"Windows.Graphics.Capture.GraphicsCaptureItem";
+    pWCS(kWgcName, (UINT32)wcslen(kWgcName), &hwgc);
+    void *wgc_interop = NULL;
+    hr = pGetAF(hwgc, &kIID_IGraphicsCaptureItemInterop, &wgc_interop);
+    pWDS(hwgc);
+    CHECK(SUCCEEDED(hr) && wgc_interop != NULL, "RoGetActivationFactory GraphicsCaptureItemInterop hr=%#lx", (unsigned long)hr);
+    if (wgc_interop) {
+        HWND w = CreateWindowExW(0, L"STATIC", L"WgcTest", WS_POPUP, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
+        CHECK(w != NULL, "WGC test hwnd");
+        if (w) {
+            void *item = NULL;
+            hr = ((HRESULT (WINAPI *)(void *, HWND, REFIID, void **))SLOT(wgc_interop, 3))(wgc_interop, w, &kIID_IGraphicsCaptureItem, &item);
+            CHECK(SUCCEEDED(hr) && item != NULL, "CreateForWindow hr=%#lx", (unsigned long)hr);
+            if (item) IUnknown_Release((IUnknown *)item);
+            HMONITOR hm = MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY);
+            if (hm) {
+                void *mitem = NULL;
+                hr = ((HRESULT (WINAPI *)(void *, HMONITOR, REFIID, void **))SLOT(wgc_interop, 4))(wgc_interop, hm, &kIID_IGraphicsCaptureItem, &mitem);
+                CHECK(SUCCEEDED(hr) && mitem != NULL, "CreateForMonitor hr=%#lx", (unsigned long)hr);
+                if (mitem) IUnknown_Release((IUnknown *)mitem);
+            }
+            DestroyWindow(w);
+        }
+        IUnknown_Release((IUnknown *)wgc_interop);
     }
     pRoUninit();
 }

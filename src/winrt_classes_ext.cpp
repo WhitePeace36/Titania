@@ -11999,8 +11999,8 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
         if (!hwnd) return E_INVALIDARG;
         typedef BOOL (WINAPI *get_rect_t)(HWND, WgcRect_ *);
         typedef int (WINAPI *get_text_t)(HWND, WCHAR *, int);
-        static const get_rect_t fn_rect = lookup_api<get_rect_t, "user32", "GetWindowRect">();
-        static const get_text_t fn_text = lookup_api<get_text_t, "user32", "GetWindowTextW">();
+        const get_rect_t fn_rect = lookup_api<get_rect_t, "user32", "GetWindowRect">();
+        const get_text_t fn_text = lookup_api<get_text_t, "user32", "GetWindowTextW">();
         WgcRect_ rc = { 0, 0, 1280, 720 };
         if (fn_rect) {
             if (!fn_rect(hwnd, &rc)) return E_INVALIDARG;
@@ -12024,7 +12024,7 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
         if (!hmon) return E_INVALIDARG;
         struct MonInfo_ { DWORD cbSize; WgcRect_ rcMonitor, rcWork; DWORD dwFlags; };
         typedef BOOL (WINAPI *gmi_t)(HMONITOR, MonInfo_ *);
-        static const gmi_t fn_gmi = lookup_api<gmi_t, "user32", "GetMonitorInfoW">();
+        const gmi_t fn_gmi = lookup_api<gmi_t, "user32", "GetMonitorInfoW">();
         tt::GuestScratch<MonInfo_> mi;
         if (!mi) return E_OUTOFMEMORY;
         *mi.get() = { sizeof(MonInfo_), { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, 0 };

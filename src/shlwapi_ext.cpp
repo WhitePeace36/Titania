@@ -360,10 +360,18 @@ struct InverseCmapTables {
     }
 };
 
-const InverseCmapTables &inverse_cmap()
+const InverseCmapTables *g_inverse_cmap = nullptr;
+static WINAPI __attribute__((noinline, cold)) const InverseCmapTables *inverse_cmap_init_slow()
 {
-    static const InverseCmapTables *t = new InverseCmapTables();
-    return *t;
+    alignas(InverseCmapTables) static unsigned char storage[sizeof(InverseCmapTables)];
+    static const auto *t = new (storage) InverseCmapTables();
+    __atomic_store_n(&g_inverse_cmap, t, __ATOMIC_RELEASE);
+    return t;
+}
+inline const InverseCmapTables &inverse_cmap()
+{
+    const InverseCmapTables *t = __atomic_load_n(&g_inverse_cmap, __ATOMIC_ACQUIRE);
+    return __builtin_expect(t != nullptr, 1) ? *t : *inverse_cmap_init_slow();
 }
 
 /* ------------------------------------------------------------------ SHCreateStreamWrapper */
