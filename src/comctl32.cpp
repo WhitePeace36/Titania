@@ -43,6 +43,10 @@
 #include <climits>
 #include <new>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 typedef DWORD COLORREF;
 typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
 typedef LRESULT (WINAPI *SUBCLASSPROC_)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -8034,41 +8038,36 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
 }
 
 /* -noname #415-#421: Windows' comctl32 forwards these old Win9x "Wrap" helpers to user32/gdi32's W functions */
-static WINAPI int tt_DrawTextWrap(HDC hdc, LPCWSTR s, int n, RECT *rc, UINT fmt)
-{
-    static auto fn = u32<int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT)>("DrawTextW");
-    return fn ? fn(hdc, s, n, rc, fmt) : 0;
-}
-static WINAPI int tt_DrawTextExPrivWrap(HDC hdc, LPWSTR s, int n, RECT *rc, UINT fmt, void *dtp)
-{
-    static auto fn = u32<int (WINAPI *)(HDC, LPWSTR, int, RECT *, UINT, void *)>("DrawTextExW");
-    return fn ? fn(hdc, s, n, rc, fmt, dtp) : 0;
-}
-static WINAPI BOOL tt_ExtTextOutWrap(HDC hdc, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx)
-{
-    static auto fn = g32<BOOL (WINAPI *)(HDC, int, int, UINT, const RECT *, LPCWSTR, UINT, const INT *)>("ExtTextOutW");
-    return fn ? fn(hdc, x, y, opts, rc, s, n, dx) : FALSE;
-}
-static WINAPI BOOL tt_GetCharWidthWrap(HDC hdc, UINT first, UINT last, INT *widths)
-{
-    static auto fn = g32<BOOL (WINAPI *)(HDC, UINT, UINT, INT *)>("GetCharWidthW");
-    return fn ? fn(hdc, first, last, widths) : FALSE;
-}
-static WINAPI BOOL tt_GetTextExtentPointWrap(HDC hdc, LPCWSTR s, int n, SIZE *sz)
-{
-    static auto fn = g32<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("GetTextExtentPointW");
-    return fn ? fn(hdc, s, n, sz) : FALSE;
-}
-static WINAPI BOOL tt_GetTextExtentPoint32Wrap(HDC hdc, LPCWSTR s, int n, SIZE *sz)
-{
-    static auto fn = g32<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("GetTextExtentPoint32W");
-    return fn ? fn(hdc, s, n, sz) : FALSE;
-}
-static WINAPI BOOL tt_TextOutWrap(HDC hdc, int x, int y, LPCWSTR s, int n)
-{
-    static auto fn = g32<BOOL (WINAPI *)(HDC, int, int, LPCWSTR, int)>("TextOutW");
-    return fn ? fn(hdc, x, y, s, n) : FALSE;
-}
+#define TT_COMCTL_WRAP(name, mod, target, ret, params, args)                                        \
+    static void *s_wrap_##name;                                                                     \
+    static WINAPI __attribute__((noinline, cold)) ret name##_cold params                            \
+    {                                                                                               \
+        auto fn = (ret (WINAPI *) params)tt_builtin_lookup(mod, target);                            \
+        if (fn) __atomic_store_n(&s_wrap_##name, (void *)fn, __ATOMIC_RELEASE);                     \
+        return fn ? fn args : (ret)0;                                                               \
+    }                                                                                               \
+    static WINAPI TT_NOSP ret tt_##name params                                                      \
+    {                                                                                               \
+        auto fn = (ret (WINAPI *) params)__atomic_load_n(&s_wrap_##name, __ATOMIC_ACQUIRE);         \
+        if (__builtin_expect(!fn, 0)) return name##_cold args;                                      \
+        return fn args;                                                                             \
+    }
+TT_COMCTL_WRAP(DrawTextWrap, "user32", "DrawTextW", int,
+               (HDC hdc, LPCWSTR s, int n, RECT *rc, UINT fmt), (hdc, s, n, rc, fmt))
+TT_COMCTL_WRAP(DrawTextExPrivWrap, "user32", "DrawTextExW", int,
+               (HDC hdc, LPWSTR s, int n, RECT *rc, UINT fmt, void *dtp), (hdc, s, n, rc, fmt, dtp))
+TT_COMCTL_WRAP(ExtTextOutWrap, "gdi32", "ExtTextOutW", BOOL,
+               (HDC hdc, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx),
+               (hdc, x, y, opts, rc, s, n, dx))
+TT_COMCTL_WRAP(GetCharWidthWrap, "gdi32", "GetCharWidthW", BOOL,
+               (HDC hdc, UINT first, UINT last, INT *widths), (hdc, first, last, widths))
+TT_COMCTL_WRAP(GetTextExtentPointWrap, "gdi32", "GetTextExtentPointW", BOOL,
+               (HDC hdc, LPCWSTR s, int n, SIZE *sz), (hdc, s, n, sz))
+TT_COMCTL_WRAP(GetTextExtentPoint32Wrap, "gdi32", "GetTextExtentPoint32W", BOOL,
+               (HDC hdc, LPCWSTR s, int n, SIZE *sz), (hdc, s, n, sz))
+TT_COMCTL_WRAP(TextOutWrap, "gdi32", "TextOutW", BOOL,
+               (HDC hdc, int x, int y, LPCWSTR s, int n), (hdc, x, y, s, n))
+#undef TT_COMCTL_WRAP
 
 /* SendNotify/SendNotifyEx (#341/#342): WM_NOTIFY to hwndTo with the NMHDR filled from hwndFrom (its control ID);
  * hwndFrom == -1 sends hdr as the caller filled it; otherwise hdr may be NULL (a local NMHDR stands in). SendNotifyEx

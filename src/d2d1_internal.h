@@ -1756,14 +1756,14 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
     }
     void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
-    void WINAPI GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override
+    void WINAPI TT_NOSP GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override
     {
         if (!o || !tt_mem_writable(o, sizeof *o)) return;
         D2D1_DRAWING_STATE_DESCRIPTION v;
         { FLock l(factory); memcpy(&v, &d, sizeof v); }
         memcpy(o, &v, sizeof v);
     }
-    void WINAPI SetDescription(const D2D1_DRAWING_STATE_DESCRIPTION *i) override
+    void WINAPI TT_NOSP SetDescription(const D2D1_DRAWING_STATE_DESCRIPTION *i) override
     {
         if (!i || !tt_mem_readable(i, sizeof *i)) return;
         D2D1_DRAWING_STATE_DESCRIPTION v;
@@ -1810,7 +1810,7 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
         { FLock l(factory); v = d; }
         *o = v;
     }
-    void WINAPI SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override
+    void WINAPI TT_NOSP SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override
     {
         if (!i || !tt_mem_readable(i, sizeof *i)) return;
         D2D1_DRAWING_STATE_DESCRIPTION1 v;

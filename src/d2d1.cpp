@@ -42,27 +42,46 @@ struct alignas(64) LiveShard {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<const void *, LiveEntry> map;
 };
-static LiveShard &live_shard(const void *iface)
+static LiveShard *s_live_shards = nullptr;
+static WINAPI __attribute__((noinline, cold)) LiveShard *live_shards_init()
 {
-    static auto *shards = new LiveShard[64]();
+    LiveShard *shards = new (std::nothrow) LiveShard[64]();
+    if (!shards) return nullptr;
+    LiveShard *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&s_live_shards, &exp, shards, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        delete[] shards;
+        return exp;
+    }
+    return shards;
+}
+static inline LiveShard *live_shard(const void *iface, bool create)
+{
+    LiveShard *shards = __atomic_load_n(&s_live_shards, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!shards, 0)) {
+        if (!create) return nullptr;
+        shards = live_shards_init();
+        if (!shards) return nullptr;
+    }
     uintptr_t h = (uintptr_t)iface >> 4;
     h ^= h >> 6;
-    return shards[h & 63];
+    return &shards[h & 63];
 }
 void WINAPI live_reg(const void *iface, LiveEntry e)
 {
-    auto &s = live_shard(iface);
-    tt::ScopedWrLock l(s.lock);
-    auto it = s.map.find(iface);
-    if (it != s.map.end()) { it->second = e; return; }
-    if (!tt::try_hash_insert_probe(s.map)) return;
-    s.map.emplace(iface, e);
+    LiveShard *s = live_shard(iface, true);
+    if (!s) return;
+    tt::ScopedWrLock l(s->lock);
+    auto it = s->map.find(iface);
+    if (it != s->map.end()) { it->second = e; return; }
+    if (!tt::try_hash_insert_probe(s->map)) return;
+    s->map.emplace(iface, e);
 }
 void WINAPI live_unreg(const void *iface)
 {
-    auto &s = live_shard(iface);
-    tt::ScopedWrLock l(s.lock);
-    s.map.erase(iface);
+    LiveShard *s = live_shard(iface, false);
+    if (!s) return;
+    tt::ScopedWrLock l(s->lock);
+    s->map.erase(iface);
 }
 tt::FiberVal<Factory *> t_flock_factory;
 tt::FiberVal<QiScope *> t_qi_top;
@@ -144,24 +163,26 @@ void WINAPI pin_release(tt::IUnknown *u)
     }
     u->Release();
 }
-bool WINAPI live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
+bool WINAPI TT_NOSP live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
 {
     if (!iface) return false;
-    auto &s = live_shard(iface);
-    tt::ScopedRdLock l(s.lock);
-    auto it = s.map.find(iface);
-    if (it == s.map.end() || it->second.kind != kind) return false;
+    LiveShard *s = live_shard(iface, false);
+    if (__builtin_expect(!s, 0)) return false;
+    tt::ScopedRdLock l(s->lock);
+    auto it = s->map.find(iface);
+    if (it == s->map.end() || it->second.kind != kind) return false;
     if (!it->second.try_ref(it->second.ref_obj)) return false;
     if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(const_cast<void *>(iface));
     *out = it->second;
     return true;
 }
-bool WINAPI live_contains(const void *iface)
+bool WINAPI TT_NOSP live_contains(const void *iface)
 {
     if (!iface) return false;
-    auto &s = live_shard(iface);
-    tt::ScopedRdLock l(s.lock);
-    return s.map.count(iface) != 0;
+    LiveShard *s = live_shard(iface, false);
+    if (__builtin_expect(!s, 0)) return false;
+    tt::ScopedRdLock l(s->lock);
+    return s->map.count(iface) != 0;
 }
 
 /* ---- the factory ---- */

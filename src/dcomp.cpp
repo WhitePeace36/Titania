@@ -783,15 +783,25 @@ struct DCompLiveMap {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<const void *, DCompLiveEntry> map;
 };
-DCompLiveMap &dcomp_live()
+static DCompLiveMap *s_dcomp_live = nullptr;
+static WINAPI __attribute__((noinline, cold)) DCompLiveMap *dcomp_live_init()
 {
-    static auto *m = new DCompLiveMap();
-    return *m;
+    DCompLiveMap *m = new (std::nothrow) DCompLiveMap();
+    if (!m) return nullptr;
+    DCompLiveMap *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&s_dcomp_live, &exp, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        delete m;
+        return exp;
+    }
+    return m;
 }
 void dcomp_live_reg(const void *iface, void *obj, LONG *refs, DCompKind kind)
 {
-    tt::ScopedWrLock l(dcomp_live().lock);
-    auto &m = dcomp_live().map;
+    DCompLiveMap *live = __atomic_load_n(&s_dcomp_live, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!live, 0)) live = dcomp_live_init();
+    if (!live) return;
+    tt::ScopedWrLock l(live->lock);
+    auto &m = live->map;
     auto it = m.find(iface);
     if (it != m.end()) { it->second = { obj, refs, kind }; return; }
     if (!tt::try_hash_insert_probe(m)) return;
@@ -799,16 +809,20 @@ void dcomp_live_reg(const void *iface, void *obj, LONG *refs, DCompKind kind)
 }
 void dcomp_live_unreg(const void *iface, const LONG *refs)
 {
-    tt::ScopedWrLock l(dcomp_live().lock);
-    auto &m = dcomp_live().map;
+    DCompLiveMap *live = __atomic_load_n(&s_dcomp_live, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!live, 0)) return;
+    tt::ScopedWrLock l(live->lock);
+    auto &m = live->map;
     auto it = m.find(iface);
     if (it != m.end() && it->second.refs == refs) m.erase(it);
 }
 template <class T> WINAPI TT_NOSP T *dcomp_live_ref(const void *iface, DCompKind kind)
 {
     if (!iface) return NULL;
-    tt::ScopedRdLock l(dcomp_live().lock);
-    auto &m = dcomp_live().map;
+    DCompLiveMap *live = __atomic_load_n(&s_dcomp_live, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!live, 0)) return NULL;
+    tt::ScopedRdLock l(live->lock);
+    auto &m = live->map;
     auto it = m.find(iface);
     if (it == m.end() || it->second.kind != kind) return NULL;
     LONG *rp = it->second.refs;

@@ -462,21 +462,23 @@ enum class ObjKind : uint8_t {
 struct LiveEntry {
     void *obj;
     tt::IUnknown *ref_obj;
-    bool (*try_ref)(void *);
+    bool (WINAPI *try_ref)(void *);
     ObjKind kind;
 };
 void WINAPI live_reg(const void *iface, LiveEntry e);
 void WINAPI live_unreg(const void *iface);
-bool WINAPI live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out);
+bool WINAPI TT_NOSP live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out);
 bool WINAPI live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out);
-bool WINAPI live_contains(const void *iface);
+bool WINAPI TT_NOSP live_contains(const void *iface);
 
+template <class RefT>
+static bool WINAPI live_try_addref(void *p) { return static_cast<RefT *>(p)->try_addref(); }
 template <class RefT>
 inline void live_reg_obj(const void *iface, void *obj, RefT *ref_obj, ObjKind kind)
 {
     live_reg(iface, {
         obj, static_cast<tt::IUnknown *>(ref_obj),
-        [](void *p) -> bool { return static_cast<RefT *>(p)->try_addref(); },
+        &live_try_addref<RefT>,
         kind,
     });
 }

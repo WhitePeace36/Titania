@@ -11086,7 +11086,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
     }
     if (!drain_nonblock(r.get())) return VK_ERROR_OUT_OF_DATE_KHR;
     uint32_t probe_n = 0;
-    std::unique_ptr<VkPastPresentationTimingEXT[]> dst_snap;
+    VkPastPresentationTimingEXT stack_snap[8];
+    std::unique_ptr<VkPastPresentationTimingEXT[]> heap_snap;
+    VkPastPresentationTimingEXT *dst_snap = nullptr;
     if (props && pin.pPresentationTimings && pin.presentationTimingCount > 0) {
         uint32_t avail_pre = 0;
         {
@@ -11100,8 +11102,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
             if (!tt::checked_mul((size_t)probe_n, sizeof(VkPastPresentationTimingEXT), &pbytes) ||
                 !vk_can_write(pin.pPresentationTimings, pbytes))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
-            dst_snap.reset(new (std::nothrow) VkPastPresentationTimingEXT[probe_n]);
-            if (!dst_snap) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (probe_n <= 8) {
+                dst_snap = stack_snap;
+            } else {
+                heap_snap.reset(new (std::nothrow) VkPastPresentationTimingEXT[probe_n]);
+                if (!heap_snap) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                dst_snap = heap_snap.get();
+            }
             for (uint32_t i = 0; i < probe_n; i++) {
                 if (!tt_peek_copy(&dst_snap[i], &pin.pPresentationTimings[i], sizeof dst_snap[i]))
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -11115,13 +11122,20 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
     uint64_t tp_cnt = 0, td_cnt = 0;
     uint32_t avail = 0;
     bool incomplete = false;
-    std::unique_ptr<rtiming[]> taken;
+    rtiming stack_taken[8];
+    std::unique_ptr<rtiming[]> heap_taken;
+    rtiming *taken = nullptr;
     uint32_t taken_n = 0;
     if (probe_n > 0) {
-        size_t tbytes = 0;
-        if (!tt::checked_mul((size_t)probe_n, sizeof(rtiming), &tbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        taken.reset(new (std::nothrow) rtiming[probe_n]);
-        if (!taken) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (probe_n <= 8) {
+            taken = stack_taken;
+        } else {
+            size_t tbytes = 0;
+            if (!tt::checked_mul((size_t)probe_n, sizeof(rtiming), &tbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            heap_taken.reset(new (std::nothrow) rtiming[probe_n]);
+            if (!heap_taken) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            taken = heap_taken.get();
+        }
     }
     {
         tt::ScopedLock l(r->mu);

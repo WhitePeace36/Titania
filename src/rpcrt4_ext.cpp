@@ -2170,7 +2170,7 @@ static WINAPI TT_NOSP void tt_enum_from_ndr(RPC_MESSAGE_ *msg, unsigned int *tar
 }
 static WINAPI TT_NOSP void tt_float_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 4, 4); }
 static WINAPI void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 8, 8); }
-static WINAPI void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr, size_t elem)
+static WINAPI TT_NOSP void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr, size_t elem)
 {
     if (!msg || !arr || hi <= lo || !tt_mem_writable(&msg->Buffer, sizeof(msg->Buffer))) return;
     void *raw_buf = nullptr;

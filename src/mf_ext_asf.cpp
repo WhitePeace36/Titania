@@ -71,7 +71,7 @@ struct AsfLock {
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
-    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
     static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
     __attribute__((always_inline)) void lock()
     {

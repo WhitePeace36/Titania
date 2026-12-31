@@ -2535,9 +2535,23 @@ static void prop_delete_atom(ATOM a)
     if (del) { DWORD e = tt_get_last_error(); del(a); tt_set_last_error(e); }
 }
 static bool prop_is_atom(LPCWSTR n) { return (uintptr_t)n < 0x10000; }
-static ATOM prop_find_global_atom(LPCWSTR n, bool *have_fn)
+static void *s_prop_find_atom_fn = nullptr;
+static WINAPI __attribute__((noinline, cold)) void *prop_find_atom_init()
 {
-    static auto find = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalFindAtomW");
+    void *p = tt_builtin_lookup("kernel32", "GlobalFindAtomW");
+    void *val = p ? p : (void *)(uintptr_t)1;
+    __atomic_store_n(&s_prop_find_atom_fn, val, __ATOMIC_RELEASE);
+    return p;
+}
+static inline ATOM (WINAPI *prop_find_atom_fn())(LPCWSTR)
+{
+    void *p = __atomic_load_n(&s_prop_find_atom_fn, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = prop_find_atom_init();
+    return __builtin_expect(p != (void *)(uintptr_t)1, 1) ? (ATOM (WINAPI *)(LPCWSTR))p : nullptr;
+}
+static WINAPI __attribute__((noinline, cold)) ATOM prop_find_global_atom(LPCWSTR n, bool *have_fn)
+{
+    auto find = prop_find_atom_fn();
     if (!find) { *have_fn = false; return 0; }
     *have_fn = true;
     DWORD e = tt_get_last_error();
@@ -2545,12 +2559,27 @@ static ATOM prop_find_global_atom(LPCWSTR n, bool *have_fn)
     if (a) tt_set_last_error(e);
     return a;
 }
+static WINAPI __attribute__((noinline, cold)) bool prop_name_eq_cold(const WCHAR *a, const WCHAR *b)
+{
+    return !wcscmp_ci(a, b);
+}
 static bool prop_match(const tt_prop *p, LPCWSTR n, ATOM str_atom)
 {
     if (prop_is_atom(n)) return p->atom == (uintptr_t)n;
     if (str_atom) return p->atom == (uintptr_t)str_atom;
-    return p->name && !wcscmp_ci(p->name, n);
+    return p->name && prop_name_eq_cold(p->name, n);
 }
+static WINAPI __attribute__((noinline, cold)) WCHAR *prop_wcopy_alloc_long(LPCWSTR n, size_t *len_out)
+{
+    size_t len = 128 + tt_wcslen(n + 128);
+    WCHAR *dst = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+    if (!dst) return nullptr;
+    memcpy(dst, n, len * sizeof(WCHAR));
+    dst[len] = 0;
+    *len_out = len;
+    return dst;
+}
+static WINAPI __attribute__((noinline, cold)) void prop_wcopy_free(WCHAR *p) { free(p); }
 /* Copies a guest string property name into host storage before prop_lock is taken so neither a bad pointer nor a
  * concurrent unmap can ever fault inside prop_lock. Atoms (< 0x10000) pass through unchanged. */
 struct prop_wcopy {
@@ -2562,13 +2591,16 @@ struct prop_wcopy {
     explicit prop_wcopy(LPCWSTR n) : p(n)
     {
         if (!n || prop_is_atom(n)) return;
-        len = tt_wcslen(n);
-        WCHAR *dst = len < 128 ? buf : (heap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR)));
-        if (!dst) { oom = true; p = nullptr; return; }
-        memcpy(dst, n, (len + 1) * sizeof(WCHAR));
-        p = dst;
+        for (size_t i = 0; i < 128; i++) {
+            WCHAR c = n[i];
+            buf[i] = c;
+            if (!c) { len = i; p = buf; return; }
+        }
+        heap = prop_wcopy_alloc_long(n, &len);
+        if (!heap) { oom = true; p = nullptr; return; }
+        p = heap;
     }
-    ~prop_wcopy() { free(heap); }
+    ~prop_wcopy() { if (__builtin_expect(heap != nullptr, 0)) prop_wcopy_free(heap); }
     prop_wcopy(const prop_wcopy &) = delete;
     prop_wcopy &operator=(const prop_wcopy &) = delete;
 };
@@ -2578,7 +2610,7 @@ static void prop_name_touch(LPCWSTR n)
     size_t len = tt_wcslen(n);
     __asm__ volatile("" : : "r"(len));
 }
-static tt_prop *prop_find_locked(PropStripe &st, tt_window *w, LPCWSTR n, ATOM str_atom, tt_prop **tail_out = nullptr, uint32_t *cnt_out = nullptr)
+static WINAPI TT_NOSP tt_prop *prop_find_locked(PropStripe &st, tt_window *w, LPCWSTR n, ATOM str_atom, tt_prop **tail_out = nullptr, uint32_t *cnt_out = nullptr)
 {
     uintptr_t key_atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
     if (key_atom && !st.indices.empty()) {
@@ -2696,25 +2728,29 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
 static WINAPI TT_NOSP BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d) { return prop_set_w(h, n, d, false, nullptr, 0); }
 /* a property that is not there: Windows looks its name up as a global atom first, the error is that lookup's (2 for an
  * unknown name, ERROR_INVALID_NAME for ""); false when the lookup failed */
-static bool prop_missing(LPCWSTR n)
+static WINAPI __attribute__((noinline, cold)) bool prop_missing(LPCWSTR n)
 {
-    static auto find = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalFindAtomW");
     if (prop_is_atom(n)) return true;
+    auto find = prop_find_atom_fn();
     DWORD e = tt_get_last_error();
     if (!find) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return false; }
     if (!find(n)) return false;
     tt_set_last_error(e);
     return true;
 }
-static WINAPI __attribute__((noinline)) HANDLE prop_get_w(HWND h, LPCWSTR n, bool already_copied)
+static WINAPI __attribute__((noinline, cold)) void prop_get_no_window(HWND h, LPCWSTR n, bool already_copied)
+{
+    if (tt_xwin_owner(h, NULL)) {
+        if (n) { if (!already_copied) prop_name_touch(n); prop_missing(n); }
+        return;
+    }
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) HANDLE prop_get_w(HWND h, LPCWSTR n, bool already_copied)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {
-        if (tt_xwin_owner(h, NULL)) {
-            if (n) { if (!already_copied) prop_name_touch(n); prop_missing(n); }
-            return NULL;
-        }
-        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    if (__builtin_expect(!w, 0)) {
+        prop_get_no_window(h, n, already_copied);
         return NULL;
     }
     if (!n) return NULL;
