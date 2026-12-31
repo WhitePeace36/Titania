@@ -199,15 +199,22 @@ bool reg_add(tt_object *o, tt_shobj *s)
             else { groups->push_back(g); groups_unstarted++; }
         }
     }
+    uint32_t prev_refs = 0;
     {
         tt::ScopedLock l(g->lock);
         unsigned i = g->n;
         g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
-        __atomic_add_fetch(&s->p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+        prev_refs = __atomic_fetch_add(&s->p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+        if (prev_refs == 1u && o->type == TT_OBJ_MUTEX) {
+            uint32_t ps = __atomic_fetch_add(&s->p->seq, 1, __ATOMIC_RELEASE);
+            if (g->e[i].last_seq == ps) g->e[i].last_seq = ps + 1;
+        }
         __atomic_store_n(&s->group, g, __ATOMIC_RELEASE); s->slot = i;
         __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
     }
+    if (prev_refs == 1u && o->type == TT_OBJ_MUTEX)
+        syscall(SYS_futex, &s->p->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);
     syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);   /* after the lock: the relay takes it first (a group is never freed) */
     return true;
 }
@@ -641,10 +648,18 @@ void tt_shobj_unlock(tt_object *o)
 void tt_shobj_notify(tt_object *o)
 {
     if (!o->sh) return;
-    tt_shared_page *p = o->sh->p;
+    tt_shobj *s = o->sh;
+    tt_shared_page *p = s->p;
     /* Skip single-process tt-shobj-relay FUTEX_WAKE storms: local waiters are already woken via wake_locked(). */
     if (__atomic_load_n(&p->tm_pad, __ATOMIC_SEQ_CST) <= 1u) return;
-    __atomic_add_fetch(&p->seq, 1, __ATOMIC_RELEASE);
+    uint32_t prev_seq = __atomic_fetch_add(&p->seq, 1, __ATOMIC_RELEASE);
+    if (reg_group *g = (reg_group *)__atomic_load_n(&s->group, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(g->lock);
+        if (s->group == g) {
+            reg_entry &e = g->e[s->slot];
+            if (e.last_seq == prev_seq) e.last_seq = prev_seq + 1;
+        }
+    }
     syscall(SYS_futex, &p->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);
 }
 

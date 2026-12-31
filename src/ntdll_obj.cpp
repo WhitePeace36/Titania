@@ -555,6 +555,13 @@ bool obj_deadline_expired(obj_deadline &dl, bool mono_expired)
     if (!mono_expired && mono_ns() < dl.mono_ns) return false;
     if (!dl.has_qpc) return obj_deadline_reached(dl);
     uint64_t qnow = tt_qpc_fast_100ns();
+    if (qnow < dl.qpc_target && dl.qpc_target - qnow <= 200u) {
+        for (int i = 0; i < 100000; i++) {
+            __builtin_ia32_pause();
+            qnow = tt_qpc_fast_100ns();
+            if (qnow >= dl.qpc_target) break;
+        }
+    }
     if (qnow >= dl.qpc_target) return obj_deadline_reached(dl);
     uint32_t rem;
     uint64_t sec = tt_div64_32(dl.qpc_target - qnow, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */

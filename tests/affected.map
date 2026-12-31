@@ -26516,3 +26516,7 @@ src/ws2_32_afd.cpp                     ^test_sj_p1_time_kuser_1440\b
 src/ws2_32.cpp                         ^test_sj_p1_time_kuser_1440\b
 src/ws2_32_internal.h                  ^test_sj_p1_time_kuser_1440\b
 tests/test_sj_p1_time_kuser_1440.c     ^test_sj_p1_time_kuser_1440\b
+src/sync.cpp                           ^test_sj_p1_sync_spin_1440\b
+src/ntdll_obj.cpp                      ^test_sj_p1_sync_spin_1440\b
+src/shobj.cpp                          ^test_sj_p1_sync_spin_1440\b
+tests/test_sj_p1_sync_spin_1440.c      ^test_sj_p1_sync_spin_1440\b

@@ -307,8 +307,10 @@ static __thread uint32_t tls_free_objs_n = 0;
 static pthread_key_t tls_free_objs_key;
 static pthread_once_t tls_free_objs_once = PTHREAD_ONCE_INIT;
 static bool tls_free_objs_key_ready = false;
+static void tls_multi_ref_flush(void);
 static void tls_free_objs_flush(void)
 {
+    tls_multi_ref_flush();
     if (!tls_free_objs) return;
     tt_object *head = tls_free_objs, *tail = head;
     while (*(tt_object **)&tail->name) tail = *(tt_object **)&tail->name;
@@ -325,11 +327,12 @@ static void tls_free_objs_key_init(void)
     if (pthread_key_create(&tls_free_objs_key, tls_free_objs_dtor) == 0)
         __atomic_store_n(&tls_free_objs_key_ready, true, __ATOMIC_RELEASE);
 }
-static __attribute__((noinline, cold)) void tls_free_objs_arm(void)
+static __attribute__((noinline, cold)) bool tls_free_objs_arm(void)
 {
     pthread_once(&tls_free_objs_once, tls_free_objs_key_init);
     if (__atomic_load_n(&tls_free_objs_key_ready, __ATOMIC_ACQUIRE))
-        pthread_setspecific(tls_free_objs_key, (void *)1);
+        return pthread_setspecific(tls_free_objs_key, (void *)1) == 0;
+    return false;
 }
 WINAPI tt_object *tt_object_new(int type)
 {
@@ -2260,14 +2263,25 @@ struct tt_wait_deadline {
     bool armed;
     bool has_qpc;
 };
-static WINAPI __attribute__((noinline, cold)) void deadline_rearm_qpc(struct timespec *mono, uint64_t rem_100ns)
+static WINAPI __attribute__((noinline, cold)) bool deadline_rearm_or_spin_qpc(tt_wait_deadline *d, uint64_t qnow)
 {
+    /* Small shortfall (<= 20 us from negative TSC slew or 100 ns truncation): spin briefly
+     * instead of re-arming a second kernel futex sleep (+20-150 us wakeup jitter). */
+    constexpr uint64_t SHORT_SPIN_100NS = 200u;
+    if (d->qpc_target - qnow <= SHORT_SPIN_100NS) {
+        for (int i = 0; i < 100000; i++) {
+            __builtin_ia32_pause();
+            qnow = tt_qpc_fast_100ns();
+            if (qnow >= d->qpc_target) return true;
+        }
+    }
     uint32_t rem;
-    uint64_t sec = tt_div64_32(rem_100ns, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */
-    ms_now(mono);
-    mono->tv_sec += (time_t)sec;
-    mono->tv_nsec += (long)rem * 100;
-    if (mono->tv_nsec >= 1000000000L) { mono->tv_sec++; mono->tv_nsec -= 1000000000L; }
+    uint64_t sec = tt_div64_32(d->qpc_target - qnow, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */
+    ms_now(&d->mono);
+    d->mono.tv_sec += (time_t)sec;
+    d->mono.tv_nsec += (long)rem * 100;
+    if (d->mono.tv_nsec >= 1000000000L) { d->mono.tv_sec++; d->mono.tv_nsec -= 1000000000L; }
+    return false;
 }
 /* Anchor a relative wait deadline on BOTH CLOCK_MONOTONIC (for FUTEX_WAIT_BITSET) and QPC/GetTickCount64
  * so disciplined-TSC rate slew (-ppm) or clock skew can never let Sleep(ms) or timed waits return while
@@ -2290,8 +2304,7 @@ static TT_AI bool wait_deadline_expired(tt_wait_deadline *d, bool mono_expired)
     if (!d->has_qpc) return true;
     uint64_t qnow = tt_qpc_fast_100ns();
     if (__builtin_expect(qnow >= d->qpc_target, 1)) return true;
-    deadline_rearm_qpc(&d->mono, d->qpc_target - qnow);
-    return false;
+    return deadline_rearm_or_spin_qpc(d, qnow);
 }
 
 /* Waiter-count futex lock: bit 0 = locked, bits 1..31 = sleeper count (+2 per sleeper). */
@@ -2398,6 +2411,7 @@ struct tt_wait_q {
     int signaled;             /* Q_PENDING until one outcome claims it (CAS) */
     uint8_t all;              /* 0: any, 1: all, 2: MWMO_WAITALL (all + extra) */
     uint8_t owns_refs;        /* bit 0: cancel_wait/unwound owns objs[0], bit 1: owns sig, bit 2: owns mr */
+    uint8_t mutex_polled;     /* 1 once POLL_MUTEX is armed (SJ-SCHED-4) */
     DWORD count;
     tt_object **objs;
     tt_object *sig;
@@ -2493,7 +2507,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return tt_tms(o)->signaled;
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
-        if (o->sh && m->owner && m->owner != tid) ms_check_owner(m);
+        if (o->sh && m->owner && m->owner != tid && __atomic_load_n(&o->sh->p->tm_pad, __ATOMIC_ACQUIRE) > 1u) ms_check_owner(m);
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
@@ -2529,7 +2543,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     switch (o->type) {
     case TT_OBJ_EVENT: return __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_RELAXED);
     case TT_OBJ_TIMER: return __atomic_load_n(&tt_tms(o)->signaled, __ATOMIC_RELAXED);
-    case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
+    case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || (o->sh && __atomic_load_n(&o->sh->p->tm_pad, __ATOMIC_ACQUIRE) > 1u); }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
     case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) == 1 : ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
@@ -2758,7 +2772,14 @@ void tt_obj_wake(tt_object *o)
             overlay_sync(o, tt_evs(o)->signaled);
             if (o->sh) pulses_look(o);
         }
-        if (o->wait_head) wake_locked(o);
+        if (o->wait_head) {
+            wake_locked(o);
+            if (o->type == TT_OBJ_MUTEX) {
+                for (tt_wait_entry *e = o->wait_head; e; e = e->next)
+                    if (!((uintptr_t)e->q & 1u) && !__atomic_load_n(&e->q->mutex_polled, __ATOMIC_ACQUIRE))
+                        wake_deferred(e->q->thread);
+            }
+        }
         punlock(o);
     }
     ounlock(o);
@@ -3290,7 +3311,23 @@ int wait_spin = -1;   /* pause iterations (iocp.cpp reads it, too) */
  * spinning on short handoffs. Gradual miss decay (if (m) m-- on hit), capped at skip threshold 3:
  * 1 miss -> n>>1, 2 misses -> n>>2, >=3 misses -> skip 15/16 and probe at n>>2 (always >= 1). */
 struct spin_adapt { unsigned misses, skips; };
-static __thread spin_adapt obj_spin_state;
+/* Direct-mapped TLS cache keyed by objs[0] so one long GPU/present wait per frame does not disable
+ * spinning on tight intra-frame handoff objects on the same thread (SJ-SCHED-3). */
+struct obj_spin_slot { const tt_object *key; spin_adapt st; };
+static constexpr unsigned OBJ_SPIN_SLOTS = 16;
+static __thread obj_spin_slot obj_spin_cache[OBJ_SPIN_SLOTS];
+static TT_AI spin_adapt *obj_spin_for(const tt_object *o)
+{
+    uintptr_t h = (uintptr_t)o;
+    h = (h >> 6) ^ (h >> 10) ^ (h >> 14);
+    obj_spin_slot *s = &obj_spin_cache[h & (OBJ_SPIN_SLOTS - 1u)];
+    if (s->key != o) {
+        s->key = o;
+        s->st.misses = 0;
+        s->st.skips = 0;
+    }
+    return &s->st;
+}
 static __thread spin_adapt addr_spin_state;
 static __thread spin_adapt cs_spin_state;
 static __thread spin_adapt srw_spin_state;
@@ -3487,6 +3524,8 @@ static sync_multi_refs *sync_retired_multi = nullptr;
 static pthread_mutex_t sync_multi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static sync_multi_refs *sync_multi_pool_head = nullptr;
 static uint32_t sync_multi_pool_cnt = 0;
+static __thread sync_multi_refs *tls_multi_ref = nullptr;
+static __thread bool tls_multi_armed = false;
 
 static WINAPI __attribute__((noinline, cold)) sync_multi_refs *sync_multi_alloc_ms(void)
 {
@@ -3510,7 +3549,11 @@ static WINAPI __attribute__((noinline, cold)) sync_multi_refs *sync_multi_alloc_
         }
     }
     if (!mr) mr = (sync_multi_refs *)malloc(sizeof *mr);
-    if (mr) { mr->next = nullptr; mr->count = 0; }
+    if (mr) {
+        mr->next = nullptr;
+        mr->count = 0;
+        if (!tls_multi_armed && !tt_unwind_ending && tls_free_objs_arm()) tls_multi_armed = true;
+    }
     return mr;
 }
 static WINAPI __attribute__((noinline, cold)) void sync_multi_free_ms(sync_multi_refs *mr)
@@ -3527,6 +3570,35 @@ static WINAPI __attribute__((noinline, cold)) void sync_multi_free_ms(sync_multi
         }
     }
     free(mr);
+}
+static void tls_multi_ref_flush(void)
+{
+    sync_multi_refs *mr = tls_multi_ref;
+    tls_multi_ref = nullptr;
+    tls_multi_armed = false;
+    if (mr) sync_multi_free_ms(mr);
+}
+static TT_AI sync_multi_refs *sync_multi_alloc(void)
+{
+    sync_multi_refs *mr = tls_multi_ref;
+    if (__builtin_expect(mr != nullptr, 1)) {
+        tls_multi_ref = nullptr;
+        mr->next = nullptr;
+        mr->count = 0;
+        return mr;
+    }
+    return sync_multi_alloc_ms();
+}
+static TT_AI void sync_multi_free(sync_multi_refs *mr)
+{
+    if (!mr) return;
+    if (__builtin_expect(tls_multi_ref == nullptr && tls_multi_armed && !tt_unwind_ending, 1)) {
+        mr->next = nullptr;
+        mr->count = 0;
+        tls_multi_ref = mr;
+        return;
+    }
+    sync_multi_free_ms(mr);
 }
 static void sync_drain_retired_objs(void);
 TT_RETIRE_DRAIN_HOOK(g_sync_obj_drain_hook, sync_drain_retired_objs)
@@ -3644,7 +3716,7 @@ static TT_AI void sync_multi_drop_unguard(sync_multi_refs *mr, tt::UnwindUndo &u
             to_destroy[nd++] = mr->objs[i];
     }
     mr->count = 0;
-    sync_multi_free_ms(mr);
+    sync_multi_free(mr);
     tt_nosuspend_leave();
     for (DWORD i = 0; i < nd; i++) ms_object_destroy(to_destroy[i]);
 }
@@ -3665,7 +3737,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     bool immediate = has_timeout && !timeout_rel->tv_sec && !timeout_rel->tv_nsec;
     tt_thread *me = tt_current();
     tt_wait_q q;
-    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all ? (extra && count ? 2 : 1) : 0; q.owns_refs = 0; q.count = count; q.objs = objs; q.sig = sig; q.mr = NULL; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
+    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all ? (extra && count ? 2 : 1) : 0; q.owns_refs = 0; q.mutex_polled = 0; q.count = count; q.objs = objs; q.sig = sig; q.mr = NULL; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
     all_locks al;
     enum : uint32_t { POLL_MUTEX = 1, POLL_TIMER = 2 };
     uint32_t poll = 0;   /* a shared mutex: its owner may die in another process without telling us; a timer nobody else watches */
@@ -3810,7 +3882,15 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
-            for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll |= POLL_MUTEX;   /* (maybe since the last round: tt_waiters_shared) */
+            if (!(poll & POLL_MUTEX)) {
+                for (DWORD i = 0; i < count; i++)
+                    if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX &&
+                        __atomic_load_n(&objs[i]->sh->p->tm_pad, __ATOMIC_ACQUIRE) > 1u) {
+                        poll |= POLL_MUTEX;
+                        __atomic_store_n(&q.mutex_polled, 1, __ATOMIC_RELEASE);
+                        break;
+                    }
+            }
             if (uint32_t now = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE); __builtin_expect(now != stops, 0)) {   /* it was suspended: signals passed over it (wake_locked) */
                 if (poll & POLL_TIMER) timer_due = timers_look(objs, count, stops);
                 stops = now;
@@ -3833,7 +3913,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 spun = true;
                 int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
                 if (__builtin_expect(n < 0, 0)) n = ms_wait_spin_init();
-                n = spin_adapt_budget(&obj_spin_state, n);
+                spin_adapt *st = obj_spin_for(objs[0]);
+                n = spin_adapt_budget(st, n);
                 if (n) {
                     bool woke = false;
                     for (int i = 0; i < n; i++) {
@@ -3844,8 +3925,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                         }
                         __builtin_ia32_pause();
                     }
-                    if (woke) { spin_adapt_hit(&obj_spin_state); continue; }
-                    spin_adapt_miss(&obj_spin_state);
+                    if (woke) { spin_adapt_hit(st); continue; }
+                    spin_adapt_miss(st);
                 }
             }
             struct timespec slice_abs, *pabs = NULL;
@@ -4203,7 +4284,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
     sync_multi_refs *mr = nullptr;
     if (count) {
         tt_nosuspend_enter();
-        mr = sync_multi_alloc_ms();
+        mr = sync_multi_alloc();
         if (mr) mr_undo.held(mr);
         tt_nosuspend_leave();
         if (!mr) return ms_wait_fail_nt((NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */);
@@ -4421,7 +4502,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     if (timeout) prel = nt_timeout_val_to_rel(v, &ts);
     tt::UnwindUndo mr_undo((void *)nullptr, sync_retire_multi_cb, /*at_end=*/true);
     tt_nosuspend_enter();
-    sync_multi_refs *mr = sync_multi_alloc_ms();
+    sync_multi_refs *mr = sync_multi_alloc();
     if (mr) mr_undo.held(mr);
     tt_nosuspend_leave();
     if (!mr) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
