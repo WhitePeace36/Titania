@@ -171,6 +171,7 @@ void comm_op_reap()
 }
 alignas(64) pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_comm *> g_comm_list;
+uint64_t g_comm_next_id = 0;
 alignas(64) uint32_t g_comm_count;
 static inline void comm_clear_busy(tt_object *o, bool &busy)
 {
@@ -207,6 +208,7 @@ struct tt_comm {
     comm_op *wait = nullptr;
     std::vector<comm_op *> done_ovl;   /* finished overlapped operations to complete outside the lock */
     tt_completing completing;          /* complete_overlapped() calls (barrier for cancel/purge/close) */
+    uint64_t list_id = 0;              /* monotonic id under g_comm_list_lock for OOM-safe batched scan */
     ~tt_comm() { free(ring); }
 };
 
@@ -824,6 +826,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     {
         tt::ScopedLock lk(g_comm_list_lock);
         if (tt::try_vec_grow(g_comm_list, g_comm_list.size() + 1u)) {
+            c->list_id = ++g_comm_next_id;
             g_comm_list.push_back(c);
             __atomic_add_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE);
             listed = true;
@@ -949,15 +952,40 @@ void tt_comm_thread_gone(tt_thread *t)
         !__atomic_load_n(&g_comm_issuer_ops[comm_issuer_slot(t->serial)], __ATOMIC_ACQUIRE))
         return;
     std::vector<tt_object *> snap;
+    bool snapped = false;
     {
         tt::ScopedLock lk(g_comm_list_lock);
-        snap.reserve(g_comm_list.size());
-        for (tt_comm *c : g_comm_list)
-            if (c->obj && tt_object_try_ref(c->obj)) snap.push_back(c->obj);
+        if (tt::try_vec_grow(snap, g_comm_list.size())) {
+            for (tt_comm *c : g_comm_list)
+                if (c->obj && tt_object_try_ref(c->obj)) snap.push_back(c->obj);
+            snapped = true;
+        }
     }
-    for (tt_object *o : snap) {
-        if (o->u.file.comm) tt_comm_cancel(o, nullptr, t);
-        tt_object_release(o);
+    if (snapped) {
+        for (tt_object *o : snap) {
+            if (o->u.file.comm) tt_comm_cancel(o, nullptr, t);
+            tt_object_release(o);
+        }
+        return;
+    }
+    uint64_t after_id = 0;
+    for (;;) {
+        tt_object *batch[64];
+        size_t bn = 0;
+        {
+            tt::ScopedLock lk(g_comm_list_lock);
+            for (tt_comm *c : g_comm_list) {
+                if (bn >= 64) break;
+                if (c->list_id <= after_id) continue;
+                after_id = c->list_id;
+                if (c->obj && tt_object_try_ref(c->obj)) batch[bn++] = c->obj;
+            }
+        }
+        if (!bn) break;
+        for (size_t i = 0; i < bn; i++) {
+            if (batch[i]->u.file.comm) tt_comm_cancel(batch[i], nullptr, t);
+            tt_object_release(batch[i]);
+        }
     }
 }
 

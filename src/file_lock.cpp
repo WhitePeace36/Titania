@@ -255,6 +255,7 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
         if (!tls_tid) tls_tid = (pid_t)syscall(SYS_gettid);
         self_tid = tls_tid;
     }
+    if (!tt::try_vec_grow(l->kw, l->kw.size() + 1u)) { close(fd); fl_pause(l); return; }
     w = { fd, self_tid, excl, true, false };
     l->kw.push_back(&w);
     tt_nosuspend_enter();
@@ -714,9 +715,15 @@ static int kapply(tt_flocks *l, uint64_t off, uint64_t len, struct flock *busy =
     kev sbo[16];
     size_t n_sbo = 0;
     std::vector<kev> heap_evs;
+    bool ev_oom = false;
     auto push_ev = [&](const kev &e) {
+        if (ev_oom) return;
         if (heap_evs.empty() && n_sbo < 16) { sbo[n_sbo++] = e; return; }
-        if (heap_evs.empty()) { heap_evs.reserve(32); heap_evs.assign(sbo, sbo + n_sbo); }
+        if (heap_evs.empty()) {
+            if (!tt::try_vec_grow(heap_evs, 32)) { ev_oom = true; return; }
+            heap_evs.assign(sbo, sbo + n_sbo);
+        }
+        if (!tt::try_vec_grow(heap_evs, heap_evs.size() + 1u)) { ev_oom = true; return; }
         heap_evs.push_back(e);
     };
     size_t lo, hi;
@@ -731,6 +738,7 @@ static int kapply(tt_flocks *l, uint64_t off, uint64_t len, struct flock *busy =
         else { excl_cnt += de; sh_cnt += ds; }
         if (b < end) push_ev({ b, -de, -ds });
     }
+    if (ev_oom) return ENOMEM;
     kev *evs = heap_evs.empty() ? sbo : heap_evs.data();
     size_t nevs = heap_evs.empty() ? n_sbo : heap_evs.size();
     if (nevs > 1) std::sort(evs, evs + nevs, [](const kev &x, const kev &y) { return x.p < y.p; });
@@ -760,7 +768,7 @@ static int kapply(tt_flocks *l, uint64_t off, uint64_t len, struct flock *busy =
     set(run, end.v - run, run_type);
     return res;
 }
-/* flocks_m held: 0 granted, 1 held by a handle of this process, 2 held by another process (busy: a piece of it), 3 hint byte busy */
+/* flocks_m held: 0 granted, 1 held by a handle of this process, 2 held by another process (busy: a piece of it), 3 hint byte busy, 4 OOM */
 static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool excl, ULONG key, int *hint_retries, uint32_t *sweep_gen, struct flock *busy)
 {
     size_t lo, hi;
@@ -769,10 +777,16 @@ static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool
         const tt_flock_rec &r = l->r[i];
         if (lk_overlap(off, len, r.off, r.len) && (excl || (r.excl && (r.owner != o || r.key != key)))) return 1;
     }
+    if (!tt::try_vec_grow(l->r, l->r.size() + 1u)) return 4;
     if (!hint_set_on(l, hint_retries, sweep_gen)) return 3;   /* sweeper holds counter byte: caller drops lock and retries */
     size_t pos = fl_insert(l->r, { o, off, len, excl, key, { 0, false } });
-    if (kapply(l, off, len, busy)) {                        /* another process: back to what the others say */
+    int kr = kapply(l, off, len, busy);
+    if (kr) {                                                /* another process or OOM: back to what the others say */
         fl_erase(l->r, pos);
+        if (kr == ENOMEM) {
+            if (l->r.empty()) hint_set_off(l);
+            return 4;
+        }
         kapply(l, off, len);
         if (l->r.empty()) hint_set_off(l);
         return 2;
@@ -787,7 +801,7 @@ static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool
 static void fl_wait_end(tt_flocks *l, fl_kwait &w, uint64_t off, uint64_t len, int r)
 {
     if (w.fd < 0) return;
-    if (w.excl && (r == 1 || r == 3) && !l->dead) kapply(l, off, len);   /* (dead: with the last descriptor, here) */
+    if (w.excl && (r == 1 || r == 3 || r == 4) && !l->dead) kapply(l, off, len);   /* (dead: with the last descriptor, here) */
     if (!w.excl) {   /* unlocked, not only closed: a child before its exec has the description too */
         struct flock fl = {};
         fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET;
@@ -810,26 +824,68 @@ void tt_flocks_release(tt_object *o)
     tt_flocks *wake = nullptr, *wake2 = nullptr, *drop = nullptr;
     {
         FLock g(l);
-        std::vector<tt_flock_rec> gone;
-        l->r.erase(std::remove_if(l->r.begin(), l->r.end(), [&](const tt_flock_rec &r) {
-            if (r.owner == o) { gone.push_back(r); return true; }
-            return false;
-        }), l->r.end());
-        if (!gone.empty() && !l->r.empty()) fl_rebuild_max_end(l->r);
+        size_t n_gone = 0;
+        for (const tt_flock_rec &r : l->r) if (r.owner == o) n_gone++;
+        tt_flock_rec gone_sbo[32];
+        std::vector<tt_flock_rec> gone_heap;
+        tt_flock_rec *gone_ptr = nullptr;
+        size_t gone_cnt = 0;
+        bool gone_oom = false;
+        if (n_gone > 0) {
+            if (n_gone <= 32) {
+                gone_ptr = gone_sbo;
+            } else if (tt::try_vec_grow(gone_heap, n_gone)) {
+                gone_heap.resize(n_gone);
+                gone_ptr = gone_heap.data();
+            } else {
+                gone_oom = true;
+            }
+        }
+        uint64_t oom_min = UINT64_MAX;
+        kpt oom_max = { 0, false };
+        bool oom_any_len = false;
+        size_t keep = 0;
+        for (size_t i = 0; i < l->r.size(); i++) {
+            const tt_flock_rec &r = l->r[i];
+            if (r.owner == o) {
+                if (gone_ptr) {
+                    gone_ptr[gone_cnt++] = r;
+                } else if (r.len) {
+                    if (!oom_any_len || r.off < oom_min) oom_min = r.off;
+                    kpt e = kend(r.off, r.len);
+                    if (!oom_any_len || oom_max < e) oom_max = e;
+                    oom_any_len = true;
+                }
+            } else {
+                if (keep != i) l->r[keep] = r;
+                keep++;
+            }
+        }
+        l->r.resize(keep);
+        if (n_gone && !l->r.empty()) fl_rebuild_max_end(l->r);
         if (l->r.empty()) {
-            if (!gone.empty() && l->kfd >= 0) kset(l, 0, UINT64_MAX, F_UNLCK);
+            if (n_gone && l->kfd >= 0) kset(l, 0, UINT64_MAX, F_UNLCK);
             hint_set_off(l);
+        } else if (gone_oom) {
+            if (oom_any_len) {
+                if (oom_min == 0 && oom_max.top) {
+                    kapply(l, 0, UINT64_MAX);
+                    kapply(l, UINT64_MAX, 1);
+                } else {
+                    kapply(l, oom_min, oom_max.v - oom_min);
+                }
+            }
         } else {
             /* gone is sorted by off: coalesce contiguous/overlapping ranges (never across gaps) */
-            for (size_t i = 0; i < gone.size(); ) {
-                if (!gone[i].len) { i++; continue; }
-                uint64_t coff = gone[i].off;
-                kpt cend = kend(coff, gone[i].len);
+            for (size_t i = 0; i < gone_cnt; ) {
+                if (!gone_ptr[i].len) { i++; continue; }
+                uint64_t coff = gone_ptr[i].off;
+                kpt cend = kend(coff, gone_ptr[i].len);
                 i++;
-                while (i < gone.size()) {
-                    if (!gone[i].len) { i++; continue; }
-                    kpt ns = { gone[i].off, false };
-                    kpt ne = kend(gone[i].off, gone[i].len);
+                while (i < gone_cnt) {
+                    if (!gone_ptr[i].len) { i++; continue; }
+                    kpt ns = { gone_ptr[i].off, false };
+                    kpt ne = kend(gone_ptr[i].off, gone_ptr[i].len);
                     /* Never form [0, 2^64): its length 2^64 wraps to 0 in uint64_t */
                     if (cend < ns || (coff == 0 && ne.top)) break;
                     if (cend < ne) cend = ne;
@@ -1029,6 +1085,7 @@ static void *lock_waiter(void *arg)
         int r = try_lock(w->l, w->o, w->off, w->len, w->excl, w->key, &hint_retries, &sg, &busy);
         fl_wait_end(w->l, kw, w->off, w->len, r);
         if (!r) { st = 0; break; }
+        if (r == 4) { st = 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */; break; }
         if (r == 3) fl_wait_hint(w->l, sg);
         else if (r == 1) fl_wait(w->l);
         else fl_wait_other(w->l, w->o, kw, busy, w->excl);
@@ -1221,6 +1278,16 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
         int r = try_lock(l, o.get(), off, len, excl, key, &hint_retries, &sg, &busy);
         fl_wait_end(l, sw.kw, off, len, r);
         if (!r) break;
+        if (r == 4) {
+            fl_unlock(l);
+            sw_unlist();
+            if (ov_started) {
+                tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
+                tt_ov_wake_if_needed(ov);
+            }
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         if (wait && !sw_listed && !((ov || nt) && o->u.file.overlapped)) {
             fl_unlock(l);
             bool oom = false;

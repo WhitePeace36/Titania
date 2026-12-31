@@ -31,6 +31,7 @@
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <memory>
@@ -462,27 +463,6 @@ void retire_sheet_list(sheet *list)
     while (!__atomic_compare_exchange_n(&g_retired_sheets, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_sheet_drain_hook);
 }
-void drain_retired_sheets_list(void *p)
-{
-    sheet *list = static_cast<sheet *>(p);
-    bool has_teb = tt_thread_has_teb();
-    while (list) {
-        sheet *cur = list;
-        list = cur->next_retired;
-        cur->next_retired = nullptr;
-        if (cur->retire_full_cleanup) {
-            if (!has_teb) {
-                retire_sheet(cur);
-                continue;
-            }
-            tt::UnwindUndo rest(list, [](void *q) { retire_sheet_list(static_cast<sheet *>(q)); }, /*at_end=*/true);
-            cleanup_dead_sheet(cur);
-            rest.end();
-        } else {
-            delete cur;
-        }
-    }
-}
 void drain_retired_sheets()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sheets, __ATOMIC_ACQUIRE), 1)) return;
@@ -490,8 +470,34 @@ void drain_retired_sheets()
         tt_retire_drain_mark(&g_sheet_drain_hook);
         return;
     }
-    sheet *list = __atomic_exchange_n(&g_retired_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
-    drain_retired_sheets_list(list);
+    tt::UnwindUndo repush(nullptr, [](void *q) { retire_sheet_list(static_cast<sheet *>(q)); }, /*at_end=*/true);
+    sheet *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    bool has_teb = tt_thread_has_teb();
+    while (list) {
+        sheet *cur = list;
+        if (cur->retire_full_cleanup && !has_teb) {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+            retire_sheet(cur);
+            continue;
+        }
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        if (cur->retire_full_cleanup) cleanup_dead_sheet(cur);
+        else delete cur;
+    }
+    repush.end();
 }
 
 void unpending_sheet_plain(sheet *s)

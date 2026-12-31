@@ -1938,6 +1938,19 @@ void retire_mci_waiter_unwind(void *p)
     }
     if (orphan) retire_mci_orphan(dev);
 }
+static void repush_closed_orphans(void *p)
+{
+    auto *rem = static_cast<Device *>(p);
+    if (!rem) return;
+    Device *tail = rem;
+    while (tail->next_orphan) tail = tail->next_orphan;
+    {
+        tt::PlainLock ol(orphan_lock);
+        tail->next_orphan = closed_orphans;
+        __atomic_store_n(&closed_orphans, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_mci_orphan_drain_hook);
+}
 void drain_closed_orphans(void)
 {
     if (__builtin_expect(!__atomic_load_n(&closed_orphans, __ATOMIC_ACQUIRE), 1)) return;
@@ -1945,16 +1958,22 @@ void drain_closed_orphans(void)
         tt_retire_drain_mark(&g_mci_orphan_drain_hook);
         return;
     }
+    tt::UnwindUndo repush(nullptr, repush_closed_orphans, /*at_end=*/true);
     Device *orphans = nullptr;
     {
         tt::ScopedLock ol(orphan_lock);
         orphans = closed_orphans;
         __atomic_store_n(&closed_orphans, (Device *)nullptr, __ATOMIC_RELEASE);
+        repush.held(orphans);
     }
     while (orphans) {
         Device *d = orphans;
-        orphans = d->next_orphan;
-        d->next_orphan = nullptr;
+        {
+            tt::NoStop ns;
+            orphans = d->next_orphan;
+            repush.held(orphans);
+            d->next_orphan = nullptr;
+        }
         HWND vh = d->video_hwnd, ch = d->child_hwnd;
         d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
         if (HANDLE th = d->thread) { d->thread = nullptr; K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(th); }
@@ -1973,6 +1992,7 @@ void drain_closed_orphans(void)
             }
         }
     }
+    repush.end();
 }
 void drain_closed_orphans_lk(tt::UnwindLock *lk)
 {

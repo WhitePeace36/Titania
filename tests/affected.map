@@ -26983,3 +26983,15 @@ src/dshow_classes.cpp                  ^test_h65_p1_dlk3_1440\b
 src/marshal.cpp                        ^test_h65_p1_dlk3_1440\b
 src/combase_winrt_co_ext.cpp           ^test_h65_p1_dlk3_1440\b
 tests/test_h65_p1_dlk3_1440.c          ^test_h65_p1_dlk3_1440\b
+src/dnsapi.cpp                         ^test_h65_p2_dlk4_1440\b
+src/kernel32_win10_txf.cpp             ^test_h65_p2_dlk4_1440\b
+src/winmm_mci.cpp                      ^test_h65_p2_dlk4_1440\b
+src/menu.cpp                           ^test_h65_p2_dlk4_1440\b
+src/propsheet.cpp                      ^test_h65_p2_dlk4_1440\b
+src/pipe.cpp                           ^test_h65_p2_dlk4_1440\b
+src/file_map.cpp                       ^test_h65_p2_dlk4_1440\b
+src/file_lock.cpp                      ^test_h65_p2_dlk4_1440\b
+src/comm.cpp                           ^test_h65_p2_dlk4_1440\b
+src/audio.cpp                          ^test_h65_p2_dlk4_1440\b
+src/com_runtime.cpp                    ^test_h65_p2_dlk4_1440\b
+tests/test_h65_p2_dlk4_1440.c          ^test_h65_p2_dlk4_1440\b

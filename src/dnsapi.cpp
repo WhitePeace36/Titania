@@ -18,6 +18,7 @@
 #include "util/idn.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
@@ -930,8 +931,11 @@ DWORD query_to(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **ou
 }
 } // namespace
 
+static void sd_drain_retired();
+
 static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
+    sd_drain_retired();
     (void)reserved;
     if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
     size_t slen = 0;
@@ -943,6 +947,7 @@ static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, voi
 }
 static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
+    sd_drain_retired();
     (void)reserved;
     if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
     size_t wlen = 0;
@@ -956,6 +961,7 @@ static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void 
  * names are mostly ASCII, but an IDN name or a TXT record in UTF-8 reached the caller as such) */
 static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
+    sd_drain_retired();
     (void)reserved;
     if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
     size_t slen = 0;
@@ -1004,6 +1010,7 @@ static WINAPI DWORD tt_DnsGetMaxNumberOfAddressesToRegister(const WCHAR *pwszAda
  * structures are tracked so DnsFree / DnsApiFree / DnsRecordListFree / DnsFree*Information always free cleanly. */
 static WINAPI void tt_DnsFree(void *p, int type)
 {
+    sd_drain_retired();
     if (!p) return;
     if (type == 1) { free_list((DNS_RECORD_ *)p); return; }
     if (type == 0) {
@@ -1023,7 +1030,7 @@ static WINAPI void tt_DnsFree(void *p, int type)
         else dns_heap_free(p);
     }
 }
-static WINAPI void tt_DnsRecordListFree(DNS_RECORD_ *p, int type) { (void)type; free_list(p); }
+static WINAPI void tt_DnsRecordListFree(DNS_RECORD_ *p, int type) { sd_drain_retired(); (void)type; free_list(p); }
 
 /* ================================================================== names, cache, copies, DnsQueryEx */
 enum : DWORD { ERROR_INVALID_NAME_ = 123, DNS_ERROR_NON_RFC_NAME_ = 9556, DNS_ERROR_INVALID_NAME_CHAR_ = 9560, DNS_REQUEST_PENDING_ = 9506,
@@ -3351,14 +3358,21 @@ std::vector<browse_op *> sd_active_browses;
 std::vector<resolve_op *> sd_active_resolves;
 std::vector<mdns_query_op *> sd_active_queries;
 std::vector<cached_rr> sd_remote_cache;
-struct SdPinSet;
+struct SdPinSet {
+    std::vector<browse_op *> b;
+    std::vector<mdns_query_op *> q;
+    SdPinSet *next_retired = nullptr;
+};
 browse_op *sd_retired_browses = nullptr;
 mdns_query_op *sd_retired_queries = nullptr;
 SdPinSet *sd_retired_pin_sets = nullptr;
+browse_op *sd_deferred_browses = nullptr;     /* deferred from retire hook while g_dns_custom_count > 0 */
+mdns_query_op *sd_deferred_queries = nullptr;
 uint32_t sd_has_retired = 0;
+uint32_t sd_has_deferred = 0;
 
-static void sd_drain_retired();
-TT_RETIRE_DRAIN_HOOK(g_dns_sd_drain_hook, sd_drain_retired)
+static void sd_drain_retired_hook();
+TT_RETIRE_DRAIN_HOOK(g_dns_sd_drain_hook, sd_drain_retired_hook)
 
 void sd_retire_browse_locked(browse_op *op)
 {
@@ -3374,10 +3388,61 @@ void sd_retire_query_locked(mdns_query_op *op)
     __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
     tt_retire_drain_mark(&g_dns_sd_drain_hook);
 }
-static void sd_delete_pin_sets(SdPinSet *pl);
-void sd_drain_retired()
+static void sd_repush_browses(void *p)
 {
-    if (__builtin_expect(!__atomic_load_n(&sd_has_retired, __ATOMIC_ACQUIRE), 1)) return;
+    auto *rem = static_cast<browse_op *>(p);
+    if (!rem) return;
+    browse_op *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(sd_lock);
+        tail->next_retired = sd_retired_browses;
+        sd_retired_browses = rem;
+        __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_dns_sd_drain_hook);
+}
+static void sd_repush_queries(void *p)
+{
+    auto *rem = static_cast<mdns_query_op *>(p);
+    if (!rem) return;
+    mdns_query_op *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(sd_lock);
+        tail->next_retired = sd_retired_queries;
+        sd_retired_queries = rem;
+        __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_dns_sd_drain_hook);
+}
+static void sd_repush_pin_sets(void *p)
+{
+    auto *rem = static_cast<SdPinSet *>(p);
+    if (!rem) return;
+    SdPinSet *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(sd_lock);
+        tail->next_retired = sd_retired_pin_sets;
+        sd_retired_pin_sets = rem;
+        __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_dns_sd_drain_hook);
+}
+static void sd_drain_retired_impl(bool allow_guest_free)
+{
+    if (__builtin_expect(!__atomic_load_n(&sd_has_retired, __ATOMIC_ACQUIRE) &&
+                         (!allow_guest_free || !__atomic_load_n(&sd_has_deferred, __ATOMIC_ACQUIRE)), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        if (__atomic_load_n(&sd_has_retired, __ATOMIC_ACQUIRE))
+            tt_retire_drain_mark(&g_dns_sd_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_bl(nullptr, sd_repush_browses, /*at_end=*/true);
+    tt::UnwindUndo repush_ql(nullptr, sd_repush_queries, /*at_end=*/true);
+    tt::UnwindUndo repush_pl(nullptr, sd_repush_pin_sets, /*at_end=*/true);
     browse_op *bl = nullptr;
     mdns_query_op *ql = nullptr;
     SdPinSet *pl = nullptr;
@@ -3387,27 +3452,98 @@ void sd_drain_retired()
         ql = sd_retired_queries; sd_retired_queries = nullptr;
         pl = sd_retired_pin_sets; sd_retired_pin_sets = nullptr;
         __atomic_store_n(&sd_has_retired, 0u, __ATOMIC_RELEASE);
+        if (allow_guest_free) {
+            if (sd_deferred_browses) {
+                browse_op *tail = sd_deferred_browses;
+                while (tail->next_retired) tail = tail->next_retired;
+                tail->next_retired = bl;
+                bl = sd_deferred_browses;
+                sd_deferred_browses = nullptr;
+            }
+            if (sd_deferred_queries) {
+                mdns_query_op *tail = sd_deferred_queries;
+                while (tail->next_retired) tail = tail->next_retired;
+                tail->next_retired = ql;
+                ql = sd_deferred_queries;
+                sd_deferred_queries = nullptr;
+            }
+            __atomic_store_n(&sd_has_deferred, 0u, __ATOMIC_RELEASE);
+        }
+        repush_bl.held(bl);
+        repush_ql.held(ql);
+        repush_pl.held(pl);
     }
-    if (pl) sd_delete_pin_sets(pl);
+    while (pl) {
+        SdPinSet *cur = pl;
+        {
+            tt::NoStop ns;
+            pl = cur->next_retired;
+            repush_pl.held(pl);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush_pl.end();
     while (bl) {
-        browse_op *nx = bl->next_retired;
-        while (!bl->queue.empty()) {
-            if (bl->queue.front().recs) free_list(bl->queue.front().recs);
-            bl->queue.pop_front();
+        browse_op *cur = bl;
+        if (!allow_guest_free && !cur->queue.empty() && g_dns_custom_count.load(std::memory_order_acquire) != 0) {
+            tt::ScopedLock l(sd_lock);
+            bl = cur->next_retired;
+            repush_bl.held(bl);
+            cur->next_retired = sd_deferred_browses;
+            sd_deferred_browses = cur;
+            __atomic_store_n(&sd_has_deferred, 1u, __ATOMIC_RELEASE);
+            continue;
         }
-        delete bl;
-        bl = nx;
+        while (!cur->queue.empty()) {
+            DNS_RECORD_ *recs;
+            {
+                tt::NoStop ns;
+                recs = cur->queue.front().recs;
+                cur->queue.pop_front();
+            }
+            if (recs) free_list(recs);
+        }
+        {
+            tt::NoStop ns;
+            bl = cur->next_retired;
+            repush_bl.held(bl);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush_bl.end();
     while (ql) {
-        mdns_query_op *nx = ql->next_retired;
-        while (!ql->queue.empty()) {
-            if (ql->queue.front()) free_list(ql->queue.front());
-            ql->queue.pop_front();
+        mdns_query_op *cur = ql;
+        if (!allow_guest_free && !cur->queue.empty() && g_dns_custom_count.load(std::memory_order_acquire) != 0) {
+            tt::ScopedLock l(sd_lock);
+            ql = cur->next_retired;
+            repush_ql.held(ql);
+            cur->next_retired = sd_deferred_queries;
+            sd_deferred_queries = cur;
+            __atomic_store_n(&sd_has_deferred, 1u, __ATOMIC_RELEASE);
+            continue;
         }
-        delete ql;
-        ql = nx;
+        while (!cur->queue.empty()) {
+            DNS_RECORD_ *recs;
+            {
+                tt::NoStop ns;
+                recs = cur->queue.front();
+                cur->queue.pop_front();
+            }
+            if (recs) free_list(recs);
+        }
+        {
+            tt::NoStop ns;
+            ql = cur->next_retired;
+            repush_ql.held(ql);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush_ql.end();
 }
+static void sd_drain_retired_hook() { sd_drain_retired_impl(false); }
 
 int sd_wakeup_fd = -1;
 int sd_sock4 = -1;
@@ -4023,15 +4159,6 @@ struct resolve_delivery {
 /* Heap-owned split unwind helpers for off-lock new_record building:
  *  - SdPinSet (at_end=true): strictly host-only (tt_mutex_lock_plain only, no guest calls / ScopedLock).
  *  - SdBuiltSet (at_end=false): runs on SEH unwind at tt_nosuspend == 0 to free records/instances. */
-struct SdPinSet {
-    std::vector<browse_op *> b;
-    std::vector<mdns_query_op *> q;
-    SdPinSet *next_retired = nullptr;
-};
-static void sd_delete_pin_sets(SdPinSet *pl)
-{
-    while (pl) { SdPinSet *nx = pl->next_retired; delete pl; pl = nx; }
-}
 void unwind_sd_pin_set(void *p)
 {
     auto *ps = (SdPinSet *)p;
@@ -4868,8 +4995,11 @@ WINAPI DWORD resolve_local_worker_thread(void *p)
 }
 } // namespace
 
+static void sd_drain_retired() { sd_drain_retired_impl(true); }
+
 static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DNS_SERVICE_CANCEL_ *pCancel)
 {
+    sd_drain_retired();
     if (!pRequest || !pCancel) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(pRequest, sizeof *pRequest) || !tt_mem_writable(pCancel, sizeof *pCancel))
         return ERROR_INVALID_PARAMETER;
@@ -4982,6 +5112,7 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
 
 static WINAPI LONG tt_DnsServiceBrowseCancel(DNS_SERVICE_CANCEL_ *pCancelHandle)
 {
+    sd_drain_retired();
     if (!pCancelHandle || !tt_mem_readable(pCancelHandle, sizeof *pCancelHandle)) return ERROR_INVALID_PARAMETER;
     void *raw = nullptr;
     if (!tt_probe_peek_copy(&raw, &pCancelHandle->reserved, sizeof raw)) return ERROR_INVALID_PARAMETER;
@@ -5461,6 +5592,7 @@ static WINAPI LONG tt_DnsServiceResolveCancel(DNS_SERVICE_CANCEL_ *pCancelHandle
 
 static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest, MDNS_QUERY_HANDLE_ *pHandle)
 {
+    sd_drain_retired();
     if (!pQueryRequest || !pHandle) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(pQueryRequest, sizeof *pQueryRequest) || !tt_mem_writable(pHandle, sizeof *pHandle))
         return ERROR_INVALID_PARAMETER;
@@ -5617,6 +5749,7 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
 
 static WINAPI LONG tt_DnsStopMulticastQuery(MDNS_QUERY_HANDLE_ *pHandle)
 {
+    sd_drain_retired();
     if (!pHandle || !tt_mem_writable(pHandle, sizeof *pHandle)) return ERROR_INVALID_PARAMETER;
     ULONG state[2] = {};
     void *sub = nullptr;
@@ -6139,6 +6272,7 @@ static WINAPI void *tt_DnsApiRealloc(void *pMem, DWORD size)
 }
 static WINAPI void tt_DnsApiFree(void *pData)
 {
+    sd_drain_retired();
     if (!pData) return;
     int kind = 0;
     {
@@ -6156,6 +6290,7 @@ static WINAPI void tt_DnsApiFree(void *pData)
 }
 static WINAPI void tt_DnsApiHeapReset(void *pAlloc, void *pRealloc, void *pFree)
 {
+    sd_drain_retired();
     if ((pAlloc && !tt_code_callable(pAlloc)) ||
         (pRealloc && !tt_code_callable(pRealloc)) ||
         (pFree && !tt_code_callable(pFree)))

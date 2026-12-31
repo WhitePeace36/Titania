@@ -478,13 +478,37 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     { tt::AppCall app; obj->AddRef(); }
     DWORD k = 0;
     bool publish = false;
+    bool oom = false;
     {
         tt::ScopedWrLock l(classes_lock);
         do { k = ++next_cookie; } while (!k || classes.count(k));
-        classes.emplace(k, reg_class{ local_clsid, obj, ctx, flags, k, apt, false, 0, false });
-        classes_by_clsid[local_clsid].push_back(k);
-        __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
-        publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
+        auto git = classes_by_clsid.find(local_clsid);
+        bool created_g = false;
+        if (git == classes_by_clsid.end()) {
+            if (!tt::try_hash_insert_probe(classes_by_clsid)) { oom = true; }
+            else {
+                git = classes_by_clsid.emplace(local_clsid, std::vector<DWORD>()).first;
+                created_g = true;
+            }
+        }
+        if (!oom && !tt::try_vec_grow(git->second, git->second.size() + 1u)) {
+            if (created_g) classes_by_clsid.erase(git);
+            oom = true;
+        }
+        if (!oom && !tt::try_hash_insert_probe(classes)) {
+            if (created_g) classes_by_clsid.erase(git);
+            oom = true;
+        }
+        if (!oom) {
+            classes.emplace(k, reg_class{ local_clsid, obj, ctx, flags, k, apt, false, 0, false });
+            git->second.push_back(k);
+            __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
+            publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
+        }
+    }
+    if (oom) {
+        tt_com_safe_release(obj);
+        return E_OUTOFMEMORY;
     }
     tt::UnwindUndo reg_undo((void *)(uintptr_t)k, [](void *cookie_id) { tt_CoRevokeClassObject((DWORD)(uintptr_t)cookie_id); });
     if (apt > 0) orpc::prepare_apartment();   /* cross-apartment & cross-process activations run in this STA */
@@ -2667,15 +2691,25 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
                      const FILETIME *changed, DWORD *cookie)
 {
     bool dup = rot_find_cookie(name, &comp) != 0;
-    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
-    if (name && tt_probe_com_iface(name, 3, true)) { tt::AppCall app; name->AddRef(); }
+    bool obj_ref = false, name_ref = false;
+    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); obj_ref = true; }
+    if (name && tt_probe_com_iface(name, 3, true)) { tt::AppCall app; name->AddRef(); name_ref = true; }
     long reg_apt = tt_com_apartment();
     if (reg_apt < 0) reg_apt = 0;
     if (reg_apt > 0) orpc::prepare_apartment();
     auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
     DWORD cur_apt_id = (reg_apt > 0 && gtid) ? gtid() : 0;
     rot_entry copy;
+    if (!comp.empty()) {
+        if (!tt::try_vec_grow(copy.comp, comp.size())) {
+            if (name_ref) tt_com_safe_release(name);
+            if (obj_ref) tt_com_safe_release(obj);
+            return E_OUTOFMEMORY;
+        }
+        copy.comp.assign(comp.begin(), comp.end());
+    }
     DWORD k = 0;
+    bool oom = false;
     {
         tt::ScopedWrLock l(rot_lock);
         do { k = ++rot_next; } while (!k || rot.count(k));
@@ -2689,10 +2723,54 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
         e.in_use = 1; /* pinned during rot_publish */
         e.apt_id = cur_apt_id;
         e.reg_apt = reg_apt;
-        copy = e;
-        if (!e.comp.empty()) rot_by_comp[bytes_hash(e.comp.data(), e.comp.size())].push_back(k);
-        if (name) rot_by_moniker[name].push_back(k);
-        rot.emplace(k, std::move(e));
+        copy.cookie = k;
+        copy.obj = obj;
+        copy.name = name;
+        copy.changed = e.changed;
+        copy.in_use = 1;
+        copy.apt_id = cur_apt_id;
+        copy.reg_apt = reg_apt;
+        auto cit = rot_by_comp.end();
+        bool created_c = false;
+        if (!e.comp.empty()) {
+            uint64_t ch = bytes_hash(e.comp.data(), e.comp.size());
+            cit = rot_by_comp.find(ch);
+            if (cit == rot_by_comp.end()) {
+                if (!tt::try_hash_insert_probe(rot_by_comp)) oom = true;
+                else {
+                    cit = rot_by_comp.emplace(ch, std::vector<DWORD>()).first;
+                    created_c = true;
+                }
+            }
+            if (!oom && !tt::try_vec_grow(cit->second, cit->second.size() + 1u)) oom = true;
+        }
+        auto mit = rot_by_moniker.end();
+        bool created_m = false;
+        if (!oom && name) {
+            mit = rot_by_moniker.find(name);
+            if (mit == rot_by_moniker.end()) {
+                if (!tt::try_hash_insert_probe(rot_by_moniker)) oom = true;
+                else {
+                    mit = rot_by_moniker.emplace(name, std::vector<DWORD>()).first;
+                    created_m = true;
+                }
+            }
+            if (!oom && !tt::try_vec_grow(mit->second, mit->second.size() + 1u)) oom = true;
+        }
+        if (!oom && !tt::try_hash_insert_probe(rot)) oom = true;
+        if (oom) {
+            if (created_m) rot_by_moniker.erase(mit);
+            if (created_c) rot_by_comp.erase(cit);
+        } else {
+            if (cit != rot_by_comp.end()) cit->second.push_back(k);
+            if (mit != rot_by_moniker.end()) mit->second.push_back(k);
+            rot.emplace(k, std::move(e));
+        }
+    }
+    if (oom) {
+        if (name_ref) tt_com_safe_release(name);
+        if (obj_ref) tt_com_safe_release(obj);
+        return E_OUTOFMEMORY;
     }
     if (!dup) {
         bool other = false;
@@ -2703,41 +2781,53 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
      * Both strong and weak registrations are published cross-process; only ROTFLAGS_REGISTRATIONKEEPSALIVE takes IExternalConnection. */
     rot_publish(copy, (flags & 1u /* ROTFLAGS_REGISTRATIONKEEPSALIVE */) != 0);
     bool drop_pub = false;
-    std::vector<rot_entry> dead;
+    rot_entry dead{};
+    bool has_dead = false;
     {
         tt::ScopedLock fl(rot_file_lock);
         bool rewrite = false;
         FILETIME latest_ft{};
-        std::vector<BYTE> latest_mk;
+        std::string file_copy;
+        std::vector<BYTE> mk_copy;
+        bool prep_ok = true;
+        if (!copy.file.empty()) {
+            if (tt::try_str_reserve(file_copy, copy.file.size())) file_copy = copy.file;
+            else prep_ok = false;
+        }
+        if (prep_ok && !copy.raw_mk.empty()) {
+            if (tt::try_vec_grow(mk_copy, copy.raw_mk.size())) mk_copy.assign(copy.raw_mk.begin(), copy.raw_mk.end());
+            else prep_ok = false;
+        }
         {
             tt::ScopedWrLock l(rot_lock);
             auto it = rot.find(k);
             if (it != rot.end()) {
-                if (!it->second.revoked) {
-                    it->second.file = copy.file;
+                if (!it->second.revoked && prep_ok) {
+                    it->second.file = std::move(file_copy);
                     it->second.ref = copy.ref;
                     it->second.exported = copy.exported;
-                    it->second.raw_mk = copy.raw_mk;
+                    it->second.raw_mk = std::move(mk_copy);
                     if (!copy.file.empty() &&
                         (it->second.changed.dwLowDateTime != copy.changed.dwLowDateTime ||
                          it->second.changed.dwHighDateTime != copy.changed.dwHighDateTime)) {
                         rewrite = true;
                         latest_ft = it->second.changed;
-                        latest_mk = it->second.raw_mk;
                     }
                 } else drop_pub = true;
             }
         }
-        if (rewrite) rot_write_file_locked(copy.file, true, copy.ref, latest_ft, copy.comp, latest_mk, {});
+        if (rewrite) rot_write_file_locked(copy.file, true, copy.ref, latest_ft, copy.comp, copy.raw_mk, {});
     }
     {
         tt::ScopedWrLock l(rot_lock);
         auto it = rot.find(k);
-        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 && it->second.revoked)
-            dead.push_back(rot_take_and_erase_locked(it));
+        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 && it->second.revoked) {
+            dead = rot_take_and_erase_locked(it);
+            has_dead = true;
+        }
     }
     if (drop_pub) rot_unpublish(copy);
-    for (rot_entry &d : dead) rot_destroy_unlocked(d);
+    if (has_dead) rot_destroy_unlocked(dead);
     if (!tt_poke(cookie, k)) {
         HRESULT rot_revoke(DWORD cookie);
         rot_revoke(k);
@@ -3069,7 +3159,27 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
         copy.irot_raw = true;
         copy.apt_id = cur_apt_id;
         copy.reg_apt = reg_apt;
-        if (!e.comp.empty()) rot_by_comp[bytes_hash(e.comp.data(), e.comp.size())].push_back(k);
+        auto cit = rot_by_comp.end();
+        bool created_c = false;
+        bool oom = false;
+        if (!e.comp.empty()) {
+            uint64_t ch_h = bytes_hash(e.comp.data(), e.comp.size());
+            cit = rot_by_comp.find(ch_h);
+            if (cit == rot_by_comp.end()) {
+                if (!tt::try_hash_insert_probe(rot_by_comp)) oom = true;
+                else {
+                    cit = rot_by_comp.emplace(ch_h, std::vector<DWORD>()).first;
+                    created_c = true;
+                }
+            }
+            if (!oom && !tt::try_vec_grow(cit->second, cit->second.size() + 1u)) oom = true;
+        }
+        if (!oom && !tt::try_hash_insert_probe(rot)) oom = true;
+        if (oom) {
+            if (created_c) rot_by_comp.erase(cit);
+            return E_OUTOFMEMORY;
+        }
+        if (cit != rot_by_comp.end()) cit->second.push_back(k);
         rot.emplace(k, std::move(e));
     }
     if (!dup && !copy.comp.empty()) {
@@ -3078,17 +3188,24 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
     }
     rot_publish(copy, false);
     bool drop_pub = false;
-    std::vector<rot_entry> dead;
+    rot_entry dead{};
+    bool has_dead = false;
     {
         tt::ScopedLock fl(rot_file_lock);
         bool rewrite = false;
         FILETIME latest_ft{};
+        std::string file_copy;
+        bool prep_ok = true;
+        if (!copy.file.empty()) {
+            if (tt::try_str_reserve(file_copy, copy.file.size())) file_copy = copy.file;
+            else prep_ok = false;
+        }
         {
             tt::ScopedWrLock l(rot_lock);
             auto it = rot.find(k);
             if (it != rot.end()) {
-                if (!it->second.revoked) {
-                    it->second.file = copy.file;
+                if (!it->second.revoked && prep_ok) {
+                    it->second.file = std::move(file_copy);
                     if (!copy.file.empty() &&
                         (it->second.changed.dwLowDateTime != copy.changed.dwLowDateTime ||
                          it->second.changed.dwHighDateTime != copy.changed.dwHighDateTime)) {
@@ -3103,11 +3220,13 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
     {
         tt::ScopedWrLock l(rot_lock);
         auto it = rot.find(k);
-        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
-            dead.push_back(rot_take_and_erase_locked(it));
+        if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked) {
+            dead = rot_take_and_erase_locked(it);
+            has_dead = true;
+        }
     }
     if (drop_pub) rot_unpublish(copy);
-    for (rot_entry &d : dead) rot_destroy_unlocked(d);
+    if (has_dead) rot_destroy_unlocked(dead);
     *cookie_out = k;
     return dup ? MK_S_MONIKERALREADYREGISTERED : S_OK;
 }

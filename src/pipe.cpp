@@ -491,6 +491,10 @@ static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, ui
                               const char *src, size_t rem, DWORD orig_n, bool is_msg, NTSTATUS *st_out,
                               pipe_apc_fn apc = nullptr, tt_thread *apc_thread = nullptr)
 {
+    if (!tt::try_deque_push_ok(dq.writes)) {
+        *st_out = (NTSTATUS)0xC000009A;
+        return nullptr;
+    }
     size_t next_wb = 0;
     if (!tt::checked_add(dq.write_bytes, rem, &next_wb)) {
         *st_out = (NTSTATUS)0xC000009A;
@@ -989,7 +993,9 @@ struct alignas(64) tt_pipe {
     uint64_t xpw_seq = 0;                            /* monotonic id for xpw / cur_d cancel barriers (guarded by fd_lock) */
     pthread_cond_t xpw_cv = PTHREAD_COND_INITIALIZER;/* guarded by fd_lock: xpw_completing & op->ov/cur_d completion barrier */
     tt_completing xpw_completing;                    /* xpw_q flush_pipe_done barrier (guarded by fd_lock) */
-    size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
+    tt_object *live_prev = nullptr, *live_next = nullptr; /* intrusive list in g_live_pipes (g_live_pipes_lock) */
+    uint64_t live_id = 0;                            /* monotonic id for OOM-safe batched scan */
+    bool live_linked = false;
     int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
     struct msg_w_waiter { msg_w_waiter *prev = nullptr, *next = nullptr; int efd = -1; bool linked = false; };
     msg_w_waiter *msg_wq_head = nullptr, *msg_wq_tail = nullptr; /* intrusive FIFO queue for blocking message-pipe writes (fd_lock) */
@@ -5653,7 +5659,10 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             tt_thread *ath = apc ? cur : nullptr;
             pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, nullptr };
             if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
-            else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+            else if (!tt::try_deque_push_ok(dq.reads)) {
+                delete pr;
+                action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0;
+            } else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
                 delete pr;
                 action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
             } else {
@@ -5692,7 +5701,10 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     tt_thread *ath = apc ? cur : nullptr;
                     pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, nullptr };
                     if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
-                    else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+                    else if (!tt::try_deque_push_ok(dq.reads)) {
+                        delete pr;
+                        action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0;
+                    } else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
                         delete pr;
                         action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
                     } else {
@@ -6084,45 +6096,49 @@ void tt_pipe_last_close(tt_object *o)
     }
 }
 static pthread_mutex_t g_live_pipes_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tt_object *> g_live_pipes;
+static tt_object *g_live_pipes_head = nullptr, *g_live_pipes_tail = nullptr;
+static uint64_t g_live_pipes_next_id = 0;
 static uint32_t g_live_pipes_n;
 static void live_pipe_add(tt_object *o)
 {
+    tt_pipe *p = o->u.file.pipe;
+    if (!p) return;
     tt::ScopedLock l(g_live_pipes_lock);
-    if (!tt::try_vec_grow(g_live_pipes, g_live_pipes.size() + 1u)) {
-        if (o->u.file.pipe) o->u.file.pipe->live_idx = SIZE_MAX;
-        return;
-    }
-    if (o->u.file.pipe) o->u.file.pipe->live_idx = g_live_pipes.size();
-    g_live_pipes.push_back(o);
-    __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
+    if (p->live_linked) return;
+    p->live_id = ++g_live_pipes_next_id;
+    p->live_prev = g_live_pipes_tail;
+    p->live_next = nullptr;
+    if (g_live_pipes_tail) g_live_pipes_tail->u.file.pipe->live_next = o;
+    else g_live_pipes_head = o;
+    g_live_pipes_tail = o;
+    p->live_linked = true;
+    __atomic_add_fetch(&g_live_pipes_n, 1u, __ATOMIC_RELEASE);
 }
 static void live_pipe_remove(tt_object *o)
 {
     tt_pipe *p = o->u.file.pipe;
     if (!p) return;
     tt::ScopedLock l(g_live_pipes_lock);
-    size_t i = p->live_idx;
-    if (i < g_live_pipes.size() && g_live_pipes[i] == o) {
-        tt_object *last = g_live_pipes.back();
-        g_live_pipes[i] = last;
-        if (last != o && last->u.file.pipe) last->u.file.pipe->live_idx = i;
-        g_live_pipes.pop_back();
-        p->live_idx = SIZE_MAX;
-        __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
-    }
+    if (!p->live_linked) return;
+    if (p->live_prev) p->live_prev->u.file.pipe->live_next = p->live_next;
+    else g_live_pipes_head = p->live_next;
+    if (p->live_next) p->live_next->u.file.pipe->live_prev = p->live_prev;
+    else g_live_pipes_tail = p->live_prev;
+    p->live_prev = p->live_next = nullptr;
+    p->live_linked = false;
+    __atomic_sub_fetch(&g_live_pipes_n, 1u, __ATOMIC_RELEASE);
 }
 static tt_object *live_pipe_for_fd(int fd)
 {
     if (fd < 0 || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE)) return nullptr;
     tt::ScopedLock l(g_live_pipes_lock);
-    for (tt_object *o : g_live_pipes) {
+    for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next) {
         if (__atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) == fd && tt_object_try_ref(o))
             return o;
     }
     struct stat st = {};
     if (fstat(fd, &st) != 0) return nullptr;
-    for (tt_object *o : g_live_pipes) {
+    for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next) {
         tt_pipe *p = o->u.file.pipe;
         if (!p) continue;
         __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
@@ -6147,15 +6163,40 @@ void tt_pipe_thread_gone(tt_thread *t)
     if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_ACQUIRE)) side_drop(-1, t->serial);
     if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;
     std::vector<tt_object *> snap;
+    bool snapped = false;
     {
         tt::ScopedLock l(g_live_pipes_lock);
-        snap.reserve(g_live_pipes.size());
-        for (tt_object *o : g_live_pipes)
-            if (tt_object_try_ref(o)) snap.push_back(o);
+        uint32_t n = __atomic_load_n(&g_live_pipes_n, __ATOMIC_RELAXED);
+        if (tt::try_vec_grow(snap, n)) {
+            for (tt_object *o = g_live_pipes_head; o; o = o->u.file.pipe->live_next)
+                if (tt_object_try_ref(o)) snap.push_back(o);
+            snapped = true;
+        }
     }
-    for (tt_object *o : snap) {
-        if (o->u.file.pipe) tt_pipe_cancel_conn(o, nullptr, t, ST_CANCELLED);
-        tt_object_release(o);
+    if (snapped) {
+        for (tt_object *o : snap) {
+            if (o->u.file.pipe) tt_pipe_cancel_conn(o, nullptr, t, ST_CANCELLED);
+            tt_object_release(o);
+        }
+        return;
+    }
+    uint64_t after_id = 0;
+    for (;;) {
+        tt_object *batch[64];
+        size_t bn = 0;
+        {
+            tt::ScopedLock l(g_live_pipes_lock);
+            for (tt_object *o = g_live_pipes_head; o && bn < 64; o = o->u.file.pipe->live_next) {
+                if (o->u.file.pipe->live_id <= after_id) continue;
+                after_id = o->u.file.pipe->live_id;
+                if (tt_object_try_ref(o)) batch[bn++] = o;
+            }
+        }
+        if (!bn) break;
+        for (size_t i = 0; i < bn; i++) {
+            if (batch[i]->u.file.pipe) tt_pipe_cancel_conn(batch[i], nullptr, t, ST_CANCELLED);
+            tt_object_release(batch[i]);
+        }
     }
 }
 void tt_pipe_release(tt_object *o)

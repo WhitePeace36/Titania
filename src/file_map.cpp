@@ -12,6 +12,7 @@
 #include "util/fd_io.h"
 #include "util/readlink_str.h"
 #include "util/named_object.h"
+#include "util/try_alloc.h"
 #include "nt_internal.h"
 #include "builtin_image.h"
 #include <map>
@@ -316,13 +317,18 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         (l.pe64 || base_u64 <= 0xFFFFFFFFull)) {
         if (sec_obj) {
             tt::ScopedFastWrLock lk(sec_reloc_lock);
-            auto [it, ins] = sec_reloc_base.try_emplace(sec_obj, base_u64);
-            if (ins) {
+            auto it = sec_reloc_base.find(sec_obj);
+            if (it != sec_reloc_base.end()) {
+                reloc_target = it->second;
+            } else if (tt::try_hash_insert_probe(sec_reloc_base)) {
+                sec_reloc_base.emplace(sec_obj, base_u64);
                 __atomic_add_fetch(&sec_reloc_slots[sec_reloc_slot(sec_obj)], 1u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
                 inserted_sec_base = true;
+                reloc_target = base_u64;
+            } else {
+                reloc_target = base_u64;
             }
-            reloc_target = it->second;
         } else {
             reloc_target = base_u64;
         }
@@ -580,9 +586,24 @@ static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *
     tt_img_hold imark(img ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr);
     tt::ScopedFastWrLock l(file_map_lock);
     if (file_map_by_obj.count(o)) return;
+    auto bit = file_map_by_ino.find(key);
+    bool created_ino = false;
+    if (bit == file_map_by_ino.end()) {
+        if (!tt::try_hash_insert_probe(file_map_by_ino)) return;
+        bit = file_map_by_ino.emplace(key, std::vector<file_map_rec>()).first;
+        created_ino = true;
+    }
+    if (!tt::try_vec_grow(bit->second, bit->second.size() + 1u)) {
+        if (created_ino) file_map_by_ino.erase(bit);
+        return;
+    }
+    if (!tt::try_hash_insert_probe(file_map_by_obj)) {
+        if (created_ino) file_map_by_ino.erase(bit);
+        return;
+    }
     uint64_t gen = __atomic_add_fetch(&file_map_add_gen, 1u, __ATOMIC_ACQ_REL);
-    file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
-    file_map_by_obj[o] = { key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), gen, img };
+    bit->second.push_back({ o, st.st_dev, st.st_ino, prot });
+    file_map_by_obj.emplace(o, fm_file{ key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), gen, img });
     __atomic_add_fetch(&file_map_slots[file_map_slot(o)], 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }

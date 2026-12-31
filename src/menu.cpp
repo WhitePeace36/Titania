@@ -26,6 +26,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/fiber_tls.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
@@ -1785,6 +1786,48 @@ struct tracker {
     bool mode_restored = true;
     tracker *next_retired = nullptr; /* intrusive retired list for TerminateThread unwinds (under menu_lock) */
 };
+static void menu_repush_trackers(void *p)
+{
+    auto *rem = static_cast<tracker *>(p);
+    if (!rem) return;
+    tracker *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(menu_lock);
+        tail->next_retired = tracker_retired_head;
+        tracker_retired_head = rem;
+        __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_menu_retire_drain_hook);
+}
+static void menu_repush_retired(void *p)
+{
+    auto *rem = static_cast<menu *>(p);
+    if (!rem) return;
+    menu *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(menu_lock);
+        tail->next_retired = menu_retired_head;
+        menu_retired_head = rem;
+        __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_menu_retire_drain_hook);
+}
+static void menu_repush_graveyard(void *p)
+{
+    auto *rem = static_cast<menu *>(p);
+    if (!rem) return;
+    menu *tail = rem;
+    while (tail->next_grave) tail = tail->next_grave;
+    {
+        tt::PlainLock l(menu_lock);
+        tail->next_grave = menu_graveyard_head;
+        menu_graveyard_head = rem;
+        __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_menu_retire_drain_hook);
+}
 void menu_reap_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&menu_has_retired, __ATOMIC_ACQUIRE), 1)) return;
@@ -1792,6 +1835,9 @@ void menu_reap_retired()
         tt_retire_drain_mark(&g_menu_retire_drain_hook);
         return;
     }
+    tt::UnwindUndo repush_tr(nullptr, menu_repush_trackers, /*at_end=*/true);
+    tt::UnwindUndo repush_mr(nullptr, menu_repush_retired, /*at_end=*/true);
+    tt::UnwindUndo repush_dead(nullptr, menu_repush_graveyard, /*at_end=*/true);
     for (;;) {
         tracker *tr = nullptr;
         menu *mr = nullptr;
@@ -1803,29 +1849,47 @@ void menu_reap_retired()
             mr = menu_retired_head;
             menu_retired_head = nullptr;
             if (!menu_trackers && menu_graveyard_head) { dead = menu_graveyard_head; menu_graveyard_head = nullptr; }
+            repush_tr.held(tr);
+            repush_mr.held(mr);
+            repush_dead.held(dead);
             if (!tr && !mr && !dead) {
                 if (!menu_graveyard_head)
                     __atomic_store_n(&menu_has_retired, false, __ATOMIC_RELEASE);
+                repush_dead.end();
+                repush_mr.end();
+                repush_tr.end();
                 return;
             }
         }
         while (tr) {
-            tracker *next = tr->next_retired;
-            tr->next_retired = nullptr;
-            delete tr;
-            tr = next;
+            tracker *cur = tr;
+            {
+                tt::NoStop ns;
+                tr = cur->next_retired;
+                repush_tr.held(tr);
+                cur->next_retired = nullptr;
+            }
+            delete cur;
         }
         while (mr) {
-            menu *next = mr->next_retired;
-            mr->next_retired = nullptr;
-            free_menu_claimed(mr);
-            mr = next;
+            menu *cur = mr;
+            {
+                tt::NoStop ns;
+                mr = cur->next_retired;
+                repush_mr.held(mr);
+                cur->next_retired = nullptr;
+            }
+            free_menu_claimed(cur);
         }
         while (dead) {
-            menu *next = dead->next_grave;
-            dead->next_grave = nullptr;
-            delete dead;
-            dead = next;
+            menu *cur = dead;
+            {
+                tt::NoStop ns;
+                dead = cur->next_grave;
+                repush_dead.held(dead);
+                cur->next_grave = nullptr;
+            }
+            delete cur;
         }
     }
 }

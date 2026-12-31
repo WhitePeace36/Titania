@@ -27,9 +27,11 @@
 #include "util/named_object.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "codepage.h"
 
@@ -1382,6 +1384,23 @@ static void pvc_destroy_slot(PvcThreadSlot *s)
     delete s;
     if (ow) tt_thread_unref(ow);
 }
+static void pvc_repush_slots(void *p)
+{
+    auto *rem = static_cast<PvcThreadSlot *>(p);
+    if (!rem) return;
+    {
+        tt::PlainLock l(g_pvc_lock);
+        while (rem) {
+            PvcThreadSlot *s = rem;
+            rem = s->next;
+            s->prev = nullptr;
+            s->next = g_pvc_slots_head;
+            if (g_pvc_slots_head) g_pvc_slots_head->prev = s;
+            g_pvc_slots_head = s;
+        }
+    }
+    tt_retire_drain_mark(&g_pvc_drain_hook);
+}
 /* 100% host-only drain hook: releases active PkgVirtCtx stacks of finished/terminated threads. */
 static void pvc_drain_hook(void)
 {
@@ -1391,6 +1410,7 @@ static void pvc_drain_hook(void)
         tt_retire_drain_mark(&g_pvc_drain_hook);
         return;
     }
+    tt::UnwindUndo repush(nullptr, pvc_repush_slots, /*at_end=*/true);
     PvcThreadSlot *dead = nullptr;
     bool any_live = false;
     {
@@ -1407,13 +1427,30 @@ static void pvc_drain_hook(void)
             s = nx;
         }
         any_live = (g_pvc_slots_head != nullptr);
+        repush.held(dead);
     }
     while (dead) {
         PvcThreadSlot *s = dead;
-        dead = s->next;
-        s->next = nullptr;
+        if (__atomic_load_n(&g_pvc_alive, __ATOMIC_ACQUIRE)) {
+            while (!s->frames.empty()) {
+                uintptr_t key;
+                {
+                    tt::NoStop ns;
+                    key = s->frames.back().handle_key;
+                    s->frames.pop_back();
+                }
+                tt_ReleasePackageVirtualizationContext((HANDLE)key);
+            }
+        }
+        {
+            tt::NoStop ns;
+            dead = s->next;
+            repush.held(dead);
+            s->next = nullptr;
+        }
         pvc_destroy_slot(s);
     }
+    repush.end();
     if (any_live) tt_retire_drain_mark(&g_pvc_drain_hook);
 }
 struct PvcStack {

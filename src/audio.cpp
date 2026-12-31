@@ -960,6 +960,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     pthread_mutex_lock(&be.lock);
     for (Device *x : be.devs[flow]) if (x->name == name) d = x;
     if (!d) {
+        if (!tt::try_vec_grow(be.devs[flow], be.devs[flow].size() + 1u)) { pthread_mutex_unlock(&be.lock); return; }
         d = new (std::nothrow) Device();
         if (!d) { pthread_mutex_unlock(&be.lock); return; }
         d->flow = flow;
@@ -1537,7 +1538,10 @@ void backend_init()
             d->container_guid = hash_guid("container:null");
             d->id = "{0.0.0.00000000}." + d->guid;
             d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
-            be.devs[eRender].push_back(d);
+            if (tt::try_vec_grow(be.devs[eRender], be.devs[eRender].size() + 1u))
+                be.devs[eRender].push_back(d);
+            else
+                delete d;
         }
     }
     pick_defaults_locked();
@@ -1789,6 +1793,7 @@ Session *session_get_locked(Device *d, const GUID &guid, std::vector<Session *> 
     if (!tt_getrandom_full(&s->grouping, sizeof s->grouping))
         s->grouping.d1 = (DWORD)getpid() ^ (DWORD)(uintptr_t)s;
     s->grouping.d3 = (WORD)((s->grouping.d3 & 0x0FFF) | 0x4000);   /* version 4 */
+    if (!tt::try_vec_grow(sessions, sessions.size() + 1u)) { delete s; return nullptr; }
     sessions.push_back(s);
     for (const auto &p : sess_cbs) if (p.first == d) { notify_new = true; break; }
     /* Bound idle non-default sessions to prevent unbounded leaks under session-GUID churn. */
@@ -1804,7 +1809,7 @@ Session *session_get_locked(Device *d, const GUID &guid, std::vector<Session *> 
                 if (__atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE) != 1) continue;
                 if (cand->last_used < oldest) { oldest = cand->last_used; victim = i; }
             }
-            if (victim < sessions.size()) {
+            if (victim < sessions.size() && tt::try_vec_grow(evicted, evicted.size() + 1u)) {
                 evicted.push_back(sessions[victim]);
                 sessions[victim] = sessions.back();
                 sessions.pop_back();
@@ -1816,6 +1821,7 @@ Session *session_get_locked(Device *d, const GUID &guid, std::vector<Session *> 
                 if (cand == s || cand->guid == GUID_NULL_) continue;
                 if (!cand->clients.empty() || !cand->events.empty()) continue;
                 if (__atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE) != 1) continue;
+                if (!tt::try_vec_grow(idle, idle.size() + 1u)) break;
                 idle.push_back(i);
             }
             size_t drop = idle.size() < excess ? idle.size() : excess;
@@ -1824,6 +1830,7 @@ Session *session_get_locked(Device *d, const GUID &guid, std::vector<Session *> 
                     std::nth_element(idle.begin(), idle.begin() + (long)drop, idle.end(),
                                      [](size_t a, size_t b) { return sessions[a]->last_used < sessions[b]->last_used; });
                 for (size_t k = 0; k < drop; k++) {
+                    if (!tt::try_vec_grow(evicted, evicted.size() + 1u)) break;
                     evicted.push_back(sessions[idle[k]]);
                     sessions[idle[k]] = nullptr;
                 }
@@ -2145,7 +2152,12 @@ public:
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
         if (!wf) return E_OUTOFMEMORY;
-        if (!told_rate(m.rate)) { tt::ScopedLock l(be.lock); device()->mix_rates.push_back(m.rate); }
+        if (!told_rate(m.rate)) {
+            tt::ScopedLock l(be.lock);
+            auto &mr = device()->mix_rates;
+            if (std::find(mr.begin(), mr.end(), m.rate) == mr.end() && tt::try_vec_grow(mr, mr.size() + 1u))
+                mr.push_back(m.rate);
+        }
         if (!tt_poke(out, &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
         return S_OK;
     }
@@ -4552,26 +4564,49 @@ void rebind_default_clients(int flow, Device *new_def)
         tt::ScopedLock sl(sess_lock);
         std::vector<Session *> src;
         for (Session *s : sessions)
-            if (s->dev != new_def && s->dev->flow == flow && !s->clients.empty())
+            if (s->dev != new_def && s->dev->flow == flow && !s->clients.empty()) {
+                if (!tt::try_vec_grow(src, src.size() + 1u)) break;
                 src.push_back(s);
+            }
         for (Session *old_s : src) {
             bool any_moving = false;
             for (AudioClient *c : old_s->clients)
                 if (c->follow_default() && c->device() == new_def) { any_moving = true; break; }
             if (!any_moving) continue;
+            if (!tt::try_vec_grow(to_release, to_release.size() + 1u)) continue;
             bool created_new = false;
             Session *new_s = session_get_locked(new_def, old_s->guid, evicted, created_new);
             if (!new_s) continue;
-            if (created_new) { session_addref(new_s); new_notifs.push_back(new_s); }
+            if (created_new && tt::try_vec_grow(new_notifs, new_notifs.size() + 1u)) {
+                session_addref(new_s);
+                new_notifs.push_back(new_s);
+            }
+            bool use_set = (new_s->clients.size() > 16);
             std::unordered_set<AudioClient *> in_new;
-            if (!new_s->clients.empty()) {
-                in_new.reserve(new_s->clients.size());
-                for (AudioClient *x : new_s->clients) in_new.insert(x);
+            if (use_set) {
+                for (AudioClient *x : new_s->clients) {
+                    if (!tt::try_hash_insert_probe(in_new)) { use_set = false; in_new.clear(); break; }
+                    in_new.insert(x);
+                }
             }
             size_t keep = 0;
             for (AudioClient *c : old_s->clients) {
                 if (c->follow_default() && c->device() == new_def) {
-                    if (in_new.insert(c).second) new_s->clients.push_back(c);
+                    bool already = use_set
+                        ? (in_new.find(c) != in_new.end())
+                        : (std::find(new_s->clients.begin(), new_s->clients.end(), c) != new_s->clients.end());
+                    if ((!already && !tt::try_vec_grow(new_s->clients, new_s->clients.size() + 1u)) ||
+                        !tt::try_vec_grow(to_release, to_release.size() + 2u)) {
+                        old_s->clients[keep++] = c;
+                        continue;
+                    }
+                    if (!already) {
+                        if (use_set) {
+                            if (tt::try_hash_insert_probe(in_new)) in_new.insert(c);
+                            else { use_set = false; in_new.clear(); }
+                        }
+                        new_s->clients.push_back(c);
+                    }
                     if (c->channels() >= 1 && c->channels() <= 32) new_s->channels = c->channels();
                     to_release.push_back(c->swap_session_locked(new_s));
                 } else {
@@ -4584,16 +4619,22 @@ void rebind_default_clients(int flow, Device *new_def)
             for (AudioClient *c : old_s->clients) old_any = old_any || c->started_atomic();
             int old_now = old_any ? AudioSessionStateActive : AudioSessionStateInactive;
             old_s->state = old_now;
-            if (old_prev != old_now) { session_addref(old_s); state_notifs.emplace_back(old_s, old_now); }
+            if (old_prev != old_now && tt::try_vec_grow(state_notifs, state_notifs.size() + 1u)) {
+                session_addref(old_s);
+                state_notifs.emplace_back(old_s, old_now);
+            }
 
             int new_prev = new_s->state;
             bool new_any = false;
             for (AudioClient *c : new_s->clients) new_any = new_any || c->started_atomic();
             int new_now = new_any ? AudioSessionStateActive : AudioSessionStateInactive;
             new_s->state = new_now;
-            if (new_prev != new_now) { session_addref(new_s); state_notifs.emplace_back(new_s, new_now); }
+            if (new_prev != new_now && tt::try_vec_grow(state_notifs, state_notifs.size() + 1u)) {
+                session_addref(new_s);
+                state_notifs.emplace_back(new_s, new_now);
+            }
 
-            to_release.push_back(new_s);   /* caller ref from session_get_locked */
+            to_release.push_back(new_s);   /* caller ref from session_get_locked (slot pre-reserved) */
         }
     }
     for (Session *e : evicted) session_release(e);
@@ -6294,7 +6335,16 @@ void sync_endpoint_registry(bool only_if_dirty)
         tt::ScopedLock l(be.lock);
         live_backend = be.ok || (be.impl && be.impl->online());
         for (int f = 0; f < 2; f++)
-            for (Device *d : be.devs[f]) eps.push_back({ f, d->guid, d->desc, __atomic_load_n(&d->state, __ATOMIC_RELAXED) });
+            for (Device *d : be.devs[f]) {
+                if (!tt::try_vec_grow(eps, eps.size() + 1u)) break;
+                Ep ep;
+                ep.flow = f;
+                ep.state = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
+                if (!tt::try_str_reserve(ep.guid, d->guid.size()) || !tt::try_str_reserve(ep.desc, d->desc.size())) break;
+                ep.guid = d->guid;
+                ep.desc = d->desc;
+                eps.push_back(std::move(ep));
+            }
     }
     /* value name (UTF-8), type, data; REG_SZ data is UTF-8 here */
     auto put = [&](const std::string &path, const std::vector<std::pair<std::string, std::pair<DWORD, std::string>>> &vals) {
