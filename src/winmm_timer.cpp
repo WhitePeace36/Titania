@@ -32,6 +32,8 @@
 #include <time.h>
 #include <unistd.h>
 
+extern "C" { extern __attribute__((visibility("hidden"))) void *tt_instr_callback; }   /* instrcb.cpp */
+
 namespace {
 
 constexpr UINT TIME_PERIODIC = 0x1, TIME_CALLBACK_EVENT_SET = 0x10, TIME_CALLBACK_EVENT_PULSE = 0x20, TIME_KILL_SYNCHRONOUS = 0x100;
@@ -192,7 +194,7 @@ DWORD WINAPI timer_thread(void *)
     const uint64_t self_fid = tt_fiber_id();
     tt_mmcss_scope mmcss("Audio");   /* bug: SetThreadPriority(TIME_CRITICAL) alone is a no-op without CAP_SYS_NICE */
     pthread_once(&wake_once, init_wake);
-    struct CbCache { UINT id = 0; void *func = nullptr; uint64_t gen = 0; bool ok = false; };
+    struct CbCache { UINT id = 0; void *func = nullptr; uint64_t gen = 0; bool icb = false; bool ok = false; };
     CbCache cb_cache[MAX_TIMERS];
     /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call, and before an event is signalled */
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *hold = getenv("TITANIA_TEST_TIMER_CALL_MS");
@@ -242,13 +244,14 @@ DWORD WINAPI timer_thread(void *)
         else {
             const uint64_t *vg = vm_gen_ptr();
             uint64_t gen = vg ? __atomic_load_n(vg, __ATOMIC_ACQUIRE) : 0;
+            const bool icb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE) != nullptr;
             CbCache &cc = cb_cache[t.id % MAX_TIMERS];
             bool exec_ok;
-            if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
+            if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen && cc.icb == icb) {
                 exec_ok = cc.ok;
             } else {
                 exec_ok = tt_code_executable(t.func);
-                if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
+                if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.icb = icb; cc.ok = exec_ok; }
             }
             if (__builtin_expect(hold_ms, 0)) usleep(hold_ms * 1000);
             bad_cb = !exec_ok || !tt_seh_guard(call_timer, &t, call_page_gone, &t, nullptr);

@@ -292,18 +292,7 @@ static WINAPI HRESULT tt_D3D10CreateBlob(SIZE_T n, ID3D10Blob **out)
 }
 static bool d3d10_vtable_ok(const void *obj, size_t slots)
 {
-    void *vptr = nullptr;
-    if (!obj || !tt_peek_ptr(obj, &vptr) || !vptr) return false;
-    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
-    for (size_t i = 0; i < slots; i++) {
-        void *fn = nullptr;
-        uint8_t b = 0;
-        if (!tt_peek_ptr((const char *)vptr + i * sizeof(void *), &fn) || !fn || !tt_peek_u8(fn, &b)) return false;
-        MBI_ mbi = {};
-        DWORD err = 0;
-        if (tt_virtual_query(fn, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
-    }
-    return true;
+    return tt_probe_com_iface(obj, slots, true);
 }
 static WINAPI const char *profile(const char *kind, void *dev)
 {

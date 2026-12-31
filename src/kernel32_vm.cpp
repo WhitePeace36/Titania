@@ -9666,12 +9666,22 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
     return virtual_query_impl(addr, mbi_, len, err, nullptr);
 }
+extern "C" { extern __attribute__((visibility("hidden"))) void *tt_instr_callback; }   /* instrcb.cpp */
+static inline bool vm_prot_code_callable(DWORD state, DWORD prot, DWORD alloc_prot)
+{
+    if (state != MEM_COMMIT || (prot & 0x100u)) return false;
+    if ((prot & 0xF0u) != 0) return true;
+    /* Denuvo on-demand decryption: cold code pages in an originally-executable allocation
+     * stay MEM_COMMIT | PAGE_NOACCESS until fault-decrypted via ProcessInstrumentationCallback. */
+    return prot == 0x01u /* PAGE_NOACCESS */ && (alloc_prot & 0xF0u) != 0 &&
+           __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE) != nullptr;
+}
 [[gnu::noinline]] static bool vm_code_executable_slow(const void *p)
 {
     MEMORY_BASIC_INFORMATION mbi;
     DWORD err = 0;
     return virtual_query_impl(p, &mbi, sizeof(mbi), &err, nullptr) >= sizeof(mbi) &&
-           mbi.State == MEM_COMMIT && (mbi.Protect & 0xF0u) != 0 && !(mbi.Protect & 0x100u);
+           vm_prot_code_callable(mbi.State, mbi.Protect, mbi.AllocationProtect);
 }
 bool tt_vm_code_executable(const void *p)
 {
@@ -9684,10 +9694,11 @@ bool tt_vm_code_executable(const void *p)
         const bool hit = !(g0 & 1) && vm_vq_cache.gen == g0 && page >= vm_vq_cache.lo && page < vm_vq_cache.hi;
         const DWORD state = vm_vq_cache.state;
         const DWORD prot = vm_vq_cache.prot;
+        const DWORD alloc_prot = vm_vq_cache.alloc_prot;
         __atomic_signal_fence(__ATOMIC_RELEASE);
         vm_vq_cache.busy = false;
         if (__builtin_expect(hit, 1))
-            return state == MEM_COMMIT && (prot & 0xF0u) != 0 && !(prot & 0x100u);
+            return vm_prot_code_callable(state, prot, alloc_prot);
     }
     return vm_code_executable_slow(p);
 }

@@ -27389,3 +27389,8 @@ src/ws2_32.cpp                         ^test_sib_ph1_alc_krb_vk_1440\b
 src/ws2_32_ext.cpp                     ^test_sib_ph1_alc_krb_vk_1440\b
 src/ws2_32_internal.h                  ^test_sib_ph1_alc_krb_vk_1440\b
 tests/test_sib_ph1_alc_krb_vk_1440.c   ^test_sib_ph1_alc_krb_vk_1440\b
+src/kernel32_vm.cpp                    ^test_finals_audio_icb_1440\b
+src/d3d10.cpp                          ^test_finals_audio_icb_1440\b
+src/winmm_timer.cpp                    ^test_finals_audio_icb_1440\b
+src/instrcb.cpp                        ^test_finals_audio_icb_1440\b
+tests/test_finals_audio_icb_1440.c     ^test_finals_audio_icb_1440\b
