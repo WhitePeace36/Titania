@@ -3249,9 +3249,11 @@ int tt_vm_range_writable(const void *addr, size_t len)
     int ok = 1;
     DWORD prot = 0;
     bool ws_hit = false;
+    bool lazy_img = false;
     auto look = [&] {
         ok = 1;
         ws_hit = false;
+        lazy_img = false;
         for (uintptr_t p = a; ok > 0 && p < end; p = hi) {
             lo = 0; hi = ~(uintptr_t)0;   /* the region that holds p, or the gap between two */
             region_node *n = rlink(region_root);
@@ -3263,14 +3265,15 @@ int tt_vm_range_writable(const void *addr, size_t len)
             }
             if (!n) { ok = p == a && end <= hi ? -1 : 0; continue; }
             prot = rget(n->r.prot);
+            if (rget(n->r.type) == MEM_IMAGE && (rget(n->r.flags) & 4)) lazy_img = true;
             if (rget(n->r.state) != MEM_COMMIT || !(prot & 0xCC) || (prot & 0x100)) ok = 0;
         }
         if (ok > 0 && a >= lo && end <= hi) ws_hit = ws_evict_overlaps_locked_ms(lo, hi);
         return true;
     };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(false); }
-    if (ok && !(gen & 1) && a >= lo && end <= hi)   /* ready: neither copy-on-write nor taken out of the working set */
-        tt_vm_last = { gen, lo, hi, ok < 0 ? TT_MEM_HOST : (prot & 0x44) && !ws_hit ? TT_MEM_READY : TT_MEM_WRITABLE };
+    if (ok && !(gen & 1) && a >= lo && end <= hi)   /* ready: neither copy-on-write, lazy builtin image, nor taken out of the working set */
+        tt_vm_last = { gen, lo, hi, ok < 0 ? TT_MEM_HOST : (prot & 0x44) && !ws_hit && !lazy_img ? TT_MEM_READY : TT_MEM_WRITABLE };
     return ok;
 }
 

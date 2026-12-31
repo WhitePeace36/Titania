@@ -404,6 +404,93 @@ static void test_file_nonfault_and_parity(void)
         }
     }
 
+    /* 8. Review pin #1: WriteFile of a freshly loaded builtin DLL's full SizeOfImage (and .data section)
+     * must build all lazy sections via tt_lazy_export_dir instead of hitting PROT_NONE / EFAULT. */
+    {
+        HMODULE hmod = LoadLibraryA("dbghelp.dll");
+        CHECK(hmod != NULL, "LoadLibraryA(dbghelp.dll) gle=%lu", (unsigned long)GetLastError());
+        if (hmod) {
+            const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)(const void *)hmod;
+            CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE, "dbghelp MZ");
+            const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const BYTE *)hmod + dos->e_lfanew);
+            CHECK(nt->Signature == IMAGE_NT_SIGNATURE, "dbghelp PE");
+            DWORD img_sz = nt->OptionalHeader.SizeOfImage;
+            CHECK(img_sz >= 4096, "dbghelp SizeOfImage=%lu", (unsigned long)img_sz);
+
+            /* First test writing a .data section (PAGE_READWRITE, MEM_IMAGE flags=4) before full image write */
+            const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+            char dump_path[MAX_PATH];
+            make_temp_file("tt_alc_lazy", NULL, 0, dump_path, sizeof(dump_path));
+            HANDLE hf = CreateFileA(dump_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE, "open lazy dump file");
+            if (hf != INVALID_HANDLE_VALUE) {
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+                    if (sec[i].Misc.VirtualSize && (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) {
+                        DWORD ssz = sec[i].Misc.VirtualSize;
+                        DWORD wr = 0;
+                        CHECK(WriteFile(hf, (const BYTE *)hmod + sec[i].VirtualAddress, ssz, &wr, NULL) && wr == ssz,
+                              "WriteFile builtin .data sec=%u sz=%lu wr=%lu gle=%lu",
+                              (unsigned)i, (unsigned long)ssz, (unsigned long)wr, (unsigned long)GetLastError());
+                    }
+                }
+                CHECK(SetFilePointer(hf, 0, NULL, FILE_BEGIN) == 0, "rewind lazy dump");
+                DWORD wr = 0;
+                CHECK(WriteFile(hf, hmod, img_sz, &wr, NULL) && wr == img_sz,
+                      "WriteFile builtin full SizeOfImage=%lu wr=%lu gle=%lu",
+                      (unsigned long)img_sz, (unsigned long)wr, (unsigned long)GetLastError());
+                /* Verify dumped header starts with MZ */
+                CHECK(SetFilePointer(hf, 0, NULL, FILE_BEGIN) == 0, "rewind lazy verify");
+                WORD magic = 0;
+                DWORD rd = 0;
+                CHECK(ReadFile(hf, &magic, sizeof(magic), &rd, NULL) && rd == 2 && magic == IMAGE_DOS_SIGNATURE,
+                      "verify dumped MZ magic=0x%x", (unsigned)magic);
+                CloseHandle(hf);
+            }
+            DeleteFileA(dump_path);
+            FreeLibrary(hmod);
+        }
+    }
+
+    /* 9. Review pin #2: failing ReadFile / midiInPrepareHeader on [Page 0 RO | Page 1 ws-evicted RW]
+     * must NOT prematurely un-evict Page 1 from the working set (page_is_valid(Page 1) stays 0). */
+    {
+        BYTE *ws2 = (BYTE *)VirtualAlloc(NULL, 2u * 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(ws2 != NULL, "VirtualAlloc 2 pages for WS pin");
+        if (ws2) {
+            ws2[0] = 0x11;
+            ws2[4096] = 0x22;
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(ws2, 4096, PAGE_READONLY, &oldp), "VP page 0 RO for WS pin");
+            /* Evict resident Page 1 from working set (PAGE_NOACCESS -> PAGE_READWRITE enters ws_evict) */
+            CHECK(VirtualProtect(ws2 + 4096, 4096, PAGE_NOACCESS, &oldp), "VP page 1 NOACCESS");
+            CHECK(VirtualProtect(ws2 + 4096, 4096, PAGE_READWRITE, &oldp), "VP page 1 RW (evicted)");
+            CHECK(page_is_valid(ws2 + 4096) == 0, "Page 1 evicted after NOACCESS->RW (%d)", page_is_valid(ws2 + 4096));
+
+            HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(h != INVALID_HANDLE_VALUE, "open file for WS pin");
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD got = 0;
+                SetLastError(0);
+                CHECK(!ReadFile(h, ws2, 8192, &got, NULL) && GetLastError() == ERROR_NOACCESS,
+                      "ReadFile [RO|evicted RW] fails ERROR_NOACCESS gle=%lu", (unsigned long)GetLastError());
+                CHECK(page_is_valid(ws2 + 4096) == 0,
+                      "failing ReadFile did NOT un-evict Page 1 (%d)", page_is_valid(ws2 + 4096));
+                CloseHandle(h);
+            }
+
+            MIDIHDR mhdr;
+            memset(&mhdr, 0, sizeof(mhdr));
+            mhdr.lpData = (LPSTR)ws2;
+            mhdr.dwBufferLength = 8192;
+            CHECK(midiInPrepareHeader((HMIDIIN)(ULONG_PTR)0x1234, &mhdr, sizeof(mhdr)) == MMSYSERR_INVALPARAM,
+                  "midiInPrepareHeader [RO|evicted RW] fails INVALPARAM");
+            CHECK(page_is_valid(ws2 + 4096) == 0,
+                  "failing midiInPrepareHeader did NOT un-evict Page 1 (%d)", page_is_valid(ws2 + 4096));
+
+            VirtualFree(ws2, 0, MEM_RELEASE);
+        }
+    }
+
     DeleteFileA(path);
 }
 

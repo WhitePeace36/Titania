@@ -57,6 +57,7 @@
 #include <new>
 
 #define TT_NOSP __attribute__((no_stack_protector))
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len); /* src/loader.cpp */
 extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* src/kernel32_vm.cpp */
 extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* src/kernel32_vm.cpp */
 extern size_t tt_write_watch_count;                               /* src/writewatch.cpp */
@@ -86,7 +87,7 @@ static bool file_ww_overlaps(const void *p, size_t n)
     return tt_write_watch_overlaps_iov(&iov, 1);
 }
 
-static bool file_vq_walk(uintptr_t a, uintptr_t end, bool write, bool host_syscall, NTSTATUS *pst)
+static bool file_vq_walk(uintptr_t a, uintptr_t end, bool write, NTSTATUS *pst)
 {
     const DWORD mask = write ? 0xCCu /* RW | WC | ERW | EWC */ : 0xFEu /* R..EWC */;
     bool need_cow = false;
@@ -125,14 +126,13 @@ static bool file_vq_walk(uintptr_t a, uintptr_t end, bool write, bool host_sysca
         }
         cur = next < end ? next : end;
     }
-    if (host_syscall) {
-        if (write && need_cow) tt_vm_cow_materialize((void *)a, end - a);
-        (void)tt_vm_ws_materialize((const void *)a, end - a);
-    }
+    (void)tt_lazy_export_dir((const void *)a, end - a);
+    if (write && need_cow) tt_vm_cow_materialize((void *)a, end - a);
+    (void)tt_vm_ws_materialize((const void *)a, end - a);
     return true;
 }
 
-static WINAPI __attribute__((noinline)) bool file_buf_writable_slow_ms(void *p, size_t n, bool host_syscall, bool user_only, NTSTATUS *pst)
+static WINAPI __attribute__((noinline)) bool file_buf_writable_slow_ms(void *p, size_t n, bool user_only, NTSTATUS *pst)
 {
     if (!n) return true;
     if (!p) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
@@ -157,7 +157,8 @@ static WINAPI __attribute__((noinline)) bool file_buf_writable_slow_ms(void *p, 
     }
     int w = tt_vm_range_writable(p, n);
     if (w > 0) {
-        if (!host_syscall || tt_vm_known_as(p, n, TT_MEM_READY)) return true;
+        if (tt_vm_known_as(p, n, TT_MEM_READY)) return true;
+        (void)tt_lazy_export_dir(p, n);
         tt_vm_cow_materialize(p, n);
         if (tt_vm_ws_materialize(p, n)) w = tt_vm_range_writable(p, n);
         if (w > 0) return true;
@@ -176,14 +177,10 @@ static WINAPI __attribute__((noinline)) bool file_buf_writable_slow_ms(void *p, 
         if (!ok && pst) *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
         return ok;
     }
-    if (tt_vm_ws_materialize(p, n) && tt_vm_range_writable(p, n) > 0) {
-        if (host_syscall) tt_vm_cow_materialize(p, n);
-        return true;
-    }
-    return file_vq_walk(a, end, true, host_syscall, pst);
+    return file_vq_walk(a, end, true, pst);
 }
 
-static WINAPI __attribute__((noinline)) bool file_buf_readable_slow_ms(const void *p, size_t n, bool host_syscall, bool user_only, NTSTATUS *pst)
+static WINAPI __attribute__((noinline)) bool file_buf_readable_slow_ms(const void *p, size_t n, bool user_only, NTSTATUS *pst)
 {
     if (!n) return true;
     if (!p) { if (pst) *pst = STATUS_ACCESS_VIOLATION; return false; }
@@ -195,7 +192,8 @@ static WINAPI __attribute__((noinline)) bool file_buf_readable_slow_ms(const voi
     }
     int w = tt_vm_range_writable(p, n);
     if (w > 0) {
-        if (!host_syscall || tt_vm_known_as(p, n, TT_MEM_READY)) return true;
+        if (tt_vm_known_as(p, n, TT_MEM_READY)) return true;
+        (void)tt_lazy_export_dir(p, n);
         (void)tt_vm_ws_materialize(p, n);
         return true;
     }
@@ -211,7 +209,7 @@ static WINAPI __attribute__((noinline)) bool file_buf_readable_slow_ms(const voi
         if (!ok && pst) *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
         return ok;
     }
-    return file_vq_walk(a, end, false, host_syscall, pst);
+    return file_vq_walk(a, end, false, pst);
 }
 
 static inline __attribute__((always_inline)) bool file_buf_writable_fast(void *p, size_t n, bool user_only, NTSTATUS *pst)
@@ -224,7 +222,7 @@ static inline __attribute__((always_inline)) bool file_buf_writable_fast(void *p
         uintptr_t a = (uintptr_t)p, max = tt_probe_user_max();
         if (__builtin_expect(a <= max && n - 1 <= max - a, 1)) return true;
     }
-    return file_buf_writable_slow_ms(p, n, /*host_syscall=*/true, user_only, pst);
+    return file_buf_writable_slow_ms(p, n, user_only, pst);
 }
 
 static inline __attribute__((always_inline)) bool file_buf_readable_fast(const void *p, size_t n, bool user_only, NTSTATUS *pst)
@@ -236,7 +234,7 @@ static inline __attribute__((always_inline)) bool file_buf_readable_fast(const v
         uintptr_t a = (uintptr_t)p, max = tt_probe_user_max();
         if (__builtin_expect(a <= max && n - 1 <= max - a, 1)) return true;
     }
-    return file_buf_readable_slow_ms(p, n, /*host_syscall=*/true, user_only, pst);
+    return file_buf_readable_slow_ms(p, n, user_only, pst);
 }
 #ifdef __x86_64__
 extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);

@@ -50,7 +50,6 @@
 #include "midi_synth.h"
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* src/kernel32_vm.cpp */
 #include <algorithm>
 #include <alsa/asoundlib.h>
 #include <atomic>
@@ -1690,7 +1689,6 @@ static WINAPI __attribute__((noinline)) bool midi_buf_writable_slow_ms(void *p, 
     int w = tt_vm_range_writable(p, n);
     if (w > 0) return true;
     if (w < 0) return tt_mem_writable(p, n);
-    if (::tt_vm_ws_materialize(p, n) && tt_vm_range_writable(p, n) > 0) return true;
     return midi_vq_walk(a, end, true);
 }
 

@@ -27424,5 +27424,6 @@ src/loader.cpp                         ^test_ph1_abi_ldr_heap_1440\b
 tests/test_ph1_abi_ldr_heap_1440.c     ^test_ph1_abi_ldr_heap_1440\b
 src/file.cpp                           ^test_sib_ph1_alc_file_io_1440\b
 src/file_path.cpp                      ^test_sib_ph1_alc_file_io_1440\b
+src/kernel32_vm.cpp                    ^test_sib_ph1_alc_file_io_1440\b
 src/winmm_midi.cpp                     ^test_sib_ph1_alc_file_io_1440\b
 tests/test_sib_ph1_alc_file_io_1440.c  ^test_sib_ph1_alc_file_io_1440\b
