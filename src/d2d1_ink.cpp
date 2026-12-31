@@ -341,9 +341,7 @@ HRESULT ink_create(Factory *f, const D2D1_INK_POINT *start, tt::IUnknown **out)
     if (!readable(start, 1, 0, sizeof *start)) return E_INVALIDARG;
     auto *k = new (std::nothrow) Ink(f, *start);
     if (!k) return E_OUTOFMEMORY;
-    k->publish();
-    *out = static_cast<ID2D1Ink *>(k);
-    return S_OK;
+    return d2d_publish_out(out, k, static_cast<tt::IUnknown *>(static_cast<ID2D1Ink *>(k)));
 }
 
 HRESULT ink_style_create(Factory *f, const D2D1_INK_STYLE_PROPERTIES *p, tt::IUnknown **out)
@@ -354,9 +352,7 @@ HRESULT ink_style_create(Factory *f, const D2D1_INK_STYLE_PROPERTIES *p, tt::IUn
     auto *s = new (std::nothrow) InkStyle(f);
     if (!s) return E_OUTOFMEMORY;
     if (p) { s->shape = p->nibShape; s->xf = p->nibTransform; }
-    s->publish();
-    *out = static_cast<ID2D1InkStyle *>(s);
-    return S_OK;
+    return d2d_publish_out(out, s, static_cast<tt::IUnknown *>(static_cast<ID2D1InkStyle *>(s)));
 }
 
 /* ---- sprite batches ---- */
@@ -469,9 +465,7 @@ HRESULT sprite_batch_create(Device *d, tt::IUnknown **out)
     *out = nullptr;
     auto *b = new (std::nothrow) SpriteBatch(d);
     if (!b) return E_OUTOFMEMORY;
-    b->publish();
-    *out = static_cast<ID2D1SpriteBatch *>(b);
-    return S_OK;
+    return d2d_publish_out(out, b, static_cast<tt::IUnknown *>(static_cast<ID2D1SpriteBatch *>(b)));
 }
 
 HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const Sprite **out,

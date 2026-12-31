@@ -463,6 +463,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenFramework(ULONG NotificationMethod, HWND
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.frameworks)) return E_OUTOFMEMORY;
         fh = st.next_framework++;
         WbFramework f;
         f.notify_method = NotificationMethod;
@@ -472,7 +473,12 @@ static WINAPI HRESULT tt_WinBioAsyncOpenFramework(ULONG NotificationMethod, HWND
         f.user_data = UserData;
         st.frameworks[fh] = f;
     }
-    *FrameworkHandle = fh;
+    if (!tt_probe_poke_copy(FrameworkHandle, &fh, sizeof fh)) {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        st.frameworks.erase(fh);
+        return E_POINTER;
+    }
     if (AsynchronousOpen && NotificationMethod == WB_ASYNC_NOTIFY_CALLBACK) {
         auto *res = (WB_ASYNC_RESULT_ *)wb_alloc(sizeof(WB_ASYNC_RESULT_));
         if (res) {
@@ -629,6 +635,7 @@ static WINAPI HRESULT tt_WinBioOpenSession(ULONG Factor, ULONG PoolType, ULONG F
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.sessions)) return E_OUTOFMEMORY;
         sh = st.next_session++;
         WbSession s;
         s.factor = Factor;
@@ -636,7 +643,12 @@ static WINAPI HRESULT tt_WinBioOpenSession(ULONG Factor, ULONG PoolType, ULONG F
         s.flags = Flags;
         st.sessions[sh] = s;
     }
-    *SessionHandle = sh;
+    if (!tt_probe_poke_copy(SessionHandle, &sh, sizeof sh)) {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        st.sessions.erase(sh);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -665,6 +677,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenSession(ULONG Factor, ULONG PoolType, UL
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.sessions)) return E_OUTOFMEMORY;
         sh = st.next_session++;
         WbSession s;
         s.factor = Factor;
@@ -676,7 +689,12 @@ static WINAPI HRESULT tt_WinBioAsyncOpenSession(ULONG Factor, ULONG PoolType, UL
         s.user_data = UserData;
         st.sessions[sh] = s;
     }
-    *SessionHandle = sh;
+    if (!tt_probe_poke_copy(SessionHandle, &sh, sizeof sh)) {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        st.sessions.erase(sh);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1288,11 +1306,18 @@ static WINAPI HRESULT tt_WinBioNgcOpenAuthorizationSession(HANDLE *AuthSessionHa
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.ngc_sessions)) return E_OUTOFMEMORY;
         h = st.next_ngc;
         st.next_ngc += 4;
         st.ngc_sessions.insert(h);
     }
-    *AuthSessionHandle = (HANDLE)h;
+    HANDLE hv = (HANDLE)h;
+    if (!tt_probe_poke_copy(AuthSessionHandle, &hv, sizeof hv)) {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        st.ngc_sessions.erase(h);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1382,11 +1407,18 @@ static WINAPI HRESULT tt_WinBioRegisterServiceMonitor(void *Callback, void *Cont
     {
         auto &st = wb_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.service_monitors)) return E_OUTOFMEMORY;
         tok = st.next_monitor;
         st.next_monitor += 4;
         st.service_monitors.insert(tok);
     }
-    *MonitorHandle = (void *)tok;
+    void *tv = (void *)tok;
+    if (!tt_probe_poke_copy(MonitorHandle, &tv, sizeof tv)) {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        st.service_monitors.erase(tok);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

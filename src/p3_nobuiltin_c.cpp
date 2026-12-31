@@ -326,6 +326,7 @@ struct JsContextObj {
 
 struct JsRuntimeObj {
     uint32_t magic = kJsRuntimeMagic;
+    uint64_t gen = 0;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     JsRuntimeAttributes attributes = JsRuntimeAttributeNone;
     JsThreadServiceCallback thread_service = nullptr;
@@ -354,6 +355,7 @@ struct JsRuntimeObj {
 struct JsState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_set<JsRuntimeObj *> runtimes;
+    uint64_t next_rt_gen = 0;
     std::unordered_set<JsContextObj *> contexts;
     std::unordered_set<JsValueObj *> values;
     std::unordered_set<JsPropIdObj *> prop_ids;
@@ -1813,12 +1815,34 @@ static WINAPI JsErrorCode tt_JsCreateRuntime(JsRuntimeAttributes attributes, JsT
     if (!rt) return JsErrorOutOfMemory;
     rt->attributes = attributes;
     rt->thread_service = threadService;
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        st.runtimes.insert(rt);
+        if (tt::try_hash_insert_probe(st.runtimes)) {
+            my_gen = ++st.next_rt_gen;
+            rt->gen = my_gen;
+            st.runtimes.insert(rt);
+            ins_ok = true;
+        }
     }
-    *runtime = (JsRuntimeHandle)rt;
+    if (!ins_ok) { delete rt; return JsErrorOutOfMemory; }
+    JsRuntimeHandle h = (JsRuntimeHandle)rt;
+    if (!tt_probe_poke_copy(runtime, &h, sizeof h)) {
+        bool owned = false;
+        {
+            JsState &st = js_state();
+            tt::ScopedLock lk(st.mu);
+            auto it = st.runtimes.find(rt);
+            if (it != st.runtimes.end() && (*it)->gen == my_gen) {
+                st.runtimes.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) { rt->magic = 0; delete rt; }
+        return JsErrorNullArgument;
+    }
     return JsNoError;
 }
 
@@ -4117,11 +4141,19 @@ static WINAPI JsErrorCode tt_JsQueueBackgroundParse(void *parseCtx, void *script
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        id = st.next_bg_cookie++;
-        if (id == 0) id = st.next_bg_cookie++;
+        if (!tt::try_hash_insert_probe(st.bg_jobs)) return JsErrorOutOfMemory;
+        do {
+            id = st.next_bg_cookie++;
+            if (id == 0) id = st.next_bg_cookie++;
+        } while (st.bg_jobs.count(id));
         st.bg_jobs[id] = { id, parseCtx, scriptInfo, true };
     }
-    *cookie = id;
+    if (!tt_probe_poke_copy(cookie, &id, sizeof id)) {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        st.bg_jobs.erase(id);
+        return JsErrorNullArgument;
+    }
     return JsNoError;
 }
 
@@ -4154,6 +4186,7 @@ struct MemProtectHeapObj {
     static constexpr uint32_t kMagic = 0x4D504850u; /* 'MPHP' */
     std::atomic<uint32_t> refs{1};
     uint32_t magic = kMagic;
+    uint64_t gen = 0;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     DWORD flags = 0;
     bool destroyed = false;
@@ -4204,6 +4237,7 @@ struct MphPtr {
 struct MemProtectRegistry {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<HANDLE, MphPtr> heaps;
+    uint64_t next_gen = 0;
     ~MemProtectRegistry() { pthread_mutex_destroy(&mu); }
 };
 
@@ -4232,12 +4266,32 @@ static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
     if (!h) return E_OUTOFMEMORY;
     h->flags = flags;
     HANDLE handle = (HANDLE)h.get();
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
     {
         MemProtectRegistry &r = mph_reg();
         tt::ScopedLock lk(r.mu);
-        r.heaps[handle] = std::move(h);
+        if (tt::try_hash_insert_probe(r.heaps)) {
+            my_gen = ++r.next_gen;
+            h->gen = my_gen;
+            r.heaps[handle] = std::move(h);
+            ins_ok = true;
+        }
     }
-    *phHeap = handle;
+    if (!ins_ok) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(phHeap, &handle, sizeof handle)) {
+        MphPtr drop;
+        {
+            MemProtectRegistry &r = mph_reg();
+            tt::ScopedLock lk(r.mu);
+            auto it = r.heaps.find(handle);
+            if (it != r.heaps.end() && it->second && it->second->gen == my_gen) {
+                drop = std::move(it->second);
+                r.heaps.erase(it);
+            }
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -4747,6 +4801,7 @@ struct NppTrigger {
 struct NppBlobObj {
     static constexpr uint32_t kMagic = 0x4E505042u; /* 'NPPB' */
     uint32_t magic = kMagic;
+    uint64_t gen = 0;
     uint32_t lock_count = 0;
 
     /* owner_lower -> cat_lower -> tag_lower -> {orig_owner, orig_cat, orig_tag, values} */
@@ -4804,6 +4859,7 @@ struct NppEventRecord {
 struct NppToolsState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_set<NppBlobObj *> blobs;
+    uint64_t next_blob_gen = 0;
 
     /* NmHeap state */
     size_t heap_max_size = SIZE_MAX;
@@ -4859,19 +4915,46 @@ static bool npp_get_str_locked(NppBlobObj *b, const std::string &own, const std:
 
 /* ---- Blob Lifecycle ---- */
 
+static DWORD npp_publish_blob(NppBlobObj *b, HBLOB *phBlob)
+{
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
+    {
+        NppToolsState &s = npp_state();
+        tt::ScopedLock lk(s.mu);
+        if (tt::try_hash_insert_probe(s.blobs)) {
+            my_gen = ++s.next_blob_gen;
+            b->gen = my_gen;
+            s.blobs.insert(b);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete b; return NMERR_OUT_OF_MEMORY_; }
+    HBLOB hb = (HBLOB)b;
+    if (!tt_probe_poke_copy(phBlob, &hb, sizeof hb)) {
+        bool owned = false;
+        {
+            NppToolsState &s = npp_state();
+            tt::ScopedLock lk(s.mu);
+            auto it = s.blobs.find(b);
+            if (it != s.blobs.end() && (*it)->gen == my_gen) {
+                s.blobs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete b;
+        return NMERR_INVALID_PARAMETER_;
+    }
+    return NMERR_SUCCESS_;
+}
+
 static WINAPI DWORD tt_CreateBlob(HBLOB *phBlob)
 {
     if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
     *phBlob = nullptr;
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
-    {
-        NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
-        s.blobs.insert(b);
-    }
-    *phBlob = (HBLOB)b;
-    return NMERR_SUCCESS_;
+    return npp_publish_blob(b, phBlob);
 }
 
 static WINAPI DWORD tt_DestroyBlob(HBLOB hBlob)
@@ -4912,18 +4995,41 @@ static WINAPI DWORD tt_DuplicateBlob(HBLOB hSrcBlob, HBLOB *phDstBlob)
     *phDstBlob = nullptr;
     auto *dst = new (std::nothrow) NppBlobObj();
     if (!dst) return NMERR_OUT_OF_MEMORY_;
+    uint64_t my_gen = 0;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
         NppBlobObj *src = nullptr;
         if (!npp_valid_blob_locked(s, hSrcBlob, &src)) {
+            lk.unlock();
             delete dst;
             return NMERR_INVALID_BLOB_;
         }
+        if (!tt::try_hash_insert_probe(s.blobs)) {
+            lk.unlock();
+            delete dst;
+            return NMERR_OUT_OF_MEMORY_;
+        }
         npp_copy_blob_contents(dst, src, true);
+        my_gen = ++s.next_blob_gen;
+        dst->gen = my_gen;
         s.blobs.insert(dst);
     }
-    *phDstBlob = (HBLOB)dst;
+    HBLOB hb = (HBLOB)dst;
+    if (!tt_probe_poke_copy(phDstBlob, &hb, sizeof hb)) {
+        bool owned = false;
+        {
+            NppToolsState &s = npp_state();
+            tt::ScopedLock lk(s.mu);
+            auto it = s.blobs.find(dst);
+            if (it != s.blobs.end() && (*it)->gen == my_gen) {
+                s.blobs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete dst;
+        return NMERR_INVALID_PARAMETER_;
+    }
     return NMERR_SUCCESS_;
 }
 
@@ -5718,13 +5824,7 @@ static WINAPI DWORD tt_UnMarshalBlob(HBLOB *phBlob, DWORD dwSize, const BYTE *pB
         delete b;
         return NMERR_INVALID_BLOB_;
     }
-    {
-        NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
-        s.blobs.insert(b);
-    }
-    *phBlob = (HBLOB)b;
-    return NMERR_SUCCESS_;
+    return npp_publish_blob(b, phBlob);
 }
 
 static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
@@ -5775,13 +5875,7 @@ static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
         delete b;
         return NMERR_INVALID_BLOB_;
     }
-    {
-        NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
-        s.blobs.insert(b);
-    }
-    *phBlob = (HBLOB)b;
-    return NMERR_SUCCESS_;
+    return npp_publish_blob(b, phBlob);
 }
 
 static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName)
@@ -5871,13 +5965,7 @@ static WINAPI DWORD tt_RegOpenBlobKey(HKEY hKey, const char *szBlobName, HBLOB *
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
     if (!npp_deserialize_blob(wire.get(), sz, b)) { delete b; return NMERR_INVALID_BLOB_; }
-    {
-        NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
-        s.blobs.insert(b);
-    }
-    *phBlob = (HBLOB)b;
-    return NMERR_SUCCESS_;
+    return npp_publish_blob(b, phBlob);
 }
 
 /* ---- Blob Validation & Filtering ---- */
@@ -6013,19 +6101,23 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
     NppBlobObj *cand = npp_make_default_adapter_blob();
     if (!cand) return NMERR_OUT_OF_MEMORY_;
     bool matched = true;
+    uint64_t my_gen = 0;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
         if (hFilterBlob) {
             NppBlobObj *f = nullptr;
-            if (!npp_valid_blob_locked(s, hFilterBlob, &f)) { delete cand; return NMERR_INVALID_BLOB_; }
+            if (!npp_valid_blob_locked(s, hFilterBlob, &f)) { lk.unlock(); delete cand; return NMERR_INVALID_BLOB_; }
             matched = npp_blob_matches_filter_locked(cand, f);
         }
         if (matched) {
             if (!tt::try_hash_insert_probe(s.blobs)) {
+                lk.unlock();
                 delete cand;
                 return NMERR_OUT_OF_MEMORY_;
             }
+            my_gen = ++s.next_blob_gen;
+            cand->gen = my_gen;
             s.blobs.insert(cand);
         }
     }
@@ -6035,12 +6127,30 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
     }
     auto *tbl = (NppBlobTable *)tt_heap_alloc(sizeof(NppBlobTable), true);
     if (!tbl) {
-        tt_DestroyBlob((HBLOB)cand);
+        bool owned = false;
+        {
+            NppToolsState &s = npp_state();
+            tt::ScopedLock lk(s.mu);
+            auto it = s.blobs.find(cand);
+            if (it != s.blobs.end() && (*it)->gen == my_gen) { s.blobs.erase(it); owned = true; }
+        }
+        if (owned) delete cand;
         return NMERR_OUT_OF_MEMORY_;
     }
     tbl->dwNumBlobs = 1u;
     tbl->hBlobs[0] = (HBLOB)cand;
-    *ppBlobTable = tbl;
+    if (!tt_probe_poke_copy(ppBlobTable, &tbl, sizeof tbl)) {
+        tt_heap_free(tbl);
+        bool owned = false;
+        {
+            NppToolsState &s = npp_state();
+            tt::ScopedLock lk(s.mu);
+            auto it = s.blobs.find(cand);
+            if (it != s.blobs.end() && (*it)->gen == my_gen) { s.blobs.erase(it); owned = true; }
+        }
+        if (owned) delete cand;
+        return NMERR_INVALID_PARAMETER_;
+    }
     return NMERR_SUCCESS_;
 }
 

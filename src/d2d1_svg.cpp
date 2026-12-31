@@ -702,9 +702,7 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
             if (!c) return E_OUTOFMEMORY;
             if (!c->val.copy_from(static_cast<D *>(this)->val)) { c->Release(); return E_OUTOFMEMORY; }
         }
-        c->publish();
-        *out = c;
-        return S_OK;
+        return d2d_publish_out(out, c);
     }
 };
 /* vectors of the attribute objects: start may be the end (appends) */
@@ -1470,9 +1468,7 @@ struct Doc final : ID2D1SvgDocument {
         p->val.type = type;
         if (need_color) p->val.color = *c;
         p->val.id = std::move(s);
-        p->publish();
-        *out = p;
-        return S_OK;
+        return d2d_publish_out(out, p);
     }
     HRESULT WINAPI CreateStrokeDashArray(const D2D1_SVG_LENGTH *d, UINT32 n, ID2D1SvgStrokeDashArray **out) override
     {
@@ -1482,9 +1478,7 @@ struct Doc final : ID2D1SvgDocument {
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdateDashesL(d, n, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
-        o->publish();
-        *out = o;
-        return S_OK;
+        return d2d_publish_out(out, o);
     }
     HRESULT WINAPI CreatePointCollection(const D2D1_POINT_2F *p, UINT32 n, ID2D1SvgPointCollection **out) override
     {
@@ -1494,9 +1488,7 @@ struct Doc final : ID2D1SvgDocument {
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdatePoints(p, n, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
-        o->publish();
-        *out = o;
-        return S_OK;
+        return d2d_publish_out(out, o);
     }
     HRESULT WINAPI CreatePathData(const FLOAT *d, UINT32 nd, const UINT32 *c, UINT32 nc, ID2D1SvgPathData **out) override
     {
@@ -1507,9 +1499,7 @@ struct Doc final : ID2D1SvgDocument {
         HRESULT hr = o->UpdateSegmentData(d, nd, 0);
         if (SUCCEEDED(hr)) hr = o->UpdateCommands(c, nc, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
-        o->publish();
-        *out = o;
-        return S_OK;
+        return d2d_publish_out(out, o);
     }
 };
 
@@ -1573,6 +1563,7 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
     Elem *e = nullptr;
     {
         FLock l(life->f);
+        if (!tt::try_vec_grow(kids, kids.size() + 1u)) return E_OUTOFMEMORY;
         e = new (std::nothrow) Elem(life, std::move(t));
         if (!e) return E_OUTOFMEMORY;
         kids.push_back(e);
@@ -1580,7 +1571,20 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
         e->AddRef();
         e->publish();
     }
-    *c = e;
+    ID2D1SvgElement *out_e = e;
+    if (!tt_probe_poke_copy(c, &out_e, sizeof out_e)) {
+        bool detached = false;
+        {
+            FLock l(life->f);
+            if (e->parent == this) {
+                auto it = std::find(kids.begin(), kids.end(), e);
+                if (it != kids.end()) { kids.erase(it); e->parent = nullptr; detached = true; }
+            }
+        }
+        if (detached) e->Release();
+        e->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1843,9 +1847,7 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     delete xml;
     if (FAILED(hr)) { if (root) root->Release(); d->Release(); return hr; }
     d->root = root;
-    d->publish();
-    *out = d;
-    return S_OK;
+    return d2d_publish_out(out, d);
 }
 
 /* ---- drawing ---- */

@@ -895,9 +895,7 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
         s->p.dashes.resize(n);
         if (!tt_peek_copy(s->p.dashes.data(), dashes, dbytes)) { delete s; return E_INVALIDARG; }
     }
-    s->publish();
-    *out = s;
-    return S_OK;
+    return d2d_publish_out(out, s);
 }
 
 namespace {
@@ -1687,25 +1685,25 @@ HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeo
 {
     auto *g = new (std::nothrow) RectGeometry(f, r);
     if (!g) return E_OUTOFMEMORY;
-    g->publish(); *out = g; return S_OK;
+    return d2d_publish_out(out, g);
 }
 HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out)
 {
     auto *g = new (std::nothrow) RoundedRectGeometry(f, r);
     if (!g) return E_OUTOFMEMORY;
-    g->publish(); *out = g; return S_OK;
+    return d2d_publish_out(out, g);
 }
 HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out)
 {
     auto *g = new (std::nothrow) EllipseGeometry(f, e);
     if (!g) return E_OUTOFMEMORY;
-    g->publish(); *out = g; return S_OK;
+    return d2d_publish_out(out, g);
 }
 HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out)
 {
     auto *g = new (std::nothrow) PathGeometry(f);
     if (!g) return E_OUTOFMEMORY;
-    g->publish(); *out = g; return S_OK;
+    return d2d_publish_out(out, g);
 }
 HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out)
 {
@@ -1729,9 +1727,7 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
         }
         if (!grp->src.push_back(static_cast<ID2D1Geometry *>(gi->self))) { geometry_release(gi); grp->Release(); return E_OUTOFMEMORY; }
     }
-    grp->publish();
-    *out = grp;
-    return S_OK;
+    return d2d_publish_out(out, grp);
 }
 HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_MATRIX_3X2_F &m, ID2D1TransformedGeometry **out)
 {
@@ -1749,9 +1745,7 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
         x->synced = 1;
     }
     geometry_release(gi);
-    x->publish();
-    *out = x;
-    return S_OK;
+    return d2d_publish_out(out, x);
 }
 
 struct PathSink { Sink *s; };

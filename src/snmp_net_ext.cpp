@@ -5893,15 +5893,31 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         auto &st = wsnmp_state();
         tt::ScopedLock lk(st.mu);
         if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
+        size_t ent_extra = (pSrc && pDst) ? (sizeof(decltype(st.entities)::value_type) + 64u) : 0u;
+        if (((pSrc || pDst) && !tt::try_hash_insert_probe(st.entities, ent_extra)) ||
+            (pCtx && !tt::try_hash_insert_probe(st.contexts)) ||
+            (pPdu && !tt::try_hash_insert_probe(st.pdus))) {
+            wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            return SNMPAPI_FAILURE_;
+        }
         if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, "127.0.0.1" }; }
         if (pDst) { odst = (HANDLE)(st.next_handle++); st.entities[odst] = WinSnmpEntity{ sess, "127.0.0.1" }; }
         if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::move(ctx_copy) }; }
         if (pPdu) { opdu = (HANDLE)(st.next_handle++); st.pdus[opdu] = std::move(pdu); }
     }
-    if (pSrc) *pSrc = osrc;
-    if (pDst) *pDst = odst;
-    if (pCtx) *pCtx = octx;
-    if (pPdu) *pPdu = opdu;
+    if ((pSrc && !tt_probe_poke_copy(pSrc, &osrc, sizeof osrc)) ||
+        (pDst && !tt_probe_poke_copy(pDst, &odst, sizeof odst)) ||
+        (pCtx && !tt_probe_poke_copy(pCtx, &octx, sizeof octx)) ||
+        (pPdu && !tt_probe_poke_copy(pPdu, &opdu, sizeof opdu))) {
+        auto &st = wsnmp_state();
+        tt::ScopedLock lk(st.mu);
+        if (osrc) st.entities.erase(osrc);
+        if (odst) st.entities.erase(odst);
+        if (octx) st.contexts.erase(octx);
+        if (opdu) st.pdus.erase(opdu);
+        wsnmp_set_err_locked(st, sess, SNMPAPI_OTHER_ERROR_);
+        return SNMPAPI_FAILURE_;
+    }
     return (DWORD)raw.size();
 }
 
@@ -5959,6 +5975,13 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
             wsnmp_set_err_locked(st, sess, SNMPAPI_NOOP_);
             return SNMPAPI_FAILURE_;
         }
+        size_t ent_extra = (pSrc && pDst) ? (sizeof(decltype(st.entities)::value_type) + 64u) : 0u;
+        if (((pSrc || pDst) && !tt::try_hash_insert_probe(st.entities, ent_extra)) ||
+            (pCtx && !tt::try_hash_insert_probe(st.contexts)) ||
+            (pPdu && !tt::try_hash_insert_probe(st.pdus))) {
+            wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            return SNMPAPI_FAILURE_;
+        }
         WinSnmpQueuedMsg qm = std::move(sit->second.inbox.front());
         sit->second.inbox.pop_front();
         if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, qm.src_addr }; }
@@ -5966,10 +5989,19 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
         if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::move(qm.context) }; }
         if (pPdu) { opdu = (HANDLE)(st.next_handle++); qm.pdu.session = sess; st.pdus[opdu] = std::move(qm.pdu); }
     }
-    if (pSrc) *pSrc = osrc;
-    if (pDst) *pDst = odst;
-    if (pCtx) *pCtx = octx;
-    if (pPdu) *pPdu = opdu;
+    if ((pSrc && !tt_probe_poke_copy(pSrc, &osrc, sizeof osrc)) ||
+        (pDst && !tt_probe_poke_copy(pDst, &odst, sizeof odst)) ||
+        (pCtx && !tt_probe_poke_copy(pCtx, &octx, sizeof octx)) ||
+        (pPdu && !tt_probe_poke_copy(pPdu, &opdu, sizeof opdu))) {
+        auto &st = wsnmp_state();
+        tt::ScopedLock lk(st.mu);
+        if (osrc) st.entities.erase(osrc);
+        if (odst) st.entities.erase(odst);
+        if (octx) st.contexts.erase(octx);
+        if (opdu) st.pdus.erase(opdu);
+        wsnmp_set_err_locked(st, sess, SNMPAPI_OTHER_ERROR_);
+        return SNMPAPI_FAILURE_;
+    }
     return SNMPAPI_SUCCESS_;
 }
 
@@ -6900,10 +6932,15 @@ static WINAPI HRESULT tt_WSDNotifyNetworkChange(void *pCallback, void **ppNotify
     void *h = nullptr;
     {
         tt::ScopedLock lk(g_wsd_cfg_mu);
+        if (!tt::try_hash_insert_probe(g_wsd_net_notifies)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         h = (void *)(g_wsd_next_notify++);
         g_wsd_net_notifies.insert(h);
     }
-    *ppNotify = h;
+    if (!tt_probe_poke_copy(ppNotify, &h, sizeof h)) {
+        tt::ScopedLock lk(g_wsd_cfg_mu);
+        g_wsd_net_notifies.erase(h);
+        return HR_E_POINTER_;
+    }
     return 0;
 }
 
@@ -8740,13 +8777,21 @@ static WINAPI LONG tt_ClusterRegCreateKey(HANDLE hKey, const WCHAR *subKey, DWOR
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         existed = it->second.subkeys.count(sk) > 0;
+        if ((!existed && !tt::try_hash_insert_probe(it->second.subkeys)) ||
+            !tt::try_hash_insert_probe(st.regkeys))
+            return (LONG)ERROR_NOT_ENOUGH_MEMORY;
         it->second.subkeys.insert(sk);
         it->second.sub_cur.valid = false;
         nh = (HANDLE)(st.next_h++);
         st.regkeys[nh] = ClusRegKey{ it->second.cluster, it->second.path + u"\\" + sk, {}, {}, {}, {}, {} };
     }
-    *phResult = nh;
-    if (pDisp) *pDisp = existed ? 2u /* REG_OPENED_EXISTING_KEY */ : 1u /* REG_CREATED_NEW_KEY */;
+    DWORD disp = existed ? 2u /* REG_OPENED_EXISTING_KEY */ : 1u /* REG_CREATED_NEW_KEY */;
+    if (!tt_probe_poke_copy(phResult, &nh, sizeof nh) ||
+        (pDisp && !tt_probe_poke_copy(pDisp, &disp, sizeof disp))) {
+        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        st.regkeys.erase(nh);
+        return (LONG)ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD sam, HANDLE *phResult)
@@ -8761,10 +8806,15 @@ static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD 
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (!sk.empty() && !it->second.subkeys.count(sk)) return (LONG)ERR_FILE_NOT_FOUND_;
+        if (!tt::try_hash_insert_probe(st.regkeys)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
         nh = (HANDLE)(st.next_h++);
         st.regkeys[nh] = ClusRegKey{ it->second.cluster, sk.empty() ? it->second.path : (it->second.path + u"\\" + sk), {}, {}, {}, {}, {} };
     }
-    *phResult = nh;
+    if (!tt_probe_poke_copy(phResult, &nh, sizeof nh)) {
+        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        st.regkeys.erase(nh);
+        return (LONG)ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_ClusterRegDeleteKey(HANDLE hKey, const WCHAR *subKey)
@@ -8995,14 +9045,20 @@ constexpr HRESULT HR_NDF_BAD_PARAM_     = (HRESULT)0x8008F905u;
 static HRESULT ndf_alloc_incident(HANDLE *ph)
 {
     if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return HR_NDF_BAD_PARAM_;
-    HANDLE h;
+    HANDLE h = nullptr;
     {
         auto &st = ndf_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.incidents)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         h = (HANDLE)(st.next_h++);
         st.incidents.insert(h);
     }
-    *ph = h;
+    if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
+        auto &st = ndf_state();
+        tt::ScopedLock lk(st.mu);
+        st.incidents.erase(h);
+        return HR_NDF_BAD_PARAM_;
+    }
     return 0;
 }
 
@@ -9349,10 +9405,16 @@ static WINAPI HRESULT tt_BeginCacheTransaction(uintptr_t *pulToken, const WCHAR 
     {
         auto &st = query_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.txs)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         tok = st.next_tx++;
         st.txs[tok] = std::move(c);
     }
-    *pulToken = tok;
+    if (!tt_probe_poke_copy(pulToken, &tok, sizeof tok)) {
+        auto &st = query_state();
+        tt::ScopedLock lk(st.mu);
+        st.txs.erase(tok);
+        return HR_E_POINTER_;
+    }
     return 0;
 }
 
@@ -9969,6 +10031,7 @@ static DWORD mpr_connect_server(const WCHAR *server, HANDLE *phOut, bool is_admi
     HANDLE h = nullptr;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.servers)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         MprServerRec rec;
         rec.server_name = std::move(s);
@@ -9977,7 +10040,11 @@ static DWORD mpr_connect_server(const WCHAR *server, HANDLE *phOut, bool is_admi
         rec.is_user = is_user;
         st.servers[h] = std::move(rec);
     }
-    *phOut = h;
+    if (!tt_probe_poke_copy(phOut, &h, sizeof h)) {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        st.servers.erase(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -10132,10 +10199,16 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : sit->second.transports) if (kv.second.transport_id == tid) return ERR_ALREADY_EXISTS_;
+        if (!tt::try_hash_insert_probe(sit->second.transports)) return ERROR_NOT_ENOUGH_MEMORY;
         th = (HANDLE)(st.next_h++);
         sit->second.transports[th] = std::move(rec);
     }
-    *phTrans = th;
+    if (!tt_probe_poke_copy(phTrans, &th, sizeof th)) {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto sit = st.servers.find(hSrv);
+        if (sit != st.servers.end()) sit->second.transports.erase(th);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminTransportCreate(HANDLE hSrv, DWORD tid, const WCHAR *name,
@@ -10309,6 +10382,7 @@ static WINAPI DWORD tt_MprConfigInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : sit->second.interfaces) if (kv.second.name == nm) return ERR_ALREADY_EXISTS_;
+        if (!tt::try_hash_insert_probe(sit->second.interfaces)) return ERROR_NOT_ENOUGH_MEMORY;
         ih = (HANDLE)(st.next_h++);
         MprInterfaceRec rec;
         rec.name = std::move(nm);
@@ -10317,7 +10391,12 @@ static WINAPI DWORD tt_MprConfigInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE
         rec.conn_state = cstate;
         sit->second.interfaces[ih] = std::move(rec);
     }
-    *phIf = ih;
+    if (!tt_probe_poke_copy(phIf, &ih, sizeof ih)) {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto sit = st.servers.find(hSrv);
+        if (sit != st.servers.end()) sit->second.interfaces.erase(ih);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE *pBuf, HANDLE *phIf)
@@ -10465,10 +10544,19 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, D
         auto iit = sit->second.interfaces.find(hIf);
         if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : iit->second.transports) if (kv.second.transport_id == tid) return ERR_ALREADY_EXISTS_;
+        if (!tt::try_hash_insert_probe(iit->second.transports)) return ERROR_NOT_ENOUGH_MEMORY;
         th = (HANDLE)(st.next_h++);
         iit->second.transports[th] = std::move(rec);
     }
-    *phIfTrans = th;
+    if (!tt_probe_poke_copy(phIfTrans, &th, sizeof th)) {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto sit = st.servers.find(hSrv);
+        if (sit != st.servers.end()) {
+            auto iit = sit->second.interfaces.find(hIf);
+            if (iit != sit->second.interfaces.end()) iit->second.transports.erase(th);
+        }
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, DWORD tid, const BYTE *info, DWORD infoSz)
@@ -11125,11 +11213,17 @@ static WINAPI DWORD tt_MprAdminUserOpen(HANDLE hUserSrv, const WCHAR *user, HAND
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         if (hUserSrv && !st.servers.count(hUserSrv)) return ERROR_INVALID_HANDLE;
+        if (!tt::try_hash_insert_probe(st.open_users) || !tt::try_hash_insert_probe(st.users))
+            return ERROR_NOT_ENOUGH_MEMORY;
         uh = (HANDLE)(st.next_h++);
         st.open_users[uh] = u;
         st.users.emplace(u, MprUserRec{});
     }
-    *phUser = uh;
+    if (!tt_probe_poke_copy(phUser, &uh, sizeof uh)) {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        st.open_users.erase(uh);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminUserClose(HANDLE hUser)
@@ -11344,14 +11438,23 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
         snmp_raise_av(1, phComDB);
         return (LONG)ERROR_INVALID_PARAMETER;
     }
-    HANDLE h;
+    HANDLE h = nullptr;
     {
         auto &st = comdb_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.handles)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.handles.insert(h);
     }
-    *phComDB = h;
+    if (!tt_probe_poke_copy(phComDB, &h, sizeof h)) {
+        {
+            auto &st = comdb_state();
+            tt::ScopedLock lk(st.mu);
+            st.handles.erase(h);
+        }
+        snmp_raise_av(1, phComDB);
+        return (LONG)ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -11623,14 +11726,20 @@ static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void 
     *pClientHandle = nullptr;
     if (TciVersion != 2u /* CURRENT_TCI_VERSION */) return 7501u /* ERROR_INCOMPATIBLE_TCI_VERSION */;
     if (!HandlerList || !tt_mem_readable(HandlerList, sizeof(void *))) return ERROR_INVALID_PARAMETER;
-    HANDLE h;
+    HANDLE h = nullptr;
     {
         auto &st = tc_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.clients)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.clients.insert(h);
     }
-    *pClientHandle = h;
+    if (!tt_probe_poke_copy(pClientHandle, &h, sizeof h)) {
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        st.clients.erase(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -11714,10 +11823,16 @@ static WINAPI ULONG tt_TcOpenInterfaceW(const WCHAR *name, HANDLE client, HANDLE
         tt::ScopedLock lk(st.mu);
         if (!st.clients.count(client)) return ERROR_INVALID_HANDLE;
         if (!tc_is_loopback_name(s)) return ERR_NOT_FOUND_;
+        if (!tt::try_hash_insert_probe(st.ifcs)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.ifcs[h] = TcIfcRec{ client, ctx, std::move(s), {}, {} };
     }
-    *pIfc = h;
+    if (!tt_probe_poke_copy(pIfc, &h, sizeof h)) {
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        st.ifcs.erase(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -11765,6 +11880,9 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
         tt::ScopedLock lk(st.mu);
         auto iit = st.ifcs.find(ifc);
         if (iit == st.ifcs.end()) return ERROR_INVALID_HANDLE;
+        if (!tt::try_hash_insert_probe(st.flows) ||
+            !tt::try_vec_grow(iit->second.flows, iit->second.flows.size() + 1u))
+            return ERROR_NOT_ENOUGH_MEMORY;
         fh = (HANDLE)(st.next_h++);
         char nbuf[48];
         snprintf(nbuf, sizeof(nbuf), "TC_FLOW_%u", st.next_flow_id++);
@@ -11779,7 +11897,21 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
         st.flows[fh] = std::move(rec);
         iit->second.flows.push_back(fh);
     }
-    *pFlowH = fh;
+    if (!tt_probe_poke_copy(pFlowH, &fh, sizeof fh)) {
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.flows.find(fh);
+        if (it != st.flows.end()) {
+            HANDLE owner = it->second.ifc;
+            st.flows.erase(it);
+            auto iit = st.ifcs.find(owner);
+            if (iit != st.ifcs.end()) {
+                auto &v = iit->second.flows;
+                v.erase(std::remove(v.begin(), v.end(), fh), v.end());
+            }
+        }
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -11842,11 +11974,28 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
         tt::ScopedLock lk(st.mu);
         auto fit = st.flows.find(flow);
         if (fit == st.flows.end()) return ERROR_INVALID_HANDLE;
+        if (!tt::try_hash_insert_probe(st.filters) ||
+            !tt::try_vec_grow(fit->second.filters, fit->second.filters.size() + 1u))
+            return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.filters[h] = std::move(rec);
         fit->second.filters.push_back(h);
     }
-    *pFlt = h;
+    if (!tt_probe_poke_copy(pFlt, &h, sizeof h)) {
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.filters.find(h);
+        if (it != st.filters.end()) {
+            HANDLE owner = it->second.flow;
+            st.filters.erase(it);
+            auto fit = st.flows.find(owner);
+            if (fit != st.flows.end()) {
+                auto &v = fit->second.filters;
+                v.erase(std::remove(v.begin(), v.end(), h), v.end());
+            }
+        }
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -11876,10 +12025,16 @@ static WINAPI ULONG tt_TcAddClassMap(HANDLE flow, void *cm, HANDLE *pCm)
         auto &st = tc_state();
         tt::ScopedLock lk(st.mu);
         if (!st.flows.count(flow)) return ERROR_INVALID_HANDLE;
+        if (!tt::try_hash_insert_probe(st.class_maps)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.class_maps[h] = flow;
     }
-    *pCm = h;
+    if (!tt_probe_poke_copy(pCm, &h, sizeof h)) {
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        st.class_maps.erase(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 

@@ -1432,8 +1432,10 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
         }
     }
 
-    memset(LoadedImage, 0, sizeof *LoadedImage);
-    LoadedImage->hFile = INVALID_HANDLE_VALUE;
+    LOADED_IMAGE_ init{};
+    init.hFile = INVALID_HANDLE_VALUE;
+    if (!tt_probe_poke_copy(LoadedImage, &init, sizeof init))
+        return fail(ERROR_INVALID_PARAMETER);
 
     std::string resolved;
     if (!resolve_image_path(img_name.c_str(), DllPath ? dll_path.c_str() : nullptr, DotDll != FALSE, resolved)) {
@@ -1495,19 +1497,23 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
                 return fail(ERROR_NOT_ENOUGH_MEMORY);
             }
             memcpy(mname, resolved.c_str(), resolved.size() + 1);
-            if (ReadOnly) {
+            LOADED_IMAGE_ out{};
+            out.ModuleName = mname;
+            out.hFile = ReadOnly ? INVALID_HANDLE_VALUE : hFile;
+            out.MappedAddress = base;
+            out.fDOSImage = TRUE;
+            out.fReadOnly = ReadOnly ? TRUE : FALSE;
+            out.Version = 1;
+            out.Links.Flink = &LoadedImage->Links;
+            out.Links.Blink = &LoadedImage->Links;
+            out.SizeOfImage = (ULONG)fsize;
+            if (!tt_probe_poke_copy(LoadedImage, &out, sizeof out)) {
+                tt_heap_free(mname);
+                k32_UnmapViewOfFile(base);
                 k32_CloseHandle(hFile);
-                hFile = INVALID_HANDLE_VALUE;
+                return fail(ERROR_INVALID_PARAMETER);
             }
-            LoadedImage->ModuleName = mname;
-            LoadedImage->hFile = hFile;
-            LoadedImage->MappedAddress = base;
-            LoadedImage->fDOSImage = TRUE;
-            LoadedImage->fReadOnly = ReadOnly ? TRUE : FALSE;
-            LoadedImage->Version = 1;
-            LoadedImage->Links.Flink = &LoadedImage->Links;
-            LoadedImage->Links.Blink = &LoadedImage->Links;
-            LoadedImage->SizeOfImage = (ULONG)fsize;
+            if (ReadOnly) k32_CloseHandle(hFile);
             return TRUE;
         }
         k32_UnmapViewOfFile(base);
@@ -1523,26 +1529,29 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
     }
     memcpy(mname, resolved.c_str(), resolved.size() + 1);
 
-    if (ReadOnly) {
+    LOADED_IMAGE_ out{};
+    out.ModuleName = mname;
+    out.hFile = ReadOnly ? INVALID_HANDLE_VALUE : hFile;
+    out.MappedAddress = base;
+    out.FileHeader = base + pe.e_lfanew;
+    out.NumberOfSections = pe.num_sections;
+    out.Sections = (IMAGE_SECTION_HEADER_ *)(base + pe.sections_off);
+    out.LastRvaSection = out.Sections;
+    out.Characteristics = pe.characteristics;
+    out.fSystemImage = (pe.subsystem == IMAGE_SUBSYS_NATIVE_) ? TRUE : FALSE;
+    out.fDOSImage = FALSE;
+    out.fReadOnly = ReadOnly ? TRUE : FALSE;
+    out.Version = 1;
+    out.Links.Flink = &LoadedImage->Links;
+    out.Links.Blink = &LoadedImage->Links;
+    out.SizeOfImage = (ULONG)fsize;
+    if (!tt_probe_poke_copy(LoadedImage, &out, sizeof out)) {
+        tt_heap_free(mname);
+        k32_UnmapViewOfFile(base);
         k32_CloseHandle(hFile);
-        hFile = INVALID_HANDLE_VALUE;
+        return fail(ERROR_INVALID_PARAMETER);
     }
-
-    LoadedImage->ModuleName = mname;
-    LoadedImage->hFile = hFile;
-    LoadedImage->MappedAddress = base;
-    LoadedImage->FileHeader = base + pe.e_lfanew;
-    LoadedImage->NumberOfSections = pe.num_sections;
-    LoadedImage->Sections = (IMAGE_SECTION_HEADER_ *)(base + pe.sections_off);
-    LoadedImage->LastRvaSection = LoadedImage->Sections;
-    LoadedImage->Characteristics = pe.characteristics;
-    LoadedImage->fSystemImage = (pe.subsystem == IMAGE_SUBSYS_NATIVE_) ? TRUE : FALSE;
-    LoadedImage->fDOSImage = FALSE;
-    LoadedImage->fReadOnly = ReadOnly ? TRUE : FALSE;
-    LoadedImage->Version = 1;
-    LoadedImage->Links.Flink = &LoadedImage->Links;
-    LoadedImage->Links.Blink = &LoadedImage->Links;
-    LoadedImage->SizeOfImage = (ULONG)fsize;
+    if (ReadOnly) k32_CloseHandle(hFile);
     return TRUE;
 }
 

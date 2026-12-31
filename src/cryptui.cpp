@@ -390,9 +390,14 @@ static bool copy_opt_guest_pw(const WCHAR *pw, CleanWStr &out, bool *oom_out = n
     return true;
 }
 
+struct SignCtxEntry {
+    BYTE *blob;
+    uint64_t gen;
+};
 struct SignCtxTracker {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_map<CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *, BYTE *> live;
+    uint64_t next_gen = 0;
+    std::unordered_map<CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *, SignCtxEntry> live;
 };
 static SignCtxTracker &sign_ctx_tracker() { static SignCtxTracker s; return s; }
 
@@ -1325,7 +1330,7 @@ static WINAPI BOOL tt_CryptUIWizFreeDigitalSignContext(CRYPTUI_WIZ_DIGITAL_SIGN_
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        orig_blob = it->second;
+        orig_blob = it->second.blob;
         tr.live.erase(it);
     }
     free(orig_blob);
@@ -1679,13 +1684,37 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 ctx->cbSize = sizeof(*ctx);
                 ctx->cbBlob = sig_len;
                 ctx->pbBlob = sig;
+                uint64_t my_gen = 0;
+                bool ins_ok = false;
                 {
                     auto &tr = sign_ctx_tracker();
                     tt::ScopedLock lk(tr.mu);
-                    tr.live[ctx] = sig;
+                    if (tt::try_hash_insert_probe(tr.live)) {
+                        my_gen = ++tr.next_gen;
+                        tr.live[ctx] = { sig, my_gen };
+                        ins_ok = true;
+                    }
                 }
-                *ppSignContext = ctx;
-                ok = TRUE;
+                if (!ins_ok) {
+                    free(sig);
+                    free(ctx);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                } else if (!tt_probe_poke_copy(ppSignContext, &ctx, sizeof ctx)) {
+                    bool owned = false;
+                    {
+                        auto &tr = sign_ctx_tracker();
+                        tt::ScopedLock lk(tr.mu);
+                        auto it = tr.live.find(ctx);
+                        if (it != tr.live.end() && it->second.gen == my_gen) {
+                            tr.live.erase(it);
+                            owned = true;
+                        }
+                    }
+                    if (owned) { free(sig); free(ctx); }
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                } else {
+                    ok = TRUE;
+                }
             }
         } else {
             free(sig);
@@ -1909,9 +1938,11 @@ static WINAPI BOOL tt_CryptUIWizCertRequest(DWORD dwFlags, HWND hwndParent, cons
 
 struct NoDsCertReq {
     DWORD status = 2u; /* CRYPTUI_WIZ_CERT_REQUEST_STATUS_REQUEST_CREATED */
+    uint64_t gen = 0;
 };
 struct NoDsTracker {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t next_gen = 0;
     std::unordered_map<void *, NoDsCertReq *> live;
 };
 static NoDsTracker &nods_tracker() { static NoDsTracker t; return t; }
@@ -1956,13 +1987,16 @@ static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *ppRequestContext = nullptr;
-    if (!pCertRequestInfo || !tt_mem_readable(pCertRequestInfo, sizeof(DWORD))) {
+    void *null_ctx = nullptr;
+    if (!tt_probe_poke_copy(ppRequestContext, &null_ctx, sizeof null_ctx)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     DWORD sz = 0;
-    memcpy(&sz, pCertRequestInfo, sizeof(sz));
+    if (!pCertRequestInfo || !tt_probe_peek_copy(&sz, pCertRequestInfo, sizeof(sz))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (sz < sizeof(DWORD)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1972,12 +2006,39 @@ static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void 
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
     {
         auto &tr = nods_tracker();
         tt::ScopedLock lk(tr.mu);
-        tr.live[ctx] = ctx;
+        if (tt::try_hash_insert_probe(tr.live)) {
+            my_gen = ++tr.next_gen;
+            ctx->gen = my_gen;
+            tr.live[ctx] = ctx;
+            ins_ok = true;
+        }
     }
-    *ppRequestContext = ctx;
+    if (!ins_ok) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    void *out_ctx = ctx;
+    if (!tt_probe_poke_copy(ppRequestContext, &out_ctx, sizeof out_ctx)) {
+        bool owned = false;
+        {
+            auto &tr = nods_tracker();
+            tt::ScopedLock lk(tr.mu);
+            auto it = tr.live.find(ctx);
+            if (it != tr.live.end() && it->second == ctx && it->second->gen == my_gen) {
+                tr.live.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete ctx;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 

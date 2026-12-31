@@ -59,6 +59,7 @@ extern __thread bool tt_unwind_ending;
 #include <set>
 #include <sys/stat.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <unistd.h>
 #include <new>
 #include <errno.h>
@@ -4882,8 +4883,10 @@ bool g_has_temp_sources = false;
 
 struct SrcListAlloc {
     std::vector<void *> items;
+    uint64_t gen = 0;
 };
 std::unordered_map<void *, SrcListAlloc> g_srclist_allocs;
+uint64_t g_srclist_gen = 0;
 
 void srclist_add_vec(std::vector<ustr> &vec, const ustr &src, bool append)
 {
@@ -5054,15 +5057,19 @@ WINAPI BOOL tt_SetupQuerySourceListW(DWORD flags, const WCHAR ***list_out, UINT 
     auto halloc = k32<ha_t>("HeapAlloc");
     auto hfree = k32<hf_t>("HeapFree");
     if (items.empty()) {
-        *list_out = nullptr;
-        *count_out = 0;
+        const WCHAR **zptr = nullptr;
+        UINT zcnt = 0;
+        if (!tt_probe_poke_copy(list_out, &zptr, sizeof zptr) || !tt_probe_poke_copy(count_out, &zcnt, sizeof zcnt)) {
+            set_error(ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
         set_error(0);
         return TRUE;
     }
     const WCHAR **arr = (const WCHAR **)halloc(heap, 8 /* HEAP_ZERO_MEMORY */, items.size() * sizeof(WCHAR *));
     if (!arr) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     SrcListAlloc rec;
-    rec.items.reserve(items.size());
+    if (!tt::try_vec_grow(rec.items, items.size())) { hfree(heap, 0, arr); set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i < items.size(); i++) {
         size_t bytes = (items[i].size() + 1) * sizeof(WCHAR);
         WCHAR *p = (WCHAR *)halloc(heap, 0, bytes);
@@ -5076,12 +5083,43 @@ WINAPI BOOL tt_SetupQuerySourceListW(DWORD flags, const WCHAR ***list_out, UINT 
         arr[i] = p;
         rec.items.push_back(p);
     }
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
     {
         tt::ScopedLock l(srclist_lock);
-        g_srclist_allocs[arr] = std::move(rec);
+        if (tt::try_hash_insert_probe(g_srclist_allocs)) {
+            my_gen = ++g_srclist_gen;
+            rec.gen = my_gen;
+            g_srclist_allocs[arr] = std::move(rec);
+            ins_ok = true;
+        }
     }
-    *list_out = arr;
-    *count_out = (UINT)items.size();
+    if (!ins_ok) {
+        for (void *x : rec.items) hfree(heap, 0, x);
+        hfree(heap, 0, arr);
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    UINT cnt = (UINT)items.size();
+    if (!tt_probe_poke_copy(list_out, &arr, sizeof arr) || !tt_probe_poke_copy(count_out, &cnt, sizeof cnt)) {
+        SrcListAlloc drop;
+        bool owned = false;
+        {
+            tt::ScopedLock l(srclist_lock);
+            auto it = g_srclist_allocs.find(arr);
+            if (it != g_srclist_allocs.end() && it->second.gen == my_gen) {
+                drop = std::move(it->second);
+                g_srclist_allocs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            for (void *x : drop.items) hfree(heap, 0, x);
+            hfree(heap, 0, arr);
+        }
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     set_error(0);
     return TRUE;
 }
@@ -5102,15 +5140,19 @@ WINAPI BOOL tt_SetupQuerySourceListA(DWORD flags, const char ***list_out, UINT *
     auto halloc = k32<ha_t>("HeapAlloc");
     auto hfree = k32<hf_t>("HeapFree");
     if (items.empty()) {
-        *list_out = nullptr;
-        *count_out = 0;
+        const char **zptr = nullptr;
+        UINT zcnt = 0;
+        if (!tt_probe_poke_copy(list_out, &zptr, sizeof zptr) || !tt_probe_poke_copy(count_out, &zcnt, sizeof zcnt)) {
+            set_error(ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
         set_error(0);
         return TRUE;
     }
     const char **arr = (const char **)halloc(heap, 8, items.size() * sizeof(char *));
     if (!arr) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     SrcListAlloc rec;
-    rec.items.reserve(items.size());
+    if (!tt::try_vec_grow(rec.items, items.size())) { hfree(heap, 0, arr); set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i < items.size(); i++) {
         std::string a = u16_to_ansi(items[i]);
         char *p = (char *)halloc(heap, 0, a.size() + 1);
@@ -5124,12 +5166,43 @@ WINAPI BOOL tt_SetupQuerySourceListA(DWORD flags, const char ***list_out, UINT *
         arr[i] = p;
         rec.items.push_back(p);
     }
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
     {
         tt::ScopedLock l(srclist_lock);
-        g_srclist_allocs[arr] = std::move(rec);
+        if (tt::try_hash_insert_probe(g_srclist_allocs)) {
+            my_gen = ++g_srclist_gen;
+            rec.gen = my_gen;
+            g_srclist_allocs[arr] = std::move(rec);
+            ins_ok = true;
+        }
     }
-    *list_out = arr;
-    *count_out = (UINT)items.size();
+    if (!ins_ok) {
+        for (void *x : rec.items) hfree(heap, 0, x);
+        hfree(heap, 0, arr);
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    UINT cnt = (UINT)items.size();
+    if (!tt_probe_poke_copy(list_out, &arr, sizeof arr) || !tt_probe_poke_copy(count_out, &cnt, sizeof cnt)) {
+        SrcListAlloc drop;
+        bool owned = false;
+        {
+            tt::ScopedLock l(srclist_lock);
+            auto it = g_srclist_allocs.find(arr);
+            if (it != g_srclist_allocs.end() && it->second.gen == my_gen) {
+                drop = std::move(it->second);
+                g_srclist_allocs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            for (void *x : drop.items) hfree(heap, 0, x);
+            hfree(heap, 0, arr);
+        }
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     set_error(0);
     return TRUE;
 }
@@ -6758,9 +6831,9 @@ static HANDLE g_setup_heap = nullptr;
 static LONG g_setup_heap_refs = 0;
 static LONG g_setup_install_stopped = 0;
 static DWORD g_setup_install_stop_flags = 0;
-static std::set<uint64_t> g_log_event_groups;
+static std::unordered_set<uint64_t> g_log_event_groups;
 static uint64_t g_next_event_group = 1u;
-static std::set<uint64_t> g_text_log_sections;
+static std::unordered_set<uint64_t> g_text_log_sections;
 static uint64_t g_next_text_log_section = 1u;
 
 static HANDLE setup_heap(void)
@@ -7103,7 +7176,7 @@ struct SetupStringTable {
     DWORD     lcid;
 };
 pthread_mutex_t g_st_lock = PTHREAD_MUTEX_INITIALIZER;
-std::set<SetupStringTable *> g_st_tables;
+std::unordered_set<SetupStringTable *> g_st_tables;
 
 uint32_t st_align16(uint32_t n) { return (n + 15u) & ~15u; }
 uint32_t st_hash(const WCHAR *s, bool case_sens)
@@ -7167,6 +7240,12 @@ WINAPI void *tt_StringTableInitializeEx(DWORD max_extra, DWORD reserved)
     memset(t->data, 0xff, ST_HEADER_BYTES);
     memset(t->data + ST_HEADER_BYTES, 0, init_alloc - ST_HEADER_BYTES);
     tt::ScopedLock l(g_st_lock);
+    if (!tt::try_hash_insert_probe(g_st_tables)) {
+        l.unlock();
+        tt_MyFree(t->data);
+        tt_MyFree(t);
+        return nullptr;
+    }
     g_st_tables.insert(t);
     return t;
 }
@@ -7197,6 +7276,11 @@ WINAPI void *tt_StringTableDuplicate(void *h)
     dst->data = (char *)tt_MyMalloc(src->allocated);
     if (!dst->data) { tt_MyFree(dst); return nullptr; }
     memcpy(dst->data, src->data, src->allocated);
+    if (!tt::try_hash_insert_probe(g_st_tables)) {
+        tt_MyFree(dst->data);
+        tt_MyFree(dst);
+        return nullptr;
+    }
     g_st_tables.insert(dst);
     return dst;
 }
@@ -9718,18 +9802,23 @@ static WINAPI BOOL tt_SetupInstallLogCreateEventGroup(uint64_t token, DWORD flag
         set_error(ERR_INVALID_DATA);
         return FALSE;
     }
-    if (!tt::try_alloc_probe(64)) {
-        set_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-        return FALSE;
-    }
     uint64_t id = 0;
     {
         tt::ScopedLock l(g_setup_misc_lock);
+        if (!tt::try_hash_insert_probe(g_log_event_groups)) {
+            set_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return FALSE;
+        }
         id = g_next_event_group++;
         if (id == 0) id = g_next_event_group++;
         g_log_event_groups.insert(id);
     }
-    *group_out = id;
+    if (!tt_probe_poke_copy(group_out, &id, sizeof id)) {
+        tt::ScopedLock l(g_setup_misc_lock);
+        g_log_event_groups.erase(id);
+        set_error(ERR_INVALID_DATA);
+        return FALSE;
+    }
     set_error(0);
     return TRUE;
 }
@@ -9750,16 +9839,20 @@ static WINAPI BOOL tt_SetupInstallLogCloseEventGroup(uint64_t token, DWORD statu
 static DWORD alloc_text_log_section(DWORD flags, uint64_t *token_out)
 {
     if (!token_out || !tt_mem_writable(token_out, sizeof(uint64_t))) return FALSE;
-    if (!flags) { *token_out = 0; return FALSE; }
-    if (!tt::try_alloc_probe(64)) return FALSE;
+    if (!flags) { uint64_t z = 0; (void)tt_probe_poke_copy(token_out, &z, sizeof z); return FALSE; }
     uint64_t tok = 0;
     {
         tt::ScopedLock l(g_setup_misc_lock);
+        if (!tt::try_hash_insert_probe(g_text_log_sections)) return FALSE;
         tok = g_next_text_log_section++;
         if (tok == 0) tok = g_next_text_log_section++;
         g_text_log_sections.insert(tok);
     }
-    *token_out = tok;
+    if (!tt_probe_poke_copy(token_out, &tok, sizeof tok)) {
+        tt::ScopedLock l(g_setup_misc_lock);
+        g_text_log_sections.erase(tok);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionW(const WCHAR *name, DWORD flags, const WCHAR *inf, uint64_t *token_out)

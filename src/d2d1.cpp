@@ -974,9 +974,7 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
         b_u.end();
         if (FAILED(hr)) { b->Release(); return hr; }
     }
-    b->publish();
-    *out = b;
-    return S_OK;
+    return d2d_publish_out(out, b);
 }
 /* a bitmap over an existing texture (DXGI surfaces, swap chain buffers) */
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out)
@@ -1015,9 +1013,7 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
     d_u.end();
     d->Release();
     if (FAILED(hr)) return hr;
-    b->publish();
-    *out = b;
-    return S_OK;
+    return d2d_publish_out(out, b);
 }
 namespace {
 struct ComPin {

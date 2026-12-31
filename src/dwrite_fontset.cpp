@@ -936,6 +936,18 @@ tt::LiveSet<FontSet, IDWriteFontSet> &font_set_live()
     return *s;
 }
 
+template <class Out, class Obj>
+static inline HRESULT dwrite_publish_fontset(Out **out, Obj *fs)
+{
+    fs->publish();
+    Out *p = fs;
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
+        fs->Release();
+        return E_INVALIDARG;
+    }
+    return S_OK;
+}
+
 struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     std::vector<std::shared_ptr<FontSetEntry>> entries;
     bool is_system = false;
@@ -1170,9 +1182,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
-        fs->publish();
-        *fontset = fs;
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
     /* Slot 12: GetMatchingFonts(props, count, &fontset)
      * Duplicate propertyIds are ORed; distinct propertyIds are ANDed. */
@@ -1197,9 +1207,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 fs->entries.push_back(e);
             }
         }
-        fs->publish();
-        *fontset = fs;
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
 
     /* ---- IDWriteFontSet1 */
@@ -1433,9 +1441,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 fs->entries.push_back(e);
             }
         }
-        fs->publish();
-        *fontset = fs;
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
     /* Slot 5 of IDWriteFontSet1: GetFilteredFontIndices(ranges, ...) */
     HRESULT WINAPI GetFilteredFontIndices(const DWRITE_FONT_AXIS_RANGE_ *ranges, UINT32 num_ranges, BOOL select_any_range,
@@ -1916,17 +1922,15 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
 
     HRESULT WINAPI CreateFontSet(IDWriteFontSet **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
+        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset)) || !tt_poke_zero(fontset, sizeof(*fontset))) return E_INVALIDARG;
         auto *fs = new (std::nothrow) FontSet();
-        if (!fs) { *fontset = NULL; return E_OUTOFMEMORY; }
+        if (!fs) return E_OUTOFMEMORY;
         {
             tt::ScopedLock g(lock);
-            if (!vec_ready(fs->entries, entries.size())) { g.unlock(); delete fs; *fontset = NULL; return E_OUTOFMEMORY; }
+            if (!vec_ready(fs->entries, entries.size())) { g.unlock(); delete fs; return E_OUTOFMEMORY; }
             fs->entries = entries;
         }
-        fs->publish();
-        *fontset = fs;
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
 
     /* ---- IDWriteFontSetBuilder1 */
@@ -2136,18 +2140,23 @@ HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &de
         if (!e) { delete fs; return E_OUTOFMEMORY; }
         fs->entries.push_back(std::move(e));
     }
-    fs->publish();
-    *out = fs;
-    return S_OK;
+    return tt_dwrite_fontset::dwrite_publish_fontset(out, fs);
 }
 
 HRESULT dwrite_create_font_set_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    IDWriteFontSet *z = NULL;
+    if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_INVALIDARG;
     IDWriteFontSet1 *fs1 = NULL;
     HRESULT hr = dwrite_create_font_set1_from_descs(descs, &fs1);
-    *out = fs1;
+    if (hr >= 0 && fs1) {
+        IDWriteFontSet *res = fs1;
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) {
+            fs1->Release();
+            return E_INVALIDARG;
+        }
+    }
     return hr;
 }
 

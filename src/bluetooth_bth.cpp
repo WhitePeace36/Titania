@@ -619,21 +619,22 @@ static WINAPI DWORD tt_BluetoothSdpGetString(const BYTE *pRecordStream, ULONG cb
 
 static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAMS_ *pbtfrp, HANDLE *phRadio)
 {
-    if (!pbtfrp || !tt_mem_readable(pbtfrp, sizeof(*pbtfrp))) {
+    BLUETOOTH_FIND_RADIO_PARAMS_ params{};
+    if (!pbtfrp || !tt_probe_peek_copy(&params, pbtfrp, sizeof(params))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    BLUETOOTH_FIND_RADIO_PARAMS_ params{};
-    memcpy(&params, pbtfrp, sizeof(params));
     if (params.dwSize != sizeof(params)) {
         tt_set_last_error(ERR_REVISION_MISMATCH_);
         return nullptr;
     }
-    if (phRadio && !tt_mem_writable(phRadio, sizeof(*phRadio))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
+    if (phRadio) {
+        HANDLE z = nullptr;
+        if (!tt_probe_poke_copy(phRadio, &z, sizeof(z))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
     }
-    if (phRadio) *phRadio = nullptr;
 
     tt_bt_snapshot snap;
     if (!tt_bluez_query_snapshot(snap) || snap.adapters.empty()) {
@@ -652,11 +653,27 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
     {
         auto &st = bth_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.find_handles) || !tt::try_hash_insert_probe(st.radio_finds)) {
+            lk.unlock();
+            if (hRadio) tt_handle_close(hRadio);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         hFind = (HANDLE)(st.next_find++);
         st.find_handles[hFind] = BthFindKind::Radio;
         st.radio_finds[hFind] = BthRadioFind{ std::move(snap.adapters), 1u };
     }
-    if (phRadio) *phRadio = hRadio;
+    if (phRadio && !tt_probe_poke_copy(phRadio, &hRadio, sizeof(hRadio))) {
+        {
+            auto &st = bth_state();
+            tt::ScopedLock lk(st.mu);
+            st.find_handles.erase(hFind);
+            st.radio_finds.erase(hFind);
+        }
+        tt_handle_close(hRadio);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     tt_set_last_error(ERROR_SUCCESS);
     return hFind;
 }
@@ -701,7 +718,11 @@ static WINAPI BOOL tt_BluetoothFindNextRadio(HANDLE hFind, HANDLE *phRadio)
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-        *phRadio = hRadio;
+        if (!tt_probe_poke_copy(phRadio, &hRadio, sizeof(hRadio))) {
+            tt_handle_close(hRadio);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
     tt_set_last_error(ERROR_SUCCESS);
     return TRUE;
@@ -774,11 +795,22 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
     {
         auto &st = bth_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.find_handles) || !tt::try_hash_insert_probe(st.device_finds)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         hFind = (HANDLE)(st.next_find++);
         st.find_handles[hFind] = BthFindKind::Device;
         st.device_finds[hFind] = BthDeviceFind{ std::move(matched), 1u };
     }
-    memcpy(pbtdi, &out, sizeof(out));
+    if (!tt_probe_poke_copy(pbtdi, &out, sizeof(out))) {
+        auto &st = bth_state();
+        tt::ScopedLock lk(st.mu);
+        st.find_handles.erase(hFind);
+        st.device_finds.erase(hFind);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     tt_set_last_error(ERROR_SUCCESS);
     return hFind;
 }
@@ -1004,19 +1036,25 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE
     if (!phRegHandle || !tt_mem_writable(phRegHandle, sizeof(*phRegHandle)) || !pfnCallback)
         return ERROR_INVALID_PARAMETER;
     if (pbtdi) {
-        if (!tt_mem_readable(pbtdi, sizeof(*pbtdi))) return ERROR_INVALID_PARAMETER;
         DWORD sz = 0;
-        memcpy(&sz, pbtdi, sizeof(sz));
+        if (!tt_mem_readable(pbtdi, sizeof(*pbtdi)) || !tt_probe_peek_copy(&sz, pbtdi, sizeof(sz)))
+            return ERROR_INVALID_PARAMETER;
         if (sz != sizeof(*pbtdi)) return ERROR_INVALID_PARAMETER;
     }
     HANDLE h = nullptr;
     {
         auto &st = bth_state();
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.auth_regs)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_auth++);
         st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, false };
     }
-    *phRegHandle = h;
+    if (!tt_probe_poke_copy(phRegHandle, &h, sizeof(h))) {
+        auto &st = bth_state();
+        tt::ScopedLock lk(st.mu);
+        st.auth_regs.erase(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1031,10 +1069,15 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
     HANDLE h = nullptr;
     {
         tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.auth_regs)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_auth++);
         st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
     }
-    *phRegHandle = h;
+    if (!tt_probe_poke_copy(phRegHandle, &h, sizeof(h))) {
+        tt::ScopedLock lk(st.mu);
+        st.auth_regs.erase(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     tt_set_last_error(0);
     return ERROR_SUCCESS;
 }

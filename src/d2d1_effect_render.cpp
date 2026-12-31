@@ -2169,9 +2169,13 @@ HRESULT effect_snapshot(Effect *e, Device *dev, Effect **out, int *depth)
         copy[k]->frozen = true;
         copy[k]->publish();
     }
-    *out = copy.back();
-    (*out)->AddRef();
+    Effect *top = copy.back();
+    top->AddRef();
     for (Effect *c : copy) if (c) c->Release();   /* each is kept by its users now */
+    if (!tt_probe_poke_copy(out, &top, sizeof(top))) {
+        top->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT effect_bounds(const EffectHost &h, Effect *e, D2D1_RECT_F *out)

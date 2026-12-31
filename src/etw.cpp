@@ -4003,22 +4003,32 @@ static bool wmi_block_valid(HANDLE h) { return wmi_block_lookup(h, nullptr); }
 static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
 {
     (void)access;
-    if (!guid || !handle || !tt_mem_readable(guid, sizeof *guid) || !tt_mem_writable(handle, sizeof *handle)) {
+    GUID g = {};
+    if (!guid || !handle || !tt_mem_writable(handle, sizeof *handle) || !tt_probe_peek_copy(&g, guid, sizeof g)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
     }
-    GUID g = {};
-    memcpy(&g, guid, sizeof g);
     uintptr_t v = 0;
     {
         tt::ScopedLock lock(wmi_block_lock);
+        if (!tt::try_hash_insert_probe(wmi_blocks)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         do {
             v = wmi_block_next++;
             if (!v) v = wmi_block_next++;
         } while (wmi_blocks.count(v));
         wmi_blocks[v] = g;
     }
-    *handle = (HANDLE)v;
+    HANDLE hv = (HANDLE)v;
+    if (!tt_probe_poke_copy(handle, &hv, sizeof hv)) {
+        tt::ScopedLock lock(wmi_block_lock);
+        auto it = wmi_blocks.find(v);
+        if (it != wmi_blocks.end() && memcmp(&it->second, &g, sizeof g) == 0) wmi_blocks.erase(it);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI ULONG tt_WmiCloseBlock(HANDLE h)

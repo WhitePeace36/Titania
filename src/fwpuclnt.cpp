@@ -3294,16 +3294,26 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
     auto gcpid = kapi<gcpid_t>("kernel32", "GetCurrentProcessId");
     sr.pid = gcpid ? gcpid() : 0;
 
-    HANDLE h;
+    HANDLE h = nullptr;
+    GUID my_key{};
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
+        if (!tt::try_hash_insert_probe(eng.sessions)) return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
         if (is_zero_guid(sr.key)) sr.key = gen_guid(eng.guid_seq++);
+        my_key = sr.key;
         h = eng.alloc_handle_locked();
         sr.handle = h;
         eng.sessions.emplace(h, std::move(sr));
     }
-    *engineHandle = h;
+    if (!tt_probe_poke_copy(engineHandle, &h, sizeof h)) {
+        FwpEngine &eng = engine();
+        tt::ScopedLock g(eng.lock);
+        auto it = eng.sessions.find(h);
+        if (it != eng.sessions.end() && memcmp(&it->second.key, &my_key, sizeof my_key) == 0)
+            eng.sessions.erase(it);
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 

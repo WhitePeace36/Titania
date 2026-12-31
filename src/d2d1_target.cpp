@@ -2806,9 +2806,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_bitmap_brush(RT *r, ID
     if (bm && bm->dev->dev != r->dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     auto *br = new (std::nothrow) BitmapBrush(r->factory, bm.get(), d.extendModeX, d.extendModeY, d.interpolationMode, pp);
     if (!br) return E_OUTOFMEMORY;
-    br->publish();
-    *out = br;
-    return S_OK;
+    return d2d_publish_out(out, br);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_solid_color_brush(RT *r, const D2D1_COLOR_F *c, const D2D1_BRUSH_PROPERTIES *p, ID2D1SolidColorBrush **out)
@@ -2822,9 +2820,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_solid_color_brush(RT *
     if (!c || !rt_probe_opt(c, cv, cp) || !rt_probe_opt(p, pv, pp)) return E_INVALIDARG;
     auto *br = new (std::nothrow) SolidBrush(r->factory, cv, pp);
     if (!br) return E_OUTOFMEMORY;
-    br->publish();
-    *out = br;
-    return S_OK;
+    return d2d_publish_out(out, br);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_gradient_stop_collection(RT *r, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, ID2D1GradientStopCollection **out)
@@ -2846,9 +2842,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_linear_gradient_brush(
     if (gs->factory != r->factory) return D2DERR_WRONG_FACTORY;
     auto *br = new (std::nothrow) LinearBrush(r->factory, lpv, pp, gs.get());
     if (!br) return E_OUTOFMEMORY;
-    br->publish();
-    *out = br;
-    return S_OK;
+    return d2d_publish_out(out, br);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_radial_gradient_brush(RT *r, const D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES *rp, const D2D1_BRUSH_PROPERTIES *p, ID2D1GradientStopCollection *g, ID2D1RadialGradientBrush **out)
@@ -2864,9 +2858,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_radial_gradient_brush(
     if (gs->factory != r->factory) return D2DERR_WRONG_FACTORY;
     auto *br = new (std::nothrow) RadialBrush(r->factory, rpv, pp, gs.get());
     if (!br) return E_OUTOFMEMORY;
-    br->publish();
-    *out = br;
-    return S_OK;
+    return d2d_publish_out(out, br);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_compatible_rt(RT *r, const D2D1_SIZE_F *size, const D2D1_SIZE_U *px, const D2D1_PIXEL_FORMAT *fmt, UINT32 options, tt::IUnknown **out)
@@ -2887,14 +2879,13 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_compatible_rt(RT *r, c
 static HRESULT WINAPI __attribute__((noinline)) rt_create_layer(RT *r, const D2D1_SIZE_F *size, ID2D1Layer **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    ID2D1Layer *null_l = nullptr;
     D2D1_SIZE_F sv = { 0, 0 };
     const D2D1_SIZE_F *sp = nullptr;
-    if (!rt_probe_opt(size, sv, sp)) { *out = nullptr; return E_INVALIDARG; }
+    if (!rt_probe_opt(size, sv, sp)) { (void)tt_probe_poke_copy(out, &null_l, sizeof null_l); return E_INVALIDARG; }
     auto *la = new (std::nothrow) Layer(r->factory, sv);
-    if (!la) { *out = nullptr; return E_OUTOFMEMORY; }
-    la->publish();
-    *out = la;
-    return S_OK;
+    if (!la) { (void)tt_probe_poke_copy(out, &null_l, sizeof null_l); return E_OUTOFMEMORY; }
+    return d2d_publish_out(out, la);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_mesh(RT *r, tt::IUnknown **out)
@@ -3453,9 +3444,7 @@ HRESULT WINAPI DCFront::CreateImageBrush(ID2D1Image *img, const D2D1_IMAGE_BRUSH
     if (ipv.extendModeX > 2 || ipv.extendModeY > 2 || ipv.interpolationMode > 5 || (img && !is_image(img))) return E_INVALIDARG;
     auto *br = new (std::nothrow) ImageBrush(r->factory, img, ipv, pp);
     if (!br) return E_OUTOFMEMORY;
-    br->publish();
-    *out = br;
-    return S_OK;
+    return d2d_publish_out(out, br);
 }
 HRESULT WINAPI DCFront::CreateBitmapBrush1(ID2D1Bitmap *b, const D2D1_BITMAP_BRUSH_PROPERTIES1 *bp, const D2D1_BRUSH_PROPERTIES *p, ID2D1BitmapBrush1 **out)
 {
@@ -3473,18 +3462,14 @@ HRESULT WINAPI DCFront::CreateBitmapBrush1(ID2D1Bitmap *b, const D2D1_BITMAP_BRU
     if (bm && bm->dev->dev != r->dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     auto *br = new (std::nothrow) BitmapBrush(r->factory, bm.get(), d.extendModeX, d.extendModeY, d.interpolationMode, pp);
     if (!br) return E_OUTOFMEMORY;
-    br->publish();
-    *out = br;
-    return S_OK;
+    return d2d_publish_out(out, br);
 }
 HRESULT WINAPI DCFront::CreateCommandList(ID2D1CommandList **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     auto *cl = new (std::nothrow) CommandList(r->dev, r);
-    if (!cl) { *out = nullptr; return E_OUTOFMEMORY; }
-    cl->publish();
-    *out = cl;
-    return S_OK;
+    if (!cl) return E_OUTOFMEMORY;
+    return d2d_publish_out(out, cl);
 }
 BOOL WINAPI DCFront::IsDxgiFormatSupported(UINT32 f)
 {
@@ -3922,9 +3907,7 @@ HRESULT DCFront::create_realization(ID2D1Geometry *g, bool stroked, float w, ID2
     if (FAILED(hr)) return hr;
     auto *rz = new (std::nothrow) Realization(r->dev, g, stroked, w, s);
     if (!rz) return E_OUTOFMEMORY;
-    rz->publish();
-    *out = rz;
-    return S_OK;
+    return d2d_publish_out(out, rz);
 }
 HRESULT WINAPI DCFront::CreateFilledGeometryRealization(ID2D1Geometry *g, FLOAT, ID2D1GeometryRealization **out)
 {
@@ -5067,16 +5050,12 @@ template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void
     if (is_context_iid(*piid)) {
         auto *d = new (std::nothrow) DCTearOff(core, self);
         if (!d) return E_OUTOFMEMORY;
-        d->publish();
-        *out = static_cast<ID2D1DeviceContext7 *>(d);
-        return S_OK;
+        return d2d_publish_out(out, d, static_cast<void *>(static_cast<ID2D1DeviceContext7 *>(d)));
     }
     if (*piid == IID_ID2D1GdiInteropRenderTarget_) {
         auto *g = new (std::nothrow) GdiTearOff(core, self);
         if (!g) return E_OUTOFMEMORY;
-        g->publish();
-        *out = static_cast<ID2D1GdiInteropRenderTarget *>(g);
-        return S_OK;
+        return d2d_publish_out(out, g, static_cast<void *>(static_cast<ID2D1GdiInteropRenderTarget *>(g)));
     }
     return E_NOINTERFACE;
 }
@@ -5452,9 +5431,7 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
     o->core.pf = pf;
     o->core.set_target(b);
     o->bitmap = b;   /* adopts */
-    o->publish();
-    *out = static_cast<ID2D1BitmapRenderTarget *>(o);
-    return S_OK;
+    return d2d_publish_out(out, o, static_cast<tt::IUnknown *>(static_cast<ID2D1BitmapRenderTarget *>(o)));
 }
 static bool rt_props(const D2D1_RENDER_TARGET_PROPERTIES *p, float *dx, float *dy)
 {
@@ -5628,9 +5605,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
         }
     }
     if (FAILED(hr)) return hr;
-    o->publish();
-    *out = o;
-    return S_OK;
+    return d2d_publish_out(out, o);
 }
 HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1DCRenderTarget **out)
 {
@@ -5661,9 +5636,7 @@ HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES
     }
     if (dev) dev->Release();
     if (!o) return E_OUTOFMEMORY;
-    o->publish();
-    *out = o;
-    return S_OK;
+    return d2d_publish_out(out, o);
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
@@ -5747,9 +5720,7 @@ HRESULT WINAPI Device::CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 
     if (!o) return E_OUTOFMEMORY;
     AddRef();
     rt_setup(o->core, factory, this, RT_CONTEXT, 96, 96);
-    o->publish();
-    *out = o;
-    return S_OK;
+    return d2d_publish_out(out, o);
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 

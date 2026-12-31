@@ -37,6 +37,7 @@
 #include <new>
 #include <atomic>
 #include <set>
+#include <unordered_set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -940,6 +941,7 @@ struct prn_handle {
     tt_devmodew def_dm = {};
     tt_print_job *job = nullptr; /* StartDocPrinter */
     bool in_page = false;
+    uint64_t gen = 0;
     struct added { int id; std::string path; };
     std::vector<added> added_jobs;   /* AddJob, waiting for ScheduleJob */
     prn_handle()
@@ -955,8 +957,43 @@ struct prn_handle {
     prn_handle &operator=(const prn_handle &) = delete;
 };
 pthread_mutex_t handles_mu = PTHREAD_MUTEX_INITIALIZER;
-std::set<prn_handle *> handles;
+std::unordered_set<prn_handle *> handles;
+uint64_t handles_gen = 0;
 void unref(prn_handle *h) { if (h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete h; }
+bool publish_prn_handle(prn_handle *h, HANDLE *out)
+{
+    uint64_t my_gen = 0;
+    bool ins_ok = false;
+    {
+        tt::ScopedLock g(handles_mu);
+        if (tt::try_hash_insert_probe(handles)) {
+            my_gen = ++handles_gen;
+            h->gen = my_gen;
+            handles.insert(h);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete h; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    HANDLE hp = (HANDLE)h;
+    if (!tt_probe_poke_copy(out, &hp, sizeof hp)) {
+        bool owned = false;
+        {
+            tt::ScopedLock g(handles_mu);
+            auto it = handles.find(h);
+            if (it != handles.end() && (*it)->gen == my_gen) {
+                handles.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            { tt::ScopedLock lk(h->mu); h->closed = true; }
+            unref(h);
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    return true;
+}
 /* one call's use of a printer handle: counted (ClosePrinter never frees it under us) and locked */
 class handle_use {
     prn_handle *p_ = nullptr;
@@ -1071,17 +1108,7 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
             h->def_dm = raw_dm;
         }
     }
-    bool ins_ok = false;
-    {
-        tt::ScopedLock g(handles_mu);
-        if (tt::try_alloc_probe(sizeof(prn_handle *) + 64u)) {
-            handles.insert(h);
-            ins_ok = true;
-        }
-    }
-    if (!ins_ok) { delete h; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *out = (HANDLE)h;
-    return TRUE;
+    return publish_prn_handle(h, out) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_OpenPrinterW(LPWSTR name, HANDLE *h, void *def)
 {
@@ -1903,17 +1930,7 @@ bool tt_ws_open_printer_handle(const tt_printer_desc &desc, const tt_devmodew *d
     h->server = false;
     h->p = desc;
     if (dm) h->dm = *dm; else default_devmode(desc, &h->dm);
-    bool ins_ok = false;
-    {
-        tt::ScopedLock g(handles_mu);
-        if (tt::try_alloc_probe(sizeof(prn_handle *) + 64u)) {
-            handles.insert(h);
-            ins_ok = true;
-        }
-    }
-    if (!ins_ok) { delete h; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    *out = (HANDLE)h;
-    return true;
+    return publish_prn_handle(h, out);
 }
 bool tt_ws_reset_handle(HANDLE hp, const void *devmode, bool wide)
 {

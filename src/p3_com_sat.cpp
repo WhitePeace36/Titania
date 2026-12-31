@@ -43,6 +43,8 @@
 #include <memory>
 #include <new>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -423,14 +425,70 @@ struct OleCliObj {
     LONG last_error = OLE_OK;
     LONG last_method = 0; /* OLE_NONE */
     UINT last_verb = 0;
+    uint64_t gen = 0;
     std::map<UINT, HANDLE> formats;
 };
 
 static pthread_mutex_t g_olecli_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::map<LONG_PTR, OleClientDoc> g_olecli_docs;
-static std::set<OleCliObj *> g_olecli_objs;
-static std::map<LONG_PTR, OleCliObj *> g_olecli_srv_locks;
+static std::unordered_map<LONG_PTR, OleClientDoc> g_olecli_docs;
+static std::unordered_set<OleCliObj *> g_olecli_objs;
+static std::unordered_map<LONG_PTR, OleCliObj *> g_olecli_srv_locks;
 static LONG_PTR g_olecli_next_lh = 1000;
+static uint64_t g_olecli_gen = 0;
+
+static LONG olecli_publish_obj(OleCliObj *obj, LONG_PTR lhDoc, void **ppObj)
+{
+    uint64_t my_gen = 0;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
+            l.unlock();
+            delete obj;
+            return OLE_ERROR_HANDLE;
+        }
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) {
+            l.unlock();
+            delete obj;
+            return OLE_ERROR_MEMORY;
+        }
+        my_gen = ++g_olecli_gen;
+        obj->gen = my_gen;
+        g_olecli_objs.insert(obj);
+    }
+    void *out_p = obj;
+    if (!tt_probe_poke_copy(ppObj, &out_p, sizeof out_p)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_olecli_lock);
+            auto it = g_olecli_objs.find(obj);
+            if (it != g_olecli_objs.end() && (*it)->gen == my_gen) {
+                g_olecli_objs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete obj;
+        return OLE_ERROR_OBJECT;
+    }
+    return OLE_OK;
+}
+static LONG olecli_poke_registered_obj(OleCliObj *obj, uint64_t my_gen, void **ppObj)
+{
+    void *out_p = obj;
+    if (!tt_probe_poke_copy(ppObj, &out_p, sizeof out_p)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_olecli_lock);
+            auto it = g_olecli_objs.find(obj);
+            if (it != g_olecli_objs.end() && (*it)->gen == my_gen) {
+                g_olecli_objs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete obj;
+        return OLE_ERROR_OBJECT;
+    }
+    return OLE_OK;
+}
 
 static bool olecli_read_cstr(const char *p, std::string &out)
 {
@@ -544,16 +602,7 @@ static WINAPI LONG tt_olecli_OleCreate(const char *pszProtocol, void *pClient, c
     obj->lh_doc = lhDoc;
     obj->cls = std::move(cls);
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
-            delete obj;
-            return OLE_ERROR_HANDLE;
-        }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 static WINAPI LONG tt_olecli_OleCreateFromFile(const char *pszProtocol, void *pClient, const char *pszClass,
@@ -576,16 +625,7 @@ static WINAPI LONG tt_olecli_OleCreateFromFile(const char *pszProtocol, void *pC
     obj->cls = std::move(cls);
     obj->source_file = std::move(file);
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
-            delete obj;
-            return OLE_ERROR_HANDLE;
-        }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 /* OLE 1.0 OleLoadFromStream(LPOLESTREAM, LPCSTR, LPOLECLIENT, LHCLIENTDOC, LPCSTR, LPOLEOBJECT *) */
@@ -605,16 +645,7 @@ static WINAPI LONG tt_olecli_OleLoadFromStream(void *lpStream, const char *lpszP
     obj->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
     obj->lh_doc = lhClientDoc;
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhClientDoc) == g_olecli_docs.end()) {
-            delete obj;
-            return OLE_ERROR_HANDLE;
-        }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhClientDoc, ppObj);
 }
 
 /* OLE 1.0 OleSaveToStream(LPOLEOBJECT, LPOLESTREAM), distinct from ole32's OLE 2.0 OleSaveToStream */
@@ -637,10 +668,15 @@ static WINAPI LONG tt_OleRegisterClientDoc(const char *pszClass, const char *psz
     LONG_PTR lh = 0;
     {
         tt::ScopedLock l(g_olecli_lock);
+        if (!tt::try_hash_insert_probe(g_olecli_docs)) return OLE_ERROR_MEMORY;
         lh = ++g_olecli_next_lh;
         g_olecli_docs[lh] = OleClientDoc{ lh, std::move(cls), std::move(doc), false };
     }
-    *plhDoc = lh;
+    if (!tt_probe_poke_copy(plhDoc, &lh, sizeof lh)) {
+        tt::ScopedLock l(g_olecli_lock);
+        g_olecli_docs.erase(lh);
+        return OLE_ERROR_NAME;
+    }
     return OLE_OK;
 }
 
@@ -738,16 +774,7 @@ static WINAPI LONG tt_OleCreateFromClip(const char *pszProtocol, void *pClient, 
     obj->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
     obj->lh_doc = lhDoc;
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
-            delete obj;
-            return OLE_ERROR_HANDLE;
-        }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 static WINAPI LONG tt_OleCreateLinkFromClip(const char *pszProtocol, void *pClient, LONG_PTR lhDoc,
@@ -771,16 +798,7 @@ static WINAPI LONG tt_OleCreateLinkFromClip(const char *pszProtocol, void *pClie
     obj->type = OT_LINK;
     obj->lh_doc = lhDoc;
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
-            delete obj;
-            return OLE_ERROR_HANDLE;
-        }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 static WINAPI LONG tt_OleQueryType(void *pObj, LONG *plType)
@@ -886,20 +904,23 @@ static WINAPI LONG tt_OleClone(void *pObj, void *pClient, LONG_PTR lhDoc, const 
     std::string new_name;
     if (pszObjName && !olecli_read_cstr(pszObjName, new_name)) return OLE_ERROR_NAME;
     OleCliObj *copy = nullptr;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) return OLE_ERROR_MEMORY;
         copy = new (std::nothrow) OleCliObj(**it);
         if (!copy) return OLE_ERROR_MEMORY;
         copy->lpvtbl = &g_olecli_vtbl;
         copy->lh_doc = lhDoc;
         if (pszObjName) copy->name = std::move(new_name);
+        my_gen = ++g_olecli_gen;
+        copy->gen = my_gen;
         g_olecli_objs.insert(copy);
     }
-    *ppObj = copy;
-    return OLE_OK;
+    return olecli_poke_registered_obj(copy, my_gen, ppObj);
 }
 
 static WINAPI LONG tt_OleCopyFromLink(void *pObj, const char *pszProtocol, void *pClient,
@@ -913,22 +934,25 @@ static WINAPI LONG tt_OleCopyFromLink(void *pObj, const char *pszProtocol, void 
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
     if (!pObj) return OLE_ERROR_OBJECT;
     OleCliObj *copy = nullptr;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
         if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) return OLE_ERROR_MEMORY;
         copy = new (std::nothrow) OleCliObj(**it);
         if (!copy) return OLE_ERROR_MEMORY;
         copy->lpvtbl = &g_olecli_vtbl;
         copy->type = OT_EMBEDDED;
         copy->lh_doc = lhDoc;
         if (pszObjName) copy->name = std::move(name);
+        my_gen = ++g_olecli_gen;
+        copy->gen = my_gen;
         g_olecli_objs.insert(copy);
     }
-    *ppObj = copy;
-    return OLE_OK;
+    return olecli_poke_registered_obj(copy, my_gen, ppObj);
 }
 
 static WINAPI LONG tt_OleEqual(void *pObj1, void *pObj2)
@@ -1169,21 +1193,24 @@ static WINAPI LONG tt_OleObjectConvert(void *pObj, const char *pszProtocol, void
     if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
     if (!pObj) return OLE_ERROR_OBJECT;
     OleCliObj *conv = nullptr;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) return OLE_ERROR_MEMORY;
         conv = new (std::nothrow) OleCliObj(**it);
         if (!conv) return OLE_ERROR_MEMORY;
         conv->lpvtbl = &g_olecli_vtbl;
         conv->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
         conv->lh_doc = lhDoc;
         if (pszObjName) conv->name = std::move(name);
+        my_gen = ++g_olecli_gen;
+        conv->gen = my_gen;
         g_olecli_objs.insert(conv);
     }
-    *ppObj = conv;
-    return OLE_OK;
+    return olecli_poke_registered_obj(conv, my_gen, ppObj);
 }
 
 static WINAPI LONG tt_OleCreateFromTemplate(const char *pszProtocol, void *pClient, const char *pszTemplate,
@@ -1204,13 +1231,7 @@ static WINAPI LONG tt_OleCreateFromTemplate(const char *pszProtocol, void *pClie
     obj->lh_doc = lhDoc;
     obj->source_file = std::move(tmpl);
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) { delete obj; return OLE_ERROR_HANDLE; }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 static WINAPI LONG tt_OleCreateLinkFromFile(const char *pszProtocol, void *pClient, const char *pszClass,
@@ -1235,13 +1256,7 @@ static WINAPI LONG tt_OleCreateLinkFromFile(const char *pszProtocol, void *pClie
     obj->source_file = std::move(file);
     obj->source_item = std::move(item);
     obj->name = std::move(name);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) { delete obj; return OLE_ERROR_HANDLE; }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 static WINAPI LONG tt_OleCreateInvisible(const char *pszProtocol, void *pClient, const char *pszClass,
@@ -1263,13 +1278,7 @@ static WINAPI LONG tt_OleCreateInvisible(const char *pszProtocol, void *pClient,
     obj->cls = std::move(cls);
     obj->name = std::move(name);
     obj->is_open = (fActivate != 0);
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) { delete obj; return OLE_ERROR_HANDLE; }
-        g_olecli_objs.insert(obj);
-    }
-    *ppObj = obj;
-    return OLE_OK;
+    return olecli_publish_obj(obj, lhDoc, ppObj);
 }
 
 static WINAPI LONG tt_OleQueryReleaseStatus(void *pObj)
@@ -1364,10 +1373,15 @@ static WINAPI LONG tt_OleLockServer(void *pObj, LONG_PTR *plhSrvr)
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
         if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+        if (!tt::try_hash_insert_probe(g_olecli_srv_locks)) return OLE_ERROR_MEMORY;
         lh = ++g_olecli_next_lh;
         g_olecli_srv_locks[lh] = *it;
     }
-    *plhSrvr = lh;
+    if (!tt_probe_poke_copy(plhSrvr, &lh, sizeof lh)) {
+        tt::ScopedLock l(g_olecli_lock);
+        g_olecli_srv_locks.erase(lh);
+        return OLE_ERROR_OBJECT;
+    }
     return OLE_OK;
 }
 
@@ -1542,8 +1556,8 @@ struct OleServerDocEntry {
     bool saved;
 };
 static pthread_mutex_t g_olesvr_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::map<LONG_PTR, OleServerEntry> g_olesvr_servers;
-static std::map<LONG_PTR, OleServerDocEntry> g_olesvr_docs;
+static std::unordered_map<LONG_PTR, OleServerEntry> g_olesvr_servers;
+static std::unordered_map<LONG_PTR, OleServerDocEntry> g_olesvr_docs;
 static LONG_PTR g_olesvr_next = 2000;
 
 static WINAPI LONG tt_OleRegisterServer(const char *pszClass, void *pServer, LONG_PTR *plhSrvr, HANDLE hInst, LONG use)
@@ -1554,10 +1568,15 @@ static WINAPI LONG tt_OleRegisterServer(const char *pszClass, void *pServer, LON
     LONG_PTR lh = 0;
     {
         tt::ScopedLock l(g_olesvr_lock);
+        if (!tt::try_hash_insert_probe(g_olesvr_servers)) return OLE_ERROR_MEMORY;
         lh = ++g_olesvr_next;
         g_olesvr_servers[lh] = OleServerEntry{ lh, std::move(cls), pServer, hInst, use, false };
     }
-    *plhSrvr = lh;
+    if (!tt_probe_poke_copy(plhSrvr, &lh, sizeof lh)) {
+        tt::ScopedLock l(g_olesvr_lock);
+        g_olesvr_servers.erase(lh);
+        return OLE_ERROR_NAME;
+    }
     return OLE_OK;
 }
 
@@ -1605,10 +1624,15 @@ static WINAPI LONG tt_OleRegisterServerDoc(LONG_PTR lhSrvr, const char *pszDocNa
     {
         tt::ScopedLock l(g_olesvr_lock);
         if (g_olesvr_servers.find(lhSrvr) == g_olesvr_servers.end()) return OLE_ERROR_HANDLE;
+        if (!tt::try_hash_insert_probe(g_olesvr_docs)) return OLE_ERROR_MEMORY;
         lh = ++g_olesvr_next;
         g_olesvr_docs[lh] = OleServerDocEntry{ lh, lhSrvr, std::move(doc_name), pDoc, false };
     }
-    *plhDoc = lh;
+    if (!tt_probe_poke_copy(plhDoc, &lh, sizeof lh)) {
+        tt::ScopedLock l(g_olesvr_lock);
+        g_olesvr_docs.erase(lh);
+        return OLE_ERROR_NAME;
+    }
     return OLE_OK;
 }
 

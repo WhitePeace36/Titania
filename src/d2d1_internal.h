@@ -1939,6 +1939,22 @@ HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2]);
  * an empty list: all 0; everything: +-FLT_MAX */
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out);
 D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r);   /* the box of the transformed rectangle */
+/* Publish a newly-created D2D COM object into the live table and safely store *out (releasing on fault). */
+template <class Out, class Obj>
+static inline HRESULT d2d_publish_out(Out **out, Obj *obj, Out *iface)
+{
+    obj->publish();
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) {
+        obj->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
+template <class Out, class Obj>
+static inline HRESULT d2d_publish_out(Out **out, Obj *obj)
+{
+    return d2d_publish_out(out, obj, static_cast<Out *>(obj));
+}
 /* defined in one of d2d1.cpp and d2d1_target.cpp and used by the other */
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out);

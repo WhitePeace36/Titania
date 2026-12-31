@@ -685,9 +685,9 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
     constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
     constexpr DWORD kCallHubTracking = 0x80000000u;
     if (params) {
-        if (!tt_mem_writable(params, sizeof(DWORD))) return LINEERR_INVALPOINTER_;
         DWORD total_sz = 0;
-        memcpy(&total_sz, &params->dwTotalSize, sizeof(total_sz));
+        if (!tt_mem_writable(params, sizeof(DWORD)) || !tt_probe_peek_copy(&total_sz, &params->dwTotalSize, sizeof(total_sz)))
+            return LINEERR_INVALPOINTER_;
         if (total_sz < kInitExMinSize) return LINEERR_STRUCTURETOOSMALL_;
         if (!tt_mem_writable(params, kInitExMinSize)) return LINEERR_INVALPOINTER_;
     }
@@ -701,9 +701,11 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
     DWORD opts = LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_;
     HANDLE ev = nullptr;
     if (p_api_ver) {
-        if (!tt_mem_writable(p_api_ver, sizeof(*p_api_ver))) return LINEERR_INVALPOINTER_;
-        if (*p_api_ver < 0x00010003u) return LINEERR_INCOMPATIBLEAPIVERSION_;
-        api_ver = std::min<DWORD>(*p_api_ver, 0x00020002u);
+        DWORD in_ver = 0;
+        if (!tt_mem_writable(p_api_ver, sizeof(*p_api_ver)) || !tt_probe_peek_copy(&in_ver, p_api_ver, sizeof(in_ver)))
+            return LINEERR_INVALPOINTER_;
+        if (in_ver < 0x00010003u) return LINEERR_INCOMPATIBLEAPIVERSION_;
+        api_ver = std::min<DWORD>(in_ver, 0x00020002u);
     }
     if (params) {
         if ((const void *)params == (const void *)ph_app ||
@@ -711,34 +713,61 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
             (p_api_ver && (const void *)params == (const void *)p_api_ver))
             return LINEERR_INVALPOINTER_;
         DWORD raw_opts = 0;
-        memcpy(&raw_opts, &params->dwOptions, sizeof(raw_opts));
+        if (!tt_probe_peek_copy(&raw_opts, &params->dwOptions, sizeof(raw_opts))) return LINEERR_INVALPOINTER_;
         if (raw_opts & ~(kCallHubTracking | 0x3u)) return LINEERR_INVALPARAM_;
         opts = raw_opts & 0x3u;
         if (opts != LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_ &&
             opts != LINEINITIALIZEEXOPTION_USEEVENT_ &&
             opts != LINEINITIALIZEEXOPTION_USECOMPLETIONPORT_)
             return LINEERR_INVALPARAM_;
-        params->dwNeededSize = kInitExMinSize;
-        params->dwUsedSize = kInitExMinSize;
+        DWORD min_sz = kInitExMinSize;
+        if (!tt_probe_poke_copy(&params->dwNeededSize, &min_sz, sizeof(min_sz)) ||
+            !tt_probe_poke_copy(&params->dwUsedSize, &min_sz, sizeof(min_sz)))
+            return LINEERR_INVALPOINTER_;
         if (opts == LINEINITIALIZEEXOPTION_USEEVENT_) {
             ev = tapi_create_event();
             if (!ev) return LINEERR_NOMEM_;
-            params->Handles.hEvent = ev;
+            if (!tt_probe_poke_copy(&params->Handles.hEvent, &ev, sizeof(ev))) {
+                tapi_close_handle(ev);
+                return LINEERR_INVALPOINTER_;
+            }
         }
     }
     HLINEAPP_ h = 0;
     {
         auto &st = tapi_st();
         tt::ScopedLock lk(st.lock);
-        h = st.next_line_app++;
-        if (h == 0) h = st.next_line_app++;
+        if (!tt::try_hash_insert_probe(st.line_apps)) {
+            lk.unlock();
+            tapi_close_handle(ev);
+            return LINEERR_NOMEM_;
+        }
+        do {
+            h = st.next_line_app++;
+            if (h == 0) h = st.next_line_app++;
+        } while (st.line_apps.count(h));
         st.line_apps[h] = { api_ver, opts, ev, app_name };
         st.line_ever_inited.store(true, std::memory_order_release);
     }
+    DWORD zero = 0;
+    if (!tt_probe_poke_copy(ph_app, &h, sizeof(h)) ||
+        !tt_probe_poke_copy(p_num_devs, &zero, sizeof(zero)) ||
+        (p_api_ver && !tt_probe_poke_copy(p_api_ver, &api_ver, sizeof(api_ver)))) {
+        HANDLE ev_owned = nullptr;
+        {
+            auto &st = tapi_st();
+            tt::ScopedLock lk(st.lock);
+            auto it = st.line_apps.find(h);
+            if (it != st.line_apps.end() && it->second.owned_event == ev) {
+                ev_owned = it->second.owned_event;
+                st.line_apps.erase(it);
+                st.request_recipients.erase(h);
+            }
+        }
+        tapi_close_handle(ev_owned);
+        return LINEERR_INVALPOINTER_;
+    }
     tt_rpc_server_start();
-    *ph_app = h;
-    *p_num_devs = 0;
-    if (p_api_ver) *p_api_ver = api_ver;
     return 0;
 }
 
@@ -748,9 +777,9 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
     (void)hinst; (void)cb;
     constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
     if (params) {
-        if (!tt_mem_writable(params, sizeof(DWORD))) return PHONEERR_INVALPOINTER_;
         DWORD total_sz = 0;
-        memcpy(&total_sz, &params->dwTotalSize, sizeof(total_sz));
+        if (!tt_mem_writable(params, sizeof(DWORD)) || !tt_probe_peek_copy(&total_sz, &params->dwTotalSize, sizeof(total_sz)))
+            return PHONEERR_INVALPOINTER_;
         if (total_sz < kInitExMinSize) return PHONEERR_STRUCTURETOOSMALL_;
         if (!tt_mem_writable(params, kInitExMinSize)) return PHONEERR_INVALPOINTER_;
     }
@@ -764,9 +793,11 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
     DWORD opts = LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_;
     HANDLE ev = nullptr;
     if (p_api_ver) {
-        if (!tt_mem_writable(p_api_ver, sizeof(*p_api_ver))) return PHONEERR_INVALPOINTER_;
-        if (*p_api_ver < 0x00010003u) return PHONEERR_INCOMPATIBLEAPIVERSION_;
-        api_ver = std::min<DWORD>(*p_api_ver, 0x00020002u);
+        DWORD in_ver = 0;
+        if (!tt_mem_writable(p_api_ver, sizeof(*p_api_ver)) || !tt_probe_peek_copy(&in_ver, p_api_ver, sizeof(in_ver)))
+            return PHONEERR_INVALPOINTER_;
+        if (in_ver < 0x00010003u) return PHONEERR_INCOMPATIBLEAPIVERSION_;
+        api_ver = std::min<DWORD>(in_ver, 0x00020002u);
     }
     if (params) {
         if ((const void *)params == (const void *)ph_app ||
@@ -774,34 +805,60 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
             (p_api_ver && (const void *)params == (const void *)p_api_ver))
             return PHONEERR_INVALPOINTER_;
         DWORD raw_opts = 0;
-        memcpy(&raw_opts, &params->dwOptions, sizeof(raw_opts));
+        if (!tt_probe_peek_copy(&raw_opts, &params->dwOptions, sizeof(raw_opts))) return PHONEERR_INVALPOINTER_;
         if (raw_opts & ~0x3u) return PHONEERR_INVALPARAM_;
         opts = raw_opts & 0x3u;
         if (opts != LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_ &&
             opts != LINEINITIALIZEEXOPTION_USEEVENT_ &&
             opts != LINEINITIALIZEEXOPTION_USECOMPLETIONPORT_)
             return PHONEERR_INVALPARAM_;
-        params->dwNeededSize = kInitExMinSize;
-        params->dwUsedSize = kInitExMinSize;
+        DWORD min_sz = kInitExMinSize;
+        if (!tt_probe_poke_copy(&params->dwNeededSize, &min_sz, sizeof(min_sz)) ||
+            !tt_probe_poke_copy(&params->dwUsedSize, &min_sz, sizeof(min_sz)))
+            return PHONEERR_INVALPOINTER_;
         if (opts == LINEINITIALIZEEXOPTION_USEEVENT_) {
             ev = tapi_create_event();
             if (!ev) return PHONEERR_OPERATIONFAILED_;
-            params->Handles.hEvent = ev;
+            if (!tt_probe_poke_copy(&params->Handles.hEvent, &ev, sizeof(ev))) {
+                tapi_close_handle(ev);
+                return PHONEERR_INVALPOINTER_;
+            }
         }
     }
     HPHONEAPP_ h = 0;
     {
         auto &st = tapi_st();
         tt::ScopedLock lk(st.lock);
-        h = st.next_phone_app++;
-        if (h == 0) h = st.next_phone_app++;
+        if (!tt::try_hash_insert_probe(st.phone_apps)) {
+            lk.unlock();
+            tapi_close_handle(ev);
+            return PHONEERR_OPERATIONFAILED_;
+        }
+        do {
+            h = st.next_phone_app++;
+            if (h == 0) h = st.next_phone_app++;
+        } while (st.phone_apps.count(h));
         st.phone_apps[h] = { api_ver, opts, ev, app_name };
         st.phone_ever_inited.store(true, std::memory_order_release);
     }
+    DWORD zero = 0;
+    if (!tt_probe_poke_copy(ph_app, &h, sizeof(h)) ||
+        !tt_probe_poke_copy(p_num_devs, &zero, sizeof(zero)) ||
+        (p_api_ver && !tt_probe_poke_copy(p_api_ver, &api_ver, sizeof(api_ver)))) {
+        HANDLE ev_owned = nullptr;
+        {
+            auto &st = tapi_st();
+            tt::ScopedLock lk(st.lock);
+            auto it = st.phone_apps.find(h);
+            if (it != st.phone_apps.end() && it->second.owned_event == ev) {
+                ev_owned = it->second.owned_event;
+                st.phone_apps.erase(it);
+            }
+        }
+        tapi_close_handle(ev_owned);
+        return PHONEERR_INVALPOINTER_;
+    }
     tt_rpc_server_start();
-    *ph_app = h;
-    *p_num_devs = 0;
-    if (p_api_ver) *p_api_ver = api_ver;
     return 0;
 }
 } // namespace
@@ -1998,13 +2055,21 @@ static WINAPI LONG tt_MMCInitialize(const WCHAR *server, DWORD *hmmc, void *cb, 
 {
     (void)server; (void)cb; (void)param;
     if (!hmmc || !tt_mem_writable(hmmc, sizeof *hmmc)) return LINEERR_INVALPOINTER_;
-    DWORD h;
+    DWORD h = 0;
     {
         tt::ScopedLock lk(g_mmc_mu);
-        h = g_mmc_next++;
+        if (!tt::try_hash_insert_probe(g_mmc_apps)) return LINEERR_NOMEM_;
+        do {
+            h = g_mmc_next++;
+            if (h == 0) h = g_mmc_next++;
+        } while (g_mmc_apps.count(h));
         g_mmc_apps[h] = true;
     }
-    *hmmc = h;
+    if (!tt_probe_poke_copy(hmmc, &h, sizeof h)) {
+        tt::ScopedLock lk(g_mmc_mu);
+        g_mmc_apps.erase(h);
+        return LINEERR_INVALPOINTER_;
+    }
     return 0;
 }
 static WINAPI LONG tt_MMCShutdown(DWORD hmmc)

@@ -1385,39 +1385,47 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
         return FALSE;
     }
     WCHAR *p = nullptr;
+    size_t out_bytes = 0;
     if (type == CERT_CREDENTIAL_TYPE_) {
-        if (!tt_mem_readable(cred, sizeof(CERT_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         CERT_CREDENTIAL_INFO_ ci{};
-        memcpy(&ci, cred, sizeof ci);
-        if (ci.cbSize < sizeof(ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_probe_peek_copy(&ci, cred, sizeof ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (ci.cbSize < sizeof(ci)) { explicit_bzero(&ci, sizeof ci); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         size_t chars = 3 + cred_b64_len(CERT_HASH_LENGTH_) + 1;
-        p = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
-        if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        out_bytes = chars * sizeof(WCHAR);
+        p = (WCHAR *)tt_heap_alloc(out_bytes, false);
+        if (!p) { explicit_bzero(&ci, sizeof ci); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode(ci.rgbHashOfCert, CERT_HASH_LENGTH_, p + 3);
         p[3 + n] = 0;
         explicit_bzero(&ci, sizeof ci);
     } else if (type == USERNAME_TARGET_CREDENTIAL_TYPE_) {
-        if (!tt_mem_readable(cred, sizeof(USERNAME_TARGET_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         USERNAME_TARGET_CREDENTIAL_INFO_ ui{};
-        memcpy(&ui, cred, sizeof ui);
+        if (!tt_probe_peek_copy(&ui, cred, sizeof ui)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         size_t wlen = 0;
         if (!ui.UserName || !tt_safe_wcsnlen(ui.UserName, CRED_MAX_USERNAME_LENGTH + 1, &wlen) || wlen == 0 || wlen > CRED_MAX_USERNAME_LENGTH) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         DWORD bytes = (DWORD)(wlen * sizeof(WCHAR));
+        std::unique_ptr<BYTE[]> ubuf(new (std::nothrow) BYTE[bytes]);
+        if (!ubuf) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        if (!tt_probe_peek_copy(ubuf.get(), ui.UserName, bytes)) {
+            explicit_bzero(ubuf.get(), bytes);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         size_t chars = 3 + cred_b64_len(sizeof(DWORD)) + cred_b64_len(bytes) + 1;
-        p = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
-        if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        out_bytes = chars * sizeof(WCHAR);
+        p = (WCHAR *)tt_heap_alloc(out_bytes, false);
+        if (!p) { explicit_bzero(ubuf.get(), bytes); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode((const BYTE *)&bytes, sizeof(DWORD), p + 3);
-        n += cred_b64_encode((const BYTE *)ui.UserName, bytes, p + 3 + n);
+        n += cred_b64_encode(ubuf.get(), bytes, p + 3 + n);
         p[3 + n] = 0;
+        explicit_bzero(ubuf.get(), bytes);
     } else if (type == BINARY_BLOB_CREDENTIAL_TYPE_) {
-        if (!tt_mem_readable(cred, sizeof(BINARY_BLOB_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         BINARY_BLOB_CREDENTIAL_INFO_ bi{};
-        memcpy(&bi, cred, sizeof bi);
+        if (!tt_probe_peek_copy(&bi, cred, sizeof bi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (bi.cbBlob == 0 || !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -1429,17 +1437,32 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
             tt_set_last_error(ERROR_OUTOFMEMORY_);
             return FALSE;
         }
+        if (!tt::can_alloc_hw(bi.cbBlob)) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        std::unique_ptr<BYTE[]> bbuf(new (std::nothrow) BYTE[bi.cbBlob]);
+        if (!bbuf) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        if (!tt_probe_peek_copy(bbuf.get(), bi.pbBlob, bi.cbBlob)) {
+            explicit_bzero(bbuf.get(), bi.cbBlob);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        out_bytes = alloc_bytes;
         p = (WCHAR *)tt_heap_alloc(alloc_bytes, false);
-        if (!p) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+        if (!p) { explicit_bzero(bbuf.get(), bi.cbBlob); tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
         p[0] = '@'; p[1] = '@'; p[2] = (WCHAR)('A' + type);
         size_t n = cred_b64_encode((const BYTE *)&bi.cbBlob, sizeof(DWORD), p + 3);
-        n += cred_b64_encode(bi.pbBlob, bi.cbBlob, p + 3 + n);
+        n += cred_b64_encode(bbuf.get(), bi.cbBlob, p + 3 + n);
         p[3 + n] = 0;
+        explicit_bzero(bbuf.get(), bi.cbBlob);
     } else {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *out = p;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) {
+        explicit_bzero(p, out_bytes);
+        tt_heap_free(p);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1459,7 +1482,12 @@ static WINAPI BOOL tt_CredMarshalCredentialA(DWORD type, void *cred, char **out)
     for (size_t i = 0; i <= len; i++) a[i] = (char)(w[i] & 0x7fu);
     explicit_bzero(w, (len + 1) * sizeof(WCHAR));
     tt_heap_free(w);
-    *out = a;
+    if (!tt_probe_poke_copy(out, &a, sizeof a)) {
+        explicit_bzero(a, len + 1);
+        tt_heap_free(a);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 

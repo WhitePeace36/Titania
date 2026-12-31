@@ -1696,8 +1696,11 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
     s->method = method; s->locale = tag; s->ignore = ignore;
     s->init_zero();
     s->publish();
-    void *p = static_cast<IDWriteNumberSubstitution *>(s);
-    if (!tt_probe_poke_copy(out, &p, sizeof p)) { s->Release(); return E_INVALIDARG; }
+    void *res = static_cast<IDWriteNumberSubstitution *>(s);
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) {
+        s->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

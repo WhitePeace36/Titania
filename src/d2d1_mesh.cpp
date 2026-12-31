@@ -150,9 +150,7 @@ HRESULT create_mesh(Factory *f, tt::IUnknown **out)
     *out = nullptr;
     auto *m = new (std::nothrow) Mesh(f);
     if (!m) return E_OUTOFMEMORY;
-    m->publish();
-    *out = m;
-    return S_OK;
+    return d2d_publish_out(out, m);
 }
 
 HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out)

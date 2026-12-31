@@ -1317,10 +1317,11 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
 {
     if ((flags != 0 && flags != 2) || !recipient || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return ERROR_INVALID_PARAMETER;
+    if (!tt::try_alloc_probe(sizeof(PwrNotifyEntry) + sizeof(PwrNotifyEntry *) + 4u * sizeof(void *) + 128u))
+        return ERROR_NOT_ENOUGH_MEMORY;
     tt_power_subscribe sub = {};
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
-        if (!tt_mem_readable(recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
-        memcpy(&sub, recipient, sizeof sub);
+        if (!tt_probe_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
         if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
     }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id(), 0 };
@@ -1376,6 +1377,8 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         return ERROR_INVALID_PARAMETER;
     if (flags == 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */)
         return 1083u /* ERROR_SERVICE_NOT_IN_EXE */;
+    if (!tt::try_alloc_probe(sizeof(PwrNotifyEntry) + sizeof(PwrNotifyEntry *) + 4u * sizeof(void *) + 128u))
+        return ERROR_NOT_ENOUGH_MEMORY;
     tt_power_subscribe sub = {};
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
         if (!tt_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
@@ -1430,6 +1433,11 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
 {
     if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return E_INVALIDARG;
+    if (!tt::try_alloc_probe(sizeof(PwrNotifyEntry) + sizeof(PwrNotifyEntry *) + 4u * sizeof(void *) + 128u)) {
+        void *z = nullptr;
+        (void)tt_probe_poke_copy(reg_handle, &z, sizeof z);
+        return E_OUTOFMEMORY;
+    }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0, 0 };
     if (!e) { (void)tt_poke(reg_handle, (void *)nullptr); return E_OUTOFMEMORY; }
     /* Windows synchronously invokes the callback once on registration with the current mode */
