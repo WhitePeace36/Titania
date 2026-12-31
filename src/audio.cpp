@@ -3712,11 +3712,10 @@ public:
     ~Clock2() { clock_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAudioClock2) { AddRef(); *out = this; return S_OK; }
-        return clock_->QueryInterface(*piid, out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IAudioClock2) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<IAudioClock2 *>(this), static_cast<IAudioClock2 *>(this)); }
+        return clock_->QueryInterface(g, out);
     }
     HRESULT WINAPI TT_NOSP GetDevicePosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, true); }
 };
@@ -3726,19 +3725,28 @@ public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAudioClock2) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IAudioClock2) {
             auto *p = new (std::nothrow) Clock2(this, c_);
-            *out = static_cast<IAudioClock2 *>(p);
-            return p ? S_OK : E_OUTOFMEMORY;
+            if (!p) return E_OUTOFMEMORY;
+            return tt_com_qi_publish_ref(out, static_cast<IAudioClock2 *>(p), static_cast<IAudioClock2 *>(p));
         }
-        return qi(*piid, out, { &IID_IAudioClock });
+        return qi(g, out, { &IID_IAudioClock });
     }
-    HRESULT WINAPI TT_NOSP GetFrequency(UINT64 *f) override { TT_LEAF(); if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
+    HRESULT WINAPI TT_NOSP GetFrequency(UINT64 *f) override
+    {
+        if (!f) return E_POINTER;
+        UINT64 v = c_->frequency();
+        return tt_probe_poke_copy(f, &v, sizeof(v)) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI TT_NOSP GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, false); }
-    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *c) override { TT_LEAF(); if (!c) return E_POINTER; *c = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */ return S_OK; }
+    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *c) override
+    {
+        if (!c) return E_POINTER;
+        DWORD v = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */
+        return tt_probe_poke_copy(c, &v, sizeof(v)) ? S_OK : E_POINTER;
+    }
 };
 
 /* session volume: from IAudioClient::GetService and IAudioSessionManager::GetSimpleAudioVolume */
@@ -4072,29 +4080,28 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAudioMeterInformation) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IAudioMeterInformation) {
             SessionRef s(cur_session());
             auto *p = new (std::nothrow) Meter(s->dev, s);
-            *out = static_cast<IAudioMeterInformation *>(p);
-            return p ? S_OK : E_OUTOFMEMORY;
+            if (!p) return E_OUTOFMEMORY;
+            return tt_com_qi_publish_ref(out, static_cast<IAudioMeterInformation *>(p), static_cast<IAudioMeterInformation *>(p));
         }
         /* Windows' session control from GetService also answers for the session volumes */
-        if (*piid == IID_ISimpleAudioVolume) {
+        if (g == IID_ISimpleAudioVolume) {
             SessionRef s(cur_session());
             auto *p = new (std::nothrow) SimpleVolume(s, owner_);
-            *out = static_cast<ISimpleAudioVolume *>(p);
-            return p ? S_OK : E_OUTOFMEMORY;
+            if (!p) return E_OUTOFMEMORY;
+            return tt_com_qi_publish_ref(out, static_cast<ISimpleAudioVolume *>(p), static_cast<ISimpleAudioVolume *>(p));
         }
-        if (*piid == IID_IChannelAudioVolume) {
+        if (g == IID_IChannelAudioVolume) {
             SessionRef s(cur_session());
             auto *p = new (std::nothrow) ChannelVolume(s, owner_);
-            *out = static_cast<IChannelAudioVolume *>(p);
-            return p ? S_OK : E_OUTOFMEMORY;
+            if (!p) return E_OUTOFMEMORY;
+            return tt_com_qi_publish_ref(out, static_cast<IChannelAudioVolume *>(p), static_cast<IChannelAudioVolume *>(p));
         }
-        return qi(*piid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
+        return qi(g, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
     HRESULT WINAPI GetState(int *st) override
     {
@@ -4102,8 +4109,7 @@ public:
         SessionRef s(cur_session());
         int v;
         { tt::ScopedLock l(sess_lock); v = s->state; }
-        *st = v;
-        return S_OK;
+        return tt_probe_poke_copy(st, &v, sizeof(v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetDisplayName(LPWSTR *n) override
     {

@@ -637,7 +637,10 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadBOOL(IUnknown *bag, const WCHAR *name
     if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = bag_read(bag, name, &v, VT_BOOL);
-    if (!failed(hr)) *out = v.boolVal == VARIANT_TRUE;
+    if (!failed(hr)) {
+        BOOL val = v.boolVal == VARIANT_TRUE;
+        if (!tt_probe_poke_copy(out, &val, sizeof(val))) return E_INVALIDARG;
+    }
     return hr;
 }
 /* #498: the value, or def when it cannot be read */

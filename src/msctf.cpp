@@ -9074,19 +9074,28 @@ public:
 
     HRESULT WINAPI GetGUIDDescription(const GUID &rguid, BSTR *pbstrDesc) override
     {
-        if (!pbstrDesc || !tt_mem_writable(pbstrDesc, sizeof(BSTR))) return E_INVALIDARG;
-        *pbstrDesc = nullptr;
+        BSTR null_bstr = nullptr;
+        if (!pbstrDesc || !tt_poke_copy(pbstrDesc, &null_bstr, sizeof(null_bstr))) return E_INVALIDARG;
         GUID g;
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         std::u16string s;
-        bool found = false;
+        bool found = false, oom = false;
         pthread_mutex_lock(&g_cat_lock);
         auto it = g_guid_descs.find(g);
-        if (it != g_guid_descs.end()) { s = it->second; found = true; }
+        if (it != g_guid_descs.end()) {
+            if (!tt::try_str_reserve(s, it->second.size())) oom = true;
+            else { s = it->second; found = true; }
+        }
         pthread_mutex_unlock(&g_cat_lock);
+        if (oom) return E_OUTOFMEMORY;
         if (!found) return E_FAIL;
-        *pbstrDesc = tt_alloc_bstr(s);
-        return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_alloc_bstr(s);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(pbstrDesc, &b, sizeof(b))) {
+            tt_SysFreeString(b);
+            return E_INVALIDARG;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI RegisterGUIDDWORD(const GUID &rclsid, const GUID &rguid, DWORD dw) override

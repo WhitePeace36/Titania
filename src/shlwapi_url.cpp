@@ -1180,21 +1180,40 @@ static bool one_edit(const wstr &a, const char *b)
 static WINAPI HRESULT tt_UrlFixupW(const WCHAR *url, WCHAR *out, DWORD max)
 {
     if (!url || !out) return E_INVALIDARG;
-    wstr r = url;
+    bool oom = false;
+    std::u16string u16;
+    if (!tt_peek_guest_wstr(url, u16, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    wstr r;
+    if (!tt::try_str_reserve(r, u16.size())) return E_OUTOFMEMORY;
+    r.assign((const WCHAR *)u16.data(), u16.size());
     HRESULT hr = S_FALSE;
-    const WCHAR *colon = schr(url, ':');
-    if (colon && colon > url) {
-        wstr s;
-        for (const WCHAR *p = url; p < colon; p++) s += ascii_lower(*p);
-        if (scheme_len(url) && scheme_id(url, scheme_len(url)) != S_UNKNOWN) hr = S_OK;
-        else {
+    const WCHAR *u = r.c_str();
+    const WCHAR *colon = schr(u, ':');
+    if (colon && colon > u) {
+        size_t sl = scheme_len(u);
+        if (sl && scheme_id(u, sl) != S_UNKNOWN) hr = S_OK;
+        else if ((size_t)(colon - u) <= 6u) {
+            wstr s;
+            for (const WCHAR *p = u; p < colon; p++) s += ascii_lower(*p);
             static const char *const known[] = { "http", "https", "ftp", "file" };
-            for (const char *k : known)
-                if (one_edit(s, k)) { r = L<WCHAR>(k) + wstr(colon); hr = S_OK; break; }
+            for (const char *k : known) {
+                if (one_edit(s, k)) {
+                    size_t klen = slen(k);
+                    wstr fixed;
+                    if (!tt::try_str_reserve(fixed, klen + (r.size() - (size_t)(colon - u))))
+                        return E_OUTOFMEMORY;
+                    fixed = L<WCHAR>(k);
+                    fixed.append(colon);
+                    r.swap(fixed);
+                    hr = S_OK;
+                    break;
+                }
+            }
         }
     }
     if (!max || r.size() >= max) return hr == S_OK ? E_POINTER : S_FALSE;
-    put(out, r.c_str(), r.size(), max);
+    if (!tt_probe_poke_copy(out, r.c_str(), (r.size() + 1) * sizeof(WCHAR))) return E_POINTER;
     return hr;
 }
 

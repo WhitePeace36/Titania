@@ -12,6 +12,7 @@
 #include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
@@ -1257,11 +1258,10 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     HRESULT WINAPI GetAttributeObj(const WCHAR *name, const GUID *iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         std::string n;
-        if (!from_w(name, n) || !iid || !tt_mem_readable(iid, sizeof *iid)) return E_INVALIDARG;
-        GUID g = *iid;
+        GUID g{};
+        if (!from_w(name, n) || !iid || !tt_probe_peek_copy(&g, iid, sizeof g)) return E_INVALIDARG;
         ID2D1SvgAttribute *obj = nullptr;
         {
             FLock l(life->f);
@@ -1286,8 +1286,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             const Attr *a = find(n);
             if (!a || !pod_parse(k, a->val, type, p)) return E_INVALIDARG;
         }
-        memcpy(v, &p, size);
-        return S_OK;
+        return tt_probe_poke_copy(v, &p, size) ? S_OK : E_INVALIDARG;
     }
     HRESULT string_of_locked(const std::string &n, UINT32 type, std::string &out)
     {
@@ -1358,11 +1357,12 @@ struct Doc final : ID2D1SvgDocument {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_POINTER;
-        if (*p == IID_IUnknown || *p == IID_ID2D1Resource_ || *p == IID_ID2D1SvgDocument) { AddRef(); *out = this; return S_OK; }
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_ID2D1Resource_ || g == IID_ID2D1SvgDocument) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<ID2D1SvgDocument *>(this), static_cast<ID2D1SvgDocument *>(this));
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1379,7 +1379,13 @@ struct Doc final : ID2D1SvgDocument {
         if (!r) { unpublish(); if (old) old->Release(); life_unref(life); delete this; }
         return (ULONG)r;
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
+    void WINAPI GetFactory(ID2D1Factory **f) override
+    {
+        if (!f) return;
+        ID2D1Factory *fac = factory_iface(life->f);
+        factory_addref(life->f);
+        if (!tt_probe_poke_copy(f, &fac, sizeof fac)) factory_release(life->f);
+    }
     HRESULT WINAPI SetViewportSize(D2D1_SIZE_F s) override
     {
         if (!(s.width >= 0 && s.height >= 0) || !isfinite(s.width) || !isfinite(s.height)) return E_INVALIDARG;
@@ -1391,7 +1397,7 @@ struct Doc final : ID2D1SvgDocument {
     {
         D2D1_SIZE_F tmp;
         { FLock l(life->f); tmp = vp; }
-        if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = tmp;
+        if (ret) (void)tt_probe_poke_copy(ret, &tmp, sizeof tmp);
         return ret;
     }
     HRESULT WINAPI SetRoot(ID2D1SvgElement *r) override

@@ -1389,57 +1389,63 @@ HRESULT tt_ole_num_from_str(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, 
 
 static WINAPI HRESULT tt_VarDecNeg(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
 {
-    if (!pdecIn || !pdecResult) return E_INVALIDARG;
-    *pdecResult = *pdecIn;
-    pdecResult->wReserved = 0;
-    pdecResult->sign ^= 0x80;
-    return S_OK;
+    DECIMAL_ d;
+    if (!pdecIn || !pdecResult || !tt_probe_peek_copy(&d, pdecIn, sizeof(d))) return E_INVALIDARG;
+    d.wReserved = 0;
+    d.sign ^= 0x80;
+    return tt_probe_poke_copy(pdecResult, &d, sizeof(d)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_VarDecAbs(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
 {
-    if (!pdecIn || !pdecResult) return E_INVALIDARG;
-    *pdecResult = *pdecIn;
-    pdecResult->wReserved = 0;
-    pdecResult->sign &= (BYTE)~0x80;
-    return S_OK;
+    DECIMAL_ d;
+    if (!pdecIn || !pdecResult || !tt_probe_peek_copy(&d, pdecIn, sizeof(d))) return E_INVALIDARG;
+    d.wReserved = 0;
+    d.sign &= (BYTE)~0x80;
+    return tt_probe_poke_copy(pdecResult, &d, sizeof(d)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI TT_NOSP HRESULT tt_VarDecFix(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
 {
-    if (!dec_valid(pdecIn) || !pdecResult) return E_INVALIDARG;
-    u192 m = u192::from_dec(*pdecIn);
-    for (int i = 0; i < pdecIn->scale; i++) m.divmod_u32(10);
-    bool neg = dec_is_neg(pdecIn) && !m.zero();
-    return dec_pack(m, 0, neg, pdecResult);
+    DECIMAL_ in, out;
+    if (!pdecIn || !pdecResult || !tt_probe_peek_copy(&in, pdecIn, sizeof(in)) || !dec_valid(&in)) return E_INVALIDARG;
+    u192 m = u192::from_dec(in);
+    for (int i = 0; i < in.scale; i++) m.divmod_u32(10);
+    bool neg = dec_is_neg(&in) && !m.zero();
+    HRESULT hr = dec_pack(m, 0, neg, &out);
+    if (hr < 0) return hr;
+    return tt_probe_poke_copy(pdecResult, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI TT_NOSP HRESULT tt_VarDecInt(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
 {
-    if (!dec_valid(pdecIn) || !pdecResult) return E_INVALIDARG;
-    u192 m = u192::from_dec(*pdecIn);
+    DECIMAL_ in, out;
+    if (!pdecIn || !pdecResult || !tt_probe_peek_copy(&in, pdecIn, sizeof(in)) || !dec_valid(&in)) return E_INVALIDARG;
+    u192 m = u192::from_dec(in);
     bool had_frac = false;
-    for (int i = 0; i < pdecIn->scale; i++) {
+    for (int i = 0; i < in.scale; i++) {
         if (m.divmod_u32(10) != 0) had_frac = true;
     }
-    bool neg = dec_is_neg(pdecIn);
+    bool neg = dec_is_neg(&in);
     if (neg && had_frac) {
         if (m.add_u32(1) != 0 || !m.fits96()) return DISP_E_OVERFLOW;
     }
     if (m.zero()) neg = false;
-    return dec_pack(m, 0, neg, pdecResult);
+    HRESULT hr = dec_pack(m, 0, neg, &out);
+    if (hr < 0) return hr;
+    return tt_probe_poke_copy(pdecResult, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI TT_NOSP HRESULT tt_VarDecRound(const DECIMAL_ *pdecIn, int cDecimals, DECIMAL_ *pdecResult)
 {
-    if (!dec_valid(pdecIn) || !pdecResult || cDecimals < 0) return E_INVALIDARG;
-    if (cDecimals >= pdecIn->scale) {
-        *pdecResult = *pdecIn;
-        pdecResult->wReserved = 0;
-        return S_OK;
+    DECIMAL_ in, out;
+    if (!pdecIn || !pdecResult || cDecimals < 0 || !tt_probe_peek_copy(&in, pdecIn, sizeof(in)) || !dec_valid(&in)) return E_INVALIDARG;
+    if (cDecimals >= in.scale) {
+        in.wReserved = 0;
+        return tt_probe_poke_copy(pdecResult, &in, sizeof(in)) ? S_OK : E_INVALIDARG;
     }
-    u192 m = u192::from_dec(*pdecIn);
-    int drop = pdecIn->scale - cDecimals;
+    u192 m = u192::from_dec(in);
+    int drop = in.scale - cDecimals;
     bool sticky = false;
     uint32_t first = 0;
     for (int i = 0; i < drop; i++) {
@@ -1449,7 +1455,9 @@ static WINAPI TT_NOSP HRESULT tt_VarDecRound(const DECIMAL_ *pdecIn, int cDecima
     if (first > 5 || (first == 5 && (sticky || m.odd()))) {
         m.add_u32(1);
     }
-    return dec_pack(m, cDecimals, dec_is_neg(pdecIn), pdecResult);
+    HRESULT hr = dec_pack(m, cDecimals, dec_is_neg(&in), &out);
+    if (hr < 0) return hr;
+    return tt_probe_poke_copy(pdecResult, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI TT_NOSP HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, DECIMAL_ *out)
@@ -1723,8 +1731,7 @@ static WINAPI HRESULT tt_VarCyRound(CY_ cyIn, INT cDecimals, CY_ *pcyResult)
 {
     if (!pcyResult || cDecimals < 0) return E_INVALIDARG;
     if (cDecimals >= 4) {
-        *pcyResult = cyIn;
-        return S_OK;
+        return tt_probe_poke_copy(pcyResult, &cyIn, sizeof(cyIn)) ? S_OK : E_INVALIDARG;
     }
     static const uint64_t divs[4] = { 10000u, 1000u, 100u, 10u };
     uint64_t d = divs[cDecimals];
@@ -1737,8 +1744,9 @@ static WINAPI HRESULT tt_VarCyRound(CY_ cyIn, INT cDecimals, CY_ *pcyResult)
     u128 scaled = u128::mul64(q, d);
     uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
     if (scaled.hi != 0 || scaled.lo > lim) return DISP_E_OVERFLOW;
-    pcyResult->int64 = neg ? (LONGLONG)(0ull - scaled.lo) : (LONGLONG)scaled.lo;
-    return S_OK;
+    CY_ out;
+    out.int64 = neg ? (LONGLONG)(0ull - scaled.lo) : (LONGLONG)scaled.lo;
+    return tt_probe_poke_copy(pcyResult, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_VarCyCmp(CY_ cyLeft, CY_ cyRight)
@@ -1783,29 +1791,25 @@ static WINAPI HRESULT tt_VarR8Pow(double dblLeft, double dblRight, double *pdblR
     double r = pow(dblLeft, dblRight);
     if (isnan(r)) return E_INVALIDARG;
     if (!isfinite(r)) return DISP_E_OVERFLOW;
-    *pdblResult = r;
-    return S_OK;
+    return tt_probe_poke_copy(pdblResult, &r, sizeof(r)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_VarR8Round(double dblIn, int cDecimals, double *pdblResult)
 {
     if (!pdblResult || cDecimals < 0) return E_INVALIDARG;
     if (!isfinite(dblIn)) return DISP_E_OVERFLOW;
-    if (cDecimals > 308) {
-        *pdblResult = dblIn;
-        return S_OK;
-    }
-    double scale = pow(10.0, cDecimals);
-    double scaled = dblIn * scale;
-    if (!isfinite(scaled)) {
-        *pdblResult = dblIn;
-        return S_OK;
-    }
-    *pdblResult = bank_round(scaled) / scale;
+    double res = dblIn;
+    if (cDecimals <= 308) {
+        double scale = pow(10.0, cDecimals);
+        double scaled = dblIn * scale;
+        if (isfinite(scaled)) {
+            res = bank_round(scaled) / scale;
 #if !defined(__i386__)
-    *pdblResult += 0.0;   /* x64 Win11 rounds -0.0 to +0.0; x86 keeps the sign */
+            res += 0.0;   /* x64 Win11 rounds -0.0 to +0.0; x86 keeps the sign */
 #endif
-    return S_OK;
+        }
+    }
+    return tt_probe_poke_copy(pdblResult, &res, sizeof(res)) ? S_OK : E_INVALIDARG;
 }
 
 /* ================================================================== Var<Dst>From<Src> matrix (193 exports) */
@@ -3496,18 +3500,28 @@ static WINAPI TT_NOSP HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, L
 
 static WINAPI TT_NOSP HRESULT tt_VectorFromBstr(BSTR bstr, SAFEARRAY **ppsa)
 {
-    if (!ppsa) return E_INVALIDARG;
-    *ppsa = nullptr;
-    UINT len = tt_SysStringByteLen(bstr);
-    static void *s_sacv;
+    SAFEARRAY *null_sa = nullptr;
+    if (!ppsa || !tt_probe_poke_copy(ppsa, &null_sa, sizeof(null_sa))) return E_INVALIDARG;
+    UINT len = 0;
+    if (bstr) {
+        if ((uintptr_t)bstr < 4 || !tt_probe_peek_copy(&len, (const uint8_t *)bstr - 4, sizeof(len)))
+            return E_INVALIDARG;
+        if (len && !tt_mem_readable(bstr, len)) return E_INVALIDARG;
+    }
+    static void *s_sacv, *s_sad;
     auto sacv = oa_var_cached<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(&s_sacv, "oleaut32", "SafeArrayCreateVector");
+    auto sad = oa_var_cached<HRESULT (WINAPI *)(SAFEARRAY *)>(&s_sad, "oleaut32", "SafeArrayDestroy");
     if (!sacv) return E_FAIL;
     SAFEARRAY *psa = sacv(VT_UI1, 0, len);
     if (!psa) return E_OUTOFMEMORY;
-    if (len && bstr) {
-        memcpy(psa->pvData, bstr, len);
+    if (len && bstr && !tt_probe_peek_copy(psa->pvData, bstr, len)) {
+        if (sad) sad(psa);
+        return E_INVALIDARG;
     }
-    *ppsa = psa;
+    if (!tt_probe_poke_copy(ppsa, &psa, sizeof(psa))) {
+        if (sad) sad(psa);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

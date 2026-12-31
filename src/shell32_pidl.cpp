@@ -4331,15 +4331,11 @@ static WINAPI HRESULT tt_SHELL32_SHLogILFromFSIL(const void *pidlFS, void **ppid
 }
 static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, DWORD jobId, void **ppidl)
 {
-    if (!ppidl || !tt_shell::can_write(ppidl, sizeof(*ppidl))) return E_POINTER;
-    *ppidl = nullptr;
-    if (!pszPrinter || !tt_shell::can_read(pszPrinter, sizeof(WCHAR))) return E_INVALIDARG;
-    wstr prn;
-    for (size_t i = 0; i < 256; i++) {
-        if (!tt_shell::can_read(pszPrinter + i, sizeof(WCHAR))) return E_INVALIDARG;
-        if (!pszPrinter[i]) break;
-        prn.push_back(pszPrinter[i]);
-    }
+    void *null_pidl = nullptr;
+    if (!ppidl || !tt_poke_copy(ppidl, &null_pidl, sizeof(null_pidl))) return E_POINTER;
+    bool oom = false;
+    std::u16string prn;
+    if (!tt_peek_guest_wstr(pszPrinter, prn, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (prn.empty()) return E_INVALIDARG;
     WCHAR jbuf[32];
     int n = 0;
@@ -4350,19 +4346,26 @@ static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, DWORD
     jbuf[k++] = '\\';
     while (n > 0) jbuf[k++] = rev[--n];
     jbuf[k] = 0;
-    wstr full = prn + jbuf;
-    size_t name_bytes = (full.size() + 1) * sizeof(WCHAR);
-    size_t item_cb = 2 + 4 + name_bytes;
-    if (item_cb > 0xFFFFu) return E_INVALIDARG;
+    size_t prn_bytes = 0, j_bytes = (size_t)(k + 1) * sizeof(WCHAR), name_bytes = 0, item_cb = 0;
+    if (!tt::checked_mul(prn.size(), sizeof(WCHAR), &prn_bytes) ||
+        !tt::checked_add(prn_bytes, j_bytes, &name_bytes) ||
+        !tt::checked_add(name_bytes, (size_t)6u, &item_cb) ||
+        item_cb > 0xFFFFu)
+        return E_INVALIDARG;
     uint8_t *buf = (uint8_t *)sh_alloc_mem(item_cb + 2);
     if (!buf) return E_OUTOFMEMORY;
     uint16_t cb16 = (uint16_t)item_cb;
     memcpy(buf, &cb16, 2);
     memcpy(buf + 2, &jobId, 4);
-    memcpy(buf + 6, full.c_str(), name_bytes);
+    memcpy(buf + 6, prn.data(), prn_bytes);
+    memcpy(buf + 6 + prn_bytes, jbuf, j_bytes);
     buf[item_cb] = 0;
     buf[item_cb + 1] = 0;
-    *ppidl = buf;
+    void *out_pidl = buf;
+    if (!tt_poke_copy(ppidl, &out_pidl, sizeof(out_pidl))) {
+        sh_free_mem(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

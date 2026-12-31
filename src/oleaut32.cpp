@@ -1924,7 +1924,15 @@ static WINAPI HRESULT tt_SafeArrayAccessData(SAFEARRAY *psa, void **data)
 {
     if (!psa || !data || !sa_fast_write_ok(data, sizeof(*data))) return E_INVALIDARG;
     HRESULT hr = tt_SafeArrayLock(psa);
-    *data = hr >= 0 ? psa->pvData : NULL;
+    void *pv = nullptr;
+    if (hr >= 0 && !tt_peek_ptr(&psa->pvData, &pv)) {
+        tt_SafeArrayUnlock(psa);
+        return E_INVALIDARG;
+    }
+    if (!tt_poke_copy(data, &pv, sizeof(pv))) {
+        if (hr >= 0) tt_SafeArrayUnlock(psa);
+        return E_INVALIDARG;
+    }
     return hr;
 }
 static WINAPI HRESULT tt_SafeArrayUnaccessData(SAFEARRAY *psa) { return tt_SafeArrayUnlock(psa); }

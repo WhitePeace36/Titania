@@ -3009,13 +3009,19 @@ static WINAPI NTSTATUS tt_RtlHeapTrkInitialize(void *p) { (void)p; return ST_SUC
 static WINAPI ULONG tt_RtlMultipleAllocateHeap(HANDLE heap, ULONG flags, SIZE_T size, ULONG count, void **array)
 {
     if (!array || !count) return 0;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || !tt_mem_writable(array, bytes)) return 0;
     PAPI(fn, "ntdll", RtlAllocateHeap, WINAPI void *(*RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
+    PAPI(free_fn, "ntdll", RtlFreeHeap, WINAPI BOOLEAN (*RtlFreeHeap_t)(HANDLE, ULONG, void *));
     if (!fn) return 0;
     ULONG done = 0;
     for (; done < count; done++) {
         void *p = fn(heap, flags, size);
         if (!p) break;
-        array[done] = p;
+        if (!tt_poke_copy(&array[done], &p, sizeof(p))) {
+            if (free_fn) free_fn(heap, flags & 1u, p);
+            break;
+        }
     }
     return done;
 }
@@ -3023,11 +3029,16 @@ static WINAPI ULONG tt_RtlMultipleAllocateHeap(HANDLE heap, ULONG flags, SIZE_T 
 static WINAPI ULONG tt_RtlMultipleFreeHeap(HANDLE heap, ULONG flags, ULONG count, void **array)
 {
     if (!array || !count) return 0;
+    size_t bytes = 0;
+    uintptr_t base = (uintptr_t)array;
+    if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || base + bytes < base) return 0;
     PAPI(fn, "ntdll", RtlFreeHeap, WINAPI BOOLEAN (*RtlFreeHeap_t)(HANDLE, ULONG, void *));
     if (!fn) return 0;
     ULONG done = 0;
     for (ULONG i = 0; i < count; i++) {
-        if (fn(heap, flags, array[i])) done++;
+        void *p = nullptr;
+        if (!tt_peek_copy(&p, &array[i], sizeof(p))) break;
+        if (fn(heap, flags, p)) done++;
     }
     return done;
 }

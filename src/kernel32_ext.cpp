@@ -784,8 +784,22 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
 }
 static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const char *ext, DWORD len, char *buf, char **part)
 {
+    if (!file) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    bool oom = false;
+    std::string file_a, path_a, ext_a;
+    if (!tt_peek_guest_astr(file, file_a, false, &oom) ||
+        (path && !tt_peek_guest_astr(path, path_a, false, &oom)) ||
+        (ext && !tt_peek_guest_astr(ext, ext_a, false, &oom)))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS, 0);
     UINT cp = tt_file_cp();
-    WCHAR *p = path ? tt_a2w(path, -1, cp) : NULL, *f = file ? tt_a2w(file, -1, cp) : NULL, *e = ext ? tt_a2w(ext, -1, cp) : NULL, *wp = NULL;
+    WCHAR *p = path ? tt_a2w(path_a.c_str(), -1, cp) : NULL;
+    WCHAR *f = tt_a2w(file_a.c_str(), -1, cp);
+    WCHAR *e = ext ? tt_a2w(ext_a.c_str(), -1, cp) : NULL;
+    WCHAR *wp = NULL;
+    if ((path && !p) || !f || (ext && !e)) {
+        free(p); free(f); free(e);
+        return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
     std::vector<WCHAR> w;
     if (!tt::try_vec_grow(w, 2048)) { free(p); free(f); free(e); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
     w.resize(2048);
@@ -803,10 +817,19 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
     free(p); free(f); free(e);
     if (!n || n >= w.size()) return n;
     int need = tt_utf16_to_mb(cp, w.data(), (int)n + 1, NULL, 0);   /* bytes, with the 0 */
+    if (need <= 0) return set_error_ret(1113 /* ERROR_NO_UNICODE_TRANSLATION */, 0);
     if (!buf || len < (DWORD)need) return (DWORD)need;
-    tt_utf16_to_mb(cp, w.data(), (int)n + 1, buf, need);
+    if (part && !tt_mem_writable(part, sizeof(*part))) return set_error_ret(ERROR_NOACCESS, 0);
+    std::vector<char> mb;
+    if (!tt::try_vec_grow(mb, (size_t)need)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    mb.resize((size_t)need);
+    tt_utf16_to_mb(cp, w.data(), (int)n + 1, mb.data(), need);
+    if (!tt_probe_poke_copy(buf, mb.data(), (size_t)need)) return set_error_ret(ERROR_NOACCESS, 0);
     /* measured on the wide path: the second byte of a character can be a '\\' (932, 936) */
-    if (part) *part = wp ? buf + tt_utf16_to_mb(cp, w.data(), (int)(wp - w.data()), NULL, 0) : NULL;
+    if (part) {
+        char *pout = wp ? buf + tt_utf16_to_mb(cp, w.data(), (int)(wp - w.data()), NULL, 0) : NULL;
+        if (!tt_probe_poke_copy(part, &pout, sizeof(pout))) return set_error_ret(ERROR_NOACCESS, 0);
+    }
     return (DWORD)need - 1;
 }
 
@@ -8493,10 +8516,16 @@ static bool gbt_read(HANDLE h, uint64_t off, void *buf, DWORD n)
 static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
 {
     if (!name || !type) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
+    bool oom = false;
+    std::u16string name_s;
+    if (!tt_peek_guest_wstr(name, name_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
     static void *cf_slot_; gbt_createfile_fn const cf = (gbt_createfile_fn)tt_cached_builtin(&cf_slot_, "kernel32", "CreateFileW");
     static void *gs_slot_; gbt_getsize_fn const gs = (gbt_getsize_fn)tt_cached_builtin(&gs_slot_, "kernel32", "GetFileSizeEx");
     static void *cl_slot_; gbt_close_fn const cl = (gbt_close_fn)tt_cached_builtin(&cl_slot_, "kernel32", "CloseHandle");
-    HANDLE h = cf(name, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* share all */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    HANDLE h = cf((const WCHAR *)name_s.c_str(), 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* share all */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FALSE;   /* CreateFile's error */
     int64_t size = 0;
     gs(h, &size);
@@ -8516,27 +8545,41 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
         }
     }
     cl(h);
+    DWORD res = 0;
     switch (kind) {
-    case IMG_OK32: *type = SCS_32BIT_BINARY; return TRUE;
-    case IMG_OK64: *type = SCS_64BIT_BINARY; return TRUE;
-    case IMG_WIN16: *type = SCS_WOW_BINARY; return TRUE;
-    case IMG_DOS: *type = SCS_DOS_BINARY; return TRUE;
+    case IMG_OK32: res = SCS_32BIT_BINARY; break;
+    case IMG_OK64: res = SCS_64BIT_BINARY; break;
+    case IMG_WIN16: res = SCS_WOW_BINARY; break;
+    case IMG_DOS: res = SCS_DOS_BINARY; break;
     case IMG_NOT_MZ: {
         const WCHAR *dot = nullptr;
-        for (const WCHAR *p = name; *p; p++) if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr;
+        for (const WCHAR *p = (const WCHAR *)name_s.c_str(); *p; p++)
+            if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr;
         auto is = [&](const char *ext) { if (!dot) return false; for (int i = 0; i < 4; i++) if (tt_downcase16_hot(dot[i]) != (WCHAR)(unsigned char)ext[i]) return false; return !dot[4]; };
-        if (is(".com") || is(".exe")) { *type = SCS_DOS_BINARY; return TRUE; }
-        if (is(".pif")) { *type = SCS_PIF_BINARY; return TRUE; }
+        if (is(".com") || is(".exe")) { res = SCS_DOS_BINARY; break; }
+        if (is(".pif")) { res = SCS_PIF_BINARY; break; }
         tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
         return FALSE;
     }
     default: tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE;
     }
+    if (!tt_probe_poke_copy(type, &res, sizeof(res))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return TRUE;
 }
 static WINAPI BOOL tt_GetBinaryTypeA(const char *name, DWORD *type)
 {
     if (!name || !type) { tt_set_last_error(87); return FALSE; }
-    WCHAR *w = tt_acp2w(name, -1);
+    bool oom = false;
+    std::string name_a;
+    if (!tt_peek_guest_astr(name, name_a, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
+    WCHAR *w = tt_acp2w(name_a.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL r = tt_GetBinaryTypeW(w, type);
     DWORD e = tt_get_last_error();
     free(w);

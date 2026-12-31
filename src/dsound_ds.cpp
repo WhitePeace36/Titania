@@ -363,32 +363,31 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
 HRESULT WINAPI DSound::GetCaps(DSCAPS *c)
 {
     if (!dev) return DSERR_UNINITIALIZED;
-    if (!c || c->dwSize < sizeof(DSCAPS)) return DSERR_INVALIDPARAM;
-    DWORD size = c->dwSize;
-    memset(c, 0, sizeof *c);
-    c->dwSize = size;
-    c->dwFlags = DSCAPS_PRIMARYMONO | DSCAPS_PRIMARYSTEREO | DSCAPS_PRIMARY8BIT | DSCAPS_PRIMARY16BIT | DSCAPS_CONTINUOUSRATE |
-                 DSCAPS_CERTIFIED | DSCAPS_SECONDARYMONO | DSCAPS_SECONDARYSTEREO | DSCAPS_SECONDARY8BIT | DSCAPS_SECONDARY16BIT;
-    c->dwMinSecondarySampleRate = DSBFREQUENCY_MIN;
-    c->dwMaxSecondarySampleRate = DSBFREQUENCY_MAX;
-    c->dwPrimaryBuffers = 1;
-    c->dwMaxHwMixingAllBuffers = c->dwMaxHwMixingStaticBuffers = c->dwMaxHwMixingStreamingBuffers = 1;
-    return DS_OK_;
+    DWORD size = 0;
+    if (!c || !tt_peek_u32(&c->dwSize, &size) || size < sizeof(DSCAPS)) return DSERR_INVALIDPARAM;
+    DSCAPS caps = {};
+    caps.dwSize = size;
+    caps.dwFlags = DSCAPS_PRIMARYMONO | DSCAPS_PRIMARYSTEREO | DSCAPS_PRIMARY8BIT | DSCAPS_PRIMARY16BIT | DSCAPS_CONTINUOUSRATE |
+                   DSCAPS_CERTIFIED | DSCAPS_SECONDARYMONO | DSCAPS_SECONDARYSTEREO | DSCAPS_SECONDARY8BIT | DSCAPS_SECONDARY16BIT;
+    caps.dwMinSecondarySampleRate = DSBFREQUENCY_MIN;
+    caps.dwMaxSecondarySampleRate = DSBFREQUENCY_MAX;
+    caps.dwPrimaryBuffers = 1;
+    caps.dwMaxHwMixingAllBuffers = caps.dwMaxHwMixingStaticBuffers = caps.dwMaxHwMixingStreamingBuffers = 1;
+    return tt_poke_copy(c, &caps, sizeof caps) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
 
 HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer)
 {
     if (!dev) return DSERR_UNINITIALIZED;
     if (!desc || !out) return DSERR_INVALIDPARAM;
-    if (!tt_mem_readable(desc, sizeof(DWORD))) return DSERR_INVALIDPARAM;
-    DWORD dsz = desc->dwSize;
+    DWORD dsz = 0;
+    if (!tt_peek_u32(&desc->dwSize, &dsz)) return DSERR_INVALIDPARAM;
     if (dsz != sizeof(DSBUFFERDESC) && dsz != sizeof(DSBUFFERDESC1)) return DSERR_INVALIDPARAM;
-    if (!tt_mem_readable(desc, dsz)) return DSERR_INVALIDPARAM;
     DSBUFFERDESC d = {};
-    memcpy(&d, desc, dsz);
-    asm volatile("" : "+m"(d));
+    if (!tt_peek_copy(&d, desc, dsz)) return DSERR_INVALIDPARAM;
     d.dwSize = dsz;
-    *out = nullptr;
+    IDirectSoundBuffer *null_out = nullptr;
+    if (!tt_poke_copy(out, &null_out, sizeof null_out)) return DSERR_INVALIDPARAM;
     if (outer) return DSERR_NOAGGREGATION;
     DWORD fl = d.dwFlags;
     if ((fl & DSBCAPS_LOCHARDWARE) && (fl & DSBCAPS_LOCSOFTWARE)) return DSERR_INVALIDPARAM;
@@ -414,7 +413,11 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
             prim = dev->primary;
             prim->addref_internal();
         }
-        *out = prim;
+        IDirectSoundBuffer *iface = prim;
+        if (!tt_poke_copy(out, &iface, sizeof iface)) {
+            prim->Release();
+            return DSERR_INVALIDPARAM;
+        }
         return DS_OK_;
     }
     if (fl & DSBCAPS_LOCHARDWARE) return DSERR_UNSUPPORTED;   /* no hardware mixing since Vista */
@@ -452,13 +455,23 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
     b->wfx = std::move(wf_copy);
     b->fmt = f;
     b->freq = f.rate;
+    bool oom = false;
     {
         DsGuard l(dev->lock);
-        b->lost = dev->level == DSSCL_WRITEPRIMARY;
-        b->recalc();
-        dev->buffers.push_back(b);
+        if (!tt::try_vec_grow(dev->buffers, dev->buffers.size() + 1)) {
+            oom = true;
+        } else {
+            b->lost = dev->level == DSSCL_WRITEPRIMARY;
+            b->recalc();
+            dev->buffers.push_back(b);
+        }
     }
-    *out = b;
+    if (oom) { delete b; return DSERR_OUTOFMEMORY; }
+    IDirectSoundBuffer *iface = b;
+    if (!tt_poke_copy(out, &iface, sizeof iface)) {
+        b->Release();
+        return DSERR_INVALIDPARAM;
+    }
     return ok;
 }
 
@@ -466,32 +479,44 @@ HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoun
 {
     if (!dev) return DSERR_UNINITIALIZED;
     if (!src || !out) return DSERR_INVALIDPARAM;
-    *out = nullptr;
-    Buffer *b;
+    IDirectSoundBuffer *null_out = nullptr;
+    if (!tt_poke_copy(out, &null_out, sizeof null_out)) return DSERR_INVALIDPARAM;
+    Buffer *b = nullptr;
+    bool wfx_oom = false;
     {
         DsGuard l(dev->lock);
         Buffer *s = nullptr;
         for (Buffer *x : dev->buffers) if (static_cast<IDirectSoundBuffer *>(x) == src) s = x;
         if (!s) return DSERR_INVALIDCALL;   /* the primary buffer, or a buffer of another device */
         if (s->flags & DSBCAPS_CTRLFX) return DSERR_INVALIDCALL;
+        if (!tt::try_vec_grow(dev->buffers, dev->buffers.size() + 1)) return DSERR_OUTOFMEMORY;
         b = new (std::nothrow) Buffer(dev, false);
         if (!b) return DSERR_OUTOFMEMORY;
-        b->data = s->data;
-        __atomic_add_fetch(&s->data->refs, 1, __ATOMIC_ACQ_REL);
-        b->flags = s->flags;
-        b->wfx = s->wfx;
-        b->fmt = s->fmt;
-        b->freq = s->freq;
-        b->vol = s->vol;
-        b->pan = s->pan;
-        b->cur3d = s->cur3d;
-        b->pend3d = s->pend3d;
-        b->dirty3d = s->dirty3d;
-        b->lost = s->lost;
-        b->recalc();
-        dev->buffers.push_back(b);
+        if (!tt::try_vec_grow(b->wfx, s->wfx.size())) {
+            wfx_oom = true;
+        } else {
+            b->data = s->data;
+            __atomic_add_fetch(&s->data->refs, 1, __ATOMIC_ACQ_REL);
+            b->flags = s->flags;
+            b->wfx = s->wfx;
+            b->fmt = s->fmt;
+            b->freq = s->freq;
+            b->vol = s->vol;
+            b->pan = s->pan;
+            b->cur3d = s->cur3d;
+            b->pend3d = s->pend3d;
+            b->dirty3d = s->dirty3d;
+            b->lost = s->lost;
+            b->recalc();
+            dev->buffers.push_back(b);
+        }
     }
-    *out = b;
+    if (wfx_oom) { delete b; return DSERR_OUTOFMEMORY; }
+    IDirectSoundBuffer *iface = b;
+    if (!tt_poke_copy(out, &iface, sizeof iface)) {
+        b->Release();
+        return DSERR_INVALIDPARAM;
+    }
     return DS_OK_;
 }
 
