@@ -147,8 +147,17 @@ struct WAVEHDR_ { char *lpData; DWORD dwBufferLength, dwBytesRecorded; DWORD_PTR
 struct MIDIHDR_ { char *lpData; DWORD dwBufferLength, dwBytesRecorded; DWORD_PTR dwUser; DWORD dwFlags; MIDIHDR_ *lpNext; DWORD_PTR reserved; DWORD dwOffset; DWORD_PTR dwReserved[8]; };
 #pragma pack(pop)
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define K32(T, n) api<T>("kernel32", n)
+template <size_t N> struct ApiLit {
+    char s[N];
+    constexpr ApiLit(const char (&p)[N]) { for (size_t i = 0; i < N; i++) s[i] = p[i]; }
+};
+template <ApiLit Dll, ApiLit Name> inline void *api_slot_raw()
+{
+    static void *slot = nullptr;
+    return tt_cached_builtin(&slot, Dll.s, Name.s);
+}
+template <class F, ApiLit Dll, ApiLit Name> inline F api() { return (F)api_slot_raw<Dll, Name>(); }
+#define K32(T, n) api<T, "kernel32", n>()
 
 /* ------------------------------------------------------------------ strings (UTF-8 inside) */
 typedef std::string str;
@@ -486,7 +495,7 @@ void draw_video_to_dc(HDC hdc, HWND hwnd, const VideoSurfacePtr &surf)
         if (!pix.append(surf->bgra.data(), surf->bgra.size())) return;
     }
     RECT cl{};
-    if (auto gcr = (BOOL (WINAPI *)(HWND, RECT *))tt_builtin_lookup("user32", "GetClientRect"))
+    if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *), "user32", "GetClientRect">())
         gcr(hwnd, &cl);
     int dx = child ? 0 : dst.left;
     int dy = child ? 0 : dst.top;
@@ -505,8 +514,7 @@ void draw_video_to_dc(HDC hdc, HWND hwnd, const VideoSurfacePtr &surf)
     bih.biPlanes = 1;
     bih.biBitCount = 32;
     bih.biCompression = 0;
-    if (auto sdi = (int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD))
-            tt_builtin_lookup("gdi32", "StretchDIBits")) {
+    if (auto sdi = api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD), "gdi32", "StretchDIBits">()) {
         sdi(hdc, dx, dy, dw, dh, sx, sy, sw, sh, pix.data(), &bih, 0 /* DIB_RGB_COLORS */, 0x00CC0020u /* SRCCOPY */);
     }
 }
@@ -521,8 +529,8 @@ WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (surf->has_frame) return 1;
         }
     } else if (msg == 0x000F /* WM_PAINT */) {
-        auto bp = (HDC (WINAPI *)(HWND, MCI_PAINTSTRUCT *))tt_builtin_lookup("user32", "BeginPaint");
-        auto ep = (BOOL (WINAPI *)(HWND, const MCI_PAINTSTRUCT *))tt_builtin_lookup("user32", "EndPaint");
+        auto bp = api<HDC (WINAPI *)(HWND, MCI_PAINTSTRUCT *), "user32", "BeginPaint">();
+        auto ep = api<BOOL (WINAPI *)(HWND, const MCI_PAINTSTRUCT *), "user32", "EndPaint">();
         if (bp && ep) {
             MCI_PAINTSTRUCT ps{};
             HDC dc = bp(hwnd, &ps);
@@ -536,7 +544,7 @@ WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         tt::ScopedLock l(g_vid_map_lock);
         g_vid_surfaces.erase(hwnd);
     }
-    auto dp = (LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    auto dp = api<LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "DefWindowProcW">();
     return dp ? dp(hwnd, msg, wp, lp) : 0;
 }
 
@@ -546,7 +554,7 @@ const WCHAR *ensure_mci_video_class()
         tt::ScopedLock l(g_vid_cls_lock);
         if (g_vid_cls_reg) return kMciVideoCls;
     }
-    if (auto reg = (WORD (WINAPI *)(const MCI_WNDCLASSEXW *))tt_builtin_lookup("user32", "RegisterClassExW")) {
+    if (auto reg = api<WORD (WINAPI *)(const MCI_WNDCLASSEXW *), "user32", "RegisterClassExW">()) {
         MCI_WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = 0x000B; /* CS_VREDRAW | CS_HREDRAW | CS_DBLCLKS */
@@ -569,8 +577,8 @@ void bind_video_surface(HWND hwnd, const VideoSurfacePtr &surf)
 void blit_video_hwnd(HWND hwnd, const VideoSurfacePtr &surf)
 {
     if (!hwnd || !surf) return;
-    auto gdc = (HDC (WINAPI *)(HWND))tt_builtin_lookup("user32", "GetDC");
-    auto rdc = (int (WINAPI *)(HWND, HDC))tt_builtin_lookup("user32", "ReleaseDC");
+    auto gdc = api<HDC (WINAPI *)(HWND), "user32", "GetDC">();
+    auto rdc = api<int (WINAPI *)(HWND, HDC), "user32", "ReleaseDC">();
     if (!gdc || !rdc) return;
     HDC dc = gdc(hwnd);
     if (dc) {
@@ -862,7 +870,7 @@ void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
 
 void post_notify(HWND h, WPARAM status, UINT id)
 {
-    if (h) api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(h, MM_MCINOTIFY, status, id);
+    if (h) api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageW">()(h, MM_MCINOTIFY, status, id);
 }
 
 HANDLE open_read(const str &path)
@@ -1113,7 +1121,7 @@ MCIERROR load_midi(Device *d)
 }
 
 /* ------------------------------------------------------------------ playback */
-auto wapi = [](const char *n) { return tt_builtin_lookup("winmm", n); };
+#define wapi(n) api_slot_raw<"winmm", n>()
 typedef UINT (WINAPI *HDRFN)(HANDLE, WAVEHDR_ *, UINT);
 static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f);
 
@@ -1837,9 +1845,9 @@ void destroy_hwnd(HWND h)
 #ifdef TT_HAVE_FFMPEG
     { tt::ScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
 #endif
-    auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
+    auto dw = api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">();
     if (!dw || !dw(h)) {
-        if (auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW"))
+        if (auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageW">())
             pm(h, 0x0010 /* WM_CLOSE */, 0, 0);
     }
 }
@@ -2160,19 +2168,19 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
             static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
             const WCHAR *cls = kCls;
 #endif
-            if (auto adj = api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx"))
+            if (auto adj = api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD), "user32", "AdjustWindowRectEx">())
                 adj(&rc, (is_mpeg && !(flags & MCI_DGV_OPEN_WS)) ? 0x00CF0000u /* WS_OVERLAPPEDWINDOW: matches Windows mciqtz32 */ : style, FALSE, 0);
             int w = rc.right - rc.left, h = rc.bottom - rc.top;
             if (is_mpeg && !(style & 0x40000000u)) {
-                if (auto gsm = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")) {
+                if (auto gsm = api<int (WINAPI *)(int), "user32", "GetSystemMetrics">()) {
                     int cxmin = gsm(28 /* SM_CXMIN */);
                     if (w < cxmin) w = cxmin;
                 }
             }
-            if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
+            if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *), "user32", "CreateWindowExW">())
                 vh = cw(0, cls, kEmpty, style, 0, 0, w, h, parent, nullptr, nullptr, nullptr);
             if (vh) {
-                if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetClientRect")) gcr(vh, &client_rc);
+                if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *), "user32", "GetClientRect">()) gcr(vh, &client_rc);
 #ifdef TT_HAVE_FFMPEG
                 if (d->video_surf) bind_video_surface(vh, d->video_surf);
 #endif
@@ -2304,7 +2312,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         std::vector<WCHAR> name = to_w(sname);
         if (!name.empty()) {
             CmdUnlock u(cx.lk);
-            api<BOOL (WINAPI *)(const WCHAR *, HMODULE, DWORD)>("winmm", "PlaySoundW")(name.data(), nullptr, 0x10000 /* SND_ALIAS */ | (flags & MCI_WAIT ? 0 : 1 /* SND_ASYNC */));
+            api<BOOL (WINAPI *)(const WCHAR *, HMODULE, DWORD), "winmm", "PlaySoundW">()(name.data(), nullptr, 0x10000 /* SND_ALIAS */ | (flags & MCI_WAIT ? 0 : 1 /* SND_ASYNC */));
         }
         if ((flags & MCI_NOTIFY) && param) post_notify(cb, MCI_NOTIFY_SUCCESSFUL, 0);
         return 0;
@@ -2385,7 +2393,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (show_h) {
                 {
                     CmdUnlock u(cx.lk);
-                    if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(show_h, 5 /* SW_SHOW */);
+                    if (auto sw = api<BOOL (WINAPI *)(HWND, int), "user32", "ShowWindow">()) sw(show_h, 5 /* SW_SHOW */);
                 }
                 d = by_id(id);
                 if (!d) return 0;
@@ -2492,7 +2500,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         break;
     case MCI_RECORD: {
         if (d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO) return MCIERR_UNSUPPORTED_FUNCTION;
-        if (!api<UINT (WINAPI *)(void)>("winmm", "waveInGetNumDevs")()) return MCIERR_WAVE_INPUTSUNSUITABLE;
+        if (!api<UINT (WINAPI *)(void), "winmm", "waveInGetNumDevs">()()) return MCIERR_WAVE_INPUTSUNSUITABLE;
         const RECORD_PARMS *p = (const RECORD_PARMS *)param;
         if (!p && (flags & (MCI_FROM | MCI_TO))) return MCIERR_NULL_PARAMETER_BLOCK;
         double limit_ms = 0;
@@ -2618,7 +2626,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 case MCI_WAVE_STATUS_LEVEL: {
                     bool active = false;
                     { tt::ScopedLock l(d->lock); active = d->running; }
-                    if (!active && !api<UINT (WINAPI *)(void)>("winmm", "waveInGetNumDevs")())
+                    if (!active && !api<UINT (WINAPI *)(void), "winmm", "waveInGetNumDevs">()())
                         return MCIERR_WAVE_INPUTSUNSUITABLE;
                     v = d->cur_level.load();
                     break;
@@ -2672,8 +2680,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         case MCI_GETDEVCAPS_CAN_EJECT: rv = 0; break;
         case MCI_GETDEVCAPS_CAN_PLAY: rv = 1; break;
         case MCI_GETDEVCAPS_CAN_SAVE: rv = wave; break;
-        case 0x4001: if (!wave) return MCIERR_UNSUPPORTED_FUNCTION; rv = api<UINT (WINAPI *)(void)>("winmm", "waveInGetNumDevs")(); break;    /* MCI_WAVE_GETDEVCAPS_INPUTS */
-        case 0x4002: if (!wave) return MCIERR_UNSUPPORTED_FUNCTION; rv = api<UINT (WINAPI *)(void)>("winmm", "waveOutGetNumDevs")(); break;   /* MCI_WAVE_GETDEVCAPS_OUTPUTS */
+        case 0x4001: if (!wave) return MCIERR_UNSUPPORTED_FUNCTION; rv = api<UINT (WINAPI *)(void), "winmm", "waveInGetNumDevs">()(); break;    /* MCI_WAVE_GETDEVCAPS_INPUTS */
+        case 0x4002: if (!wave) return MCIERR_UNSUPPORTED_FUNCTION; rv = api<UINT (WINAPI *)(void), "winmm", "waveOutGetNumDevs">()(); break;   /* MCI_WAVE_GETDEVCAPS_OUTPUTS */
         default: return MCIERR_UNSUPPORTED_FUNCTION;
         }
         tt_guest_write(&p->dwReturn, &rv, sizeof rv);
@@ -2810,7 +2818,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 RECT rc = { 0, 0, d->video_w, d->video_h };
                 {
                     CmdUnlock u(cx.lk);
-                    if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetClientRect")) gcr(vh, &rc);
+                    if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *), "user32", "GetClientRect">()) gcr(vh, &rc);
                 }
                 tt_guest_write(&p->rc, &rc, sizeof rc);
                 d = by_id(id);
@@ -2826,7 +2834,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 RECT rc = { 0, 0, d->video_w, d->video_h };
                 {
                     CmdUnlock u(cx.lk);
-                    if (auto gwr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetWindowRect")) gwr(vh, &rc);
+                    if (auto gwr = api<BOOL (WINAPI *)(HWND, RECT *), "user32", "GetWindowRect">()) gwr(vh, &rc);
                 }
                 RECT out_rc = { rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top };
                 tt_guest_write(&p->rc, &out_rc, sizeof out_rc);
@@ -2864,7 +2872,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 {
                     CmdUnlock u(cx.lk);
                     if (ch) {
-                        if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
+                        if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL), "user32", "MoveWindow">())
                             mw(ch, rc.left, rc.top, rc.right > 0 ? rc.right : 1, rc.bottom > 0 ? rc.bottom : 1, TRUE);
                     }
                     if (target) blit_video_hwnd(target, surf);
@@ -2900,7 +2908,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     RECT rc = req_rc;
                     {
                         CmdUnlock u(cx.lk);
-                        if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
+                        if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL), "user32", "MoveWindow">())
                             mw(vh, rc.left, rc.top, rc.right, rc.bottom, TRUE);
                     }
                     d = by_id(id);
@@ -2926,7 +2934,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 BOOL valid = FALSE;
                 {
                     CmdUnlock u(cx.lk);
-                    valid = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(target);
+                    valid = api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">()(target);
                 }
                 if (!valid) return MCIERR_NO_WINDOW;
                 d = by_id(id);
@@ -2950,8 +2958,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                         const WCHAR *cls = kCls;
 #endif
                         destroy_hwnd(old_child);
-                        if (def_vh) if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(def_vh, 0 /* SW_HIDE */);
-                        if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
+                        if (def_vh) if (auto sw = api<BOOL (WINAPI *)(HWND, int), "user32", "ShowWindow">()) sw(def_vh, 0 /* SW_HIDE */);
+                        if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *), "user32", "CreateWindowExW">())
                             new_child = cw(0, cls, kEmpty, 0x50000000u /* WS_CHILD | WS_VISIBLE */, 0, 0, vw, vh_px, target, nullptr, nullptr, nullptr);
 #ifdef TT_HAVE_FFMPEG
                         if (new_child && surf) {
@@ -3006,10 +3014,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 #endif
                 {
                     CmdUnlock u(cx.lk);
-                    BOOL ext_vis = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible")(prev_ext);
+                    BOOL ext_vis = api<BOOL (WINAPI *)(HWND), "user32", "IsWindowVisible">()(prev_ext);
                     destroy_hwnd(old_child);
                     if (def_vh && (should_show || ext_vis)) {
-                        if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(def_vh, 5 /* SW_SHOW */);
+                        if (auto sw = api<BOOL (WINAPI *)(HWND, int), "user32", "ShowWindow">()) sw(def_vh, 5 /* SW_SHOW */);
 #ifdef TT_HAVE_FFMPEG
                         if (surf) blit_video_hwnd(def_vh, surf);
 #endif
@@ -3026,7 +3034,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (cur) {
                 {
                     CmdUnlock u(cx.lk);
-                    if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(cur, cmd_show);
+                    if (auto sw = api<BOOL (WINAPI *)(HWND, int), "user32", "ShowWindow">()) sw(cur, cmd_show);
                 }
                 d = by_id(id);
                 if (!d) return MCIERR_INVALID_DEVICE_ID;
@@ -3041,8 +3049,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 const void *txt = req_txt;
                 {
                     CmdUnlock u(cx.lk);
-                    if (cx.wide) api<BOOL (WINAPI *)(HWND, const WCHAR *)>("user32", "SetWindowTextW")(cur, (const WCHAR *)txt);
-                    else api<BOOL (WINAPI *)(HWND, const char *)>("user32", "SetWindowTextA")(cur, (const char *)txt);
+                    if (cx.wide) api<BOOL (WINAPI *)(HWND, const WCHAR *), "user32", "SetWindowTextW">()(cur, (const WCHAR *)txt);
+                    else api<BOOL (WINAPI *)(HWND, const char *), "user32", "SetWindowTextA">()(cur, (const char *)txt);
                 }
                 d = by_id(id);
                 if (!d) return MCIERR_INVALID_DEVICE_ID;
@@ -3916,14 +3924,14 @@ static WINAPI HANDLE tt_mciGetCreatorTask(UINT id)
 static WINAPI BOOL tt_mciExecute(const char *cmd)
 {
     MCIERROR r = tt_mciSendStringA(cmd, nullptr, 0, nullptr);
-    if (r) { char msg[256]; tt_mciGetErrorStringA(r, msg, sizeof msg); api<int (WINAPI *)(HWND, const char *, const char *, UINT)>("user32", "MessageBoxA")(nullptr, msg, "MCI", 0x10); return FALSE; }
+    if (r) { char msg[256]; tt_mciGetErrorStringA(r, msg, sizeof msg); api<int (WINAPI *)(HWND, const char *, const char *, UINT), "user32", "MessageBoxA">()(nullptr, msg, "MCI", 0x10); return FALSE; }
     return TRUE;
 }
 /* driver-side helpers: Titania's MCI drivers are builtin, installable MCI drivers are not loaded */
 static WINAPI BOOL tt_mciDriverNotify(HWND cb, UINT id, UINT status)
 {
     if (!cb) return TRUE;
-    if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(cb)) {
+    if (!api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">()(cb)) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return FALSE;
     }
@@ -3938,7 +3946,7 @@ static WINAPI UINT tt_mciDriverYield(UINT id)
     { tt::UnwindLock l(cmd_lock); Device *d = by_id(id); proc = d ? d->yield_proc : nullptr; data = d ? d->yield_data : 0; }
     if (!proc) {   /* no procedure: deliver pending sent messages, so a waiting driver keeps its windows answering */
         char msg[48];
-        api<BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 1 /* PM_REMOVE */ | 0x400000 /* PM_QS_SENDMESSAGE */);
+        api<BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT), "user32", "PeekMessageW">()(msg, nullptr, 0, 0, 1 /* PM_REMOVE */ | 0x400000 /* PM_QS_SENDMESSAGE */);
         return 0;
     }
     if (!tt_code_callable(proc)) return 0;

@@ -1252,7 +1252,8 @@ static BOOL (WINAPI *g_peb_try_enter_fn)(void *);
 static WINAPI __attribute__((noinline, cold)) BOOLEAN peb_lock_try_slow_ms(void)
 {
     if (!__atomic_load_n(&g_peb_try_enter_fn, __ATOMIC_ACQUIRE)) {
-        auto fn = (BOOL (WINAPI *)(void *))tt_builtin_lookup("kernel32", "TryEnterCriticalSection");
+        static void *s_tecs = nullptr;
+        auto fn = (BOOL (WINAPI *)(void *))tt_cached_builtin(&s_tecs, "kernel32", "TryEnterCriticalSection");
         if (fn) __atomic_store_n(&g_peb_try_enter_fn, fn, __ATOMIC_RELEASE);
     }
     BOOLEAN ok = tt_peb_lock_try_acquire();

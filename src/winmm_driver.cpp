@@ -24,8 +24,17 @@
 
 namespace {
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define K32(T, n) api<T>("kernel32", n)
+template <size_t N> struct ApiLit {
+    char s[N];
+    constexpr ApiLit(const char (&p)[N]) { for (size_t i = 0; i < N; i++) s[i] = p[i]; }
+};
+template <ApiLit Dll, ApiLit Name> inline void *api_slot_raw()
+{
+    static void *slot = nullptr;
+    return tt_cached_builtin(&slot, Dll.s, Name.s);
+}
+template <class F, ApiLit Dll, ApiLit Name> inline F api() { return (F)api_slot_raw<Dll, Name>(); }
+#define K32(T, n) api<T, "kernel32", n>()
 
 enum : UINT {
     DRV_LOAD = 1, DRV_ENABLE = 2, DRV_OPEN = 3, DRV_CLOSE = 4, DRV_DISABLE = 5, DRV_FREE = 6, DRV_INSTALL = 9, DRV_REMOVE = 10,
@@ -104,7 +113,7 @@ bool lib_name(const WCHAR *name, const WCHAR *section, WCHAR *out, DWORD n)
     for (; section[i]; i++) { if (k + 1 >= sizeof key / sizeof *key) return false; key[k++] = section[i]; }   /* too long: no such key */
     key[k] = 0;
     DWORD sz = n * sizeof(WCHAR);
-    if (!api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
+    if (!api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *), "advapi32", "RegGetValueW">()(
             (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, out, &sz) && out[0]) return true;
     return K32(DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *), "GetPrivateProfileStringW")(
                section, name, (const WCHAR *)u"", out, n, (const WCHAR *)u"system.ini") > 0;
@@ -344,9 +353,9 @@ static WINAPI BOOL tt_DriverCallback(DWORD_PTR cb, DWORD flags, HANDLE dev, DWOR
     switch (flags & DCB_TYPEMASK) {
     case DCB_NULL: return TRUE;
     case DCB_WINDOW:
-        return api<BOOL (WINAPI *)(HANDLE, UINT, UINT_PTR, LONG_PTR)>("user32", "PostMessageW")((HANDLE)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
+        return api<BOOL (WINAPI *)(HANDLE, UINT, UINT_PTR, LONG_PTR), "user32", "PostMessageW">()((HANDLE)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
     case DCB_TASK:
-        return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR)>("user32", "PostThreadMessageW")((DWORD)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
+        return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR), "user32", "PostThreadMessageW">()((DWORD)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
     case DCB_FUNCTION:
         if (!cb) return TRUE;   /* nothing to call */
         if (!tt_code_callable((const void *)cb)) return FALSE;
@@ -367,7 +376,7 @@ static WINAPI DWORD task_main(void *p)
     TaskStart s = *(TaskStart *)p;   /* the creator's copy lives until ready is set */
     char msg[48];
     /* the message queue exists before mmTaskCreate returns: a signal sent right after is not lost */
-    api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
+    api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT, UINT), "user32", "PeekMessageW">()(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
     K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(s.ready);
     if (!tt_code_executable((const void *)s.cb)) return 0;
     DWORD code = 0;
@@ -398,13 +407,13 @@ static WINAPI void tt_mmTaskBlock(DWORD tid)
     tt::GuestScratch<Msg_> m;
     if (!m) return;
     tt::UnwindUndo m_undo(m.heap ? (void *)m.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    auto get = api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT)>("user32", "GetMessageW");
-    auto dispatch = api<LRESULT (WINAPI *)(const void *)>("user32", "DispatchMessageW");
+    auto get = api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT), "user32", "GetMessageW">();
+    auto dispatch = api<LRESULT (WINAPI *)(const void *), "user32", "DispatchMessageW">();
     while (get(m.get(), nullptr, 0, 0) > 0 && m->message != WM_USER_) dispatch(m.get());   /* only mmTaskSignal's WM_USER ends it */
 }
 static WINAPI BOOL tt_mmTaskSignal(DWORD tid)
 {
-    return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR)>("user32", "PostThreadMessageW")(tid, WM_USER_, 0, 0);
+    return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR), "user32", "PostThreadMessageW">()(tid, WM_USER_, 0, 0);
 }
 static WINAPI void tt_mmTaskYield(void) {}   /* preemptive threads: nothing to yield to (Windows does nothing either) */
 static WINAPI DWORD tt_mmGetCurrentTask(void) { return K32(DWORD (WINAPI *)(void), "GetCurrentThreadId")(); }

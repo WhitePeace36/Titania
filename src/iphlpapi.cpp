@@ -164,16 +164,25 @@ void ifc_cache_invalidate() { __atomic_add_fetch(&ifc_dirty_gen, 1, __ATOMIC_REL
  * ENOBUFS, some lost) since the last call is a change, which bumps ifc_dirty_gen. While it works the snapshot and the
  * route lookups stay valid until a change, without the TTL (bug: rebuilt every 250 ms, 0.15-3 ms each); adapter
  * queries start no thread a program could see (review 818: they started the notification monitor). */
+static int g_ifc_watch_fd = -2;
+static pthread_mutex_t g_ifc_watch_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI __attribute__((noinline, cold)) int ifc_watch_open_slow()
+{
+    tt::ScopedLock l(g_ifc_watch_init_mu);
+    int cur = __atomic_load_n(&g_ifc_watch_fd, __ATOMIC_ACQUIRE);
+    if (cur != -2) return cur;
+    int f = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+    sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
+    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+    if (f >= 0 && bind(f, (sockaddr *)&sa, sizeof sa)) { close(f); f = -1; }
+    __atomic_store_n(&g_ifc_watch_fd, f, __ATOMIC_RELEASE);
+    return f;
+}
 bool ifc_watch()
 {
     tt::KeepErrno keep_errno;
-    static const int fd = [] {
-        int f = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
-        sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-        sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
-        if (f >= 0 && bind(f, (sockaddr *)&sa, sizeof sa)) { close(f); f = -1; }
-        return f;
-    }();
+    int fd = __atomic_load_n(&g_ifc_watch_fd, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fd == -2, 0)) fd = ifc_watch_open_slow();
     if (fd < 0) return false;
     bool changed = false;
     char buf[256];   /* (only the arrival counts: a longer message is dropped whole) */
@@ -1986,6 +1995,12 @@ std::vector<tt_netlist_if> tt_netlist_connected()
     return out;
 }
 static WINAPI DWORD tt_NotifyRouteChange(HANDLE *h, OV_ *ov) { return notify(route_waiters, h, ov); }
+static inline bool iphlp_shutting_down()
+{
+    static void *s = nullptr;
+    auto fn = (BOOLEAN (WINAPI *)(void))tt_cached_builtin(&s, "ntdll", "RtlDllShutdownInProgress");
+    return fn && fn();
+}
 static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
 {
     tt_set_last_error(0);
@@ -2004,9 +2019,7 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
             if (found) break;
         }
         if (!found) {
-            static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
-                (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
-            if (!shutdown_in_progress || !shutdown_in_progress())
+            if (!iphlp_shutting_down())
                 ip_completing.wait(&note_cond, &note_lock);
             return FALSE;
         }
@@ -2034,9 +2047,7 @@ void tt_iphlp_thread_gone(uint64_t serial)
             tt::ScopedLock l(note_lock);
             /* Drain any in-flight completions FIRST before removing waiters so no concurrent CancelIPChangeNotify /
              * nsi_cancel_change can observe both "missing from list" and "under_way == 0" while our cancel is pending. */
-            static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
-                (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
-            if (!shutdown_in_progress || !shutdown_in_progress()) {
+            if (!iphlp_shutting_down()) {
                 while (ip_completing.under_way || nsi_completing.under_way) {
                     if (ip_completing.under_way) ip_completing.wait(&note_cond, &note_lock);
                     if (nsi_completing.under_way) nsi_completing.wait(&note_cond, &note_lock);
@@ -2123,10 +2134,8 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
             int own = (int)tt_pin_count(s);   /* (bug: only the innermost callback's: a cancel in one inside another waited for itself) */
             /* at exit the other threads are frozen (tt_process_shutdown), possibly inside a callback: a cancel from
              * a static destructor or DllMain must not wait for them (Windows doesn't hang); the reference keeps s alive */
-            static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
-                (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
-            if (!shutdown_in_progress || !shutdown_in_progress())
-                while (s->running > own && !tt_process_only_exiter() && (!shutdown_in_progress || !shutdown_in_progress()))
+            if (!iphlp_shutting_down())
+                while (s->running > own && !tt_process_only_exiter() && !iphlp_shutting_down())
                     tt_cond_wait_look(&note_cond, &note_lock);
             sub_unref_locked(s);
             tt_set_last_error(0);
@@ -3457,7 +3466,8 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
     if (!size || cls != 0 /* TCPIP_OWNER_MODULE_INFO_BASIC */) return ERR_INVALID_PARAMETER;
     std::string path;
     if (pid == (DWORD)getpid()) {
-        auto gmfn = (DWORD (WINAPI *)(void *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+        static void *s_gmfn = nullptr;
+        auto gmfn = (DWORD (WINAPI *)(void *, WCHAR *, DWORD))tt_cached_builtin(&s_gmfn, "kernel32", "GetModuleFileNameW");
         if (gmfn) {
             WCHAR w[1024];
             DWORD n = gmfn(nullptr, w, 1024);
@@ -3497,12 +3507,13 @@ static WINAPI DWORD tt_GetOwnerModuleFromTcp6Entry(const BYTE *row, int cls, voi
 static WINAPI DWORD tt_GetOwnerModuleFromUdpEntry(const BYTE *row, int cls, void *buf, DWORD *size) { if (!row) return ERR_INVALID_PARAMETER; DWORD pid; memcpy(&pid, row + 8, 4); return owner_module(pid, cls, buf, size); }
 static WINAPI DWORD tt_GetOwnerModuleFromUdp6Entry(const BYTE *row, int cls, void *buf, DWORD *size) { if (!row) return ERR_INVALID_PARAMETER; DWORD pid; memcpy(&pid, row + 24, 4); return owner_module(pid, cls, buf, size); }
 
+static void *g_k32_halloc = nullptr, *g_k32_hfree = nullptr;
 /* AllocateAndGet*FromStack: the table in a buffer from the given heap */
 template <class G> static DWORD alloc_from_heap(void **out, HANDLE heap, DWORD flags, G get)
 {
     if (!out) return ERR_INVALID_PARAMETER;
-    auto halloc = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_builtin_lookup("kernel32", "HeapAlloc");
-    auto hfree = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
+    auto halloc = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&g_k32_halloc, "kernel32", "HeapAlloc");
+    auto hfree = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_cached_builtin(&g_k32_hfree, "kernel32", "HeapFree");
     *out = nullptr;
     DWORD size = 0, r = get(nullptr, &size);
     for (int tries = 0; r == ERR_INSUFFICIENT_BUFFER && tries < 8; tries++) {
@@ -3989,6 +4000,14 @@ int64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64
 bool v6_ttl_zero(int fam, const IP_OPTION_INFO_ *opt) { return fam == AF_INET6 && opt && !opt->Ttl; }
 /* one echo: the status (IP_*) and what came back */
 struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; };
+static int8_t g_icmp_test_hooks = -1;
+static WINAPI __attribute__((noinline, cold)) bool icmp_test_hooks_slow()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    int8_t v = (h && h[0] == '1') ? 1 : 0;
+    __atomic_store_n(&g_icmp_test_hooks, v, __ATOMIC_RELEASE);
+    return v != 0;
+}
 bool echo_open_and_send(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen,
                         const IP_OPTION_INFO_ *opt, DWORD timeout, int *fd_out, int *raw_out, uint16_t *id_out, uint16_t *seq_out,
                         int64_t *t0_out, int64_t *deadline_out, echo_result *r_out, int *open_errno_out = nullptr)
@@ -4056,7 +4075,8 @@ bool echo_open_and_send(int fam, const sockaddr_storage *src, const sockaddr_sto
 bool echo_handle_ready(int s, int fam, int raw, uint16_t id, uint16_t seq, int64_t t0_ns, short revents,
                        uint8_t *buf, size_t buflen, echo_result *r_out)
 {
-    static const bool icmp_test_hooks = []() { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
+    int8_t th = __atomic_load_n(&g_icmp_test_hooks, __ATOMIC_RELAXED);
+    bool icmp_test_hooks = __builtin_expect(th >= 0, 1) ? (th != 0) : icmp_test_hooks_slow();
     if (__builtin_expect(icmp_test_hooks, 0)) {
         char *hv = tt_env_get("TITANIA_TEST_ICMP_FORCE_POLLERR");
         if (hv) {
@@ -5590,9 +5610,7 @@ DWORD nsi_cancel_change(void *ovr_p)
             }
         }
         if (!found) {
-            static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
-                (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
-            if (!shutdown_in_progress || !shutdown_in_progress())
+            if (!iphlp_shutting_down())
                 nsi_completing.wait(&note_cond, &note_lock);
             return ERR_NOT_FOUND;
         }
@@ -5959,8 +5977,8 @@ static WINAPI DWORD tt_NhpAllocateAndGetInterfaceInfoFromStack(void **ppTable, D
 {
     if (!ppTable || !pdwCount || !hHeap || !tt_mem_writable(ppTable, sizeof *ppTable) || !tt_mem_writable(pdwCount, sizeof *pdwCount))
         return ERR_INVALID_PARAMETER;
-    auto halloc = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_builtin_lookup("kernel32", "HeapAlloc");
-    auto hfree = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
+    auto halloc = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&g_k32_halloc, "kernel32", "HeapAlloc");
+    auto hfree = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_cached_builtin(&g_k32_hfree, "kernel32", "HeapFree");
     if (!halloc) return ERR_NOT_ENOUGH_MEMORY;
     if (!tt_poke(ppTable, (void *)nullptr) || !tt_poke(pdwCount, (DWORD)0)) return ERR_INVALID_PARAMETER;
     auto all_sp = interfaces_shared();

@@ -82,7 +82,6 @@ void init_wake()
     pthread_condattr_destroy(&a);
 }
 
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 bool shutting_down()
 {
     static void *s = nullptr;
@@ -190,7 +189,9 @@ bool call_page_gone(const EXCEPTION_RECORD *r, void *t)
 
 DWORD WINAPI timer_thread(void *)
 {
-    auto set_event = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"), pulse_event = k32<BOOL (WINAPI *)(HANDLE)>("PulseEvent");
+    static void *s_set_ev = nullptr, *s_pulse_ev = nullptr;
+    auto set_event = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_set_ev, "kernel32", "SetEvent");
+    auto pulse_event = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_pulse_ev, "kernel32", "PulseEvent");
     const uint64_t self_fid = tt_fiber_id();
     tt_mmcss_scope mmcss("Audio");   /* bug: SetThreadPriority(TIME_CRITICAL) alone is a no-op without CAP_SYS_NICE */
     pthread_once(&wake_once, init_wake);
@@ -330,7 +331,10 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
         }
     });
     if (!id) { period_ref(req_period, false); return 0; }
-    if (started) k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
+    if (started) {
+        static void *s_stp = nullptr;
+        ((BOOL (WINAPI *)(HANDLE, int))tt_cached_builtin(&s_stp, "kernel32", "SetThreadPriority"))(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
+    }
     pthread_cond_signal(&wake);
     tt_set_last_error(0);
     return id;

@@ -27639,3 +27639,13 @@ src/oleaut32.cpp                       ^test_sib_cxa_p2_gfx_1440\b
 src/opengl.cpp                         ^test_sib_cxa_p2_gfx_1440\b
 src/power_events.cpp                   ^test_sib_cxa_p2_gfx_1440\b
 tests/test_sib_cxa_p2_gfx_1440.c       ^test_sib_cxa_p2_gfx_1440\b
+src/winmm_mci.cpp                      ^test_sib_cxa_winmm_com_1440\b
+src/winmm_driver.cpp                   ^test_sib_cxa_winmm_com_1440\b
+src/winmm_joy.cpp                      ^test_sib_cxa_winmm_com_1440\b
+src/winmm_timer.cpp                    ^test_sib_cxa_winmm_com_1440\b
+src/gdiplus.cpp                        ^test_sib_cxa_winmm_com_1440\b
+src/com_runtime.cpp                    ^test_sib_cxa_winmm_com_1440\b
+src/ntdll_thread.cpp                   ^test_sib_cxa_winmm_com_1440\b
+src/ntdll_proc_rtl.cpp                 ^test_sib_cxa_winmm_com_1440\b
+src/iphlpapi.cpp                       ^test_sib_cxa_winmm_com_1440\b
+tests/test_sib_cxa_winmm_com_1440.c    ^test_sib_cxa_winmm_com_1440\b

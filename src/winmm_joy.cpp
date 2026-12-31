@@ -46,7 +46,16 @@ enum : DWORD {
 constexpr UINT MM_JOY1MOVE = 0x3A0, MM_JOY1ZMOVE = 0x3A2, MM_JOY1BUTTONDOWN = 0x3B5, MM_JOY1BUTTONUP = 0x3B7;
 constexpr UINT MAX_JOY = 16, PERIOD_MIN = 10, PERIOD_MAX = 1000;
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+template <size_t N> struct ApiLit {
+    char s[N];
+    constexpr ApiLit(const char (&p)[N]) { for (size_t i = 0; i < N; i++) s[i] = p[i]; }
+};
+template <ApiLit Dll, ApiLit Name> inline void *api_slot_raw()
+{
+    static void *slot = nullptr;
+    return tt_cached_builtin(&slot, Dll.s, Name.s);
+}
+template <class F, ApiLit Dll, ApiLit Name> inline F api() { return (F)api_slot_raw<Dll, Name>(); }
 
 struct Slot { uint32_t id; bool unplugged; bool capturing; UINT threshold; HWND capture; UINT_PTR timer; BOOL changed; JOYINFO last; };
 Slot slots[MAX_JOY];
@@ -207,7 +216,7 @@ bool near(UINT a, UINT b, UINT t) { return (a > b ? a - b : b - a) <= t; }
 /* the capture timer: MM_JOYnMOVE / ZMOVE / BUTTONDOWN / BUTTONUP to the window (its thread) */
 void WINAPI capture_timer(HWND hwnd, UINT, UINT_PTR timer, DWORD)
 {
-    auto send = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW");
+    auto send = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageW">();
     for (UINT id = 0; id < 2; id++) {
         JOYINFO now, before;
         BOOL changed;
@@ -261,7 +270,7 @@ static WINAPI UINT tt_joyGetDevCapsA(UINT_PTR id, JOYCAPSA *c, UINT size)
     if (r) return r;
     JOYCAPS2A out = {};
     auto narrow = [](const WCHAR *src, char *dst, int n) {
-        api<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte")(0, 0, src, -1, dst, n, nullptr, nullptr);
+        api<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *), "kernel32", "WideCharToMultiByte">()(0, 0, src, -1, dst, n, nullptr, nullptr);
         dst[n - 1] = 0;
     };
     out.c.wMid = w.c.wMid; out.c.wPid = w.c.wPid;
@@ -301,7 +310,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     if (id >= 2 || !hwnd) return JOYERR_PARMS;   /* the messages exist for joysticks 1 and 2 */
     if (period < PERIOD_MIN) period = PERIOD_MIN;
     if (period > PERIOD_MAX) period = PERIOD_MAX;
-    auto is_window = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+    auto is_window = api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
     if (!is_window(hwnd)) return JOYERR_PARMS;
     HWND before;
     { tt::ScopedLock l(lock); before = slots[id].capture; }
@@ -325,7 +334,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
         cap_undo.end();
         return JOYERR_UNPLUGGED;
     }
-    UINT_PTR t = api<UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))>("user32", "SetTimer")(
+    UINT_PTR t = api<UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD)), "user32", "SetTimer">()(
         hwnd, 0x7A4A0 + id, period, capture_timer);
     if (!t) {
         tt::ScopedLock l(lock);
@@ -342,7 +351,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
             return JOYERR_NOERROR;
         }
     }
-    api<BOOL (WINAPI *)(HWND, UINT_PTR)>("user32", "KillTimer")(hwnd, t);
+    api<BOOL (WINAPI *)(HWND, UINT_PTR), "user32", "KillTimer">()(hwnd, t);
     return JOYERR_NOCANDO;
 }
 static WINAPI UINT tt_joyReleaseCapture(UINT id)
@@ -356,7 +365,7 @@ static WINAPI UINT tt_joyReleaseCapture(UINT id)
         h = slots[id].capture; t = slots[id].timer;
         slots[id].capture = nullptr; slots[id].timer = 0;
     }
-    if (h) api<BOOL (WINAPI *)(HWND, UINT_PTR)>("user32", "KillTimer")(h, t);
+    if (h) api<BOOL (WINAPI *)(HWND, UINT_PTR), "user32", "KillTimer">()(h, t);
     return JOYERR_NOERROR;
 }
 static WINAPI UINT tt_joyConfigChanged(DWORD flags) { return flags ? JOYERR_PARMS : JOYERR_NOERROR; }

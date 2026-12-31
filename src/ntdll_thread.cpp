@@ -49,7 +49,6 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NO_TOKEN = (NTSTATUS)0xC000007C,
     ST_SUSPEND_COUNT_EXCEEDED = (NTSTATUS)0xC000004A, ST_CANT_OPEN_ANONYMOUS = (NTSTATUS)0xC00000A6, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB;
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 using tt::KeepLastError;
 
@@ -211,7 +210,10 @@ void WINAPI apc3_thunk(ULONG_PTR p)
         static void *s_cap = nullptr;
         typedef void (WINAPI *cap_t)(CONTEXT *);
         auto pCap = (cap_t)tt_ntdll_hooked(&s_cap, "RtlCaptureContext");
-        if (!pCap) pCap = (cap_t)tt_builtin_lookup("ntdll", "RtlCaptureContext");
+        if (!pCap) {
+            static void *s_cap_bi = nullptr;
+            pCap = (cap_t)tt_cached_builtin(&s_cap_bi, "ntdll", "RtlCaptureContext");
+        }
         if (pCap) pCap(&cap);
         cbd.Parameter = a.a2;
         cbd.ContextRecord = &cap;

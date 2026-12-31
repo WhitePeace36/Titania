@@ -87,7 +87,16 @@ TT_GUID(IID_IRunningObjectTable, 0x00000010, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0
 TT_GUID(IID_IEnumMoniker, 0x00000102, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMoniker, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumString, 0x00000101, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+template <size_t N> struct ApiLit {
+    char s[N];
+    constexpr ApiLit(const char (&p)[N]) { for (size_t i = 0; i < N; i++) s[i] = p[i]; }
+};
+template <ApiLit Dll, ApiLit Name> inline void *api_slot_raw()
+{
+    static void *slot = nullptr;
+    return tt_cached_builtin(&slot, Dll.s, Name.s);
+}
+template <class F, ApiLit Dll, ApiLit Name> inline F api() { return (F)api_slot_raw<Dll, Name>(); }
 }
 
 #include "com_moniker.h"
@@ -130,7 +139,7 @@ static void com_release_thunk(void *arg)
 static void com_disconnect_obj_thunk(void *arg)
 {
     typedef HRESULT (WINAPI *disc_t)(tt::IUnknown *, DWORD);
-    if (auto disc = (disc_t)tt_builtin_lookup("ole32", "CoDisconnectObject"))
+    if (auto disc = api<disc_t, "ole32", "CoDisconnectObject">())
         disc(static_cast<tt::IUnknown *>(arg), 0);
 }
 struct ComStubVtbl {
@@ -657,7 +666,7 @@ namespace {
 bool parse_guid(const WCHAR *s, GUID *g)
 {
     typedef HRESULT (WINAPI *clsidfromstring_t)(const WCHAR *, GUID *);
-    return !api<clsidfromstring_t>("ole32", "CLSIDFromString")(s, g);
+    return !api<clsidfromstring_t, "ole32", "CLSIDFromString">()(s, g);
 }
 /* follows TreatAs (bounded: a cycle in the registry must not hang activation) */
 GUID treat_as(const GUID &clsid)
@@ -715,7 +724,7 @@ struct DefaultHandlerFactory final : tt::Com<DefaultHandlerFactory, IClassFactor
         GUID local_iid{};
         if (!tt_probe_read_guid(tt_refiid_ptr(iid), &local_iid)) return E_POINTER;
         typedef HRESULT (WINAPI *f_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
-        f_t f = api<f_t>("ole32", "OleCreateDefaultHandler");
+        f_t f = api<f_t, "ole32", "OleCreateDefaultHandler">();
         return f ? f(&clsid_, outer, &local_iid, out) : (HRESULT)0x80040111;
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
@@ -784,14 +793,14 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     typedef HMODULE (WINAPI *loadlib_t)(const WCHAR *, HANDLE, DWORD);
     typedef void *(WINAPI *getproc_t)(HMODULE, const char *);
     typedef DWORD (WINAPI *gle_t)(void);
-    HMODULE m = api<loadlib_t>("kernel32", "LoadLibraryExW")(p, nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
-    if (!m) { DWORD e = api<gle_t>("kernel32", "GetLastError")(); return hresult_from_win32(e ? e : 126); }
+    HMODULE m = api<loadlib_t, "kernel32", "LoadLibraryExW">()(p, nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
+    if (!m) { DWORD e = api<gle_t, "kernel32", "GetLastError">()(); return hresult_from_win32(e ? e : 126); }
     typedef HRESULT (WINAPI *dgco_t)(const GUID &, const GUID &, void **);
-    dgco_t dgco = (dgco_t)api<getproc_t>("kernel32", "GetProcAddress")(m, "DllGetClassObject");
-    if (!dgco || !tt_code_callable((const void *)dgco)) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m); return CO_E_ERRORINDLL; }
+    dgco_t dgco = (dgco_t)api<getproc_t, "kernel32", "GetProcAddress">()(m, "DllGetClassObject");
+    if (!dgco || !tt_code_callable((const void *)dgco)) { api<BOOL (WINAPI *)(HMODULE), "kernel32", "FreeLibrary">()(m); return CO_E_ERRORINDLL; }
     /* Hold our LoadLibraryExW ref across dgco() so a concurrent CoFreeUnusedLibrariesEx cannot
      * unload the DLL mid-call; register/deduplicate in servers only after dgco() returns. */
-    tt::UnwindUndo mod_undo((void *)m, [](void *mp) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")((HMODULE)mp); });
+    tt::UnwindUndo mod_undo((void *)m, [](void *mp) { api<BOOL (WINAPI *)(HMODULE), "kernel32", "FreeLibrary">()((HMODULE)mp); });
     HRESULT hr;
     { tt::AppCall app; hr = dgco(clsid, iid, out); }
     mod_undo.end();
@@ -801,7 +810,7 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
         for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
         if (!dup && tt::try_vec_grow(servers, servers.size() + 1)) servers.push_back({ m, false, true, model, 0 });
     }
-    if (dup) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);   /* one reference per server is enough */
+    if (dup) api<BOOL (WINAPI *)(HMODULE), "kernel32", "FreeLibrary">()(m);   /* one reference per server is enough */
     return hr;
 }
 }
@@ -955,17 +964,17 @@ static WINAPI HRESULT co_get_class_object_ms(const GUID &clsid_in, DWORD ctx, co
                 typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
                 typedef BOOL (WINAPI *start_svc_t)(HANDLE, DWORD, const WCHAR **);
                 typedef BOOL (WINAPI *close_svc_t)(HANDLE);
-                HANDLE scm = api<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
+                HANDLE scm = api<open_scm_t, "advapi32", "OpenSCManagerW">()(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
                 if (scm) {
                     bool prev = tt_scm_system;
                     tt_scm_system = true;
-                    HANDLE svc = api<open_svc_t>("advapi32", "OpenServiceW")(scm, (const WCHAR *)u"stisvc", 0x10 /* SERVICE_START */);
+                    HANDLE svc = api<open_svc_t, "advapi32", "OpenServiceW">()(scm, (const WCHAR *)u"stisvc", 0x10 /* SERVICE_START */);
                     tt_scm_system = prev;
-                    api<close_svc_t>("advapi32", "CloseServiceHandle")(scm);
+                    api<close_svc_t, "advapi32", "CloseServiceHandle">()(scm);
                     if (svc) {
-                        BOOL started = api<start_svc_t>("advapi32", "StartServiceW")(svc, 0, nullptr);
+                        BOOL started = api<start_svc_t, "advapi32", "StartServiceW">()(svc, 0, nullptr);
                         DWORD err = started ? 0 : tt_get_last_error();
-                        api<close_svc_t>("advapi32", "CloseServiceHandle")(svc);
+                        api<close_svc_t, "advapi32", "CloseServiceHandle">()(svc);
                         if (!started && err == 1058 /* ERROR_SERVICE_DISABLED */)
                             return hresult_from_win32(err);
                     }
@@ -1086,23 +1095,13 @@ HRESULT tt_com_seh_hresult(DWORD code)
 bool tt_com_in_input_sync_call(void)
 {
     typedef DWORD (WINAPI *isme_t)(void *);
-    static isme_t isme;
-    isme_t fn_p = __atomic_load_n(&isme, __ATOMIC_ACQUIRE);
-    if (!fn_p) {
-        fn_p = (isme_t)tt_builtin_lookup("user32", "InSendMessageEx");
-        if (fn_p) __atomic_store_n(&isme, fn_p, __ATOMIC_RELEASE);
-    }
+    isme_t fn_p = api<isme_t, "user32", "InSendMessageEx">();
     return fn_p && (fn_p(nullptr) & 0x9u) == 0x1u /* ISMEX_SEND && !ISMEX_REPLIED */;
 }
 tt::IUnknown *tt_com_ei_take(void)
 {
     typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
-    static gei_t gei;
-    gei_t fn_p = __atomic_load_n(&gei, __ATOMIC_ACQUIRE);
-    if (!fn_p) {
-        fn_p = (gei_t)tt_builtin_lookup("ole32", "GetErrorInfo");
-        if (fn_p) __atomic_store_n(&gei, fn_p, __ATOMIC_RELEASE);
-    }
+    gei_t fn_p = api<gei_t, "ole32", "GetErrorInfo">();
     tt::IUnknown *ei = nullptr;
     if (fn_p) fn_p(0, &ei);
     return ei;
@@ -1110,12 +1109,7 @@ tt::IUnknown *tt_com_ei_take(void)
 void tt_com_ei_set(tt::IUnknown *ei)
 {
     typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
-    static sei_t sei;
-    sei_t fn_p = __atomic_load_n(&sei, __ATOMIC_ACQUIRE);
-    if (!fn_p) {
-        fn_p = (sei_t)tt_builtin_lookup("ole32", "SetErrorInfo");
-        if (fn_p) __atomic_store_n(&sei, fn_p, __ATOMIC_RELEASE);
-    }
+    sei_t fn_p = api<sei_t, "ole32", "SetErrorInfo">();
     if (fn_p) fn_p(0, ei);
 }
 /* a builtin DLL's DllGetClassObject: needs no apartment, unlike CoGetClassObject */
@@ -1701,7 +1695,7 @@ static void com_unload_all_servers(void)
         }
         servers.resize(w);
     }
-    auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
+    auto fl = api<BOOL (WINAPI *)(HMODULE), "kernel32", "FreeLibrary">();
     for (HMODULE m : unload) fl(m);
 }
 struct ComProbeCand {
@@ -1762,7 +1756,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         if (!cand->mods.empty()) probe_u.held(cand);
     }
     if (cand->mods.empty()) { delete cand; return; }
-    auto gpa = api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress");
+    auto gpa = api<void *(WINAPI *)(HMODULE, const char *), "kernel32", "GetProcAddress">();
     for (HMODULE m : cand->mods) {
         dcun_t can = (dcun_t)gpa(m, "DllCanUnloadNow");
         if (can && tt_code_callable((const void *)can)) {
@@ -1809,7 +1803,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         probe_u.end();
     }
     delete cand;
-    auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
+    auto fl = api<BOOL (WINAPI *)(HMODULE), "kernel32", "FreeLibrary">();
     for (HMODULE m : *unload.v) fl(m);
 }
 static WINAPI void tt_CoFreeUnusedLibraries(void) { tt_CoFreeUnusedLibrariesEx(0xFFFFFFFF, 0); }
@@ -1882,7 +1876,7 @@ HRESULT rot_marshal_to_bytes(tt::IUnknown *u, const GUID &iid, DWORD ctx, DWORD 
     typedef HRESULT (WINAPI *crmd_t)(IStream_ *);
     HRESULT hr = (src_apt >= 0)
         ? tt_marshal_interface_with_apt(st, iid, u, ctx, flags, src_apt)
-        : api<cmi_t>("ole32", "CoMarshalInterface")(st, &iid, u, ctx, nullptr, flags);
+        : api<cmi_t, "ole32", "CoMarshalInterface">()(st, &iid, u, ctx, nullptr, flags);
     if (hr >= 0) {
         uint64_t sz = 0;
         if (st->Seek(0, 1, &sz) < 0 || st->Seek(0, 0, nullptr) < 0 || sz > 0x7FFFFFFFull) {
@@ -1897,7 +1891,7 @@ HRESULT rot_marshal_to_bytes(tt::IUnknown *u, const GUID &iid, DWORD ctx, DWORD 
                 hr = E_FAIL;
             }
         }
-        if (hr < 0 && st->Seek(0, 0, nullptr) >= 0) api<crmd_t>("ole32", "CoReleaseMarshalData")(st);
+        if (hr < 0 && st->Seek(0, 0, nullptr) >= 0) api<crmd_t, "ole32", "CoReleaseMarshalData">()(st);
     }
     st_u.end();
     st->Release();
@@ -1912,7 +1906,7 @@ HRESULT rot_unmarshal_from_bytes(const BYTE *data, size_t len, const GUID &iid, 
     tt::UnwindUndo st_u(st, [](void *p) { static_cast<IStream_ *>(p)->Release(); });
     ULONG put = 0;
     HRESULT hr = (st->Write(data, (ULONG)len, &put) >= 0 && put == (ULONG)len && st->Seek(0, 0, nullptr) >= 0)
-        ? api<HRESULT (WINAPI *)(IStream_ *, const GUID *, void **)>("ole32", "CoUnmarshalInterface")(st, &iid, out)
+        ? api<HRESULT (WINAPI *)(IStream_ *, const GUID *, void **), "ole32", "CoUnmarshalInterface">()(st, &iid, out)
         : E_FAIL;
     st_u.end();
     st->Release();
@@ -1926,7 +1920,7 @@ void rot_release_marshal_bytes(const std::vector<BYTE> &data)
     tt::UnwindUndo st_u(st, [](void *p) { static_cast<IStream_ *>(p)->Release(); });
     ULONG put = 0;
     if (st->Write(data.data(), (ULONG)data.size(), &put) >= 0 && put == (ULONG)data.size() && st->Seek(0, 0, nullptr) >= 0)
-        api<HRESULT (WINAPI *)(IStream_ *)>("ole32", "CoReleaseMarshalData")(st);
+        api<HRESULT (WINAPI *)(IStream_ *), "ole32", "CoReleaseMarshalData">()(st);
     st_u.end();
     st->Release();
 }
@@ -2313,7 +2307,7 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     if (!name || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *cbc_t)(DWORD, IBindCtx **);
     IBindCtx *bc = nullptr;
-    HRESULT hr = api<cbc_t>("ole32", "CreateBindCtx")(0, &bc);
+    HRESULT hr = api<cbc_t, "ole32", "CreateBindCtx">()(0, &bc);
     if (hr < 0 || !bc) return hr < 0 ? hr : E_OUTOFMEMORY;
     tt::CallRefs refs;
     refs.hold(bc);
@@ -2697,7 +2691,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     long reg_apt = tt_com_apartment();
     if (reg_apt < 0) reg_apt = 0;
     if (reg_apt > 0) orpc::prepare_apartment();
-    auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+    auto gtid = api<DWORD (WINAPI *)(void), "kernel32", "GetCurrentThreadId">();
     DWORD cur_apt_id = (reg_apt > 0 && gtid) ? gtid() : 0;
     rot_entry copy;
     if (!comp.empty()) {
@@ -3120,7 +3114,7 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
     (void)flags;
     long reg_apt = tt_com_apartment();
     if (reg_apt < 0) return (HRESULT)0x80080003u;
-    auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+    auto gtid = api<DWORD (WINAPI *)(void), "kernel32", "GetCurrentThreadId">();
     DWORD cur_apt_id = (reg_apt > 0 && gtid) ? gtid() : 0;
     FILETIME ch{};
     if (ft) { ch.dwLowDateTime = ft->dwLowDateTime; ch.dwHighDateTime = ft->dwHighDateTime; }
@@ -3613,7 +3607,7 @@ public:
         opts_.cbStruct = sizeof opts_;
         opts_.grfMode = 2;                                  /* STGM_READWRITE */
         opts_.dwClassContext = CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER | CLSCTX_REMOTE_SERVER;   /* CLSCTX_SERVER */
-        opts_.locale = api<DWORD (WINAPI *)(void)>("kernel32", "GetThreadLocale")();
+        opts_.locale = api<DWORD (WINAPI *)(void), "kernel32", "GetThreadLocale">()();
     }
     ~BindCtx()
     {
