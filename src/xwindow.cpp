@@ -210,7 +210,7 @@ static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
     bool need_open = false;
     {
         tt::ScopedLock l(table_lock);
-        if (table_state) return table_state > 0;
+        if (int ts = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE)) return ts > 0;
         if (table) cookie = table_cookie;
         else need_open = true;
     }
@@ -252,8 +252,8 @@ static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
         bool adopted = false, failed = false, log_fail = false;
         {
             tt::ScopedLock l(table_lock);
-            if (table_state) {
-                failed = table_state < 0;
+            if (int ts = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE)) {
+                failed = ts < 0;
                 cookie = table_cookie;
             } else if (table) {
                 cookie = table_cookie;
