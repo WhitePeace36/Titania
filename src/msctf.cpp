@@ -8098,6 +8098,13 @@ bool ContextImpl::query_cursor_rect(RECT *screen_rc, bool allow_edit_session)
     bool use_cached = false;
     RECT_ cached{};
     bool has_cached = false;
+    auto clear_flag = [](void *p) {
+        if (!p) return;
+        auto *c = static_cast<ContextImpl *>(p);
+        tt::PlainLock lk(c->lock_);
+        c->in_cursor_query_ = false;
+    };
+    tt::UnwindUndo q_guard((void *)nullptr, clear_flag, /*at_end=*/true);
     pthread_mutex_lock(&lock_);
     if (!allow_edit_session || in_cursor_query_ || active_cookie_ != 0) {
         use_cached = true;
@@ -8105,6 +8112,7 @@ bool ContextImpl::query_cursor_rect(RECT *screen_rc, bool allow_edit_session)
         cached = cached_cursor_rc_;
     } else {
         in_cursor_query_ = true;
+        q_guard.held(this);
     }
     pthread_mutex_unlock(&lock_);
     if (use_cached) {
@@ -8113,13 +8121,6 @@ bool ContextImpl::query_cursor_rect(RECT *screen_rc, bool allow_edit_session)
         screen_rc->right = cached.right; screen_rc->bottom = cached.bottom;
         return true;
     }
-    auto clear_flag = [](void *p) {
-        auto *c = static_cast<ContextImpl *>(p);
-        pthread_mutex_lock(&c->lock_);
-        c->in_cursor_query_ = false;
-        pthread_mutex_unlock(&c->lock_);
-    };
-    tt::UnwindUndo q_guard(this, clear_flag);
     bool got = false;
     RECT_ rc{};
     if (auto *sess = new (std::nothrow) WaylandCursorReadSession(this)) {
@@ -8136,14 +8137,14 @@ bool ContextImpl::query_cursor_rect(RECT *screen_rc, bool allow_edit_session)
         sg.end();
         sess->Release();
     }
+    pthread_mutex_lock(&lock_);
+    in_cursor_query_ = false;
     q_guard.end();
-    clear_flag(this);
     if (!got) {
-        pthread_mutex_lock(&lock_);
         got = has_cached_cursor_rc_;
         rc = cached_cursor_rc_;
-        pthread_mutex_unlock(&lock_);
     }
+    pthread_mutex_unlock(&lock_);
     if (!got) return false;
     screen_rc->left = rc.left; screen_rc->top = rc.top;
     screen_rc->right = rc.right; screen_rc->bottom = rc.bottom;

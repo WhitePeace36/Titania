@@ -31,6 +31,9 @@
 #include <set>
 #include "util/rwlock.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "winrt.h"
 #include "com.h"
 #include "util/guest_probe.h"
@@ -2370,75 +2373,208 @@ static WINAPI HRESULT tt_DcomChannelSetHResult(void *pvReserved, ULONG *pulReser
 
 /* ================================================================== 4. Context / ServiceDomain / Lifecycle / Verifier / Tracing (14) */
 
-static WINAPI HRESULT tt_CoPushServiceDomain(tt::IUnknown *pObjContext)
+struct ServiceDomainUndo {
+    uint64_t fid = 0;
+    tt::IUnknown *popped = nullptr;
+    ServiceDomainUndo *next_retired = nullptr;
+};
+struct RetiredSdKey {
+    uint64_t fid = 0;
+    RetiredSdKey *next = nullptr;
+};
+static ServiceDomainUndo *g_retired_sd_undos = nullptr;
+static RetiredSdKey *g_retired_sd_keys = nullptr;
+static uint32_t g_sd_retired_pending = 0;
+static void drain_retired_service_domains();
+TT_RETIRE_DRAIN_HOOK(g_combase_sd_drain_hook, drain_retired_service_domains)
+
+static void sd_undo_repush_list(ServiceDomainUndo *list)
 {
+    if (!list) return;
+    ServiceDomainUndo *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    ServiceDomainUndo *h = __atomic_load_n(&g_retired_sd_undos, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sd_undos, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_store_n(&g_sd_retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_combase_sd_drain_hook);
+}
+static void sd_key_repush_list(RetiredSdKey *list)
+{
+    if (!list) return;
+    RetiredSdKey *tail = list;
+    while (tail->next) tail = tail->next;
+    RetiredSdKey *h = __atomic_load_n(&g_retired_sd_keys, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sd_keys, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_store_n(&g_sd_retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_combase_sd_drain_hook);
+}
+
+struct SdFiberCleanup {
+    RetiredSdKey *key = nullptr;
+    ~SdFiberCleanup()
+    {
+        if (RetiredSdKey *k = key) {
+            key = nullptr;
+            k->next = nullptr;
+            sd_key_repush_list(k);
+        }
+    }
+};
+static tt::FiberObj<SdFiberCleanup> tl_sd_fiber_cleanup;
+
+static void drain_retired_service_domains()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_sd_retired_pending, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_combase_sd_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_u((void *)nullptr, [](void *p) { sd_undo_repush_list(static_cast<ServiceDomainUndo *>(p)); }, /*at_end=*/true);
+    tt::UnwindUndo repush_k((void *)nullptr, [](void *p) { sd_key_repush_list(static_cast<RetiredSdKey *>(p)); }, /*at_end=*/true);
+    ServiceDomainUndo *ulist = nullptr;
+    RetiredSdKey *klist = nullptr;
+    {
+        tt::NoStop ns;
+        __atomic_store_n(&g_sd_retired_pending, 0u, __ATOMIC_RELEASE);
+        ulist = __atomic_exchange_n(&g_retired_sd_undos, (ServiceDomainUndo *)nullptr, __ATOMIC_ACQ_REL);
+        klist = __atomic_exchange_n(&g_retired_sd_keys, (RetiredSdKey *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(ulist);
+        repush_k.held(klist);
+    }
+    while (ulist) {
+        ServiceDomainUndo *cur = ulist;
+        {
+            tt::NoStop ns;
+            ulist = cur->next_retired;
+            repush_u.held(ulist);
+            cur->next_retired = nullptr;
+        }
+        uint64_t fid = cur->fid;
+        tt::IUnknown *popped = cur->popped;
+        delete cur;
+        if (fid) {
+            tt::ScopedLock l(g_state_lock);
+            maybe_prune_service_domain_locked(fid);
+        }
+        if (popped) tt_com_safe_release(popped);
+    }
+    repush_u.end();
+    while (klist) {
+        RetiredSdKey *cur = klist;
+        {
+            tt::NoStop ns;
+            klist = cur->next;
+            repush_k.held(klist);
+            cur->next = nullptr;
+        }
+        uint64_t fid = cur->fid;
+        delete cur;
+        std::vector<tt::IUnknown *> rel;
+        {
+            tt::ScopedLock l(g_state_lock);
+            auto it = g_service_domains.find(fid);
+            if (it != g_service_domains.end()) {
+                rel.swap(it->second);
+                g_service_domains.erase(it);
+                sync_thread_state_live_locked();
+            }
+        }
+        for (tt::IUnknown *u : rel) tt_com_safe_release(u);
+    }
+    repush_k.end();
+}
+static void drain_retired_service_domains_cb(void *) { drain_retired_service_domains(); }
+
+static HRESULT push_service_domain_impl(tt::IUnknown *pObjContext, uint64_t *out_fid, tt::UnwindUndo *arm_undo, ServiceDomainUndo *arm_sdu)
+{
+    if (__builtin_expect(__atomic_load_n(&g_sd_retired_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        drain_retired_service_domains();
     if (!probe_com_obj(pObjContext)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
+    uint64_t fid = tt_fiber_id();
+    if (auto *fc = tl_sd_fiber_cleanup.get(); fc && !fc->key) {
+        fc->key = new (std::nothrow) RetiredSdKey{ fid, nullptr };
+    }
     { tt::AppCall app; pObjContext->AddRef(); }
-    uint64_t serial = tt_issuer();
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_service_domains.find(serial);
+        auto it = g_service_domains.find(fid);
         if (it == g_service_domains.end()) {
             if (!tt::try_hash_insert_probe(g_service_domains)) {
                 l.unlock();
                 tt::com_release_safe(pObjContext);
                 return E_OUTOFMEMORY;
             }
-            it = g_service_domains.emplace(serial, std::vector<tt::IUnknown *>{}).first;
+            it = g_service_domains.emplace(fid, std::vector<tt::IUnknown *>{}).first;
         }
         if (!tt::try_vec_grow(it->second, it->second.size() + 1)) {
-            maybe_prune_service_domain_locked(serial);
+            maybe_prune_service_domain_locked(fid);
             l.unlock();
             tt::com_release_safe(pObjContext);
             return E_OUTOFMEMORY;
         }
         it->second.push_back(pObjContext);
+        if (arm_undo && arm_sdu) {
+            arm_sdu->fid = fid;
+            arm_undo->held(arm_sdu);
+        }
         sync_thread_state_live_locked();
     }
+    if (out_fid) *out_fid = fid;
     return S_OK;
+}
+
+static WINAPI HRESULT tt_CoPushServiceDomain(tt::IUnknown *pObjContext)
+{
+    return push_service_domain_impl(pObjContext, nullptr, nullptr, nullptr);
 }
 
 static WINAPI HRESULT tt_CoPopServiceDomain(tt::IUnknown **ppObjContext)
 {
+    if (__builtin_expect(__atomic_load_n(&g_sd_retired_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        drain_retired_service_domains();
     NTSTATUS st = 0;
     if (!ppObjContext || !tt_probe_write_range(ppObjContext, sizeof(tt::IUnknown *), &st))
         return E_INVALIDARG;
     *ppObjContext = nullptr;
 
-    uint64_t serial = tt_issuer();
+    uint64_t fid = tt_fiber_id();
     tt::IUnknown *ctx = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_service_domains.find(serial);
+        auto it = g_service_domains.find(fid);
         if (it == g_service_domains.end() || it->second.empty()) return E_UNEXPECTED_;
         ctx = it->second.back();
         it->second.pop_back();
-        maybe_prune_service_domain_locked(serial);
+        maybe_prune_service_domain_locked(fid);
     }
     *ppObjContext = ctx;
     return S_OK;
 }
 
-static void pop_service_domain_current_thread(void *p)
+/* Host-only at_end=true unwind: pops the captured fiber's stack under PlainLock and retires COM release. */
+static void pop_service_domain_at_end(void *p)
 {
-    if (!p) return;
-    tt::IUnknown *popped = nullptr;
-    uint64_t serial = tt_issuer();
+    auto *sdu = static_cast<ServiceDomainUndo *>(p);
+    if (!sdu) return;
     {
-        tt::ScopedLock l(g_state_lock);
-        auto it = g_service_domains.find(serial);
+        tt::PlainLock l(g_state_lock);
+        auto it = g_service_domains.find(sdu->fid);
         if (it != g_service_domains.end() && !it->second.empty()) {
-            popped = it->second.back();
+            sdu->popped = it->second.back();
             it->second.pop_back();
-            maybe_prune_service_domain_locked(serial);
         }
     }
-    if (popped) tt_com_safe_release(popped);
+    sdu->next_retired = nullptr;
+    sd_undo_repush_list(sdu);
 }
 
 static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknown *pObjContext, const GUID *riid, void **ppv)
 {
+    if (__builtin_expect(__atomic_load_n(&g_sd_retired_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        drain_retired_service_domains();
     NTSTATUS st = 0;
     if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
     *ppv = nullptr;
@@ -2449,21 +2585,42 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
     if (pObjContext && !probe_com_obj(pObjContext)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
-    tt::UnwindUndo sd_undo(nullptr, pop_service_domain_current_thread);
-    bool pushed = false;
+    ServiceDomainUndo *sdu = nullptr;
     if (pObjContext) {
-        HRESULT phr = tt_CoPushServiceDomain(pObjContext);
-        if (phr < 0) return phr;
-        pushed = true;
-        sd_undo.held((void *)(uintptr_t)1);
+        sdu = new (std::nothrow) ServiceDomainUndo();
+        if (!sdu) return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo drain_seh((void *)1, drain_retired_service_domains_cb, /*at_end=*/false);
+    tt::UnwindUndo sd_undo((void *)nullptr, pop_service_domain_at_end, /*at_end=*/true);
+    if (pObjContext) {
+        HRESULT phr = push_service_domain_impl(pObjContext, nullptr, &sd_undo, sdu);
+        if (phr < 0) {
+            delete sdu;
+            drain_seh.end();
+            return phr;
+        }
     }
 
     HRESULT hr;
     { tt::AppCall app; hr = pUnk->QueryInterface(giid, ppv); }
 
-    if (pushed) {
-        sd_undo.end();
-        pop_service_domain_current_thread((void *)(uintptr_t)1);
+    if (sdu) {
+        tt::IUnknown *popped = nullptr;
+        {
+            tt::ScopedLock l(g_state_lock);
+            sd_undo.end();
+            auto it = g_service_domains.find(sdu->fid);
+            if (it != g_service_domains.end() && !it->second.empty()) {
+                popped = it->second.back();
+                it->second.pop_back();
+                maybe_prune_service_domain_locked(sdu->fid);
+            }
+        }
+        delete sdu;
+        drain_seh.end();
+        if (popped) tt_com_safe_release(popped);
+    } else {
+        drain_seh.end();
     }
     return hr;
 }
@@ -2692,6 +2849,7 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
 
     DWORD tid = current_tid();
     uint64_t serial = tt_issuer();
+    uint64_t fid = tt_fiber_id();
     int apt_type = -1, apt_qual = 0;
     auto get_apt = cb_api<HRESULT (WINAPI *)(int *, int *)>("ole32", "CoGetApartmentType");
     if (get_apt) get_apt(&apt_type, &apt_qual);
@@ -2699,7 +2857,7 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
     uint32_t sd_depth = 0, cancel_depth = 0;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it_sd = g_service_domains.find(serial);
+        auto it_sd = g_service_domains.find(fid);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
         cancel_depth = live_cancel_depth_locked(serial);
         if (!tt::try_hash_insert_probe(g_live_vrf_states)) {
@@ -2745,13 +2903,14 @@ static WINAPI HRESULT tt_CoVrfCheckThreadState(void *pvState)
 
     DWORD tid = current_tid();
     uint64_t serial = tt_issuer();
+    uint64_t fid = tt_fiber_id();
     if (snap.tid != tid || snap.apartment != tt_com_apartment())
         return S_FALSE;
 
     uint32_t sd_depth = 0, cancel_depth = 0;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it_sd = g_service_domains.find(serial);
+        auto it_sd = g_service_domains.find(fid);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
         cancel_depth = live_cancel_depth_locked(serial);
     }
@@ -2920,11 +3079,6 @@ extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
             }
             itc->second.dcom_hr = S_OK;
             if (st.empty()) g_cancel_threads.erase(itc);
-        }
-        auto its = g_service_domains.find(serial);
-        if (its != g_service_domains.end()) {
-            release_list.insert(release_list.end(), its->second.begin(), its->second.end());
-            g_service_domains.erase(its);
         }
         sync_thread_state_live_locked();
     }

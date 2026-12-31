@@ -13,41 +13,46 @@
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include <float.h>
 
 namespace d2d {
 
-static thread_local bool tl_cmdlist_draining = false;
-static thread_local std::vector<tt::IUnknown *> tl_cmdlist_pending;
+static tt::FiberVal<bool> tl_cmdlist_draining;
+static tt::FiberObj<std::vector<tt::IUnknown *>> tl_cmdlist_pending;
 
 static void cmdlist_drain(CommandList *self)
 {
-    if (!self->refs.empty()) {
+    if (!self->refs.empty() || (!tl_cmdlist_draining.get() && tl_cmdlist_pending.peek() && !tl_cmdlist_pending.peek()->empty())) {
         FUnlock u(self->dev ? self->dev->factory : nullptr);
-        if (tl_cmdlist_draining) {
-            if (tt::try_vec_grow(tl_cmdlist_pending, tl_cmdlist_pending.size() + self->refs.size())) {
+        if (tl_cmdlist_draining.get()) {
+            if (auto *pending = tl_cmdlist_pending.get();
+                pending && tt::try_vec_grow(*pending, pending->size() + self->refs.size())) {
                 while (!self->refs.empty()) {
                     tt::IUnknown *o = self->refs.back();
                     self->refs.pop_back();
-                    if (o) tl_cmdlist_pending.push_back(o);
+                    if (o) pending->push_back(o);
                 }
             }
-        } else {
-            tl_cmdlist_draining = true;
-            tt::UnwindUndo drain_undo((void *)1, [](void *) { tl_cmdlist_draining = false; });
-            while (!self->refs.empty() || !tl_cmdlist_pending.empty()) {
+        } else if (tl_cmdlist_draining.set(true)) {
+            tt::UnwindUndo drain_undo((void *)1, [](void *) {
+                if (!tt_unwind_ending && tt_cur_fiber_tls) tl_cmdlist_draining.set(false);
+            });
+            for (;;) {
                 tt::IUnknown *o = nullptr;
-                if (!tl_cmdlist_pending.empty()) {
-                    o = tl_cmdlist_pending.back();
-                    tl_cmdlist_pending.pop_back();
-                } else {
+                if (auto *pending = tl_cmdlist_pending.peek(); pending && !pending->empty()) {
+                    o = pending->back();
+                    pending->pop_back();
+                } else if (!self->refs.empty()) {
                     o = self->refs.back();
                     self->refs.pop_back();
+                } else {
+                    break;
                 }
                 if (o) tt::com_release_safe(o);
             }
             drain_undo.end();
-            tl_cmdlist_draining = false;
+            tl_cmdlist_draining.set(false);
         }
         while (!self->refs.empty()) {
             tt::IUnknown *o = self->refs.back();
@@ -929,49 +934,104 @@ struct BoundsFrame {
     D2D1_RECT_F acc = Measure::NOTHING;
     std::vector<D2D1_RECT_F> clips;
 };
+static tt::FiberObj<std::vector<const CommandList *>> tl_list_bounds;
+
 struct BoundsState {
-    std::vector<const CommandList *> *active = nullptr;
     size_t active_prev = 0;
     std::vector<BoundsFrame> frames;
     Measure *measure = nullptr;
+    BoundsState *next_retired = nullptr;
+    bool shrink_tls = true;
 };
+static BoundsState *g_d2d_retired_bounds_states = nullptr;
+static void d2d_drain_retired_bounds_states();
+TT_RETIRE_DRAIN_HOOK(g_d2d_bounds_state_drain_hook, d2d_drain_retired_bounds_states)
+
+static void bounds_state_repush_list(BoundsState *list)
+{
+    if (!list) return;
+    BoundsState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    BoundsState *h = __atomic_load_n(&g_d2d_retired_bounds_states, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_d2d_retired_bounds_states, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_d2d_bounds_state_drain_hook);
+}
+static void bounds_state_repush_cb(void *p) { bounds_state_repush_list(static_cast<BoundsState *>(p)); }
+static void bounds_state_end_cleanup(void *raw)
+{
+    auto *st = static_cast<BoundsState *>(raw);
+    if (!st || !tt_unwind_ending) return;
+    st->shrink_tls = false;
+    bounds_state_repush_list(st);
+}
 static void bounds_state_cleanup(void *raw)
 {
     auto *st = static_cast<BoundsState *>(raw);
     if (!st) return;
-    if (!tt_unwind_ending) {
-        tt::UnwindUndo again(st, bounds_state_cleanup);
-        if (Measure *m = st->measure) {
-            if (CommandList *sub = m->pending_sub) {
-                m->pending_sub = nullptr;
-                pin_release(static_cast<ID2D1CommandList *>(sub));
-            }
-            st->measure = nullptr;
-            pin_release(static_cast<ID2D1CommandSink4 *>(m));
+    if (tt_unwind_ending) { bounds_state_end_cleanup(st); return; }
+    tt::UnwindUndo again(st, bounds_state_cleanup);
+    tt::UnwindUndo again_end(st, bounds_state_end_cleanup, /*at_end=*/true);
+    if (Measure *m = st->measure) {
+        if (CommandList *sub = m->pending_sub) {
+            m->pending_sub = nullptr;
+            pin_release(static_cast<ID2D1CommandList *>(sub));
         }
-        while (!st->frames.empty()) {
-            CommandList *cl = st->frames.back().cl;
-            st->frames.pop_back();
-            if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
-        }
-        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
-        again.end();
-    } else {
-        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
+        st->measure = nullptr;
+        pin_release(static_cast<ID2D1CommandSink4 *>(m));
     }
+    while (!st->frames.empty()) {
+        CommandList *cl = st->frames.back().cl;
+        st->frames.pop_back();
+        if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
+    }
+    if (st->shrink_tls && !tt_unwind_ending && tt_cur_fiber_tls) {
+        if (auto *bv = tl_list_bounds.peek(); bv && bv->size() > st->active_prev) bv->resize(st->active_prev);
+    }
+    again_end.end();
+    again.end();
     delete st;
+}
+static void d2d_drain_retired_bounds_states()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_d2d_retired_bounds_states, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0)) {
+        tt_retire_drain_mark(&g_d2d_bounds_state_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush((void *)nullptr, bounds_state_repush_cb, /*at_end=*/true);
+    BoundsState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_d2d_retired_bounds_states, (BoundsState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        BoundsState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        bounds_state_cleanup(cur);
+    }
+    repush.end();
 }
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
-    static thread_local std::vector<const CommandList *> tl_list_bounds;
-    if (std::find(tl_list_bounds.begin(), tl_list_bounds.end(), l) != tl_list_bounds.end())
+    if (__builtin_expect(__atomic_load_n(&g_d2d_retired_bounds_states, __ATOMIC_ACQUIRE) != nullptr, 0))
+        d2d_drain_retired_bounds_states();
+    auto *bv0 = tl_list_bounds.get();
+    if (!bv0) return E_OUTOFMEMORY;
+    if (std::find(bv0->begin(), bv0->end(), l) != bv0->end())
         return D2DERR_CYCLIC_GRAPH;
     if (tt_stack_ends(65536)) return E_OUTOFMEMORY;
     auto *st = new (std::nothrow) BoundsState();
     if (!st) return E_OUTOFMEMORY;
-    st->active = &tl_list_bounds;
-    st->active_prev = tl_list_bounds.size();
+    st->active_prev = bv0->size();
     tt::UnwindUndo st_undo(st, bounds_state_cleanup);
+    tt::UnwindUndo end_undo(st, bounds_state_end_cleanup, /*at_end=*/true);
 
     const Mat dpi_scale = { 96 / dpix, 0, 0, 96 / dpiy, 0, 0 };
     auto push_frame = [&](CommandList *cl, const Mat &w) -> HRESULT {
@@ -979,13 +1039,15 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
             FLock lk(cl->dev->factory);
             TRY(cl->usable());
         }
-        if (std::find(tl_list_bounds.begin(), tl_list_bounds.end(), cl) != tl_list_bounds.end())
+        auto *bv = tl_list_bounds.get();
+        if (!bv) return E_OUTOFMEMORY;
+        if (std::find(bv->begin(), bv->end(), cl) != bv->end())
             return D2DERR_CYCLIC_GRAPH;
-        if (!tt::try_vec_grow(tl_list_bounds, tl_list_bounds.size() + 1u) ||
+        if (!tt::try_vec_grow(*bv, bv->size() + 1u) ||
             !tt::try_vec_grow(st->frames, st->frames.size() + 1u))
             return E_OUTOFMEMORY;
         cl->AddRef();
-        tl_list_bounds.push_back(cl);
+        bv->push_back(cl);
         BoundsFrame fr;
         fr.cl = cl;
         fr.base[0] = w;
@@ -1029,7 +1091,7 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
         D2D1_RECT_F done = m->acc.left < m->acc.right ? m->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
         CommandList *finished = cur.cl;
         st->frames.pop_back();
-        if (tl_list_bounds.size() > st->active_prev) tl_list_bounds.pop_back();
+        if (auto *bv = tl_list_bounds.peek(); bv && bv->size() > st->active_prev) bv->pop_back();
         pin_release(static_cast<ID2D1CommandList *>(finished));
         if (st->frames.empty()) {
             *out = done;
@@ -1043,6 +1105,7 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
         m->clips.swap(parent.clips);
         m->put(done);
     }
+    end_undo.end();
     st_undo.end();
     bounds_state_cleanup(st);
     return hr;

@@ -21,6 +21,7 @@
 #include "util/try_alloc.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/guest_probe.h"
@@ -1065,7 +1066,8 @@ struct LdapSession {
     std::vector<uint8_t> out;  /* what ldap_abandon left for the next writer: it goes out before the next request */
     size_t out_inflight = 0;   /* in-flight SSL_write chunk size for s->out retry stability */
     int64_t lock_since = 0;    /* ms: when the reader or the writer last gave the lock to others (session_share_lock) */
-    pid_t exclusive = 0;   /* StartTLS and the like: no other request may be on the connection (session_release_locked) */
+    uint64_t exclusive_fid = 0; /* StartTLS and the like: owning fiber id; no other fiber may use the connection (session_release_locked) */
+    pid_t exclusive_tid = 0;    /* OS thread tid of exclusive owner (crash-recovery tt_thread_tid_stopped only) */
     bool handshake = false;    /* and while its handshake runs, none of that thread either (from the certificate callback) */
     std::string host;
     std::string connected_host;
@@ -1293,7 +1295,8 @@ static void session_close_transport_locked(LdapSession *s, bool flush_tls = true
  * leaves the socket open after a failed handshake, q1440.tls.ldap_start_tls_sW.garbage_for_the_hello; here the server sees the end.) */
 static void session_release_locked(LdapSession *s)
 {
-    s->exclusive = 0;
+    s->exclusive_fid = 0;
+    s->exclusive_tid = 0;
     s->handshake = false;
     if (s->start_tls == LdapSession::StartTls::Asked) session_close_transport_locked(s);
     pthread_cond_broadcast(&s->cond);
@@ -2159,7 +2162,7 @@ static bool session_drop_ended_locked(LdapSession *s)
         session_close_transport_locked(s);
         dropped = true;
     }
-    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) { session_release_locked(s); dropped = true; }
+    if (s->exclusive_fid && !s->handshake && s->exclusive_tid && tt_thread_tid_stopped(s->exclusive_tid, false)) { session_release_locked(s); dropped = true; }
     for (auto it = s->waiting.begin(); it != s->waiting.end();) {
         if (it->second.tid && tt_thread_tid_stopped(it->second.tid, false)) { it = s->waiting.erase(it); dropped = true; }
         else ++it;
@@ -2730,7 +2733,7 @@ static void session_abandon_locked(LdapSession *s, ULONG msgid)
     size_t total = 0;
     if (!tt::checked_add(s->out.size(), wire.size(), &total) || !tt::try_vec_grow(s->out, total)) return;
     s->out.insert(s->out.end(), wire.begin(), wire.end());
-    if (!s->writer && !s->exclusive && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
+    if (!s->writer && !s->exclusive_fid && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
 }
 
 /* Sends one message (the caller has seen that there is no s->writer). start_deadline: until when its first byte must go out, the session's
@@ -2834,7 +2837,7 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
         if (!session_gone_locked(s, gen)) session_share_lock(s);
         if (session_gone_locked(s, gen)) { rc = session_down(s); break; }
     }
-    if (rc == LDAP_SUCCESS && !s->exclusive && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
+    if (rc == LDAP_SUCCESS && !s->exclusive_fid && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
     if (s->writer == self) s->writer = 0;
     pthread_cond_broadcast(&s->cond);
     return rc;
@@ -2909,7 +2912,8 @@ static void session_catch_up_locked(LdapSession *s)
 static ULONG session_rebind_locked(LdapSession *s, int64_t deadline)
 {
     const pid_t self = tt_current()->tid;
-    s->exclusive = self;
+    s->exclusive_fid = tt_fiber_id();
+    s->exclusive_tid = self;
     LdapWaiter &w = s->waiting[0];   /* (under the bind's own id its first answer may still wait for ldap_result) */
     w.tid = self;
     w.named = true;
@@ -2940,7 +2944,7 @@ static ULONG session_rebind_locked(LdapSession *s, int64_t deadline)
 static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std::vector<uint8_t> &wire, Op op, bool async,
                                          int64_t deadline, int interval_ms = 0)
 {
-    const pid_t self = tt_current()->tid;
+    const uint64_t self_fid = tt_fiber_id();
     const bool is_bind = op == Op::Bind || op == Op::BindSimple || op == Op::BindSasl;
     using StartTls = LdapSession::StartTls;
     const std::string hosts = is_bind ? s->host : std::string();
@@ -2962,16 +2966,16 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
         rc = session_connect_locked(s, nullptr, op);
         if (rc != LDAP_SUCCESS) return rc;
         /* (whoever loses the connection while it waits for its turn has sent nothing yet, and gets a new one) */
-        if (s->handshake && s->exclusive == self) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
-        if (s->exclusive && s->exclusive != self) session_drop_ended_locked(s);
+        if (s->handshake && s->exclusive_fid == self_fid) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
+        if (s->exclusive_fid && s->exclusive_fid != self_fid) session_drop_ended_locked(s);
         /* No request passes here while a StartTLS is open (RECORDED: q1440.ldap.bind_from_another_thread_while_StartTLS_waits, at once and
          * nothing is sent; while the handshake runs it waits below) */
         if (!s->handshake && s->start_tls == StartTls::Asked) {
-            rc = s->exclusive && !s->dead ? LDAP_NO_MEMORY : session_down(s);
+            rc = s->exclusive_fid && !s->dead ? LDAP_NO_MEMORY : session_down(s);
             set_ldap_err(&s->pub, rc);
             return rc;
         }
-        if (!s->writer && (!s->exclusive || s->exclusive == self)) {
+        if (!s->writer && (!s->exclusive_fid || s->exclusive_fid == self_fid)) {
             if (!looked) session_catch_up_locked(s);
             looked = true;   /* (once: a server may end every connection at once) */
             if (s->sock < 0) { s->lost = true; continue; }
@@ -2986,7 +2990,7 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
     }
     if (op == Op::StartTls) s->start_tls = StartTls::Asked;
     LdapWaiter &w = s->waiting[msgid];
-    w.tid = self;
+    w.tid = tt_current()->tid;
     if (is_bind) {
         s->stored_bind.forget();
         w.named = op != Op::Bind;
@@ -3044,7 +3048,7 @@ static ULONG session_transact(LdapSession *s, ULONG msgid, const std::vector<uin
     struct Request {
         LdapSession *s;
         ULONG msgid;
-        ~Request() { s->waiting.erase(msgid); if (s->exclusive || s->waiting.empty()) pthread_cond_broadcast(&s->cond); }
+        ~Request() { s->waiting.erase(msgid); if (s->exclusive_fid || s->waiting.empty()) pthread_cond_broadcast(&s->cond); }
     } request{ s, msgid };
     ULONG rc = session_send_request_locked(s, msgid, wire, op, false, deadline, interval_ms);
     if (rc != LDAP_SUCCESS) return rc;
@@ -4562,7 +4566,7 @@ static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
         tt::ScopedLock l(owned->lock);
         owned->unbound = true;
         owned->stored_bind.forget();
-        if (owned->connected && owned->sock >= 0 && !owned->exclusive && !owned->writer) {
+        if (owned->connected && owned->sock >= 0 && !owned->exclusive_fid && !owned->writer) {
             ULONG msgid = owned->next_msgid++;
             std::vector<uint8_t> empty, wire;
             if (wrap_ldap_message(msgid, 0x42, empty, {}, wire))
@@ -5567,7 +5571,8 @@ static void session_exclusive_unwind(LdapSession *s)
 {
     if (!s) return;
     tt_mutex_lock_plain(&s->lock);
-    s->exclusive = 0;
+    s->exclusive_fid = 0;
+    s->exclusive_tid = 0;
     s->handshake = false;
     if (s->start_tls == LdapSession::StartTls::Asked) {
         if (s->sock >= 0) {
@@ -5595,22 +5600,28 @@ struct SessionExclusive {
     __attribute__((always_inline)) bool try_claim_locked(LdapSession *session, tt::UnwindUndo *u = nullptr)
     {
         session_drop_ended_locked(session);
-        if (session->exclusive || session->writer) return false;
+        if (session->exclusive_fid || session->writer) return false;
         for (const auto &[id, w] : session->waiting)
             if (w.done || w.gen == session->sock_gen) return false;
         s = session;
-        s->exclusive = tt_current()->tid;
+        s->exclusive_fid = tt_fiber_id();
+        s->exclusive_tid = tt_current()->tid;
         undo = u;
         if (undo) undo->held(s);
         return true;
     }
     /* StopTLS: what is on its way ends first */
-    void claim_locked(LdapSession *session)
+    void claim_locked(LdapSession *session, tt::UnwindUndo *u = nullptr)
     {
-        while (!session->unbound && session->exclusive) session_wait_others_locked(session, -1);
-        if (session->unbound) return;
+        const uint64_t self_fid = tt_fiber_id();
+        while (!session->unbound && session->exclusive_fid && session->exclusive_fid != self_fid)
+            session_wait_others_locked(session, -1);
+        if (session->unbound || session->exclusive_fid == self_fid) return;
         s = session;
-        s->exclusive = tt_current()->tid;   /* before the wait for the others, or new requests could keep it waiting */
+        s->exclusive_fid = self_fid;   /* before the wait for the others, or new requests could keep it waiting */
+        s->exclusive_tid = tt_current()->tid;
+        undo = u;
+        if (undo) undo->held(s);
         auto busy = [&] {
             for (const auto &[id, w] : s->waiting) if (w.tid) return true;
             return s->writer != 0;
@@ -5651,7 +5662,7 @@ struct SessionExclusive {
         ULONG rc = LDAP_SUCCESS;
         was_bound = s->bound;
         if (s->start_tls == StartTls::On) rc = LDAP_UNWILLING_TO_PERFORM;   /* RECORDED: .StartTLS_twice.agreed_both, .lost.StartTLS.StartTLS */
-        else if (s->unbound || s->ssl || s->exclusive == tt_current()->tid) rc = LDAP_LOCAL_ERROR;   /* (the last: its own certificate callback) */
+        else if (s->unbound || s->ssl || s->exclusive_fid == tt_fiber_id()) rc = LDAP_LOCAL_ERROR;   /* (the last: its own certificate callback) */
         else if (!exclusive.try_claim_locked(s.get(), &excl_undo)) rc = LDAP_UNWILLING_TO_PERFORM;
         else if (s->dead) rc = LDAP_SERVER_DOWN;
         if (rc != LDAP_SUCCESS) { set_ldap_err(&s->pub, rc); return rc; }
@@ -5760,12 +5771,14 @@ static CDECL ULONG tt_ldap_start_tls_sW(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ 
 
 static CDECL BOOLEAN tt_ldap_stop_tls_s(LDAP_ *ld)
 {
-    SessionRef s = session_acquire(ld);
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return FALSE; }
-    SessionExclusive exclusive;
+    tt::UnwindUndo excl_undo(nullptr, [](void *p) { session_exclusive_unwind((LdapSession *)p); }, true);
+    SessionExclusive exclusive;   /* (destroyed before excl_undo; ends excl_undo atomically under s->lock) */
     tt::ScopedLock l(s->lock);
     if (!s->ssl) return FALSE;   /* RECORDED: q1440.ldap.ldap_stop_tls_s.on_a_plain_connection */
-    exclusive.claim_locked(s.get());
+    if (s->exclusive_fid == tt_fiber_id()) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return FALSE; }
+    exclusive.claim_locked(s.get(), &excl_undo);
     if (!s->ssl) return TRUE;
     /* RECORDED (q1440.ldap.ldap_stop_tls_s.*.a_search_waits, .an_answer_not_fetched): what ldap_result has not fetched is abandoned */
     for (auto it = s->waiting.begin(); it != s->waiting.end();) {

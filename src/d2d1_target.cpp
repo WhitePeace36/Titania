@@ -10,6 +10,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include <array>
 #include <float.h>
 #include <new>
@@ -5385,16 +5386,18 @@ struct PlayFrame {
     size_t prev_prebaked_count = 0;
     bool pushed_tile_target = false;
 };
+static tt::FiberObj<std::vector<const CommandList *>> tl_list_replay;
+
 struct PlayState {
     RT *root_r = nullptr;
     Device *dev = nullptr;
     ContextObj *scratch = nullptr;   /* AddRef'd once when first tile frame activates */
     const std::vector<const Bitmap *> *prev_tile_targets = nullptr;
     std::vector<const Bitmap *> tile_targets;
-    std::vector<const CommandList *> *active = nullptr;
     size_t active_prev = 0;
     std::vector<PlayFrame> frames;
     int active_tiles = 0;
+    PlayState *next_retired = nullptr;
 };
 static void play_release_prebaked(PlayFrame &fr, RT *pool_rt, bool recycle)
 {
@@ -5468,7 +5471,7 @@ static void play_pop_frame(PlayState *st, bool unwinding)
     CommandList *cl = fr.cl;
     fr.cl = nullptr;
     st->frames.pop_back();
-    if (st->active && st->active->size() > st->active_prev) st->active->pop_back();
+    if (auto *rv = tl_list_replay.peek(); rv && rv->size() > st->active_prev) rv->pop_back();
     if (drop_t) pin_release(static_cast<ID2D1Bitmap1 *>(drop_t));
     if (prev_t) pin_release(static_cast<ID2D1Bitmap1 *>(prev_t));
     if (done_tile) pin_release(static_cast<ID2D1Bitmap1 *>(done_tile));
@@ -5481,28 +5484,88 @@ static void play_pop_frame(PlayState *st, bool unwinding)
         d3d::release(old_staging);
     }
 }
-static void play_state_cleanup(void *raw)
+static PlayState *g_d2d_retired_play_states = nullptr;
+static void d2d_drain_retired_play_states();
+TT_RETIRE_DRAIN_HOOK(g_d2d_play_state_drain_hook, d2d_drain_retired_play_states)
+
+static void play_state_repush_list(PlayState *list)
+{
+    if (!list) return;
+    PlayState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    PlayState *h = __atomic_load_n(&g_d2d_retired_play_states, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_d2d_retired_play_states, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_d2d_play_state_drain_hook);
+}
+static void play_state_repush_cb(void *p) { play_state_repush_list(static_cast<PlayState *>(p)); }
+static void play_state_repush_end_cb(void *p)
+{
+    if (tt_unwind_ending && p) play_state_repush_list(static_cast<PlayState *>(p));
+}
+static void play_state_drain_retired_one(void *raw)
 {
     auto *st = static_cast<PlayState *>(raw);
     if (!st) return;
-    if (!tt_unwind_ending) {
-        tt::UnwindUndo again(st, play_state_cleanup);
-        {
-            FLock fl(st->root_r->factory);
-            while (!st->frames.empty()) play_pop_frame(st, true);
-            if (st->scratch) {
-                st->scratch->core.tile_targets = st->prev_tile_targets;
-                ContextObj *sc = st->scratch;
-                st->scratch = nullptr;
-                pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
+    if (tt_unwind_ending) { play_state_repush_list(st); return; }
+    tt::UnwindUndo again(st, play_state_drain_retired_one);
+    tt::UnwindUndo end_repush(st, play_state_repush_end_cb, /*at_end=*/true);
+    while (!st->frames.empty()) {
+        PlayFrame &fr = st->frames.back();
+        for (size_t i = 0; i < fr.prebaked_count; i++) {
+            if (Bitmap *t = fr.prebaked[i].tile) {
+                fr.prebaked[i].tile = nullptr;
+                pin_release(static_cast<ID2D1Bitmap1 *>(t));
             }
         }
-        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
-        again.end();
-    } else {
-        if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
+        fr.prebaked_count = 0;
+        while (!fr.prev_clips.empty()) {
+            ClipEntry &e = fr.prev_clips.back();
+            if (Bitmap *sb = e.saved) { e.saved = nullptr; pin_release(static_cast<ID2D1Bitmap1 *>(sb)); }
+            if (Bitmap *tx = e.tex) { e.tex = nullptr; pin_release(static_cast<ID2D1Bitmap1 *>(tx)); }
+            if (tt::IUnknown *ob = e.opacity_brush) { e.opacity_brush = nullptr; pin_release(ob); }
+            if (Layer *lo = e.layer_obj) { e.layer_obj = nullptr; lo->in_use = false; pin_release(static_cast<ID2D1Layer *>(lo)); }
+            fr.prev_clips.pop_back();
+        }
+        if (Bitmap *t = fr.tile_bmp) { fr.tile_bmp = nullptr; pin_release(static_cast<ID2D1Bitmap1 *>(t)); }
+        if (Bitmap *pt = fr.prev_target) { fr.prev_target = nullptr; pin_release(static_cast<ID2D1Bitmap1 *>(pt)); }
+        if (CommandList *cl = fr.cl) { fr.cl = nullptr; pin_release(static_cast<ID2D1CommandList *>(cl)); }
+        fr.saved_params.reset();
+        st->frames.pop_back();
     }
+    if (ContextObj *sc = st->scratch) {
+        st->scratch = nullptr;
+        pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
+    }
+    end_repush.end();
+    again.end();
     delete st;
+}
+static void d2d_drain_retired_play_states()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_d2d_retired_play_states, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0)) {
+        tt_retire_drain_mark(&g_d2d_play_state_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush((void *)nullptr, play_state_repush_cb, /*at_end=*/true);
+    PlayState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_d2d_retired_play_states, (PlayState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        PlayState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        play_state_drain_retired_one(cur);
+    }
+    repush.end();
 }
 static void play_state_end_cleanup(void *raw)
 {
@@ -5510,13 +5573,40 @@ static void play_state_end_cleanup(void *raw)
     if (!st || !tt_unwind_ending) return;
     int n = __atomic_exchange_n(&st->active_tiles, 0, __ATOMIC_ACQ_REL);
     if (n > 0) {
-        __atomic_sub_fetch(&st->dev->tiles, n, __ATOMIC_ACQ_REL);
+        if (st->dev) __atomic_sub_fetch(&st->dev->tiles, n, __ATOMIC_ACQ_REL);
         if (st->scratch) {
             __atomic_store_n(&st->scratch->core.drawing, false, __ATOMIC_RELEASE);
             __atomic_store_n(&st->scratch->core.outer, (const RT *)nullptr, __ATOMIC_RELEASE);
             st->scratch->core.tile_targets = st->prev_tile_targets;
         }
     }
+    st->root_r = nullptr;
+    st->dev = nullptr;
+    play_state_repush_list(st);
+}
+static void play_state_cleanup(void *raw)
+{
+    auto *st = static_cast<PlayState *>(raw);
+    if (!st) return;
+    if (tt_unwind_ending) { play_state_end_cleanup(st); return; }
+    tt::UnwindUndo again(st, play_state_cleanup);
+    tt::UnwindUndo again_end(st, play_state_end_cleanup, /*at_end=*/true);
+    {
+        FLock fl(st->root_r->factory);
+        while (!st->frames.empty()) play_pop_frame(st, true);
+        if (st->scratch) {
+            st->scratch->core.tile_targets = st->prev_tile_targets;
+            ContextObj *sc = st->scratch;
+            st->scratch = nullptr;
+            pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
+        }
+    }
+    if (!tt_unwind_ending && tt_cur_fiber_tls) {
+        if (auto *rv = tl_list_replay.peek(); rv && rv->size() > st->active_prev) rv->resize(st->active_prev);
+    }
+    again_end.end();
+    again.end();
+    delete st;
 }
 void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 composite)
 {
@@ -5524,8 +5614,9 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
     if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }   /* as image_bounds */
     if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
     if (FAILED(l->usable())) { r->set_error(l->usable()); return; }
-    static thread_local std::vector<const CommandList *> tl_list_replay;
-    if (std::find(tl_list_replay.begin(), tl_list_replay.end(), l) != tl_list_replay.end()) {
+    auto *rv0 = tl_list_replay.get();
+    if (!rv0) { r->set_error(E_OUTOFMEMORY); return; }
+    if (std::find(rv0->begin(), rv0->end(), l) != rv0->end()) {
         r->set_error(D2DERR_CYCLIC_GRAPH);
         return;
     }
@@ -5537,8 +5628,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
     if (!st) { r->set_error(E_OUTOFMEMORY); return; }
     st->root_r = r;
     st->dev = dev;
-    st->active = &tl_list_replay;
-    st->active_prev = tl_list_replay.size();
+    st->active_prev = rv0->size();
     tt::UnwindUndo guest_undo(st, play_state_cleanup);
     tt::UnwindUndo end_undo(st, play_state_end_cleanup, /*at_end=*/true);
 
@@ -5548,7 +5638,9 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         if (sub->dev->factory != tr->factory) { tr->set_error(D2DERR_WRONG_FACTORY); return; }
         if (sub->dev->dev != tr->dev->dev) { tr->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
         if (FAILED(sub->usable())) { tr->set_error(sub->usable()); return; }
-        if (std::find(tl_list_replay.begin(), tl_list_replay.end(), sub) != tl_list_replay.end()) {
+        auto *rv = tl_list_replay.get();
+        if (!rv) { tr->set_error(E_OUTOFMEMORY); return; }
+        if (std::find(rv->begin(), rv->end(), sub) != rv->end()) {
             tr->set_error(D2DERR_CYCLIC_GRAPH);
             return;
         }
@@ -5558,14 +5650,16 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
             HRESULT hr = sub_rect ? S_OK : target_dc->image_bounds(sub, world, &bounds);
             if (FAILED(hr)) { tr->set_error(hr); return; }
             if (sub_rect) bounds = bounds_of(world, *sub_rect);
+            rv = tl_list_replay.get();
+            if (!rv) { tr->set_error(E_OUTOFMEMORY); return; }
         }
-        if (!tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u) ||
+        if (!tt::try_vec_grow(*rv, rv->size() + 1u) ||
             !tt::try_vec_grow(st->frames, st->frames.size() + 1u)) {
             tr->set_error(E_OUTOFMEMORY);
             return;
         }
         sub->AddRef();
-        tl_list_replay.push_back(sub);
+        rv->push_back(sub);
         PlayFrame fr;
         fr.dc = target_dc;
         fr.cl = sub;
@@ -5612,7 +5706,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         if (sub->dev->factory != tr->factory) { tr->set_error(D2DERR_WRONG_FACTORY); return -1; }
         if (sub->dev->dev != tr->dev->dev) { tr->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return -1; }
         if (FAILED(sub->usable())) { tr->set_error(sub->usable()); return -1; }
-        if (std::find(tl_list_replay.begin(), tl_list_replay.end(), sub) != tl_list_replay.end()) {
+        if (auto *rv_chk = tl_list_replay.peek(); rv_chk && std::find(rv_chk->begin(), rv_chk->end(), sub) != rv_chk->end()) {
             tr->set_error(D2DERR_CYCLIC_GRAPH);
             return -1;
         }
@@ -5647,7 +5741,8 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
             st->prev_tile_targets = st->scratch->core.tile_targets;
             st->scratch->core.tile_targets = &st->tile_targets;
         }
-        if (!tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u) ||
+        auto *rv_pb = tl_list_replay.get();
+        if (!rv_pb || !tt::try_vec_grow(*rv_pb, rv_pb->size() + 1u) ||
             !tt::try_vec_grow(st->frames, st->frames.size() + 1u) ||
             !tt::try_vec_grow(st->tile_targets, st->tile_targets.size() + 1u)) {
             pin_release(static_cast<ID2D1Bitmap1 *>(tile));
@@ -5709,7 +5804,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         s.xf = tile_xf;
         st->scratch->list_bases(tile_xf, fr.base);
         sub->AddRef();
-        tl_list_replay.push_back(sub);
+        rv_pb->push_back(sub);
         st->frames.push_back(std::move(fr));
         if (old_staging) { FUnlock u(s.factory); d3d::release(old_staging); }
         s.clear(nullptr);

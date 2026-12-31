@@ -27046,3 +27046,10 @@ src/p4_tail_w4.cpp                     ^test_h66_p1_av3_1440\b
 src/fwpuclnt.cpp                       ^test_h66_p1_av3_1440\b
 src/hnetcfg.cpp                        ^test_h66_p1_av3_1440\b
 tests/test_h66_p1_av3_1440.c           ^test_h66_p1_av3_1440\b
+src/d2d1_target.cpp                    ^test_h66_p0_dlk1_1440\b
+src/d2d1_list.cpp                      ^test_h66_p0_dlk1_1440\b
+src/wldap32.cpp                        ^test_h66_p0_dlk1_1440\b
+src/msctf.cpp                          ^test_h66_p0_dlk1_1440\b
+src/ddraw.cpp                          ^test_h66_p0_dlk1_1440\b
+src/combase_winrt_co_ext.cpp           ^test_h66_p0_dlk1_1440\b
+tests/test_h66_p0_dlk1_1440.c          ^test_h66_p0_dlk1_1440\b

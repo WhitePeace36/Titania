@@ -30,6 +30,7 @@
 #include "util/unwind_lock.h"
 #include "util/rwlock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -1033,6 +1034,7 @@ struct Surface {
     std::vector<Surface *> parents;         /* surfaces it is explicitly attached to (a z-buffer may have several) */
     Tex1Iface tex1;                         /* IDirect3DTexture/2 for d7vk (references count on the surface) */
     Tex2Iface tex2;
+    Surface *next_retired = nullptr;
     ~Surface();
 };
 
@@ -1439,6 +1441,7 @@ struct DirectDraw {
     /* presents of writes to the primary: pending damage (primary coordinates), last present */
     RECT pending = {};
     int64_t last_present = 0, last_flip = 0;
+    DirectDraw *next_retired = nullptr;
 };
 DirectDraw *g_exclusive;       /* the DirectDraw object in exclusive mode */
 void *dd_iface(DirectDraw *d, int ver)
@@ -2423,9 +2426,8 @@ RECT full_rect(Surface *s) { return { 0, 0, (LONG)s->desc.dwWidth, (LONG)s->desc
 /* ------------------------------------------------------------------ lifetime */
 
 void dd_internal_addref(DirectDraw *d) { __atomic_add_fetch(&d->internal, 1, __ATOMIC_ACQ_REL); }
-void dd_internal_release(DirectDraw *d)
+static void dd_internal_destroy_final(DirectDraw *d)
 {
-    if (__atomic_sub_fetch(&d->internal, 1, __ATOMIC_ACQ_REL)) return;
     HDC dev_dc = nullptr;
     {
         Guard g;
@@ -2435,6 +2437,11 @@ void dd_internal_release(DirectDraw *d)
         delete d;
     }
     if (dev_dc && w32.ReleaseDC) w32.ReleaseDC(nullptr, dev_dc);
+}
+void dd_internal_release(DirectDraw *d)
+{
+    if (__atomic_sub_fetch(&d->internal, 1, __ATOMIC_ACQ_REL)) return;
+    dd_internal_destroy_final(d);
 }
 static void dd_internal_release_cb(void *p) { if (p) dd_internal_release(static_cast<DirectDraw *>(p)); }
 static void dd_destroy_hwnd_cb(void *p) { if (p && !tt_unwind_ending && w32.DestroyWindow) w32.DestroyWindow((HWND)p); }
@@ -3881,10 +3888,76 @@ HRESULT TT_NOSP SurfIface::BltFast(DWORD x, DWORD y, void *srcp, RECT *psr, DWOR
     return hr;
 }
 
-struct FlipWaitState { Surface *s; DirectDraw *d; PresentJob pj; };
+struct FlipWaitState { Surface *s; DirectDraw *d; PresentJob pj; FlipWaitState *next_retired = nullptr; };
+static FlipWaitState *g_retired_flip_waits = nullptr;
+static Surface *g_retired_flip_surfs = nullptr;
+static DirectDraw *g_retired_flip_dds = nullptr;
+static uint32_t g_ddraw_retired_pending = 0;
+static void ddraw_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_ddraw_retire_drain_hook, ddraw_drain_retired)
+
+static void flip_wait_repush_list(FlipWaitState *list)
+{
+    if (!list) return;
+    FlipWaitState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    FlipWaitState *h = __atomic_load_n(&g_retired_flip_waits, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_flip_waits, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_store_n(&g_ddraw_retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_ddraw_retire_drain_hook);
+}
+static void flip_surf_repush_list(Surface *list)
+{
+    if (!list) return;
+    Surface *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    Surface *h = __atomic_load_n(&g_retired_flip_surfs, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_flip_surfs, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_store_n(&g_ddraw_retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_ddraw_retire_drain_hook);
+}
+static void flip_dd_repush_list(DirectDraw *list)
+{
+    if (!list) return;
+    DirectDraw *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    DirectDraw *h = __atomic_load_n(&g_retired_flip_dds, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_flip_dds, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_store_n(&g_ddraw_retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_ddraw_retire_drain_hook);
+}
+static void surf_release_at_end(void *x)
+{
+    if (!x) return;
+    Surface *r = static_cast<Surface *>(x)->root;
+    if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        r->next_retired = nullptr;
+        flip_surf_repush_list(r);
+    }
+}
+static void dd_internal_release_at_end(void *x)
+{
+    if (!x) return;
+    auto *d = static_cast<DirectDraw *>(x);
+    if (__atomic_sub_fetch(&d->internal, 1, __ATOMIC_ACQ_REL) == 0) {
+        d->next_retired = nullptr;
+        flip_dd_repush_list(d);
+    }
+}
+static void flip_wait_end_cleanup(void *x)
+{
+    if (!x) return;
+    auto *st = static_cast<FlipWaitState *>(x);
+    st->next_retired = nullptr;
+    flip_wait_repush_list(st);
+}
 static void flip_wait_cleanup(void *x)
 {
     auto *st = static_cast<FlipWaitState *>(x);
+    if (!st) return;
     Surface *ps = st->s; DirectDraw *pd = st->d;
     PresentJob pj = st->pj;
     st->s = nullptr; st->d = nullptr; st->pj = {};
@@ -3893,9 +3966,69 @@ static void flip_wait_cleanup(void *x)
     if (pd) dd_internal_release(pd);
     if (ps) surf_release(ps);
 }
+static void ddraw_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_ddraw_retired_pending, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ddraw_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_w((void *)nullptr, [](void *p) { flip_wait_repush_list(static_cast<FlipWaitState *>(p)); }, /*at_end=*/true);
+    tt::UnwindUndo repush_s((void *)nullptr, [](void *p) { flip_surf_repush_list(static_cast<Surface *>(p)); }, /*at_end=*/true);
+    tt::UnwindUndo repush_d((void *)nullptr, [](void *p) { flip_dd_repush_list(static_cast<DirectDraw *>(p)); }, /*at_end=*/true);
+    FlipWaitState *wlist = nullptr;
+    Surface *slist = nullptr;
+    DirectDraw *dlist = nullptr;
+    {
+        tt::NoStop ns;
+        __atomic_store_n(&g_ddraw_retired_pending, 0u, __ATOMIC_RELEASE);
+        wlist = __atomic_exchange_n(&g_retired_flip_waits, (FlipWaitState *)nullptr, __ATOMIC_ACQ_REL);
+        slist = __atomic_exchange_n(&g_retired_flip_surfs, (Surface *)nullptr, __ATOMIC_ACQ_REL);
+        dlist = __atomic_exchange_n(&g_retired_flip_dds, (DirectDraw *)nullptr, __ATOMIC_ACQ_REL);
+        repush_w.held(wlist);
+        repush_s.held(slist);
+        repush_d.held(dlist);
+    }
+    while (wlist) {
+        FlipWaitState *cur = wlist;
+        {
+            tt::NoStop ns;
+            wlist = cur->next_retired;
+            repush_w.held(wlist);
+            cur->next_retired = nullptr;
+        }
+        flip_wait_cleanup(cur);
+    }
+    repush_w.end();
+    while (slist) {
+        Surface *cur = slist;
+        {
+            tt::NoStop ns;
+            slist = cur->next_retired;
+            repush_s.held(slist);
+            cur->next_retired = nullptr;
+        }
+        surf_destroy_last(cur);
+    }
+    repush_s.end();
+    while (dlist) {
+        DirectDraw *cur = dlist;
+        {
+            tt::NoStop ns;
+            dlist = cur->next_retired;
+            repush_d.held(dlist);
+            cur->next_retired = nullptr;
+        }
+        dd_internal_destroy_final(cur);
+    }
+    repush_d.end();
+}
+static void ddraw_drain_retired_cb(void *) { ddraw_drain_retired(); }
 
 HRESULT SurfIface::Flip(void *target, DWORD flags)
 {
+    if (__builtin_expect(__atomic_load_n(&g_ddraw_retired_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        ddraw_drain_retired();
     int64_t wait_from = 0, due = 0;
     int intervals = 0, flip_mon = 0;
     bool do_wait = false;
@@ -3903,6 +4036,9 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
     Surface *r = nullptr;
     PresentJob pj;
     auto tp = target ? to_surface(target) : SurfPin{};
+    tt::UnwindUndo drain_seh((void *)1, ddraw_drain_retired_cb, /*at_end=*/false);
+    tt::UnwindUndo d_undo((void *)nullptr, dd_internal_release_at_end, /*at_end=*/true);
+    tt::UnwindUndo s_undo((void *)nullptr, surf_release_at_end, /*at_end=*/true);
     {
         Guard g;
         r = s->root;
@@ -3964,7 +4100,9 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
             if (now_ns() < due) {
                 /* Wait off-lock so other threads keep blitting; pin s and d across the wait. */
                 surf_addref(s);
+                s_undo.held(s);
                 dd_internal_addref(d);
+                d_undo.held(d);
                 do_wait = true;
             }
         }
@@ -3974,9 +4112,9 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
         }
     }
     if (do_wait) {
-        auto *wst = new (std::nothrow) FlipWaitState{ s, d, {} };
+        auto *wst = new (std::nothrow) FlipWaitState{ nullptr, nullptr, {}, nullptr };
         if (wst) {
-            tt::UnwindUndo wait_undo(wst, flip_wait_cleanup);
+            tt::UnwindUndo wait_undo(wst, flip_wait_end_cleanup, /*at_end=*/true);
             tp.reset();
             for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(flip_mon, i ? now_ns() : wait_from);
             {
@@ -3986,12 +4124,17 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
                     wst->pj = prepare_present(d, full_rect(s));
                 }
             }
-            /* Release s first (outside g_lock); wait_undo keeps wst, d, and wst->pj protected if PrivData::unk->Release unwinds. */
-            wst->s = nullptr;
+            /* Release s first (outside g_lock); wait_undo and d_undo keep wst, d, and wst->pj protected if PrivData::unk->Release unwinds. */
+            s_undo.end();
             surf_release(s);
-            wait_undo.end();
-            pj = wst->pj;
+            {
+                tt::NoStop ns;
+                wait_undo.end();
+                pj = wst->pj;
+                wst->pj = {};
+            }
             delete wst;
+            d_undo.end();
             dd_internal_release(d);
         } else {
             tp.reset();
@@ -4003,10 +4146,13 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
                     pj = prepare_present(d, full_rect(s));
                 }
             }
+            s_undo.end();
             surf_release(s);
+            d_undo.end();
             dd_internal_release(d);
         }
     }
+    drain_seh.end();
     pj.run();
     return DD_OK;
 }
