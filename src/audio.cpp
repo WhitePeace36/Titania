@@ -4410,12 +4410,10 @@ public:
 
 HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     GUID riid = {};
-    memcpy(&riid, piid, sizeof(riid));
+    if (!piid || !tt_probe_peek_copy(&riid, piid, sizeof(riid))) return E_POINTER;
     {
         ClientGuard l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
@@ -4428,7 +4426,9 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     else if (riid == IID_IChannelAudioVolume) { SessionRef cur(session_ref()); s = new (std::nothrow) ChannelVolume(cur, this); }
     else if (riid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
-        *out = clock_adjust();
+        IAudioClockAdjustment *ca = clock_adjust();
+        void *p = ca;
+        if (!tt_poke_copy(out, &p, sizeof(p))) { ca->Release(); return E_POINTER; }
         return S_OK;
     }
     else if (riid == IID_IAudioStreamVolume) s = new (std::nothrow) StreamVolume(this);
@@ -4449,7 +4449,8 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
             }
             ctl = static_cast<IAudioSessionControl2 *>(session_ctl_);
         }
-        *out = ctl;
+        void *p = ctl;
+        if (!tt_poke_copy(out, &p, sizeof(p))) { ctl->Release(); return E_POINTER; }
         return S_OK;
     }
     else {
@@ -4457,7 +4458,8 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         return E_NOINTERFACE;
     }
     if (!s) return E_OUTOFMEMORY;
-    *out = s;
+    void *p = s;
+    if (!tt_poke_copy(out, &p, sizeof(p))) { s->Release(); return E_POINTER; }
     return S_OK;
 }
 

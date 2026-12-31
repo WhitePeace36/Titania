@@ -6621,7 +6621,8 @@ public:
             s = src_;
         }
         s->AddRef();
-        *out = s;
+        IMFMediaSource_ *iface = s;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { s->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override
@@ -6634,7 +6635,7 @@ public:
             sd = src_->sd_;
         }
         sd->AddRef();
-        *out = sd;
+        if (!tt_probe_poke_copy(out, &sd, sizeof(sd))) { sd->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RequestSample(tt::IUnknown *token) override
@@ -8321,23 +8322,30 @@ public:
     {
         return qi(iid, out, { &IID_IMFAttributes, &IID_IMFPresentationDescriptor });
     }
-    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override
+    {
+        DWORD z = 0;
+        if (!n || !tt_probe_poke_copy(n, &z, sizeof(z))) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetStreamDescriptorByIndex(DWORD, BOOL *sel, IMFStreamDescriptor_ **out) override
     {
+        BOOL f = FALSE;
+        IMFStreamDescriptor_ *null_p = nullptr;
         if (!sel || !out) return E_POINTER;
-        *sel = FALSE;
-        *out = nullptr;
+        if (!tt_probe_poke_copy(sel, &f, sizeof(f)) || !tt_probe_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
         return E_INVALIDARG;
     }
     HRESULT WINAPI SelectStream(DWORD) override { return E_INVALIDARG; }
     HRESULT WINAPI DeselectStream(DWORD) override { return E_INVALIDARG; }
     HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         EmptyPresentationDescriptor *c = new (std::nothrow) EmptyPresentationDescriptor;
-        if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
+        if (!c) return E_OUTOFMEMORY;
         CopyAllItems(c);
-        *out = c;
+        IMFPresentationDescriptor_ *iface = c;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };

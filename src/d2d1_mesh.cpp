@@ -128,18 +128,25 @@ struct MeshSink final : tt::Com<MeshSink, ID2D1TessellationSink> {
 
 HRESULT WINAPI Mesh::Open(ID2D1TessellationSink **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    ID2D1TessellationSink *res = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    MeshSink *ms = nullptr;
     {
         FLock l(factory);
         if (state != NEW) return D2DERR_WRONG_STATE;
-        auto *ms = new (std::nothrow) MeshSink(this);
+        ms = new (std::nothrow) MeshSink(this);
         if (!ms) return E_OUTOFMEMORY;
         state = OPEN;
-        res = ms;
     }
-    *out = res;
+    ID2D1TessellationSink *res = ms;
+    if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+        {
+            FLock l(factory);
+            ms->closed = true;
+            state = NEW;
+        }
+        ms->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 }

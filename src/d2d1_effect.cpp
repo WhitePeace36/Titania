@@ -518,10 +518,7 @@ static void describe(Bag *b, const Entry &e)
 }
 template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties **out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-    }
+    if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     Entry *e = find(i);
     if (!e) return D2DERR_INVALID_PROPERTY;
     if (!e->prop && e->list.empty() && e->type != T_ARRAY) return D2DERR_NO_SUBPROPERTIES;
@@ -540,7 +537,8 @@ template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties
         b->entries.push_back(entry(0, "Index", T_UINT32, e->prop->first + e->index));
         b->own = 1;
     } else describe(b, *e);
-    *out = b;
+    ID2D1Properties *res = b;
+    if (!tt_probe_poke_copy(out, &res, sizeof(res))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -2264,8 +2262,7 @@ public:
     }
     HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *effect, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!effect) return E_INVALIDARG;
         ID2D1Effect *ef = nullptr;
         if (auto e = effect_of(effect)) {
@@ -2273,7 +2270,8 @@ public:
             ef = e.get();
             auto *tn = new (std::nothrow) EffectTransformNodeImpl(ef);
             if (!tn) return E_OUTOFMEMORY;
-            *out = tn;
+            tt::IUnknown *res = tn;
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { tn->Release(); return E_POINTER; }
             return S_OK;
         }
         if (CustomEffect *ce = custom_effect_pin(effect)) {
@@ -2285,51 +2283,52 @@ public:
             auto *tn = new (std::nothrow) EffectTransformNodeImpl(cef);
             cef->Release();
             if (!tn) return E_OUTOFMEMORY;
-            *out = tn;
+            tt::IUnknown *res = tn;
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { tn->Release(); return E_POINTER; }
             return S_OK;
         }
         return E_INVALIDARG;
     }
     HRESULT WINAPI CreateBlendTransform(UINT32 num_inputs, const void *desc, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
-        if (!num_inputs || !desc || !tt_mem_readable(desc, sizeof(D2D1_BLEND_DESC_))) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!num_inputs || !desc) return E_INVALIDARG;
         D2D1_BLEND_DESC_ bd{};
-        memcpy(&bd, desc, sizeof(bd));
+        if (!tt_probe_peek_copy(&bd, desc, sizeof(bd))) return E_INVALIDARG;
         auto *t = new (std::nothrow) BlendTransformImpl(num_inputs, bd);
         if (!t) return E_OUTOFMEMORY;
-        *out = t;
+        tt::IUnknown *res = t;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateBorderTransform(UINT32 mx, UINT32 my, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         auto *t = new (std::nothrow) BorderTransformImpl(mx, my);
         if (!t) return E_OUTOFMEMORY;
-        *out = t;
+        tt::IUnknown *res = t;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateOffsetTransform(D2D1_POINT_2L_ offset, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         auto *t = new (std::nothrow) OffsetTransformImpl(offset);
         if (!t) return E_OUTOFMEMORY;
-        *out = t;
+        tt::IUnknown *res = t;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateBoundsAdjustmentTransform(const void *rc, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
-        if (!rc || !tt_mem_readable(rc, sizeof(D2D1_RECT_L_))) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!rc) return E_INVALIDARG;
         D2D1_RECT_L_ r{};
-        memcpy(&r, rc, sizeof(r));
+        if (!tt_probe_peek_copy(&r, rc, sizeof(r))) return E_INVALIDARG;
         auto *t = new (std::nothrow) BoundsAdjustmentTransformImpl(r);
         if (!t) return E_OUTOFMEMORY;
-        *out = t;
+        tt::IUnknown *res = t;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT load_shader_common(const GUID &id, const BYTE *buf, UINT32 size, UINT16 stage)
@@ -2391,26 +2390,23 @@ public:
     HRESULT WINAPI CreateResourceTexture(const GUID *resource_id, const void *props_raw, const BYTE *data, const UINT32 *strides,
                                          UINT32 data_size, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        if (!props_raw || !tt_mem_readable(props_raw, sizeof(D2D1_RESOURCE_TEXTURE_PROPERTIES_))) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!props_raw) return E_INVALIDARG;
         D2D1_RESOURCE_TEXTURE_PROPERTIES_ p{};
-        memcpy(&p, props_raw, sizeof(p));
+        if (!tt_probe_peek_copy(&p, props_raw, sizeof(p))) return E_INVALIDARG;
         if (p.dimensions < 1u || p.dimensions > 3u || p.bufferPrecision > 5u ||
             (p.channelDepth != 0u && p.channelDepth != 1u && p.channelDepth != 4u))
             return E_INVALIDARG;
-        if (!p.extents || !tt_mem_readable(p.extents, p.dimensions * sizeof(UINT32))) return E_INVALIDARG;
-        if (!p.extendModes || !tt_mem_readable(p.extendModes, p.dimensions * sizeof(UINT32))) return E_INVALIDARG;
         UINT32 ext[3] = { 1, 1, 1 }, em[3] = { 0, 0, 0 };
+        if (!p.extents || !tt_probe_peek_copy(ext, p.extents, p.dimensions * sizeof(UINT32))) return E_INVALIDARG;
+        if (!p.extendModes || !tt_probe_peek_copy(em, p.extendModes, p.dimensions * sizeof(UINT32))) return E_INVALIDARG;
         for (UINT32 i = 0; i < p.dimensions; i++) {
-            ext[i] = p.extents[i]; em[i] = p.extendModes[i];
             if (!ext[i] || ext[i] > 16384u || em[i] > 2u) return E_INVALIDARG;
         }
         GUID id{};
         bool has_id = false;
         if (resource_id) {
-            if (!tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
-            id = *resource_id;
+            if (!tt_probe_peek_copy(&id, resource_id, sizeof(GUID))) return E_INVALIDARG;
             has_id = true;
             tt::IUnknown *found = nullptr;
             {
@@ -2418,7 +2414,10 @@ public:
                 auto it = dev_->resource_textures.find(id);
                 if (it != dev_->resource_textures.end()) { found = it->second; found->AddRef(); }
             }
-            if (found) { *out = found; return S_OK; }
+            if (found) {
+                if (!tt_probe_poke_copy(out, &found, sizeof(found))) { found->Release(); return E_POINTER; }
+                return S_OK;
+            }
         }
         UINT32 bpc = p.bufferPrecision >= 5u ? 4u : p.bufferPrecision >= 3u ? 2u : 1u;
         UINT32 ch = p.channelDepth == 1u ? 1u : 4u;
@@ -2434,6 +2433,7 @@ public:
             HRESULT hr = rt->Update(nullptr, nullptr, strides, p.dimensions, data, data_size);
             if (FAILED(hr)) { rt->Release(); return hr; }
         }
+        bool inserted_id = false;
         if (has_id) {
             tt::IUnknown *existing = nullptr;
             bool oom = false;
@@ -2446,29 +2446,50 @@ public:
                 } else if (tt::try_hash_insert_probe(dev_->resource_textures)) {
                     dev_->resource_textures.emplace(id, rt);
                     rt->AddRef();
+                    inserted_id = true;
                 } else {
                     oom = true;
                 }
             }
             if (oom) { rt->Release(); return E_OUTOFMEMORY; }
-            if (existing) { rt->Release(); *out = existing; return S_OK; }
+            if (existing) {
+                rt->Release();
+                if (!tt_probe_poke_copy(out, &existing, sizeof(existing))) { existing->Release(); return E_POINTER; }
+                return S_OK;
+            }
         }
-        *out = rt;
+        tt::IUnknown *rt_out = static_cast<tt::IUnknown *>(rt);
+        if (!tt_probe_poke_copy(out, &rt_out, sizeof(rt_out))) {
+            bool erased = false;
+            if (inserted_id) {
+                FLock l(dev_->factory);
+                auto it = dev_->resource_textures.find(id);
+                if (it != dev_->resource_textures.end() && it->second == rt) {
+                    dev_->resource_textures.erase(it);
+                    erased = true;
+                }
+            }
+            if (erased) rt->Release();
+            rt->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI FindResourceTexture(const GUID *resource_id, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        if (!resource_id || !tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
-        GUID id = *resource_id;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        GUID id{};
+        if (!resource_id || !tt_probe_peek_copy(&id, resource_id, sizeof(GUID))) return E_INVALIDARG;
         tt::IUnknown *found = nullptr;
         {
             FLock l(dev_->factory);
             auto it = dev_->resource_textures.find(id);
             if (it != dev_->resource_textures.end()) { found = it->second; found->AddRef(); }
         }
-        if (found) { *out = found; return S_OK; }
+        if (found) {
+            if (!tt_probe_poke_copy(out, &found, sizeof(found))) { found->Release(); return E_POINTER; }
+            return S_OK;
+        }
         return (HRESULT)0x80070490u;
     }
     HRESULT WINAPI CreateVertexBuffer(const void *props_raw, const GUID *resource_id, const void *custom_props, tt::IUnknown **out) override
@@ -2537,10 +2558,9 @@ public:
     }
     HRESULT WINAPI FindVertexBuffer(const GUID *resource_id, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
-        if (!resource_id || !tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
-        GUID id = *resource_id;
+        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        GUID id{};
+        if (!resource_id || !tt_probe_peek_copy(&id, resource_id, sizeof(GUID))) return E_INVALIDARG;
         tt::IUnknown *found = nullptr;
         auto &vb_list = vb_cache_ ? vb_cache_->buffers : dev_->vertex_buffers;
         {
@@ -2548,7 +2568,10 @@ public:
             auto it = vb_list.find(id);
             if (it != vb_list.end()) { found = it->second; found->AddRef(); }
         }
-        if (found) { *out = found; return S_OK; }
+        if (found) {
+            if (!tt_probe_poke_copy(out, &found, sizeof(found))) { found->Release(); return E_INVALIDARG; }
+            return S_OK;
+        }
         return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     }
     HRESULT WINAPI CreateColorContext(UINT32 space, const BYTE *profile, UINT32 size, tt::IUnknown **out) override
@@ -2904,10 +2927,7 @@ public:
     }
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override
     {
-        if (out) {
-            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         ID2D1Properties *res = nullptr;
         HRESULT hr = S_OK;
         {
@@ -2920,6 +2940,7 @@ public:
                 if (!out) return S_OK;
                 auto *b = new (std::nothrow) Bag();
                 if (!b) return E_OUTOFMEMORY;
+                if (!tt::try_vec_grow(b->entries, cp.subs.size())) { b->Release(); return E_OUTOFMEMORY; }
                 for (const CustomSubProp &sp : cp.subs) {
                     Entry se = entry(sp.index, sp.name.c_str(), sp.type);
                     se.size = sp.size;
@@ -2932,7 +2953,12 @@ public:
                 hr = PropsT<ID2D1Effect>::GetSubProperties(i, out ? &res : nullptr);
             }
         }
-        if (out && SUCCEEDED(hr)) *out = res;
+        if (out && SUCCEEDED(hr)) {
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+                if (res) res->Release();
+                return E_POINTER;
+            }
+        }
         return hr;
     }
     static void detach_and_release_graph(void *p)
@@ -3298,17 +3324,19 @@ HRESULT Factory::GetRegisteredEffects(GUID *out, UINT32 n, UINT32 *returned, UIN
 /* Windows' object has the types and sub-properties of an effect, but no values, and is one per effect */
 HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     const GUID *pclsid = tt_refiid_ptr(clsid);
-    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    GUID g = *pclsid;
+    GUID g{};
+    if (!pclsid || !tt_probe_peek_copy(&g, pclsid, sizeof(GUID))) return E_INVALIDARG;
     const EffectDesc *d = desc_of(g);
     if (d) {
         tt::IUnknown *res = nullptr;
         {
             FLock l(this);
-            effect_props.resize(EFFECTS);
+            if (effect_props.size() < EFFECTS) {
+                if (!tt::try_vec_grow(effect_props, EFFECTS)) return E_OUTOFMEMORY;
+                effect_props.resize(EFFECTS, nullptr);
+            }
             tt::IUnknown *&p = effect_props[d - effects];
             if (!p) {
                 auto *b = new (std::nothrow) Bag();
@@ -3321,7 +3349,7 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
             p->AddRef();
             res = p;
         }
-        *out = res;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { res->Release(); return E_POINTER; }
         return S_OK;
     }
     std::shared_ptr<CustomEffectDesc> cd;
@@ -3334,7 +3362,7 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
     auto *b = new (std::nothrow) Bag();
     if (!b) return E_OUTOFMEMORY;
     b->own = (UINT32)cd->props.size();
-    b->entries.reserve(b->own + 10);
+    if (!tt::try_vec_grow(b->entries, (size_t)b->own + 10)) { b->Release(); return E_OUTOFMEMORY; }
     for (UINT32 i = 0; i < b->own; i++) {
         Entry e = entry(i, cd->props[i].name.c_str(), cd->props[i].type);
         e.size = cd->props[i].size;
@@ -3357,7 +3385,8 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
     b->entries.push_back(entry(P_PRECISION, "Precision", T_ENUM));
     b->entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, cd->min_inputs));
     b->entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, cd->max_inputs));
-    *out = b;
+    tt::IUnknown *res = b;
+    if (!tt_probe_poke_copy(out, &res, sizeof(res))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -3497,7 +3526,8 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         pt_undo.end();
         CustomEffect::drop_img_ref_box(pt_box);
         if (FAILED(hr)) return hr;
-        *out = { (float)ir.left / (float)h.sx(), (float)ir.top / (float)h.sy(), (float)ir.right / (float)h.sx(), (float)ir.bottom / (float)h.sy() };
+        D2D1_RECT_F r = { (float)ir.left / (float)h.sx(), (float)ir.top / (float)h.sy(), (float)ir.right / (float)h.sx(), (float)ir.bottom / (float)h.sy() };
+        if (!tt_probe_poke_copy(out, &r, sizeof(r))) return E_POINTER;
         return S_OK;
     }
     pt_undo.end();
@@ -3556,10 +3586,12 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         if (in_rects) tt_heap_free(in_rects);
         tr_pin.reset();
         if (FAILED(hr)) return hr;
-        *out = { (float)out_r.left / (float)h.sx(), (float)out_r.top / (float)h.sy(), (float)out_r.right / (float)h.sx(), (float)out_r.bottom / (float)h.sy() };
+        D2D1_RECT_F r = { (float)out_r.left / (float)h.sx(), (float)out_r.top / (float)h.sy(), (float)out_r.right / (float)h.sx(), (float)out_r.bottom / (float)h.sy() };
+        if (!tt_probe_poke_copy(out, &r, sizeof(r))) return E_POINTER;
         return S_OK;
     }
-    *out = { 0, 0, 0, 0 };
+    D2D1_RECT_F zero = { 0, 0, 0, 0 };
+    if (!tt_probe_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
     return S_OK;
 }
 

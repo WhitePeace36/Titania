@@ -1452,14 +1452,14 @@ DWRITE_PAINT_FEATURE_LEVEL_ dwrite_face_paint_feature_level(FaceData *d)
 
 HRESULT dwrite_create_paint_reader(std::shared_ptr<FaceData> d, DWRITE_PAINT_FEATURE_LEVEL_ level, IDWritePaintReader **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
     if (!d) return E_INVALIDARG;
     auto *r = new (std::nothrow) tt_dwrite_tables::PaintReader();
     if (!r) return E_OUTOFMEMORY;
     r->data = std::move(d);
     r->level = level;
-    *out = r;
+    IDWritePaintReader *iface = r;
+    if (!tt_poke_copy(out, &iface, sizeof(iface))) { r->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 

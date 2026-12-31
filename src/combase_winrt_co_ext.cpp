@@ -292,20 +292,22 @@ struct MatchingRestrictedError final : IErrorInfo {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == IID_IErrorInfo_ || *piid == IID_IAgileObject) {
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IErrorInfo_ || g == IID_IAgileObject) {
             AddRef();
-            *out = static_cast<IErrorInfo *>(this);
+            void *p = static_cast<IErrorInfo *>(this);
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IRestrictedErrorInfo_) {
+        if (g == IID_IRestrictedErrorInfo_) {
             AddRef();
-            *out = &tear;
+            void *p = &tear;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     void addref_internal() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -718,15 +720,16 @@ struct DeactivationCookieImpl final : tt::IUnknown {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == IID_TT_DeactivationCookie_) {
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_TT_DeactivationCookie_) {
             AddRef();
-            *out = static_cast<tt::IUnknown *>(this);
+            void *p = static_cast<tt::IUnknown *>(this);
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -776,20 +779,22 @@ struct CatalogHelperImpl final : IComCatalog_ {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == IID_IComCatalog_) {
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IComCatalog_) {
             AddRef();
-            *out = static_cast<IComCatalog_ *>(this);
+            void *p = static_cast<IComCatalog_ *>(this);
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IComCatalogSCM_) {
+        if (g == IID_IComCatalogSCM_) {
             AddRef();
-            *out = &scm_tear;
+            void *p = &scm_tear;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }

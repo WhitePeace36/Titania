@@ -4066,17 +4066,31 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
 
     if (fat) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (items.empty()) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
+    WIN32_FIND_STREAM_DATA_ local_data;
+    fill_stream_data(&local_data, items[0].first, items[0].second);
+    if (!tt_probe_poke_copy(data, &local_data, sizeof(local_data))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return INVALID_HANDLE_VALUE;
+    }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    fill_stream_data((WIN32_FIND_STREAM_DATA_ *)data, items[0].first, items[0].second);
     if (items.size() > 1) {
-        tt::ScopedLock l(find_stream_lock);
-        if (!find_stream_map) find_stream_map = new (std::nothrow) std::unordered_map<tt_object *, find_stream_state>();
-        if (find_stream_map) {
-            find_stream_state st_enum;
-            st_enum.items = std::move(items);
-            st_enum.next = 1;
-            (*find_stream_map)[o] = std::move(st_enum);
+        bool inserted = false;
+        {
+            tt::ScopedLock l(find_stream_lock);
+            if (!find_stream_map) find_stream_map = new (std::nothrow) std::unordered_map<tt_object *, find_stream_state>();
+            if (find_stream_map && tt::try_hash_insert_probe(*find_stream_map)) {
+                find_stream_state st_enum;
+                st_enum.items = std::move(items);
+                st_enum.next = 1;
+                find_stream_map->emplace(o, std::move(st_enum));
+                inserted = true;
+            }
+        }
+        if (!inserted) {
+            tt_object_release(o);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_HANDLE_VALUE;
         }
     }
     return find_handle(o);
@@ -4086,23 +4100,34 @@ static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    int64_t sz = 0;
-    std::u16string name;
+    WIN32_FIND_STREAM_DATA_ local_data;
+    size_t idx = 0;
     bool found = false;
     {
         tt::ScopedLock l(find_stream_lock);
         if (find_stream_map) {
             auto it = find_stream_map->find(o.get());
             if (it != find_stream_map->end() && it->second.next < it->second.items.size()) {
-                const auto &e = it->second.items[it->second.next++];
-                sz = e.first;
-                name = e.second;
+                idx = it->second.next;
+                const auto &e = it->second.items[idx];
+                fill_stream_data(&local_data, e.first, e.second);
                 found = true;
             }
         }
     }
     if (!found) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
-    fill_stream_data((WIN32_FIND_STREAM_DATA_ *)data, sz, name);
+    if (!tt_probe_poke_copy(data, &local_data, sizeof(local_data))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    {
+        tt::ScopedLock l(find_stream_lock);
+        if (find_stream_map) {
+            auto it = find_stream_map->find(o.get());
+            if (it != find_stream_map->end() && it->second.next == idx)
+                it->second.next = idx + 1;
+        }
+    }
     return TRUE;
 }
 

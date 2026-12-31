@@ -321,23 +321,29 @@ protected:
     HRESULT agg_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
-        *out = nullptr;
+        GUID g{};
         const GUID *piid = probe_guid_ptr(iid);
-        if (!piid) return E_INVALIDARG;
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
         if (owner_) {
-            if (*piid == IID_IUnknown) return owner_->QueryInterface(*piid, out);
-            for (const GUID *g : iids) {
-                if (*piid == *g) { owner_->AddRef(); *out = static_cast<I *>(this); return S_OK; }
+            if (g == IID_IUnknown) return owner_->QueryInterface(g, out);
+            for (const GUID *og : iids) {
+                if (g == *og) {
+                    owner_->AddRef();
+                    void *p = static_cast<I *>(this);
+                    if (!tt_probe_poke_copy(out, &p, sizeof(p))) { owner_->Release(); return E_POINTER; }
+                    return S_OK;
+                }
             }
-            return owner_->QueryInterface(*piid, out);
+            return owner_->QueryInterface(g, out);
         }
-        bool match = (*piid == IID_IUnknown);
-        for (const GUID *g : iids) {
-            if (*piid == *g) { match = true; break; }
+        bool match = (g == IID_IUnknown);
+        for (const GUID *og : iids) {
+            if (g == *og) { match = true; break; }
         }
         if (!match) return E_NOINTERFACE;
         AddRef();
-        *out = static_cast<I *>(this);
+        void *p = static_cast<I *>(this);
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
         return S_OK;
     }
 };

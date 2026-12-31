@@ -1606,21 +1606,28 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1PathGeometry, &IID_ID2D1PathGeometry1 }); }
     HRESULT WINAPI Open(ID2D1GeometrySink **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        ID2D1GeometrySink *res = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        Sink *s = nullptr;
         {
             FLock l(core.factory);
             if (state != 0) return D2DERR_WRONG_STATE;
-            auto *s = new (std::nothrow) Sink();
+            s = new (std::nothrow) Sink();
             if (!s) return E_OUTOFMEMORY;
             s->owner = this; AddRef();
             s->factory = core.factory;
             s->path = &core.path;
             state = 1;
-            res = s;
         }
-        *out = res;
+        ID2D1GeometrySink *res = s;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+            {
+                FLock l(core.factory);
+                s->closed = true;
+                state = 0;
+            }
+            s->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Stream(ID2D1GeometrySink *sink) override

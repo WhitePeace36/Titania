@@ -5671,8 +5671,7 @@ static HRESULT WINAPI dpv_SetTargetsSrv(DPVObj *, DWORD, DWORD *, DWORD, DWORD) 
 static HRESULT WINAPI dpv_GetTargetsSrv(DPVObj *, DWORD, DWORD *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; return DV_OK_; }
 static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWORD, DWORD, void **pp)
 {
-    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-    *pp = nullptr;
+    if (!tt_probe_out_ptr(pp)) return E_POINTER;
     { tt::ScopedLock l(s->mtx); if (!s->initialized) return DVERR_NOTINITIALIZED_; }
     static const GUID IID_IDirectSound3DBuffer_ = { 0x279AFA86, 0x4981, 0x11CE, { 0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60 } };
     if (lpdsSrc) {
@@ -5683,7 +5682,10 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = static_cast<tt::IUnknown *>(lpdsSrc)->QueryInterface(*sg.ptr(), &b3d); }
         if (hr < 0 || !b3d) return hr < 0 ? hr : E_NOINTERFACE;
-        *pp = b3d;
+        if (!tt_probe_poke_copy(pp, &b3d, sizeof(b3d))) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(b3d));
+            return E_POINTER;
+        }
         return DV_OK_;
     }
     /* Create a real DirectSound secondary 3D buffer via dsound!DirectSoundCreate8 (zero COM calls under s->mtx). */

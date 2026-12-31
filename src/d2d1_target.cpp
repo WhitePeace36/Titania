@@ -5057,22 +5057,27 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
 /* QueryInterface of the render target objects */
 template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void **out, std::initializer_list<const GUID *> own)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    bool match = *piid == IID_IUnknown || *piid == IID_ID2D1Resource_ || *piid == IID_ID2D1RenderTarget;
-    for (const GUID *g : own) match = match || *piid == *g;
-    if (match) { self->AddRef(); *out = self; return S_OK; }
-    if (is_context_iid(*piid)) {
+    GUID g{};
+    if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
+    bool match = g == IID_IUnknown || g == IID_ID2D1Resource_ || g == IID_ID2D1RenderTarget;
+    for (const GUID *og : own) match = match || g == *og;
+    if (match) {
+        self->AddRef();
+        void *p = self;
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { self->Release(); return E_POINTER; }
+        return S_OK;
+    }
+    if (is_context_iid(g)) {
         auto *d = new (std::nothrow) DCTearOff(core, self);
         if (!d) return E_OUTOFMEMORY;
         return d2d_publish_out(out, d, static_cast<void *>(static_cast<ID2D1DeviceContext7 *>(d)));
     }
-    if (*piid == IID_ID2D1GdiInteropRenderTarget_) {
-        auto *g = new (std::nothrow) GdiTearOff(core, self);
-        if (!g) return E_OUTOFMEMORY;
-        return d2d_publish_out(out, g, static_cast<void *>(static_cast<ID2D1GdiInteropRenderTarget *>(g)));
+    if (g == IID_ID2D1GdiInteropRenderTarget_) {
+        auto *g_obj = new (std::nothrow) GdiTearOff(core, self);
+        if (!g_obj) return E_OUTOFMEMORY;
+        return d2d_publish_out(out, g_obj, static_cast<void *>(static_cast<ID2D1GdiInteropRenderTarget *>(g_obj)));
     }
     return E_NOINTERFACE;
 }

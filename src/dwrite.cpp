@@ -2833,8 +2833,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     }
     HRESULT WINAPI CreatePaintReader(DWRITE_GLYPH_IMAGE_FORMATS_ format, DWRITE_PAINT_FEATURE_LEVEL_ level, IDWritePaintReader **reader) override
     {
-        if (!reader) return E_INVALIDARG;
-        *reader = NULL;
+        if (!reader || !tt_poke_zero(reader, sizeof(*reader))) return E_INVALIDARG;
         if (format != DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_ ||
             (level != DWRITE_PAINT_FEATURE_LEVEL_COLR_V0_ && level != DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_))
             return E_INVALIDARG;
@@ -3491,13 +3490,16 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
     }
     HRESULT WINAPI GetMatchingFonts(int weight, int stretch, int style, IDWriteFontList **out) override
     {
-        if (!out) return E_INVALIDARG;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
         auto *l = new (std::nothrow) FontListObj();
         if (!l) return E_OUTOFMEMORY;
         AddRef(); l->fam = tt::ComPtr<IDWriteFontFamily>(this); l->data = data;
         /* best matches first */
         std::vector<std::pair<int64_t, int>> scored;
+        if (!tt::try_vec_grow(scored, fonts.size()) || !tt::try_vec_grow(l->fonts, fonts.size())) {
+            l->Release();
+            return E_OUTOFMEMORY;
+        }
         for (int fi : fonts) {
             const FontEntry &e = data->fonts[fi];
             int64_t s = llabs((int64_t)e.stretch - (int64_t)stretch) * 100000 + (e.style != style ? 10000 : 0) + llabs((int64_t)e.weight - (int64_t)weight);
@@ -3505,8 +3507,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
         }
         std::sort(scored.begin(), scored.end());
         for (auto &p : scored) l->fonts.push_back(p.second);
-        *out = l;
-        return S_OK;
+        return dwrite_publish_com(out, static_cast<IDWriteFontList *>(l));
     }
     int WINAPI GetFontLocality(UINT32 i) override { return i < fonts.size() ? DWRITE_LOCALITY_LOCAL_ : DWRITE_LOCALITY_REMOTE_; }
     HRESULT WINAPI GetFont(UINT32 i, IDWriteFont3 **font) override
@@ -3518,8 +3519,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
     {
-        if (!reference) return E_INVALIDARG;
-        *reference = NULL;
+        if (!reference || !tt_poke_zero(reference, sizeof(*reference))) return E_INVALIDARG;
         if (i >= fonts.size()) return E_FAIL;
         const FontEntry &fe = data->fonts.data()[fonts.data()[i]];
         DWRITE_FONT_AXIS_VALUE_ std_axes[4] = {
@@ -3530,27 +3530,24 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
         };
         IDWriteFontFaceReference1 *r1 = NULL;
         HRESULT hr = dwrite_create_font_face_ref1(fe.file.get(), fe.path, (UINT32)fe.index, fe.sims, std_axes, 4, &r1);
-        *reference = r1;
-        return hr;
+        if (FAILED(hr)) return hr;
+        return dwrite_publish_com(reference, static_cast<IDWriteFontFaceReference *>(r1));
     }
     /* ---- IDWriteFontFamily2 */
     HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontList2 **out) override
     {
-        if (!out) return E_INVALIDARG;
-        *out = NULL;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
         if (num_values && !axis_values) return E_INVALIDARG;
         int w = 400, st = 5, sl = 0;
         dwrite_axes_to_wss(axis_values, num_values, &w, &st, &sl);
         IDWriteFontList *base = NULL;
         HRESULT hr = GetMatchingFonts(w, st, sl, &base);
         if (FAILED(hr)) return hr;
-        *out = static_cast<IDWriteFontList2 *>(static_cast<FontListObj *>(base));
-        return S_OK;
+        return dwrite_publish_com(out, static_cast<IDWriteFontList2 *>(static_cast<FontListObj *>(base)));
     }
     HRESULT WINAPI GetFontSet(IDWriteFontSet1 **fontset) override
     {
-        if (!fontset) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!fontset || !tt_poke_zero(fontset, sizeof(*fontset))) return E_INVALIDARG;
         return dwrite_create_font_set1_from_descs(descs_from_indices(data, fonts), fontset);
     }
 };
@@ -6014,8 +6011,7 @@ void WINAPI dwrite_close_event(HANDLE h)
 
 HRESULT dwrite_create_font_resource(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, IDWriteFontResource **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
     if ((!file && unix_path.empty()) || index > (UINT32)INT32_MAX) return E_INVALIDARG;
     HRESULT shr = S_OK;
     auto d = unix_path.empty() ? open_font_file_face(file, (int)index, &shr) : open_face_file(unix_path, (int)index);
@@ -6033,24 +6029,18 @@ HRESULT dwrite_create_font_resource(IDWriteFontFile *file, const std::string &un
     r->index = index;
     r->data = d;
     dwrite_face_axes(d.get(), r->axes, &r->has_variations);
-    *out = r;
-    return S_OK;
+    return dwrite_publish_com(out, static_cast<IDWriteFontResource *>(r));
 }
 
 HRESULT dwrite_create_in_memory_loader(IDWriteInMemoryFontFileLoader **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = NULL;
-    auto *l = new (std::nothrow) tt_dwrite::InMemoryFontFileLoader();
-    if (!l) return E_OUTOFMEMORY;
-    *out = l;
-    return S_OK;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
+    return dwrite_publish_com(out, static_cast<IDWriteInMemoryFontFileLoader *>(new (std::nothrow) tt_dwrite::InMemoryFontFileLoader()));
 }
 
 HRESULT dwrite_create_http_loader(const WCHAR *referrer_url, const WCHAR *extra_headers, IDWriteRemoteFontFileLoader **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
     ws ref_s, hdr_s;
     if (!tt_read_guest_wstr(referrer_url, ref_s, 32768, true) ||
         !tt_read_guest_wstr(extra_headers, hdr_s, 32768, true))
@@ -6059,37 +6049,38 @@ HRESULT dwrite_create_http_loader(const WCHAR *referrer_url, const WCHAR *extra_
     if (!l) return E_OUTOFMEMORY;
     l->referrer = std::move(ref_s);
     l->headers = std::move(hdr_s);
-    *out = l;
-    return S_OK;
+    return dwrite_publish_com(out, static_cast<IDWriteRemoteFontFileLoader *>(l));
 }
 
 HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const void *data, UINT32 data_size, IDWriteFontFileStream **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
     if (!data || !data_size || !tt_mem_readable(data, data_size)) return E_INVALIDARG;
-    const uint8_t *b = (const uint8_t *)data;
     auto be16 = [](const uint8_t *p) -> uint16_t { return (uint16_t)(((unsigned)p[0] << 8) | p[1]); };
     auto be32 = [](const uint8_t *p) -> uint32_t { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; };
     auto wr16 = [](uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; };
     auto wr32 = [](uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; };
     if (container_type == DWRITE_CONTAINER_TYPE_WOFF_) {
-        if (data_size < 44 || memcmp(b, "wOFF", 4) != 0) return DWRITE_E_FILEFORMAT;
-        uint8_t hdr[44];
-        tt_read_once(hdr, b);
-        uint32_t flavor = be32(hdr + 4);
-        uint32_t woff_len = be32(hdr + 8);
-        uint16_t num_tables = be16(hdr + 12);
-        uint32_t total_sfnt = be32(hdr + 16);
+        if (data_size < 44) return DWRITE_E_FILEFORMAT;
+        uint8_t sig[4];
+        if (!tt_peek_copy(sig, data, sizeof(sig))) return E_INVALIDARG;
+        if (memcmp(sig, "wOFF", 4) != 0) return DWRITE_E_FILEFORMAT;
+        tt::TryBuf snap;
+        if (!snap.resize(data_size)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(snap.bytes(), data, data_size)) return E_INVALIDARG;
+        const uint8_t *b = snap.bytes();
+        if (memcmp(b, "wOFF", 4) != 0) return DWRITE_E_FILEFORMAT;
+        uint32_t flavor = be32(b + 4);
+        uint32_t woff_len = be32(b + 8);
+        uint16_t num_tables = be16(b + 12);
+        uint32_t total_sfnt = be32(b + 16);
         if (!num_tables || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size)
             return DWRITE_E_FILEFORMAT;
-        tt::guest_array<uint8_t, 512> dir((size_t)num_tables * 20u);   /* what is checked is what is used */
-        if (!dir.p) return E_OUTOFMEMORY;
-        memcpy(dir.p, b + 44, (size_t)num_tables * 20u);
+        const uint8_t *dir = b + 44;
         uint32_t sfnt_off = 12u + (uint32_t)num_tables * 16u;
         uint64_t need = sfnt_off;
         for (uint16_t i = 0; i < num_tables; i++) {
-            const uint8_t *e = dir.p + (size_t)i * 20u;
+            const uint8_t *e = dir + (size_t)i * 20u;
             uint32_t off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12);
             if (clen > olen || (uint64_t)off + clen > data_size) return DWRITE_E_FILEFORMAT;
             need += ((uint64_t)olen + 3u) & ~3ull;
@@ -6109,7 +6100,7 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         wr32(dst + 0, flavor); wr16(dst + 4, num_tables); wr16(dst + 6, sr); wr16(dst + 8, es); wr16(dst + 10, rs);
         uint32_t cur = sfnt_off;
         for (uint16_t i = 0; i < num_tables; i++) {
-            const uint8_t *e = dir.p + (size_t)i * 20u;
+            const uint8_t *e = dir + (size_t)i * 20u;
             uint32_t tag = be32(e + 0), off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12), csum = be32(e + 16);
             uint8_t *rec = dst + 12u + (size_t)i * 16u;
             wr32(rec + 0, tag); wr32(rec + 4, csum); wr32(rec + 8, cur); wr32(rec + 12, olen);
@@ -6125,11 +6116,13 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         auto *s = new (std::nothrow) tt_dwrite::InMemoryFontFileStream();
         if (!s) return E_OUTOFMEMORY;
         s->buf = std::move(buf);
-        *out = s;
-        return S_OK;
+        return dwrite_publish_com(out, static_cast<IDWriteFontFileStream *>(s));
     }
     if (container_type == DWRITE_CONTAINER_TYPE_WOFF2_) {
-        if (data_size < 48 || memcmp(b, "wOF2", 4) != 0) return DWRITE_E_FILEFORMAT;
+        if (data_size < 48) return DWRITE_E_FILEFORMAT;
+        uint8_t sig[4];
+        if (!tt_peek_copy(sig, data, sizeof(sig))) return E_INVALIDARG;
+        if (memcmp(sig, "wOF2", 4) != 0) return DWRITE_E_FILEFORMAT;
         return DWRITE_E_UNSUPPORTEDOPERATION;
     }
     return DWRITE_E_FILEFORMAT;
