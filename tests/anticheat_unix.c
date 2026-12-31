@@ -725,33 +725,68 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
-                if (getenv("TT_V19_LOG_P25") && hdr_ok && orig && p3 && gs_ok) {
+                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26")) && hdr_ok && orig && p3 && gs_ok) {
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
-                    unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0;
+                    unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0, rbp = 0, rax = 0, rcx = 0, rdx = 0, r10 = 0;
                     unsigned int scid = 0;
-                    int rip_ok = 0, rsp_ok = 0;
+                    uint16_t ins = 0;
+                    int rip_ok = 0, rsp_ok = 0, ret_ok = 0, regs_ok = 0;
                     if (wf) {
+                        memcpy(&rax, wf + 0x00, 8);
+                        memcpy(&rcx, wf + 0x10, 8);
+                        memcpy(&rdx, wf + 0x18, 8);
+                        memcpy(&r10, wf + 0x40, 8);
                         memcpy(&rip, wf + 0x70, 8);
                         memcpy(&cs, wf + 0x78, 8);
                         memcpy(&efl, wf + 0x80, 8);
                         memcpy(&rsp, wf + 0x88, 8);
                         memcpy(&ss, wf + 0x90, 8);
+                        memcpy(&rbp, wf + 0x98, 8);
                         memcpy(&scid, wf + 0xb0, 4);
+                        unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
+                        unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
+                        int sp_range = (rsp >= slim && rsp + 8ull <= sbase && (rsp & 0xFu) == 8u &&
+                                        rbp > rsp && rbp + 16ull <= sbase) ? 1 : 0;
+                        uint64_t ret_pc = sp_range ? *(const uint64_t *)(uintptr_t)rsp : 0ull;
                         if (!strcmp(dll, "ntdll.dll")) {
                             rip_ok = (rip > (unsigned long long)(uintptr_t)ret &&
                                       rip < (unsigned long long)(uintptr_t)ret + 0x300000ull) ? 1 : 0;
+                            ret_ok = (ret_pc > (unsigned long long)(uintptr_t)ret &&
+                                      ret_pc < (unsigned long long)(uintptr_t)ret + 0x300000ull) ? 1 : 0;
+                            rsp_ok = sp_range && ret_ok;
                         } else {
                             uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
                             uint8_t *nmv = nt ? find_export_named(nt, "NtMapViewOfSection") : NULL;
-                            rip_ok = (nmv && rip == (unsigned long long)(uintptr_t)(nmv + 0x1Fu)) ? 1 : 0;
+                            uint8_t *lld = nt ? find_export_named(nt, "LdrLoadDll") : NULL;
+                            uint32_t nt_soi = 0;
+                            if (nt) {
+                                uint32_t lfa = 0;
+                                memcpy(&lfa, nt + 0x3C, 4);
+                                memcpy(&nt_soi, nt + lfa + 0x50, 4);
+                            }
+                            if (nmv && rip == (unsigned long long)(uintptr_t)(nmv + 0x14u)) {
+                                memcpy(&ins, (const void *)(uintptr_t)(rip - 2u), 2);
+                                rip_ok = (ins == 0x050Fu && *(const uint8_t *)(uintptr_t)rip == 0xC3u) ? 1 : 0;
+                            }
+                            ret_ok = (nt && nt_soi &&
+                                      ret_pc >= (unsigned long long)(uintptr_t)nt &&
+                                      ret_pc < (unsigned long long)(uintptr_t)nt + (unsigned long long)nt_soi &&
+                                      (!lld || ret_pc == (unsigned long long)(uintptr_t)(lld + 0x18u))) ? 1 : 0;
+                            rsp_ok = sp_range && ret_ok;
                         }
-                        unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
-                        unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
-                        rsp_ok = (rsp >= slim && rsp < sbase) ? 1 : 0;
+                        regs_ok = (rax == (unsigned long long)scid && rcx == rip &&
+                                   rdx == ~0ull && r10 != 0ull) ? 1 : 0;
                     }
-                    snprintf(line, sizeof line, "V19_P25 %s frame=%d cs=0x%llx ss=0x%llx rip_ok=%d rsp_ok=%d scid=0x%x efl=0x%llx\n",
-                             dll, wf ? 1 : 0, cs, ss, rip_ok, rsp_ok, scid, efl);
-                    v19_log_line(logp, line);
+                    if (getenv("TT_V19_LOG_P25")) {
+                        snprintf(line, sizeof line, "V19_P25 %s frame=%d cs=0x%llx ss=0x%llx rip_ok=%d rsp_ok=%d scid=0x%x efl=0x%llx\n",
+                                 dll, wf ? 1 : 0, cs, ss, rip_ok, rsp_ok, scid, efl);
+                        v19_log_line(logp, line);
+                    }
+                    if (getenv("TT_V19_LOG_P26")) {
+                        snprintf(line, sizeof line, "V19_P26 %s frame=%d rip_ok=%d ins=0x%04x rsp_ok=%d ret_ok=%d regs_ok=%d scid=0x%x efl=0x%llx\n",
+                                 dll, wf ? 1 : 0, rip_ok, (unsigned)ins, rsp_ok, ret_ok, regs_ok, scid, efl);
+                        v19_log_line(logp, line);
+                    }
                 }
                 if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate && p10_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);

@@ -6928,6 +6928,38 @@ void tt_builtin_file_back_base_dlls(void) { tt_builtin_file_back_base_dlls_cb(nu
 #endif
 
 namespace tt_process { void tt_log_write_raw(const char *buf, size_t len); }
+#ifdef __x86_64__
+uintptr_t tt_ntdll_eat_addr(const char *sym)
+{
+    uint8_t *nt_base = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
+    if (!nt_base || !sym) return 0;
+    const IMAGE_DATA_DIRECTORY &dd = builtin_nt(nt_base)->OptionalHeader.DataDirectory[DIR_EXPORT];
+    IMAGE_EXPORT_DIRECTORY ed{};
+    if (!dd.VirtualAddress || dd.Size < sizeof ed ||
+        !tt_peek_copy(&ed, nt_base + dd.VirtualAddress, sizeof ed) || !ed.NumberOfNames || !ed.NumberOfFunctions)
+        return 0;
+    uint32_t lo = 0, hi = ed.NumberOfNames;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uint32_t nrva = 0;
+        if (!tt_peek_copy(&nrva, nt_base + ed.AddressOfNames + 4u * mid, 4)) break;
+        char nm[48] = {};
+        if (!tt_peek_copy(nm, nt_base + nrva, sizeof nm - 1)) break;
+        int c = strcmp(nm, sym);
+        if (!c) {
+            uint16_t ord = 0;
+            uint32_t frva = 0;
+            if (tt_peek_copy(&ord, nt_base + ed.AddressOfNameOrdinals + 2u * mid, 2) &&
+                ord < ed.NumberOfFunctions &&
+                tt_peek_copy(&frva, nt_base + ed.AddressOfFunctions + 4u * ord, 4) && frva)
+                return (uintptr_t)(nt_base + frva);
+            break;
+        }
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
+#endif
 void tt_eos_log_pre_k32(void *teb)
 {
 #ifdef __x86_64__
@@ -6994,8 +7026,14 @@ void tt_eos_log_pre_k32(void *teb)
     uint8_t teb340 = 0;
     (void)tt_peek_copy(&kuser_sc, (const void *)(uintptr_t)0x7FFE0308ull, sizeof kuser_sc);
     if (teb) (void)tt_peek_copy(&teb340, (const uint8_t *)teb + 0x340, 1);
-    IMAGE_EXPORT_DIRECTORY nt_ed{};
-    bool has_nt_ed = false;
+    uint64_t f_rip = 0, f_rsp = 0, f_ret = 0;
+    uint16_t f_ins = 0;
+    if (teb378) {
+        (void)tt_peek_copy(&f_rip, (const uint8_t *)(uintptr_t)teb378 + 0x70, sizeof f_rip);
+        (void)tt_peek_copy(&f_rsp, (const uint8_t *)(uintptr_t)teb378 + 0x88, sizeof f_rsp);
+        if (f_rip >= 2u) (void)tt_peek_copy(&f_ins, (const void *)(uintptr_t)(f_rip - 2u), sizeof f_ins);
+        if (f_rsp) (void)tt_peek_copy(&f_ret, (const void *)(uintptr_t)f_rsp, sizeof f_ret);
+    }
     if (nt_base) {
         const IMAGE_NT_HEADERS_N *nt = builtin_nt(nt_base);
         nt_soi = nt->OptionalHeader.SizeOfImage;
@@ -7006,36 +7044,10 @@ void tt_eos_log_pre_k32(void *teb)
         nt_exp_va = dd.VirtualAddress; nt_exp_sz = dd.Size;
         nt_imp_va = id.VirtualAddress; nt_imp_sz = id.Size;
         nt_rel_va = rd.VirtualAddress; nt_rel_sz = rd.Size;
-        if (dd.VirtualAddress && dd.Size >= sizeof(IMAGE_EXPORT_DIRECTORY) &&
-            tt_peek_copy(&nt_ed, nt_base + dd.VirtualAddress, sizeof nt_ed) && nt_ed.NumberOfNames && nt_ed.NumberOfFunctions)
-            has_nt_ed = true;
     }
-    auto eat_addr = [&](const char *sym) -> uintptr_t {
-        if (!has_nt_ed) return 0;
-        uint32_t lo = 0, hi = nt_ed.NumberOfNames;
-        while (lo < hi) {
-            uint32_t mid = lo + (hi - lo) / 2;
-            uint32_t nrva = 0;
-            if (!tt_peek_copy(&nrva, nt_base + nt_ed.AddressOfNames + 4u * mid, 4)) break;
-            char nm[48] = {};
-            if (!tt_peek_copy(nm, nt_base + nrva, sizeof nm - 1)) break;
-            int c = strcmp(nm, sym);
-            if (!c) {
-                uint16_t ord = 0;
-                uint32_t frva = 0;
-                if (tt_peek_copy(&ord, nt_base + nt_ed.AddressOfNameOrdinals + 2u * mid, 2) &&
-                    ord < nt_ed.NumberOfFunctions &&
-                    tt_peek_copy(&frva, nt_base + nt_ed.AddressOfFunctions + 4u * ord, 4) && frva)
-                    return (uintptr_t)(nt_base + frva);
-                break;
-            }
-            if (c < 0) lo = mid + 1; else hi = mid;
-        }
-        return 0;
-    };
-    uintptr_t ldrload_addr = eat_addr("LdrLoadDll");
-    uintptr_t addveh_addr  = eat_addr("RtlAddVectoredExceptionHandler");
-    uintptr_t ntmap_addr   = eat_addr("NtMapViewOfSection");
+    uintptr_t ldrload_addr = tt_ntdll_eat_addr("LdrLoadDll");
+    uintptr_t addveh_addr  = tt_ntdll_eat_addr("RtlAddVectoredExceptionHandler");
+    uintptr_t ntmap_addr   = tt_ntdll_eat_addr("NtMapViewOfSection");
     char sys16[33], udisp16[33], ldr16[33], gpa16[33], ldrload16[33], ruts16[33], rtldisp16[33], addveh16[33], kued16[33], ntmap32[65];
     hex_n((uintptr_t)nt_sys, 16, sys16);
     hex_n((uintptr_t)nt_udisp, 16, udisp16);
@@ -7047,10 +7059,11 @@ void tt_eos_log_pre_k32(void *teb)
     hex_n(addveh_addr, 16, addveh16);
     hex_n(nb ? (uintptr_t)(nb + NT_BODY_KUED_OFF) : 0, 16, kued16);
     hex_n(ntmap_addr, 32, ntmap32);
-    char line[640];
+    char line[768];
     int n = snprintf(line, sizeof line,
-        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
         kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb378, teb33c,
+        (unsigned long)f_rip, (unsigned)f_ins, (unsigned long)f_rsp, (unsigned long)f_ret,
         sys16, udisp16, ldr16, gpa16, ldrload16, ruts16);
     if (n > 0)
         tt_process::tt_log_write_raw(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);

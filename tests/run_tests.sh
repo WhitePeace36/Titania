@@ -10695,6 +10695,47 @@ run "test_sib_ph1_alc_rt_xhr_1440 (PerfHunt 1 siblings: pooled XHR/MSXML reader 
 run "test_sib_ph1_alc_krb_vk_1440 (PH1-ABI-01/07, SIB-PH1-ALC-03, PH1-ION-13: Kerberos cached AES CBC/CS3 + HMAC-SHA1-96, clock sample monotonicity, async ConnectEx retry)" "TEST_SIB_PH1_ALC_KRB_VK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_ph1_alc_krb_vk_1440.exe
 run_serial "test_sib_ph1_alc_krb_vk_1440 resume (PH1-ABI-01: QueryUnbiasedInterruptTimePrecise live TITANIA_TEST_SUSPEND_OFFSET_MS resume parity)" "TEST_SIB_PH1_ALC_KRB_VK_1440 RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_SUSPEND_OFFSET_MS=2000@600 TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_ph1_alc_krb_vk_1440.exe resume
 run "test_finals_audio_icb_1440 (THE FINALS P0 audio silence + d3d10/winmm siblings: Denuvo PAGE_NOACCESS cold code under ProcessInstrumentationCallback)" "TEST_FINALS_AUDIO_ICB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_finals_audio_icb_1440.exe
+run "test_bodycam_p26_1440 (Bodycam Pass 26: Wine 11.23 syscall_frame rip=stub+0x14/0f05 + aligned guest stack frame [rsp]=LdrLoadDll+0x18 + 104B/171B ntdll.so dispatcher prologue parity + pre-k32 diag)" "TEST_BODYCAM_P26_1440 OK" python3 -I -c '
+import os, re, shutil, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p26_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p26"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p26 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_BODYCAM_P26_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p26-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    tlog = os.path.join(td, "tt.log")
+    ep26 = base_env.copy()
+    ep26.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "TITANIA_DEBUG": "1", "TITANIA_LOG": tlog,
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_LOG_P26": "1"})
+    rp26 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p26"],
+                          env=ep26, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    dtxt = open(tlog).read() if os.path.exists(tlog) else ""
+    if rp26.returncode != 0:
+        fail("--eos-p26 failed rc=%d out=%r err=%r log=%r" % (rp26.returncode, rp26.stdout, rp26.stderr, ltxt))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        want = "V19_P26 %s frame=1 rip_ok=1 ins=0x050f rsp_ok=1 ret_ok=1 regs_ok=1 scid=0x28 efl=0x202" % dll
+        if want not in ltxt:
+            fail("missing %r in P26 v19 log: %r" % (want, ltxt))
+    if not re.search(r"eos-diag\(pre-k32\):.*f_rip=0x[0-9a-f]+ f_ins=0x050f f_rsp=0x[0-9a-f]+ f_ret=0x[0-9a-f]+", dtxt):
+        fail("missing f_rip/f_ins=0x050f/f_rsp/f_ret in eos-diag(pre-k32): %r" % dtxt[-1000:])
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P26_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

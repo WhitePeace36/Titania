@@ -930,6 +930,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         DWORD saved_gdi_tid = 0;
         uint8_t *seeded_frame = nullptr;
         uint8_t saved_frame[0x100] = {};
+        alignas(16) uint64_t dummy_ret_frame[16] = {};
         extern void tt_ldr_eos_begin(void);     /* loader.cpp */
         extern void tt_ldr_eos_restore(void);   /* loader.cpp */
         struct EosLdrGuard { ~EosLdrGuard() { tt_ldr_eos_restore(); } } eos_ldr_guard;
@@ -1022,20 +1023,37 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         };
         if (gs_borrowed) {
             /* Seed a live Wine 11.23 NtMapViewOfSection syscall_frame at TEB+0x378 around core DLL file-back
-             * (matching Proton where kernel32.dll/kernelbase.dll mmap runs inside NtMapViewOfSection). */
+             * (matching Proton where kernel32.dll/kernelbase.dll mmap runs inside NtMapViewOfSection).
+             * __wine_syscall_dispatcher applies `subq $0xb, 0x70(%rcx)` so frame->rip points at stub+0x14
+             * (the `c3` immediately after `0f 05` `syscall`), and [frame->rsp] holds an in-ntdll.dll return PC. */
             uint8_t *teb = (uint8_t *)game_main_teb;
             uint8_t *frame = *(uint8_t **)(teb + 0x378);
             if (frame) {
                 extern uint8_t *tt_ntdll_stubs(void);
+                extern uintptr_t tt_ntdll_eat_addr(const char *sym);   /* loader.cpp */
                 uint8_t *stubs = tt_ntdll_stubs();
                 int mv_ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtMapViewOfSection");
                 if (mv_ssn < 0) mv_ssn = 0x28;
-                uintptr_t sp_live = (uintptr_t)&saved_tid & ~(uintptr_t)0xFu;
                 memcpy(saved_frame, frame, sizeof saved_frame);
+                memset(frame, 0, sizeof saved_frame);
                 seeded_frame = frame;
-                uint64_t rip = stubs ? (uint64_t)(uintptr_t)(stubs + 32u * (unsigned)mv_ssn + 0x1Fu) : 0ull;
-                uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull, rbp = (uint64_t)(sp_live + 0x10u);
+                uint64_t rip = stubs ? (uint64_t)(uintptr_t)(stubs + 32u * (unsigned)mv_ssn + 0x14u) : 0ull;
+                uintptr_t ldr_load = tt_ntdll_eat_addr("LdrLoadDll");
+                uint64_t ldr_ret = ldr_load ? (uint64_t)(ldr_load + 0x18u) : rip;
+                /* dummy_ret_frame lives on this thread's stack inside [StackLimit, StackBase); slot [1] has
+                 * (rsp & 0xF) == 8 (Win64 ABI on syscall entry) with [rsp] = in-ntdll return PC. */
+                uintptr_t sp_live = (uintptr_t)&dummy_ret_frame[1];
+                dummy_ret_frame[1] = ldr_ret;
+                dummy_ret_frame[8] = 0ull;
+                dummy_ret_frame[9] = ldr_ret;
+                uint64_t rax = (uint64_t)(unsigned)mv_ssn, rcx = rip, rdx = ~0ull, r10 = 0x40ull;
+                uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull;
+                uint64_t rbp = (uint64_t)(uintptr_t)&dummy_ret_frame[8];
                 uint32_t scid = (uint32_t)mv_ssn, rflags = 0u, mxcsr = 0x1f80u;
+                memcpy(frame + 0x00, &rax, 8);
+                memcpy(frame + 0x10, &rcx, 8);
+                memcpy(frame + 0x18, &rdx, 8);
+                memcpy(frame + 0x40, &r10, 8);
                 memcpy(frame + 0x70, &rip, 8);
                 memcpy(frame + 0x78, &cs, 8);
                 memcpy(frame + 0x80, &efl, 8);
