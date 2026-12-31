@@ -150,9 +150,21 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
         }
         if (sf && (!ww || ww->win != w || !sf->done)) sf = NULL;   /* the window went meanwhile, or no answer: the default list */
     }
-    if (sf) *out = sf->current;
-    else if (wl.dmabuf_version >= 4) *out = dmabuf_default.current;
-    else for (auto &p : dmabuf_mods) out->push_back({ p.first, 0, p.second });
+    bool ok = true;
+    if (sf) {
+        ok = tt::try_vec_grow(*out, sf->current.size());
+        if (ok) out->assign(sf->current.begin(), sf->current.end());
+    } else if (wl.dmabuf_version >= 4) {
+        ok = tt::try_vec_grow(*out, dmabuf_default.current.size());
+        if (ok) out->assign(dmabuf_default.current.begin(), dmabuf_default.current.end());
+    } else {
+        ok = tt::try_vec_grow(*out, dmabuf_mods.size());
+        if (ok) for (auto &p : dmabuf_mods) out->push_back({ p.first, 0, p.second });
+    }
+    if (!ok) {
+        tt_wl_unlock();
+        return 0;
+    }
     /* scan-out only means something while the window covers its output */
     bool fs = sf && ww && ww->fullscreen;
     uint64_t key = TT_FNV1A_64_OFFSET;

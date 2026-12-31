@@ -1243,7 +1243,15 @@ void tt_wl::stop_repeat(void)
 void tt_wl::flush_layer_kb_leaves(void)
 {
     if (!__atomic_load_n(&pending_layer_leave_count, __ATOMIC_ACQUIRE)) return;
+    tt_window *sbo[8];
+    size_t nsbo = 0;
     std::vector<tt_window *> to_dismiss;
+    auto push_dismiss = [&](tt_window *w) {
+        for (size_t i = 0; i < nsbo; i++) if (sbo[i] == w) return;
+        if (std::find(to_dismiss.begin(), to_dismiss.end(), w) != to_dismiss.end()) return;
+        if (nsbo < 8) { sbo[nsbo++] = w; return; }
+        if (tt::try_vec_grow(to_dismiss, to_dismiss.size() + 1u)) to_dismiss.push_back(w);
+    };
     struct tt_wl_window *lost_kf = NULL;
     tt_window *lost_win = NULL;
     tt_wl_lock();
@@ -1263,7 +1271,7 @@ void tt_wl::flush_layer_kb_leaves(void)
                 stop_repeat();
                 ksi_focus_lost(lost_kf);
                 if (lost_kf->is_layer && !lost_kf->layer_note && lost_kf->shown && lost_win)
-                    to_dismiss.push_back(lost_win);
+                    push_dismiss(lost_win);
             }
         }
     }
@@ -1272,9 +1280,8 @@ void tt_wl::flush_layer_kb_leaves(void)
         bool on_layer = kf && kf->is_layer && !kf->layer_note && kf->shown;
         if (!on_layer && !ngrab) {
             for (struct tt_wl_window *ww : pending_layer_leaves) {
-                if (ww && ww->is_layer && ww->shown && ww->win && ww != kf &&
-                    std::find(to_dismiss.begin(), to_dismiss.end(), ww->win) == to_dismiss.end())
-                    to_dismiss.push_back(ww->win);
+                if (ww && ww->is_layer && ww->shown && ww->win && ww != kf)
+                    push_dismiss(ww->win);
             }
         }
         pending_layer_leaves.clear();
@@ -1286,6 +1293,7 @@ void tt_wl::flush_layer_kb_leaves(void)
     if (lost_win) tt_user_on_focus(lost_win, false);
     if (lost_kf) update_inhibit(lost_kf);
     if (lost_kf || lost_win) update_constraint();
+    for (size_t i = 0; i < nsbo; i++) tt_user_on_popup_done(sbo[i]);
     for (tt_window *win : to_dismiss) tt_user_on_popup_done(win);
 }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)

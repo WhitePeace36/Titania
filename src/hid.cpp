@@ -2122,6 +2122,9 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
     ev_done sbo[4];
     size_t nsbo = 0;
     std::vector<ev_done> extra;
+    auto can_push_done = [&]() {
+        return nsbo < 4 || tt::try_vec_grow(extra, extra.size() + 1u);
+    };
     auto push_done = [&](tt_object *obj, tt_hidh *h, tt_hidh::pend &&p, DWORD st, const uint8_t *rep, size_t n) {
         ev_done *slot = nsbo < 4 ? &sbo[nsbo++] : &extra.emplace_back();
         slot->obj = obj; slot->h = h; slot->p = std::move(p); slot->st = st; slot->data_len = n;
@@ -2143,7 +2146,7 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
                     h->dead = true;
                     size_t pw = 0;
                     for (size_t i = 0; i < h->pending.size(); i++) {
-                        if (tt_object_try_ref(h->obj)) {
+                        if (can_push_done() && tt_object_try_ref(h->obj)) {
                             h->completing.begin();
                             push_done(h->obj, h, std::move(h->pending[i]), ST_NOT_CONNECTED, nullptr, 0);
                         } else {
@@ -2168,7 +2171,7 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
                     if (n && (h->ev->last_len != n || memcmp(h->ev->last, rep, n) != 0)) {
                         memcpy(h->ev->last, rep, n);
                         h->ev->last_len = n;
-                        if (!h->pending.empty() && tt_object_try_ref(h->obj)) {
+                        if (!h->pending.empty() && can_push_done() && tt_object_try_ref(h->obj)) {
                             tt_hidh::pend p = std::move(h->pending.front());
                             h->pending.pop_front();
                             h->completing.begin();

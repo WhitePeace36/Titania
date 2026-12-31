@@ -1051,7 +1051,8 @@ public:
             pw.p_pw_stream_destroy(ps);
             return nullptr;
         }
-        if (!tt::try_vec_grow(active_streams, active_streams.size() + 1)) {
+        if (!tt::try_vec_grow(active_streams, active_streams.size() + 1) ||
+            !tt::try_str_reserve(s->target_name_, device.size())) {
             delete s;
             pw.p_pw_stream_destroy(ps);
             return nullptr;

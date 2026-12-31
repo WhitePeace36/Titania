@@ -59,6 +59,24 @@ struct tt_wl_buf {
     uint32_t busy;
     bool retired;
 };
+struct wsi_dead_node {
+    struct wl_surface *s;
+    struct wsi_dead_node *next;
+    void *cleanup_ptr;
+    void (*cleanup)(void *);
+};
+struct wl_state_guard {
+    bool fs_sent = false, fs_wait = false, fs_prev_cfg = false;
+    int fs_sent_mon = 0, fs_want_mon = 0;
+    uint32_t fs_wait_seq = 0, fs_done = 0;
+    int64_t fs_due_ns = 0, fs_sync_ns = 0;
+    bool max_sent = false, max_wait = false, max_prev_cfg = false;
+    uint32_t max_wait_seq = 0, max_done = 0;
+    int64_t max_due_ns = 0, max_sync_ns = 0;
+    bool min_wait = false;
+    uint32_t min_req = 0, min_done = 0;
+    int64_t min_req_ns = 0;
+};
 struct tt_wl_child {
     HWND hwnd;
     struct tt_wl_window *owner;
@@ -75,6 +93,7 @@ struct tt_wl_child {
     bool wsi;             /* Vulkan WSI owns tearing/fifo/commit_timer/syncobj and commits on s */
     bool dead;            /* window/ancestor destroyed under live WSI surface; s is kept in wsi_dead */
     struct tt_wl_child *next;
+    struct wsi_dead_node dead_node;
 };
 struct attention;
 struct tt_wl_window {
@@ -105,7 +124,8 @@ struct tt_wl_window {
     /* further Vulkan surfaces while one holds vk_surface (a second D3D swapchain, bug 282): sibling content
      * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
-    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; struct wp_tearing_control_v1 *tearing; uint32_t z; int opaque_state; bool presented; bool wsi; bool tearing_async; struct vk_extra *next; } *vk_extras;
+    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; struct wp_tearing_control_v1 *tearing; uint32_t z; int opaque_state; bool presented; bool wsi; bool tearing_async; struct vk_extra *next; struct wsi_dead_node dead_node; } *vk_extras;
+    struct wsi_dead_node vk_dead_node;
     struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
@@ -226,6 +246,8 @@ struct tt_wl_window {
      * outputs the toplevel surface is on (wl_surface.enter/leave) */
     struct pres_req *fb_main, *fb_content;
     int64_t pres_next_ns;          /* earliest CLOCK_MONOTONIC time to re-arm fb_content (0: none) */
+    struct tt_wl_window *pres_prev, *pres_next;
+    bool pres_queued;
     bool pres_anchored;            /* fb_content has received at least one presented event */
     struct wl_output *out_last;    /* the output entered last and not left since */
     struct wl_output *outs[16];    /* entered wl_outputs (stable pointers across monitor hotplug/primary swaps) */
@@ -251,6 +273,9 @@ struct tt_wl_window {
      * pace_waiting counts tells (replace_surface) */
     bool pace_wait_sent, pace_hide_wait_sent;
     unsigned pace_stale;           /* test hook: constrained feedback that came for a replaced surface */
+    wl_state_guard sg;
+    struct tt_wl_window *sg_prev, *sg_next;
+    bool sg_linked;
 };
 
 struct tt_wl_state {

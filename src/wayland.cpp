@@ -87,6 +87,7 @@ static bool mon_list_reserve(mon_list &l, int need)
 {
     if (need <= l.cap && l.m) return true;
     int new_cap = need < 16 ? 16 : need;
+    if (l.m && !tt::try_vec_grow(mon_retired, mon_retired.size() + 1u)) return false;
     tt_monitor *buf = new (std::nothrow) tt_monitor[new_cap];
     if (!buf) return false;
     if (l.m) mon_retired.push_back(l.m);
@@ -574,7 +575,8 @@ extern "C" WINAPI __attribute__((no_stack_protector)) tt_monitor *tt_wl_monitor_
 
 extern bool tt_vblank_has_waiters(int64_t now_ns);   /* vblank.cpp */
 namespace tt_wl { void key_event_win(tt_window *win, uint32_t key, bool down, bool repeat); }
-static std::vector<struct tt_wl_window *> pres_deferred;
+static struct tt_wl_window *pres_deferred_head;
+static size_t pres_deferred_count;
 static int64_t pres_next_due_ns;
 static bool pres_rearm_urgent;
 static constexpr int64_t PRES_REARM_UNANCHORED_NS = 50000000LL;
@@ -597,28 +599,38 @@ void tt_wl_pres_rearm_now(bool force)
 static void pres_update_due_locked(void)
 {
     int64_t soonest = INT64_MAX;
-    for (struct tt_wl_window *w : pres_deferred)
+    for (struct tt_wl_window *w = pres_deferred_head; w; w = w->pres_next)
         if (w->pres_next_ns > 0 && w->pres_next_ns < soonest) soonest = w->pres_next_ns;
     __atomic_store_n(&pres_next_due_ns, soonest == INT64_MAX ? 0 : soonest, __ATOMIC_SEQ_CST);
+}
+static void pres_defer_unlink_locked(struct tt_wl_window *ww)
+{
+    ww->pres_next_ns = 0;
+    if (!ww->pres_queued) return;
+    if (ww->pres_prev) ww->pres_prev->pres_next = ww->pres_next;
+    else pres_deferred_head = ww->pres_next;
+    if (ww->pres_next) ww->pres_next->pres_prev = ww->pres_prev;
+    ww->pres_prev = ww->pres_next = NULL;
+    ww->pres_queued = false;
+    pres_deferred_count--;
 }
 static void pres_defer_locked(struct tt_wl_window *ww, int64_t when_ns)
 {
     ww->pres_next_ns = when_ns;
-    if (std::find(pres_deferred.begin(), pres_deferred.end(), ww) == pres_deferred.end())
-        pres_deferred.push_back(ww);
+    if (!ww->pres_queued) {
+        ww->pres_prev = NULL;
+        ww->pres_next = pres_deferred_head;
+        if (pres_deferred_head) pres_deferred_head->pres_prev = ww;
+        pres_deferred_head = ww;
+        ww->pres_queued = true;
+        pres_deferred_count++;
+    }
     pres_update_due_locked();
 }
 void tt_wl::pres_defer_remove(struct tt_wl_window *ww)
 {
-    if (!ww || !ww->pres_next_ns) return;
-    ww->pres_next_ns = 0;
-    for (size_t i = 0; i < pres_deferred.size(); i++) {
-        if (pres_deferred[i] == ww) {
-            pres_deferred[i] = pres_deferred.back();
-            pres_deferred.pop_back();
-            break;
-        }
-    }
+    if (!ww || (!ww->pres_next_ns && !ww->pres_queued)) return;
+    pres_defer_unlink_locked(ww);
     pres_update_due_locked();
 }
 static void pres_rearm_due(int64_t *now_out)
@@ -632,22 +644,18 @@ static void pres_rearm_due(int64_t *now_out)
     if (!urgent && now < due) return;
     bool rearmed = false;
     tt_wl_lock();
-    size_t w = 0;
-    for (size_t i = 0; i < pres_deferred.size(); i++) {
-        struct tt_wl_window *ww = pres_deferred[i];
+    for (struct tt_wl_window *ww = pres_deferred_head, *next; ww; ww = next) {
+        next = ww->pres_next;
         if ((!ww->vk_surface && !ww->vk_extras) || !ww->shown || ww->fb_content || ww->pres_next_ns <= 0) {
-            ww->pres_next_ns = 0;
+            pres_defer_unlink_locked(ww);
             continue;
         }
         if (urgent || now >= ww->pres_next_ns) {
-            ww->pres_next_ns = 0;
+            pres_defer_unlink_locked(ww);
             pres_request(ww, true);
             rearmed = true;
-            continue;
         }
-        pres_deferred[w++] = ww;
     }
-    pres_deferred.resize(w);
     pres_update_due_locked();
     tt_wl_unlock();
     if (rearmed) wl_mark_flush();
@@ -689,7 +697,7 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
                  * published (SEQ_CST) before we re-check pres_rearm_urgent and tt_vblank_has_waiters(). */
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 if (__atomic_load_n(&pres_rearm_urgent, __ATOMIC_SEQ_CST)) {
-                    if (pres_deferred.size() <= 1) {
+                    if (pres_deferred_count <= 1) {
                         if (__atomic_exchange_n(&pres_rearm_urgent, false, __ATOMIC_SEQ_CST)) {
                             pres_defer_remove(ww);
                             pres_request(ww, true);

@@ -1523,12 +1523,20 @@ static __attribute__((noinline)) void gl_log_capped(unsigned *cnt, const char *f
     tt_log("OpenGL: %s\n", buf);
 }
 
+static pthread_cond_t gl_create_cv = PTHREAD_COND_INITIALIZER;
 /* gl_lock not held; e belongs to no glctx any more */
 static void destroy_ectx(gl_share_group *g, EGLDisplay d, EGLContext e)
 {
     pthread_mutex_lock(&gl_lock);
-    bool later = g->creating != 0;
-    if (later) g->late.push_back({ d, e });
+    bool later = false;
+    while (g->creating) {
+        if (tt::try_vec_grow(g->late, g->late.size() + 1u)) {
+            g->late.push_back({ d, e });
+            later = true;
+            break;
+        }
+        pthread_cond_wait(&gl_create_cv, &gl_lock);
+    }
     pthread_mutex_unlock(&gl_lock);
     if (!later) h_eglDestroyContext(d, e);
 }
@@ -1537,7 +1545,10 @@ static void creation_done(gl_share_group *g)
 {
     std::vector<std::pair<EGLDisplay, EGLContext>> late;
     pthread_mutex_lock(&gl_lock);
-    if (!--g->creating) late.swap(g->late);
+    if (!--g->creating) {
+        late.swap(g->late);
+        pthread_cond_broadcast(&gl_create_cv);
+    }
     pthread_mutex_unlock(&gl_lock);
     for (auto [d, e] : late) h_eglDestroyContext(d, e);
 }
@@ -1857,6 +1868,9 @@ static bool gl_sw_sem_del(GLsizei n, const GLuint *ids)
         gl_set_pending_error(GL_INVALID_VALUE); return false;
     }
     std::vector<std::shared_ptr<kmt_sync_obj>> drops;
+    if (!tt::try_vec_grow(drops, (size_t)n)) {
+        gl_set_pending_error(GL_OUT_OF_MEMORY); return false;
+    }
     pthread_mutex_lock(&cur_ctx->group->lock);
     for (GLsizei i = 0; i < n; i++) if (GLuint id = tmp.p[i]) {
         cur_ctx->group->sw_sems_gen.erase(id);

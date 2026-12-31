@@ -1524,7 +1524,28 @@ public:
         auto *snapshot = new (std::nothrow) std::vector<dobj>();
         if (!snapshot) { o_undo.end(); return DIERR_OUTOFMEMORY; }
         tt::UnwindUndo snap_undo(snapshot, [](void *p) { delete static_cast<std::vector<dobj> *>(p); });
-        pthread_mutex_lock(&v_->lock); *snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
+        pthread_mutex_lock(&v_->lock);
+        bool ok = tt::try_vec_grow(*snapshot, v_->objs.size());
+        if (ok) {
+            for (const dobj &src : v_->objs) {
+                dobj &dst = snapshot->emplace_back();
+                if (!tt::try_str_reserve(dst.name, src.name.size())) { ok = false; break; }
+                dst.guid = src.guid; dst.type = src.type; dst.flags = src.flags;
+                dst.page = src.page; dst.usage = src.usage;
+                dst.name = src.name;
+                dst.src = src.src; dst.native_ofs = src.native_ofs;
+                dst.lmin = src.lmin; dst.lmax = src.lmax; dst.dead = src.dead; dst.sat = src.sat;
+                dst.appdata = src.appdata; dst.raw_min = src.raw_min; dst.raw_max = src.raw_max;
+                dst.ofs = src.ofs; dst.rel_slot = src.rel_slot; dst.ov_moved = src.ov_moved;
+            }
+        }
+        pthread_mutex_unlock(&v_->lock);
+        if (!ok) {
+            snap_undo.end();
+            delete snapshot;
+            o_undo.end();
+            return DIERR_OUTOFMEMORY;
+        }
         HRESULT hr = DI_OK;
         for (const dobj &ob : *snapshot) {
             DWORD t = flags & 0xFF;

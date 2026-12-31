@@ -80,8 +80,16 @@ bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs, 
         if (lost_out) *lost_out |= (lost & 1);
     }
     if (keep_subsurfaces || only_non_topmost) {
+        struct tt_wl_window *sbo[8];
+        size_t nsbo = 0;
         std::vector<struct tt_wl_window *> kept;
-        for (struct tt_wl_window *p : mapped_popups) if (p != parent && p->parent == parent) kept.push_back(p);
+        for (struct tt_wl_window *p : mapped_popups) {
+            if (p != parent && p->parent == parent) {
+                if (nsbo < 8) sbo[nsbo++] = p;
+                else if (tt::try_vec_grow(kept, kept.size() + 1u)) kept.push_back(p);
+            }
+        }
+        for (size_t i = 0; i < nsbo; i++) any |= unmap_child_popups(sbo[i], dismiss_grabs, true, lost_out, only_non_topmost);
         for (struct tt_wl_window *p : kept) any |= unmap_child_popups(p, dismiss_grabs, true, lost_out, only_non_topmost);
     }
     return any;
@@ -474,6 +482,9 @@ static void subsurface_map(struct tt_wl_window *ww, bool commit_parent)
     if (!ready() || !ensure_popup_surface(ww)) return;
     prepare_background_locked(ww);
     if (!ready() || !ww->surface) return;
+    if (std::find(mapped_popups.begin(), mapped_popups.end(), ww) == mapped_popups.end() &&
+        !tt::try_vec_grow(mapped_popups, mapped_popups.size() + 1u))
+        return;
     struct tt_wl_window *parent = ww->parent;
     int x, y, sw, sh;
     popup_rel_geom(ww, &x, &y, &sw, &sh);
@@ -671,25 +682,31 @@ bool tt_wl::map_child_popups(struct tt_wl_window *parent)
     bool xdg_ok = !parent->cfg_suspended && !popup_ancestor_hidden(parent);
     bool act_ok = !parent->deactivated && !popup_ancestor_hidden(parent, true);
     bool sub_ok = !subsurface_ancestor_minimized(parent);
+    struct tt_wl_window *sbo[8];
+    size_t nsbo = 0;
     std::vector<struct tt_wl_window *> kids;
     for (struct tt_wl_window *p : all_popups) {
         if (!p || p == parent || p->parent != parent) continue;
-        if (p->is_subsurface ? sub_ok : (xdg_ok && (!popup_is_deact_unmapped(p) || act_ok)))
-            kids.push_back(p);
+        if (p->is_subsurface ? sub_ok : (xdg_ok && (!popup_is_deact_unmapped(p) || act_ok))) {
+            if (nsbo < 8) sbo[nsbo++] = p;
+            else if (tt::try_vec_grow(kids, kids.size() + 1u)) kids.push_back(p);
+        }
     }
     bool any = false, subs = false;
-    for (struct tt_wl_window *p : kids) {
+    auto map_one = [&](struct tt_wl_window *p) {
         /* (again: subsurface_map may have let go of the lock) */
-        if (p->parent != parent || !p->win) continue;
+        if (p->parent != parent || !p->win) return;
         if (p->shown) {
             if (p->is_subsurface || !popup_is_deact_unmapped(p)) any |= map_child_popups(p);
-            continue;
+            return;
         }
-        if (!p->want_show || __atomic_load_n(&p->win->dwm_cloaked, __ATOMIC_ACQUIRE)) continue;
+        if (!p->want_show || __atomic_load_n(&p->win->dwm_cloaked, __ATOMIC_ACQUIRE)) return;
         if (p->is_subsurface) subsurface_map(p, false);
         else popup_map(p);
         (p->is_subsurface ? subs : any) |= p->shown;
-    }
+    };
+    for (size_t i = 0; i < nsbo; i++) map_one(sbo[i]);
+    for (struct tt_wl_window *p : kids) map_one(p);
     if (subs && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);   /* all of them at once */
     return any || subs;
 }
@@ -937,10 +954,12 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles)
  * overlay layer surfaces anchored TOP|LEFT with margins at the requested screen coordinates. Compositors
  * without zwlr_layer_shell_v1 (GNOME, Weston) fall back cleanly to xdg_toplevel + xdg_activation_v1. */
 static std::vector<struct tt_wl_window *> layer_stack;
-static void layer_add(struct tt_wl_window *ww)
+static bool layer_add(struct tt_wl_window *ww)
 {
-    if (std::find(layer_stack.begin(), layer_stack.end(), ww) == layer_stack.end())
-        layer_stack.push_back(ww);
+    if (std::find(layer_stack.begin(), layer_stack.end(), ww) != layer_stack.end()) return true;
+    if (!tt::try_vec_grow(layer_stack, layer_stack.size() + 1u)) return false;
+    layer_stack.push_back(ww);
+    return true;
 }
 static void layer_remove(struct tt_wl_window *ww)
 {
@@ -951,7 +970,8 @@ static void layer_remove(struct tt_wl_window *ww)
 void tt_wl::dismiss_layers_locked(std::vector<tt_window *> &out)
 {
     for (struct tt_wl_window *lw : layer_stack) {
-        if (lw && lw->shown && lw->win) out.push_back(lw->win);
+        if (lw && lw->shown && lw->win && tt::try_vec_grow(out, out.size() + 1u))
+            out.push_back(lw->win);
     }
 }
 static void layer_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h)
@@ -1105,6 +1125,9 @@ static bool should_use_layer(struct tt_wl_window *ww, struct wl_output **out_out
 static void create_layer_role(struct tt_wl_window *ww, struct wl_output *target_out, int mon_idx, int lx, int ly, int lw, int lh)
 {
     if (!ww->surface || !wl.layer_shell) return;
+    if (!ww->layer_note && std::find(layer_stack.begin(), layer_stack.end(), ww) == layer_stack.end() &&
+        !tt::try_vec_grow(layer_stack, layer_stack.size() + 1u))
+        return;
     ww->layer_surf = zwlr_layer_shell_v1_get_layer_surface(wl.layer_shell, ww->surface, target_out,
                                                            ww->layer_note && !(ww->win->exstyle & 0x8u /* WS_EX_TOPMOST */) ? ZWLR_LAYER_SHELL_V1_LAYER_TOP : ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
                                                            ww->layer_note ? "titania-notification" : "titania-tray-menu");
@@ -1532,7 +1555,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
 }
 
 static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x, bool keep = false);
-static void keep_dead_wsi(struct wl_surface *s);
+static void keep_dead_wsi(struct wl_surface *s, struct wsi_dead_node *n, void *cleanup_ptr = NULL, void (*cleanup)(void *) = NULL);
 void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
@@ -1613,7 +1636,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     while (ww->vk_extras) destroy_extra(ww, ww->vk_extras, true);
     detach_gl_children(ww);
     if (ww->vk_surface) {
-        if (ww->wsi_surfaces > 0) keep_dead_wsi(ww->vk_surface);
+        if (ww->wsi_surfaces > 0) keep_dead_wsi(ww->vk_surface, &ww->vk_dead_node);
         else wl_surface_destroy(ww->vk_surface);
     }
     ww->wsi_surfaces = 0;
@@ -1808,35 +1831,33 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
  *   unanswered toggles coalesce to the latest wish so KWin does not destroy/replace decorations twice.
  * - P2W-2: set_minimized tracks its wl_display.sync so a delayed pre-minimize wl_keyboard.enter does
  *   not restore a window minimized right after creation/map. */
-struct wl_state_guard {
-    bool fs_sent = false, fs_wait = false, fs_prev_cfg = false;
-    int fs_sent_mon = 0, fs_want_mon = 0;
-    uint32_t fs_wait_seq = 0, fs_done = 0;
-    int64_t fs_due_ns = 0, fs_sync_ns = 0;
-    bool max_sent = false, max_wait = false, max_prev_cfg = false;
-    uint32_t max_wait_seq = 0, max_done = 0;
-    int64_t max_due_ns = 0, max_sync_ns = 0;
-    bool min_wait = false;
-    uint32_t min_req = 0, min_done = 0;
-    int64_t min_req_ns = 0;
-};
-static std::vector<std::pair<struct tt_wl_window *, wl_state_guard>> state_guards;
+static struct tt_wl_window *state_guards_head;
 static int64_t deco_due;   /* earliest due_ns across deco/fs/max, 0 none; written under tt_wl_lock */
 static wl_state_guard *state_guard_find(struct tt_wl_window *ww)
 {
-    for (auto &e : state_guards) if (e.first == ww) return &e.second;
-    return NULL;
+    return (ww && ww->sg_linked) ? &ww->sg : NULL;
 }
 static wl_state_guard &state_guard(struct tt_wl_window *ww)
 {
-    if (wl_state_guard *g = state_guard_find(ww)) return *g;
-    state_guards.push_back({ ww, {} });
-    return state_guards.back().second;
+    if (!ww->sg_linked) {
+        ww->sg = {};
+        ww->sg_prev = NULL;
+        ww->sg_next = state_guards_head;
+        if (state_guards_head) state_guards_head->sg_prev = ww;
+        state_guards_head = ww;
+        ww->sg_linked = true;
+    }
+    return ww->sg;
 }
 static void state_guard_erase(struct tt_wl_window *ww)
 {
-    for (size_t i = 0; i < state_guards.size(); i++)
-        if (state_guards[i].first == ww) { state_guards[i] = state_guards.back(); state_guards.pop_back(); return; }
+    if (!ww || !ww->sg_linked) return;
+    if (ww->sg_prev) ww->sg_prev->sg_next = ww->sg_next;
+    else state_guards_head = ww->sg_next;
+    if (ww->sg_next) ww->sg_next->sg_prev = ww->sg_prev;
+    ww->sg_prev = ww->sg_next = NULL;
+    ww->sg_linked = false;
+    ww->sg = {};
 }
 static void state_reset_wait(struct tt_wl_window *ww)
 {
@@ -1865,14 +1886,14 @@ static void fs_sync_done(void *d, struct wl_callback *cb, uint32_t t)
     uint32_t seq = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
     __atomic_store_n(&fs_done, seq, __ATOMIC_RELEASE);
     tt_wl_lock();
-    for (auto &e : state_guards) {
-        wl_state_guard &g = e.second;
+    for (struct tt_wl_window *ww = state_guards_head; ww; ww = ww->sg_next) {
+        wl_state_guard &g = ww->sg;
         if (g.fs_wait_seq == seq) {
             g.fs_done = seq;
             g.fs_sync_ns = mono_ns();
-            bool want_diff = e.first->fullscreen != g.fs_sent || (e.first->fullscreen && g.fs_want_mon != g.fs_sent_mon);
+            bool want_diff = ww->fullscreen != g.fs_sent || (ww->fullscreen && g.fs_want_mon != g.fs_sent_mon);
             if (g.fs_wait && want_diff && !g.fs_due_ns) state_arm_due(g.fs_due_ns, g.fs_sync_ns + 500000000);
-            else if (!want_diff && e.first->fs_req) g.fs_done = e.first->fs_req;
+            else if (!want_diff && ww->fs_req) g.fs_done = ww->fs_req;
         }
     }
     tt_wl_unlock();
@@ -1966,14 +1987,14 @@ static void max_sync_done(void *d, struct wl_callback *cb, uint32_t t)
     uint32_t seq = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
     __atomic_store_n(&max_done, seq, __ATOMIC_RELEASE);
     tt_wl_lock();
-    for (auto &e : state_guards) {
-        wl_state_guard &g = e.second;
+    for (struct tt_wl_window *ww = state_guards_head; ww; ww = ww->sg_next) {
+        wl_state_guard &g = ww->sg;
         if (g.max_wait_seq == seq) {
             g.max_done = seq;
             g.max_sync_ns = mono_ns();
-            bool want_diff = (e.first->maximized && !e.first->fullscreen) != g.max_sent;
+            bool want_diff = (ww->maximized && !ww->fullscreen) != g.max_sent;
             if (g.max_wait && want_diff && !g.max_due_ns) state_arm_due(g.max_due_ns, g.max_sync_ns + 500000000);
-            else if (!want_diff && e.first->max_req) g.max_done = e.first->max_req;
+            else if (!want_diff && ww->max_req) g.max_done = ww->max_req;
         }
     }
     tt_wl_unlock();
@@ -2172,8 +2193,8 @@ static void min_sync_done(void *d, struct wl_callback *cb, uint32_t t)
     wl_callback_destroy(cb);
     uint32_t seq = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
     tt_wl_lock();
-    for (auto &e : state_guards) {
-        if (e.second.min_req == seq) { e.second.min_done = seq; e.second.min_wait = false; }
+    for (struct tt_wl_window *ww = state_guards_head; ww; ww = ww->sg_next) {
+        if (ww->sg.min_req == seq) { ww->sg.min_done = seq; ww->sg.min_wait = false; }
     }
     tt_wl_unlock();
 }
@@ -2297,14 +2318,15 @@ void tt_wl::deco_run_due(void)
         if (now >= ww->deco_due_ns) { ww->deco_due_ns = 0; ww->deco_sync = 0; ww->deco_wait = false; deco_send(ww); }
         else if (!next || ww->deco_due_ns < next) next = ww->deco_due_ns;
     }
-    for (auto &e : state_guards) {
-        wl_state_guard &g = e.second;
+    for (struct tt_wl_window *ww = state_guards_head, *sg_next; ww; ww = sg_next) {
+        sg_next = ww->sg_next;
+        wl_state_guard &g = ww->sg;
         if (g.fs_due_ns) {
-            if (now >= g.fs_due_ns) { g.fs_due_ns = 0; g.fs_wait = false; fs_send_locked(e.first); }
+            if (now >= g.fs_due_ns) { g.fs_due_ns = 0; g.fs_wait = false; fs_send_locked(ww); }
             else if (!next || g.fs_due_ns < next) next = g.fs_due_ns;
         }
         if (g.max_due_ns) {
-            if (now >= g.max_due_ns) { g.max_due_ns = 0; g.max_wait = false; max_send_locked(e.first); }
+            if (now >= g.max_due_ns) { g.max_due_ns = 0; g.max_wait = false; max_send_locked(ww); }
             else if (!next || g.max_due_ns < next) next = g.max_due_ns;
         }
     }
@@ -2546,29 +2568,46 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
 int tt_wl_wsi_dead;   /* kept surfaces in the process: vulkan.cpp's present path asks nothing while 0 */
 unsigned tt_wl_wsi_dead_gen;   /* bumped after each one is kept: vulkan.cpp's "found alive since" cache */
 unsigned tt_wl_child_reparent_gen;   /* bumped when a child subsurface changes owner: invalidates vulkan.cpp's wsi_top_sc */
-static std::vector<struct wl_surface *> wsi_dead;
-static void keep_dead_wsi(struct wl_surface *s)
+static struct wsi_dead_node *wsi_dead_head;
+static void keep_dead_wsi(struct wl_surface *s, struct wsi_dead_node *n, void *cleanup_ptr, void (*cleanup)(void *))
 {
     wl_surface_set_user_data(s, NULL);   /* late events on it find no window */
-    wsi_dead.push_back(s);
+    n->s = s;
+    n->cleanup_ptr = cleanup_ptr;
+    n->cleanup = cleanup;
+    n->next = wsi_dead_head;
+    wsi_dead_head = n;
     __atomic_add_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);
 }
 bool tt_wl_vulkan_surface_dead(void *wls)
 {
     tt_wl_lock();
-    bool r = std::find(wsi_dead.begin(), wsi_dead.end(), (struct wl_surface *)wls) != wsi_dead.end();
+    bool r = false;
+    for (struct wsi_dead_node *n = wsi_dead_head; n; n = n->next)
+        if (n->s == (struct wl_surface *)wls) { r = true; break; }
     tt_wl_unlock();
     return r;
 }
-static bool reap_dead_wsi_locked(void *wls)
+static bool reap_dead_wsi_locked(void *wls, bool destroy_surface = true)
 {
-    auto it = std::find(wsi_dead.begin(), wsi_dead.end(), (struct wl_surface *)wls);
-    if (it == wsi_dead.end()) return false;
-    wsi_dead.erase(it);
-    wl_surface_destroy((struct wl_surface *)wls);
-    __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
-    return true;
+    for (struct wsi_dead_node **p = &wsi_dead_head; *p; p = &(*p)->next) {
+        if ((*p)->s == (struct wl_surface *)wls) {
+            struct wsi_dead_node *n = *p;
+            *p = n->next;
+            n->s = NULL;
+            n->next = NULL;
+            void *cp = n->cleanup_ptr;
+            void (*cfn)(void *) = n->cleanup;
+            n->cleanup_ptr = NULL;
+            n->cleanup = NULL;
+            if (destroy_surface) wl_surface_destroy((struct wl_surface *)wls);
+            __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
+            if (cfn) cfn(cp);
+            return true;
+        }
+    }
+    return false;
 }
 static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x, bool keep)
 {
@@ -2580,9 +2619,13 @@ static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra
     if (wl.confined && wl.confined_surface == x->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
     if (wl.idle_inhibitor && wl.inhibit_surface == x->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
     if (wl.locked && wl.locked_surface == x->s) { drop_lock(false); wl.locked_surface = NULL; }
-    if (keep && x->wsi) keep_dead_wsi(x->s);   /* Vulkan WSI surfaces outlive DestroyWindow until vkDestroySurfaceKHR */
-    else wl_surface_destroy(x->s);
-    delete x;
+    if (keep && x->wsi) {
+        /* Vulkan WSI surfaces outlive DestroyWindow until vkDestroySurfaceKHR */
+        keep_dead_wsi(x->s, &x->dead_node, x, [](void *p) { delete static_cast<tt_wl_window::vk_extra *>(p); });
+    } else {
+        wl_surface_destroy(x->s);
+        delete x;
+    }
     if (ww->local_presenters > 0) ww->local_presenters--;
     __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
 }
@@ -3037,7 +3080,7 @@ void tt_wl::detach_gl_children(struct tt_wl_window *ww)
         if (c->wsi) {
             if (!c->dead && c->s) {
                 c->dead = true;
-                keep_dead_wsi(c->s);
+                keep_dead_wsi(c->s, &c->dead_node);
             }
         } else if (c->s) {
             wl_surface_set_user_data(c->s, NULL);
@@ -3216,7 +3259,7 @@ bool tt_wl_child_kill_wsi(struct tt_wl_child *c)
         }
         if (!c->dead && c->s) {
             c->dead = true;
-            keep_dead_wsi(c->s);
+            keep_dead_wsi(c->s, &c->dead_node);
             changed = true;
         }
     } else {
@@ -3419,13 +3462,7 @@ void tt_wl_child_destroy(struct tt_wl_child *c)
         tt_wl_lock();
         if (c->owner) { unlink_gl_child_locked(c->owner, c); c->owner = NULL; }
         if (c->wsi) {
-            if (c->dead && c->s) {
-                auto it = std::find(wsi_dead.begin(), wsi_dead.end(), c->s);
-                if (it != wsi_dead.end()) {
-                    wsi_dead.erase(it);
-                    __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
-                }
-            }
+            if (c->dead && c->s) reap_dead_wsi_locked(c->s, false);
             __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
         }
         delete c;
@@ -3678,7 +3715,8 @@ int tt_wl_test_h18a_popup(tt_window *w)
     size_t g0 = grab_stack.size(), l0 = layer_stack.size();
     struct tt_wl_window dummies[20] = {};
     for (int i = 0; i < 20; i++) {
-        grab_stack.push_back(&dummies[i]);
+        if (tt::try_vec_grow(grab_stack, grab_stack.size() + 1u))
+            grab_stack.push_back(&dummies[i]);
         ngrab = (int)grab_stack.size();
         layer_add(&dummies[i]);
     }

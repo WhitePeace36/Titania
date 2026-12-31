@@ -593,6 +593,10 @@ struct RumbleJobs {
     RumbleJob sbuf[2];
     size_t scount = 0;
     std::vector<RumbleJob> hbuf;
+    bool reserve_one()
+    {
+        return scount < 2 || tt::try_vec_grow(hbuf, hbuf.size() + 1u);
+    }
     void push_back(const RumbleJob &j)
     {
         if (scount < 2) sbuf[scount++] = j;
@@ -616,6 +620,10 @@ void send_rumble_locked(Pad &p, WORD strong, WORD weak, RumbleJobs &jobs)
 {
     if (p.ff_busy) {
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
+        return;
+    }
+    if (!p.synthetic && p.ff && (strong || weak || p.ff_id >= 0) && !jobs.reserve_one()) {
+        p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak; p.ff_sent_at = now_ms();
         return;
     }
     p.ff_sent = true; p.ff_s = strong; p.ff_w = weak; p.ff_sent_at = now_ms(); p.ff_pend = false;
@@ -1335,9 +1343,11 @@ void *input_thread(void *)
             }
         }
         if (__builtin_expect(xi.filter_watch_gen != seen_filter_gen, 0)) {
-            cur_filter_file = xi.filter_watch_file;
-            seen_filter_gen = xi.filter_watch_gen;
-            filter_watch_dirty = true;
+            if (tt::try_str_reserve(cur_filter_file, xi.filter_watch_file.size())) {
+                cur_filter_file = xi.filter_watch_file;
+                seen_filter_gen = xi.filter_watch_gen;
+                filter_watch_dirty = true;
+            }
         }
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
