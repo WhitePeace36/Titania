@@ -359,4 +359,69 @@ DESTDIR="$fdest" PREFIX=/usr BUILD="$fbuild" BUILD32="$T/no32" DEPS="$ddeps" \
     sh "$top/packaging/install.sh" uninstall >/dev/null 2>&1
 [ ! -e "$fdest/usr/lib/titania/dxvk/native/x86_64/libtitania_dxvk.so" ] || fail "uninstall did not remove native .so"
 
+# ---- 7. tt_native_meson_flags under set -eu (GCC vs Clang, x86_64 vs i386, LTO modes, with/without ld.lld) ----
+mbin_nolld=$T/mbin_nolld
+mbin_lld=$T/mbin_lld
+mkdir -p "$mbin_nolld" "$mbin_lld"
+for cmd in sh head; do
+    p=$(command -v "$cmd")
+    ln -sf "$p" "$mbin_nolld/$cmd"
+    ln -sf "$p" "$mbin_lld/$cmd"
+done
+printf '#!/bin/sh\necho "gcc (GCC) 16.2.1"\n' >"$mbin_nolld/fake-gcc"
+printf '#!/bin/sh\necho "clang version 23.1.5"\n' >"$mbin_nolld/fake-clang"
+chmod 755 "$mbin_nolld/fake-gcc" "$mbin_nolld/fake-clang"
+cp -a "$mbin_nolld/fake-gcc" "$mbin_nolld/fake-clang" "$mbin_lld/"
+printf '#!/bin/sh\nexit 0\n' >"$mbin_lld/ld.lld"
+chmod 755 "$mbin_lld/ld.lld"
+
+run_nmf() {
+    _p=$1 _cc=$2 _lto=$3 _arch=$4
+    env -i PATH="$_p" CC="$_cc" OPT_LEVEL=-O3 LTO="$_lto" MARCH_X64=x86-64-v3 MARCH_I386=pentium4 \
+        TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+        sh -eu -c '. "$1/packaging/build-conf.sh"; tt_native_meson_flags "$2"; printf "%s|%s|%s\n" "$TT_NATIVE_CARGS" "$TT_NATIVE_LTO_ARGS" "$TT_NATIVE_LDARGS"' _ "$top" "$_arch"
+}
+
+# 7a. GCC x86_64 + i386: none, auto, full (all exit 0 under set -eu, no -Db_lto_mode, LTO ldargs include OPT_LEVEL + 2 KiB stack-clash)
+assert_eq "$(run_nmf "$mbin_nolld" fake-gcc none x86_64)" \
+    "-O3 -march=x86-64-v3 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG|-Db_lto=false|" \
+    "gcc x86_64 LTO=none"
+for m in auto full; do
+    assert_eq "$(run_nmf "$mbin_nolld" fake-gcc "$m" x86_64)" \
+        "-O3 -march=x86-64-v3 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
+        "gcc x86_64 LTO=$m"
+    assert_eq "$(run_nmf "$mbin_nolld" fake-gcc "$m" i386)" \
+        "-O3 -m32 -march=pentium4 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
+        "gcc i386 LTO=$m"
+done
+if run_nmf "$mbin_nolld" fake-gcc thin x86_64 >/dev/null 2>&1; then
+    fail "gcc x86_64 LTO=thin should fail fast"
+fi
+if run_nmf "$mbin_nolld" fake-gcc thin i386 >/dev/null 2>&1; then
+    fail "gcc i386 LTO=thin should fail fast"
+fi
+
+# 7b. Clang x86_64 + i386 (with and without ld.lld under set -eu)
+assert_eq "$(run_nmf "$mbin_lld" fake-clang auto x86_64)" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048 -fuse-ld=lld" \
+    "clang+lld x86_64 LTO=auto"
+assert_eq "$(run_nmf "$mbin_nolld" fake-clang auto x86_64)" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
+    "clang no-lld x86_64 LTO=auto"
+assert_eq "$(run_nmf "$mbin_nolld" fake-clang thin x86_64)" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
+    "clang no-lld x86_64 LTO=thin"
+assert_eq "$(run_nmf "$mbin_lld" fake-clang full x86_64)" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=default|-O3 -fstack-clash-protection -mstack-probe-size=2048 -fuse-ld=lld" \
+    "clang+lld x86_64 LTO=full"
+assert_eq "$(run_nmf "$mbin_nolld" fake-clang full x86_64)" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=default|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
+    "clang no-lld x86_64 LTO=full"
+# Host CC=clang still builds i386 via gcc -m32 in meson-linux-i386.ini (uses GCC LTO + GCC stack-clash, never -fuse-ld=lld)
+for m in auto thin full; do
+    assert_eq "$(run_nmf "$mbin_lld" fake-clang "$m" i386)" \
+        "-O3 -m32 -march=pentium4 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
+        "clang host i386 LTO=$m"
+done
+
 echo "TEST_BUILD_CONF_1440 OK"

@@ -90,6 +90,10 @@ deps_ready() {
     for _d in ffmpeg dxvk vkd3d-proton vkd3d dxvk-nvapi d7vk lsteamclient lib include openssl xkbcommon fonts; do
         [ -d "$1/$_d" ] || return 1
     done
+    for _f in dxvk/native/x86_64/libtitania_dxvk.so dxvk/native/i386/libtitania_dxvk.so \
+              vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so vkd3d-proton/native/i386/libtitania_vkd3d_proton.so; do
+        [ -f "$1/$_f" ] || return 1
+    done
 }
 
 local_version() {

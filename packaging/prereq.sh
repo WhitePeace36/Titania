@@ -18,7 +18,6 @@ prereq_pkg() {
         glslangValidator) echo 'glslang|glslang|glslang-tools' ;;
         strip | readelf | nm) echo 'binutils|binutils|binutils' ;;
         widl) echo 'wine|mingw-w64-tools|mingw-w64-tools' ;;
-        *-w64-mingw32-widl) echo 'mingw-w64-tools|mingw-w64-tools|mingw-w64-tools' ;;
         *-w64-mingw32-*) echo 'mingw-w64-gcc mingw-w64-binutils|mingw64-gcc mingw64-gcc-c++ mingw32-gcc mingw32-gcc-c++|mingw-w64' ;;
         *) echo "$1|$1|$1" ;;
     esac

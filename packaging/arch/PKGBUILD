@@ -197,57 +197,6 @@ build() {
 
   [ -n "${TITANIA_LOCAL_DEPS:-}" ] && return 0
 
-  _tt_check_so() {
-    local so=$1 d
-    [ -f "$so" ] || { echo "PKGBUILD: missing native library $so" >&2; return 1; }
-    d=$(readelf -d "$so")
-    case $d in
-      *TEXTREL*) echo "PKGBUILD: $so has text relocations" >&2; return 1 ;;
-      *'libstdc++'*) echo "PKGBUILD: $so needs libstdc++.so" >&2; return 1 ;;
-      *libgcc_s*) echo "PKGBUILD: $so needs libgcc_s.so" >&2; return 1 ;;
-    esac
-  }
-
-  _tt_native_meson_flags() {
-    local arch=$1 cc=${CC:-gcc} is_clang=0
-    if [ "$arch" = x86_64 ]; then
-      case $("$cc" --version 2>/dev/null | head -n1) in *[Cc]lang*) is_clang=1 ;; esac
-      if [ "$is_clang" = 1 ]; then
-        _tt_cargs="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG"
-      else
-        _tt_cargs="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG"
-      fi
-    else
-      _tt_cargs="$OPT_LEVEL -m32 -march=$MARCH_I386 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG"
-    fi
-    _tt_ldargs=
-    case $LTO in
-      none) _tt_lto_args="-Db_lto=false" ;;
-      auto)
-        if [ "$is_clang" = 1 ]; then
-          _tt_lto_args="-Db_lto=true -Db_lto_mode=thin"
-          command -v ld.lld >/dev/null 2>&1 && _tt_ldargs="-fuse-ld=lld"
-        else
-          _tt_lto_args="-Db_lto=true -Db_lto_mode=default"
-        fi ;;
-      thin)
-        if [ "$is_clang" = 1 ]; then
-          _tt_lto_args="-Db_lto=true -Db_lto_mode=thin"
-          command -v ld.lld >/dev/null 2>&1 && _tt_ldargs="-fuse-ld=lld"
-        elif [ "$arch" = i386 ]; then
-          case $("$cc" --version 2>/dev/null | head -n1) in
-            *[Cc]lang*) _tt_lto_args="-Db_lto=true -Db_lto_mode=default" ;;
-            *) echo "PKGBUILD: LTO=thin requires clang/clang++ (use LTO=auto or LTO=full with gcc)" >&2; return 1 ;;
-          esac
-        else
-          echo "PKGBUILD: LTO=thin requires clang/clang++ (use LTO=auto or LTO=full with gcc)" >&2; return 1
-        fi ;;
-      full)
-        _tt_lto_args="-Db_lto=true -Db_lto_mode=default"
-        [ "$is_clang" = 1 ] && command -v ld.lld >/dev/null 2>&1 && _tt_ldargs="-fuse-ld=lld" ;;
-    esac
-  }
-
   # DXVK: PE fallback (x64 + x32, -fno-lto) + native-host libtitania_dxvk.so (x86_64 + i386)
   cd "$srcdir/dxvk"
   rm -rf "$srcdir/dxvk-out" "$srcdir/dxvk-native-x86_64" "$srcdir/dxvk-native-i386" \
@@ -260,18 +209,22 @@ build() {
   local a b st cf march t
   local -a margs
   for a in x86_64 i386; do
-    _tt_native_meson_flags "$a"
+    tt_native_meson_flags "$a"
     b="$srcdir/dxvk-native-$a" st="$srcdir/dxvk-native-stage-$a"
     margs=(--buildtype=plain --strip --prefix "$st" --libdir .
       -Dtitania_native=true -Dtitania_host_inc="$srcdir/titania/include"
       -Dnative_wayland=disabled -Dnative_xcb=disabled -Dnative_sdl2=disabled -Dnative_sdl3=disabled -Dnative_glfw=disabled
-      -Dc_args="$_tt_cargs" -Dcpp_args="$_tt_cargs" $_tt_lto_args)
-    [ -n "$_tt_ldargs" ] && margs+=(-Dc_link_args="$_tt_ldargs" -Dcpp_link_args="$_tt_ldargs")
-    [ "$a" = i386 ] && margs=(--cross-file "$srcdir/titania/packaging/meson-linux-i386.ini" "${margs[@]}")
+      -Dc_args="$TT_NATIVE_CARGS" -Dcpp_args="$TT_NATIVE_CARGS" $TT_NATIVE_LTO_ARGS)
+    if [ -n "$TT_NATIVE_LDARGS" ]; then
+      margs+=(-Dc_link_args="$TT_NATIVE_LDARGS" -Dcpp_link_args="$TT_NATIVE_LDARGS")
+    fi
+    if [ "$a" = i386 ]; then
+      margs=(--cross-file "$srcdir/titania/packaging/meson-linux-i386.ini" "${margs[@]}")
+    fi
     env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS meson setup "$b" "$srcdir/dxvk" "${margs[@]}"
     ninja -C "$b"
     meson install -C "$b" --skip-subprojects --no-rebuild
-    _tt_check_so "$st/libtitania_dxvk.so"
+    tt_check_native_so PKGBUILD "$st/libtitania_dxvk.so"
   done
 
   # VKD3D-Proton: PE fallback (x64 + x86, -fno-lto) + native-host libtitania_vkd3d_proton.so (x86_64 + i386)
@@ -291,19 +244,23 @@ build() {
     meson install -C "$b" --skip-subprojects --no-rebuild
   done
   for a in x86_64 i386; do
-    _tt_native_meson_flags "$a"
+    tt_native_meson_flags "$a"
     b="$srcdir/vkd3d-native-$a" st="$srcdir/vkd3d-native-stage-$a"
     margs=(--native-file "$srcdir/vkd3d-proton/build-widl.txt"
       --buildtype=plain --strip --prefix "$st" --libdir .
       -Dtitania_native=true -Dtitania_host_inc="$srcdir/titania/include"
       -Denable_tests=false -Denable_extras=false
-      -Dc_args="$_tt_cargs" -Dcpp_args="$_tt_cargs" $_tt_lto_args)
-    [ -n "$_tt_ldargs" ] && margs+=(-Dc_link_args="$_tt_ldargs" -Dcpp_link_args="$_tt_ldargs")
-    [ "$a" = i386 ] && margs=(--cross-file "$srcdir/titania/packaging/meson-linux-i386.ini" "${margs[@]}")
+      -Dc_args="$TT_NATIVE_CARGS" -Dcpp_args="$TT_NATIVE_CARGS" $TT_NATIVE_LTO_ARGS)
+    if [ -n "$TT_NATIVE_LDARGS" ]; then
+      margs+=(-Dc_link_args="$TT_NATIVE_LDARGS" -Dcpp_link_args="$TT_NATIVE_LDARGS")
+    fi
+    if [ "$a" = i386 ]; then
+      margs=(--cross-file "$srcdir/titania/packaging/meson-linux-i386.ini" "${margs[@]}")
+    fi
     env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS meson setup "$b" "$srcdir/vkd3d-proton" "${margs[@]}"
     ninja -C "$b"
     meson install -C "$b" --skip-subprojects --no-rebuild
-    _tt_check_so "$st/libtitania_vkd3d_proton.so"
+    tt_check_native_so PKGBUILD "$st/libtitania_vkd3d_proton.so"
   done
 
   # dxvk-nvapi: its release script (x64 + x32 DLLs, the Vulkan Reflex layer as a host library with static libstdc++/libgcc)
@@ -313,7 +270,7 @@ build() {
   env -u CPPFLAGS CFLAGS="$OPT_LEVEL -fno-lto" CXXFLAGS="$OPT_LEVEL -fno-lto" \
     LDFLAGS="-fno-lto -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL" \
     ./package-release.sh "$_dxvk_nvapi_version-titania" "$srcdir/dxvk-nvapi-out"
-  _tt_check_so "$srcdir/dxvk-nvapi-out/dxvk-nvapi-$_dxvk_nvapi_version-titania/layer/libdxvk_nvapi_vkreflex_layer.so"
+  tt_check_native_so PKGBUILD "$srcdir/dxvk-nvapi-out/dxvk-nvapi-$_dxvk_nvapi_version-titania/layer/libdxvk_nvapi_vkreflex_layer.so"
 
   # the layout packaging/install.sh expects (DEPS=...)
   # only these subdirectories: deps/ffmpeg is built into deps/ first (above)

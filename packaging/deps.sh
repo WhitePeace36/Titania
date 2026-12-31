@@ -126,64 +126,6 @@ need=
 . "$top/packaging/prereq.sh"
 prereq_check deps.sh $need $(cat "$work/prereq.need")
 
-check_native_so() {
-    _so=$1
-    [ -f "$_so" ] || { echo "deps.sh: missing native library $_so" >&2; exit 1; }
-    _d=$(readelf -d "$_so")
-    case $_d in
-        *TEXTREL*) echo "deps.sh: $_so has text relocations" >&2; exit 1 ;;
-        *'libstdc++'*) echo "deps.sh: $_so needs libstdc++.so" >&2; exit 1 ;;
-        *libgcc_s*) echo "deps.sh: $_so needs libgcc_s.so" >&2; exit 1 ;;
-    esac
-}
-
-# Sets native_cargs, native_lto_args, native_ldargs for x86_64 or i386 native-host Meson builds.
-native_meson_flags() {
-    _arch=$1
-    if [ "$_arch" = x86_64 ]; then
-        _cc=${CC:-gcc}
-        case $($_cc --version 2>/dev/null | head -n1) in
-            *[Cc]lang*) _is_clang=1 ;;
-            *) _is_clang=0 ;;
-        esac
-        if [ "$_is_clang" = 1 ]; then
-            native_cargs="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG"
-        else
-            native_cargs="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG"
-        fi
-    else
-        # packaging/meson-linux-i386.ini pins gcc -m32 / g++ -m32.
-        _is_clang=0
-        native_cargs="$OPT_LEVEL -m32 -march=$MARCH_I386 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG"
-    fi
-    native_ldargs=
-    case $LTO in
-        none) native_lto_args="-Db_lto=false" ;;
-        auto)
-            if [ "$_is_clang" = 1 ]; then
-                native_lto_args="-Db_lto=true -Db_lto_mode=thin"
-                command -v ld.lld >/dev/null 2>&1 && native_ldargs="-fuse-ld=lld"
-            else
-                native_lto_args="-Db_lto=true -Db_lto_mode=default"
-            fi ;;
-        thin)
-            if [ "$_is_clang" = 1 ]; then
-                native_lto_args="-Db_lto=true -Db_lto_mode=thin"
-                command -v ld.lld >/dev/null 2>&1 && native_ldargs="-fuse-ld=lld"
-            elif [ "$_arch" = i386 ]; then
-                case $(${CC:-gcc} --version 2>/dev/null | head -n1) in
-                    *[Cc]lang*) native_lto_args="-Db_lto=true -Db_lto_mode=default" ;;
-                    *) echo "deps.sh: LTO=thin requires clang/clang++ (use LTO=auto or LTO=full with gcc)" >&2; exit 1 ;;
-                esac
-            else
-                echo "deps.sh: LTO=thin requires clang/clang++ (use LTO=auto or LTO=full with gcc)" >&2; exit 1
-            fi ;;
-        full)
-            native_lto_args="-Db_lto=true -Db_lto_mode=default"
-            [ "$_is_clang" = 1 ] && command -v ld.lld >/dev/null 2>&1 && native_ldargs="-fuse-ld=lld" ;;
-    esac
-}
-
 # ---- DXVK ----
 if want dxvk && stale_dxvk; then
     [ -f "$top/include/titania_d3d_host.h" ] || { echo "deps.sh: missing $top/include/titania_d3d_host.h" >&2; exit 1; }
@@ -205,19 +147,23 @@ if want dxvk && stale_dxvk; then
     cp -r "$work/dxvk-out/64/dxvk-$DXVK_VERSION-titania/x64" "$work/dxvk-new/x64"
     cp -r "$work/dxvk-out/32/dxvk-$DXVK_VERSION-titania/x32" "$work/dxvk-new/x32"
     for a in x86_64 i386; do
-        native_meson_flags "$a"
+        tt_native_meson_flags "$a"
         b=$work/dxvk-native-$a st=$work/dxvk-native-stage-$a
         set -- --buildtype=plain --strip --prefix "$st" --libdir . \
             -Dtitania_native=true -Dtitania_host_inc="$top/include" \
             -Dnative_wayland=disabled -Dnative_xcb=disabled -Dnative_sdl2=disabled -Dnative_sdl3=disabled -Dnative_glfw=disabled \
-            -Dc_args="$native_cargs" -Dcpp_args="$native_cargs" $native_lto_args \
-            ${native_ldargs:+-Dc_link_args=$native_ldargs -Dcpp_link_args=$native_ldargs}
-        [ "$a" = i386 ] && set -- --cross-file "$top/packaging/meson-linux-i386.ini" "$@"
+            -Dc_args="$TT_NATIVE_CARGS" -Dcpp_args="$TT_NATIVE_CARGS" $TT_NATIVE_LTO_ARGS
+        if [ -n "$TT_NATIVE_LDARGS" ]; then
+            set -- "$@" -Dc_link_args="$TT_NATIVE_LDARGS" -Dcpp_link_args="$TT_NATIVE_LDARGS"
+        fi
+        if [ "$a" = i386 ]; then
+            set -- --cross-file "$top/packaging/meson-linux-i386.ini" "$@"
+        fi
         env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS meson setup "$b" "$src" "$@"
         ninja -C "$b" ${JOBS:+-j"$JOBS"}
         meson install -C "$b" --skip-subprojects --no-rebuild
         install -Dm755 "$st/libtitania_dxvk.so" "$work/dxvk-new/native/$a/libtitania_dxvk.so"
-        check_native_so "$work/dxvk-new/native/$a/libtitania_dxvk.so"
+        tt_check_native_so deps.sh "$work/dxvk-new/native/$a/libtitania_dxvk.so"
     done
     echo "$dxvkstamp" >"$work/dxvk-new/.stamp"
     # the working copy stays until the new one is complete
@@ -258,20 +204,24 @@ if want vkd3d && stale_vkd3d; then
         cp "$st/d3d12.dll" "$st/d3d12core.dll" "$work/vkd3d-new/$a/"
     done
     for a in x86_64 i386; do
-        native_meson_flags "$a"
+        tt_native_meson_flags "$a"
         b=$work/vkd3d-native-$a st=$work/vkd3d-native-stage-$a
         set -- --native-file "$src/build-widl.txt" \
             --buildtype=plain --strip --prefix "$st" --libdir . \
             -Dtitania_native=true -Dtitania_host_inc="$top/include" \
             -Denable_tests=false -Denable_extras=false \
-            -Dc_args="$native_cargs" -Dcpp_args="$native_cargs" $native_lto_args \
-            ${native_ldargs:+-Dc_link_args=$native_ldargs -Dcpp_link_args=$native_ldargs}
-        [ "$a" = i386 ] && set -- --cross-file "$top/packaging/meson-linux-i386.ini" "$@"
+            -Dc_args="$TT_NATIVE_CARGS" -Dcpp_args="$TT_NATIVE_CARGS" $TT_NATIVE_LTO_ARGS
+        if [ -n "$TT_NATIVE_LDARGS" ]; then
+            set -- "$@" -Dc_link_args="$TT_NATIVE_LDARGS" -Dcpp_link_args="$TT_NATIVE_LDARGS"
+        fi
+        if [ "$a" = i386 ]; then
+            set -- --cross-file "$top/packaging/meson-linux-i386.ini" "$@"
+        fi
         env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS meson setup "$b" "$src" "$@"
         ninja -C "$b" ${JOBS:+-j"$JOBS"}
         meson install -C "$b" --skip-subprojects --no-rebuild
         install -Dm755 "$st/libtitania_vkd3d_proton.so" "$work/vkd3d-new/native/$a/libtitania_vkd3d_proton.so"
-        check_native_so "$work/vkd3d-new/native/$a/libtitania_vkd3d_proton.so"
+        tt_check_native_so deps.sh "$work/vkd3d-new/native/$a/libtitania_vkd3d_proton.so"
     done
     echo "$vkd3dstamp" >"$work/vkd3d-new/.stamp"
     # the working copy stays until the new one is complete
@@ -329,7 +279,7 @@ if want nvapi && stale_nvapi; then
         LDFLAGS="-fno-lto -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL" \
         ./package-release.sh "$DXVK_NVAPI_VERSION-titania" "$work/dxvk-nvapi-out")
     b=$work/dxvk-nvapi-out/dxvk-nvapi-$DXVK_NVAPI_VERSION-titania
-    check_native_so "$b/layer/libdxvk_nvapi_vkreflex_layer.so"
+    tt_check_native_so deps.sh "$b/layer/libdxvk_nvapi_vkreflex_layer.so"
     for f in x64 x32 layer LICENSE; do cp -r "$b/$f" "$work/dxvk-nvapi-new/$f"; done
     echo "$nvapistamp" >"$work/dxvk-nvapi-new/.stamp"
     # the working copy stays until the new one is complete
