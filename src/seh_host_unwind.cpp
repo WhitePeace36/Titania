@@ -457,12 +457,18 @@ void tt_undo_thread_ended(tt_thread *t)
     }
     tt_nosuspend_leave();
 }
+namespace tt_process { extern __thread bool ensure_dtor_armed; }
+void tt_undo_tls_cleanup(void)
+{
+    run_at_end(tt_undos);
+    tt_undos.drop(); tt_undos = {}; free(tt_pins.e); tt_pins = {};
+    if (tt_fiber_tls *ft = tt_cur_fiber_tls) { tt_cur_fiber_tls = nullptr; tt_fiber_tls_free(ft); }
+}
 static void free_at_thread_end()
 {
     static thread_local struct at_end { ~at_end() {
-        run_at_end(tt_undos);
-        tt_undos.drop(); tt_undos = {}; free(tt_pins.e); tt_pins = {};
-        if (tt_fiber_tls *ft = tt_cur_fiber_tls) { tt_cur_fiber_tls = nullptr; tt_fiber_tls_free(ft); }
+        if (tt_process::ensure_dtor_armed) return;   /* ensure_thread_dtor runs next and needs tt_cur_fiber_tls live until tt_fiber_thread_exiting */
+        tt_undo_tls_cleanup();
     } } at_end;
     (void)&at_end;
 }

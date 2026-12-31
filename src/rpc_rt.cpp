@@ -652,12 +652,12 @@ std::unordered_map<std::string, Assoc *> *assocs;
 bool listening, stop_requested;
 int listen_waiters;   /* waiters: threads in RpcServerListen and RpcMgmtWaitServerListen */
 int sctx_waiters;     /* waiters on srv_cond for SCtx holds (srv_lock) */
-__thread ServerCall *t_call;
-static __thread bool t_call_impersonating;
-static inline ServerCall *current_server_call(void)
+tt::FiberVal<ServerCall *> t_call;
+static tt::FiberVal<bool> t_call_impersonating;
+[[gnu::noinline]] static ServerCall *current_server_call(void)
 {
-    if (__builtin_expect(t_call != nullptr, 0)) tt_undo_left();
-    return t_call;
+    if (__builtin_expect(t_call.get() != nullptr, 0)) tt_undo_left();
+    return t_call.get();
 }
 
 bool itf_init_locked(void)
@@ -971,9 +971,11 @@ static void serve_call_unwind(void *p)
     auto *call = static_cast<ServerCall *>(p);
     if (!call) return;
     __atomic_store_n(&call->binding.freed, true, __ATOMIC_RELEASE);
-    if (!tt_unwind_ending && call->t_call_set) {
-        t_call = call->outer_call;
-        t_call_impersonating = call->outer_imp;
+    if (call->t_call_set) {
+        if (tt_cur_fiber_tls) {
+            t_call.set(call->outer_call);
+            t_call_impersonating.set(call->outer_imp);
+        }
         call->t_call_set = false;
     }
     if (call->live) {
@@ -1011,9 +1013,9 @@ static void serve_call_unwind(void *p)
 static void serve_call_revert_imp(void *p)
 {
     auto *call = static_cast<ServerCall *>(p);
-    if (call && (call->impersonating || (call->t_call_set && t_call_impersonating))) {
+    if (call && (call->impersonating || (call->t_call_set && t_call_impersonating.get()))) {
         call->impersonating = false;
-        if (call->t_call_set) t_call_impersonating = false;
+        if (call->t_call_set) t_call_impersonating.set(false);
         revert_thread();
     }
 }
@@ -1094,29 +1096,32 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         call->msg.ProcNum = h.procnum;
         call->msg.RpcInterfaceInformation = (void *)call->itf->spec;
         call->msg.ManagerEpv = call->itf->epv;
-        call->outer_call = t_call;
-        call->outer_imp = t_call_impersonating;
-        t_call = call;
-        t_call_impersonating = false;
-        call->t_call_set = true;
-        if (call->itf->callback) {
-            /* the interface's security callback: anything but RPC_S_OK refuses the call */
-            struct CbArg { DWORD (WINAPI *fn)(const void *, void *); const void *spec; void *binding; DWORD r; };
-            CbArg ca = { (DWORD (WINAPI *)(const void *, void *))call->itf->callback, call->itf->spec, &call->binding, 0 };
-            DWORD code = 0;
-            if (!tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; tt::AppCall app; a->r = a->fn(a->spec, a->binding); }, &ca, nullptr, nullptr, &code))
-                st = code ? code : RPC_S_ACCESS_DENIED;
-            else if (ca.r) st = RPC_S_ACCESS_DENIED;
+        call->outer_call = t_call.get();
+        call->outer_imp = t_call_impersonating.get();
+        if (!t_call.set(call)) {
+            st = RPC_S_OUT_OF_MEMORY;
+        } else {
+            t_call_impersonating.set(false);
+            call->t_call_set = true;
+            if (call->itf->callback) {
+                /* the interface's security callback: anything but RPC_S_OK refuses the call */
+                struct CbArg { DWORD (WINAPI *fn)(const void *, void *); const void *spec; void *binding; DWORD r; };
+                CbArg ca = { (DWORD (WINAPI *)(const void *, void *))call->itf->callback, call->itf->spec, &call->binding, 0 };
+                DWORD code = 0;
+                if (!tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; tt::AppCall app; a->r = a->fn(a->spec, a->binding); }, &ca, nullptr, nullptr, &code))
+                    st = code ? code : RPC_S_ACCESS_DENIED;
+                else if (ca.r) st = RPC_S_ACCESS_DENIED;
+            }
+            if (!st) st = ndr::dispatch(&call->msg, call->itf->spec->DispatchTable->DispatchTable[h.procnum]);
+            imp_u.back();
+            sctx_release_call(call);   /* RCM-22: release [in] context handles unmarshalled by /Os stubs or faulted calls */
+            bool need_revert = call->impersonating || t_call_impersonating.get();
+            call->impersonating = false;
+            t_call.set(call->outer_call);
+            t_call_impersonating.set(call->outer_imp);
+            call->t_call_set = false;
+            if (need_revert) revert_thread();   /* a routine that did not revert: the thread is the server again */
         }
-        if (!st) st = ndr::dispatch(&call->msg, call->itf->spec->DispatchTable->DispatchTable[h.procnum]);
-        imp_u.back();
-        sctx_release_call(call);   /* RCM-22: release [in] context handles unmarshalled by /Os stubs or faulted calls */
-        bool need_revert = call->impersonating || t_call_impersonating;
-        call->impersonating = false;
-        t_call = call->outer_call;
-        t_call_impersonating = call->outer_imp;
-        call->t_call_set = false;
-        if (need_revert) revert_thread();   /* a routine that did not revert: the thread is the server again */
     }
     imp_u.end();
     uint8_t *reply = st || call->msg.Buffer == payload ? nullptr : (uint8_t *)call->msg.Buffer;
@@ -2864,7 +2869,7 @@ static WINAPI LONG tt_RpcImpersonateClient(void *h)
     if (c->client_imp_level == 0) return RPC_S_ACCESS_DENIED;
     if (!tt_sec_impersonate_token(c->client_tok)) return RPC_S_INTERNAL_ERROR;
     c->impersonating = true;
-    if (c == t_call) t_call_impersonating = true;
+    if (c == t_call.get()) t_call_impersonating.set(true);
     return 0;
 }
 LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
@@ -2940,7 +2945,7 @@ static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     if (c->impersonating) revert_thread();
     c->impersonating = false;
-    if (c == t_call) t_call_impersonating = false;
+    if (c == t_call.get()) t_call_impersonating.set(false);
     return 0;
 }
 static WINAPI LONG tt_RpcRevertToSelf(void) { return tt_RpcRevertToSelfEx(nullptr); }

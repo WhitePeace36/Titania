@@ -434,8 +434,10 @@ extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
  * off-stack exit, main_thread_exit) once the thread is no longer running on any borrowed stack that
  * doesn't contain cur_sp: removes t's own conv_stack entry (preventing dangling orig_serial/leaks)
  * and wakes any parked creator thread whose borrowed stack t has now left. */
+extern void tt_undo_thread_ended(tt_thread *);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
 {
+    if (t && tt_undos.cap && tt_undos.top != tt_undos.e) tt_undo_thread_ended(t);
     if (tt_fiber_tls *ft = tt_cur_fiber_tls) { tt_cur_fiber_tls = nullptr; tt_fiber_tls_free(ft); }
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
         fiber_release_held_slow(t, cur_sp, true);

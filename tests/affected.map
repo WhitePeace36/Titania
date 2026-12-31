@@ -26963,3 +26963,10 @@ src/websocket.cpp                      ^test_h65_p1_av3_1440\b
 src/mfplat.cpp                         ^test_h65_p1_av3_1440\b
 src/security_aclapi.cpp                ^test_h65_p1_av3_1440\b
 tests/test_h65_p1_av3_1440.c           ^test_h65_p1_av3_1440\b
+src/process.cpp                        ^test_h65_p0_dlk1_1440\b
+src/process_internal.h                 ^test_h65_p0_dlk1_1440\b
+src/process_suspend.cpp                ^test_h65_p0_dlk1_1440\b
+src/seh_host_unwind.cpp                ^test_h65_p0_dlk1_1440\b
+src/fiber.cpp                          ^test_h65_p0_dlk1_1440\b
+src/rpc_rt.cpp                         ^test_h65_p0_dlk1_1440\b
+tests/test_h65_p0_dlk1_1440.c          ^test_h65_p0_dlk1_1440\b

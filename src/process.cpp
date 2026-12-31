@@ -633,6 +633,7 @@ WINAPI WCHAR *tt_u2w(const char *s, int len)
  * arch_prctl and gettid, on every tt_ensure_thread: ~110 of PeekMessage's ~150 ns). Async-signal-safe
  * (local-exec TLS of the executable). */
 __thread tt_thread *tt_process::bound_thread;
+__thread bool tt_process::ensure_dtor_armed;
 WINAPI __attribute__((no_stack_protector)) bool tt_thread_has_teb(void) { return bound_thread != NULL; }
 #ifdef __x86_64__
 static void set_gs(void *teb)
@@ -2098,10 +2099,10 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
     if (t->dr7 || how == THREAD_STOPPED) tt_dr_clear(t);   /* its hardware breakpoints */
     alignas(tt::UnwindUndo) unsigned char defer_buf[sizeof(tt::UnwindUndo)];
     tt::UnwindUndo *defer_undo = nullptr;
-    if (how == THREAD_PARKS && tt_undos.cap && tt_undos.top != tt_undos.e) {
+    if (how != THREAD_STOPPED && tt_undos.cap && tt_undos.top != tt_undos.e) {
         tt_nosuspend_enter();
         ::tt_retire_obj_defer_enter();
-        tt_undo_thread_ended(t);   /* no destructor runs its list; run before sock/io teardown so they reap retired state */
+        tt_undo_thread_ended(t);   /* run before sock/io teardown, tt_fiber_thread_exiting, and tt_thread_finished */
         defer_undo = new (defer_buf) tt::UnwindUndo((void *)1, park_retire_defer_undo, /*at_end=*/true, /*record=*/false);
         tt_nosuspend_leave();
     }
@@ -2125,14 +2126,22 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
         ::tt_retire_obj_defer_leave();
         tt_nosuspend_leave();
     }
-    if (how == THREAD_PARKS) { ::tt_retire_obj_drain(); ::tt_tp_drain_retired(); ::tt_state_drain_retired(); ::tt_temp_resume_drain_retired(); }
+    if (how != THREAD_STOPPED) { ::tt_retire_obj_drain(); ::tt_tp_drain_retired(); ::tt_state_drain_retired(); ::tt_temp_resume_drain_retired(); }
 }
+extern void tt_undo_tls_cleanup(void);
+extern void tt_unwind_locks_end(void);
 static void ensure_thread_dtor(void *p)
 {
+    ensure_dtor_armed = false;
     tt_thread *t = (tt_thread *)p;
-    if (!t || t == main_thread || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    if (!t || t == main_thread || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+        tt_undo_tls_cleanup();
+        return;
+    }
     t->exit_code = 0;
     tt_nosuspend = tt_ns_blocked = 0;
+    tt_unwind_locks_end();
+    tt_undo_thread_ended(t);
     { extern void tt_com_thread_exit(void); tt_com_thread_exit(); }   /* (bug: the MTA that a callback entered on it stayed for good) */
     { extern void tt_fls_thread_free(tt_thread *t); tt_fls_thread_free(t); }
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
@@ -2165,6 +2174,7 @@ static void ensure_thread_dtor(void *p)
     thread_free_memory(t);
     tt_thread_unref(t);
     tt_nosuspend_leave();
+    tt_undo_tls_cleanup();
 }
 static void ensure_thread_key_init(void) { pthread_key_create(&ensure_thread_key, ensure_thread_dtor); }
 
@@ -2184,7 +2194,7 @@ WINAPI __attribute__((noinline, cold)) tt_thread *tt_ensure_thread_slow(void)
     t->handle_obj = tt_thread_object_new(t);
     if (!t->handle_obj) { tt_log("out of memory for a thread's object\n"); abort(); }   /* (no failure path: the host thread is already in PE code) */
     pthread_once(&ensure_thread_key_once, ensure_thread_key_init);
-    pthread_setspecific(ensure_thread_key, t);
+    if (pthread_setspecific(ensure_thread_key, t) == 0) ensure_dtor_armed = true;
     return t;
 }
 
@@ -3171,6 +3181,11 @@ static void *thread_trampoline(void *p)
                 if ((void *)prog_sb == __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE)) first_frames_enter(prog_sb, (const void *)start, kind, arg, 1);
                 tt_call_entry_noreturn((const void *)start, kind, arg, tt_thread_entry_ret);
 #endif
+                tt_unwind_locks_end();
+                if (__builtin_expect(tt_undos.cap && tt_undos.top != tt_undos.e, 0)) {
+                    tt_undo_thread_ended(t);
+                    ::tt_retire_obj_drain();
+                }
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
                 win_stack_call(t, [](void *p) { tt_crt_thread_module_release((tt_thread *)p); }, end_sp);
             }

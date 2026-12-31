@@ -76,6 +76,7 @@ private:
     const bool process;
 };
 extern __thread tt_thread *bound_thread;
+extern __thread bool ensure_dtor_armed;
 extern int create_fail_ms;
 void drop_live(tt_thread *t, DWORD code);
 int env_find(const char *name, size_t nl);

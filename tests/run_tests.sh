@@ -10652,6 +10652,7 @@ run "test_sib_fiber_exit2_1440 (SIB-FIBER-EXIT-03/05/06: threadpool/rtworkq/wmvc
 run "test_h65_p0_av1_1440 (Hunt 65 H65-AV-01: post-registration rollbacks & -fno-exceptions locked container OOM guards across 24 files)" "TEST_H65_P0_AV1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p0_av1_1440.exe
 run "test_h65_p0_av2_1440 (Hunt 65 H65-AV-02 + dsound_ds H65-AV-01 + shlwapi_com H65-AV-03 + shell32_pidl H65-LIM-01)" "TEST_H65_P0_AV2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p0_av2_1440.exe
 run "test_h65_p1_av3_1440 (Hunt 65 H65-AV-03/PAR-01/LIM-01: NtSetInformationThread TOCTOU+guard, 64-bit st_size, winrt_audiostate rollback+unbounded device_id, rpc/ldr/msxml/mfplat/ws/aclapi limits)" "TEST_H65_P1_AV3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p1_av3_1440.exe
+run "test_h65_p0_dlk1_1440 (Hunt 65 P0 H65-DLK-01/02: ExitThread at_end unwind before FLS/fiber TLS/handle signal & rpc_rt FiberVal migration)" "TEST_H65_P0_DLK1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p0_dlk1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

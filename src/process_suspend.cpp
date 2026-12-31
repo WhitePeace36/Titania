@@ -4399,6 +4399,8 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
 extern "C" void __attribute__((noreturn)) tt_main_thread_end(tt_thread *t, void (*fn)(void *), void *arg);
 extern bool tt_process_in_exit_process(void);
 extern void __attribute__((noreturn)) tt_process_shutdown(UINT code);
+extern void tt_undo_thread_ended(tt_thread *);
+extern WINAPI void tt_retire_obj_drain(void);
 WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
 {
     if (tt_process_in_exit_process()) tt_process_shutdown((UINT)code);
@@ -4410,6 +4412,8 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
+    ::tt_undo_thread_ended(t);   /* run at_end=true undos while tt_cur_fiber_tls is live, before DLL_THREAD_DETACH / FLS / siglongjmp */
+    ::tt_retire_obj_drain();
     tt_special_run = 0;   /* (called by the routine of one: it is over) */
     if (__builtin_expect(t->special_apcs != NULL, 0)) tt_run_special_apcs();   /* (its call does not return, where they would run) */
     tt_seh_thread_exit();   /* drain VEH call refs & top-level filter guard if ExitThread ran inside a VEH/filter */
