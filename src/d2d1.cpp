@@ -149,16 +149,20 @@ HRESULT WINAPI TT_NOSP __attribute__((noinline)) d2d_qi_ms(tt::IUnknown *self, c
     }
     return S_OK;
 }
-void WINAPI pin_release(tt::IUnknown *u)
+static void WINAPI __attribute__((noinline, cold)) pin_release_deferred(Factory *ff, tt::IUnknown *u)
+{
+    if (tt::try_vec_grow(ff->dropped_faces, ff->dropped_faces.size() + 1)) {
+        ff->dropped_faces.push_back(u);
+        return;
+    }
+    FUnlock unl(ff);
+    u->Release();
+}
+void WINAPI TT_NOSP pin_release(tt::IUnknown *u)
 {
     if (!u) return;
     if (Factory *ff = t_flock_factory.get(); __builtin_expect(ff != nullptr, 0)) {
-        if (tt::try_vec_grow(ff->dropped_faces, ff->dropped_faces.size() + 1)) {
-            ff->dropped_faces.push_back(u);
-            return;
-        }
-        FUnlock unl(ff);
-        u->Release();
+        pin_release_deferred(ff, u);
         return;
     }
     u->Release();

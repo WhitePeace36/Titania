@@ -75,7 +75,7 @@ WINAPI TT_NOSP NTSTATUS last_status(void)
     }
 }
 /* the thread object of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH (r always non-null on success, including -2) */
-TT_NOSP NTSTATUS thread_ref(HANDLE h, tt::Ref &r, DWORD *rights = nullptr)
+WINAPI TT_NOSP NTSTATUS thread_ref(HANDLE h, tt::Ref &r, DWORD *rights = nullptr)
 {
     if (rights) *rights = 0;
     LONG_PTR v = (LONG_PTR)h;
@@ -130,11 +130,77 @@ NTSTATUS capture_oa(const OA *oa, tt_oa &out, bool create)
 }
 
 /* the three-argument APC of NtQueueApcThread on kernel32's one-argument queue */
-struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; tt_object *reserve; ULONG flags; };
+struct apc3 {
+    union {
+        void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR);
+        apc3 *pool_next;
+    };
+    ULONG_PTR a1, a2, a3;
+    tt_object *reserve;
+    ULONG flags;
+};
+constexpr uint32_t APC3_POOL_CAP = 64;
+struct Apc3Pool {
+    uint32_t lock = 0;
+    uint32_t count = 0;
+    bool shutting_down = false;
+    apc3 *head = nullptr;
+    ~Apc3Pool()
+    {
+        tt_nosuspend_enter();
+        while (__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE) != 0) __builtin_ia32_pause();
+        shutting_down = true;
+        apc3 *p = head;
+        head = nullptr;
+        count = 0;
+        __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
+        tt_nosuspend_leave();
+        while (p) {
+            apc3 *nx = p->pool_next;
+            free(p);
+            p = nx;
+        }
+    }
+} g_apc3_pool;
+WINAPI __attribute__((noinline, cold)) apc3 *apc3_alloc_slow(void)
+{
+    return (apc3 *)malloc(sizeof(apc3));
+}
+WINAPI TT_NOSP apc3 *apc3_alloc(void)
+{
+    tt_nosuspend_enter();
+    while (__builtin_expect(__atomic_exchange_n(&g_apc3_pool.lock, 1u, __ATOMIC_ACQUIRE) != 0, 0))
+        __builtin_ia32_pause();
+    apc3 *a = g_apc3_pool.head;
+    if (a) {
+        g_apc3_pool.head = a->pool_next;
+        g_apc3_pool.count--;
+    }
+    __atomic_store_n(&g_apc3_pool.lock, 0u, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    return __builtin_expect(a != nullptr, 1) ? a : apc3_alloc_slow();
+}
+void apc3_free(apc3 *a)
+{
+    if (!a) return;
+    bool keep = false;
+    tt_nosuspend_enter();
+    while (__builtin_expect(__atomic_exchange_n(&g_apc3_pool.lock, 1u, __ATOMIC_ACQUIRE) != 0, 0))
+        __builtin_ia32_pause();
+    if (!g_apc3_pool.shutting_down && g_apc3_pool.count < APC3_POOL_CAP) {
+        a->pool_next = g_apc3_pool.head;
+        g_apc3_pool.head = a;
+        g_apc3_pool.count++;
+        keep = true;
+    }
+    __atomic_store_n(&g_apc3_pool.lock, 0u, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    if (!keep) free(a);
+}
 void WINAPI apc3_thunk(ULONG_PTR p)
 {
     apc3 a = *(apc3 *)p;
-    free((void *)p);
+    apc3_free((apc3 *)p);
     if (a.reserve) {
         __atomic_store_n(&a.reserve->nt_busy, 0u, __ATOMIC_RELEASE);
         tt_object_release(a.reserve);
@@ -161,7 +227,7 @@ void apc3_drop(ULONG_PTR p)
         __atomic_store_n(&a->reserve->nt_busy, 0u, __ATOMIC_RELEASE);
         tt_object_release(a->reserve);
     }
-    free(a);
+    apc3_free(a);
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
                        ULONG nt_flags, bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack,
@@ -1087,7 +1153,18 @@ NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
     return nt_set_context_thread_impl(ht, ctx, false);
 }
-static WINAPI NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS queue_apc_spawn_slow(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+{
+    extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
+    DWORD e = tt_spawn_queue_start_apc(t, fn, a1, a2, a3, false);
+    return !e ? ST_SUCCESS : e == 31 ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_NOT_SUPPORTED;
+}
+static WINAPI __attribute__((noinline)) bool queue_apc_bridge(tt_thread *t, bool special, apc3 *a)
+{
+    return special ? tt_queue_special_apc(t, apc3_thunk, (ULONG_PTR)a, apc3_drop)
+                   : tt_queue_apc(t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
+}
+static WINAPI TT_NOSP NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     const bool special = (flags & 1u) != 0;
     if (special) {
@@ -1116,16 +1193,13 @@ static WINAPI NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG fl
     if (special) {
         if (!r->u.thread.t) return ST_NOT_SUPPORTED;
     }
-    if (!special && !res && !(flags & 0x00010000u) && !r->u.thread.t) {   /* another process's thread (spawn.cpp) */
-        extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
-        DWORD e = tt_spawn_queue_start_apc(r.get(), fn, a1, a2, a3, false);
-        return !e ? ST_SUCCESS : e == 31 ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_NOT_SUPPORTED;
-    }
+    if (!special && !res && !(flags & 0x00010000u) && !r->u.thread.t)   /* another process's thread (spawn.cpp) */
+        return queue_apc_spawn_slow(r.get(), fn, a1, a2, a3);
     /* a reserve object's apc3 lives in this process's heap and cannot travel to the child's early-bird slot */
     if (!r->u.thread.t) return ST_NOT_SUPPORTED;
     if (res && __atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
         return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
-    apc3 *a = (apc3 *)malloc(sizeof *a);
+    apc3 *a = apc3_alloc();
     if (!a) {
         if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
         return ST_NO_MEMORY;
@@ -1134,9 +1208,7 @@ static WINAPI NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG fl
     a->a1 = a1; a->a2 = a2; a->a3 = a3;
     a->reserve = res.release(); /* ownership transferred to apc3_thunk or apc3_drop */
     a->flags = flags;
-    bool ok = special ? tt_queue_special_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop)
-                      : tt_queue_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
-    if (!ok)
+    if (!queue_apc_bridge(r->u.thread.t, special, a))
         return tt_apc_closed(r->u.thread.t) ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : ST_NO_MEMORY;
     return ST_SUCCESS;
 }
@@ -1149,9 +1221,11 @@ DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_
     bool ok;
     if (user) ok = tt_queue_apc(t, (void (WINAPI *)(ULONG_PTR))fn, a1);
     else {
-        apc3 *a = (apc3 *)malloc(sizeof *a);
+        apc3 *a = apc3_alloc();
         if (!a) return ERROR_NOT_ENOUGH_MEMORY;
-        *a = { (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn, a1, a2, a3, nullptr, 0 };
+        a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn;
+        a->a1 = a1; a->a2 = a2; a->a3 = a3;
+        a->reserve = nullptr; a->flags = 0;
         ok = tt_queue_apc(t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
     }
     return ok ? 0 : tt_apc_closed(t) ? 31 : ERROR_NOT_ENOUGH_MEMORY;
@@ -1182,7 +1256,7 @@ bool tt_apc3_unwrap(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg,
 {
     if (fn != apc3_thunk) return false;
     apc3 a = *(apc3 *)arg;
-    free((void *)arg);
+    apc3_free((apc3 *)arg);
     if (a.reserve) {
         __atomic_store_n(&a.reserve->nt_busy, 0u, __ATOMIC_RELEASE);
         tt_object_release(a.reserve);

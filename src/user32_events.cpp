@@ -889,7 +889,7 @@ LRESULT WINAPI TT_NOSP tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, L
  * procedure and its kind; a plain pointer is taken to be of the caller's kind. The message is translated
  * when the kinds differ; Titania's control procedures take characters as UTF-16 (an ANSI subclass handing
  * WM_CHAR on to a builtin control: bug, the byte arrived as a UTF-16 code; topic 67) */
-static WINAPI LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
+static WINAPI __attribute__((noinline, cold)) LRESULT call_window_proc_slow(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
 {
     bool kind = unicode;
     const bool handle = proc_is_handle((const void *)p);
@@ -923,6 +923,14 @@ static WINAPI LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPA
         }
     }
     return call(m, wp, lp);
+}
+static inline __attribute__((always_inline)) LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
+{
+    if (!p) return 0;
+    if (__builtin_expect(proc_is_handle((const void *)p) || xlate_msg(m), 0))
+        return call_window_proc_slow(p, h, m, wp, lp, unicode);
+    tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI & activation context */
+    return win ? call_proc_in_ctx(win, p, h, m, wp, lp) : p(h, m, wp, lp);
 }
 /* a runtime subclass handing a message on to the procedure it replaced, as it got it: untranslated (the
  * message is already in the window's kind; combobox.cpp) */

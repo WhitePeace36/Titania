@@ -334,34 +334,28 @@ static __attribute__((noinline, cold)) bool tls_free_objs_arm(void)
         return pthread_setspecific(tls_free_objs_key, (void *)1) == 0;
     return false;
 }
-WINAPI tt_object *tt_object_new(int type)
+static WINAPI __attribute__((noinline, cold)) tt_object *object_new_slow(int type)
 {
-    tt_object *o = tls_free_objs;
-    if (__builtin_expect(o != nullptr, 1)) {
-        tls_free_objs = *(tt_object **)&o->name;
-        tls_free_objs_n--;
-    } else {
-        pthread_mutex_lock(&free_objects_lock);
-        o = free_objects;
-        if (o) {
-            tt_object *next = *(tt_object **)&o->name;
-            tt_object *batch = next, *tail = nullptr;
-            uint32_t taken = 0;
-            while (next && taken < 7) {
-                tail = next;
-                next = *(tt_object **)&next->name;
-                taken++;
-            }
-            free_objects = next;
-            if (tail) {
-                *(tt_object **)&tail->name = nullptr;
-                tls_free_objs = batch;
-                tls_free_objs_n = taken;
-            }
+    pthread_mutex_lock(&free_objects_lock);
+    tt_object *o = free_objects;
+    if (o) {
+        tt_object *next = *(tt_object **)&o->name;
+        tt_object *batch = next, *tail = nullptr;
+        uint32_t taken = 0;
+        while (next && taken < 7) {
+            tail = next;
+            next = *(tt_object **)&next->name;
+            taken++;
         }
-        pthread_mutex_unlock(&free_objects_lock);
-        if (tls_free_objs_n) tls_free_objs_arm();
+        free_objects = next;
+        if (tail) {
+            *(tt_object **)&tail->name = nullptr;
+            tls_free_objs = batch;
+            tls_free_objs_n = taken;
+        }
     }
+    pthread_mutex_unlock(&free_objects_lock);
+    if (tls_free_objs_n) tls_free_objs_arm();
     if (o) {
         /* refs_handles stays 0 until the rest is clear: a racing tt_handle_get / tt_object_handle_pin never revives it early;
          * preserve life_seq (odd) across the clear before transitioning it odd -> even below. */
@@ -378,6 +372,26 @@ WINAPI tt_object *tt_object_new(int type)
     if (!o) return NULL;
     memset(o, 0, sz);
     o->type = type; o->refs = 1;
+    return o;
+}
+WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) tt_object *tt_object_new(int type)
+{
+    tt_object *o = tls_free_objs;
+    if (__builtin_expect(!o, 0)) return object_new_slow(type);
+    tls_free_objs = *(tt_object **)&o->name;
+    tls_free_objs_n--;
+    /* refs_handles stays 0 until the rest is clear: a racing tt_handle_get / tt_object_handle_pin never revives it early;
+     * preserve life_seq (odd) across the clear before transitioning it odd -> even below. */
+    static_assert(offsetof(tt_object, name_released) == 12 && (sizeof(tt_object) % 8) == 0,
+                  "tt_object inline zero assumes name_released at +12 and 8-byte-multiple size");
+    typedef uint32_t __attribute__((may_alias)) u32_ma;
+    typedef uint64_t __attribute__((may_alias)) u64_ma;
+    *(u32_ma *)((char *)o + 12) = 0;
+    u64_ma *z = (u64_ma *)((char *)o + 16);
+    for (size_t i = 0; i < (sizeof *o - 16) / 8; i++) z[i] = 0;
+    o->type = type;
+    __atomic_store_n(&o->life_seq, o->life_seq + 1u, __ATOMIC_RELEASE);   /* odd -> even: live with initialized type & u */
+    __atomic_store_n(&o->refs_handles, 1ULL, __ATOMIC_RELEASE);
     return o;
 }
 static void object_recycle(tt_object *o)

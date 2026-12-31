@@ -5337,7 +5337,58 @@ void start_animator();
 struct HoldState {
     HoldBatch batch;
     TargetJunk junk;
+    HoldState *pool_next = nullptr;
 };
+constexpr size_t HOLD_STATE_POOL_CAP = 16;
+struct HoldStatePool {
+    HoldState *head = nullptr;
+    size_t count = 0;
+    bool shutting_down = false;
+    ~HoldStatePool()
+    {
+        HoldState *list = nullptr;
+        {
+            tt::PlainLock l(lock);
+            shutting_down = true;
+            list = head;
+            head = nullptr;
+            count = 0;
+        }
+        while (list) {
+            HoldState *nx = list->pool_next;
+            delete list;
+            list = nx;
+        }
+    }
+} hold_state_pool;
+HoldState *hold_state_alloc_locked()
+{
+    if (HoldState *st = hold_state_pool.head) {
+        hold_state_pool.head = st->pool_next;
+        st->pool_next = nullptr;
+        hold_state_pool.count--;
+        return st;
+    }
+    return new (std::nothrow) HoldState();
+}
+void hold_state_free(HoldState *st)
+{
+    if (!st) return;
+    st->batch.v.clear();
+    if (st->batch.v.capacity() > HOLD_STATE_POOL_CAP) std::vector<Target *>().swap(st->batch.v);
+    if (st->junk.stale_items.capacity() > HOLD_STATE_POOL_CAP) std::vector<Item>().swap(st->junk.stale_items);
+    bool keep = false;
+    {
+        Lock l;
+        if (!hold_state_pool.shutting_down && hold_state_pool.count < HOLD_STATE_POOL_CAP) {
+            st->pool_next = hold_state_pool.head;
+            hold_state_pool.head = st;
+            hold_state_pool.count++;
+            keep = true;
+        }
+    }
+    if (!keep) delete st;
+}
 void drop_hold_state_end(void *p)
 {
     if (!p) return;
@@ -5372,7 +5423,7 @@ void drop_hold_state_seh(void *p)
     for (auto *e = tt_undos.top; e-- != tt_undos.e;)
         if (e->obj == st && e->undo == drop_hold_state_end) { e->obj = nullptr; break; }
     tt_nosuspend_leave();
-    delete st;
+    hold_state_free(st);
 }
 /* the targets pick() chooses (asked under the lock), the program's sync interval for the first only (one wait for a
  * refresh, review 107 R-L8) */
@@ -5382,7 +5433,7 @@ template <class P> bool show_targets(P pick, Ask a)
     /* Heap-allocated HoldState so obj is never on the stack (at_end=true runs even after frame/thread exit):
      * - hover_end (at_end=true, outer): PlainLock-only holds-- on TerminateThread (zero Lock/AppCall/delete).
      * - hover_seh (at_end=false, inner): runs first on normal SEH unwind (outside tt_nosuspend), drains back-to-front
-     *   under chained-SEH re-arming, then clears hover_end before deleting state. */
+     *   under chained-SEH re-arming, then clears hover_end before recycling state. */
     HoldState *st = NULL;
     tt::UnwindUndo hover_end((void *)nullptr, drop_hold_state_end, true);
     tt::UnwindUndo hover_seh((void *)nullptr, drop_hold_state_seh, false);
@@ -5391,7 +5442,7 @@ template <class P> bool show_targets(P pick, Ask a)
         for (Target *t : targets) {
             if (!pick(t)) continue;
             if (!st) {
-                st = new (std::nothrow) HoldState();
+                st = hold_state_alloc_locked();
                 if (!st) break;
                 hover_end.held(st);
                 hover_seh.held(st);
@@ -5417,7 +5468,7 @@ template <class P> bool show_targets(P pick, Ask a)
         }
         hover_seh.held(nullptr);
         hover_end.held(nullptr);
-        delete st;
+        hold_state_free(st);
     }
     if (__atomic_load_n(&animator_wanted, __ATOMIC_RELAXED)) start_animator();
     return shown;

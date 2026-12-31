@@ -27078,3 +27078,9 @@ src/xaudio2.cpp                        ^test_h66_p2_dlk3_1440\b
 src/xaudio2_voice.cpp                  ^test_h66_p2_dlk3_1440\b
 src/winmm_midi.cpp                     ^test_h66_p2_dlk3_1440\b
 tests/test_h66_p2_dlk3_1440.c          ^test_h66_p2_dlk3_1440\b
+src/user32_events.cpp                  ^test_h66_p1_perf1_1440\b
+src/d2d1.cpp                           ^test_h66_p1_perf1_1440\b
+src/sync.cpp                           ^test_h66_p1_perf1_1440\b
+src/dcomp.cpp                          ^test_h66_p1_perf1_1440\b
+src/ntdll_thread.cpp                   ^test_h66_p1_perf1_1440\b
+tests/test_h66_p1_perf1_1440.c         ^test_h66_p1_perf1_1440\b
