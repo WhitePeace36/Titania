@@ -363,7 +363,7 @@ struct WinHttpDepthGuard {
     }
     ~WinHttpDepthGuard() { if (bumped) winhttp_cb_depth.dec(); }
 };
-void notify(whandle *h, DWORD status, void *info, DWORD len)
+[[gnu::noinline]] void notify(whandle *h, DWORD status, void *info, DWORD len)
 {
     pthread_mutex_lock(&h->mu);
     status_cb cb = h->cb;
@@ -400,7 +400,7 @@ DWORD map_err(tt_http_err e)
     default: return ERROR_WINHTTP(4);
     }
 }
-bool post_job(whandle *h, std::function<void()> f, tt::UnwindUndo *disarm_on_push = nullptr)
+[[gnu::noinline]] bool post_job(whandle *h, std::function<void()> f, tt::UnwindUndo *disarm_on_push = nullptr)
 {
     if (disarm_on_push) tt_undo_left_below();
     else tt_undo_left();   /* a strand that a jump out of an inline callback left claimed (bug: no job of the request ran any more) */
@@ -1869,7 +1869,7 @@ struct WinHttpInlineStrand {
     tt_http_worker *claimed = nullptr;
     void *undo_state = nullptr;
     bool ok = false;
-    explicit WinHttpInlineStrand(whandle *h)
+    [[gnu::always_inline]] explicit WinHttpInlineStrand(whandle *h)
         : drain_u((void *)1, [](void *) { tt_http_worker::drain_rescued(); }, /*at_end=*/false),
           strand_u(nullptr, tt_http_worker::inline_undo, /*at_end=*/true)
     {
@@ -1909,7 +1909,7 @@ struct WinHttpInlineStrand {
         }
         drain_u.end();
     }
-    ~WinHttpInlineStrand() { release(); }
+    [[gnu::always_inline]] ~WinHttpInlineStrand() { release(); }
 };
 static BOOL finish_async_inline(whandle *hp, [[maybe_unused]] WinHttpInlineStrand &strand, int max_depth, std::function<void()> fn)
 {

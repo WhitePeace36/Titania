@@ -441,16 +441,16 @@ void tt_mshtml_event_set_storage(const std::shared_ptr<EventData> &ev,
 HRESULT tt_mshtml_wrap_html_event_obj(const std::shared_ptr<EventData> &ev, void **ppv);
 HRESULT tt_mshtml_wrap_dom_event_obj(const std::shared_ptr<EventData> &ev, void **ppv);
 DISPID tt_mshtml_event_dispid(const std::u16string &ev_name_lower);
-bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
+[[gnu::noinline]] bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                               const std::vector<EventChainNode> &chain,
                               IMshtmlDocumentHost *host,
                               bool is_fire_event,
                               bool ie9);
-HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
+[[gnu::noinline]] HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
                                       BSTR bstrEventName, VARIANT *pvarEventObject,
                                       IMshtmlDocumentHost *host, bool ie9,
                                       VARIANT_BOOL *pfCancelled);
-HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> &chain,
+[[gnu::noinline]] HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> &chain,
                                               void *evt_unk, IMshtmlDocumentHost *host,
                                               bool ie9, VARIANT_BOOL *pfResult);
 void tt_mshtml_window_deliver_message(void *win, const std::u16string &data,

@@ -4723,7 +4723,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    void ensure_layout(int depth = 0);
+    [[gnu::noinline]] void ensure_layout(int depth = 0);
     HRESULT WINAPI SetGuid(const GUID &g) override
     {
         const GUID *pg = tt_refiid_ptr(g);
@@ -6927,7 +6927,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
     return r;
 }
 
-void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
+[[gnu::noinline]] void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
 {
     static tt::FiberVal<int> layout_depth;
     if (rec_depth >= 16 || layout_depth.get() >= 16) return;

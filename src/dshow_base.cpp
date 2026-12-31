@@ -175,7 +175,7 @@ void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u)
     if (st->waiters) pthread_cond_broadcast(&st->cv);
     u.end();
 }
-void weak_drain(const void *key)
+[[gnu::noinline]] void weak_drain(const void *key)
 {
     tt_undo_left();
     WeakStripe *st = weak_stripe(key);

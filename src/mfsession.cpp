@@ -4161,7 +4161,7 @@ public:
         if (tt::ComBox<IMFShutdown_>::adopt(sh, r)) all_transforms_.push_back(std::move(r));
     }
     /* Shutdown: all media sinks, activates and shutdownable transforms ever added go down with the session */
-    void shutdown_sinks()
+    [[gnu::noinline]] void shutdown_sinks()
     {
         tt::CallRefs refs;
         std::vector<tt::ComBox<IMFActivate_>> acts;

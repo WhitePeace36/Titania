@@ -12961,7 +12961,7 @@ static WINAPI TT_NOSP NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR coo
 }
 void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loader_lock_mirror(); }
 
-void tt_process_attach_module(tt_module *m)
+[[gnu::noinline]] void tt_process_attach_module(tt_module *m)
 {
     if (!m) return;
     tt_undo_left();
@@ -13005,7 +13005,7 @@ static void process_attach_hooked_qip_run(void *)
     (void)tt_ntdll_hooked_qip(self, 0 /* ProcessBasicInformation */, pbi, sizeof pbi, nullptr, &st);
 }
 
-void tt_process_attach_all(void)
+[[gnu::noinline]] void tt_process_attach_all(void)
 {
     if (tt_thread *cur = tt_current(); cur && cur->teb) {
         __atomic_fetch_or((uint16_t *)(cur->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_RAN_PROCESS_INIT, __ATOMIC_RELEASE);
@@ -13112,7 +13112,7 @@ static size_t ldr_walk_cap_locked()
     else TT_FOR_EACH_MODULE(x) { (void)x; n++; }
     return n * 2u + 64u;
 }
-void tt_thread_attach_all(tt_thread *t, DWORD reason)
+[[gnu::noinline]] void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     if (t && t->teb) {
         const uint16_t *sf = (const uint16_t *)(t->teb + TEB_SameTebFlags);

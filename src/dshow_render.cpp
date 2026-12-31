@@ -1806,7 +1806,7 @@ public:
         drop_box(ddv_ddraw_);
         rearm.end();
     }
-    void destroy() override
+    [[gnu::noinline]] void destroy() override
     {
         if (notify9_state_) {
             tt_undo_left();
@@ -2470,7 +2470,7 @@ public:
             st->release();
         }
     }
-    void destroy_window()
+    [[gnu::noinline]] void destroy_window()
     {
         HWND h = nullptr;
         DWORD tid = 0;

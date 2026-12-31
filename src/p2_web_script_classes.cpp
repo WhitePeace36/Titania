@@ -13465,7 +13465,7 @@ struct ScriptPrimFrame {
     ScriptPrimFrame &operator=(const ScriptPrimFrame &) = delete;
 };
 
-static bool script_to_primitive(const VARIANT &v, VARIANT *out, bool vbs = false)
+[[gnu::noinline]] static bool script_to_primitive(const VARIANT &v, VARIANT *out, bool vbs = false)
 {
     tt_undo_left();
     tt_VariantInit(out);

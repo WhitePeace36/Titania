@@ -1350,7 +1350,7 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
          : s->from ? call_wndproc_from(w, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
          : call_wndproc(w, s->msg, s->w, s->l);
 }
-void tt_user32::process_sent(struct tt_msgq *q)
+[[gnu::noinline]] void tt_user32::process_sent(struct tt_msgq *q)
 {
     /* The kernel's calls on Windows: an exception ends the process (bug: the window thread's own handler took it and the
      * sender waited for good). A longjmp out of the procedure answers 0. */

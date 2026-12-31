@@ -500,7 +500,7 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
 /* "PROP=value PROP2="a b"" -> properties */
 bool parse_properties(const ustr &cmdline, std::vector<std::pair<ustr, ustr>> &out);
 /* the full install of a package file (MsiInstallProduct) */
-UINT install_package(const ustr &path, const ustr &cmdline);
+[[gnu::noinline]] UINT install_package(const ustr &path, const ustr &cmdline);
 /* a run that fails before a package is open, in the log (MsiEnableLog, msiexec /l): returns e */
 UINT log_failure(UINT e, const ustr &what);
 void send_ui_terminate();

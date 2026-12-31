@@ -472,7 +472,7 @@ int monitor_index(HMONITOR h);
 uint32_t current_dpi_ctx_pub(void);
 UINT monitor_dpi_pub(int i);
 UINT system_dpi_pub(void);
-void check_window_dpi_changed(tt_window *w, UINT new_dpi_override = 0);
+[[gnu::noinline]] void check_window_dpi_changed(tt_window *w, UINT new_dpi_override = 0);
 RECT monitor_phys_rect(int i);
 RECT monitor_rect(int i);
 RECT virtual_desktop_rect(void);
@@ -504,7 +504,7 @@ void post_raw(RAWINPUT *ri, bool remote_fg_consumed = false);
 void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, bool remote_fg_consumed = false);
 int proc_dpi_aware(void);   /* the process DPI awareness (0 unaware, 1 system, 2 per monitor): the coordinate space */
 extern uint32_t proc_dpi_ctx;
-void process_sent(struct tt_msgq *q);
+[[gnu::noinline]] void process_sent(struct tt_msgq *q);
 WNDPROC proc_for(WNDPROC p, bool unicode, bool want_unicode, bool force_handle = false);
 bool proc_from_handle(const void *h, WNDPROC *p, bool *unicode);
 void props_free(tt_window *w);

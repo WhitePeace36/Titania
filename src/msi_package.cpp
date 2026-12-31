@@ -3991,13 +3991,13 @@ static void msi_mta_defer_drop(void *p)
 }
 struct MsiMtaGuard {
     tt::UnwindUndo u;
-    MsiMtaGuard() : u(nullptr, msi_mta_defer_drop, /*at_end=*/true)
+    [[gnu::always_inline]] MsiMtaGuard() : u(nullptr, msi_mta_defer_drop, /*at_end=*/true)
     {
         tt::NoStop ns;
         tt_com_mta_usage(1);
         u.held((void *)1);
     }
-    ~MsiMtaGuard()
+    [[gnu::always_inline]] ~MsiMtaGuard()
     {
         {
             tt::NoStop ns;
@@ -4014,7 +4014,7 @@ struct MsiMtaGuard {
 tt::FiberVal<int> ca_depth;
 bool in_custom_action() { tt_undo_left(); return ca_depth.get() > 0 || remote_client_active(); }
 
-static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
+[[gnu::noinline]] static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
     tt_undo_left();
     MsiMtaGuard mta_guard;   /* (also for MsiDoAction outside an installation) */
@@ -4409,7 +4409,7 @@ struct MsiScriptHostSite : MsiActiveScriptSite {
     HRESULT WINAPI OnLeaveScript() override { return S_OK; }
 };
 
-static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &target, bool resolved, bool ignore)
+[[gnu::noinline]] static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &target, bool resolved, bool ignore)
 {
     bool is_vbs = (base % 2) == 0;
     struct ScriptSrc { ustr code, entry; };
@@ -6048,7 +6048,7 @@ static UINT run_exe_code(Package *p, const ustr &cmdline, const ustr *extra_env 
 
 /* MsiInstallProduct: open, sequence, done */
 static UINT install_package_run(const ustr &path, const ustr &cmdline);
-UINT install_package(const ustr &path, const ustr &cmdline)
+[[gnu::noinline]] UINT install_package(const ustr &path, const ustr &cmdline)
 {
     /* the log header names the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
     log_begin();

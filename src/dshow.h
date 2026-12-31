@@ -596,7 +596,7 @@ struct WeakStripe;
 WeakStripe *weak_pin_enter(const void *key, tt::UnwindUndo &u);
 void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u);
 void weak_pin_undo(void *arg);
-void weak_drain(const void *key);
+[[gnu::noinline]] void weak_drain(const void *key);
 
 template <class T>
 static inline T locked_copy(pthread_mutex_t &m, const T &v)

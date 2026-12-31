@@ -1826,7 +1826,7 @@ static void notify_children_dpi_msg(tt_window *parent, UINT msg)
         if ((cw = tt_window_get(ch)) && !cw->destroyed) notify_children_dpi_msg(cw, msg);
     }
 }
-void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
+[[gnu::noinline]] void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
 {
     if (!w || w->destroyed || w->parent || tt_is_child(w) || w->message_only) return;
     if ((w->dpi_ctx & 0xfu) != 2u) return;

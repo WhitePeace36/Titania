@@ -1442,16 +1442,18 @@ static void start_tls_pending_unwind(void *p)
     tt_retire_drain_mark(&g_ldap_sess_drain_hook);
 }
 
-static SessionRef session_acquire(LDAP_ *ld);
+static SessionRef session_acquire_nodrain(LDAP_ *ld);
+[[gnu::noinline]] static SessionRef session_acquire(LDAP_ *ld);
 
 struct UnwindSessionRef {
+    struct Drain { [[gnu::always_inline]] Drain() { tt_undo_left(); } } drain_;
     SessionRef s;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit UnwindSessionRef(LDAP_ *ld)
         : s(), undo(nullptr, session_unref_at_end, true)
     {
         tt::NoStop ns;
-        s = session_acquire(ld);
+        s = session_acquire_nodrain(ld);
         if (s) undo.held(s.get());
     }
     __attribute__((always_inline)) ~UnwindSessionRef()
@@ -1484,15 +1486,21 @@ struct UnwindSessionRef {
     LdapSession *get() const { return s.get(); }
 };
 
-static SessionRef session_acquire(LDAP_ *ld)
+static SessionRef session_acquire_nodrain(LDAP_ *ld)
 {
     if (!ld) return {};
-    tt_undo_left();
     tt::ScopedLock l(g_sessions_lock);
     auto *s = (LdapSession *)ld;
     if (!g_sessions.count(s)) return {};
     s->refs.fetch_add(1, std::memory_order_acq_rel);
     return SessionRef(s);
+}
+
+[[gnu::noinline]] static SessionRef session_acquire(LDAP_ *ld)
+{
+    if (!ld) return {};
+    tt_undo_left();
+    return session_acquire_nodrain(ld);
 }
 
 static void session_update_host_pub_locked(LdapSession *s)

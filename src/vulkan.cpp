@@ -7835,7 +7835,7 @@ static void wsi_present_unwind(void *p)
 struct wsi_present_guard {
     bool active = true;
     tt::UnwindUndo undo;
-    wsi_present_guard() : undo(nullptr, wsi_present_unwind, /*at_end=*/true)
+    [[gnu::always_inline]] wsi_present_guard() : undo(nullptr, wsi_present_unwind, /*at_end=*/true)
     {
         vk_nosuspend ns;
         __atomic_add_fetch(&wsi_in_present, 1u, __ATOMIC_SEQ_CST);
@@ -7852,7 +7852,7 @@ struct wsi_present_guard {
             wsi_leave_present();
         }
     }
-    ~wsi_present_guard() { leave(); }
+    [[gnu::always_inline]] ~wsi_present_guard() { leave(); }
 };
 /* short holds only, never across the driver's create or destroy (a Mesa roundtrip a present of another
  * swapchain would wait for): a create reserves its slot as WSI_PENDING first, a destroy frees its slot

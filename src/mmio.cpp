@@ -779,7 +779,7 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
     }
     return r;
 }
-static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
+[[gnu::noinline]] static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
 {
     MmioUse u(h);
     mmio *m = u.get();
@@ -833,7 +833,7 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
     m->info.lDiskOffset = m->info.lBufOffset = pos;
     return pos;
 }
-static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
+[[gnu::noinline]] static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
 {
     MmioUse u(h);
     mmio *m = u.get();
@@ -883,7 +883,7 @@ static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
     if (m->proc && got >= 0) m->info.lBufOffset = m->info.lDiskOffset;
     return got;
 }
-static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
+[[gnu::noinline]] static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
 {
     MmioUse u(h);
     mmio *m = u.get();

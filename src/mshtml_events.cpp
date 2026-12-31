@@ -2260,7 +2260,7 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
 }
 
 /* ---- Core Event Dispatcher ---- */
-bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
+[[gnu::noinline]] bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                               const std::vector<EventChainNode> &chain,
                               IMshtmlDocumentHost *host,
                               bool is_fire_event,
@@ -2569,7 +2569,7 @@ static CallEvent *hold_call_event(tt::CallRefs &refs)
     return c;
 }
 
-HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
+[[gnu::noinline]] HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
                                       BSTR bstrEventName, VARIANT *pvarEventObject,
                                       IMshtmlDocumentHost *host, bool ie9,
                                       VARIANT_BOOL *pfCancelled)
@@ -2623,7 +2623,7 @@ HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
     return S_OK;
 }
 
-HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> &chain,
+[[gnu::noinline]] HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> &chain,
                                               void *evt_unk, IMshtmlDocumentHost *host,
                                               bool ie9, VARIANT_BOOL *pfResult)
 {
