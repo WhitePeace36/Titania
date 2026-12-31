@@ -1502,28 +1502,51 @@ static void pcap_handle_destroy(PcapHandle *p)
 static void reap_retired_pcaps_hook();
 TT_RETIRE_DRAIN_HOOK(g_wpcap_drain_hook, reap_retired_pcaps_hook)
 
+static void repush_retired_pcaps(void *p)
+{
+    auto *list = static_cast<PcapHandle *>(p);
+    if (!list) return;
+    PcapHandle *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    PcapHandle *h = __atomic_load_n(&g_retired_pcaps, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_pcaps, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wpcap_drain_hook);
+}
+
 /* Host-only retire drain hook: never invokes guest CRT msvcrt!fclose inside tt_retire_obj_drain(). */
 static void reap_retired_pcaps_hook()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_pcaps, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_wpcap_drain_hook);
         return;
     }
-    PcapHandle *list = __atomic_exchange_n(&g_retired_pcaps, (PcapHandle *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        PcapHandle *next = list->next_retired;
-        list->next_retired = nullptr;
-        pcap_handle_close_host(list);
-        if (list->win_fp) {
-            tt::ScopedLock l(g_pcap_lock);
-            list->next_retired = g_deferred_winfp_pcaps;
-            __atomic_store_n(&g_deferred_winfp_pcaps, list, __ATOMIC_RELEASE);
-        } else {
-            delete list;
-        }
-        list = next;
+    tt::UnwindUndo repush(nullptr, repush_retired_pcaps, /*at_end=*/true);
+    PcapHandle *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_pcaps, (PcapHandle *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
+    while (list) {
+        PcapHandle *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        pcap_handle_close_host(cur);
+        if (cur->win_fp) {
+            tt::ScopedLock l(g_pcap_lock);
+            cur->next_retired = g_deferred_winfp_pcaps;
+            __atomic_store_n(&g_deferred_winfp_pcaps, cur, __ATOMIC_RELEASE);
+        } else {
+            delete cur;
+        }
+    }
+    repush.end();
 }
 
 static void reap_retired_pcaps()

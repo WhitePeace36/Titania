@@ -2198,12 +2198,23 @@ class DataWriterImpl final : public IDataWriter_ {
         }
         return append_bytes_locked(b, 8);
     }
-    ~DataWriterImpl()
+    ~DataWriterImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::IInspectable *to_rel = stream_.detach();
-        close_and_release_stream(to_rel);
-        pthread_mutex_destroy(&mu_);
+        auto *self = static_cast<DataWriterImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (tt::IInspectable *to_rel = self->stream_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                close_and_release_stream(to_rel);
+            }
+            self->stream_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DataWriterImpl *self) { destroy(self); }
 public:
     explicit DataWriterImpl(tt::IInspectable *stream = nullptr)
     {
@@ -2224,7 +2235,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDataWriter_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.Streams.DataWriter", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -9825,6 +9836,21 @@ class BluetoothSignalStrengthFilterImpl final : public IBluetoothSignalStrengthF
     AgileComPtr<tt::IInspectable> interval_;
     WeakRefSourceTearOff weak_;
     ~BluetoothSignalStrengthFilterImpl() { weak_.destroy(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BluetoothSignalStrengthFilterImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            self->interval_.drain_for_destroy();
+            self->timeout_.drain_for_destroy();
+            self->out_of_range_.drain_for_destroy();
+            self->in_range_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(BluetoothSignalStrengthFilterImpl *self) { destroy(self); }
 public:
     BluetoothSignalStrengthFilterImpl() { weak_.init(this, &refs_); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
@@ -9838,7 +9864,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothSignalStrengthFilter_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothSignalStrengthFilter", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -9915,9 +9941,27 @@ class BluetoothLEAdvWatcherImpl final : public IBluetoothLEAdvertisementWatcher_
     ~BluetoothLEAdvWatcherImpl()
     {
         weak_.destroy();
-        for (auto *s : stopped_handlers_) s->drop();
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BluetoothLEAdvWatcherImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->stopped_handlers_.empty()) {
+                StoppedSlot *s = self->stopped_handlers_.back();
+                self->stopped_handlers_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (s) s->drop();
+            }
+            self->adv_filter_.drain_for_destroy();
+            self->sig_filter_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(BluetoothLEAdvWatcherImpl *self) { destroy(self); }
 public:
     BluetoothLEAdvWatcherImpl()
     {
@@ -9936,7 +9980,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothLEAdvWatcher_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -14758,6 +14802,18 @@ class DisplayUpdaterImpl final : public ISystemMediaTransportControlsDisplayUpda
     VideoDisplayPropertiesImpl *video_ = nullptr;
     ImageDisplayPropertiesImpl *image_ = nullptr;
     ~DisplayUpdaterImpl() { if (music_) music_->Release(); if (video_) video_->Release(); if (image_) image_->Release(); pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DisplayUpdaterImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            self->thumb_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DisplayUpdaterImpl *self) { destroy(self); }
 public:
     DisplayUpdaterImpl()
     {
@@ -14775,7 +14831,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISysMediaTransportControlsDisplayUpdater_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SystemMediaTransportControlsDisplayUpdater", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -20022,11 +20078,23 @@ class DataReaderImpl final : public IDataReader_ {
         else { for (int i = 7; i >= 0; i--) v = (v << 8) | b[i]; }
         return v;
     }
-    ~DataReaderImpl()
+    ~DataReaderImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        close_and_release_stream(stream_.detach());
-        pthread_mutex_destroy(&mu_);
+        auto *self = static_cast<DataReaderImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (tt::IInspectable *to_rel = self->stream_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                close_and_release_stream(to_rel);
+            }
+            self->stream_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DataReaderImpl *self) { destroy(self); }
 public:
     /* Takes pre-retained ownership of stream (no guest AddRef inside new ctor). */
     explicit DataReaderImpl(tt::IInspectable *stream = nullptr)
@@ -20047,7 +20115,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDataReader_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.Streams.DataReader", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -23495,6 +23563,19 @@ class XamlUIPresenterImpl final : public IXamlUIPresenter_ {
     int32_t width_ = 0;
     int32_t height_ = 0;
     ~XamlUIPresenterImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<XamlUIPresenterImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            self->root_.drain_for_destroy();
+            self->site_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(XamlUIPresenterImpl *self) { destroy(self); }
 public:
     /* Takes pre-retained ownership of site (no guest AddRef inside new ctor). */
     explicit XamlUIPresenterImpl(tt::IUnknown *site) { site_.adopt(site); }
@@ -23511,7 +23592,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IXamlUIPresenter_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Xaml.Hosting.XamlUIPresenter", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

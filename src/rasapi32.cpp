@@ -2825,14 +2825,45 @@ static void ras_notif_free_one(RasNotifCtx *ctx)
     pthread_mutex_destroy(&ctx->lock);
     delete ctx;
 }
+static void ras_notif_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_ras_notif_drain_hook, ras_notif_drain_retired)
+static void ras_notif_repush(void *p)
+{
+    auto *list = static_cast<RasNotifCtx *>(p);
+    if (!list) return;
+    RasNotifCtx *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    RasNotifCtx *h = __atomic_load_n(&g_retired_ras_notifs, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_ras_notifs, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ras_notif_drain_hook);
+}
 static void ras_notif_drain_retired()
 {
-    if (__builtin_expect(__atomic_load_n(&g_retired_ras_notifs, __ATOMIC_RELAXED) != nullptr, 0)) {
-        RasNotifCtx *list = __atomic_exchange_n(&g_retired_ras_notifs, (RasNotifCtx *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { RasNotifCtx *n = list->next_retired; ras_notif_free_one(list); list = n; }
+    if (__builtin_expect(!__atomic_load_n(&g_retired_ras_notifs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ras_notif_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, ras_notif_repush, /*at_end=*/true);
+    RasNotifCtx *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_ras_notifs, (RasNotifCtx *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        RasNotifCtx *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        ras_notif_free_one(cur);
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_ras_notif_drain_hook, ras_notif_drain_retired)
 static void ras_notif_unref(RasNotifCtx *ctx)
 {
     if (ctx && ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)

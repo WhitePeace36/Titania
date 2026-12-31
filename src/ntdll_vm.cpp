@@ -2447,9 +2447,10 @@ uint64_t awe_busy_add_one_locked(uintptr_t lo, uintptr_t hi)
 uint64_t awe_busy_add_many_locked(const std::vector<std::pair<uintptr_t, uintptr_t>> &ivs)
 {
     if (ivs.empty()) return 0;
+    auto &br = awe_busy_ranges();
+    if (!tt::try_vec_grow(br, br.size() + ivs.size())) return 0;
     if (!++g_awe_busy_owner) ++g_awe_busy_owner;
     uint64_t owner = g_awe_busy_owner;
-    auto &br = awe_busy_ranges();
     for (const auto &iv : ivs) br.push_back({ iv.first, iv.second, owner });
     awe_sync_active_locked();
     return owner;
@@ -2498,12 +2499,38 @@ void awe_coalesce_vas(const uintptr_t *sorted_vas, size_t n, std::vector<std::pa
         if (a <= hi) {
             if (a + 4096u > hi) hi = a + 4096u;
         } else {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) return;
             out.push_back({ lo, hi });
             lo = a;
             hi = a + 4096u;
         }
     }
-    out.push_back({ lo, hi });
+    if (tt::try_vec_grow(out, out.size() + 1u))
+        out.push_back({ lo, hi });
+}
+template <class M>
+static bool awe_try_hash_reserve(M &m, size_t add) noexcept
+{
+    if (!add) return true;
+    size_t need_sz = 0, node_bytes = 0, total = 0;
+    if (__builtin_add_overflow(m.size(), add, &need_sz) ||
+        __builtin_mul_overflow(add, sizeof(typename M::value_type) + 64u, &node_bytes))
+        return false;
+    total = node_bytes;
+    if (need_sz >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
+        while (bc <= need_sz) {
+            if (bc > SIZE_MAX / 2u) return false;
+            bc *= 2u;
+        }
+        size_t rb = 0;
+        if (__builtin_mul_overflow(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+            __builtin_add_overflow(total, rb, &total))
+            return false;
+    }
+    if (!tt::try_alloc_probe(total)) return false;
+    if (need_sz >= m.bucket_count()) m.reserve(need_sz);
+    return true;
 }
 int awe_ensure_fd_only_locked()
 {
@@ -2612,13 +2639,17 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
         if (awe_fd < 0) {
             no_mem = true;
         } else if (slots.size() >= (size_t)want) {
-            for (ULONG_PTR i = 0; i < want; i++) {
-                uint64_t slot = slots.back();
-                slots.pop_back();
-                ULONG_PTR pfn = g_awe_next_pfn++;
-                while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
-                p2s[pfn] = { slot, 0u };
-                staged[allocated++] = pfn;
+            if (!awe_try_hash_reserve(p2s, (size_t)want)) {
+                no_mem = true;
+            } else {
+                for (ULONG_PTR i = 0; i < want; i++) {
+                    uint64_t slot = slots.back();
+                    slots.pop_back();
+                    ULONG_PTR pfn = g_awe_next_pfn++;
+                    while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
+                    p2s[pfn] = { slot, 0u };
+                    staged[allocated++] = pfn;
+                }
             }
         } else {
             need_grow = true;
@@ -2647,13 +2678,17 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
             if (awe_fd < 0) {
                 no_mem = true;
             } else if (slots.size() >= (size_t)want) {
-                for (ULONG_PTR i = 0; i < want; i++) {
-                    uint64_t slot = slots.back();
-                    slots.pop_back();
-                    ULONG_PTR pfn = g_awe_next_pfn++;
-                    while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
-                    p2s[pfn] = { slot, 0u };
-                    staged[allocated++] = pfn;
+                if (!awe_try_hash_reserve(p2s, (size_t)want)) {
+                    no_mem = true;
+                } else {
+                    for (ULONG_PTR i = 0; i < want; i++) {
+                        uint64_t slot = slots.back();
+                        slots.pop_back();
+                        ULONG_PTR pfn = g_awe_next_pfn++;
+                        while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
+                        p2s[pfn] = { slot, 0u };
+                        staged[allocated++] = pfn;
+                    }
                 }
             } else {
                 size_t have = slots.size();
@@ -2710,7 +2745,10 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 auto &p2s = awe_pfn_to_slot();
                 auto &slots = awe_free_slots();
                 size_t extra_free = (size_t)(tok->grow_to - (tok->grow_from + deficit));
-                if (extra_free && !tt::try_vec_grow(slots, slots.size() + extra_free)) {
+                size_t total_add = 0;
+                if ((extra_free && !tt::try_vec_grow(slots, slots.size() + extra_free)) ||
+                    __builtin_add_overflow(tok->have, (size_t)deficit, &total_add) ||
+                    !awe_try_hash_reserve(p2s, total_add)) {
                     if (tok->have && tt::try_vec_grow(slots, slots.size() + tok->have))
                         slots.insert(slots.end(), tok->taken, tok->taken + tok->have);
                     if (g_awe_reserved_pages == tok->grow_to) g_awe_reserved_pages = tok->grow_from;
@@ -2747,6 +2785,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
         std::vector<uintptr_t> unmap_vas;
         std::vector<std::pair<uintptr_t, uintptr_t>> ivs;
         std::vector<uint64_t> ret_slots;
+        (void)tt::try_vec_grow(ret_slots, (size_t)allocated);
         uint64_t owner = 0;
         int rb_fd = -1;
         {
@@ -2775,12 +2814,16 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                     if (vit != p2v.end()) {
                         for (uintptr_t va : vit->second) {
                             v2p.erase(va);
-                            unmap_vas.push_back(va);
-                            unmap_ops.push_back({ (void *)va, 4096u, -1, 0, -1, 0 });
+                            if (tt::try_vec_grow(unmap_vas, unmap_vas.size() + 1u) &&
+                                tt::try_vec_grow(unmap_ops, unmap_ops.size() + 1u)) {
+                                unmap_vas.push_back(va);
+                                unmap_ops.push_back({ (void *)va, 4096u, -1, 0, -1, 0 });
+                            }
                         }
                         p2v.erase(vit);
                     }
-                    ret_slots.push_back(it->second.slot);
+                    if (tt::try_vec_grow(ret_slots, ret_slots.size() + 1u))
+                        ret_slots.push_back(it->second.slot);
                     p2s.erase(it);
                 }
                 rb_fd = g_awe_fd;

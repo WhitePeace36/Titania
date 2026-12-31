@@ -29,6 +29,7 @@
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/fd_io.h"
+#include "util/fiber_tls.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
@@ -21151,7 +21152,8 @@ class SpVoiceObj final : public ISpVoice_ {
     std::atomic<bool> spawning_unwound_{ false };
     HANDLE worker_ = nullptr;
     DWORD worker_tid_ = 0;
-    DWORD speaking_tid_ = 0;
+    uint64_t worker_fid_ = 0;
+    uint64_t speaking_fid_ = 0;
     SharedBox<SpCancelFlag> cur_cancel_;
     std::optional<tt_com_mta_hold> mta_;
     SpEventQueue evq_;
@@ -21225,7 +21227,7 @@ class SpVoiceObj final : public ISpVoice_ {
                     }
                     self->running_state_ = 1; /* SPRS_DONE */
                     self->speaking_ = false;
-                    self->speaking_tid_ = 0;
+                    self->speaking_fid_ = 0;
                     old_cancel = self->cur_cancel_.detach();
                 }
                 pthread_cond_broadcast(&self->cv_);
@@ -21264,7 +21266,7 @@ class SpVoiceObj final : public ISpVoice_ {
             tt::PlainLock l(self->mu_);
             self->running_state_ = 1; /* SPRS_DONE */
             self->speaking_ = false;
-            self->speaking_tid_ = 0;
+            self->speaking_fid_ = 0;
             old_cancel = self->cur_cancel_.detach();
             if (!self->speaking_unwound_.load(std::memory_order_acquire))
                 self->drop_life_ref_if_not_last();
@@ -21317,7 +21319,7 @@ class SpVoiceObj final : public ISpVoice_ {
             if (!__atomic_load_n(&job->cancel->spawn_orphaned, __ATOMIC_ACQUIRE)) {
                 self->running_state_ = 1; /* SPRS_DONE */
                 self->speaking_ = false;
-                self->speaking_tid_ = 0;
+                self->speaking_fid_ = 0;
                 old_cancel = self->cur_cancel_.detach();
                 pthread_cond_broadcast(&self->cv_);
             }
@@ -21345,12 +21347,12 @@ class SpVoiceObj final : public ISpVoice_ {
         tt::UnwindUndo join_ref_undo(nullptr, undo_life_ref);
         tt::UnwindUndo join_undo(nullptr, undo_joining, /*at_end=*/true);
         tt::UnwindUndo join_mark_undo(nullptr, undo_joining_mark);
-        DWORD me = cur_tid();
+        uint64_t me_fid = tt_fiber_id();
         lk.emplace(mu_);
         for (;;) {
             if (abort_first && cur_cancel_)
                 __atomic_store_n(&cur_cancel_->flag, 1, __ATOMIC_RELEASE);
-            if (me && (me == speaking_tid_ || me == worker_tid_))
+            if (me_fid && (me_fid == speaking_fid_ || me_fid == worker_fid_))
                 return false;
             if (tt_process_only_exiter())
                 return false;
@@ -21361,8 +21363,10 @@ class SpVoiceObj final : public ISpVoice_ {
             if (worker_) {
                 HANDLE h = worker_;
                 DWORD wtid = worker_tid_;
+                uint64_t wfid = worker_fid_;
                 worker_ = nullptr;
                 worker_tid_ = 0;
+                worker_fid_ = 0;
                 joining_ = true;
                 joining_unwound_.store(false, std::memory_order_relaxed);
                 add_life_ref();
@@ -21374,7 +21378,8 @@ class SpVoiceObj final : public ISpVoice_ {
                 using fn_ch = BOOL (WINAPI *)(HANDLE);
                 auto wfso = lookup_fn<fn_wfso>("kernel32", "WaitForSingleObject");
                 auto ch = lookup_fn<fn_ch>("kernel32", "CloseHandle");
-                if (wfso && (!me || me != wtid) && !tt_process_only_exiter())
+                DWORD me_tid = cur_tid();
+                if (wfso && (!me_tid || me_tid != wtid) && (!me_fid || me_fid != wfid) && !tt_process_only_exiter())
                     wfso(h, 0xFFFFFFFFu);
                 if (ch) ch(h);
                 lk.emplace(mu_);
@@ -21537,7 +21542,8 @@ class SpVoiceObj final : public ISpVoice_ {
                 orphaned = true;
             } else {
                 self->spawn_worker_acked_ = true;
-                self->speaking_tid_ = cur_tid();
+                self->speaking_fid_ = tt_fiber_id();
+                self->worker_fid_ = self->speaking_fid_;
                 speak_mark_undo.held(self);
                 while (self->spawning_ && !tt_process_only_exiter())
                     tt_cond_wait_look(&self->cv_, &self->mu_);
@@ -21601,7 +21607,7 @@ class SpVoiceObj final : public ISpVoice_ {
             self->last_hr_ = hr;
             self->running_state_ = 1; /* SPRS_DONE */
             self->speaking_ = false;
-            self->speaking_tid_ = 0;
+            self->speaking_fid_ = 0;
             self->cur_cancel_.reset();
             speak_mark_undo.end();
             life_end_undo.held(self);
@@ -22343,7 +22349,8 @@ public:
         running_state_ = 2; /* SPRS_IS_SPEAKING */
         cur_cancel_ = job->cancel;
         if (dwFlags & SPF_ASYNC_) {
-            speaking_tid_ = 0;
+            speaking_fid_ = 0;
+            worker_fid_ = 0;
             spawning_ = true;
             spawn_worker_acked_ = false;
             spawning_unwound_.store(false, std::memory_order_relaxed);
@@ -22405,7 +22412,7 @@ public:
             if (num && !p4_poke(num, n)) return E_POINTER;
             return S_OK;
         }
-        speaking_tid_ = cur_tid();
+        speaking_fid_ = tt_fiber_id();
         add_life_ref();
         speak_ref_undo.held(this);
         speak_undo.held(this);
@@ -22422,7 +22429,7 @@ public:
             last_hr_ = hr;
             running_state_ = 1; /* SPRS_DONE */
             speaking_ = false;
-            speaking_tid_ = 0;
+            speaking_fid_ = 0;
             cur_cancel_.reset();
             speak_mark_undo.end();
             speak_undo.end();
@@ -22483,9 +22490,9 @@ public:
     HRESULT WINAPI GetVolume(USHORT *v) override { if (!v || !tt_mem_writable(v, sizeof(USHORT))) return E_POINTER; USHORT val; { tt::ScopedLock lk(mu_); val = volume_; } *v = val; return S_OK; }
     HRESULT WINAPI WaitUntilDone(ULONG msTimeout) override
     {
-        DWORD me = cur_tid();
+        uint64_t me_fid = tt_fiber_id();
         tt::ScopedLock lk(mu_);
-        if (me && (me == speaking_tid_ || me == worker_tid_))
+        if (speaking_ && me_fid && (me_fid == speaking_fid_ || me_fid == worker_fid_))
             return S_FALSE;
         if (msTimeout == 0xFFFFFFFFu) {
             while (speaking_ && !tt_process_only_exiter()) tt_cond_wait_look(&cv_, &mu_);

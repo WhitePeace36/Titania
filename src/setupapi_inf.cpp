@@ -3539,22 +3539,48 @@ struct CabIterState {
 };
 static pthread_mutex_t g_cab_retire_lock = PTHREAD_MUTEX_INITIALIZER;
 static CabIterState *g_cab_retire_head = nullptr;
+static void drain_retired_cab_states();
+TT_RETIRE_DRAIN_HOOK(g_cab_retire_drain_hook, drain_retired_cab_states)
+static void repush_retired_cab_states(void *p)
+{
+    auto *list = static_cast<CabIterState *>(p);
+    if (!list) return;
+    CabIterState *tail = list;
+    while (tail->retired_next) tail = tail->retired_next;
+    {
+        tt::PlainLock l(g_cab_retire_lock);
+        tail->retired_next = g_cab_retire_head;
+        __atomic_store_n(&g_cab_retire_head, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_cab_retire_drain_hook);
+}
 static void drain_retired_cab_states()
 {
-    if (!__atomic_load_n(&g_cab_retire_head, __ATOMIC_ACQUIRE)) return;
+    if (__builtin_expect(!__atomic_load_n(&g_cab_retire_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_cab_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_cab_states, /*at_end=*/true);
     CabIterState *list = nullptr;
     {
         tt::ScopedLock l(g_cab_retire_lock);
         list = g_cab_retire_head;
         __atomic_store_n(&g_cab_retire_head, (CabIterState *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        CabIterState *next = list->retired_next;
-        delete list;
-        list = next;
+        CabIterState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->retired_next;
+            repush.held(list);
+            cur->retired_next = nullptr;
+        }
+        delete cur;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_cab_retire_drain_hook, drain_retired_cab_states)
 static void cab_iter_unwind(void *p)
 {
     auto *st = static_cast<CabIterState *>(p);

@@ -486,12 +486,24 @@ class DispatchVariantEnum final : public IEnumVARIANT_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComRef<IDispatch>> items_;
     size_t pos_ = 0;
-    ~DispatchVariantEnum()
+    ~DispatchVariantEnum() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        std::vector<ComRef<IDispatch>> tmp;
-        tmp.swap(items_);
-        pthread_mutex_destroy(&mu_);
+        auto *self = static_cast<DispatchVariantEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                IDispatch *d = self->items_.back().detach();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (d) tt::com_release_safe(d);
+            }
+            retry.end();
+        }
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DispatchVariantEnum *self) { destroy(self); }
 public:
     explicit DispatchVariantEnum(std::vector<ComRef<IDispatch>> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
@@ -507,7 +519,7 @@ public:
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
 
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
@@ -2123,6 +2135,19 @@ class VBSAXAttributesWrapper final : public IVBSAXAttributes {
     ComRef<IUnknown> owner_;
     ComRef<ISAXAttributes> sax_;
     ~VBSAXAttributesWrapper() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<VBSAXAttributesWrapper *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sax_ || self->owner_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *s = self->sax_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(s); }
+            if (auto *o = self->owner_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(o); }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(VBSAXAttributesWrapper *self) { destroy(self); }
 
     static HRESULT bstr_from_sax_slice(const WCHAR *ptr, int32_t len, BSTR *out)
     {
@@ -2147,7 +2172,7 @@ public:
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
@@ -3301,6 +3326,19 @@ class VBSAXXMLReaderObj final : public IVBSAXXMLReader {
     ComRef<IUnknown> owner_;
     ComRef<ISAXXMLReader> sax_;
     ~VBSAXXMLReaderObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<VBSAXXMLReaderObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sax_ || self->owner_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *s = self->sax_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(s); }
+            if (auto *o = self->owner_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(o); }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(VBSAXXMLReaderObj *self) { destroy(self); }
 
 public:
     VBSAXXMLReaderObj(IUnknown *owner, ISAXXMLReader *sax)
@@ -3315,7 +3353,7 @@ public:
         return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER_;
@@ -3543,6 +3581,19 @@ class SAXXMLFilterObj final : public ISAXXMLFilter {
     ComRef<IUnknown> owner_;
     ComRef<ISAXXMLReader> sax_;
     ~SAXXMLFilterObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SAXXMLFilterObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sax_ || self->owner_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *s = self->sax_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(s); }
+            if (auto *o = self->owner_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(o); }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(SAXXMLFilterObj *self) { destroy(self); }
 public:
     SAXXMLFilterObj(IUnknown *owner, ISAXXMLReader *sax)
         : owner_(owner, true), sax_(sax, true) {}
@@ -3556,7 +3607,7 @@ public:
         return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
 
     HRESULT WINAPI getFeature(const WCHAR *f, VARIANT_BOOL *v) override { return sax_->getFeature(f, v); }
     HRESULT WINAPI putFeature(const WCHAR *f, VARIANT_BOOL v) override { return sax_->putFeature(f, v); }
@@ -3590,6 +3641,19 @@ class VBSAXXMLFilterObj final : public IVBSAXXMLFilter {
     ComRef<IUnknown> owner_;
     ComRef<ISAXXMLReader> sax_;
     ~VBSAXXMLFilterObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<VBSAXXMLFilterObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->sax_ || self->owner_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (auto *s = self->sax_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(s); }
+            if (auto *o = self->owner_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(o); }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(VBSAXXMLFilterObj *self) { destroy(self); }
 public:
     VBSAXXMLFilterObj(IUnknown *owner, ISAXXMLReader *sax) : owner_(owner, true), sax_(sax, true) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3601,7 +3665,7 @@ public:
         return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }

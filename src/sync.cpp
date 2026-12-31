@@ -8836,24 +8836,52 @@ static void fls_free_chunks_and_block(TEB_FLS_DATA_ *d)
     }
     tt_heap_free(d);
 }
+static void fls_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_fls_drain_hook, fls_drain_retired)
+static void fls_repush_retired(void *p)
+{
+    auto *list = static_cast<FLS_LIST_ENTRY_ *>(p);
+    if (!list) return;
+    FLS_LIST_ENTRY_ *tail = list;
+    while (tail->Flink) tail = tail->Flink;
+    {
+        tt::PlainLock l(fls_list_lock);
+        tail->Flink = fls_retired_head;
+        fls_retired_head = list;
+        __atomic_store_n(&fls_retired_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_fls_drain_hook);
+}
 static void fls_drain_retired(void)
 {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        if (__atomic_load_n(&fls_retired_pending, __ATOMIC_ACQUIRE))
+            tt_retire_drain_mark(&g_fls_drain_hook);
+        return;
+    }
     fls_drain_retired_ctxs();
     if (__builtin_expect(!__atomic_load_n(&fls_retired_pending, __ATOMIC_ACQUIRE), 1)) return;
+    tt::UnwindUndo repush(nullptr, fls_repush_retired, /*at_end=*/true);
     FLS_LIST_ENTRY_ *list = nullptr;
     {
         tt::ScopedLock l(fls_list_lock);
         list = fls_retired_head;
         fls_retired_head = nullptr;
         __atomic_store_n(&fls_retired_pending, 0u, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)list;
-        list = list->Flink;
-        fls_free_chunks_and_block(d);
+        FLS_LIST_ENTRY_ *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->Flink;
+            repush.held(list);
+            cur->Flink = nullptr;
+        }
+        fls_free_chunks_and_block((TEB_FLS_DATA_ *)cur);
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_fls_drain_hook, fls_drain_retired)
 static void fls_drain_retired_undo(void *) { fls_drain_retired(); }
 static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(void)
 {

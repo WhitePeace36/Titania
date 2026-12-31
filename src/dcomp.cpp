@@ -3554,6 +3554,7 @@ struct TargetJunk {
     ComNode *adev = NULL, *chain_dev = NULL;
     HANDLE latency = NULL;
     Pipe *pipe = NULL;
+    Visual *old_root = NULL;
     Scene scene;
     std::vector<Item> stale_items;
     void release()
@@ -3561,28 +3562,40 @@ struct TargetJunk {
         if (tt_unwind_ending) return;
         while (!stale_items.empty()) {
             Item &back = stale_items.back();
-            if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+            if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); srv_box_unpin(sb); continue; }
             ComNode *tx = back.tex;
             stale_items.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (tx) com_unpin(tx);
         }
         for (void **o : { &rtv, &bb, &chain }) {
-            if (void *p = *o) { *o = NULL; rel(p); }
+            if (void *p = *o) { *o = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); rel(p); }
         }
-        if (ComNode *p = chain_dev) { chain_dev = NULL; com_unpin(p); }
-        if (ComNode *p = adev) { adev = NULL; com_unpin(p); }
+        if (ComNode *p = chain_dev) { chain_dev = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); com_unpin(p); }
+        if (ComNode *p = adev) { adev = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); com_unpin(p); }
         tt_vk_blend_next(NULL);   /* (as rel_chain) */
-        if (HANDLE h = latency) { latency = NULL; k32_close(h); }
-        if (Pipe *p = pipe) { pipe = NULL; pipe_free(p); }
+        if (HANDLE h = latency) { latency = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); k32_close(h); }
+        if (Pipe *p = pipe) { pipe = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); pipe_free(p); }
         while (!scene.nodes.empty()) {
             tt::IUnknown *u = scene.nodes.back().content;
             scene.nodes.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (u) u->Release();
         }
         scene = Scene();
+        if (Visual *r = old_root) { old_root = NULL; __atomic_signal_fence(__ATOMIC_SEQ_CST); r->Release(); }
     }
     ~TargetJunk() { release(); }
 };
+static void target_junk_drop_seh(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    TargetJunk *j = static_cast<TargetJunk *>(p);
+    tt::UnwindUndo retry(j, target_junk_drop_seh, false, true);
+    j->release();
+    retry.end();
+    delete j;
+}
 struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     HWND hwnd = NULL; bool topmost = false;
     Visual *root = NULL;
@@ -3653,28 +3666,32 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     void destroy() override
     {
         animator_drain_retired_waits();
-        Visual *old_root = NULL;
-        TargetJunk junk;
+        TargetJunk *junk = new (std::nothrow) TargetJunk();
+        TargetJunk fallback;
+        TargetJunk *jp = junk ? junk : &fallback;
         Target *del = NULL;
+        tt::UnwindUndo junk_u(junk, target_junk_drop_seh, false, true);
         tt::UnwindUndo idle_u((void *)nullptr, idle_wait_unwind, true);
         {
             Lock l;
             dead = true;
             targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
-            old_root = root; root = NULL;
-            if (old_root) old_root->target = NULL;
+            jp->old_root = root; root = NULL;
+            if (jp->old_root) jp->old_root->target = NULL;
             wake_animator();   /* (nothing left to do for it, maybe) */
             /* the window's next target makes its own swapchain there: this one goes first. (A hold of its own: the wait lets
              * go of the lock, and so the last other hold could free it meanwhile.) */
             holds++;
             struct timespec until = presenting ? in_ms(500) : timespec{};
             while (presenting && !idle_wait(&until, idle_u)) {}
-            if (!presenting) close(&junk);
-            del = drop(&junk);
+            if (!presenting) close(jp);
+            del = drop(jp);
         }
+        idle_u.end();
         delete del;
-        junk.release();
-        if (old_root) old_root->Release();
+        junk_u.end();
+        if (junk) target_junk_drop_seh(junk);
+        else fallback.release();
     }
     /* the D3D11 device of what it shows, host-pinned; NULL: nothing yet. (The first content's; compose finds out if another's
      * is the first one visible.) */
@@ -4627,15 +4644,18 @@ bool target_chain(Target *t, ComNode *dev_node, bool want, const std::vector<Ite
     }
     tt::UnwindUndo keep_u((void *)nullptr, [](void *p) { if (p) tt_vk_keep_child(NULL); });
     if (other || (t->chain && t->alpha != alpha)) {
-        TargetJunk junk;
+        TargetJunk *junk = new (std::nothrow) TargetJunk();
+        TargetJunk fallback;
+        TargetJunk *jp = junk ? junk : &fallback;
         {
             Lock l;
-            t->drop_chain(&junk);
-            if (other && t->pipe) { junk.pipe = t->pipe; t->pipe = NULL; }
+            t->drop_chain(jp);
+            if (other && t->pipe) { jp->pipe = t->pipe; t->pipe = NULL; }
         }
         tt_vk_keep_child(t->hwnd);   /* (until the new chain is made below) */
         keep_u.held((void *)(uintptr_t)1);
-        junk.release();
+        if (junk) target_junk_drop_seh(junk);
+        else fallback.release();
     }
     t->alpha = alpha;
     /* Once the animator may present it, a new chain: a frame-latency waitable object, which the animator waits on before it

@@ -1023,7 +1023,7 @@ bool shm_read_listeners(std::vector<uint32_t> &out)
             lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &lh, sizeof lh) && lh.magic == CLIP_LST_MAGIC) {
             uint64_t avail = ((uint64_t)st.st_size - sizeof(lh)) / sizeof(uint32_t);
             uint64_t cnt = std::min<uint64_t>(lh.count, avail);
-            if (cnt <= SIZE_MAX / sizeof(uint32_t)) {
+            if (cnt <= SIZE_MAX / sizeof(uint32_t) && tt::try_vec_grow(out, (size_t)cnt)) {
                 out.resize((size_t)cnt);
                 if (!cnt || read_all_fd(fd, out.data(), (size_t)cnt * sizeof(uint32_t)))
                     ok = true;
@@ -1056,6 +1056,10 @@ bool shm_update_listeners(Fn fn)
                 return false;
             }
             if (cnt) {
+                if (!tt::try_vec_grow(lst, (size_t)cnt)) {
+                    lock_clip_shm(fd, F_UNLCK);
+                    return false;
+                }
                 lst.resize((size_t)cnt);
                 if (!read_all_fd(fd, lst.data(), (size_t)cnt * sizeof(uint32_t))) {
                     lock_clip_shm(fd, F_UNLCK);
@@ -1380,12 +1384,14 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
         if (!it.fmt && it.kind == SHM_BRIDGED && it.len == sizeof bridged_ns) memcpy(&bridged_ns, p, sizeof bridged_ns);
         if (!shm_kind_valid(it.fmt, it.kind)) continue;
         if (it.kind == SHM_DELAYED) {
-            imported.push_back({ (UINT)it.fmt, nullptr, false, false, std::string() });
+            if (tt::try_vec_grow(imported, imported.size() + 1u))
+                imported.push_back({ (UINT)it.fmt, nullptr, false, false, std::string() });
             continue;
         }
         if (it.kind == SHM_SYNTH) {
             had_synth_slot = true;
-            imported.push_back({ (UINT)it.fmt, nullptr, true, false, std::string() });
+            if (tt::try_vec_grow(imported, imported.size() + 1u))
+                imported.push_back({ (UINT)it.fmt, nullptr, true, false, std::string() });
             continue;
         }
         HANDLE h = nullptr;
@@ -1417,8 +1423,13 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
             if (semfb) h = semfb((UINT)it.len, p);
         }
         if (h) {
-            imported.push_back({ (UINT)it.fmt, h, false, false, std::string() });
-            pin_gdi_clip(imported.back());
+            if (tt::try_vec_grow(imported, imported.size() + 1u)) {
+                imported.push_back({ (UINT)it.fmt, h, false, false, std::string() });
+                pin_gdi_clip(imported.back());
+            } else {
+                clip_entry drop{ (UINT)it.fmt, h, false, false, std::string() };
+                free_entry(drop);
+            }
         }
     }
     pthread_mutex_lock(&clip_lock);
@@ -2603,7 +2614,11 @@ void notify_listeners(bool local_on, bool remote_on)
     HWND viewer = nullptr, owner = nullptr;
     {
         std::vector<HWND> l;
-        { tt::ScopedLock lk(clip_lock); l = clip_listeners; viewer = clip_viewer; owner = clip_owner; }
+        {
+            tt::ScopedLock lk(clip_lock);
+            if (tt::try_vec_grow(l, clip_listeners.size())) l = clip_listeners;
+            viewer = clip_viewer; owner = clip_owner;
+        }
         ShmClipHdr shdr{};
         if (shm_read_hdr(&shdr)) {
             if (!viewer && shdr.viewer_hwnd) viewer = hwnd_from32(shdr.viewer_hwnd);
@@ -2616,7 +2631,7 @@ void notify_listeners(bool local_on, bool remote_on)
                     if (!lh) continue;
                     bool dup = false;
                     for (HWND x : l) if (x == lh) { dup = true; break; }
-                    if (!dup) l.push_back(lh);
+                    if (!dup && tt::try_vec_grow(l, l.size() + 1u)) l.push_back(lh);
                 }
             }
         }
@@ -2661,6 +2676,7 @@ std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts)
 {
     tt::ScopedLock l(clip_lock);
     std::vector<clip_entry> c;
+    if (!tt::try_vec_grow(c, fmts.size())) return {};
     for (UINT f : fmts) c.push_back({ f, nullptr, false, false, std::string() });
     return mimes_for(c);
 }
@@ -2818,7 +2834,7 @@ void tt_clip_owner_destroying(HWND h)
             if (w != k) clip[w] = std::move(clip[k]);
             w++;
         }
-        clip.resize(w);
+        clip.erase(clip.begin() + (ptrdiff_t)w, clip.end());
         w = 0;
         for (size_t k = 0; k < clip.size(); k++) {   /* synthesized slots whose only source was dropped go too, except CF_LOCALE */
             if (clip[k].synthesized && clip[k].fmt != CF_LOCALE && !has_source(clip[k].fmt)) {
@@ -2828,7 +2844,7 @@ void tt_clip_owner_destroying(HWND h)
             if (w != k) clip[w] = std::move(clip[k]);
             w++;
         }
-        clip.resize(w);
+        clip.erase(clip.begin() + (ptrdiff_t)w, clip.end());
         for (export_item &x : exports) {   /* what was rendered is served from the snapshot now */
             if (!x.delayed) continue;
             UINT as, f = format_of_mime(x.mime);

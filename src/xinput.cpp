@@ -719,9 +719,14 @@ bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is n
     }
     bool ok = motor.started;
     if (ok) {
-        motor.jobs.insert(motor.jobs.end(), jobs.sbuf, jobs.sbuf + jobs.scount);
-        motor.jobs.insert(motor.jobs.end(), jobs.hbuf.begin(), jobs.hbuf.end());
-        pthread_cond_signal(&motor.cond);
+        size_t add = (size_t)jobs.scount + jobs.hbuf.size();
+        if (add && !tt::try_vec_grow(motor.jobs, motor.jobs.size() + add)) {
+            ok = false;
+        } else {
+            motor.jobs.insert(motor.jobs.end(), jobs.sbuf, jobs.sbuf + jobs.scount);
+            motor.jobs.insert(motor.jobs.end(), jobs.hbuf.begin(), jobs.hbuf.end());
+            pthread_cond_signal(&motor.cond);
+        }
     }
     pthread_mutex_unlock(&motor.lock);
     return ok;
@@ -1187,6 +1192,11 @@ void open_device(const std::string &path)
     if (!p->synthetic || xinput_sysfs_root()) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     RumbleJobs rjobs;
     pthread_mutex_lock(&xi.lock);
+    if (!tt::try_vec_grow(xi.pads, xi.pads.size() + 1u)) {
+        pthread_mutex_unlock(&xi.lock);
+        free_pad(p);
+        return;
+    }
     apply_filter_locked(pol, std::move(src), rjobs);
     if (!p->hidden) assign_slot_locked(p, rjobs);
     p->id = ++xi.next_id;
@@ -1289,11 +1299,17 @@ void *input_thread(void *)
     uint64_t seen_filter_gen = 0;
     for (;;) {
         pf.clear(); who.clear(); resolve.clear();
-        if (xi.ino >= 0) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
+        if (xi.ino >= 0 && tt::try_vec_grow(pf, pf.size() + 1u) && tt::try_vec_grow(who, who.size() + 1u)) {
+            pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr);
+        }
         bool filter_watch_dirty = false;
         std::string cur_filter_file;
         pthread_mutex_lock(&xi.lock);
-        for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
+        for (Pad *p : xi.pads) {
+            if (tt::try_vec_grow(pf, pf.size() + 1u) && tt::try_vec_grow(who, who.size() + 1u)) {
+                pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p);
+            }
+        }
         if (__builtin_expect(xi.filter_watch_gen != seen_filter_gen, 0)) {
             cur_filter_file = xi.filter_watch_file;
             seen_filter_gen = xi.filter_watch_gen;
@@ -1320,8 +1336,10 @@ void *input_thread(void *)
         }
         xi.overlay_unwatched = xi.wake >= 0;
         for (Pad *p : xi.pads) {
-            if (p->bat_resolve_at && now >= p->bat_resolve_at) resolve.push_back({ p->id, p->path });
-            else if (p->bat_resolve_at) due(p->bat_resolve_at);
+            if (p->bat_resolve_at && now >= p->bat_resolve_at) {
+                if (tt::try_vec_grow(resolve, resolve.size() + 1u) && tt::try_alloc_probe(p->path.size() + 32u))
+                    resolve.push_back({ p->id, p->path });
+            } else if (p->bat_resolve_at) due(p->bat_resolve_at);
             /* the overlay stops and starts the motors, and nothing tells when it opens or closes (bug: also looked for without
              * vibration, four times a second for the life of the process) */
             if (p->vib.wLeftMotorSpeed || p->vib.wRightMotorSpeed) { xi.overlay_unwatched = false; due(now + 250); }
@@ -1777,7 +1795,11 @@ void *battery_thread(void *)
         pthread_mutex_unlock(&bat.lock);
         todo.clear();
         pthread_mutex_lock(&xi.lock);
-        for (Pad *p : xi.pads) if (p->bat_req && !p->bat_dir.empty()) todo.push_back({ p->id, p->bat_dir });
+        for (Pad *p : xi.pads) {
+            if (p->bat_req && !p->bat_dir.empty() &&
+                tt::try_vec_grow(todo, todo.size() + 1u) && tt::try_alloc_probe(p->bat_dir.size() + 32u))
+                todo.push_back({ p->id, p->bat_dir });
+        }
         pthread_mutex_unlock(&xi.lock);
         for (auto &t : todo) {
             tt_joy_battery_info bi; std::string st;

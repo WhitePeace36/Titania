@@ -445,7 +445,7 @@ static std::u16string fold_class_key(const WCHAR *s)
     std::u16string k;
     if (!s) return k;
     size_t n = tt_wcslen(s);
-    k.resize(n);
+    if (!tt::try_str_reset_resize(k, n)) return k;
     for (size_t i = 0; i < n; i++) k[i] = (char16_t)tt_upcase16_hot(s[i]);
     return k;
 }
@@ -860,8 +860,29 @@ static ATOM class_atom_last = 0xDFFF;   /* dynamic class atoms occupy 0xE000..0x
 static unsigned class_serial;
 static void class_pool_push_locked(tt_class *c)
 {
+    std::u16string key;
+    size_t n = tt_wcslen(c->name);
+    if (!tt::try_str_reset_resize(key, n)) return;
+    for (size_t i = 0; i < n; i++) key[i] = (char16_t)tt_upcase16_hot(c->name[i]);
+    if (class_pool_all.find(c) == class_pool_all.end() && !tt::try_hash_insert_probe(class_pool_all))
+        return;
+    if (c->atom && class_pool_atoms.find(c->atom) == class_pool_atoms.end() &&
+        !tt::try_hash_insert_probe(class_pool_atoms))
+        return;
+    auto nit = class_pool_by_name.find(key);
+    if (nit != class_pool_by_name.end()) {
+        if (!tt::try_vec_grow(nit->second, nit->second.size() + 1u)) return;
+        nit->second.push_back(c);
+    } else {
+        if (!tt::try_hash_insert_probe(class_pool_by_name, sizeof(tt_class *) + 32u)) return;
+        auto [it, _] = class_pool_by_name.emplace(std::move(key), std::vector<tt_class *>{});
+        if (!tt::try_vec_grow(it->second, it->second.size() + 1u)) {
+            class_pool_by_name.erase(it);
+            return;
+        }
+        it->second.push_back(c);
+    }
     class_pool_all.insert(c);
-    class_pool_by_name[fold_class_key(c->name)].push_back(c);
     if (c->atom) class_pool_atoms[c->atom]++;
 }
 static void class_pool_take_locked(tt_class *c)

@@ -2352,11 +2352,20 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             h->can_read = true;
         }
     }
+    bool listed = false;
     {
         tt::ScopedLock l(hid_list.lock);
-        hid_list.handles.push_back(h);
-        __atomic_add_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
-        if (h->ev) __atomic_add_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
+        if (tt::try_vec_grow(hid_list.handles, hid_list.handles.size() + 1u)) {
+            hid_list.handles.push_back(h);
+            __atomic_add_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
+            if (h->ev) __atomic_add_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
+            listed = true;
+        }
+    }
+    if (!listed) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
     if (h->ev) {
         int abs[ABS_CNT];
@@ -2697,12 +2706,12 @@ void tt_hid_thread_gone(uint64_t thread)
                     h->syncs[sw++] = s;
                 }
             }
-            h->syncs.resize(sw);
+            h->syncs.erase(h->syncs.begin() + (ptrdiff_t)sw, h->syncs.end());
             if (!h->obj->port) {
                 for (auto *q : { &h->pending, &h->writes }) {
                     size_t qw = 0;
                     for (size_t i = 0; i < q->size(); i++) {
-                        if ((*q)[i].issuer == thread && tt_object_try_ref(h->obj)) {
+                        if ((*q)[i].issuer == thread && tt::try_vec_grow(hit, hit.size() + 1u) && tt_object_try_ref(h->obj)) {
                             hit.push_back({ h->obj, std::move((*q)[i]) });
                             h->completing.begin();
                         } else {
@@ -2712,7 +2721,8 @@ void tt_hid_thread_gone(uint64_t thread)
                     }
                     q->erase(q->begin() + (ptrdiff_t)qw, q->end());
                 }
-                if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
+                if (h->completing.under_way && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
+                    to_drain.push_back(h->obj);
             }
             pthread_mutex_unlock(&h->m);
         }

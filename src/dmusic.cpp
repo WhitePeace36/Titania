@@ -5690,11 +5690,63 @@ public:
     };
 private:
 
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicPerformanceObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->notif_queue_.empty()) {
+            DMUS_NOTIFICATION_PMSG_ *np = self->notif_queue_.front();
+            self->notif_queue_.pop_front();
+            self->live_pmsgs_.erase(np);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            free_pmsg_raw(np);
+        }
+        while (!self->live_pmsgs_.empty()) {
+            auto it = self->live_pmsgs_.begin();
+            void *ptr = it->first;
+            self->live_pmsgs_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            free_pmsg_raw(ptr);
+        }
+        while (!self->active_plays_.empty()) {
+            auto &ap = self->active_plays_.back();
+            if (auto *s = ap.state.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); s->release(); continue; }
+            if (auto *a = ap.ap.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); a->release(); continue; }
+            self->active_plays_.pop_back();
+        }
+        while (!self->playing_.empty()) {
+            auto *n = self->playing_.back().detach();
+            self->playing_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        while (!self->ports_.empty()) {
+            auto *n = self->ports_.back().detach();
+            self->ports_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        while (!self->pchannels_.empty()) {
+            auto it = self->pchannels_.begin();
+            auto *n = it->second.port.detach();
+            self->pchannels_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        if (auto *n = self->clock_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->graph_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->default_ap_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->dsound_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->dmusic_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        retry.end();
+        delete self;
+    }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
     {
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            delete this;
+            destroy(this);
     }
     static void mark_spawn_drain();
     static void retire_spawn_token(PlayerSpawnToken *tok);
@@ -6087,7 +6139,7 @@ private:
                 tok->spawner_ref = false;
             }
             delete tok;
-            if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+            drop_life_ref();
         }
     }
 
@@ -6170,7 +6222,7 @@ public:
 
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DirectMusicPerformanceObj *p)
     {
-        p->release_all_resources(true);
+        p->stop_player_thread();
         p->drop_life_ref();
     }
     ULONG WINAPI Release() override
@@ -8116,9 +8168,22 @@ class DirectMusicScriptObj final : public DMComBase<DirectMusicScriptObj, IDirec
         ComRef<DMUnknown> obj;
         VARIANT var = {};
         VarHolder() { tt_VariantInit(&var); }
-        ~VarHolder() { if (kind == Var) (void)tt_VariantClear(&var); }
+        ~VarHolder() { if (kind == Var && !tt_unwind_ending) (void)tt_VariantClear(&var); }
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                auto *o = obj.detach();
+                VARIANT v{};
+                bool has_var = (kind == Var);
+                if (has_var) { v = var; tt_VariantInit(&var); kind = Num; }
+                delete this;
+                if (!tt_unwind_ending) {
+                    if (o) o->release();
+                    if (has_var) (void)tt_VariantClear(&v);
+                }
+            }
+        }
         VarHolder(const VarHolder &) = delete;
         VarHolder &operator=(const VarHolder &) = delete;
     };
@@ -8139,6 +8204,7 @@ class DirectMusicScriptObj final : public DMComBase<DirectMusicScriptObj, IDirec
             return *this;
         }
         ~VarHolderRef() { if (p) p->release(); }
+        VarHolder *detach() noexcept { VarHolder *h = p; p = nullptr; return h; }
     };
     struct VarHolderPin {
         VarHolder *p;
@@ -8183,6 +8249,29 @@ class DirectMusicScriptObj final : public DMComBase<DirectMusicScriptObj, IDirec
 public:
     DirectMusicScriptObj() : core_(CLSID_DirectMusicScript_), dmobj_(this, &core_, true), persist_(this, &core_, nullptr, nullptr, true, true) {}
     ~DirectMusicScriptObj() { pthread_mutex_destroy(&mtx_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectMusicScriptObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->perf_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        while (!self->vars_.empty()) {
+            auto it = self->vars_.begin();
+            VarHolder *h = it->second.detach();
+            self->vars_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (h) h->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicScriptObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {

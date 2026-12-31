@@ -1899,14 +1899,32 @@ static void trans_ev_destroy_slot(TransEventSlot *s)
     if (obj) tt_object_release(obj);
     if (ow) tt_thread_unref(ow);
 }
+static void trans_ev_repush(void *p)
+{
+    auto *list = static_cast<TransEventSlot *>(p);
+    if (!list) return;
+    {
+        tt::PlainLock l(g_trans_ev_lock);
+        while (list) {
+            TransEventSlot *s = list;
+            list = s->next;
+            s->prev = nullptr;
+            s->next = g_trans_ev_head;
+            if (g_trans_ev_head) g_trans_ev_head->prev = s;
+            g_trans_ev_head = s;
+        }
+    }
+    tt_retire_drain_mark(&g_rpc_trans_ev_drain_hook);
+}
 /* 100% host-only drain hook: closes per-thread NT Event handles of finished/terminated threads. */
 static void trans_ev_drain_hook(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_trans_ev_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_rpc_trans_ev_drain_hook);
         return;
     }
+    tt::UnwindUndo repush(nullptr, trans_ev_repush, /*at_end=*/true);
     TransEventSlot *dead = nullptr;
     bool any_live = false;
     {
@@ -1923,13 +1941,19 @@ static void trans_ev_drain_hook(void)
             s = nx;
         }
         any_live = (g_trans_ev_head != nullptr);
+        repush.held(dead);
     }
     while (dead) {
         TransEventSlot *s = dead;
-        dead = s->next;
-        s->next = nullptr;
+        {
+            tt::NoStop ns;
+            dead = s->next;
+            repush.held(dead);
+            s->next = nullptr;
+        }
         trans_ev_destroy_slot(s);
     }
+    repush.end();
     if (any_live) tt_retire_drain_mark(&g_rpc_trans_ev_drain_hook);
 }
 struct TransEventTls {

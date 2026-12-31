@@ -208,9 +208,12 @@ void *worker(void *)
         /* the pads with waits, then their states without xs.lock */
         std::vector<uint32_t> joys;
         pthread_mutex_lock(&xs.lock);
-        for (tt_xusbh *h : xs.handles) if (!h->pending.empty()) joys.push_back(h->joy);
+        for (tt_xusbh *h : xs.handles)
+            if (!h->pending.empty() && tt::try_vec_grow(joys, joys.size() + 1u)) joys.push_back(h->joy);
         pthread_mutex_unlock(&xs.lock);
-        std::vector<std::pair<bool, tt_joy_pad>> st(joys.size());
+        std::vector<std::pair<bool, tt_joy_pad>> st;
+        if (!tt::try_vec_grow(st, joys.size())) continue;
+        st.resize(joys.size());
         for (size_t i = 0; i < joys.size(); i++) st[i].first = tt_joy_gamepad(joys[i], &st[i].second);
         /* Collect ready completions under xs.lock (pinning h->obj), then complete outside xs.lock */
         struct ReadyItem { tt_object *obj; tt_xusbh *h; tt_xusbh::pend p; DWORD status; DWORD n; uint8_t data[32]; };
@@ -226,7 +229,8 @@ void *worker(void *)
             for (size_t i = 0; i < h->pending.size(); i++) {
                 tt_xusbh::pend p = h->pending[i];
                 /* (a system-event wait never succeeds: no 29-byte state into its 24-byte buffer, whatever wait_done says) */
-                if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT) || !tt_object_try_ref(h->obj)) {
+                if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT) ||
+                    !tt::try_vec_grow(ready, ready.size() + 1u) || !tt_object_try_ref(h->obj)) {
                     if (pw != i) h->pending[pw] = h->pending[i];
                     pw++;
                     continue;
@@ -631,11 +635,16 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.xusb = h;
     h->obj = o;
+    bool listed = false;
     {
         tt::ScopedLock l(xs.lock);
-        xs.handles.push_back(h);
-        __atomic_add_fetch(&xs.open, 1, __ATOMIC_RELAXED);
+        if (tt::try_vec_grow(xs.handles, xs.handles.size() + 1u)) {
+            xs.handles.push_back(h);
+            __atomic_add_fetch(&xs.open, 1, __ATOMIC_RELAXED);
+            listed = true;
+        }
     }
+    if (!listed) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     TT_TRACE("xusb: open %s (pad %u, access %#x, flags %#x)\n", path, joy, (unsigned)access, (unsigned)flags);
     HANDLE hh = tt_handle_alloc(o);
     if (!hh) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full (unlists h) */
@@ -650,8 +659,9 @@ void tt_xusb_release(tt_object *o)
     std::vector<tt_xusbh::pend> left;
     {
         tt::ScopedLock l(xs.lock);
-        for (size_t i = 0; i < xs.handles.size(); i++) if (xs.handles[i] == h) { xs.handles.erase(xs.handles.begin() + (long)i); break; }
-        __atomic_sub_fetch(&xs.open, 1, __ATOMIC_RELAXED);
+        bool erased = false;
+        for (size_t i = 0; i < xs.handles.size(); i++) if (xs.handles[i] == h) { xs.handles.erase(xs.handles.begin() + (long)i); erased = true; break; }
+        if (erased) __atomic_sub_fetch(&xs.open, 1, __ATOMIC_RELAXED);
         left.swap(h->pending);
     }
     for (auto &p : left) complete(o, p, ST_CANCELLED, 0);
@@ -673,7 +683,8 @@ bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
         tt::ScopedLock l(xs.lock);
         size_t pw = 0;
         for (size_t i = 0; i < h->pending.size(); i++) {
-            if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial))
+            if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial) &&
+                tt::try_vec_grow(hit, hit.size() + 1u))
                 hit.push_back(h->pending[i]);
             else {
                 if (pw != i) h->pending[pw] = h->pending[i];
@@ -720,7 +731,7 @@ void tt_xusb_thread_gone(uint64_t thread)
      * xs.lock, a self-deadlock); a handle already being destroyed completes its own in tt_xusb_release */
     std::vector<std::pair<tt_object *, tt_xusbh::pend>> hit;
     std::vector<tt_object *> to_drain;
-    std::vector<tt_object *> sync_drops;
+    tt_xusbh::sync *sync_drops = nullptr;
     {
         tt::ScopedLock l(xs.lock);
         for (tt_xusbh *h : xs.handles) {
@@ -730,12 +741,12 @@ void tt_xusb_thread_gone(uint64_t thread)
                 if (s->issuer == thread) {
                     s->cancelled = true;
                     s->linked = false;
-                    if (--s->refs == 0) { sync_drops.push_back(s->obj); delete s; }
+                    if (--s->refs == 0) { s->next_drop = sync_drops; sync_drops = s; }
                 } else {
                     h->syncs[sw++] = s;
                 }
             }
-            h->syncs.resize(sw);
+            h->syncs.erase(h->syncs.begin() + (ptrdiff_t)sw, h->syncs.end());
             if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE)) continue;
             size_t pw = 0;
             for (size_t i = 0; i < h->pending.size(); i++) {
@@ -747,7 +758,7 @@ void tt_xusb_thread_gone(uint64_t thread)
                 /* before the ref: a dying handle completes it in tt_xusb_release, also without the APC (the thread never
                  * runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
                 h->pending[i].nt.apc = nullptr;
-                if (!tt_object_try_ref(h->obj)) {
+                if (!tt::try_vec_grow(hit, hit.size() + 1u) || !tt_object_try_ref(h->obj)) {
                     if (pw != i) h->pending[pw] = h->pending[i];
                     pw++;
                     continue;
@@ -756,7 +767,8 @@ void tt_xusb_thread_gone(uint64_t thread)
                 h->completing.begin();
             }
             h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
-            if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
+            if (h->completing.under_way && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
+                to_drain.push_back(h->obj);
         }
     }
     for (auto &p : hit) {
@@ -776,7 +788,13 @@ void tt_xusb_thread_gone(uint64_t thread)
         }
         tt_object_release(o);
     }
-    for (tt_object *o : sync_drops) tt_object_release(o);
+    while (sync_drops) {
+        tt_xusbh::sync *cur = sync_drops;
+        sync_drops = cur->next_drop;
+        tt_object *o = cur->obj;
+        delete cur;
+        if (o) tt_object_release(o);
+    }
     drain_deferred_syncs();
 }
 

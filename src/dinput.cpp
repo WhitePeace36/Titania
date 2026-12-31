@@ -552,6 +552,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     uint32_t ff_joy = 0;                      /* the connection ff_id belongs to */
     DWORD parts = 1;                          /* what was built lasts 1/parts of the duration */
     explicit Effect(Device *d, const GUID &g, DWORD t);
+    bool attach();
     ~Effect();
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     bool try_addref()
@@ -996,7 +997,7 @@ ff_stops Device::stop_effects_locked()
     ff_stops s;
     s.joy = d.joy_id;
     for (Effect *e : effects) {
-        if (e->ff_id >= 0) s.ids.push_back(e->ff_id);
+        if (e->ff_id >= 0 && tt::try_vec_grow(s.ids, s.ids.size() + 1u)) s.ids.push_back(e->ff_id);
         e->playing = false;
         e->has_pause = false;
         e->paused_at = 0;
@@ -1333,6 +1334,7 @@ void tt_dinput_foreground_lost(void)
     HWND excl_mouse = nullptr;
     bool lost_mouse = false, lost_kbd = false;
     pthread_mutex_lock(&di_lock);
+    (void)tt::try_vec_grow(stops, acquired.size());
     for (size_t i = acquired.size(); i-- > 0; ) {
         Device *dv = acquired[i];
         pthread_mutex_lock(&dv->lock);
@@ -1342,7 +1344,9 @@ void tt_dinput_foreground_lost(void)
                 if (dv->d.kind == MOUSE) lost_mouse = true;
                 else if (dv->d.kind == KBD) lost_kbd = true;
             }
-            stops.push_back(dv->unacquire_locked());
+            ff_stops st = dv->unacquire_locked();
+            if (!st.ids.empty() && tt::try_vec_grow(stops, stops.size() + 1u))
+                stops.push_back(std::move(st));
             __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&dv->lock);
@@ -2160,7 +2164,10 @@ public:
                             size_t cur = dv->queue.size();
                             size_t keep = cur < dv->buffer_size ? dv->buffer_size - cur : 0;
                             if (keep > n) keep = n;
-                            if (keep) dv->queue.insert(dv->queue.begin(), snap + (n - keep), snap + n);
+                            if (keep && tt::try_deque_push_n_ok(dv->queue, keep))
+                                dv->queue.insert(dv->queue.begin(), snap + (n - keep), snap + n);
+                            else if (keep)
+                                cleared_overflow = true;
                             if (keep < n) cleared_overflow = true;
                             __atomic_store_n(&dv->queue_len, (uint32_t)dv->queue.size(), __ATOMIC_RELEASE);
                         }
@@ -2419,7 +2426,11 @@ public:
         auto *st = new (std::nothrow) EffEnumState();
         if (!st) return DIERR_OUTOFMEMORY;
         pthread_mutex_lock(&v_->lock);
-        st->list.reserve(v_->effects.size());
+        if (!tt::try_vec_grow(st->list, v_->effects.size())) {
+            pthread_mutex_unlock(&v_->lock);
+            delete st;
+            return DIERR_OUTOFMEMORY;
+        }
         for (Effect *e : v_->effects) if (e->try_addref()) st->list.push_back(e);
         pthread_mutex_unlock(&v_->lock);
         tt::UnwindUndo undo(st, EffEnumState::drop);
@@ -3183,7 +3194,14 @@ Effect::Effect(Device *d, const GUID &g, DWORD t) : dev(d), guid(g), eff_type(t)
 {
     dev->addref();
     p.dwSize = sizeof p; p.dwGain = 10000; p.dwDuration = INFINITE_; p.dwTriggerButton = INFINITE_;
-    pthread_mutex_lock(&dev->lock); dev->effects.push_back(this); pthread_mutex_unlock(&dev->lock);
+}
+bool Effect::attach()
+{
+    pthread_mutex_lock(&dev->lock);
+    bool ok = tt::try_vec_grow(dev->effects, dev->effects.size() + 1u);
+    if (ok) dev->effects.push_back(this);
+    pthread_mutex_unlock(&dev->lock);
+    return ok;
 }
 WINAPI __attribute__((noinline, cold)) bool Effect::release_last(Effect *self, LONG *r)
 {
@@ -3545,8 +3563,11 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
     pthread_mutex_lock(&dev->lock);
     bool excl = exclusive_acquired(dev);
     std::vector<Effect *> others;
-    if (excl && (flags & DIES_SOLO))
-        for (Effect *o : dev->effects) if (o != this && o->playing && o->try_addref()) others.push_back(o);
+    if (excl && (flags & DIES_SOLO)) {
+        for (Effect *o : dev->effects)
+            if (o != this && o->playing && tt::try_vec_grow(others, others.size() + 1u) && o->try_addref())
+                others.push_back(o);
+    }
     int id = ff_id;
     uint32_t jid = id >= 0 ? ff_joy : dev->d.joy_id;
     pthread_mutex_unlock(&dev->lock);
@@ -3616,6 +3637,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::CreateEffect(const GUID *g, const 
     if (k < 0 || !kind_supported(v_->d.info, k)) return DIERR_DEVICENOTREG;
     Effect *ef = new (std::nothrow) Effect(v_, gid, effect_kinds[k].type);
     if (!ef) return DIERR_OUTOFMEMORY;
+    if (!ef->attach()) { ef->Release(); return DIERR_OUTOFMEMORY; }
     HRESULT hr = DI_OK;
     if (e) {
         hr = ef->SetParameters(e, esz == EFFECT_DX5 ? DIEP_ALLPARAMS_DX5 : DIEP_ALLPARAMS);
@@ -3700,7 +3722,10 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
     bool want_gain = false;
     if (excl) {
         if (cmd == DISFFC_RESET) {
-            list.reserve(v_->effects.size());
+            if (!tt::try_vec_grow(list, v_->effects.size())) {
+                pthread_mutex_unlock(&v_->lock);
+                return DIERR_OUTOFMEMORY;
+            }
             for (Effect *e : v_->effects) if (e->try_addref()) list.push_back(e);
             v_->paused = false; v_->actuators = true;
         } else if (cmd == DISFFC_STOPALL) stops = v_->stop_effects_locked();
@@ -4191,7 +4216,7 @@ public:
         void *da = nullptr;
         hr = dw->QueryInterface(s_->di8 ? IID_IDirectInputDevice8A : IID_IDirectInputDevice7A, &da);
         if (FAILED(hr) || !da) { dw->Release(); return FAILED(hr) ? hr : DIERR_OUTOFMEMORY; }
-        bool discard = false;
+        bool discard = false, oom = false;
         {
             tt::ScopedLock l(s_->lock);
             IDirectInputDevice8T<C> *cur = in();
@@ -4200,16 +4225,22 @@ public:
                 if (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) discard = true;
             }
             if (!discard) {
-                for (void *p : s_->in) if (p) s_->retired.push_back((tt::IUnknown *)p);   /* a poll may still be using them */
-                s_->guid = want;
-                __atomic_store_n(&s_->in[1], (void *)dw, __ATOMIC_RELEASE);
-                __atomic_store_n(&s_->in[0], da, __ATOMIC_RELEASE);
+                size_t need = (s_->in[0] ? 1u : 0u) + (s_->in[1] ? 1u : 0u);
+                if (need && !tt::try_vec_grow(s_->retired, s_->retired.size() + need)) {
+                    discard = true;
+                    oom = true;
+                } else {
+                    for (void *p : s_->in) if (p) s_->retired.push_back((tt::IUnknown *)p);   /* a poll may still be using them */
+                    s_->guid = want;
+                    __atomic_store_n(&s_->in[1], (void *)dw, __ATOMIC_RELEASE);
+                    __atomic_store_n(&s_->in[0], da, __ATOMIC_RELEASE);
+                }
             }
         }
         if (discard) {
             if (da) ((tt::IUnknown *)da)->Release();
             dw->Release();
-            return DIERR_ACQUIRED;
+            return oom ? DIERR_OUTOFMEMORY : DIERR_ACQUIRED;
         }
         return DI_OK;
     }

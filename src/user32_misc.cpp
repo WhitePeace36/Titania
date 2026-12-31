@@ -2890,9 +2890,19 @@ static WINAPI __attribute__((noinline)) void prop_unlink_locked(
         *del_count = 1;
         /* keep at most 1 deferred overwrite ref per atom until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
         if (p->atom_refs > 1) {
-            auto &def = st.deferred_atoms[w];
-            if (std::find(def.begin(), def.end(), *del_atom) == def.end()) def.push_back(*del_atom);
-            else *del_count = p->atom_refs;
+            auto it = st.deferred_atoms.find(w);
+            if (it != st.deferred_atoms.end()) {
+                auto &def = it->second;
+                if (std::find(def.begin(), def.end(), *del_atom) != def.end()) *del_count = p->atom_refs;
+                else if (tt::try_vec_grow(def, def.size() + 1u)) def.push_back(*del_atom);
+                else *del_count = p->atom_refs;
+            } else if (tt::try_hash_insert_probe(st.deferred_atoms, sizeof(ATOM) + 32u)) {
+                auto &def = st.deferred_atoms[w];
+                if (tt::try_vec_grow(def, def.size() + 1u)) def.push_back(*del_atom);
+                else { st.deferred_atoms.erase(w); *del_count = p->atom_refs; }
+            } else {
+                *del_count = p->atom_refs;
+            }
         }
     }
     if (p->prev) p->prev->next = p->next; else w->props = p->next;
@@ -2949,24 +2959,27 @@ void tt_user32::props_free(tt_window *w)
         tt::ScopedLock fl(wnd_msg_filter_lock);
         wnd_msg_filters.erase(w);
     }
-    std::vector<ATOM> to_del;
+    tt_prop *head = NULL;
+    std::vector<ATOM> def_atoms;
     {
         PropStripe &st = prop_stripe_for(w);
         tt::ScopedWrLock l(st.lock);
-        for (tt_prop *p = w->props, *n; p; p = n) {
-            n = p->next;
-            if (p->atom >= 0xC000u && p->atom_refs) to_del.insert(to_del.end(), p->atom_refs, (ATOM)p->atom);
-            free(p->name); free(p);
-        }
+        head = w->props;
         w->props = NULL;
         st.indices.erase(w);
         auto it = st.deferred_atoms.find(w);
         if (it != st.deferred_atoms.end()) {
-            to_del.insert(to_del.end(), it->second.begin(), it->second.end());
+            def_atoms = std::move(it->second);
             st.deferred_atoms.erase(it);
         }
     }
-    for (ATOM a : to_del) prop_delete_atom(a);
+    for (tt_prop *p = head, *n; p; p = n) {
+        n = p->next;
+        if (p->atom >= 0xC000u && p->atom_refs)
+            for (uint32_t k = 0; k < p->atom_refs; k++) prop_delete_atom((ATOM)p->atom);
+        free(p->name); free(p);
+    }
+    for (ATOM a : def_atoms) prop_delete_atom(a);
 }
 struct prop_wname {
     WCHAR buf[128];
