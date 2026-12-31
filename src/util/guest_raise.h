@@ -13,7 +13,7 @@ extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* raises the fault that the tt_peek_*, tt_poke_* or tt_mem_* just before met */
-static __attribute__((noinline, cold, unused)) void tt_raise_guest_fault(bool write)
+static WINAPI __attribute__((noinline, cold, unused)) void tt_raise_guest_fault(bool write)
 {
     const bool gp = tt_peek_fault_vm < 0;   /* a non-canonical address: Windows says a read of ~0 */
     const ULONG_PTR info[2] = { !gp && write, gp ? ~(ULONG_PTR)0 : (ULONG_PTR)tt_peek_fault_addr };

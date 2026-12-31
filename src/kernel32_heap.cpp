@@ -3859,7 +3859,7 @@ static inline void xheap_mark_lfh(xheap *x)
         __atomic_store_n(&x->hdr.RequestedFrontEndHeapType, (uint8_t)2, __ATOMIC_RELEASE);
     }
 }
-static inline void xheap_request_lfh(xheap *x)
+static TT_AI void xheap_request_lfh(xheap *x)
 {
     /* Win11 26100: HeapSetInformation(LFH) records RequestedFrontEndHeapType=2 and keeps
      * FrontEndHeapType=0 until allocations actually trigger LFH activation. */
@@ -4032,7 +4032,7 @@ static WINAPI __attribute__((noinline, cold)) xheap *process_heap_init(void)
     pthread_mutex_unlock(&ph_init_lock);
     return h;
 }
-static inline xheap *process_heap(void)
+static TT_AI xheap *process_heap(void)
 {
     xheap *h = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
     return __builtin_expect(h != NULL, 1) ? h : process_heap_init();
@@ -4723,7 +4723,7 @@ static WINAPI TT_NOSP HANDLE tt_GetProcessHeap(void)
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f | 0x1000u /* HEAP_CLASS_1 */, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed
  * before, too) fails with ERROR_INVALID_HANDLE. Bug: TRUE for anything */
-static bool __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val);
+static WINAPI bool __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val);
 
 static WINAPI BOOL tt_HeapDestroy(HANDLE h)
 {
@@ -5020,7 +5020,7 @@ static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs);
  * HeapOptimizeResources (3): HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version 1, Flags } (exactly 8 bytes) compacts
  * the heap, or the process heap for a NULL handle. Other classes: ignored, TRUE (Windows 10.0.26100) */
 static bool g_heap_term_on_corrupt = TT_64 ? true : false;
-static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
+static WINAPI TT_NOSP BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
 {
     switch (c) {
     case 0: {
@@ -5990,7 +5990,7 @@ static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::
     tt_ntdll_heap_destroy_hook(h, to_free);
 }
 
-static bool __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
+static WINAPI bool __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
 {
     bool ok = false;
     pthread_mutex_lock(&g_heap_meta_lock);
@@ -6180,7 +6180,7 @@ static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T
     return FALSE;
 }
 
-static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info, SIZE_T sz)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info, SIZE_T sz)
 {
     NTSTATUS pst = 0;
     if (cls == 0 /* HeapCompatibilityInformation */) {

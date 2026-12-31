@@ -159,7 +159,7 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentThreadStackL
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
-static __attribute__((noinline, cold)) void k32_raise_fault(bool write, NTSTATUS pst)
+static WINAPI __attribute__((noinline, cold)) void k32_raise_fault(bool write, NTSTATUS pst)
 {
     const bool gp = tt_peek_fault_vm < 0;
     const ULONG_PTR fa = gp ? ~(ULONG_PTR)0 : (ULONG_PTR)tt_peek_fault_addr;
@@ -223,9 +223,10 @@ static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *g
 }
 static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }
 static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
+extern "C" WINAPI int tt_ncpus_ms(void);   /* kernel32_sysinfo.cpp: 0-spill ms_abi cached topo_count */
 /* group 0 or ALL_PROCESSOR_GROUPS; another: 0 and ERROR_INVALID_PARAMETER */
-static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
-static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }   /* = RelationGroup (bug: the CPUs Linux could have) */
+static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus_ms() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus_ms() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }   /* = RelationGroup (bug: the CPUs Linux could have) */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp: 0-XMM rdtscp/sched_getcpu */
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
@@ -259,7 +260,7 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNum
 /* ProcThreadAttributeList: Win11 ABI layout (shared with spawn.cpp CreateProcess). */
 struct proc_thread_attr_ { DWORD_PTR attr; SIZE_T size; void *value; };
 struct attr_list { DWORD mask, size, count, pad; DWORD_PTR unk; proc_thread_attr_ a[1]; };
-static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD count, DWORD flags, SIZE_T *size)
+static WINAPI TT_NOSP BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD count, DWORD flags, SIZE_T *size)
 {
     if (flags || !size || count > (SIZE_MAX - offsetof(attr_list, a)) / sizeof(proc_thread_attr_))
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -6034,14 +6035,14 @@ static int machine_attributes(USHORT machine)
     if (machine == 0x8664) return 1 | 2;
     return machine == 0x14C && tt_wow64_i386_supported() ? 1 | 4 : 0;
 }
-static WINAPI LONG tt_IsWow64GuestMachineSupported(USHORT machine, BOOL *supported)
+static WINAPI TT_NOSP LONG tt_IsWow64GuestMachineSupported(USHORT machine, BOOL *supported)
 {
     if (!supported) return (LONG)0x80070057;   /* E_INVALIDARG */
     BOOL v = machine == 0x14C && tt_wow64_i386_supported();
     if (!tt_mem_writable(supported, sizeof *supported) || !tt_poke_copy(supported, &v, sizeof v)) return (LONG)0x80004003;   /* E_POINTER */
     return 0;   /* S_OK */
 }
-static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
+static WINAPI TT_NOSP LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
 {
     if (!attrs) return (LONG)0x80070057;
     int v = machine_attributes(machine);

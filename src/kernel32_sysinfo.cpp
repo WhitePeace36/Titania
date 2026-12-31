@@ -601,6 +601,12 @@ static const topo &get_topo(void)
     return *nt;
 }
 static int topo_count(void) { int n = get_topo().n; return n > 0 ? n : 1; }
+static WINAPI __attribute__((noinline, cold)) int topo_count_slow_ms(void) { return topo_count(); }
+extern "C" WINAPI int tt_ncpus_ms(void)
+{
+    if (const topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return t->n > 0 ? t->n : 1;
+    return topo_count_slow_ms();
+}
 static const std::vector<uint64_t> &get_nodes(void)
 {
     const topo &ct = get_topo();

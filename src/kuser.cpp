@@ -705,6 +705,10 @@ uint32_t tt_kuser_period_100ns(void)
 {
     return __atomic_load_n(&period_us, __ATOMIC_ACQUIRE) * 10u;
 }
+extern "C" WINAPI uint32_t tt_kuser_period_100ns_ms(void)
+{
+    return __atomic_load_n(&period_us, __ATOMIC_ACQUIRE) * 10u;
+}
 
 extern BOOL tt_processor_feature(DWORD f);
 

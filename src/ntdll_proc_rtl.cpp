@@ -177,7 +177,7 @@ static WINAPI NTSTATUS tt_RtlSetThreadPoolStartFunc(void *start_func, void *exit
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlCheckProcessParameters(void *params, const WCHAR *str, ULONG *out_val, ULONG flags)
+static WINAPI TT_NOSP NTSTATUS tt_RtlCheckProcessParameters(void *params, const WCHAR *str, ULONG *out_val, ULONG flags)
 {
     (void)str;
     (void)flags;
@@ -2071,7 +2071,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlDequeueUmsCompletionListItems(void *list, U
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetUmsCompletionListEvent(void *list, HANDLE *ev_out)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetUmsCompletionListEvent(void *list, HANDLE *ev_out)
 {
     NTSTATUS pst = 0;
     if (!ev_out) return ST_INVALID_PARAMETER;

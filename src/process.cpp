@@ -5795,16 +5795,16 @@ TT_EXPORTS("kernel32", process, TT_X(CreateThread), TT_X(TitaniaStackCallTest))
 /* ntdll bits DXVK & CRTs look up with GetProcAddress */
 /* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */
 static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_progress != 0; }
+extern "C" WINAPI uint32_t tt_kuser_period_100ns_ms(void);
 /* timer resolution in 100ns units; kuser.cpp honors requests down to 5000 (0.5 ms). */
-static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur)
 {
-    extern uint32_t tt_kuser_period_100ns(void);
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (!tt_probe_write_range(min, sizeof(ULONG), &pst) ||
         !tt_probe_write_range(max, sizeof(ULONG), &pst) ||
         !tt_probe_write_range(cur, sizeof(ULONG), &pst))
         return pst;
-    ULONG v_min = 156250, v_max = 5000, v_cur = tt_kuser_period_100ns();
+    ULONG v_min = 156250, v_max = 5000, v_cur = tt_kuser_period_100ns_ms();
     if (!tt_poke_copy(min, &v_min, sizeof v_min) ||
         !tt_poke_copy(max, &v_max, sizeof v_max) ||
         !tt_poke_copy(cur, &v_cur, sizeof v_cur))

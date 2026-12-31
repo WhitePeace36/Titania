@@ -1465,7 +1465,7 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
     free(a);
     return ok;
 }
-static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
+static WINAPI TT_NOSP BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
 {
     ensure_user_objects_init();
     DWORD f[3] = {};
@@ -2013,7 +2013,7 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
     }
     return true;
 }
-static WINAPI BOOL tt_SetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len) { return tt_SetUserObjectInformationW(h, index, buf, len); }
+static WINAPI TT_NOSP BOOL tt_SetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len) { return tt_SetUserObjectInformationW(h, index, buf, len); }
 static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWORD len, DWORD *needed)
 {
     ensure_user_objects_init();
@@ -5183,7 +5183,7 @@ static WINAPI BOOL tt_SetProcessRestrictionExemption(BOOL enable)
     return TRUE;
 }
 
-static WINAPI LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
+static WINAPI TT_NOSP LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
                                                                 const TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)
 {
     if (!pHitTestingInput || !pProximityEvaluation) {
