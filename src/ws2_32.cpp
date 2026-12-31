@@ -1286,8 +1286,9 @@ static void *reactor(void *arg)
             rel_quiescent(id, &my_rel_epoch);
             continue;
         }
-        int n;
-        if (__builtin_expect(!__atomic_load_n(&reactor_no_pwait2, __ATOMIC_RELAXED), 1)) {
+        int n = -1;
+        bool use_pwait2 = __builtin_expect(!__atomic_load_n(&reactor_no_pwait2, __ATOMIC_RELAXED), 1);
+        if (use_pwait2) {
             struct timespec ts, *pts = nullptr;
             if (wait_ns >= 0) {
                 uint64_t cap = (uint64_t)wait_ns > 86400000000000ull ? 86400000000000ull : (uint64_t)wait_ns;
@@ -1298,10 +1299,10 @@ static void *reactor(void *arg)
             n = epoll_pwait2(ep_fd, evs, 16, pts, open_mask);
             if (n < 0 && errno == ENOSYS) {
                 __atomic_store_n(&reactor_no_pwait2, true, __ATOMIC_RELAXED);
-                int wait_ms = wait_ns < 0 ? -1 : (((uint64_t)wait_ns + 999999ull) / 1000000ull > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)(((uint64_t)wait_ns + 999999ull) / 1000000ull));
-                n = epoll_pwait(ep_fd, evs, 16, wait_ms, open_mask);
+                use_pwait2 = false;
             }
-        } else {
+        }
+        if (!use_pwait2) {
             int wait_ms = wait_ns < 0 ? -1 : (((uint64_t)wait_ns + 999999ull) / 1000000ull > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)(((uint64_t)wait_ns + 999999ull) / 1000000ull));
             n = epoll_pwait(ep_fd, evs, 16, wait_ms, open_mask);
         }

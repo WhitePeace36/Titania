@@ -498,7 +498,7 @@ static WINAPI __attribute__((noinline, cold)) bool resume_clock(void)
 }
 /* never a reading of the clock itself while the page is kept: the next one, from the page, could be earlier */
 WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return resume_clock() ? tt_kuser_interrupt_time() : tt_interrupt_time_precise_100ns(); }
-WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return resume_clock() ? tt_kuser_system_time() : filetime_now(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return resume_clock() ? tt_kuser_system_time() : coarse_filetime_now(); }
 WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return resume_clock() ? tt_kuser_unbiased_time() : tt_unbiased_interrupt_time_precise_100ns(); }
 void tt_kuser_woke(void) { if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == CLOCK_SLOW) resume_clock(); }
 /* syscall(2) for a futex wait of a program's thread (frame_trace.h tt_wait_syscall) */
@@ -700,10 +700,6 @@ void tt_kuser_set_period_us(uint32_t req_us)
     }
     if (changed) kick();
     if (!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE)) resume_clock();
-}
-void tt_kuser_set_period(UINT ms)
-{
-    tt_kuser_set_period_us(ms && ms < 15 ? ms * 1000u : 0u);
 }
 uint32_t tt_kuser_period_100ns(void)
 {

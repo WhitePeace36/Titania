@@ -453,7 +453,62 @@ static void test_t8_afd_threadpool(void)
     if (tp_ev) CloseHandle(tp_ev);
 }
 
-int main(void)
+static long self_voluntary_switches(void)
+{
+    char buf[4096];
+    DWORD got = 0;
+    HANDLE f = CreateFileA("Z:\\proc\\thread-self\\status", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    ReadFile(f, buf, sizeof buf - 1, &got, NULL);
+    buf[got] = 0;
+    CloseHandle(f);
+    const char *p = strstr(buf, "\nvoluntary_ctxt_switches:");
+    return p ? atol(p + 25) : -1;
+}
+
+static int run_no_updater_child(void)
+{
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    CHECK(port != NULL, "no-updater IOCP");
+    if (!port) return 1;
+    long sw0 = self_voluntary_switches();
+    for (int i = 0; i < 15; i++) {
+        FILETIME ft; pStPrecise(&ft);
+        LARGE_INTEGER due; due.QuadPart = (LONGLONG)(ft64(ft) + 5000);   /* +0.5 ms absolute */
+        PVOID key = NULL, ctx = NULL; IO_STATUS_BLOCK iosb;
+        NTSTATUS st = pNtRem(port, &key, &ctx, &iosb, &due);
+        FILETIME after; GetSystemTimeAsFileTime(&after);
+        CHECK(st == 0x102, "no-updater abs NtRemoveIoCompletion st=%#lx", st);
+        CHECK(ft64(after) >= (ULONGLONG)due.QuadPart, "no-updater SystemTime < due");
+    }
+    long sw1 = self_voluntary_switches();
+    CloseHandle(port);
+    CHECK(sw0 >= 0 && sw1 >= sw0 && (sw1 - sw0) <= 90,
+          "no-updater 15 abs waits caused %ld voluntary switches (expected <=90, no 100ns spin)", sw1 - sw0);
+    return g_fails != 0;
+}
+
+static void test_t1_no_updater_abs(void)
+{
+    char me[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, me, sizeof me);
+    snprintf(cmd, sizeof cmd, "\"%s\" no-updater", me);
+    SetEnvironmentVariableA("TITANIA_TEST_NO_TICK_UPDATER", "1");
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    SetEnvironmentVariableA("TITANIA_TEST_NO_TICK_UPDATER", NULL);
+    CHECK(ok, "CreateProcess no-updater err=%lu", GetLastError());
+    if (!ok) return;
+    DWORD code = 99;
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 &&
+          GetExitCodeProcess(pi.hProcess, &code) && code == 0,
+          "no-updater child failed code=%lu", code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
@@ -471,8 +526,10 @@ int main(void)
 
     CHECK(pNtQTR && pNtSTR && pNtQPC && pNtRem && pNtRemEx && pNtOpenFile && pNtIoctl && pStPrecise, "missing ntdll/k32 exports");
     if (g_fails) return 1;
+    if (argc > 1 && !strcmp(argv[1], "no-updater")) return run_no_updater_child();
 
     test_t1_kuser();
+    test_t1_no_updater_abs();
     test_t2_qpc();
     test_t3_t7_iocp_wf();
     test_t8_afd_threadpool();
