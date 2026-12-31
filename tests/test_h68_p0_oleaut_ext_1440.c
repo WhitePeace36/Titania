@@ -106,12 +106,34 @@ static void test_oleaut_createtypelib(void)
     CHECK(ICreateTypeLib2_SetHelpContext(ctl, 42) == S_OK, "SetHelpContext");
 
     ICreateTypeInfo *cti = NULL;
+    CHECK(ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"BadOut", TKIND_INTERFACE, (ICreateTypeInfo **)g_ro_page) == E_POINTER, "CreateTypeInfo RO out");
+    CHECK(ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"BadOut", TKIND_INTERFACE, (ICreateTypeInfo **)g_noacc_page) == E_POINTER, "CreateTypeInfo NOACCESS out");
     hr = ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"ITestH68", TKIND_INTERFACE, &cti);
     CHECK(hr == S_OK && cti != NULL, "CreateTypeInfo hr=0x%lx", (unsigned long)hr);
     if (cti) {
         CHECK(ICreateTypeInfo_SetGuid(cti, &kGUID_Type1) == S_OK, "CTI SetGuid");
         CHECK(ICreateTypeInfo_SetDocString(cti, (LPOLESTR)L"TypeDoc68") == S_OK, "CTI SetDocString");
         CHECK(ICreateTypeInfo_SetHelpContext(cti, 77) == S_OK, "CTI SetHelpContext");
+        FUNCDESC fd;
+        memset(&fd, 0, sizeof(fd));
+        fd.memid = 1001;
+        fd.funckind = FUNC_PUREVIRTUAL;
+        fd.invkind = INVOKE_FUNC;
+        fd.callconv = CC_STDCALL;
+        fd.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHECK(ICreateTypeInfo_AddFuncDesc(cti, 0, &fd) == S_OK, "CTI AddFuncDesc");
+    }
+
+    ICreateTypeInfo *cti_rec = NULL;
+    hr = ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"RecH68", TKIND_RECORD, &cti_rec);
+    CHECK(hr == S_OK && cti_rec != NULL, "CreateTypeInfo TKIND_RECORD hr=0x%lx", (unsigned long)hr);
+    if (cti_rec) {
+        VARDESC vd;
+        memset(&vd, 0, sizeof(vd));
+        vd.memid = 2001;
+        vd.varkind = VAR_PERINSTANCE;
+        vd.elemdescVar.tdesc.vt = VT_I4;
+        CHECK(ICreateTypeInfo_AddVarDesc(cti_rec, 0, &vd) == S_OK, "CTI AddVarDesc on TKIND_RECORD");
     }
 
     ITypeLib *tl = NULL;
@@ -170,23 +192,100 @@ static void test_oleaut_createtypelib(void)
         CHECK(bH && wcscmp(bH, L"help68.chm") == 0, "GetDoc helpfile");
         SysFreeString(bN); SysFreeString(bD); SysFreeString(bH);
 
-        /* CreateTypeInfoView::GetDocumentation + GetContainingTypeLib */
+        /* CreateTypeInfoView bad-pointer & rollback checks (review items #2, #3, #4) */
         if (ti) {
             CHECK(ITypeInfo_GetDocumentation(ti, MEMBERID_NIL, (BSTR *)g_ro_page, NULL, NULL, NULL) == E_POINTER, "TI GetDoc RO");
             CHECK(ITypeInfo_GetDocumentation(ti, MEMBERID_NIL, &bN, &bD, &hc, (BSTR *)g_noacc_page) == E_POINTER, "TI GetDoc NOACCESS hf");
+            CHECK(ITypeInfo_GetDocumentation(ti, MEMBERID_NIL, NULL, NULL, &hc, NULL) == S_OK && hc == 77, "TI GetDoc NULL name/doc");
             CHECK(ITypeInfo_GetContainingTypeLib(ti, (ITypeLib **)g_ro_page, NULL) == E_POINTER, "GetContainingTypeLib RO out");
             CHECK(ITypeInfo_GetContainingTypeLib(ti, NULL, (UINT *)g_noacc_page) == E_POINTER, "GetContainingTypeLib NOACCESS idx");
             ITypeLib *ct = NULL; UINT cidx = 99;
             CHECK(ITypeInfo_GetContainingTypeLib(ti, &ct, &cidx) == S_OK && ct != NULL && cidx == 0, "GetContainingTypeLib valid");
             if (ct) ITypeLib_Release(ct);
+
+            /* Unprobed CreateTypeInfoView getters + ITypeInfo2 getters */
+            CHECK(ITypeInfo_GetTypeAttr(ti, (TYPEATTR **)g_ro_page) == E_POINTER, "TI GetTypeAttr RO");
+            CHECK(ITypeInfo_GetFuncDesc(ti, 0, (FUNCDESC **)g_ro_page) == E_POINTER, "TI GetFuncDesc RO");
+            CHECK(ITypeInfo_GetVarDesc(ti, 0, (VARDESC **)g_ro_page) == E_POINTER, "TI GetVarDesc RO");
+            CHECK(ITypeInfo_GetRefTypeOfImplType(ti, 0, (HREFTYPE *)g_ro_page) == E_POINTER, "TI GetRefTypeOfImplType RO");
+            CHECK(ITypeInfo_GetRefTypeOfImplType(ti, 0, (HREFTYPE *)g_noacc_page) == E_POINTER, "TI GetRefTypeOfImplType NOACCESS");
+            CHECK(ITypeInfo_GetImplTypeFlags(ti, 0, (INT *)g_ro_page) == E_POINTER, "TI GetImplTypeFlags RO");
+            CHECK(ITypeInfo_GetImplTypeFlags(ti, 0, (INT *)g_noacc_page) == E_POINTER, "TI GetImplTypeFlags NOACCESS");
+            CHECK(ITypeInfo_GetRefTypeInfo(ti, 0, (ITypeInfo **)g_ro_page) == E_POINTER, "TI GetRefTypeInfo RO");
+            CHECK(ITypeInfo_GetMops(ti, 1001, (BSTR *)g_ro_page) == E_POINTER, "TI GetMops RO");
+            CHECK(ITypeInfo_GetMops(ti, 1001, (BSTR *)g_noacc_page) == E_POINTER, "TI GetMops NOACCESS");
+            if (cti) {
+                CHECK(ICreateTypeInfo_AddRefTypeInfo(cti, ti, (HREFTYPE *)g_ro_page) == E_POINTER, "CTI AddRefTypeInfo RO");
+                /* >65536-char SetMops / GetMops round-trip */
+                const size_t kMopsLen = 70000;
+                WCHAR *mops_in = (WCHAR *)calloc(kMopsLen + 1, sizeof(WCHAR));
+                if (mops_in) {
+                    for (size_t i = 0; i < kMopsLen; ++i) mops_in[i] = L'M';
+                    mops_in[kMopsLen] = 0;
+                    BSTR bm_in = SysAllocString(mops_in);
+                    BSTR bm_out = NULL;
+                    CHECK(bm_in && ICreateTypeInfo_SetMops(cti, 0, bm_in) == S_OK, "CTI SetMops >65536");
+                    CHECK(ITypeInfo_GetMops(ti, 1001, &bm_out) == S_OK && bm_out && wcslen(bm_out) == kMopsLen, "TI GetMops >65536");
+                    if (bm_out) SysFreeString(bm_out);
+                    if (bm_in) SysFreeString(bm_in);
+                    free(mops_in);
+                }
+            }
+
+            ITypeInfo2 *ti2 = NULL;
+            static const GUID kIID_ITypeInfo2_l = { 0x00020412, 0x0000, 0x0000, { 0xC0,0,0,0,0,0,0,0x46 } };
+            if (ITypeInfo_QueryInterface(ti, &kIID_ITypeInfo2_l, (void **)&ti2) == S_OK && ti2) {
+                TYPEKIND tk2 = (TYPEKIND)-1;
+                ULONG tf2 = 999;
+                UINT vidx = 99;
+                VARIANT vc;
+                VariantInit(&vc);
+                CHECK(ITypeInfo2_GetTypeKind(ti2, (TYPEKIND *)g_ro_page) == E_POINTER, "TI2 GetTypeKind RO");
+                CHECK(ITypeInfo2_GetTypeKind(ti2, (TYPEKIND *)g_noacc_page) == E_POINTER, "TI2 GetTypeKind NOACCESS");
+                CHECK(ITypeInfo2_GetTypeKind(ti2, &tk2) == S_OK && tk2 == TKIND_INTERFACE, "TI2 GetTypeKind valid");
+                CHECK(ITypeInfo2_GetTypeFlags(ti2, (ULONG *)g_ro_page) == E_POINTER, "TI2 GetTypeFlags RO");
+                CHECK(ITypeInfo2_GetTypeFlags(ti2, (ULONG *)g_noacc_page) == E_POINTER, "TI2 GetTypeFlags NOACCESS");
+                CHECK(ITypeInfo2_GetTypeFlags(ti2, &tf2) == S_OK, "TI2 GetTypeFlags valid");
+                CHECK(ITypeInfo2_GetVarIndexOfMemId(ti2, 2001, (UINT *)g_ro_page) == E_POINTER, "TI2 GetVarIndexOfMemId RO");
+                CHECK(ITypeInfo2_GetDocumentation2(ti2, MEMBERID_NIL, 0, (BSTR *)g_ro_page, NULL, NULL) == E_POINTER, "TI2 GetDocumentation2 RO pHelp");
+                CHECK(ITypeInfo2_GetDocumentation2(ti2, MEMBERID_NIL, 0, NULL, (DWORD *)g_noacc_page, NULL) == E_POINTER, "TI2 GetDocumentation2 NOACCESS pCtx");
+                CHECK(ITypeInfo2_GetDocumentation2(ti2, MEMBERID_NIL, 0, NULL, NULL, (BSTR *)g_ro_page) == E_POINTER, "TI2 GetDocumentation2 RO pDll");
+                CHECK(ITypeInfo2_GetCustData(ti2, (const GUID *)g_noacc_page, &vc) == E_POINTER, "TI2 GetCustData NOACCESS guid");
+                CHECK(ITypeInfo2_GetCustData(ti2, &kGUID_Cust1, (VARIANT *)g_ro_page) == E_POINTER, "TI2 GetCustData RO out");
+                CHECK(ITypeInfo2_GetFuncCustData(ti2, 0, (const GUID *)g_noacc_page, &vc) == E_POINTER, "TI2 GetFuncCustData NOACCESS guid");
+                CHECK(ITypeInfo2_GetParamCustData(ti2, 0, 0, (const GUID *)g_noacc_page, &vc) == E_POINTER, "TI2 GetParamCustData NOACCESS guid");
+                CHECK(ITypeInfo2_GetVarCustData(ti2, 0, (const GUID *)g_noacc_page, &vc) == E_POINTER, "TI2 GetVarCustData NOACCESS guid");
+                CHECK(ITypeInfo2_GetImplTypeCustData(ti2, 0, (const GUID *)g_noacc_page, &vc) == E_POINTER, "TI2 GetImplTypeCustData NOACCESS guid");
+                ITypeInfo2_Release(ti2);
+            }
             ITypeInfo_Release(ti);
         }
+        if (cti_rec) {
+            ITypeInfo2 *rti2 = NULL;
+            static const GUID kIID_ITypeInfo2_r = { 0x00020412, 0x0000, 0x0000, { 0xC0,0,0,0,0,0,0,0x46 } };
+            if (ICreateTypeInfo_QueryInterface(cti_rec, &kIID_ITypeInfo2_r, (void **)&rti2) == S_OK && rti2) {
+                UINT vidx = 99;
+                CHECK(ITypeInfo2_GetVarIndexOfMemId(rti2, 2001, (UINT *)g_ro_page) == E_POINTER, "Rec TI2 GetVarIndexOfMemId RO");
+                CHECK(ITypeInfo2_GetVarIndexOfMemId(rti2, 2001, &vidx) == S_OK && vidx == 0, "Rec TI2 GetVarIndexOfMemId valid");
+                ITypeInfo2_Release(rti2);
+            }
+        }
 
-        /* LiveTypeComp::QueryInterface */
+        /* LiveTypeComp::QueryInterface + Bind/BindType bad pointers */
         ITypeComp *tc = NULL;
         CHECK(ITypeLib_GetTypeComp(tl, &tc) == S_OK && tc != NULL, "GetTypeComp valid");
         if (tc) {
+            ITypeInfo *b_ti = NULL;
+            DESCKIND b_dk = DESCKIND_NONE;
+            BINDPTR b_bp;
+            ITypeComp *b_tc = NULL;
+            memset(&b_bp, 0, sizeof(b_bp));
             check_qi_fault_safety("LiveTypeComp", (IUnknown *)tc, &kIID_ITypeComp_l, &kIID_IUnknown_l, 1);
+            CHECK(ITypeComp_Bind(tc, (LPOLESTR)L"ITestH68", 0, 0, (ITypeInfo **)g_ro_page, &b_dk, &b_bp) == E_POINTER, "LiveTypeComp Bind RO ppTInfo");
+            CHECK(ITypeComp_Bind(tc, (LPOLESTR)L"ITestH68", 0, 0, &b_ti, (DESCKIND *)g_ro_page, &b_bp) == E_POINTER, "LiveTypeComp Bind RO pDescKind");
+            CHECK(ITypeComp_Bind(tc, (LPOLESTR)L"ITestH68", 0, 0, &b_ti, &b_dk, (BINDPTR *)g_noacc_page) == E_POINTER, "LiveTypeComp Bind NOACCESS pBindPtr");
+            CHECK(ITypeComp_BindType(tc, (LPOLESTR)L"ITestH68", 0, (ITypeInfo **)g_ro_page, &b_tc) == E_POINTER, "LiveTypeComp BindType RO ppTInfo");
+            CHECK(ITypeComp_BindType(tc, (LPOLESTR)L"ITestH68", 0, &b_ti, (ITypeComp **)g_noacc_page) == E_POINTER, "LiveTypeComp BindType NOACCESS ppTComp");
             ITypeComp_Release(tc);
         }
 
@@ -249,14 +348,16 @@ static void test_oleaut_createtypelib(void)
             CHECK(hr == S_OK && found == TRUE, "IsName >65536 chars hr=0x%lx found=%d", (unsigned long)hr, found);
             CHECK(wcscmp(long_qry, long_def) == 0, "IsName >65536 chars canonicalized in-place");
 
-            /* FindName with >65536-char name + bad pointer safety */
+            /* FindName with >65536-char name + bad pointer safety (no dangling ppTInfo on rgMemId fault) */
             ITypeInfo *fn_ti[2] = { NULL, NULL };
             MEMBERID fn_mid[2] = { 0, 0 };
             USHORT fn_cnt = 2;
             CHECK(ITypeLib_FindName(tl, long_qry, 0, fn_ti, fn_mid, (USHORT *)g_ro_page) == E_POINTER, "FindName RO pcFound");
             CHECK(ITypeLib_FindName(tl, long_qry, 0, (ITypeInfo **)g_ro_page, fn_mid, &fn_cnt) == E_POINTER, "FindName RO ppTInfo");
             fn_cnt = 2;
-            CHECK(ITypeLib_FindName(tl, long_qry, 0, fn_ti, (MEMBERID *)g_noacc_page, &fn_cnt) == E_POINTER, "FindName NOACCESS rgMemId");
+            fn_ti[0] = NULL;
+            CHECK(ITypeLib_FindName(tl, long_qry, 0, fn_ti, (MEMBERID *)g_noacc_page, &fn_cnt) == E_POINTER && fn_ti[0] == NULL,
+                  "FindName NOACCESS rgMemId leaves ppTInfo[0]==NULL");
             fn_cnt = 2;
             hr = ITypeLib_FindName(tl, long_qry, 0, fn_ti, fn_mid, &fn_cnt);
             CHECK(hr == S_OK && fn_cnt == 1 && fn_ti[0] != NULL && fn_mid[0] == MEMBERID_NIL,
@@ -271,6 +372,7 @@ static void test_oleaut_createtypelib(void)
 
     if (tl2) ITypeLib2_Release(tl2);
     if (tl) ITypeLib_Release(tl);
+    if (cti_rec) ICreateTypeInfo_Release(cti_rec);
     if (cti) ICreateTypeInfo_Release(cti);
     ICreateTypeLib2_Release(ctl);
 }
