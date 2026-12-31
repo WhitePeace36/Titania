@@ -4919,6 +4919,65 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     return (NTSTATUS)r;
 }
 
+/* Internal multi-wait appending a host-owned waitable object (e.g. D3DKMTWaitForVerticalBlankEvent2)
+ * directly to objs[count] without allocating a guest-visible handle table entry. */
+NTSTATUS tt_wait_multi_nt_extra(DWORD count, const HANDLE *hs, tt_object *extra_obj, const LONGLONG *timeout)
+{
+    if (!extra_obj || count == 0 || count > 63) return (NTSTATUS)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    int64_t v = 0;
+    if (timeout) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
+        prel = nt_timeout_val_to_rel(v, &ts);
+    }
+    tt::UnwindUndo mr_undo((void *)nullptr, sync_retire_multi_cb, /*at_end=*/true);
+    tt_nosuspend_enter();
+    sync_multi_refs *mr = sync_multi_alloc();
+    if (mr) mr_undo.held(mr);
+    tt_nosuspend_leave();
+    if (!mr) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    tt_object **objs = mr->objs;
+    for (DWORD i = 0; i < count; i++) {
+        HANDLE h = hs[i];
+        if (BEHIND_ARRAYS(h)) {
+            tt_nosuspend_enter();
+            NTSTATUS st = wait_ref_behind(h, &objs[i]);
+            if (!st) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (st) { sync_multi_drop_unguard(mr, mr_undo); return st; }
+        } else {
+            tt_nosuspend_enter();
+            objs[i] = href(h, 0);
+            if (objs[i]) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (!objs[i]) { sync_multi_drop_unguard(mr, mr_undo); return (NTSTATUS)0xC0000008; }
+            if (!wait_access_ok(h)) { sync_multi_drop_unguard(mr, mr_undo); return (NTSTATUS)0xC0000022; }
+        }
+        if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
+            NTSTATUS st = wait_refused(objs[i]);
+            sync_multi_drop_unguard(mr, mr_undo);
+            return st;
+        }
+    }
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&extra_obj->refs, 1, __ATOMIC_ACQ_REL);
+    objs[count] = extra_obj;
+    __atomic_store_n(&mr->count, count + 1, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    for (DWORD i = 0; i < count; i++) {
+        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(objs[i]);
+        if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
+            ms_proc_sync(objs[i]);
+    }
+    DWORD err = 0;
+    DWORD r = wait_core(objs, count + 1, false, prel, false, NULL, NULL, &err, false, &mr_undo, nullptr, mr);
+    sync_multi_drop_unguard(mr, mr_undo);
+    if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
+    return (NTSTATUS)r;
+}
+
 /* SysV entry points for other subsystems (user32 MsgWaitForMultipleObjectsEx, ntdll) */
 DWORD tt_wait_ex(DWORD count, const HANDLE *hs, bool wait_all, DWORD timeout, bool alertable, bool (*extra)(void))
 {

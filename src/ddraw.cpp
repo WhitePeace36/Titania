@@ -4027,6 +4027,51 @@ HRESULT TT_NOSP SurfIface::BltFast(DWORD x, DWORD y, void *srcp, RECT *psr, DWOR
 }
 
 struct FlipWaitState { Surface *s; DirectDraw *d; PresentJob pj; FlipWaitState *next_retired = nullptr; };
+static constexpr unsigned FLIP_WAIT_POOL_CAP = 64;
+static FlipWaitState *g_flip_wait_pool[FLIP_WAIT_POOL_CAP];
+static int32_t g_flip_wait_pool_n = 0;
+static uint32_t g_flip_wait_pool_hint = 0;
+
+static FlipWaitState *flip_wait_try_pop(void)
+{
+    if (__atomic_load_n(&g_flip_wait_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_flip_wait_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < FLIP_WAIT_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (FLIP_WAIT_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_flip_wait_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (FlipWaitState *st = __atomic_exchange_n(&g_flip_wait_pool[idx], (FlipWaitState *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_flip_wait_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_flip_wait_pool_hint, idx, __ATOMIC_RELAXED);
+            *st = { nullptr, nullptr, {}, nullptr };
+            return st;
+        }
+    }
+    return nullptr;
+}
+static bool flip_wait_try_push(FlipWaitState *st)
+{
+    if (!st) return false;
+    if (__atomic_load_n(&g_flip_wait_pool_n, __ATOMIC_RELAXED) >= (int32_t)FLIP_WAIT_POOL_CAP) return false;
+    *st = { nullptr, nullptr, {}, nullptr };
+    unsigned start = __atomic_load_n(&g_flip_wait_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < FLIP_WAIT_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (FLIP_WAIT_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_flip_wait_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        FlipWaitState *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_flip_wait_pool[idx], &exp, st, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_flip_wait_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_flip_wait_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static void flip_wait_free(FlipWaitState *st)
+{
+    if (st && !flip_wait_try_push(st)) delete st;
+}
 static FlipWaitState *g_retired_flip_waits = nullptr;
 static Surface *g_retired_flip_surfs = nullptr;
 static DirectDraw *g_retired_flip_dds = nullptr;
@@ -4093,7 +4138,7 @@ static void flip_wait_cleanup(void *x)
     Surface *ps = st->s; DirectDraw *pd = st->d;
     PresentJob pj = st->pj;
     st->s = nullptr; st->d = nullptr; st->pj = {};
-    delete st;
+    flip_wait_free(st);
     pj.cancel();
     if (pd) dd_internal_release(pd);
     if (ps) surf_release(ps);
@@ -4262,9 +4307,15 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
             }
             if (__builtin_expect(last, 0)) dd_internal_destroy_final(d);
         };
-        auto *wst = new (std::nothrow) FlipWaitState{ nullptr, nullptr, {}, nullptr };
+        tt::UnwindUndo wait_undo((void *)nullptr, flip_wait_end_cleanup, /*at_end=*/true);
+        FlipWaitState *wst = nullptr;
+        {
+            tt::NoStop ns;
+            wst = flip_wait_try_pop();
+            if (!wst) wst = new (std::nothrow) FlipWaitState{ nullptr, nullptr, {}, nullptr };
+            if (wst) wait_undo.held(wst);
+        }
         if (wst) {
-            tt::UnwindUndo wait_undo(wst, flip_wait_end_cleanup, /*at_end=*/true);
             tp.reset();
             for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(flip_mon, i ? now_ns() : wait_from);
             {
@@ -4281,10 +4332,12 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
                 wait_undo.end();
                 pj = wst->pj;
                 wst->pj = {};
+                if (flip_wait_try_push(wst)) wst = nullptr;
             }
             delete wst;
             drop_d_atomic();
         } else {
+            wait_undo.end();
             tp.reset();
             for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(flip_mon, i ? now_ns() : wait_from);
             tt::UnwindUndo pj_undo((void *)nullptr, [](void *p) { if (p) static_cast<PresentJob *>(p)->cancel(); });

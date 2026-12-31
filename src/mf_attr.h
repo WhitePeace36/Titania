@@ -283,15 +283,30 @@ protected:
             }
         }
     }
-    Value *find(const GUID &k)
+    inline __attribute__((always_inline)) Value *find(const GUID &k)
     {
         for (auto &i : items_) if (guid_eq(i.first, k)) return &i.second;
         return nullptr;
     }
-    static bool copy_key(const GUID &k, GUID *out)
+    static inline __attribute__((always_inline)) bool copy_key(const GUID &k, GUID *out)
     {
         const GUID *pk = tt_refiid_ptr(k);
-        return pk && tt_mem_readable(pk, sizeof(GUID)) && tt_probe_peek_copy(out, pk, sizeof(GUID));
+        return pk && tt_probe_read_guid_ms(pk, out);
+    }
+    inline __attribute__((always_inline)) HRESULT get_scalar_ms(const GUID &k, DWORD vt, void *out, size_t n)
+    {
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
+        alignas(8) uint64_t val[2] = {};
+        {
+            CallLock l(&lock_);
+            Value *v = find(key);
+            if (!v) return MF_E_ATTRIBUTENOTFOUND;
+            if (v->vt != vt) return MF_E_INVALIDTYPE;
+            memcpy(val, &v->g, n);
+        }
+        if (out && !tt_probe_poke_copy(out, val, n)) return E_POINTER;
+        return S_OK;
     }
     HRESULT get(const GUID &k, DWORD vt, Value *out)
     {
@@ -377,9 +392,9 @@ public:
         }
         return to_prop(copy, value);
     }
-    HRESULT WINAPI GetItemType(const GUID &k, DWORD *type) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetItemType(const GUID &k, DWORD *type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        if (!type) return E_POINTER;
         GUID key;
         if (!copy_key(k, &key)) return E_POINTER;
         DWORD vt = 0;
@@ -451,29 +466,21 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetUINT32(const GUID &k, UINT *value) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetUINT32(const GUID &k, UINT *value) override
     {
-        Value v; HRESULT hr = get(k, T_UINT32, &v);
-        if (hr >= 0 && value && !tt_probe_poke_copy(value, &v.u32, sizeof(v.u32))) return E_POINTER;
-        return hr;
+        return get_scalar_ms(k, T_UINT32, value, sizeof(*value));
     }
-    HRESULT WINAPI GetUINT64(const GUID &k, ULONGLONG *value) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetUINT64(const GUID &k, ULONGLONG *value) override
     {
-        Value v; HRESULT hr = get(k, T_UINT64, &v);
-        if (hr >= 0 && value && !tt_probe_poke_copy(value, &v.u64, sizeof(v.u64))) return E_POINTER;
-        return hr;
+        return get_scalar_ms(k, T_UINT64, value, sizeof(*value));
     }
-    HRESULT WINAPI GetDouble(const GUID &k, double *value) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDouble(const GUID &k, double *value) override
     {
-        Value v; HRESULT hr = get(k, T_DOUBLE, &v);
-        if (hr >= 0 && value && !tt_probe_poke_copy(value, &v.d, sizeof(v.d))) return E_POINTER;
-        return hr;
+        return get_scalar_ms(k, T_DOUBLE, value, sizeof(*value));
     }
-    HRESULT WINAPI GetGUID(const GUID &k, GUID *value) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetGUID(const GUID &k, GUID *value) override
     {
-        Value v; HRESULT hr = get(k, T_GUID, &v);
-        if (hr >= 0 && value && !tt_probe_poke_copy(value, &v.g, sizeof(v.g))) return E_POINTER;
-        return hr;
+        return get_scalar_ms(k, T_GUID, value, sizeof(*value));
     }
     HRESULT WINAPI GetStringLength(const GUID &k, UINT *len) override
     {
@@ -701,9 +708,9 @@ public:
     }
     HRESULT WINAPI __attribute__((no_stack_protector)) LockStore() override { return tt_mf_attr_lock(&lock_); }
     HRESULT WINAPI __attribute__((no_stack_protector)) UnlockStore() override { return tt_mf_attr_unlock(&lock_); }
-    HRESULT WINAPI GetCount(UINT *count) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetCount(UINT *count) override
     {
-        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
+        if (!count) return E_POINTER;
         UINT n = 0;
         {
             CallLock l(&lock_);

@@ -1487,7 +1487,7 @@ void tt_module_free(HMODULE h)
     refs_left_go();
 }
 bool tt_loader::refs_left;
-void tt_loader::refs_left_go(void)
+WINAPI __attribute__((noinline, cold)) void tt_loader::refs_left_go(void)
 {
     while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST)) {
         tt::UnwindUndo lk_u(nullptr, tt_loader_unlock_unwind, /*at_end=*/true);

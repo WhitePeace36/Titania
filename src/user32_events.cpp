@@ -28,7 +28,7 @@ void tt_menu_cancel_mode(HWND h);                               /* menu.cpp */
 void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r);
 void tt_scroll_created(HWND h, DWORD style);                    /* scrollbar.cpp */
 void tt_scroll_paint_nc(HWND h, HDC dc, bool whole);
-bool tt_menu_in_mode(void);
+WINAPI bool tt_menu_in_mode(void);
 HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child); /* shell_ext.cpp */
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 POINT default_min_track(DWORD style, DWORD ex, const RECT &ins);   /* user32_window.cpp */
@@ -189,7 +189,7 @@ static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
  * compositor: GetKeyState(VK_LBUTTON) is up afterwards and no WM_LBUTTONUP arrives, as on Windows.
  * The window's position as the application sees it does not change (Wayland reports none), so
  * GetWindowRect, ScreenToClient and the mouse coordinates stay consistent with each other. */
-HWND tt_user32::set_capture(HWND h)
+WINAPI HWND tt_user32::set_capture(HWND h)
 {
     HWND o = __atomic_exchange_n(&capture_hwnd, h, __ATOMIC_ACQ_REL);
     if (o) {

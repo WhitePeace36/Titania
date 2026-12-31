@@ -1796,18 +1796,19 @@ static WINAPI BOOL tt_SetDisplayAutoRotationPreferences(UINT32 orientation)
 #define DPI_CTX_PMV2 0x22u
 static pthread_once_t proc_dpi_once = PTHREAD_ONCE_INIT;
 static bool proc_dpi_api;                     /* the program made the process aware by API (not the manifest, not unaware) */
-static UINT dpi_from_monitor(const tt_monitor *m)
+extern "C" WINAPI tt_monitor *tt_wl_monitor_ms(int i);
+static inline UINT dpi_from_monitor(const tt_monitor *m)
 {
     if (!m) return 96;
     if (m->scale120 >= 120u) {
         UINT d = (m->scale120 * 4u + 2u) / 5u;
         return d ? d : 96;
     }
-    UINT d = (UINT)lround(96.0 * m->scale);
+    double s = m->scale;
+    UINT d = (s > 0.0) ? (UINT)(96.0 * s + 0.5) : 0u;
     return d ? d : 96;
 }
-static UINT real_system_dpi(void) { return dpi_from_monitor(tt_wl_monitor(0)); }
-static WINAPI __attribute__((noinline)) UINT real_system_dpi_ms(void) { return real_system_dpi(); }
+static WINAPI TT_NOSP __attribute__((noinline)) UINT real_system_dpi_ms(void) { return dpi_from_monitor(tt_wl_monitor_ms(0)); }
 /* the system DPI the process sees: the output's only once it is aware by API (see above) */
 static inline UINT system_dpi(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi_ms() : 96; }
 static inline uint32_t ctx_system_at(UINT dpi) { return 0x11u | (dpi << 8); }

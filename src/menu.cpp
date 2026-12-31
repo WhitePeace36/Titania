@@ -2693,7 +2693,7 @@ void tt_menu_thread_ended(tt_thread *th)
     }
     if (owner) post(owner, 0, 0, 0);
 }
-[[gnu::noinline]] bool tt_menu_in_mode(void)
+WINAPI [[gnu::noinline]] bool tt_menu_in_mode(void)
 {
     if (active_tracker()) tt_undo_left();
     return active_tracker() != nullptr;

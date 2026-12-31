@@ -4395,12 +4395,57 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTWaitForVerticalBlankEvent(void *p)
     return kmt_wait_vblank_slow(d.hAdapter, d.VidPnSourceId);
 }
 
+extern bool tt_process_is_shutting_down(void);
+extern NTSTATUS tt_wait_multi_nt_extra(DWORD count, const HANDLE *hs, tt_object *extra_obj, const LONGLONG *timeout);
+
 struct KmtVblank2Cleanup {
     tt_vblank_ev_reg reg;
-    HANDLE ev_h;
     tt_object *ev_obj;
     KmtVblank2Cleanup *next_retired;
 };
+
+static constexpr unsigned KMT_VB2_POOL_CAP = 64;
+static KmtVblank2Cleanup *g_kmt_vb2_pool[KMT_VB2_POOL_CAP];
+static int32_t g_kmt_vb2_pool_n = 0;
+static uint32_t g_kmt_vb2_pool_hint = 0;
+
+static KmtVblank2Cleanup *kmt_vb2_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_kmt_vb2_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_kmt_vb2_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < KMT_VB2_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (KMT_VB2_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_kmt_vb2_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (KmtVblank2Cleanup *c = __atomic_exchange_n(&g_kmt_vb2_pool[idx], (KmtVblank2Cleanup *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_kmt_vb2_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kmt_vb2_pool_hint, idx, __ATOMIC_RELAXED);
+            return c;
+        }
+    }
+    return nullptr;
+}
+
+static bool kmt_vb2_pool_try_push(KmtVblank2Cleanup *c)
+{
+    if (!c || !c->ev_obj || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_kmt_vb2_pool_n, __ATOMIC_RELAXED) >= (int32_t)KMT_VB2_POOL_CAP) return false;
+    c->reg = {};
+    c->next_retired = nullptr;
+    unsigned start = __atomic_load_n(&g_kmt_vb2_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < KMT_VB2_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (KMT_VB2_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_kmt_vb2_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        KmtVblank2Cleanup *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_kmt_vb2_pool[idx], &exp, c, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_kmt_vb2_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_kmt_vb2_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
 
 static KmtVblank2Cleanup *g_kmt_vb2_retired = nullptr;
 static void kmt_vb2_drain_retired(void);
@@ -4419,13 +4464,17 @@ static void kmt_vb2_retire_push_list(KmtVblank2Cleanup *list)
 
 static void kmt_vb2_destroy(KmtVblank2Cleanup *c)
 {
-    HANDLE h = c->ev_h;
     tt_object *o = c->ev_obj;
-    c->ev_h = nullptr;
     c->ev_obj = nullptr;
-    if (h) tt_handle_close_if(h, o);
     if (o) tt_object_release(o);
     delete c;
+}
+
+static void kmt_vb2_recycle(KmtVblank2Cleanup *c)
+{
+    if (!c) return;
+    if (c->ev_obj) tt_event_reset(c->ev_obj);
+    if (!kmt_vb2_pool_try_push(c)) kmt_vb2_destroy(c);
 }
 
 static void kmt_vb2_drain_retired(void)
@@ -4454,7 +4503,7 @@ static void kmt_vb2_drain_retired(void)
             c->next_retired = nullptr;
         }
         list = nxt;
-        kmt_vb2_destroy(c);
+        kmt_vb2_recycle(c);
     }
     repush.end();
 }
@@ -4501,21 +4550,21 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_vblank2_slow(con
     KmtVblank2Cleanup *cl = nullptr;
     {
         tt::NoStop ns;
-        cl = new (std::nothrow) KmtVblank2Cleanup{};
-        if (cl) {
-            tt_object *ev = tt_object_new(TT_OBJ_EVENT);
-            if (ev) {
-                ev->u.event.manual = true;
-                ev->u.event.signaled = false;
-                cl->ev_obj = ev;
-                __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
-                cl->ev_h = tt_handle_alloc(ev);
-                if (!cl->ev_h) __atomic_sub_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
+        cl = kmt_vb2_pool_try_pop();
+        if (!cl) {
+            cl = new (std::nothrow) KmtVblank2Cleanup{};
+            if (cl) {
+                tt_object *ev = tt_object_new(TT_OBJ_EVENT);
+                if (ev) {
+                    ev->u.event.manual = true;
+                    ev->u.event.signaled = false;
+                    cl->ev_obj = ev;
+                }
             }
-            undo.held(cl);
         }
+        if (cl) undo.held(cl);
     }
-    if (!cl || !cl->ev_h) {
+    if (!cl || !cl->ev_obj) {
         if (cl) {
             {
                 tt::NoStop ns;
@@ -4526,10 +4575,6 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_vblank2_slow(con
         return KMT_STATUS_NO_MEMORY;
     }
     tt_vblank_ev_register(&cl->reg, cl->ev_obj);
-
-    HANDLE hs[9];
-    for (UINT i = 0; i < d.NumObjects; i++) hs[i] = d.ObjectHandleArray[i];
-    hs[d.NumObjects] = cl->ev_h;
 
     NTSTATUS ret = KMT_STATUS_SUCCESS;
     for (;;) {
@@ -4542,17 +4587,19 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_vblank2_slow(con
         int64_t next = v.last_ns + v.period_ns;
         int64_t rem_ns = next > now ? next - now : 0;
         *due_sc.get() = rem_ns > 0 ? -((rem_ns + 99) / 100) : -1;
-        st = tt_wait_multi_nt(d.NumObjects + 1u, hs, false, false, (const LONGLONG *)due_sc.get());
+        st = tt_wait_multi_nt_extra(d.NumObjects, d.ObjectHandleArray, cl->ev_obj, (const LONGLONG *)due_sc.get());
         if (st < 0) { ret = st; break; }
         if (st == 0x102 /* STATUS_TIMEOUT */ || (UINT)st == d.NumObjects) continue;
         break;
     }
     tt_vblank_ev_unregister(&cl->reg);
+    tt_event_reset(cl->ev_obj);
     {
         tt::NoStop ns;
         undo.end();
+        if (kmt_vb2_pool_try_push(cl)) cl = nullptr;
     }
-    kmt_vb2_destroy(cl);
+    if (cl) kmt_vb2_destroy(cl);
     return ret;
 }
 

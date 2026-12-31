@@ -700,7 +700,7 @@ HANDLE tt_kbd_load(const WCHAR *klid_str, UINT flags)
     if (flags & 0x1 /* KLF_ACTIVATE */) active_hkl = l->hkl;
     return l->hkl;
 }
-HANDLE tt_kbd_resolve(HANDLE hkl, HANDLE cur, bool set_active)
+WINAPI HANDLE tt_kbd_resolve(HANDLE hkl, HANDLE cur, bool set_active)
 {
     KbdLock g;
     ensure_locked();

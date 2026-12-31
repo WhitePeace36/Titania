@@ -647,7 +647,7 @@ LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
 WINAPI LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
 void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
-bool same_input_queue(DWORD a, DWORD b);
+WINAPI bool same_input_queue(DWORD a, DWORD b);
 bool is_interactive_winsta(void);
 void clip_cursor_reset(void);
 void clip_cursor_reset_owned(void);
@@ -678,7 +678,7 @@ void sent_async_free(tt_sent *s);
 void set_active(tt_window *w);
 bool set_active_cas(tt_window *w, HWND expected);
 extern bool desktop_fg;   /* SetForegroundWindow(GetDesktopWindow()): SetFocus/SetActiveWindow stay thread-local until foreground returns */
-HWND set_capture(HWND h);
+WINAPI HWND set_capture(HWND h);
 void set_key_state(uint8_t vk, bool down);
 void set_title(tt_window *w, const WCHAR *t);
 WINAPI LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size = sizeof(LONG_PTR));   /* size: 4 for SetWindowLong */
@@ -819,7 +819,7 @@ void kbd_thread_exit(tt_thread *t);
 void desktop_thread_exit(tt_thread *t);
 HANDLE get_input_desktop(void);
 int get_input_desktop_obj(void);
-int get_thread_desktop_obj(tt_thread *t);
+WINAPI int get_thread_desktop_obj(tt_thread *t);
 bool thread_on_input_desktop(void);
 void desktop_window_created(HWND h, tt_thread *t);
 void desktop_window_destroyed(HWND h);

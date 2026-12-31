@@ -982,7 +982,7 @@ int tt_user32::get_input_desktop_obj(void)
         return 1;
     return input_desktop_obj;
 }
-int tt_user32::get_thread_desktop_obj(tt_thread *t)
+WINAPI int tt_user32::get_thread_desktop_obj(tt_thread *t)
 {
     if (__builtin_expect(!__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 1)) return 1;
     ensure_user_objects_init();
@@ -4569,7 +4569,7 @@ static size_t attached_queue_bfs_locked(DWORD tid, DWORD *sbo, size_t cap,
     }
     return n;
 }
-bool tt_user32::same_input_queue(DWORD a, DWORD b)
+WINAPI bool tt_user32::same_input_queue(DWORD a, DWORD b)
 {
     if (!a || !b) return false;
     if (a == b) return true;

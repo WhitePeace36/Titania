@@ -13264,7 +13264,7 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-static WINAPI __attribute__((noinline)) void ldr_unlock_plain_ms(void)
+static WINAPI TT_NOSP __attribute__((noinline)) void ldr_unlock_plain_ms(void)
 {
     tt::loader_unlock_plain();
     refs_left_check();

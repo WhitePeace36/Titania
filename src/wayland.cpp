@@ -565,6 +565,10 @@ tt_monitor *tt_wl_monitor(int i)
     if (!l.m || l.n <= 0) return &mon_fallback;
     return &l.m[i < 0 || i >= l.n ? 0 : i];
 }
+extern "C" WINAPI __attribute__((no_stack_protector)) tt_monitor *tt_wl_monitor_ms(int i)
+{
+    return tt_wl_monitor(i);
+}
 
 /* ------------------------------------------------------------------ vblank timing (vblank.cpp) */
 

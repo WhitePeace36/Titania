@@ -54,6 +54,21 @@ namespace tt_rtworkq {   /* named, not anonymous: no GCC IPA devirtualisation of
 
 /* ================================================================== async results */
 
+static inline __attribute__((always_inline)) bool probe_out_ptr(void **p) { return tt_probe_out_ptr_ms(p); }
+static WINAPI __attribute__((noinline, no_stack_protector)) bool com_slot1_addref_ms(tt::IUnknown *u)
+{
+    uintptr_t oa = (uintptr_t)u;
+    if (!oa || oa + sizeof(void *) - 1u < oa) return false;
+    void *vtbl = nullptr;
+    if (!tt_probe_peek_copy(&vtbl, u, sizeof(void *)) || !vtbl) return false;
+    uintptr_t va = (uintptr_t)vtbl;
+    void *v2[2];
+    if (va + sizeof(v2) - 1u < va || !tt_probe_peek_copy(v2, vtbl, sizeof(v2))) return false;
+    if (!tt_code_callable(v2[1])) return false;
+    { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(v2[1])(u); }
+    return true;
+}
+
 class AsyncResult final : public IMFAsyncResult_ {
 public:
     /* Exact binary layout of Windows MFASYNCRESULT / RTWQASYNCRESULT:
@@ -104,24 +119,24 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetState(tt::IUnknown **s) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetState(tt::IUnknown **s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
-        *s = state;
-        if (!state) return E_POINTER;
-        if (!tt_probe_com_slots(state, { 1 }, false)) { *s = nullptr; return E_INVALIDARG; }
-        { tt::AppCall app; state->AddRef(); }
+        if (!s || !probe_out_ptr(reinterpret_cast<void **>(s))) return E_POINTER;
+        tt::IUnknown *st = state;
+        if (!st) return E_POINTER;
+        if (!com_slot1_addref_ms(st)) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(s, &st, sizeof(st))) { tt_com_release_safe_ms(st); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetStatus() override { TT_LEAF(); return __atomic_load_n(&hrStatusResult, __ATOMIC_ACQUIRE); }
     HRESULT WINAPI SetStatus(HRESULT hr) override { TT_LEAF(); __atomic_store_n(&hrStatusResult, hr, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI GetObject(tt::IUnknown **o) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetObject(tt::IUnknown **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = object;
-        if (!object) return E_POINTER;
-        if (!tt_probe_com_slots(object, { 1 }, false)) { *o = nullptr; return E_INVALIDARG; }
-        { tt::AppCall app; object->AddRef(); }
+        if (!o || !probe_out_ptr(reinterpret_cast<void **>(o))) return E_POINTER;
+        tt::IUnknown *obj = object;
+        if (!obj) return E_POINTER;
+        if (!com_slot1_addref_ms(obj)) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(o, &obj, sizeof(obj))) { tt_com_release_safe_ms(obj); return E_POINTER; }
         return S_OK;
     }
     tt::IUnknown *WINAPI GetStateNoAddRef() override { TT_LEAF(); return state; }

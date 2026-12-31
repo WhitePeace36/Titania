@@ -576,7 +576,7 @@ HANDLE tt_user_thread_hkl(void)
 {
     return thread_hkl_get(tt_ensure_thread()->serial);
 }
-static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process);
+static WINAPI __attribute__((noinline)) void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process);
 void tt_user_set_thread_hkl(HANDLE hkl)
 {
     thread_hkl_set(tt_ensure_thread()->serial, hkl, false);
@@ -595,7 +595,7 @@ void tt_user32::kbd_thread_exit(tt_thread *t)
     }
     __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
-static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
+static WINAPI __attribute__((noinline)) void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
 {
     tt::ScopedLock g(thread_hkl_lock);
     if (for_process) {
@@ -738,25 +738,29 @@ static WINAPI TT_NOSP int tt_GetKeyboardLayoutList(int n, HANDLE *l)
     if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayoutList", (DWORD)n, (r > 0 && n > 0 && l) ? l[0] : NULL, r);
     return r;
 }
+extern "C" {
+WINAPI bool tt_imm_is_installed_hkl_ms(HANDLE hkl);
+WINAPI void tt_imm_on_layout_activated_ms(HANDLE old_hkl, HANDLE new_hkl);
+}
 /* the focus window hears about a new layout (WM_INPUTLANGCHANGE: charset, HKL) */
-static void layout_changed(HANDLE hkl)
+static WINAPI __attribute__((noinline)) void layout_changed(HANDLE hkl)
 {
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = tt_window_get(active_hwnd);
     if (!f) return;
-    if (f->thread == tt_ensure_thread()) send_message(f->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)hkl);
+    if (f->thread == ensure_thread_ms()) send_message(f->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)hkl);
     else queue_post(f->thread, f->hwnd, 0x0051, 0, (LPARAM)hkl);
 }
-static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
+static WINAPI TT_NOSP HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
 {
-    uint64_t ser = tt_ensure_thread()->serial;
+    uint64_t ser = ensure_thread_ms()->serial;
     HANDLE prev = thread_hkl_get(ser);
     bool for_proc = (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0;
-    HANDLE now = tt_imm_is_installed_hkl(l) ? l : tt_kbd_resolve(l, prev, for_proc);
+    HANDLE now = tt_imm_is_installed_hkl_ms(l) ? l : tt_kbd_resolve(l, prev, for_proc);
     if (!now) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     thread_hkl_set(ser, now, for_proc);
     if (now != prev) {
-        tt_imm_on_layout_activated(prev, now);
+        tt_imm_on_layout_activated_ms(prev, now);
         layout_changed(now);
     }
     return prev;

@@ -1356,7 +1356,7 @@ static inline void set_thread_active(tt_window *w, HWND val)
 static HWND thread_active_get(DWORD tid);
 static HWND bg_focus_get_queue(DWORD tid);
 static HWND bg_focus_swap_queue(DWORD tid, HWND nh);
-static void embed_capture_note(HWND o);
+static WINAPI __attribute__((noinline)) void embed_capture_note(HWND o);
 extern bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
 extern void tt_wnf_foreground_hwnd(bool set, HWND h);   /* wnf.cpp */
 extern void tt_wnf_foreground_update(HWND h);
@@ -2071,7 +2071,7 @@ WINAPI BOOL tt_user32::tt_ShowOwnedPopups(HWND h, BOOL show)
 }
 static inline bool own_input_queue(const tt_window *w)
 {
-    return w && w->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)w->thread->tid);
+    return w && w->thread && same_input_queue((DWORD)ensure_thread_ms()->tid, (DWORD)w->thread->tid);
 }
 HWND tt_user_focus_window(void) { return __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE); }
 static WINAPI __attribute__((noinline, cold)) HWND get_foreground_remote(void)
@@ -2641,13 +2641,13 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     return ret;
 }
 /* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
-static void embed_capture_note(HWND o)
+static WINAPI __attribute__((noinline)) void embed_capture_note(HWND o)
 {
     HWND oe = embed_root(tt_window_get(o)), ne = embed_root(tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE)));
     if (oe && oe != ne) tt_xembed_capture(oe, false);
     if (ne && ne != oe) tt_xembed_capture(ne, true);
 }
-static HWND release_own_capture(void)
+static WINAPI __attribute__((noinline)) HWND release_own_capture(void)
 {
     for (;;) {
         HWND o = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
@@ -2663,13 +2663,17 @@ static HWND release_own_capture(void)
         }
     }
 }
-static WINAPI __attribute__((noinline)) HWND set_capture_impl(HWND h)
+static WINAPI __attribute__((noinline, cold)) pid_t xwin_owner_cold_ms(HWND h)
 {
-    extern bool tt_menu_in_mode(void);
+    return tt_xwin_owner(h, NULL);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) HWND set_capture_impl(HWND h)
+{
+    extern WINAPI bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return NULL;
     if (!h) return release_own_capture();
     tt_window *w = tt_window_get(h);
-    if (!w && !tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    if (!w && !xwin_owner_cold_ms(h)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     if (!w || !own_input_queue(w)) return NULL;
     HWND r = set_capture(h);
     embed_capture_note(r);
@@ -2681,7 +2685,7 @@ static WINAPI TT_NOSP HWND tt_SetCapture(HWND h)
 }
 static WINAPI __attribute__((noinline)) BOOL release_capture_impl(void)
 {
-    extern bool tt_menu_in_mode(void);
+    extern WINAPI bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return FALSE;
     HWND prev = release_own_capture();
     if (prev) {
@@ -2741,7 +2745,7 @@ static bool flash_end(HWND h)   /* false: its timer did not run */
     return true;
 }
 /* ms: the timer's interval; 0: none is started, one that runs goes on with these flags and this count */
-static BOOL flash(HWND h, DWORD flags, UINT count, DWORD ms, bool tick = false)
+static WINAPI __attribute__((noinline)) BOOL flash(HWND h, DWORD flags, UINT count, DWORD ms, bool tick = false)
 {
     tt_window *w = tt_window_get(h);
     if (!w || (flags & ~0xFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2789,12 +2793,13 @@ void WINAPI tt_user32::flash_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
     tt_test_focus_hold(4);
     if (f.h) flash(h, f.flags, f.count, 0, true);
 }
-static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1, 0); }
-static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
+static WINAPI TT_NOSP BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1, 0); }
+static WINAPI TT_NOSP BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
 {
-    if (!f || !tt_mem_readable(f, sizeof *f)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (f->cbSize != sizeof *f) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return flash(f->hwnd, f->dwFlags, f->uCount, f->dwTimeout ? f->dwTimeout : 530 /* the caret's blink time */);
+    FLASHWINFO_ fi;
+    if (!f || !tt_peek_copy(&fi, f, sizeof fi)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (fi.cbSize != sizeof fi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return flash(fi.hwnd, fi.dwFlags, fi.uCount, fi.dwTimeout ? fi.dwTimeout : 530 /* the caret's blink time */);
 }
 /* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
  * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released

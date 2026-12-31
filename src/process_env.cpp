@@ -3154,15 +3154,23 @@ static bool peb_env_snapshot_locked(tt::TryBuf &out);
 static const WCHAR *peb_env_ptr_locked(void);
 
 /* Fault-safe bulk compare of guest WCHARs p[0..n) against host reference ref[0..n). */
-static bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
+static WINAPI TT_NOSP __attribute__((noinline)) bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
 {
     WCHAR chunk[512];
     size_t off = 0;
     while (off < n) {
         size_t take = n - off < 512 ? n - off : 512;
-        if (!tt_peek_copy(chunk, p + off, take * sizeof(WCHAR)) ||
-            memcmp(chunk, ref + off, take * sizeof(WCHAR)) != 0)
-            return false;
+        if (!tt_peek_copy(chunk, p + off, take * sizeof(WCHAR))) return false;
+        const WCHAR *r = ref + off;
+        size_t i = 0;
+        for (; i + 4 <= take; i += 4) {
+            uint64_t a, b;
+            memcpy(&a, chunk + i, 8);
+            memcpy(&b, r + i, 8);
+            if (a != b) return false;
+        }
+        for (; i < take; i++)
+            if (chunk[i] != r[i]) return false;
         off += take;
     }
     return true;
@@ -3685,9 +3693,10 @@ void tt_trace_env(const char *api, const char *name, const void *caller, bool fo
     tt_code_name(caller, c, sizeof c);
     tt_log("%s(%s) from %s: %s\n", api, name, c, found ? "set" : "not set");
 }
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 static const WCHAR *peb_env_ptr_locked(void)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t *peb = tt_thread_has_teb_ms() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
     void *pp, *env;
     if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp) || !pp || !tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, &env)) return NULL;
     return (const WCHAR *)env;
@@ -3725,7 +3734,7 @@ static bool peb_env_snapshot_locked(tt::TryBuf &out)
 }
 /* The NUL that ends the string at p, or NULL (unreadable, or none before end). Eight bytes at a time: an aligned load
  * never crosses into a page the string does not reach. */
-static const WCHAR *peb_env_nul(const WCHAR *p, const WCHAR *end)
+static WINAPI TT_NOSP __attribute__((noinline)) const WCHAR *peb_env_nul(const WCHAR *p, const WCHAR *end)
 {
     uint16_t ch;
     for (; (uintptr_t)p & 7u; p++) {

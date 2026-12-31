@@ -73,9 +73,9 @@ extern "C" {
 void tt_shm_ensure_init(void);
 void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
-void tt_user32_ui_ext_hook_removed(HANDLE hh);   /* user32_ui_ext.cpp: SetWindowsHook's records */
+WINAPI void tt_user32_ui_ext_hook_removed(HANDLE hh);   /* user32_ui_ext.cpp: SetWindowsHook's records */
 }
-static void mask_update_locked(void)
+static WINAPI __attribute__((noinline)) void mask_update_locked(void)
 {
     uint32_t m = 0, gm = 0;
     for (tt_hook *h = hook_list; h; h = h->next) {
@@ -123,9 +123,9 @@ static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
 struct ll_sent;
 static ll_sent *retired_ll_sent;
 static void ll_sent_drain_retired(void);
-static void hooks_reap(void)
+static WINAPI __attribute__((noinline)) void hooks_reap(void)
 {
-    if (!tt_thread_has_teb()) return;
+    if (!tt_thread_has_teb_ms()) return;
     ll_sent_drain_retired();
     tt_shm_ensure_init();
     tt_hook *gone = NULL;
@@ -670,7 +670,7 @@ static WINAPI __attribute__((noinline)) HANDLE set_hook(int id, void *fn, HINSTA
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, true); }
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, false); }
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { return set_hook(id, fn, m, tid, !(flags & 2 /* HF_ANSI */)); }
-static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
+static WINAPI TT_NOSP BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 {
     hooks_reap();   /* (a hook whose thread ended is gone already) */
     bool found = false;

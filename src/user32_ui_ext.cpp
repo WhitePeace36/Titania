@@ -151,7 +151,7 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     uext_sync_hwnd_live_locked();
 }
 /* UnhookWindowsHookEx took a hook off: its record goes too, or records of removed hooks could push a live one out at the cap */
-extern "C" void tt_user32_ui_ext_hook_removed(HANDLE hh)
+extern "C" WINAPI void tt_user32_ui_ext_hook_removed(HANDLE hh)
 {
     if (!__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(uext_lock);
@@ -1810,7 +1810,7 @@ static WINAPI HWND tt_GetProgmanWindow(void) { tt::ScopedLock l(uext_lock); retu
 static WINAPI HWND tt_SetProgmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_progman_hwnd = hwnd; uext_sync_hwnd_live_locked(); return hwnd; }
 static WINAPI HWND tt_GetTaskmanWindow(void) { tt::ScopedLock l(uext_lock); return g_taskman_hwnd; }
 static WINAPI HWND tt_SetTaskmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_taskman_hwnd = hwnd; uext_sync_hwnd_live_locked(); return hwnd; }
-extern "C" HWND tt_get_shell_window_for_desk(int desk)
+extern "C" WINAPI HWND tt_get_shell_window_for_desk(int desk)
 {
     tt::ScopedLock l(uext_lock);
     auto it = g_shell_hwnds.find(desk);

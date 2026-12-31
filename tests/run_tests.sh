@@ -10844,6 +10844,7 @@ print("TEST_BODYCAM_P27_1440 OK")
 '
 run "test_h69_p0_oom_lim_1440 (Hunt 69 H69-AV-01 OOM-guarded locked STL mutations across 27 files + H69-LIM-01 cap removals)" "TEST_H69_P0_OOM_LIM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h69_p0_oom_lim_1440.exe
 run "test_h69_p0_av_vmprobe_1440 (Hunt 69 H69-AV-03 vm_probe stack guard/WS + H69-AV-02 zero-probe/COM QI + H69-AV-04 TOCTOU + overlapping H69-AV-01/H69-LIM-01)" "TEST_H69_P0_AV_VMPROBE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h69_p0_av_vmprobe_1440.exe
+run "test_h69_p1_perf_1440 (Hunt 69 Domain-3 P1-P2 perf: 0-spill env/mf_attr/rtworkq/loader/user32 + lock-free pools in d3dkmt vblank2 & ddraw flip)" "TEST_H69_P1_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h69_p1_perf_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

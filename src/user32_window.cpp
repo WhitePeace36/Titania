@@ -14,7 +14,7 @@
 #include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
 extern "C" const char *tt_lookup_real_class(HWND);
-extern "C" HWND tt_get_shell_window_for_desk(int desk);
+extern "C" WINAPI HWND tt_get_shell_window_for_desk(int desk);
 bool tt_menu_valid(HMENU h);                    /* menu.cpp */
 bool tt_caret_info(HWND *h, RECT *r, bool *visible); /* stdctrls.cpp */
 bool tt_trace_budget(unsigned *n, const char *what); /* process.cpp */
@@ -3586,7 +3586,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     return o ? o : (was_msg ? message_window() : tt_GetDesktopWindow());   /* a top-level window's parent is the desktop or message root */
 }
 WINAPI HWND tt_user32::tt_GetDesktopWindow(void) { return HWND_FROM_INDEX(DESKTOP_INDEX); }
-static WINAPI HWND tt_GetShellWindow(void) { return tt_get_shell_window_for_desk(get_thread_desktop_obj(tt_ensure_thread())); }
+static WINAPI TT_NOSP HWND tt_GetShellWindow(void) { return tt_get_shell_window_for_desk(get_thread_desktop_obj(ensure_thread_ms())); }
 /* siblings: windows with the same parent (top-level: parent NULL and matching message_only), ordered by zorder */
 static tt_window *sibling_edge(HWND parent, bool top, bool msg_only = false)
 {
