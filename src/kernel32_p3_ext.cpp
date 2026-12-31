@@ -5947,10 +5947,10 @@ static void ums_list_drain_retired(void)
     }
     while (list) {
         UmsCompletionList *nxt = list->retired_next;
-        list->retired_next = nullptr;
         {
             tt::NoStop ns;
             repush.held(nxt);
+            list->retired_next = nullptr;
         }
         ums_list_destroy(list);
         list = nxt;
