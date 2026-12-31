@@ -37,6 +37,12 @@ typedef struct AsyncSink {
     HANDLE done_ev;         /* signaled on SetStatus(WBEM_STATUS_COMPLETE) */
     HANDLE rel_ev;          /* signaled when Release drops refs to 1 */
     IWbemServices *cancel_svc; /* if non-NULL, CancelAsyncCall inside first Indicate */
+    int exit_in_indicate;      /* if non-zero, call ExitThread(0) inside first Indicate */
+    IWbemServices *nested_svc; /* if non-NULL, submit and wait on nested ExecQueryAsync inside Indicate */
+    BSTR nested_wql;
+    BSTR nested_q;
+    struct AsyncSink *nested_sink;
+    HRESULT nested_hr;
 } AsyncSink;
 
 static HRESULT WINAPI as_qi(IWbemObjectSink *self, REFIID iid, void **out)
@@ -76,6 +82,15 @@ static HRESULT WINAPI as_indicate(IWbemObjectSink *self, LONG count, IWbemClassO
         else if (SUCCEEDED(ci)) CoUninitialize();
         if (s->entered_ev) SetEvent(s->entered_ev);
         if (s->gate_ev) WaitForSingleObject(s->gate_ev, 5000);
+        if (s->exit_in_indicate) ExitThread(0);
+        if (s->nested_svc && s->nested_sink) {
+            IWbemServices *nsvc = s->nested_svc;
+            AsyncSink *nsink = s->nested_sink;
+            s->nested_svc = NULL;
+            s->nested_hr = IWbemServices_ExecQueryAsync(nsvc, s->nested_wql, s->nested_q, 0, NULL, &nsink->iface);
+            if (s->nested_hr == S_OK && nsink->rel_ev)
+                WaitForSingleObject(nsink->rel_ev, 5000);
+        }
         if (s->cancel_svc) {
             IWbemServices *svc = s->cancel_svc;
             s->cancel_svc = NULL;
@@ -277,6 +292,7 @@ int main(void)
         DWORD seen_tids[10] = { 0 };
         int distinct_tids = 0;
         for (int i = 0; i < 10; i++) {
+            if (i > 0) Sleep(10);   /* allow finished worker to finish CoUninitialize() and park in idle */
             AsyncSink s;
             sink_init(&s, 0);
             hr = IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &s.iface);
@@ -433,6 +449,107 @@ int main(void)
             CHECK(sctx.ok == 1, "STA thread checks completed");
             CloseHandle(th);
         }
+    }
+
+    /* 10. Nested ExecQueryAsync submitted and awaited from inside an outer sink's Indicate() */
+    {
+        AsyncSink outer, inner;
+        sink_init(&outer, 0);
+        sink_init(&inner, 0);
+        outer.nested_svc = svc;
+        outer.nested_wql = wql;
+        outer.nested_q = q_os;
+        outer.nested_sink = &inner;
+        outer.nested_hr = E_FAIL;
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &outer.iface) == S_OK, "nested outer start");
+        CHECK(WaitForSingleObject(outer.rel_ev, 5000) == WAIT_OBJECT_0, "nested outer rel_ev");
+        CHECK(outer.nested_hr == S_OK && inner.indicated == 1 && inner.completed == 1 &&
+              inner.final_hr == S_OK && inner.refs == 1 &&
+              inner.indicate_tid != main_tid && inner.indicate_tid != outer.indicate_tid &&
+              outer.indicated == 1 && outer.completed == 1 && outer.final_hr == S_OK && outer.refs == 1,
+              "nested hr=0x%08lx in(ind=%ld comp=%ld hr=0x%08lx refs=%ld tid=%lu) out(ind=%ld comp=%ld refs=%ld tid=%lu)",
+              (unsigned long)outer.nested_hr, inner.indicated, inner.completed, (unsigned long)inner.final_hr,
+              inner.refs, (unsigned long)inner.indicate_tid, outer.indicated, outer.completed, outer.refs,
+              (unsigned long)outer.indicate_tid);
+        sink_destroy(&inner);
+        sink_destroy(&outer);
+    }
+
+    /* 11. Worker ExitThread(0) & TerminateThread inside Indicate + TerminateThread on idle worker:
+     *     pool must retire active_job/state via drain hook (0 leaked refs), repair idle/total counts,
+     *     and respawn cleanly for subsequent queries. */
+    {
+        /* 11a. Worker ExitThread(0) inside Indicate() */
+        AsyncSink sdied, snext;
+        sink_init(&sdied, 1);
+        sink_init(&snext, 0);
+        sdied.exit_in_indicate = 1;
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &sdied.iface) == S_OK, "exit-worker start");
+        CHECK(WaitForSingleObject(sdied.entered_ev, 5000) == WAIT_OBJECT_0, "exit-worker entered Indicate");
+        HANDLE hw = OpenThread(SYNCHRONIZE, FALSE, sdied.indicate_tid);
+        CHECK(hw != NULL, "exit-worker OpenThread tid=%lu", (unsigned long)sdied.indicate_tid);
+        SetEvent(sdied.gate_ev);
+        if (hw) {
+            CHECK(WaitForSingleObject(hw, 5000) == WAIT_OBJECT_0, "exit-worker thread exited");
+            CloseHandle(hw);
+        }
+        /* Next query drains retired_jobs/retired_states and spawns a live replacement worker. */
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &snext.iface) == S_OK, "exit-worker follow-up");
+        CHECK(WaitForSingleObject(snext.rel_ev, 5000) == WAIT_OBJECT_0, "exit-worker follow-up completed");
+        CHECK(WaitForSingleObject(sdied.rel_ev, 5000) == WAIT_OBJECT_0, "exit-worker retired sink released");
+        CHECK(sdied.refs == 1 && snext.indicated == 1 && snext.completed == 1 &&
+              snext.final_hr == S_OK && snext.refs == 1,
+              "exit-worker sdied.refs=%ld snext(ind=%ld comp=%ld hr=0x%08lx refs=%ld)",
+              sdied.refs, snext.indicated, snext.completed, (unsigned long)snext.final_hr, snext.refs);
+        sink_destroy(&snext);
+        sink_destroy(&sdied);
+
+        /* 11b. TerminateThread on busy worker paused in Indicate() */
+        AsyncSink sterm, safter;
+        sink_init(&sterm, 1);
+        sink_init(&safter, 0);
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &sterm.iface) == S_OK, "term-busy start");
+        CHECK(WaitForSingleObject(sterm.entered_ev, 5000) == WAIT_OBJECT_0, "term-busy entered Indicate");
+        HANDLE hbusy = OpenThread(SYNCHRONIZE | THREAD_TERMINATE, FALSE, sterm.indicate_tid);
+        CHECK(hbusy != NULL, "term-busy OpenThread tid=%lu", (unsigned long)sterm.indicate_tid);
+        if (hbusy) {
+            CHECK(TerminateThread(hbusy, 0) != 0, "term-busy TerminateThread");
+            CHECK(WaitForSingleObject(hbusy, 5000) == WAIT_OBJECT_0, "term-busy joined");
+            CloseHandle(hbusy);
+        }
+        CHECK(WaitForSingleObject(sterm.rel_ev, 5000) == WAIT_OBJECT_0, "term-busy retired sink released");
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &safter.iface) == S_OK, "term-busy follow-up");
+        CHECK(WaitForSingleObject(safter.rel_ev, 5000) == WAIT_OBJECT_0, "term-busy follow-up completed");
+        CHECK(sterm.refs == 1 && safter.indicated == 1 && safter.completed == 1 &&
+              safter.final_hr == S_OK && safter.refs == 1,
+              "term-busy sterm.refs=%ld safter(ind=%ld comp=%ld hr=0x%08lx refs=%ld)",
+              sterm.refs, safter.indicated, safter.completed, (unsigned long)safter.final_hr, safter.refs);
+        sink_destroy(&safter);
+        sink_destroy(&sterm);
+
+        /* 11c. TerminateThread on an idle pooled worker: idle count must be repaired so next query does not hang */
+        AsyncSink sidle0, sidle1;
+        sink_init(&sidle0, 0);
+        sink_init(&sidle1, 0);
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &sidle0.iface) == S_OK, "term-idle warm");
+        CHECK(WaitForSingleObject(sidle0.rel_ev, 5000) == WAIT_OBJECT_0, "term-idle warm wait");
+        Sleep(25);   /* allow worker to park in p->idle */
+        HANDLE hidle = OpenThread(SYNCHRONIZE | THREAD_TERMINATE, FALSE, sidle0.indicate_tid);
+        CHECK(hidle != NULL, "term-idle OpenThread tid=%lu", (unsigned long)sidle0.indicate_tid);
+        if (hidle) {
+            CHECK(TerminateThread(hidle, 0) != 0, "term-idle TerminateThread");
+            CHECK(WaitForSingleObject(hidle, 5000) == WAIT_OBJECT_0, "term-idle joined");
+            CloseHandle(hidle);
+        }
+        CHECK(IWbemServices_ExecQueryAsync(svc, wql, q_os, 0, NULL, &sidle1.iface) == S_OK, "term-idle next");
+        CHECK(WaitForSingleObject(sidle1.rel_ev, 5000) == WAIT_OBJECT_0, "term-idle next completed (no hang)");
+        CHECK(sidle1.indicated == 1 && sidle1.completed == 1 && sidle1.final_hr == S_OK &&
+              sidle1.refs == 1 && sidle1.indicate_tid != main_tid && sidle1.indicate_tid != sidle0.indicate_tid,
+              "term-idle ind=%ld comp=%ld hr=0x%08lx refs=%ld tid=%lu/%lu",
+              sidle1.indicated, sidle1.completed, (unsigned long)sidle1.final_hr, sidle1.refs,
+              (unsigned long)sidle1.indicate_tid, (unsigned long)sidle0.indicate_tid);
+        sink_destroy(&sidle1);
+        sink_destroy(&sidle0);
     }
 
     SysFreeString(cls_os); SysFreeString(q_os); SysFreeString(wql); SysFreeString(ns);

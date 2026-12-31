@@ -31,6 +31,7 @@
 #include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/reg_list.h"
+#include "util/retire_drain.h"
 #include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -6213,8 +6214,8 @@ public:
             }
         }, &ctx, nullptr, nullptr, &ex);
         if (ctx.cur) { ctx.cur->Release(); ctx.cur = nullptr; }
-        op_unlinked = true;
         unlink_async_op(op);
+        __atomic_store_n(&op_unlinked, true, __ATOMIC_RELEASE);
 
         if (ok && !tt_process_is_terminating()) {
             struct StatusCtx { IWbemObjectSink *sink; HRESULT hr; } sctx{ sink, ctx.final_hr };
@@ -7533,7 +7534,6 @@ public:
 /* ------------------------------------------------------------------ Async WMI Worker Pool */
 
 struct WmiAsyncJob {
-    typedef void (WINAPI *couninit_fn)(void);
     Services *svc;
     IWbemObjectSink *sink;
     std::shared_ptr<Services::async_op> op;
@@ -7541,11 +7541,12 @@ struct WmiAsyncJob {
     LONG flags;
     bool query_valid;
     std::string text;
-    couninit_fn couninit = nullptr;
-    bool com_inited = false;
+    WmiAsyncJob *next_retired = nullptr;
     bool op_unlinked = false;
     bool sink_released = false;
 };
+
+struct WmiWorkerState;
 
 struct WmiAsyncPool {
     static constexpr int64_t kIdleSec = 15;
@@ -7555,15 +7556,25 @@ struct WmiAsyncPool {
     size_t idle = 0;
     size_t claimed = 0;
     size_t total = 0;
+    size_t spawning = 0;
+    WmiAsyncJob *retired_jobs = nullptr;
+    WmiWorkerState *retired_states = nullptr;
+    bool need_respawn = false;
 };
 
 struct WmiWorkerState {
     WmiAsyncPool *pool = nullptr;
+    WmiAsyncJob *active_job = nullptr;
+    WmiWorkerState *next_retired = nullptr;
     bool in_wait = false;
 };
 
 static WmiAsyncPool *g_wmi_async_pool = nullptr;
 static pthread_once_t g_wmi_async_atfork_once = PTHREAD_ONCE_INIT;
+
+static DWORD WINAPI wmi_async_worker_main(void *arg);
+static void wmi_async_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_wmi_async_drain_hook, wmi_async_drain_retired)
 
 static void wmi_async_atfork_child(void)
 {
@@ -7585,10 +7596,209 @@ static WmiAsyncPool *wmi_async_pool_get(void)
     return expected;
 }
 
+static HANDLE wmi_async_spawn_thread(WmiAsyncPool *p)
+{
+    /* Mask non-synchronous signals around worker creation while keeping faults and SIG_SUSPEND unmasked. */
+    sigset_t all, prev;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGABRT);
+    sigdelset(&all, SIGTRAP);
+    sigdelset(&all, SIGSYS);
+    sigdelset(&all, SIG_SUSPEND);
+    pthread_sigmask(SIG_SETMASK, &all, &prev);
+    DWORD err = 0;
+    HANDLE t = tt_thread_create_internal(0, wmi_async_worker_main, p, 0, nullptr, &err);
+    pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+    return t;
+}
+
+static void wmi_drain_stranded_jobs(std::deque<WmiAsyncJob *> &stranded)
+{
+    bool term = tt_process_is_terminating();
+    while (!stranded.empty()) {
+        WmiAsyncJob *job = stranded.front();
+        stranded.pop_front();
+        Services *svc = job->svc;
+        IWbemObjectSink *sink = job->sink;
+        auto op = std::move(job->op);
+        bool unlinked = __atomic_load_n(&job->op_unlinked, __ATOMIC_ACQUIRE);
+        bool rel_sink = !job->sink_released;
+        delete job;
+        if (!unlinked && svc && op) svc->unlink_async_op(op);
+        if (!term && sink) {
+            sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, WBEM_E_OUT_OF_MEMORY);
+            if (rel_sink) sink_release_guarded(sink);
+        }
+        if (svc) svc->Release();
+    }
+}
+
+static void wmi_repush_retired_jobs(void *arg)
+{
+    auto *list = static_cast<WmiAsyncJob *>(arg);
+    if (!list) return;
+    WmiAsyncPool *p = __atomic_load_n(&g_wmi_async_pool, __ATOMIC_ACQUIRE);
+    if (!p) return;
+    WmiAsyncJob *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock lk(p->mu);
+        tail->next_retired = p->retired_jobs;
+        __atomic_store_n(&p->retired_jobs, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_wmi_async_drain_hook);
+}
+
+static void wmi_rearm_respawn(void *arg)
+{
+    if (!arg) return;
+    WmiAsyncPool *p = __atomic_load_n(&g_wmi_async_pool, __ATOMIC_ACQUIRE);
+    if (!p) return;
+    {
+        tt::PlainLock lk(p->mu);
+        if (arg == (void *)2) {
+            if (p->spawning > 0) p->spawning--;
+            if (p->total > 0) p->total--;
+        }
+        __atomic_store_n(&p->need_respawn, true, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_wmi_async_drain_hook);
+}
+
+static void wmi_async_drain_retired(void)
+{
+    WmiAsyncPool *p = __atomic_load_n(&g_wmi_async_pool, __ATOMIC_ACQUIRE);
+    if (!p) return;
+    if (__builtin_expect(!__atomic_load_n(&p->retired_jobs, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&p->retired_states, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&p->need_respawn, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_wmi_async_drain_hook);
+        return;
+    }
+
+    tt::UnwindUndo jobs_u(nullptr, wmi_repush_retired_jobs, /*at_end=*/true);
+    tt::UnwindUndo respawn_u(nullptr, wmi_rearm_respawn, /*at_end=*/true);
+    WmiAsyncJob *retired_jobs = nullptr;
+    WmiWorkerState *retired_st = nullptr;
+    bool respawn = false;
+    {
+        tt::ScopedLock lk(p->mu);
+        retired_jobs = p->retired_jobs;
+        __atomic_store_n(&p->retired_jobs, (WmiAsyncJob *)nullptr, __ATOMIC_RELAXED);
+        retired_st = p->retired_states;
+        __atomic_store_n(&p->retired_states, (WmiWorkerState *)nullptr, __ATOMIC_RELAXED);
+        respawn = p->need_respawn;
+        __atomic_store_n(&p->need_respawn, false, __ATOMIC_RELAXED);
+        jobs_u.held(retired_jobs);
+        if (respawn) respawn_u.held((void *)1);
+    }
+
+    while (retired_st) {
+        WmiWorkerState *nx = retired_st->next_retired;
+        delete retired_st;
+        retired_st = nx;
+    }
+
+    bool term = tt_process_is_terminating();
+    while (retired_jobs) {
+        WmiAsyncJob *cur = retired_jobs;
+        {
+            tt::NoStop ns;
+            retired_jobs = cur->next_retired;
+            cur->next_retired = nullptr;
+            jobs_u.held(retired_jobs);
+        }
+        Services *svc = cur->svc;
+        IWbemObjectSink *sink = cur->sink;
+        auto op = std::move(cur->op);
+        bool unlinked = __atomic_load_n(&cur->op_unlinked, __ATOMIC_ACQUIRE);
+        bool rel_sink = !cur->sink_released;
+        delete cur;
+        if (!unlinked && svc && op) svc->unlink_async_op(op);
+        if (!term && rel_sink && sink) sink_release_guarded(sink);
+        if (svc) svc->Release();
+    }
+
+    if (respawn) {
+        if (term) {
+            std::deque<WmiAsyncJob *> stranded;
+            {
+                tt::ScopedLock lk(p->mu);
+                if (p->total == 0) stranded.swap(p->q);
+                respawn_u.held(nullptr);
+            }
+            wmi_drain_stranded_jobs(stranded);
+        } else {
+            bool do_spawn = false;
+            bool re_mark = false;
+            {
+                tt::ScopedLock lk(p->mu);
+                if (p->total == 0 && !p->q.empty()) {
+                    p->total++;
+                    p->spawning++;
+                    respawn_u.held((void *)2);
+                    do_spawn = true;
+                } else {
+                    if (p->total > 0 && p->total == p->spawning && !p->q.empty()) {
+                        __atomic_store_n(&p->need_respawn, true, __ATOMIC_RELEASE);
+                        re_mark = true;
+                    }
+                    respawn_u.held(nullptr);
+                }
+            }
+            if (re_mark) tt_retire_drain_mark(&g_wmi_async_drain_hook);
+            if (do_spawn) {
+                HANDLE t = nullptr;
+                tt::Ref ho;
+                {
+                    tt::NoStop ns;
+                    t = wmi_async_spawn_thread(p);
+                    if (t) {
+                        {
+                            tt::ScopedLock lk(p->mu);
+                            if (p->spawning > 0) p->spawning--;
+                        }
+                        respawn_u.held(nullptr);
+                        ho = tt::handle(t, TT_OBJ_THREAD);
+                        if (ho) tt_handle_close_if(t, ho.get());
+                    }
+                }
+                if (!t) {
+                    std::deque<WmiAsyncJob *> stranded;
+                    {
+                        tt::ScopedLock lk(p->mu);
+                        if (p->spawning > 0) p->spawning--;
+                        if (p->total > 0) p->total--;
+                        if (p->total == 0) stranded.swap(p->q);
+                        respawn_u.held(nullptr);
+                    }
+                    wmi_drain_stranded_jobs(stranded);
+                }
+            }
+        }
+    }
+
+    jobs_u.end();
+    respawn_u.end();
+}
+
 static void wmi_worker_pool_undo(void *arg)
 {
     auto *st = static_cast<WmiWorkerState *>(arg);
     if (!st) return;
+    WmiAsyncJob *aj = st->active_job;
+    st->active_job = nullptr;
+    /* Host-only at_end cleanup: aj->op keeps refcount >= 2 so erase does no heap free. */
+    if (aj && !__atomic_load_n(&aj->op_unlinked, __ATOMIC_ACQUIRE) && aj->svc && aj->op) {
+        aj->svc->unlink_async_op_plain(aj->op);
+        __atomic_store_n(&aj->op_unlinked, true, __ATOMIC_RELEASE);
+    }
     if (WmiAsyncPool *p = st->pool) {
         tt::PlainLock lk(p->mu);
         if (st->in_wait) {
@@ -7596,74 +7806,89 @@ static void wmi_worker_pool_undo(void *arg)
             else if (p->idle > 0) p->idle--;
         }
         if (p->total > 0) p->total--;
+        if (p->total == p->spawning && !p->q.empty())
+            __atomic_store_n(&p->need_respawn, true, __ATOMIC_RELEASE);
+        if (aj) {
+            aj->next_retired = p->retired_jobs;
+            __atomic_store_n(&p->retired_jobs, aj, __ATOMIC_RELEASE);
+        }
+        st->next_retired = p->retired_states;
+        __atomic_store_n(&p->retired_states, st, __ATOMIC_RELEASE);
+        if (p->idle > 0) {
+            p->idle--;
+            p->claimed++;
+            pthread_cond_signal(&p->cv);
+        }
+        tt_retire_drain_mark(&g_wmi_async_drain_hook);
     }
-    delete st;
 }
 
-static void wmi_job_unwind_cleanup(void *arg)
+static void wmi_couninit_undo(void *arg)
 {
-    auto *job = static_cast<WmiAsyncJob *>(arg);
-    if (!job) return;
-    Services *svc = job->svc;
-    job->svc = nullptr;
-    IWbemObjectSink *sink = job->sink;
-    bool unlink = !job->op_unlinked;
-    job->op_unlinked = true;
-    bool rel_sink = !job->sink_released;
-    job->sink_released = true;
-    auto op = std::move(job->op);
-    auto cu = job->com_inited ? job->couninit : nullptr;
-    job->com_inited = false;
-    delete job;
-    if (unlink && svc && op) svc->unlink_async_op_plain(op);
-    if (rel_sink && sink && !tt_unwind_ending) sink_release_guarded(sink);
-    if (svc) svc->Release();
+    auto cu = reinterpret_cast<void (WINAPI *)(void)>(arg);
     if (cu && !tt_unwind_ending) cu();
 }
 
-static void wmi_run_async_job(WmiAsyncJob *job)
+static void wmi_run_async_job(WmiWorkerState *st, WmiAsyncJob *job)
 {
     typedef HRESULT (WINAPI *coinit_fn)(void *, DWORD);
+    typedef void (WINAPI *couninit_fn)(void);
     static void *coinit_slot_ = nullptr;
     static void *couninit_slot_ = nullptr;
     auto coinit = (coinit_fn)tt_cached_builtin(&coinit_slot_, "ole32", "CoInitializeEx");
-    auto couninit = (WmiAsyncJob::couninit_fn)tt_cached_builtin(&couninit_slot_, "ole32", "CoUninitialize");
-    job->couninit = couninit;
+    auto couninit = (couninit_fn)tt_cached_builtin(&couninit_slot_, "ole32", "CoUninitialize");
 
-    tt::UnwindUndo job_undo(job, wmi_job_unwind_cleanup, true);
+    /* Non-at_end undo balances CoInitializeEx on non-local longjmp without running under at_end/tt_nosuspend. */
+    tt::UnwindUndo com_undo(nullptr, wmi_couninit_undo, /*at_end=*/false);
     /* Complete on an MTA worker as Windows WMI does, leaving the pooled thread apartment-free when idle. */
     HRESULT ci = coinit ? coinit(nullptr, 0 /* COINIT_MULTITHREADED */) : E_FAIL;
-    job->com_inited = (ci >= 0);
+    bool com_inited = (ci >= 0);
+    if (com_inited && couninit) com_undo.held(reinterpret_cast<void *>(couninit));
 
     job->svc->run_async_payload(job->kind, job->text, job->query_valid, job->flags,
                                 job->sink, job->op, job->op_unlinked);
 
     IWbemObjectSink *sink = job->sink;
     Services *svc = job->svc;
-    job->svc = nullptr;
-    bool do_couninit = job->com_inited;
-    job->com_inited = false;
-    job->sink_released = true;
-    job_undo.end();
+    {
+        tt::NoStop ns;
+        st->active_job = nullptr;
+        job->svc = nullptr;
+        job->sink_released = true;
+    }
     delete job;
     if (svc) svc->Release();
     if (!tt_process_is_terminating()) sink_release_guarded(sink);
-    if (do_couninit && couninit) couninit();
+    com_undo.end();
+    if (com_inited && couninit) couninit();
 }
 
 static DWORD WINAPI wmi_async_worker_main(void *arg)
 {
     auto *p = static_cast<WmiAsyncPool *>(arg);
-    auto *st = new (std::nothrow) WmiWorkerState{ p, false };
+    auto *st = new (std::nothrow) WmiWorkerState{ p, nullptr, nullptr, false };
     if (!st) {
-        tt::ScopedLock lk(p->mu);
-        if (p->total > 0) p->total--;
+        std::deque<WmiAsyncJob *> stranded;
+        bool need_mark = false;
+        {
+            tt::ScopedLock lk(p->mu);
+            if (p->total > 0) p->total--;
+            if (p->total == 0) {
+                stranded.swap(p->q);
+            } else if (p->total == p->spawning && !p->q.empty()) {
+                __atomic_store_n(&p->need_respawn, true, __ATOMIC_RELEASE);
+                need_mark = true;
+            }
+        }
+        if (need_mark) tt_retire_drain_mark(&g_wmi_async_drain_hook);
+        wmi_drain_stranded_jobs(stranded);
         return 0;
     }
-    tt::UnwindUndo pool_undo(st, wmi_worker_pool_undo, true);
+    tt::UnwindUndo pool_undo(st, wmi_worker_pool_undo, /*at_end=*/true);
     int64_t deadline_ns = -1;
     for (;;) {
         WmiAsyncJob *job = nullptr;
+        bool do_drain = false;
         {
             tt::ScopedLock lk(p->mu);
             while (p->q.empty()) {
@@ -7675,6 +7900,10 @@ static DWORD WINAPI wmi_async_worker_main(void *arg)
                     delete st;
                     return 0;
                 }
+                if (p->retired_jobs || p->retired_states) {
+                    do_drain = true;
+                    break;
+                }
                 if (deadline_ns < 0) {
                     tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
                     deadline_ns = (t.sec + WmiAsyncPool::kIdleSec) * 1000000000LL + t.nsec;
@@ -7684,7 +7913,7 @@ static DWORD WINAPI wmi_async_worker_main(void *arg)
                 bool waited = tt_cond_wait_look(&p->cv, &p->mu, deadline_ns);
                 st->in_wait = false;
                 if (p->claimed > 0) p->claimed--; else if (p->idle > 0) p->idle--;
-                if (!waited && p->q.empty()) {
+                if (!waited && p->q.empty() && !p->retired_jobs && !p->retired_states) {
                     if (p->total > 0) p->total--;
                     pool_undo.held(nullptr);
                     lk.unlock();
@@ -7693,19 +7922,31 @@ static DWORD WINAPI wmi_async_worker_main(void *arg)
                     return 0;
                 }
             }
-            job = p->q.front();
-            p->q.pop_front();
+            if (!do_drain) {
+                job = p->q.front();
+                p->q.pop_front();
+                st->active_job = job;   /* bound under p->mu so TerminateThread cannot leak job */
+            }
             deadline_ns = -1;
+        }
+        if (do_drain) {
+            wmi_async_drain_retired();
+            continue;
         }
         if (tt_process_is_terminating() || tt_process_only_exiter()) {
             Services *svc = job->svc;
             auto op = std::move(job->op);
+            {
+                tt::NoStop ns;
+                st->active_job = nullptr;
+            }
             delete job;
             if (svc && op) svc->unlink_async_op(op);
             if (svc) svc->Release();
             continue;
         }
-        wmi_run_async_job(job);
+        wmi_run_async_job(st, job);
+        wmi_async_drain_retired();
     }
 }
 
@@ -7713,6 +7954,9 @@ static bool wmi_async_enqueue(WmiAsyncJob *job)
 {
     WmiAsyncPool *p = wmi_async_pool_get();
     if (!p) return false;
+    wmi_async_drain_retired();
+    std::deque<WmiAsyncJob *> stranded;
+    bool ok = false;
     tt::Ref ho;
     {
         tt::NoStop ns;
@@ -7727,40 +7971,38 @@ static bool wmi_async_enqueue(WmiAsyncJob *job)
                 return true;
             }
             p->total++;
+            p->spawning++;
         }
 
-        /* Mask non-synchronous signals around worker creation while keeping faults and SIG_SUSPEND unmasked. */
-        sigset_t all, prev;
-        sigfillset(&all);
-        sigdelset(&all, SIGSEGV);
-        sigdelset(&all, SIGBUS);
-        sigdelset(&all, SIGFPE);
-        sigdelset(&all, SIGILL);
-        sigdelset(&all, SIGABRT);
-        sigdelset(&all, SIGTRAP);
-        sigdelset(&all, SIGSYS);
-        sigdelset(&all, SIG_SUSPEND);
-        pthread_sigmask(SIG_SETMASK, &all, &prev);
-        DWORD err = 0;
-        HANDLE t = tt_thread_create_internal(0, wmi_async_worker_main, p, 0, nullptr, &err);
-        pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+        HANDLE t = wmi_async_spawn_thread(p);
         if (t) {
+            {
+                tt::ScopedLock lk(p->mu);
+                if (p->spawning > 0) p->spawning--;
+            }
             ho = tt::handle(t, TT_OBJ_THREAD);
             if (ho) tt_handle_close_if(t, ho.get());
             return true;
         }
 
         tt::ScopedLock lk(p->mu);
+        if (p->spawning > 0) p->spawning--;
         if (p->total > 0) p->total--;
         auto it = std::find(p->q.begin(), p->q.end(), job);
-        if (it == p->q.end()) return true;   /* another worker already claimed it */
-        if (p->total > 0) {
+        if (it == p->q.end()) {
+            ok = true;   /* another live worker already claimed it */
+        } else if (p->total > p->spawning) {
+            /* At least one confirmed-live worker exists to drain p->q. */
             if (p->idle > 0) { p->idle--; p->claimed++; pthread_cond_signal(&p->cv); }
-            return true;
+            ok = true;
+        } else {
+            p->q.erase(it);
+            if (p->total == 0 && !p->q.empty()) stranded.swap(p->q);
+            ok = false;
         }
-        p->q.erase(it);
-        return false;
     }
+    if (!stranded.empty()) wmi_drain_stranded_jobs(stranded);
+    return ok;
 }
 
 HRESULT Services::queue_async(WmiAsyncJobKind kind, std::string &&text, bool query_valid, LONG flags, IWbemObjectSink *sink)
