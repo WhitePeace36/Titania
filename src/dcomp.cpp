@@ -1011,20 +1011,22 @@ struct SwapChain final : IDXGISwapChain4_ {
         retry.end();
         delete self;
     }
-    ULONG WINAPI Release() override
+    static WINAPI __attribute__((noinline, cold)) void release_zero(SwapChain *self)
+    {
+        {
+            Lock l;
+            if (self->bound_handle) {
+                if (self->bound_handle->sc == self) self->bound_handle->sc = NULL;
+                self->bound_handle = NULL;
+            }
+        }
+        dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(self), &self->refs);
+        destroy(self);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            {
-                Lock l;
-                if (bound_handle) {
-                    if (bound_handle->sc == this) bound_handle->sc = NULL;
-                    bound_handle = NULL;
-                }
-            }
-            dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs);
-            destroy(this);
-        }
+        if (__builtin_expect(!r, 0)) release_zero(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -6410,10 +6412,11 @@ struct DCompEffectObj final : IDCompEffectBlob {
         if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) delete this;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
-    ULONG WINAPI Release() override
+    static WINAPI __attribute__((noinline, cold)) void destroy_zero(DCompEffectObj *self) { delete self; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(r == 0, 0)) destroy_zero(this);
         return (ULONG)r;
     }
     void *WINAPI GetBufferPointer() override
@@ -6445,10 +6448,11 @@ struct DCompSerBlob final : IDCompEffectBlob {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
-    ULONG WINAPI Release() override
+    static WINAPI __attribute__((noinline, cold)) void destroy_zero(DCompSerBlob *self) { delete self; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(r == 0, 0)) destroy_zero(this);
         return (ULONG)r;
     }
     void *WINAPI GetBufferPointer() override { return data_.empty() ? nullptr : data_.data(); }

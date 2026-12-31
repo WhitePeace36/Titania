@@ -213,7 +213,8 @@ struct gdi_dc : gdi_obj {
     DWORD dcex_flags = 0;                      /* DCX_INTERSECTRGN / DCX_EXCLUDERGN */
     pthread_t owner_thread = 0;                /* thread that acquired this window DC */
     bool in_paint = false;                     /* BeginPaint active: preserve paint clip on own/class DC until EndPaint */
-    pixman_region32_t *paint_rgn = nullptr;    /* BeginPaint explicit update region (client coords); NULL when full-client */
+    pixman_region32_t paint_rgn_buf = {};      /* BeginPaint explicit update region (client coords); valid when has_paint_rgn */
+    bool has_paint_rgn = false;
     struct gdi_mf *mf = nullptr;               /* metafile DCs: the recording (metafile.cpp) */
     struct gdi_print *print = nullptr;         /* printer DCs and ICs: the printer, its page and job (gdi.cpp) */
     int playing = 0;                           /* metafiles being played into it (GdiIsPlayMetafileDC) */
@@ -221,6 +222,14 @@ struct gdi_dc : gdi_obj {
     gdi_dc *win_dc_prev = nullptr, *win_dc_next = nullptr;   /* intrusive list of live kind==1 window DCs under gdi_lock */
     bool in_win_dcs = false;
     uint8_t owner_kind = 0;    /* 0 = cache DC, 1 = CS_OWNDC, 2 = CS_CLASSDC */
+    ~gdi_dc() override { clear_paint_rgn(); }
+    void clear_paint_rgn() {
+        if (has_paint_rgn) { pixman_region32_fini(&paint_rgn_buf); has_paint_rgn = false; }
+    }
+    void set_paint_rgn(pixman_region32_t *src) {
+        if (!has_paint_rgn) { pixman_region32_init(&paint_rgn_buf); has_paint_rgn = true; }
+        pixman_region32_copy(&paint_rgn_buf, src);
+    }
 };
 
 /* ---- handles */

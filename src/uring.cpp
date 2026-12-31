@@ -124,11 +124,42 @@ struct alignas(64) ring {
     alignas(64) pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
     uint64_t next_op_id = 0;
     op *all_head = nullptr;
+    op *free_head = nullptr;   /* bounded freelist (OP_POOL_CAP) under pending_lock; overflow falls back to operator new/delete */
+    size_t free_n = 0;
     op *by_id[1024] = {};      /* by op id (id & 1023): each completion finds its op in O(1), zero heap alloc */
     op *by_obj[256] = {};      /* requests of this ring in lists by object address, newest first */
 };
 static_assert(alignof(ring) >= 64 && (sizeof(ring) % 64) == 0);
-enum { RINGS = 4 };
+enum { RINGS = 4, OP_POOL_CAP = 128 };
+op *op_alloc(ring &R, tt_object *o, OVERLAPPED_ *ov, HANDLE h, DWORD n, bool write, completion_t apc, tt_thread *th)
+{
+    op *x = nullptr;
+    if (__atomic_load_n(&R.free_n, __ATOMIC_RELAXED) > 0) {
+        tt::ScopedLock l(R.pending_lock);
+        if (R.free_head) {
+            x = R.free_head;
+            R.free_head = x->all_next;
+            __atomic_store_n(&R.free_n, R.free_n - 1, __ATOMIC_RELAXED);
+        }
+    }
+    if (!x) x = static_cast<op *>(::operator new(sizeof(op), std::nothrow));
+    return x ? new (x) op{ o, ov, h, n, write, apc, th } : nullptr;
+}
+void op_free(ring &R, op *x)
+{
+    if (!x) return;
+    x->~op();
+    if (__atomic_load_n(&R.free_n, __ATOMIC_RELAXED) < OP_POOL_CAP) {
+        tt::ScopedLock l(R.pending_lock);
+        if (R.free_n < OP_POOL_CAP) {
+            x->all_next = R.free_head;
+            R.free_head = x;
+            __atomic_store_n(&R.free_n, R.free_n + 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    ::operator delete(x);
+}
 ring rings[RINGS];         /* the first is set up before any other; without it there is no io_uring */
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
 bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
@@ -569,7 +600,7 @@ void *tt_uring_reaper(void *arg)
                 uring_inflight_end(x);
                 tt_test_io_pause(1);
                 tt_object_release(x->o);
-                delete x;
+                op_free(R, x);
                 if ((x = turn)) {
                     c.res = 0;
                     tt::ScopedLock l(R.pending_lock);
@@ -648,7 +679,7 @@ void *tt_uring_reaper(void *arg)
             uring_inflight_end(x);
             tt_test_io_pause(1);
             tt_object_release(x->o);
-            delete x;
+            op_free(R, x);
         }
     }
     return NULL;
@@ -777,10 +808,10 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
                   !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
     tt_nosuspend_enter();   /* guards op alloc, ov->Internal, pin/refs/nt_busy, and listing-before-submit against TerminateThread */
-    op *x = new (std::nothrow) op{ o, ov, h, n, write, apc, tt_current() };
+    op *x = op_alloc(*R, o, ov, h, n, write, apc, tt_current());
     if (!x) { tt_nosuspend_leave(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) (void)tt_poke(done, (DWORD)0); return 0; }
     if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
-        delete x;
+        op_free(*R, x);
         tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOACCESS);
         if (done) (void)tt_poke(done, (DWORD)0);
@@ -830,7 +861,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         finish(x, ST_CANCELLED, x->got);
         uring_inflight_end(x);
         tt_cancel_finishing(false);
-        tt_object_release(o); delete x;
+        tt_object_release(o); op_free(*R, x);
     } else if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("uring: rw submit failed fd=%d write=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd, (int)write);
@@ -838,7 +869,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         tt_ov_wake_if_needed(ov);
         clear_busy(x);
         uring_inflight_end(x);
-        tt_object_release(o); delete x;
+        tt_object_release(o); op_free(*R, x);
         tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -863,7 +894,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     ring *R = rings;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     tt_nosuspend_enter();   /* guards op alloc, o->refs, and listing-before-submit against TerminateThread */
-    op *x = new (std::nothrow) op{ o, ov, h, 0, false, apc, tt_current_or_null() };
+    op *x = op_alloc(*R, o, ov, h, 0, false, apc, tt_current_or_null());
     if (!x) { tt_nosuspend_leave(); return false; }
     x->r = R; x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
     if (issuer_override) x->issuer = issuer_override;
@@ -914,7 +945,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         if (x->done) x->done(x->ctx);
         uring_inflight_end(x);
         tt_cancel_finishing(false);
-        tt_object_release(o); delete x;
+        tt_object_release(o); op_free(*R, x);
         return true;
     }
     if (sr == SUBMIT_ERR) {
@@ -922,7 +953,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             TT_TRACE("uring: poll submit failed fd=%d -> fallback worker\n", fd);
         /* Leave ov untouched at ST_PENDING for the caller's fallback worker (avoids premature completion UAF) */
         uring_inflight_end(x);
-        tt_object_release(o); delete x;
+        tt_object_release(o); op_free(*R, x);
         tt_nosuspend_leave();
         return false;
     }

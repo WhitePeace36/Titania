@@ -87,14 +87,16 @@ public:
     }
     static ComPtr<Derived> acquire(const void *p) { return live().acquire(p); }
 
+    static WINAPI __attribute__((noinline, cold)) void destroy_zero(LiveCom *self)
+    {
+        self->unreg();
+        delete static_cast<Derived *>(self);
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unreg();
-            delete static_cast<Derived *>(this);
-        }
+        if (__builtin_expect(!r, 0)) destroy_zero(this);
         return (ULONG)r;
     }
 protected:

@@ -1508,7 +1508,7 @@ void gdi_window_destroyed(tt_window *w)
             flush_or_clear_dirty(dc);
             dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
             dc->dcex_rgn = nullptr; dc->dcex_flags = 0;
-            if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+            dc->clear_paint_rgn();
             if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
         }
         /* free same-thread cache DCs belonging to the destroyed window (Windows invalidates active cache DCs on DestroyWindow);
@@ -1521,7 +1521,7 @@ void gdi_window_destroyed(tt_window *w)
                 if (pthread_equal(dc->owner_thread, cur_thr)) dead_cache.push_back(dc);
                 else {
                     dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
-                    if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+                    dc->clear_paint_rgn();
                     if (dc->visrgn) pixman_region32_clear(dc->visrgn);
                 }
             }
@@ -1628,9 +1628,9 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags,
             pixman_region32_fini(&u);
         }
     }
-    if (dc->in_paint && dc->paint_rgn && !dc->whole_window) {
+    if (dc->in_paint && dc->has_paint_rgn && !dc->whole_window) {
         pixman_region32_t pr; pixman_region32_init(&pr);
-        pixman_region32_copy(&pr, dc->paint_rgn);
+        pixman_region32_copy(&pr, &dc->paint_rgn_buf);
         pixman_region32_translate(&pr, dc->origin.x, dc->origin.y);
         pixman_region32_intersect(dc->visrgn, dc->visrgn, &pr);
         pixman_region32_fini(&pr);
@@ -1842,7 +1842,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
                         dc->has_dirty = false;
                         if (was_dirty) refresh_held_dirty_locked();
                         dc->dcex_rgn = nullptr; dc->dcex_flags = 0; dc->in_paint = false;
-                        if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+                        dc->clear_paint_rgn();
                     }
                     if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
                     dc->hwnd = hwnd; dc->whole_window = false;
@@ -2150,7 +2150,7 @@ static void begin_paint_undo(void *p)
         gdi_guard g;
         if (gdi_dc *d = gdi_get_dc(hdc)) {
             d->in_paint = false;
-            if (d->paint_rgn) { pixman_region32_fini(d->paint_rgn); delete d->paint_rgn; d->paint_rgn = nullptr; }
+            d->clear_paint_rgn();
         }
     }
     release_dc_impl(nullptr, hdc);
@@ -2209,7 +2209,7 @@ static WINAPI __attribute__((noinline)) HDC begin_paint_impl(HWND h, PAINTSTRUCT
         gdi_guard g;
         if (gdi_dc *d = gdi_get_dc(dc); d && d->visrgn) {
             d->in_paint = true;
-            if (d->paint_rgn) { pixman_region32_fini(d->paint_rgn); delete d->paint_rgn; d->paint_rgn = nullptr; }
+            d->clear_paint_rgn();
             bool parent_dc_full = false;
             if (is_parent_dc) {
                 if (full_upd) parent_dc_full = true;
@@ -2228,8 +2228,7 @@ static WINAPI __attribute__((noinline)) HDC begin_paint_impl(HWND h, PAINTSTRUCT
             }
             if (!is_parent_dc || !parent_dc_full) {
                 if (!full_upd && !is_own_or_cls) {
-                    d->paint_rgn = new (std::nothrow) pixman_region32_t;
-                    if (d->paint_rgn) { pixman_region32_init(d->paint_rgn); pixman_region32_copy(d->paint_rgn, &upd); }
+                    d->set_paint_rgn(&upd);
                 }
                 pixman_region32_translate(&upd, d->origin.x, d->origin.y);
                 pixman_region32_intersect(d->visrgn, d->visrgn, &upd);
@@ -2258,7 +2257,7 @@ static WINAPI __attribute__((noinline)) BOOL end_paint_impl(HWND h, const PAINTS
         gdi_guard g;
         if (gdi_dc *d = gdi_get_dc(hdc)) {
             d->in_paint = false;
-            if (d->paint_rgn) { pixman_region32_fini(d->paint_rgn); delete d->paint_rgn; d->paint_rgn = nullptr; }
+            d->clear_paint_rgn();
         }
     }
     tt_ReleaseDC(h, hdc);

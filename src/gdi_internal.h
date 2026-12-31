@@ -177,8 +177,8 @@ WINAPI void gdi_shared_leave_ms(int stripe);
 int  gdi_shared_try_enter(void);
 void gdi_shared_leave(int stripe);
 void gdi_shared_leave_unwind(void *stripe_ptr);
-HGDIOBJ gdi_add_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
-void gdi_remove_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
+WINAPI HGDIOBJ gdi_add_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
+WINAPI void gdi_remove_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
 void gdi_return_cached_slot_locked(uint32_t slot_idx, int stripe);
 static inline __attribute__((always_inline)) bool gdi_type_matches(int want, int have)
 {

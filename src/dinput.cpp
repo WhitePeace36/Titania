@@ -555,7 +555,8 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
         }
         return false;
     }
-    ULONG WINAPI Release() override;
+    static WINAPI __attribute__((noinline, cold)) bool release_last(Effect *self, LONG *r);
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirectInputEffect }); }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
     {
@@ -1454,8 +1455,14 @@ public:
         }
         return E_NOINTERFACE;
     }
+    static WINAPI __attribute__((noinline, cold)) void release_zero(Device *v) { v->refs = 1; v->release(); }
     ULONG WINAPI AddRef() override { v_->addref(); return (ULONG)v_->refs; }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&v_->refs, 1, __ATOMIC_ACQ_REL) ; if (!r) { v_->refs = 1; v_->release(); } return (ULONG)r; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&v_->refs, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) release_zero(v_);
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI GetCapabilities(DIDEVCAPS_ *c) override
     {
@@ -3126,24 +3133,29 @@ Effect::Effect(Device *d, const GUID &g, DWORD t) : dev(d), guid(g), eff_type(t)
     p.dwSize = sizeof p; p.dwGain = 10000; p.dwDuration = INFINITE_; p.dwTriggerButton = INFINITE_;
     pthread_mutex_lock(&dev->lock); dev->effects.push_back(this); pthread_mutex_unlock(&dev->lock);
 }
-ULONG WINAPI Effect::Release()
+WINAPI __attribute__((noinline, cold)) bool Effect::release_last(Effect *self, LONG *r)
+{
+    /* Unlink from dev->effects under dev->lock atomically with 1 -> 0 before blocking FF
+     * ioctls run in ~Effect(), so no concurrent enumeration/command can revive or double-delete. */
+    pthread_mutex_lock(&self->dev->lock);
+    if (!__atomic_compare_exchange_n(&self->refs_, r, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&self->dev->lock);
+        return false;
+    }
+    for (size_t i = 0; i < self->dev->effects.size(); i++)
+        if (self->dev->effects[i] == self) { self->dev->effects[i] = self->dev->effects.back(); self->dev->effects.pop_back(); break; }
+    pthread_mutex_unlock(&self->dev->lock);
+    delete self;
+    return true;
+}
+ULONG WINAPI __attribute__((no_stack_protector)) Effect::Release()
 {
     LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
     for (;;) {
-        if (r <= 0) return 0;
-        if (r == 1) {
-            /* Unlink from dev->effects under dev->lock atomically with 1 -> 0 before blocking FF
-             * ioctls run in ~Effect(), so no concurrent enumeration/command can revive or double-delete. */
-            pthread_mutex_lock(&dev->lock);
-            if (!__atomic_compare_exchange_n(&refs_, &r, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                pthread_mutex_unlock(&dev->lock);
-                continue;
-            }
-            for (size_t i = 0; i < dev->effects.size(); i++)
-                if (dev->effects[i] == this) { dev->effects[i] = dev->effects.back(); dev->effects.pop_back(); break; }
-            pthread_mutex_unlock(&dev->lock);
-            delete this;
-            return 0;
+        if (__builtin_expect(r <= 0, 0)) return 0;
+        if (__builtin_expect(r == 1, 0)) {
+            if (release_last(this, &r)) return 0;
+            continue;
         }
         if (__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return (ULONG)(r - 1);
@@ -3692,8 +3704,9 @@ struct DInput {
         DInput *s_;
         explicit InnerUnk(DInput *s) : s_(s) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+        static WINAPI __attribute__((noinline, cold)) void destroy_zero(DInput *s);
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override;
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override;
     };
     LONG refs = 1;
     bool di8 = false;
@@ -3740,7 +3753,7 @@ protected:
 public:
     explicit DInputBase(DInput *s) : s_(s) {}
     ULONG WINAPI AddRef() override { return s_->inner.AddRef(); }
-    ULONG WINAPI Release() override { return s_->inner.Release(); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return s_->inner.Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return s_->inner.QueryInterface(iid, out);
@@ -3973,16 +3986,18 @@ public:
     }
 };
 
-ULONG WINAPI DInput::InnerUnk::Release()
+WINAPI __attribute__((noinline, cold)) void DInput::InnerUnk::destroy_zero(DInput *s)
+{
+    delete (DInput8T<WCHAR> *)s->w8; delete (DInput8T<char> *)s->a8;
+    delete (DInput7T<WCHAR> *)s->w7; delete (DInput7T<char> *)s->a7;
+    delete_joyconfig(s->jc);
+    delete s;
+}
+ULONG WINAPI __attribute__((no_stack_protector)) DInput::InnerUnk::Release()
 {
     DInput *s = s_;
     LONG r = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
-    if (!r) {
-        delete (DInput8T<WCHAR> *)s->w8; delete (DInput8T<char> *)s->a8;
-        delete (DInput7T<WCHAR> *)s->w7; delete (DInput7T<char> *)s->a7;
-        delete_joyconfig(s->jc);
-        delete s;
-    }
+    if (__builtin_expect(!r, 0)) destroy_zero(s);
     return (ULONG)r;
 }
 HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
@@ -4080,17 +4095,19 @@ public:
         if (!tt_poke(out, res)) { Release(); return E_POINTER_; }
         return S_OK;
     }
+    static WINAPI __attribute__((noinline, cold)) void destroy_zero(DevShell *s)
+    {
+        for (void *p : s->in) if (p) ((tt::IUnknown *)p)->Release();
+        for (tt::IUnknown *p : s->retired) p->Release();
+        delete (DevShellT<char> *)s->face[0]; delete (DevShellT<WCHAR> *)s->face[1];
+        delete s;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         DevShell *s = s_;                         /* `this` is one of the faces deleted below */
         LONG r = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            for (void *p : s->in) if (p) ((tt::IUnknown *)p)->Release();
-            for (tt::IUnknown *p : s->retired) p->Release();
-            delete (DevShellT<char> *)s->face[0]; delete (DevShellT<WCHAR> *)s->face[1];
-            delete s;
-        }
+        if (__builtin_expect(!r, 0)) destroy_zero(s);
         return (ULONG)r;
     }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
@@ -4297,7 +4314,7 @@ public:
         return s_->inner.QueryInterface(iid, out);
     }
     ULONG WINAPI AddRef() override { return s_->inner.AddRef(); }
-    ULONG WINAPI Release() override { return s_->inner.Release(); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return s_->inner.Release(); }
     HRESULT WINAPI Acquire() override { return DIERR_INSUFFICIENTPRIVS; }
     HRESULT WINAPI Unacquire() override { return DI_OK; }
     HRESULT WINAPI SetCooperativeLevel(HWND, DWORD flags) override

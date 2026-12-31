@@ -537,18 +537,20 @@ static inline uint32_t cpu_decomp_threads()
 struct DsBuf {
     uint8_t *ptr = nullptr;
     size_t   len = 0;
+    size_t   cap = 0;
 
     DsBuf() = default;
     ~DsBuf() { reset(); }
     DsBuf(const DsBuf &) = delete;
     DsBuf &operator=(const DsBuf &) = delete;
-    DsBuf(DsBuf &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+    DsBuf(DsBuf &&o) noexcept : ptr(o.ptr), len(o.len), cap(o.cap) { o.ptr = nullptr; o.len = 0; o.cap = 0; }
     DsBuf &operator=(DsBuf &&o) noexcept
     {
-        if (this != &o) { reset(); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
+        if (this != &o) { reset(); ptr = o.ptr; len = o.len; cap = o.cap; o.ptr = nullptr; o.len = 0; o.cap = 0; }
         return *this;
     }
-    void reset() { if (ptr) { tt_heap_free(ptr); ptr = nullptr; } len = 0; }
+    void reset() { if (ptr) { tt_heap_free(ptr); ptr = nullptr; } len = 0; cap = 0; }
+    void trim(size_t max_keep) { if (cap > max_keep) reset(); else len = 0; }
     bool alloc(size_t n)
     {
         reset();
@@ -557,7 +559,14 @@ struct DsBuf {
         if (!p) return false;
         ptr = p;
         len = n;
+        cap = n;
         return true;
+    }
+    bool ensure(size_t n)
+    {
+        if (n == 0) { len = 0; return true; }
+        if (ptr && cap >= n) { len = n; return true; }
+        return alloc(n);
     }
 };
 
@@ -1244,11 +1253,15 @@ class DsD3D12Uploader {
     tt::IUnknown *cl_ = nullptr;
     tt::IUnknown *fence_ = nullptr;
     tt::IUnknown *staging_ = nullptr;
+    void *staging_mapped_ = nullptr;
     uint64_t staging_cap_ = 0;
+    uint64_t staging_used_ = 0;
     uint64_t fence_val_ = 0;
     uint64_t completed_val_ = 0;
     HANDLE ev_ = nullptr;
     bool inited_ = false;
+    bool cmd_open_ = false;
+    DsBuf fp_scratch_;
 
     static DWORD gpu_wait_ms()
     {
@@ -1317,19 +1330,31 @@ class DsD3D12Uploader {
     {
         if (bytes == 0) bytes = 256;
         if (staging_ && staging_cap_ >= bytes) return staging_;
-        if (staging_) { tt::IUnknown *p = staging_; staging_ = nullptr; staging_cap_ = 0; safe_guest_release(p); }
+        if (staging_) {
+            tt::IUnknown *p = staging_;
+            bool was_mapped = staging_mapped_ != nullptr;
+            staging_ = nullptr; staging_cap_ = 0; staging_mapped_ = nullptr; staging_used_ = 0;
+            if (was_mapped) unmap_staging(p);
+            safe_guest_release(p);
+        }
         auto create_res = (HRESULT (WINAPI *)(tt::IUnknown *, const DS_D3D12_HEAP_PROPERTIES *, INT32,
                                               const DS_D3D12_RESOURCE_DESC *, INT32, const void *,
                                               const GUID *, void **))com_vslot(dev_, 27);
         if (!create_res) return nullptr;
 
-        uint64_t alloc_sz = bytes < (1ull << 20) ? (1ull << 20) : bytes;
+        uint64_t alloc_sz = bytes < (4ull << 20) ? (4ull << 20) : bytes;
         DS_D3D12_HEAP_PROPERTIES hp = { 2 /* UPLOAD */, 0, 0, 1, 1 };
         DS_D3D12_RESOURCE_DESC rd = { 1 /* BUFFER */, 0, alloc_sz, 1, 1, 1, 0, { 1, 0 }, 1 /* ROW_MAJOR */, 0 };
         HRESULT hr;
         tt::IUnknown *tmp = nullptr;
         GUID iid_res = IID_ID3D12Resource;
         { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &iid_res, (void **)&tmp); }
+        if ((hr < 0 || !tmp) && bytes < (4ull << 20)) {
+            alloc_sz = bytes < (1ull << 20) ? (1ull << 20) : bytes;
+            rd.Width = alloc_sz;
+            tmp = nullptr;
+            { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &iid_res, (void **)&tmp); }
+        }
         if (hr < 0 || !tmp) return nullptr;
         staging_ = tmp;
         staging_cap_ = alloc_sz;
@@ -1425,10 +1450,22 @@ class DsD3D12Uploader {
     }
 
 public:
+    using FlushFn = void (*)(void *);
+
     void set_device(tt::IUnknown *dev)
     {
         dev_ = dev;
         if (dev_) safe_guest_addref(dev_);
+    }
+
+    bool has_pending() const { return cmd_open_; }
+
+    HRESULT flush()
+    {
+        if (!cmd_open_) return S_OK;
+        cmd_open_ = false;
+        staging_used_ = 0;
+        return submit_and_wait();
     }
 
     static void cleanup_unwind(void *p)
@@ -1439,47 +1476,95 @@ public:
     void cleanup()
     {
         tt::UnwindUndo cont(this, cleanup_unwind, /*at_end=*/false);
-        if (staging_) { tt::IUnknown *p = staging_; staging_ = nullptr; staging_cap_ = 0; safe_guest_release(p); }
+        if (staging_) {
+            tt::IUnknown *p = staging_;
+            bool was_mapped = staging_mapped_ != nullptr;
+            staging_ = nullptr; staging_cap_ = 0; staging_mapped_ = nullptr; staging_used_ = 0;
+            if (was_mapped) unmap_staging(p);
+            safe_guest_release(p);
+        }
         if (fence_)   { tt::IUnknown *p = fence_;   fence_   = nullptr; safe_guest_release(p); }
         if (cl_)      { tt::IUnknown *p = cl_;      cl_      = nullptr; safe_guest_release(p); }
         if (ca_)      { tt::IUnknown *p = ca_;      ca_      = nullptr; safe_guest_release(p); }
         if (cq_)      { tt::IUnknown *p = cq_;      cq_      = nullptr; safe_guest_release(p); }
         if (ev_)      { HANDLE h = ev_; ev_ = nullptr; if (k32().CloseHandle) k32().CloseHandle(h); }
         if (dev_)     { tt::IUnknown *p = dev_;     dev_     = nullptr; safe_guest_release(p); }
+        fp_scratch_.reset();
         fence_val_ = 0;
         completed_val_ = 0;
         inited_ = false;
+        cmd_open_ = false;
         cont.end();
     }
 
-    HRESULT upload_buffer(tt::IUnknown *dst_res, uint64_t dst_off, const uint8_t *data, uint32_t size)
+private:
+    bool ensure_cmd_open()
     {
-        if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
+        if (cmd_open_) return true;
+        if (!reset_cmd()) return false;
+        cmd_open_ = true;
+        return true;
+    }
+
+    HRESULT begin_copy_slot(uint64_t need_bytes, tt::IUnknown **out_stg, void **out_ptr, uint64_t *out_off,
+                            FlushFn flush_fn, void *flush_ctx)
+    {
         if (!ensure_init()) return E_FAIL;
+        if (need_bytes > SIZE_MAX) return E_OUTOFMEMORY;
+        if (cmd_open_) {
+            uint64_t off = (staging_used_ + 511ull) & ~511ull;
+            if (staging_ && staging_mapped_ && off <= staging_cap_ && need_bytes <= staging_cap_ - off &&
+                (need_bytes == 0 || tt_mem_writable(static_cast<uint8_t *>(staging_mapped_) + (size_t)off, (size_t)need_bytes))) {
+                *out_stg = staging_;
+                *out_ptr = static_cast<uint8_t *>(staging_mapped_) + (size_t)off;
+                *out_off = off;
+                return S_OK;
+            }
+            if (flush_fn) flush_fn(flush_ctx);
+            else (void)flush();
+        }
         HRESULT whr = wait_inflight();
         if (whr < 0) return whr;
-        tt::IUnknown *stg = ensure_staging(size);
+        tt::IUnknown *stg = ensure_staging(need_bytes);
         if (!stg) return E_OUTOFMEMORY;
+        if (!staging_mapped_) {
+            if (!map_staging(stg, &staging_mapped_, need_bytes)) return E_FAIL;
+        } else if (need_bytes > 0 && !tt_mem_writable(staging_mapped_, (size_t)need_bytes)) {
+            unmap_staging(stg);
+            staging_mapped_ = nullptr;
+            return E_FAIL;
+        }
+        *out_stg = stg;
+        *out_ptr = staging_mapped_;
+        *out_off = 0;
+        return S_OK;
+    }
+
+public:
+    HRESULT upload_buffer(tt::IUnknown *dst_res, uint64_t dst_off, const uint8_t *data, uint32_t size,
+                          FlushFn flush_fn, void *flush_ctx)
+    {
+        if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
+        tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped, size)) return E_FAIL;
-        bool copied = !size || tt_probe_poke_copy(mapped, data, size);
-        unmap_staging(stg);
-        if (!copied) return E_DS_ACCESS_VIOLATION;
-        if (!reset_cmd()) return E_FAIL;
+        uint64_t base_off = 0;
+        HRESULT bhr = begin_copy_slot(size, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        if (bhr < 0) return bhr;
+        if (size && !tt_probe_poke_copy(mapped, data, size)) return E_DS_ACCESS_VIOLATION;
         auto copy_buf = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64, tt::IUnknown *, UINT64, UINT64))com_vslot(cl_, 15);
         if (!copy_buf) return E_FAIL;
-        { tt::AppCall app; copy_buf(cl_, dst_res, dst_off, stg, 0, size); }
-        return submit_and_wait();
+        if (!ensure_cmd_open()) return E_FAIL;
+        { tt::AppCall app; copy_buf(cl_, dst_res, dst_off, stg, base_off, size); }
+        staging_used_ = base_off + size;
+        return S_OK;
     }
 
     HRESULT upload_texture_region(tt::IUnknown *dst_res, UINT32 subres, const DS_D3D12_BOX &box,
-                                  const uint8_t *data, uint32_t size)
+                                  const uint8_t *data, uint32_t size, FlushFn flush_fn, void *flush_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (box.right <= box.left || box.bottom <= box.top || box.back <= box.front) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
-        HRESULT whr = wait_inflight();
-        if (whr < 0) return whr;
 
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
@@ -1502,10 +1587,11 @@ public:
         if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX || row_bytes == 0 || row_bytes > SIZE_MAX) return E_INVALIDARG;
         if (fp.Offset > total_bytes) return E_INVALIDARG;
 
-        tt::IUnknown *stg = ensure_staging(total_bytes);
-        if (!stg) return E_OUTOFMEMORY;
+        tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped, total_bytes)) return E_FAIL;
+        uint64_t base_off = 0;
+        HRESULT bhr = begin_copy_slot(total_bytes, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        if (bhr < 0) return bhr;
 
         uint32_t depth = fp.Footprint.Depth ? fp.Footprint.Depth : 1u;
         size_t src_off = 0;
@@ -1527,27 +1613,27 @@ public:
                 if (!tt::checked_add(src_off, (size_t)row_bytes, &src_off)) src_off = size;
             }
         }
-        unmap_staging(stg);
         if (copy_hr < 0) return copy_hr;
 
-        if (!reset_cmd()) return E_FAIL;
+        if (!tt::checked_add(fp.Offset, base_off, &fp.Offset)) return E_INVALIDARG;
         auto copy_tex = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_TEXTURE_COPY_LOCATION *, UINT32, UINT32, UINT32,
                                          const DS_D3D12_TEXTURE_COPY_LOCATION *, const DS_D3D12_BOX *))com_vslot(cl_, 16);
         if (!copy_tex) return E_FAIL;
+        if (!ensure_cmd_open()) return E_FAIL;
         DS_D3D12_TEXTURE_COPY_LOCATION dloc = {};
         dloc.pResource = dst_res; dloc.Type = 0; dloc.SubresourceIndex = subres;
         DS_D3D12_TEXTURE_COPY_LOCATION sloc = {};
         sloc.pResource = stg; sloc.Type = 1; sloc.PlacedFootprint = fp;
         { tt::AppCall app; copy_tex(cl_, &dloc, box.left, box.top, box.front, &sloc, nullptr); }
-        return submit_and_wait();
+        staging_used_ = base_off + total_bytes;
+        return S_OK;
     }
 
-    HRESULT upload_multiple_subresources(tt::IUnknown *dst_res, UINT32 first_sub, const uint8_t *data, uint32_t size)
+    HRESULT upload_multiple_subresources(tt::IUnknown *dst_res, UINT32 first_sub, const uint8_t *data, uint32_t size,
+                                         FlushFn flush_fn, void *flush_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
-        HRESULT whr = wait_inflight();
-        if (whr < 0) return whr;
 
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
@@ -1572,20 +1658,20 @@ public:
             !tt::checked_add(fps_sz, rbytes_sz, &gbuf_sz) ||
             !tt::checked_add(gbuf_sz, rows_sz, &gbuf_sz))
             return E_OUTOFMEMORY;
-        void *gbuf = tt_heap_alloc(gbuf_sz, true);
-        if (!gbuf) return E_OUTOFMEMORY;
-        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
-        auto *fps = static_cast<DS_D3D12_PLACED_FOOTPRINT *>(gbuf);
-        auto *rbytes = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(gbuf) + fps_sz);
-        auto *rows = reinterpret_cast<UINT32 *>(static_cast<uint8_t *>(gbuf) + fps_sz + rbytes_sz);
+        if (!fp_scratch_.ensure(gbuf_sz)) return E_OUTOFMEMORY;
+        memset(fp_scratch_.ptr, 0, gbuf_sz);
+        auto *fps = reinterpret_cast<DS_D3D12_PLACED_FOOTPRINT *>(fp_scratch_.ptr);
+        auto *rbytes = reinterpret_cast<uint64_t *>(fp_scratch_.ptr + fps_sz);
+        auto *rows = reinterpret_cast<UINT32 *>(fp_scratch_.ptr + fps_sz + rbytes_sz);
         UINT64 total_bytes = 0;
         { tt::AppCall app; get_fp(dev_, &desc, first_sub, count, 0, fps, rows, rbytes, &total_bytes); }
-        if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX) { gbuf_undo.end(); tt_heap_free(gbuf); return E_INVALIDARG; }
+        if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX) { fp_scratch_.trim(1ull << 20); return E_INVALIDARG; }
 
-        tt::IUnknown *stg = ensure_staging(total_bytes);
-        if (!stg) { gbuf_undo.end(); tt_heap_free(gbuf); return E_OUTOFMEMORY; }
+        tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped, total_bytes)) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
+        uint64_t base_off = 0;
+        HRESULT bhr = begin_copy_slot(total_bytes, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        if (bhr < 0) { fp_scratch_.trim(1ull << 20); return bhr; }
 
         size_t src_off = 0;
         HRESULT copy_hr = S_OK;
@@ -1610,13 +1696,15 @@ public:
                 }
             }
         }
-        unmap_staging(stg);
-        if (copy_hr < 0) { gbuf_undo.end(); tt_heap_free(gbuf); return copy_hr; }
+        if (copy_hr < 0) { fp_scratch_.trim(1ull << 20); return copy_hr; }
 
-        if (!reset_cmd()) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
+        for (uint32_t i = 0; i < count; i++) {
+            if (!tt::checked_add(fps[i].Offset, base_off, &fps[i].Offset)) { fp_scratch_.trim(1ull << 20); return E_INVALIDARG; }
+        }
         auto copy_tex = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_TEXTURE_COPY_LOCATION *, UINT32, UINT32, UINT32,
                                          const DS_D3D12_TEXTURE_COPY_LOCATION *, const DS_D3D12_BOX *))com_vslot(cl_, 16);
-        if (!copy_tex) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
+        if (!copy_tex) { fp_scratch_.trim(1ull << 20); return E_FAIL; }
+        if (!ensure_cmd_open()) { fp_scratch_.trim(1ull << 20); return E_FAIL; }
         for (uint32_t i = 0; i < count; i++) {
             DS_D3D12_TEXTURE_COPY_LOCATION dloc = {};
             dloc.pResource = dst_res; dloc.Type = 0; dloc.SubresourceIndex = first_sub + i;
@@ -1625,32 +1713,30 @@ public:
             tt::AppCall app;
             copy_tex(cl_, &dloc, 0, 0, 0, &sloc, nullptr);
         }
-        gbuf_undo.end();
-        tt_heap_free(gbuf);
-        return submit_and_wait();
+        fp_scratch_.trim(1ull << 20);
+        staging_used_ = base_off + total_bytes;
+        return S_OK;
     }
 
     HRESULT upload_tiles(tt::IUnknown *dst_res, const DS_D3D12_TILED_COORD &coord,
-                         const DS_D3D12_TILE_REGION_SIZE &rsize, const uint8_t *data, uint32_t size)
+                         const DS_D3D12_TILE_REGION_SIZE &rsize, const uint8_t *data, uint32_t size,
+                         FlushFn flush_fn, void *flush_ctx)
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
-        if (!ensure_init()) return E_FAIL;
-        HRESULT whr = wait_inflight();
-        if (whr < 0) return whr;
-        tt::IUnknown *stg = ensure_staging(size);
-        if (!stg) return E_OUTOFMEMORY;
+        tt::IUnknown *stg = nullptr;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped, size)) return E_FAIL;
-        bool copied = !size || tt_probe_poke_copy(mapped, data, size);
-        unmap_staging(stg);
-        if (!copied) return E_DS_ACCESS_VIOLATION;
+        uint64_t base_off = 0;
+        HRESULT bhr = begin_copy_slot(size, &stg, &mapped, &base_off, flush_fn, flush_ctx);
+        if (bhr < 0) return bhr;
+        if (size && !tt_probe_poke_copy(mapped, data, size)) return E_DS_ACCESS_VIOLATION;
 
-        if (!reset_cmd()) return E_FAIL;
         auto copy_tiles = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, const DS_D3D12_TILED_COORD *,
                                            const DS_D3D12_TILE_REGION_SIZE *, tt::IUnknown *, UINT64, INT32))com_vslot(cl_, 18);
         if (!copy_tiles) return E_FAIL;
-        { tt::AppCall app; copy_tiles(cl_, dst_res, &coord, &rsize, stg, 0, 2 /* LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE */); }
-        return submit_and_wait();
+        if (!ensure_cmd_open()) return E_FAIL;
+        { tt::AppCall app; copy_tiles(cl_, dst_res, &coord, &rsize, stg, base_off, 2 /* LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE */); }
+        staging_used_ = base_off + size;
+        return S_OK;
     }
 };
 
@@ -1754,7 +1840,8 @@ class DsQueue final : public IDStorageQueue2 {
         if (err_ev_obj_) tt_event_set(err_ev_obj_);
     }
 
-    HRESULT deliver_payload(const Cmd &c, const uint8_t *data, uint32_t size)
+    HRESULT deliver_payload(const Cmd &c, const uint8_t *data, uint32_t size,
+                            DsD3D12Uploader::FlushFn flush_fn, void *flush_ctx, bool *deferred_gpu)
     {
         UINT8 dst_type = (UINT8)((c.req.Options.Types >> 1) & 0x7Fu);
         if (dst_type == DS_DST_MEMORY) {
@@ -1764,26 +1851,28 @@ class DsQueue final : public IDStorageQueue2 {
                 return E_DS_ACCESS_VIOLATION;
             return S_OK;
         }
+        HRESULT hr = E_DS_INVALID_DESTINATION_TYPE;
         if (dst_type == DS_DST_BUFFER) {
-            return uploader_.upload_buffer(c.d3d_res, c.req.Destination.Buffer.Offset, data, size);
+            hr = uploader_.upload_buffer(c.d3d_res, c.req.Destination.Buffer.Offset, data, size, flush_fn, flush_ctx);
+        } else if (dst_type == DS_DST_TEXTURE_REGION) {
+            hr = uploader_.upload_texture_region(c.d3d_res, c.req.Destination.Texture.SubresourceIndex,
+                                                 c.req.Destination.Texture.Region, data, size, flush_fn, flush_ctx);
+        } else if (dst_type == DS_DST_MULTIPLE_SUBRESOURCES) {
+            hr = uploader_.upload_multiple_subresources(c.d3d_res, c.req.Destination.MultipleSubresources.FirstSubresource,
+                                                        data, size, flush_fn, flush_ctx);
+        } else if (dst_type == DS_DST_TILES) {
+            hr = uploader_.upload_tiles(c.d3d_res, c.req.Destination.Tiles.TiledRegionStartCoordinate,
+                                        c.req.Destination.Tiles.TileRegionSize, data, size, flush_fn, flush_ctx);
         }
-        if (dst_type == DS_DST_TEXTURE_REGION) {
-            return uploader_.upload_texture_region(c.d3d_res, c.req.Destination.Texture.SubresourceIndex,
-                                                   c.req.Destination.Texture.Region, data, size);
-        }
-        if (dst_type == DS_DST_MULTIPLE_SUBRESOURCES) {
-            return uploader_.upload_multiple_subresources(c.d3d_res, c.req.Destination.MultipleSubresources.FirstSubresource,
-                                                          data, size);
-        }
-        if (dst_type == DS_DST_TILES) {
-            return uploader_.upload_tiles(c.d3d_res, c.req.Destination.Tiles.TiledRegionStartCoordinate,
-                                          c.req.Destination.Tiles.TileRegionSize, data, size);
-        }
-        return E_DS_INVALID_DESTINATION_TYPE;
+        if (hr >= 0 && deferred_gpu) *deferred_gpu = true;
+        return hr;
     }
 
-    HRESULT execute_single_request(Cmd &c, DsBuf *pre_buf, bool direct_mem_done, uint32_t pre_read_len, HRESULT pre_hr)
+    HRESULT execute_single_request(Cmd &c, DsBuf *pre_buf, bool direct_mem_done, uint32_t pre_read_len, HRESULT pre_hr,
+                                   DsBuf &src_scratch, DsBuf &decomp_scratch,
+                                   DsD3D12Uploader::FlushFn flush_fn, void *flush_ctx, bool *deferred_gpu)
     {
+        if (deferred_gpu) *deferred_gpu = false;
         if (c.cancelled) return hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
         if (pre_hr < 0) return pre_hr;
 
@@ -1802,26 +1891,34 @@ class DsQueue final : public IDStorageQueue2 {
         if (direct_mem_done && src_type == DS_SOURCE_FILE && dst_type == DS_DST_MEMORY && fmt == DS_COMP_NONE)
             return S_OK;
 
+        const bool is_custom = (fmt >= DS_COMP_CUSTOM_0 && custom_q_ != nullptr);
         DsBuf src_owner;
-        if (pre_buf) src_owner = std::move(*pre_buf);
-        const uint8_t *src_ptr = src_owner.ptr;
+        const uint8_t *src_ptr = nullptr;
         uint32_t src_sz = pre_read_len;
-        if (src_type == DS_SOURCE_MEMORY) {
+        if (src_type == DS_SOURCE_FILE) {
+            if (pre_buf) {
+                if (is_custom) {
+                    src_owner = std::move(*pre_buf);
+                    src_ptr = src_owner.ptr;
+                } else {
+                    src_ptr = pre_buf->ptr;
+                }
+            }
+        } else if (src_type == DS_SOURCE_MEMORY) {
             src_sz = c.req.Source.Memory.Size;
             if (src_sz > 0) {
                 if (!ds_probe_read(c.req.Source.Memory.Source, src_sz)) return E_DS_ACCESS_VIOLATION;
-                if (!src_owner.alloc(src_sz)) return E_OUTOFMEMORY;
-                if (!tt_probe_peek_copy(src_owner.ptr, c.req.Source.Memory.Source, src_sz))
+                DsBuf &dst_src = is_custom ? src_owner : src_scratch;
+                if (!dst_src.ensure(src_sz)) return E_OUTOFMEMORY;
+                if (!tt_probe_peek_copy(dst_src.ptr, c.req.Source.Memory.Source, src_sz))
                     return E_DS_ACCESS_VIOLATION;
-                src_ptr = src_owner.ptr;
-            } else {
-                src_ptr = nullptr;
+                src_ptr = dst_src.ptr;
             }
         }
 
         if (fmt == DS_COMP_NONE) {
             if (src_sz != usize) return E_DS_INVALID_DESTINATION_SIZE;
-            return deliver_payload(c, src_ptr, usize);
+            return deliver_payload(c, src_ptr, usize, flush_fn, flush_ctx, deferred_gpu);
         }
 
         if (fmt == DS_COMP_GDEFLATE) {
@@ -1830,15 +1927,14 @@ class DsQueue final : public IDStorageQueue2 {
                 return E_DS_DECOMPRESSION_ERROR;
             if (dst_type == DS_DST_MEMORY && usize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, usize))
                 return E_DS_ACCESS_VIOLATION;
-            DsBuf decomp;
-            if (!decomp.alloc(usize)) return E_OUTOFMEMORY;
+            if (!decomp_scratch.ensure(usize)) return E_OUTOFMEMORY;
             size_t got = 0;
-            if (!tt_gdeflate::decompress(src_ptr, src_sz, decomp.ptr, usize, &got, cpu_decomp_threads()) || got != usize)
+            if (!tt_gdeflate::decompress(src_ptr, src_sz, decomp_scratch.ptr, usize, &got, cpu_decomp_threads()) || got != usize)
                 return E_DS_DECOMPRESSION_ERROR;
-            return deliver_payload(c, decomp.ptr, usize);
+            return deliver_payload(c, decomp_scratch.ptr, usize, flush_fn, flush_ctx, deferred_gpu);
         }
 
-        if (fmt >= DS_COMP_CUSTOM_0 && custom_q_) {
+        if (is_custom) {
             if (dst_type == DS_DST_MEMORY) {
                 if (usize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, usize))
                     return E_DS_ACCESS_VIOLATION;
@@ -1851,7 +1947,7 @@ class DsQueue final : public IDStorageQueue2 {
             HRESULT chr = custom_q_->submit_and_wait(fmt, std::move(src_owner), src_ptr, src_sz,
                                                      &decomp, dst_p, usize, &abort_flag_);
             if (chr < 0) return chr;
-            return deliver_payload(c, decomp.ptr, usize);
+            return deliver_payload(c, decomp.ptr, usize, flush_fn, flush_ctx, deferred_gpu);
         }
 
         return E_INVALIDARG;
@@ -1863,6 +1959,9 @@ class DsQueue final : public IDStorageQueue2 {
         std::vector<Cmd> work;
         std::vector<DsReadJob> jobs;
         std::vector<DsBuf> bufs;
+        DsBuf src_scratch;
+        DsBuf decomp_scratch;
+        std::vector<size_t> gpu_pending;
         std::vector<uint8_t> direct_mem;
         std::vector<uint8_t> acquired_fd;
         std::vector<HRESULT> prep_hr;
@@ -1873,6 +1972,53 @@ class DsQueue final : public IDStorageQueue2 {
         size_t batch_start = 0;
         size_t batch_n = 0;
     };
+
+    struct GpuFlushCtx {
+        DsQueue *q;
+        WorkerState *ws;
+        HRESULT *batch_first_err;
+    };
+
+    void flush_gpu_batch(WorkerState *ws, HRESULT &batch_first_err)
+    {
+        if (!uploader_.has_pending() && ws->gpu_pending.empty()) return;
+        HRESULT fhr = uploader_.flush();
+        if (fhr < 0) {
+            if (batch_first_err == S_OK) batch_first_err = fhr;
+            for (size_t gi : ws->gpu_pending) {
+                if (gi < ws->work.size() && !ws->work[gi].cancelled)
+                    record_error(fhr, ws->work[gi]);
+            }
+        }
+        while (!ws->gpu_pending.empty()) {
+            size_t gi = ws->gpu_pending.back();
+            ws->gpu_pending.pop_back();
+            if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
+        }
+    }
+
+    static void flush_gpu_batch_cb(void *ctx)
+    {
+        auto *fc = static_cast<GpuFlushCtx *>(ctx);
+        fc->q->flush_gpu_batch(fc->ws, *fc->batch_first_err);
+    }
+
+    void account_completed_reqs(WorkerState *ws, size_t up_to)
+    {
+        if (up_to <= ws->reqs_accounted) return;
+        uint32_t done_reqs = 0;
+        for (size_t j = ws->reqs_accounted; j < up_to && j < ws->work.size(); j++) {
+            if (ws->work[j].type == DS_CMD_REQUEST) done_reqs++;
+        }
+        if (done_reqs) {
+            tt::ScopedLock l(lock_);
+            uint32_t cur = queued_reqs_;
+            __atomic_store_n(&queued_reqs_, cur >= done_reqs ? cur - done_reqs : 0u, __ATOMIC_RELEASE);
+            ws->reqs_accounted = up_to;
+        } else {
+            ws->reqs_accounted = up_to;
+        }
+    }
 
     static void worker_state_unwind_end(void *p)
     {
@@ -1930,9 +2076,16 @@ class DsQueue final : public IDStorageQueue2 {
             }
         }
         ws->bufs.clear();
+        ws->src_scratch.reset();
+        ws->decomp_scratch.reset();
         ws->ring.destroy();
         if (!tt_unwind_ending) {
             tt::UnwindUndo cont(ws, worker_state_unwind_seh, /*at_end=*/false);
+            while (!ws->gpu_pending.empty()) {
+                size_t gi = ws->gpu_pending.back();
+                ws->gpu_pending.pop_back();
+                if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
+            }
             while (ws->work_idx < ws->work.size()) {
                 release_cmd_refs(ws->work[ws->work_idx]);
                 ws->work_idx++;
@@ -1998,8 +2151,10 @@ class DsQueue final : public IDStorageQueue2 {
             ws_seh.held(ws);
         }
         ws->ring.init(128);
+        ws->gpu_pending.reserve(128);
 
         HRESULT batch_first_err = S_OK;
+        GpuFlushCtx flush_ctx = { this, ws, &batch_first_err };
 
         DsUring &ring = ws->ring;
         auto &work = ws->work;
@@ -2043,6 +2198,7 @@ class DsQueue final : public IDStorageQueue2 {
                         !tt::try_vec_grow(direct_mem, n) || !tt::try_vec_grow(acquired_fd, n) ||
                         !tt::try_vec_grow(prep_hr, n) || !tt::try_vec_grow(valid_jobs, n) ||
                         !tt::try_vec_grow(compact, n)) {
+                        flush_gpu_batch(ws, batch_first_err);
                         for (size_t k = 0; k < n; k++) {
                             ws->work_idx = i + k;
                             Cmd &c = work[i + k];
@@ -2051,17 +2207,12 @@ class DsQueue final : public IDStorageQueue2 {
                             release_cmd_refs(c);
                             ws->work_idx = i + k + 1;
                         }
-                        {
-                            tt::ScopedLock l(lock_);
-                            __atomic_store_n(&queued_reqs_, queued_reqs_ >= n ? queued_reqs_ - (uint32_t)n : 0u, __ATOMIC_RELEASE);
-                            ws->reqs_accounted = run_end;
-                        }
+                        account_completed_reqs(ws, run_end);
                         i = run_end;
                         continue;
                     }
                     jobs.assign(n, DsReadJob{});
-                    bufs.clear();
-                    bufs.resize(n);
+                    if (bufs.size() < n) bufs.resize(n);
                     direct_mem.assign(n, 0);
                     acquired_fd.assign(n, 0);
                     prep_hr.assign(n, S_OK);
@@ -2099,7 +2250,7 @@ class DsQueue final : public IDStorageQueue2 {
                             direct_mem[k] = 1;
                             target = static_cast<uint8_t *>(c.req.Destination.Memory.Buffer);
                         } else {
-                            if (!bufs[k].alloc(rsize)) {
+                            if (!bufs[k].ensure(rsize)) {
                                 prep_hr[k] = E_OUTOFMEMORY;
                                 continue;
                             }
@@ -2124,23 +2275,30 @@ class DsQueue final : public IDStorageQueue2 {
                             acquired_fd[k] = 0;
                             c.file->release_fd();
                         }
+                        if (ws->gpu_pending.size() >= 128) flush_gpu_batch(ws, batch_first_err);
                         HRESULT rhr = prep_hr[k] < 0 ? prep_hr[k] : jobs[k].hr;
+                        bool deferred_gpu = false;
                         HRESULT hr = execute_single_request(c, direct_mem[k] ? nullptr : &bufs[k],
-                                                            direct_mem[k] != 0, c.req.Source.File.Size, rhr);
+                                                            direct_mem[k] != 0, c.req.Source.File.Size, rhr,
+                                                            ws->src_scratch, ws->decomp_scratch,
+                                                            flush_gpu_batch_cb, &flush_ctx, &deferred_gpu);
                         if (hr < 0) {
                             if (batch_first_err == S_OK) batch_first_err = hr;
                             if (!c.cancelled) record_error(hr, c);
                         }
-                        release_cmd_refs(c);
+                        if (deferred_gpu) {
+                            ws->gpu_pending.push_back(i + k);
+                        } else {
+                            release_cmd_refs(c);
+                        }
                         ws->work_idx = i + k + 1;
                     }
                     ws->batch_n = 0;
-                    bufs.clear();
-                    {
-                        tt::ScopedLock l(lock_);
-                        __atomic_store_n(&queued_reqs_, queued_reqs_ >= n ? queued_reqs_ - (uint32_t)n : 0u, __ATOMIC_RELEASE);
-                        ws->reqs_accounted = run_end;
-                    }
+                    for (size_t k = 0; k < n; k++) bufs[k].trim(1ull << 20);
+                    if (bufs.size() > 128) bufs.resize(128);
+                    ws->src_scratch.trim(4ull << 20);
+                    ws->decomp_scratch.trim(4ull << 20);
+                    if (ws->gpu_pending.empty()) account_completed_reqs(ws, run_end);
                     i = run_end;
                     continue;
                 }
@@ -2148,25 +2306,31 @@ class DsQueue final : public IDStorageQueue2 {
                 ws->work_idx = i;
                 Cmd &c = work[i++];
                 if (c.type == DS_CMD_REQUEST) {
-                    HRESULT hr = execute_single_request(c, nullptr, false, 0, S_OK);
+                    if (ws->gpu_pending.size() >= 128) flush_gpu_batch(ws, batch_first_err);
+                    bool deferred_gpu = false;
+                    HRESULT hr = execute_single_request(c, nullptr, false, 0, S_OK,
+                                                        ws->src_scratch, ws->decomp_scratch,
+                                                        flush_gpu_batch_cb, &flush_ctx, &deferred_gpu);
                     if (hr < 0) {
                         if (batch_first_err == S_OK) batch_first_err = hr;
                         if (!c.cancelled) record_error(hr, c);
                     }
-                    release_cmd_refs(c);
-                    ws->work_idx = i;
-                    {
-                        tt::ScopedLock l(lock_);
-                        if (queued_reqs_ > 0) __atomic_store_n(&queued_reqs_, queued_reqs_ - 1u, __ATOMIC_RELEASE);
-                        ws->reqs_accounted = i;
+                    if (deferred_gpu) {
+                        ws->gpu_pending.push_back(i - 1);
+                    } else {
+                        release_cmd_refs(c);
                     }
+                    ws->work_idx = i;
+                    if (ws->gpu_pending.empty()) account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_STATUS) {
+                    flush_gpu_batch(ws, batch_first_err);
                     if (c.status_arr) c.status_arr->complete(c.status_idx, batch_first_err);
                     batch_first_err = S_OK;
                     release_cmd_refs(c);
                     ws->work_idx = i;
-                    ws->reqs_accounted = i;
+                    account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_SIGNAL) {
+                    flush_gpu_batch(ws, batch_first_err);
                     HRESULT shr = S_OK;
                     if (auto fn_sig = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64))com_vslot(c.fence, 10)) {
                         tt::AppCall app;
@@ -2178,14 +2342,19 @@ class DsQueue final : public IDStorageQueue2 {
                     }
                     release_cmd_refs(c);
                     ws->work_idx = i;
-                    ws->reqs_accounted = i;
+                    account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_EVENT) {
+                    flush_gpu_batch(ws, batch_first_err);
                     if (c.ev_obj) tt_event_set(c.ev_obj);
                     release_cmd_refs(c);
                     ws->work_idx = i;
-                    ws->reqs_accounted = i;
+                    account_completed_reqs(ws, i);
                 }
             }
+            flush_gpu_batch(ws, batch_first_err);
+            account_completed_reqs(ws, work.size());
+            ws->src_scratch.trim(4ull << 20);
+            ws->decomp_scratch.trim(4ull << 20);
         }
 
         ring.destroy();

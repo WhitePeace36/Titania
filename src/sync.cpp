@@ -2941,7 +2941,50 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
 /* the queue's head keeps its tail: appending is O(1) without a field in tt_thread */
 struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; void (*drop)(ULONG_PTR); struct tt_apc *next, *tail;
                 uint32_t held; };   /* atomic, futex: util/apc_hold.h */
-enum { APC_HELD = 1, APC_AWAITED, APC_DROPPED };   /* the thread sleeps on it; it has ended, the completer frees it */
+enum { APC_HELD = 1, APC_AWAITED, APC_DROPPED, APC_POOL_CAP = 64 };   /* the thread sleeps on it; it has ended, the completer frees it */
+static uint32_t g_apc_pool_lock = 0;
+static struct tt_apc *g_apc_pool_head = NULL;
+static size_t g_apc_pool_n = 0;
+static TT_AI void apc_pool_lock(void) { tt_nosuspend_enter(); lk(&g_apc_pool_lock); }
+static TT_AI void apc_pool_unlock(void)
+{
+    unlk(&g_apc_pool_lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0, 0)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
+}
+static struct tt_apc *apc_alloc(void)
+{
+    struct tt_apc *a = NULL;
+    if (__atomic_load_n(&g_apc_pool_n, __ATOMIC_RELAXED) > 0) {
+        apc_pool_lock();
+        if ((a = g_apc_pool_head)) {
+            g_apc_pool_head = a->next;
+            __atomic_store_n(&g_apc_pool_n, g_apc_pool_n - 1, __ATOMIC_RELAXED);
+        }
+        apc_pool_unlock();
+    }
+    if (a) { memset(a, 0, sizeof *a); return a; }
+    return (struct tt_apc *)calloc(1, sizeof *a);
+}
+static void apc_free(struct tt_apc *a)
+{
+    if (!a) return;
+    if (__atomic_load_n(&g_apc_pool_n, __ATOMIC_RELAXED) < APC_POOL_CAP) {
+        apc_pool_lock();
+        if (g_apc_pool_n < APC_POOL_CAP) {
+            a->next = g_apc_pool_head;
+            g_apc_pool_head = a;
+            __atomic_store_n(&g_apc_pool_n, g_apc_pool_n + 1, __ATOMIC_RELAXED);
+            apc_pool_unlock();
+            return;
+        }
+        apc_pool_unlock();
+    }
+    free(a);
+}
 /* The one APC of a waitable timer, as the one KAPC in Windows' timer object (sweep114 timer.*): while it is queued another
  * expiry queues nothing, so the routine runs once, with the time of the first; a cancel or a new set takes it out again;
  * after CloseHandle it still runs. u.timer.apc is it, or NULL without a routine. */
@@ -2983,8 +3026,11 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
             if (!k->orphan) { a = NULL; __atomic_store_n(&k->on, (tt_thread *)NULL, __ATOMIC_RELEASE); }   /* (last: the timer may free it now) */
         }
         apc_unlock(t);
-        if (a && __builtin_expect(__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0, 0)) apc_await(a);
-        free(a);
+        if (a) {
+            if (__builtin_expect(__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0, 0)) apc_await(a);
+            if (fn == timer_apc_run) free(a);
+            else apc_free(a);
+        }
         /* (this one may never return, and only the first in the list brings a signal: the clock thread asks for the others) */
         if (slot == &t->special_apcs && __atomic_load_n(slot, __ATOMIC_ACQUIRE)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
@@ -3046,14 +3092,14 @@ static struct tt_apc *queue_apc_link(tt_thread *t, struct tt_apc **slot, void (W
         if (drop) drop(arg);
         return NULL;
     }
-    struct tt_apc *a = ((tt_apc*)calloc(1, sizeof *a));
+    struct tt_apc *a = apc_alloc();
     if (!a) {
         if (drop) drop(arg);
         return NULL;
     }
     a->fn = fn; a->arg = arg; a->drop = drop; a->held = held;
     if (int r = apc_append(t, slot, a)) { if (first) *first = r == 2; return a; }
-    free(a);
+    apc_free(a);
     if (drop) drop(arg);
     return NULL;
 }
@@ -3106,7 +3152,7 @@ void tt_apc_let_go(tt_thread *t, struct tt_apc *a)
     if (!a) return;
     tt_test_io_pause(11);
     const uint32_t was = __atomic_exchange_n(&a->held, 0u, __ATOMIC_ACQ_REL);   /* (from here on it is the thread's, which frees it) */
-    if (was == APC_DROPPED) { a->drop(a->arg); free(a); }
+    if (was == APC_DROPPED) { a->drop(a->arg); apc_free(a); }
     else {
         if (was == APC_AWAITED) tt_futex_wake(&a->held, 1);
         apc_wake_thread(t);
@@ -3119,7 +3165,8 @@ static void drop_apc_chain(struct tt_apc *a)
         struct tt_apc *next = a->next;
         if (__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&a->held, (uint32_t)APC_DROPPED, __ATOMIC_ACQ_REL)) { a = next; continue; }
         if (a->drop) a->drop(a->arg);
-        free(a);
+        if (a->fn == timer_apc_run) free(a);
+        else apc_free(a);
         a = next;
     }
 }

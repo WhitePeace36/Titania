@@ -542,7 +542,7 @@ static WINAPI int tt_NamedEscape(HDC hdc, LPCWSTR pDriver, int iEscape, int cjIn
     return 0;
 }
 
-extern "C" bool tt_mf_has_mapper_flags(void);
+extern "C" WINAPI bool tt_mf_has_mapper_flags(void);
 
 static WINAPI BOOL tt_GetAspectRatioFilterEx(HDC hdc, SIZE *lpsize)
 {

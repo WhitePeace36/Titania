@@ -345,7 +345,7 @@ template <class I, class O> struct Part : I {
     explicit Part(O *o) : o_(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return o_->AddRef(); }
-    ULONG WINAPI Release() override { return o_->Release(); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return o_->Release(); }
     HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o_->GetRuntimeClassName(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
@@ -960,14 +960,16 @@ public:
         retry.end();
         delete o;
     }
+    static WINAPI __attribute__((noinline, cold)) void destroy_zero(ControllerCom *self)
+    {
+        __atomic_store_n(&self->own_refs_, 0x40000000, __ATOMIC_RELEASE);
+        destroy(self);
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            __atomic_store_n(&own_refs_, 0x40000000, __ATOMIC_RELEASE);
-            destroy(this);
-        }
+        if (__builtin_expect(!r, 0)) destroy_zero(this);
         return (ULONG)r;
     }
 };
@@ -1694,14 +1696,16 @@ public:
         retry.end();
         delete o;
     }
+    static WINAPI __attribute__((noinline, cold)) void destroy_zero(CustomControllerWrap *self)
+    {
+        __atomic_store_n(&self->refs_, 0x40000000, __ATOMIC_RELEASE);
+        destroy(self);
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            __atomic_store_n(&refs_, 0x40000000, __ATOMIC_RELEASE);
-            destroy(this);
-        }
+        if (__builtin_expect(!r, 0)) destroy_zero(this);
         return (ULONG)r;
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override

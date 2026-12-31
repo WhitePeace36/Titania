@@ -2258,6 +2258,47 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  pending *dispatch_next = nullptr; /* reactor inbox / worker pool queue / cancel_shard batch */
                  bool in_shard = false;
                  bool counted_queued = false; };
+enum { PENDING_POOL_CAP = 64 };
+pthread_mutex_t g_pend_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+pending *g_pend_pool_head = nullptr;
+size_t g_pend_pool_n = 0;
+pending *pending_alloc_raw()
+{
+    if (__atomic_load_n(&g_pend_pool_n, __ATOMIC_RELAXED) > 0) {
+        tt::ScopedLock l(g_pend_pool_lock);
+        if (pending *p = g_pend_pool_head) {
+            g_pend_pool_head = p->dispatch_next;
+            __atomic_store_n(&g_pend_pool_n, g_pend_pool_n - 1, __ATOMIC_RELAXED);
+            return p;
+        }
+    }
+    return static_cast<pending *>(::operator new(sizeof(pending), std::nothrow));
+}
+pending *pending_alloc(const pending &src)
+{
+    pending *p = pending_alloc_raw();
+    return p ? new (p) pending(src) : nullptr;
+}
+pending *pending_alloc_accept(tt_object *o, OVERLAPPED_ *ov, HANDLE h, int listen_fd)
+{
+    pending *p = pending_alloc_raw();
+    return p ? new (p) pending{ o, ov, NULL, 0, false, -1, h, listen_fd } : nullptr;
+}
+void pending_free(pending *p)
+{
+    if (!p) return;
+    p->~pending();
+    if (__atomic_load_n(&g_pend_pool_n, __ATOMIC_RELAXED) < PENDING_POOL_CAP) {
+        tt::ScopedLock l(g_pend_pool_lock);
+        if (g_pend_pool_n < PENDING_POOL_CAP) {
+            p->dispatch_next = g_pend_pool_head;
+            g_pend_pool_head = p;
+            __atomic_store_n(&g_pend_pool_n, g_pend_pool_n + 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    ::operator delete(p);
+}
 enum { PEND_SHARDS = 64 };
 struct alignas(64) PendShard {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2652,7 +2693,7 @@ void uring_done(void *ctx)
     }
     clear_busy(p);
     release_pending_fd(p);
-    delete p;
+    pending_free(p);
 }
 
 /* Complete a PendShard head op and atomically promote its next FIFO follower (if any).
@@ -2694,7 +2735,7 @@ pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState n
     tt_object_release(rel_o);
     __atomic_sub_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
     tt_cancel_finishing(false);
-    delete p;
+    pending_free(p);
     return next;
 }
 
@@ -3573,7 +3614,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     const bool pipe_xpw_busy = is_pipe && write && tt_pipe_xpw_write_busy(o);
     const bool p_queued = pend_queued(o, write);
     if (!pipe_quota_wait && !p_queued && (behind || !pipe_xpw_busy)) {
-        pending *u = new (std::nothrow) pending(probe);
+        pending *u = pending_alloc(probe);
         if (u) {
             if (bind_pending_fd(u, fd)) {
                 if (evless) {
@@ -3590,14 +3631,14 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 if (u->conn_fd) { pipe_pin.cf = u->conn_fd; u->conn_fd = nullptr; u->fd = -1; }
                 else if (u->owns_fd && u->fd >= 0) { tt::KeepErrno ke; close(u->fd); u->fd = -1; u->owns_fd = false; }
             }
-            delete u;
+            pending_free(u);
         }
     }
-    pending *p = new (std::nothrow) pending(probe);
+    pending *p = pending_alloc(probe);
     if (!p || !bind_pending_fd(p, fd)) {
         if (__builtin_expect(tt_debug >= 2 && p, 0))
             TT_TRACE("iocp async io: bind fd failed fd=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd, errno);
-        if (p) { release_pending_fd(p); delete p; }
+        if (p) { release_pending_fd(p); pending_free(p); }
         if (probe.pipe_rd_pend) tt_pipe_read_pend_end(o, probe.n, probe.pipe_rd_gen);
         transfer_done(o, skip_pipe_done);
         fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
@@ -3618,7 +3659,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                     TT_TRACE("iocp async io: pool_reserve failed -> STATUS_INSUFFICIENT_RESOURCES\n");
                 release_pending_fd(p);
                 if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
-                delete p;
+                pending_free(p);
                 transfer_done(o, skip_pipe_done);
                 fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                 set_err(ERROR_NOT_ENOUGH_MEMORY);
@@ -3676,7 +3717,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                 tt_object_release(o);
                 tt_nosuspend_leave();
-                delete p;
+                pending_free(p);
                 set_err(ERROR_NOT_ENOUGH_MEMORY);
                 return 0;
             }
@@ -3693,7 +3734,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         tt_cancel_finishing(false);
         tt_object_release(o);
         tt_nosuspend_leave();
-        delete p;
+        pending_free(p);
         if (done) *done = 0;
         set_err(997 /* ERROR_IO_PENDING */);
         return -1;
@@ -3725,16 +3766,16 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         return false;
     }
     {
-        pending *u = new (std::nothrow) pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
+        pending *u = pending_alloc_accept(o, ov, h, listen_fd);
         if (u) {
             u->issuer = tt_issuer();
             u->skip_pipe_done = skip_pipe_done;
             /* (its own events: a connect that waits is no older read for tt_uring_queued) */
             if (tt_uring_poll(h, o, ov, listen_fd, (short)(POLLIN | POLLRDNORM), nullptr, uring_ready, uring_done, u)) return true;
-            delete u;
+            pending_free(u);
         }
     }
-    pending *p = new (std::nothrow) pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
+    pending *p = pending_alloc_accept(o, ov, h, listen_fd);
     if (!p) {
         if (!tt_is_nt_req(ov)) {
             tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
@@ -3752,7 +3793,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     if (!have_reactor && !have_pool_res) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp connect_pipe: reactor/pool unavailable -> STATUS_INSUFFICIENT_RESOURCES\n");
-        delete p;
+        pending_free(p);
         if (!tt_is_nt_req(ov)) {
             tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
             ov_wake_if_needed(ov);
@@ -3789,7 +3830,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         tt_cancel_finishing(false);
         tt_object_release(o);
         tt_nosuspend_leave();
-        delete p;
+        pending_free(p);
         return true;
     }
     if (assigned == PS_QUEUED) {
@@ -3882,7 +3923,7 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
         tt_object_release(rel_o);
         __atomic_sub_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
         tt_cancel_finishing(false);
-        delete p;
+        pending_free(p);
     }
     return any;
 }

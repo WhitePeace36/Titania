@@ -37,10 +37,10 @@ static gdi_bitmap *get_screen_surface()
     }
     return screen_surface;
 }
-extern "C" bool tt_gdi_icm_has_entries(void);
-extern "C" bool tt_mf_has_mapper_flags(void);
+extern "C" WINAPI bool tt_gdi_icm_has_entries(void);
+extern "C" WINAPI bool tt_mf_has_mapper_flags(void);
 
-static void state_init(gdi_dcstate &s);
+static WINAPI void state_init(gdi_dcstate &s);
 static void reset_memdc_in_place(gdi_dc *dc)
 {
     dc->type = G_MEMDC;
@@ -72,14 +72,14 @@ static void reset_memdc_in_place(gdi_dc *dc)
 }
 
 /* Per-thread pool of recycled G_MEMDC objects and (optional) exclusively-owned handle slots.
- * Cached gdi_dc* memory stays alive (never deleted) until ~dc_tls_pool() under exclusive gdi_lock(). */
-static __thread bool dc_pool_used;   /* something was put into this thread's pool (its first use registers its destructor: not at the end of each thread) */
+ * Pure POD in .tbss (zero TLS guard/atexit overhead); explicitly drained by tt_gdi_thread_exit(). */
+static __thread bool dc_pool_used;
 struct dc_tls_pool {
     struct entry { gdi_dc *dc; uint32_t slot; int stripe; };
-    entry items[2] = {};
-    int n = 0;
-    gdi_dc *win_dcs[2] = {};
-    int nwin = 0;
+    entry items[2];
+    int n;
+    gdi_dc *win_dcs[2];
+    int nwin;
     bool pop_with_slot(gdi_dc **out_dc, uint32_t *out_slot, int *out_stripe)
     {
         for (int i = n - 1; i >= 0; i--) {
@@ -137,12 +137,11 @@ struct dc_tls_pool {
         }
         nwin = 0;
     }
-    ~dc_tls_pool() { drain(); }
 };
-static thread_local dc_tls_pool g_dc_pool;
+static __thread dc_tls_pool g_dc_pool;
 void tt_gdi_thread_exit(void) { if (dc_pool_used) g_dc_pool.drain(); }
 
-static void state_init(gdi_dcstate &s)
+static WINAPI void state_init(gdi_dcstate &s)
 {
     ensure_stock();
     s = gdi_dcstate();
@@ -214,7 +213,7 @@ static void reset_windc_in_place(gdi_dc *dc)
     dc->dcex_flags = 0;
     dc->owner_thread = 0;
     dc->in_paint = false;
-    dc->paint_rgn = nullptr;
+    dc->clear_paint_rgn();
     dc->mf = nullptr;
     dc->print = nullptr;
     dc->playing = 0;
@@ -246,31 +245,16 @@ gdi_dc *tt_gdi::new_dc(int kind)
     }
     return dc;
 }
-static __attribute__((noinline)) HDC create_compatible_dc(HDC ref)
+static WINAPI __attribute__((noinline, cold)) HDC create_compatible_dc_slow(HDC ref, gdi_dc *cached_dc, uint32_t cached_slot, int cached_stripe)
 {
-    ensure_stock();
-    /* Lock-free parallel path when ref == NULL and this thread has a cached (dc, slot) pair. */
-    if (!ref) {
-        gdi_dc *dc = nullptr;
-        uint32_t slot = 0;
-        int prev_stripe = -1;
-        if (g_dc_pool.pop_with_slot(&dc, &slot, &prev_stripe)) {
-            gdi_shared_guard sg;
-            if (sg) {
-                gdi_obj_fast_lock(dc);
-                reset_memdc_in_place(dc);
-                HDC h = (HDC)gdi_add_memdc_shared(dc, slot, sg.stripe);
-                gdi_obj_fast_unlock(dc);
-                return h;
-            }
-            /* Writer active: return cached slot under gdi_lock and allocate normally. */
-            gdi_lock_hold g;
-            gdi_return_cached_slot_locked(slot, prev_stripe);
-            reset_memdc_in_place(dc);
-            HDC h = (HDC)gdi_add_locked(dc);
-            if (!h) { delete dc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-            return h;
-        }
+    if (cached_dc) {
+        /* Writer active: return cached slot under gdi_lock and allocate normally. */
+        gdi_lock_hold g;
+        gdi_return_cached_slot_locked(cached_slot, cached_stripe);
+        reset_memdc_in_place(cached_dc);
+        HDC h = (HDC)gdi_add_locked(cached_dc);
+        if (!h) { delete cached_dc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        return h;
     }
     gdi_dc *dc = g_dc_pool.alloc_slow();
     if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -298,7 +282,31 @@ static __attribute__((noinline)) HDC create_compatible_dc(HDC ref)
     g_dc_pool.free_dc_no_slot(dc);
     return nullptr;
 }
-static WINAPI HDC tt_CreateCompatibleDC(HDC ref) { tt_tls_pointer_check(); return create_compatible_dc(ref); }
+static WINAPI TT_NOSP HDC tt_CreateCompatibleDC(HDC ref)
+{
+    tt_tls_pointer_check();
+    ensure_stock();
+    /* Lock-free parallel path when ref == NULL and this thread has a cached (dc, slot) pair. */
+    if (!ref) {
+        gdi_dc *dc = nullptr;
+        uint32_t slot = 0;
+        int prev_stripe = -1;
+        if (g_dc_pool.pop_with_slot(&dc, &slot, &prev_stripe)) {
+            {
+                gdi_shared_guard_ms sg;
+                if (__builtin_expect((bool)sg, 1)) {
+                    gdi_obj_fast_lock(dc);
+                    reset_memdc_in_place(dc);
+                    HDC h = (HDC)gdi_add_memdc_shared(dc, slot, sg.stripe);
+                    gdi_obj_fast_unlock(dc);
+                    return h;
+                }
+            }
+            return create_compatible_dc_slow(nullptr, dc, slot, prev_stripe);
+        }
+    }
+    return create_compatible_dc_slow(ref, nullptr, 0u, -1);
+}
 HDC tt_gdi::screen_dc(int kind, int monitor)
 {
     gdi_guard g;
@@ -508,7 +516,7 @@ WINAPI TT_NOSP void tt_gdi::dc_fast_publish(const gdi_dc *dc)
         __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
     }
 }
-static void dc_fast_invalidate(HGDIOBJ h)
+static WINAPI void dc_fast_invalidate(HGDIOBJ h)
 {
     uint32_t v = (uint32_t)(uintptr_t)h;
     if (!v) return;
@@ -613,7 +621,7 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn =
         if (keep_visrgn) pixman_region32_clear(dc->visrgn);
         else { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
     }
-    if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+    dc->clear_paint_rgn();
     if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get_locked(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
     if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface, late_slot()); }
     if (gdi_print *p = dc->print) {   /* an unfinished document is cancelled */
@@ -683,49 +691,8 @@ extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref)
 }
 void gdi_free_dc(gdi_dc *dc) { dc_free(dc); }
 void gdi_destroy_obj(gdi_obj *o) { destroy(o); }
-static __attribute__((noinline)) BOOL delete_dc(HDC h)
+static WINAPI __attribute__((noinline, cold)) BOOL delete_dc_slow(HDC h)
 {
-    /* Lock-free parallel path for clean memory DCs with only stock objects selected. */
-    if (h && g_dc_pool.can_push()) {
-        gdi_dc *recycled = nullptr;
-        uint32_t slot = 0u;
-        int rec_stripe = -1;
-        {
-            gdi_shared_guard sg;
-            if (sg && dc_ref_print_metrics.empty() && dc_saved_paths.empty() &&
-                !tt_gdi_icm_has_entries() && !tt_mf_has_mapper_flags()) {
-                uint32_t v = (uint32_t)(uintptr_t)h;
-                uint32_t i = v & 0xFFFFu;
-                gdi_obj *o = gdi_get_shared(h, G_MEMDC);
-                if (o && gdi_obj_fast_trylock(o)) {
-                    gdi_dc *dc = static_cast<gdi_dc *>(o);
-                    if (__atomic_load_n(&gdi_slots[i].obj, __ATOMIC_RELAXED) == dc &&
-                        dc->handle == (HGDIOBJ)(uintptr_t)v &&
-                        dc->type == G_MEMDC && dc->kind == 0 && dc->owner_kind == 0 &&
-                        !dc->mf && !dc->print && !dc->in_win_dcs &&
-                        !dc->visrgn && !dc->paint_rgn && !dc->dcex_rgn &&
-                        dc->saved.empty() && dc->s.clip == nullptr && dc->s.meta == nullptr &&
-                        dc->surface == default_bitmap &&
-                        dc->path.x.empty() && dc->path.y.empty() && dc->path.type.empty() &&
-                        (((uint32_t)(uintptr_t)dc->s.pen & 0x00800000u) != 0u) &&
-                        (((uint32_t)(uintptr_t)dc->s.brush & 0x00800000u) != 0u) &&
-                        (((uint32_t)(uintptr_t)dc->s.font & 0x00800000u) != 0u) &&
-                        (((uint32_t)(uintptr_t)dc->s.palette & 0x00800000u) != 0u)) {
-                        dc_fast_invalidate(dc->handle);
-                        gdi_remove_memdc_shared(dc, i, sg.stripe);
-                        recycled = dc;
-                        slot = i;
-                        rec_stripe = sg.stripe;
-                    }
-                    gdi_obj_fast_unlock(o);
-                }
-            }
-        }
-        if (recycled) {
-            g_dc_pool.push_with_slot(recycled, slot, rec_stripe);
-            return TRUE;
-        }
-    }
     HANDLE fh = (HANDLE)(intptr_t)-1;
     gdi_dc *recycle = nullptr;
     dc_late_bits late;
@@ -746,7 +713,52 @@ static __attribute__((noinline)) BOOL delete_dc(HDC h)
     if (fh != (HANDLE)(intptr_t)-1) tt_mf_close_fh(fh);
     return TRUE;
 }
-static WINAPI BOOL tt_DeleteDC(HDC h) { tt_tls_pointer_check(); return delete_dc(h); }
+static WINAPI TT_NOSP BOOL tt_DeleteDC(HDC h)
+{
+    tt_tls_pointer_check();
+    /* Lock-free parallel path for clean memory DCs with only stock objects selected. */
+    if (h && g_dc_pool.can_push()) {
+        gdi_dc *recycled = nullptr;
+        uint32_t slot = 0u;
+        int rec_stripe = -1;
+        {
+            gdi_shared_guard_ms sg;
+            if (__builtin_expect((bool)sg && dc_ref_print_metrics.empty() && dc_saved_paths.empty() &&
+                                 !tt_gdi_icm_has_entries() && !tt_mf_has_mapper_flags(), 1)) {
+                uint32_t v = (uint32_t)(uintptr_t)h;
+                uint32_t i = v & 0xFFFFu;
+                gdi_obj *o = gdi_get_shared(h, G_MEMDC);
+                if (o && gdi_obj_fast_trylock(o)) {
+                    gdi_dc *dc = static_cast<gdi_dc *>(o);
+                    if (__atomic_load_n(&gdi_slots[i].obj, __ATOMIC_RELAXED) == dc &&
+                        dc->handle == (HGDIOBJ)(uintptr_t)v &&
+                        dc->type == G_MEMDC && dc->kind == 0 && dc->owner_kind == 0 &&
+                        !dc->mf && !dc->print && !dc->in_win_dcs &&
+                        !dc->visrgn && !dc->has_paint_rgn && !dc->dcex_rgn &&
+                        dc->saved.empty() && dc->s.clip == nullptr && dc->s.meta == nullptr &&
+                        dc->surface == default_bitmap &&
+                        dc->path.x.empty() && dc->path.y.empty() && dc->path.type.empty() &&
+                        (((uint32_t)(uintptr_t)dc->s.pen & 0x00800000u) != 0u) &&
+                        (((uint32_t)(uintptr_t)dc->s.brush & 0x00800000u) != 0u) &&
+                        (((uint32_t)(uintptr_t)dc->s.font & 0x00800000u) != 0u) &&
+                        (((uint32_t)(uintptr_t)dc->s.palette & 0x00800000u) != 0u)) {
+                        dc_fast_invalidate(dc->handle);
+                        gdi_remove_memdc_shared(dc, i, sg.stripe);
+                        recycled = dc;
+                        slot = i;
+                        rec_stripe = sg.stripe;
+                    }
+                    gdi_obj_fast_unlock(o);
+                }
+            }
+        }
+        if (__builtin_expect(recycled != nullptr, 1)) {
+            g_dc_pool.push_with_slot(recycled, slot, rec_stripe);
+            return TRUE;
+        }
+    }
+    return delete_dc_slow(h);
+}
 /* a printer DC takes the new DEVMODE (the printer's defaults where it sets nothing) from the next page on;
  * not during a page (NULL, as on Windows). The DEVMODE is resolved (CUPS) outside the GDI lock */
 static WINAPI HDC reset_dc(HDC h, const void *dm, bool wide)

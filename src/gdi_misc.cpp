@@ -996,7 +996,7 @@ extern "C" void tt_gdi_icm_mode_erase(HDC h)
     if (!gdi_icm_modes.empty() && gdi_icm_modes.erase(h))
         __atomic_store_n(&gdi_icm_count, (uint32_t)gdi_icm_modes.size(), __ATOMIC_RELEASE);
 }
-extern "C" bool tt_gdi_icm_has_entries(void) { return __atomic_load_n(&gdi_icm_count, __ATOMIC_RELAXED) != 0u; }
+extern "C" WINAPI bool tt_gdi_icm_has_entries(void) { return __atomic_load_n(&gdi_icm_count, __ATOMIC_RELAXED) != 0u; }
 static WINAPI int tt_SetICMMode(HDC h, int m)
 {
     gdi_guard g;

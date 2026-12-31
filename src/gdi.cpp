@@ -432,7 +432,7 @@ HGDIOBJ tt_gdi::gdi_add_locked(gdi_obj *o)
     return o->handle;
 }
 /* Caller holds gdi_shared_guard + dc->fast_mu and exclusively owns cached slot_idx (gdi_slots[i].obj==nullptr). */
-HGDIOBJ tt_gdi::gdi_add_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
+WINAPI HGDIOBJ tt_gdi::gdi_add_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
 {
     gdi_slot &sl = gdi_slots[i];
     uint8_t g = (uint8_t)((sl.gen + 1u) & 0x7Fu);
@@ -530,7 +530,7 @@ extern "C" void tt_gl_dc_erase(HDC h);
 extern "C" {
 void tt_win32u_gdi_obj_erase(HGDIOBJ h);
 }
-void tt_gdi::gdi_remove_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
+WINAPI void tt_gdi::gdi_remove_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
 {
     HDC hdc = (HDC)dc->handle;
     dc->handle = nullptr;
