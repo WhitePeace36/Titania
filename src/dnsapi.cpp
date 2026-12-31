@@ -1858,9 +1858,13 @@ DWORD acquire_ctx(DWORD flags, const auth_identity *id, HANDLE *out, int cs)
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke(out, (HANDLE)c)) {
-        { tt::ScopedLock l(dns_alloc_lock); dns_ctx_handles.erase(c); }
-        tt_wipe(c->password);
-        delete c;
+        bool owned = false;
+        { tt::ScopedLock l(dns_alloc_lock); owned = dns_ctx_handles.erase(c) != 0; }
+        if (owned) {
+            c->magic = 0;
+            tt_wipe(c->password);
+            delete c;
+        }
         return ERROR_INVALID_PARAMETER;
     }
     return 0;

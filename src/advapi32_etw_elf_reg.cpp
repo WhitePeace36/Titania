@@ -2455,16 +2455,22 @@ static WINAPI DWORD tt_RegisterIdleTask(
 
     HANDLE ev_start = ce(nullptr, TRUE, FALSE, nullptr);
     if (!ev_start) return ERR_NOT_ENOUGH_MEMORY_;
+    tt::Ref ev_start_obj = tt::handle(ev_start, TT_OBJ_EVENT);
     HANDLE ev_stop = ce(nullptr, TRUE, FALSE, nullptr);
-    if (!ev_stop) { ch(ev_start); return ERR_NOT_ENOUGH_MEMORY_; }
+    if (!ev_stop) {
+        if (ev_start_obj) tt_handle_close_if(ev_start, ev_start_obj.get());
+        return ERR_NOT_ENOUGH_MEMORY_;
+    }
+    tt::Ref ev_stop_obj = tt::handle(ev_stop, TT_OBJ_EVENT);
 
     HANDLE cur_proc = (HANDLE)(intptr_t)-1;
     HANDLE own_start = nullptr;
     if (!tt_duplicate_handle_internal(cur_proc, ev_start, cur_proc, &own_start, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
-        ch(ev_stop);
-        ch(ev_start);
+        if (ev_stop_obj) tt_handle_close_if(ev_stop, ev_stop_obj.get());
+        if (ev_start_obj) tt_handle_close_if(ev_start, ev_start_obj.get());
         return ERR_NOT_ENOUGH_MEMORY_;
     }
+    tt::Ref own_start_obj = tt::handle(own_start, TT_OBJ_EVENT);
 
     HANDLE h_out = nullptr;
     {
@@ -2480,23 +2486,26 @@ static WINAPI DWORD tt_RegisterIdleTask(
         }
     }
     if (!h_out) {
-        ch(own_start);
-        ch(ev_stop);
-        ch(ev_start);
+        if (own_start_obj) tt_handle_close_if(own_start, own_start_obj.get());
+        if (ev_stop_obj) tt_handle_close_if(ev_stop, ev_stop_obj.get());
+        if (ev_start_obj) tt_handle_close_if(ev_start, ev_start_obj.get());
         return ERR_NO_SYSTEM_RESOURCES_;
     }
 
-    if (!tt_probe_poke_copy(ItHandle, &h_out, sizeof(h_out)) ||
-        !tt_probe_poke_copy(StartEvent, &ev_start, sizeof(ev_start)) ||
-        !tt_probe_poke_copy(StopEvent, &ev_stop, sizeof(ev_stop))) {
+    if (!tt_probe_poke_copy(StartEvent, &ev_start, sizeof(ev_start)) ||
+        !tt_probe_poke_copy(StopEvent, &ev_stop, sizeof(ev_stop)) ||
+        !tt_probe_poke_copy(ItHandle, &h_out, sizeof(h_out))) {
         HANDLE own_ev = nullptr;
+        bool erased = false;
         {
             tt::ScopedLock l(idle_lock);
-            idle_tasks.erase(h_out, &own_ev);
+            erased = idle_tasks.erase(h_out, &own_ev);
         }
-        if (own_ev) ch(own_ev);
-        ch(ev_stop);
-        ch(ev_start);
+        if (erased) {
+            if (own_ev && own_start_obj) tt_handle_close_if(own_ev, own_start_obj.get());
+            if (ev_stop_obj) tt_handle_close_if(ev_stop, ev_stop_obj.get());
+            if (ev_start_obj) tt_handle_close_if(ev_start, ev_start_obj.get());
+        }
         return ERR_INVALID_PARAMETER_;
     }
     return ERR_SUCCESS_;

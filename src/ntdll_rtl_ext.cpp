@@ -1152,9 +1152,9 @@ static WINAPI NTSTATUS tt_RtlpNtCreateKey(HANDLE *retkey, DWORD access, const OA
     ULONG out_disp = 0;
     NTSTATUS ret = tt_nt_create_key_internal(&out_h, access, attr ? &oa : nullptr, 0, nullptr, 0, dispos ? &out_disp : nullptr, false, false);
     if (ret == ST_SUCCESS) {
+        tt::Ref hold = out_h ? tt::handle(out_h, TT_OBJ_KEY) : tt::Ref();
         if ((dispos && !tt_poke(dispos, out_disp)) || !tt_poke(retkey, out_h)) {
-            LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
-            if (cl && out_h) cl(out_h);
+            if (out_h && hold) tt_handle_close_if(out_h, hold.get());
             return ST_ACCESS_VIOLATION;
         }
     }

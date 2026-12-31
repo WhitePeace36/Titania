@@ -1431,12 +1431,15 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke(out_filter, (void *)f)) {
+        bool owned = false;
         {
             tt::ScopedLock lock(tdh_lock);
-            active_filters.erase(f);
-            tt::kill_magic(f->magic);
+            if (active_filters.erase(f)) {
+                tt::kill_magic(f->magic);
+                owned = true;
+            }
         }
-        delete f;
+        if (owned) delete f;
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
@@ -1559,12 +1562,15 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke(handle, (HANDLE)ctx)) {
+        bool owned = false;
         {
             tt::ScopedLock lock(tdh_lock);
-            active_decoding.erase(ctx);
-            tt::kill_magic(ctx->magic);
+            if (active_decoding.erase(ctx)) {
+                tt::kill_magic(ctx->magic);
+                owned = true;
+            }
         }
-        delete ctx;
+        if (owned) delete ctx;
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;

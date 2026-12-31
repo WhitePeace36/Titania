@@ -1165,6 +1165,20 @@ WINAPI bool ctx_buf_free(void *p)
     tt_heap_free(p);
     return true;
 }
+bool ctx_buf_free_wipe(void *p, size_t n)
+{
+    if (!p) return true;
+    {
+        CtxBufShard &sh = ctx_buf_shard(p);
+        tt::ScopedLock l(sh.lock);
+        auto it = sh.bufs.find(p);
+        if (it == sh.bufs.end()) return false;
+        sh.bufs.erase(it);
+    }
+    if (n) explicit_bzero(p, n);
+    tt_heap_free(p);
+    return true;
+}
 
 } /* anonymous namespace */
 void *tt_schannel_ctx_buf_alloc(size_t n) { return out_alloc(n); }
@@ -4049,7 +4063,7 @@ WINAPI SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide
             if (!k) return SEC_E_INSUFFICIENT_MEMORY;
             { tt::ScopedLock l(c->lock); memcpy(k, c->sign_key, 16); }
             SessionKey sk = { 16u, k };
-            if (!tt_poke_copy(buf, &sk, sizeof sk)) { explicit_bzero(k, 16); ctx_buf_free(k); return SEC_E_INVALID_PARAMETER; }
+            if (!tt_poke_copy(buf, &sk, sizeof sk)) { ctx_buf_free_wipe(k, 16); return SEC_E_INVALID_PARAMETER; }
             return SEC_E_OK;
         }
         if (attr == 10 /* SECPKG_ATTR_PACKAGE_INFO */) {
@@ -5124,9 +5138,9 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityContextToken(SecHandle *h, HANDLE 
     }
     HANDLE tok = dup_imp_token_from(src);
     if (!tok) return SEC_E_INTERNAL_ERROR;
+    tt::Ref tok_obj = tt::handle(tok, 0);
     if (!tt_poke_copy(phToken, &tok, sizeof tok)) {
-        typedef BOOL (WINAPI *close_t)(HANDLE);
-        if (auto closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle")) closeh(tok);
+        if (tok_obj) tt_handle_close_if(tok, tok_obj.get());
         return SEC_E_INVALID_PARAMETER;
     }
     return SEC_E_OK;
@@ -5322,25 +5336,24 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
             src_tok = c->imp_token;
         }
         HANDLE tok = nullptr;
+        tt::Ref tok_obj;
         if (pToken) {
             tok = dup_imp_token_from(src_tok);
             if (!tok) {
-                explicit_bzero(blob, total);
-                ctx_buf_free(blob);
+                ctx_buf_free_wipe(blob, total);
                 return SEC_E_INTERNAL_ERROR;
             }
+            tok_obj = tt::handle(tok, 0);
         }
-        bool ok = tt_poke(&pPackedContext->pvBuffer, (void *)blob) && tt_poke(&pPackedContext->cbBuffer, (ULONG)total) &&
-                  (!pToken || tt_poke_copy(pToken, &tok, sizeof tok));
+        bool ok = tt_poke(&pPackedContext->cbBuffer, (ULONG)total) &&
+                  (!pToken || tt_poke_copy(pToken, &tok, sizeof tok)) &&
+                  tt_poke(&pPackedContext->pvBuffer, (void *)blob);
         if (!ok) {
             (void)tt_poke(&pPackedContext->pvBuffer, (void *)nullptr);
             (void)tt_poke(&pPackedContext->cbBuffer, (ULONG)0);
-            if (tok) {
-                typedef BOOL (WINAPI *close_t)(HANDLE);
-                if (auto closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle")) closeh(tok);
-            }
-            explicit_bzero(blob, total);
-            ctx_buf_free(blob);
+            if (pToken) { HANDLE z = nullptr; (void)tt_poke_copy(pToken, &z, sizeof z); }
+            if (tok && tok_obj) tt_handle_close_if(tok, tok_obj.get());
+            ctx_buf_free_wipe(blob, total);
             return SEC_E_INVALID_PARAMETER;
         }
         if (fFlags & 0x2 /* SECPKG_CONTEXT_EXPORT_DELETE_OLD */)
@@ -5409,11 +5422,10 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
         if (!tp_blob.empty()) { memcpy(blob + off, tp_blob.data(), tp_blob.size()); off += tp_blob.size(); }
         wipe_der();
     }
-    if (!tt_poke(&pPackedContext->pvBuffer, (void *)blob) || !tt_poke(&pPackedContext->cbBuffer, (ULONG)total)) {
+    if (!tt_poke(&pPackedContext->cbBuffer, (ULONG)total) || !tt_poke(&pPackedContext->pvBuffer, (void *)blob)) {
         (void)tt_poke(&pPackedContext->pvBuffer, (void *)nullptr);
         (void)tt_poke(&pPackedContext->cbBuffer, (ULONG)0);
-        explicit_bzero(blob, total);
-        ctx_buf_free(blob);
+        ctx_buf_free_wipe(blob, total);
         return SEC_E_INVALID_PARAMETER;
     }
 

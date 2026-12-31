@@ -922,15 +922,17 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
         else g_pss_custom_markers[m] = a_copy;
     }
     if (!tt_poke_copy(out, &m, sizeof m)) {
+        bool owned = false;
         {
             tt::ScopedLock l(g_pss_marker_lock);
-            if (!a) g_pss_own_markers.erase(m);
-            else g_pss_custom_markers.erase(m);
+            owned = (!a ? g_pss_own_markers.erase(m) : g_pss_custom_markers.erase(m)) != 0;
         }
-        if (!a) tt_heap_free(m);
-        else if (tt_code_callable((const void *)a_copy.free)) {
-            tt::AppCall app;
-            a_copy.free(a_copy.ctx, m);
+        if (owned) {
+            if (!a) tt_heap_free(m);
+            else if (tt_code_callable((const void *)a_copy.free)) {
+                tt::AppCall app;
+                a_copy.free(a_copy.ctx, m);
+            }
         }
         return ERROR_INVALID_PARAMETER;
     }

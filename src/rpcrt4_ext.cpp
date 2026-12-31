@@ -1037,11 +1037,15 @@ static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
     }
     RPC_ERROR_ENUM_HANDLE_ out = { EE_MAGIC, c, c };
     if (!tt_poke_copy(h, &out, sizeof(out))) {
+        bool owned = false;
         {
             tt::ScopedLock l(g_rpc_ext_lock);
-            g_live_ee.erase(c);
+            if (g_live_ee.erase(c)) {
+                c->magic = 0;
+                owned = true;
+            }
         }
-        delete c;
+        if (owned) delete c;
         return RPC_S_INVALID_ARG;
     }
     return RPC_S_OK_LOCAL;

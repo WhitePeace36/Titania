@@ -464,8 +464,9 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
         return T2_E_NOFREEMEMORY;
     }
     if (!tt_poke(phFontReference, (HANDLE)ef)) {
-        { tt::ScopedLock g(t2_mu); t2_fonts.erase(ef); }
-        rollback_ef();
+        bool owned = false;
+        { tt::ScopedLock g(t2_mu); owned = t2_fonts.erase(ef) != 0; }
+        if (owned) rollback_ef();
         return 0x0013;
     }
     return T2_E_NONE;

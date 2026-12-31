@@ -3589,11 +3589,12 @@ static WINAPI HRESULT tt_WLInvokeProfileUIFromXMLFile(HWND hwndParent, const WCH
             g_wlanui_allocs[buf] = (xml.size() + 1u) * sizeof(WCHAR);
         }
         if (!tt_probe_poke_copy(ppwszOutXml, &buf, sizeof(buf))) {
+            bool owned = false;
             {
                 tt::ScopedLock lk(g_wlanui_lock);
-                g_wlanui_allocs.erase(buf);
+                owned = g_wlanui_allocs.erase(buf) != 0;
             }
-            tt_CoTaskMemFree(buf);
+            if (owned) tt_CoTaskMemFree(buf);
             return E_POINTER;
         }
     }

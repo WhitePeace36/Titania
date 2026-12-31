@@ -2860,12 +2860,13 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
     }
     if ((pdwChange && !tt_poke(pdwChange, changes)) || (ppInfo && !tt_poke(ppInfo, (void *)info))) {
         if (info) {
+            bool owned = false;
             {
                 spooler_state &s = S();
                 tt::ScopedLock g(s.mu);
-                s.notify_info_caps.erase(info);
+                owned = s.notify_info_caps.erase(info) != 0;
             }
-            tt_heap_free(info);
+            if (owned) tt_heap_free(info);
         }
         tt_set_last_error(ERR_INVALID_USER_BUF_);
         return FALSE;
@@ -2876,12 +2877,13 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
 static WINAPI BOOL tt_FreePrinterNotifyInfo(void *pInfo)
 {
     if (!pInfo) return TRUE;
+    bool owned = false;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        s.notify_info_caps.erase(pInfo);
+        owned = s.notify_info_caps.erase(pInfo) != 0;
     }
-    tt_heap_free(pInfo);
+    if (owned) tt_heap_free(pInfo);
     return TRUE;
 }
 
@@ -3455,8 +3457,9 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
         return FALSE;
     }
     if (!tt_poke(ph, (HANDLE)h)) {
-        { tt::ScopedLock g(lmon_mu); lmon_handles.erase(h); }
-        delete h;
+        bool owned = false;
+        { tt::ScopedLock g(lmon_mu); owned = lmon_handles.erase(h) != 0; }
+        if (owned) delete h;
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }

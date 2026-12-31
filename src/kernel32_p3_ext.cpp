@@ -2535,12 +2535,21 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
         }
         if (!reg_ok) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tt_poke(ctx_ptr, (void *)ctx)) {
+            bool destroy = false;
             {
                 tt::ScopedLock lk(g_backup_lock);
+                bool removed = false;
                 auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
-                if (it != g_backup_ctxs.end()) { *it = g_backup_ctxs.back(); g_backup_ctxs.pop_back(); }
+                if (it != g_backup_ctxs.end()) {
+                    *it = g_backup_ctxs.back();
+                    g_backup_ctxs.pop_back();
+                    removed = true;
+                }
+                uint32_t drop = removed ? 2u : 1u;
+                ctx->refs = (ctx->refs > drop) ? (ctx->refs - drop) : 0u;
+                destroy = (ctx->refs == 0);
             }
-            delete ctx;
+            if (destroy) delete ctx;
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
@@ -2732,12 +2741,21 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
         }
         if (!reg_ok) { delete ctx; free(stage); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tt_poke(ctx_ptr, (void *)ctx)) {
+            bool destroy = false;
             {
                 tt::ScopedLock lk(g_backup_lock);
+                bool removed = false;
                 auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
-                if (it != g_backup_ctxs.end()) { *it = g_backup_ctxs.back(); g_backup_ctxs.pop_back(); }
+                if (it != g_backup_ctxs.end()) {
+                    *it = g_backup_ctxs.back();
+                    g_backup_ctxs.pop_back();
+                    removed = true;
+                }
+                uint32_t drop = removed ? 2u : 1u;
+                ctx->refs = (ctx->refs > drop) ? (ctx->refs - drop) : 0u;
+                destroy = (ctx->refs == 0);
             }
-            delete ctx;
+            if (destroy) delete ctx;
             free(stage);
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
@@ -5549,14 +5567,30 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
         return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
     }
     if (!tt_poke(out_hpcon, (void *)pc)) {
+        bool removed = false;
         {
             tt::ScopedLock lk(g_hpcon_lock);
             auto it = std::find(g_hpcons.begin(), g_hpcons.end(), pc);
-            if (it != g_hpcons.end()) { *it = g_hpcons.back(); g_hpcons.pop_back(); }
+            if (it != g_hpcons.end()) {
+                *it = g_hpcons.back();
+                g_hpcons.pop_back();
+                pc->magic = 0;
+                removed = true;
+            }
         }
-        if (pc->input && pc->input_obj) tt_handle_close_if(pc->input, pc->input_obj.get());
-        if (pc->output && pc->output_obj) tt_handle_close_if(pc->output, pc->output_obj.get());
-        delete pc;
+        if (removed) {
+            if (pc->pump_started) {
+                if (pc->stop_efd >= 0) {
+                    uint64_t one = 1;
+                    ssize_t r;
+                    do { r = write(pc->stop_efd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+                }
+                pthread_join(pc->pump_tid, nullptr);
+            }
+            if (pc->input && pc->input_obj) tt_handle_close_if(pc->input, pc->input_obj.get());
+            if (pc->output && pc->output_obj) tt_handle_close_if(pc->output, pc->output_obj.get());
+            delete pc;
+        }
         return (HRESULT)0x80004003u; /* E_POINTER */
     }
     return S_OK;
@@ -5870,10 +5904,21 @@ static UmsCompletionList *ums_list_acquire(void *p)
     return lst;
 }
 
+static void ums_list_destroy(UmsCompletionList *lst)
+{
+    if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
+    lst->~UmsCompletionList();
+    tt_heap_free(lst);
+}
+
 static void ums_list_release(UmsCompletionList *lst)
 {
-    tt::ScopedLock lk(g_ums_lock);
-    if (lst->refs > 0) lst->refs--;
+    bool destroy = false;
+    {
+        tt::ScopedLock lk(g_ums_lock);
+        if (lst->refs > 0 && --lst->refs == 0) destroy = true;
+    }
+    if (destroy) ums_list_destroy(lst);
 }
 
 static UmsThreadCtx *ums_ctx_acquire(void *p)
@@ -5885,10 +5930,20 @@ static UmsThreadCtx *ums_ctx_acquire(void *p)
     return ctx;
 }
 
+static void ums_ctx_destroy(UmsThreadCtx *ctx)
+{
+    ctx->~UmsThreadCtx();
+    tt_heap_free(ctx);
+}
+
 static void ums_ctx_release(UmsThreadCtx *ctx)
 {
-    tt::ScopedLock lk(g_ums_lock);
-    if (ctx->refs > 0) ctx->refs--;
+    bool destroy = false;
+    {
+        tt::ScopedLock lk(g_ums_lock);
+        if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
+    }
+    if (destroy) ums_ctx_destroy(ctx);
 }
 
 static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
@@ -5928,14 +5983,17 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
     }
     void *out_p = lst;
     if (!tt_poke_copy(list_out, &out_p, sizeof out_p)) {
+        bool destroy = false;
         {
             tt::ScopedLock lk(g_ums_lock);
             auto it = std::find(g_ums_lists.begin(), g_ums_lists.end(), lst);
-            if (it != g_ums_lists.end()) { *it = g_ums_lists.back(); g_ums_lists.pop_back(); }
+            if (it != g_ums_lists.end()) {
+                *it = g_ums_lists.back();
+                g_ums_lists.pop_back();
+                if (lst->refs > 0 && --lst->refs == 0) destroy = true;
+            }
         }
-        if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
-        lst->~UmsCompletionList();
-        tt_heap_free(lst);
+        if (destroy) ums_list_destroy(lst);
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -6061,13 +6119,17 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
     }
     void *out_p = ctx;
     if (!tt_poke_copy(ctx_out, &out_p, sizeof out_p)) {
+        bool destroy = false;
         {
             tt::ScopedLock lk(g_ums_lock);
             auto it = std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), ctx);
-            if (it != g_ums_ctxs.end()) { *it = g_ums_ctxs.back(); g_ums_ctxs.pop_back(); }
+            if (it != g_ums_ctxs.end()) {
+                *it = g_ums_ctxs.back();
+                g_ums_ctxs.pop_back();
+                if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
+            }
         }
-        ctx->~UmsThreadCtx();
-        tt_heap_free(ctx);
+        if (destroy) ums_ctx_destroy(ctx);
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -6180,8 +6242,12 @@ static void undo_ums_list(void *p)
 {
     auto *lst = static_cast<UmsCompletionList *>(p);
     if (!lst) return;
-    tt::PlainLock lk(g_ums_lock);
-    if (lst->refs > 0) lst->refs--;
+    bool destroy = false;
+    {
+        tt::PlainLock lk(g_ums_lock);
+        if (lst->refs > 0 && --lst->refs == 0) destroy = true;
+    }
+    if (destroy) ums_list_destroy(lst);
 }
 
 static WINAPI BOOL tt_EnterUmsSchedulingMode(UMS_SCHEDULER_STARTUP_INFO_K32 *info)

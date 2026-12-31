@@ -4852,7 +4852,7 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
     return ret;
 }
 
-HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already_ref = false, bool inherit = false)
+HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already_ref = false, bool inherit = false, tt::Ref *out_obj = nullptr)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     if (!o) { if (already_ref) key_unref_deferred(k); return nullptr; }   /* out of memory: the caller's ERROR_NO_SYSTEM_RESOURCES, as a full handle table */
@@ -4873,8 +4873,10 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already
         }
     }
     if (k && k->mounted) mount_handle_acquire(o, k);
+    tt::Ref pin(out_obj && tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc_counted(o, access, inherit, /*counted=*/false);
-    if (!h) tt_object_release(o);   /* a full handle table: nullptr, the caller's ERROR_NO_SYSTEM_RESOURCES (Windows: STATUS_INSUFFICIENT_RESOURCES; bug: leaked, success with no handle) */
+    if (!h) { tt_object_release(o); return nullptr; }   /* a full handle table: nullptr, the caller's ERROR_NO_SYSTEM_RESOURCES (Windows: STATUS_INSUFFICIENT_RESOURCES; bug: leaked, success with no handle) */
+    if (out_obj) *out_obj = std::move(pin);
     return h;
 }
 /* a key opened through HKEY_CLASSES_ROOT: its value has bit 1 set ((h & 3) == 2, Windows; Wine's
@@ -8180,7 +8182,7 @@ extern "C" LONG tt_reg_unload_key_ex(HANDLE h, const WCHAR *sub, bool *live_hand
     return unload_key_impl(h, (const char16_t *)sub, live_handle);
 }
 
-LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, DWORD reserved)
+LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, DWORD reserved, tt::Ref *out_obj = nullptr)
 {
     if (!file || !*file || reserved || (options & ~1u /* REG_PROCESS_APPKEY */)) return ERROR_INVALID_PARAMETER;
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
@@ -8219,7 +8221,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
             if (m.exclusive || want_excl) return 32 /* ERROR_SHARING_VIOLATION */;
             DWORD g = 0;
             if (LONG e = compute_grant(m.root, &g)) return e;
-            HANDLE h = new_handle(m.root, view, g);
+            HANDLE h = new_handle(m.root, view, g, false, false, out_obj);
             if (!h) return ERROR_NO_SYSTEM_RESOURCES;
             *out = h;
             return ERROR_SUCCESS;
@@ -8268,7 +8270,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (!app_ok) { if (file_lfd >= 0) close(file_lfd); destroy(root); return ERROR_NO_SYSTEM_RESOURCES; }
     key_ref(root);
     mounts.push_back({ root, std::move(path), false, true, id, 0, false, file_lfd, want_excl, false });
-    HANDLE h = new_handle(root, view, g);
+    HANDLE h = new_handle(root, view, g, false, false, out_obj);
     if (!h) {
         {
             tt::ScopedLock wl(watches_lock);
@@ -10300,9 +10302,9 @@ static WINAPI __attribute__((noinline)) LONG reg_unload_key_w_ms(HANDLE k, LPCWS
 static WINAPI TT_NOSP LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { return reg_unload_key_w_ms(k, sub); }
 static WINAPI __attribute__((noinline)) LONG reg_unload_key_a_ms(HANDLE k, LPCSTR sub) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
 static WINAPI TT_NOSP LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { return reg_unload_key_a_ms(k, sub); }
-static WINAPI __attribute__((noinline)) LONG reg_load_app_key_w_ms(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r) { if (tt::Ref ho = tt::handle(h, TT_OBJ_KEY)) tt_handle_close_if(h, ho.get()); } return ERROR_NOACCESS; } return r; }
+static WINAPI __attribute__((noinline)) LONG reg_load_app_key_w_ms(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); HANDLE h = nullptr; tt::Ref ho; LONG r = load_app_key(sfile.s, &h, sam, opt, res, &ho); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r && ho) tt_handle_close_if(h, ho.get()); return ERROR_NOACCESS; } return r; }
 static WINAPI TT_NOSP LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { if (!out) return ERROR_INVALID_PARAMETER; return reg_load_app_key_w_ms(file, out, sam, opt, res); }
-static WINAPI __attribute__((noinline)) LONG reg_load_app_key_a_ms(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r) { if (tt::Ref ho = tt::handle(h, TT_OBJ_KEY)) tt_handle_close_if(h, ho.get()); } return ERROR_NOACCESS; } return r; }
+static WINAPI __attribute__((noinline)) LONG reg_load_app_key_a_ms(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); HANDLE h = nullptr; tt::Ref ho; LONG r = load_app_key(sfile.s, &h, sam, opt, res, &ho); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r && ho) tt_handle_close_if(h, ho.get()); return ERROR_NOACCESS; } return r; }
 static WINAPI TT_NOSP LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { if (!out) return ERROR_INVALID_PARAMETER; return reg_load_app_key_a_ms(file, out, sam, opt, res); }
 static WINAPI __attribute__((noinline)) LONG reg_replace_key_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { Str ssub(sub); Str snf(nf); Str sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
 static WINAPI TT_NOSP LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { return reg_replace_key_w_ms(k, sub, nf, of); }

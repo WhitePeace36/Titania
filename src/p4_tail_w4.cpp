@@ -6227,8 +6227,9 @@ static WINAPI HRESULT tt_MimeOleSMimeCapInit(const BYTE *pbSymCaps, DWORD cbSymC
     if (!cap_ok) { delete ctx; return E_OUTOFMEMORY; }
     void *out_ctx = ctx;
     if (!tt_probe_poke_copy(ppvSmimeCap, &out_ctx, sizeof(out_ctx))) {
-        { tt::ScopedLock lk(g_ic_mu); g_smime_caps.erase(ctx); }
-        delete ctx;
+        bool owned = false;
+        { tt::ScopedLock lk(g_ic_mu); owned = g_smime_caps.erase(ctx) != 0; }
+        if (owned) delete ctx;
         return E_POINTER;
     }
     return S_OK;
@@ -6591,8 +6592,12 @@ static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HAN
     if (!ins_ok) return E_OUTOFMEMORY;
     void *out_ad = ad;
     if (!tt_poke_copy(ppAttach, &out_ad, sizeof(out_ad))) {
-        tt::ScopedLock lk(g_ic_mu);
-        g_attach_data.erase(ad);
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_ic_mu);
+            owned = g_attach_data.erase(ad) != 0;
+        }
+        if (!owned) refs.give(ad);
         return E_POINTER;
     }
     refs.give(ad);
@@ -6632,8 +6637,9 @@ static WINAPI HRESULT tt_HrAttachDataFromFile(void *pMsg, LPCWSTR pszFileName, v
     if (!ins_ok) { delete ad; return E_OUTOFMEMORY; }
     void *out_ad = ad;
     if (!tt_probe_poke_copy(ppAttach, &out_ad, sizeof(out_ad))) {
-        { tt::ScopedLock lk(g_ic_mu); g_attach_data.erase(ad); }
-        delete ad;
+        bool owned = false;
+        { tt::ScopedLock lk(g_ic_mu); owned = g_attach_data.erase(ad) != 0; }
+        if (owned) delete ad;
         return E_POINTER;
     }
     return S_OK;

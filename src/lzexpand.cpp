@@ -223,12 +223,14 @@ void dos_time(HANDLE h, WORD *date, WORD *time)
 
 /* ------------------------------------------------------------------ OpenFile */
 /* OpenFile with the name in UTF-16 (OF_REOPEN: the one in ofs) */
-static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
+static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode, tt::Ref *out_obj = nullptr)
 {
+    if (out_obj) *out_obj = tt::Ref();
     if (mode & OF_REOPEN) want = wide_name(std::string(ofs->szPathName, strnlen(ofs->szPathName, sizeof ofs->szPathName)).c_str());
     WORD date0 = ofs->Reserved1, time0 = ofs->Reserved2;
     DWORD code = 0;   /* 183 when OF_CREATE emptied a file that was there */
     HANDLE h = INVALID_HANDLE_VALUE;
+    tt::Ref h_obj;
     char path[sizeof ofs->szPathName];
     if (want.empty()) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); goto fail; }
     for (char16_t ch : want) {
@@ -280,11 +282,12 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
         h = create(W(found), mode & OF_EXIST ? 0 : access[(mode & 3) < 3 ? (mode & 3) : 0], share_of(mode), 3 /* OPEN_EXISTING */);
         if (h == INVALID_HANDLE_VALUE) goto fail;
     }
+    h_obj = tt::handle(h, 0);
     {
         WORD date, time;
         dos_time(h, &date, &time);
         if ((mode & (OF_VERIFY | OF_REOPEN)) == (OF_VERIFY | OF_REOPEN) && !(mode & OF_CREATE) && (date != date0 || time != time0)) {
-            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+            if (h_obj) tt_handle_close_if(h, h_obj.get());
             tt_set_last_error(ERROR_FILE_NOT_FOUND_);          /* changed since the first open */
             goto fail;
         }
@@ -294,7 +297,8 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
     ofs->fFixedDisk = 1;
     ofs->nErrCode = (WORD)code;
     tt_set_last_error(code);
-    if (mode & OF_EXIST) { api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h); return 1; }
+    if (mode & OF_EXIST) { if (h_obj) tt_handle_close_if(h, h_obj.get()); return 1; }
+    if (out_obj) *out_obj = std::move(h_obj);
     return (int)(LONG_PTR)h;
 fail:
     ofs->nErrCode = (WORD)tt_get_last_error();
@@ -321,10 +325,11 @@ static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
         }
         want = wide_name(s.c_str());
     }
-    int r = open_file(std::move(want), &local_ofs, mode);
+    tt::Ref h_obj;
+    int r = open_file(std::move(want), &local_ofs, mode, &h_obj);
     if (!tt_probe_poke_copy(ofs, &local_ofs, sizeof local_ofs)) {
-        if (r != HFILE_ERROR_ && !(mode & (OF_PARSE | OF_DELETE | OF_EXIST)))
-            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(r));
+        if (r != HFILE_ERROR_ && !(mode & (OF_PARSE | OF_DELETE | OF_EXIST)) && h_obj)
+            tt_handle_close_if(H(r), h_obj.get());
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return HFILE_ERROR_;
     }
@@ -502,17 +507,18 @@ static int lz_open(const std::u16string &fn, OFSTRUCT_ *ofs, WORD mode)
         return LZERROR_BADINHANDLE;
     }
     BYTE cbytes = local_ofs.cBytes;
-    int fd = open_file(fn, &local_ofs, mode);
+    tt::Ref h_obj;
+    int fd = open_file(fn, &local_ofs, mode, &h_obj);
     if (fd == HFILE_ERROR_ && local_ofs.nErrCode == ERROR_FILE_NOT_FOUND_ && !(mode & OF_CREATE))
-        fd = open_file(packed_name(fn), &local_ofs, mode);
+        fd = open_file(packed_name(fn), &local_ofs, mode, &h_obj);
     if (fd == HFILE_ERROR_) {
         local_ofs.cBytes = cbytes;
         (void)tt_poke_copy(ofs, &local_ofs, sizeof local_ofs);
         return LZERROR_BADINHANDLE;
     }
     if (!tt_poke_copy(ofs, &local_ofs, sizeof local_ofs)) {
-        if (!(mode & (OF_PARSE | OF_DELETE | OF_EXIST)))
-            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
+        if (!(mode & (OF_PARSE | OF_DELETE | OF_EXIST)) && h_obj)
+            tt_handle_close_if(H(fd), h_obj.get());
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return LZERROR_BADINHANDLE;
     }

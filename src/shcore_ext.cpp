@@ -212,6 +212,7 @@ inline HRESULT hr_from_win32(DWORD e)
 /* ------------------------------------------------------------------ Scale change registry */
 struct ScaleEventEntry {
     HANDLE dup_event;
+    tt::Ref dup_obj;
 };
 
 struct ScaleWndEntry {
@@ -2289,8 +2290,9 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
         DWORD e = tt_get_last_error();
         return e ? hr_from_win32(e) : hr_from_win32(ERROR_INVALID_HANDLE);
     }
+    tt::Ref dup_obj = tt::handle(dup, 0);
     if (!pdwCookie || !tt_poke(pdwCookie, (DWORD_PTR)0)) {
-        K32(CloseHandle, BOOL, HANDLE)(dup);
+        if (dup_obj) tt_handle_close_if(dup, dup_obj.get());
         return E_POINTER;
     }
 
@@ -2302,26 +2304,28 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
         if (tt::try_hash_insert_probe(r.events)) {
             cookie = (DWORD_PTR)(r.next_ev_cookie++);
             if (!cookie) cookie = (DWORD_PTR)(r.next_ev_cookie++);
-            r.events.emplace((uintptr_t)cookie, ScaleEventEntry{ dup });
+            r.events.emplace((uintptr_t)cookie, ScaleEventEntry{ dup, std::move(dup_obj) });
             ok = true;
         }
     }
     if (!ok) {
-        K32(CloseHandle, BOOL, HANDLE)(dup);
+        if (dup_obj) tt_handle_close_if(dup, dup_obj.get());
         return E_OUTOFMEMORY;
     }
     if (!tt_poke(pdwCookie, cookie)) {
         HANDLE drop = nullptr;
+        tt::Ref drop_obj;
         {
             auto &r = scale_reg();
             tt::ScopedLock g(r.mu);
             auto it = r.events.find((uintptr_t)cookie);
             if (it != r.events.end()) {
                 drop = it->second.dup_event;
+                drop_obj = std::move(it->second.dup_obj);
                 r.events.erase(it);
             }
         }
-        if (drop) K32(CloseHandle, BOOL, HANDLE)(drop);
+        if (drop && drop_obj) tt_handle_close_if(drop, drop_obj.get());
         return E_POINTER;
     }
     return S_OK;
@@ -2331,15 +2335,17 @@ static WINAPI HRESULT tt_UnregisterScaleChangeEvent(DWORD_PTR dwCookie)
 {
     if (!dwCookie) return E_INVALIDARG;
     HANDLE dup = nullptr;
+    tt::Ref dup_obj;
     {
         auto &r = scale_reg();
         tt::ScopedLock g(r.mu);
         auto it = r.events.find((uintptr_t)dwCookie);
         if (it == r.events.end()) return E_INVALIDARG;
         dup = it->second.dup_event;
+        dup_obj = std::move(it->second.dup_obj);
         r.events.erase(it);
     }
-    if (dup) K32(CloseHandle, BOOL, HANDLE)(dup);
+    if (dup && dup_obj) tt_handle_close_if(dup, dup_obj.get());
     return S_OK;
 }
 
@@ -2846,6 +2852,7 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         { tt::AppCall app; proc(data); }
         return TRUE;
     }
+    tt::Ref h_obj = tt::handle(h, TT_OBJ_THREAD);
     if (own_mod_ref) refs.give(free_mod);
     if (pref) refs.give(pref);
     if (tref) refs.give(tref);
@@ -2856,11 +2863,11 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
     }
     if (pHandle) {
         if (!tt_poke_copy(pHandle, &h, sizeof h)) {
-            K32(CloseHandle, BOOL, HANDLE)(h);
+            if (h_obj) tt_handle_close_if(h, h_obj.get());
             return FALSE;
         }
     } else {
-        K32(CloseHandle, BOOL, HANDLE)(h);
+        if (h_obj) tt_handle_close_if(h, h_obj.get());
     }
     tt_set_last_error(0);
     return TRUE;

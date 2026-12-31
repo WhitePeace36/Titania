@@ -9121,9 +9121,11 @@ public:
                     {
                         tt::ScopedLock lk(mu_);
                         auto it = std::find(active_.begin(), active_.end(), best_res);
-                        if (it != active_.end()) active_.erase(it);
-                        if (closed_) destroy_now = true;
-                        else res_pool_.push_back(best_res);
+                        if (it != active_.end()) {
+                            active_.erase(it);
+                            if (closed_) destroy_now = true;
+                            else res_pool_.push_back(best_res);
+                        }
                     }
                     if (destroy_now) { tt::AppCall app; drv->ptr_->DestroyResource(best_res); }
                     return E_POINTER;
@@ -9146,12 +9148,16 @@ public:
                 { tt::AppCall app; drv->ptr_->DestroyResource(created); }
                 hr = (HRESULT)0x8000FFFFu;
             } else if (!p123_poke(resid, created)) {
+                bool removed = false;
                 {
                     tt::ScopedLock lk(mu_);
                     auto it = std::find(active_.begin(), active_.end(), created);
-                    if (it != active_.end()) active_.erase(it);
+                    if (it != active_.end()) {
+                        active_.erase(it);
+                        removed = true;
+                    }
                 }
-                { tt::AppCall app; drv->ptr_->DestroyResource(created); }
+                if (removed) { tt::AppCall app; drv->ptr_->DestroyResource(created); }
                 hr = E_POINTER;
             }
         }

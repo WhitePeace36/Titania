@@ -4384,27 +4384,13 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
         memcpy(mem, path.data(), path.size() * sizeof(WCHAR));
         mem[path.size()] = 0;
     }
-    if (out_iface_id) {
-        tt::ScopedLock l(g_sw_lock);
-        if (!tt::try_hash_insert_probe(g_sw_allocs)) {
-            l.unlock();
-            free(mem);
-            return E_OUTOFMEMORY;
-        }
-        g_sw_allocs.insert(mem);
-    }
     {
         std::u16string path_low = u16_lower_ascii(path);
         tt::ScopedLock l(g_dq_lock);
         if (g_reg_interfaces.find(path_low) == g_reg_interfaces.end() &&
             !tt::try_alloc_probe(sizeof(RegisteredDevIface) + (path_low.size() + 1u) * sizeof(char16_t) + 128u)) {
             l.unlock();
-            if (out_iface_id) {
-                tt::ScopedLock l2(g_sw_lock);
-                g_sw_allocs.erase(mem);
-                l2.unlock();
-                free(mem);
-            }
+            free(mem);
             return E_OUTOFMEMORY;
         }
         g_reg_interfaces[path_low] = RegisteredDevIface{ 0, g, std::move(path), enabled != FALSE };
@@ -4413,12 +4399,28 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
                                    nullptr, 0, &sp.data);
         }
     }
-    if (out_iface_id && !tt_poke(out_iface_id, mem)) {
-        tt::ScopedLock l(g_sw_lock);
-        g_sw_allocs.erase(mem);
-        l.unlock();
-        free(mem);
-        return (HRESULT)0x80004003u /* E_POINTER */;
+    if (out_iface_id) {
+        bool tracked = false;
+        {
+            tt::ScopedLock l(g_sw_lock);
+            if (tt::try_hash_insert_probe(g_sw_allocs)) {
+                g_sw_allocs.insert(mem);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            free(mem);
+            return E_OUTOFMEMORY;
+        }
+        if (!tt_poke(out_iface_id, mem)) {
+            bool owned = false;
+            {
+                tt::ScopedLock l(g_sw_lock);
+                owned = g_sw_allocs.erase(mem) != 0;
+            }
+            if (owned) free(mem);
+            return (HRESULT)0x80004003u /* E_POINTER */;
+        }
     }
     return S_OK;
 }

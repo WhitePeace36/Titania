@@ -3044,12 +3044,15 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
         g_usp_ssa_live.insert(d);
     }
     if (!tt_poke(pssa, (void *)d)) {
+        bool owned = false;
         {
             tt::ScopedLock l(g_usp_ssa_lock);
-            g_usp_ssa_live.erase(d);
+            owned = g_usp_ssa_live.erase(d) != 0;
         }
-        tt_ScriptFreeCache(&d->sc);
-        delete d;
+        if (owned) {
+            tt_ScriptFreeCache(&d->sc);
+            delete d;
+        }
         return E_INVALIDARG;
     }
     return S_OK;
@@ -3284,11 +3287,12 @@ static WINAPI __attribute__((noinline)) HRESULT usp_alloc_ms(int size, void **pt
         g_usp_allocs.insert(p);
     }
     if (!tt_poke(ptr, p)) {
+        bool owned = false;
         {
             tt::ScopedLock l(g_usp_alloc_lock);
-            g_usp_allocs.erase(p);
+            owned = g_usp_allocs.erase(p) != 0;
         }
-        free(p);
+        if (owned) free(p);
         return (HRESULT)0x80070057; /* E_INVALIDARG */
     }
     return S_OK;

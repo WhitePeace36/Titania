@@ -2431,11 +2431,10 @@ public:
         auto *fe = new (std::nothrow) FrameEncode(this, fr);
         if (!fe) { frames.pop_back(); return E_OUTOFMEMORY; }
         IWICBitmapFrameEncode_ *fe_out = fe;
-        if (!tt_poke_copy(out, &fe_out, sizeof fe_out) ||
-            (out_a && !tt_poke_copy(out_a, &a, sizeof a)) ||
+        if ((out_a && !tt_poke_copy(out_a, &a, sizeof a)) ||
             (out_m && !tt_poke_copy(out_m, &m, sizeof m)) ||
-            (out_s && !tt_poke_copy(out_s, &s, sizeof s))) {
-            tt_poke_copy(out, &zero_fe, sizeof zero_fe);
+            (out_s && !tt_poke_copy(out_s, &s, sizeof s)) ||
+            !tt_poke_copy(out, &fe_out, sizeof fe_out)) {
             frames.pop_back();
             fe->Release();
             return E_INVALIDARG;
@@ -2528,12 +2527,20 @@ public:
             return E_OUTOFMEMORY;
         }
         IWICBitmapFrameEncode_ *fe_out = fe;
-        if (!tt_poke_copy(out, &fe_out, sizeof fe_out) ||
-            (opts && !tt_poke_copy(opts, &bag, sizeof bag))) {
-            if (opts) { IWICBitmapFrameEncode_ *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
+        bool opts_poked = false;
+        if (opts) {
+            if (!tt_poke_copy(opts, &bag, sizeof bag)) {
+                frames.pop_back();
+                fe->Release();
+                if (bag) bag->Release();
+                return E_INVALIDARG;
+            }
+            opts_poked = true;
+        }
+        if (!tt_poke_copy(out, &fe_out, sizeof fe_out)) {
+            if (opts_poked) { IPropertyBag2_ *zb = nullptr; tt_poke_copy(opts, &zb, sizeof zb); }
             frames.pop_back();
             fe->Release();
-            if (bag) bag->Release();
             return E_INVALIDARG;
         }
         return S_OK;

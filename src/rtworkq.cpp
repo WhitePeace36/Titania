@@ -2381,17 +2381,19 @@ HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie)
     }
     if (oom) { tt_rtwq_unlock_work_queue(queue); return E_OUTOFMEMORY; }
     if (!tt_poke(cookie, tok)) {
+        bool removed = false;
         {
             tt::ScopedLock l(aux_lock);
             for (size_t i = join_entries.size(); i-- > 0;) {
                 if (join_entries[i].cookie == tok && join_entries[i].queue == queue) {
                     join_entries[i] = join_entries.back();
                     join_entries.pop_back();
+                    removed = true;
                     break;
                 }
             }
         }
-        tt_rtwq_unlock_work_queue(queue);
+        if (removed) tt_rtwq_unlock_work_queue(queue);
         return E_POINTER;
     }
     return S_OK;

@@ -769,9 +769,12 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
         pt_providers.insert(p);
     }
     if ((probe_used && !tt_poke(used_version, (DWORD)1)) || !tt_poke(provider, (void *)p)) {
-        tt::ScopedLock g(pt_mu);
-        pt_providers.erase(p);
-        delete p;
+        bool owned = false;
+        {
+            tt::ScopedLock g(pt_mu);
+            owned = pt_providers.erase(p) != 0;
+        }
+        if (owned) delete p;
         return E_INVALIDARG;
     }
     if (!probe_used) *used_version = 1;

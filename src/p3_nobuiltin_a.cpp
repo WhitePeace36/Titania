@@ -369,11 +369,12 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
     }
     if (!tt_probe_poke_copy(pData, &g, sizeof(g))) {
         if (dup) {
+            bool owned = false;
             {
                 tt::ScopedLock lk(g_wds_lock);
-                g_wds_data_allocs.erase(dup);
+                owned = g_wds_data_allocs.erase(dup) != 0;
             }
-            tt_heap_free(dup);
+            if (owned) tt_heap_free(dup);
         }
         return false;
     }

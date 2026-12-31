@@ -293,11 +293,6 @@ BOOL k32_set_event(HANDLE h)
     static BOOL (WINAPI *fn)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
     return (fn && h) ? fn(h) : FALSE;
 }
-BOOL k32_close_handle(HANDLE h)
-{
-    static BOOL (WINAPI *fn)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
-    return (fn && h) ? fn(h) : FALSE;
-}
 
 /* ---- Tracked heap allocation safety ---- */
 pthread_mutex_t g_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -538,6 +533,7 @@ std::vector<persistent_req> g_persistent_reqs;
 
 struct param_reg {
     HANDLE event;
+    tt::Ref ev_obj;
     std::string adapter_key; /* empty = any adapter */
     std::vector<ULONG> option_ids;
 };
@@ -1481,21 +1477,23 @@ static WINAPI DWORD tt_DhcpRegisterParamChange(
         return DHCP_ERR_NOT_ENOUGH_MEMORY;
     HANDLE ev = k32_create_event(TRUE, FALSE);
     if (!ev) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
     for (ULONG k = 0; k < Params.nParams; k++) ids.push_back(Params.Params[k].OptionId);
 
     {
         tt::ScopedLock l(g_state_lock);
-        g_param_regs.push_back({ ev, std::move(akey), std::move(ids) });
+        g_param_regs.push_back({ ev, std::move(ev_obj), std::move(akey), std::move(ids) });
     }
     if (!tt_poke((HANDLE *)Handle, ev)) {
+        tt::Ref drop_obj;
         bool erased = false;
         {
             tt::ScopedLock l(g_state_lock);
             for (auto it = g_param_regs.begin(); it != g_param_regs.end(); ++it) {
-                if (it->event == ev) { g_param_regs.erase(it); erased = true; break; }
+                if (it->event == ev) { drop_obj = std::move(it->ev_obj); g_param_regs.erase(it); erased = true; break; }
             }
         }
-        if (erased) k32_close_handle(ev);
+        if (erased && drop_obj) tt_handle_close_if(ev, drop_obj.get());
         return DHCP_ERR_INVALID_PARAMETER;
     }
     return DHCP_ERR_SUCCESS;
@@ -1505,11 +1503,13 @@ static WINAPI DWORD tt_DhcpDeRegisterParamChange(DWORD Flags, void *Reserved, vo
 {
     if (Reserved != nullptr || (Flags != DHCPCAPI_DEREG_HANDLE_EVENT && Flags != 0) || !Event)
         return DHCP_ERR_INVALID_PARAMETER;
+    tt::Ref drop_obj;
     bool found = false;
     {
         tt::ScopedLock l(g_state_lock);
         for (auto it = g_param_regs.begin(); it != g_param_regs.end(); ++it) {
             if (it->event == (HANDLE)Event) {
+                drop_obj = std::move(it->ev_obj);
                 g_param_regs.erase(it);
                 found = true;
                 break;
@@ -1517,7 +1517,7 @@ static WINAPI DWORD tt_DhcpDeRegisterParamChange(DWORD Flags, void *Reserved, vo
         }
     }
     if (!found) return DHCP_ERR_FILE_NOT_FOUND;
-    k32_close_handle((HANDLE)Event);
+    if (drop_obj) tt_handle_close_if((HANDLE)Event, drop_obj.get());
     return DHCP_ERR_SUCCESS;
 }
 
@@ -1832,20 +1832,22 @@ static WINAPI DWORD tt_DhcpRegisterOptions(
     for (DWORD k = 0; k < OptionListSize; k++) ids.push_back(OptionList[k]);
     HANDLE ev = k32_create_event(TRUE, FALSE);
     if (!ev) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
 
     {
         tt::ScopedLock l(g_state_lock);
-        g_param_regs.push_back({ ev, std::move(akey), std::move(ids) });
+        g_param_regs.push_back({ ev, std::move(ev_obj), std::move(akey), std::move(ids) });
     }
     if (!tt_poke(Handle, ev)) {
+        tt::Ref drop_obj;
         bool erased = false;
         {
             tt::ScopedLock l(g_state_lock);
             for (auto it = g_param_regs.begin(); it != g_param_regs.end(); ++it) {
-                if (it->event == ev) { g_param_regs.erase(it); erased = true; break; }
+                if (it->event == ev) { drop_obj = std::move(it->ev_obj); g_param_regs.erase(it); erased = true; break; }
             }
         }
-        if (erased) k32_close_handle(ev);
+        if (erased && drop_obj) tt_handle_close_if(ev, drop_obj.get());
         return DHCP_ERR_INVALID_PARAMETER;
     }
     return DHCP_ERR_SUCCESS;
