@@ -1118,7 +1118,8 @@ struct DecompPool {
 
     ~DecompPool()
     {
-        if (owner_pid != 0 && owner_pid != tt_self_pid()) return;
+        DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
+        if (opid != 0 && opid != tt_self_pid()) return;
         pthread_t to_join[kMaxWorkers]{};
         uint32_t njoin = 0;
         {
@@ -1140,7 +1141,8 @@ struct DecompPool {
     DecompScratch *acquire_scratch()
     {
         DecompScratch *sc = nullptr;
-        if (owner_pid == 0 || owner_pid == tt_self_pid()) {
+        DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
+        if (opid == 0 || opid == tt_self_pid()) {
             tt::ScopedLock lk(mu);
             if (!shutting_down && scratch_n > 0) sc = scratch_free[--scratch_n];
         }
@@ -1150,7 +1152,8 @@ struct DecompPool {
     void release_scratch(DecompScratch *sc)
     {
         if (!sc) return;
-        if (owner_pid == 0 || owner_pid == tt_self_pid()) {
+        DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
+        if (opid == 0 || opid == tt_self_pid()) {
             tt::ScopedLock lk(mu);
             if (!shutting_down && scratch_n < kMaxScratch) {
                 scratch_free[scratch_n++] = sc;
@@ -1177,11 +1180,16 @@ struct DecompPool {
             while (((s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE)) & 0x7fffffffu) == 1u)
                 tt_futex_wait(&w->state, s, nullptr);
             if (!w->job.ok) ctx->ok = false;
+            /* Clear ctx->ws[i] and release worker slot atomically w.r.t. SIG_SUSPEND so TerminateThread
+             * cannot re-run wait_and_release on a slot already claimed by another caller. */
+            const bool ending = tt_unwind_ending;
+            if (!ending) tt_nosuspend_enter();
+            ctx->ws[i] = nullptr;
             uint32_t cur = __atomic_load_n(&w->state, __ATOMIC_RELAXED);
             while (!__atomic_compare_exchange_n(&w->state, &cur, cur & kStateStop, true,
                                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+            if (!ending) tt_nosuspend_leave();
             tt_futex_wake(&w->state, 1);
-            ctx->ws[i] = nullptr;
         }
         ctx->count = 0;
     }
@@ -1190,10 +1198,13 @@ struct DecompPool {
     bool try_dispatch(const MtTileJob &j, WaitCtx &ctx)
     {
         DWORD pid = tt_self_pid();
+        DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
+        if (opid != 0 && opid != pid) return false;
         tt::ScopedLock lk(mu);
         if (shutting_down) return false;
-        if (owner_pid == 0) owner_pid = pid;
-        else if (owner_pid != pid) return false;
+        opid = __atomic_load_n(&owner_pid, __ATOMIC_RELAXED);
+        if (opid == 0) __atomic_store_n(&owner_pid, pid, __ATOMIC_RELEASE);
+        else if (opid != pid) return false;
         for (uint32_t k = 0; k < kMaxWorkers; k++) {
             Worker &w = slots[k];
             uint32_t z = 0u;
@@ -1216,7 +1227,7 @@ struct DecompPool {
     }
 };
 
-static inline DecompPool &decomp_pool()
+inline DecompPool &decomp_pool()
 {
     static DecompPool pool;
     return pool;

@@ -2569,6 +2569,7 @@ void CallRefs::retire(Refs *r)
 void CallRefs::recycle(Refs *r)
 {
     if (!r) return;
+    if (__builtin_expect(tt_unwind_ending, 0)) { retire(r); return; }
     if (__builtin_expect(r->heap != nullptr, 0)) {
         free(r->heap);
         r->heap = nullptr;
@@ -2576,7 +2577,7 @@ void CallRefs::recycle(Refs *r)
     }
     r->n = 0;
     r->next_retired = nullptr;
-    if (__builtin_expect(tls_cr_cnt < kCallRefsTlsCap && tls_cr_state >= 0 && !tt_unwind_ending, 1)) {
+    if (__builtin_expect(tls_cr_cnt < kCallRefsTlsCap && tls_cr_state >= 0, 1)) {
         NoStop ns;
         if (__builtin_expect(tls_cr_state == 0, 0)) {
             if (tls_cr_key_ready && pthread_setspecific(tls_cr_key, (void *)1) == 0)
@@ -2591,7 +2592,7 @@ void CallRefs::recycle(Refs *r)
             return;
         }
     }
-    if (!tt_unwind_ending) {
+    {
         ScopedLock l(g_cr_free_lock);
         if (g_cr_free_cnt < kCallRefsGlobalCap) {
             r->next_retired = (Refs *)g_cr_free_head;

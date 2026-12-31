@@ -56,7 +56,35 @@
 #include <new>
 
 #define TT_NOSP __attribute__((no_stack_protector))
+#ifdef __x86_64__
 extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+#endif
+static inline __attribute__((always_inline)) long file_host_read_ms(int fd, void *buf, size_t n)
+{
+#ifdef __x86_64__
+    long r;
+    do r = tt_host_syscall3_ms(SYS_read, (long)fd, (long)(uintptr_t)buf, (long)n);
+    while (__builtin_expect(r == -(long)EINTR, 0));
+    return r;
+#else
+    ssize_t r;
+    do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
+    return r < 0 ? -(long)errno : (long)r;
+#endif
+}
+static inline __attribute__((always_inline)) long file_host_write_ms(int fd, const void *buf, size_t n)
+{
+#ifdef __x86_64__
+    long r;
+    do r = tt_host_syscall3_ms(SYS_write, (long)fd, (long)(uintptr_t)buf, (long)n);
+    while (__builtin_expect(r == -(long)EINTR, 0));
+    return r;
+#else
+    ssize_t r;
+    do r = write(fd, buf, n); while (r < 0 && errno == EINTR);
+    return r < 0 ? -(long)errno : (long)r;
+#endif
+}
 extern WINAPI void tt_object_destroy_ms(tt_object *o);
 static inline __attribute__((always_inline)) void file_oref_drop(tt_object *o)
 {
@@ -2813,9 +2841,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_read_reg_ms(tt_object 
 {
     int fd = o->u.file.fd;
     DWORD first = (n > 1 && sync_rshort_hook()) ? n / 2 : n;
-    long r;
-    do r = tt_host_syscall3_ms(SYS_read, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
-    while (__builtin_expect(r == -(long)EINTR, 0));
+    long r = file_host_read_ms(fd, buf, first);
     if (__builtin_expect(r < 0, 0)) return file_read_reg_err_ms((int)-r, nread);
     if (__builtin_expect(r > 0 && (DWORD)r < n, 0)) return file_read_reg_short_ms(fd, buf, n, r, nread);
     if (nread) *nread = (DWORD)r;
@@ -3126,9 +3152,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_write_reg_ms(tt_object
 {
     int fd = o->u.file.fd;
     DWORD first = (n > 1 && sync_wfail_hook()) ? n / 2 : n;
-    long r;
-    do r = tt_host_syscall3_ms(SYS_write, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
-    while (__builtin_expect(r == -(long)EINTR, 0));
+    long r = file_host_write_ms(fd, buf, first);
     if (__builtin_expect(r < 0, 0)) return file_write_reg_err_ms((int)-r, written);
     if (__builtin_expect(r > 0 && (DWORD)r < n, 0)) return file_write_reg_short_ms(fd, buf, n, r, written);
     if (written) *written = (DWORD)r;
@@ -3692,9 +3716,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_write_reg(tt_object 
 {
     int fd = o->u.file.fd;
     DWORD first = (len > 1 && sync_wfail_hook()) ? len / 2 : len;
-    long r;
-    do r = tt_host_syscall3_ms(SYS_write, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
-    while (__builtin_expect(r == -(long)EINTR, 0));
+    long r = file_host_write_ms(fd, buf, first);
     if (__builtin_expect(r < 0, 0)) return nt_write_reg_err_ms((int)-r, io);
     if (__builtin_expect(r > 0 && (DWORD)r < len, 0)) return nt_write_reg_short_ms(fd, io, buf, len, r);
     NTSTATUS st = STATUS_SUCCESS;
@@ -3854,9 +3876,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_read_reg(tt_object *
 {
     int fd = o->u.file.fd;
     DWORD first = (len > 1 && sync_rshort_hook()) ? len / 2 : len;
-    long r;
-    do r = tt_host_syscall3_ms(SYS_read, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
-    while (__builtin_expect(r == -(long)EINTR, 0));
+    long r = file_host_read_ms(fd, buf, first);
     if (__builtin_expect(r < 0, 0)) return nt_read_reg_err_ms((int)-r, io);
     if (__builtin_expect(r > 0 && (DWORD)r < len, 0)) return nt_read_reg_short_ms(fd, io, buf, len, r);
     NTSTATUS st = __builtin_expect(r == 0, 0) ? (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */ : STATUS_SUCCESS;
