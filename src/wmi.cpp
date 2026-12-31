@@ -610,9 +610,10 @@ static std::string reg_nt_sz(const char16_t *v)
     LONG rc = get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
                   (const WCHAR *)v, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY */, nullptr, b, &n);
     while (rc == 234 /* ERROR_MORE_DATA */ && n > 0) {
-        size_t want_wchars = ((size_t)n + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
-        if (want_wchars > (size_t)UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(heap_b, want_wchars)) return "";
-        heap_b.assign(want_wchars, 0);
+        uint64_t want_wchars = ((uint64_t)n + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+        if (want_wchars > (uint64_t)UINT32_MAX / sizeof(WCHAR) || want_wchars > (uint64_t)SIZE_MAX / sizeof(WCHAR) ||
+            !tt::try_vec_grow(heap_b, (size_t)want_wchars)) return "";
+        heap_b.assign((size_t)want_wchars, 0);
         b = heap_b.data();
         n = (DWORD)(want_wchars * sizeof(WCHAR));
         rc = get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",

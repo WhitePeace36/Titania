@@ -4204,8 +4204,8 @@ std::string tt_resolve_mount_path(const WCHAR *mount)
     tt::U8 fu((const WCHAR *)full.c_str());
     std::string p = fu.c_str() ? fu.c_str() : "";
     std::vector<std::string> seen;
-    /* Win11 NTFS caps reparse traversal at 63 hops; visited-set stops cycles immediately. */
-    for (int hops = 0; hops < 63; hops++) {
+    /* Win11 NTFS caps reparse traversal at 63 hops (63 redirects + final check); visited-set stops cycles immediately. */
+    for (int hops = 0; hops <= 63; hops++) {
         std::string key = p;
         for (char &ch : key) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + ('a' - 'A'));
         for (const auto &prev : seen) {

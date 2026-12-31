@@ -1130,12 +1130,13 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         WCHAR *dst = progid_sbo;
         LONG r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
         while (r == 234 /* ERROR_MORE_DATA */ && sz > 0) {
-            size_t want_wchars = ((size_t)sz + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
-            if (want_wchars > (size_t)UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(progid_buf, want_wchars)) {
+            uint64_t want_wchars = ((uint64_t)sz + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+            if (want_wchars > (uint64_t)UINT32_MAX / sizeof(WCHAR) || want_wchars > (uint64_t)SIZE_MAX / sizeof(WCHAR) ||
+                !tt::try_vec_grow(progid_buf, (size_t)want_wchars)) {
                 close(k);
                 return E_OUTOFMEMORY;
             }
-            progid_buf.assign(want_wchars, 0);
+            progid_buf.assign((size_t)want_wchars, 0);
             dst = progid_buf.data();
             sz = (DWORD)((want_wchars - 1u) * sizeof(WCHAR));
             r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);

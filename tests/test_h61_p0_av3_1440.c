@@ -717,48 +717,58 @@ static void test_lim01_long_temp_and_mount_hops(void)
         CreateDirectoryW(root, NULL);
 
         /* 1. 2-node symlink cycle: loopA -> loopB, loopB -> loopA */
-        WCHAR la[MAX_PATH], lb[MAX_PATH], la_slash[MAX_PATH];
+        WCHAR la[MAX_PATH], lb[MAX_PATH], la_sub[MAX_PATH];
         swprintf(la, MAX_PATH, L"%s\\loopA", root);
         swprintf(lb, MAX_PATH, L"%s\\loopB", root);
-        swprintf(la_slash, MAX_PATH, L"%s\\loopA\\", root);
+        swprintf(la_sub, MAX_PATH, L"%s\\loopA\\sub\\", root);
         if (CreateSymbolicLinkW(la, lb, SYMBOLIC_LINK_FLAG_DIRECTORY) &&
             CreateSymbolicLinkW(lb, la, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
             WCHAR vol[128] = {0};
-            BOOL ok = GetVolumeNameForVolumeMountPointW(la_slash, vol, 128);
-            CHECK(!ok, "GetVolumeNameForVolumeMountPointW 2-node cycle must fail cleanly");
+            SetLastError(0);
+            BOOL ok = GetVolumeNameForVolumeMountPointW(la_sub, vol, 128);
+            CHECK(!ok && GetLastError() == ERROR_PATH_NOT_FOUND,
+                  "GetVolumeNameForVolumeMountPointW 2-node cycle failed err=%lu", (unsigned long)GetLastError());
             RemoveDirectoryW(la);
             RemoveDirectoryW(lb);
         }
 
-        /* 2. 35-hop symlink chain (> 32 hops, <= 63 hops): h35 -> h34 -> ... -> h0 (real dir) */
-        WCHAR h0[MAX_PATH];
+        /* 2. 63-hop symlink chain succeeds (reaches h0\sub -> ERROR_NOT_A_REPARSE_POINT 4390),
+         *    64-hop symlink chain is rejected by Win11's 63-hop NTFS limit (-> ERROR_PATH_NOT_FOUND 3). */
+        WCHAR h0[MAX_PATH], h0_sub[MAX_PATH];
         swprintf(h0, MAX_PATH, L"%s\\h0", root);
+        swprintf(h0_sub, MAX_PATH, L"%s\\h0\\sub", root);
         CreateDirectoryW(h0, NULL);
+        CreateDirectoryW(h0_sub, NULL);
         int made = 0;
-        for (int i = 1; i <= 35; i++) {
+        for (int i = 1; i <= 64; i++) {
             WCHAR cur[MAX_PATH], prev[MAX_PATH];
             swprintf(cur, MAX_PATH, L"%s\\h%d", root, i);
             swprintf(prev, MAX_PATH, L"%s\\h%d", root, i - 1);
             if (!CreateSymbolicLinkW(cur, prev, SYMBOLIC_LINK_FLAG_DIRECTORY)) break;
             made = i;
         }
-        if (made == 35) {
-            WCHAR h35_slash[MAX_PATH];
-            swprintf(h35_slash, MAX_PATH, L"%s\\h35\\", root);
+        if (made == 64) {
+            WCHAR h63_sub[MAX_PATH], h64_sub[MAX_PATH];
+            swprintf(h63_sub, MAX_PATH, L"%s\\h63\\sub\\", root);
+            swprintf(h64_sub, MAX_PATH, L"%s\\h64\\sub\\", root);
             WCHAR vol[128] = {0};
-            /* Resolving a 35-hop symlink to a normal directory must reach h0 (NOT fail with loop/empty path);
-             * on a non-mountpoint dir, GetVolumeNameForVolumeMountPointW returns FALSE with ERROR_NOT_A_REPARSE_POINT (4390)
-             * or ERROR_INVALID_FUNCTION (1) — verifying it resolved past 32 hops without tripping the old 32-hop cap. */
             SetLastError(0);
-            (void)GetVolumeNameForVolumeMountPointW(h35_slash, vol, 128);
-            DWORD err = GetLastError();
-            CHECK(err != ERROR_CANT_RESOLVE_FILENAME, "35-hop symlink chain resolved past 32 hops (err=%lu)", (unsigned long)err);
+            BOOL ok63 = GetVolumeNameForVolumeMountPointW(h63_sub, vol, 128);
+            DWORD err63 = GetLastError();
+            CHECK(!ok63 && err63 == 4390 /* ERROR_NOT_A_REPARSE_POINT */,
+                  "63-hop symlink chain must reach h0\\sub (err=%lu)", (unsigned long)err63);
+            SetLastError(0);
+            BOOL ok64 = GetVolumeNameForVolumeMountPointW(h64_sub, vol, 128);
+            DWORD err64 = GetLastError();
+            CHECK(!ok64 && err64 == ERROR_PATH_NOT_FOUND,
+                  "64-hop symlink chain must be rejected by 63-hop limit (err=%lu)", (unsigned long)err64);
         }
         for (int i = made; i >= 1; i--) {
             WCHAR cur[MAX_PATH];
             swprintf(cur, MAX_PATH, L"%s\\h%d", root, i);
             RemoveDirectoryW(cur);
         }
+        RemoveDirectoryW(h0_sub);
         RemoveDirectoryW(h0);
         RemoveDirectoryW(root);
     }

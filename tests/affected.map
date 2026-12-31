@@ -26263,6 +26263,7 @@ src/kernel32_more.cpp                 ^test_h61_p0_av3_1440\b
 src/d3dkmt.cpp                        ^test_h61_p0_av3_1440\b
 src/propsys.cpp                       ^test_h61_p0_av3_1440\b
 src/msxml.cpp                         ^test_h61_p0_av3_1440\b
+src/util/disp_result.h                ^test_h61_p0_av3_1440\b
 src/shell_ext.cpp                     ^test_h61_p0_av3_1440\b
 src/mapi32.cpp                        ^test_h61_p0_av3_1440\b
 src/dmusic.cpp                        ^test_h61_p0_av3_1440\b

@@ -3337,14 +3337,16 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_encapsulate_ms(void *hK
     ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
     if (!ct_need) return ST_INTERNAL_ERROR;
     if (!pbSecretKey && !pbCipherText) {
-        *pcbSecretKey = ss_need;
-        *pcbCipherText = ct_need;
+        if (!tt_probe_poke_copy(pcbSecretKey, &ss_need, sizeof ss_need) ||
+            !tt_probe_poke_copy(pcbCipherText, &ct_need, sizeof ct_need))
+            return ST_INVALID_PARAMETER;
         return ST_OK;
     }
     if (!pbSecretKey || !pbCipherText) return ST_INVALID_PARAMETER;
     if (cbSecretKey < ss_need || cbCipherText < ct_need) {
-        *pcbSecretKey = ss_need;
-        *pcbCipherText = ct_need;
+        if (!tt_probe_poke_copy(pcbSecretKey, &ss_need, sizeof ss_need) ||
+            !tt_probe_poke_copy(pcbCipherText, &ct_need, sizeof ct_need))
+            return ST_INVALID_PARAMETER;
         return ST_BUFFER_TOO_SMALL;
     }
     if (cbSecretKey > ss_need || cbCipherText > ct_need) return ST_INVALID_BUFFER_SIZE;

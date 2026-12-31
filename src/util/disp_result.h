@@ -1,5 +1,6 @@
 /* A result that a method writes when it returns, not before: the result can be one of its arguments. */
 #pragma once
+#include "titania.h"
 #include "oleauto.h"
 
 namespace tt {
@@ -9,7 +10,7 @@ namespace tt {
 struct DispResult {
     VARIANT v, *out;
     explicit DispResult(VARIANT *&res) : out(res) { tt_VariantInit(&v); if (out) res = &v; }
-    ~DispResult() { if (out) *out = v; }
+    ~DispResult() { if (out && !tt_probe_poke_copy(out, &v, sizeof v)) tt_VariantClear(&v); }
     DispResult(const DispResult &) = delete;
     DispResult &operator=(const DispResult &) = delete;
 };

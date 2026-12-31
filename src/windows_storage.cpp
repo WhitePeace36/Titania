@@ -5626,10 +5626,11 @@ static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **
     LONG rc = reg_gv ? reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
                               (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb) : -1;
     while (reg_gv && rc == 234 /* ERROR_MORE_DATA */ && cb > 0) {
-        size_t want_wchars = ((size_t)cb + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
-        if (want_wchars > (size_t)UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(heap_buf, want_wchars))
+        uint64_t want_wchars = ((uint64_t)cb + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+        if (want_wchars > (uint64_t)UINT32_MAX / sizeof(WCHAR) || want_wchars > (uint64_t)SIZE_MAX / sizeof(WCHAR) ||
+            !tt::try_vec_grow(heap_buf, (size_t)want_wchars))
             return E_OUTOFMEMORY;
-        heap_buf.assign(want_wchars, 0);
+        heap_buf.assign((size_t)want_wchars, 0);
         buf = heap_buf.data();
         cb = (DWORD)(want_wchars * sizeof(WCHAR));
         rc = reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),

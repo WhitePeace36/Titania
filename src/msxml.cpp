@@ -710,6 +710,17 @@ static HRESULT msx_dispex_props(const tt::DispTable *tbl, DISPID id, DWORD fetch
 static HRESULT msx_dispex_name(const tt::DispTable *tbl, DISPID id, BSTR *out);
 static HRESULT msx_dispex_next(const tt::DispTable *tbl, DWORD grfdex, DISPID id, DISPID *pid, LONG coll_len, DISPID coll_base);
 
+template <class T>
+static inline HRESULT qi_poke_out(void **out, T *p)
+{
+    void *raw = p;
+    if (!tt_probe_poke_copy(out, &raw, sizeof raw)) {
+        if (p) p->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
 template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final : IDispatchEx_ {
     Owner *owner;
     explicit MsxDispExTearOff(Owner *o) : owner(o) {}
@@ -723,8 +734,7 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     {
         if (!ZeroResOnErr || !res || !tt_mem_writable(res, sizeof(VARIANT))) return owner->Invoke(id, r, l, f, p, res, e, ae);
         tt::DispResult out(res);   /* it can be one of the arguments */
-        VARIANT z{};
-        if (!tt_probe_poke_copy(res, &z, sizeof z)) return E_POINTER;
+        *res = {};
         return owner->Invoke(id, r, l, f, p, res, e, ae);
     }
     HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
@@ -1713,47 +1723,43 @@ template <class I> struct NodeImpl : I {
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (unk) {
-            if (same(g, IID_IUnknown_)) { unk->AddRef(); *out = static_cast<IUnknown *>(unk); return S_OK; }
+            if (same(g, IID_IUnknown_)) { unk->AddRef(); return qi_poke_out(out, static_cast<IUnknown *>(unk)); }
             if (!is_typed) {
-                if (same(g, IID_IDispatch_) || same(g, IID_Node)) { this->AddRef(); *out = this; return S_OK; }
+                if (same(g, IID_IDispatch_) || same(g, IID_Node)) { this->AddRef(); return qi_poke_out(out, this); }
                 if (same(g, IID_IDispatchEx_)) {
                     IDispatchEx_ *de = create_node_dispex(unk);
                     if (!de) return E_OUTOFMEMORY;
-                    *out = de;
-                    return S_OK;
+                    return qi_poke_out(out, de);
                 }
                 if (node_type_supports_typed(node->type, g)) {
                     IXMLDOMNode *tw = wrap_typed_from_unk(unk, static_cast<IUnknown *>(this));
                     if (!tw) return E_OUTOFMEMORY;
-                    *out = tw;
-                    return S_OK;
+                    return qi_poke_out(out, tw);
                 }
             } else {
-                if (same(g, IID_IDispatch_) || supports(g)) { this->AddRef(); *out = this; return S_OK; }
+                if (same(g, IID_IDispatch_) || supports(g)) { this->AddRef(); return qi_poke_out(out, this); }
                 if (same(g, IID_Node)) {
                     unk->AddRef();
                     IXMLDOMNode *nw = wrap_node_from_unk(unk);
                     if (!nw) { unk->Release(); return E_OUTOFMEMORY; }
-                    *out = nw;
-                    return S_OK;
+                    return qi_poke_out(out, nw);
                 }
                 if (same(g, IID_IDispatchEx_)) {
                     IDispatchEx_ *de = create_node_dispex(unk);
                     if (!de) return E_OUTOFMEMORY;
-                    *out = de;
-                    return S_OK;
+                    return qi_poke_out(out, de);
                 }
             }
             if (same(g, IID_ISupportErrorInfo_)) return create_dom_support_error_info(out);
             if (qi_extra(g, out)) return S_OK;
-            if (same(g, IID_IXTLRuntime)) { IXTLRuntime *x = create_xtl_runtime(this); if (!x) return E_OUTOFMEMORY; *out = x; return S_OK; }
+            if (same(g, IID_IXTLRuntime)) { IXTLRuntime *x = create_xtl_runtime(this); if (!x) return E_OUTOFMEMORY; return qi_poke_out(out, x); }
             return E_NOINTERFACE;
         }
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || supports(g)) { this->AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { this->AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || supports(g)) { this->AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { this->AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (same(g, IID_ISupportErrorInfo_)) return create_dom_support_error_info(out);
         if (qi_extra(g, out)) return S_OK;
-        if (same(g, IID_IXTLRuntime)) { IXTLRuntime *x = create_xtl_runtime(this); if (!x) return E_OUTOFMEMORY; *out = x; return S_OK; }
+        if (same(g, IID_IXTLRuntime)) { IXTLRuntime *x = create_xtl_runtime(this); if (!x) return E_OUTOFMEMORY; return qi_poke_out(out, x); }
         if (same(g, IID_IDSOControl_) && node && node->type == XML_DOCUMENT_NODE) {
             return tt_p2_web_create_dso_control_for_doc(this, g, out);
         }
@@ -4309,7 +4315,7 @@ struct NodeDispExObj final : IDispatchEx_ {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, this); }
         return unk->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -4491,24 +4497,23 @@ struct DocTearOff final : IXMLDOMDocument3 {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_)) { d->doc_unk.AddRef(); *out = static_cast<IUnknown *>(&d->doc_unk); return S_OK; }
-        if (same(g, IID_IDispatch_) || same(g, IID_Node) || d->supports(g)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IUnknown_)) { d->doc_unk.AddRef(); return qi_poke_out(out, static_cast<IUnknown *>(&d->doc_unk)); }
+        if (same(g, IID_IDispatch_) || same(g, IID_Node) || d->supports(g)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (same(g, IID_ISupportErrorInfo_)) return create_dom_support_error_info(out);
-        if (same(g, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return S_OK; }
-        if (same(g, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return S_OK; }
-        if (same(g, IID_IPersistStreamInit_) || same(g, IID_IPersistStream_)) { AddRef(); *out = static_cast<IPersistStreamInit_ *>(&persist_to); return S_OK; }
-        if (same(g, IID_IConnectionPointContainer_)) { AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_to); return S_OK; }
-        if (same(g, IID_IOleCommandTarget_)) { AddRef(); *out = static_cast<IOleCommandTarget_ *>(&cmd_to); return S_OK; }
-        if (same(g, IID_IPersistMoniker_)) { AddRef(); *out = static_cast<IPersistMoniker_ *>(&pmon_to); return S_OK; }
-        if (same(g, IID_IProvideClassInfo_)) { AddRef(); *out = static_cast<IProvideClassInfo_ *>(&pci_to); return S_OK; }
+        if (same(g, IID_IObjectWithSite_)) { AddRef(); return qi_poke_out(out, static_cast<IObjectWithSite_ *>(&site_to)); }
+        if (same(g, IID_IObjectSafety_)) { AddRef(); return qi_poke_out(out, static_cast<IObjectSafety_ *>(&safety_to)); }
+        if (same(g, IID_IPersistStreamInit_) || same(g, IID_IPersistStream_)) { AddRef(); return qi_poke_out(out, static_cast<IPersistStreamInit_ *>(&persist_to)); }
+        if (same(g, IID_IConnectionPointContainer_)) { AddRef(); return qi_poke_out(out, static_cast<IConnectionPointContainer_ *>(&cpc_to)); }
+        if (same(g, IID_IOleCommandTarget_)) { AddRef(); return qi_poke_out(out, static_cast<IOleCommandTarget_ *>(&cmd_to)); }
+        if (same(g, IID_IPersistMoniker_)) { AddRef(); return qi_poke_out(out, static_cast<IPersistMoniker_ *>(&pmon_to)); }
+        if (same(g, IID_IProvideClassInfo_)) { AddRef(); return qi_poke_out(out, static_cast<IProvideClassInfo_ *>(&pci_to)); }
         if (same(g, IID_IStream_)) {
             auto *s = new (std::nothrow) Document::DocStream(d);
             if (!s) return E_OUTOFMEMORY;
-            *out = static_cast<::IStream_ *>(s);
-            return S_OK;
+            return qi_poke_out(out, static_cast<::IStream_ *>(s));
         }
-        if (same(g, IID_IXTLRuntime)) { IXTLRuntime *x = create_xtl_runtime(this); if (!x) return E_OUTOFMEMORY; *out = x; return S_OK; }
+        if (same(g, IID_IXTLRuntime)) { IXTLRuntime *x = create_xtl_runtime(this); if (!x) return E_OUTOFMEMORY; return qi_poke_out(out, x); }
         if (same(g, IID_IDSOControl_)) return tt_p2_web_create_dso_control_for_doc(this, g, out);
         if ((d->free_threaded || d->ver >= 6) && tt_com_qi_ftm(this, g, out, d->ver >= 6) == S_OK) return S_OK;
         return E_NOINTERFACE;
@@ -4860,17 +4865,18 @@ struct NodeList final : IXMLDOMSelection {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NodeList) || (is_selection && same(g, IID_Selection))) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NodeList) || (is_selection && same(g, IID_Selection))) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (same(g, IID_IEnumVARIANT_)) {
-            LOCK;
-            if (!qi_enum) {
-                qi_enum = new (std::nothrow) NodeListEnum(this, static_cast<IUnknown *>(this));
-                if (!qi_enum) return E_OUTOFMEMORY;
+            NodeListEnum *e = nullptr;
+            {
+                LOCK;
+                if (!qi_enum) qi_enum = new (std::nothrow) NodeListEnum(this, static_cast<IUnknown *>(this));
+                e = qi_enum;
+                if (e) e->AddRef();
             }
-            qi_enum->AddRef();
-            *out = static_cast<IEnumVARIANT_ *>(qi_enum);
-            return S_OK;
+            if (!e) return E_OUTOFMEMORY;
+            return qi_poke_out(out, static_cast<IEnumVARIANT_ *>(e));
         }
         return E_NOINTERFACE;
     }
@@ -5445,11 +5451,11 @@ template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IEnumVARIANT_)) { AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK; }
+        if (same(g, IID_IEnumVARIANT_)) { AddRef(); return qi_poke_out(out, static_cast<IEnumVARIANT_ *>(this)); }
         IUnknown *u = nullptr;
         { LOCK; if (outer && owner && owner->try_addref()) u = outer; }
         if (u) { HRESULT hr = u->QueryInterface(g, out); u->Release(); return hr; }
-        if (same(g, IID_IUnknown_)) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+        if (same(g, IID_IUnknown_)) { AddRef(); return qi_poke_out(out, static_cast<IUnknown *>(this)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -5559,9 +5565,9 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
-        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); return qi_poke_out(out, static_cast<ISupportErrorInfo_ *>(&sei_to)); }
         if (same(g, IID_IEnumVARIANT_)) {
             NamedMapEnum<AttrMap> *e = nullptr;
             {
@@ -5571,8 +5577,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
                 if (e) e->grab_ref();
             }
             if (!e) return E_OUTOFMEMORY;
-            *out = static_cast<IEnumVARIANT_ *>(e);
-            return S_OK;
+            return qi_poke_out(out, static_cast<IEnumVARIANT_ *>(e));
         }
         return E_NOINTERFACE;
     }
@@ -5872,9 +5877,9 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
-        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); return qi_poke_out(out, static_cast<ISupportErrorInfo_ *>(&sei_to)); }
         if (same(g, IID_IEnumVARIANT_)) {
             NamedMapEnum<PiAttrMap> *e = nullptr;
             {
@@ -5884,8 +5889,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
                 if (e) e->grab_ref();
             }
             if (!e) return E_OUTOFMEMORY;
-            *out = static_cast<IEnumVARIANT_ *>(e);
-            return S_OK;
+            return qi_poke_out(out, static_cast<IEnumVARIANT_ *>(e));
         }
         return E_NOINTERFACE;
     }
@@ -6120,7 +6124,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_ParseErrorCollection_)) {
-            AddRef(); *out = this; return S_OK;
+            AddRef(); return qi_poke_out(out, this);
         }
         return E_NOINTERFACE;
     }
@@ -6199,9 +6203,9 @@ struct ParseError final : IXMLDOMParseError2 {
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_ParseError) ||
             (allow_v2 && same(g, IID_IXMLDOMParseError2))) {
-            AddRef(); *out = this; return S_OK;
+            AddRef(); return qi_poke_out(out, this);
         }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
@@ -6288,8 +6292,8 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); return qi_poke_out(out, static_cast<ISupportErrorInfo_ *>(&sei_to)); }
         if (same(g, IID_IEnumVARIANT_)) {
             NamedMapEnum<StaticNamedNodeMap> *e = nullptr;
             {
@@ -6299,8 +6303,7 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
                 if (e) e->grab_ref();
             }
             if (!e) return E_OUTOFMEMORY;
-            *out = static_cast<IEnumVARIANT_ *>(e);
-            return S_OK;
+            return qi_poke_out(out, static_cast<IEnumVARIANT_ *>(e));
         }
         return E_NOINTERFACE;
     }
@@ -6472,7 +6475,7 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || same(g, IID_IXMLDOMEntity)) {
-            AddRef(); *out = this; return S_OK;
+            AddRef(); return qi_poke_out(out, this);
         }
         return E_NOINTERFACE;
     }
@@ -6509,7 +6512,7 @@ struct NotationNode final : DetachedDtdItemBase<IXMLDOMNotation> {
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || same(g, IID_IXMLDOMNotation)) {
-            AddRef(); *out = this; return S_OK;
+            AddRef(); return qi_poke_out(out, this);
         }
         return E_NOINTERFACE;
     }
@@ -6726,7 +6729,7 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IXTLRuntime)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IXTLRuntime)) { AddRef(); return qi_poke_out(out, this); }
         return owner->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -6909,8 +6912,8 @@ struct Implementation final : IXMLDOMImplementation {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Implementation)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Implementation)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
@@ -9989,8 +9992,8 @@ struct XslTemplate final : IXSLTemplate {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLTemplate)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLTemplate)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
@@ -10193,8 +10196,8 @@ struct XslProcessor final : IXSLProcessor {
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
-        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLProcessor)) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLProcessor)) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
@@ -10789,9 +10792,9 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         /* MSXML 6 also answers its class id (an internal identity check, seen in Wine's tests) */
         static const GUID clsid60 = { 0x88d96a07, 0xf192, 0x11d4, { 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5 } };
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_SchemaCollection) || same(g, IID_SchemaCollection2) ||
-            (ver >= 6 && same(g, clsid60))) { AddRef(); *out = this; return S_OK; }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
-        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+            (ver >= 6 && same(g, clsid60))) { AddRef(); return qi_poke_out(out, this); }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); return qi_poke_out(out, static_cast<ISupportErrorInfo_ *>(&sei_to)); }
         if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
@@ -11516,9 +11519,9 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
         GUID g{};
         if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_SchemaCollection)) {
-            AddRef(); *out = this; return S_OK;
+            AddRef(); return qi_poke_out(out, this);
         }
-        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); return qi_poke_out(out, static_cast<IDispatchEx_ *>(&dispex_to)); }
         if (same(g, IID_ISupportErrorInfo_)) return create_dom_support_error_info(out);
         return E_NOINTERFACE;
     }
