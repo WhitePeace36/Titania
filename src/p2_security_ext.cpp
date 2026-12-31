@@ -409,22 +409,31 @@ static WINAPI BOOL tt_AuthzFreeResourceManager(HANDLE handle)
 
 static WINAPI BOOL tt_AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_SCHEMA_REGISTRATION_ *reg)
 {
-    if (flags != 0 || !reg || !tt_mem_readable(reg, sizeof(*reg))) {
+    AUTHZ_SOURCE_SCHEMA_REGISTRATION_ r{};
+    if (flags != 0 || !reg || !tt_peek_copy(&r, reg, sizeof(r))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    AUTHZ_SOURCE_SCHEMA_REGISTRATION_ r{};
-    memcpy(&r, reg, sizeof(r));
     std::u16string name;
-    if (!r.szEventSourceName || !read_wstr_u16(r.szEventSourceName, name, 512) || name.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!r.szEventSourceName || !tt_peek_guest_wstr(r.szEventSourceName, name, false, &oom) || name.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::string key = tt_u16_to_utf8(name);
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
     tt::ScopedLock lk(st.mu);
-    st.event_sources[key] = std::move(name);
+    auto it = st.event_sources.find(key);
+    if (it != st.event_sources.end()) {
+        it->second = std::move(name);
+    } else {
+        if (!tt::try_hash_insert_probe(st.event_sources)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        st.event_sources.emplace(std::move(key), std::move(name));
+    }
     return TRUE;
 }
 

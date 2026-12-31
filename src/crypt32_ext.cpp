@@ -733,19 +733,10 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             const char *oid_p = nullptr;
             if (!tt_peek_copy(&oid_p, su_snap.rgpszUsageIdentifier + u, sizeof(oid_p)))
                 return fail(E_INVALIDARG_);
-            size_t ulen = 0;
-            if (!oid_p || !tt_safe_cstrnlen(oid_p, 512, &ulen))
-                return fail(E_INVALIDARG_);
             std::string oid_s;
-            if (ulen > oid_s.max_size()) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (ulen > oid_s.capacity()) {
-                size_t sprobe = 0;
-                if (!tt::checked_add(ulen, (size_t)65u, &sprobe) || !tt::try_alloc_probe(sprobe))
-                    return fail(ERROR_NOT_ENOUGH_MEMORY);
-            }
-            oid_s.resize(ulen);
-            if (ulen && !tt_peek_copy(oid_s.data(), oid_p, ulen))
-                return fail(E_INVALIDARG_);
+            bool oom = false;
+            if (!oid_p || !tt_peek_guest_astr(oid_p, oid_s, false, &oom))
+                return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
             usage_oids.push_back(std::move(oid_s));
         }
     }

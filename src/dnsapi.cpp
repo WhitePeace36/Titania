@@ -1316,46 +1316,72 @@ bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
 }
 } // namespace
 
-static WINAPI TT_NOSP LONG tt_DnsValidateName_W(const WCHAR *name, int format)
+static WINAPI LONG tt_DnsValidateName_W(const WCHAR *name, int format)
 {
     if (!name) return ERROR_INVALID_NAME_;
-    size_t wlen = 0;
-    if (!tt_safe_cwcsnlen(name, 512, &wlen)) return ERROR_INVALID_NAME_;
-    if (wlen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_NAME_; }
-    return (LONG)validate((const char16_t *)name, format);
+    std::u16string s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, s, false, &oom)) {
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+        return ERROR_INVALID_NAME_;
+    }
+    if (s.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_NAME_; }
+    return (LONG)validate(s.c_str(), format);
 }
-static WINAPI LONG tt_DnsValidateName_A(const char *name, int format) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_ANSI).c_str(), format); }
-static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_UTF8).c_str(), format); }
+static WINAPI LONG tt_DnsValidateName_A(const char *name, int format)
+{
+    if (!name) return ERROR_INVALID_NAME_;
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, s, false, &oom)) {
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+        return ERROR_INVALID_NAME_;
+    }
+    return (LONG)validate(to16(s.c_str(), CS_ANSI).c_str(), format);
+}
+static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format)
+{
+    if (!name) return ERROR_INVALID_NAME_;
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, s, false, &oom)) {
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+        return ERROR_INVALID_NAME_;
+    }
+    return (LONG)validate(to16(s.c_str(), CS_UTF8).c_str(), format);
+}
 /* case-insensitive, trailing dots ignored; NULL equals only NULL; identical pointers match without deref */
 static WINAPI BOOL tt_DnsNameCompare_W(const WCHAR *a, const WCHAR *b)
 {
     if (a == b) return TRUE;
     if (!a || !b) return FALSE;
-    size_t la = 0, lb = 0;
-    if (!tt_safe_cwcsnlen(a, 1024, &la) || !tt_safe_cwcsnlen(b, 1024, &lb)) return FALSE;
-    return name_eq((const char16_t *)a, (const char16_t *)b);
+    std::u16string sa, sb;
+    if (!tt_peek_guest_wstr(a, sa) || !tt_peek_guest_wstr(b, sb)) return FALSE;
+    return name_eq(sa.c_str(), sb.c_str());
 }
 static WINAPI BOOL tt_DnsNameCompare_A(const char *a, const char *b)
 {
     if (a == b) return TRUE;
     if (!a || !b) return FALSE;
-    size_t la = 0, lb = 0;
-    if (!tt_safe_cstrnlen(a, 1024, &la) || !tt_safe_cstrnlen(b, 1024, &lb)) return FALSE;
-    return name_eq(to16(a, CS_ANSI).c_str(), to16(b, CS_ANSI).c_str());
+    std::string sa, sb;
+    if (!tt_peek_guest_astr(a, sa) || !tt_peek_guest_astr(b, sb)) return FALSE;
+    return name_eq(to16(sa.c_str(), CS_ANSI).c_str(), to16(sb.c_str(), CS_ANSI).c_str());
 }
 /* the resolver cache is Winsock's getaddrinfo cache (ws2_32_dns.cpp); flushing it always works. DNS names are
  * ASCII (punycode), so the ANSI, UTF-8 and UTF-16 forms of a cached name are the same bytes */
 static WINAPI BOOL tt_DnsFlushResolverCache(void) { tt_dns_cache_flush(nullptr); return TRUE; }
-static WINAPI TT_NOSP BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return FALSE; tt_dns_cache_flush(name); return TRUE; }
-static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return FALSE; tt_dns_cache_flush(name); return TRUE; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { std::string s; if (!name || !tt_peek_guest_astr(name, s)) return FALSE; tt_dns_cache_flush(s.c_str()); return TRUE; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { std::string s; if (!name || !tt_peek_guest_astr(name, s)) return FALSE; tt_dns_cache_flush(s.c_str()); return TRUE; }
 static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name)
 {
-    size_t wn = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 512, &wn)) return FALSE;
-    char a[256]; size_t n = 0;
-    for (; name[n] && n < sizeof a - 1; n++) a[n] = name[n] < 0x80 ? (char)name[n] : '?';   /* a non-ASCII name is never cached */
-    a[n] = 0;
-    if (!name[n]) tt_dns_cache_flush(a);   /* longer than a DNS name: not cached either */
+    std::u16string s;
+    if (!name || !tt_peek_guest_wstr(name, s)) return FALSE;
+    if (s.size() < 256) {   /* longer than a DNS name: not cached either */
+        char a[256];
+        for (size_t i = 0; i < s.size(); i++) a[i] = s[i] < 0x80 ? (char)s[i] : '?';   /* a non-ASCII name is never cached */
+        a[s.size()] = 0;
+        tt_dns_cache_flush(a);
+    }
     return TRUE;
 }
 /* the cache table: Windows' cache always holds the hosts file's names; here they are all it holds
@@ -2292,11 +2318,13 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceConstructInstance(
     const WCHAR *name, const WCHAR *host, const DWORD *ip4, const void *ip6,
     WORD port, WORD priority, WORD weight, DWORD count, const WCHAR **keys, const WCHAR **values)
 {
-    size_t nlen = 0, hlen = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 1024, &nlen) || nlen == 0) return nullptr;
-    if (host && !tt_safe_cwcsnlen(host, 1024, &hlen)) return nullptr;
-    if (ip4 && !tt_mem_readable(ip4, sizeof(DWORD))) return nullptr;
-    if (ip6 && !tt_mem_readable(ip6, 16)) return nullptr;
+    std::u16string sname, shost;
+    if (!name || !tt_peek_guest_wstr(name, sname) || sname.empty()) return nullptr;
+    if (host && !tt_peek_guest_wstr(host, shost)) return nullptr;
+    DWORD ip4_snap = 0;
+    BYTE ip6_snap[16] = {};
+    if (ip4 && !tt_peek_copy(&ip4_snap, ip4, sizeof(ip4_snap))) return nullptr;
+    if (ip6 && !tt_peek_copy(ip6_snap, ip6, sizeof(ip6_snap))) return nullptr;
     size_t arr_bytes = 0;
     if (count > 0 && (!keys || !values || !tt::checked_mul((size_t)count, sizeof(WCHAR *), &arr_bytes))) return nullptr;
     if (count > 0 && (!tt_mem_readable(keys, arr_bytes) || !tt_mem_readable(values, arr_bytes)))
@@ -2305,17 +2333,17 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceConstructInstance(
     if (!inst) return nullptr;
     if (!dns_svc_inst_register(inst)) { free(inst); return nullptr; }
 
-    if (!(inst->pszInstanceName = dup_wstr(name))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
-    if (host && !(inst->pszHostName = dup_wstr(host))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
+    if (!(inst->pszInstanceName = dup_wstr((const WCHAR *)sname.c_str()))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
+    if (host && !(inst->pszHostName = dup_wstr((const WCHAR *)shost.c_str()))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
     if (ip4) {
         inst->ip4Address = (DWORD *)malloc(sizeof(DWORD));
         if (!inst->ip4Address) { tt_DnsServiceFreeInstance(inst); return nullptr; }
-        memcpy(inst->ip4Address, ip4, sizeof(DWORD));
+        memcpy(inst->ip4Address, &ip4_snap, sizeof(DWORD));
     }
     if (ip6) {
         inst->ip6Address = (BYTE *)malloc(16);
         if (!inst->ip6Address) { tt_DnsServiceFreeInstance(inst); return nullptr; }
-        memcpy(inst->ip6Address, ip6, 16);
+        memcpy(inst->ip6Address, ip6_snap, 16);
     }
     inst->wPort = port;
     inst->wPriority = priority;

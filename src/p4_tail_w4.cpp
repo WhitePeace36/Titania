@@ -3624,11 +3624,14 @@ static WINAPI int tt_ATMGetGlyphListA(HDC hDC, LPCSTR lpMenuName, int nStyle, LP
 {
     (void)nStyle;
     if (!hDC && !lpMenuName) return ATM_BADPARM_;
-    if (lpMenuName && !tt_safe_cstrnlen(lpMenuName, 512, nullptr)) return ATM_BADPARM_;
+    if (lpMenuName) {
+        std::string menu;
+        if (!tt_peek_guest_astr(lpMenuName, menu)) return ATM_BADPARM_;
+    }
     static const char kGlyphs[] = ".notdef\0space\0A\0B\0C\0";
     if (!lpBuf) return (int)sizeof(kGlyphs);
     if (nBufSize < (int)sizeof(kGlyphs) || !tt_mem_writable(lpBuf, (size_t)nBufSize)) return ATM_BADPARM_;
-    memcpy(lpBuf, kGlyphs, sizeof(kGlyphs));
+    if (!tt_probe_poke_copy(lpBuf, kGlyphs, sizeof(kGlyphs))) return ATM_BADPARM_;
     return (int)sizeof(kGlyphs);
 }
 
@@ -3641,7 +3644,10 @@ static WINAPI int tt_ATMGetGlyphListW(HDC hDC, LPCWSTR lpMenuName, int nStyle, L
 {
     (void)nStyle;
     if (!hDC && !lpMenuName) return ATM_BADPARM_;
-    if (lpMenuName && !tt_safe_cwcsnlen(lpMenuName, 512, nullptr)) return ATM_BADPARM_;
+    if (lpMenuName) {
+        std::u16string menu;
+        if (!tt_peek_guest_wstr(lpMenuName, menu)) return ATM_BADPARM_;
+    }
     static const char16_t kGlyphsW[] = u".notdef\0space\0A\0B\0C\0";
     size_t nchars = sizeof(kGlyphsW) / sizeof(char16_t);
     if (!lpBuf) return (int)nchars;
@@ -3649,7 +3655,7 @@ static WINAPI int tt_ATMGetGlyphListW(HDC hDC, LPCWSTR lpMenuName, int nStyle, L
     if (nBufSize < (int)nchars || !tt::checked_mul((size_t)nBufSize, sizeof(WCHAR), &bytes) ||
         !tt_mem_writable(lpBuf, bytes))
         return ATM_BADPARM_;
-    memcpy(lpBuf, kGlyphsW, sizeof(kGlyphsW));
+    if (!tt_probe_poke_copy(lpBuf, kGlyphsW, sizeof(kGlyphsW))) return ATM_BADPARM_;
     return (int)nchars;
 }
 

@@ -10,6 +10,7 @@
 #include "iphlpapi_shared.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/sd_tail.h"
 #include "util/try_alloc.h"
@@ -2365,9 +2366,13 @@ static constexpr uintptr_t WINNSI_LOCAL_HANDLE = 0x4E534901u;
 static WINAPI HANDLE tt_NsiConnectToServer(const WCHAR *server)
 {
     if (server) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(server, 260, &len)) { tt_set_last_error(NSI_ERR_INVALID_PARAM); return nullptr; }
-        if (len > 0) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return nullptr; }
+        std::u16string srv;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(server, srv, false, &oom)) {
+            tt_set_last_error(oom ? NSI_ERR_NOT_ENOUGH_MEM : NSI_ERR_INVALID_PARAM);
+            return nullptr;
+        }
+        if (!srv.empty()) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return nullptr; }
     }
     return (HANDLE)WINNSI_LOCAL_HANDLE;
 }

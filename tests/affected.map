@@ -27137,3 +27137,16 @@ src/mf_dxva_ifaces.cpp                 ^test_h67_p0_av2_1440\b
 src/combase_winrt_co_ext.cpp           ^test_h67_p0_av2_1440\b
 src/dplay.cpp                          ^test_h67_p0_av2_1440\b
 tests/test_h67_p0_av2_1440.c           ^test_h67_p0_av2_1440\b
+src/rtl.cpp                            ^test_h67_p1_av3_1440\b
+src/dshow_classes.cpp                  ^test_h67_p1_av3_1440\b
+src/dnsapi.cpp                         ^test_h67_p1_av3_1440\b
+src/perflib.cpp                        ^test_h67_p1_av3_1440\b
+src/p2_security_ext.cpp                ^test_h67_p1_av3_1440\b
+src/p4_tail_w4.cpp                     ^test_h67_p1_av3_1440\b
+src/nsi.cpp                            ^test_h67_p1_av3_1440\b
+src/p4_satellites.cpp                  ^test_h67_p1_av3_1440\b
+src/crypt32_ext.cpp                    ^test_h67_p1_av3_1440\b
+src/crypt_sip.cpp                      ^test_h67_p1_av3_1440\b
+src/p2_inst_ext.cpp                    ^test_h67_p1_av3_1440\b
+src/shlwapi_ext.cpp                    ^test_h67_p1_av3_1440\b
+tests/test_h67_p1_av3_1440.c           ^test_h67_p1_av3_1440\b

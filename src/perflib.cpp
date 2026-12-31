@@ -267,10 +267,12 @@ static std::u16string guid_to_u16(const GUID &g)
 static ULONG check_local_machine(const WCHAR *machine)
 {
     if (!machine) return ERROR_SUCCESS;
-    size_t mlen = 0;
-    if (!tt_safe_cwcsnlen(machine, 1024, &mlen)) return ERR_NOACCESS;
-    if (!mlen) return ERROR_SUCCESS;
-    char *u = tt_w2u(machine, (int)mlen);
+    std::u16string wm;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(machine, wm, false, &oom))
+        return oom ? ERR_NOT_ENOUGH_MEMORY : ERR_NOACCESS;
+    if (wm.empty()) return ERROR_SUCCESS;
+    char *u = tt_w2u((const WCHAR *)wm.c_str(), -1);
     if (!u) return ERR_INVALID_NAME;
     std::string s(u);
     free(u);

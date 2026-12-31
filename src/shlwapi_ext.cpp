@@ -1637,10 +1637,25 @@ static WINAPI BOOL tt_SHFlushSFCacheWrap(void) { return TRUE; }
 
 static HRESULT build_web_folder_path_w(const wstr &wf, wstr &full_out)
 {
-    WCHAR win_dir[512] = {};
-    UINT n = K32(GetWindowsDirectoryW, UINT, WCHAR *, UINT)(win_dir, 512);
-    if (!n || n >= 512) return E_FAIL;
-    full_out.assign(win_dir, n);
+    auto pGwd = K32(GetWindowsDirectoryW, UINT, WCHAR *, UINT);
+    if (!pGwd) return E_FAIL;
+    WCHAR stack_buf[512];
+    UINT n = pGwd(stack_buf, 512);
+    if (!n) return E_FAIL;
+    if (n < 512) {
+        full_out.assign(stack_buf, n);
+    } else {
+        std::vector<WCHAR> dyn;
+        for (UINT cap = n; ; ) {
+            if (!tt::try_vec_grow(dyn, cap)) return E_OUTOFMEMORY;
+            dyn.resize(cap);
+            n = pGwd(dyn.data(), cap);
+            if (!n) return E_FAIL;
+            if (n < cap) { full_out.assign(dyn.data(), n); break; }
+            if (n <= cap) return E_FAIL;
+            cap = n;
+        }
+    }
     if (full_out.back() != (WCHAR)'\\') full_out.push_back((WCHAR)'\\');
     full_out += W_("Web\\");
     full_out += wf;

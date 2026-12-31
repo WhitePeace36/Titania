@@ -3986,12 +3986,30 @@ static u16str sxs_build_manifest_key(const SxsNameImpl &n)
     return res;
 }
 
+static u16str get_windows_dir_u16()
+{
+    auto pGwd = lookup_api<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
+    if (!pGwd) return u16str();
+    WCHAR stack_buf[MAX_PATH];
+    UINT n = pGwd(stack_buf, MAX_PATH);
+    if (!n) return u16str();
+    if (n < MAX_PATH) return u16str((const char16_t *)stack_buf, n);
+    std::vector<WCHAR> dyn;
+    for (UINT cap = n; ; ) {
+        if (!tt::try_vec_grow(dyn, cap)) return u16str();
+        dyn.resize(cap);
+        n = pGwd(dyn.data(), cap);
+        if (!n) return u16str();
+        if (n < cap) return u16str((const char16_t *)dyn.data(), n);
+        if (n <= cap) return u16str();
+        cap = n;
+    }
+}
+
 static u16str sxs_find_installed_manifest_dir(const SxsNameImpl &n)
 {
-    WCHAR win_dir[MAX_PATH] = {};
-    auto pGwd = lookup_api<DWORD (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
-    if (!pGwd || !pGwd(win_dir, MAX_PATH)) return u16str();
-    u16str wbase((const char16_t *)win_dir);
+    u16str wbase = get_windows_dir_u16();
+    if (wbase.empty()) return u16str();
     if (!wbase.empty() && wbase.back() != u'\\') wbase.push_back(u'\\');
     u16str sxs_win = wbase + u"WinSxS\\";
     std::string sxs_unix = win_to_unix_u16(sxs_win);
@@ -4556,10 +4574,8 @@ static bool try_mstask_canonical_name(const u16str &in, u16str &out) noexcept
 
 static u16str mstask_tasks_dir()
 {
-    WCHAR win_dir[260] = {};
-    auto pGwd = lookup_api<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
-    UINT n = pGwd ? pGwd(win_dir, 260) : 0;
-    u16str dir = (n > 0 && n < 260) ? u16str((const char16_t *)win_dir, n) : u"C:\\Windows";
+    u16str dir = get_windows_dir_u16();
+    if (dir.empty()) dir = u"C:\\Windows";
     if (!dir.empty() && dir.back() != u'\\') dir.push_back(u'\\');
     dir.append(u"Tasks");
     return dir;

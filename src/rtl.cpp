@@ -16,6 +16,7 @@ extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include "util/crc32.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/filetime.h"
@@ -237,10 +238,13 @@ bool is_zero(const std::u16string &s) { for (char16_t c : s) if (c >= u'1' && c 
 
 int give(const std::u16string &s, WCHAR *out, int n)
 {
+    if (s.size() >= (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     int need = (int)s.size() + 1;
     if (!n) return need;
     if (n < need || !out) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(out, s.c_str(), need * sizeof(WCHAR));
+    if (!tt_probe_poke_copy(out, s.c_str(), (size_t)need * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
     return need;
 }
 
@@ -269,13 +273,25 @@ UINT locale_uint(const tt_nls_locale *l, DWORD type, DWORD flags = 0)
 int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR *out, int n)
 {
     if (!loc || !value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!tt_safe_cwcsnlen(value, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n * sizeof(WCHAR)))) {
+    bool oom = false;
+    std::u16string wval;
+    if (!tt_peek_guest_wstr(value, wval, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+    }
+    size_t out_bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(out, out_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
     }
-    if (fmt && (!tt_mem_readable(fmt, sizeof(*fmt)) ||
-                (fmt->lpDecimalSep && !tt_safe_cwcsnlen(fmt->lpDecimalSep, 4096, nullptr)) ||
-                (fmt->lpThousandSep && !tt_safe_cwcsnlen(fmt->lpThousandSep, 4096, nullptr)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    NUMBERFMTW_ fs{};
+    std::u16string wdec, wthou;
+    if (fmt) {
+        if (!tt_peek_copy(&fs, fmt, sizeof(fs))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (fs.lpDecimalSep && !tt_peek_guest_wstr(fs.lpDecimalSep, wdec, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
+        if (fs.lpThousandSep && !tt_peek_guest_wstr(fs.lpThousandSep, wthou, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
     }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
@@ -283,13 +299,13 @@ int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, con
                  locale_str_opt(loc, 0x0E, flags), locale_str_opt(loc, 0x0F, flags),
                  locale_uint(loc, 0x1010, flags), 0, u"", locale_str_opt(loc, 0x10, flags) };
     if (fmt) {
-        if (!fmt->lpDecimalSep || !fmt->lpThousandSep || fmt->NegativeOrder > 4 || fmt->NumDigits > 9 || fmt->LeadingZero > 1) {
+        if (!fs.lpDecimalSep || !fs.lpThousandSep || fs.NegativeOrder > 4 || fs.NumDigits > 9 || fs.LeadingZero > 1) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
         }
-        f = { fmt->NumDigits, fmt->LeadingZero, fmt->Grouping, (const char16_t *)fmt->lpDecimalSep, (const char16_t *)fmt->lpThousandSep, fmt->NegativeOrder, 0, u"", u"" };
+        f = { fs.NumDigits, fs.LeadingZero, fs.Grouping, std::move(wdec), std::move(wthou), fs.NegativeOrder, 0, u"", u"" };
     }
     bool neg; std::string ip, fp;
-    if (!parse_number(value, &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!parse_number((const WCHAR *)wval.c_str(), &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::u16string b = body(f, ip, fp), s;
     if (!neg || is_zero(b)) s = b;
     else switch (f.neg) {
@@ -304,14 +320,28 @@ int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, con
 int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const CURRENCYFMTW_ *fmt, WCHAR *out, int n)
 {
     if (!loc || !value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!tt_safe_cwcsnlen(value, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n * sizeof(WCHAR)))) {
+    bool oom = false;
+    std::u16string wval;
+    if (!tt_peek_guest_wstr(value, wval, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+    }
+    size_t out_bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(out, out_bytes))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
     }
-    if (fmt && (!tt_mem_readable(fmt, sizeof(*fmt)) ||
-                (fmt->lpDecimalSep && !tt_safe_cwcsnlen(fmt->lpDecimalSep, 4096, nullptr)) ||
-                (fmt->lpThousandSep && !tt_safe_cwcsnlen(fmt->lpThousandSep, 4096, nullptr)) ||
-                (fmt->lpCurrencySymbol && !tt_safe_cwcsnlen(fmt->lpCurrencySymbol, 4096, nullptr)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    CURRENCYFMTW_ fs{};
+    std::u16string wdec, wthou, wsym;
+    if (fmt) {
+        if (!tt_peek_copy(&fs, fmt, sizeof(fs))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (fs.lpDecimalSep && !tt_peek_guest_wstr(fs.lpDecimalSep, wdec, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
+        if (fs.lpThousandSep && !tt_peek_guest_wstr(fs.lpThousandSep, wthou, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
+        if (fs.lpCurrencySymbol && !tt_peek_guest_wstr(fs.lpCurrencySymbol, wsym, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
     }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
@@ -320,15 +350,15 @@ int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, c
                  locale_uint(loc, 0x1C, flags), locale_uint(loc, 0x1B, flags),
                  locale_str_opt(loc, 0x14, flags), locale_str_opt(loc, 0x18, flags) };
     if (fmt) {
-        if (!fmt->lpDecimalSep || !fmt->lpThousandSep || !fmt->lpCurrencySymbol || fmt->NegativeOrder > 15 || fmt->PositiveOrder > 3 ||
-            fmt->NumDigits > 9 || fmt->LeadingZero > 1) {
+        if (!fs.lpDecimalSep || !fs.lpThousandSep || !fs.lpCurrencySymbol || fs.NegativeOrder > 15 || fs.PositiveOrder > 3 ||
+            fs.NumDigits > 9 || fs.LeadingZero > 1) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
         }
-        f = { fmt->NumDigits, fmt->LeadingZero, fmt->Grouping, (const char16_t *)fmt->lpDecimalSep, (const char16_t *)fmt->lpThousandSep,
-              fmt->NegativeOrder, fmt->PositiveOrder, (const char16_t *)fmt->lpCurrencySymbol, u"" };
+        f = { fs.NumDigits, fs.LeadingZero, fs.Grouping, std::move(wdec), std::move(wthou),
+              fs.NegativeOrder, fs.PositiveOrder, std::move(wsym), u"" };
     }
     bool neg; std::string ip, fp;
-    if (!parse_number(value, &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!parse_number((const WCHAR *)wval.c_str(), &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::u16string b = body(f, ip, fp), sym = f.sym, s;
     if (!neg || is_zero(b)) {
         switch (f.pos) { case 0: s = sym + b; break; case 1: s = b + sym; break; case 2: s = sym + u" " + b; break; default: s = b + u" " + sym; break; }
@@ -1531,6 +1561,7 @@ int narrow_result(const WCHAR *w, int wn, char *out, int n, unsigned cp)
     std::vector<WCHAR> nbsp;
     if (tt_cp_resolve(cp) != 65001) {
         for (int i = 0; i < wn; i++) if (w[i] == 0x202F) {
+            if (!tt::try_vec_grow(nbsp, (size_t)wn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
             nbsp.assign(w, w + wn);
             for (WCHAR &c : nbsp) if (c == 0x202F) c = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
             w = nbsp.data();
@@ -1542,56 +1573,104 @@ int narrow_result(const WCHAR *w, int wn, char *out, int n, unsigned cp)
     if (!n) return an;
     if (!out || n < an) {
         if (out && n > 0 && tt_mem_writable(out, (size_t)n)) {
-            std::vector<char> tmp((size_t)an);
-            if (tt_utf16_to_mb(cp, w, wn, tmp.data(), an) > 0) memcpy(out, tmp.data(), (size_t)n);
+            std::vector<char> tmp;
+            if (tt::try_vec_grow(tmp, (size_t)an)) {
+                tmp.resize((size_t)an);
+                if (tt_utf16_to_mb(cp, w, wn, tmp.data(), an) > 0)
+                    (void)tt_probe_poke_copy(out, tmp.data(), (size_t)n);
+            }
         }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    return tt_utf16_to_mb(cp, w, wn, out, n);
+    std::vector<char> tmp;
+    if (!tt::try_vec_grow(tmp, (size_t)an)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    tmp.resize((size_t)an);
+    int got = tt_utf16_to_mb(cp, w, wn, tmp.data(), an);
+    if (got <= 0) return 0;
+    if (!tt_probe_poke_copy(out, tmp.data(), (size_t)got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return got;
 }
 static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, const NUMBERFMTA_ *f, char *out, int n)
 {
     const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
     if (!loc || !v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!tt_safe_cstrnlen(v, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    bool oom = false;
+    std::string sv;
+    if (!tt_peek_guest_astr(v, sv, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
     }
-    if (f && (!tt_mem_readable(f, sizeof(*f)) ||
-              (f->lpDecimalSep && !tt_safe_cstrnlen(f->lpDecimalSep, 4096, nullptr)) ||
-              (f->lpThousandSep && !tt_safe_cstrnlen(f->lpThousandSep, 4096, nullptr)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    if (n && !tt_mem_writable(out, (size_t)n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    NUMBERFMTA_ fs{};
+    std::string sdec, sthou;
+    if (f) {
+        if (!tt_peek_copy(&fs, f, sizeof(fs))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (fs.lpDecimalSep && !tt_peek_guest_astr(fs.lpDecimalSep, sdec, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
+        if (fs.lpThousandSep && !tt_peek_guest_astr(fs.lpThousandSep, sthou, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
     }
     DWORD wflags = flags & ~LOCALE_USE_CP_ACP_;   /* the A form's own flag: the strings' code page */
     if ((f && wflags) || (wflags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     unsigned cp = tt_nls_ansi_cp(loc, flags);
-    tt::A16 wv(v, -1, cp), dec(f ? f->lpDecimalSep : nullptr, -1, cp), thou(f ? f->lpThousandSep : nullptr, -1, cp);
-    NUMBERFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder };
+    tt::A16 wv(sv.c_str(), -1, cp);
+    tt::A16 dec(f && fs.lpDecimalSep ? sdec.c_str() : nullptr, -1, cp);
+    tt::A16 thou(f && fs.lpThousandSep ? sthou.c_str() : nullptr, -1, cp);
+    if (!wv.c_str() || (f && fs.lpDecimalSep && !dec.c_str()) || (f && fs.lpThousandSep && !thou.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+    }
+    NUMBERFMTW_ wf; if (f) wf = { fs.NumDigits, fs.LeadingZero, fs.Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), fs.NegativeOrder };
     int wn = number_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, nullptr, 0);
-    std::vector<WCHAR> w(wn > 0 ? (size_t)wn : 1);
-    return narrow_result(w.data(), wn > 0 ? number_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, w.data(), wn) : 0, out, n, cp);
+    if (wn <= 0) return 0;
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, (size_t)wn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    w.resize((size_t)wn);
+    return narrow_result(w.data(), number_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, w.data(), wn), out, n, cp);
 }
 static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, const CURRENCYFMTA_ *f, char *out, int n)
 {
     const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
     if (!loc || !v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!tt_safe_cstrnlen(v, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    bool oom = false;
+    std::string sv;
+    if (!tt_peek_guest_astr(v, sv, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
     }
-    if (f && (!tt_mem_readable(f, sizeof(*f)) ||
-              (f->lpDecimalSep && !tt_safe_cstrnlen(f->lpDecimalSep, 4096, nullptr)) ||
-              (f->lpThousandSep && !tt_safe_cstrnlen(f->lpThousandSep, 4096, nullptr)) ||
-              (f->lpCurrencySymbol && !tt_safe_cstrnlen(f->lpCurrencySymbol, 4096, nullptr)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    if (n && !tt_mem_writable(out, (size_t)n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    CURRENCYFMTA_ fs{};
+    std::string sdec, sthou, ssym;
+    if (f) {
+        if (!tt_peek_copy(&fs, f, sizeof(fs))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (fs.lpDecimalSep && !tt_peek_guest_astr(fs.lpDecimalSep, sdec, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
+        if (fs.lpThousandSep && !tt_peek_guest_astr(fs.lpThousandSep, sthou, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
+        if (fs.lpCurrencySymbol && !tt_peek_guest_astr(fs.lpCurrencySymbol, ssym, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0;
+        }
     }
     DWORD wflags = flags & ~LOCALE_USE_CP_ACP_;
     if ((f && wflags) || (wflags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     unsigned cp = tt_nls_ansi_cp(loc, flags);
-    tt::A16 wv(v, -1, cp), dec(f ? f->lpDecimalSep : nullptr, -1, cp), thou(f ? f->lpThousandSep : nullptr, -1, cp), sym(f ? f->lpCurrencySymbol : nullptr, -1, cp);
-    CURRENCYFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder, f->PositiveOrder, (WCHAR *)sym.c_str() };
+    tt::A16 wv(sv.c_str(), -1, cp);
+    tt::A16 dec(f && fs.lpDecimalSep ? sdec.c_str() : nullptr, -1, cp);
+    tt::A16 thou(f && fs.lpThousandSep ? sthou.c_str() : nullptr, -1, cp);
+    tt::A16 sym(f && fs.lpCurrencySymbol ? ssym.c_str() : nullptr, -1, cp);
+    if (!wv.c_str() || (f && fs.lpDecimalSep && !dec.c_str()) ||
+        (f && fs.lpThousandSep && !thou.c_str()) || (f && fs.lpCurrencySymbol && !sym.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+    }
+    CURRENCYFMTW_ wf; if (f) wf = { fs.NumDigits, fs.LeadingZero, fs.Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), fs.NegativeOrder, fs.PositiveOrder, (WCHAR *)sym.c_str() };
     int wn = currency_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, nullptr, 0);
-    std::vector<WCHAR> w(wn > 0 ? (size_t)wn : 1);
-    return narrow_result(w.data(), wn > 0 ? currency_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, w.data(), wn) : 0, out, n, cp);
+    if (wn <= 0) return 0;
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, (size_t)wn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    w.resize((size_t)wn);
+    return narrow_result(w.data(), currency_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, w.data(), wn), out, n, cp);
 }
 
 TT_EXPORTS("ntdll", rtl,

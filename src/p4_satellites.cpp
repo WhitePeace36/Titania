@@ -7054,35 +7054,50 @@ struct MONITOR_INFO_2W_SAT {
 static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerName)
 {
     (void)dwFlags;
+    std::u16string srv;
     if (pServerName) {
-        size_t slen = 0;
-        if (!tt_safe_cwcsnlen(pServerName, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        if (slen > 0 && (slen < 3 || pServerName[0] != u'\\' || pServerName[1] != u'\\')) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pServerName, srv, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        if (!srv.empty() && (srv.size() < 3 || srv[0] != u'\\' || srv[1] != u'\\')) {
             tt_set_last_error(123 /* ERROR_INVALID_NAME */);
             return nullptr;
         }
     }
+    const WCHAR *srv_ptr = pServerName ? (const WCHAR *)srv.c_str() : nullptr;
     typedef BOOL (WINAPI *em_t)(LPCWSTR, DWORD, BYTE *, DWORD, DWORD *, DWORD *);
     auto fn = sat_api<em_t>("winspool.drv", "EnumMonitorsW");
     NtPrintMonInfo *mi = new (std::nothrow) NtPrintMonInfo();
     if (!mi) return nullptr;
     if (fn) {
         DWORD needed = 0, returned = 0;
-        fn(pServerName, 2, nullptr, 0, &needed, &returned);
+        fn(srv_ptr, 2, nullptr, 0, &needed, &returned);
         if (needed > 0) {
             std::vector<BYTE> buf;
-            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(pServerName, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
+                if (!tt::try_vec_grow(buf, n)) return ERROR_NOT_ENOUGH_MEMORY;
+                buf.resize(n);
+                return fn(srv_ptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error();
+            })) {
                 auto *arr = (const MONITOR_INFO_2W_SAT *)buf.data();
                 for (DWORD i = 0; i < returned; i++) {
                     if (arr[i].pName) {
                         size_t l = tt_wcslen(arr[i].pName);
+                        if (!tt::try_vec_grow(mi->names, mi->names.size() + 1)) {
+                            delete mi; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+                        }
                         mi->names.emplace_back((const char16_t *)arr[i].pName, l);
                     }
                 }
             }
         }
     }
-    if (mi->names.empty()) mi->names.push_back(u"Local Port");
+    if (mi->names.empty()) {
+        if (!tt::try_vec_grow(mi->names, 1)) { delete mi; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        mi->names.push_back(u"Local Port");
+    }
     tt::ScopedLock lk2(g_misc_mu);
     if (!tt::try_hash_insert_probe(g_ntprint_handles)) {
         lk2.unlock();
@@ -7227,13 +7242,17 @@ static WINAPI NTSTATUS tt_CDLocateRng(ULONG type, RANDOM_NUMBER_GENERATOR_ **ppR
 
 static WINAPI NTSTATUS tt_CDRegisterCSystem(const CRYPTO_SYSTEM_ *pCSys)
 {
-    if (!pCSys || !tt_mem_readable(pCSys, sizeof(CRYPTO_SYSTEM_))) return STATUS_INVALID_PARAMETER;
-    std::unique_ptr<CRYPTO_SYSTEM_> node(new (std::nothrow) CRYPTO_SYSTEM_);
+    CRYPTO_SYSTEM_ snap{};
+    if (!pCSys || !tt_peek_copy(&snap, pCSys, sizeof(snap))) return STATUS_INVALID_PARAMETER;
+    std::unique_ptr<CRYPTO_SYSTEM_> node(new (std::nothrow) CRYPTO_SYSTEM_(snap));
     if (!node) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
-    memcpy(node.get(), pCSys, sizeof(CRYPTO_SYSTEM_));
     CRYPTO_SYSTEM_ *raw = node.get();
     ULONG etype = raw->EncryptionType;
     tt::ScopedLock l(g_krb_ctx_lock);
+    bool exists = g_krb_reg_csys.find(etype) != g_krb_reg_csys.end();
+    if (!tt::try_vec_grow(g_krb_csys_store, g_krb_csys_store.size() + 1) ||
+        (!exists && !tt::try_hash_insert_probe(g_krb_reg_csys)))
+        return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     g_krb_csys_store.push_back(std::move(node));
     g_krb_reg_csys[etype] = raw;
     return STATUS_SUCCESS;
@@ -7241,13 +7260,17 @@ static WINAPI NTSTATUS tt_CDRegisterCSystem(const CRYPTO_SYSTEM_ *pCSys)
 
 static WINAPI NTSTATUS tt_CDRegisterCheckSum(const CHECKSUM_FUNCTION_ *pCSum)
 {
-    if (!pCSum || !tt_mem_readable(pCSum, sizeof(CHECKSUM_FUNCTION_))) return STATUS_INVALID_PARAMETER;
-    std::unique_ptr<CHECKSUM_FUNCTION_> node(new (std::nothrow) CHECKSUM_FUNCTION_);
+    CHECKSUM_FUNCTION_ snap{};
+    if (!pCSum || !tt_peek_copy(&snap, pCSum, sizeof(snap))) return STATUS_INVALID_PARAMETER;
+    std::unique_ptr<CHECKSUM_FUNCTION_> node(new (std::nothrow) CHECKSUM_FUNCTION_(snap));
     if (!node) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
-    memcpy(node.get(), pCSum, sizeof(CHECKSUM_FUNCTION_));
     CHECKSUM_FUNCTION_ *raw = node.get();
     ULONG ctype = raw->CheckSumType;
     tt::ScopedLock l(g_krb_ctx_lock);
+    bool exists = g_krb_reg_csum.find(ctype) != g_krb_reg_csum.end();
+    if (!tt::try_vec_grow(g_krb_csum_store, g_krb_csum_store.size() + 1) ||
+        (!exists && !tt::try_hash_insert_probe(g_krb_reg_csum)))
+        return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     g_krb_csum_store.push_back(std::move(node));
     g_krb_reg_csum[ctype] = raw;
     return STATUS_SUCCESS;
@@ -7255,13 +7278,17 @@ static WINAPI NTSTATUS tt_CDRegisterCheckSum(const CHECKSUM_FUNCTION_ *pCSum)
 
 static WINAPI NTSTATUS tt_CDRegisterRng(const RANDOM_NUMBER_GENERATOR_ *pRng)
 {
-    if (!pRng || !tt_mem_readable(pRng, sizeof(RANDOM_NUMBER_GENERATOR_))) return STATUS_INVALID_PARAMETER;
-    std::unique_ptr<RANDOM_NUMBER_GENERATOR_> node(new (std::nothrow) RANDOM_NUMBER_GENERATOR_);
+    RANDOM_NUMBER_GENERATOR_ snap{};
+    if (!pRng || !tt_peek_copy(&snap, pRng, sizeof(snap))) return STATUS_INVALID_PARAMETER;
+    std::unique_ptr<RANDOM_NUMBER_GENERATOR_> node(new (std::nothrow) RANDOM_NUMBER_GENERATOR_(snap));
     if (!node) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
-    memcpy(node.get(), pRng, sizeof(RANDOM_NUMBER_GENERATOR_));
     RANDOM_NUMBER_GENERATOR_ *raw = node.get();
     ULONG rtype = raw->Type;
     tt::ScopedLock l(g_krb_ctx_lock);
+    bool exists = g_krb_reg_rng.find(rtype) != g_krb_reg_rng.end();
+    if (!tt::try_vec_grow(g_krb_rng_store, g_krb_rng_store.size() + 1) ||
+        (!exists && !tt::try_hash_insert_probe(g_krb_reg_rng)))
+        return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     g_krb_rng_store.push_back(std::move(node));
     g_krb_reg_rng[rtype] = raw;
     return STATUS_SUCCESS;
@@ -7877,12 +7904,14 @@ static HRESULT create_wia_dispatch(const GUID &clsid, const GUID &riid, void **p
 
 static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
 {
+    std::u16string name_buf;
     const WCHAR *name = (const WCHAR *)u"stisvc";
     if (argc) {
-        size_t n = 0;
-        if (!argv || !tt_mem_readable(argv, sizeof(*argv)) || !argv[0] || !tt_safe_cwcsnlen(argv[0], 256, &n) || !n)
+        LPWSTR arg0 = nullptr;
+        if (!argv || !tt_peek_copy(&arg0, argv, sizeof(arg0)) || !arg0 ||
+            !tt_peek_guest_wstr(arg0, name_buf) || name_buf.empty())
             return;
-        name = argv[0];
+        name = (const WCHAR *)name_buf.c_str();
     }
     {
         tt::ScopedLock l(g_wia_svc_mu);

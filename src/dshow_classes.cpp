@@ -21843,12 +21843,13 @@ public:
     }
     HRESULT WINAPI getByName(BSTR name, IWMPPlaylist_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp || !ds_poke<IWMPPlaylist_ *>(pp, nullptr)) return E_POINTER;
         std::u16string want;
-        if (name && !safe_read_wstr(name, 4096, &want)) return E_POINTER;
+        bool oom = false;
+        if (name && !tt_peek_guest_wstr(name, want, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         std::vector<std::shared_ptr<IWMPMedia_>> snap;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(snap, items_.size())) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
         snap = items_;
         pthread_mutex_unlock(&lock_);
         auto *pl = new (std::nothrow) WmpPlaylistImpl(want);
@@ -21857,12 +21858,24 @@ public:
             BSTR bn = nullptr;
             if (m->get_name(&bn) == S_OK && bn) {
                 std::u16string mn;
-                if (safe_read_wstr(bn, 4096, &mn) && mn == want) pl->items_.push_back(m);
+                if (tt_peek_guest_wstr(bn, mn, false, &oom)) {
+                    if (mn == want) {
+                        if (!tt::try_vec_grow(pl->items_, pl->items_.size() + 1)) {
+                            tt_SysFreeString(bn);
+                            pl->Release();
+                            return E_OUTOFMEMORY;
+                        }
+                        pl->items_.push_back(m);
+                    }
+                } else if (oom) {
+                    tt_SysFreeString(bn);
+                    pl->Release();
+                    return E_OUTOFMEMORY;
+                }
                 tt_SysFreeString(bn);
             }
         }
-        *pp = pl;
-        return S_OK;
+        return ds_publish(pp, pl);
     }
     HRESULT getByAttrLiteral(const char16_t *lit, size_t len, BSTR v, IWMPPlaylist_ **pp)
     {
@@ -21879,27 +21892,45 @@ public:
     HRESULT WINAPI getByAlbum(BSTR v, IWMPPlaylist_ **pp) override { return getByAttrLiteral(u"WM/AlbumTitle", 13, v, pp); }
     HRESULT WINAPI getByAttribute(BSTR attr, BSTR val, IWMPPlaylist_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp || !ds_poke<IWMPPlaylist_ *>(pp, nullptr)) return E_POINTER;
         std::u16string k, v;
-        if (attr && !safe_read_wstr(attr, 1024, &k)) return E_POINTER;
-        if (val && !safe_read_wstr(val, 4096, &v)) return E_POINTER;
+        bool oom = false;
+        if (attr && !tt_peek_guest_wstr(attr, k, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (val && !tt_peek_guest_wstr(val, v, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         std::vector<std::shared_ptr<IWMPMedia_>> snap;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(snap, items_.size())) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
         snap = items_;
         pthread_mutex_unlock(&lock_);
         auto *pl = new (std::nothrow) WmpPlaylistImpl(v);
         if (!pl) return E_OUTOFMEMORY;
+        BSTR attr_b = attr ? tt_alloc_bstr((const WCHAR *)k.c_str(), k.size()) : nullptr;
+        if (attr && !attr_b) { pl->Release(); return E_OUTOFMEMORY; }
         for (const auto &m : snap) {
             BSTR got = nullptr;
-            if (attr && m->getItemInfo(attr, &got) == S_OK && got) {
+            if (attr_b && m->getItemInfo(attr_b, &got) == S_OK && got) {
                 std::u16string s;
-                if (safe_read_wstr(got, 4096, &s) && s == v) pl->items_.push_back(m);
+                if (tt_peek_guest_wstr(got, s, false, &oom)) {
+                    if (s == v) {
+                        if (!tt::try_vec_grow(pl->items_, pl->items_.size() + 1)) {
+                            tt_SysFreeString(got);
+                            tt_SysFreeString(attr_b);
+                            pl->Release();
+                            return E_OUTOFMEMORY;
+                        }
+                        pl->items_.push_back(m);
+                    }
+                } else if (oom) {
+                    tt_SysFreeString(got);
+                    tt_SysFreeString(attr_b);
+                    pl->Release();
+                    return E_OUTOFMEMORY;
+                }
                 tt_SysFreeString(got);
             }
         }
-        *pp = pl;
-        return S_OK;
+        if (attr_b) tt_SysFreeString(attr_b);
+        return ds_publish(pp, pl);
     }
     HRESULT WINAPI remove(IWMPMedia_ *pItem, VARIANT_BOOL) override
     {

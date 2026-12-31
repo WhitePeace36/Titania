@@ -14,6 +14,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/host_io.h"
 #include "util/keep_errno.h"
 #include "util/peek_len.h"
@@ -1255,15 +1256,12 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
     std::string alg_oid_buf = "1.3.14.3.2.26"; /* szOID_OIWSEC_sha1 */
     if (sis.DigestAlgorithm.pszObjId) {
-        size_t oid_len = 0;
-        if (!tt_safe_cstrnlen(sis.DigestAlgorithm.pszObjId, 256, &oid_len))
-            return fail(ERROR_INVALID_PARAMETER);
-        if (oid_len > 0) {
-            char oid_tmp[256];
-            if (!tt_peek_copy(oid_tmp, sis.DigestAlgorithm.pszObjId, oid_len))
-                return fail(ERROR_INVALID_PARAMETER);
-            alg_oid_buf.assign(oid_tmp, oid_len);
-        }
+        std::string oid_snap;
+        bool oom = false;
+        if (!tt_peek_guest_astr(sis.DigestAlgorithm.pszObjId, oid_snap, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        if (!oid_snap.empty())
+            alg_oid_buf = std::move(oid_snap);
     }
     const char *alg_oid = alg_oid_buf.c_str();
     const EVP_MD *md = md_of_oid(alg_oid);
@@ -1341,11 +1339,14 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 {
     SIP_SUBJECTINFO_ sis{};
     SIP_INDIRECT_DATA_ ids{};
-    size_t oid_len = 0;
+    std::string alg_oid;
+    bool oom = false;
     if (!peek_subject_info(pSubjectInfo, sis) ||
         !pIndirectData || !tt_peek_copy(&ids, pIndirectData, sizeof ids) ||
         !ids.DigestAlgorithm.pszObjId ||
-        !tt_safe_cstrnlen(ids.DigestAlgorithm.pszObjId, 256, &oid_len) || oid_len == 0 ||
+        !tt_peek_guest_astr(ids.DigestAlgorithm.pszObjId, alg_oid, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+    if (alg_oid.empty() ||
         !ids.Digest.pbData || !ids.Digest.cbData ||
         !tt_mem_readable(ids.Digest.pbData, std::min<DWORD>(ids.Digest.cbData, 256)))
         return fail(ERROR_INVALID_PARAMETER);
@@ -1363,9 +1364,6 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
-    char oid_tmp[256];
-    if (!tt_peek_copy(oid_tmp, ids.DigestAlgorithm.pszObjId, oid_len)) return fail(ERROR_INVALID_PARAMETER);
-    std::string alg_oid(oid_tmp, oid_len);
     const EVP_MD *md = md_of_oid(alg_oid.c_str());
     if (!md) return fail(NTE_BAD_ALGID_);
 
@@ -1564,15 +1562,12 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
     /* Built-in SIPs (PE, CAB, MSI, CAT, FLAT): compute Authenticode subject digest (+ sealing signature if supplied) */
     std::string alg_oid_buf = "2.16.840.1.101.3.4.2.1"; /* SHA-256 default for sealing */
     if (sis.DigestAlgorithm.pszObjId) {
-        size_t oid_len = 0;
-        if (!tt_safe_cstrnlen(sis.DigestAlgorithm.pszObjId, 256, &oid_len))
-            return fail(ERROR_INVALID_PARAMETER);
-        if (oid_len > 0) {
-            char oid_tmp[256];
-            if (!tt_peek_copy(oid_tmp, sis.DigestAlgorithm.pszObjId, oid_len))
-                return fail(ERROR_INVALID_PARAMETER);
-            alg_oid_buf.assign(oid_tmp, oid_len);
-        }
+        std::string oid_snap;
+        bool oom = false;
+        if (!tt_peek_guest_astr(sis.DigestAlgorithm.pszObjId, oid_snap, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        if (!oid_snap.empty())
+            alg_oid_buf = std::move(oid_snap);
     }
     const EVP_MD *md = md_of_oid(alg_oid_buf.c_str());
     if (!md) return fail(NTE_BAD_ALGID_);
