@@ -1524,7 +1524,10 @@ static void eos_teb_slot_free(uint8_t *teb)
 {
     if (!teb) return;
     extern bool tt_syscall_is_eos_orig_teb(const void *teb);
-    if (tt_syscall_is_eos_orig_teb(teb)) return;   /* pinned for TID==PID SUD selector (TEB+0x340) */
+    if (tt_syscall_is_eos_orig_teb(teb)) {   /* pinned for TID==PID SUD selector (TEB+0x340) */
+        __atomic_store_n(teb + 0x340, (uint8_t)0, __ATOMIC_RELEASE);
+        return;
+    }
     extern void tt_vm_gen_bump(void);
     uintptr_t a = (uintptr_t)teb;
     if (a >= EOS_TEB_ARENA_LO && a < EOS_TEB_SLOTS_HI && ((EOS_TEB_SLOTS_HI - a) % TEB_SIZE) == 0) {

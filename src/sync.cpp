@@ -5440,6 +5440,15 @@ void tt_thread_finished(tt_thread *t)
     extern void tt_heap_thread_end(void);   /* kernel32_heap.cpp */
     tt_heap_thread_end();
     tt_apc_drain_free(t);
+#if TT_64
+    /* Pass 25's Wine 11.23 __wine_syscall_dispatcher sets TEB+0x340=1 on Windows return; restore
+     * TID==PID's pinned SUD selector (main TEB+0x340) to ALLOW (0) before signalling the thread handle. */
+    {
+        extern bool tt_syscall_is_eos_orig_teb(const void *teb);
+        if (t->teb && tt_syscall_is_eos_orig_teb(t->teb))
+            __atomic_store_n((uint8_t *)t->teb + 0x340, (uint8_t)0, __ATOMIC_RELEASE);
+    }
+#endif
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
@@ -5474,6 +5483,13 @@ void tt_thread_teardown(tt_thread *t) { cancel_wait(t); abandon_mutexes(t); }
 /* t, stopped for good, has ended for everybody: its handles are signalled, here and in other processes */
 void tt_thread_told(tt_thread *t)
 {
+#if TT_64
+    {
+        extern bool tt_syscall_is_eos_orig_teb(const void *teb);
+        if (t->teb && tt_syscall_is_eos_orig_teb(t->teb))
+            __atomic_store_n((uint8_t *)t->teb + 0x340, (uint8_t)0, __ATOMIC_RELEASE);
+    }
+#endif
     tt_object *o = t->handle_obj;
     if (o) olock(o);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
