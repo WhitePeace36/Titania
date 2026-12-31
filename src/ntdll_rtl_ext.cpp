@@ -2550,7 +2550,7 @@ static WINAPI TT_NOSP NTSTATUS rtl_initialize_extended_context2_impl(void *buf, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, CONTEXT_EX_ **out_ex, ULONG64 compaction_mask)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, CONTEXT_EX_ **out_ex, ULONG64 compaction_mask)
 {
     NTSTATUS st = ST_SUCCESS;
     CONTEXT_EX_ *ex = nullptr;
@@ -2560,7 +2560,7 @@ static WINAPI NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlInitializeExtendedContext(void *buf, ULONG flags, CONTEXT_EX_ **out_ex)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeExtendedContext(void *buf, ULONG flags, CONTEXT_EX_ **out_ex)
 {
     return tt_RtlInitializeExtendedContext2(buf, flags, out_ex, ~0ull);
 }

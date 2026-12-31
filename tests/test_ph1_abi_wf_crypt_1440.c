@@ -361,6 +361,9 @@ static void test_xstate_srw_feat(void)
 
     typedef BOOL (WINAPI *fn_init_ctx)(void *, DWORD, CONTEXT **, DWORD *);
     typedef BOOL (WINAPI *fn_init_ctx2)(void *, DWORD, CONTEXT **, DWORD *, DWORD64);
+    typedef LONG (WINAPI *fn_rtl_init_ext)(void *, ULONG, void **);
+    typedef LONG (WINAPI *fn_rtl_init_ext2)(void *, ULONG, void **, ULONG64);
+    typedef void *(WINAPI *fn_rtl_loc_leg)(void *, ULONG *);
     typedef DWORD64 (WINAPI *fn_get_feat)(void);
     typedef void *(WINAPI *fn_loc_ext)(void *, ULONG, ULONG *);
     typedef void (WINAPI *fn_set_mask)(void *, ULONG64);
@@ -370,19 +373,23 @@ static void test_xstate_srw_feat(void)
     typedef LONG (WINAPI *fn_qall_rt)(ULONG64 *, void *, SIZE_T *);
     typedef LONG (WINAPI *fn_qint)(ULONG, ULONG, ULONG64 *, void *);
 
-    fn_init_ctx  pInitCtx  = (fn_init_ctx)GetProcAddress(k32, "InitializeContext");
-    fn_init_ctx2 pInitCtx2 = (fn_init_ctx2)GetProcAddress(k32, "InitializeContext2");
-    fn_get_feat  pGetFeat  = (fn_get_feat)GetProcAddress(k32, "GetEnabledXStateFeatures");
-    fn_loc_ext   pLocExt   = (fn_loc_ext)GetProcAddress(nt, "RtlLocateExtendedFeature");
-    fn_set_mask  pSetMask  = (fn_set_mask)GetProcAddress(nt, "RtlSetExtendedFeaturesMask");
-    fn_get_mask  pGetMask  = (fn_get_mask)GetProcAddress(nt, "RtlGetExtendedFeaturesMask");
-    fn_upd_srw   pUpdSrw   = (fn_upd_srw)GetProcAddress(nt, "RtlUpdateClonedSRWLock");
-    fn_qall      pQAll     = (fn_qall)GetProcAddress(nt, "RtlQueryAllFeatureConfigurations");
-    fn_qall      pQAllInt  = (fn_qall)GetProcAddress(nt, "RtlQueryAllInternalFeatureConfigurations");
-    fn_qall_rt   pQAllRt   = (fn_qall_rt)GetProcAddress(nt, "RtlQueryAllInternalRuntimeFeatureConfigurations");
-    fn_qint      pQInt     = (fn_qint)GetProcAddress(nt, "RtlQueryInternalFeatureConfiguration");
+    fn_init_ctx       pInitCtx     = (fn_init_ctx)GetProcAddress(k32, "InitializeContext");
+    fn_init_ctx2      pInitCtx2    = (fn_init_ctx2)GetProcAddress(k32, "InitializeContext2");
+    fn_rtl_init_ext   pRtlInitExt  = (fn_rtl_init_ext)GetProcAddress(nt, "RtlInitializeExtendedContext");
+    fn_rtl_init_ext2  pRtlInitExt2 = (fn_rtl_init_ext2)GetProcAddress(nt, "RtlInitializeExtendedContext2");
+    fn_rtl_loc_leg    pRtlLocLeg   = (fn_rtl_loc_leg)GetProcAddress(nt, "RtlLocateLegacyContext");
+    fn_get_feat       pGetFeat     = (fn_get_feat)GetProcAddress(k32, "GetEnabledXStateFeatures");
+    fn_loc_ext        pLocExt      = (fn_loc_ext)GetProcAddress(nt, "RtlLocateExtendedFeature");
+    fn_set_mask       pSetMask     = (fn_set_mask)GetProcAddress(nt, "RtlSetExtendedFeaturesMask");
+    fn_get_mask       pGetMask     = (fn_get_mask)GetProcAddress(nt, "RtlGetExtendedFeaturesMask");
+    fn_upd_srw        pUpdSrw      = (fn_upd_srw)GetProcAddress(nt, "RtlUpdateClonedSRWLock");
+    fn_qall           pQAll        = (fn_qall)GetProcAddress(nt, "RtlQueryAllFeatureConfigurations");
+    fn_qall           pQAllInt     = (fn_qall)GetProcAddress(nt, "RtlQueryAllInternalFeatureConfigurations");
+    fn_qall_rt        pQAllRt      = (fn_qall_rt)GetProcAddress(nt, "RtlQueryAllInternalRuntimeFeatureConfigurations");
+    fn_qint           pQInt        = (fn_qint)GetProcAddress(nt, "RtlQueryInternalFeatureConfiguration");
 
-    CHECK(pInitCtx && pInitCtx2 && pGetFeat && pLocExt && pSetMask && pGetMask, "XState exports present");
+    CHECK(pInitCtx && pInitCtx2 && pRtlInitExt && pRtlInitExt2 && pRtlLocLeg &&
+          pGetFeat && pLocExt && pSetMask && pGetMask, "XState exports present");
     if (pInitCtx && pInitCtx2) {
         DWORD64 en = pGetFeat ? pGetFeat() : 0;
         DWORD flags = CONTEXT_FULL | ((en & 4ull) ? CONTEXT_XSTATE : 0u);
@@ -402,6 +409,23 @@ static void test_xstate_srw_feat(void)
             ULONG flen = 0;
             void *avx = pLocExt(ctx_ex, 2 /* XSTATE_AVX */, &flen);
             CHECK(avx != NULL && flen >= 128, "RtlLocateExtendedFeature(AVX)");
+        }
+        if (pRtlInitExt && pRtlInitExt2 && pRtlLocLeg) {
+            void *ex1 = NULL, *ex2 = NULL;
+            memset(buf, 0, need + 64);
+            CHECK(pRtlInitExt(buf, flags, &ex1) == 0 && ex1 != NULL, "RtlInitializeExtendedContext succeeds");
+            ULONG leg_len = 0;
+            CONTEXT *leg = (CONTEXT *)pRtlLocLeg(ex1, &leg_len);
+#ifdef _WIN64
+            ULONG exp_leg_len = (ULONG)sizeof(CONTEXT);
+#else
+            ULONG exp_leg_len = (flags & 0x20u) ? (ULONG)sizeof(CONTEXT) : 0xCCu;
+#endif
+            CHECK(leg != NULL && leg->ContextFlags == flags && leg_len == exp_leg_len, "RtlLocateLegacyContext after RtlInitializeExtendedContext");
+            memset(buf, 0, need + 64);
+            CHECK(pRtlInitExt2(buf, flags, &ex2, ~0ull) == 0 && ex2 != NULL, "RtlInitializeExtendedContext2 succeeds");
+            CHECK((ULONG)pRtlInitExt2(NULL, flags, &ex2, ~0ull) == 0xC000000Du, "RtlInitializeExtendedContext2(NULL buf) -> STATUS_INVALID_PARAMETER");
+            CHECK((ULONG)pRtlInitExt(buf, flags, NULL) == 0xC000000Du, "RtlInitializeExtendedContext(NULL out) -> STATUS_INVALID_PARAMETER");
         }
         free(buf);
     }
