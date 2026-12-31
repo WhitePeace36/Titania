@@ -46,6 +46,56 @@ struct mock_com_obj {
 
 static struct mock_com_obj g_mock_obj = { g_mock_vtbl, 0xD3D12001u };
 
+/* Mock IDXGIFactory2 for verifying dcomp.cpp native COM vtable hooks (.data.rel.ro). */
+static MOCK_WINAPI int32_t mock_fac_qi(void *self, const void *iid, void **out)
+{
+    (void)self;
+    (void)iid;
+    if (out) *out = NULL;
+    return (int32_t)0x80004002u; /* E_NOINTERFACE */
+}
+
+static MOCK_WINAPI uint32_t mock_fac_addref_rel(void *self)
+{
+    (void)self;
+    return 1u;
+}
+
+static MOCK_WINAPI int32_t mock_fac_create_sc_comp(void *self, void *dev, const void *desc, void *restrict_out, void **out)
+{
+    (void)self; (void)dev; (void)desc; (void)restrict_out;
+    if (out) *out = NULL;
+    return (int32_t)0x80004001u; /* E_NOTIMPL (replaced by dcomp.cpp hook) */
+}
+
+static void *const g_mock_fac_vtbl[25] = {
+    [0]  = (void *)mock_fac_qi,
+    [1]  = (void *)mock_fac_addref_rel,
+    [2]  = (void *)mock_fac_addref_rel,
+    [24] = (void *)mock_fac_create_sc_comp,
+};
+
+static struct mock_com_obj g_mock_fac_obj = { g_mock_fac_vtbl, 0xD3D11F02u };
+
+__attribute__((visibility("default")))
+int tt_dxvk_init(const struct tt_d3d_host_api *api)
+{
+    if (!api || api->abi_version != TT_D3D_HOST_ABI_VERSION || api->struct_size < sizeof(*api))
+        return -2;
+    g_api = *api;
+    g_inited = 1;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+MOCK_WINAPI int32_t CreateDXGIFactory1(const void *riid, void **ppFactory)
+{
+    (void)riid;
+    if (!g_inited || !ppFactory) return (int32_t)0x80070057u;
+    *ppFactory = &g_mock_fac_obj;
+    return 0;
+}
+
 __attribute__((visibility("default")))
 int tt_vkd3d_init(const struct tt_d3d_host_api *api)
 {
@@ -308,6 +358,9 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
         if (strcmp(sym_name, "D3D12CreateDevice") == 0) return (void *)D3D12CreateDevice;
         if (strcmp(sym_name, "D3D12GetDebugInterface") == 0) return (void *)D3D12GetDebugInterface;
         if (strcmp(sym_name, "D3D12MockResolveOnly1440") == 0) return (void *)mock_resolve_only_fn;
+    }
+    if (strcmp(dll_name, "dxgi") == 0) {
+        if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;
     }
     return NULL;
 }

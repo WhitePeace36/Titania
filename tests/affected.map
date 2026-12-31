@@ -25745,6 +25745,7 @@ src/mshtml_dom.cpp                     ^test_arc_sigsys_fast_1440\b
 tests/test_arc_sigsys_fast_1440.c      ^test_arc_sigsys_fast_1440\b
 include/titania_d3d_host.h             ^test_d3d_native_bridge_1440\b
 src/d3d_native.cpp                     ^test_d3d_native_bridge_1440\b
+src/dcomp.cpp                          ^test_d3d_native_bridge_1440\b
 src/vulkan.cpp                         ^test_d3d_native_bridge_1440\b
 src/d3dkmt.cpp                         ^test_d3d_native_bridge_1440\b
 src/loader.cpp                         ^test_d3d_native_bridge_1440\b

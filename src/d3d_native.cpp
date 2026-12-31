@@ -54,6 +54,7 @@ enum NativeStackIdx {
 
 struct AddrSpan {
     uintptr_t lo, hi;
+    uint8_t stack;
 };
 
 /* Lock-free readable snapshot of loaded native .so PT_LOAD spans (at most 2 .so's). */
@@ -496,7 +497,7 @@ static tt_d3d_host_api make_host_api(void)
 }
 
 /* Record PF_X (code) and non-PF_X (hookable COM vtable/data) PT_LOAD segments of a dlopen'd .so. */
-static void record_so_spans_locked(const void *any_sym)
+static void record_so_spans_locked(const void *any_sym, uint8_t stack_idx)
 {
     uint32_t nc = __atomic_load_n(&g_spans.ncode, __ATOMIC_RELAXED);
     uint32_t nd = __atomic_load_n(&g_spans.ndata, __ATOMIC_RELAXED);
@@ -539,9 +540,9 @@ static void record_so_spans_locked(const void *any_sym)
         if (shi > map_hi) shi = map_hi;
         if (shi <= slo) continue;
         if (ph.p_flags & PF_X) {
-            if (nc < MAX_NATIVE_SPANS) g_spans.code[nc++] = { slo, shi };
+            if (nc < MAX_NATIVE_SPANS) g_spans.code[nc++] = { slo, shi, stack_idx };
         } else {
-            if (nd < MAX_NATIVE_SPANS) g_spans.data[nd++] = { slo, shi };
+            if (nd < MAX_NATIVE_SPANS) g_spans.data[nd++] = { slo, shi, stack_idx };
         }
     }
     __atomic_store_n(&g_spans.ncode, nc, __ATOMIC_RELEASE);
@@ -627,7 +628,7 @@ static bool load_stack_if_enabled(int s)
     }
 
     /* Publish PF_X and hookable-data PT_LOAD spans only after init_fn succeeds (never before dlclose). */
-    record_so_spans_locked((const void *)init_fn);
+    record_so_spans_locked((const void *)init_fn, (uint8_t)s);
 
     auto resolve_fn = (tt_d3d_native_resolve_fn)dlsym(so, "tt_d3d_resolve");
     auto exports_fn = (tt_d3d_native_exports_fn)dlsym(so, "tt_d3d_exports");
@@ -754,5 +755,33 @@ bool tt_d3d_native_is_hookable_data(uintptr_t lo, uintptr_t hi)
     if (!n || hi <= lo) return false;
     for (uint32_t i = 0; i < n; i++)
         if (lo >= g_spans.data[i].lo && hi <= g_spans.data[i].hi) return true;
+    return false;
+}
+
+/* Lock-free check (safe under tt_loader_lock) for dcomp.cpp COM vtable hooks: true iff fname is
+ * served by an active native D3D .so whose non-exec PT_LOAD owns slot_addr and PF_X owns fn. */
+bool tt_d3d_native_owns_vtable_slot(const char *fname, const void *slot_addr, const void *fn)
+{
+    if (!slot_addr || !fn) return false;
+    char lname[32];
+    if (!parse_dll_lname(fname, lname, sizeof lname)) return false;
+    int s = dll_to_stack(lname);
+    if (s < 0 || __atomic_load_n(&g_stacks[s].state, __ATOMIC_ACQUIRE) <= 0) return false;
+    uintptr_t lo = (uintptr_t)slot_addr;
+    uintptr_t hi = lo + sizeof(void *);
+    if (hi <= lo) return false;
+    uint32_t nd = __atomic_load_n(&g_spans.ndata, __ATOMIC_ACQUIRE);
+    bool data_ok = false;
+    for (uint32_t i = 0; i < nd; i++) {
+        if (g_spans.data[i].stack == (uint8_t)s && lo >= g_spans.data[i].lo && hi <= g_spans.data[i].hi) {
+            data_ok = true;
+            break;
+        }
+    }
+    if (!data_ok) return false;
+    uintptr_t a = (uintptr_t)fn;
+    uint32_t nc = __atomic_load_n(&g_spans.ncode, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < nc; i++)
+        if (g_spans.code[i].stack == (uint8_t)s && a >= g_spans.code[i].lo && a < g_spans.code[i].hi) return true;
     return false;
 }

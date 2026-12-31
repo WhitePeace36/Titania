@@ -177,12 +177,80 @@ static int test_local_override(void)
     return 0;
 }
 
+static int test_dcomp_hook(void)
+{
+    static const GUID iid_fac2 = { 0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } };
+    static const GUID iid_media = { 0x41e7d1f2, 0xa591, 0x4f7b, { 0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12 } };
+    static const GUID iid_dcomp = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
+
+    HMODULE hdxgi = LoadLibraryA("dxgi.dll");
+    if (!hdxgi) {
+        printf("FAIL: LoadLibraryA(dxgi.dll) failed (%lu)\n", GetLastError());
+        return 1;
+    }
+    typedef HRESULT (WINAPI *cdf1_t)(const GUID *, void **);
+    cdf1_t pCdf1 = (cdf1_t)GetProcAddress(hdxgi, "CreateDXGIFactory1");
+    if (!pCdf1) {
+        printf("FAIL: GetProcAddress(CreateDXGIFactory1) failed\n");
+        return 1;
+    }
+    void *fac = NULL;
+    HRESULT hr = pCdf1(&iid_fac2, &fac);
+    if (FAILED(hr) || !fac) {
+        printf("FAIL: mock CreateDXGIFactory1 failed hr=0x%08lx\n", (unsigned long)hr);
+        return 1;
+    }
+    typedef HRESULT (WINAPI *qi_t)(void *, const GUID *, void **);
+    typedef ULONG (WINAPI *rel_t)(void *);
+    typedef HRESULT (WINAPI *csc_t)(void *, void *, const void *, void *, void **);
+    void **vt = *(void ***)fac;
+    void *sc = NULL;
+    if (((csc_t)vt[24])(fac, NULL, NULL, NULL, &sc) != (HRESULT)0x80004001) {
+        printf("FAIL: expected unhooked E_NOTIMPL before dcomp\n");
+        return 1;
+    }
+
+    HMODULE hdcomp = LoadLibraryA("dcomp.dll");
+    typedef HRESULT (WINAPI *dccd_t)(void *, const GUID *, void **);
+    dccd_t pDccd = hdcomp ? (dccd_t)GetProcAddress(hdcomp, "DCompositionCreateDevice") : NULL;
+    if (!pDccd) {
+        printf("FAIL: dcomp.dll / DCompositionCreateDevice missing\n");
+        return 1;
+    }
+    void *dc = NULL;
+    hr = pDccd(NULL, &iid_dcomp, &dc);
+    if (FAILED(hr) || !dc) {
+        printf("FAIL: DCompositionCreateDevice failed hr=0x%08lx\n", (unsigned long)hr);
+        return 1;
+    }
+
+    /* dcomp.cpp must recognize native .so vtable ownership and patch slots 0 and 24. */
+    hr = ((csc_t)vt[24])(fac, NULL, NULL, NULL, &sc);
+    if (hr != (HRESULT)0x887a0001) {
+        printf("FAIL: dcomp did not hook native dxgi CreateSwapChainForComposition (hr=0x%08lx, want 0x887a0001)\n", (unsigned long)hr);
+        return 1;
+    }
+    void *media = NULL;
+    hr = ((qi_t)vt[0])(fac, &iid_media, &media);
+    if (FAILED(hr) || !media) {
+        printf("FAIL: dcomp did not hook native dxgi QueryInterface(IDXGIFactoryMedia) (hr=0x%08lx)\n", (unsigned long)hr);
+        return 1;
+    }
+    void **mvt = *(void ***)media;
+    ((rel_t)mvt[2])(media);
+    void **dvt = *(void ***)dc;
+    ((rel_t)dvt[2])(dc);
+    printf("TEST_D3D_NATIVE_BRIDGE_1440 DCOMP_HOOK OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "native";
     if (!strcmp(mode, "native")) return test_native();
     if (!strcmp(mode, "fallback")) return test_fallback();
     if (!strcmp(mode, "local")) return test_local_override();
+    if (!strcmp(mode, "dcomp_hook")) return test_dcomp_hook();
     printf("FAIL: unknown mode %s\n", mode);
     return 1;
 }

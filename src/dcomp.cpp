@@ -77,6 +77,7 @@ void tt_vk_blend_next(HWND h);   /* vulkan.cpp */
 void tt_vk_set_blt_hwnd(HWND h, bool blt);   /* vulkan.cpp */
 void tt_vk_keep_child(HWND h);
 bool tt_vk_window_has_wayland_surface(HWND h);
+extern bool tt_d3d_native_owns_vtable_slot(const char *fname, const void *slot_addr, const void *fn);   /* d3d_native.cpp */
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
 constexpr HRESULT DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED = (HRESULT)0x88980801;
@@ -2002,9 +2003,14 @@ void install_factory_hook(void)
         !tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &fn) ||
         !tt_peek_ptr(&vt[FAC_QueryInterface], &qfn)) { safe_rel(f); return; }
     bool own_factory = tt::with_module_by_addr(create, [vt, fn, qfn](tt_module *dm) {
-        return dm && tt::find_module_by_addr_locked(vt) == dm &&
-               tt::find_module_by_addr_locked(fn) == dm &&
-               tt::find_module_by_addr_locked(qfn) == dm;
+        if (!dm) return false;
+        if (tt::find_module_by_addr_locked(vt) == dm &&
+            tt::find_module_by_addr_locked(fn) == dm &&
+            tt::find_module_by_addr_locked(qfn) == dm)
+            return true;
+        return dm->builtin &&
+               ::tt_d3d_native_owns_vtable_slot(dm->name, &vt[FAC_CreateSwapChainForComposition], fn) &&
+               ::tt_d3d_native_owns_vtable_slot(dm->name, &vt[FAC_QueryInterface], qfn);
     });
     if (own_factory) {
         DWORD old = 0;
@@ -2118,8 +2124,11 @@ bool patch_dxvk_slot(void *ref_fn, void **vt, unsigned slot, void **orig_out, vo
     void *fn = NULL;
     if (!vt || !tt_peek_ptr(&vt[slot], &fn)) return false;
     if (fn == hook_fn) return __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) != NULL;
-    bool own = tt::with_module_by_addr(ref_fn, [vt, fn](tt_module *dm) {
-        return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
+    bool own = tt::with_module_by_addr(ref_fn, [vt, slot, fn](tt_module *dm) {
+        if (!dm) return false;
+        if (tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm)
+            return true;
+        return dm->builtin && ::tt_d3d_native_owns_vtable_slot(dm->name, &vt[slot], fn);
     });
     if (!own) return false;
     DWORD old = 0;
