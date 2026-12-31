@@ -1662,7 +1662,7 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     dir[pos] = 0;
     char *path = tt_mf_unix_url(dir.data());
     HRESULT hr = open_file(dir.data(), access, mode, 0, out);
-    if (hr >= 0) unlink(path);   /* delete on close: the open descriptor keeps the data */
+    if (hr >= 0 || hr == E_POINTER) unlink(path);   /* delete on close (or clean up orphan on poke fault) */
     else if (hr != E_INVALIDARG && hr != E_POINTER && mode != 0 && mode != 2) {   /* the modes that need an existing file fail */
         int mfd = memfd_create("mf_temp", MFD_CLOEXEC);
         if (mfd >= 0) {

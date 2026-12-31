@@ -10386,8 +10386,9 @@ static WINAPI BOOL tt_pSetupShouldDeviceBeExcluded(const WCHAR *hwid, void *hinf
 { (void)hwid; (void)hinf; (void)sec; return FALSE; }
 static WINAPI DWORD tt_pSetupUninstallCatalog(const WCHAR *cat_name)
 {
-    ustr s;
-    if (!cat_name || !probe_wstr_in(cat_name, s)) { tt_raise_av(false, cat_name); return ERR_INVALID_PARAMETER; }
+    bool bad = !cat_name;
+    if (!bad) { ustr s; bad = !probe_wstr_in(cat_name, s); }
+    if (bad) { tt_raise_av(false, cat_name); return ERR_INVALID_PARAMETER; }
     return 0u;
 }
 

@@ -153,7 +153,7 @@ wstr reg_get_wstr(HANDLE root, const WCHAR *sub, const WCHAR *val)
     std::vector<WCHAR> big;
     for (int attempt = 0; attempt < 4; attempt++) {
         size_t need = (size_t)bytes / sizeof(WCHAR) + 2;
-        if (!tt::try_vec_grow(big, need)) return wstr();
+        if (need > UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(big, need)) return wstr();
         big.assign(need, 0);
         DWORD cap = (DWORD)(need * sizeof(WCHAR));
         st = rgv(root, sub, val, 2, nullptr, big.data(), &cap);

@@ -1329,7 +1329,7 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
         tt_global_size(hg, &s->mb->hsize);
     }
     s->publish();
-    if (!tt_poke(out, static_cast<IStream_ *>(s))) { s->Release(); return E_POINTER; }
+    if (!tt_poke(out, static_cast<IStream_ *>(s))) { s->mb->hg_delete = FALSE; s->Release(); return E_POINTER; }
     tt_set_last_error(0);
     return S_OK;
 }

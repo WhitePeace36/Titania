@@ -123,7 +123,7 @@ static std::string compat_layers(const WCHAR *win_path)
                 bool found = false;
                 for (int attempt = 0; attempt < 4; attempt++) {
                     size_t need = (size_t)bytes / sizeof(WCHAR) + 2;
-                    if (!tt::try_vec_grow(big, need)) break;
+                    if (need > UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(big, need)) break;
                     big.assign(need, 0);
                     DWORD cap = (DWORD)(need * sizeof(WCHAR));
                     st = rgv(r, k, win_path, 0x2, nullptr, big.data(), &cap);

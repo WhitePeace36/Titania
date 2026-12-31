@@ -317,7 +317,7 @@ static tt_wstr registry_default()
         std::vector<WCHAR> big;
         for (int attempt = 0; attempt < 4; attempt++) {
             size_t need = (size_t)n / sizeof(WCHAR) + 2;
-            if (!tt::try_vec_grow(big, need)) return tt_wstr();
+            if (need > UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(big, need)) return tt_wstr();
             big.assign(need, 0);
             DWORD cap = (DWORD)(need * sizeof(WCHAR));
             st = RegGetValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 0x2, nullptr, big.data(), &cap);

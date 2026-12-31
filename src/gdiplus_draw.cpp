@@ -3179,9 +3179,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetTextureImage(GpBrush *b, GpImage **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!b || !out || !gp_valid(b, GP_KIND_BRUSH) || !texture(b) || !b->tex) return InvalidParameter;
+    if (!tt_poke(out, (GpImage *)nullptr)) return InvalidParameter;
     GpBitmap *c = nullptr;
     GpStatus st = gp_bitmap_clone_area(b->tex.get(), GpRect{ 0, 0, (INT)b->tex->w, (INT)b->tex->h }, &c);   /* the caller disposes it */
-    if (st == Ok) *out = c;
+    if (st == Ok && !tt_poke(out, static_cast<GpImage *>(c))) { delete c; return InvalidParameter; }
     return st;
 }
 static WINAPI GpStatus tt_GdipGetTextureWrapMode(GpBrush *b, INT *w) { if (!texture(b) || !w) return InvalidParameter; return tt_poke(w, b->wrap) ? Ok : InvalidParameter; }

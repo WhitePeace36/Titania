@@ -2226,16 +2226,20 @@ static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_text_extent_32w_s
     } else if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) { tt_raise_av(true, sz); return FALSE; }
     return TRUE;
 }
-static BOOL get_text_extent_32w_host(HDC h, const WCHAR *s, int n, SIZE *sz)
+static BOOL write_text_extent_32w(SIZE *sz, const SIZE &got, bool raster)
 {
-    SIZE got{}; bool raster = false;
-    if (!extent_host(h, s, n, false, -1, nullptr, nullptr, &got, &raster)) return FALSE;
     if (sizeof(void *) != 8 || raster) {
         if (!sz) return FALSE;
         tt_set_last_error(0);
         if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) return FALSE;
     } else if (!tt_mem_writable(sz, sizeof *sz) || !tt_poke_copy(sz, &got, sizeof got)) { tt_raise_av(true, sz); return FALSE; }
     return TRUE;
+}
+static BOOL get_text_extent_32w_host(HDC h, const WCHAR *s, int n, SIZE *sz)
+{
+    SIZE got{}; bool raster = false;
+    if (!extent_host(h, s, n, false, -1, nullptr, nullptr, &got, &raster)) return FALSE;
+    return write_text_extent_32w(sz, got, raster);
 }
 static WINAPI TT_NOSP BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
 {
@@ -2287,15 +2291,19 @@ static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
     if (n < 0) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n == 0) return get_text_extent_32w_host(h, (const WCHAR *)u"", 0, sz);
-    tt::guest_array<char> a((size_t)n);
-    if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!a.read(s, (size_t)n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    int wl = tt_acp_to_utf16(a.p, n, nullptr, 0);
-    if (wl < 0) wl = 0;
-    tt::guest_array<WCHAR> w((size_t)wl);
-    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (wl) tt_acp_to_utf16(a.p, n, w.p, wl);
-    return get_text_extent_32w_host(h, w.p, wl, sz);
+    SIZE got{}; bool raster = false;
+    {
+        tt::guest_array<char> a((size_t)n);
+        if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!a.read(s, (size_t)n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        int wl = tt_acp_to_utf16(a.p, n, nullptr, 0);
+        if (wl < 0) wl = 0;
+        tt::guest_array<WCHAR> w((size_t)wl);
+        if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (wl) tt_acp_to_utf16(a.p, n, w.p, wl);
+        if (!extent_host(h, w.p, wl, false, -1, nullptr, nullptr, &got, &raster)) return FALSE;
+    }
+    return write_text_extent_32w(sz, got, raster);
 }
 /* Win11: no string measures as an empty one whatever the count; no DC fails without an error code */
 static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz)

@@ -175,13 +175,15 @@ static void test_h60_av01(void)
         FreeLibrary(hCryptNet);
     }
 
-    /* setupapi: pSetupCreateTextLogSectionW/A & PnpIsFileAclIntact */
+    /* setupapi: pSetupCreateTextLogSectionW/A, PnpIsFileAclIntact, pSetupUninstallCatalog */
     HMODULE hSetup = LoadLibraryA("setupapi.dll");
     if (hSetup) {
         typedef DWORD (WINAPI *pfn_tls_w)(const WCHAR *, DWORD, const WCHAR *, uint64_t *);
         typedef BOOL  (WINAPI *pfn_drp)(const WCHAR *, BOOL *);
+        typedef DWORD (WINAPI *pfn_uncat)(const WCHAR *);
         pfn_tls_w pTlsW = (pfn_tls_w)(void *)GetProcAddress(hSetup, "pSetupCreateTextLogSectionW");
         pfn_drp pDrp = (pfn_drp)(void *)GetProcAddress(hSetup, "PnpIsFileAclIntact");
+        pfn_uncat pUnCat = (pfn_uncat)(void *)GetProcAddress(hSetup, "pSetupUninstallCatalog");
         WCHAR long_name[300];
         for (int i = 0; i < 299; i++) long_name[i] = L'S';
         long_name[299] = 0;
@@ -195,6 +197,13 @@ static void test_h60_av01(void)
             int f = 0;
             EXPECT_AV_OR_RUN(f, { pDrp(long_name, (BOOL *)g_ro); });
             CHECK(f == 1, "PnpIsFileAclIntact(long_name, ro_out) AV");
+        }
+        if (pUnCat) {
+            WCHAR *edge_w = (WCHAR *)(g_edge + 4096 - 64);
+            for (int i = 0; i < 32; i++) edge_w[i] = L'C';
+            int f = 0;
+            EXPECT_AV_OR_RUN(f, { pUnCat(edge_w); });
+            CHECK(f == 1, "pSetupUninstallCatalog(edge_w) AV");
         }
         FreeLibrary(hSetup);
     }
@@ -356,6 +365,16 @@ static void test_h60_av02_gdiplus(void)
         pDelSF(sf);
     }
 
+    typedef int (WINAPI *pfn_CreateTex)(void *, INT, void **);
+    typedef int (WINAPI *pfn_GetTexImg)(void *, void **);
+    pfn_CreateTex pNewTex = (pfn_CreateTex)(void *)GetProcAddress(hGp, "GdipCreateTexture");
+    pfn_GetTexImg pGetTexImg = (pfn_GetTexImg)(void *)GetProcAddress(hGp, "GdipGetTextureImage");
+    void *tex = NULL;
+    if (pNewTex && pGetTexImg && pNewTex(bmp, 0, &tex) == 0 && tex) {
+        CHECK(pGetTexImg(tex, (void **)g_ro) == 2, "GdipGetTextureImage(ro)");
+        pDelBrush(tex);
+    }
+
     pDelGfx(gfx);
     pDispImg(bmp);
     pStop(tok);
@@ -364,9 +383,18 @@ static void test_h60_av02_gdiplus(void)
 
 static void test_h60_av02_com_mf_shlwapi_crypt(void)
 {
-    /* ole32: CreateStreamOnHGlobal with RO & NA out */
+    /* ole32: CreateStreamOnHGlobal with RO & NA out (must not free caller's HGLOBAL on failure) */
     CHECK(CreateStreamOnHGlobal(NULL, TRUE, (LPSTREAM *)g_ro) == E_POINTER, "CreateStreamOnHGlobal(ro)");
     CHECK(CreateStreamOnHGlobal(NULL, TRUE, (LPSTREAM *)g_na) == E_POINTER, "CreateStreamOnHGlobal(na)");
+    {
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, 64);
+        CHECK(hg != NULL, "GlobalAlloc");
+        if (hg) {
+            CHECK(CreateStreamOnHGlobal(hg, TRUE, (LPSTREAM *)g_ro) == E_POINTER, "CreateStreamOnHGlobal(hg, TRUE, ro)");
+            CHECK(GlobalSize(hg) >= 64, "caller HGLOBAL stays valid after CreateStreamOnHGlobal failure");
+            CHECK(GlobalFree(hg) == NULL, "GlobalFree(hg) ok");
+        }
+    }
 
     /* crypt32: CertAddCertificateContextToStore with RO out (NULL store & memory store) */
     {
