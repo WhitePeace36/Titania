@@ -31,6 +31,13 @@ static const BYTE want_prologue[PROLOGUE_LEN] = {
     0x48, 0x8B, 0xFF,                   /* mov rdi, rdi */
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, /* 6x nop */
 };
+static const BYTE want_nt_prologue[PROLOGUE_LEN] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08,       /* mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,       /* mov [rsp+0x10], rdx */
+    0x4C, 0x89, 0x44, 0x24, 0x18,       /* mov [rsp+0x18], r8 */
+    0x4C, 0x89, 0x4C, 0x24, 0x20,       /* mov [rsp+0x20], r9 */
+    0x48, 0x8B, 0x04, 0x24,             /* mov rax, [rsp] */
+};
 #else
 enum { PROLOGUE_LEN = 14, THUNK_LEN = 20 };
 static const BYTE want_prologue[PROLOGUE_LEN] = {
@@ -42,6 +49,7 @@ static const BYTE want_prologue[PROLOGUE_LEN] = {
     0x8B, 0xF6,                         /* mov esi, esi */
     0x90, 0x90,                         /* nop; nop */
 };
+#define want_nt_prologue want_prologue
 #endif
 
 static int prologue_clean(const BYTE *p, size_t n)
@@ -199,7 +207,7 @@ int main(void)
     #define THUNK_CMP_LEN THUNK_LEN
 #endif
     if (pLdr) {
-        CHECK(!memcmp(pLdr, want_prologue, PROLOGUE_LEN));
+        CHECK(!memcmp(pLdr, want_nt_prologue, PROLOGUE_LEN));
         CHECK_TAIL(pLdr);
         CHECK(prologue_clean(pLdr, PROLOGUE_LEN));
     }
@@ -223,7 +231,7 @@ int main(void)
         const BYTE *dLdr = eat_find_disk(nt_disk, fsz, "LdrFindResource_U", &avail);
         CHECK(dLdr && avail >= 32);
         if (dLdr && avail >= 32) {
-            CHECK(!memcmp(dLdr, want_prologue, PROLOGUE_LEN));
+            CHECK(!memcmp(dLdr, want_nt_prologue, PROLOGUE_LEN));
             CHECK_TAIL(dLdr);
             CHECK(prologue_clean(dLdr, PROLOGUE_LEN));
 #ifdef _WIN64
@@ -267,31 +275,31 @@ int main(void)
         void *dst_e9 = (void *)hook_e9;
         memcpy(tr_page + 6, &dst_e9, 8);
 
-        /* Original-code trampoline at tr_page + 0x20: 6 copied prologue bytes + E9 rel32 back to pLdr + 6 */
+        /* Original-code trampoline at tr_page + 0x20: 5 copied prologue bytes + E9 rel32 back to pLdr + 5 */
         BYTE *tr_orig = tr_page + 0x20;
-        memcpy(tr_orig, pLdr, 6);
-        int64_t rel_back = (int64_t)(((uintptr_t)pLdr + 6) - ((uintptr_t)tr_orig + 6 + 5));
+        memcpy(tr_orig, pLdr, 5);
+        int64_t rel_back = (int64_t)(((uintptr_t)pLdr + 5) - ((uintptr_t)tr_orig + 5 + 5));
         CHECK(rel_back >= INT32_MIN && rel_back <= INT32_MAX);
-        tr_orig[6] = 0xE9;
+        tr_orig[5] = 0xE9;
         int32_t rel_back32 = (int32_t)rel_back;
-        memcpy(tr_orig + 7, &rel_back32, 4);
+        memcpy(tr_orig + 6, &rel_back32, 4);
         g_tramp_e9 = (ldr_find_res_t)tr_orig;
 
-        BYTE saved6[6];
-        memcpy(saved6, pLdr, 6);
+        BYTE saved5[5];
+        memcpy(saved5, pLdr, 5);
         DWORD oldp = 0, tmpp = 0;
         CHECK(VirtualProtect(pLdr, 16, PAGE_EXECUTE_READWRITE, &oldp) && oldp == PAGE_EXECUTE_READ);
-        BYTE e9_patch[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+        BYTE e9_patch[5] = { 0xE9, 0, 0, 0, 0 };
         int32_t rel_to_tr32 = (int32_t)rel_to_tr;
         memcpy(e9_patch + 1, &rel_to_tr32, 4);
-        memcpy(pLdr, e9_patch, 6);
-        FlushInstructionCache(GetCurrentProcess(), pLdr, 6);
+        memcpy(pLdr, e9_patch, 5);
+        FlushInstructionCache(GetCurrentProcess(), pLdr, 5);
 
         g_e9_calls = 0;
         CHECK(orig_fn(NULL, &ri, 3, &res_ent) == (NTSTATUS)0xC0000089 && g_e9_calls == 1);
 
-        memcpy(pLdr, saved6, 6);
-        FlushInstructionCache(GetCurrentProcess(), pLdr, 6);
+        memcpy(pLdr, saved5, 5);
+        FlushInstructionCache(GetCurrentProcess(), pLdr, 5);
 
         /* 3b. 14-byte FF 25 detour copying 15 whole instruction bytes + jumping back to pLdr + 15 */
         BYTE *tr14 = tr_page + 0x40;
@@ -315,7 +323,7 @@ int main(void)
         memcpy(pLdr, saved15, 15);
         FlushInstructionCache(GetCurrentProcess(), pLdr, 15);
         CHECK(VirtualProtect(pLdr, 16, oldp, &tmpp) && tmpp == PAGE_EXECUTE_READWRITE);
-        CHECK(!memcmp(pLdr, want_prologue, PROLOGUE_LEN));
+        CHECK(!memcmp(pLdr, want_nt_prologue, PROLOGUE_LEN));
     }
     if (tr_page) CHECK(VirtualFree(tr_page, 0, MEM_RELEASE));
 #endif

@@ -409,10 +409,13 @@ static void test_hotpatch_hooking(void)
     CHECK(((muldiv_t)target)(10, 20, 5) == 40, "baseline MulDiv failed");
 
 #ifdef _WIN64
-    /* Verify 24-byte clean x64 prologue (no RIP-relative instruction in bytes 0..23) */
-    static const uint8_t x64_head[18] = {
-        0x48, 0x8B, 0xC9, 0x48, 0x8B, 0xD2, 0x48, 0x8B, 0xC0,
-        0x48, 0x8B, 0xDB, 0x48, 0x8B, 0xF6, 0x48, 0x8B, 0xFF
+    /* Verify 24-byte clean x64 Win64 shadow-space prologue (no RIP-relative instruction in bytes 0..23) */
+    static const uint8_t x64_head[24] = {
+        0x48, 0x89, 0x4C, 0x24, 0x08,       /* mov [rsp+0x08], rcx */
+        0x48, 0x89, 0x54, 0x24, 0x10,       /* mov [rsp+0x10], rdx */
+        0x4C, 0x89, 0x44, 0x24, 0x18,       /* mov [rsp+0x18], r8 */
+        0x4C, 0x89, 0x4C, 0x24, 0x20,       /* mov [rsp+0x20], r9 */
+        0x48, 0x8B, 0x04, 0x24,             /* mov rax, [rsp] */
     };
     CHECK(memcmp(target, x64_head, sizeof x64_head) == 0, "unexpected x64 thunk prologue");
 #else
@@ -432,13 +435,14 @@ static void test_hotpatch_hooking(void)
 
     /* Test 2A: 5-byte relative E9 rel32 hook (MinHook / Detours standard short detour) */
     {
-        /* Copy 6 prologue bytes (2x 3B mov on x64, 3x 2B mov on i386) + jump to target+6 */
-        memcpy(tramp, saved, 6);
 #ifdef _WIN64
-        tramp[6] = 0xFF; tramp[7] = 0x25;
-        uint32_t zero = 0; memcpy(tramp + 8, &zero, 4);
-        uint64_t cont = (uint64_t)(uintptr_t)(target + 6);
-        memcpy(tramp + 12, &cont, 8);
+        /* Copy 5 prologue bytes (1x 5B mov [rsp+8], rcx on x64) + jump to target+5 */
+        const size_t copy_n = 5;
+        memcpy(tramp, saved, copy_n);
+        tramp[5] = 0xFF; tramp[6] = 0x25;
+        uint32_t zero = 0; memcpy(tramp + 7, &zero, 4);
+        uint64_t cont = (uint64_t)(uintptr_t)(target + 5);
+        memcpy(tramp + 11, &cont, 8);
         /* Near relay at tramp+64: FF 25 00 00 00 00 <hooked_muldiv> */
         uint8_t *relay = tramp + 64;
         relay[0] = 0xFF; relay[1] = 0x25; memcpy(relay + 2, &zero, 4);
@@ -446,6 +450,9 @@ static void test_hotpatch_hooking(void)
         memcpy(relay + 6, &dst, 8);
         intptr_t diff = (intptr_t)(relay - (target + 5));
 #else
+        /* Copy 6 prologue bytes (3x 2B mov on i386) + jump to target+6 */
+        const size_t copy_n = 6;
+        memcpy(tramp, saved, copy_n);
         tramp[6] = 0xE9;
         int32_t back = (int32_t)((target + 6) - (tramp + 6 + 5));
         memcpy(tramp + 7, &back, 4);
@@ -462,7 +469,9 @@ static void test_hotpatch_hooking(void)
         int32_t rel = (int32_t)diff;
         target[0] = 0xE9;
         memcpy(target + 1, &rel, 4);
+#ifndef _WIN64
         target[5] = 0x90;
+#endif
         CHECK(FlushInstructionCache(GetCurrentProcess(), target, 32), "FlushInstructionCache failed");
 
         int r = ((muldiv_t)target)(10, 20, 5);
@@ -471,7 +480,7 @@ static void test_hotpatch_hooking(void)
               "adjacent export slots corrupted by 5B hook");
 
         /* Restore bytes & protection */
-        memcpy(target, saved, 6);
+        memcpy(target, saved, copy_n);
         CHECK(FlushInstructionCache(GetCurrentProcess(), target, 32), "FlushInstructionCache restore failed");
         DWORD tmp_prot = 0;
         CHECK(VirtualProtect(target, 32, old_prot, &tmp_prot), "VirtualProtect restore failed");

@@ -41,6 +41,13 @@ static const BYTE k_x64_head[24] = {
     0x48, 0x8B, 0xFF,                   /* mov rdi, rdi */
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, /* 6x nop */
 };
+static const BYTE k_x64_core_head[24] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08,       /* mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,       /* mov [rsp+0x10], rdx */
+    0x4C, 0x89, 0x44, 0x24, 0x18,       /* mov [rsp+0x18], r8 */
+    0x4C, 0x89, 0x4C, 0x24, 0x20,       /* mov [rsp+0x20], r9 */
+    0x48, 0x8B, 0x04, 0x24,             /* mov rax, [rsp] */
+};
 
 static DWORD rva_to_off(const BYTE *buf, DWORD size, const IMAGE_NT_HEADERS *nt, DWORD rva)
 {
@@ -122,7 +129,9 @@ static void check_direct_ff25_thunk(HMODULE mod, const BYTE *disk, DWORD disk_sz
     CHECK(p != NULL, "%s!%s missing", dll, name);
     if (!p) return;
 
-    CHECK(!memcmp(p, k_x64_head, 24), "%s!%s head mismatch (%02x %02x %02x)", dll, name, p[0], p[1], p[2]);
+    const BYTE *want_h = (!_stricmp(dll, "ntdll.dll") || !_stricmp(dll, "kernel32.dll") || !_stricmp(dll, "kernelbase.dll"))
+                         ? k_x64_core_head : k_x64_head;
+    CHECK(!memcmp(p, want_h, 24), "%s!%s head mismatch (%02x %02x %02x)", dll, name, p[0], p[1], p[2]);
     CHECK(p[24] == 0xFF && p[25] == 0x25, "%s!%s expected direct FF 25 at +24, got %02x %02x", dll, name, p[24], p[25]);
     CHECK(p[30] == 0xCC && p[31] == 0xCC, "%s!%s expected CC CC padding at +30..31, got %02x %02x", dll, name, p[30], p[31]);
 

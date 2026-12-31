@@ -27,6 +27,14 @@ static const BYTE want_head[THUNK_HEAD_LEN + 1] = {
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, /* 6x nop (24 bytes) */
     0xE8,                               /* call <in-image shared dispatcher> */
 };
+static const BYTE want_nt_head[THUNK_HEAD_LEN + 1] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08,       /* mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,       /* mov [rsp+0x10], rdx */
+    0x4C, 0x89, 0x44, 0x24, 0x18,       /* mov [rsp+0x18], r8 */
+    0x4C, 0x89, 0x4C, 0x24, 0x20,       /* mov [rsp+0x20], r9 */
+    0x48, 0x8B, 0x04, 0x24,             /* mov rax, [rsp] */
+    0xE8,                               /* call <in-image shared dispatcher> */
+};
 static const BYTE want_uts_head[THUNK_HEAD_LEN + 2] = {
     0x48, 0x83, 0xEC, 0x48,
     0x48, 0x89, 0x4C, 0x24, 0x20,
@@ -47,6 +55,7 @@ static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
     0xFF, 0x25,                         /* jmp dword ptr [abs32] */
 };
 #define want_uts_head want_head
+#define want_nt_head want_head
 #endif
 
 static int has_0f_1f(const BYTE *p, size_t n)
@@ -168,7 +177,7 @@ static void check_all_eat_thunks_no_0f1f(HMODULE mod, const char *label)
         DWORD rva = funcs[ords[i]];
         if (rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size) continue;
         BYTE *p = b + rva;
-        if (!memcmp(p, want_head, sizeof want_head)) {
+        if (!memcmp(p, want_head, sizeof want_head) || !memcmp(p, want_nt_head, sizeof want_nt_head)) {
             checked_thunks++;
             if (has_0f_1f(p, sizeof want_head)) bad_0f1f++;
         } else if (has_0f_1f(p, sizeof want_head)) {
@@ -216,7 +225,7 @@ int main(void)
     CHECK(pDefW && pDefW == eat_find_mem(nt, "NtdllDefWindowProc_W"));
 
     if (pLdr) {
-        CHECK(!memcmp(pLdr, want_head, sizeof want_head));
+        CHECK(!memcmp(pLdr, want_nt_head, sizeof want_nt_head));
         CHECK(!has_0f_1f(pLdr, 32));
     }
     if (pUts) {
@@ -227,8 +236,8 @@ int main(void)
         CHECK(!memcmp(pGdi, want_head, sizeof want_head));
         CHECK(!has_0f_1f(pGdi, 32));
     }
-    if (pDefA) CHECK(!memcmp(pDefA, want_head, sizeof want_head) && !has_0f_1f(pDefA, 32));
-    if (pDefW) CHECK(!memcmp(pDefW, want_head, sizeof want_head) && !has_0f_1f(pDefW, 32));
+    if (pDefA) CHECK(!memcmp(pDefA, want_nt_head, sizeof want_nt_head) && !has_0f_1f(pDefA, 32));
+    if (pDefW) CHECK(!memcmp(pDefW, want_nt_head, sizeof want_nt_head) && !has_0f_1f(pDefW, 32));
 
     /* Full EAT scan on ntdll and gdi32: zero 0F 1F bytes in any export thunk */
     check_all_eat_thunks_no_0f1f(nt, "ntdll");
@@ -249,7 +258,7 @@ int main(void)
         const BYTE *dLdr = eat_find_disk(nt_disk, fsz, "LdrFindResource_U", &avail);
         CHECK(dLdr && avail >= 32);
         if (dLdr && avail >= 32) {
-            CHECK(!memcmp(dLdr, want_head, sizeof want_head));
+            CHECK(!memcmp(dLdr, want_nt_head, sizeof want_nt_head));
             CHECK(!has_0f_1f(dLdr, 32));
 #ifdef _WIN64
             if (pLdr) CHECK(!memcmp(dLdr, pLdr, THUNK_TOTAL_LEN));
@@ -367,7 +376,7 @@ int main(void)
             memcpy(pLdr, saved, 15);
             FlushInstructionCache(GetCurrentProcess(), pLdr, 15);
             CHECK(VirtualProtect(pLdr, 15, old_prot, &tmp_prot) && tmp_prot == PAGE_EXECUTE_READWRITE);
-            CHECK(!memcmp(pLdr, want_head, sizeof want_head));
+            CHECK(!memcmp(pLdr, want_nt_head, sizeof want_nt_head));
             VirtualFree(tr, 0, MEM_RELEASE);
         }
     }

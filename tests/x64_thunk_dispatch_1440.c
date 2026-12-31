@@ -168,7 +168,8 @@ static void test_hook(BYTE *fn, int n, UINT want)
 {
     BYTE saved[TOTAL], *near_page = NULL;
     DWORD old, tmp;
-    int whole = sizeof(void *) == 8 ? (n + 2) / 3 * 3 : (n + 1) / 2 * 2;
+    int is_win64_head = sizeof(void *) == 8 && fn[0] == 0x48 && fn[1] == 0x89 && fn[2] == 0x4C && fn[3] == 0x24;
+    int whole = sizeof(void *) == 8 ? (is_win64_head ? (n + 4) / 5 * 5 : (n + 2) / 3 * 3) : (n + 1) / 2 * 2;
     void *entry = (void *)cp_hook;
     memcpy(saved, fn, TOTAL);
     if (sizeof(void *) == 4) near_page = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -217,8 +218,9 @@ static void test_breakpoint(BYTE *fn, UINT want)
     static const struct { BYTE op[2]; DWORD code; } t[] = { { { 0xCC, 0xCC }, EXCEPTION_BREAKPOINT }, { { 0x0F, 0x0B }, EXCEPTION_ILLEGAL_INSTRUCTION } };
     void *h = AddVectoredExceptionHandler(1, bp_veh);
     DWORD old, tmp;
+    int bp_step = (sizeof(void *) == 8 && fn[0] == 0x48 && fn[1] == 0x89 && fn[2] == 0x4C && fn[3] == 0x24) ? 20 : HEAD - 2;
     for (int i = 0; i < 2; i++)
-        for (int at = 0; at < HEAD; at += HEAD - 2) {
+        for (int at = 0; at < HEAD; at += bp_step) {
             g_bp = fn + at;
             g_bp_code = 0;
             memcpy(g_bp_saved, g_bp, 2);
@@ -310,7 +312,7 @@ int main(void)
     if (!cp || !so || !gpa) return 1;
     UINT want = ((cp_t)cp)();
 
-    CHECK(stepped("GetOEMCP", cp, NULL, NULL, 1) == want);
+    CHECK(stepped("GetOEMCP", cp, NULL, NULL, sizeof(void *) == 4) == want);
 #ifdef _WIN64
     CHECK(stepped("GetStockObject", so, (void *)(ULONG_PTR)BLACK_BRUSH, NULL, 1) == (ULONG_PTR)GetStockObject(BLACK_BRUSH));
     CHECK(stepped("GetProcAddress", gpa, k, "GetOEMCP", 0) == (ULONG_PTR)cp);   /* (its head uses r8) */
@@ -325,7 +327,7 @@ int main(void)
     test_hook(cp, 12, want);
     test_hook(cp, 14, want);
     test_breakpoint(cp, want);
-    CHECK(stepped("GetOEMCP again", cp, NULL, NULL, 1) == want);
+    CHECK(stepped("GetOEMCP again", cp, NULL, NULL, sizeof(void *) == 4) == want);
     test_stub();
 
     printf(fails ? "X64_THUNK_DISPATCH_1440 FAIL (%d)\n" : "X64_THUNK_DISPATCH_1440 OK\n", fails);
