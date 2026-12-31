@@ -12,6 +12,11 @@
  *     plus forwarding for WebBrowser / InternetExplorer / TaskbarList / urlmon classes.
  */
 #include "titania.h"
+
+#define SHDOC_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "user.h"
@@ -1322,7 +1327,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (!pidl) return owner->SetURL(nullptr, 0);
             if (!tt_mem_readable(pidl, 2)) return E_INVALIDARG;
             typedef BOOL (WINAPI *sgp_t)(const void *, WCHAR *);
-            auto fn = (sgp_t)tt_builtin_lookup("shell32", "SHGetPathFromIDListW");
+            auto fn = (sgp_t)SHDOC_BUILTIN("shell32", "SHGetPathFromIDListW");
             if (!fn) return E_FAIL;
             WCHAR path[260];
             path[0] = 0;
@@ -2224,7 +2229,7 @@ class UrlHistoryObj final : public tt::Com<UrlHistoryObj, IUrlHistoryStg2_shdoc>
     {
         typedef void (WINAPI *gst_t)(tt_shdocvw_com::FILETIME_sd *);
         tt_shdocvw_com::FILETIME_sd ft{};
-        if (auto fn = (gst_t)tt_builtin_lookup("kernel32", "GetSystemTimeAsFileTime")) fn(&ft);
+        if (auto fn = (gst_t)SHDOC_BUILTIN("kernel32", "GetSystemTimeAsFileTime")) fn(&ft);
         return ft;
     }
 public:
@@ -2331,7 +2336,7 @@ public:
         if (!tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
         typedef HRESULT (WINAPI *cum_t)(ttcom::IMoniker *, LPCWSTR, ttcom::IMoniker **);
         typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
-        auto fn_cum = (cum_t)tt_builtin_lookup("urlmon", "CreateURLMoniker");
+        auto fn_cum = (cum_t)SHDOC_BUILTIN("urlmon", "CreateURLMoniker");
         if (!fn_cum) return E_FAIL;
         ttcom::IMoniker *mk = nullptr;
         HRESULT hr = fn_cum(nullptr, (LPCWSTR)url_copy.c_str(), &mk);
@@ -2346,7 +2351,7 @@ public:
             return S_OK;
         }
         ttcom::IBindCtx *bc = nullptr;
-        if (auto fn_cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx")) fn_cbc(0, &bc);
+        if (auto fn_cbc = (cbc_t)SHDOC_BUILTIN("ole32", "CreateBindCtx")) fn_cbc(0, &bc);
         if (bc) {
             refs.hold(bc, [](void *p) { tt::AppCall app; static_cast<ttcom::IBindCtx *>(p)->Release(); });
             { tt::AppCall app; hr = mk->BindToObject(bc, nullptr, g, ppvOut); }
@@ -2614,7 +2619,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
         if (g_pn) refs.hold(g_pn, tt_heap_free);
         if (!g_pidl && !g_pn && !have_empty_pidl) return nullptr;
         typedef HRESULT (WINAPI *sgdf_t)(tt_shdocvw_com::IShellFolder_sd **);
-        auto fn_df = (sgdf_t)tt_builtin_lookup("shell32", "SHGetDesktopFolder");
+        auto fn_df = (sgdf_t)SHDOC_BUILTIN("shell32", "SHGetDesktopFolder");
         if (!fn_df) return nullptr;
         tt_shdocvw_com::IShellFolder_sd *desk = nullptr;
         if (fn_df(&desk) < 0 || !desk) return nullptr;
@@ -2914,7 +2919,7 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
             HRESULT hr = CLASS_E_CLASSNOTAVAILABLE;
             if (fn && tt_code_callable((const void *)fn)) {
                 tt::UnwindUndo h_undo(h, [](void *p) {
-                    if (auto f = (fl_fn)tt_builtin_lookup("kernel32", "FreeLibrary"))
+                    if (auto f = (fl_fn)SHDOC_BUILTIN("kernel32", "FreeLibrary"))
                         f((HMODULE)p);
                 });
                 { tt::AppCall app; hr = fn(rclsid, riid, ppv); }

@@ -7,6 +7,11 @@
  * symbol functions forward to dbghelp.dll via src/loader.cpp.
  */
 #include "titania.h"
+
+#define IMGHLP_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/endian.h"
@@ -1986,7 +1991,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
             tt_heap_free(g_dll);
             tt_heap_free(g_sym);
             if (dep_loaded && dep_mod) {
-                if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary"))
+                if (auto fl = (BOOL (WINAPI *)(HMODULE))IMGHLP_BUILTIN("kernel32", "FreeLibrary"))
                     fl(dep_mod);
                 dep_mod = nullptr;
                 dep_loaded = false;
@@ -2059,10 +2064,10 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                 if (!resolve_image_path(bs->dll_name.c_str(), dll_path_c, true, bs->resolved_dll))
                     bs->resolved_dll = bs->dll_name;
 
-                auto k32_gmh  = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "GetModuleHandleA");
-                auto k32_llex = (HMODULE (WINAPI *)(const char *, HANDLE, DWORD))tt_builtin_lookup("kernel32", "LoadLibraryExA");
-                auto k32_fl   = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
-                auto k32_gpa  = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
+                auto k32_gmh  = (HMODULE (WINAPI *)(const char *))IMGHLP_BUILTIN("kernel32", "GetModuleHandleA");
+                auto k32_llex = (HMODULE (WINAPI *)(const char *, HANDLE, DWORD))IMGHLP_BUILTIN("kernel32", "LoadLibraryExA");
+                auto k32_fl   = (BOOL (WINAPI *)(HMODULE))IMGHLP_BUILTIN("kernel32", "FreeLibrary");
+                auto k32_gpa  = (void *(WINAPI *)(HMODULE, const char *))IMGHLP_BUILTIN("kernel32", "GetProcAddress");
                 HMODULE dep_mod = k32_gmh ? k32_gmh(bs->resolved_dll.c_str()) : nullptr;
                 if (!dep_mod && k32_gmh && bs->resolved_dll != bs->dll_name) dep_mod = k32_gmh(bs->dll_name.c_str());
                 bs->dep_mod = dep_mod;
@@ -2503,8 +2508,8 @@ static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSi
 
     typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
     typedef BOOL  (WINAPI *vfree_t)(void *, SIZE_T, DWORD);
-    auto pVAlloc = (valloc_t)tt_builtin_lookup("kernel32", "VirtualAlloc");
-    auto pVFree  = (vfree_t)tt_builtin_lookup("kernel32", "VirtualFree");
+    auto pVAlloc = (valloc_t)IMGHLP_BUILTIN("kernel32", "VirtualAlloc");
+    auto pVFree  = (vfree_t)IMGHLP_BUILTIN("kernel32", "VirtualFree");
     uint8_t *out = pVAlloc ? (uint8_t *)pVAlloc(nullptr, (SIZE_T)new_total, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) : nullptr;
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
 

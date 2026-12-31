@@ -12,6 +12,11 @@
  * Also CoGetPSClsid/CoRegisterPSClsid (proxy/stub CLSIDs).
  */
 #include "sxs_com.h"
+
+#define MARSHAL_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "istream.h"
 #include "oleauto.h"
 #include "orpc.h"
@@ -1826,7 +1831,7 @@ public:
                 if (!already) {
                     typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
                     static const GUID IID_IPSFactoryBuffer_loc = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
-                    cgco_t cgco = (cgco_t)tt_builtin_lookup("ole32", "CoGetClassObject");
+                    cgco_t cgco = (cgco_t)MARSHAL_BUILTIN("ole32", "CoGetClassObject");
                     tt_marshal_ps::IPSFactoryBuffer_m *ps = nullptr;
                     if (cgco && cgco(&ps_clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, &IID_IPSFactoryBuffer_loc, (void **)&ps) >= 0 && ps) {
                         tt::UnwindUndo ps_undo(ps, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
@@ -2394,13 +2399,13 @@ struct InprocProxyManager {
                     }
                     if (act == 0xFFFFFFFFu) return RPC_E_CALL_REJECTED_M;
                     if (act >= 100) {
-                        auto slp = (void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "Sleep");
+                        auto slp = (void (WINAPI *)(DWORD))MARSHAL_BUILTIN("kernel32", "Sleep");
                         if (slp) slp(act > 1000 ? 1000 : act);
                     }
                     continue;
                 }
                 if (ctx.servercall == 1 /* SERVERCALL_REJECTED */) return RPC_E_CALL_REJECTED_M;
-                auto slp = (void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "Sleep");
+                auto slp = (void (WINAPI *)(DWORD))MARSHAL_BUILTIN("kernel32", "Sleep");
                 if (slp) slp(10);
             }
             return RPC_E_CALL_REJECTED_M;
@@ -2967,7 +2972,7 @@ struct InprocProxyManager {
                 if (id_ref) refs.hold(id_ref, rel_unk);
                 typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
                 static const GUID IID_IPSFactoryBuffer_loc = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
-                cgco_t cgco = (cgco_t)tt_builtin_lookup("ole32", "CoGetClassObject");
+                cgco_t cgco = (cgco_t)MARSHAL_BUILTIN("ole32", "CoGetClassObject");
                 tt_marshal_ps::IPSFactoryBuffer_m *ps = nullptr;
                 if (id_ref && cgco && cgco(&ps_clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, &IID_IPSFactoryBuffer_loc, (void **)&ps) >= 0 && ps) {
                     tt::UnwindUndo ps_undo(ps, rel_unk);
@@ -3142,12 +3147,12 @@ HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool *adopted_strong, long src_ap
         *adopted_strong = false;   /* pm now owns the strong ref (~InprocProxyManager releases it if qi() fails) */
         if (handler_clsid) {
             typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-            auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+            auto cci = (cci_t)MARSHAL_BUILTIN("ole32", "CoCreateInstance");
             tt::IUnknown *hi = nullptr;
             HRESULT hhr = cci ? cci(handler_clsid, &pm->unk, 2 /* CLSCTX_INPROC_HANDLER */, &IID_IUnknown, (void **)&hi) : E_FAIL;
             if ((hhr < 0 || !hi)) {
                 typedef HRESULT (WINAPI *odh_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
-                auto odh = (odh_t)tt_builtin_lookup("ole32", "OleCreateDefaultHandler");
+                auto odh = (odh_t)MARSHAL_BUILTIN("ole32", "OleCreateDefaultHandler");
                 if (odh) hhr = odh(handler_clsid, &pm->unk, &IID_IUnknown, (void **)&hi);
             }
             if (hhr >= 0 && hi) pm->handler_inner = hi;
@@ -3793,7 +3798,7 @@ HRESULT unmarshaller(const GUID &clsid, IMarshal_ **out)
     }
     if (clsid == CLSID_InProcFreeMarshaler_) return create_ftm(IID_IMarshal_, (void **)out);
     typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
-    cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+    cci_t cci = (cci_t)MARSHAL_BUILTIN("ole32", "CoCreateInstance");
     return cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMarshal_, (void **)out) : REGDB_E_CLASSNOTREG;
 }
 }   /* namespace */
@@ -4375,7 +4380,7 @@ class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
             const GUID *piid = tt_refiid_ptr(iid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
             typedef HRESULT (WINAPI *odh_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
-            auto odh = (odh_t)tt_builtin_lookup("ole32", "OleCreateDefaultHandler");
+            auto odh = (odh_t)MARSHAL_BUILTIN("ole32", "OleCreateDefaultHandler");
             return odh ? odh(&CLSID_PSFactoryBuffer_, outer, piid, out) : (HRESULT)0x80040111;
         }
         HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
@@ -4824,7 +4829,7 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
     WCHAR wpath[96], value[64];
     tt_utf8_to_utf16(path, -1, wpath, 96);
     typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    getv_t getv = (getv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    getv_t getv = (getv_t)MARSHAL_BUILTIN("advapi32", "RegGetValueW");
     DWORD size = sizeof value;
     HANDLE hkcr = (HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */;
     LONG rc = getv ? getv(hkcr, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size) : 1;

@@ -10,6 +10,11 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
+
+#define FUSION_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "istream.h"
 #include "util/try_alloc.h"
 #include "util/call_refs.h"
@@ -581,9 +586,9 @@ static std::string get_clr_version_utf8()
     typedef BOOL (WINAPI *gmhe_fn)(DWORD, LPCSTR, HMODULE *);
     typedef FARPROC (WINAPI *gpa_fn)(HMODULE, LPCSTR);
     typedef BOOL (WINAPI *fl_fn)(HMODULE);
-    auto gmhe = (gmhe_fn)tt_builtin_lookup("kernel32", "GetModuleHandleExA");
-    auto gpa  = (gpa_fn)tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto fl   = (fl_fn)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto gmhe = (gmhe_fn)FUSION_BUILTIN("kernel32", "GetModuleHandleExA");
+    auto gpa  = (gpa_fn)FUSION_BUILTIN("kernel32", "GetProcAddress");
+    auto fl   = (fl_fn)FUSION_BUILTIN("kernel32", "FreeLibrary");
     if (gmhe && gpa && fl) {
         DWORD saved_err = tt_get_last_error();
         HMODULE hm = nullptr;
@@ -596,7 +601,7 @@ static std::string get_clr_version_utf8()
                 tt::GuestScratch<CorVerBuf> buf;
                 if (buf) {
                     tt::UnwindUndo hm_undo(hm, [](void *p) {
-                        if (auto f = (fl_fn)tt_builtin_lookup("kernel32", "FreeLibrary"))
+                        if (auto f = (fl_fn)FUSION_BUILTIN("kernel32", "FreeLibrary"))
                             f((HMODULE)p);
                     });
                     tt::UnwindUndo buf_undo(buf.heap ? (void *)buf.get() : nullptr, [](void *p) {
@@ -762,12 +767,20 @@ struct FusionRegApi {
     typedef LONG (WINAPI *del_key_ex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
 
-    create_t     create     = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    open_t       open       = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    set_t        set        = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    query_t      query      = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    del_key_ex_t del_key_ex = (del_key_ex_t)tt_builtin_lookup("advapi32", "RegDeleteKeyExW");
-    close_t      close      = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    create_t     create;
+    open_t       open;
+    set_t        set;
+    query_t      query;
+    del_key_ex_t del_key_ex;
+    close_t      close;
+
+    FusionRegApi()
+        : create((create_t)FUSION_BUILTIN("advapi32", "RegCreateKeyExW")),
+          open((open_t)FUSION_BUILTIN("advapi32", "RegOpenKeyExW")),
+          set((set_t)FUSION_BUILTIN("advapi32", "RegSetValueExW")),
+          query((query_t)FUSION_BUILTIN("advapi32", "RegQueryValueExW")),
+          del_key_ex((del_key_ex_t)FUSION_BUILTIN("advapi32", "RegDeleteKeyExW")),
+          close((close_t)FUSION_BUILTIN("advapi32", "RegCloseKey")) {}
 
     bool ok() const { return create && open && set && query && del_key_ex && close; }
 };

@@ -4,6 +4,11 @@
  * universal/remote name resolution, provider/network info, and per-thread extended error state.
  */
 #include "titania.h"
+
+#define MPR_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -390,10 +395,10 @@ static void ensure_provider_order_keys()
     using reg_query_t  = LONG (WINAPI *)(HANDLE, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
     using reg_set_t    = LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, const BYTE *, DWORD);
     using reg_close_t  = LONG (WINAPI *)(HANDLE);
-    auto rcreate = (reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExA");
-    auto rquery  = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExA");
-    auto rset    = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExA");
-    auto rclose  = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rcreate = (reg_create_t)MPR_BUILTIN("advapi32", "RegCreateKeyExA");
+    auto rquery  = (reg_query_t)MPR_BUILTIN("advapi32", "RegQueryValueExA");
+    auto rset    = (reg_set_t)MPR_BUILTIN("advapi32", "RegSetValueExA");
+    auto rclose  = (reg_close_t)MPR_BUILTIN("advapi32", "RegCloseKey");
     if (!rcreate || !rquery || !rset || !rclose) return;
     static const char *const paths[] = {
         "System\\CurrentControlSet\\Control\\NetworkProvider\\Order",
@@ -2538,9 +2543,9 @@ static DWORD mpr_save_conn_reg(HANDLE parent_key, const std::u16string &provider
     using reg_create_w_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     using reg_set_w_t    = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     using reg_close_t    = LONG (WINAPI *)(HANDLE);
-    auto rcreate = (reg_create_w_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset    = (reg_set_w_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose  = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rcreate = (reg_create_w_t)MPR_BUILTIN("advapi32", "RegCreateKeyExW");
+    auto rset    = (reg_set_w_t)MPR_BUILTIN("advapi32", "RegSetValueExW");
+    auto rclose  = (reg_close_t)MPR_BUILTIN("advapi32", "RegCloseKey");
     if (!rcreate || !rset || !rclose) return wnet_ret(WN_NOT_SUPPORTED_);
 
     HANDLE base = parent_key;

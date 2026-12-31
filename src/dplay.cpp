@@ -18,6 +18,11 @@
  *   - dpwsockx.dll : SPInit (#1)
  */
 #include "titania.h"
+
+#define DPLAY_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/url_pct.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
@@ -2049,8 +2054,8 @@ static bool dp_launch_exe(const std::u16string &exe, const std::u16string &cmdli
     struct PROCESS_INFO_ { HANDLE hp, ht; DWORD pid, tid; };
     typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto pCreateProc = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
-    auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto pCreateProc = (cpw_t)DPLAY_BUILTIN("kernel32", "CreateProcessW");
+    auto pCloseHandle = (ch_t)DPLAY_BUILTIN("kernel32", "CloseHandle");
     if (!pCreateProc) return false;
     STARTUPINFOW_ si = {};
     si.cb = sizeof(si);
@@ -2474,7 +2479,7 @@ struct DP4Obj {
         }
         if (wsa_started) {
             wsa_started = false;
-            auto wsa_cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup");
+            auto wsa_cleanup = (int (WINAPI *)(void))DPLAY_BUILTIN("ws2_32", "WSACleanup");
             if (wsa_cleanup) wsa_cleanup();
         }
         drop_life_ref();
@@ -2531,7 +2536,7 @@ static bool dp4_send_host(DP4Obj *s, const void *buf, size_t len);
 static void dp4_signal_events(const std::vector<HANDLE> &evs)
 {
     if (evs.empty()) return;
-    auto set_ev = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+    auto set_ev = (BOOL (WINAPI *)(HANDLE))DPLAY_BUILTIN("kernel32", "SetEvent");
     if (!set_ev) return;
     for (HANDLE h : evs) if (h) set_ev(h);
 }
@@ -3667,7 +3672,7 @@ static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
         s->initialized = true;
     }
     if (tt_guid_eq(sp, DPSPGUID_TCPIP_)) {
-        auto wsa_startup = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup");
+        auto wsa_startup = (int (WINAPI *)(WORD, void *))DPLAY_BUILTIN("ws2_32", "WSAStartup");
         if (wsa_startup) {
             alignas(8) BYTE wsadata[512] = {};
             if (wsa_startup(0x0002, wsadata) == 0) {
@@ -5703,7 +5708,7 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
     }
     /* Create a real DirectSound secondary 3D buffer via dsound!DirectSoundCreate8 (zero COM calls under s->mtx). */
     typedef HRESULT (WINAPI *dsc8_t)(const GUID *, void **, void *);
-    auto pDSC8 = (dsc8_t)tt_builtin_lookup("dsound", "DirectSoundCreate8");
+    auto pDSC8 = (dsc8_t)DPLAY_BUILTIN("dsound", "DirectSoundCreate8");
     if (!pDSC8) return E_FAIL;
     tt::ComBox<tt::IUnknown> ds_holder;
     {
@@ -5717,7 +5722,7 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *s, DWORD dvid, void *lpdsSrc, DWOR
         tt::UnwindUndo ds_undo(ds_raw, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         typedef HRESULT (WINAPI *scl_t)(void *, HWND, DWORD);
         typedef HWND (WINAPI *gdw_t)(void);
-        auto pGDW = (gdw_t)tt_builtin_lookup("user32", "GetDesktopWindow");
+        auto pGDW = (gdw_t)DPLAY_BUILTIN("user32", "GetDesktopWindow");
         void *scl_fn = nullptr;
         if (tt_peek_com_slot(ds_raw, 6, &scl_fn) && tt_code_callable(scl_fn)) {
             HWND hw = pGDW ? pGDW() : nullptr;
@@ -6093,7 +6098,7 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
         return E_INVALIDARG;
 
     /* Initialize Winsock 2.0 (MAKEWORD(2, 0) = 0x0002) via ws2_32 */
-    auto wsa_startup = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup");
+    auto wsa_startup = (int (WINAPI *)(WORD, void *))DPLAY_BUILTIN("ws2_32", "WSAStartup");
     if (wsa_startup) {
         alignas(8) BYTE wsadata[512] = {};
         if (wsa_startup(0x0002, wsadata) != 0) return DPERR_UNAVAILABLE_;

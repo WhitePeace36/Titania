@@ -28,6 +28,11 @@
  */
 #include "p2_web_ifaces.h"
 #include "titania.h"
+
+#define P2WEB_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
@@ -807,7 +812,7 @@ public:
         if (!ppIUriBuilder || !tt_mem_writable(ppIUriBuilder, sizeof(void *))) return E_POINTER_;
         *ppIUriBuilder = nullptr;
         auto fn = reinterpret_cast<HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, IUnknown **)>(
-            tt_builtin_lookup("urlmon", "CreateIUriBuilder"));
+            P2WEB_BUILTIN("urlmon", "CreateIUriBuilder"));
         if (!fn) return E_NOTIMPL_;
         return fn(nullptr, dwFlags, dwReserved, ppIUriBuilder);
     }
@@ -816,7 +821,7 @@ public:
         if (!ppIUriBuilder || !tt_mem_writable(ppIUriBuilder, sizeof(void *))) return E_POINTER_;
         *ppIUriBuilder = nullptr;
         auto fn = reinterpret_cast<HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, IUnknown **)>(
-            tt_builtin_lookup("urlmon", "CreateIUriBuilder"));
+            P2WEB_BUILTIN("urlmon", "CreateIUriBuilder"));
         if (!fn) return E_NOTIMPL_;
         void *uri_ptr = iuri_;
         ScopedCom<IUnknown> queried;
@@ -1245,7 +1250,7 @@ public:
         std::u16string name;
         if (!safe_read_wstr(szName, &name, false) || name.empty()) return E_INVALIDARG_;
         auto fn = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **)>(
-            tt_builtin_lookup("urlmon", "CreateURLMoniker"));
+            P2WEB_BUILTIN("urlmon", "CreateURLMoniker"));
         if (!fn) return E_NOTIMPL_;
         return fn(nullptr, reinterpret_cast<const WCHAR *>(name.c_str()), ppmk);
     }
@@ -1257,7 +1262,7 @@ public:
             bc.reset(pBC);
             if (pBSC) {
                 auto reg = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IBindCtx *, IUnknown *, IUnknown **, DWORD)>(
-                    tt_builtin_lookup("urlmon", "RegisterBindStatusCallback"));
+                    P2WEB_BUILTIN("urlmon", "RegisterBindStatusCallback"));
                 if (reg) reg(bc.get(), pBSC, nullptr, 0);
             }
             return S_OK;
@@ -1265,11 +1270,11 @@ public:
         ttcom::IBindCtx *nbc = nullptr;
         if (pBSC) {
             auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown *, IUnknown *, ttcom::IBindCtx **)>(
-                tt_builtin_lookup("urlmon", "CreateAsyncBindCtx"));
+                P2WEB_BUILTIN("urlmon", "CreateAsyncBindCtx"));
             if (!create_bc || create_bc(0, pBSC, nullptr, &nbc) < 0 || !nbc) return E_FAIL_;
         } else {
             auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>(
-                tt_builtin_lookup("ole32", "CreateBindCtx"));
+                P2WEB_BUILTIN("ole32", "CreateBindCtx"));
             if (!create_bc || create_bc(0, &nbc) < 0 || !nbc) return E_FAIL_;
         }
         bc.reset(nbc);
@@ -5584,7 +5589,7 @@ public:
             return hr;
         }
         auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(
-            tt_builtin_lookup("ole32", "CoCreateInstance"));
+            P2WEB_BUILTIN("ole32", "CoCreateInstance"));
         if (!cci) return E_FAIL_;
         IUnknown *created = nullptr;
         HRESULT hr = cci(&CLSID_DOMDocument60_, nullptr, 1, &IID_IXMLDOMDocument_, reinterpret_cast<void **>(&created));
@@ -6370,7 +6375,7 @@ HANDLE tt_open_local_url_file(const std::u16string &url, bool require_file_schem
     if (!tt_file_url_to_win_path(url, &dec, &raw, &is_file)) return (HANDLE)(LONG_PTR)-1;
     if (require_file_scheme && !is_file) return (HANDLE)(LONG_PTR)-1;
     auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(
-        tt_builtin_lookup("kernel32", "CreateFileW"));
+        P2WEB_BUILTIN("kernel32", "CreateFileW"));
     if (!cf) return (HANDLE)(LONG_PTR)-1;
     const std::u16string &first = is_file ? dec : raw;
     const std::u16string &second = is_file ? raw : dec;

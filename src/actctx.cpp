@@ -27,6 +27,11 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+
+#define ACTCTX_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/try_alloc.h"
 #include "util/host_name.h"
 #include "util/wow64_mirror.h"
@@ -531,9 +536,9 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len, DWORD *why 
     typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
     typedef void *(WINAPI *load_t)(HMODULE, HANDLE);
     typedef DWORD (WINAPI *size_t_)(HMODULE, HANDLE);
-    find_t find = (find_t)tt_builtin_lookup("kernel32", "FindResourceW");
-    load_t load = (load_t)tt_builtin_lookup("kernel32", "LoadResource");
-    size_t_ size = (size_t_)tt_builtin_lookup("kernel32", "SizeofResource");
+    find_t find = (find_t)ACTCTX_BUILTIN("kernel32", "FindResourceW");
+    load_t load = (load_t)ACTCTX_BUILTIN("kernel32", "LoadResource");
+    size_t_ size = (size_t_)ACTCTX_BUILTIN("kernel32", "SizeofResource");
     if (!find || !load || !size) return nullptr;
     DWORD err = tt_get_last_error();   /* a module without a manifest is no error of the caller's */
     tt_set_last_error(0);
@@ -580,8 +585,8 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWOR
         close(fd);
         typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
         typedef BOOL (WINAPI *free_t)(HMODULE);
-        lle_t lle = (lle_t)tt_builtin_lookup("kernel32", "LoadLibraryExW");
-        free_t fl = (free_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+        lle_t lle = (lle_t)ACTCTX_BUILTIN("kernel32", "LoadLibraryExW");
+        free_t fl = (free_t)ACTCTX_BUILTIN("kernel32", "FreeLibrary");
         DWORD err = tt_get_last_error();
         HMODULE m = lle ? lle(path, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */) : nullptr;
         DWORD rwhy = 0;
@@ -618,7 +623,7 @@ static std::string external_manifest(const std::string &exe)
 static char *read_raw_process_manifest(size_t *out_len)
 {
     typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
-    gmh_t gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    gmh_t gmh = (gmh_t)ACTCTX_BUILTIN("kernel32", "GetModuleHandleW");
     size_t n = 0;
     char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
     if (!m && tt_main_module && tt_main_module->unix_path) {
@@ -1139,7 +1144,7 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     /* Level 3: best language match */
     if (!dir_counts(id_off, n_named, n_id)) { close(fd); return false; }
     typedef WORD (WINAPI *uil_t)(void);
-    auto uil = (uil_t)tt_builtin_lookup("kernel32", "GetUserDefaultUILanguage");
+    auto uil = (uil_t)ACTCTX_BUILTIN("kernel32", "GetUserDefaultUILanguage");
     WORD ui_lang = uil ? uil() : 0x0409u;
     bool found_lang = false;
     WORD best_lang = 0;
@@ -2632,7 +2637,7 @@ static std::u16string full_path(const WCHAR *path)
     if (path && path[0] == '\\' && path[1] == '\\' && path[2] == '?' && path[3] == '\\')
         return std::u16string((const char16_t *)path, tt_wcslen(path));
     typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    static const gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    const gfpn_t gfpn = (gfpn_t)ACTCTX_BUILTIN("kernel32", "GetFullPathNameW");
     std::u16string r;
     DWORD n = MAX_PATH;
     while (gfpn && n && n >= r.size()) { r.resize(n + 1); n = gfpn(path, (DWORD)r.size(), (WCHAR *)r.data(), nullptr); }
@@ -2642,7 +2647,7 @@ static std::u16string full_path(const WCHAR *path)
 static std::u16string module_path(HMODULE mod)
 {
     typedef DWORD (WINAPI *gmfn_t)(HMODULE, LPWSTR, DWORD);
-    static const gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    const gmfn_t gmfn = (gmfn_t)ACTCTX_BUILTIN("kernel32", "GetModuleFileNameW");
     std::u16string r;
     DWORD n = 0;
     while (gmfn && n == r.size()) {

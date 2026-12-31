@@ -8,6 +8,11 @@
  * queues serialise their items on it (see "work queues allocated by the application").
  */
 #include "mf.h"
+
+#define MFPLAT_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "mf_d3d.h"
 #include "rtworkq.h"
 #include "istream.h"
@@ -2080,9 +2085,9 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    create_t create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    set_t setv = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    create_t create = (create_t)MFPLAT_BUILTIN("advapi32", "RegCreateKeyExW");
+    set_t setv = (set_t)MFPLAT_BUILTIN("advapi32", "RegSetValueExW");
+    close_t closek = (close_t)MFPLAT_BUILTIN("advapi32", "RegCloseKey");
     WCHAR path[512];
     HANDLE k = nullptr;
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms", nullptr);
@@ -2102,7 +2107,7 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
 static WINAPI HRESULT tt_MFTUnregister(GUID clsid)
 {
     typedef LONG (WINAPI *del_t)(HANDLE, const WCHAR *);
-    del_t del = (del_t)tt_builtin_lookup("advapi32", "RegDeleteTreeW");
+    del_t del = (del_t)MFPLAT_BUILTIN("advapi32", "RegDeleteTreeW");
     WCHAR path[512];
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms", nullptr);
     LONG r = del ? del((HANDLE)(ULONG_PTR)0x80000002, path) : 2;

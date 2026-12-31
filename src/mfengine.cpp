@@ -203,7 +203,10 @@ struct IMFMediaEngineClassFactoryEx_ : tt::IUnknown {
 };
 
 /* builtin MF entry points used here (they live in the session/source/sink files) */
-template <class F> static F mfapi(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define MFENG_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 static BSTR bstr_dup(const WCHAR *s) { return s ? tt_SysAllocString(s) : nullptr; }
 
 namespace {
@@ -556,7 +559,7 @@ public:
         delete held_;
         for (size_t i = 0; i < spare_n_; i++) delete spare_[i];
         if (swapchain_handle_) {
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto ch = (BOOL (WINAPI *)(HANDLE))MFENG_BUILTIN("kernel32", "CloseHandle");
             if (ch) ch(swapchain_handle_);
             swapchain_handle_ = nullptr;
         }
@@ -957,8 +960,8 @@ public:
     HRESULT probe(const std::u16string &url, IMFByteStream_ *bs, bool want_frame)
     {
         IMFSourceReader_ *r = nullptr;
-        HRESULT hr = bs ? mfapi<HRESULT (WINAPI *)(IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **)>("mfreadwrite", "MFCreateSourceReaderFromByteStream")(bs, nullptr, &r)
-                        : mfapi<HRESULT (WINAPI *)(const WCHAR *, IMFAttributes_ *, IMFSourceReader_ **)>("mfreadwrite", "MFCreateSourceReaderFromURL")((const WCHAR *)url.c_str(), nullptr, &r);
+        HRESULT hr = bs ? reinterpret_cast<HRESULT (WINAPI *)(IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **)>(MFENG_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromByteStream"))(bs, nullptr, &r)
+                        : reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, IMFAttributes_ *, IMFSourceReader_ **)>(MFENG_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromURL"))((const WCHAR *)url.c_str(), nullptr, &r);
         if (hr < 0) return hr;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         double dur = NAN; DWORD caps = 0;
@@ -1164,7 +1167,7 @@ public:
     HRESULT open_session(const std::u16string &url, IMFByteStream_ *bs, unsigned gen)
     {
         IMFSourceResolver_ *res = nullptr;
-        HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFSourceResolver_ **)>("mfplat", "MFCreateSourceResolver")(&res);
+        HRESULT hr = reinterpret_cast<HRESULT (WINAPI *)(IMFSourceResolver_ **)>(MFENG_BUILTIN("mfplat", "MFCreateSourceResolver"))(&res);
         if (hr < 0) return hr;
         tt::CallRefs refs;
         refs.hold(res);
@@ -1250,7 +1253,7 @@ public:
         IMFMediaSource_ *src = src_ref->ptr;
         IMFPresentationDescriptor_ *pd = pd_ref->ptr;
         IMFTopology_ *topo = nullptr;
-        HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFTopology_ **)>("mf", "MFCreateTopology")(&topo);
+        HRESULT hr = reinterpret_cast<HRESULT (WINAPI *)(IMFTopology_ **)>(MFENG_BUILTIN("mf", "MFCreateTopology"))(&topo);
         if (topo) refs.hold(topo, rel_com);
         DWORD n = 0;
         if (hr >= 0) pd->GetStreamDescriptorCount(&n);
@@ -1269,7 +1272,7 @@ public:
             IMFActivate_ *act = nullptr;
             const std::vector<EffectEntry> *fx = nullptr;
             if (sel && major == MFMediaType_Audio && !got_audio) {
-                if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0 && act) {
+                if (reinterpret_cast<HRESULT (WINAPI *)(IMFActivate_ **)>(MFENG_BUILTIN("mf", "MFCreateAudioRendererActivate"))(&act) >= 0 && act) {
                     refs.hold(act, rel_com);
                     got_audio = true;
                     act->SetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, role);
@@ -1287,7 +1290,7 @@ public:
                     FrameSink *fs = new (std::nothrow) FrameSink(this, gen, use_nv12);
                     if (fs) {
                         refs.hold(fs, rel_com);
-                        if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0 && act) {
+                        if (reinterpret_cast<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>(MFENG_BUILTIN("mf", "MFCreateSampleGrabberSinkActivate"))(t, fs, &act) >= 0 && act) {
                             refs.hold(act, rel_com);
                             got_video = true;
                             fx = &vid_fx;
@@ -1301,7 +1304,7 @@ public:
                     hr = E_OUTOFMEMORY;
                 }
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_RENDERING) {
-                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0 && act) {
+                if (reinterpret_cast<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>(MFENG_BUILTIN("mf", "MFCreateVideoRendererActivate"))(hwnd, &act) >= 0 && act) {
                     refs.hold(act, rel_com);
                     got_video = true;
                     fx = &vid_fx;
@@ -1309,7 +1312,7 @@ public:
             }
             if (!act) { pd->DeselectStream(i); refs.undo(sd); continue; }
             IMFTopologyNode_ *sn = nullptr, *on = nullptr;
-            auto node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
+            auto node = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>(MFENG_BUILTIN("mf", "MFCreateTopologyNode"));
             if (node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn) >= 0 && sn) refs.hold(sn, rel_com);
             if (sn && node(MF_TOPOLOGY_OUTPUT_NODE, &on) >= 0 && on) refs.hold(on, rel_com);
             if (!sn || !on) {
@@ -1360,7 +1363,7 @@ public:
         IMFMediaSession_ *s = nullptr;
         if (hr >= 0 && !got_audio && !got_video) hr = MF_E_TOPO_UNSUPPORTED;
         if (hr >= 0) {
-            hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
+            hr = reinterpret_cast<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>(MFENG_BUILTIN("mf", "MFCreateMediaSession"))(nullptr, &s);
             if (s) refs.hold(s, shut_rel_sess);
         }
         if (hr >= 0 && s) {
@@ -1596,7 +1599,7 @@ public:
             tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
             { tt::ScopedLock l(lock_); s = session_; if (s) s->grab(); }
             if (!s) break;
-            auto get_service = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService");
+            auto get_service = reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>(MFENG_BUILTIN("mf", "MFGetService"));
             IMFSimpleAudioVolume_ *v = nullptr; IMFRateControl_ *rc = nullptr;
             get_service(s->ptr, MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
             get_service(s->ptr, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
@@ -2187,7 +2190,7 @@ public:
             end_self_undo.held(this);
         }
         if (drop_sc) {
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto ch = (BOOL (WINAPI *)(HANDLE))MFENG_BUILTIN("kernel32", "CloseHandle");
             if (ch) ch(drop_sc);
         }
         if (n) refs.hold(n, [](void *p) { drop_notify(static_cast<NotifyRef *>(p)); });
@@ -2750,7 +2753,7 @@ public:
             s = session_; s->grab();
         }
         IMFVideoDisplayControl_ *dc = nullptr;
-        HRESULT hr = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService")(s->ptr, MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&dc);
+        HRESULT hr = reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>(MFENG_BUILTIN("mf", "MFGetService"))(s->ptr, MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&dc);
         s->drop();
         if (hr < 0) return S_OK;   /* the renderer is not up yet */
         hr = dc->SetVideoPosition(src, dst);
@@ -2986,12 +2989,12 @@ public:
         }
         if (!enable) {
             if (old_h) {
-                auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+                auto ch = (BOOL (WINAPI *)(HANDLE))MFENG_BUILTIN("kernel32", "CloseHandle");
                 if (ch) ch(old_h);
             }
             return S_OK;
         }
-        auto fn = (HRESULT (WINAPI *)(DWORD, void *, HANDLE *))tt_builtin_lookup("dcomp", "DCompositionCreateSurfaceHandle");
+        auto fn = (HRESULT (WINAPI *)(DWORD, void *, HANDLE *))MFENG_BUILTIN("dcomp", "DCompositionCreateSurfaceHandle");
         if (!fn) return E_NOTIMPL;
         HANDLE h = nullptr;
         HRESULT hr = fn(0x0003u /* COMPOSITIONOBJECT_ALL_ACCESS */, nullptr, &h);
@@ -3011,7 +3014,7 @@ public:
             }
         }
         if (drop_h) {
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto ch = (BOOL (WINAPI *)(HANDLE))MFENG_BUILTIN("kernel32", "CloseHandle");
             if (ch) ch(drop_h);
         }
         return res;
@@ -3026,7 +3029,7 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!windowless_ || !swapchain_handle_) return MF_E_INVALIDREQUEST;
             auto fn_dup = (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))
-                tt_builtin_lookup("kernel32", "DuplicateHandle");
+                MFENG_BUILTIN("kernel32", "DuplicateHandle");
             if (!fn_dup) return E_FAIL;
             HANDLE cur = (HANDLE)(LONG_PTR)-1;
             if (!fn_dup(cur, swapchain_handle_, cur, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */) || !dup)
@@ -3196,7 +3199,7 @@ public:
         {
             tt::ScopedLock sl(sid_lock);
             if (!proc_session_init) {
-                if (auto ccg = (HRESULT (WINAPI *)(GUID *))tt_builtin_lookup("ole32", "CoCreateGuid")) ccg(&proc_session_id);
+                if (auto ccg = (HRESULT (WINAPI *)(GUID *))MFENG_BUILTIN("ole32", "CoCreateGuid")) ccg(&proc_session_id);
                 proc_session_init = true;
             }
             e->session_id_ = proc_session_id;

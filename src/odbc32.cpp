@@ -13,6 +13,11 @@
  * - odbccu32.dll: All 36 ODBC Cursor Library entrypoints wired to odbc32.
  */
 #include "titania.h"
+
+#define ODBC_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/ascii.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
@@ -744,7 +749,7 @@ struct OdbcDriver {
             if (HMODULE m = d->mod) {
                 d->mod = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
+                auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(ODBC_BUILTIN("kernel32", "FreeLibrary"));
                 if (pFree) pFree(m);
             }
             retry.end();
@@ -863,14 +868,14 @@ static std::u16string resolve_driver_dll_path(const std::u16string &dsn, const s
 static OdbcDriverRef load_odbc_driver(const std::u16string &dll_path, SQLINTEGER odbc_ver)
 {
     if (dll_path.empty()) return nullptr;
-    auto pLoad = reinterpret_cast<HMODULE (WINAPI *)(LPCWSTR)>(tt_builtin_lookup("kernel32", "LoadLibraryW"));
-    auto pGpa = reinterpret_cast<void *(WINAPI *)(HMODULE, const char *)>(tt_builtin_lookup("kernel32", "GetProcAddress"));
+    auto pLoad = reinterpret_cast<HMODULE (WINAPI *)(LPCWSTR)>(ODBC_BUILTIN("kernel32", "LoadLibraryW"));
+    auto pGpa = reinterpret_cast<void *(WINAPI *)(HMODULE, const char *)>(ODBC_BUILTIN("kernel32", "GetProcAddress"));
     if (!pLoad || !pGpa) return nullptr;
     HMODULE mod = pLoad(reinterpret_cast<LPCWSTR>(dll_path.c_str()));
     if (!mod) return nullptr;
     OdbcDriverRef drv(new (std::nothrow) OdbcDriver());
     if (!drv) {
-        auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
+        auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(ODBC_BUILTIN("kernel32", "FreeLibrary"));
         if (pFree) pFree(mod);
         return nullptr;
     }
@@ -5681,7 +5686,7 @@ static WINAPI BOOL tt_SQLRemoveDefaultDataSource(void);
 static bool odbc_check_hwnd(HWND hwnd)
 {
     if (!hwnd) return true;
-    auto is_win = reinterpret_cast<BOOL (WINAPI *)(HWND)>(tt_builtin_lookup("user32", "IsWindow"));
+    auto is_win = reinterpret_cast<BOOL (WINAPI *)(HWND)>(ODBC_BUILTIN("user32", "IsWindow"));
     if (is_win && !is_win(hwnd)) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return false;
@@ -6781,7 +6786,7 @@ static WINAPI INT_PTR tt_SelectTransDlg(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     if (msg == 0x0111u /* WM_COMMAND */) {
         WORD id = (WORD)(wp & 0xFFFFu);
         if (id == 1 /* IDOK */ || id == 2 /* IDCANCEL */) {
-            auto pEndDialog = (BOOL (WINAPI *)(HWND, INT_PTR))tt_builtin_lookup("user32", "EndDialog");
+            auto pEndDialog = (BOOL (WINAPI *)(HWND, INT_PTR))ODBC_BUILTIN("user32", "EndDialog");
             if (pEndDialog && hwnd) pEndDialog(hwnd, (INT_PTR)id);
             return 1;
         }
@@ -6791,8 +6796,8 @@ static WINAPI INT_PTR tt_SelectTransDlg(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
 static BOOL odbc_fill_listbox_w(HWND hDlg, int idListBox, const std::vector<std::pair<std::u16string, std::u16string>> &items)
 {
-    auto pGetDlgItem = (HWND (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetDlgItem");
-    auto pSendMessageW = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+    auto pGetDlgItem = (HWND (WINAPI *)(HWND, int))ODBC_BUILTIN("user32", "GetDlgItem");
+    auto pSendMessageW = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))ODBC_BUILTIN("user32", "SendMessageW");
     if (!pGetDlgItem || !pSendMessageW) return FALSE;
     HWND hLb = pGetDlgItem(hDlg, idListBox);
     if (!hLb) return FALSE;

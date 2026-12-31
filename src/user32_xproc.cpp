@@ -1,5 +1,10 @@
 /* user32_xproc.cpp: messages to other processes' windows, the watcher of other processes, their windows in the window tree (split from user32.cpp) */
 #include "user32_internal.h"
+
+#define XPROC_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -964,7 +969,7 @@ bool tt_user32::xproc_print_window(HWND h, HDC dc, UINT flags)
                     40u, hdr.w, -hdr.h, 1, 32, 0, (DWORD)bytes, 0, 0, 0, 0
                 };
                 typedef int (WINAPI *sditd_t)(HDC, int, int, DWORD, DWORD, int, int, UINT, UINT, const void *, const void *, UINT);
-                if (auto pSditd = (sditd_t)tt_builtin_lookup("gdi32", "SetDIBitsToDevice"))
+                if (auto pSditd = (sditd_t)XPROC_BUILTIN("gdi32", "SetDIBitsToDevice"))
                     pSditd(dc, 0, 0, (DWORD)hdr.w, (DWORD)hdr.h, 0, 0, 0, (UINT)hdr.h, (const uint8_t *)buf.data() + sizeof hdr, &bmi, 0 /* DIB_RGB_COLORS */);
             }
         }
@@ -1050,12 +1055,12 @@ static LRESULT xc_run(tt_sent *s)
         typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
         typedef BOOL (WINAPI *do_t)(HANDLE);
         typedef BOOL (WINAPI *pw_t)(HWND, HDC, UINT);
-        auto pCcdc = (ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC");
-        auto pDdc = (ddc_t)tt_builtin_lookup("gdi32", "DeleteDC");
-        auto pCdibs = (cdibs_t)tt_builtin_lookup("gdi32", "CreateDIBSection");
-        auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
-        auto pDo = (do_t)tt_builtin_lookup("gdi32", "DeleteObject");
-        auto pPw = (pw_t)tt_builtin_lookup("user32", "PrintWindow");
+        auto pCcdc = (ccdc_t)XPROC_BUILTIN("gdi32", "CreateCompatibleDC");
+        auto pDdc = (ddc_t)XPROC_BUILTIN("gdi32", "DeleteDC");
+        auto pCdibs = (cdibs_t)XPROC_BUILTIN("gdi32", "CreateDIBSection");
+        auto pSo = (so_t)XPROC_BUILTIN("gdi32", "SelectObject");
+        auto pDo = (do_t)XPROC_BUILTIN("gdi32", "DeleteObject");
+        auto pPw = (pw_t)XPROC_BUILTIN("user32", "PrintWindow");
         if (!pCcdc || !pDdc || !pCdibs || !pSo || !pDo || !pPw) return FALSE;
         HDC mdc = pCcdc(NULL);
         if (!mdc) return FALSE;
@@ -1702,7 +1707,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         auto cleanup_dde = [&]() {
             if (alloc_packed && post_lp) {
                 typedef BOOL (WINAPI *flp_t)(UINT, LPARAM);
-                if (auto flp = (flp_t)tt_builtin_lookup("user32", "FreeDDElParam")) flp(q->msg, post_lp);
+                if (auto flp = (flp_t)XPROC_BUILTIN("user32", "FreeDDElParam")) flp(q->msg, post_lp);
             }
             if (alloc_g) {
                 if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */) dde_exec_erase(alloc_g);
@@ -1711,7 +1716,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         };
         if (n) {
             typedef LPARAM (WINAPI *pack_t)(UINT, UINT_PTR, UINT_PTR);
-            auto pack = (pack_t)tt_builtin_lookup("user32", "PackDDElParam");
+            auto pack = (pack_t)XPROC_BUILTIN("user32", "PackDDElParam");
             if (q->msg == 0x03E4 /* WM_DDE_ACK */ && n == 16 && pack) {
                 uint64_t pair[2]; memcpy(pair, d, 16);
                 post_lp = pack(q->msg, (UINT_PTR)pair[0], (UINT_PTR)pair[1]);

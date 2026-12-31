@@ -32,6 +32,11 @@
  * ISP/VPN clients and MFC/Delphi "connect to the internet" code import the dial and phonebook functions statically.
  */
 #include "rasapi32_pbk.h"
+
+#define RAS_BUILTIN(dll, name) ({ \
+    static void *tt_cached_slot_ = nullptr; \
+    tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
+})
 #include "util/try_alloc.h"
 #include "util/fiber_tls.h"
 #include <arpa/inet.h>
@@ -280,7 +285,7 @@ DWORD ras_hangup(HANDLE h)
     if (!found) return ERROR_INVALID_HANDLE;
     if (ev || gev) {
         typedef BOOL (WINAPI *set_ev_t)(HANDLE);
-        auto fn = (set_ev_t)tt_builtin_lookup("kernel32", "SetEvent");
+        auto fn = (set_ev_t)RAS_BUILTIN("kernel32", "SetEvent");
         if (fn) {
             if (ev) fn(ev);
             if (gev && gev != ev) fn(gev);
@@ -1754,8 +1759,9 @@ static bool error_text(UINT code, WCHAR *w)
     }
     DWORD saved_gle = tt_get_last_error();
     typedef DWORD (WINAPI *fm_t)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
-    DWORD n = ((fm_t)tt_builtin_lookup("kernel32", "FormatMessageW"))(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, code,
-        0, w, 512, nullptr);
+    auto fm = (fm_t)RAS_BUILTIN("kernel32", "FormatMessageW");
+    DWORD n = fm ? fm(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, code,
+        0, w, 512, nullptr) : 0;
     tt_set_last_error(saved_gle);
     while (n && (w[n - 1] == '\r' || w[n - 1] == '\n' || w[n - 1] == ' ')) n--;
     w[n] = 0;
@@ -1803,9 +1809,9 @@ const struct { const char16_t *name; DWORD def; } ad_params[] = {
 HANDLE const HKCU = (HANDLE)(LONG_PTR)(LONG)0x80000001;
 bool reg_get(const WCHAR *key, const WCHAR *name, DWORD *v)
 {
-    auto open = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto query = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *))tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto close = (LONG (WINAPI *)(HANDLE))tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto open = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))RAS_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto query = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *))RAS_BUILTIN("advapi32", "RegQueryValueExW");
+    auto close = (LONG (WINAPI *)(HANDLE))RAS_BUILTIN("advapi32", "RegCloseKey");
     HANDLE k;
     if (open(HKCU, key, 0, 0x20019 /* KEY_READ */, &k)) return false;
     DWORD type, d, cb = sizeof d;
@@ -1817,9 +1823,9 @@ bool reg_get(const WCHAR *key, const WCHAR *name, DWORD *v)
 DWORD reg_set(const WCHAR *key, const WCHAR *name, DWORD v)
 {
     auto create = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))
-        tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto set = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD))tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto close = (LONG (WINAPI *)(HANDLE))tt_builtin_lookup("advapi32", "RegCloseKey");
+        RAS_BUILTIN("advapi32", "RegCreateKeyExW");
+    auto set = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD))RAS_BUILTIN("advapi32", "RegSetValueExW");
+    auto close = (LONG (WINAPI *)(HANDLE))RAS_BUILTIN("advapi32", "RegCloseKey");
     HANDLE k;
     LONG r = create(HKCU, key, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
     if (r) return (DWORD)r;
