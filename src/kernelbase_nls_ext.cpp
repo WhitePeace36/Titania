@@ -2688,7 +2688,16 @@ static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey,
     }
     std::u16string klow = to_lower_ascii(key);
     tt::ScopedLock lk(g_mui_cache_lock);
-    g_mui_cache_map[std::move(klow)] = std::move(val);
+    auto it = g_mui_cache_map.find(klow);
+    if (it != g_mui_cache_map.end()) {
+        it->second = std::move(val);
+    } else {
+        if (!tt::try_hash_insert_probe(g_mui_cache_map)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_mui_cache_map.emplace(std::move(klow), std::move(val));
+    }
     return TRUE;
 }
 
@@ -4017,7 +4026,13 @@ static WINAPI HRESULT_W705 tt_WerRegisterAdditionalProcess(DWORD pid, DWORD capt
     pthread_mutex_lock(&g_wer_extra_lock);
     bool found = false;
     for (auto &p : g_wer_procs) { if (p.first == pid) { p.second = captureTid; found = true; break; } }
-    if (!found) g_wer_procs.push_back({ pid, captureTid });
+    if (!found) {
+        if (!tt::try_vec_grow(g_wer_procs, g_wer_procs.size() + 1)) {
+            pthread_mutex_unlock(&g_wer_extra_lock);
+            return (HRESULT_W705)0x8007000Eu;
+        }
+        g_wer_procs.push_back({ pid, captureTid });
+    }
     pthread_mutex_unlock(&g_wer_extra_lock);
     return 0;
 }
@@ -4056,6 +4071,10 @@ static WINAPI HRESULT_W705 tt_WerRegisterExcludedMemoryBlock(const void *addr, D
 {
     if (!addr || !size) return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wer_extra_lock);
+    if (!tt::try_vec_grow(g_wer_excl, g_wer_excl.size() + 1)) {
+        pthread_mutex_unlock(&g_wer_extra_lock);
+        return (HRESULT_W705)0x8007000Eu;
+    }
     g_wer_excl.push_back({ (uintptr_t)addr, size });
     pthread_mutex_unlock(&g_wer_extra_lock);
     return 0;

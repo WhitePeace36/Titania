@@ -2814,7 +2814,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
             auto it = dirs->find(o.get());
             if (it == dirs->end()) {
                 cur = tt::try_make_shared<dir_cursor>();
-                if (!cur) { res_st = ST_NO_MEMORY; return; }
+                if (!cur || !tt::try_hash_insert_probe(*dirs)) { cur.reset(); res_st = ST_NO_MEMORY; return; }
                 dirs->emplace(o.get(), cur);
                 __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
             } else {
@@ -2975,25 +2975,32 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
             size_t dir_pfx = 0;
             if (!is_pipe_dir && cls != 12) {
                 size_t dlen = strlen(dirp.get());
-                full.reserve(dlen + 1 + 256);
+                size_t init_cap = 0;
+                if (!tt::checked_add(dlen, (size_t)257u, &init_cap) || !tt::try_str_reserve(full, init_cap)) {
+                    res_st = ST_NO_MEMORY;
+                    return;
+                }
                 full.assign(dirp.get(), dlen);
                 full.push_back('/');
                 dir_pfx = full.size();
             }
             ULONG used = 0, last_end = 0, prev = (ULONG)-1;
-            auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const WCHAR *wn, ULONG nbytes) {
+            auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const WCHAR *wn, ULONG nbytes) -> bool {
                 if (is_pipe_dir) {
-                    if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn, nbytes); return; }
+                    if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn, nbytes); return true; }
                     auto inst = idx < c.pipe_inst.size() ? c.pipe_inst[idx] : std::pair<uint32_t, uint32_t>{ 1, 1 };
                     tt_wr64_le(e + 40, (uint64_t)inst.first);      /* EndOfFile: current instances */
                     tt_wr64_le(e + 48, (uint64_t)inst.second);     /* AllocationSize: maximum instances */
                     tt_wr32_le(e + 56, 0x80u);                     /* FILE_ATTRIBUTE_NORMAL */
                     tt_wr32_le(e + 60, nbytes);
                     memcpy(e + fixed, wn, nbytes);
-                    return;
+                    return true;
                 }
-                if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn, nbytes); return; }
+                if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn, nbytes); return true; }
                 full.resize(dir_pfx);
+                size_t full_need = 0;
+                if (!tt::checked_add(dir_pfx, name.size(), &full_need) || !tt::try_str_reserve(full, full_need))
+                    return false;
                 full.append(name);
                 struct stat st; tt_btime birth;
                 if (tt_stat_birth(use_dfd ? o->u.file.fd : AT_FDCWD, use_dfd ? name.c_str() : full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) {
@@ -3031,6 +3038,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
                 if (cls == 37) tt_wr64_le(e + 96, (uint64_t)st.st_ino);    /* FileId after ShortName[12] */
                 if (cls == 38 || cls == 60) tt_wr64_le(e + 72, (uint64_t)st.st_ino);
                 memcpy(e + fixed, wn, nbytes);
+                return true;
             };
             if (!tt::try_vec_grow(out_buf, len < 65536u ? len : 65536u)) { res_st = ST_NO_MEMORY; return; }
             WCHAR w_sbo[260];
@@ -3057,8 +3065,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
                         uint8_t *tmp = size <= sizeof stack_buf ? stack_buf : (uint8_t *)calloc(1, size);
                         if (!tmp) { res_st = ST_NO_MEMORY; return; }
                         if (tmp == stack_buf) memset(tmp, 0, size);
-                        fill_dir_entry(tmp, pos, name, wn, nbytes);
-                        if (!tt::try_vec_grow(out_buf, len)) {
+                        if (!fill_dir_entry(tmp, pos, name, wn, nbytes) || !tt::try_vec_grow(out_buf, len)) {
                             if (tmp != stack_buf) free(tmp);
                             res_st = ST_NO_MEMORY;
                             return;
@@ -3079,7 +3086,11 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
                 }
                 out_buf.resize((size_t)used + size, 0);
                 uint8_t *e = out_buf.data() + used;
-                fill_dir_entry(e, pos, name, wn, nbytes);
+                if (!fill_dir_entry(e, pos, name, wn, nbytes)) {
+                    out_buf.clear();
+                    res_st = ST_NO_MEMORY;
+                    return;
+                }
                 if (prev != (ULONG)-1) tt_wr32_le(out_buf.data() + prev, used - prev);
                 prev = used;
                 last_end = used + size;
@@ -3829,6 +3840,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                     if (!sb) sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
                     if (!sl) sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
                     void *teb_rep = (TT_64 || !teb) ? (void *)teb : (void *)(teb - 0x2000u);   /* WoW64 reports TEB64 */
+                    if (!tt::try_vec_grow(self_p.threads, self_p.threads.size() + 1)) break;
                     self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, teb_rep, sb, sl, ct, tt_thread_get_nt_priority(t) });
                 }
             }

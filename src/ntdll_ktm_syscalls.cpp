@@ -658,19 +658,26 @@ uint64_t next_tx_seq()
     return seq.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool reg_insert_locked(std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> &m,
-                       const KtmGuid &id, tt_object *o)
+static NTSTATUS reg_insert_status_locked(std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> &m,
+                                         const KtmGuid &id, tt_object *o)
 {
     KtmGuidKey k = guid_key(id);
     auto it = m.find(k);
     if (it != m.end()) {
         if (__atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0)
-            return false;
+            return ST_OBJECT_NAME_COLLISION;
         it->second = o;
-        return true;
+        return ST_OK;
     }
+    if (!tt::try_hash_insert_probe(m)) return ST_NO_MEMORY;
     m.emplace(k, o);
-    return true;
+    return ST_OK;
+}
+
+bool reg_insert_locked(std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> &m,
+                       const KtmGuid &id, tt_object *o)
+{
+    return reg_insert_status_locked(m, id, o) == ST_OK;
 }
 
 void reg_erase_if_match_locked(std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> &m,
@@ -1243,19 +1250,30 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
     std::vector<KtmAsyncWaiter> too_small;
     bool has_waiter = false;
 
+    KtmNotification n_copy;
+    n_copy.tx_key = n.tx_key;
+    n_copy.notif_type = n.notif_type;
+    n_copy.vclock = n.vclock;
+    if (!n.args.empty()) {
+        if (!tt::try_vec_grow(n_copy.args, n.args.size())) return;
+        n_copy.args.assign(n.args.begin(), n.args.end());
+    }
+
     pthread_mutex_lock(&r->nq_mu);
     if (r->closed) {
         pthread_mutex_unlock(&r->nq_mu);
         return;
     }
     while (!r->async_waiters.empty() && r->iocp_obj) {
-        KtmAsyncWaiter w = r->async_waiters.front();
-        r->async_waiters.pop_front();
-        if (w.buf_len < total) {
-            too_small.push_back(w);
+        const KtmAsyncWaiter &front = r->async_waiters.front();
+        if (front.buf_len < total) {
+            if (!tt::try_vec_grow(too_small, too_small.size() + 1)) break;
+            too_small.push_back(front);
+            r->async_waiters.pop_front();
             continue;
         }
-        waiter = w;
+        waiter = front;
+        r->async_waiters.pop_front();
         has_waiter = true;
         break;
     }
@@ -1269,8 +1287,10 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
     }
     if (!has_waiter) {
         /* Re-queue before completing too-small waiters so an immediate retry never misses n. */
-        if (!too_small.empty()) r->nq.push_front(n);
-        else r->nq.push_back(n);
+        if (tt::try_deque_push_ok(r->nq)) {
+            if (!too_small.empty()) r->nq.push_front(std::move(n_copy));
+            else r->nq.push_back(std::move(n_copy));
+        }
         /* nq_cv is shared with r->completing.wait; broadcast so a completing waiter cannot steal the wakeup */
         pthread_cond_broadcast(&r->nq_cv);
     }
@@ -1327,6 +1347,7 @@ void tx_notify_enlistments(const KtmGuid &tx_id, ULONG notif_bit, int64_t vclock
             if (e->phase == 5 /* readonly */) continue;
             if (superior_only && !(e->create_opts & EN_OPT_SUPERIOR)) continue;
             if (!(e->mask & notif_bit)) continue;
+            if (!tt::try_vec_grow(pushes, pushes.size() + 1)) break;
             tt_object *rmo = reg_find_addref_locked(reg.rms, e->rm_id);
             if (!rmo) continue;
             KtmNotification kn{};
@@ -1400,7 +1421,7 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
     return publish_object_reg(o, KIND_TX, canon_name, oa_attrs, access, sd, out, [&]() -> NTSTATUS {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        return reg_insert_locked(reg.txs, id, o) ? ST_OK : ST_OBJECT_NAME_COLLISION;
+        return reg_insert_status_locked(reg.txs, id, o);
     });
 }
 
@@ -1497,8 +1518,7 @@ static WINAPI NTSTATUS tt_NtCreateTransactionManager(HANDLE *tm_handle, DWORD de
                     return ST_TM_RECOVERY_NAME_COLLISION;
             }
         }
-        tt_ktm::reg_insert_locked(reg.tms, m->id, o);
-        return ST_OK;
+        return tt_ktm::reg_insert_status_locked(reg.tms, m->id, o);
     });
 }
 
@@ -1926,7 +1946,7 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
     return publish_object_reg(o, tt_ktm::KIND_RM, canon_name, oa_attrs, desired_access, sd, rm_handle, [&]() -> NTSTATUS {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        return tt_ktm::reg_insert_locked(reg.rms, id, o) ? ST_OK : ST_OBJECT_NAME_COLLISION;
+        return tt_ktm::reg_insert_status_locked(reg.rms, id, o);
     });
 }
 
@@ -2140,6 +2160,11 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
             lk.unlock();
             write_opt_retlen(ret_len, 0);
             return ST_TIMEOUT;
+        }
+        if (!tt::try_deque_push_ok(r->async_waiters)) {
+            lk.unlock();
+            write_opt_retlen(ret_len, 0);
+            return ST_NO_MEMORY;
         }
         __atomic_fetch_add(&tt_ktm::g_ktm_async_active, 1u, __ATOMIC_SEQ_CST);
         r->async_waiters.push_back({ notif_buf, notif_len, ret_len, async_ctx, tt_issuer() });
@@ -2628,8 +2653,7 @@ static WINAPI NTSTATUS tt_NtCreateEnlistment(HANDLE *en_handle, DWORD desired_ac
                     return ST_TRANSACTION_SUPERIOR_EXISTS;
             }
         }
-        tt_ktm::reg_insert_locked(reg.enlists, e->id, o);
-        return ST_OK;
+        return tt_ktm::reg_insert_status_locked(reg.enlists, e->id, o);
     });
 }
 
@@ -3029,6 +3053,7 @@ void tt_ktm_thread_gone(uint64_t serial)
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         for (const auto &kv : reg.rms) {
+            if (!tt::try_vec_grow(rms, rms.size() + 1)) break;
             tt_object *o = kv.second;
             int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
             while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -3039,19 +3064,22 @@ void tt_ktm_thread_gone(uint64_t serial)
         auto *r = (tt_ktm::rm_state *)rm_obj->u.custom.data;
         if (!r) continue;
         std::vector<tt_ktm::KtmAsyncWaiter> cancelled;
+        uint32_t erased_count = 0;
         tt::Ref iocp_post_obj;
         ULONG_PTR iocp_key = 0;
         pthread_mutex_lock(&r->nq_mu);
         for (auto it = r->async_waiters.begin(); it != r->async_waiters.end();) {
             if (it->issuer == serial) {
-                cancelled.push_back(*it);
+                if (tt::try_vec_grow(cancelled, cancelled.size() + 1))
+                    cancelled.push_back(*it);
+                erased_count++;
                 it = r->async_waiters.erase(it);
             } else {
                 ++it;
             }
         }
-        if (!cancelled.empty()) {
-            if (r->iocp_obj) {
+        if (erased_count) {
+            if (r->iocp_obj && !cancelled.empty()) {
                 tt_object *raw_iocp = r->iocp_obj.get();
                 __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
                 iocp_post_obj = tt::Ref(raw_iocp);
@@ -3065,9 +3093,9 @@ void tt_ktm_thread_gone(uint64_t serial)
                 tt_iocp_post(iocp_post_obj.get(), iocp_key, (void *)w.ctx, (DWORD)ST_CANCELLED, 0);
         }
         pthread_mutex_lock(&r->nq_mu);
-        if (!cancelled.empty()) {
+        if (erased_count) {
             r->completing.end(&r->nq_cv);
-            __atomic_fetch_sub(&tt_ktm::g_ktm_async_active, (uint32_t)cancelled.size(), __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&tt_ktm::g_ktm_async_active, erased_count, __ATOMIC_RELEASE);
         }
         r->completing.wait(&r->nq_cv, &r->nq_mu);
         pthread_mutex_unlock(&r->nq_mu);

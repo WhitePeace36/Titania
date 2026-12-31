@@ -231,15 +231,19 @@ const MESSAGE_RESOURCE_ENTRY_ *builtin_message_entry(const char *text)
     uint8_t *buf = (uint8_t *)calloc(1, total);
     const MESSAGE_RESOURCE_ENTRY_ *e = nullptr;
     if (buf) {
-        WORD len16 = (WORD)total, flags16 = 1 /* MESSAGE_RESOURCE_UNICODE */;
-        memcpy(buf, &len16, 2);
-        memcpy(buf + 2, &flags16, 2);
-        for (size_t i = 0; i < slen; i++) {
-            uint16_t ch = (uint8_t)text[i];
-            memcpy(buf + 4 + i * 2, &ch, 2);
+        if (!tt::try_hash_insert_probe(builtin_msg_cache)) {
+            free(buf);
+        } else {
+            WORD len16 = (WORD)total, flags16 = 1 /* MESSAGE_RESOURCE_UNICODE */;
+            memcpy(buf, &len16, 2);
+            memcpy(buf + 2, &flags16, 2);
+            for (size_t i = 0; i < slen; i++) {
+                uint16_t ch = (uint8_t)text[i];
+                memcpy(buf + 4 + i * 2, &ch, 2);
+            }
+            e = (const MESSAGE_RESOURCE_ENTRY_ *)buf;
+            builtin_msg_cache[text] = e;
         }
-        e = (const MESSAGE_RESOURCE_ENTRY_ *)buf;
-        builtin_msg_cache[text] = e;
     }
     pthread_mutex_unlock(&builtin_msg_lock);
     return e;

@@ -2256,7 +2256,7 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
         if (b->primary) {
             if (wfd >= 0) build_show_primary(out, b);
         } else {
-            if ((!was || was->primary) && wfd >= 0) out += "\033[?1049h";
+            if ((!was || was->primary) && wfd >= 0 && tt::try_str_reserve(out, out.size() + 8)) out += "\033[?1049h";
             build_draw_all(out, b);
         }
     }
@@ -2327,33 +2327,51 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
     copy.p[n] = 0;
     ensure_title_inited();
     size_t cn = 0;
+    std::string title_u8;
+    int tty_fd = -1;
+    bool may_pcon = pcon_out_fd() >= 0;
+    if (!may_pcon) tty_fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
+    if (may_pcon || tty_fd >= 0) {
+        tt::guest_array<WCHAR, 128> clean(n);
+        if (clean.p) {
+            for (size_t i = 0; i < n; i++) if (copy.p[i] >= 0x20) clean.p[cn++] = copy.p[i];
+            title_u8 = tt_u16_to_utf8(clean.p, cn);
+        }
+    }
+    std::string pcon_out;
+    if (may_pcon && !tt::try_str_reserve(pcon_out, 32u + title_u8.size())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     {
         tt::ScopedLock l(lock);
         if (!tt::try_str_reserve(title, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         title.assign((const char16_t *)copy.p, n);
-        for (size_t i = 0; i < n; i++) if (copy.p[i] >= 0x20) copy.p[cn++] = copy.p[i];
         if (pcon_out_fd() >= 0) {
-            std::string out;
-            bool first = pcon_ensure_init(out);
-            out += "\033]0;";
-            out += tt_u16_to_utf8(copy.p, cn);
-            out += "\007";
-            if (first) out += "\033[?25h";
-            pcon_write(out);
+            if (tt::try_str_reserve(pcon_out, 32u + title_u8.size())) {
+                bool first = pcon_ensure_init(pcon_out);
+                pcon_out += "\033]0;";
+                pcon_out += title_u8;
+                pcon_out += "\007";
+                if (first) pcon_out += "\033[?25h";
+                pcon_write(pcon_out);
+            }
             return TRUE;
         }
     }
-    int fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
-    if (fd >= 0) {
-        std::string out = "\033]0;";
-        out += tt_u16_to_utf8(copy.p, cn);
-        out += "\007";
-        size_t off = 0;
-        while (off < out.size()) {
-            ssize_t w = write(fd, out.data() + off, out.size() - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) break;
-            off += (size_t)w;
+    if (tty_fd >= 0) {
+        std::string out;
+        if (tt::try_str_reserve(out, 5u + title_u8.size())) {
+            out += "\033]0;";
+            out += title_u8;
+            out += "\007";
+            size_t off = 0;
+            while (off < out.size()) {
+                ssize_t w = write(tty_fd, out.data() + off, out.size() - off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
         }
     }
     return TRUE;

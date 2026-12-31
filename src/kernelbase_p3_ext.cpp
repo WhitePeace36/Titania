@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
+#include "util/try_alloc.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/file_save.h"
@@ -1876,8 +1877,17 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    tt::ScopedLock lk(g_resupd_lock);
-    g_resupd_active[ctx->hglobal] = ctx;
+    {
+        tt::ScopedLock lk(g_resupd_lock);
+        if (g_resupd_active.find(ctx->hglobal) == g_resupd_active.end() &&
+            !tt::try_hash_insert_probe(g_resupd_active)) {
+            lk.unlock();
+            delete ctx;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        g_resupd_active[ctx->hglobal] = ctx;
+    }
     return (HANDLE)ctx->hglobal;
 }
 
@@ -2380,7 +2390,7 @@ static const NLS_LOCALE_DESC_ *get_nls_desc(DWORD lcid)
         tt::ScopedLock lk(g_nls_desc_lock);
         auto it = g_nls_descs.find(lcid);
         if (it != g_nls_descs.end()) res = it->second;
-        else { g_nls_descs[lcid] = d; res = d; }
+        else if (tt::try_hash_insert_probe(g_nls_descs)) { g_nls_descs[lcid] = d; res = d; }
     }
     if (res != d) tt_heap_free(d);
     return res;
@@ -3113,7 +3123,16 @@ static int set_calendar_info_impl(DWORD lcid, DWORD calid, DWORD caltype, std::u
     if (!calid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     tt::ScopedLock lk(g_locale_ov_lock);
     uint64_t key = ((uint64_t)lcid << 32) | ((uint64_t)(calid & 0xFFu) << 24) | (uint64_t)(caltype & 0xFFFFu);
-    g_calendar_overrides[key] = std::move(wdata);
+    auto it = g_calendar_overrides.find(key);
+    if (it != g_calendar_overrides.end()) {
+        it->second = std::move(wdata);
+    } else {
+        if (!tt::try_hash_insert_probe(g_calendar_overrides)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        g_calendar_overrides.emplace(key, std::move(wdata));
+    }
     return 1;
 }
 

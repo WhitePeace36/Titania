@@ -529,7 +529,10 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
             if (lk == "drivername") driver_name = val;
             else if (lk == "symbolfile") symbol_file = val;
         } else if (section == "languages") {
-            if (!key.empty()) languages.push_back(key);
+            if (!key.empty()) {
+                if (!tt::try_vec_grow(languages, languages.size() + 1)) return LP_ERR_OUTOFMEMORY;
+                languages.push_back(std::move(key));
+            }
         } else if (section == "text") {
             /* Format: <SYMBOL>_<LANGID>_NAME or <SYMBOL>_<LANGID>_HELP */
             std::string up = key;
@@ -546,14 +549,39 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
             if (us == std::string::npos || us == 0 || us + 1 >= prefix.size()) continue;
             std::string sym = prefix.substr(0, us);
             std::string lang = prefix.substr(us + 1);
-            if (!sym_seen[sym]) { sym_seen[sym] = true; sym_order.push_back(sym); }
-            lang_entries[lang].push_back({ sym, is_help, val });
+            if (sym_seen.find(sym) == sym_seen.end()) {
+                std::string sym_order_copy, sym_map_key;
+                if (!tt::try_str_reserve(sym_order_copy, sym.size()) ||
+                    !tt::try_str_reserve(sym_map_key, sym.size()) ||
+                    !tt::try_vec_grow(sym_order, sym_order.size() + 1) ||
+                    !tt::try_alloc_probe(sizeof(decltype(sym_seen)::value_type) + 64u))
+                    return LP_ERR_OUTOFMEMORY;
+                sym_order_copy.assign(sym);
+                sym_map_key.assign(sym);
+                sym_seen.emplace(std::move(sym_map_key), true);
+                sym_order.push_back(std::move(sym_order_copy));
+            }
+            auto lit = lang_entries.find(lang);
+            if (lit != lang_entries.end()) {
+                if (!tt::try_vec_grow(lit->second, lit->second.size() + 1)) return LP_ERR_OUTOFMEMORY;
+                lit->second.push_back({ std::move(sym), is_help, std::move(val) });
+            } else {
+                std::vector<TextEntry> nv;
+                if (!tt::try_vec_grow(nv, 1)) return LP_ERR_OUTOFMEMORY;
+                nv.push_back({ std::move(sym), is_help, std::move(val) });
+                if (!tt::try_alloc_probe(sizeof(decltype(lang_entries)::value_type) + 64u))
+                    return LP_ERR_OUTOFMEMORY;
+                lang_entries.emplace(std::move(lang), std::move(nv));
+            }
         }
     }
 
     ustr driver_u16 = utf8_to_u16(driver_name);
     if (!is_valid_reg_subkey_name(driver_u16)) return LP_ERR_BAD_FORMAT;
-    if (languages.empty()) languages.push_back("009");
+    if (languages.empty()) {
+        if (!tt::try_vec_grow(languages, 1)) return LP_ERR_OUTOFMEMORY;
+        languages.push_back("009");
+    }
     for (const std::string &lang : languages) {
         if (!is_valid_lang_id(utf8_to_u16(lang))) return LP_ERR_BAD_FORMAT;
     }
@@ -588,7 +616,12 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
     for (const std::string &sym : sym_order) {
         if (!sym_offsets.count(sym)) {
             if (next_auto > (uint64_t)UINT32_MAX) return LP_ERR_INVALID_DATA;
-            sym_offsets[sym] = (DWORD)next_auto;
+            std::string sk;
+            if (!tt::try_str_reserve(sk, sym.size()) ||
+                !tt::try_alloc_probe(sizeof(decltype(sym_offsets)::value_type) + 64u))
+                return LP_ERR_OUTOFMEMORY;
+            sk.assign(sym);
+            sym_offsets.emplace(std::move(sk), (DWORD)next_auto);
             next_auto += 2u;
         }
     }
@@ -635,9 +668,12 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
                 ustr txt = utf8_to_u16(te.text);
                 bool replaced = false;
                 for (auto &p : vec) {
-                    if (p.first == idx) { p.second = txt; replaced = true; break; }
+                    if (p.first == idx) { p.second = std::move(txt); replaced = true; break; }
                 }
-                if (!replaced) vec.push_back({ idx, txt });
+                if (!replaced) {
+                    if (!tt::try_vec_grow(vec, vec.size() + 1)) return LP_ERR_OUTOFMEMORY;
+                    vec.push_back({ idx, std::move(txt) });
+                }
             }
         }
         reg_set_perf_pairs(lang_key, u"Counter", ctrs);
@@ -688,17 +724,27 @@ DWORD unload_perf_service_locked(const ustr &service_name)
 /* Binary serialization for BackupPerfRegistryToFileW / RestorePerfRegistryFromFileW */
 static const char BACKUP_MAGIC[8] = { 'T', 'P', 'B', 'K', '0', '0', '0', '1' };
 
-void put_u32(std::vector<uint8_t> &b, uint32_t v)
+bool put_u32(std::vector<uint8_t> &b, uint32_t v)
 {
+    size_t need = 0;
+    if (__builtin_add_overflow(b.size(), (size_t)4u, &need) || !tt::try_vec_grow(b, need))
+        return false;
     b.push_back((uint8_t)(v & 0xFF));
     b.push_back((uint8_t)((v >> 8) & 0xFF));
     b.push_back((uint8_t)((v >> 16) & 0xFF));
     b.push_back((uint8_t)((v >> 24) & 0xFF));
+    return true;
 }
 
 bool put_u16str(std::vector<uint8_t> &b, const ustr &s)
 {
     if (s.size() > (size_t)UINT32_MAX / 2u) return false;
+    size_t bytes = 0, add = 0, need = 0;
+    if (__builtin_mul_overflow(s.size(), (size_t)2u, &bytes) ||
+        __builtin_add_overflow(bytes, (size_t)4u, &add) ||
+        __builtin_add_overflow(b.size(), add, &need) ||
+        !tt::try_vec_grow(b, need))
+        return false;
     put_u32(b, (uint32_t)s.size());
     for (char16_t c : s) {
         b.push_back((uint8_t)(c & 0xFF));
@@ -742,25 +788,28 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
 
     std::vector<ustr> all_langs = reg_enum_subkeys(PERFLIB_ROOT);
     std::vector<ustr> langs;
-    for (const ustr &l : all_langs) if (is_valid_lang_id(l)) langs.push_back(l);
+    for (ustr &l : all_langs) {
+        if (!is_valid_lang_id(l)) continue;
+        if (!tt::try_vec_grow(langs, langs.size() + 1)) return LP_ERR_OUTOFMEMORY;
+        langs.push_back(std::move(l));
+    }
     if (langs.size() > UINT32_MAX) return LP_ERR_INVALID_DATA;
 
     std::vector<uint8_t> out;
+    if (!tt::try_vec_grow(out, 8)) return LP_ERR_OUTOFMEMORY;
     out.insert(out.end(), BACKUP_MAGIC, BACKUP_MAGIC + 8);
-    if (!put_u16str(out, comment)) return LP_ERR_INVALID_DATA;
-    put_u32(out, last_ctr);
-    put_u32(out, last_hlp);
-    put_u32(out, (uint32_t)langs.size());
+    if (!put_u16str(out, comment)) return LP_ERR_OUTOFMEMORY;
+    if (!put_u32(out, last_ctr) || !put_u32(out, last_hlp) || !put_u32(out, (uint32_t)langs.size()))
+        return LP_ERR_OUTOFMEMORY;
     for (const ustr &lang : langs) {
         ustr lang_key = PERFLIB_ROOT + u"\\" + lang;
         auto ctrs = reg_get_perf_pairs(lang_key, u"Counter");
         auto hlps = reg_get_perf_pairs(lang_key, u"Help");
         if (ctrs.size() > UINT32_MAX || hlps.size() > UINT32_MAX) return LP_ERR_INVALID_DATA;
-        if (!put_u16str(out, lang)) return LP_ERR_INVALID_DATA;
-        put_u32(out, (uint32_t)ctrs.size());
-        for (const auto &p : ctrs) { put_u32(out, p.first); if (!put_u16str(out, p.second)) return LP_ERR_INVALID_DATA; }
-        put_u32(out, (uint32_t)hlps.size());
-        for (const auto &p : hlps) { put_u32(out, p.first); if (!put_u16str(out, p.second)) return LP_ERR_INVALID_DATA; }
+        if (!put_u16str(out, lang) || !put_u32(out, (uint32_t)ctrs.size())) return LP_ERR_OUTOFMEMORY;
+        for (const auto &p : ctrs) { if (!put_u32(out, p.first) || !put_u16str(out, p.second)) return LP_ERR_OUTOFMEMORY; }
+        if (!put_u32(out, (uint32_t)hlps.size())) return LP_ERR_OUTOFMEMORY;
+        for (const auto &p : hlps) { if (!put_u32(out, p.first) || !put_u16str(out, p.second)) return LP_ERR_OUTOFMEMORY; }
     }
 
     if (tt_save_replace(upath.c_str(), out.data(), out.size()))
@@ -881,7 +930,7 @@ WINAPI DWORD tt_LoadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
     /* Check lodctr switches (/S:<backup>, /R:<restore>, /T:<service>) */
     std::vector<ustr> positional;
     for (size_t i = 0; i < toks.size(); i++) {
-        const ustr &t = toks[i];
+        ustr &t = toks[i];
         if (t.size() >= 2 && (t[0] == u'/' || t[0] == u'-')) {
             char16_t sw = t[1];
             if (sw >= u'a' && sw <= u'z') sw = (char16_t)(sw - 32);
@@ -900,7 +949,8 @@ WINAPI DWORD tt_LoadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
             }
             continue;
         }
-        positional.push_back(t);
+        if (!tt::try_vec_grow(positional, positional.size() + 1)) return LP_ERR_OUTOFMEMORY;
+        positional.push_back(std::move(t));
     }
     if (positional.empty()) return LP_ERR_INVALID_PARAMETER;
 

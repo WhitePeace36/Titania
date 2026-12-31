@@ -14,6 +14,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -398,8 +399,35 @@ static inline flt_state &state()
     return __builtin_expect(p != nullptr, 1) ? *p : *state_init_slow();
 }
 
+static bool try_copy_u16(std::u16string &dst, const std::u16string &src) noexcept
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst.assign(src);
+    return true;
+}
+
+static bool try_copy_filter(filter_record &dst, const filter_record &src) noexcept
+{
+    if (!try_copy_u16(dst.name, src.name) || !try_copy_u16(dst.altitude, src.altitude))
+        return false;
+    dst.frame_id = src.frame_id;
+    return true;
+}
+
+static bool try_copy_instance(filter_instance &dst, const filter_instance &src) noexcept
+{
+    if (!try_copy_u16(dst.filter_name, src.filter_name) ||
+        !try_copy_u16(dst.volume_name, src.volume_name) ||
+        !try_copy_u16(dst.instance_name, src.instance_name) ||
+        !try_copy_u16(dst.altitude, src.altitude))
+        return false;
+    dst.frame_id = src.frame_id;
+    return true;
+}
+
 HANDLE alloc_handle_locked(flt_state &s, std::unique_ptr<flt_handle> h)
 {
+    if (!tt::try_hash_insert_probe(s.handles)) return INVALID_HANDLE_VALUE;
     uintptr_t id = s.next_handle;
     s.next_handle += 4;
     if (s.next_handle < 0x464C0010u) s.next_handle = 0x464C0010u;
@@ -712,8 +740,12 @@ static WINAPI HRESULT tt_FilterAttachAtAltitude(LPCWSTR lpFilterName, LPCWSTR lp
         auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
         if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
-        if (iname.empty()) iname = fname + u" Instance";
-        if (alt.empty()) alt = fit->altitude;
+        if (iname.empty()) {
+            if (!tt::try_str_reserve(iname, fname.size() + 9)) return HR_NOT_ENOUGH_MEMORY;
+            iname.assign(fname);
+            iname.append(u" Instance", 9);
+        }
+        if (alt.empty() && !try_copy_u16(alt, fit->altitude)) return HR_NOT_ENOUGH_MEMORY;
         for (const auto &ex : s.instances) {
             if (u16_ieq(ex.filter_name, fname) && u16_ieq(ex.volume_name, canon_vol) && u16_ieq(ex.instance_name, iname))
                 return HR_FLT_INSTANCE_NAME_COLLISION;
@@ -722,7 +754,15 @@ static WINAPI HRESULT tt_FilterAttachAtAltitude(LPCWSTR lpFilterName, LPCWSTR lp
             size_t need = (iname.size() + 1) * sizeof(WCHAR);
             if (dwCreatedInstanceNameLength < need) return HR_INSUFFICIENT_BUFFER;
         }
-        s.instances.push_back({ fit->name, canon_vol, iname, alt, fit->frame_id });
+        filter_instance rec;
+        if (!try_copy_u16(rec.filter_name, fit->name) ||
+            !try_copy_u16(rec.instance_name, iname) ||
+            !tt::try_vec_grow(s.instances, s.instances.size() + 1))
+            return HR_NOT_ENOUGH_MEMORY;
+        rec.volume_name = std::move(canon_vol);
+        rec.altitude = std::move(alt);
+        rec.frame_id = fit->frame_id;
+        s.instances.push_back(std::move(rec));
     }
     if (lpCreatedInstanceName) {
         size_t bytes = (iname.size() + 1) * sizeof(WCHAR);
@@ -856,8 +896,9 @@ static WINAPI HRESULT tt_FilterCreate(LPCWSTR lpFilterName, HANDLE *hFilter)
         auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, name); });
         if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
         h->kind = flt_handle_kind::filter;
-        h->name = it->name;
+        if (!try_copy_u16(h->name, it->name)) return HR_NOT_ENOUGH_MEMORY;
         out_h = alloc_handle_locked(s, std::move(h));
+        if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(hFilter, &out_h, sizeof out_h)) {
         close_handle(out_h, flt_handle_kind::filter);
@@ -916,7 +957,14 @@ static WINAPI HRESULT tt_FilterFindFirst(DWORD dwInformationClass, LPVOID lpBuff
         if (s.filters.empty()) return HR_NO_MORE_ITEMS;
         hr = serialize_filter_local(s.filters[0], count_filter_instances_locked(s, s.filters[0].name), dwInformationClass, raw);
         if (hr != HR_OK) return hr;
-        if (dwBufferSize >= raw.size()) snap = s.filters;
+        if (dwBufferSize >= raw.size()) {
+            if (!tt::try_vec_grow(snap, s.filters.size())) return HR_NOT_ENOUGH_MEMORY;
+            for (const auto &fr : s.filters) {
+                filter_record copy;
+                if (!try_copy_filter(copy, fr)) return HR_NOT_ENOUGH_MEMORY;
+                snap.push_back(std::move(copy));
+            }
+        }
     }
     hr = write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
     if (hr != HR_OK) return hr;
@@ -929,6 +977,7 @@ static WINAPI HRESULT tt_FilterFindFirst(DWORD dwInformationClass, LPVOID lpBuff
     {
         tt::ScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
+        if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(lpFilterFind, &out_h, sizeof out_h)) {
         close_handle(out_h, flt_handle_kind::filter_find);
@@ -1003,6 +1052,7 @@ static WINAPI HRESULT tt_FilterVolumeFindFirst(DWORD dwInformationClass, LPVOID 
     {
         tt::ScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
+        if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(lpVolumeFind, &out_h, sizeof out_h)) {
         close_handle(out_h, flt_handle_kind::volume_find);
@@ -1078,10 +1128,12 @@ static WINAPI HRESULT tt_FilterInstanceCreate(LPCWSTR lpFilterName, LPCWSTR lpVo
         if (it == s.instances.end()) return HR_FLT_INSTANCE_NOT_FOUND;
 
         h->kind = flt_handle_kind::instance;
-        h->name = it->filter_name;
-        h->secondary = it->volume_name;
-        h->tertiary = it->instance_name;
+        if (!try_copy_u16(h->name, it->filter_name) ||
+            !try_copy_u16(h->secondary, it->volume_name) ||
+            !try_copy_u16(h->tertiary, it->instance_name))
+            return HR_NOT_ENOUGH_MEMORY;
         out_h = alloc_handle_locked(s, std::move(h));
+        if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(hInstance, &out_h, sizeof out_h)) {
         close_handle(out_h, flt_handle_kind::instance);
@@ -1147,7 +1199,13 @@ static WINAPI HRESULT tt_FilterInstanceFindFirst(LPCWSTR lpFilterName, DWORD dwI
         auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
         if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
-        for (const auto &inst : s.instances) if (u16_ieq(inst.filter_name, fname)) matched.push_back(inst);
+        for (const auto &inst : s.instances) {
+            if (!u16_ieq(inst.filter_name, fname)) continue;
+            filter_instance copy;
+            if (!try_copy_instance(copy, inst) || !tt::try_vec_grow(matched, matched.size() + 1))
+                return HR_NOT_ENOUGH_MEMORY;
+            matched.push_back(std::move(copy));
+        }
         if (matched.empty()) return HR_NO_MORE_ITEMS;
         hr = serialize_instance_local(matched[0], dwInformationClass, raw);
         if (hr != HR_OK) return hr;
@@ -1163,6 +1221,7 @@ static WINAPI HRESULT tt_FilterInstanceFindFirst(LPCWSTR lpFilterName, DWORD dwI
     {
         tt::ScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
+        if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(lpFilterInstanceFind, &out_h, sizeof out_h)) {
         close_handle(out_h, flt_handle_kind::instance_find);
@@ -1227,7 +1286,13 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindFirst(LPCWSTR lpVolumeName, DWO
     flt_state &s = state();
     {
         tt::ScopedLock l(s.lock);
-        for (const auto &inst : s.instances) if (u16_ieq(inst.volume_name, canon_vol)) matched.push_back(inst);
+        for (const auto &inst : s.instances) {
+            if (!u16_ieq(inst.volume_name, canon_vol)) continue;
+            filter_instance copy;
+            if (!try_copy_instance(copy, inst) || !tt::try_vec_grow(matched, matched.size() + 1))
+                return HR_NOT_ENOUGH_MEMORY;
+            matched.push_back(std::move(copy));
+        }
         if (matched.empty()) return HR_NO_MORE_ITEMS;
         hr = serialize_instance_local(matched[0], dwInformationClass, raw);
         if (hr != HR_OK) return hr;
@@ -1243,6 +1308,7 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindFirst(LPCWSTR lpVolumeName, DWO
     {
         tt::ScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
+        if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(lpVolumeInstanceFind, &out_h, sizeof out_h)) {
         close_handle(out_h, flt_handle_kind::vol_instance_find);

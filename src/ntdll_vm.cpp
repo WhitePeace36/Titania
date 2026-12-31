@@ -2417,19 +2417,39 @@ void awe_va_unbind_locked(uintptr_t va)
     awe_p2v_remove_va_locked(pfn, va);
     awe_sync_active_locked();
 }
-void awe_va_bind_locked(uintptr_t va, ULONG_PTR pfn, uint64_t gen)
+bool awe_va_bind_locked(uintptr_t va, ULONG_PTR pfn, uint64_t gen)
 {
     auto &v2p = awe_va_to_pfn();
+    auto &p2v = awe_pfn_to_vas();
     auto it = v2p.find(va);
+    if (it != v2p.end() && it->second.pfn == pfn) {
+        it->second.gen = gen;
+        return true;
+    }
+    auto pit = p2v.find(pfn);
+    std::vector<uintptr_t> new_vas;
+    if (pit != p2v.end()) {
+        if (!tt::try_vec_grow(pit->second, pit->second.size() + 1)) return false;
+    } else {
+        if (!tt::try_vec_grow(new_vas, 1)) return false;
+        new_vas.push_back(va);
+    }
+    size_t need = 0, p2v_need = 0;
+    if (it == v2p.end()) need = sizeof(std::pair<const uintptr_t, awe_va_entry>) + 64u;
+    if (pit == p2v.end() &&
+        (!tt::hash_insert_probe_bytes(p2v, &p2v_need) || __builtin_add_overflow(need, p2v_need, &need)))
+        return false;
+    if (need && !tt::try_alloc_probe(need)) return false;
     if (it != v2p.end()) {
-        if (it->second.pfn == pfn) { it->second.gen = gen; return; }
         awe_p2v_remove_va_locked(it->second.pfn, va);
         it->second = { pfn, gen };
     } else {
         v2p[va] = { pfn, gen };
         awe_sync_active_locked();
     }
-    awe_pfn_to_vas()[pfn].push_back(va);
+    if (pit != p2v.end()) pit->second.push_back(va);
+    else p2v.emplace(pfn, std::move(new_vas));
+    return true;
 }
 bool awe_busy_overlaps_locked(uintptr_t lo, uintptr_t hi)
 {
@@ -2445,8 +2465,10 @@ bool awe_busy_overlaps_any_locked(const std::vector<std::pair<uintptr_t, uintptr
 }
 uint64_t awe_busy_add_one_locked(uintptr_t lo, uintptr_t hi)
 {
+    auto &br = awe_busy_ranges();
+    if (!tt::try_vec_grow(br, br.size() + 1)) return 0;
     if (!++g_awe_busy_owner) ++g_awe_busy_owner;
-    awe_busy_ranges().push_back({ lo, hi, g_awe_busy_owner });
+    br.push_back({ lo, hi, g_awe_busy_owner });
     awe_sync_active_locked();
     return g_awe_busy_owner;
 }

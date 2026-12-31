@@ -869,7 +869,8 @@ void pdb_maybe_index_tag_locked(PdbEntry &e, TAG key_tag, ULONGLONG key_val)
     for (auto &ix : e.write_indexes) {
         if (!ix.active) continue;
         if (ix.tWhich == parent_tag && ix.tKey == key_tag) {
-            if (ix.records.size() < ix.dwEntries) {
+            if (ix.records.size() < ix.dwEntries &&
+                tt::try_vec_grow(ix.records, ix.records.size() + 1)) {
                 INDEX_RECORD_ rec{};
                 rec.ullKey = key_val;
                 rec.tiRef = (TAGID)parent_off;
@@ -944,6 +945,10 @@ bool pdb_intern_string_locked(PdbEntry &e, const std::u16string &s, TAGID *out_r
         !pdb_reserve_fallible(e.strtab_bytes, new_sz)) {
         return false;
     }
+    std::u16string key;
+    if (!tt::try_str_reserve(key, s.size())) return false;
+    key.assign(s);
+    if (!tt::try_hash_insert_probe(e.strtab_map)) return false;
     TAGID off = (TAGID)old_sz;
     WORD item_tag = TAG_STRINGTABLE_ITEM_;
     DWORD byte_len = (DWORD)byte_len_s;
@@ -953,7 +958,7 @@ bool pdb_intern_string_locked(PdbEntry &e, const std::u16string &s, TAGID *out_r
     if (!s.empty()) memcpy(e.strtab_bytes.data() + old_sz + 6, s.data(), s.size() * sizeof(WCHAR));
     WCHAR nul = 0;
     memcpy(e.strtab_bytes.data() + old_sz + 6 + s.size() * sizeof(WCHAR), &nul, sizeof(WCHAR));
-    e.strtab_map.emplace(s, off);
+    e.strtab_map.emplace(std::move(key), off);
     *out_ref = off;
     return true;
 }
@@ -1867,6 +1872,11 @@ static WINAPI BOOL tt_SdbDeclareIndex(PDB pdb, TAG tWhich, TAG tKey, DWORD dwEnt
     ix.tKey = tKey;
     ix.dwEntries = dwEntries;
     ix.bUniqueKey = bUniqueKey;
+    if (!tt::try_vec_grow(it->second.write_indexes, it->second.write_indexes.size() + 1)) {
+        pthread_mutex_unlock(&pdb_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     it->second.write_indexes.push_back(std::move(ix));
     INDEXID id = it->second.write_indexes.back().id;
     pthread_mutex_unlock(&pdb_lock);
@@ -1914,7 +1924,8 @@ static WINAPI TAGID tt_SdbBeginWriteListTag(PDB pdb, TAG tag)
         PdbEntry &e = it->second;
         size_t off = e.data.size();
         DWORD zero_sz = 0;
-        if (pdb_append_bytes(e, &tag, 2) && pdb_append_bytes(e, &zero_sz, 4)) {
+        if (tt::try_vec_grow(e.open_lists, e.open_lists.size() + 1) &&
+            pdb_append_bytes(e, &tag, 2) && pdb_append_bytes(e, &zero_sz, 4)) {
             e.open_lists.push_back(off);
             res = (TAGID)off;
         } else {
@@ -2861,6 +2872,11 @@ static WINAPI BOOL tt_SdbGetDatabaseInformation(PDB pdb, DB_INFORMATION_ *pInfo)
                 size_t nlen = 0;
                 const WCHAR *ns = pdb_get_string_ptr_locked(e, ti_name, &nlen);
                 if (ns) {
+                    if (!tt::try_str_reserve(desc, nlen)) {
+                        pthread_mutex_unlock(&pdb_lock);
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
                     desc.resize(nlen);
                     if (nlen) memcpy(desc.data(), ns, nlen * sizeof(WCHAR));
                 }
@@ -3416,33 +3432,42 @@ static WINAPI DWORD tt_SdbQueryDataExTagID(PDB pdb, TAGID tiExe, LPCWSTR lpszDat
     if (ti_vt != TAGID_NULL_) vtype = pdb_read_dword_locked(e, ti_vt, 0);
 
     std::vector<BYTE> payload;
+    bool payload_oom = false;
     TAGID ti_val = TAGID_NULL_;
     if ((ti_val = pdb_find_first_tag_locked(e, ti_data, TAG_DATA_DWORD_)) != TAGID_NULL_) {
         if (!vtype) vtype = 4 /* REG_DWORD */;
         DWORD v = pdb_read_dword_locked(e, ti_val, 0);
-        payload.resize(4);
-        memcpy(payload.data(), &v, 4);
+        if (!tt::try_vec_grow(payload, 4)) payload_oom = true;
+        else { payload.resize(4); memcpy(payload.data(), &v, 4); }
     } else if ((ti_val = pdb_find_first_tag_locked(e, ti_data, TAG_DATA_QWORD_)) != TAGID_NULL_) {
         if (!vtype) vtype = 11 /* REG_QWORD */;
         ULONGLONG v = pdb_read_qword_locked(e, ti_val, 0);
-        payload.resize(8);
-        memcpy(payload.data(), &v, 8);
+        if (!tt::try_vec_grow(payload, 8)) payload_oom = true;
+        else { payload.resize(8); memcpy(payload.data(), &v, 8); }
     } else if ((ti_val = pdb_find_first_tag_locked(e, ti_data, TAG_DATA_STRING_)) != TAGID_NULL_) {
         if (!vtype) vtype = 1 /* REG_SZ */;
         size_t n = 0;
         const WCHAR *s = pdb_get_string_ptr_locked(e, ti_val, &n);
         if (s) {
-            payload.resize((n + 1) * sizeof(WCHAR), 0);
-            if (n) memcpy(payload.data(), s, n * sizeof(WCHAR));
+            size_t need = 0;
+            if (!tt::checked_add(n, (size_t)1u, &need) || !tt::checked_mul(need, sizeof(WCHAR), &need) ||
+                !tt::try_vec_grow(payload, need)) {
+                payload_oom = true;
+            } else {
+                payload.resize(need, 0);
+                if (n) memcpy(payload.data(), s, n * sizeof(WCHAR));
+            }
         }
     } else if ((ti_val = pdb_find_first_tag_locked(e, ti_data, TAG_DATA_BITS_)) != TAGID_NULL_) {
         if (!vtype) vtype = 3 /* REG_BINARY */;
         WORD bt = 0; size_t bh = 0, bd = 0;
         if (sdb_parse_tag_header(e.data, (size_t)ti_val, e.data.size(), &bt, &bh, &bd) && bd > 0) {
-            payload.assign(e.data.begin() + (size_t)ti_val + bh, e.data.begin() + (size_t)ti_val + bh + bd);
+            if (!tt::try_vec_grow(payload, bd)) payload_oom = true;
+            else payload.assign(e.data.begin() + (size_t)ti_val + bh, e.data.begin() + (size_t)ti_val + bh + bd);
         }
     }
     pthread_mutex_unlock(&pdb_lock);
+    if (payload_oom) return ERROR_NOT_ENOUGH_MEMORY;
 
     if (lpdwDataType) store_u32(lpdwDataType, vtype);
     if (ptiData) store_u32(ptiData, ti_data);
@@ -4301,29 +4326,31 @@ static WINAPI BOOL tt_SetPermLayerState(LPCWSTR path, LPCWSTR layer, DWORD flags
     std::vector<std::u16string> tokens;
     read_perm_layers_hive(root, exe_path, tokens);
 
-    auto toggle_token = [&](const std::u16string &t, bool front) {
+    auto toggle_token = [&](const std::u16string &t, bool front) -> bool {
         if (set) {
             for (const auto &e : tokens) {
-                if (u16_ascii_ieq(e, t)) return;
+                if (u16_ascii_ieq(e, t)) return true;
             }
-            if (front) tokens.insert(tokens.begin(), t);
-            else tokens.push_back(t);
+            std::u16string tc;
+            if (!tt::try_str_reserve(tc, t.size()) || !tt::try_vec_grow(tokens, tokens.size() + 1))
+                return false;
+            tc.assign(t);
+            if (front) tokens.insert(tokens.begin(), std::move(tc));
+            else tokens.push_back(std::move(tc));
         } else {
-            std::vector<std::u16string> kept;
-            kept.reserve(tokens.size());
-            for (auto &e : tokens) {
-                if (!u16_ascii_ieq(e, t)) kept.push_back(std::move(e));
-            }
-            tokens = std::move(kept);
+            tokens.erase(std::remove_if(tokens.begin(), tokens.end(),
+                [&](const std::u16string &e) { return u16_ascii_ieq(e, t); }), tokens.end());
         }
+        return true;
     };
 
+    bool tok_ok = true;
     for (const auto &sg : signifiers) {
-        if (flags & sg.bit) toggle_token(std::u16string(1, sg.ch), true);
+        if ((flags & sg.bit) && !toggle_token(std::u16string(1, sg.ch), true)) { tok_ok = false; break; }
     }
-    if (!tok.empty()) toggle_token(tok, false);
+    if (tok_ok && !tok.empty() && !toggle_token(tok, false)) tok_ok = false;
 
-    bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
+    bool ok = tok_ok && set_perm_layer_keys_locked(exe_path, tokens, machine);
     pthread_mutex_unlock(&perm_layer_lock);
     tt_set_last_error(saved_gle);
     return ok ? TRUE : FALSE;

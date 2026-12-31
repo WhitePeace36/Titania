@@ -333,6 +333,7 @@ void resume_attach_susp_list(const std::vector<DWORD> &tids)
 void resume_attach_susp(DWORD tid)
 {
     std::vector<DWORD> to_res;
+    DWORD single_tid = 0;
     pthread_mutex_lock(&state_lock);
     if (tid == 0) {
         to_res.swap(dbg_attach_susp);
@@ -340,13 +341,18 @@ void resume_attach_susp(DWORD tid)
         for (size_t i = 0; i < dbg_attach_susp.size(); i++) {
             if (dbg_attach_susp[i] == tid) {
                 dbg_attach_susp.erase(dbg_attach_susp.begin() + (long)i);
-                to_res.push_back(tid);
+                single_tid = tid;
                 break;
             }
         }
     }
     pthread_mutex_unlock(&state_lock);
-    resume_attach_susp_list(to_res);
+    if (single_tid) {
+        DWORD dummy = 0;
+        ::tt_thread_op_by_id(single_tid, TT_MT_RESUME, 0, NULL, &dummy, NULL);
+    } else {
+        resume_attach_susp_list(to_res);
+    }
 }
 
 /* Every detach is one more; how many sends are under way. An event goes out only on the port that was there when it began, and the
@@ -532,8 +538,20 @@ void module_info(const tt_module *m, mod_info *o)
             o->name_ptr = (uint64_t)(uintptr_t)slot;
     }
 #endif
-    if (o->path.empty() && m->win_path) { char *u = tt_w2u(m->win_path, -1); o->path = u ? u : ""; free(u); }
-    o->unix_path = m->unix_path ? m->unix_path : "";
+    if (o->path.empty() && m->win_path) {
+        char *u = tt_w2u(m->win_path, -1);
+        if (u) {
+            size_t ulen = strlen(u);
+            if (tt::try_str_reserve(o->path, ulen)) o->path.assign(u, ulen);
+            free(u);
+        }
+    }
+    if (m->unix_path) {
+        size_t ulen = strlen(m->unix_path);
+        if (tt::try_str_reserve(o->unix_path, ulen)) o->unix_path.assign(m->unix_path, ulen);
+    } else {
+        o->unix_path.clear();
+    }
 }
 /* the image file for the debugger's hFile: ours to open, the debugger gets the descriptor (it never opens a path we
  * name: review 157 M3, a FIFO hung it). A regular file or nothing (-1). */
@@ -568,9 +586,11 @@ std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
         if ((skip_main && m == tt_main_module) || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
         if (attach) {
             if (std::find(attach_leaving.begin(), attach_leaving.end(), m) != attach_leaving.end()) continue;
-            attach_told.push_back(m);
+            if (!tt::try_vec_grow(attach_told, attach_told.size() + 1)) break;
         }
-        mod_info i; module_info(m, &i); v.push_back(i);
+        if (!tt::try_vec_grow(v, v.size() + 1)) break;
+        if (attach) attach_told.push_back(m);
+        mod_info i; module_info(m, &i); v.push_back(std::move(i));
     }
     return v;
 }
@@ -1468,7 +1488,7 @@ void append_wow64_host_dll_events(DWORD pid, DWORD tid, std::vector<queued_ev> &
         q.m.code = 6;   /* LOAD_DLL_DEBUG_EVENT */
         q.m.a[0] = base;
         q.fd = -1;
-        x->dst->push_back(q);
+        if (tt::try_vec_grow(*x->dst, x->dst->size() + 1)) x->dst->push_back(q);
     };
     tt_k32_enum_wow64_host_modules(pid, cb, &c);
 }
@@ -2009,6 +2029,11 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
             pthread_mutex_unlock(&d->mu);
             continue;
         }
+        size_t pf_need = (d->wake_fd >= 0 ? 1u : 0u) + (aw.alert_fd >= 0 ? 1u : 0u) + d->t.size();
+        if (!tt::try_vec_grow(pf, pf_need) || !tt::try_vec_grow(who, d->t.size())) {
+            pthread_mutex_unlock(&d->mu);
+            return (NTSTATUS)0xC0000017u;
+        }
         if (d->wake_fd >= 0) pf.push_back({ d->wake_fd, POLLIN, 0 });
         int alert_idx = -1;
         if (aw.alert_fd >= 0) {
@@ -2087,6 +2112,11 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                     m.exc_code = 0x4000001Eu;   /* STATUS_WX86_SINGLE_STEP: trap flag and breakpoints (recorded q1440.wow.*), not what the program raises */
                 } else if (m.code == 1 && m.exc_code == 0x80000003u && (m.flags & 1) &&
                            !t->is_attach && !t->wow64_init_bp_done) {
+                    if (!tt::try_vec_grow(t->attach_q, t->attach_q.size() + (guest_probed ? 1u : 2u))) {
+                        if (fd >= 0) close(fd);
+                        pthread_mutex_unlock(&d->mu);
+                        return (NTSTATUS)0xC0000017u;
+                    }
                     t->wow64_init_bp_done = true;
                     t->attach_q.emplace_back();
                     queued_ev &q = t->attach_q.back();
@@ -2098,6 +2128,11 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
             }
 #endif
             if (!guest_probed) {
+                if (!tt::try_vec_grow(t->attach_q, t->attach_q.size() + 1)) {
+                    if (fd >= 0) close(fd);
+                    pthread_mutex_unlock(&d->mu);
+                    return (NTSTATUS)0xC0000017u;
+                }
                 auto it = t->attach_q.emplace(t->attach_q.begin() + (ptrdiff_t)t->attach_pos);
                 it->m = m;
                 it->fd = fd;

@@ -1077,6 +1077,18 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
             trace_port_fail(ST_PORT_DISCONNECTED);
             return ST_PORT_DISCONNECTED;
         }
+        size_t need = 0, q_need = 0;
+        const bool need_pc = ws->peer->pending_connects.find(mid) == ws->peer->pending_connects.end();
+        if ((need_pc && !tt::hash_insert_probe_bytes(ws->peer->pending_connects, &need)) ||
+            !tt::deque_push_probe_bytes(ws->peer->inbox, 1u, &q_need) ||
+            __builtin_add_overflow(need, q_need, &need) ||
+            (need && !tt::try_alloc_probe(need))) {
+            ws->connect_mid = 0;
+            slk.unlock();
+            port_erase_msg_token(ws->peer.get(), mid);
+            trace_port_fail(ST_NO_MEMORY);
+            return ST_NO_MEMORY;
+        }
         ws->peer->pending_connects[mid] = ws->ch;
         ws->peer->queue(std::move(req));
     }
@@ -1284,6 +1296,18 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
             tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
             trace_lpc_fail(ST_PORT_DISCONNECTED);
             return ST_PORT_DISCONNECTED;
+        }
+        size_t need = 0, q_need = 0;
+        const bool need_pc = ws->peer->pending_connects.find(mid) == ws->peer->pending_connects.end();
+        if ((need_pc && !tt::hash_insert_probe_bytes(ws->peer->pending_connects, &need)) ||
+            !tt::deque_push_probe_bytes(ws->peer->inbox, 1u, &q_need) ||
+            __builtin_add_overflow(need, q_need, &need) ||
+            (need && !tt::try_alloc_probe(need))) {
+            ws->connect_mid = 0;
+            slk.unlock();
+            tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
+            trace_lpc_fail(ST_NO_MEMORY);
+            return ST_NO_MEMORY;
         }
         ws->peer->pending_connects[mid] = ws->ch;
         ws->peer->queue(std::move(req));
@@ -3568,6 +3592,9 @@ static WINAPI NTSTATUS tt_NtSetIntervalProfile(ULONG interval, ULONG source)
 {
     if (source > 32) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(g_prof_lock);
+    if (g_prof_intervals.find(source) == g_prof_intervals.end() &&
+        !tt::try_hash_insert_probe(g_prof_intervals))
+        return ST_NO_MEMORY;
     g_prof_intervals[source] = interval ? interval : 10000;
     return ST_OK;
 }

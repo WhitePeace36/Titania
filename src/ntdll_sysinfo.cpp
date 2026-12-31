@@ -40,6 +40,7 @@
 #include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/secureboot.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 extern int tt_process_is_32bit(HANDLE h);
 #include <cpuid.h>
@@ -1214,7 +1215,12 @@ static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG
     std::vector<ULONG> snap;
     if (is_self) {
         tt::ScopedLock l(cpuset_lock);
-        snap = process_sets;
+        if (!tt::try_vec_grow(snap, process_sets.size())) {
+            l.unlock();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        snap.assign(process_sets.begin(), process_sets.end());
     }
     return give_ids(snap, ids, count, required);
 }
@@ -1232,18 +1238,34 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     if (count) {
         if (thread_sets.size() >= thread_sets_prune_at) {
             std::unordered_set<uint64_t> live;
+            bool live_ok = true;
             {
                 tt::ScopedRdLock rlk(tt_threads_lock);
-                for (tt_thread *lt = tt_threads; lt; lt = lt->next)
-                    if (!lt->finished) live.insert(lt->serial);
+                for (tt_thread *lt = tt_threads; lt; lt = lt->next) {
+                    if (!lt->finished) {
+                        if (!tt::try_hash_insert_probe(live)) { live_ok = false; break; }
+                        live.insert(lt->serial);
+                    }
+                }
             }
-            for (auto it = thread_sets.begin(); it != thread_sets.end(); )
-                if (live.find(it->first) == live.end()) it = thread_sets.erase(it);
-                else ++it;
-            size_t sz = thread_sets.size();
-            thread_sets_prune_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : std::max<size_t>(64, sz * 2);
+            if (live_ok) {
+                for (auto it = thread_sets.begin(); it != thread_sets.end(); )
+                    if (live.find(it->first) == live.end()) it = thread_sets.erase(it);
+                    else ++it;
+                size_t sz = thread_sets.size();
+                thread_sets_prune_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : std::max<size_t>(64, sz * 2);
+            }
         }
-        thread_sets[t->serial] = std::move(local);
+        auto it = thread_sets.find(t->serial);
+        if (it != thread_sets.end()) {
+            it->second = std::move(local);
+        } else {
+            if (!tt::try_hash_insert_probe(thread_sets)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            thread_sets.emplace(t->serial, std::move(local));
+        }
     } else thread_sets.erase(t->serial);   /* back to the process default */
     __atomic_store_n(&t->cpu_sets, mask, __ATOMIC_RELAXED);
     tt_thread_apply_affinity(t);
@@ -1260,7 +1282,14 @@ static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG 
     {
         tt::ScopedLock l(cpuset_lock);
         auto it = thread_sets.find(t->serial);
-        if (it != thread_sets.end()) snap = it->second;
+        if (it != thread_sets.end()) {
+            if (!tt::try_vec_grow(snap, it->second.size())) {
+                l.unlock();
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            snap.assign(it->second.begin(), it->second.end());
+        }
     }
     return give_ids(snap, ids, count, required);
 }

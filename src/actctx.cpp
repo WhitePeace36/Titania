@@ -361,13 +361,16 @@ static void ctx_free(actctx *c)   /* its refs are 0 */
     c->next_free = ctx_unused;
     ctx_unused = c;
 }
-static void ctx_publish(actctx *c, LONG handles = 1)   /* with one reference; 1: the program's */
+static bool ctx_publish(actctx *c, LONG handles = 1)   /* with one reference; 1: the program's */
 {
     tt::ScopedWrLock lk(live_lock);
+    auto &lv = live();
+    if (lv.find(c) == lv.end() && !tt::try_hash_insert_probe(lv)) return false;
     c->magic = ACTCTX_MAGIC;
     c->handles = handles;
-    live().insert(c);
+    lv.insert(c);
     __atomic_store_n(&c->refs, 1, __ATOMIC_RELEASE);
+    return true;
 }
 /* a garbage handle is ERROR_INVALID_PARAMETER on Windows, never a crash (bug: it was dereferenced).
  * Looking up and taking a reference are one step under the lock, and the count reaches zero only
@@ -2722,7 +2725,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     if (!ctx_sxs_make(c)) return fail(ERROR_NOT_ENOUGH_MEMORY);   /* now, while the manifests it needs are still on the disk (Windows reads them in CreateActCtx) */
     if (c->sxs->dep_failed) return fail(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
     if (set_proc_default) {   /* (its handle is never given to the program) */
-        ctx_publish(c, 0);
+        if (!ctx_publish(c, 0)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         {   /* under sxs_lock: its readers see the old or the new one */
             tt::ScopedWrLock wl(sxs_lock);
             actctx *expected = nullptr;
@@ -2733,7 +2736,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         tt_set_last_error(set_proc_default ? 0 : ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET);
         return set_proc_default ? nullptr : INVALID_HANDLE_VALUE;   /* Win11: CreateActCtx(ACTCTX_FLAG_SET_PROCESS_DEFAULT) returns NULL on success */
     }
-    ctx_publish(c);
+    if (!ctx_publish(c)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt_set_last_error(0);
     return (HANDLE)c;
 }
@@ -3828,7 +3831,7 @@ static WINAPI NTSTATUS tt_RtlCreateActivationContext(ULONG Flags, const void *Da
         if (!tt_probe_read_range(Data, dh.HeaderSize, &pst)) return pst;
         actctx *c = ctx_new();
         if (!c) return (NTSTATUS)0xC0000017;
-        ctx_publish(c);
+        if (!ctx_publish(c)) { ctx_free(c); return (NTSTATUS)0xC0000017; }
         *ActCtx = (HANDLE)c;
         return 0;
     }

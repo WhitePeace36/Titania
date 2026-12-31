@@ -853,9 +853,29 @@ static BOOL set_file_short_name_impl(HANDLE file, const std::u16string &sn)
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::u16string sn_copy;
+    if (!sn.empty()) {
+        if (!tt::try_str_reserve(sn_copy, sn.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        sn_copy.assign(sn);
+    }
     tt::ScopedLock lk(g_file_meta_lock);
-    if (sn.empty()) g_short_names.erase(key);
-    else g_short_names[key] = sn;
+    if (sn_copy.empty()) {
+        g_short_names.erase(key);
+    } else {
+        auto it = g_short_names.find(key);
+        if (it != g_short_names.end()) {
+            it->second = std::move(sn_copy);
+        } else {
+            if (!tt::try_hash_insert_probe(g_short_names)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_short_names.emplace(key, std::move(sn_copy));
+        }
+    }
     return TRUE;
 }
 

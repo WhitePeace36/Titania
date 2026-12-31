@@ -1137,10 +1137,23 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
                         }
                     }
                 } else {
-                    if (new_name) obj->names[pid] = std::move(item.name);
                     auto it = obj->props.find(pid);
-                    if (it != obj->props.end()) pv_free_owned(it->second);
-                    obj->props[pid] = item.cloned;
+                    size_t need_bytes = 0;
+                    if (new_name && obj->names.find(pid) == obj->names.end())
+                        need_bytes += sizeof(decltype(obj->names)::value_type) + 64u;
+                    if (it == obj->props.end())
+                        need_bytes += sizeof(decltype(obj->props)::value_type) + 64u;
+                    if (need_bytes && !tt::try_alloc_probe(need_bytes)) {
+                        res = ST_NO_MEMORY;
+                        break;
+                    }
+                    if (new_name) obj->names[pid] = std::move(item.name);
+                    if (it != obj->props.end()) {
+                        pv_free_owned(it->second);
+                        it->second = item.cloned;
+                    } else {
+                        obj->props.emplace(pid, item.cloned);
+                    }
                     memset(&item.cloned, 0, sizeof(item.cloned));
                 }
                 if (rgpropid) out_ids[n_out_ids++] = pid;
@@ -1532,7 +1545,16 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
         auto &item = items[i];
         if (item.err != ST_SUCCESS) return item.err;
         if (item.erase) obj->names.erase(item.pid);
-        else obj->names[item.pid] = std::move(item.name);
+        else {
+            auto it = obj->names.find(item.pid);
+            if (it != obj->names.end()) {
+                it->second = std::move(item.name);
+            } else {
+                if (!tt::try_alloc_probe(sizeof(decltype(obj->names)::value_type) + 64u))
+                    return ST_NO_MEMORY;
+                obj->names.emplace(item.pid, std::move(item.name));
+            }
+        }
     }
     return ST_SUCCESS;
 }
@@ -1742,6 +1764,8 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     if (it == g_rxacts.end())
         return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
     if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
+    if (!tt::try_vec_grow(it->second.actions, it->second.actions.size() + 1))
+        return ST_NO_MEMORY;
 
     if (RTL_RXACT_LOG_ *log = it->second.owned_log) {
         RTL_RXACT_LOG_ lcopy = {};

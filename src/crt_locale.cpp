@@ -355,12 +355,29 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     bool same = true;
     for (int i = 2; i < 6; i++) if (spec[i].name != spec[1].name) same = false;
     std::string composite, wcomposite;
-    if (same) { composite = narrow_in(spec[1].name, spec[1].cp); wcomposite = spec[1].name; }
-    else {
+    if (same) {
+        std::string n1 = narrow_in(spec[1].name, spec[1].cp);
+        if (!tt::try_str_reserve(wcomposite, spec[1].name.size())) { free_uninterned_locinfo(li); return nullptr; }
+        composite = std::move(n1);
+        wcomposite.assign(spec[1].name);
+    } else {
         static const char *const names[6] = { "", "LC_COLLATE", "LC_CTYPE", "LC_MONETARY", "LC_NUMERIC", "LC_TIME" };
+        std::string narrowed[6];
+        size_t clen = 0, wlen = 0;
+        for (int i = 1; i < 6; i++) {
+            narrowed[i] = narrow_in(spec[i].name, spec[i].cp);
+            size_t nlen = strlen(names[i]);
+            if (!tt::checked_add(clen, (size_t)(i > 1) + nlen + 1 + narrowed[i].size(), &clen) ||
+                !tt::checked_add(wlen, (size_t)(i > 1) + nlen + 1 + spec[i].name.size(), &wlen)) {
+                free_uninterned_locinfo(li); return nullptr;
+            }
+        }
+        if (!tt::try_str_reserve(composite, clen) || !tt::try_str_reserve(wcomposite, wlen)) {
+            free_uninterned_locinfo(li); return nullptr;
+        }
         for (int i = 1; i < 6; i++) {
             if (i > 1) { composite += ';'; wcomposite += ';'; }
-            composite += names[i]; composite += '='; composite += narrow_in(spec[i].name, spec[i].cp);
+            composite += names[i]; composite += '='; composite += narrowed[i];
             wcomposite += names[i]; wcomposite += '='; wcomposite += spec[i].name;
         }
     }

@@ -2566,7 +2566,13 @@ static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 p
     std::u16string key = to_lower_ascii(full);
     {
         tt::ScopedLock lk(g_status_mu);
-        g_pkg_status_machine[key] = packageStatus;
+        auto it = g_pkg_status_machine.find(key);
+        if (it != g_pkg_status_machine.end()) {
+            it->second = packageStatus;
+        } else {
+            if (!tt::try_hash_insert_probe(g_pkg_status_machine)) return ERROR_NOT_ENOUGH_MEMORY;
+            g_pkg_status_machine.emplace(std::move(key), packageStatus);
+        }
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
     return ERROR_SUCCESS;
@@ -2589,7 +2595,13 @@ static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *pac
     std::string k = user_status_key(usid, to_lower_ascii(full));
     {
         tt::ScopedLock lk(g_status_mu);
-        g_pkg_status_user[k] = packageStatus;
+        auto it = g_pkg_status_user.find(k);
+        if (it != g_pkg_status_user.end()) {
+            it->second = packageStatus;
+        } else {
+            if (!tt::try_hash_insert_probe(g_pkg_status_user)) return ERROR_NOT_ENOUGH_MEMORY;
+            g_pkg_status_user.emplace(std::move(k), packageStatus);
+        }
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
     return ERROR_SUCCESS;

@@ -702,20 +702,26 @@ extern void tt_k32_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free);
 void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
 {
     if (!h) return;
-    std::vector<void *> local_free;
+    decltype(g_heap_tags.begin()->second.tags) moved_tags;
     {
         tt::ScopedLock l(g_heap_extra_lock);
         auto it = g_heap_tags.find(h);
         if (it != g_heap_tags.end()) {
-            std::vector<void *> *dst = to_free ? to_free : &local_free;
-            dst->reserve(dst->size() + it->second.tags.size());
-            for (auto &rec : it->second.tags)
-                if (rec.guest_name) dst->push_back(rec.guest_name);
+            moved_tags = std::move(it->second.tags);
             g_heap_tags.erase(it);
         }
         g_heap_protected.erase(h);
     }
-    for (void *p : local_free) tt_heap_free(p);
+    if (to_free) {
+        size_t need = 0;
+        if (tt::checked_add(to_free->size(), moved_tags.size(), &need) && tt::try_vec_grow(*to_free, need)) {
+            for (auto &rec : moved_tags)
+                if (rec.guest_name) to_free->push_back(rec.guest_name);
+        }
+    } else {
+        for (auto &rec : moved_tags)
+            if (rec.guest_name) tt_heap_free(rec.guest_name);
+    }
     tt_k32_heap_destroy_hook(h, to_free);
 }
 

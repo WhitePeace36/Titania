@@ -1441,14 +1441,27 @@ std::vector<BYTE> tt_crt_fd_table(void)
         DWORD info = 0;
         if ((i->wxflag & (WX_OPEN | WX_DONTINHERIT)) == WX_OPEN && i->handle != NO_CONSOLE_H &&
             (fd < 3 || (KCALL(GetHandleInformation, i->handle, &info) && (info & 1)))) {
-            if ((int)fl.size() < last) { fl.resize((size_t)last, 0); hs.resize((size_t)last, INVALID_H); }
+            if ((int)fl.size() < last) {
+                if (!tt::try_vec_grow(fl, (size_t)last) || !tt::try_vec_grow(hs, (size_t)last))
+                    return {};
+                fl.resize((size_t)last, 0);
+                hs.resize((size_t)last, INVALID_H);
+            }
             fl[fd] = i->wxflag;
             hs[fd] = i->handle;
         }
     }
     if (last < 3) last = 3;
-    if ((int)fl.size() < last) { fl.resize((size_t)last, 0); hs.resize((size_t)last, INVALID_H); }
-    std::vector<BYTE> t(sizeof(int) + (size_t)last * (1 + sizeof(HANDLE)), 0);
+    if ((int)fl.size() < last) {
+        if (!tt::try_vec_grow(fl, (size_t)last) || !tt::try_vec_grow(hs, (size_t)last))
+            return {};
+        fl.resize((size_t)last, 0);
+        hs.resize((size_t)last, INVALID_H);
+    }
+    std::vector<BYTE> t;
+    size_t total = sizeof(int) + (size_t)last * (1 + sizeof(HANDLE));
+    if (!tt::try_vec_grow(t, total)) return {};
+    t.resize(total, 0);
     memcpy(t.data(), &last, sizeof last);
     memcpy(t.data() + sizeof(int), fl.data(), (size_t)last);
     memcpy(t.data() + sizeof(int) + last, hs.data(), (size_t)last * sizeof(HANDLE));

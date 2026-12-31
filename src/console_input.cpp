@@ -679,15 +679,24 @@ void take_pending(bool line, bool flush)
     if (line || vt_input()) take_pending_text(line);
     else parse_pending(flush);
 }
+static bool try_str_append(std::string &dst, const char *src, size_t n) noexcept
+{
+    size_t need = 0;
+    if (!n) return true;
+    if (!tt::checked_add(dst.size(), n, &need) || !tt::try_str_reserve(dst, need)) return false;
+    dst.append(src, n);
+    return true;
+}
 /* a line, or its beginning, that was typed ahead and is read as keys: the terminal edited and echoed it (bug: shown twice) */
 void take_shown(const char *b, size_t n)
 {
     if (!n) return;
     const WORD prev_pad = push_pad;
     push_pad = SHOWN;
-    pending.append(b, n);
-    if (vt_input()) take_pending_text(true);
-    else parse_pending(true);
+    if (try_str_append(pending, b, n)) {
+        if (vt_input()) take_pending_text(true);
+        else parse_pending(true);
+    }
     push_pad = prev_pad;
 }
 std::string answer_rest;                       /* the beginning of an answer, whose rest did not come yet */
@@ -697,8 +706,11 @@ size_t drop_answers(std::string &s, size_t shown)
 {
     if (s.empty()) return 0;
     if (!answer_rest.empty()) {
-        s.insert(0, answer_rest);
-        if (shown) shown += answer_rest.size();
+        size_t need = 0;
+        if (tt::checked_add(s.size(), answer_rest.size(), &need) && tt::try_str_reserve(s, need)) {
+            s.insert(0, answer_rest);
+            if (shown) shown += answer_rest.size();
+        }
         answer_rest.clear();
     }
     int x, y;
@@ -706,7 +718,10 @@ size_t drop_answers(std::string &s, size_t shown)
         if (at < shown) shown -= before - s.size();
     const size_t e = tt_tty_owes() ? s.rfind("\033[") : std::string::npos;
     /* (only with a digit: Alt+[ is a key of its own; bug: it came with the next one) */
-    if (e != std::string::npos && e + 2 < s.size() && s.find_first_not_of("0123456789;", e + 2) == std::string::npos) { answer_rest = s.substr(e); s.erase(e); }
+    if (e != std::string::npos && e + 2 < s.size() && s.find_first_not_of("0123456789;", e + 2) == std::string::npos) {
+        if (tt::try_str_reserve(answer_rest, s.size() - e)) answer_rest.assign(s, e);
+        s.erase(e);
+    }
     return shown < s.size() ? shown : s.size();
 }
 }   /* namespace */
@@ -714,11 +729,15 @@ size_t drop_answers(std::string &s, size_t shown)
  * edits and shows (bug: Backspace was a character of the line, and nothing was shown) */
 void tt_console_input_unread(const char *bytes, size_t n)
 {
+    std::string s;
+    if (n) {
+        if (!tt::try_str_reserve(s, n)) return;
+        s.assign(bytes, n);
+    }
     tt::ScopedLock l(qlock);                   /* no QueueLock: its end waits for show_lock, whose holder may wait for the caller's lock (bug: deadlock) */
-    std::string s(bytes, n);
     const size_t shown = drop_answers(s, n - tt_tty_took(bytes, n, false));
     take_shown(s.data(), shown);
-    pending.append(s, shown);
+    if (shown < s.size()) (void)try_str_append(pending, s.data() + shown, s.size() - shown);
     take_pending(false, false);
     publish_locked();
     if (wake_due) watch_kick();                /* the watcher wakes them */
@@ -974,7 +993,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
                 if (n < 0 && errno == EINTR) continue;
                 failed = n < 0 && errno != EAGAIN;
                 if (n <= 0) break;
-                chunk.append(buf, (size_t)n);
+                if (!try_str_append(chunk, buf, (size_t)n)) break;
                 if (!rest && ((!pcon && (!is_tty || line)) || !input_there(rfd))) break;
             }
         }
@@ -991,8 +1010,8 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     if (r && r->efd >= 0) efd_drain(r->efd);
     if (r && drive && pr > 0 && (pf[nfds - 1].revents & POLLIN)) efd_drain(wake);
     if (!pcon) shown = drop_answers(chunk, shown);
-    if (line) pending.append(chunk, 0, shown);
-    else { take_shown(chunk.data(), shown); pending.append(chunk, shown); }
+    if (line) (void)try_str_append(pending, chunk.data(), shown);
+    else { take_shown(chunk.data(), shown); if (shown < chunk.size()) (void)try_str_append(pending, chunk.data() + shown, chunk.size() - shown); }
     if (term) __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
     if (pcon) parse_pending(false);
     const bool need_esc_wait = !line && (pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B));
@@ -1007,15 +1026,15 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
             bool rest = true;
             while (rest) {
                 do { n = tt_pipe_raw_read(rfd, buf, sizeof buf, &rest); } while (n < 0 && errno == EINTR);
-                if (n > 0) more.append(buf, (size_t)n);
+                if (n > 0 && !try_str_append(more, buf, (size_t)n)) break;
             }
         }
         pthread_mutex_lock(&qlock);
-        pending += more;
+        (void)try_str_append(pending, more.data(), more.size());
         if (n > 0 && !pcon) drop_answers(pending, 0);
     }
     if (!cancelled) take_pending(line, true);
-    if (line && shown < chunk.size()) { pending.append(chunk, shown); take_pending(false, true); }
+    if (line && shown < chunk.size() && try_str_append(pending, chunk.data() + shown, chunk.size() - shown)) take_pending(false, true);
     window_event_if_resized();
     if (is_tty) tt_tty_claim(TT_TTY_NONE);
     if (drive) { fd0_busy = fd0_watch = false; fd0_thread = nullptr; if (r) r->owns_fd0 = false; }
@@ -1203,15 +1222,22 @@ std::string to_bytes(unsigned cp, const WCHAR *w, int n)
     return s;
 }
 /* a record for an A function: one for each byte of its character in the input code page */
-void append_ansi(std::deque<INPUT_RECORD_> &out, INPUT_RECORD_ r)
+bool append_ansi(std::vector<INPUT_RECORD_> &out, INPUT_RECORD_ r)
 {
-    if (r.EventType != KEY_EVENT) { if (tt::try_deque_push_ok(out)) out.push_back(r); return; }
+    if (r.EventType != KEY_EVENT) {
+        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
+        out.push_back(r);
+        return true;
+    }
     const WCHAR c = r.Event.Key.uChar.UnicodeChar;
-    for (char b : c < 0x80 ? std::string(1, (char)c) : to_bytes(tt_console_cp(false), &c, 1)) {
+    const std::string bytes = c < 0x80 ? std::string(1, (char)c) : to_bytes(tt_console_cp(false), &c, 1);
+    if (!tt::try_vec_grow(out, out.size() + bytes.size())) return false;
+    for (char b : bytes) {
         r.Event.Key.uChar.UnicodeChar = 0;
         r.Event.Key.uChar.AsciiChar = b;
-        if (tt::try_deque_push_ok(out)) out.push_back(r);
+        out.push_back(r);
     }
+    return true;
 }
 /* records read: a few without an allocation */
 struct Records {
@@ -1241,16 +1267,50 @@ void take_events(Records &out, DWORD n, bool remove, bool ansi)
             };
             const size_t avail = sz();
             if (ansi) {
-                std::deque<INPUT_RECORD_> a = remove || ansi_peek.empty() ? ansi_rem : ansi_peek;
-                for (; a.size() < n && taken < avail; taken++) append_ansi(a, get_at(taken));
-                out.n = a.size() < n ? a.size() : n;
-                out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
-                if (remove || taken) (remove ? ansi_rem : ansi_peek).assign(a.begin() + (ptrdiff_t)out.n, a.end());
+                const auto &src = (remove || ansi_peek.empty()) ? ansi_rem : ansi_peek;
+                std::vector<INPUT_RECORD_> a;
+                bool ok = true;
+                if (!src.empty()) {
+                    if (!tt::try_vec_grow(a, src.size())) ok = false;
+                    else a.assign(src.begin(), src.end());
+                }
+                if (ok) {
+                    while (a.size() < n && taken < avail) {
+                        if (!append_ansi(a, get_at(taken))) break;
+                        taken++;
+                    }
+                    out.n = a.size() < n ? a.size() : n;
+                    if (out.n <= sizeof out.few / sizeof *out.few) {
+                        for (size_t i = 0; i < out.n; i++) out.few[i] = a[i];
+                    } else if (tt::try_vec_grow(out.many, out.n)) {
+                        out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
+                    } else {
+                        out.n = sizeof out.few / sizeof *out.few;
+                        for (size_t i = 0; i < out.n; i++) out.few[i] = a[i];
+                    }
+                    if (remove || taken) {
+                        auto &dst = remove ? ansi_rem : ansi_peek;
+                        size_t rem_n = a.size() - out.n;
+                        if (!rem_n) {
+                            dst.clear();
+                        } else if (tt::try_deque_push_n_ok(dst, rem_n)) {
+                            dst.clear();
+                            dst.assign(a.begin() + (ptrdiff_t)out.n, a.end());
+                        }
+                    }
+                } else {
+                    out.n = 0;
+                }
             } else {
                 out.n = taken = avail < n ? avail : n;
                 if (taken > sizeof out.few / sizeof *out.few) {
-                    out.many.resize(taken);
-                    for (size_t i = 0; i < taken; i++) out.many[i] = get_at(i);
+                    if (tt::try_vec_grow(out.many, taken)) {
+                        out.many.resize(taken);
+                        for (size_t i = 0; i < taken; i++) out.many[i] = get_at(i);
+                    } else {
+                        out.n = taken = sizeof out.few / sizeof *out.few;
+                        for (size_t i = 0; i < taken; i++) out.few[i] = get_at(i);
+                    }
                 } else {
                     for (size_t i = 0; i < taken; i++) out.few[i] = get_at(i);
                 }

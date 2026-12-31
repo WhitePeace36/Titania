@@ -48,6 +48,7 @@ struct tt_img_hold {
     tt_img_hold &operator=(const tt_img_hold &) = delete;
 };
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
+void tt_memory_unregister_unmap(void *base, size_t size);   /* kernel32_vm.cpp */
 void tt_memory_register_file_view(void *base, size_t size, DWORD prot, tt_share *mark);
 #ifndef MFD_NOEXEC_SEAL
 #define MFD_NOEXEC_SEAL 0x0008U
@@ -458,6 +459,14 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         tt_memory_set_alloc_prot(base, 0x02 /* PAGE_READONLY */);
     }
     tt::ScopedLock lk(image_views_lock);
+    if (image_views.find((uintptr_t)base) == image_views.end() &&
+        !tt::try_alloc_probe(sizeof(decltype(image_views)::value_type) + 64u)) {
+        lk.unlock();
+        rollback_sec_base();
+        tt_memory_unregister_unmap(base, view_sz);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
     image_views[(uintptr_t)base] = { view_sz, false, std::exchange(vmark.s, nullptr) };
     __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
     return base;
