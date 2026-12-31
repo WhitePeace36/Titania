@@ -151,7 +151,14 @@ __asm__(
     "__wine_syscall_dispatcher:\n"
     "    .cfi_startproc\n"
     "    .cfi_def_cfa_offset 16\n"
-    "    cmpb $0, __tt_diag_enabled(%rip)\n"
+    "    movq %gs:0x378, %r11\n"
+    "    testq %r11, %r11\n"
+    "    jz 0f\n"
+    "    movq %rcx, 0x10(%r11)\n"
+    "    movq %gs:0x30, %rcx\n"
+    "    movl %eax, 0xb0(%r11)\n"
+    "    movq 0x10(%r11), %rcx\n"
+    "0:  cmpb $0, __tt_diag_enabled(%rip)\n"
     "    jne 1f\n"
     "    movq __tt_syscall_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
@@ -172,7 +179,14 @@ __asm__(
     ".type __wine_unix_call_dispatcher,@function\n"
     "__wine_unix_call_dispatcher:\n"
     "    .cfi_startproc\n"
-    "    cmpb $0, __tt_diag_enabled(%rip)\n"
+    "    movq %rcx, %r10\n"
+    "    movq %gs:0x378, %r11\n"
+    "    testq %r11, %r11\n"
+    "    jz 0f\n"
+    "    movq %gs:0x30, %rax\n"
+    "    movl $0x20000, 0xb4(%r11)\n"
+    "    movq %r10, %rcx\n"
+    "0:  cmpb $0, __tt_diag_enabled(%rip)\n"
     "    jne 1f\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
@@ -264,19 +278,25 @@ static NTSTATUS invoke_host_ucall(unsigned int code, void *args)
     ucall_fn_t fn = (ucall_fn_t)resolve_host(&__tt_ntdll_ucall_target, "tt_ntdll_unix_call", NULL);
     return fn ? fn(code, args) : 0xC0000002u;
 }
-__attribute__((noinline))
-static NTSTATUS unixcall_stub(void *args)
-{
-    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
-    __asm__ __volatile__("" : "+r"(args) :: "memory");
-    return 0xC0000002u;
-}
+#define UCALL_STUB(name, id) \
+    __attribute__((noinline, noclone)) static NTSTATUS name(void *args) { \
+        __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED); \
+        __asm__ __volatile__(".byte 0x3d, " #id ", 0x00, 0x00, 0x00" : "+r"(args) :: "cc", "memory"); \
+        return 0xC0000002u; \
+    }
+
+UCALL_STUB(unixcall_load_so_dll, 0x0)
+UCALL_STUB(unixcall_unwind_builtin_dll, 0x1)
 __attribute__((noinline))
 static NTSTATUS unixcall_wine_dbg_write(void *args)
 {
     __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
     return invoke_host_ucall(0x2u, args);
 }
+UCALL_STUB(unixcall_wine_server_call, 0x3)
+UCALL_STUB(unixcall_fd_to_handle, 0x4)
+UCALL_STUB(unixcall_handle_to_fd, 0x5)
+UCALL_STUB(unixcall_spawnvp, 0x6)
 __attribute__((noinline))
 static NTSTATUS unixcall_system_time_precise(void *args)
 {
@@ -301,6 +321,8 @@ static NTSTATUS unixcall_wine_dbg_ftrace(void *args)
     __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
     return invoke_host_ucall(0xau, args);
 }
+UCALL_STUB(unixcall_steamclient_setup_trampolines, 0xb)
+UCALL_STUB(unixcall_debugstr_pc, 0xc)
 __attribute__((noinline))
 static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
 {
@@ -308,20 +330,22 @@ static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
     __atomic_fetch_add(&ucall_hits_0xd, 1, __ATOMIC_RELAXED);
     return invoke_host_ucall(0xdu, args);
 }
-/* Proton 11 unix ntdll.so __wine_unix_call_funcs table (slots 0x2,0x7,0x8,0x9,0xa,0xd wired to Titania host). */
-const void *const __wine_unix_call_funcs[32] = {
-    (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_wine_dbg_write, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_system_time_precise,
-    (const void *)unixcall_wine_get_unix_env, (const void *)unixcall_wine_set_unix_env,
-    (const void *)unixcall_wine_dbg_ftrace, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_compat_wine_nt_to_unix_file_name,
-    (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+/* Proton 11 unix ntdll.so 14-slot non-aliased __wine_unix_call_funcs table (slots 0x2,0x7,0x8,0x9,0xa,0xd wired to host). */
+const void *const __wine_unix_call_funcs[14] = {
+    (const void *)unixcall_load_so_dll,
+    (const void *)unixcall_unwind_builtin_dll,
+    (const void *)unixcall_wine_dbg_write,
+    (const void *)unixcall_wine_server_call,
+    (const void *)unixcall_fd_to_handle,
+    (const void *)unixcall_handle_to_fd,
+    (const void *)unixcall_spawnvp,
+    (const void *)unixcall_system_time_precise,
+    (const void *)unixcall_wine_get_unix_env,
+    (const void *)unixcall_wine_set_unix_env,
+    (const void *)unixcall_wine_dbg_ftrace,
+    (const void *)unixcall_steamclient_setup_trampolines,
+    (const void *)unixcall_debugstr_pc,
+    (const void *)unixcall_compat_wine_nt_to_unix_file_name,
 };
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {

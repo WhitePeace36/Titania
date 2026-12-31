@@ -925,7 +925,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         std::string udir;
         sigset_t mask;
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
-        ULONG_PTR saved_stack_base = 0, saved_stack_limit = 0;
+        ULONG_PTR saved_stack_base = 0, saved_stack_limit = 0, saved_dealloc_stack = 0;
         DWORD saved_gdi_tid = 0;
         extern void tt_ldr_eos_begin(void);     /* loader.cpp */
         extern void tt_ldr_eos_restore(void);   /* loader.cpp */
@@ -953,9 +953,12 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 saved_gdi_tid = *(DWORD *)(teb + 0x7F4);
                 saved_stack_base = *(ULONG_PTR *)(teb + TEB_StackBase);
                 saved_stack_limit = *(ULONG_PTR *)(teb + TEB_StackLimit);
+                saved_dealloc_stack = *(ULONG_PTR *)(teb + TEB_DeallocationStack);
                 uintptr_t sp = (uintptr_t)&saved_tid;
+                ULONG_PTR lim = (ULONG_PTR)((sp - 0x40000ULL) & ~0xFFFULL);
                 *(ULONG_PTR *)(teb + TEB_StackBase) = (ULONG_PTR)((sp + 0x10000ULL) & ~0xFFFULL);
-                *(ULONG_PTR *)(teb + TEB_StackLimit) = (ULONG_PTR)((sp - 0x40000ULL) & ~0xFFFULL);
+                *(ULONG_PTR *)(teb + TEB_StackLimit) = lim;
+                *(ULONG_PTR *)(teb + TEB_DeallocationStack) = lim;
                 *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
                 *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
@@ -1003,6 +1006,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&unb, s);
                 eos_sigprocmask(SIG_UNBLOCK, &unb, NULL);
                 if (c && c->sigs_unblocked) *c->sigs_unblocked = true;
+                if (tt_debug) {
+                    extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
+                    tt_eos_log_pre_k32(game_main_teb);
+                }
                 return;
             }
             const std::string *dir = c ? c->dir : nullptr;
@@ -1019,6 +1026,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
             *(ULONG_PTR *)(teb + TEB_StackBase) = saved_stack_base;
             *(ULONG_PTR *)(teb + TEB_StackLimit) = saved_stack_limit;
+            *(ULONG_PTR *)(teb + TEB_DeallocationStack) = saved_dealloc_stack;
             /* Keep GS = game_main_teb on parked host-only TID==PID (Proton never zeroes GS on orig thread;
              * bound_thread == NULL and tt_sud_sp == NULL keep TID==PID host-only). */
             if (!sigs_unblocked) eos_sigprocmask(SIG_SETMASK, &mask, NULL);

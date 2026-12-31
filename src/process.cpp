@@ -1454,8 +1454,13 @@ static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); }
 static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
-/* Trailing private slot on tt_thread stores host_blk (SYSSTACK+ALTSTACK), decoupling it from t->teb on both arches. */
-struct thread_teb_host { uint8_t *host_blk; };
+/* Trailing private slot on tt_thread stores host_blk (SYSSTACK+ALTSTACK) and x64 Wine syscall_frame scratch. */
+struct thread_teb_host {
+    uint8_t *host_blk;
+#if TT_64
+    uint8_t wine_syscall_frame[0x340];   /* 0x300-byte Wine syscall_frame, 64-byte aligned inside */
+#endif
+};
 static_assert(sizeof(tt_win_stack) % alignof(thread_teb_host) == 0);
 static inline thread_teb_host *thread_teb_host_of(tt_thread *t) { return (thread_teb_host *)(tt_win_stack_of(t) + 1); }
 
@@ -1763,6 +1768,11 @@ static tt_thread *thread_alloc(void)
     *(uint16_t *)(t->teb + (TT_64 ? 0x125A : 0xBFA)) = 522;
     *(void **)(t->teb + (TT_64 ? 0x1260 : 0xBFC)) = t->teb + (TT_64 ? 0x1268 : 0xC00);
     *(tt_thread **)(t->teb + 0x1FF8) = t;
+#if TT_64
+    /* Wine/Proton amd64_thread_data fields: TEB+0x33c (mxcsr = 0x1f80), TEB+0x378 (64-byte aligned syscall_frame). */
+    *(uint32_t *)(t->teb + 0x33c) = 0x1f80u;
+    *(void **)(t->teb + 0x378) = (void *)(((uintptr_t)thread_teb_host_of(t)->wine_syscall_frame + 63u) & ~(uintptr_t)63u);
+#endif
 #if !TT_64
     /* WoW64 TEB64 companion immediately below TEB32 (teb64 + 0x2000 == teb32). */
     uint8_t *teb64 = tt_teb64_of(t->teb);

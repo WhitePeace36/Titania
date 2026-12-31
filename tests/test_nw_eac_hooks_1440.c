@@ -705,6 +705,101 @@ static void test_ntdll_unix_call_funcs(HMODULE nt)
     CHECK(funcs[0x2](&dbgw) == 0, "ntdll.so[0x2] dbg_write len=0");
     CHECK((unsigned int)funcs[0xa](&ftr) == ~0u, "ntdll.so[0xa] ftrace NULL");
     CHECK(funcs[0x3](NULL) == (LONG)0xC0000002, "ntdll.so[0x3] unwired -> STATUS_NOT_IMPLEMENTED");
+
+    /* 4. Pass 20: 14 distinct non-aliased __wine_unix_call_funcs[0..13] addresses */
+    for (int i = 0; i < 14; i++) {
+        CHECK(funcs[i] != NULL, "ntdll.so[%d] NULL", i);
+        for (int j = i + 1; j < 14; j++)
+            CHECK(funcs[i] != funcs[j], "ntdll.so[%d]==[%d] aliased (%p)", i, j, (void *)funcs[i]);
+    }
+    static const int unwired_slots[] = { 0x0, 0x1, 0x3, 0x4, 0x5, 0x6, 0xb, 0xc };
+    for (size_t i = 0; i < sizeof unwired_slots / sizeof unwired_slots[0]; i++) {
+        int s = unwired_slots[i];
+        CHECK(funcs[s](NULL) == (LONG)0xC0000002, "ntdll.so[%#x] unwired ret != STATUS_NOT_IMPLEMENTED", s);
+    }
+#endif
+}
+
+static void test_eos_p20_pe_teb_prologues(HMODULE nt, HMODULE k32, HMODULE kb, int is_relay)
+{
+    /* 1. wine_sig core DLL FileAlignment == 0x1000, valid non-empty IMPORT & BASERELOC dirs */
+    HMODULE mods[3] = { nt, k32, kb };
+    const char *names[3] = { "ntdll", "kernel32", "kernelbase" };
+    for (int i = 0; i < 3; i++) {
+        const BYTE *b = (const BYTE *)mods[i];
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)b;
+        const IMAGE_NT_HEADERS *nh = (const IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+        DWORD sz = nh->OptionalHeader.SizeOfImage;
+        CHECK(dos->e_lfanew == 0x80u, "p20 %s e_lfanew=%#lx != 0x80", names[i], (unsigned long)dos->e_lfanew);
+        CHECK(nh->OptionalHeader.FileAlignment == 0x1000u,
+              "p20 %s FileAlignment=%#lx != 0x1000", names[i], (unsigned long)nh->OptionalHeader.FileAlignment);
+        IMAGE_DATA_DIRECTORY imp = nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        IMAGE_DATA_DIRECTORY rel = nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        CHECK(imp.VirtualAddress >= 0x1000u && imp.Size >= sizeof(IMAGE_IMPORT_DESCRIPTOR) &&
+              imp.VirtualAddress + imp.Size <= sz,
+              "p20 %s DIR_IMPORT invalid (%#lx, %#lx)", names[i], (unsigned long)imp.VirtualAddress, (unsigned long)imp.Size);
+        CHECK(rel.VirtualAddress >= 0x1000u && rel.Size >= 12u && rel.VirtualAddress + rel.Size <= sz,
+              "p20 %s DIR_BASERELOC invalid (%#lx, %#lx)", names[i], (unsigned long)rel.VirtualAddress, (unsigned long)rel.Size);
+        if (i == 1 && imp.VirtualAddress >= 0x1000u && imp.VirtualAddress + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= sz) {
+            const IMAGE_IMPORT_DESCRIPTOR *d = (const IMAGE_IMPORT_DESCRIPTOR *)(b + imp.VirtualAddress);
+            CHECK(d->Name >= 0x1000u && d->Name < sz && _stricmp((const char *)(b + d->Name), "ntdll.dll") == 0,
+                  "p20 kernel32 import[0] dll='%s'", (d->Name >= 0x1000u && d->Name < sz) ? (const char *)(b + d->Name) : "bad");
+            CHECK(d->FirstThunk >= 0x1000u && d->FirstThunk + sizeof(uintptr_t) <= sz, "p20 kernel32 FirstThunk invalid");
+            if (d->FirstThunk >= 0x1000u && d->FirstThunk + sizeof(uintptr_t) <= sz) {
+                uintptr_t fn = *(const uintptr_t *)(b + d->FirstThunk);
+                const IMAGE_NT_HEADERS *nt_nh = (const IMAGE_NT_HEADERS *)((const BYTE *)nt + ((const IMAGE_DOS_HEADER *)nt)->e_lfanew);
+                CHECK(fn >= (uintptr_t)nt && fn < (uintptr_t)nt + nt_nh->OptionalHeader.SizeOfImage,
+                      "p20 kernel32 IAT[0]=%p outside ntdll", (void *)fn);
+            }
+        }
+    }
+
+#ifdef _WIN64
+    /* 2. TEB+0x378 (64B-aligned syscall_frame != NULL) & TEB+0x33c (mxcsr == 0x1f80) */
+    uint8_t *teb = NULL;
+    __asm__ volatile("mov %%gs:0x30, %0" : "=r"(teb));
+    CHECK(teb != NULL, "p20 TEB self NULL");
+    if (teb) {
+        void *sf = *(void **)(teb + 0x378);
+        uint32_t mxcsr = *(uint32_t *)(teb + 0x33c);
+        CHECK(sf != NULL && (((uintptr_t)sf & 63u) == 0), "p20 TEB+0x378=%p (want non-NULL 64B-aligned)", sf);
+        CHECK(mxcsr == 0x1f80u, "p20 TEB+0x33c=%#x (want 0x1f80)", mxcsr);
+    }
+
+    /* 3. Proton-shaped ntdll export prologues (when not under TITANIA_RELAY) */
+    if (!is_relay) {
+        const BYTE *wsc = (const BYTE *)(void *)GetProcAddress(nt, "wine_server_call");
+        const void *p_uh = (const void *)GetProcAddress(nt, "__wine_unixlib_handle");
+        const void *p_ud = (const void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+        CHECK(wsc && p_uh && p_ud, "p20 resolve wine_server_call/unixlib symbols");
+        if (wsc && p_uh && p_ud) {
+            static const BYTE head[11] = { 0xBA, 0x03, 0x00, 0x00, 0x00, 0x49, 0x89, 0xC8, 0x48, 0x8B, 0x0D };
+            CHECK(memcmp(wsc, head, sizeof head) == 0 && wsc[15] == 0x48 && wsc[16] == 0xFF && wsc[17] == 0x25,
+                  "p20 wine_server_call 22-byte inline unixcall wrapper mismatch");
+            int32_t d_uh = 0, d_ud = 0;
+            memcpy(&d_uh, wsc + 11, 4);
+            memcpy(&d_ud, wsc + 18, 4);
+            CHECK(wsc + 15 + d_uh == (const BYTE *)p_uh, "p20 wine_server_call handle disp mismatch");
+            CHECK(wsc + 22 + d_ud == (const BYTE *)p_ud, "p20 wine_server_call dispatcher disp mismatch");
+            typedef unsigned int (__cdecl *wsc_t)(void *);
+            CHECK(((wsc_t)(void *)wsc)(NULL) == 0xC0000002u, "p20 wine_server_call(NULL) != STATUS_NOT_IMPLEMENTED");
+        }
+        const BYTE *uts = (const BYTE *)(void *)GetProcAddress(nt, "RtlUserThreadStart");
+        const BYTE *kuad = (const BYTE *)(void *)GetProcAddress(nt, "KiUserApcDispatcher");
+        const BYTE *kucb = (const BYTE *)(void *)GetProcAddress(nt, "KiUserCallbackDispatcher");
+        static const BYTE uts_want[16] = { 0x48, 0x83, 0xEC, 0x48, 0x49, 0x89, 0xD0, 0x48, 0x89, 0xCA, 0x48, 0x31, 0xC9, 0x4C, 0x8B, 0x0D };
+        static const BYTE kuad_want[22] = { 0x48, 0x8B, 0x0C, 0x24, 0x48, 0x8B, 0x54, 0x24, 0x08, 0x4C, 0x8B, 0x44, 0x24, 0x10, 0x48, 0x8B, 0x44, 0x24, 0x18, 0x49, 0x89, 0xE1 };
+        static const BYTE kucb_want[9] = { 0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00 };
+        CHECK(uts && memcmp(uts, uts_want, sizeof uts_want) == 0, "p20 RtlUserThreadStart prologue mismatch");
+        CHECK(kuad && memcmp(kuad, kuad_want, sizeof kuad_want) == 0, "p20 KiUserApcDispatcher prologue mismatch");
+        CHECK(kucb && memcmp(kucb, kucb_want, sizeof kucb_want) == 0, "p20 KiUserCallbackDispatcher prologue mismatch");
+        if (kucb) {
+            typedef LONG (WINAPI *kucb_t)(ULONG, void *, ULONG);
+            CHECK(((kucb_t)(void *)kucb)(0, NULL, 0) == (LONG)0xC0000002u, "p20 KiUserCallbackDispatcher(0) failed");
+        }
+    }
+#else
+    (void)is_relay;
 #endif
 }
 
@@ -734,6 +829,7 @@ int main(int argc, char **argv)
     if (k32 && kb && nt) {
         test_eos_raw_mprotect_hooks(k32, kb, nt);
         test_ntdll_unix_call_funcs(nt);
+        test_eos_p20_pe_teb_prologues(nt, k32, kb, argc > 1 && !strcmp(argv[1], "relay"));
     }
 #ifdef _WIN64
     test_fileback_clobber_one(argc > 1 && !strcmp(argv[1], "relay"));

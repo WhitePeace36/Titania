@@ -1816,7 +1816,7 @@ struct builtin_layout {
     uint32_t thunk_rva, thunk_end, stubs_rva, stubs_span;
     uint32_t n_procs;   /* TT_IMAGE_PROCS thunks: the last slots before thunk_end */
     uint32_t raise_rva, nt_body_rva, body_rva, u32_kcb_rva, text_end;
-    uint32_t dir_rva, dir_end, unwind_rva, kb_imp_rva, sh_imp_rva;
+    uint32_t dir_rva, dir_end, unwind_rva, kb_imp_rva, sh_imp_rva, k32_imp_rva;
     uint32_t pdata_rva, pdata_span;
     uint32_t rsrc_rva, rsrc_size, rsrc_span;
     uint32_t reloc_rva, reloc_span;
@@ -2225,6 +2225,8 @@ enum : uint32_t {
     NT_BODY_DLLMAIN_OFF       = 0x2C0, /* 16-byte aligned minimal ntdll DllMain returning TRUE (Proton/EOS AddressOfEntryPoint) */
     NT_BODY_UNIXCALL_OFF      = 0x2D0, /* 16-byte aligned x64 __wine_unix_call: rex.W jmp *[rip + NT_DATA_UNIXCALL_OFF] (Proton 11) */
     NT_BODY_NT2UNIX_OFF       = 0x2E0, /* 16-byte aligned x64 wine_nt_to_unix_file_name: Proton 11 unixcall 0xd wrapper (62 bytes) */
+    NT_BODY_SRVCALL_OFF       = 0x320, /* 16-byte aligned x64 wine_server_call: Proton 11 22-byte inline unixcall 0x3 wrapper */
+    NT_BODY_KUCB_OFF          = 0x340, /* 32-byte aligned x64 KiUserCallbackDispatcher: PEB/KCB prologue + jmp [ptrs+0x40] */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 40,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
@@ -2234,6 +2236,12 @@ enum : uint32_t {
     NO_FIXUPS_LEN       = 12u,    /* no_fixups_block */
     RDATA_TAIL          = 16u + (TT_64 ? NT_UNWIND_RESERVE : 0u),   /* the end of .rdata: the UNWIND_INFO records, no_fixups_block */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
+    K32_IMP_RESERVE     = 128u,   /* kernel32 .rdata tail reserved for ntdll.dll!NtClose import dir + IAT (wine_sig) */
+    K32_IMP_IAT_OFF     = 0x00u,
+    K32_IMP_ILT_OFF     = 0x10u,
+    K32_IMP_DESC_OFF    = 0x20u,
+    K32_IMP_DLL_OFF     = 0x48u,
+    K32_IMP_BYNAME_OFF  = 0x54u,
     SH_IMP_RESERVE      = 128u,   /* shell32 .rdata tail reserved for user32.dll!WaitForInputIdle import dir + IAT */
     SH_IMP_IAT_OFF      = 0x00u,  /* IMAGE_THUNK_DATA[2] (DIR_IAT) */
     SH_IMP_ILT_OFF      = 0x10u,  /* IMAGE_THUNK_DATA[2] (OriginalFirstThunk) */
@@ -2311,6 +2319,43 @@ static void sh_import_dir_fill(uint8_t *buf, uint32_t base_rva, bool resolve_iat
     desc.Name = base_rva + SH_IMP_DLL_OFF;
     desc.FirstThunk = base_rva + SH_IMP_IAT_OFF;
     memcpy(buf + SH_IMP_DESC_OFF, &desc, sizeof desc);
+}
+static_assert(2u * sizeof(uintptr_t) <= K32_IMP_ILT_OFF, "kernel32 IAT fits before ILT");
+static_assert(K32_IMP_ILT_OFF + 2u * sizeof(uintptr_t) <= K32_IMP_DESC_OFF, "kernel32 ILT fits before desc");
+static_assert(K32_IMP_DESC_OFF + 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR) <= K32_IMP_DLL_OFF, "kernel32 desc fits before dll");
+static_assert(K32_IMP_DLL_OFF + sizeof("ntdll.dll") <= K32_IMP_BYNAME_OFF, "kernel32 dll fits before byname");
+static_assert(K32_IMP_BYNAME_OFF + 2u + sizeof("NtClose") <= K32_IMP_RESERVE, "kernel32 byname fits K32_IMP_RESERVE");
+static void *k32_ntclose_resolved;
+static void *k32_iat_addr(void)
+{
+    void *fn = __atomic_load_n(&k32_ntclose_resolved, __ATOMIC_ACQUIRE);
+    if (fn) return fn;
+#ifdef __x86_64__
+    if (uint8_t *st = tt_ntdll_stubs()) {
+        int sn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtClose");
+        if (sn >= 0) return st + 32u * (unsigned)sn;
+    }
+#endif
+    return nullptr;
+}
+/* kernel32.dll synthetic IMAGE_DIRECTORY_ENTRY_IMPORT + DIR_IAT importing ntdll.dll!NtClose (wine_sig parity). */
+static void k32_import_dir_fill(uint8_t *buf, uint32_t base_rva, bool resolve_iat)
+{
+    memset(buf, 0, K32_IMP_RESERVE);
+    static constexpr char dll_name[] = "ntdll.dll";
+    static constexpr char fn_name[] = "NtClose";
+    memcpy(buf + K32_IMP_DLL_OFF, dll_name, sizeof dll_name);
+    memcpy(buf + K32_IMP_BYNAME_OFF + 2u, fn_name, sizeof fn_name);
+    uintptr_t ilt = (uintptr_t)(base_rva + K32_IMP_BYNAME_OFF);
+    uintptr_t iat = resolve_iat ? (uintptr_t)k32_iat_addr() : ilt;
+    if (resolve_iat && !iat) iat = ilt;
+    memcpy(buf + K32_IMP_ILT_OFF, &ilt, sizeof ilt);
+    memcpy(buf + K32_IMP_IAT_OFF, &iat, sizeof iat);
+    IMAGE_IMPORT_DESCRIPTOR desc = {};
+    desc.OriginalFirstThunk = base_rva + K32_IMP_ILT_OFF;
+    desc.Name = base_rva + K32_IMP_DLL_OFF;
+    desc.FirstThunk = base_rva + K32_IMP_IAT_OFF;
+    memcpy(buf + K32_IMP_DESC_OFF, &desc, sizeof desc);
 }
 #ifdef __x86_64__
 static constexpr const char *kb_nt_imports[] = {
@@ -2541,7 +2586,7 @@ static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call
 static_assert(NT_DATA_FLTUSED_OFF + 4 <= NT_DATA_SYSCALL_OFF && NT_DATA_SYSCALL_OFF + 8 <= NT_DATA_UNIXHANDLE_OFF &&
               NT_DATA_UNIXHANDLE_OFF + 8 <= NT_DATA_INITBLK_OFF, "wine .data exports fit before LdrSystemDllInitBlock");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
-static_assert(NT_DATA_PTRS_OFF + 0x40 <= NT_DATA_LDR_OFF, "ldr_global_mem past nt_body_ptrs");
+static_assert(NT_DATA_PTRS_OFF + 0x48 <= NT_DATA_LDR_OFF, "ldr_global_mem past nt_body_ptrs");
 static_assert(NT_DATA_LDR_OFF + sizeof(ldr_global_mem) <= NT_DATA_PEBLOCK_OFF, "FastPebLock past ldr_global_mem");
 static_assert(NT_DATA_PEBLOCK_OFF + sizeof(rtl_cs) <= 0x1000u, "FastPebLock fits ntdll .data page");
 struct TT_USER32_WNDMSG {
@@ -3406,6 +3451,7 @@ static inline uint32_t rdata_export_end(const builtin_layout &L)
 {
     if (L.kb_imp_rva) return L.kb_imp_rva;
     if (L.sh_imp_rva) return L.sh_imp_rva;
+    if (L.k32_imp_rva) return L.k32_imp_rva;
     if (uint32_t imp = rdata_empty_imp_rva(L)) return imp;
     return L.dir_end - RDATA_TAIL;
 }
@@ -3988,6 +4034,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                     else if (tt_str_is(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
                     else if (tt_str_is(en, "__wine_unix_call") && !relay) { f = ntb_rva + NT_BODY_UNIXCALL_OFF; has_special = true; }
                     else if (tt_str_is(en, "wine_nt_to_unix_file_name") && !relay) { f = ntb_rva + NT_BODY_NT2UNIX_OFF; has_special = true; }
+                    else if (tt_str_is(en, "wine_server_call") && !relay) { f = ntb_rva + NT_BODY_SRVCALL_OFF; has_special = true; }
+                    else if (tt_str_is(en, "KiUserCallbackDispatcher") && !relay) { f = ntb_rva + NT_BODY_KUCB_OFF; has_special = true; }
 #else
                     else if (tt_str_is(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
 #endif
@@ -4196,6 +4244,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 pe_sum_at(sum, L.sh_imp_rva, sbuf, sizeof sbuf);
             }
         }
+        if (L.k32_imp_rva) {
+            if (dir) k32_import_dir_fill(dir + (L.k32_imp_rva - at), L.k32_imp_rva, !sentinel_table && wine_lower_name);
+            if (disk_sum) {
+                uint8_t kbuf[K32_IMP_RESERVE];
+                k32_import_dir_fill(kbuf, L.k32_imp_rva, false);
+                pe_sum_at(sum, L.k32_imp_rva, kbuf, sizeof kbuf);
+            }
+        }
 #ifdef __x86_64__
         /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (176 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
@@ -4279,7 +4335,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_USERBP_OFF,  L.nt_body_rva + NT_BODY_USERBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_DBGBP_OFF,   L.nt_body_rva + NT_BODY_DBGBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_RTLDISP_OFF, L.nt_body_rva + NT_BODY_RTLDISP_OFF + NT_BODY_JMP + 6u);
-            pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 53u, L.unwind_rva + 12u);
+            pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 47u, L.unwind_rva + 12u);
             pdata_add(L.nt_body_rva + NT_BODY_TLS_OFF,     L.nt_body_rva + NT_BODY_TLS_OFF + 44u,   L.unwind_rva + 4u);
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
             pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
@@ -4287,6 +4343,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_DLLMAIN_OFF, L.nt_body_rva + NT_BODY_DLLMAIN_OFF + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_UNIXCALL_OFF, L.nt_body_rva + NT_BODY_UNIXCALL_OFF + 7u);
             pdata_add(L.nt_body_rva + NT_BODY_NT2UNIX_OFF,  L.nt_body_rva + NT_BODY_NT2UNIX_OFF + 62u, L.unwind_rva + 176u);
+            pdata_add(L.nt_body_rva + NT_BODY_SRVCALL_OFF,  L.nt_body_rva + NT_BODY_SRVCALL_OFF + 22u);
+            pdata_add(L.nt_body_rva + NT_BODY_KUCB_OFF,     L.nt_body_rva + NT_BODY_KUCB_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 52u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -4776,6 +4834,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.unwind_rva = TT_64 ? (L.dir_end - RDATA_TAIL) : 0u;
     L.kb_imp_rva = (TT_64 && L.raise) ? (L.dir_end - 0x2000u) : 0u;
     L.sh_imp_rva = !strcmp(lname, "shell32") ? (L.dir_end - RDATA_TAIL - SH_IMP_RESERVE) : 0u;
+    L.k32_imp_rva = !strcmp(lname, "kernel32") ? (L.dir_end - RDATA_TAIL - EMPTY_IMP_RESERVE - K32_IMP_RESERVE) : 0u;
     L.size = L.dir_end;
     if (pdata_span) {
         L.pdata_rva = (uint32_t)L.size;
@@ -5128,7 +5187,25 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         int32_t d = (int32_t)((int64_t)ptr_rva + (int64_t)slot_off - ((int64_t)code_rva + off + NT_BODY_JMP + 6));
         memcpy(at + off + NT_BODY_JMP + 2, &d, 4);
     };
-    emit(NT_BODY_UTS_OFF, 0x00);
+    /* RtlUserThreadStart (x64): Proton-shaped non-sled prologue (sub rsp, 0x48 matches L.unwind_rva+12),
+     * keeping FF 25 [rip + nt_body_ptrs[0x00]] at +24 -> NT_BODY_ENTRY_OFF + 23. */
+    {
+        uint8_t uts[30] = {
+            0x48, 0x83, 0xEC, 0x48,                   /*  0: sub rsp, 0x48 */
+            0x49, 0x89, 0xD0,                         /*  4: mov r8, rdx (arg) */
+            0x48, 0x89, 0xCA,                         /*  7: mov rdx, rcx (start) */
+            0x48, 0x31, 0xC9,                         /* 10: xor rcx, rcx */
+            0x4C, 0x8B, 0x0D, 0, 0, 0, 0,             /* 13: mov r9, [rip + nt_body_ptrs[0x38]] */
+            0x4D, 0x85, 0xC9,                         /* 20: test r9, r9 */
+            0x90,                                     /* 23: nop */
+            0xFF, 0x25, 0, 0, 0, 0,                   /* 24: jmp [rip + nt_body_ptrs[0x00]] */
+        };
+        int32_t uts_btit_disp = (int32_t)((int64_t)ptr_rva + 0x38 - ((int64_t)code_rva + NT_BODY_UTS_OFF + 20));
+        int32_t uts_jmp_disp  = (int32_t)((int64_t)ptr_rva + 0x00 - ((int64_t)code_rva + NT_BODY_UTS_OFF + 30));
+        memcpy(uts + 16, &uts_btit_disp, 4);
+        memcpy(uts + 26, &uts_jmp_disp, 4);
+        memcpy(at + NT_BODY_UTS_OFF, uts, sizeof uts);
+    }
     emit(NT_BODY_TPW_OFF, 0x08);
     emit(NT_BODY_TPWAIT_OFF, 0x10);
     at[NT_BODY_RET_OFF] = 0xC3;   /* ret: MD5* fault PC inside ntdll.dll */
@@ -5165,40 +5242,50 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         memcpy(k + NT_KUED_CALL_OFF + 1, &call_rel, 4);
         k[NT_KUED_CALL_OFF + 5] = 0x0F; k[NT_KUED_CALL_OFF + 6] = 0x0B; /* ud2 */
     }
-    emit(NT_BODY_KUAD_OFF, 0x20);
+    /* KiUserApcDispatcher (x64): Proton 11 22-byte prologue + cld; nop; jmp [rip + nt_body_ptrs[0x20]] at +24. */
+    {
+        uint8_t kuad[30] = {
+            0x48, 0x8B, 0x0C, 0x24,                   /*  0: mov rcx, [rsp] */
+            0x48, 0x8B, 0x54, 0x24, 0x08,             /*  4: mov rdx, [rsp+0x8] */
+            0x4C, 0x8B, 0x44, 0x24, 0x10,             /*  9: mov r8, [rsp+0x10] */
+            0x48, 0x8B, 0x44, 0x24, 0x18,             /* 14: mov rax, [rsp+0x18] */
+            0x49, 0x89, 0xE1,                         /* 19: mov r9, rsp */
+            0xFC,                                     /* 22: cld */
+            0x90,                                     /* 23: nop */
+            0xFF, 0x25, 0, 0, 0, 0,                   /* 24: jmp [rip + nt_body_ptrs[0x20]] */
+        };
+        int32_t kuad_disp = (int32_t)((int64_t)ptr_rva + 0x20 - ((int64_t)code_rva + NT_BODY_KUAD_OFF + 30));
+        memcpy(kuad + 26, &kuad_disp, 4);
+        memcpy(at + NT_BODY_KUAD_OFF, kuad, sizeof kuad);
+    }
     emit(NT_BODY_LDR_OFF, 0x28);
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     emit(NT_BODY_RTLDISP_OFF, 0x18);
     /* In-image x64 Windows-shaped thread/EXE entry frame (sub rsp, 0x48, matching ntdll!RtlUserThreadStart):
-     * entered via RtlUserThreadStart at RSP = init_sp (8 mod 16, [init_sp]==0) with rcx=start, rdx=arg.
-     * Loads kernel32!BaseThreadInitThunk from nt_body_ptrs[0x38] (surviving inline hooks on RtlUserThreadStart
-     * that clobber volatile r8), calls BaseThreadInitThunk(0, start, arg) -> start(arg) with zero host-ELF
-     * pointers on stack, unwinding cleanly through kernel32 -> ntdll -> RIP=0.
-     * On normal return, tail-jumps via nt_body_ptrs[0x30] to tt_guest_thread_return(ecx=exit_code). */
-    uint8_t entry_wrap[53] = {
+     * entered via RtlUserThreadStart (jumps to +23 with rcx=0, rdx=start, r8=arg, r9=BaseThreadInitThunk, ZF set)
+     * or directly at +0 via tt_ntdll_entry_thunk() with rcx=start, rdx=arg. Unwinds cleanly through
+     * kernel32 -> ntdll -> RIP=0, then tail-jumps via nt_body_ptrs[0x30] to tt_guest_thread_return(ecx=exit_code). */
+    uint8_t entry_wrap[47] = {
         0x48, 0x83, 0xEC, 0x48,             /*  0: sub rsp, 0x48 */
-        0x48, 0x8B, 0x05, 0, 0, 0, 0,       /*  4: mov rax, [rip + nt_body_ptrs[0x38]] */
-        0x48, 0x85, 0xC0,                   /* 11: test rax, rax */
-        0x74, 0x0C,                         /* 14: jz +12 (-> 28) */
-        0x49, 0x89, 0xD0,                   /* 16: mov r8, rdx (arg) */
-        0x48, 0x89, 0xCA,                   /* 19: mov rdx, rcx (start) */
-        0x31, 0xC9,                         /* 22: xor ecx, ecx */
-        0xFF, 0xD0,                         /* 24: call rax (BaseThreadInitThunk) */
-        0xEB, 0x0D,                         /* 26: jmp +13 (-> 41) */
-        0x48, 0x89, 0xC8,                   /* 28: mov rax, rcx (start) */
-        0x48, 0x89, 0xD1,                   /* 31: mov rcx, rdx (arg) */
-        0x48, 0x89, 0xC2,                   /* 34: mov rdx, rax (start) */
-        0x31, 0xC0,                         /* 37: xor eax, eax */
-        0xFF, 0xD2,                         /* 39: call rdx (start) */
-        0x89, 0xC1,                         /* 41: mov ecx, eax */
-        0x48, 0x83, 0xC4, 0x48,             /* 43: add rsp, 0x48 */
-        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 47: jmp [rip + nt_body_ptrs[0x30]] */
+        0x49, 0x89, 0xD0,                   /*  4: mov r8, rdx (arg) */
+        0x48, 0x89, 0xCA,                   /*  7: mov rdx, rcx (start) */
+        0x48, 0x31, 0xC9,                   /* 10: xor rcx, rcx */
+        0x4C, 0x8B, 0x0D, 0, 0, 0, 0,       /* 13: mov r9, [rip + nt_body_ptrs[0x38]] */
+        0x4D, 0x85, 0xC9,                   /* 20: test r9, r9 */
+        0x74, 0x05,                         /* 23: jz +5 (-> 30) [NT_BODY_UTS_OFF jumps here] */
+        0x41, 0xFF, 0xD1,                   /* 25: call r9 (BaseThreadInitThunk) */
+        0xEB, 0x05,                         /* 28: jmp +5 (-> 35) */
+        0x4C, 0x89, 0xC1,                   /* 30: mov rcx, r8 (arg) */
+        0xFF, 0xD2,                         /* 33: call rdx (start) */
+        0x89, 0xC1,                         /* 35: mov ecx, eax */
+        0x48, 0x83, 0xC4, 0x48,             /* 37: add rsp, 0x48 */
+        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 41: jmp [rip + nt_body_ptrs[0x30]] */
     };
-    int32_t btit_disp = (int32_t)((int64_t)ptr_rva + 0x38 - ((int64_t)code_rva + NT_BODY_ENTRY_OFF + 11));
-    memcpy(entry_wrap + 7, &btit_disp, 4);
+    int32_t btit_disp = (int32_t)((int64_t)ptr_rva + 0x38 - ((int64_t)code_rva + NT_BODY_ENTRY_OFF + 20));
+    memcpy(entry_wrap + 16, &btit_disp, 4);
     int32_t gret_disp = (int32_t)((int64_t)ptr_rva + 0x30 - ((int64_t)code_rva + NT_BODY_ENTRY_OFF + (int64_t)sizeof entry_wrap));
-    memcpy(entry_wrap + 49, &gret_disp, 4);
+    memcpy(entry_wrap + 43, &gret_disp, 4);
     static const uint8_t tls_wrap[44] = {
         0x53,                                               /*  0: push rbx */
         0x48, 0x8B, 0x5C, 0x24, 0x08,                       /*  1: mov rbx, [rsp+8] */
@@ -5254,7 +5341,9 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap <= NT_BODY_DLLMAIN_OFF, "call5_wrap fits before dllmain");
     static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm <= NT_BODY_UNIXCALL_OFF, "ntdll_dm fits before unixcall");
     static_assert((NT_BODY_UNIXCALL_OFF & 15u) == 0 && NT_BODY_UNIXCALL_OFF + 7u <= NT_BODY_NT2UNIX_OFF, "unixcall_jmp fits before nt2unix");
-    static_assert((NT_BODY_NT2UNIX_OFF & 15u) == 0 && NT_BODY_NT2UNIX_OFF + 62u <= 0x1000, "nt2unix_stub fits page");
+    static_assert((NT_BODY_NT2UNIX_OFF & 15u) == 0 && NT_BODY_NT2UNIX_OFF + 62u <= NT_BODY_SRVCALL_OFF, "nt2unix_stub fits before srvcall");
+    static_assert((NT_BODY_SRVCALL_OFF & 15u) == 0 && NT_BODY_SRVCALL_OFF + 22u <= NT_BODY_KUCB_OFF, "srvcall fits before kucb");
+    static_assert((NT_BODY_KUCB_OFF & 31u) == 0 && NT_BODY_KUCB_OFF + 30u <= 0x1000, "kucb fits page");
     memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
     memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
     at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
@@ -5290,6 +5379,30 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     memcpy(nt2unix + 0x15, &nt2u_uh_disp, 4);
     memcpy(nt2unix + 0x34, &nt2u_uc_disp, 4);
     memcpy(at + NT_BODY_NT2UNIX_OFF, nt2unix, sizeof nt2unix);
+    /* Proton 11 wine_server_call: 22-byte inline unixcall 0x3 tail-wrapper. */
+    uint8_t srvcall[22] = {
+        0xBA, 0x03, 0x00, 0x00, 0x00,                   /*  0: mov edx, 3 */
+        0x49, 0x89, 0xC8,                               /*  5: mov r8, rcx */
+        0x48, 0x8B, 0x0D, 0, 0, 0, 0,                   /*  8: mov rcx, [rip + NT_DATA_UNIXHANDLE_OFF] */
+        0x48, 0xFF, 0x25, 0, 0, 0, 0,                   /* 15: rex.W jmp *[rip + NT_DATA_UNIXCALL_OFF] */
+    };
+    int32_t sc_uh_disp = (int32_t)((int64_t)(data_rva + NT_DATA_UNIXHANDLE_OFF) - ((int64_t)code_rva + NT_BODY_SRVCALL_OFF + 15));
+    int32_t sc_uc_disp = (int32_t)((int64_t)(data_rva + NT_DATA_UNIXCALL_OFF)   - ((int64_t)code_rva + NT_BODY_SRVCALL_OFF + 22));
+    memcpy(srvcall + 11, &sc_uh_disp, 4);
+    memcpy(srvcall + 18, &sc_uc_disp, 4);
+    memcpy(at + NT_BODY_SRVCALL_OFF, srvcall, sizeof srvcall);
+    /* KiUserCallbackDispatcher (x64): non-sled Proton-shaped PEB/KCB prologue preserving Win64 register args (rcx,rdx,r8). */
+    uint8_t kucb[30] = {
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, /*  0: mov rax, gs:0x60 */
+        0x48, 0x85, 0xC0,                                     /*  9: test rax, rax */
+        0x74, 0x04,                                           /* 12: jz +4 (-> 18) */
+        0x48, 0x8B, 0x40, 0x58,                               /* 14: mov rax, [rax+0x58] */
+        0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,                   /* 18: 6-byte nop */
+        0xFF, 0x25, 0, 0, 0, 0,                               /* 24: jmp [rip + nt_body_ptrs[0x40]] */
+    };
+    int32_t kucb_disp = (int32_t)((int64_t)ptr_rva + 0x40 - ((int64_t)code_rva + NT_BODY_KUCB_OFF + 30));
+    memcpy(kucb + 26, &kucb_disp, 4);
+    memcpy(at + NT_BODY_KUCB_OFF, kucb, sizeof kucb);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -5434,8 +5547,13 @@ static const void *thunk_target_once(const void *p)
             return p;
         }
 #endif
+        const bool body_head_ok = !memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP)
+#ifdef __x86_64__
+            || a == (uintptr_t)nb + NT_BODY_UTS_OFF || a == (uintptr_t)nb + NT_BODY_KUAD_OFF || a == (uintptr_t)nb + NT_BODY_KUCB_OFF
+#endif
+            ;
         if ((a - (uintptr_t)nb) % 0x20u == 0 && (uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
-            !memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
+            body_head_ok && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
 #ifdef __x86_64__
             int32_t disp;
             memcpy(&disp, b + NT_BODY_JMP + 2, 4);
@@ -5446,7 +5564,7 @@ static const void *thunk_target_once(const void *p)
             uintptr_t slot = (uintptr_t)abs_slot;
 #endif
             uint8_t *ptrs = __atomic_load_n(&nt_body_ptrs, __ATOMIC_RELAXED);
-            uintptr_t plo = (uintptr_t)ptrs, phi = plo + (TT_64 ? 0x38u : 0x10u);
+            uintptr_t plo = (uintptr_t)ptrs, phi = plo + (TT_64 ? 0x48u : 0x10u);
             if (!ptrs || slot < plo || slot >= phi || phi - slot < sizeof(void *) || (slot - plo) % sizeof(void *) != 0)
                 return p;
             const void *target = nullptr;
@@ -5558,7 +5676,8 @@ static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout 
                                                   : 0x0140 /* DYNAMIC_BASE | NX_COMPAT */;
     nt->OptionalHeader.SectionAlignment = 0x1000;
     /* both part of the file recognition, see image_nt_off */
-    nt->OptionalHeader.FileAlignment = TT_BUILTIN_FILE_ALIGN; nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
+    nt->OptionalHeader.FileAlignment = (wine_sig && is_core_wine_dll(lname)) ? TT_BUILTIN_FILE_ALIGN_WINE : TT_BUILTIN_FILE_ALIGN;
+    nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
     /* what the DLLs of Windows 26100 say (sweep274); a loader reads an EXE's only */
     nt->OptionalHeader.SizeOfStackReserve = 0x40000; nt->OptionalHeader.SizeOfStackCommit = 0x1000;
     nt->OptionalHeader.SizeOfHeapReserve = 0x100000; nt->OptionalHeader.SizeOfHeapCommit = 0x1000;
@@ -5633,6 +5752,17 @@ static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout 
         /* 20-byte zero terminator inside .rdata so ImageRvaToSection / ImageDirectoryEntryToDataEx resolve .rdata. */
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = empty_imp;
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
+    }
+    if (wine_sig && L.k32_imp_rva) {
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = L.k32_imp_rva + K32_IMP_DESC_OFF;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 2u * (uint32_t)sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        nt->OptionalHeader.DataDirectory[DIR_IAT].VirtualAddress = L.k32_imp_rva + K32_IMP_IAT_OFF;
+        nt->OptionalHeader.DataDirectory[DIR_IAT].Size = 2u * (uint32_t)sizeof(uintptr_t);
+    } else if (wine_sig && L.nt_body) {
+        uint32_t nt_imp = L.dir_end - RDATA_TAIL - EMPTY_IMP_RESERVE;
+        nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = nt_imp - L.dir_rva;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = nt_imp;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = (uint32_t)sizeof(IMAGE_IMPORT_DESCRIPTOR);
     }
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
@@ -5734,7 +5864,7 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
          * plus deterministic on-disk _fltused = 1 and LdrSystemDllInitBlock.Size = 0xF0. */
         if (L.nt_body) {
             nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF);
-            for (uint32_t off = 0; off <= 0x30; off += 8) memcpy(b + L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+            for (uint32_t off = 0; off <= 0x40; off += 8) memcpy(b + L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             int32_t flt = 1;
             memcpy(b + L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             uint32_t blk_sz = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
@@ -5938,7 +6068,7 @@ extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);             
  * live .data/header/IAT/saved .text pages, then tighten RO/RX sections via mprotect(). */
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
                                    const uint8_t hdr[0x1000], uint32_t iat_lo, const uint64_t *iat_vals,
-                                   const std::vector<saved_text_page> &saved_text, int *err_out,
+                                   size_t iat_bytes, const std::vector<saved_text_page> &saved_text, int *err_out,
                                    const char *restore_eat_name = nullptr)
 {
     if ((LAZY_TEXT_AT & 0xFFFu) != 0 || (L.text_end & 0xFFFu) != 0 ||
@@ -6061,7 +6191,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                     memcpy(p_hdr, hdr, 0x1000u);
                     tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ);
                     if (restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
-                        if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+                        if (iat_lo && iat_vals && iat_bytes) memcpy(base + iat_lo, iat_vals, iat_bytes);
                         restore_eat();
                         if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
                         tt_eos_mprotect(p_ro, ro_len, PROT_READ);
@@ -6102,7 +6232,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
             tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ);
         }
         if (do_reserve && restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
-            if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+            if (iat_lo && iat_vals && iat_bytes) memcpy(base + iat_lo, iat_vals, iat_bytes);
             restore_eat();
             if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
             tt_eos_mprotect(p_ro, ro_len, PROT_READ);
@@ -6119,7 +6249,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                 if ((void *)syscall(SYS_mmap, base + map_len, data_len, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)(base + map_len))
                     memcpy(base + map_len, saved_data.get(), data_len);
-                if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+                if (iat_lo && iat_vals && iat_bytes) memcpy(base + iat_lo, iat_vals, iat_bytes);
                 restore_eat();
                 memcpy(p_hdr, hdr, 0x1000u);
                 if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
@@ -6135,8 +6265,8 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
             bool has_tail = do_reserve && tail_rva < map_len;
             bool tail_ok = has_tail && restore_anon(tail_rva, map_len - tail_rva, /*force_anon=*/false);
             bool rdata_rw = (i >= 2) || (i == 1 && cur_ok) || (i == 0 && tail_ok);
-            if (rdata_rw && iat_lo && iat_vals)
-                memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+            if (rdata_rw && iat_lo && iat_vals && iat_bytes)
+                memcpy(base + iat_lo, iat_vals, iat_bytes);
             if (rdata_rw) restore_eat();
             for (int j = 1; j < i; j++) tt_eos_mprotect(base + secs[j].rva, secs[j].len, PROT_READ);
             if (i >= 1 && cur_ok) tt_eos_mprotect(base + s.rva, s.len, PROT_READ);
@@ -6150,7 +6280,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
         if (s.is_data) memcpy(base + map_len, saved_data.get(), data_len);
     }
 
-    if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+    if (iat_lo && iat_vals && iat_bytes) memcpy(base + iat_lo, iat_vals, iat_bytes);
     restore_eat();
     if (memcmp(p_hdr, hdr, 0x1000u) != 0) memcpy(p_hdr, hdr, 0x1000u);
     if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
@@ -6279,12 +6409,20 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                         }
                     }
                 }
-                const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+                uint32_t iat_lo = 0;
+                size_t iat_bytes = 0;
                 uint64_t iat[KB_NT_SLOTS + 1] = {};
-                if (iat_lo)
+                if (L.kb_imp_rva) {
+                    iat_lo = L.kb_imp_rva + KB_IMP_IAT_OFF;
+                    iat_bytes = (KB_NT_SLOTS + 1u) * sizeof(uint64_t);
                     for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
+                } else if (L.k32_imp_rva && tt_anticheat_eos_game()) {
+                    iat_lo = L.k32_imp_rva + K32_IMP_IAT_OFF;
+                    iat_bytes = 2u * sizeof(uint64_t);
+                    iat[0] = (uint64_t)(uintptr_t)k32_iat_addr();
+                }
                 int e = 0;
-                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e, restore_eat_name);
+                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name);
                 close(fd);
                 fd = -1;
                 if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
@@ -6308,9 +6446,17 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
      * and kernelbase's snapped read-only .rdata IAT slots (disk holds ILT RVAs, memory holds resolved ntdll VAs),
      * then map this same fd: write_image only renames, so what was compared is what gets mapped. */
     uint64_t saved_iat[KB_NT_SLOTS + 1] = {};
-    const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
-    const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
-    if (iat_lo) memcpy(saved_iat, d.base + iat_lo, sizeof saved_iat);
+    uint32_t iat_lo = 0;
+    size_t iat_bytes = 0;
+    if (L.kb_imp_rva) {
+        iat_lo = L.kb_imp_rva + KB_IMP_IAT_OFF;
+        iat_bytes = (KB_NT_SLOTS + 1u) * sizeof(uint64_t);
+    } else if (L.k32_imp_rva && tt_anticheat_eos_game()) {
+        iat_lo = L.k32_imp_rva + K32_IMP_IAT_OFF;
+        iat_bytes = 2u * sizeof(uint64_t);
+    }
+    const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)iat_bytes) : 0u;
+    if (iat_lo) memcpy(saved_iat, d.base + iat_lo, iat_bytes);
     uint32_t eat_name_rva = 0;
     size_t eat_name_len = restore_eat_name ? (strlen(restore_eat_name) + 1u) : 0u;
     if (restore_eat_name) {
@@ -6365,7 +6511,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     }
     memcpy(hdr, d.base, sizeof hdr);
     int e = 0;
-    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, saved_text, &e, restore_eat_name);
+    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name);
     close(fd);
     if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
     else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
@@ -6472,6 +6618,45 @@ void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), 
 }
 void tt_builtin_file_back_base_dlls(void) { tt_builtin_file_back_base_dlls_cb(nullptr, nullptr); }
 #endif
+
+void tt_eos_log_pre_k32(void *teb)
+{
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    if (!tt_debug || !tt_anticheat_eos_game()) return;
+    unsigned long kuser_disp = 0, nt_sys = 0, nt_udisp = 0, nt_uh = 0, teb378 = 0;
+    unsigned int nt_fa = 0, nt_lfa = 0, teb33c = 0;
+    int ldr_n = 0;
+    uint8_t *nt_base = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
+    uint8_t *ptrs = __atomic_load_n(&nt_body_ptrs, __ATOMIC_ACQUIRE);
+    (void)tt_peek_copy(&kuser_disp, (const void *)(uintptr_t)0x7FFE1000ull, sizeof kuser_disp);
+    if (nt_base) {
+        memcpy(&nt_lfa, nt_base + 0x3C, sizeof nt_lfa);
+        nt_fa = builtin_nt(nt_base)->OptionalHeader.FileAlignment;
+    }
+    if (ptrs) {
+        const uint8_t *data_pg = ptrs - NT_DATA_PTRS_OFF;
+        memcpy(&nt_sys, data_pg + NT_DATA_SYSCALL_OFF, sizeof nt_sys);
+        memcpy(&nt_udisp, data_pg + NT_DATA_UNIXCALL_OFF, sizeof nt_udisp);
+        memcpy(&nt_uh, data_pg + NT_DATA_UNIXHANDLE_OFF, sizeof nt_uh);
+    }
+    if (ldr_data) {
+        const LIST_ENTRY *h = &ldr_data->InLoadOrderModuleList;
+        for (const LIST_ENTRY *c = h->Flink; c && c != h && ldr_n < 64; c = c->Flink) ldr_n++;
+    }
+    if (teb) {
+        memcpy(&teb378, (const uint8_t *)teb + 0x378, sizeof teb378);
+        memcpy(&teb33c, (const uint8_t *)teb + 0x33c, sizeof teb33c);
+    }
+    char line[320];
+    int n = snprintf(line, sizeof line,
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x\n",
+        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb378, teb33c);
+    if (n > 0) (void)tt_write_all_fd(2, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+#else
+    (void)teb;
+#endif
+}
 
 void tt_eos_log_diag(const char *phase)
 {
@@ -6731,7 +6916,12 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
                     size_t ti = (size_t)(ff - L.thunk_rva) / LAZY_THUNK;
                     if (ti * PTR + PTR <= L.table_span) memcpy(&fn, table + PTR * ti, PTR);
                 } else {
-                    fn = tt_builtin_lookup(lname, name);
+#ifdef __x86_64__
+                    if (L.nt_body && tt_str_is(name, "RtlUserThreadStart"))
+                        fn = base + L.nt_body_rva + NT_BODY_ENTRY_OFF + 23;
+                    else
+#endif
+                        fn = tt_builtin_lookup(lname, name);
                 }
                 break;
             }
@@ -6788,6 +6978,10 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
         put((int64_t)table_rva + NT_DATA_PTRS_OFF + 0x08, (void *)tt_tp_worker_main);
         put((int64_t)table_rva + NT_DATA_PTRS_OFF + 0x10, (void *)tt_tp_waiter_main);
         put((int64_t)table_rva + NT_DATA_PTRS_OFF + 0x18, (void *)tt_RtlDispatchException);
+        if (table_size >= NT_DATA_PTRS_OFF + 0x48u) {
+            put((int64_t)table_rva + NT_DATA_PTRS_OFF + 0x30, (void *)tt_guest_thread_return);
+            put((int64_t)table_rva + NT_DATA_PTRS_OFF + 0x38, tt_k32_btit_thunk());
+        }
 #endif
         if (!manual) {
             extern void *tt_unix_call_dispatcher_fn(void);
@@ -7196,14 +7390,15 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             PS_SYSTEM_DLL_INIT_BLOCK init_blk;
             fill_ntdll_init_block(m->base, L.nt_body_rva, L.data_rva, &init_blk);
 #ifdef __x86_64__
-            void *fn_uts = (void *)(at + NT_BODY_ENTRY_OFF), *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
+            void *fn_uts = (void *)(at + NT_BODY_ENTRY_OFF + 23), *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
             void *fn_rtldisp = (void *)tt_RtlDispatchException, *fn_kuad = (void *)tt_KiUserApcDispatcher, *fn_ldr = (void *)tt_LdrInitializeThunk;
             void *fn_gret = (void *)tt_guest_thread_return, *fn_btit = tt_k32_btit_thunk();
+            void *fn_kucb = tt_builtin_lookup("ntdll", "KiUserCallbackDispatcher");
             tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
             tt_eos_mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
             nt_body_code(at, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF);
             pe_sum_at(disk_sum, L.nt_body_rva, at, 0x1000);
-            for (uint32_t off = 0; off <= 0x30; off += 8) pe_sum_at(disk_sum, L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+            for (uint32_t off = 0; off <= 0x40; off += 8) pe_sum_at(disk_sum, L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             uint32_t blk_sz = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_INITBLK_OFF, &blk_sz, sizeof blk_sz);
@@ -7221,6 +7416,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x28, &fn_ldr, sizeof fn_ldr);
             memcpy(ptrs + 0x30, &fn_gret, sizeof fn_gret);
             memcpy(ptrs + 0x38, &fn_btit, sizeof fn_btit);
+            memcpy(ptrs + 0x40, &fn_kucb, sizeof fn_kucb);
             memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
@@ -7314,6 +7510,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + (L.u32_data ? (uint32_t)U32_DATA_WOW64_OFF : 0u), &fn_w64, sizeof fn_w64);
         }
 #endif
+        if (L.k32_imp_rva && !__atomic_load_n(&k32_ntclose_resolved, __ATOMIC_ACQUIRE)) {
+            if (tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *nm) { return nm && nm->builtin ? nm : nullptr; }))
+                if (void *fn = tt_get_proc_address(nt, "NtClose", 0))
+                    __atomic_store_n(&k32_ntclose_resolved, fn, __ATOMIC_RELEASE);
+        }
 #ifdef __x86_64__
         if (L.body) {   /* kernel32's GetProcAddress (k32_body_code): built now, imports bind to it */
             uint8_t *at = m->base + L.body_rva;
@@ -10930,6 +11131,8 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             if (!strcmp(lookup, "LdrInitializeThunk")) return nb + NT_BODY_LDR_OFF;
             if (!strcmp(lookup, "__wine_unix_call") && !relay_enabled()) return nb + NT_BODY_UNIXCALL_OFF;
             if (!strcmp(lookup, "wine_nt_to_unix_file_name") && !relay_enabled()) return nb + NT_BODY_NT2UNIX_OFF;
+            if (!strcmp(lookup, "wine_server_call") && !relay_enabled()) return nb + NT_BODY_SRVCALL_OFF;
+            if (!strcmp(lookup, "KiUserCallbackDispatcher") && !relay_enabled()) return nb + NT_BODY_KUCB_OFF;
 #else
             if (!strcmp(lookup, "KiFastSystemCallRet")) return nb + NT_BODY_KFSCRET_OFF;
 #endif

@@ -971,7 +971,9 @@ uint32_t image_nt_off(const uint8_t *b, size_t n)
     } else {
         for (size_t i = 2; i < 0x3C; i++) if (b[i]) return 0;
     }
-    if (u32(oh + 36) != TT_BUILTIN_FILE_ALIGN || u32(oh + 60) != TT_BUILTIN_HEADERS_SIZE) return 0;
+    const uint32_t fa = u32(oh + 36);
+    const bool fa_ok = fa == TT_BUILTIN_FILE_ALIGN || (lf == TT_BUILTIN_NT_OFF_WINE && fa == TT_BUILTIN_FILE_ALIGN_WINE);
+    if (!fa_ok || u32(oh + 60) != TT_BUILTIN_HEADERS_SIZE) return 0;
     if (memcmp(b + lf, "PE\0\0", 4)) return 0;
     uint16_t mach;
     memcpy(&mach, b + lf + 4, 2);

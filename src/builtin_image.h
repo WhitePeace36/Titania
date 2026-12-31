@@ -19,6 +19,7 @@ enum : uint32_t { TT_BUILTIN_NT_OFF = 0xF8, TT_BUILTIN_NT_OFF_WINE = 0x80, TT_BU
  * and mapped as a native one. Changing one of them needs a new recognised form next to the ones there are. */
 enum : uint32_t {
     TT_BUILTIN_FILE_ALIGN = 0x200,
+    TT_BUILTIN_FILE_ALIGN_WINE = 0x1000,  /* Wine/Proton core DLL FileAlignment == SectionAlignment */
     TT_BUILTIN_HEADERS_SIZE = 0x1000,     /* SizeOfHeaders: a linker rounds up to FileAlignment only (0x400) */
     TT_BUILTIN_TIMESTAMP = 0x5F6B2000,    /* TimeDateStamp, in images since Topic 512: required of the 0xF8 form only */
 };

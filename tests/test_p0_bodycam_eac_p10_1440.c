@@ -230,14 +230,32 @@ static void check_image_nt_off_recognition(void)
     DWORD sz2c = get_file_size(path);
     CHECK(sz2c == sz1 && sz2c > sizeof whdr80, "wine80 header not recognized by tt_builtin_image_nt_off (sz=%lu)", (unsigned long)sz2c);
 
-    /* 3. Foreign Wine DLL ("Wine builtin DLL" at +0x40, e_lfanew = 0x80, FileAlignment = 0x1000) -> MUST be rejected! */
+    /* 2d. Pass 20 Wine-signed header (e_lfanew = 0x80, FileAlignment = 0x1000, TimeDateStamp = TT_BUILTIN_TIMESTAMP) -> recognized! */
+    uint8_t whdr80_4k[0x400];
+    memcpy(whdr80_4k, whdr80, sizeof whdr80_4k);
+    ((IMAGE_NT_HEADERS *)(whdr80_4k + 0x80))->OptionalHeader.FileAlignment = 0x1000;
+    CHECK(put_file(path, whdr80_4k, sizeof whdr80_4k), "write wine80-4k stub hdr");
+    CHECK(iw(path, "kernel32") == 1, "TitaniaImageWriteTest(wine80-4k)");
+    DWORD sz2d = get_file_size(path);
+    CHECK(sz2d == sz1 && sz2d > sizeof whdr80_4k, "wine80-4k header not recognized by tt_builtin_image_nt_off (sz=%lu)", (unsigned long)sz2d);
+
+    /* 3. Foreign Wine DLL ("Wine builtin DLL" at +0x40, e_lfanew = 0x80, FileAlignment = 0x1000, foreign TimeDateStamp) -> MUST be rejected! */
     uint8_t foreign[0x400];
-    memcpy(foreign, whdr80, sizeof foreign);
-    ((IMAGE_NT_HEADERS *)(foreign + 0x80))->OptionalHeader.FileAlignment = 0x1000;
+    memcpy(foreign, whdr80_4k, sizeof foreign);
+    ((IMAGE_NT_HEADERS *)(foreign + 0x80))->FileHeader.TimeDateStamp = 0x6b045879u;
     CHECK(put_file(path, foreign, sizeof foreign), "write foreign wine hdr");
     CHECK(iw(path, "kernel32") == 1, "TitaniaImageWriteTest(foreign wine)");
     DWORD sz3 = get_file_size(path);
     CHECK(sz3 == sizeof foreign, "foreign Wine DLL (e_lfanew=0x80, FA=0x1000) was wrongly overwritten (sz=%lu)", (unsigned long)sz3);
+
+    /* 3b. Non-Wine e_lfanew = 0xF8 with FileAlignment = 0x1000 -> MUST be rejected! */
+    uint8_t badfa[0x400];
+    memcpy(badfa, hdr, sizeof badfa);
+    ((IMAGE_NT_HEADERS *)(badfa + lf))->OptionalHeader.FileAlignment = 0x1000;
+    CHECK(put_file(path, badfa, sizeof badfa), "write bad-fa hdr");
+    CHECK(iw(path, "kernel32") == 1, "TitaniaImageWriteTest(bad-fa)");
+    DWORD sz3b = get_file_size(path);
+    CHECK(sz3b == sizeof badfa, "non-Wine e_lfanew=0xF8 FA=0x1000 was wrongly overwritten (sz=%lu)", (unsigned long)sz3b);
 
     /* 4. Wine-signed header with wrong TimeDateStamp -> MUST be rejected! */
     uint8_t badts[0x400];
