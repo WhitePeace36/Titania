@@ -27038,3 +27038,11 @@ src/combase_ext.cpp                    ^test_h66_p0_av2_1440\b
 src/d2d1_svg.cpp                       ^test_h66_p0_av2_1440\b
 src/shlwapi_com.cpp                    ^test_h66_p0_av2_1440\b
 tests/test_h66_p0_av2_1440.c           ^test_h66_p0_av2_1440\b
+src/kernel32_ext.cpp                   ^test_h66_p1_av3_1440\b
+src/spawn.cpp                          ^test_h66_p1_av3_1440\b
+src/user32_dwm_band_ext.cpp            ^test_h66_p1_av3_1440\b
+src/ws2_32_dns.cpp                     ^test_h66_p1_av3_1440\b
+src/p4_tail_w4.cpp                     ^test_h66_p1_av3_1440\b
+src/fwpuclnt.cpp                       ^test_h66_p1_av3_1440\b
+src/hnetcfg.cpp                        ^test_h66_p1_av3_1440\b
+tests/test_h66_p1_av3_1440.c           ^test_h66_p1_av3_1440\b

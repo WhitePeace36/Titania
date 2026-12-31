@@ -6151,12 +6151,23 @@ WINAPI NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         if (!tt_probe_read_range(info, len, &pst)) return pst;
         return J_SUCCESS;
     }
+    auto peek_snap = [&](void *dst, size_t n) -> bool {
+        uintptr_t a = (uintptr_t)info, max = tt_probe_user_max(), last = a + n - 1u;
+        if (!a || a > max || last < a || last > max) { pst = J_ACCESS_VIOLATION; return false; }
+        tt_peek_fault_vm = 0;
+        if (!tt_peek_copy(dst, info, n)) {
+            pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : J_ACCESS_VIOLATION;
+            return false;
+        }
+        return true;
+    };
     switch (cls) {
     case 7: {   /* JobObjectAssociateCompletionPortInformation: { CompletionKey, CompletionPort } */
-        if (!tt_probe_read_range(info, len, &pst)) return pst;
+        BYTE snap[2 * sizeof(void *)];
+        if (!peek_snap(snap, sizeof snap)) return pst;
         ULONG_PTR key = 0; HANDLE ph = NULL;
-        memcpy(&key, info, sizeof key);
-        memcpy(&ph, (const BYTE *)info + sizeof(void *), sizeof ph);
+        memcpy(&key, snap, sizeof key);
+        memcpy(&ph, snap + sizeof(void *), sizeof ph);
         if (!ph) {   /* Win8+: no port ends the association, so another port can be associated (Win11 26100) */
             uint32_t st;
             if (job_ask(j, JOB_PORT, 0, &st)) {
@@ -6184,18 +6195,19 @@ WINAPI NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return job_port_set(j, pr.release(), key);
     }
     case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */
-        if (!tt_probe_read_range(info, len, &pst)) return pst;
+        BYTE snap[JOB_EXT_LIMIT];
+        if (!peek_snap(snap, len)) return pst;
         LONGLONG pt = 0, jt = 0;
-        memcpy(&pt, info, sizeof pt);
-        memcpy(&jt, (const BYTE *)info + 8, sizeof jt);
+        memcpy(&pt, snap, sizeof pt);
+        memcpy(&jt, snap + 8, sizeof jt);
         DWORD f = 0, apl = 0;
-        memcpy(&f, (const BYTE *)info + 16, sizeof f);
-        memcpy(&apl, (const BYTE *)info + JOB_ACTIVE_LIMIT_OFF, sizeof apl);
+        memcpy(&f, snap + 16, sizeof f);
+        memcpy(&apl, snap + JOB_ACTIVE_LIMIT_OFF, sizeof apl);
         if (f & ~(cls == 2 ? JOB_BASIC_FLAGS : JOB_EXT_FLAGS)) return J_INVALID_PARAMETER;
         DWORD pc = 0, sc = 0; ULONG_PTR pm = 0, jm = 0, ws[2];
-        memcpy(&pc, (const BYTE *)info + JOB_PRIORITY_OFF, sizeof pc);
-        memcpy(&sc, (const BYTE *)info + JOB_PRIORITY_OFF + 4, sizeof sc);
-        memcpy(ws, (const BYTE *)info + JOB_WS_OFF, sizeof ws);
+        memcpy(&pc, snap + JOB_PRIORITY_OFF, sizeof pc);
+        memcpy(&sc, snap + JOB_PRIORITY_OFF + 4, sizeof sc);
+        memcpy(ws, snap + JOB_WS_OFF, sizeof ws);
         /* (recorded: with a time both are accepted, wave_1051:77. Without one: not recorded) */
         if ((f & 0x40u /* PRESERVE_JOB_TIME */) && (f & 0x4u /* JOB_TIME */) && !jt) return J_INVALID_PARAMETER;
         if ((f & 0x1u /* WORKINGSET */) && (ws[0] > ws[1] || (ws[1] && !ws[0]))) return J_INVALID_PARAMETER;
@@ -6206,8 +6218,8 @@ WINAPI NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         }
         if ((f & 0x2u /* PROCESS_TIME */) && !pt) return J_INVALID_PARAMETER;   /* (recorded, wave_1051:51; after the privilege: line 55) */
         if (cls == 9) {
-            memcpy(&pm, (const BYTE *)info + JOB_BASIC_LIMIT + 48 /* IO_COUNTERS */, sizeof pm);
-            memcpy(&jm, (const BYTE *)info + JOB_BASIC_LIMIT + 48 + sizeof pm, sizeof jm);
+            memcpy(&pm, snap + JOB_BASIC_LIMIT + 48 /* IO_COUNTERS */, sizeof pm);
+            memcpy(&jm, snap + JOB_BASIC_LIMIT + 48 + sizeof pm, sizeof jm);
         }
         job_facts v = {};
         v.limit_flags = f; v.active_limit = apl; v.priority_class = pc; v.sched_class = sc;
@@ -6216,26 +6228,23 @@ WINAPI NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return job_values(j, cls, v);
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
-        if (!tt_probe_read_range(info, 4, &pst)) return pst;
         DWORD ui = 0;
-        memcpy(&ui, info, sizeof ui);
+        if (!peek_snap(&ui, sizeof ui)) return pst;
         if (ui & ~0x3FFu) return J_INVALID_PARAMETER;   /* Win11 26100 JOB_OBJECT_UILIMIT_ALL (0x3FF) */
         job_facts v = {}; v.ui = ui;
         return job_values(j, cls, v);
     }
     case 6: {   /* JobObjectEndOfJobTimeInformation: { EndOfJobTimeAction } */
-        if (!tt_probe_read_range(info, 4, &pst)) return pst;
         DWORD action = 0;
-        memcpy(&action, info, sizeof action);
+        if (!peek_snap(&action, sizeof action)) return pst;
         if (action > 1u) return J_INVALID_PARAMETER;   /* JOB_OBJECT_TERMINATE_AT_END_OF_JOB (0) / POST_AT_END_OF_JOB (1) */
         job_facts v = {}; v.end_action = action;
         return job_values(j, cls, v);
     }
     case 15: {   /* JobObjectCpuRateControlInformation: { ControlFlags, CpuRate | Weight | MinRate:MaxRate }, recorded */
-        if (!tt_probe_read_range(info, 8, &pst)) return pst;
-        DWORD f = 0, r = 0;
-        memcpy(&f, info, sizeof f);
-        memcpy(&r, (const BYTE *)info + 4, sizeof r);
+        DWORD raw[2] = {};
+        if (!peek_snap(raw, sizeof raw)) return pst;
+        DWORD f = raw[0], r = raw[1];
         if (f & ~0x1Fu) return J_INVALID_PARAMETER;
         if (!(f & 1u /* ENABLE */)) f = r = 0;   /* not enabled: rate control off (Win11 reads back 0, 0) */
         else if (f & 2u /* WEIGHT_BASED */) { if ((f & 0x14u) || r < 1 || r > 9) return J_INVALID_PARAMETER; }

@@ -286,9 +286,9 @@ static HRESULT wminet_bless_impl(tt::IUnknown *pUnk, BSTR strUser, BSTR strPassw
                                  DWORD impLevel, DWORD authLevel)
 {
     if (!tt_probe_com_slots(pUnk, {0, 1, 2}, false)) return E_INVALIDARG;
-    if (strUser && !tt_safe_cwcsnlen(strUser, 4096, nullptr)) return E_INVALIDARG;
-    if (strPassword && !tt_safe_cwcsnlen(strPassword, 4096, nullptr)) return E_INVALIDARG;
-    if (strAuthority && !tt_safe_cwcsnlen(strAuthority, 4096, nullptr)) return E_INVALIDARG;
+    if (strUser && !tt_safe_cwcsnlen(strUser, SIZE_MAX, nullptr)) return E_INVALIDARG;
+    if (strPassword && !tt_safe_cwcsnlen(strPassword, SIZE_MAX, nullptr)) return E_INVALIDARG;
+    if (strAuthority && !tt_safe_cwcsnlen(strAuthority, SIZE_MAX, nullptr)) return E_INVALIDARG;
     if (impLevel > 4u || authLevel > 6u) return E_INVALIDARG;
     typedef HRESULT (WINAPI *set_blanket_t)(void *, DWORD, DWORD, LPCWSTR, DWORD, DWORD, void *, DWORD);
     auto fn = w4_api<set_blanket_t>("ole32", "CoSetProxyBlanket");

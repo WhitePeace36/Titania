@@ -5997,7 +5997,7 @@ static WINAPI DWORD tt_WfpGetV4TransportSaSelectors(void *a1, void *a2, void *a3
 
 static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
 {
-    if (argc < 0 || argc > 64) return ERROR_INVALID_PARAMETER;
+    if (argc < 0) return ERROR_INVALID_PARAMETER;
     if (argc > 0) {
         size_t ptr_bytes = 0;
         if (!argv || !tt::checked_mul((size_t)argc, sizeof(WCHAR *), &ptr_bytes) ||
@@ -6005,9 +6005,7 @@ static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
             return ERROR_INVALID_PARAMETER;
         for (int i = 0; i < argc; i++) {
             WCHAR *s = nullptr;
-            memcpy(&s, &argv[i], sizeof(s));
-            size_t slen = 0;
-            if (!s || !tt_safe_cwcsnlen(s, 512, &slen))
+            if (!tt_peek_copy(&s, &argv[i], sizeof(s)) || !s || !tt_safe_cwcsnlen(s, SIZE_MAX, nullptr))
                 return ERROR_INVALID_PARAMETER;
         }
     }

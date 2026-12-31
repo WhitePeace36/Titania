@@ -591,14 +591,15 @@ bool plain_value_variant(const VARIANT &v)
     if (sa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH | FADF_RECORD | FADF_HAVEIID)) return false;
     if (base != VT_VARIANT) return base != VT_EMPTY && base != VT_NULL && plain_scalar_vt(base);
     if (sa->cbElements != sizeof(VARIANT) || !sa->cDims) return false;
-    uint64_t n = 1;
+    size_t n = 1;
     for (USHORT d = 0; d < sa->cDims; d++) {
-        n *= sa->rgsabound[d].cElements;
-        if (n > (1u << 24)) return false;   /* far beyond any interface list; also bounds the walk */
+        if (!tt::checked_mul(n, (size_t)sa->rgsabound[d].cElements, &n)) return false;
     }
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(VARIANT), &bytes)) return false;
     if (n && !sa->pvData) return false;
     const VARIANT *el = (const VARIANT *)sa->pvData;
-    for (uint64_t i = 0; i < n; i++)
+    for (size_t i = 0; i < n; i++)
         if ((el[i].vt & (VT_BYREF | VT_ARRAY | VT_VECTOR)) || !plain_scalar_vt(el[i].vt)) return false;
     return true;
 }

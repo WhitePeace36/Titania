@@ -226,19 +226,13 @@ static bool probe_window_strings(const WCHAR *lpClassName, const WCHAR *lpWindow
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return false;
     }
-    if ((uintptr_t)lpClassName > 0xFFFFu) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(lpClassName, 512u, &len)) {
-            tt_set_last_error(U32_ERR_NOACCESS);
-            return false;
-        }
+    if ((uintptr_t)lpClassName > 0xFFFFu && !tt_safe_cwcsnlen(lpClassName, SIZE_MAX, nullptr)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return false;
     }
-    if (lpWindowName) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(lpWindowName, 4096u, &len)) {
-            tt_set_last_error(U32_ERR_NOACCESS);
-            return false;
-        }
+    if (lpWindowName && !tt_safe_cwcsnlen(lpWindowName, SIZE_MAX, nullptr)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return false;
     }
     return true;
 }

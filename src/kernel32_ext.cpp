@@ -3541,16 +3541,34 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
     size_t l = name.size();
     if (!len) return 0;
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (l >= len) {
-        memcpy(buf, name.c_str(), (len - 1) * 2); buf[len - 1] = 0;
-        return len;
-    }
-    memcpy(buf, name.c_str(), (l + 1) * 2);
-    return (DWORD)l;
+    const size_t cp = l >= len ? (size_t)(len - 1) : l;
+    size_t bytes = 0;
+    if (!tt::checked_mul(cp + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return set_error_ret(ERROR_NOACCESS, 0);
+    const WCHAR nul = 0;
+    if ((cp && !tt_poke_copy(buf, name.c_str(), cp * sizeof(WCHAR))) ||
+        !tt_poke_copy(buf + cp, &nul, sizeof(WCHAR)))
+        return set_error_ret(ERROR_NOACCESS, 0);
+    return l >= len ? len : (DWORD)l;
 }
 static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
-    WCHAR w[256]; DWORD n = tt_K32GetModuleBaseNameW(p, h, w, 256);
+    WCHAR w_sbo[256];
+    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w = w_sbo;
+    DWORD cap = 256;
+    DWORD n = tt_K32GetModuleBaseNameW(p, h, w, cap);
+    while (n >= cap && cap < UINT32_MAX) {
+        DWORD next_cap = cap <= UINT32_MAX / 2u ? cap * 2u : UINT32_MAX;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)next_cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w_dyn.reset(new (std::nothrow) WCHAR[next_cap]);
+        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w = w_dyn.get();
+        cap = next_cap;
+        n = tt_K32GetModuleBaseNameW(p, h, w, cap);
+    }
     if (!n) {
         if (!len && tt_get_last_error() == ERROR_INVALID_HANDLE)
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3558,13 +3576,19 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
     }
     if (!len) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    char *u = tt_w2acp(w, -1); size_t l = strlen(u);
-    if (l >= len) {
-        memcpy(buf, u, len - 1); buf[len - 1] = 0; free(u);
-        return len;
+    char *u = tt_w2acp(w, -1);
+    if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    const size_t l = strlen(u);
+    const size_t cp = l >= len ? (size_t)(len - 1) : l;
+    const char nul = 0;
+    if (!tt_mem_writable(buf, cp + 1) ||
+        (cp && !tt_poke_copy(buf, u, cp)) ||
+        !tt_poke_copy(buf + cp, &nul, 1)) {
+        free(u);
+        return set_error_ret(ERROR_NOACCESS, 0);
     }
-    memcpy(buf, u, l + 1); free(u);
-    return (DWORD)l;
+    free(u);
+    return l >= len ? len : (DWORD)l;
 }
 static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
@@ -5857,19 +5881,18 @@ struct ui_lang_snapshot { WORD ui; int n; WORD langs[5]; };
 static pthread_mutex_t ui_snap_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, ui_lang_snapshot> ui_snaps;
 static uintptr_t ui_snap_next = 0x10000;   /* keys never look like small integers or NULL */
-constexpr size_t UI_SNAP_MAX = 4096;       /* snapshots never restored stay bounded */
 static DWORD set_thread_langs2(DWORD f, const WCHAR *list, ULONG *num, void **snap)
 {
     if (snap && !tt_mem_writable(snap, sizeof *snap)) return ERROR_INVALID_PARAMETER;
     if (num && !tt_mem_writable(num, sizeof *num)) return ERROR_INVALID_PARAMETER;
-    if (snap) *snap = nullptr;
+    if (snap && !tt_poke_zero(snap, sizeof *snap)) return ERROR_NOACCESS;
     ui_lang_snapshot s{ thread_ui_lang, tt_thread_nlangs, {} };
     memcpy(s.langs, thread_langs, sizeof s.langs);
     if (DWORD e = set_thread_langs(f, list, num)) return e;
     if (!snap) return 0;
     uintptr_t key = 0;
     pthread_mutex_lock(&ui_snap_lock);
-    if (ui_snaps.size() < UI_SNAP_MAX) {
+    if (tt::try_hash_insert_probe(ui_snaps)) {
         do key = ++ui_snap_next; while (!key || ui_snaps.count(key));
         ui_snaps.emplace(key, s);
     }
@@ -5878,7 +5901,14 @@ static DWORD set_thread_langs2(DWORD f, const WCHAR *list, ULONG *num, void **sn
         thread_ui_lang = s.ui; tt_thread_nlangs = s.n; memcpy(thread_langs, s.langs, sizeof thread_langs); ui_list.n = 0;
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    *snap = (void *)key;
+    void *out_key = (void *)key;
+    if (!tt_poke_copy(snap, &out_key, sizeof out_key)) {
+        pthread_mutex_lock(&ui_snap_lock);
+        ui_snaps.erase(key);
+        pthread_mutex_unlock(&ui_snap_lock);
+        thread_ui_lang = s.ui; tt_thread_nlangs = s.n; memcpy(thread_langs, s.langs, sizeof thread_langs); ui_list.n = 0;
+        return ERROR_NOACCESS;
+    }
     return 0;
 }
 static void restore_thread_langs(void *snap)
@@ -7396,7 +7426,7 @@ std::vector<std::pair<const char *, std::string>> tt_system_environment(void);  
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
 {
     if (!env || !tt_mem_writable(env, sizeof(*env))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *env = NULL;
+    if (!tt_poke_zero(env, sizeof(*env))) return set_error_ret(ERROR_NOACCESS, FALSE);
     if (!userenv_token_ok(token)) return FALSE;
     typedef WCHAR *(WINAPI *ges_t)(void);
     typedef BOOL (WINAPI *fes_t)(WCHAR *);
@@ -7494,7 +7524,10 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
         *dst++ = 0;
     }
     *dst = 0;
-    *env = b;
+    if (!tt_poke_copy(env, &b, sizeof b)) {
+        tt_heap_free(b);
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    }
     /* Win11 leaves ERROR_ENVVAR_NOT_FOUND from its internal variable lookups on success */
     return set_error_ret(203 /* ERROR_ENVVAR_NOT_FOUND */, TRUE);
 }
@@ -8254,28 +8287,46 @@ static WINAPI BOOL tt_DeleteProfileA(const char *lpSidString, const char *lpProf
 static WINAPI TT_NOSP LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName(void *psidAppContainerSid,
     const WCHAR *pszRestrictedAppContainerName, void **ppsidRestrictedAppContainerSid)
 {
-    if (!ppsidRestrictedAppContainerSid || !tt_mem_writable(ppsidRestrictedAppContainerSid, sizeof(void *))) return (LONG)0x80070057u;
-    *ppsidRestrictedAppContainerSid = nullptr;
-    size_t len = 0;
-    if (!psidAppContainerSid || !pszRestrictedAppContainerName ||
-        !tt_safe_cwcsnlen(pszRestrictedAppContainerName, 256, &len) || !len || len >= 256)
+    if (!ppsidRestrictedAppContainerSid || !tt_mem_writable(ppsidRestrictedAppContainerSid, sizeof(void *)) ||
+        !tt_poke_zero(ppsidRestrictedAppContainerSid, sizeof(void *)))
         return (LONG)0x80070057u;
-    return tt_DeriveAppContainerSidFromAppContainerName(pszRestrictedAppContainerName, ppsidRestrictedAppContainerSid);
+    std::u16string rname;
+    bool oom = false;
+    if (!psidAppContainerSid || !tt_peek_guest_wstr(pszRestrictedAppContainerName, rname, false, &oom))
+        return oom ? (LONG)0x8007000Eu : (LONG)0x80070057u;
+    if (rname.empty()) return (LONG)0x80070057u;
+    return tt_DeriveAppContainerSidFromAppContainerName((const WCHAR *)rname.c_str(), ppsidRestrictedAppContainerSid);
 }
 static WINAPI LONG tt_GetAppContainerFolderPath(const WCHAR *pszAppContainerSid, WCHAR **ppszPath)
 {
-    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(WCHAR *))) return (LONG)0x80070057u;
-    *ppszPath = nullptr;
-    size_t len = 0;
-    if (!pszAppContainerSid || !tt_safe_cwcsnlen(pszAppContainerSid, 256, &len) || !len || len >= 256)
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(WCHAR *)) || !tt_poke_zero(ppszPath, sizeof(WCHAR *)))
         return (LONG)0x80070057u;
+    std::u16string sid_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszAppContainerSid, sid_s, false, &oom))
+        return oom ? (LONG)0x8007000Eu : (LONG)0x80070057u;
+    if (sid_s.empty()) return (LONG)0x80070057u;
     static const WCHAR la[] = { 'L','O','C','A','L','A','P','P','D','A','T','A',0 };
-    std::u16string dir = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local") + u"\\Packages\\" + std::u16string((const char16_t *)pszAppContainerSid, len);
-    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((dir.size() + 1) * sizeof(WCHAR));
+    std::u16string base = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local");
+    static const char16_t pkg[] = u"\\Packages\\";
+    constexpr size_t pkg_len = sizeof(pkg) / sizeof(pkg[0]) - 1u;
+    size_t total_chars = 0, total_bytes = 0;
+    if (!tt::checked_add(base.size(), pkg_len, &total_chars) ||
+        !tt::checked_add(total_chars, sid_s.size(), &total_chars) ||
+        !tt::checked_add(total_chars, (size_t)1u, &total_chars) ||
+        !tt::checked_mul(total_chars, sizeof(WCHAR), &total_bytes))
+        return (LONG)0x8007000Eu;
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(total_bytes);
     if (!out) return (LONG)0x8007000Eu;
-    memcpy(out, dir.data(), dir.size() * sizeof(WCHAR));
-    out[dir.size()] = 0;
-    *ppszPath = out;
+    WCHAR *dst = out;
+    memcpy(dst, base.data(), base.size() * sizeof(WCHAR)); dst += base.size();
+    memcpy(dst, pkg, pkg_len * sizeof(WCHAR)); dst += pkg_len;
+    memcpy(dst, sid_s.data(), sid_s.size() * sizeof(WCHAR)); dst += sid_s.size();
+    *dst = 0;
+    if (!tt_poke_copy(ppszPath, &out, sizeof out)) {
+        tt_CoTaskMemFree(out);
+        return (LONG)0x80070057u;
+    }
     return 0;
 }
 static WINAPI LONG tt_GetAppContainerRegistryLocation(DWORD desiredAccess, HANDLE *phAppContainerKey)
