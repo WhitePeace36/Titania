@@ -510,4 +510,28 @@ printf '%s\n' "$vkd3d_commit patches=$b_vkd3d_ph abi=$b_abi $bc_sig" >"$bdeps/vk
 
 check_deps_ready || fail "deps_ready should pass again after restoring matching stamps"
 
+# 10. make deps & packaging scripts default to all CPU cores (and honor JOBS / -jN)
+ncpu=$(nproc 2>/dev/null || echo 1)
+deps_cmd_default=$(env -u JOBS -u MAKEFLAGS make -C "$top" -n deps)
+case "$deps_cmd_default" in
+    *"JOBS=\"$ncpu\" sh packaging/deps.sh"*) ;;
+    *) fail "make deps should default to all cores (JOBS=$ncpu), got: $deps_cmd_default" ;;
+esac
+deps_cmd_j=$(env -u JOBS -u MAKEFLAGS make -C "$top" -n -j7 deps)
+case "$deps_cmd_j" in
+    *'JOBS="7" sh packaging/deps.sh'*) ;;
+    *) fail "make -j7 deps should pass JOBS=7, got: $deps_cmd_j" ;;
+esac
+deps_cmd_jobs=$(env -u MAKEFLAGS make -C "$top" -n JOBS=5 deps)
+case "$deps_cmd_jobs" in
+    *'JOBS="5" sh packaging/deps.sh'*) ;;
+    *) fail "make JOBS=5 deps should pass JOBS=5, got: $deps_cmd_jobs" ;;
+esac
+for f in packaging/corelibs.sh packaging/ffmpeg.sh packaging/vkd3d.sh packaging/deps.sh; do
+    sh -n "$top/$f" || fail "syntax error in $f"
+    if grep -q 'JOBS:-4' "$top/$f"; then
+        fail "$f still hardcodes JOBS:-4 instead of all cores"
+    fi
+done
+
 echo "TEST_BUILD_CONF_1440 OK"

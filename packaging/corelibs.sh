@@ -23,7 +23,7 @@
 # below): downloads in CORELIBS_CACHE (default $st/cache: put the tarballs there to build offline),
 # $st/stamp.<component> (rebuilt when it differs from this script's sha256: the pins and recipes are all here),
 # $st/files.<component> (its files) and $st/VERSIONS (what OUTDIR has; packaging/deps.sh copies it into deps/VERSIONS).
-# JOBS (default 4) parallel jobs. Needs gcc/g++ with multilib (-m32) and static libstdc++ for both (ICU), binutils
+# JOBS (default: all cores) parallel jobs. Needs gcc/g++ with multilib (-m32) and static libstdc++ for both (ICU), binutils
 # (readelf, strip), perl, make, cmake, meson, ninja, bison, curl, xz; nasm for libjpeg-turbo's SIMD code (without it
 # the C code: correct, slower).
 # Security: bump the pins when the upstream point releases ship (OpenSSL 4.1.x, ICU 78.x, libxml2 2.15.x, ...).
@@ -60,7 +60,7 @@ out=$(cd "$out" && pwd)
 st=$out/.work/corelibs
 cache=${CORELIBS_CACHE:-$st/cache}
 mkdir -p "$st" "$cache"
-jobs=${JOBS:-4}
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 1)}
 stamp="$(sha256sum <"$0" | cut -d' ' -f1) $TT_BUILD_CONF_SIG"
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS   # the host's (makepkg's) flags are for 64-bit code; each build sets its own
 

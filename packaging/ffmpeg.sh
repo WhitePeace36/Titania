@@ -38,6 +38,7 @@ mkdir -p "$out"
 src=$(cd "$src" && pwd)
 out=$(cd "$out" && pwd)
 x264=$(cd "$x264" && pwd)
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 1)}
 
 # the AVI/MCI era too: uncompressed (rawvideo), Cinepak, Indeo 2-5, MS Video 1, MS RLE, TrueMotion,
 # QuickTime's SMC/RPZA/RLE, VP6/FLV, AC-3 (MPEG-PS). Not tscc/zmbv/flashsv (they need zlib: no external libraries).
@@ -83,7 +84,7 @@ build() {
         --host=$host --extra-cflags="$ff_cflags" --extra-ldflags="${m:+$m }-fno-lto" --enable-static --enable-pic --disable-cli \
         --disable-opencl --disable-lavf --disable-swscale --disable-ffms --disable-gpac --disable-lsmash --disable-avs \
         --bit-depth=8 "$@" &&
-     env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS nice -n 10 make -j"${JOBS:-4}" && make install-lib-static) >"$out/x264-$a.log" 2>&1 \
+     env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS nice -n 10 make -j"$jobs" && make install-lib-static) >"$out/x264-$a.log" 2>&1 \
         || { tail -n 30 "$out/x264-$a.log" >&2; echo "ffmpeg.sh: x264 ($a) failed (log $out/x264-$a.log)" >&2; exit 1; }
 
     set --
@@ -108,7 +109,7 @@ build() {
     check DECODER $decoders
     check ENCODER $encoders
     check MUXER $muxers
-    env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS nice -n 10 make -j"${JOBS:-4}" >"$out/build-$a.log" 2>&1 || { tail -n 30 "$out/build-$a.log" >&2; exit 1; }
+    env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS nice -n 10 make -j"$jobs" >"$out/build-$a.log" 2>&1 || { tail -n 30 "$out/build-$a.log" >&2; exit 1; }
     env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make install-libs install-headers DESTDIR="$b/inst" >>"$out/build-$a.log" 2>&1
     rm -rf "$out/$a"
     mkdir -p "$out/$a"

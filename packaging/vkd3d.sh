@@ -31,6 +31,7 @@ out=$(cd "$out" && pwd)
 work=${WORKDIR:-$out/.work}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 1)}
 stamp="$VKD3D_SHA256 spirv=$SPIRV_SHA256 $(sha256sum <"$0" | cut -d' ' -f1) $TT_BUILD_CONF_SIG"
 
 fetch() {   # URL SHA256 FILE
@@ -82,7 +83,7 @@ for a in $todo; do
         LDFLAGS="${lto_ld:+$lto_ld }"'-static-libgcc -Wl,--as-needed -Wl,-rpath,\$$ORIGIN' \
         CPPFLAGS="-I$top/third_party/vulkan -I$spirv/include -DVKD3D_NO_DEBUG_MESSAGES" &&
      env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS PERL5LIB="$work/perl5lib${PERL5LIB:+:$PERL5LIB}" \
-        nice -n 10 make -j"${JOBS:-4}" &&
+        nice -n 10 make -j"$jobs" &&
      make install-libLTLIBRARIES DESTDIR="$b/inst") >"$log" 2>&1 \
         || { tail -n 30 "$log" >&2; echo "vkd3d.sh: $a build failed (log $log)" >&2; exit 1; }
     for l in vkd3d-utils vkd3d-shader vkd3d; do

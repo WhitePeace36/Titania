@@ -2282,7 +2282,7 @@ INSTALL_ENV = DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" LIBDIR=
               BUILD=build BUILD32=build32 DEPS="$(DEPS)"
 # everything Titania ships, pinned in packaging/deps.sh -> deps/
 deps:
-	sh packaging/deps.sh $(DEPS)
+	JOBS="$(or $(patsubst -j%,%,$(_TT_J)),$(JOBS))" sh packaging/deps.sh $(DEPS)
 # installs build32/titania too when it exists (make all32 first), and deps/ when it exists (make deps)
 install: runtime
 	$(INSTALL_ENV) sh packaging/install.sh install

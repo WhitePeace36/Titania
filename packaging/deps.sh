@@ -316,8 +316,8 @@ sparse() {
     git -C "$d" cat-file -e "$c^{commit}" 2>/dev/null || git -C "$d" fetch --quiet --depth 1 --filter=blob:none origin "$c"
     git -C "$d" checkout --quiet --force "$c"
 }
-# compiles the sources named on stdin into <objdir>, $(nproc) at a time: lsc_cc <objdir> <compiler> <flags...>
-lsc_cc() { O=$1; shift; O=$O xargs -P "$(nproc)" -I{} sh -c 'f=$0; "$@" -c -o "$O/${f##*/}.o" "$f"' {} "$@"; }
+# compiles the sources named on stdin into <objdir>, ${JOBS:-$(nproc)} at a time: lsc_cc <objdir> <compiler> <flags...>
+lsc_cc() { O=$1; shift; O=$O xargs -P "${JOBS:-$(nproc 2>/dev/null || echo 1)}" -I{} sh -c 'f=$0; "$@" -c -o "$O/${f##*/}.o" "$f"' {} "$@"; }
 if want lsteamclient && stale_lsteamclient; then
     psrc=$work/proton wsrc=$work/wine-proton
     sparse "$psrc" "$LSTEAMCLIENT_URL" "$LSTEAMCLIENT_COMMIT" /lsteamclient/
