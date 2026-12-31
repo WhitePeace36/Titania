@@ -334,12 +334,44 @@ static void detach_poll(afd_poll *p)
         p->timer_detached = true;
     }
 }
+alignas(64) static pthread_mutex_t afd_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static constexpr size_t AFD_POOL_MAX = 64;
+static constexpr ULONG AFD_PROBE_POOL_ITEMS = 8;
+static afd_poll *afd_poll_pool = nullptr;
+static size_t afd_poll_pool_n = 0;
+static afd_poll *afd_poll_alloc()
+{
+    {
+        tt::ScopedLock l(afd_pool_lock);
+        if (afd_poll_pool) {
+            afd_poll *p = afd_poll_pool;
+            afd_poll_pool = p->owner_next;
+            afd_poll_pool_n--;
+            return p;
+        }
+    }
+    return new (std::nothrow) afd_poll{};
+}
+static void afd_poll_recycle(afd_poll *p)
+{
+    afd_poll *to_free = p;
+    {
+        tt::ScopedLock l(afd_pool_lock);
+        if (afd_poll_pool_n < AFD_POOL_MAX) {
+            p->owner_next = afd_poll_pool;
+            afd_poll_pool = p;
+            afd_poll_pool_n++;
+            to_free = nullptr;
+        }
+    }
+    delete to_free;
+}
 static void free_poll(afd_poll *p)
 {
     for (size_t i = 0; i < p->n; i++) if (p->e[i].o) tt_object_release(p->e[i].o);
     tt_object_release(p->owner);
     if (p->e != &p->inline_ent) free(p->e);
-    delete p;
+    afd_poll_recycle(p);
 }
 static inline void poll_release(afd_poll *p)
 {
@@ -551,8 +583,56 @@ struct afd_probe_item { tt_object *o; ULONG_PTR h; int mask, flags, status, init
 struct afd_probe_batch {
     afd_probe_batch *next_retired;
     ULONG probed;
+    bool pooled;
     afd_probe_item items[1];
 };
+static afd_probe_batch *afd_probe_pool = nullptr;
+static size_t afd_probe_pool_n = 0;
+static afd_probe_batch *afd_probe_alloc(ULONG count)
+{
+    if (count <= AFD_PROBE_POOL_ITEMS) {
+        {
+            tt::ScopedLock l(afd_pool_lock);
+            if (afd_probe_pool) {
+                afd_probe_batch *b = afd_probe_pool;
+                afd_probe_pool = b->next_retired;
+                afd_probe_pool_n--;
+                b->next_retired = nullptr;
+                b->probed = 0;
+                return b;
+            }
+        }
+        auto *b = (afd_probe_batch *)malloc(offsetof(afd_probe_batch, items) + AFD_PROBE_POOL_ITEMS * sizeof(afd_probe_item));
+        if (!b) return nullptr;
+        b->next_retired = nullptr;
+        b->probed = 0;
+        b->pooled = true;
+        return b;
+    }
+    size_t ibytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(afd_probe_item), &ibytes) ||
+        ibytes > SIZE_MAX - offsetof(afd_probe_batch, items))
+        return nullptr;
+    auto *b = (afd_probe_batch *)malloc(offsetof(afd_probe_batch, items) + ibytes);
+    if (!b) return nullptr;
+    b->next_retired = nullptr;
+    b->probed = 0;
+    b->pooled = false;
+    return b;
+}
+static void afd_probe_free(afd_probe_batch *b)
+{
+    if (b->pooled) {
+        tt::ScopedLock l(afd_pool_lock);
+        if (afd_probe_pool_n < AFD_POOL_MAX) {
+            b->next_retired = afd_probe_pool;
+            afd_probe_pool = b;
+            afd_probe_pool_n++;
+            return;
+        }
+    }
+    free(b);
+}
 static afd_probe_batch *g_retired_afd_probes = nullptr;
 static void afd_drain_retired_probes();
 TT_RETIRE_DRAIN_HOOK(g_afd_probe_drain_hook, afd_drain_retired_probes)
@@ -573,7 +653,7 @@ static void afd_drain_retired_probes()
         ULONG n = __atomic_load_n(&list->probed, __ATOMIC_ACQUIRE);
         for (ULONG i = 0; i < n; i++)
             if (list->items[i].o) tt_object_release(list->items[i].o);
-        free(list);
+        afd_probe_free(list);
         list = next;
     }
 }
@@ -589,14 +669,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     if (inl < sizeof h + sizeof(poll_sock) || outl < inl) return STATUS_INVALID_PARAMETER;
     memcpy(&h, in, sizeof h);
     if (!h.count || (inl - sizeof h) / sizeof(poll_sock) < h.count) return STATUS_INVALID_PARAMETER;
-    size_t ibytes = 0;
-    if (!tt::checked_mul((size_t)h.count, sizeof(afd_probe_item), &ibytes) ||
-        ibytes > SIZE_MAX - offsetof(afd_probe_batch, items))
-        return (NTSTATUS)0xC000009A;
-    auto *batch = (afd_probe_batch *)malloc(offsetof(afd_probe_batch, items) + ibytes);
+    auto *batch = afd_probe_alloc(h.count);
     if (!batch) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-    batch->next_retired = nullptr;
-    batch->probed = 0;
     afd_probe_item *items = batch->items;
     struct probe_guard {
         afd_probe_batch *batch;
@@ -618,7 +692,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
             }
             ULONG n = __atomic_load_n(&b->probed, __ATOMIC_ACQUIRE);
             for (ULONG i = 0; i < n; i++) if (b->items[i].o) tt_object_release(b->items[i].o);
-            free(b);
+            afd_probe_free(b);
         }
         probe_guard(const probe_guard &) = delete;
         probe_guard &operator=(const probe_guard &) = delete;
@@ -675,14 +749,15 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
     uint64_t issuer = tt_issuer();
     bool cancel_on_exit = !keep_on_exit && issuer != 0;
-    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, nullptr, 0, 2, cancel_on_exit, 0, 0,
-                                               false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
+    afd_poll *p = afd_poll_alloc();
     if (!p) return (NTSTATUS)0xC000009A;
+    *p = { &r->ov, o, issuer, out, h, 0, h.count, nullptr, 0, 2, cancel_on_exit, 0, 0,
+           false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
     if (h.count == 1) {
         p->e = &p->inline_ent;
     } else {
         p->e = (afd_ent *)calloc(h.count, sizeof *p->e);
-        if (!p->e) { delete p; return (NTSTATUS)0xC000009A; }
+        if (!p->e) { afd_poll_recycle(p); return (NTSTATUS)0xC000009A; }
     }
     tt::NoSuspend ns;   /* keep registration, afd_exit_watch, claim_poll/finishing, poll_release & afd_finish atomic vs TerminateThread/SuspendThread */
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -1014,7 +1089,12 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
         case A_GET_EVENTS: st = afd_get_events(r.s, inl ? nullptr : (HANDLE)in /* (an event to clear) */, out, outl, &info); goto now;
         default:
             st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
-            TT_TRACE("AFD ioctl %#x on socket %p not supported\n", (unsigned)code, (void *)h);
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned afd_unsup_n;
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&afd_unsup_n, "AFD unsupported ioctl"))
+                    TT_TRACE("AFD ioctl %#x on socket %p not supported\n", (unsigned)code, (void *)h);
+            }
             break;
         now:
             if (!st) { tt_overlapped_complete(o, &q->ov, 0, info, true); err = 0; }

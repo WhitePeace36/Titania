@@ -146,11 +146,15 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         }
     }
     if (__builtin_expect(tt_debug, 0)) {   /* the peer: the only place an overlapped connect names it */
-        extern void tt_ws_fmt_peer(const sockaddr_storage &ss, char *out, size_t cap);   /* ws2_32_sock.cpp */
-        char b[80] = ""; int e = errno;
-        tt_ws_fmt_peer(ss, b, sizeof b);
-        TT_TRACE("ConnectEx(%p fd %d family %d %s, ov %p) -> %s\n", (void *)h, r.fd, (int)ss.ss_family, b, (void *)ov, rc ? strerror(e) : "connected");
-        errno = e;
+        static unsigned conn_ex_n;
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (tt_trace_budget(&conn_ex_n, "ConnectEx")) {
+            extern void tt_ws_fmt_peer(const sockaddr_storage &ss, char *out, size_t cap);   /* ws2_32_sock.cpp */
+            char b[80] = ""; int e = errno;
+            tt_ws_fmt_peer(ss, b, sizeof b);
+            TT_TRACE("ConnectEx(%p fd %d family %d %s, ov %p) -> %s\n", (void *)h, r.fd, (int)ss.ss_family, b, (void *)ov, rc ? strerror(e) : "connected");
+            errno = e;
+        }
     }
     if (rc && errno != EINPROGRESS) {
         int e = errno;
@@ -831,7 +835,12 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done((DWORD)ol);
     }
     }
-    TT_TRACE("WSAIoctl(%#x) unsupported\n", code);
+    if (__builtin_expect(tt_debug, 0)) {
+        static unsigned wsaioctl_unsup_n;
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (tt_trace_budget(&wsaioctl_unsup_n, "WSAIoctl unsupported"))
+            TT_TRACE("WSAIoctl(%#x) unsupported\n", code);
+    }
     /* with an OVERLAPPED the driver fails it: pending, then STATUS_NOT_SUPPORTED to the port or event, or
      * WSAEOPNOTSUPP to the completion routine; the count untouched (bug: failed at once, without the completion
      * Windows posts) */
@@ -2373,7 +2382,9 @@ static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
     tt::Ref out_hold;
     if (!tt_duplicate_handle_ref((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */, &out_hold))
         return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
-    WahThreadId_ res = { out, tt_win_id((uint32_t)syscall(SYS_gettid)) };
+    tt_thread *cur = tt_current_or_null();
+    uint32_t self_tid = (cur && cur->tid) ? cur->tid : (uint32_t)syscall(SYS_gettid);
+    WahThreadId_ res = { out, tt_win_id(self_tid) };
     if (!tt_poke_copy(tid, &res, sizeof res)) {
         if (out_hold) tt_handle_close_if(out, out_hold.get());
         return ERROR_INVALID_PARAMETER;

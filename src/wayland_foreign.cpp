@@ -233,14 +233,35 @@ void tt_wl_buffer_destroy(struct wl_buffer *b)
     tt_wl_unlock();
     flush();
 }
-struct remote_frame { void (*cb)(void *, uint64_t); void *data; uint64_t gen; };
+struct remote_frame { void (*cb)(void *, uint64_t); void *data; uint64_t gen; remote_frame *next; };
+static remote_frame *remote_frame_pool;
+static int remote_frame_pool_n;
+static remote_frame *remote_frame_alloc_locked(void (*cb)(void *, uint64_t), void *data, uint64_t gen)
+{
+    remote_frame *f = remote_frame_pool;
+    if (f) { remote_frame_pool = f->next; remote_frame_pool_n--; *f = { cb, data, gen, nullptr }; return f; }
+    return new (std::nothrow) remote_frame{ cb, data, gen, nullptr };
+}
+static remote_frame *remote_frame_retire_locked(remote_frame *f)
+{
+    if (remote_frame_pool_n < 32) {
+        f->next = remote_frame_pool;
+        remote_frame_pool = f;
+        remote_frame_pool_n++;
+        return nullptr;
+    }
+    return f;
+}
 static void remote_frame_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     remote_frame *f = (remote_frame *)d;
     wl_callback_destroy(cb);
-    tt_wl_lock(); f->cb(f->data, f->gen); tt_wl_unlock();
-    delete f;
+    tt_wl_lock();
+    f->cb(f->data, f->gen);
+    remote_frame *to_free = remote_frame_retire_locked(f);
+    tt_wl_unlock();
+    delete to_free;
 }
 static const struct wl_callback_listener remote_frame_listener = { remote_frame_done };
 /* linux-drm-syncobj-v1 for those frames */
@@ -285,18 +306,35 @@ void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t)
     flush();
 }
 /* wp_presentation feedback for one such commit (tt_wl_frame.shown) */
-struct remote_shown { void (*cb)(void *, int64_t, uint32_t); void *data; };
+struct remote_shown { void (*cb)(void *, int64_t, uint32_t); void *data; remote_shown *next; };
+static remote_shown *remote_shown_pool;
+static int remote_shown_pool_n;
+static remote_shown *remote_shown_alloc_locked(void (*cb)(void *, int64_t, uint32_t), void *data)
+{
+    remote_shown *r = remote_shown_pool;
+    if (r) { remote_shown_pool = r->next; remote_shown_pool_n--; *r = { cb, data, nullptr }; return r; }
+    return new (std::nothrow) remote_shown{ cb, data, nullptr };
+}
+static void remote_shown_recycle(remote_shown *r)
+{
+    remote_shown *to_free = r;
+    tt_wl_lock();
+    if (remote_shown_pool_n < 32) {
+        r->next = remote_shown_pool;
+        remote_shown_pool = r;
+        remote_shown_pool_n++;
+        to_free = nullptr;
+    }
+    tt_wl_unlock();
+    delete to_free;
+}
 static void remote_shown_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
 static int64_t remote_shown_shift_ns(int64_t ns)
 {
     clockid_t clk = __atomic_load_n(&wl.pres_clock, __ATOMIC_ACQUIRE);
-    if (clk != CLOCK_MONOTONIC) {   /* as fb_presented: shift by bracketed offset */
-        tt::KeepErrno keep_errno;
-        struct timespec chk;
-        if (clock_gettime(clk, &chk) == 0) {
-            extern int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk);
-            ns += tt_wl_pres_clock_mono_offset_ns(clk);
-        }
+    if (clk != CLOCK_MONOTONIC) {   /* as fb_presented: shift by cached bracketed offset */
+        extern int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk);
+        ns += tt_wl_pres_clock_mono_offset_ns(clk);
     }
     return ns;
 }
@@ -308,14 +346,14 @@ static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, 
     int64_t ns = remote_shown_shift_ns((int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec);
     wp_presentation_feedback_destroy(f);
     r->cb(r->data, ns > 0 ? ns : 1, refresh);
-    delete r;
+    remote_shown_recycle(r);
 }
 static void remote_shown_discarded(void *d, struct wp_presentation_feedback *f)
 {
     remote_shown *r = (remote_shown *)d;
     wp_presentation_feedback_destroy(f);
     r->cb(r->data, 0, 0);
-    delete r;
+    remote_shown_recycle(r);
 }
 static const struct wp_presentation_feedback_listener remote_shown_listener = { remote_shown_output, remote_shown_presented, remote_shown_discarded };
 /* b (from tt_wl_dmabuf_create or tt_wl_shm_create) is about to be attached to s. The first one with alpha after opaque ones
@@ -358,7 +396,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
             if (sync && !ww->syncobj) {
                 on = false;
             } else {
-                remote_frame *rf = (frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data, f ? f->gen : 0 } : NULL;
+                remote_frame *rf = (frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? remote_frame_alloc_locked(frame_done, data, f ? f->gen : 0) : NULL;
                 if (frame_done && !rf) {
                     on = false;
                 } else {
@@ -366,7 +404,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                     bool clear_opaque = before_attach_commit(ww->vk_surface, ww->remote_opaque, next_opaque);
                     struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
                     if (frame_done && !cb) {
-                        delete rf;
+                        delete remote_frame_retire_locked(rf);
                         if (clear_opaque) {
                             wl_surface_set_opaque_region(ww->vk_surface, NULL);
                             wl_surface_commit(ww->vk_surface);
@@ -389,7 +427,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                         if (f && f->shown && wl.presentation) {
                             struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
                             if (pfb) {
-                                remote_shown *rs = new (std::nothrow) remote_shown{ f->shown, f->shown_data };
+                                remote_shown *rs = remote_shown_alloc_locked(f->shown, f->shown_data);
                                 if (rs) {
                                     wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, rs);
                                     told = true;
@@ -655,7 +693,7 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
         e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
         if (!e->syncobj) on = false;
     }
-    remote_frame *rf = (on && frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data, f ? f->gen : 0 } : NULL;
+    remote_frame *rf = (on && frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? remote_frame_alloc_locked(frame_done, data, f ? f->gen : 0) : NULL;
     if (on && frame_done && !rf) on = false;
     if (!on) {   /* not on screen (the frame goes back): preserve any kept frame, else nothing stays attached */
         if (e->kept) {
@@ -674,7 +712,7 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     /* Create wl_surface_frame AFTER before_attach_commit so any opaque->alpha intermediate commit does not consume it. */
     struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(e->surface)) : NULL;
     if (frame_done && !cb) {
-        delete rf;
+        delete remote_frame_retire_locked(rf);
         bool detached = was || e->kept;
         if (clear_opaque) wl_surface_set_opaque_region(e->surface, NULL);
         if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); e->opaque = false; }
@@ -703,7 +741,7 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     if (f && f->shown && wl.presentation) {
         struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), e->surface);
         if (pfb) {
-            if (auto *rs = new (std::nothrow) remote_shown{ f->shown, f->shown_data }) {
+            if (auto *rs = remote_shown_alloc_locked(f->shown, f->shown_data)) {
                 wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, rs);
                 told = true;
             } else {

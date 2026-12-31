@@ -25,6 +25,9 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 typedef HANDLE HGDIOBJ;
 typedef HANDLE HFONT;
@@ -240,7 +243,7 @@ static WINAPI BOOL tt_AnimateWindow(HWND hwnd, DWORD dwTime, DWORD dwFlags)
     return TRUE;
 }
 
-static WINAPI BOOL tt_AnyPopup(void)
+static WINAPI TT_NOSP BOOL tt_AnyPopup(void)
 {
     typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     static void *slot_;
@@ -1043,7 +1046,7 @@ static WINAPI int tt_ExcludeUpdateRgn(HDC hDC, HWND hWnd)
     return r;
 }
 
-static WINAPI BOOL tt_PaintDesktop(HDC hdc)
+static WINAPI TT_NOSP BOOL tt_PaintDesktop(HDC hdc)
 {
     if (!hdc) return FALSE;
     typedef int (WINAPI *gcb_t)(HDC, RECT *);
@@ -1266,7 +1269,7 @@ static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
 
 /* ---- LockWorkStation, OemKeyScan, PrivateExtractIcons*, SetSystemCursor, UserHandleGrantAccess ---- */
 
-static WINAPI BOOL tt_LockWorkStation(void)
+static WINAPI TT_NOSP BOOL tt_LockWorkStation(void)
 {
     /* Never lock the host Linux desktop; validate Win32 interactive window station state only. */
     typedef HANDLE (WINAPI *gpws_t)(void);
@@ -1288,7 +1291,7 @@ static WINAPI BOOL tt_LockWorkStation(void)
     return TRUE;
 }
 
-static WINAPI DWORD tt_OemKeyScan(WORD wOemChar)
+static WINAPI TT_NOSP DWORD tt_OemKeyScan(WORD wOemChar)
 {
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     typedef SHORT (WINAPI *vks_t)(WCHAR);
@@ -1309,7 +1312,7 @@ static WINAPI DWORD tt_OemKeyScan(WORD wOemChar)
     return (sc & 0xFFFFu) | (shift << 16);
 }
 
-static WINAPI UINT tt_PrivateExtractIconsW(LPCWSTR szFileName, int nIconIndex, int cxIcon, int cyIcon,
+static WINAPI TT_NOSP UINT tt_PrivateExtractIconsW(LPCWSTR szFileName, int nIconIndex, int cxIcon, int cyIcon,
                                            HICON *phicon, UINT *piconid, UINT nIcons, UINT flags)
 {
     (void)flags;
@@ -1546,7 +1549,7 @@ static WINAPI BOOL tt_AlignRects(RECT *rects, DWORD count, DWORD primary, DWORD 
     return TRUE;
 }
 
-static WINAPI void tt_CalcChildScroll(HWND hwnd, int scroll)
+static WINAPI TT_NOSP void tt_CalcChildScroll(HWND hwnd, int scroll)
 {
     if (!tt_window_get(hwnd)) return;
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
@@ -1720,7 +1723,7 @@ struct DROPSTRUCT_U32_ {
 };
 static_assert(sizeof(DROPSTRUCT_U32_) == (TT_64 ? 48 : 28), "DROPSTRUCT ABI size");
 
-static WINAPI DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULONG_PTR data, HCURSOR hcur)
+static WINAPI TT_NOSP DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULONG_PTR data, HCURSOR hcur)
 {
     (void)hcur;
     if ((hwndParent && !tt_window_get(hwndParent)) || !tt_window_get(hwndFrom)) {
@@ -1773,7 +1776,7 @@ struct WINDOWPLACEMENT_ {
     RECT rcNormalPosition;
 };
 
-static WINAPI UINT tt_GetInternalWindowPos(HWND hwnd, RECT *rectWnd, POINT *ptIcon)
+static WINAPI TT_NOSP UINT tt_GetInternalWindowPos(HWND hwnd, RECT *rectWnd, POINT *ptIcon)
 {
     typedef BOOL (WINAPI *gwp_t)(HWND, WINDOWPLACEMENT_ *);
     static void *slot_;
@@ -1786,7 +1789,7 @@ static WINAPI UINT tt_GetInternalWindowPos(HWND hwnd, RECT *rectWnd, POINT *ptIc
     return wp.showCmd;
 }
 
-static WINAPI void tt_SetInternalWindowPos(HWND hwnd, UINT showCmd, RECT *rect, POINT *pt)
+static WINAPI TT_NOSP void tt_SetInternalWindowPos(HWND hwnd, UINT showCmd, RECT *rect, POINT *pt)
 {
     typedef BOOL (WINAPI *gwp_t)(HWND, WINDOWPLACEMENT_ *);
     typedef BOOL (WINAPI *swp_t)(HWND, const WINDOWPLACEMENT_ *);

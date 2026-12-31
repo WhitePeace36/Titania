@@ -2254,7 +2254,7 @@ struct PresentJob {
     HDC src = nullptr;
     Storage *st = nullptr;
     DirectDraw *d = nullptr;
-    void WINAPI __attribute__((noinline, cold)) run_slow()
+    void WINAPI TT_NOSP __attribute__((noinline, cold)) run_slow()
     {
         HDC dst = w32.GetDC(w);
         if (dst) {
@@ -2376,7 +2376,7 @@ PresentJob primary_damage(Surface *s, const RECT &r)
     w32.SetEvent(g_flush_ev);
     return {};
 }
-static void WINAPI __attribute__((noinline, cold)) primary_damage_out(Surface *s, const RECT *r, PresentJob *pj)
+static void WINAPI TT_NOSP __attribute__((noinline, cold)) primary_damage_out(Surface *s, const RECT *r, PresentJob *pj)
 {
     *pj = primary_damage(s, *r);
 }
@@ -2418,7 +2418,7 @@ struct DdPin {
     DdPin &operator=(const DdPin &) = delete;
 };
 /* the application released its last reference: as Windows, the display mode and the window come back */
-void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
+void WINAPI TT_NOSP __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
 {
     tt::UnwindUndo rel_undo(d, dd_internal_release_cb);
     tt::UnwindUndo dc_undo((void *)nullptr, dd_release_dc_cb);
@@ -2471,7 +2471,7 @@ static inline LONG *dd_ref_ptr(DirectDraw *d, int ver)
 }
 /* Serialize 0->1 resurrection (e.g. GetDDInterface after last app Release) with dd_last_release so every
  * 0->1 transition pairs 1:1 with dd_last_release's dd_internal_release(d). */
-static LONG WINAPI __attribute__((noinline, cold)) dd_resurrect_addref(DirectDraw *d)
+static LONG WINAPI TT_NOSP __attribute__((noinline, cold)) dd_resurrect_addref(DirectDraw *d)
 {
     Guard g;
     LONG c = __atomic_load_n(&d->refs, __ATOMIC_ACQUIRE);
@@ -2816,7 +2816,7 @@ static inline void WINAPI desc_write(DDSD2 *out, const DDSD2 &d, DWORD size, boo
         tt_block_move(out, &d, offsetof(DDSD2, dwTextureStage));
     }
 }
-static inline void WINAPI desc_out(Surface *s, DDSD2 *out, bool v2 = false)
+static inline void WINAPI TT_NOSP desc_out(Surface *s, DDSD2 *out, bool v2 = false)
 {
     DWORD size = out->dwSize;
     bool is_v2 = v2 || size >= SD2_SIZE;
@@ -4021,7 +4021,7 @@ HRESULT SurfIface::SetClipper(void *p)
     if (old) old->Release();
     return DD_OK;
 }
-HRESULT SurfIface::GetColorKey(DWORD flags, DDCOLORKEY *key)
+TT_NOSP HRESULT SurfIface::GetColorKey(DWORD flags, DDCOLORKEY *key)
 {
     if (!key || !tt_mem_writable(key, sizeof(*key))) return DDERR_INVALIDPARAMS;
     DDCOLORKEY out_k;
@@ -4035,7 +4035,7 @@ HRESULT SurfIface::GetColorKey(DWORD flags, DDCOLORKEY *key)
     }
     return tt_mem_writable(key, sizeof(out_k)) && tt_poke_copy(key, &out_k, sizeof(out_k)) ? DD_OK : DDERR_INVALIDPARAMS;
 }
-HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
+TT_NOSP HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
 {
     DDCOLORKEY k = {};
     if (key && !tt_peek_copy(&k, key, sizeof(DDCOLORKEY))) return DDERR_INVALIDPARAMS;
@@ -4433,7 +4433,7 @@ HRESULT SurfIface::GetPrivateData(const GUID &tag, void *buf, DWORD *size)
     else if (need && !tt_poke_copy(buf, tmp.get(), need)) return DDERR_INVALIDPARAMS;
     return DD_OK;
 }
-HRESULT SurfIface::FreePrivateData(const GUID &tag)
+TT_NOSP HRESULT SurfIface::FreePrivateData(const GUID &tag)
 {
     const GUID *ptag = tt_refiid_ptr(tag);
     GUID g_tag;
@@ -4933,7 +4933,7 @@ public:
             if (textures_[i]) { surf_release(textures_[i]); textures_[i] = nullptr; }
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
@@ -4964,7 +4964,7 @@ public:
         return (ULONG)(n < 0 ? 0 : n);
     }
 
-    HRESULT WINAPI GetCaps(void *pdesc) override
+    HRESULT WINAPI TT_NOSP GetCaps(void *pdesc) override
     {
         if (!pdesc || !tt_mem_writable(pdesc, sizeof(D3DDeviceDesc7_))) return DDERR_INVALIDPARAMS;
         D3DDeviceDesc7_ desc{};
@@ -5006,7 +5006,7 @@ public:
         return tt_mem_writable(pdesc, sizeof(desc)) && tt_poke_copy(pdesc, &desc, sizeof(desc)) ? DD_OK : DDERR_INVALIDPARAMS;
     }
 
-    HRESULT WINAPI EnumTextureFormats(void *cb_p, void *ctx) override
+    HRESULT WINAPI TT_NOSP EnumTextureFormats(void *cb_p, void *ctx) override
     {
         if (!dd_code_ptr_ok(cb_p)) return DDERR_INVALIDPARAMS;
         typedef HRESULT (WINAPI *enum_pf_cb_t)(DDPIXELFORMAT *, void *);
@@ -5210,7 +5210,7 @@ public:
         surf_release(t);
         return hr;
     }
-    HRESULT WINAPI SetTransform(DWORD state, const float *matrix) override
+    HRESULT WINAPI TT_NOSP SetTransform(DWORD state, const float *matrix) override
     {
         Mat4 m{};
         if (!matrix || !tt_peek_copy(&m, matrix, sizeof(m))) return DDERR_INVALIDPARAMS;
@@ -5619,7 +5619,7 @@ public:
             return DDERR_INVALIDPARAMS;
         return DD_OK;
     }
-    HRESULT WINAPI SetClipStatus(const void *status) override
+    HRESULT WINAPI TT_NOSP SetClipStatus(const void *status) override
     {
         D3DClipStatus7_ cs{};
         if (!status || !tt_peek_copy(&cs, status, sizeof(cs))) return DDERR_INVALIDPARAMS;
@@ -5630,14 +5630,14 @@ public:
         clip_status_.dwFlags = cs.dwFlags;
         return DD_OK;
     }
-    HRESULT WINAPI GetClipStatus(void *status) override
+    HRESULT WINAPI TT_NOSP GetClipStatus(void *status) override
     {
         if (!status || !tt_mem_writable(status, sizeof(D3DClipStatus7_))) return DDERR_INVALIDPARAMS;
         D3DClipStatus7_ cs;
         { DdLockGuard l(&dev_mtx_); cs = clip_status_; }
         return tt_mem_writable(status, sizeof(cs)) && tt_poke_copy(status, &cs, sizeof(cs)) ? DD_OK : DDERR_INVALIDPARAMS;
     }
-    HRESULT WINAPI DrawPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, DWORD) override
+    HRESULT WINAPI TT_NOSP DrawPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, DWORD) override
     {
         if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
         if (!valid_fvf(fvf)) return D3DERR_INVALIDVERTEXTYPE;
@@ -5646,7 +5646,7 @@ public:
         if (vcount && (!pos.lpvData || !tt_mem_readable(pos.lpvData, 1))) return DDERR_INVALIDPARAMS;
         return DD_OK;
     }
-    HRESULT WINAPI DrawIndexedPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, WORD *indices, DWORD icount, DWORD) override
+    HRESULT WINAPI TT_NOSP DrawIndexedPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, WORD *indices, DWORD icount, DWORD) override
     {
         if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
         if (!valid_fvf(fvf)) return D3DERR_INVALIDVERTEXTYPE;
@@ -5814,7 +5814,7 @@ public:
         Guard g;
         return device_load(ds.get(), dst_point ? &dpt_loc : nullptr, ss.get(), src_rect ? &srect_loc : nullptr);
     }
-    HRESULT WINAPI SetClipPlane(DWORD idx, const float *plane) override
+    HRESULT WINAPI TT_NOSP SetClipPlane(DWORD idx, const float *plane) override
     {
         float eq[4];
         if (idx >= kMaxClipPlanes || !plane || !tt_peek_copy(eq, plane, sizeof(eq))) return DDERR_INVALIDPARAMS;
@@ -5828,7 +5828,7 @@ public:
         memcpy(clip_planes_[idx], eq, sizeof(eq));
         return DD_OK;
     }
-    HRESULT WINAPI GetClipPlane(DWORD idx, float *plane) override
+    HRESULT WINAPI TT_NOSP GetClipPlane(DWORD idx, float *plane) override
     {
         if (idx >= kMaxClipPlanes || !plane || !tt_mem_writable(plane, 4 * sizeof(float))) return DDERR_INVALIDPARAMS;
         float eq[4];
@@ -7248,7 +7248,7 @@ static dd_enum_strings_a *dd_alloc_enum_strings_a(void)
     return s;
 }
 static void dd_free_enum_strings_a(void *p) { if (p) tt_heap_free(p); }
-HRESULT WINAPI tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
+HRESULT WINAPI TT_NOSP tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
 {
     if (!dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
     tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a);
@@ -7267,7 +7267,7 @@ HRESULT WINAPI tt_DirectDrawEnumerateW(ENUMDDW cb, void *ctx)
     return cb ? DDERR_UNSUPPORTED : DDERR_INVALIDPARAMS;
 }
 static const DWORD enum_ex_flags = DDENUM_ATTACHEDSECONDARYDEVICES | DDENUM_DETACHEDSECONDARYDEVICES | DDENUM_NONDISPLAYDEVICES;
-HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
+HRESULT WINAPI TT_NOSP tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
 {
     if ((flags & ~enum_ex_flags) || !dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
     tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a);
@@ -7445,7 +7445,7 @@ extern "C" void tt_ddraw_window_destroyed(HWND h)
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
-static void WINAPI __attribute__((noinline, cold)) dd_raise_av(ULONG_PTR rw, ULONG_PTR addr)
+static void WINAPI TT_NOSP __attribute__((noinline, cold)) dd_raise_av(ULONG_PTR rw, ULONG_PTR addr)
 {
     ULONG_PTR info[2] = { rw, addr };
     tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);

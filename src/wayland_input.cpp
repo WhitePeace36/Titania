@@ -1187,8 +1187,12 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     struct tt_wl_window *lost_prev = (was_grabbed && prev && prev != ww) ? prev : NULL;
     tt_window *lost_win = lost_prev ? lost_prev->win : NULL;
     tt_window *dismiss_layer = (lost_prev && lost_prev->is_layer && !lost_prev->layer_note && lost_prev->shown && (!ww || !ww->is_layer)) ? lost_win : NULL;
-    if (dismiss_layer && !pending_layer_leaves.empty())
-        pending_layer_leaves.erase(std::remove(pending_layer_leaves.begin(), pending_layer_leaves.end(), lost_prev), pending_layer_leaves.end());
+    if (dismiss_layer && !pending_layer_leaves.empty()) {
+        for (size_t i = 0; i < pending_layer_leaves.size(); ) {
+            if (pending_layer_leaves[i] == lost_prev) { pending_layer_leaves[i] = pending_layer_leaves.back(); pending_layer_leaves.pop_back(); }
+            else i++;
+        }
+    }
     if (lost_prev) ksi_focus_lost(lost_prev);
     sync_idle_inhibit_locked();
     tt_window *win = (!back && ww) ? ww->win : NULL;

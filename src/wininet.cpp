@@ -76,6 +76,9 @@ bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &targ
 #include <string_view>
 #include <new>
 #include <optional>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 #define INTERNET_CONNECTION_LAN        0x02
 #define INTERNET_CONNECTION_OFFLINE    0x20
@@ -4214,7 +4217,7 @@ static WINAPI BOOL tt_InternetSetOptionExA(HANDLE h, DWORD opt, void *buf, DWORD
     return set_option<char>(h, opt, buf, len);
 }
 
-static void *set_callback(void *hh, void *cb, bool wide)
+static WINAPI TT_NOSP void *set_callback(void *hh, void *cb, bool wide)
 {
     if (!hh) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return (void *)(LONG_PTR)-1; }
     if (cb && !tt_code_callable(cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (void *)(LONG_PTR)-1; }
@@ -10833,7 +10836,7 @@ template <class C> static BOOL write_ex(HANDLE r, inet_buffers<C> *b)
     return TRUE;
 }
 /* Windows parity unverified (no SDK prototype/docs): whether Windows really writes the data here is not confirmed */
-static WINAPI BOOL tt_InternetWriteFileExA(HANDLE r, inet_buffers<char> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
+static WINAPI TT_NOSP BOOL tt_InternetWriteFileExA(HANDLE r, inet_buffers<char> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
 static WINAPI BOOL tt_InternetWriteFileExW(HANDLE r, inet_buffers<WCHAR> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
 
 /* InternetAlgIdToString / InternetSecurityProtocolToString: the display name of a CryptoAPI ALG_ID or of
@@ -11474,7 +11477,7 @@ static WINAPI DWORD tt_AppCacheGetDownloadList(void *h, AppCacheDownloadList_ *l
     ac_release(obj);
     return 0;
 }
-static WINAPI void tt_AppCacheFreeDownloadList(AppCacheDownloadList_ *list)
+static WINAPI TT_NOSP void tt_AppCacheFreeDownloadList(AppCacheDownloadList_ *list)
 {
     AppCacheDownloadList_ snap{};
     if (!list || !tt_mem_writable(list, sizeof *list) || !tt_peek_copy(&snap, list, sizeof snap)) return;
@@ -11551,7 +11554,7 @@ static WINAPI DWORD tt_AppCacheGetFallbackUrl(void *h, const WCHAR *url, WCHAR *
     ac_release(obj);
     return ok ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_PARAMETER;
 }
-static WINAPI DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
+static WINAPI TT_NOSP DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
     AppCacheGroupList_ zero = { 0, nullptr };
@@ -11595,7 +11598,7 @@ static WINAPI DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
     }
     return 0;
 }
-static WINAPI DWORD tt_AppCacheGetIEGroupList(AppCacheGroupList_ *list) { return tt_AppCacheGetGroupList(list); }
+static WINAPI TT_NOSP DWORD tt_AppCacheGetIEGroupList(AppCacheGroupList_ *list) { return tt_AppCacheGetGroupList(list); }
 static WINAPI void tt_AppCacheFreeGroupList(AppCacheGroupList_ *list)
 {
     AppCacheGroupList_ snap{};
@@ -11795,7 +11798,7 @@ static WINAPI void tt_UrlCacheCloseEntryHandle(HANDLE h)
         if (eit != g_cache_enums->end()) { delete eit->second; g_cache_enums->erase(eit); }
     }
 }
-static WINAPI DWORD tt_UrlCacheFreeEntryInfo(UrlCacheEntryInfo_ *info)
+static WINAPI TT_NOSP DWORD tt_UrlCacheFreeEntryInfo(UrlCacheEntryInfo_ *info)
 {
     UrlCacheEntryInfo_ snap{}, zero{};
     if (!info || !tt_peek_copy(&snap, info, sizeof snap) || !tt_poke_copy(info, &zero, sizeof zero))
@@ -12116,7 +12119,7 @@ static WINAPI DWORD tt_UrlCacheGetGlobalCacheSize(DWORD filter, ULONGLONG *size_
     if (limit_out && !tt_poke_copy(limit_out, &lim, sizeof lim)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
-static WINAPI DWORD tt_UrlCacheGetGlobalLimit(DWORD type, ULONGLONG *limit_out)
+static WINAPI TT_NOSP DWORD tt_UrlCacheGetGlobalLimit(DWORD type, ULONGLONG *limit_out)
 {
     if (!limit_out || !tt_mem_writable(limit_out, sizeof *limit_out) || type >= 4) return ERROR_INVALID_PARAMETER;
     ULONGLONG lim;
@@ -12448,7 +12451,7 @@ static WINAPI DWORD tt_HttpGetServerCredentials(const WCHAR *url, WCHAR **user, 
     if (!url || !inet_safe_wstr(url, u, 4096) || u.empty()) return ERROR_INVALID_PARAMETER;
     return 1168u /* ERROR_NOT_FOUND */;
 }
-static WINAPI DWORD tt_HttpGetTunnelSocket(void *req, uintptr_t *sock, BYTE **buf, DWORD *len)
+static WINAPI TT_NOSP DWORD tt_HttpGetTunnelSocket(void *req, uintptr_t *sock, BYTE **buf, DWORD *len)
 {
     if ((sock && !tt_mem_writable(sock, sizeof *sock)) || (buf && !tt_mem_writable(buf, sizeof *buf)) ||
         (len && !tt_mem_writable(len, sizeof *len)))
@@ -12534,7 +12537,7 @@ static WINAPI DWORD tt_InternetSetCookieEx2(const WCHAR *url, const InetCookie2_
     if (state && !tt_poke(state, (DWORD)1 /* COOKIE_STATE_ACCEPT */)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
-static WINAPI void tt_InternetFreeCookies(InetCookie2_ *cookies, DWORD count)
+static WINAPI TT_NOSP void tt_InternetFreeCookies(InetCookie2_ *cookies, DWORD count)
 {
     if (!cookies) return;
     size_t bytes = 0;
@@ -12562,7 +12565,7 @@ static WINAPI DWORD tt_InternetGetProxyForUrl(void *h, const WCHAR *url, InetPro
     if (!tt_poke_copy(list, &res, sizeof res)) { inet_heap_free(e); return ERROR_INVALID_PARAMETER; }
     return 0;
 }
-static WINAPI void tt_InternetFreeProxyInfoList(InetProxyList_ *list)
+static WINAPI TT_NOSP void tt_InternetFreeProxyInfoList(InetProxyList_ *list)
 {
     InetProxyList_ snap{}, zero{};
     if (!list || !tt_peek_copy(&snap, list, sizeof snap) || !tt_poke_copy(list, &zero, sizeof zero)) return;
@@ -12724,7 +12727,7 @@ static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char 
 static WINAPI BOOL tt_wininet_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 /* DoConnectoidsExist (-noname #101): does any dial-up (RAS phonebook) entry exist? */
-static WINAPI BOOL tt_DoConnectoidsExist(void)
+static WINAPI TT_NOSP BOOL tt_DoConnectoidsExist(void)
 {
     auto ras = TT_BUILTIN_FN("rasapi32", RasEnumEntriesW, DWORD, const WCHAR *, const WCHAR *, void *, DWORD *, DWORD *);
     DWORD cb = 0, n = 0;

@@ -8901,7 +8901,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) {
             *err = ERROR_MOD_NOT_FOUND;
-            TT_TRACE("api-set %s not hosted\n", name);
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned apiset_unhosted_n;
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&apiset_unhosted_n, "api-set not hosted"))
+                    TT_TRACE("api-set %s not hosted\n", name);
+            }
             return NULL;
         }
         name = host_dll;

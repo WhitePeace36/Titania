@@ -31,6 +31,9 @@
 #include <unordered_map>
 #include <vector>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 /* interfaces Titania calls on application objects (the Completed handler) need external linkage */
 typedef float FLOAT;
@@ -147,7 +150,7 @@ class AsyncOp final : public tt::Com<AsyncOp, IAsyncOp> {
     struct Info final : IAsyncInfo {
         AsyncOp *o_;
         explicit Info(AsyncOp *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
@@ -198,7 +201,7 @@ public:
         if (!r) destroy(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid_in, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid_in), out, &g)) return E_POINTER;
@@ -210,7 +213,7 @@ public:
         AddRef();
         return tt_com_qi_publish_ref(out, iface, static_cast<IAsyncOp *>(this));
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &iid(), &IID_IAsyncInfo }); }
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &iid(), &IID_IAsyncInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
         return class_name(is_bool_ ? u"Windows.Foundation.IAsyncOperation`1<Boolean>"
@@ -358,7 +361,7 @@ public:
     template <class I> struct Typed : I {
         Effect *o_;
         explicit Typed(Effect *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
@@ -479,7 +482,7 @@ public:
         if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -496,7 +499,7 @@ public:
         return type == T_CONSTANT ? IID_IConstantForceEffect : type == T_RAMP ? IID_IRampForceEffect
              : type == T_PERIODIC ? IID_IPeriodicForceEffect : IID_IConditionForceEffect;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IForceFeedbackEffect, &typed_iid() }); }
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IForceFeedbackEffect, &typed_iid() }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
         static const char16_t *const names[] = { u"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect", u"Windows.Gaming.Input.ForceFeedback.RampForceEffect",
@@ -896,7 +899,7 @@ public:
     struct Kinds final : IKindFactory {
         EffectFactory *o_;
         explicit Kinds(EffectFactory *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return 2; }
         ULONG WINAPI Release() override { return 1; }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
@@ -921,7 +924,7 @@ public:
     } kinds{ this };
     explicit EffectFactory(Type t) : type(t) {}
     const GUID *kind_iid() const { return type == T_PERIODIC ? &IID_IPeriodicForceEffectFactory : type == T_CONDITION ? &IID_IConditionForceEffectFactory : nullptr; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -935,7 +938,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         return kind_iid() ? tt_winrt_iids(c, g, { &IID_IActivationFactory, kind_iid() }) : tt_winrt_iids(c, g, { &IID_IActivationFactory });
     }

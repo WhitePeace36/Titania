@@ -254,9 +254,17 @@ static void sync_released_run(void *buttons)
 static void sync_released(tt_window *w, tt_window *also, bool buttons)
 {
     void *arg = buttons ? (void *)1 : NULL;
-    if (w && !tt_post_thread_call_input(w->thread, sync_released_run, arg)) TT_TRACE("user32: sync key release dropped (queue full)\n");
+    auto log_drop = []() {
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned sync_rel_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&sync_rel_n, "user32 sync key release dropped"))
+                TT_TRACE("user32: sync key release dropped (queue full)\n");
+        }
+    };
+    if (w && !tt_post_thread_call_input(w->thread, sync_released_run, arg)) log_drop();
     if (also && (!w || also->thread != w->thread) && !tt_post_thread_call_input(also->thread, sync_released_run, arg))
-        TT_TRACE("user32: sync key release dropped (queue full)\n");
+        log_drop();
 }
 extern "C" {
 void tt_shm_ensure_init(void);
@@ -1256,8 +1264,24 @@ static void activation_run(void *p)
 static void post_activation(tt_thread *t, const activation &a)
 {
     activation *p = new (std::nothrow) activation(a);
-    if (!p) { TT_TRACE("user32: activation messages dropped (oom)\n"); return; }
-    if (!tt_post_thread_call(t, activation_run, p)) { delete p; TT_TRACE("user32: activation messages dropped (queue full)\n"); }
+    if (!p) {
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned act_oom_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&act_oom_n, "user32 activation dropped (oom)"))
+                TT_TRACE("user32: activation messages dropped (oom)\n");
+        }
+        return;
+    }
+    if (!tt_post_thread_call(t, activation_run, p)) {
+        delete p;
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned act_full_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&act_full_n, "user32 activation dropped (queue full)"))
+                TT_TRACE("user32: activation messages dropped (queue full)\n");
+        }
+    }
 }
 /* on the thread of the window that has the capture: the program lost the foreground (same rows, capture.*) */
 static void capture_lost_run(void *p)
@@ -1397,8 +1421,14 @@ static void focus_event(tt_window *w, bool focused)
         }
         /* a clip or hidden cursor set while inactive takes effect now (on the window's thread, which owns that state). Not
          * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */
-        if (!tt_post_thread_call(w->thread, [](void *p) { if (tt_window *a = tt_window_get((HWND)p)) tt_imm_window_active(a); update_pointer_mode(); }, w->hwnd))
-            TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
+        if (!tt_post_thread_call(w->thread, [](void *p) { if (tt_window *a = tt_window_get((HWND)p)) tt_imm_window_active(a); update_pointer_mode(); }, w->hwnd)) {
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned pm_drop_n;
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&pm_drop_n, "user32 focus pointer-mode dropped"))
+                    TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
+            }
+        }
     }
     else {
         HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
@@ -2414,7 +2444,14 @@ static void held_key(tt_window *w, uint8_t vk)
     }
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = alive(w);
-    if (f && !tt_post_thread_call_input(f->thread, held_key_run, (void *)(uintptr_t)vk)) TT_TRACE("user32: held key sync dropped (queue full)\n");
+    if (f && !tt_post_thread_call_input(f->thread, held_key_run, (void *)(uintptr_t)vk)) {
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned held_drop_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&held_drop_n, "user32 held key sync dropped"))
+                TT_TRACE("user32: held key sync dropped (queue full)\n");
+        }
+    }
 }
 void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n)
 {

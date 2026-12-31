@@ -2724,7 +2724,12 @@ static WINAPI int setsockopt_impl(SOCKET h, int level, int opt, const char *val,
     if (level == IPPROTO_TCP && r.s->type != SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (level == IPPROTO_UDP && r.s->type != SOCK_DGRAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!d) {
-        TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned sso_unk_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&sso_unk_n, "setsockopt unknown option"))
+                TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
+        }
         return no_option(level, r.s->type);
     }
     if (sockopt_type_mismatch(d, r.s->type)) {

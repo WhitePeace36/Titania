@@ -349,7 +349,7 @@ struct tt_wl_state {
  * asks again whenever the previous request completes, so a presenting game keeps the vblank
  * timing phase-locked. A request ends with presented or discarded (also when its surface goes):
  * the listener frees it, the window struct is never freed (see tt_wl_destroy). */
-struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; struct wl_surface *s; };   /* s: compared only (may be gone) */
+struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; struct wl_surface *s; struct pres_req *next; };   /* s: compared only (may be gone) */
 /* ------------------------------------------------------------------ attention (FlashWindow)
  * Asking for activation with a token that carries no input serial is how a Wayland client asks for
  * attention: the compositor does not raise the window, it marks it as demanding attention (the

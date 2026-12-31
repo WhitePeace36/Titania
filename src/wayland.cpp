@@ -16,6 +16,7 @@
  */
 #include "wayland_internal.h"
 #include "monitor_list.h"
+#include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include <deque>
 #include <sys/socket.h>
@@ -583,7 +584,13 @@ void tt_wl::pres_defer_remove(struct tt_wl_window *ww)
 {
     if (!ww || !ww->pres_next_ns) return;
     ww->pres_next_ns = 0;
-    pres_deferred.erase(std::remove(pres_deferred.begin(), pres_deferred.end(), ww), pres_deferred.end());
+    for (size_t i = 0; i < pres_deferred.size(); i++) {
+        if (pres_deferred[i] == ww) {
+            pres_deferred[i] = pres_deferred.back();
+            pres_deferred.pop_back();
+            break;
+        }
+    }
     pres_update_due_locked();
 }
 static void pres_rearm_due(int64_t *now_out)
@@ -625,8 +632,10 @@ static int pres_poll_timeout_ms(int64_t cached_now)
     if (rem <= 0) return 0;
     return (int)std::min<int64_t>(60000, (rem + 999999) / 1000000);
 }
-static void pres_clock_id(void *d, struct wp_presentation *p, uint32_t clk) { (void)d; (void)p; wl.pres_clock = (clockid_t)clk; }
+static void pres_clock_id(void *d, struct wp_presentation *p, uint32_t clk) { (void)d; (void)p; __atomic_store_n(&wl.pres_clock, (clockid_t)clk, __ATOMIC_RELEASE); }
 static const struct wp_presentation_listener pres_listener = { pres_clock_id };
+static pres_req *pres_req_pool;
+static int pres_req_pool_n;
 static void fb_sync_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)f; ((pres_req *)d)->out = o; }
 static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool presented)
 {
@@ -646,17 +655,24 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
             }
         }
     } else if (ww->fb_main == r) ww->fb_main = NULL;
+    pres_req *to_free = r;
+    if (pres_req_pool_n < 32) {
+        r->next = pres_req_pool;
+        pres_req_pool = r;
+        pres_req_pool_n++;
+        to_free = nullptr;
+    }
     tt_wl_unlock();
-    delete r;
+    delete to_free;
 }
-/* 3-read tightest-bracket sample of (CLOCK_MONOTONIC - clk) in nanoseconds. */
-int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk)
+/* 3-read tightest-bracket sample of (CLOCK_MONOTONIC - clk) in nanoseconds, cached via seqlock. */
+static bool pres_clock_measure(clockid_t clk, int64_t *off_out)
 {
     int64_t best_span = INT64_MAX, best_off = 0;
     for (int k = 0; k < 3; k++) {
         struct timespec m0, p, m1;
         clock_gettime(CLOCK_MONOTONIC, &m0);
-        clock_gettime(clk, &p);
+        if (clock_gettime(clk, &p) != 0) return false;
         clock_gettime(CLOCK_MONOTONIC, &m1);
         int64_t t0 = (int64_t)m0.tv_sec * 1000000000LL + m0.tv_nsec;
         int64_t tp = (int64_t)p.tv_sec * 1000000000LL + p.tv_nsec;
@@ -667,7 +683,71 @@ int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk)
             best_off = (t0 + (span >> 1)) - tp;
         }
     }
-    return best_off;
+    if (best_span == INT64_MAX) return false;
+    *off_out = best_off;
+    return true;
+}
+struct pres_clock_cache_t {
+    uint32_t seq;
+    clockid_t clk;
+    int64_t off_ns;
+    int64_t mono_ns;
+    int64_t sbias_ns;
+};
+static pres_clock_cache_t pres_clock_cache;
+static pthread_mutex_t pres_clock_mu = PTHREAD_MUTEX_INITIALIZER;
+static __attribute__((noinline, cold)) int64_t pres_clock_refresh(clockid_t clk)
+{
+    tt::KeepErrno keep_errno;
+    tt::ScopedLock lk(pres_clock_mu);
+    int64_t now_mono = mono_ns();
+    int64_t sbias = tt_suspend_bias_ns_at(now_mono);
+    uint32_t s = __atomic_load_n(&pres_clock_cache.seq, __ATOMIC_RELAXED);
+    if (s && pres_clock_cache.clk == clk && pres_clock_cache.sbias_ns == sbias &&
+        now_mono >= pres_clock_cache.mono_ns && (now_mono - pres_clock_cache.mono_ns) < 50000000LL)
+        return pres_clock_cache.off_ns;
+    int64_t off = 0, sbias2 = sbias;
+    bool stable = false;
+    for (int tries = 0; tries < 4; tries++) {
+        int64_t sbias1 = tt_suspend_bias_ns();
+        if (!pres_clock_measure(clk, &off)) return 0;
+        now_mono = mono_ns();
+        sbias2 = tt_suspend_bias_ns_at(now_mono);
+        if (sbias1 == sbias2) { stable = true; break; }
+    }
+    if (!stable) return off;
+    __atomic_store_n(&pres_clock_cache.seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&pres_clock_cache.clk, clk, __ATOMIC_RELAXED);
+    __atomic_store_n(&pres_clock_cache.off_ns, off, __ATOMIC_RELAXED);
+    __atomic_store_n(&pres_clock_cache.mono_ns, now_mono, __ATOMIC_RELAXED);
+    __atomic_store_n(&pres_clock_cache.sbias_ns, sbias2, __ATOMIC_RELAXED);
+    uint32_t next = s + 2u;
+    if (!next) next = 2u;
+    __atomic_store_n(&pres_clock_cache.seq, next, __ATOMIC_RELEASE);
+    return off;
+}
+int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk)
+{
+    if (clk == CLOCK_MONOTONIC) return 0;
+    int64_t now_mono = mono_ns();
+    int64_t sbias = tt_suspend_bias_ns_at(now_mono);
+    if (clk == CLOCK_BOOTTIME) return -sbias;
+    for (int tries = 0; tries < 2; tries++) {
+        uint32_t s1 = __atomic_load_n(&pres_clock_cache.seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1u) || !s1) break;
+        clockid_t cclk = __atomic_load_n(&pres_clock_cache.clk, __ATOMIC_RELAXED);
+        int64_t off = __atomic_load_n(&pres_clock_cache.off_ns, __ATOMIC_RELAXED);
+        int64_t cm = __atomic_load_n(&pres_clock_cache.mono_ns, __ATOMIC_RELAXED);
+        int64_t cs = __atomic_load_n(&pres_clock_cache.sbias_ns, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&pres_clock_cache.seq, __ATOMIC_RELAXED) == s1) {
+            if (cclk == clk && cs == sbias && now_mono >= cm && (now_mono - cm) < 50000000LL)
+                return off;
+            break;
+        }
+    }
+    return pres_clock_refresh(clk);
 }
 
 /* a presented event: its time on CLOCK_MONOTONIC, taken as the vblank of the output it names */
@@ -675,8 +755,9 @@ static int64_t fb_report(struct tt_wl_window *ww, struct wl_output *out, uint32_
                          uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
     int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
-    if (wl.pres_clock != CLOCK_MONOTONIC)   /* another clock (CLOCK_MONOTONIC_RAW, ...): shift by bracketed offset */
-        ns += tt_wl_pres_clock_mono_offset_ns(wl.pres_clock);
+    clockid_t clk = __atomic_load_n(&wl.pres_clock, __ATOMIC_ACQUIRE);
+    if (clk != CLOCK_MONOTONIC)   /* another clock (CLOCK_MONOTONIC_RAW, ...): shift by bracketed offset */
+        ns += tt_wl_pres_clock_mono_offset_ns(clk);
     tt_wl_lock();
     /* the output the frame was shown on, when it is one of ours (not one beyond the 16 monitors
      * kept, nor another library's wl_output binding, nor a hot-unplugged output): else the window's output */
@@ -704,7 +785,9 @@ void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
     if (!wl.presentation || !s || cur) return;
     struct wp_presentation_feedback *pfb = __builtin_expect(tt_wl_h15a_fail_proxy, 0) ? NULL : wp_presentation_feedback(wl_cb_wrap(wl.presentation), s);
     if (!pfb) return;
-    pres_req *req = new (std::nothrow) pres_req{ ww, content, NULL, s };
+    pres_req *req = pres_req_pool;
+    if (req) { pres_req_pool = req->next; pres_req_pool_n--; *req = { ww, content, NULL, s, nullptr }; }
+    else req = new (std::nothrow) pres_req{ ww, content, NULL, s, nullptr };
     if (!req) { wp_presentation_feedback_destroy(pfb); return; }
     if (content) pres_defer_remove(ww);
     cur = req;
@@ -777,8 +860,9 @@ bool tt_wl::pace_commit(struct tt_wl_window *ww)
     }
     if (ww->timer && plan.target_ns) {
         int64_t t = plan.target_ns;
-        if (wl.pres_clock != CLOCK_MONOTONIC)   /* the compositor's clock: shift by bracketed offset */
-            t -= tt_wl_pres_clock_mono_offset_ns(wl.pres_clock);
+        clockid_t clk = __atomic_load_n(&wl.pres_clock, __ATOMIC_ACQUIRE);
+        if (clk != CLOCK_MONOTONIC)   /* the compositor's clock: shift by bracketed offset */
+            t -= tt_wl_pres_clock_mono_offset_ns(clk);
         if (t > 0) wp_commit_timer_v1_set_timestamp(ww->timer, (uint32_t)((uint64_t)(t / 1000000000) >> 32), (uint32_t)(t / 1000000000), (uint32_t)(t % 1000000000));
         else plan.target_ns = 0;
     }

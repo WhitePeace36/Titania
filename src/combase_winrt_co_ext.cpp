@@ -66,6 +66,9 @@ extern "C" void tt_com_safe_disconnect_object(void *);
     return tt_peek_len(s, out);
 }
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
@@ -447,7 +450,7 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
     ActivatableClassRegistrationImpl() { dll_tear.owner = this; }
     ~ActivatableClassRegistrationImpl() { if (custom_attrs) custom_attrs->Release(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID giid{};
@@ -523,7 +526,7 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
     }
 };
 
-HRESULT WINAPI DllServerActivatableRegTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP DllServerActivatableRegTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI DllServerActivatableRegTearOff::AddRef() { return owner->AddRef(); }
 ULONG WINAPI DllServerActivatableRegTearOff::Release() { return owner->Release(); }
 HRESULT WINAPI DllServerActivatableRegTearOff::GetIids(ULONG *count, GUID **iids) { return owner->GetIids(count, iids); }
@@ -805,7 +808,7 @@ struct CatalogHelperImpl final : IComCatalog_ {
         if (hr < 0) return hr;
         return lookup_class(1u, clsid, iid, ppv);
     }
-    HRESULT WINAPI GetClassInfo(const GUID &clsid, const GUID &iid, void **ppv) override
+    HRESULT WINAPI TT_NOSP GetClassInfo(const GUID &clsid, const GUID &iid, void **ppv) override
     {
         return lookup_class(1u, clsid, iid, ppv);
     }
@@ -874,7 +877,7 @@ struct CatalogHelperImpl final : IComCatalog_ {
 HRESULT WINAPI ComCatalogScmTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI ComCatalogScmTearOff::AddRef() { return owner->AddRef(); }
 ULONG WINAPI ComCatalogScmTearOff::Release() { return owner->Release(); }
-HRESULT WINAPI ComCatalogScmTearOff::GetClassInfo(DWORD flags, void *pUserToken, const GUID &clsid, const GUID &iid, void **ppv)
+HRESULT WINAPI TT_NOSP ComCatalogScmTearOff::GetClassInfo(DWORD flags, void *pUserToken, const GUID &clsid, const GUID &iid, void **ppv)
 {
     (void)pUserToken;
     return owner->lookup_class(flags & 0x17u ? (flags & 0x17u) : 1u, clsid, iid, ppv);
@@ -1558,7 +1561,7 @@ static WINAPI void tt_RoClearError(void)
     if (old_blk) tt_heap_free(old_blk);
 }
 
-static WINAPI void tt_RoFailFastWithErrorContextInternal(HRESULT hr, ULONG cStowedExceptions, void *aStowedExceptionPointers)
+static WINAPI TT_NOSP void tt_RoFailFastWithErrorContextInternal(HRESULT hr, ULONG cStowedExceptions, void *aStowedExceptionPointers)
 {
     struct ExRec_ {
         DWORD ExceptionCode;
@@ -1738,7 +1741,7 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
     return hr;
 }
 
-static WINAPI HRESULT tt_RoInspectCapturedStackBackTrace(UINT_PTR targetErrorInfoAddress, USHORT machine,
+static WINAPI TT_NOSP HRESULT tt_RoInspectCapturedStackBackTrace(UINT_PTR targetErrorInfoAddress, USHORT machine,
                                                          PINSPECT_MEMORY_CALLBACK_ readMemoryCallback, void *context,
                                                          UINT32 *frameCount, UINT_PTR *targetBackTraceAddress)
 {
@@ -1887,7 +1890,7 @@ static WINAPI HRESULT tt_RoResolveRestrictedErrorInfoReference(const WCHAR *refe
 
 /* ================================================================== 2. WinRT Strings & Error Propagation (3) */
 
-static WINAPI BOOL tt_IsErrorPropagationEnabled(void)
+static WINAPI TT_NOSP BOOL tt_IsErrorPropagationEnabled(void)
 {
     /* Win11 26100: unpackaged Win32 desktop processes return FALSE */
     auto pkg_fn = cb_api<LONG (WINAPI *)(UINT32 *, WCHAR *)>("kernelbase", "GetCurrentPackageFullName");
@@ -1903,7 +1906,7 @@ static WINAPI BOOL tt_IsErrorPropagationEnabled(void)
     return TRUE;
 }
 
-static WINAPI HRESULT tt_WindowsInspectString(UINT_PTR targetHString, USHORT machine,
+static WINAPI TT_NOSP HRESULT tt_WindowsInspectString(UINT_PTR targetHString, USHORT machine,
                                               PINSPECT_MEMORY_CALLBACK_ callback, void *context,
                                               UINT32 *length, UINT_PTR *targetStringAddress)
 {
@@ -2030,7 +2033,7 @@ static WINAPI HRESULT tt_WindowsReplaceString(HSTRING string, HSTRING stringRepl
 
 /* ================================================================== 3. COM Call Cancellation, Marshaling, Security & Context (10) */
 
-static WINAPI HRESULT tt_CoAllowUnmarshalerCLSID(const GUID *clsid)
+static WINAPI TT_NOSP HRESULT tt_CoAllowUnmarshalerCLSID(const GUID *clsid)
 {
     NTSTATUS st = 0;
     GUID g{};
@@ -2269,7 +2272,7 @@ static WINAPI HRESULT tt_CoGetStdMarshalEx(tt::IUnknown *pUnkOuter, DWORD smexfl
     return S_OK;
 }
 
-static WINAPI HRESULT tt_CoGetSystemSecurityPermissions(DWORD comSDType, void **ppSD)
+static WINAPI TT_NOSP HRESULT tt_CoGetSystemSecurityPermissions(DWORD comSDType, void **ppSD)
 {
     NTSTATUS st = 0;
     if (!ppSD || !tt_probe_write_range(ppSD, sizeof(void *), &st))
@@ -2441,7 +2444,7 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
     return hr;
 }
 
-static WINAPI HRESULT tt_CoDeactivateObject(tt::IUnknown *pUnk, tt::IUnknown **ppCookie)
+static WINAPI TT_NOSP HRESULT tt_CoDeactivateObject(tt::IUnknown *pUnk, tt::IUnknown **ppCookie)
 {
     NTSTATUS st = 0;
     if (!ppCookie || !tt_probe_write_range(ppCookie, sizeof(tt::IUnknown *), &st))
@@ -2463,7 +2466,7 @@ static WINAPI HRESULT tt_CoDeactivateObject(tt::IUnknown *pUnk, tt::IUnknown **p
     return S_OK;
 }
 
-static WINAPI HRESULT tt_CoReactivateObject(tt::IUnknown *pUnk, tt::IUnknown *pCookie)
+static WINAPI TT_NOSP HRESULT tt_CoReactivateObject(tt::IUnknown *pUnk, tt::IUnknown *pCookie)
 {
     if (!probe_com_obj(pUnk) || !probe_com_obj(pCookie)) return E_INVALIDARG;
 
@@ -3111,7 +3114,7 @@ static WINAPI HRESULT tt_cb_DllGetClassObject(const GUID *rclsid, const GUID *ri
     return fn ? fn(rclsid, riid, ppv) : (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 
-static WINAPI HRESULT tt_cb_DllGetActivationFactory(HSTRING activatableClassId, void **factory)
+static WINAPI TT_NOSP HRESULT tt_cb_DllGetActivationFactory(HSTRING activatableClassId, void **factory)
 {
     if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
     *factory = nullptr;

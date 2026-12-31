@@ -869,7 +869,7 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, U
     memcpy(caps, &c, copy_sz);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
@@ -1538,7 +1538,7 @@ static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UIN
     if (copy_n) memcpy(caps, &c, copy_n);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
@@ -2858,7 +2858,7 @@ static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT 
     memcpy(caps, &c, copy_sz);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
@@ -3144,7 +3144,7 @@ static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ 
         return MMSYSERR_NOERROR;
     }
 }
-static WINAPI MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ *a, DWORD flags)
+static WINAPI TT_NOSP MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ *a, DWORD flags)
 {
     if ((flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) || (flags & 0xF) > 2) return MMSYSERR_INVALFLAG;
     if (!a) return MMSYSERR_INVALPARAM;

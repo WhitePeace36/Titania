@@ -28,6 +28,9 @@
 #include <unordered_set>
 #include <vector>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 constexpr size_t MAXP = 260;
@@ -550,11 +553,11 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
     static void *f_slot_; vsna_t const f = (vsna_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnprintf");
     return wvnsprintf_impl(buf, cap, fmt, ap, f);
 }
-static CDECL int tt_wnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfW(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_wnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfW(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_wnsprintfA(char *buf, int cap, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfA(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static WINAPI int tt_wvsprintfW(WCHAR *buf, const WCHAR *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfW(buf, 1025, fmt, ap); return r < 0 ? (int)tt_wcslen(buf) : r; }
 static WINAPI int tt_wvsprintfA(char *buf, const char *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfA(buf, 1025, fmt, ap); if (r >= 0) return r; size_t len = 0; tt_safe_strnlen(buf, 1, 1025, &len); return (int)len; }
-static CDECL int tt_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfW(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfW(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_wsprintfA(char *buf, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfA(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 
 /* ------------------------------------------------------------------ SH* registry helpers */
@@ -596,7 +599,7 @@ static WINAPI void tt_ColorRGBToHLS(DWORD rgb, WORD *h, WORD *l, WORD *s)
     }
     if (h) *h = (WORD)H; if (l) *l = (WORD)L; if (s) *s = (WORD)S;
 }
-static WINAPI DWORD tt_ColorAdjustLuma(DWORD rgb, int n, BOOL scale)
+static WINAPI TT_NOSP DWORD tt_ColorAdjustLuma(DWORD rgb, int n, BOOL scale)
 {
     if (!n) return rgb;
     WORD h, l, s; tt_ColorRGBToHLS(rgb, &h, &l, &s);
@@ -623,7 +626,7 @@ static WINAPI BOOL tt_IsOS(DWORD os)
         return FALSE;
     }
 }
-static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
+static WINAPI TT_NOSP LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
 {
     if (!out) return E_INVALIDARG;
     if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
@@ -658,7 +661,7 @@ static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out)
     return r;
 }
 struct QITAB_ { const GUID *piid; DWORD dwOffset; };
-static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, void **out)
+static WINAPI TT_NOSP LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = NULL;
@@ -1061,7 +1064,7 @@ struct Stream final : IStream_ {
         return S_OK;
     }
     uint64_t size() { tt::ScopedLock l(mb->m); return mb->len(); }
-    HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
+    HRESULT WINAPI TT_NOSP Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
         if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return (HRESULT)0x80030009;
         uint64_t out_pos = 0;

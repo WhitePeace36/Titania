@@ -195,12 +195,39 @@ void uring_inflight_begin(op *x)
         __atomic_add_fetch(&x->issuer_th->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
     }
 }
+struct uring_behind_waiter {
+    const tt_object *o;
+    bool write;
+    int fd;
+    uring_behind_waiter *prev, *next;
+};
+alignas(64) pthread_mutex_t g_behind_lock = PTHREAD_MUTEX_INITIALIZER;
+alignas(64) uint32_t g_behind_waiters = 0;   /* atomic fast-path guard: 0 -> zero lock/syscall in uring_inflight_end */
+uring_behind_waiter *g_behind_head = nullptr;
+void uring_wake_behind(const tt_object *o, bool write)
+{
+    tt::KeepErrno keep_errno;
+    tt::ScopedLock l(g_behind_lock);
+    for (uring_behind_waiter *w = g_behind_head; w; w = w->next) {
+        if (w->o == o && w->write == write && w->fd >= 0) {
+            uint64_t one = 1;
+            ssize_t r;
+            do { r = ::write(w->fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+            (void)r;
+        }
+    }
+}
 void uring_inflight_end(op *x)
 {
     if (!x->inflight_tracked) return;
     x->inflight_tracked = false;
-    if (x->ready) __atomic_sub_fetch(polls_of(x), 1u, __ATOMIC_RELEASE);
-    __atomic_sub_fetch(&x->o->async_io_inflight, 1u, __ATOMIC_RELEASE);
+    bool was_ready = x->ready != nullptr;
+    bool was_write = x->events == POLLOUT;
+    tt_object *obj = x->o;
+    if (was_ready) __atomic_sub_fetch(polls_of(x), 1u, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&obj->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
+    if (was_ready && __builtin_expect(__atomic_load_n(&g_behind_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+        uring_wake_behind(obj, was_write);
     if (x->issuer_th) {
         tt_thread *th = x->issuer_th;
         x->issuer_th = nullptr;
@@ -905,7 +932,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
 bool tt_uring_queued(const tt_object *o, bool write)
 {
     const short events = write ? POLLOUT : POLLIN;
-    if (!__atomic_load_n(&polls[obj_bucket(o)].cnt[write], __ATOMIC_ACQUIRE)) return false;
+    if (!__atomic_load_n(&polls[obj_bucket(o)].cnt[write], __ATOMIC_SEQ_CST)) return false;
     tt::KeepErrno keep_errno;
     for (int looks = 0;; looks++) {
         {
@@ -915,6 +942,47 @@ bool tt_uring_queued(const tt_object *o, bool write)
             if (__atomic_load_n(&rings[0].fin_o, __ATOMIC_ACQUIRE) != o || __atomic_load_n(&rings[0].fin_events, __ATOMIC_ACQUIRE) != events) return false;
         }
         if (looks < 64) __builtin_ia32_pause(); else usleep(50);
+    }
+}
+void tt_uring_wait_behind(const tt_object *o, bool write, int cancel_fd, const bool *cancelled)
+{
+    int spins = 0;
+    while (tt_async_behind(o, write)) {
+        if (__atomic_load_n(cancelled, __ATOMIC_ACQUIRE)) return;
+        if (spins < 32) { __builtin_ia32_pause(); spins++; continue; }
+        break;
+    }
+    if (!tt_async_behind(o, write) || __atomic_load_n(cancelled, __ATOMIC_ACQUIRE)) return;
+    tt::KeepErrno keep_errno;
+    if (cancel_fd < 0) {
+        while (tt_async_behind(o, write) && !__atomic_load_n(cancelled, __ATOMIC_ACQUIRE)) usleep(50);
+        return;
+    }
+    uring_behind_waiter w{ o, write, cancel_fd, nullptr, nullptr };
+    {
+        tt::ScopedLock l(g_behind_lock);
+        w.next = g_behind_head;
+        if (g_behind_head) g_behind_head->prev = &w;
+        g_behind_head = &w;
+        __atomic_add_fetch(&g_behind_waiters, 1u, __ATOMIC_SEQ_CST);
+    }
+    while (tt_async_behind(o, write) && !__atomic_load_n(cancelled, __ATOMIC_ACQUIRE)) {
+        struct pollfd cpf = { cancel_fd, POLLIN, 0 };
+        int pr = poll(&cpf, 1, -1);
+        if (pr > 0 && (cpf.revents & POLLIN)) {
+            uint64_t evv = 0;
+            for (;;) {
+                ssize_t r = read(cancel_fd, &evv, sizeof evv);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+            }
+        }
+    }
+    {
+        tt::ScopedLock l(g_behind_lock);
+        if (w.prev) w.prev->next = w.next; else g_behind_head = w.next;
+        if (w.next) w.next->prev = w.prev;
+        __atomic_sub_fetch(&g_behind_waiters, 1u, __ATOMIC_RELEASE);
     }
 }
 /* a request of the object is off `pending`, but its ring's thread still uses the object */

@@ -1172,7 +1172,7 @@ void Device::mix_pass(float *out, UINT32 frames)
 
 /* ------------------------------------------------------------------ IDirectSoundBuffer8 */
 
-HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP Buffer::QueryInterface(const GUID &iid, void **out)
 {
     if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
     GUID g{};
@@ -1739,7 +1739,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     return finish_build(hr);
 }
 
-HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *results)
+HRESULT WINAPI TT_NOSP Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *results)
 {
     (void)aflags;
     if (primary || !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDCALL;
@@ -1905,7 +1905,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         if (out_hr == S_OK && clear_dirty) { tt::ScopedLock l(lock); dirty = false; }
         return out_hr;
     }
-    HRESULT WINAPI GetSizeMax(uint64_t *size) override
+    HRESULT WINAPI TT_NOSP GetSizeMax(uint64_t *size) override
     {
         if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
         uint64_t sz = 0;
@@ -1981,7 +1981,7 @@ HRESULT WINAPI BufferConfig::QueryInterface(const GUID &iid, void **out)
 
 BufferConfigDmObj::BufferConfigDmObj(BufferConfig *o) : outer(o) { outer->AddRef(); }
 BufferConfigDmObj::~BufferConfigDmObj() { outer->Release(); }
-HRESULT WINAPI BufferConfigDmObj::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP BufferConfigDmObj::QueryInterface(const GUID &iid, void **out)
 {
     GUID g{};
     if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;

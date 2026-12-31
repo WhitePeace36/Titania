@@ -2616,7 +2616,12 @@ FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, 
 static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
 {
     if (tt_safe_cstrnlen(name, 32768, nullptr) && wine_name(name) && wine_name_denied(h, caller, ctx)) {
-        TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned gpa_wine_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&gpa_wine_n, "GetProcAddress denied Wine name"))
+                TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
+        }
         tt_set_last_nt_error((NTSTATUS)0xC0000139);
         if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, NULL, caller);
         return NULL;
@@ -2916,8 +2921,14 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
     size_t n = 0;
     if ((dll && !tt_peek_len(dll, &n)) || (((uintptr_t)proc >> 16) && !tt_peek_len(proc, &n)))
         return nullptr;
-    if ((uintptr_t)proc >> 16) TT_TRACE("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
-    else TT_TRACE("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
+    if (__builtin_expect(tt_debug, 0)) {
+        static unsigned delay_fail_n;
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        if (tt_trace_budget(&delay_fail_n, "delay load failed")) {
+            if ((uintptr_t)proc >> 16) TT_TRACE("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
+            else TT_TRACE("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
+        }
+    }
 #ifndef __x86_64__
     /* i386: the program calls this as the real stdcall import; a stub that pops its argument bytes (ret N, as
      * resolve_imports' stubs) keeps ESP balanced, delay_failed_proc would pop none */

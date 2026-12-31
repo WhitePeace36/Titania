@@ -3985,7 +3985,10 @@ tt_object *tt_ws2::ev_bind_set_locked(tt_sock *s, tt_object *new_ev)
             auto it = ev_binds.find(old);
             if (it != ev_binds.end()) {
                 auto &v = it->second;
-                v.erase(std::remove(v.begin(), v.end(), s), v.end());
+                for (size_t i = 0; i < v.size(); ) {
+                    if (v[i] == s) { v[i] = v.back(); v.pop_back(); }
+                    else i++;
+                }
                 if (v.empty()) ev_binds.erase(it);
             }
         }

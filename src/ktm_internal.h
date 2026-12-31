@@ -299,7 +299,7 @@ struct KtmRef {
 };
 
 /* Core singleton & helpers defined in src/ntdll_ktm_syscalls.cpp */
-KtmRegistry &ktm_reg();
+WINAPI KtmRegistry &ktm_reg();
 KtmGuid make_guid();
 uint64_t next_tx_seq();
 

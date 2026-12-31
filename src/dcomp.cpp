@@ -803,7 +803,7 @@ void dcomp_live_unreg(const void *iface, const LONG *refs)
     auto it = m.find(iface);
     if (it != m.end() && it->second.refs == refs) m.erase(it);
 }
-template <class T> T *dcomp_live_ref(const void *iface, DCompKind kind)
+template <class T> WINAPI TT_NOSP T *dcomp_live_ref(const void *iface, DCompKind kind)
 {
     if (!iface) return NULL;
     tt::ScopedRdLock l(dcomp_live().lock);
@@ -1156,14 +1156,14 @@ struct SwapChain final : IDXGISwapChain4_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetParent(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP GetParent(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         return qi_guest(factory, gid, out);
     }
-    HRESULT WINAPI GetDevice(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP GetDevice(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
         GUID gid;
@@ -1279,7 +1279,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI Present(UINT sync, UINT flags) override { return present(sync, flags, NULL); }
     HRESULT WINAPI Present1(UINT sync, UINT flags, const PresentParams *p) override { return present(sync, flags, p); }   /* (NULL: everything, as DXVK takes it) */
-    HRESULT WINAPI GetBuffer(UINT i, const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP GetBuffer(UINT i, const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
         GUID gid;
@@ -1313,7 +1313,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (fs && !tt_poke(fs, (BOOL)FALSE)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI GetDesc(SwapDesc *d) override
+    HRESULT WINAPI TT_NOSP GetDesc(SwapDesc *d) override
     {
         if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
         SwapDesc out;
@@ -1416,7 +1416,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (out && (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL))) return E_INVALIDARG;
         return DXGI_ERROR_INVALID_CALL_;
     }
-    HRESULT WINAPI GetFrameStatistics(SwapStats *s) override
+    HRESULT WINAPI TT_NOSP GetFrameStatistics(SwapStats *s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG;
         SwapStats z{};
@@ -1428,7 +1428,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
         return tt_poke(n, __atomic_load_n(&presents, __ATOMIC_RELAXED)) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetDesc1(SwapDesc1 *d) override
+    HRESULT WINAPI TT_NOSP GetDesc1(SwapDesc1 *d) override
     {
         if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
         SwapDesc1 out;
@@ -1461,7 +1461,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         return S_OK;
     }
     HRESULT WINAPI SetBackgroundColor(const RGBA *c) override { RGBA col; if (!dcomp_read(c, &col)) return E_INVALIDARG; Lock l; bg = col; return S_OK; }
-    HRESULT WINAPI GetBackgroundColor(RGBA *c) override
+    HRESULT WINAPI TT_NOSP GetBackgroundColor(RGBA *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
         RGBA col;
@@ -1538,14 +1538,14 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!tt_duplicate_handle_internal(self, waitable, self, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return NULL;
         return out;
     }
-    HRESULT WINAPI SetMatrixTransform(const M3x2 *m) override
+    HRESULT WINAPI TT_NOSP SetMatrixTransform(const M3x2 *m) override
     {
         M3x2 mat;
         if (!dcomp_read(m, &mat)) return E_INVALIDARG;
         if (!all_finite(&mat.m11, 6) || mat.m12 != 0 || mat.m21 != 0 || mat.m11 <= 0 || mat.m22 <= 0) return E_INVALIDARG;   /* scale and translation only, as documented */
         Lock l; matrix = mat; return S_OK;
     }
-    HRESULT WINAPI GetMatrixTransform(M3x2 *m) override
+    HRESULT WINAPI TT_NOSP GetMatrixTransform(M3x2 *m) override
     {
         if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
         M3x2 mat;
@@ -1558,7 +1558,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         Lock l;
         return d12->index;
     }
-    HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) override
+    HRESULT WINAPI TT_NOSP CheckColorSpaceSupport(UINT cs, UINT *support) override
     {
         if (!support || !tt_mem_writable(support, sizeof *support)) return E_INVALIDARG;
         UINT fmt;
@@ -1576,7 +1576,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         }
         return tt_poke(support, flags) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI SetColorSpace1(UINT cs) override
+    HRESULT WINAPI TT_NOSP SetColorSpace1(UINT cs) override
     {
         UINT s = 0;
         CheckColorSpaceSupport(cs, &s);
@@ -1585,7 +1585,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         return S_OK;
     }
     HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *, tt::IUnknown *const *) override { return ResizeBuffers(count, w, h, fmt, flags); }
-    HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) override
+    HRESULT WINAPI TT_NOSP SetHDRMetaData(UINT type, UINT size, void *data) override
     {
         if (type == 0 /* DXGI_HDR_METADATA_TYPE_NONE */) {
             if (size != 0 || data != NULL) return E_INVALIDARG;
@@ -2679,7 +2679,7 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
         tx_u.end(); com_unpin(tx);
         dv_u.end(); com_unpin(dv);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
         GUID gid;
@@ -3093,7 +3093,7 @@ struct SurfaceFactory final : Obj<IDCompSurfaceFactory, DCompKind::SurfaceFactor
     void *d3d;   /* referenced */
     SurfaceFactory(Core *c, void *d) : Obj(c), d3d(d) {}
     void destroy() override { void *d = d3d; delete this; rel(d); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionSurfaceFactory }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionSurfaceFactory }); }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, d3d, w, h, f, a, false, (void **)out); }
     HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, d3d, w, h, f, a, true, (void **)out); }
 };
@@ -3390,7 +3390,7 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
         if (old) old->self->Release();
         return S_OK;
     }
-    HRESULT WINAPI SetTransform(const M3x2 &v) override
+    HRESULT WINAPI TT_NOSP SetTransform(const M3x2 &v) override
     {
         M3x2 mv;
         if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m11, 6)) return E_INVALIDARG;
@@ -3418,7 +3418,7 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
     HRESULT WINAPI SetBitmapInterpolationMode(int mode) override { return mode < -1 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetBorderMode(int mode) override { return mode < -1 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetClipO(tt::IUnknown *c) override;
-    HRESULT WINAPI SetClip(const RectF &r) override
+    HRESULT WINAPI TT_NOSP SetClip(const RectF &r) override
     {
         RectF rv;
         if (!dcomp_read_ref(r, &rv) || !all_finite(&rv.l, 4)) return E_INVALIDARG;
@@ -3458,7 +3458,7 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
         if (old) old->self->Release();
         return S_OK;
     }
-    HRESULT WINAPI SetTransform3D(const M44 &v) override
+    HRESULT WINAPI TT_NOSP SetTransform3D(const M44 &v) override
     {
         M44 mv;
         if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m[0][0], 16)) return E_INVALIDARG;
@@ -3658,7 +3658,7 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     /* the D3D11 device of what it shows, host-pinned; NULL: nothing yet. (The first content's; compose finds out if another's
      * is the first one visible.) */
     ComNode *device() const;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionTarget }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionTarget }); }
     HRESULT WINAPI SetRoot(IDCompVisual *v) override
     {
         Visual *nv = v ? as_visual_ref(v) : NULL;

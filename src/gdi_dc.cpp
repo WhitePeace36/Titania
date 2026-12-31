@@ -1840,7 +1840,7 @@ static WINAPI TT_NOSP BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
     }
     return tt_poke_struct(x, XFORM_{ (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy });
 }
-static WINAPI bool valid_xform(const gdi_xform &m)
+static WINAPI TT_NOSP bool valid_xform(const gdi_xform &m)
 {
     if (!std::isfinite(m.m11) || !std::isfinite(m.m12) || !std::isfinite(m.m21) ||
         !std::isfinite(m.m22) || !std::isfinite(m.dx) || !std::isfinite(m.dy)) return false;

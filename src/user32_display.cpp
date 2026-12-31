@@ -172,7 +172,7 @@ static WINAPI __attribute__((noinline)) BOOL get_monitor_info_w_inner(HMONITOR h
     if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, a.m->device, 64);
     return TRUE;
 }
-static WINAPI __attribute__((noinline)) BOOL get_monitor_info_a_ex_ms(HMONITOR h, MONITORINFOEXA *mi)
+static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_monitor_info_a_ex_ms(HMONITOR h, MONITORINFOEXA *mi)
 {
     MONITORINFOEXW w = { sizeof w };
     if (!get_monitor_info_w_inner(h, &w, sizeof w)) return FALSE;
@@ -2091,7 +2091,7 @@ static WINAPI TT_NOSP HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
     thread_dpi_ctx = (c & DPI_CTX_PROCESS_FLAG) ? 0 : c;   /* 0x80000000 | a valid context: back to the process context */
     return (HANDLE)(uintptr_t)prev;
 }
-static WINAPI __attribute__((noinline, cold)) HANDLE get_window_dpi_ctx_cold(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) HANDLE get_window_dpi_ctx_cold(HWND h)
 {
     if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return (HANDLE)(uintptr_t)DPI_CTX_PMV1;
     tt_xwin_info xi;
@@ -2189,7 +2189,7 @@ static WINAPI TT_NOSP int tt_GetWindowDpiHostingBehavior(HWND h)
     if (__builtin_expect(!w, 0)) return get_window_dpi_hosting_cold(h);
     return w->dpi_hosting;
 }
-static WINAPI __attribute__((noinline, cold)) UINT get_dpi_for_window_cold(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) UINT get_dpi_for_window_cold(HWND h)
 {
     if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return system_dpi();
     tt_xwin_info xi;

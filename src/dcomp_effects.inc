@@ -87,7 +87,7 @@ template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
         { Lock l; filter_inputs.clear(); }
         destroy_cb(this);
     }
-    HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &g, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionFilterEffect, iid });
@@ -260,19 +260,19 @@ struct TurbulenceEffect final : FilterObj<IDCompTurbulenceEffect> {
     UINT octaves = 1, seed = 0, noise = 0;
     bool stitchable = false;
     explicit TurbulenceEffect(Core *c) : FilterObj(c, F_TURBULENCE, &IID_IDCompositionTurbulenceEffect, 0) {}
-    HRESULT WINAPI SetOffset(const Vec2F &o) override
+    HRESULT WINAPI TT_NOSP SetOffset(const Vec2F &o) override
     {
         Vec2F v;
         if (!dcomp_read_ref(o, &v) || !all_finite(&v.x, 2)) return E_INVALIDARG;
         Lock l; touch(); offset = v; return S_OK;
     }
-    HRESULT WINAPI SetBaseFrequency(const Vec2F &f) override
+    HRESULT WINAPI TT_NOSP SetBaseFrequency(const Vec2F &f) override
     {
         Vec2F v;
         if (!dcomp_read_ref(f, &v) || !all_finite(&v.x, 2) || v.x < 0.0f || v.y < 0.0f) return E_INVALIDARG;
         Lock l; touch(); base_freq = v; return S_OK;
     }
-    HRESULT WINAPI SetSize(const Vec2F &s) override
+    HRESULT WINAPI TT_NOSP SetSize(const Vec2F &s) override
     {
         Vec2F v;
         if (!dcomp_read_ref(s, &v) || !all_finite(&v.x, 2) || v.x < 0.0f || v.y < 0.0f) return E_INVALIDARG;

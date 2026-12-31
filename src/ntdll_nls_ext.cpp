@@ -796,7 +796,7 @@ static WINAPI NTSTATUS tt_RtlGetLocaleFileMappingAddress(void **ptr, DWORD *lcid
 
 /* ================================================================== ANSI / OEM / CustomCP conversions */
 
-static WINAPI WCHAR tt_RtlAnsiCharToUnicodeChar(char **ansi)
+static WINAPI TT_NOSP WCHAR tt_RtlAnsiCharToUnicodeChar(char **ansi)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ansi) return 0;
@@ -860,7 +860,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlMultiByteToUnicodeSize(DWORD *size, LPCSTR 
     return rtl_mb_to_unicode_size_impl(size, str, len, true);
 }
 
-static WINAPI DWORD tt_RtlAnsiStringToUnicodeSize(const STRING_ *str)
+static WINAPI TT_NOSP DWORD tt_RtlAnsiStringToUnicodeSize(const STRING_ *str)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!str) return sizeof(WCHAR);
@@ -2119,7 +2119,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlGetUILanguageInfo(ULONG flags, const WCHAR 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetThreadLangIdByIndex(void *teb_lang, USHORT idx, USHORT *lang_id, ULONG flags)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetThreadLangIdByIndex(void *teb_lang, USHORT idx, USHORT *lang_id, ULONG flags)
 {
     (void)teb_lang; (void)flags;
     if (!lang_id) return ST_INVALID_PARAMETER;
@@ -2274,7 +2274,7 @@ static WINAPI TT_NOSP void tt_RtlpGetDeviceFamilyInfoEnum(ULONG64 *os_ver, ULONG
     if (dev_family) (void)tt_poke_copy(dev_family, &fam, sizeof(fam));
     if (dev_form) (void)tt_poke_copy(dev_form, &form, sizeof(form));
 }
-static WINAPI NTSTATUS tt_RtlpGetLCIDFromLangInfoNode(const void *node, ULONG *lcid, void *r)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpGetLCIDFromLangInfoNode(const void *node, ULONG *lcid, void *r)
 {
     (void)node; (void)r;
     if (!lcid) return ST_INVALID_PARAMETER;
@@ -2293,7 +2293,7 @@ static WINAPI NTSTATUS tt_RtlpGetSystemDefaultUILanguage(USHORT *lang, BOOLEAN m
     (void)machine;
     return tt_RtlpQueryDefaultUILanguage(lang, TRUE);
 }
-static WINAPI NTSTATUS tt_RtlpGetUserOrMachineUILanguage4NLS(BOOLEAN machine, ULONG flags, ULONG *lang)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpGetUserOrMachineUILanguage4NLS(BOOLEAN machine, ULONG flags, ULONG *lang)
 {
     (void)machine; (void)flags;
     if (!lang) return ST_INVALID_PARAMETER;

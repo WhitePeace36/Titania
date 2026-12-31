@@ -45,6 +45,9 @@
 #include <unordered_set>
 #include <vector>
 #include <wctype.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 
@@ -2991,7 +2994,7 @@ static WINAPI NTSTATUS tt_LdrSetMUICacheType(ULONG type)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_LdrStandardizeSystemPath(UNICODE_STRING *path)
+static WINAPI TT_NOSP NTSTATUS tt_LdrStandardizeSystemPath(UNICODE_STRING *path)
 {
     NTSTATUS pst = 0;
     if (!path) return ST_INVALID_PARAMETER;

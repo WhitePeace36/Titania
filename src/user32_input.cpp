@@ -256,8 +256,14 @@ void tt_user_dinput_exclusive_mouse_lost(HWND h)
     pthread_mutex_unlock(&input_state_lock);
     tt_window *a = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE));
     if (!a) a = tt_window_get(h);
-    if (a && a->thread && !tt_post_thread_call(a->thread, [](void *) { update_pointer_mode(); }, NULL))
-        TT_TRACE("user32: pointer-mode update dropped (queue full)\n");
+    if (a && a->thread && !tt_post_thread_call(a->thread, [](void *) { update_pointer_mode(); }, NULL)) {
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned inp_pm_drop_n;
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            if (tt_trace_budget(&inp_pm_drop_n, "user32 pointer-mode update dropped"))
+                TT_TRACE("user32: pointer-mode update dropped (queue full)\n");
+        }
+    }
 }
 
 /* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows). Bit 0: pressed since the last call, taken

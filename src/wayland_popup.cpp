@@ -310,7 +310,10 @@ bool tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent, b
     ww->decorated = false;
     ww->parent = parent;
     ww->owner_ww = NULL;
-    dlg.owned.erase(std::remove(dlg.owned.begin(), dlg.owned.end(), ww), dlg.owned.end());
+    for (size_t i = 0; i < dlg.owned.size(); ) {
+        if (dlg.owned[i] == ww) { dlg.owned[i] = dlg.owned.back(); dlg.owned.pop_back(); }
+        else i++;
+    }
     all_popups.push_back(ww);
     tt_wl_unlock();
     return true;
@@ -926,7 +929,9 @@ static void layer_add(struct tt_wl_window *ww)
 }
 static void layer_remove(struct tt_wl_window *ww)
 {
-    layer_stack.erase(std::remove(layer_stack.begin(), layer_stack.end(), ww), layer_stack.end());
+    for (size_t i = 0; i < layer_stack.size(); i++) {
+        if (layer_stack[i] == ww) { layer_stack[i] = layer_stack.back(); layer_stack.pop_back(); break; }
+    }
 }
 void tt_wl::dismiss_layers_locked(std::vector<tt_window *> &out)
 {
@@ -1517,7 +1522,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     text_input_forget(ww);
     dnd_forget_window(ww);
     touch_tablet_forget(ww);
-    wl.toplevels.erase(std::remove(wl.toplevels.begin(), wl.toplevels.end(), ww), wl.toplevels.end());
+    for (size_t i = 0; i < wl.toplevels.size(); ) {
+        if (wl.toplevels[i] == ww) { wl.toplevels[i] = wl.toplevels.back(); wl.toplevels.pop_back(); }
+        else i++;
+    }
     if (wl.confine_ww == ww) wl.confine_ww = NULL;   /* ClipCursor's window: its confinement ends with it */
     /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
@@ -1594,7 +1602,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
     owner_gone(ww);
     ww->parent_sent = NULL; ww->owner_ww = NULL;
-    dlg.owned.erase(std::remove(dlg.owned.begin(), dlg.owned.end(), ww), dlg.owned.end());
+    for (size_t i = 0; i < dlg.owned.size(); ) {
+        if (dlg.owned[i] == ww) { dlg.owned[i] = dlg.owned.back(); dlg.owned.pop_back(); }
+        else i++;
+    }
     icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
     if (ww->icon_images) { delete ww->icon_images; ww->icon_images = NULL; icon_sets--; }   /* the struct is kept, its pixels not */
     if (ww->icon_native) { delete ww->icon_native; ww->icon_native = NULL; }

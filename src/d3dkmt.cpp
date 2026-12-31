@@ -3016,9 +3016,11 @@ static kmt_device *find_device_locked(kmt_state *st, UINT hDevice)
 
 static void vidpn_release_locked(kmt_state *st, UINT device)
 {
-    st->vidpn_owners.erase(std::remove_if(st->vidpn_owners.begin(), st->vidpn_owners.end(),
-                                          [device](const vidpn_owner &o) { return o.device == device; }),
-                           st->vidpn_owners.end());
+    auto &v = st->vidpn_owners;
+    for (size_t i = 0; i < v.size(); ) {
+        if (v[i].device == device) { v[i] = v.back(); v.pop_back(); }
+        else i++;
+    }
 }
 
 static NTSTATUS vidpn_check_locked(const kmt_state *st, UINT device, UINT adapter_idx, UINT source, UINT type)
@@ -4001,7 +4003,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
     }
 }
 
-static WINAPI __attribute__((noinline)) NTSTATUS kmt_validate_process_ms(HANDLE h, bool require_query_info)
+static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS kmt_validate_process_ms(HANDLE h, bool require_query_info)
 {
     return kmt_validate_process(h, require_query_info);
 }
@@ -4183,7 +4185,7 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
 
 /* ---- scanline & vertical blank waits ---- */
 
-static WINAPI NTSTATUS vblank_args(UINT adapter, UINT source)
+static WINAPI TT_NOSP NTSTATUS vblank_args(UINT adapter, UINT source)
 {
     kmt_adapter_entry ent;
     if (!kmt_find_open_adapter(adapter, &ent) || ent.adapter_idx != 0 || source >= (UINT)tt_wl_monitor_count())
@@ -8979,7 +8981,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetProcessSchedulingPriorityBand(void *p)
     __atomic_store_n(&g_kmt_proc_sched_band, a.PriorityBand, __ATOMIC_RELEASE);
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTGetContextSchedulingPriority(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTGetContextSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
     ARG_ a{};
@@ -9001,7 +9003,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
     g_kmt_ctx_prio[a.hContext] = a.Priority;
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTGetContextInProcessSchedulingPriority(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTGetContextInProcessSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
     ARG_ a{};

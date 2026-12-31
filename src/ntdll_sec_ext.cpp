@@ -8,6 +8,9 @@
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include <openssl/sha.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 extern bool tt_caller_is_system_service(void);   /* security_objects.cpp */
 
@@ -362,7 +365,7 @@ static WINAPI DWORD tt_RtlLengthRequiredSid(DWORD subauth_count)
     return 8u + subauth_count * sizeof(DWORD);
 }
 
-static WINAPI DWORD tt_RtlLengthSid(const void *sid)
+static WINAPI TT_NOSP DWORD tt_RtlLengthSid(const void *sid)
 {
     NTSTATUS st = ST_SUCCESS;
     BYTE hdr[2] = {};
@@ -370,7 +373,7 @@ static WINAPI DWORD tt_RtlLengthSid(const void *sid)
     return 8u + (DWORD)hdr[1] * 4u;
 }
 
-static WINAPI BOOLEAN tt_RtlValidSid(const void *sid)
+static WINAPI TT_NOSP BOOLEAN tt_RtlValidSid(const void *sid)
 {
     NTSTATUS st = ST_SUCCESS;
     /* Win11 26100: RtlValidSid validates low nibble (Revision & 0xF) == 1 and SubAuthorityCount <= 15,
@@ -399,7 +402,7 @@ static WINAPI NTSTATUS tt_RtlInitializeSid(void *sid, const BYTE *auth, BYTE cou
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlAllocateAndInitializeSid(const BYTE *auth, BYTE count,
+static WINAPI TT_NOSP NTSTATUS tt_RtlAllocateAndInitializeSid(const BYTE *auth, BYTE count,
     DWORD s0, DWORD s1, DWORD s2, DWORD s3, DWORD s4, DWORD s5, DWORD s6, DWORD s7, void **out)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -606,7 +609,7 @@ static WINAPI NTSTATUS tt_RtlDeriveCapabilitySidsFromName(const UNICODE_STRING *
 
 /* ================================================================== LUIDs & access masks */
 
-static WINAPI void tt_RtlCopyLuid(LUID_ *dst, const LUID_ *src)
+static WINAPI TT_NOSP void tt_RtlCopyLuid(LUID_ *dst, const LUID_ *src)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!dst || !src) return;
@@ -615,7 +618,7 @@ static WINAPI void tt_RtlCopyLuid(LUID_ *dst, const LUID_ *src)
     if (!tt_probe_write_val(dst, v, &st)) return;
 }
 
-static WINAPI BOOLEAN tt_RtlEqualLuid(const LUID_ *a, const LUID_ *b)
+static WINAPI TT_NOSP BOOLEAN tt_RtlEqualLuid(const LUID_ *a, const LUID_ *b)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!a || !b) return FALSE;
@@ -673,7 +676,7 @@ static WINAPI void tt_RtlMapGenericMask(DWORD *mask, const GENERIC_MAPPING_ *map
 
 /* ================================================================== ACLs & ACEs */
 
-static WINAPI NTSTATUS tt_RtlCreateAcl(ACL_ *acl, DWORD len, DWORD rev)
+static WINAPI TT_NOSP NTSTATUS tt_RtlCreateAcl(ACL_ *acl, DWORD len, DWORD rev)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!acl) return ST_INVALID_PARAMETER;
@@ -696,7 +699,7 @@ static WINAPI BOOLEAN tt_RtlValidAcl(const ACL_ *acl)
     return probe_acl_snap(acl, false, &h, &st) && acl_snap_ok(acl, h, &st) ? TRUE : FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
+static WINAPI TT_NOSP BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ace || !tt_probe_write_val(ace, (void *)nullptr, &st)) return FALSE;
@@ -932,7 +935,7 @@ static WINAPI NTSTATUS tt_RtlDefaultNpAcl(ACL_ **out)
 
 /* ================================================================== Security Descriptors */
 
-static WINAPI NTSTATUS tt_RtlCreateSecurityDescriptor(SD_ *sd, DWORD rev)
+static WINAPI TT_NOSP NTSTATUS tt_RtlCreateSecurityDescriptor(SD_ *sd, DWORD rev)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sd) return ST_INVALID_PARAMETER;
@@ -951,7 +954,7 @@ static WINAPI BOOLEAN tt_RtlValidSecurityDescriptor(const SD_ *sd)
     return sd_copy(v, sd, &st, nullptr, SD_ANY_OFFSET) ? TRUE : FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG len, DWORD info)
+static WINAPI TT_NOSP BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG len, DWORD info)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sd || len < sizeof(SD_REL_)) return FALSE;
@@ -1037,7 +1040,7 @@ static WINAPI NTSTATUS tt_RtlGetControlSecurityDescriptor(const SD_ *sd, WORD *c
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlSetControlSecurityDescriptor(SD_ *sd, WORD mask, WORD bits)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSetControlSecurityDescriptor(SD_ *sd, WORD mask, WORD bits)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sd) return ST_INVALID_PARAMETER;
@@ -1316,7 +1319,7 @@ static WINAPI NTSTATUS tt_RtlConvertToAutoInheritSecurityObject(SD_ *parent, SD_
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlNewSecurityObjectWithMultipleInheritance(SD_ *parent, SD_ *creator,
+static WINAPI TT_NOSP NTSTATUS tt_RtlNewSecurityObjectWithMultipleInheritance(SD_ *parent, SD_ *creator,
     void **new_sd, GUID **obj_types, ULONG ntypes, BOOLEAN is_dir, ULONG flags, HANDLE tok, GENERIC_MAPPING_ *map)
 {
     GUID *first_type = nullptr;
@@ -1552,7 +1555,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserSecurityObject(const RTL_ACE_DATA_ *ace_d
     return st;
 }
 
-static WINAPI BOOLEAN tt_RtlGetSecurityDescriptorRMControl(const SD_ *sd, BYTE *rm_ctrl)
+static WINAPI TT_NOSP BOOLEAN tt_RtlGetSecurityDescriptorRMControl(const SD_ *sd, BYTE *rm_ctrl)
 {
     NTSTATUS st = ST_SUCCESS;
     SD_REL_ r = {};
@@ -1564,7 +1567,7 @@ static WINAPI BOOLEAN tt_RtlGetSecurityDescriptorRMControl(const SD_ *sd, BYTE *
     return TRUE;
 }
 
-static WINAPI void tt_RtlSetSecurityDescriptorRMControl(SD_ *sd, const BYTE *rm_ctrl)
+static WINAPI TT_NOSP void tt_RtlSetSecurityDescriptorRMControl(SD_ *sd, const BYTE *rm_ctrl)
 {
     NTSTATUS st = ST_SUCCESS;
     SD_REL_ r = {};
@@ -1787,7 +1790,7 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD2(SD_ *sd, ULONG *buf_size)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlSetAttributesSecurityDescriptor(SD_ *sd, WORD control, ULONG *rev)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSetAttributesSecurityDescriptor(SD_ *sd, WORD control, ULONG *rev)
 {
     NTSTATUS st = ST_SUCCESS;
     if (rev && (!tt_probe_write_range(rev, sizeof(*rev), &st) || !tt_poke(rev, (ULONG)1)))

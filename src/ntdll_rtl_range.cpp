@@ -26,6 +26,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 
@@ -1078,7 +1081,7 @@ static WINAPI void tt_RtlDeleteHashTable(HT_TABLE_ *ht)
     if (own_ht) tt_heap_free(ht);
 }
 
-static WINAPI BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, ULONG_PTR sig, HT_CONTEXT_ *ctx)
+static WINAPI TT_NOSP BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, ULONG_PTR sig, HT_CONTEXT_ *ctx)
 {
     if (!ht || !entry) return FALSE;
     HT_TABLE_ t = {};
@@ -1107,7 +1110,7 @@ static WINAPI BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlRemoveEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, HT_CONTEXT_ *ctx)
+static WINAPI TT_NOSP BOOLEAN tt_RtlRemoveEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, HT_CONTEXT_ *ctx)
 {
     (void)ctx;
     if (!ht || !entry) return FALSE;
@@ -1126,7 +1129,7 @@ static WINAPI BOOLEAN tt_RtlRemoveEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry
     return TRUE;
 }
 
-static WINAPI HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG_PTR sig, HT_CONTEXT_ *ctx)
+static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG_PTR sig, HT_CONTEXT_ *ctx)
 {
     HT_TABLE_ t = {};
     if (!ht || !tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t)) return nullptr;
@@ -1156,7 +1159,7 @@ static WINAPI HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG_PTR sig
     return nullptr;
 }
 
-static WINAPI HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ *ctx)
+static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ *ctx)
 {
     if (!ht || !ctx) return nullptr;
     HT_TABLE_ t = {};
@@ -1290,14 +1293,14 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlContractHashTable(HT_TABLE_ *ht)
+static WINAPI TT_NOSP BOOLEAN tt_RtlContractHashTable(HT_TABLE_ *ht)
 {
     HT_TABLE_ t = {};
     if (!ht || !tt_peek_copy(&t, ht, sizeof t) || !t.Directory || t.NumEnumerators || t.TableSize <= 128u) return FALSE;
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlInitEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP BOOLEAN tt_RtlInitEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 {
     if (!ht || !en) return FALSE;
     HT_TABLE_ t = {};
@@ -1316,7 +1319,7 @@ static WINAPI BOOLEAN tt_RtlInitEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en
     return TRUE;
 }
 
-static WINAPI HT_ENTRY_ *tt_RtlEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 {
     if (!ht || !en) return nullptr;
     HT_TABLE_ t = {};
@@ -1343,7 +1346,7 @@ static WINAPI HT_ENTRY_ *tt_RtlEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *
     return nullptr;
 }
 
-static WINAPI void tt_RtlEndEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP void tt_RtlEndEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 {
     if (ht) {
         ULONG n = 0;
@@ -1359,13 +1362,13 @@ static WINAPI BOOLEAN tt_RtlInitStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENU
 { return tt_RtlInitEnumerationHashTable(ht, en); }
 static WINAPI HT_ENTRY_ *tt_RtlStronglyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlEnumerateEntryHashTable(ht, en); }
-static WINAPI void tt_RtlEndStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP void tt_RtlEndStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { tt_RtlEndEnumerationHashTable(ht, en); }
 static WINAPI BOOLEAN tt_RtlInitWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlInitEnumerationHashTable(ht, en); }
 static WINAPI HT_ENTRY_ *tt_RtlWeaklyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlEnumerateEntryHashTable(ht, en); }
-static WINAPI void tt_RtlEndWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP void tt_RtlEndWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { tt_RtlEndEnumerationHashTable(ht, en); }
 
 /* ================================================================== AVL Tree (2) */
@@ -1652,7 +1655,7 @@ static inline bool eth_peek_w(const WCHAR *p, WCHAR *ch)
     return true;
 }
 
-static WINAPI NTSTATUS tt_RtlEthernetStringToAddressA(const char *s, const char **term, BYTE *addr)
+static WINAPI TT_NOSP NTSTATUS tt_RtlEthernetStringToAddressA(const char *s, const char **term, BYTE *addr)
 {
     if (!s || !addr) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -1696,7 +1699,7 @@ static WINAPI NTSTATUS tt_RtlEthernetStringToAddressA(const char *s, const char 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlEthernetStringToAddressW(const WCHAR *s, const WCHAR **term, BYTE *addr)
+static WINAPI TT_NOSP NTSTATUS tt_RtlEthernetStringToAddressW(const WCHAR *s, const WCHAR **term, BYTE *addr)
 {
     if (!s || !addr) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -1759,7 +1762,7 @@ NTSTATUS validate_cv_local(const CORR_VEC_ &cv)
 }
 } // namespace
 
-static WINAPI NTSTATUS tt_RtlInitializeCorrelationVector(CORR_VEC_ *cv, int version, const void *guid)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeCorrelationVector(CORR_VEC_ *cv, int version, const void *guid)
 {
     if (!cv || (version != 1 && version != 2)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;

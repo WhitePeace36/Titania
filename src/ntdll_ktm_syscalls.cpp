@@ -606,7 +606,7 @@ bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out)
 
 namespace tt_ktm {
 
-KtmRegistry &ktm_reg()
+WINAPI KtmRegistry &ktm_reg()
 {
     static KtmRegistry r;
     return r;

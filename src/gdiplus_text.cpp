@@ -23,6 +23,9 @@
 #include <string>
 #include <unordered_map>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 void tt_gdi_family_names(std::vector<std::u16string> &out);   /* gdi_text.cpp */
 using namespace gp;
@@ -717,7 +720,7 @@ std::unordered_map<DmKey, DmVal, DmKeyHash> g_dm_cache;
 }
 namespace gp {
 /* the design metrics: em square, ascent, descent, line spacing in font units (cached per font generation) */
-bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
+WINAPI bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
 {
     unsigned gen = tt_gdi_font_generation();
     DmKey key{};
@@ -780,11 +783,11 @@ GpStatus metric(const GpFontFamily *f, INT style, int which, WORD *out)
     return Ok;
 }
 }
-static WINAPI GpStatus tt_GdipGetEmHeight(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 0, h); }
+static WINAPI TT_NOSP GpStatus tt_GdipGetEmHeight(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 0, h); }
 static WINAPI GpStatus tt_GdipGetCellAscent(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 1, h); }
 static WINAPI GpStatus tt_GdipGetCellDescent(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 2, h); }
 static WINAPI GpStatus tt_GdipGetLineSpacing(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 3, h); }
-static WINAPI GpStatus tt_GdipIsStyleAvailable(const GpFontFamily *f, INT style, BOOL *avail)
+static WINAPI TT_NOSP GpStatus tt_GdipIsStyleAvailable(const GpFontFamily *f, INT style, BOOL *avail)
 {
     if (!f || !avail) return InvalidParameter;
     /* GDI synthesises bold and italic for every TrueType family */
@@ -792,7 +795,7 @@ static WINAPI GpStatus tt_GdipIsStyleAvailable(const GpFontFamily *f, INT style,
     *avail = gp_design_metrics(f, style, m);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi, REAL *h)
+static WINAPI TT_NOSP GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi, REAL *h)
 {
     if (!font || !h) return InvalidParameter;
     UINT m[4];
@@ -801,7 +804,7 @@ static WINAPI GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi
     *h = px * m[3] / m[0];
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, LOGFONTA_ *lf)
+static WINAPI TT_NOSP GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, LOGFONTA_ *lf)
 {
     if (!font || !g || !lf || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(g, GP_KIND_GRAPHICS) ||
         !tt_mem_writable(lf, sizeof(*lf))) return InvalidParameter;
@@ -1249,7 +1252,7 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     path->newfig = true;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipAddPathStringI(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
+static WINAPI TT_NOSP GpStatus tt_GdipAddPathStringI(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
                                              const GpRect *rect, const GpStringFormat *fmt)
 {
     if (!rect) return InvalidParameter;

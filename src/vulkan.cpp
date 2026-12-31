@@ -8452,6 +8452,7 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
 }
 /* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
+bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);   /* process.cpp */
 /* (a counter for each result: the out-of-date results of a resize hid a lost device) */
 static __attribute__((noinline, cold)) void wsi_result_trace(const char *what, VkResult r)
@@ -9516,8 +9517,8 @@ static void rswap_rollback_poke_fail(rswap *r, VkDevice dev, VkSwapchainKHR shad
     bool removed = false;
     {
         tt::ScopedLock l(vk_lock);
-        for (auto it = rswaps.begin(); it != rswaps.end(); ++it) {
-            if (*it == r) { rswaps.erase(it); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); removed = true; break; }
+        for (size_t i = 0; i < rswaps.size(); i++) {
+            if (rswaps[i] == r) { rswaps[i] = rswaps.back(); rswaps.pop_back(); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); removed = true; break; }
         }
     }
     if (!removed) return;
@@ -9694,10 +9695,11 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
     rswap *r = NULL;
     if (__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) && s) {
         tt::ScopedLock l(vk_lock);
-        for (auto it = rswaps.begin(); it != rswaps.end(); ++it) {
-            if ((*it)->shadow == s && (!dev || !(*it)->dev || (*it)->dev == dev)) {
-                r = *it;
-                rswaps.erase(it);
+        for (size_t i = 0; i < rswaps.size(); i++) {
+            if (rswaps[i]->shadow == s && (!dev || !rswaps[i]->dev || rswaps[i]->dev == dev)) {
+                r = rswaps[i];
+                rswaps[i] = rswaps.back();
+                rswaps.pop_back();
                 __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
                 break;
             }
@@ -10045,7 +10047,11 @@ bool slice_present_chain(const void *chain, const std::vector<uint32_t> &pos, pr
             if (!tt_peek_copy(&out->boundary, fast, sizeof out->boundary)) return false;
             out->boundary.pNext = NULL;
             *tail = &out->boundary; tail = &out->boundary.pNext;
-        } else TT_TRACE("vkQueuePresentKHR: structure %d is not passed on to the swapchains presented apart from another process's window\n", (int)hdr.sType);
+        } else if (__builtin_expect(tt_debug, 0)) {
+            static unsigned vk_pnext_n;
+            if (::tt_trace_budget(&vk_pnext_n, "vkQueuePresentKHR unsupported pNext"))
+                TT_TRACE("vkQueuePresentKHR: structure %d is not passed on to the swapchains presented apart from another process's window\n", (int)hdr.sType);
+        }
         fast = hdr.pNext;
         if (adv && slow) {
             VkBaseInStructure shdr = {};
@@ -11162,16 +11168,18 @@ static void remote_device_destroyed(VkDevice dev)
             if (devs[i]->dev == dev) {
                 gone = devs[i];
                 gone->destroyed.store(true, std::memory_order_release);
-                devs.erase(devs.begin() + (long)i);
+                devs[i] = devs.back();
+                devs.pop_back();
                 break;
             }
         }
-        for (auto it = rswaps.begin(); it != rswaps.end(); ) {
-            if ((*it)->dev == dev) {
-                gone_swaps.push_back(*it);
-                it = rswaps.erase(it);
+        for (size_t i = 0; i < rswaps.size(); ) {
+            if (rswaps[i]->dev == dev) {
+                gone_swaps.push_back(rswaps[i]);
+                rswaps[i] = rswaps.back();
+                rswaps.pop_back();
             } else {
-                ++it;
+                i++;
             }
         }
         if (!gone_swaps.empty())
@@ -11551,7 +11559,13 @@ int tt_xp_test(HWND hwnd, int what)
             tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VK_NULL_HANDLE, sc, &tdp, NULL) == VK_ERROR_OUT_OF_DATE_KHR &&
             tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti_lost, &ptp_lost) == VK_ERROR_OUT_OF_DATE_KHR) r |= 0x200;
 
-        { tt::ScopedLock l(vk_lock); rswaps.erase(std::find(rswaps.begin(), rswaps.end(), s)); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+        {
+            tt::ScopedLock l(vk_lock);
+            for (size_t i = 0; i < rswaps.size(); i++) {
+                if (rswaps[i] == s) { rswaps[i] = rswaps.back(); rswaps.pop_back(); break; }
+            }
+            __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+        }
         close(sv[0]);
         delete s;
         return r;
@@ -12553,7 +12567,14 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     }
     if (hidden_func(name)) return NULL;
     const tt_vk_func *f = find_func(name);
-    if (!f) { TT_TRACE("vkGetInstanceProcAddr: unknown command %s\n", name); return NULL; }
+    if (!f) {
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned vk_gipa_n;
+            if (::tt_trace_budget(&vk_gipa_n, "vkGetInstanceProcAddr unknown command"))
+                TT_TRACE("vkGetInstanceProcAddr: unknown command %s\n", name);
+        }
+        return NULL;
+    }
     if (!inst) return f->level == 0 ? (PFN_vkVoidFunction)f->thunk : NULL;
     void *host = NULL;
     {

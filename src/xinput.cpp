@@ -43,6 +43,7 @@
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
 #include "util/io_threads.h"
+extern bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include "util/keep_errno.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
@@ -653,7 +654,12 @@ void run_one_rumble_job(const RumbleJob &j)
         fe.u.rumble.weak_magnitude = j.weak;
         fe.replay.length = 0xFFFF;   /* re-armed by the input thread while active: XInput vibration lasts until changed */
         if (evdev_ioctl(j.fd, EVIOCSFF, &fe) < 0) {
-            TT_TRACE("xinput: EVIOCSFF failed on fd %d: %s\n", j.fd, strerror(errno));
+            if (__builtin_expect(tt_debug, 0)) {
+                int er = errno;
+                static unsigned xi_ff_n;
+                if (::tt_trace_budget(&xi_ff_n, "xinput EVIOCSFF failures"))
+                    TT_TRACE("xinput: EVIOCSFF failed on fd %d: %s\n", j.fd, strerror(er));
+            }
             ok = false;
         } else {
             new_id = fe.id;

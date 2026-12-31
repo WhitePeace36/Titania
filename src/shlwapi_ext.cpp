@@ -44,6 +44,9 @@
 #include <unordered_map>
 #include <vector>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 using namespace shl;
 using HKEY = HANDLE;
@@ -390,7 +393,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
         : shared(buf), pos(start_pos) { shared->addref(); }
     ~WrapperStream() { unreg(); shared->release(); pthread_mutex_destroy(&pos_mu); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
@@ -467,7 +470,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
         return S_OK;
     }
 
-    HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override
+    HRESULT WINAPI TT_NOSP Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
             return STG_E_INVALIDPOINTER_;
@@ -559,7 +562,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
 
-    HRESULT WINAPI Stat(STATSTG_ *pstatstg, DWORD) override
+    HRESULT WINAPI TT_NOSP Stat(STATSTG_ *pstatstg, DWORD) override
     {
         if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
         STATSTG_ st{};
@@ -1169,7 +1172,7 @@ static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, D
     return S_OK;
 }
 
-static WINAPI BOOL tt_SHSkipJunction(ttcom::IBindCtx *pbc, const GUID *pclsid)
+static WINAPI TT_NOSP BOOL tt_SHSkipJunction(ttcom::IBindCtx *pbc, const GUID *pclsid)
 {
     GUID want{};
     if (!pbc || !tt_probe_read_guid(pclsid, &want)) return FALSE;
@@ -1295,7 +1298,7 @@ static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR
     return hr;
 }
 
-static WINAPI HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_ *pbag)
+static WINAPI TT_NOSP HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_ *pbag)
 {
     if (!punk || !pbag) return E_INVALIDARG;
     if (!tt_probe_com_slots(punk, {0}, false) || !tt_probe_com_slots(pbag, {3}, false)) return E_INVALIDARG;
@@ -1527,7 +1530,7 @@ static WINAPI DWORD tt_SHGetCurColorRes(void)
     return res ? res : 32;
 }
 
-static WINAPI DWORD tt_SHWaitForSendMessageThread(HANDLE h, DWORD timeout)
+static WINAPI TT_NOSP DWORD tt_SHWaitForSendMessageThread(HANDLE h, DWORD timeout)
 {
     DWORD start = K32(GetTickCount, DWORD, void)();
     DWORD rem = timeout;
@@ -1552,7 +1555,7 @@ static WINAPI LRESULT tt_SHDefWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return U32(DefWindowProcA, LRESULT, HWND, UINT, WPARAM, LPARAM)(hwnd, msg, wp, lp);
 }
 
-static WINAPI HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, DWORD due, DWORD period,
+static WINAPI TT_NOSP HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, DWORD due, DWORD period,
                                              const char * /*lib*/, DWORD flags)
 {
     DWORD wt = flags;
@@ -1569,7 +1572,7 @@ static WINAPI HANDLE tt_SHSetTimerQueueTimer(HANDLE queue, void *cb, void *ctx, 
  * shell's thread-pool wrappers are the kernel32 timer-queue and wait calls (the
  * library name is a pin for the callback's DLL, which the kernel pool does not need). Cancelling and
  * unregistering do not wait for a running callback (it may be the caller): ERROR_IO_PENDING is success. */
-static WINAPI HANDLE tt_SHRegisterWaitForSingleObject(HANDLE obj, void *cb, void *ctx, DWORD ms, const char * /*lib*/, DWORD flags)
+static WINAPI TT_NOSP HANDLE tt_SHRegisterWaitForSingleObject(HANDLE obj, void *cb, void *ctx, DWORD ms, const char * /*lib*/, DWORD flags)
 {
     DWORD wt = flags;
     if (wt & 0x08u /* TPS_LONGEXECTIME */) { wt &= ~0x08u; wt |= 0x10u /* WT_EXECUTELONGFUNCTION */; }
@@ -1656,7 +1659,7 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathA(const char *file, char *path, D
     return S_OK;
 }
 
-static WINAPI void tt_FixSlashesAndColonW(WCHAR *s)
+static WINAPI TT_NOSP void tt_FixSlashesAndColonW(WCHAR *s)
 {
     if (!s) return;
     size_t n = 0;
@@ -1667,7 +1670,7 @@ static WINAPI void tt_FixSlashesAndColonW(WCHAR *s)
     }
 }
 
-static WINAPI DWORD tt_SHGetMachineInfo(DWORD flags)
+static WINAPI TT_NOSP DWORD tt_SHGetMachineInfo(DWORD flags)
 {
     /* GMI_MIME=0, GMI_TSCLIENT=1, GMI_TSENABLED=2, GMI_DOCKSTATE=3, GMI_LAPTOP=4 */
     switch (flags) {
@@ -1704,7 +1707,7 @@ static WINAPI DWORD tt_SHGetAppCompatFlags(DWORD dwFlags)
     return dwFlags ? (val & dwFlags) : val;
 }
 
-static WINAPI UINT tt_ZoneComputePaneSize(HWND hwnd)
+static WINAPI TT_NOSP UINT tt_ZoneComputePaneSize(HWND hwnd)
 {
     UINT width = 0x95; /* Windows default 149 px */
     if (!hwnd) return width;
@@ -1746,7 +1749,7 @@ static WINAPI void tt_SHRemoveDefaultDialogFont(HWND hdlg)
     U32(RemovePropW, HANDLE, HWND, const WCHAR *)(hdlg, W_("SHLWAPI_DefaultDialogFont"));
 }
 
-static WINAPI DWORD tt_GetPerfTime(void)
+static WINAPI TT_NOSP DWORD tt_GetPerfTime(void)
 {
     int64_t qpc = 0;
     if (K32(QueryPerformanceCounter, BOOL, int64_t *)(&qpc)) return (DWORD)qpc;
@@ -1895,7 +1898,7 @@ static WINAPI HRESULT tt_IStream_WritePidl(IStream_ *pstm, const void *pidl)
     return fn ? fn(pstm, pidl) : E_FAIL;
 }
 
-static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WCHAR *pszPropName, WCHAR **ppszValue)
+static WINAPI TT_NOSP HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WCHAR *pszPropName, WCHAR **ppszValue)
 {
     if (!ppszValue || !tt_mem_writable(ppszValue, sizeof(void *))) return E_POINTER;
     if (!tt_probe_com_slots(ppb, {3}, false) || !pszPropName) {
@@ -1974,7 +1977,7 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
     return hr;
 }
 
-static WINAPI HRESULT tt_SHPropertyBag_WriteBSTR(IPropertyBag_ *ppb, const WCHAR *pszPropName, const WCHAR *bstrVal)
+static WINAPI TT_NOSP HRESULT tt_SHPropertyBag_WriteBSTR(IPropertyBag_ *ppb, const WCHAR *pszPropName, const WCHAR *bstrVal)
 {
     if (!tt_probe_com_slots(ppb, {4}, false) || !pszPropName) return E_INVALIDARG;
     size_t nlen = 0;
@@ -2007,7 +2010,7 @@ static WINAPI LONG tt_SHRegGetValueFromHKCUHKLM(const WCHAR *pwszKey, const WCHA
     return rc;
 }
 
-static WINAPI BOOL tt_SHRegGetBoolValueFromHKCUHKLM(const WCHAR *pszKey, const WCHAR *pszValue, BOOL fDefault)
+static WINAPI TT_NOSP BOOL tt_SHRegGetBoolValueFromHKCUHKLM(const WCHAR *pszKey, const WCHAR *pszValue, BOOL fDefault)
 {
     if (!pszKey) return fDefault;
     WCHAR buf[64] = {};

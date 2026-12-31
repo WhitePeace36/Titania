@@ -88,6 +88,9 @@ extern bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const
 #include <vector>
 #include <new>
 #include "iocp_post.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 extern bool tt_wl_available(void);
 extern void tt_wl_idle_inhibit(bool on);
@@ -2160,7 +2163,7 @@ static WINAPI NTSTATUS tt_NtRollbackTransaction(HANDLE h, BOOLEAN wait)
     return tt_ktm::nt_rollback_transaction(h, wait);
 }
 
-static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, void *info, ULONG len)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, void *info, ULONG len)
 {
     NTSTATUS st = 0;
     if (info_class != 4 /* ObjectHandleFlagInformation */) return ST_INVALID_INFO_CLASS;
@@ -3526,7 +3529,7 @@ static WINAPI NTSTATUS tt_NtSetIntervalProfile(ULONG interval, ULONG source)
 }
 /* the interval NtSetIntervalProfile set for a profile source (100 ns units); ProfileTime (0) starts at Windows'
  * default (KiProfileInterval 39063, 3.9 ms), a source never set (or one Windows does not profile) reads 0 */
-static WINAPI NTSTATUS tt_NtQueryIntervalProfile(ULONG source, ULONG *interval)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryIntervalProfile(ULONG source, ULONG *interval)
 {
     NTSTATUS st = 0;
     if (!probe_wr(interval, sizeof *interval, &st)) return st;
@@ -3914,7 +3917,7 @@ static WINAPI NTSTATUS tt_NtTraceControl(ULONG code, const void *in_buf, ULONG i
  * classic TraceEvent path into etw.cpp's sessions (EtwLogTraceEvent: an unknown logger is STATUS_INVALID_HANDLE);
  * otherwise FieldSize bytes of event fields, which no kernel session here consumes (dropped, as Windows drops an event
  * no session has enabled) */
-static WINAPI NTSTATUS tt_NtTraceEvent(HANDLE logger, ULONG flags, ULONG field_size, const void *fields)
+static WINAPI TT_NOSP NTSTATUS tt_NtTraceEvent(HANDLE logger, ULONG flags, ULONG field_size, const void *fields)
 {
     NTSTATUS st = 0;
     if (!(flags & 1)) return field_size && !probe_rd(fields, field_size, &st) ? st : ST_OK;
@@ -3932,7 +3935,7 @@ static WINAPI NTSTATUS tt_NtTraceEvent(HANDLE logger, ULONG flags, ULONG field_s
 
 /* NtWaitForMultipleObjects32: NtWaitForMultipleObjects over a WOW64 caller's array of 32-bit handles, each
  * sign-extended (so -1/-2 stay the pseudo handles) */
-static WINAPI NTSTATUS tt_NtWaitForMultipleObjects32(ULONG n, const LONG *hs, int type, BOOLEAN alertable, const LONGLONG *timeout)
+static WINAPI TT_NOSP NTSTATUS tt_NtWaitForMultipleObjects32(ULONG n, const LONG *hs, int type, BOOLEAN alertable, const LONGLONG *timeout)
 {
     if (n == 0 || n > 64) return (NTSTATUS)0xC00000EF;            /* STATUS_INVALID_PARAMETER_1 */
     if (type != 0 && type != 1) return (NTSTATUS)0xC00000F1;     /* STATUS_INVALID_PARAMETER_3 */
@@ -4217,7 +4220,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *
 }
 
 #ifdef __x86_64__   /* 64-bit ntdll only: a 32-bit process asks GetThreadContext */
-static WINAPI NTSTATUS tt_RtlWow64GetThreadContext(HANDLE thread_h, void *ctx)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWow64GetThreadContext(HANDLE thread_h, void *ctx)
 {
     NTSTATUS st = 0;
     if (!ctx || !probe_wr(ctx, 716 /* sizeof(WOW64_CONTEXT) */, &st)) return ctx ? st : ST_ACCESS_VIOLATION;
@@ -4230,7 +4233,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadContext(HANDLE thread_h, void *ctx)
     return fn(thread_h, 29 /* ThreadWow64Context */, ctx, 716, nullptr);
 }
 
-static WINAPI NTSTATUS tt_RtlWow64SetThreadContext(HANDLE thread_h, const void *ctx)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWow64SetThreadContext(HANDLE thread_h, const void *ctx)
 {
     NTSTATUS st = 0;
     if (!ctx || !probe_rd(ctx, 716, &st)) return ctx ? st : ST_ACCESS_VIOLATION;
@@ -4490,7 +4493,7 @@ static WINAPI NTSTATUS tt_NtWow64GetNativeSystemInformation(ULONG cls, void *buf
 }
 #endif
 
-static WINAPI NTSTATUS tt_RtlWow64SuspendThread(HANDLE thread_h, ULONG *prev_count)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWow64SuspendThread(HANDLE thread_h, ULONG *prev_count)
 {
     typedef NTSTATUS (WINAPI *susp_t)(HANDLE, ULONG *);
     static void *s_hk;
@@ -4554,7 +4557,7 @@ static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopAllCrossProcessWorkFromWo
     }
 }
 
-static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopCrossProcessWorkFromFreeList(CROSS_PROCESS_WORK_HDR_ *list)
+static WINAPI TT_NOSP CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopCrossProcessWorkFromFreeList(CROSS_PROCESS_WORK_HDR_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return nullptr;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
@@ -4571,7 +4574,7 @@ static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopCrossProcessWorkFromFreeL
     return ret;
 }
 
-static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry)
+static WINAPI TT_NOSP BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry)
 {
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
     if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
@@ -4588,7 +4591,7 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry, void **unknown)
+static WINAPI TT_NOSP BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry, void **unknown)
 {
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
     if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
@@ -4606,7 +4609,7 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlWow64RequestCrossProcessHeavyFlush(CROSS_PROCESS_WORK_HDR_ *list)
+static WINAPI TT_NOSP BOOLEAN tt_RtlWow64RequestCrossProcessHeavyFlush(CROSS_PROCESS_WORK_HDR_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return FALSE;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};

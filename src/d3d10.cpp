@@ -37,6 +37,9 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
@@ -302,7 +305,7 @@ static bool d3d10_vtable_ok(const void *obj, size_t slots)
     }
     return true;
 }
-static const char *profile(const char *kind, void *dev)
+static WINAPI const char *profile(const char *kind, void *dev)
 {
     /* feature level 10.1 devices get *_4_1 */
     tt::IUnknown *d1 = nullptr;
@@ -368,7 +371,7 @@ static bool mask_capture_local(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start
     return true;
 }
 
-static WINAPI HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count, bool on)
+static WINAPI TT_NOSP HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count, bool on)
 {
     size_t foff = 0;
     UINT bits = 0;
@@ -390,7 +393,7 @@ static WINAPI HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT s
 }
 
 enum mask_op { MASK_XOR, MASK_AND, MASK_OR };
-static WINAPI HRESULT mask_combine(const D3D10_STATE_BLOCK_MASK_ *x, const D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r, mask_op op)
+static WINAPI TT_NOSP HRESULT mask_combine(const D3D10_STATE_BLOCK_MASK_ *x, const D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r, mask_op op)
 {
     if (!x || !y || !r) return E_INVALIDARG;
     if (!tt_mem_readable(x, sizeof(*x)) || !tt_mem_readable(y, sizeof(*y)) || !tt_mem_writable(r, sizeof(*r)))
@@ -410,13 +413,13 @@ static WINAPI HRESULT tt_D3D10StateBlockMaskIntersect(D3D10_STATE_BLOCK_MASK_ *x
 { return mask_combine(x, y, r, MASK_AND); }
 static WINAPI HRESULT tt_D3D10StateBlockMaskUnion(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
 { return mask_combine(x, y, r, MASK_OR); }
-static WINAPI HRESULT tt_D3D10StateBlockMaskDisableAll(D3D10_STATE_BLOCK_MASK_ *m)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskDisableAll(D3D10_STATE_BLOCK_MASK_ *m)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
     D3D10_STATE_BLOCK_MASK_ z{};
     return tt_poke_copy(m, &z, sizeof(z)) ? S_OK : E_INVALIDARG;
 }
-static WINAPI HRESULT tt_D3D10StateBlockMaskEnableAll(D3D10_STATE_BLOCK_MASK_ *m)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskEnableAll(D3D10_STATE_BLOCK_MASK_ *m)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
     D3D10_STATE_BLOCK_MASK_ ones;
@@ -428,7 +431,7 @@ static WINAPI HRESULT tt_D3D10StateBlockMaskDisableCapture(D3D10_STATE_BLOCK_MAS
 static WINAPI HRESULT tt_D3D10StateBlockMaskEnableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
 { return mask_capture(m, type, start, count, true); }
 /* returns the slot's bit itself (slot 3 of a byte gives 8), not a normalised TRUE */
-static WINAPI BOOL tt_D3D10StateBlockMaskGetSetting(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT idx)
+static WINAPI TT_NOSP BOOL tt_D3D10StateBlockMaskGetSetting(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT idx)
 {
     size_t foff = 0;
     UINT bits = 0;
@@ -685,7 +688,7 @@ struct StateBlock final : ID3D10StateBlock {
         refs.hold(static_cast<ID3D10StateBlock *>(this));
         return transfer(false);
     }
-    HRESULT WINAPI ReleaseAllDeviceObjects() override
+    HRESULT WINAPI TT_NOSP ReleaseAllDeviceObjects() override
     {
         tt::CallRefs refs;
         AddRef();
@@ -693,7 +696,7 @@ struct StateBlock final : ID3D10StateBlock {
         release();
         return S_OK;
     }
-    HRESULT WINAPI GetDevice(tt::IUnknown **out) override
+    HRESULT WINAPI TT_NOSP GetDevice(tt::IUnknown **out) override
     {
         if (!out || !zero_out(out)) return E_POINTER;
         tt::IUnknown *d = dev;
@@ -900,7 +903,7 @@ struct EffectTypeImpl final : ID3D10EffectType_ {
     std::vector<TypeMember> members;
 
     BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
-    HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *d) override
+    HRESULT WINAPI TT_NOSP GetDesc(D3D10_EFFECT_TYPE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
         if (!d) return E_INVALIDARG;
@@ -1181,7 +1184,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     }
     BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
     ID3D10EffectType_ *WINAPI GetType() override { return (valid && type) ? type : invalid_type(); }
-    HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) override
+    HRESULT WINAPI TT_NOSP GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
         if (!d) return E_INVALIDARG;
@@ -1286,7 +1289,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
 
 template <class B> BOOL WINAPI VarMixin<B>::IsValid() { return (ok && v->valid) ? TRUE : FALSE; }
 template <class B> ID3D10EffectType_ *WINAPI VarMixin<B>::GetType() { return ok ? v->GetType() : invalid_type(); }
-template <class B> HRESULT WINAPI VarMixin<B>::GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) { return ok ? v->GetDesc(d) : E_FAIL; }
+template <class B> HRESULT WINAPI TT_NOSP VarMixin<B>::GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) { return ok ? v->GetDesc(d) : E_FAIL; }
 template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetAnnotationByIndex(UINT i) { return ok ? v->GetAnnotationByIndex(i) : invalid_var(); }
 template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetAnnotationByName(const char *n) { return ok ? v->GetAnnotationByName(n) : invalid_var(); }
 template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetMemberByIndex(UINT i) { return ok ? v->GetMemberByIndex(i) : invalid_var(); }
@@ -1377,7 +1380,7 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
         tmp.ShaderIndex = shader_var[stage] ? cur_shader_idx(stage) : 0;
         return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(0, d); }
+    HRESULT WINAPI TT_NOSP GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(0, d); }
     HRESULT WINAPI GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(1, d); }
     HRESULT WINAPI GetPixelShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(2, d); }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
@@ -1398,7 +1401,7 @@ struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
     std::vector<EffectVarImpl *> annotations;
     std::vector<EffectPassImpl *> passes;
     BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
-    HRESULT WINAPI GetDesc(D3D10_TECHNIQUE_DESC_ *d) override
+    HRESULT WINAPI TT_NOSP GetDesc(D3D10_TECHNIQUE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
         if (!d) return E_INVALIDARG;
@@ -1594,7 +1597,7 @@ struct EffectImpl final : ID3D10Effect_ {
         for (auto *ty : all_types) delete ty;
         pthread_mutex_destroy(&lazy_mu);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !zero_out(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -1616,7 +1619,7 @@ struct EffectImpl final : ID3D10Effect_ {
     }
     BOOL WINAPI IsValid() override { return TRUE; }
     BOOL WINAPI IsPool() override { return is_pool ? TRUE : FALSE; }
-    HRESULT WINAPI GetDevice(void **out) override
+    HRESULT WINAPI TT_NOSP GetDevice(void **out) override
     {
         if (!out || !zero_out(out)) return E_INVALIDARG;
         tt::IUnknown *d = dev;
@@ -1627,7 +1630,7 @@ struct EffectImpl final : ID3D10Effect_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetDesc(D3D10_EFFECT_DESC_ *d) override
+    HRESULT WINAPI TT_NOSP GetDesc(D3D10_EFFECT_DESC_ *d) override
     {
         if (!d) return E_INVALIDARG;
         D3D10_EFFECT_DESC_ tmp{};
@@ -1674,7 +1677,7 @@ struct EffectImpl final : ID3D10Effect_ {
     BOOL WINAPI IsOptimized() override { return optimized ? TRUE : FALSE; }
 };
 
-HRESULT WINAPI EffectPoolView::QueryInterface(const GUID &iid, void **out) { return fx->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP EffectPoolView::QueryInterface(const GUID &iid, void **out) { return fx->QueryInterface(iid, out); }
 ULONG WINAPI EffectPoolView::AddRef() { return fx->AddRef(); }
 ULONG WINAPI EffectPoolView::Release() { return fx->Release(); }
 ID3D10Effect_ *WINAPI EffectPoolView::AsEffect() { return fx; }
@@ -1682,7 +1685,7 @@ ID3D10Effect_ *WINAPI EffectPoolView::AsEffect() { return fx; }
 /* ---- View method implementations ---- */
 static void d3d10_release_guest_unk(void *p) { tt::com_release_safe((tt::IUnknown *)p); }
 
-HRESULT WINAPI CbView::SetConstantBuffer(void *buf)
+HRESULT WINAPI TT_NOSP CbView::SetConstantBuffer(void *buf)
 {
     if (!ok || !v->valid || v->is_tbuffer) return D3DERR_INVALIDCALL_;
     tt::CallRefs refs;
@@ -1699,7 +1702,7 @@ HRESULT WINAPI CbView::SetConstantBuffer(void *buf)
     if (old) tt::com_release_safe((tt::IUnknown *)old);
     return S_OK;
 }
-HRESULT WINAPI CbView::GetConstantBuffer(void **buf)
+HRESULT WINAPI TT_NOSP CbView::GetConstantBuffer(void **buf)
 {
     if (!ok || !v->valid) return E_FAIL;
     if (!buf || !tt_poke(buf, (void *)nullptr)) return E_INVALIDARG;
@@ -1731,7 +1734,7 @@ HRESULT WINAPI CbView::GetConstantBuffer(void **buf)
     }
     return S_OK;
 }
-HRESULT WINAPI CbView::SetTextureBuffer(void *srv)
+HRESULT WINAPI TT_NOSP CbView::SetTextureBuffer(void *srv)
 {
     if (!ok || !v->valid || !v->is_tbuffer) return D3DERR_INVALIDCALL_;
     tt::CallRefs refs;
@@ -1746,7 +1749,7 @@ HRESULT WINAPI CbView::SetTextureBuffer(void *srv)
     if (old) tt::com_release_safe((tt::IUnknown *)old);
     return S_OK;
 }
-HRESULT WINAPI CbView::GetTextureBuffer(void **srv)
+HRESULT WINAPI TT_NOSP CbView::GetTextureBuffer(void **srv)
 {
     if (!ok || !v->valid) return E_FAIL;
     if (!srv || !tt_poke(srv, (void *)nullptr)) return E_INVALIDARG;
@@ -1923,7 +1926,7 @@ HRESULT WINAPI MatrixView::GetMatrixTranspose(float *d) { return fx_matrix_xfer(
 HRESULT WINAPI MatrixView::SetMatrixTransposeArray(float *d, UINT off, UINT n) { return fx_matrix_xfer(v, ok, d, off, n, true, true); }
 HRESULT WINAPI MatrixView::GetMatrixTransposeArray(float *d, UINT off, UINT n) { return fx_matrix_xfer(v, ok, d, off, n, false, true); }
 
-HRESULT WINAPI StringView::GetString(const char **str)
+HRESULT WINAPI TT_NOSP StringView::GetString(const char **str)
 {
     if (!ok || !v->valid) return E_FAIL;
     if (!str) return E_INVALIDARG;
@@ -2182,7 +2185,7 @@ HRESULT WINAPI ShaderView::GetOutputSignatureElementDesc(UINT idx, UINT elem, vo
     if (v->owner->shaders[(size_t)pos].blob.empty()) return D3DERR_INVALIDCALL_;
     return read_sig_elem(v->owner->shaders[(size_t)pos].blob, "OSGN", elem, desc);
 }
-HRESULT WINAPI ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
+HRESULT WINAPI TT_NOSP ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
     D3D10_EFFECT_SHADER_DESC_ tmp{};
@@ -4789,7 +4792,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
         return hr;
     }
 };
-HRESULT WINAPI CB10::GetDesc(void *d)
+HRESULT WINAPI TT_NOSP CB10::GetDesc(void *d)
 {
     struct buffer_desc10 { const char *Name; UINT Type, Variables, Size, uFlags; };
     if (!d || !user_writable(d, sizeof(buffer_desc10))) return E_FAIL;
@@ -4839,7 +4842,7 @@ HRESULT WINAPI Var10::GetDesc(void *d)
     return cut_desc(hr, &sc->v, d, VARIABLE_DESC10, E_FAIL);
 }
 Type10 *WINAPI Var10::GetType() { return owner->wrap<Type10>(in->GetType()); }
-HRESULT WINAPI Type10::GetDesc(void *d)
+HRESULT WINAPI TT_NOSP Type10::GetDesc(void *d)
 {
     if (!d || !user_writable(d, TYPE_DESC10)) return E_FAIL;
     struct Buf { UINT64 full[8]; };
@@ -4906,7 +4909,7 @@ static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **o
     return S_OK;
 }
 typedef HRESULT (WINAPI *blob_part_t)(const void *, SIZE_T, void **);
-static HRESULT d3d10_sig_blob(const char *fn, const void *d, SIZE_T n, void **out)
+static WINAPI TT_NOSP HRESULT d3d10_sig_blob(const char *fn, const void *d, SIZE_T n, void **out)
 {
     if (!out) return E_INVALIDARG;
     void *nullp = nullptr;

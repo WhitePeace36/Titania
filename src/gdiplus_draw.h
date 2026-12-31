@@ -330,7 +330,7 @@ bool path_types_valid(const BYTE *t, INT n);
 UINT next_state_id();
 
 /* design metrics (gdiplus_text.cpp) */
-bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4]);
+WINAPI bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4]);
 
 /* regions (gdiplus_region.cpp) */
 RTree rn_rect(REAL x, REAL y, REAL w, REAL h);

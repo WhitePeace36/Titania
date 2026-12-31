@@ -5563,7 +5563,7 @@ static WINAPI WORD tt_GetThreadUILanguage(void) { const WORD *l; tt_ui_languages
 static WINAPI WORD tt_SetThreadUILanguage(WORD lang) { if (lang) { thread_ui_lang = lang; ui_list.n = 0; } return tt_GetThreadUILanguage(); }
 /* the list as MULTI_SZ of names or 4-digit LANGIDs. NTSTATUS-style: 0, STATUS_INVALID_PARAMETER or
  * STATUS_BUFFER_TOO_SMALL (*size set to what is needed) */
-static NTSTATUS ui_languages(DWORD flags, DWORD valid, ULONG *num, WCHAR *buf, ULONG *size, const WORD *langs, int n)
+static WINAPI NTSTATUS ui_languages(DWORD flags, DWORD valid, ULONG *num, WCHAR *buf, ULONG *size, const WORD *langs, int n)
 {
     if ((flags & ~valid) || (flags & MUI_LANGUAGE_ID && flags & MUI_LANGUAGE_NAME) || !num || !size || (!buf && *size))
         return (NTSTATUS)0xC000000D;
@@ -6834,7 +6834,7 @@ static __attribute__((noinline)) WINAPI void *resolve_nt_create_thread_ex(void *
     return tt_builtin_lookup("ntdll", "NtCreateThreadEx");
 }
 /* Current or another same-architecture Titania process (via NtCreateThreadEx -> hbroker). */
-static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
+static WINAPI TT_NOSP HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
 {
     bool has_gaff = false;
     GROUP_AFFINITY_ gaff = {};

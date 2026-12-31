@@ -276,7 +276,7 @@ void tt_mf_int(gdi_dc *dc, int o, int v)
     end(m, s);
 }
 void tt_mf_color(gdi_dc *dc, int o, COLORREF c) { gdi_mf *m = dc->mf; size_t s; begin(m, emr_type[o], wmf_fn[o], &s); put32(m->d, c); end(m, s); }
-void tt_mf_xy(gdi_dc *dc, int o, int x, int y)
+WINAPI void tt_mf_xy(gdi_dc *dc, int o, int x, int y)
 {
     gdi_mf *m = dc->mf; size_t s;
     begin(m, emr_type[o], wmf_fn[o], &s);

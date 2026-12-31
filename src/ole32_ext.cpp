@@ -57,6 +57,9 @@ extern "C" HRESULT tt_moniker_anti_create(DWORD n, void **out);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern void tt_rot_clean_apartment(DWORD apt_id); /* com_runtime.cpp */
 #include <unistd.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 WINAPI long tt_com_apartment(void); /* misc.cpp */
 WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
@@ -445,7 +448,7 @@ class ClassMoniker final : public IMoniker, public IROTData {
             return hr;
         }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override { return owner_->Save(pstm, FALSE); }
-        HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
             if (!out || !probe_poke_val(out, (void *)nullptr)) return E_POINTER;
             const GUID *piid = tt_refiid_ptr(iid);
@@ -583,7 +586,7 @@ public:
         return hr >= 0 ? S_OK : (hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL);
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
-    HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
@@ -641,7 +644,7 @@ public:
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_INVALIDARG); }
-    HRESULT WINAPI IsEqual(IMoniker *other) override
+    HRESULT WINAPI TT_NOSP IsEqual(IMoniker *other) override
     {
         if (!other || !tt_probe_com_iface(other, 23, true)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> pin(static_cast<IMoniker *>(this));
@@ -687,7 +690,7 @@ public:
         if (!out) return E_POINTER;
         return api<HRESULT (WINAPI *)(IMoniker **)>("ole32", "CreateAntiMoniker")(out);
     }
-    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
         IMoniker *null_m = nullptr;
@@ -701,7 +704,7 @@ public:
         }
         return MK_E_NOPREFIX_;
     }
-    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         IMoniker *null_m = nullptr;
         if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &null_m, sizeof null_m)) return E_POINTER;
@@ -765,7 +768,7 @@ class ObjrefMoniker final : public IMoniker {
             *clsid = CLSID_ObjrefMoniker_;
             return S_OK;
         }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD dest, void *, DWORD flags, DWORD *size) override
+        HRESULT WINAPI TT_NOSP GetMarshalSizeMax(const GUID &, void *, DWORD dest, void *, DWORD flags, DWORD *size) override
         {
             if (!size) return E_INVALIDARG;
             if (!tt_mem_writable(size, sizeof *size)) return E_POINTER;
@@ -781,7 +784,7 @@ class ObjrefMoniker final : public IMoniker {
             if (hr < 0) return hr;
             return probe_poke_val(size, (DWORD)s) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD dest, void *, DWORD flags) override
+        HRESULT WINAPI TT_NOSP MarshalInterface(void *pstm, const GUID &, void *, DWORD dest, void *, DWORD flags) override
         {
             if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
             tt::SelfPin<tt::IUnknown> pin(owner_);
@@ -794,7 +797,7 @@ class ObjrefMoniker final : public IMoniker {
             tt::com_release_safe(u);
             return hr;
         }
-        HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
             if (!out) return E_INVALIDARG;
             if (!probe_poke_val(out, (void *)nullptr)) return E_POINTER;
@@ -909,7 +912,7 @@ public:
     }
     HRESULT WINAPI GetClassID(GUID *out) override { if (!out) return E_POINTER; *out = CLSID_ObjrefMoniker_; return S_OK; }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Load(void *pstm) override
+    HRESULT WINAPI TT_NOSP Load(void *pstm) override
     {
         if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> pin(this);
@@ -922,7 +925,7 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI Save(void *pstm, BOOL) override
+    HRESULT WINAPI TT_NOSP Save(void *pstm, BOOL) override
     {
         if (!pstm || !obj_ || !tt_probe_com_iface(pstm, 6, true)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> pin(this);
@@ -944,7 +947,7 @@ public:
         tt::com_release_safe(u);
         return hr;
     }
-    HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override
+    HRESULT WINAPI TT_NOSP GetSizeMax(ULONGLONG *sz) override
     {
         if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
         tt::SelfPin<tt::IUnknown> pin(this);
@@ -960,7 +963,7 @@ public:
         ULONGLONG out_sz = s;
         return probe_poke_val(sz, out_sz) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP BindToObject(IBindCtx *, IMoniker *, const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -971,7 +974,7 @@ public:
         tt::AppCall app;
         return obj_->QueryInterface(g, out);
     }
-    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         return BindToObject(bc, left, iid, out);
     }
@@ -1112,7 +1115,7 @@ public:
         if (!out) return E_POINTER;
         return api<HRESULT (WINAPI *)(IMoniker **)>("ole32", "CreateAntiMoniker")(out);
     }
-    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1209,7 +1212,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI Next(ULONG celt, FORMATETC_ *rgelt, ULONG *fetched) override
+    HRESULT WINAPI TT_NOSP Next(ULONG celt, FORMATETC_ *rgelt, ULONG *fetched) override
     {
         if (!rgelt && celt) return E_INVALIDARG;
         if (celt > 1 && !fetched) return E_INVALIDARG;
@@ -1271,7 +1274,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI Next(ULONG celt, STATDATA_ *rgelt, ULONG *fetched) override
+    HRESULT WINAPI TT_NOSP Next(ULONG celt, STATDATA_ *rgelt, ULONG *fetched) override
     {
         if (!rgelt && celt) return E_INVALIDARG;
         if (celt > 1 && !fetched) return E_INVALIDARG;
@@ -1986,7 +1989,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     }
 
     /* Reload a discarded slot on demand from stg_ (caller does NOT hold lock_) */
-    MedBox *ensure_slot_box(DWORD aspect, WORD cf_filter, SIZE_ *ext_out)
+    WINAPI MedBox *ensure_slot_box(DWORD aspect, WORD cf_filter, SIZE_ *ext_out)
     {
         UnkBox *stg_box = nullptr;
         std::u16string sname;
@@ -2713,7 +2716,7 @@ public:
         return hr;
     }
     HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out) *out = nullptr; return S_FALSE; }
-    HRESULT WINAPI Freeze(DWORD aspect, LONG, void *, DWORD *out) override
+    HRESULT WINAPI TT_NOSP Freeze(DWORD aspect, LONG, void *, DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !probe_poke_val(out, (DWORD)0)) return E_POINTER;
         MedBox *found = ensure_slot_box(aspect, 0, nullptr);
@@ -2749,7 +2752,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetAdvise(DWORD *aspects, DWORD *advf, tt::IUnknown **sink) override
+    HRESULT WINAPI TT_NOSP GetAdvise(DWORD *aspects, DWORD *advf, tt::IUnknown **sink) override
     {
         if ((aspects && !tt_mem_writable(aspects, sizeof(*aspects))) ||
             (advf && !tt_mem_writable(advf, sizeof(*advf))) ||
@@ -2784,7 +2787,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetExtent(DWORD aspect, LONG, void *, SIZE_ *sz) override
+    HRESULT WINAPI TT_NOSP GetExtent(DWORD aspect, LONG, void *, SIZE_ *sz) override
     {
         SIZE_ zsz = { 0, 0 };
         if (!sz || !tt_mem_writable(sz, sizeof(*sz)) || !tt_probe_poke_copy(sz, &zsz, sizeof zsz)) return E_POINTER;
@@ -3378,7 +3381,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
+        HRESULT WINAPI TT_NOSP GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
         {
             if (!clsid || !tt_mem_writable(clsid, sizeof *clsid)) return E_POINTER;
             if (!owner_->IsRunning()) return CO_E_OBJNOTCONNECTED_;
@@ -3633,7 +3636,7 @@ public:
         if (old) old->release();
         return S_OK;
     }
-    HRESULT WINAPI GetClientSite(tt::IUnknown **out) override
+    HRESULT WINAPI TT_NOSP GetClientSite(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3718,7 +3721,7 @@ public:
         extent_ = s;
         return S_OK;
     }
-    HRESULT WINAPI GetExtent(DWORD aspect, SIZE_ *sz) override
+    HRESULT WINAPI TT_NOSP GetExtent(DWORD aspect, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(aspect, -1, nullptr, sz) == S_OK) return S_OK;
@@ -3833,7 +3836,7 @@ public:
         return hr;
     }
     /* every embedding's storage has an "\1Ole" stream (MS-OLEDS OLEStream); a new one is empty: version, no flags */
-    static HRESULT WINAPI ole_stream(IStorage *stg)
+    static HRESULT WINAPI TT_NOSP ole_stream(IStorage *stg)
     {
         if (!stg || !tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG;
         static const WCHAR name[] = { 1, 'O', 'l', 'e', 0 };
@@ -3928,11 +3931,11 @@ public:
     }
     HRESULT WINAPI Draw(DWORD a, LONG l, void *va, void *td, HDC ht, HDC hd, const RECT_ *rb, const RECT_ *rw, BOOL (WINAPI *c)(ULONG_PTR), ULONG_PTR d) override { return cache_->Draw(a, l, va, td, ht, hd, rb, rw, c, d); }
     HRESULT WINAPI GetColorSet(DWORD a, LONG l, void *va, void *td, HDC h, void **o) override { return cache_->GetColorSet(a, l, va, td, h, o); }
-    HRESULT WINAPI Freeze(DWORD a, LONG l, void *va, DWORD *o) override { return cache_->Freeze(a, l, va, o); }
+    HRESULT WINAPI TT_NOSP Freeze(DWORD a, LONG l, void *va, DWORD *o) override { return cache_->Freeze(a, l, va, o); }
     HRESULT WINAPI Unfreeze(DWORD f) override { return cache_->Unfreeze(f); }
     HRESULT WINAPI SetAdvise(DWORD a, DWORD f, tt::IUnknown *s) override { return cache_->SetAdvise(a, f, s); }
     HRESULT WINAPI GetAdvise(DWORD *a, DWORD *f, tt::IUnknown **s) override { return cache_->GetAdvise(a, f, s); }
-    HRESULT WINAPI GetExtent(DWORD a, LONG l, void *td, SIZE_ *sz) override
+    HRESULT WINAPI TT_NOSP GetExtent(DWORD a, LONG l, void *td, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(a, l, td, sz) == S_OK) return S_OK;
@@ -4044,7 +4047,7 @@ int tt_ole32_malloc_spy_active = 0;
 
 /* ================================================================== Shared COM Runtime (ole32 + combase) */
 
-static WINAPI HRESULT tt_CoCopyProxy(tt::IUnknown *proxy, tt::IUnknown **out)
+static WINAPI TT_NOSP HRESULT tt_CoCopyProxy(tt::IUnknown *proxy, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = nullptr;
@@ -4143,7 +4146,7 @@ static WINAPI DWORD tt_CoGetCurrentProcess(void)
     return id;
 }
 
-static WINAPI HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
@@ -4155,7 +4158,7 @@ static WINAPI HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *iid, void
     return api<HRESULT (WINAPI *)(const GUID &, void **)>("ole32", "CoGetObjectContext")(ig, out);
 }
 
-static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, tt::IUnknown *outer, DWORD ctx, DWORD mode,
+static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, tt::IUnknown *outer, DWORD ctx, DWORD mode,
                                                WCHAR *name, DWORD count, MULTI_QI_ *results)
 {
     if (!name || !count || !results) return E_INVALIDARG;
@@ -4219,7 +4222,7 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
     return ok ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }
 
-static WINAPI HRESULT tt_CoGetInstanceFromIStorage(void *server_info, GUID *clsid, tt::IUnknown *outer, DWORD ctx,
+static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromIStorage(void *server_info, GUID *clsid, tt::IUnknown *outer, DWORD ctx,
                                                    IStorage *stg, DWORD count, MULTI_QI_ *results)
 {
     if (!stg || !count || !results || !tt_probe_com_iface(stg, 18, true)) return E_INVALIDARG;
@@ -4323,7 +4326,7 @@ static WINAPI HRESULT tt_CoUnmarshalHresult(IStream *stm, HRESULT *out)
     return hr;
 }
 
-static WINAPI HRESULT tt_CoQueryClientBlanket(DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ, DWORD *authn_level,
+static WINAPI TT_NOSP HRESULT tt_CoQueryClientBlanket(DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ, DWORD *authn_level,
                                               DWORD *imp_level, void **privs, DWORD *caps)
 {
     IServerSecurity_ *ss = nullptr;
@@ -4339,7 +4342,7 @@ static WINAPI HRESULT tt_CoQueryClientBlanket(DWORD *authn_svc, DWORD *authz_svc
     return hr < 0 ? hr : RPC_E_CALL_COMPLETE_; /* no active remote ORPC call: do not touch out-params */
 }
 
-static WINAPI HRESULT tt_CoQueryProxyBlanket(tt::IUnknown *proxy, DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ,
+static WINAPI TT_NOSP HRESULT tt_CoQueryProxyBlanket(tt::IUnknown *proxy, DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ,
                                              DWORD *authn_level, DWORD *imp_level, void **auth_info, DWORD *caps)
 {
     if (!proxy || !tt_probe_com_iface(proxy, 3, true)) return E_INVALIDARG;
@@ -4569,7 +4572,7 @@ static WINAPI DWORD tt_OleBuildVersion(void) { return (23u << 16) | 824u; }
 
 /* Win11 26100 CoSetState is a no-op returning S_OK without AddRef/Release (oracle pass 28); it exports no CoGetState. */
 static WINAPI HRESULT tt_CoSetState(tt::IUnknown *) { return S_OK; }
-static WINAPI HRESULT tt_DestroyRunningObjectTable(void)
+static WINAPI TT_NOSP HRESULT tt_DestroyRunningObjectTable(void)
 {
     /* Process ROT stays valid until process teardown; enumerate & report clean status */
     IRunningObjectTable *rot = nullptr;
@@ -4589,7 +4592,7 @@ static WINAPI BOOL tt_IsValidInterface(tt::IUnknown *u)
         return FALSE;
     return (s0 && s1 && s2) ? TRUE : FALSE;
 }
-static WINAPI HRESULT tt_Ole32DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_Ole32DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
@@ -4832,7 +4835,7 @@ static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid,
     return hr;
 }
 
-static WINAPI HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown *outer, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown *outer, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
@@ -4846,7 +4849,7 @@ static WINAPI HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown
     return hr;
 }
 
-static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknown *outer, DWORD flags, IClassFactory *cf, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknown *outer, DWORD flags, IClassFactory *cf, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
@@ -4919,7 +4922,7 @@ static WINAPI HRESULT tt_OleCreateFromFileEx(const GUID *clsid, const WCHAR *fil
     return api<HRESULT (WINAPI *)(const GUID *, const WCHAR *, const GUID *, DWORD, FORMATETC_ *, tt::IUnknown *, IStorage *, void **)>("ole32", "OleCreateFromFile")(
         clsid, file, iid, render, (nfmts && fmts) ? &fmts[0] : nullptr, site, stg, out);
 }
-static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
+static WINAPI TT_NOSP HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
@@ -4947,7 +4950,7 @@ static WINAPI HRESULT tt_OleCreateLinkFromData(IDataObject_ *src, const GUID *ii
     if (!src || !tt_probe_read_guid(iid, &ig) || !stg) return E_INVALIDARG;
     return handler_from_data(src, &ig, render, fmt, site, stg, out);
 }
-static WINAPI HRESULT tt_OleCreateLinkToFile(const WCHAR *file, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
+static WINAPI TT_NOSP HRESULT tt_OleCreateLinkToFile(const WCHAR *file, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
@@ -4961,7 +4964,7 @@ static WINAPI HRESULT tt_OleCreateLinkToFile(const WCHAR *file, const GUID *iid,
     mk->Release();
     return hr;
 }
-static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
+static WINAPI TT_NOSP HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
@@ -5015,7 +5018,7 @@ static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *
     return hr;
 }
 
-static WINAPI HRESULT tt_OleDoAutoConvert(IStorage *stg, GUID *clsid_new)
+static WINAPI TT_NOSP HRESULT tt_OleDoAutoConvert(IStorage *stg, GUID *clsid_new)
 {
     if (!clsid_new || !tt_mem_writable(clsid_new, sizeof *clsid_new)) return E_INVALIDARG;
     *clsid_new = CLSID_NULL_e;
@@ -5041,7 +5044,7 @@ static WINAPI HRESULT tt_OleDoAutoConvert(IStorage *stg, GUID *clsid_new)
     return hr;
 }
 
-static WINAPI HRESULT tt_OleDraw(tt::IUnknown *unk, DWORD aspect, HDC hdc, const RECT_ *bounds)
+static WINAPI TT_NOSP HRESULT tt_OleDraw(tt::IUnknown *unk, DWORD aspect, HDC hdc, const RECT_ *bounds)
 {
     if (!unk || !hdc || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
     IViewObject_ *vo = nullptr;
@@ -5086,7 +5089,7 @@ static WINAPI HANDLE tt_OleMetafilePictFromIconAndLabel(HANDLE hicon, const WCHA
     tt_GlobalUnlock(hg);
     return hg;
 }
-static WINAPI HANDLE tt_OleGetIconOfClass(const GUID *clsid, const WCHAR *label, BOOL use_type_as_label)
+static WINAPI TT_NOSP HANDLE tt_OleGetIconOfClass(const GUID *clsid, const WCHAR *label, BOOL use_type_as_label)
 {
     if (!clsid) return nullptr;
     WCHAR *type_label = nullptr;
@@ -5757,7 +5760,7 @@ static WINAPI ULONG tt_HMETAFILE_UserSize(ULONG *flags, ULONG start, HANDLE *h)
     if (err) raise_rpc(err);
     return sz;
 }
-static WINAPI unsigned char *tt_HMETAFILE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HMETAFILE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     if (!buf || (h && !tt_mem_readable(h, sizeof(*h)))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     unsigned char *raw_buf = buf;
@@ -5864,7 +5867,7 @@ static WINAPI ULONG tt_HMETAFILEPICT_UserSize(ULONG *flags, ULONG start, HANDLE 
     if (err) raise_rpc(err);
     return sz;
 }
-static WINAPI unsigned char *tt_HMETAFILEPICT_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HMETAFILEPICT_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     if (!buf || (h && !tt_mem_readable(h, sizeof(*h)))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     unsigned char *raw_buf = buf;
@@ -5962,7 +5965,7 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserUnmarshal(ULONG *flags, unsign
     if (w.err) raise_rpc(w.err);
     return w.p;
 }
-static WINAPI void tt_HMETAFILEPICT_UserFree(ULONG *flags, HANDLE *h)
+static WINAPI TT_NOSP void tt_HMETAFILEPICT_UserFree(ULONG *flags, HANDLE *h)
 {
     if (um_ctx(flags) != MSHCTX_INPROC_ && h && tt_mem_writable(h, sizeof(*h)) && *h) {
         HANDLE hv = *h;
@@ -6003,7 +6006,7 @@ static WINAPI ULONG tt_HENHMETAFILE_UserSize(ULONG *flags, ULONG start, HANDLE *
     if (err) raise_rpc(err);
     return sz;
 }
-static WINAPI unsigned char *tt_HENHMETAFILE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HENHMETAFILE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     if (!h && !flags) return buf;
     if (!buf || (h && !tt_mem_readable(h, sizeof(*h)))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
@@ -6570,7 +6573,7 @@ static WINAPI ULONG tt_HMONITOR_UserSize(ULONG *flags, ULONG start, HANDLE *h)
     if (err) raise_rpc(err);
     return sz;
 }
-static WINAPI unsigned char *tt_HMONITOR_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HMONITOR_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     unsigned char *raw_buf = buf;
@@ -6587,7 +6590,7 @@ static WINAPI unsigned char *tt_HMONITOR_UserMarshal(ULONG *flags, unsigned char
     um_put<DWORD>(buf, (DWORD)(ULONG_PTR)hv);
     return buf;
 }
-static WINAPI unsigned char *tt_HMONITOR_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HMONITOR_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     Wire w = make_wire(flags, buf);
     if (!w.align(3)) { raise_rpc(w.err); return w.p; }
@@ -6627,7 +6630,7 @@ static WINAPI ULONG tt_HRGN_UserSize(ULONG *flags, ULONG start, HANDLE *h)
     if (err) raise_rpc(err);
     return sz;
 }
-static WINAPI unsigned char *tt_HRGN_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HRGN_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     unsigned char *raw_buf = buf;
@@ -6658,7 +6661,7 @@ static WINAPI unsigned char *tt_HRGN_UserMarshal(ULONG *flags, unsigned char *bu
     if (n && get_rgn) get_rgn(hv, n, buf);
     return buf + n;
 }
-static WINAPI unsigned char *tt_HRGN_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+static WINAPI TT_NOSP unsigned char *tt_HRGN_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
     Wire w = make_wire(flags, buf);
     if (!w.align(3)) { raise_rpc(w.err); return w.p; }
@@ -6769,7 +6772,7 @@ static WINAPI HRESULT tt_CStdStubBuffer2_QueryInterface(void *This, const GUID *
     }
     return E_NOINTERFACE;
 }
-static WINAPI HRESULT tt_CStdStubBuffer2_Connect(void *This, tt::IUnknown *server)
+static WINAPI TT_NOSP HRESULT tt_CStdStubBuffer2_Connect(void *This, tt::IUnknown *server)
 {
     if (!This) return E_INVALIDARG;
     auto fn = api<HRESULT (WINAPI *)(void *, tt::IUnknown *)>("rpcrt4", "CStdStubBuffer_Connect");
@@ -6795,7 +6798,7 @@ static WINAPI void tt_CStdStubBuffer2_Disconnect(void *This)
     auto fn = api<void (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_Disconnect");
     if (fn) fn(This);
 }
-static WINAPI ULONG tt_CStdStubBuffer2_CountRefs(void *This)
+static WINAPI TT_NOSP ULONG tt_CStdStubBuffer2_CountRefs(void *This)
 {
     if (!This) return 0;
     auto fn = api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_CountRefs");
@@ -7391,7 +7394,7 @@ struct IPropertySetStorage_ext_ : tt::IUnknown {
 using tt_ole32_propset_ext::IPropertyStorage_ext_;
 using tt_ole32_propset_ext::IPropertySetStorage_ext_;
 
-static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, void *rgvar)
+static WINAPI TT_NOSP HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, void *rgvar)
 {
     (void)flags;
     if (!pStg || !tt_mem_readable(pStg, sizeof(void *))) {
@@ -7420,7 +7423,7 @@ static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid
     }
     return hr;
 }
-static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, ULONG cProps, const void *rgpspec, const void *rgvar)
+static WINAPI TT_NOSP HRESULT tt_WriteStorageProperties(IStorage *pStg, ULONG cProps, const void *rgpspec, const void *rgvar)
 {
     if (!pStg || !tt_mem_readable(pStg, sizeof(void *))) {
         ULONG_PTR info[2] = { 0u, (ULONG_PTR)pStg };
@@ -7451,7 +7454,7 @@ static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, ULONG cProps, co
     }
     return hr;
 }
-static WINAPI HRESULT tt_StgOpenStorageOnHandle(HANDLE hStream, DWORD grfMode, void *reserved1, void *reserved2, const GUID *riid, void **ppObjectOpen)
+static WINAPI TT_NOSP HRESULT tt_StgOpenStorageOnHandle(HANDLE hStream, DWORD grfMode, void *reserved1, void *reserved2, const GUID *riid, void **ppObjectOpen)
 {
     if (!ppObjectOpen || !tt_mem_writable(ppObjectOpen, sizeof *ppObjectOpen)) return E_POINTER;
     *ppObjectOpen = nullptr;
@@ -7519,7 +7522,7 @@ static WINAPI HRESULT tt_MonikerLoadTypeLib(const WCHAR *szFile, void **ppTypeLi
     auto fn = api<HRESULT (WINAPI *)(const WCHAR *, void **)>("oleaut32", "LoadTypeLib");
     return fn ? fn(szFile, ppTypeLib) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_GetObjectFromRotByPath(const WCHAR *szPath, tt::IUnknown **ppunk)
+static WINAPI TT_NOSP HRESULT tt_GetObjectFromRotByPath(const WCHAR *szPath, tt::IUnknown **ppunk)
 {
     if (!ppunk || !tt_mem_writable(ppunk, sizeof *ppunk)) return E_POINTER;
     *ppunk = nullptr;

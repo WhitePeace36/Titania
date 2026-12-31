@@ -50,6 +50,9 @@
 #include <unistd.h>
 #include <string>
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 /* interfaces Titania calls on application objects (event handlers) need external linkage
  * (CLAUDE.md, "Known gotchas"); the others follow windows.gaming.input.h */
@@ -343,7 +346,7 @@ template <class I, class O> struct Part : I {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return o_->AddRef(); }
     ULONG WINAPI Release() override { return o_->Release(); }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o_->GetRuntimeClassName(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
 };
@@ -414,7 +417,7 @@ public:
         if (*piid == *ids->iterable) { AddRef(); *out = static_cast<IIterable *>(&iterable); return S_OK; }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { ids->view, ids->iterable }); }
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { ids->view, ids->iterable }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(ids->name, n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI GetAt(UINT32 i, IInspectable **v) override
@@ -785,11 +788,11 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
         }
         return nullptr;
     }
-    HRESULT WINAPI add_HeadsetConnected(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(headset_on, h, t); }
+    HRESULT WINAPI TT_NOSP add_HeadsetConnected(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(headset_on, h, t); }
     HRESULT WINAPI remove_HeadsetConnected(EventRegistrationToken t) override { return remove_handler(headset_on, t); }
     HRESULT WINAPI add_HeadsetDisconnected(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(headset_off, h, t); }
     HRESULT WINAPI remove_HeadsetDisconnected(EventRegistrationToken t) override { return remove_handler(headset_off, t); }
-    HRESULT WINAPI add_UserChanged(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(user, h, t); }
+    HRESULT WINAPI TT_NOSP add_UserChanged(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(user, h, t); }
     HRESULT WINAPI remove_UserChanged(EventRegistrationToken t) override { return remove_handler(user, t); }
     HRESULT WINAPI get_Headset(IHeadset **v) override
     {
@@ -990,7 +993,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IGamepad, &IID_IGamepad2, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.Gamepad", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_Vibration(GamepadVibration *v) override
+    HRESULT WINAPI TT_NOSP get_Vibration(GamepadVibration *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         GamepadVibration snap = {};
@@ -1692,7 +1695,7 @@ public:
         }
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1745,7 +1748,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    HRESULT WINAPI TT_NOSP GetRuntimeClassName(HSTRING *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         *n = nullptr;
@@ -1753,7 +1756,7 @@ public:
         tt::AppCall app;
         return inner->GetRuntimeClassName(n);
     }
-    HRESULT WINAPI GetTrustLevel(int *t) override
+    HRESULT WINAPI TT_NOSP GetTrustLevel(int *t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
         if (!inner || !tt_probe_com_slots(inner, { 5 }, false)) return E_UNEXPECTED_;
@@ -2575,7 +2578,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         const KindInfo &ki = kinds[k];
         return ki.statics2 ? tt_winrt_iids(c, g, { &IID_IActivationFactory, ki.statics, ki.statics2 }) : tt_winrt_iids(c, g, { &IID_IActivationFactory, ki.statics });

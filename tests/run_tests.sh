@@ -10549,6 +10549,7 @@ run "test_o3_safety_1440 (GCC -O3 warning audit: UIA dispatch_uia_event mutation
 [ "$B" = build ] && run "test_build_conf_1440 (build.conf + build-conf.sh + apply-patches.sh + Makefile LTO/flags)" "TEST_BUILD_CONF_1440 OK" sh ../../tests/test_build_conf_1440.sh
 run "test_p0_fib_unguarded_1440 (sib-fiber-tls-undo #24/#25/#27/#41/#52: WM_RENDERFORMAT, HOOKPROC unwind/migration, DllMain unwind, ScriptDispatchObj::Release unwind/migration, RPC t_call)" "TEST_P0_FIB_UNGUARDED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_fib_unguarded_1440.exe
 run "test_h58_p0_av_1440 (Hunt 58 P0/P1/P2: H58-AV-01/02 fault-safe *out & leak rollback, H58-PAR-01 WebSocketGetGlobalProperty, H58-LIM-01/02 dynamic limits)" "TEST_H58_P0_AV_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h58_p0_av_1440.exe
+run "test_h58_p1_perf_1440 (Hunt 58 P1/P2 perf wave H58-PRF-01..08: Wayland clock cache/pools, AFD_POLL pools, IOCP wait_uring wake, XMM6-15 TT_NOSP/WINAPI, budgeted traces, O(1) swap-pop)" "TEST_H58_P1_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h58_p1_perf_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

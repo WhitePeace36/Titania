@@ -1774,7 +1774,7 @@ static WINAPI __attribute__((no_stack_protector)) HGDIOBJ tt_CreateFontW(int h, 
     }
     return create_font(&lf, nullptr);
 }
-static WINAPI HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
+static WINAPI TT_NOSP HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCSTR face)
 {
     LOGFONTW_ lf = {};
@@ -1965,7 +1965,7 @@ constexpr int max_shared_text = 256;   /* characters: longer runs go to the excl
 static int logical_y_dir(const gdi_dc *dc) { return (dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0) ? -1 : 1; }
 struct tm_raw { uint32_t w[15]; };
 static_assert(sizeof(tm_raw) == sizeof(TEXTMETRICW_), "tm_raw covers all 60 bytes including tail padding");
-static WINAPI __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir, bool *is_raster_out = nullptr, char_range *cr_out = nullptr)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir, bool *is_raster_out = nullptr, char_range *cr_out = nullptr)
 {
     TEXTMETRICW_ got;
     {
@@ -2216,7 +2216,7 @@ static WINAPI BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent,
     return TRUE;
 }
 /* 64-bit Windows measures a TrueType font without a system call: a bad size is the program's fault and the last error stays */
-static WINAPI __attribute__((noinline, cold)) BOOL get_text_extent_32w_slow(HDC h, LPCWSTR s, int n, SIZE *sz)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_text_extent_32w_slow(HDC h, LPCWSTR s, int n, SIZE *sz)
 {
     SIZE got; bool raster;
     if (!extent(h, s, n, false, -1, nullptr, nullptr, &got, true, &raster)) return FALSE;
@@ -2471,7 +2471,7 @@ static WINAPI UINT font_cp_of(HDC h)
     return font_cp_from_charset(font->lf.lfCharSet);
 }
 static bool cp_is_dbcs(UINT cp) { return cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1361; }
-static WINAPI UINT cp_char_to_u16(UINT cp, UINT c)
+static WINAPI TT_NOSP UINT cp_char_to_u16(UINT cp, UINT c)
 {
     c &= 0xFFFFu;
     char b[2]; int n = 0;
@@ -4444,7 +4444,7 @@ static WINAPI BOOL tt_TextOutA(HDC h, int x, int y, LPCSTR s, int n)
     return tt_ExtTextOutA(h, x, y, 0, nullptr, s, (UINT)n, nullptr);
 }
 typedef struct { int x, y; UINT n; LPCWSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTW_;
-static WINAPI BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
+static WINAPI TT_NOSP BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
 {
     if (n < 0 || (n && !t)) return FALSE;
     size_t bytes = 0;
@@ -5339,7 +5339,7 @@ static WINAPI int tt_EnumFontFamiliesExW(HDC h, const LOGFONTW_ *lf, font_enum_w
     return fn ? enum_fonts(h, lf, fn, l, true) : 0;
 }
 namespace { struct a_ctx { void *fn; LPARAM l; }; }
-static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm, DWORD type, LPARAM l)
+static WINAPI TT_NOSP int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm, DWORD type, LPARAM l)
 {
     a_ctx *c = (a_ctx *)l;
     struct { LOGFONTA_ lf; char full[64], style[32], script[32]; } ea = {};
@@ -5386,7 +5386,7 @@ static WINAPI int tt_EnumFontFamiliesW(HDC h, LPCWSTR family, font_enum_w fn, LP
     return fn ? enum_fonts(h, &lf, fn, l, false) : 0;
 }
 static WINAPI int tt_EnumFontsW(HDC h, LPCWSTR face, font_enum_w fn, LPARAM l) { return tt_EnumFontFamiliesW(h, face, fn, l); }
-static WINAPI int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
+static WINAPI TT_NOSP int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
 {
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     LOGFONTA_ lf = {}; lf.b[3] = 1;
@@ -6294,7 +6294,7 @@ static WINAPI BOOL tt_GetCharABCWidthsFloatA(HDC h, UINT first, UINT last, ABCFL
     return tt_mem_writable(out, n * sizeof *out) && tt_poke_copy(out, f, n * sizeof *out);
 }
 typedef struct { int x, y; UINT n; LPCSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTA_;
-static WINAPI BOOL tt_PolyTextOutA(HDC h, const POLYTEXTA_ *t, int n)
+static WINAPI TT_NOSP BOOL tt_PolyTextOutA(HDC h, const POLYTEXTA_ *t, int n)
 {
     if (n < 0 || (n && !t)) return FALSE;
     size_t bytes = 0;
@@ -6307,7 +6307,7 @@ static WINAPI BOOL tt_PolyTextOutA(HDC h, const POLYTEXTA_ *t, int n)
     return TRUE;
 }
 /* TranslateCharsetInfo: a charset, code page or font signature to its CHARSETINFO */
-static WINAPI BOOL tt_TranslateCharsetInfo(DWORD *src, CHARSETINFO_ *cs, DWORD flags)
+static WINAPI TT_NOSP BOOL tt_TranslateCharsetInfo(DWORD *src, CHARSETINFO_ *cs, DWORD flags)
 {
     int idx = -1;
     uintptr_t v = (uintptr_t)src;

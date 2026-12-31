@@ -3168,25 +3168,11 @@ void worker_run_chain(pending *p, int cancel_fd)
             continue;
         }
         if (p->wait_uring) {
-            int spins = 0;
-            while (tt_async_behind(p->o, p->write)) {
-                if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
-                    status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
-                    pre_cancelled = true;
-                    break;
-                }
-                if (spins < 32) { __builtin_ia32_pause(); spins++; continue; }
-                struct pollfd cpf = { cancel_fd, POLLIN, 0 };
-                if (poll(&cpf, 1, 1) > 0 && (cpf.revents & POLLIN)) {
-                    iocp_drain_eventfd(cancel_fd);
-                    if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
-                        status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
-                        pre_cancelled = true;
-                        break;
-                    }
-                }
-            }
-            if (!pre_cancelled) {
+            tt_uring_wait_behind(p->o, p->write, cancel_fd, &p->cancelled);
+            if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
+                status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                pre_cancelled = true;
+            } else {
                 p->wait_uring = false;
                 p->untried = true;
             }

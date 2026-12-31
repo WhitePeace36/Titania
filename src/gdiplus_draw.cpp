@@ -1897,7 +1897,7 @@ static WINAPI __attribute__((noinline, cold)) void meta_rec_world_transform_cold
 {
     if (meta_is_emfplus(g)) meta_rec_world_transform(g, rec, order, m, cnt);
 }
-static WINAPI __attribute__((noinline, cold)) void meta_rec_world_xy_cold(GpGraphics *g, WORD rec, INT order, REAL x, REAL y)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void meta_rec_world_xy_cold(GpGraphics *g, WORD rec, INT order, REAL x, REAL y)
 {
     if (meta_is_emfplus(g)) { REAL d[2] = { x, y }; meta_rec_world_transform(g, rec, order, d, 2); }
 }
@@ -3449,7 +3449,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name
     if (!tt_probe_poke_copy(out, &fam, sizeof(fam))) { gp_family_release(fam); return InvalidParameter; }
     return Ok;
 }
-static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
+static WINAPI GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
 {
     if (!out) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;

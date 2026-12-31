@@ -335,7 +335,7 @@ static WINAPI void tt_s_perror(const char *msg, int iError)   /* Windows wsock32
         fprintf(stderr, ": Winsock error %d\n", err);
     }
 }
-static WINAPI SOCKET tt_rresvport(int *port)
+static WINAPI TT_NOSP SOCKET tt_rresvport(int *port)
 {
     if (!port || !user_writable(port, sizeof *port)) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     SOCKET s = tt_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1503,7 +1503,7 @@ static WINAPI int nsp_remove_class(WS_GUID *prov, WS_GUID *id)
 { if (!nsp_ours(prov)) return SOCKET_ERROR; set_wsa(id ? WSATYPE_NOT_FOUND : WSAEINVAL); return SOCKET_ERROR; }
 static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wide);
 /* the class asked for comes in lpServiceClassInfo->lpServiceClassId; the answer replaces it */
-static WINAPI int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
+static WINAPI TT_NOSP int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
 {
     if (!nsp_ours(prov)) return SOCKET_ERROR;
     if (!len || !info || !user_readable(info, sizeof(WS_GUID *))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -1517,7 +1517,7 @@ static WINAPI int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
 static WINAPI int nsp_ioctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WS_COMPLETION *c, void *thread)
 { (void)thread; return tt_WSANSPIoctl(h, code, in, inl, out, outl, ret, c); }
 typedef struct { DWORD cbSize, dwMajorVersion, dwMinorVersion; void *fn[9]; } WS_NSP_ROUTINE;
-static WINAPI int tt_NSPStartup(WS_GUID *prov, WS_NSP_ROUTINE *r)
+static WINAPI TT_NOSP int tt_NSPStartup(WS_GUID *prov, WS_NSP_ROUTINE *r)
 {
     if (!prov || !r || !user_readable(prov, sizeof *prov) || !user_writable(r, sizeof *r)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!nsp_ours(prov)) return SOCKET_ERROR;
@@ -1597,7 +1597,7 @@ static WINAPI int wsp_string_to_address(WCHAR *str, int af, void *pi, void *a, i
 { return wsp_ret(WSP_TO(WSAStringToAddressW, int (WINAPI *)(WCHAR *, int, void *, void *, int *))(str, af, pi, a, l), err); }
 typedef struct { WORD wVersion, wHighVersion; WCHAR szDescription[256]; } WS_WSPDATA;
 typedef struct { void *fn[15]; } WS_WSPUPCALLTABLE;   /* passed by value */
-static WINAPI int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_INFOW_ *pi, WS_WSPUPCALLTABLE upcalls, void **table)
+static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_INFOW_ *pi, WS_WSPUPCALLTABLE upcalls, void **table)
 {
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     (void)upcalls;   /* the sockets are file handles: nothing to create or post through ws2_32 */
@@ -2020,7 +2020,7 @@ static WINAPI DWORD tt_MigrateWinsockConfiguration(DWORD *context, DWORD reserve
     }
     return 0;
 }
-static WINAPI void tt_ServiceMain(DWORD argc, WCHAR **argv)
+static WINAPI TT_NOSP void tt_ServiceMain(DWORD argc, WCHAR **argv)
 {
     static const char16_t def_name[] = u"WsdService";
     tt_svchost_service_main(def_name, argc, argv);
@@ -2062,7 +2062,7 @@ static WINAPI int tt_SetAddrInfoExA(const char *name, const char *service, void 
 }
 typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKADDR_ITEM;
 typedef struct { INT iAddressCount; WS_SOCKADDR_ITEM Address[1]; } WS_SOCKADDR_LIST;
-static WINAPI BOOL tt_WSAConnectByList(SOCKET s, WS_SOCKADDR_LIST *list, DWORD *llen, void *laddr,
+static WINAPI TT_NOSP BOOL tt_WSAConnectByList(SOCKET s, WS_SOCKADDR_LIST *list, DWORD *llen, void *laddr,
                                        DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, WSAOV *ov)
 {
     (void)tv; (void)ov;
@@ -2629,7 +2629,7 @@ static WINAPI int tt_Tcpip4_WSHStringToAddress(WCHAR *s, DWORD af, void *p, void
 static WINAPI int tt_Tcpip6_WSHAddressToString(void *a, DWORD l, void *p, WCHAR *s, DWORD *sl) { return wsh_addr_to_str<true>(a, l, p, s, sl); }
 static WINAPI int tt_Tcpip6_WSHEnumProtocols(const int *p, void *k, void *b, DWORD *l) { return wsh_enum_protocols<true>(p, k, b, l); }
 static WINAPI int tt_Tcpip6_WSHGetProviderGuid(const WCHAR *n, WS_GUID *g) { return wsh_get_provider_guid<true>(n, g); }
-static WINAPI int tt_Tcpip6_WSHGetSockaddrType(const void *a, DWORD l, WshSockaddrInfo *i) { return wsh_get_sockaddr_type<true>(a, l, i); }
+static WINAPI TT_NOSP int tt_Tcpip6_WSHGetSockaddrType(const void *a, DWORD l, WshSockaddrInfo *i) { return wsh_get_sockaddr_type<true>(a, l, i); }
 static WINAPI int tt_Tcpip6_WSHGetSocketInformation(void *c, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int *l)
 { return wsh_get_sock_info<true>(c, s, a, cn, lv, opt, v, l); }
 static WINAPI int tt_Tcpip6_WSHGetWSAProtocolInfo(const WCHAR *n, WSAPROTOCOL_INFOW_ **i, DWORD *c) { return wsh_get_wsa_protocol_info<true>(n, i, c); }

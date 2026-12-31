@@ -2256,7 +2256,9 @@ int tt_wl_test_h18a_surface(tt_window *w)
             else if (im.size == 1028) has1028 = true;
         }
     }
-    wl.toplevels.erase(std::remove(wl.toplevels.begin(), wl.toplevels.end(), &tmp), wl.toplevels.end());
+    for (size_t i = 0; i < wl.toplevels.size(); i++) {
+        if (wl.toplevels[i] == &tmp) { wl.toplevels[i] = wl.toplevels.back(); wl.toplevels.pop_back(); break; }
+    }
     if (tmp.icon_images) { delete tmp.icon_images; tmp.icon_images = NULL; }
     if (tmp.icon_native) { delete tmp.icon_native; tmp.icon_native = NULL; }
     icon_sets = saved_sets;

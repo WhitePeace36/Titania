@@ -3005,7 +3005,18 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
             do { w = write(h->fd, b, wlen); } while (w < 0 && errno == EINTR);
             r = (int)w;   /* kernels before 5.11 */
         }
-        if (r < 0) { DWORD e = errno == ENOTTY || errno == EINVAL ? 1 /* ERROR_INVALID_FUNCTION */ : xfer_errno(errno); TT_TRACE("hid: ioctl %#x: %s\n", code, strerror(errno)); tt_set_last_error(e); return FALSE; }
+        if (r < 0) {
+            int er = errno;
+            DWORD e = er == ENOTTY || er == EINVAL ? 1 /* ERROR_INVALID_FUNCTION */ : xfer_errno(er);
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned hid_ioctl_n[64];
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&hid_ioctl_n[(unsigned)er % 64u], "hid ioctl failures"))
+                    TT_TRACE("hid: ioctl %#x: %s\n", code, strerror(er));
+            }
+            tt_set_last_error(e);
+            return FALSE;
+        }
         if (get && !h->numbered) b[0] = 0;
         *ret = get ? L : 0;
         return TRUE;

@@ -86,6 +86,9 @@ static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user);
 static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *user);
 static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user);
 #include "gl_thunks.inc"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 static void (*p_glBlendBarrier)(void);
 static WINAPI void tt_glBlendBarrier(void) { if (p_glBlendBarrier) { tt::NoSuspend ns; p_glBlendBarrier(); } }
 
@@ -3002,7 +3005,7 @@ void tt_gl_thread_exit(void)
     if (!cur_ctx) return;
     drop_current();
 }
-static bool valid_dc(HDC dc);
+static WINAPI TT_NOSP bool valid_dc(HDC dc);
 static bool fmts_compatible(int fa, int fb)
 {
     if (fa == fb) return true;
@@ -3867,7 +3870,7 @@ static void describe(int i, PFD *p)
 }
 static HWND format_window(HDC dc) { return tt_gdi_dc_window(dc); }
 
-static WINAPI int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
+static WINAPI TT_NOSP int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
 {
     if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!gl_ready()) return 0;
@@ -3881,7 +3884,7 @@ static WINAPI int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
     if (!tt_poke_copy(p, &out, sizeof(PFD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return (int)fmts.size();
 }
-static WINAPI int tt_wglChoosePixelFormat(HDC dc, const PFD *want_in)
+static WINAPI TT_NOSP int tt_wglChoosePixelFormat(HDC dc, const PFD *want_in)
 {
     if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* as DescribePixelFormat (Win11 26100) */
     if (!gl_ready() || !want_in) return 0;
@@ -4196,7 +4199,7 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
     gl_save_skipped();
     return c;
 }
-static bool valid_dc(HDC dc)
+static WINAPI TT_NOSP bool valid_dc(HDC dc)
 {
     if (!dc) return false;
     typedef DWORD (WINAPI *got_t)(HANDLE);

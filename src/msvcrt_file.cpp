@@ -314,7 +314,7 @@ static bool spawn_find(const WCHAR *path, bool search, std::u16string &out, bool
     return false;
 }
 void __attribute__((noreturn)) tt_process_shutdown(UINT code);   /* ExitProcess (process_thread.cpp) */
-static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search, bool wide_env = true)
+static WINAPI intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search, bool wide_env = true)
 {
     /* as the CRT: a program name and an argv[0] are required (EINVAL) */
     if (!path || !*path || !argv || !argv[0] || !*argv[0]) { crt_einval(); return -1; }
@@ -370,7 +370,7 @@ static WCHAR **argv_w(const char *const *a, bool acp = false, bool ucrt = false)
     return w;
 }
 static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
-static intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search, bool ucrt = false)
+static WINAPI intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search, bool ucrt = false)
 {
     WCHAR *p = path ? crt_path_to_w(path, ucrt) : NULL;
     WCHAR **a = argv_w(argv, false, ucrt), **e = argv_w(envp, true, ucrt);

@@ -237,7 +237,7 @@ enum { MF_BKMODE, MF_ROP2, MF_POLYFILL, MF_STRETCH, MF_MAPMODE, MF_TEXTALIGN, MF
        MF_ARC, MF_CHORD, MF_PIE, MF_POLYGON, MF_POLYLINE, MF_POLYBEZIER, MF_POLYLINETO, MF_POLYBEZIERTO };
 void tt_mf_int(gdi_dc *dc, int op, int v);
 void tt_mf_color(gdi_dc *dc, int op, COLORREF c);
-void tt_mf_xy(gdi_dc *dc, int op, int x, int y);
+WINAPI void tt_mf_xy(gdi_dc *dc, int op, int x, int y);
 void tt_mf_rect(gdi_dc *dc, int op, int l, int t, int r, int b);
 void tt_mf_roundrect(gdi_dc *dc, int l, int t, int r, int b, int w, int h);
 void tt_mf_arc(gdi_dc *dc, int op, int l, int t, int r, int b, int xs, int ys, int xe, int ye);

@@ -5,7 +5,7 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     std::shared_ptr<Curve> c;
     using Obj::Obj;
     void destroy() override { delete this; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation }); }
     Curve *edit()   /* under the lock */
     {
         if (c.use_count() > 1) {
@@ -251,7 +251,7 @@ template <class I> struct XObj : Obj<I, DCompKind::None>, Xform {
         delete this;
         xform_drain_run(d);
     }
-    HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &g, void **out) override
     {
         return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
     }

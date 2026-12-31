@@ -241,7 +241,7 @@ static size_t mb_case(unsigned cp, char *s, size_t n, bool upper)
     if (tt_nls_case(nullptr, upper, &w, 1, &w, 1) == 1 && crt_wc_char(cp, w, out) == k && memcmp(s, out, (size_t)k)) memcpy(s, out, (size_t)k);
     return (size_t)k;
 }
-static void str_case(char *s, size_t n, bool upper, void *loc, bool ucrt)
+static WINAPI void str_case(char *s, size_t n, bool upper, void *loc, bool ucrt)
 {
     const unsigned char *m = crt_case_of(loc, upper, ucrt);
     const unsigned short *type = crt_pctype_of(loc, ucrt);
