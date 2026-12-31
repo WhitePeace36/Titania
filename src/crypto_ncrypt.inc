@@ -465,15 +465,6 @@ LONG put_prop(const void *v, DWORD n, BYTE *out, DWORD cb, DWORD *res)
     return 0;
 }
 LONG put_wprop(const std::string &s, BYTE *out, DWORD cb, DWORD *res) { std::vector<WCHAR> w = cr::u2w(s); return put_prop(w.data(), (DWORD)w.size() * 2, out, cb, res); }
-/* a UTF-16 property value of cb bytes, NUL-terminated in the copy */
-std::vector<WCHAR> wvalue(const BYTE *in, DWORD cb)
-{
-    std::vector<WCHAR> w(cb / 2);
-    if (cb / 2) memcpy(w.data(), in, cb / 2 * 2);
-    while (!w.empty() && !w.back()) w.pop_back();
-    w.push_back(0);
-    return w;
-}
 DWORD wbytes(const std::vector<WCHAR> &w) { return (DWORD)w.size() * 2; }
 } // namespace
 

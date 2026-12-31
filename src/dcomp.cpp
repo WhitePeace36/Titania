@@ -6065,6 +6065,93 @@ static __attribute__((noinline)) int64_t dcomp_test_h46_drop_item_vec()
     return (run_case(true) && run_case(false)) ? 1 : 0;
 }
 
+static __attribute__((noinline)) int64_t dcomp_test_h25_compose_longjmp()
+{
+    /* H25 RD #5: compose_with else-branch must heap-box drop across non-SEH longjmp. */
+    static jmp_buf h25_jb;
+    static int h25_rel_a, h25_rel_b, h25_off_stack;
+    static uintptr_t h25_sp_ref;
+    h25_rel_a = 0; h25_rel_b = 0; h25_off_stack = 0;
+    h25_sp_ref = (uintptr_t)__builtin_frame_address(0);
+    struct MockTex final : tt::IUnknown {
+        int which;
+        explicit MockTex(int w) : which(w) {}
+        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+        ULONG WINAPI AddRef() override { return 1; }
+        ULONG WINAPI Release() override
+        {
+            if (which == 0) {
+                h25_rel_a++;
+                for (auto *e = tt_undos.top; e-- != tt_undos.e;) {
+                    if (e->undo == drop_item_vec_free && e->obj) {
+                        uintptr_t p = (uintptr_t)e->obj;
+                        uintptr_t diff = p > h25_sp_ref ? p - h25_sp_ref : h25_sp_ref - p;
+                        if (diff > 65536u) h25_off_stack = 1;
+                        break;
+                    }
+                }
+                _longjmp(h25_jb, 1);
+            }
+            h25_rel_b++;
+            return 0;
+        }
+    };
+    Core core;
+    MockTex mtA(0), mtB(1), mDev1(2), mDev2(3);
+    ComNode *d1 = new (std::nothrow) ComNode(&mDev1);
+    ComNode *d2 = new (std::nothrow) ComNode(&mDev2);
+    ComNode *txA = new (std::nothrow) ComNode(&mtA);
+    ComNode *txB = new (std::nothrow) ComNode(&mtB);
+    Target *t = new (std::nothrow) Target(&core);
+    if (!d1 || !d2 || !txA || !txB || !t) {
+        delete d1; delete d2; delete txA; delete txB; delete t;
+        return -1;
+    }
+    txA->refs = 0; txB->refs = 0;   /* collect() pins 0 -> 1 so drop triggers Release() */
+    Surface sA(&core), sB(&core);
+    sA.d3d = d1; sA.tex = txA; sA.w = 64; sA.h = 64;
+    sB.d3d = d1; sB.tex = txB; sB.w = 64; sB.h = 64;
+    Node nA = {}, nB = {};
+    nA.content = static_cast<IDCompVirtualSurface *>(&sA); nA.alpha = 1.0f; nA.cut = { 0, 0, 64, 64 };
+    nB.content = static_cast<IDCompVirtualSurface *>(&sB); nB.alpha = 1.0f; nB.cut = { 0, 0, 64, 64 };
+    t->scene.nodes.push_back(nA);
+    t->scene.nodes.push_back(nB);
+    Ctx empty_ctx(NULL);
+    ComNode *other = NULL;
+    auto run_inner = +[](Target *tgt, ComNode *dev2, const Ctx &c, ComNode **oth) __attribute__((noinline)) {
+        tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
+        pthread_mutex_lock(&lock);
+        compose_with(tgt, dev2, c, oth, false, pres_u);
+        pthread_mutex_unlock(&lock);
+    };
+    volatile unsigned saved_locks = tt_unwind_locks.n;
+#if !TT_64
+    volatile uintptr_t saved_fs0 = tt_undo_chain();
+#endif
+    volatile int jumped = 0;
+    if (!_setjmp(h25_jb)) {
+        run_inner(t, d2, empty_ctx, &other);
+    } else {
+        jumped = 1;
+        tt_unwind_locks.n = saved_locks;
+#if !TT_64
+        tt_undo_chain_set(saved_fs0);
+#endif
+    }
+    auto clobber = []() __attribute__((noinline)) {
+        volatile unsigned char z[4096];
+        for (size_t i = 0; i < sizeof z; i++) z[i] = 0xCCu;
+    };
+    clobber();
+    tt_undo_left();
+    if (other) other->release();
+    t->scene.nodes.clear();
+    delete t;
+    delete d1;
+    delete d2;
+    return (jumped == 1 && h25_rel_a == 1 && h25_rel_b == 1 && h25_off_stack == 1) ? 1 : 0;
+}
+
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
  * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often
  * it looked what to do; 8: fairness waits that ran out (2 ms); 9: targets whose swapchain has alpha; 10: the next swapchain cannot be made; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
@@ -6075,91 +6162,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
     if (what & 0x40000000) return shot_pixel((UINT)what & 0x3FFF, (UINT)what >> 14 & 0x3FFF);
     if (what == 15) return dcomp_test_h46_animator_due_seh();
     if (what == 16) return dcomp_test_h46_drop_item_vec();
-    if (what == 12) {
-        /* H25 RD #5: compose_with else-branch must heap-box drop across non-SEH longjmp. */
-        static jmp_buf h25_jb;
-        static int h25_rel_a, h25_rel_b, h25_off_stack;
-        static uintptr_t h25_sp_ref;
-        h25_rel_a = 0; h25_rel_b = 0; h25_off_stack = 0;
-        h25_sp_ref = (uintptr_t)__builtin_frame_address(0);
-        struct MockTex final : tt::IUnknown {
-            int which;
-            explicit MockTex(int w) : which(w) {}
-            HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
-            ULONG WINAPI AddRef() override { return 1; }
-            ULONG WINAPI Release() override
-            {
-                if (which == 0) {
-                    h25_rel_a++;
-                    for (auto *e = tt_undos.top; e-- != tt_undos.e;) {
-                        if (e->undo == drop_item_vec_free && e->obj) {
-                            uintptr_t p = (uintptr_t)e->obj;
-                            uintptr_t diff = p > h25_sp_ref ? p - h25_sp_ref : h25_sp_ref - p;
-                            if (diff > 65536u) h25_off_stack = 1;
-                            break;
-                        }
-                    }
-                    _longjmp(h25_jb, 1);
-                }
-                h25_rel_b++;
-                return 0;
-            }
-        };
-        Core core;
-        MockTex mtA(0), mtB(1), mDev1(2), mDev2(3);
-        ComNode *d1 = new (std::nothrow) ComNode(&mDev1);
-        ComNode *d2 = new (std::nothrow) ComNode(&mDev2);
-        ComNode *txA = new (std::nothrow) ComNode(&mtA);
-        ComNode *txB = new (std::nothrow) ComNode(&mtB);
-        Target *t = new (std::nothrow) Target(&core);
-        if (!d1 || !d2 || !txA || !txB || !t) {
-            delete d1; delete d2; delete txA; delete txB; delete t;
-            return -1;
-        }
-        txA->refs = 0; txB->refs = 0;   /* collect() pins 0 -> 1 so drop triggers Release() */
-        Surface sA(&core), sB(&core);
-        sA.d3d = d1; sA.tex = txA; sA.w = 64; sA.h = 64;
-        sB.d3d = d1; sB.tex = txB; sB.w = 64; sB.h = 64;
-        Node nA = {}, nB = {};
-        nA.content = static_cast<IDCompVirtualSurface *>(&sA); nA.alpha = 1.0f; nA.cut = { 0, 0, 64, 64 };
-        nB.content = static_cast<IDCompVirtualSurface *>(&sB); nB.alpha = 1.0f; nB.cut = { 0, 0, 64, 64 };
-        t->scene.nodes.push_back(nA);
-        t->scene.nodes.push_back(nB);
-        Ctx empty_ctx(NULL);
-        ComNode *other = NULL;
-        auto run_inner = +[](Target *tgt, ComNode *dev2, const Ctx &c, ComNode **oth) __attribute__((noinline)) {
-            tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
-            pthread_mutex_lock(&lock);
-            compose_with(tgt, dev2, c, oth, false, pres_u);
-            pthread_mutex_unlock(&lock);
-        };
-        unsigned saved_locks = tt_unwind_locks.n;
-#if !TT_64
-        uintptr_t saved_fs0 = tt_undo_chain();
-#endif
-        int jumped = 0;
-        if (!_setjmp(h25_jb)) {
-            run_inner(t, d2, empty_ctx, &other);
-        } else {
-            jumped = 1;
-            tt_unwind_locks.n = saved_locks;
-#if !TT_64
-            tt_undo_chain_set(saved_fs0);
-#endif
-        }
-        auto clobber = []() __attribute__((noinline)) {
-            volatile unsigned char z[4096];
-            for (size_t i = 0; i < sizeof z; i++) z[i] = 0xCCu;
-        };
-        clobber();
-        tt_undo_left();
-        if (other) other->release();
-        t->scene.nodes.clear();
-        delete t;
-        delete d1;
-        delete d2;
-        return (jumped == 1 && h25_rel_a == 1 && h25_rel_b == 1 && h25_off_stack == 1) ? 1 : 0;
-    }
+    if (what == 12) return dcomp_test_h25_compose_longjmp();
     if (what == 13) {
         /* H31/H57: inspect FactoryMedia::CreateSwapChainForCompositionSurfaceHandle obj_pin entry & raw_obj refs. */
         static tt_object *h31_surf_obj = nullptr;

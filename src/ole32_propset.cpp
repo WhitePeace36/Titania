@@ -1714,12 +1714,10 @@ public:
             for (ULONG i = 0; i < n; i++) {
                 if (klist[i] == PID_DICTIONARY) continue;
                 if (nm_ptrs[i]) {
-                    size_t wlen = 0, wbytes = 0;
-                    if (!tt_peek_len(nm_ptrs[i], &wlen)) return E_POINTER;
-                    if (!tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY;
                     has_nm[i] = 1;
-                    if (!tt_probe_try_resize_str(nlist[i], wlen)) return E_OUTOFMEMORY;
-                    if (wlen && !tt_peek_copy(&nlist[i][0], nm_ptrs[i], wbytes)) return E_POINTER;
+                    tt_probe_str_status st = tt_peek_cstr_u16(nm_ptrs[i], nlist[i], SIZE_MAX, false);
+                    if (st == TT_PROBE_STR_OOM) return E_OUTOFMEMORY;
+                    if (st != TT_PROBE_STR_OK) return E_POINTER;
                 }
             }
         }

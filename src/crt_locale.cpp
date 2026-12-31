@@ -1059,6 +1059,7 @@ size_t wcsnlen_(const WCHAR *s, size_t n) { size_t i = 0; while (i < n && s[i]) 
 template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
 {
     if (!a || !b) { crt_refuse<D>(); return NLSCMPERROR; }
+    if (n > (size_t)PTRDIFF_MAX) n = (size_t)PTRDIFF_MAX;
     crt_locinfo *li = crt_locinfo_of(loc, U);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     if (!l) {
@@ -1091,9 +1092,9 @@ template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_w(const WCH
 }
 }
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt_strcoll(const char *a, const char *b) { return coll_a<D, U>(a, b, PTRDIFF_MAX, false, nullptr); }
-template <bool U> static CDECL int strcoll_l_(const char *a, const char *b, void *l) { return coll_a<CRT_SHARED, U>(a, b, SIZE_MAX, false, l); }
+template <bool U> static CDECL int strcoll_l_(const char *a, const char *b, void *l) { return coll_a<CRT_SHARED, U>(a, b, PTRDIFF_MAX, false, l); }
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__stricoll(const char *a, const char *b) { return coll_a<D, U>(a, b, PTRDIFF_MAX, true, nullptr); }
-template <bool U> static CDECL int stricoll_l_(const char *a, const char *b, void *l) { return coll_a<CRT_SHARED, U>(a, b, SIZE_MAX, true, l); }
+template <bool U> static CDECL int stricoll_l_(const char *a, const char *b, void *l) { return coll_a<CRT_SHARED, U>(a, b, PTRDIFF_MAX, true, l); }
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strncoll(const char *a, const char *b, size_t n) { if (D != CRT_SHARED && n > INT_MAX) { crt_refuse<D>(); return NLSCMPERROR; } return coll_a<D, U>(a, b, n, false, nullptr); }
 template <bool U> static CDECL int strncoll_l_(const char *a, const char *b, size_t n, void *l) { return coll_a<CRT_SHARED, U>(a, b, n, false, l); }
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strnicoll(const char *a, const char *b, size_t n) { if (D != CRT_SHARED && n > INT_MAX) { crt_refuse<D>(); return NLSCMPERROR; } return coll_a<D, U>(a, b, n, true, nullptr); }

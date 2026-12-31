@@ -867,7 +867,7 @@ public:
         auto call_qword_slot = [b](size_t slot, QWORD *out) -> HRESULT {
             void *fn_ptr = nullptr;
             if (!tt_peek_com_slot(b, slot, &fn_ptr, true)) return E_POINTER;
-            tt::GuestScratch<QWORD> st;
+            alignas(8) tt::GuestScratch<uint64_t> st;
             if (!st) return E_OUTOFMEMORY;
             *st.ptr = 0;
             tt::UnwindUndo st_undo(st.heap ? (void *)st.get() : nullptr,
@@ -875,7 +875,7 @@ public:
             HRESULT hr = E_FAIL;
             {
                 tt::AppCall app;
-                hr = reinterpret_cast<HRESULT (WINAPI *)(void *, QWORD *)>(fn_ptr)(b, st.get());
+                hr = reinterpret_cast<HRESULT (WINAPI *)(void *, QWORD *)>(fn_ptr)(b, reinterpret_cast<QWORD *>(st.get()));
             }
             if (hr >= 0) *out = *st.ptr;
             st_undo.end();

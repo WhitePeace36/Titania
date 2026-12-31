@@ -266,8 +266,10 @@ ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_
 ntdll_get_counters_fn shim_get_counters_fn; /* __tt_ntdll_get_counters resolved from shim_handle */
 void *shim_sig_trampolines[5];       /* 0:sys 1:fault 2:trap 3:ctrl 4:usr1 inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
+#ifdef __x86_64__
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
 void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
+#endif
 uint64_t g_ucall_disp_0xd_hits;
 void record_shim(void *h)
 {

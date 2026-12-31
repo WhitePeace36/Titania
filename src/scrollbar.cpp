@@ -452,7 +452,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
 }
 LRESULT scroll_msg(HWND h, int bar, int code, int pos)
 {
-    bool vert; RECT r;
+    bool vert = false; RECT r;
     bar_rect(h, bar, &r, &vert);
     if (bar == SB_HORZ) vert = false; else if (bar == SB_VERT) vert = true;
     WPARAM wp = (WPARAM)(DWORD)UI_MAKELONG(code, pos);

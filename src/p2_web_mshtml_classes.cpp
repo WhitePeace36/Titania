@@ -423,15 +423,6 @@ static void free_guest_heap_m(void *p)
     if (p) tt_heap_free(p);
 }
 
-static void *stage_guest_bytes_m(tt::CallRefs &refs, const void *src, size_t n)
-{
-    void *p = tt_heap_alloc(n ? n : 1, false);
-    if (!p) return nullptr;
-    if (n && src) memcpy(p, src, n);
-    refs.hold(p, free_guest_heap_m);
-    return p;
-}
-
 static WCHAR *stage_guest_wstr_m(tt::CallRefs &refs, const std::u16string &s)
 {
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);

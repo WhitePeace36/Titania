@@ -261,10 +261,6 @@ static inline __attribute__((always_inline)) bool tp_valid_ms(const void *p, uin
     if (!tt_peek_i64(p, &m)) return false;
     return (uint64_t)m == tp_magic_val_ms(p, kind);
 }
-bool tp_valid_locked(const void *p, uint8_t kind)
-{
-    return tp_valid_ms(p, kind);
-}
 static inline void tp_signal_event(HANDLE h)
 {
     if (!h) return;

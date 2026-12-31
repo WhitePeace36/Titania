@@ -456,7 +456,7 @@ HRESULT File::create(Backing *b, int version, bool keep_tail)
     parent.assign(dir.size(), NOSTREAM);
     egen.assign(dir.size(), 0);
     for (auto &g : egen) g = gen_next++;
-    fat_dirty = { true }; minifat_dirty.clear(); dir_dirty = { true };
+    fat_dirty.assign(1, true); minifat_dirty.clear(); dir_dirty.assign(1, true);
     tree_dirty.clear();
     hdr_dirty = true;
     chains.clear();

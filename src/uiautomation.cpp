@@ -3511,12 +3511,35 @@ static void uia_cleanup_dispatch(void *p)
     delete ds;
 }
 
+struct UiaDispatchExtra {
+    int te_change_type = 0;
+    SAFEARRAY *te_text_change = nullptr;
+    UiaChangeInfo_ *chg_ptr = nullptr;
+    int chg_count = 0;
+    int notif_kind = 0;
+    int notif_proc = 0;
+    BSTR notif_disp = nullptr;
+    BSTR notif_act = nullptr;
+    int kind = EvArgs_Simple;
+};
+
 void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int prop_id,
                         UiaEventArgs_ *args, const VARIANT *new_prop_val,
                         int struct_change_type, const int *rt_ids, int rt_len,
-                        ITextRangeProvider_ *active_tr = nullptr)
+                        ITextRangeProvider_ *active_tr = nullptr,
+                        const UiaDispatchExtra *extra = nullptr)
 {
     if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) <= 0) return;
+
+    const int args_type = extra ? extra->kind : EvArgs_Simple;
+    const int raised_te_type = (args_type == EvArgs_TextEditTextChanged) ? extra->te_change_type : 0;
+    SAFEARRAY *const te_text_change = (args_type == EvArgs_TextEditTextChanged) ? extra->te_text_change : nullptr;
+    UiaChangeInfo_ *const chg_ptr = (args_type == EvArgs_Changes) ? extra->chg_ptr : nullptr;
+    const int chg_count = (args_type == EvArgs_Changes) ? extra->chg_count : 0;
+    const int notif_kind = (args_type == EvArgs_Notification) ? extra->notif_kind : 0;
+    const int notif_proc = (args_type == EvArgs_Notification) ? extra->notif_proc : 0;
+    BSTR const notif_disp = (args_type == EvArgs_Notification) ? extra->notif_disp : nullptr;
+    BSTR const notif_act = (args_type == EvArgs_Notification) ? extra->notif_act : nullptr;
 
     /* Precompute provider HWND, RuntimeId & ancestor chain OUTSIDE g_uia_lock (never call user32/COM under lock) */
     HWND desktop_hwnd = get_desktop_hwnd();
@@ -3563,15 +3586,12 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         }
     }
 
-    /* Pre-copy change IDs and text-edit change type outside g_uia_lock so no guest pointer is read under lock. */
-    int raised_te_type = (args && args->Type == EvArgs_TextEditTextChanged)
-        ? reinterpret_cast<UiaTextEditTextChangedEventArgs_ *>(args)->TextEditChangeType : 0;
-    if (event_id == EVT_Changes && args && args->Type == EvArgs_Changes) {
-        auto *ca = reinterpret_cast<UiaChangesEventArgs_ *>(args);
-        if (ca->pUiaChanges && ca->EventIdCount > 0) {
-            for (int i = 0; i < ca->EventIdCount; ++i) {
+    /* Pre-copy change IDs outside g_uia_lock so no guest pointer is read under lock. */
+    if (event_id == EVT_Changes && args_type == EvArgs_Changes) {
+        if (chg_ptr && chg_count > 0) {
+            for (int i = 0; i < chg_count; ++i) {
                 int id = 0;
-                if (!tt_peek_copy(&id, &ca->pUiaChanges[i].uiaId, sizeof id)) break;
+                if (!tt_peek_copy(&id, &chg_ptr[i].uiaId, sizeof id)) break;
                 if (!pre->raised_change_tb.append(&id, sizeof id)) break;
             }
         }
@@ -3719,28 +3739,25 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             ds->cur_el = nullptr;
             if (el) el->Release();
         }
-        if (sub->com_textedit_handler && args && args->Type == EvArgs_TextEditTextChanged) {
-            auto *ta = reinterpret_cast<UiaTextEditTextChangedEventArgs_ *>(args);
+        if (sub->com_textedit_handler && args_type == EvArgs_TextEditTextChanged) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
             ds->cur_el = el;
-            { tt::AppCall app; sub->com_textedit_handler->HandleTextEditTextChangedEvent(el, ta->TextEditChangeType, ta->pTextChange); }
+            { tt::AppCall app; sub->com_textedit_handler->HandleTextEditTextChangedEvent(el, raised_te_type, te_text_change); }
             ds->cur_el = nullptr;
             if (el) el->Release();
         }
-        if (sub->com_changes_handler && args && args->Type == EvArgs_Changes) {
-            auto *ca = reinterpret_cast<UiaChangesEventArgs_ *>(args);
+        if (sub->com_changes_handler && args_type == EvArgs_Changes) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
             ds->cur_el = el;
-            { tt::AppCall app; sub->com_changes_handler->HandleChangesEvent(el, ca->pUiaChanges, ca->EventIdCount); }
+            { tt::AppCall app; sub->com_changes_handler->HandleChangesEvent(el, chg_ptr, chg_count); }
             ds->cur_el = nullptr;
             if (el) el->Release();
         }
-        if (sub->com_notif_handler && args && args->Type == EvArgs_Notification) {
-            auto *na = reinterpret_cast<UiaNotificationEventArgs_ *>(args);
+        if (sub->com_notif_handler && args_type == EvArgs_Notification) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
             ds->cur_el = el;
-            { tt::AppCall app; sub->com_notif_handler->HandleNotificationEvent(el, na->NotificationKind, na->NotificationProcessing,
-                                                                               na->DisplayString, na->ActivityId); }
+            { tt::AppCall app; sub->com_notif_handler->HandleNotificationEvent(el, notif_kind, notif_proc,
+                                                                               notif_disp, notif_act); }
             ds->cur_el = nullptr;
             if (el) el->Release();
         }
@@ -8335,8 +8352,12 @@ static WINAPI HRESULT tt_UiaRaiseTextEditTextChangedEvent(IRawElementProviderSim
     args.EventId = EVT_TextEdit_TextChanged;
     args.TextEditChangeType = text_edit_change_type;
     args.pTextChange = changed_data;
+    UiaDispatchExtra ex = {};
+    ex.kind = EvArgs_TextEditTextChanged;
+    ex.te_change_type = text_edit_change_type;
+    ex.te_text_change = changed_data;
     dispatch_uia_event(provider, EVT_TextEdit_TextChanged, 0,
-                       reinterpret_cast<UiaEventArgs_ *>(&args), nullptr, 0, nullptr, 0);
+                       reinterpret_cast<UiaEventArgs_ *>(&args), nullptr, 0, nullptr, 0, nullptr, &ex);
     return S_OK;
 }
 
@@ -8356,8 +8377,14 @@ static WINAPI HRESULT tt_UiaRaiseNotificationEvent(IRawElementProviderSimple_ *p
     args.NotificationProcessing = notification_processing;
     args.DisplayString = display_str;
     args.ActivityId = activity_id;
+    UiaDispatchExtra ex = {};
+    ex.kind = EvArgs_Notification;
+    ex.notif_kind = notification_kind;
+    ex.notif_proc = notification_processing;
+    ex.notif_disp = display_str;
+    ex.notif_act = activity_id;
     dispatch_uia_event(provider, EVT_Notification, 0,
-                       reinterpret_cast<UiaEventArgs_ *>(&args), nullptr, 0, nullptr, 0);
+                       reinterpret_cast<UiaEventArgs_ *>(&args), nullptr, 0, nullptr, 0, nullptr, &ex);
     return S_OK;
 }
 
@@ -8377,8 +8404,12 @@ static WINAPI HRESULT tt_UiaRaiseChangesEvent(IRawElementProviderSimple_ *provid
     args.EventId = EVT_Changes;
     args.EventIdCount = event_id_count;
     args.pUiaChanges = uia_changes;
+    UiaDispatchExtra ex = {};
+    ex.kind = EvArgs_Changes;
+    ex.chg_ptr = uia_changes;
+    ex.chg_count = event_id_count;
     dispatch_uia_event(provider, EVT_Changes, 0,
-                       reinterpret_cast<UiaEventArgs_ *>(&args), nullptr, 0, nullptr, 0);
+                       reinterpret_cast<UiaEventArgs_ *>(&args), nullptr, 0, nullptr, 0, nullptr, &ex);
     return S_OK;
 }
 

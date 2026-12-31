@@ -25875,3 +25875,9 @@ src/oleaut32_ext.cpp                   ^test_sib_fiber_tls_core_1440\b
 src/oleaut32_typelib.cpp               ^test_sib_fiber_tls_core_1440\b
 src/crypt_sip.cpp                      ^test_sib_fiber_tls_core_1440\b
 tests/test_sib_fiber_tls_core_1440.c   ^test_sib_fiber_tls_core_1440\b
+src/uiautomation.cpp                   ^test_o3_safety_1440\b
+src/crt_locale.cpp                     ^test_o3_safety_1440\b
+src/scrollbar.cpp                      ^test_o3_safety_1440\b
+src/ole32_propset.cpp                  ^test_o3_safety_1440\b
+src/shell32_pidl.cpp                   ^test_o3_safety_1440\b
+tests/test_o3_safety_1440.c            ^test_o3_safety_1440\b

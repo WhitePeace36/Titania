@@ -1822,7 +1822,7 @@ static std::vector<BYTE> unpack_triggers(const std::string &hex, BYTE *at)
     ti.triggers = at + ta;
     for (DWORD i = 0; ok && i < ti.count; i++) {
         trigger_ t = {};
-        guid_ g;
+        guid_ g = {};
         t.type = num(); t.action = num();
         bool sub = num() != 0;
         take(&g, sizeof g);

@@ -1081,11 +1081,11 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (shfd >= 0) {
             struct stat sst;
             tt_spawn_shared sh_hdr;
+            static_assert(sizeof(sh_hdr.size) <= sizeof(size_t));
             if (!fstat(shfd, &sst) && sst.st_size >= (off_t)sizeof(tt_spawn_shared) &&
                 tt_pread_all(shfd, &sh_hdr, sizeof sh_hdr, 0) &&
                 sh_hdr.magic == SPAWN_MAGIC && sh_hdr.size >= sizeof(tt_spawn_shared) &&
-                (uint64_t)sh_hdr.size <= (uint64_t)sst.st_size &&
-                (uint64_t)sh_hdr.size <= (uint64_t)SIZE_MAX) {
+                (uint64_t)sh_hdr.size <= (uint64_t)sst.st_size) {
                 void *sm = spawn_eos_mmap((size_t)sh_hdr.size, shfd);
                 if (sm != MAP_FAILED) {
                     o->u.process.shared = (tt_spawn_shared *)sm;
@@ -1350,9 +1350,10 @@ void tt_spawn_child_init(void)
      * descriptor number there is not ours (bug: it was mapped and closed) */
     if (!ino_s || fstat(fd, &st) || (unsigned long long)st.st_ino != ino || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
     tt_spawn_shared sh_hdr;
+    static_assert(sizeof(sh_hdr.size) <= sizeof(size_t));
     if (!tt_pread_all(fd, &sh_hdr, sizeof sh_hdr, 0) ||
         sh_hdr.magic != SPAWN_MAGIC || sh_hdr.size < sizeof(tt_spawn_shared) ||
-        (uint64_t)sh_hdr.size > (uint64_t)st.st_size || (uint64_t)sh_hdr.size > (uint64_t)SIZE_MAX) {
+        (uint64_t)sh_hdr.size > (uint64_t)st.st_size) {
         close(fd);
         return;
     }

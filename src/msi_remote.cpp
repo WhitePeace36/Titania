@@ -45,8 +45,8 @@ struct Wire {
     std::vector<uint8_t> b;
     size_t pos = 0;
     bool bad = false;
-    Wire &u(uint32_t v) { uint8_t *p = (uint8_t *)&v; b.insert(b.end(), p, p + 4); return *this; }
-    Wire &s(const ustr &v) { u((uint32_t)v.size()); const uint8_t *p = (const uint8_t *)v.data(); b.insert(b.end(), p, p + v.size() * 2); return *this; }
+    Wire &u(uint32_t v) { size_t o = b.size(); b.resize(o + 4); memcpy(b.data() + o, &v, 4); return *this; }
+    Wire &s(const ustr &v) { u((uint32_t)v.size()); size_t n = v.size() * 2; if (n) { size_t o = b.size(); b.resize(o + n); memcpy(b.data() + o, v.data(), n); } return *this; }
     Wire &rec(const Record *r)
     {
         if (!r) return u(~0u);

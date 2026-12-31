@@ -3894,8 +3894,10 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
         if (!tt_peek_copy(folder.data(), pidlFolder, sz) || safe_pidl_size_bounded(folder.data(), sz) != sz)
             return E_INVALIDARG;
     } else {
+        folder.clear();
         if (!tt::try_vec_grow(folder, 2)) return E_OUTOFMEMORY;
-        folder.resize(2, 0);
+        folder.push_back(0);
+        folder.push_back(0);
     }
     std::vector<std::vector<uint8_t>> items;
     if (cidl > 0 && !tt::try_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;

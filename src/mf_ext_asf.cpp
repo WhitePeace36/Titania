@@ -1548,7 +1548,7 @@ public:
         bool have_fp = false;
         HRESULT hr = S_OK;
         while (hr >= 0 && objs.remaining() >= 24) {
-            uint64_t osize;
+            uint64_t osize = 0;
             read_guid(objs, &g);
             objs.read_u64(&osize);
             if (osize < 24 || osize - 24 > objs.remaining()) { hr = MF_E_ASF_INVALIDDATA_; break; }
@@ -1574,7 +1574,7 @@ public:
             if (n - (size_t)size < DATA_OBJECT_HEADER) hr = MF_E_ASF_PARSINGINCOMPLETE_;
             else {
                 tt::ByteReader d(p + size, DATA_OBJECT_HEADER);
-                uint64_t dsize, packets;
+                uint64_t dsize = 0, packets = 0;
                 GUID fid;
                 read_guid(d, &g); d.read_u64(&dsize); read_guid(d, &fid); d.read_u64(&packets);
                 if (!guid_eq(g, ASF_Data_Object)) hr = MF_E_ASF_INVALIDDATA_;
@@ -1686,7 +1686,7 @@ public:
             hr = prof->add_stream(c);
         }
         if (hr >= 0 && r.remaining() >= 24) {   /* an embedded Stream Properties Object */
-            GUID g; uint64_t osize;
+            GUID g; uint64_t osize = 0;
             read_guid(r, &g);
             r.read_u64(&osize);
             if (guid_eq(g, ASF_Stream_Properties_Object) && osize >= 24 && osize - 24 <= r.remaining())
@@ -2633,7 +2633,7 @@ public:
 class Indexer final : public tt::Com<Indexer, IMFASFIndexer_> {
     struct KeyEntry { uint64_t time; uint32_t pkt; };
     struct Index {
-        WORD stream;
+        WORD stream = 0;
         QWORD interval = 10000000;   /* 100 ns; 1 s by default */
         bool generate = false;
         std::vector<std::pair<uint32_t, uint16_t>> entries;   /* packet number, packet count */
@@ -2752,7 +2752,7 @@ public:
         std::vector<Index> found;
         tt::ByteReader r((const uint8_t *)data.data(), data.size());
         while (r.remaining() >= 24) {
-            GUID g; uint64_t size;
+            GUID g; uint64_t size = 0;
             read_guid(r, &g); r.read_u64(&size);
             if (size < 24 || size - 24 > r.remaining()) return MF_E_ASF_INVALIDDATA_;
             tt::ByteReader body = r.sub((size_t)size - 24);
@@ -2765,7 +2765,7 @@ public:
             Index ix;
             ix.interval = interval;
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t pkt; uint16_t cnt;
+                uint32_t pkt = 0; uint16_t cnt = 0;
                 body.read_u32(&pkt); body.read_u16(&cnt);
                 ix.entries.emplace_back(pkt, cnt);
             }

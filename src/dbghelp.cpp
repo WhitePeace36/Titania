@@ -8608,7 +8608,7 @@ static WINAPI ULONG tt_SymGetFileLineOffsets64(HANDLE process, const char *mod_n
             return LINE_ERROR;
         }
     }
-    std::vector<std::pair<ULONG, DWORD64>> hits;
+    std::vector<std::pair<ULONG, uint64_t>> hits;
     ULONG max_line = 0;
     {
         tt::ScopedLock l(sym_lock);

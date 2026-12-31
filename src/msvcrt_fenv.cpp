@@ -196,7 +196,7 @@ template <crt_dll D> static CDECL TT_NOSP int tt__controlfp_s(unsigned *cur, uns
 /* __control87_2 (x86): the x87 and SSE2 words separately; either pointer may be NULL */
 static CDECL TT_NOSP int tt___control87_2(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
 {
-    unsigned x, s;
+    unsigned x = 0, s = 0;
     control_both(nw, mask, x87 ? &x : nullptr, sse ? &s : nullptr);
     if (x87) memcpy(x87, &x, sizeof x);
     if (sse) memcpy(sse, &s, sizeof s);
@@ -207,7 +207,7 @@ static CDECL TT_NOSP unsigned tt__statusfp(void) { TT_LEAF(); return status_hw(n
 #ifndef __x86_64__
 static CDECL TT_NOSP void tt__statusfp2(unsigned *x87, unsigned *sse)
 {
-    unsigned x, s;
+    unsigned x = 0, s = 0;
     status_hw(x87 ? &x : nullptr, sse ? &s : nullptr);
     if (x87) memcpy(x87, &x, sizeof x);
     if (sse) memcpy(sse, &s, sizeof s);

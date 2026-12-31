@@ -1144,7 +1144,9 @@ public:
     {
         const tt_joy_layout &l = d->lay;
         const tt_pad_layout &pl = d->play;
-        const UINT32 nbtn = (UINT32)d->raw_nbtn, nsw = (UINT32)d->raw_nsw, nax = (UINT32)d->raw_nax;
+        const UINT32 nbtn = std::min<UINT32>((UINT32)d->raw_nbtn, 128u),
+                     nsw = std::min<UINT32>((UINT32)d->raw_nsw, 4u),
+                     nax = std::min<UINT32>((UINT32)d->raw_nax, 16u);
         uint32_t gen = __atomic_load_n(&g_joy_event_gen, __ATOMIC_ACQUIRE);
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
@@ -1200,7 +1202,9 @@ public:
     HRESULT WINAPI GetCurrentReading(UINT32 nb, BYTE *buttons, UINT32 ns, INT32 *switches, UINT32 na, DOUBLE *axes, ULONGLONG *ts) override
     {
         Dev *d = dev;
-        const UINT32 nbtn = (UINT32)d->raw_nbtn, nsw = (UINT32)d->raw_nsw, nax = (UINT32)d->raw_nax;
+        const UINT32 nbtn = std::min<UINT32>((UINT32)d->raw_nbtn, 128u),
+                     nsw = std::min<UINT32>((UINT32)d->raw_nsw, 4u),
+                     nax = std::min<UINT32>((UINT32)d->raw_nax, 16u);
         size_t sb = (size_t)ns * sizeof(*switches), ab = (size_t)na * sizeof(*axes);
         if (__builtin_expect(!ts || (nb && !buttons) ||
                              (ns && (!switches || ns > SIZE_MAX / sizeof(*switches))) ||

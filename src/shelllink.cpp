@@ -712,12 +712,17 @@ static tt_wstr *lnk_env_field(tt_lnk &l, DWORD sig)
 {
     return sig == 0xA0000001u ? &l.env_target : sig == 0xA0000007u ? &l.icon_env : sig == 0xA0000006u ? &l.darwin : nullptr;
 }
+static inline bool size_exceeds_ptrdiff(DWORD n)
+{
+    if constexpr (sizeof(ptrdiff_t) <= sizeof(DWORD)) return n > (DWORD)PTRDIFF_MAX;
+    return false;
+}
 template <class I> HRESULT WINAPI TearOff<I>::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 HRESULT WINAPI DataList::AddDataBlock(void *block)
 {
     DWORD n = 0;
     if (!block || !tt_peek_copy(&n, block, 4)) return E_INVALIDARG;
-    if (n < 8 || (uint64_t)n > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(block, n)) return E_INVALIDARG;
+    if (n < 8 || size_exceeds_ptrdiff(n) || !tt_mem_readable(block, n)) return E_INVALIDARG;
     std::vector<uint8_t> b;
     if (!tt::try_vec_grow(b, n)) return E_OUTOFMEMORY;
     b.resize(n);

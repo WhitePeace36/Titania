@@ -209,7 +209,7 @@ std::vector<ifc> tt_net::interfaces()
         i.speed = speed_bps_of(sp);
         if (i.iftype != 24) {
             unsigned b[8]; int n = sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]);
-            if (n >= 6) { i.maclen = n; for (int k = 0; k < n; k++) i.mac[k] = (uint8_t)b[k]; }
+            if (n >= 6 && n <= 8) { i.maclen = n; for (int k = 0; k < n; k++) i.mac[k] = (uint8_t)b[k]; }
             tt_devenum_nic_info hw;
             bool hw_ok = i.physical && tt_devenum_nic(i.name, hw);
             if (!hw_ok) i.physical = false;

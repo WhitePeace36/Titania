@@ -5397,7 +5397,7 @@ void resolve(Key *p, const char16_t *sub, int view, Key **start, const char16_t 
         c[nt++] = { s, (size_t)(e - s) };
         s = e;
     }
-    Comp out[TOP + 1];
+    Comp out[TOP + 1] = {};
     size_t m = 0, outn = 0;
     if (!(view == 32 ? view32(hive, c, nt, &m, out, &outn) : view64(hive, c, nt, &m, out, &outn))) return;
     size_t k = 0;   /* the first component that changes */
