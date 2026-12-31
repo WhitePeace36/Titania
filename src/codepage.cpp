@@ -1067,54 +1067,64 @@ static inline const cp_table *conv_table(unsigned cp)
     if (cp == tt_acp) return tt_acp_table;
     return cp == 65001 ? nullptr : tt_cp_find(cp);
 }
-WINAPI int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
+static WINAPI __attribute__((noinline, cold)) int mb_to_utf16_utf7(const char *s, int slen, WCHAR *out, int outlen)
+{
+    int n = slen < 0 ? (int)strlen(s) + 1 : slen;
+    if (!n) return 0;
+    if (out && outlen <= 0) return -1;
+    return tt_utf7_mbstowcs(s, n, out, out ? outlen : 0);
+}
+static WINAPI __attribute__((noinline, cold)) int mb_to_utf16_symbol(const char *s, int slen, WCHAR *out, int outlen)
+{
+    int n = slen < 0 ? (int)strlen(s) + 1 : slen;
+    if (!out) return n;
+    if (!n) return 0;
+    if (outlen <= 0) return -1;
+    int k = n < outlen ? n : outlen;
+    for (int i = 0; i < k; i++) { unsigned char c = (unsigned char)s[i]; out[i] = c < 0x20 ? c : (WCHAR)(c + 0xF000); }
+    return k < n ? -1 : k;
+}
+static WINAPI __attribute__((noinline, cold)) int utf16_to_mb_utf7(const WCHAR *w, int wlen, char *out, int outlen)
+{
+    int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
+    if (!n) return 0;
+    if (out && outlen <= 0) return -1;
+    return tt_utf7_wcstombs(w, n, out, out ? outlen : 0);
+}
+static WINAPI __attribute__((noinline, cold)) int utf16_to_mb_symbol(const WCHAR *w, int wlen, char *out, int outlen)
+{
+    int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
+    if (!n) return 0;
+    if (out && outlen <= 0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (w[i] >= 0x20 && (w[i] < 0xF020 || w[i] >= 0xF100)) return -1;
+    }
+    if (!out) return n;
+    int k = n < outlen ? n : outlen;
+    for (int i = 0; i < k; i++) out[i] = w[i] < 0x20 ? (char)w[i] : (char)(w[i] - 0xF000);
+    return k < n ? -1 : k;
+}
+WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
-    if (cp == 65000) {
-        int n = slen < 0 ? (int)strlen(s) + 1 : slen;
-        if (!n) return 0;
-        if (out && outlen <= 0) return -1;
-        return tt_utf7_mbstowcs(s, n, out, out ? outlen : 0);
-    }
-    if (cp == 42) {
-        int n = slen < 0 ? (int)strlen(s) + 1 : slen;
-        if (!out) return n;
-        if (!n) return 0;
-        if (outlen <= 0) return -1;
-        int k = n < outlen ? n : outlen;
-        for (int i = 0; i < k; i++) { unsigned char c = (unsigned char)s[i]; out[i] = c < 0x20 ? c : (WCHAR)(c + 0xF000); }
-        return k < n ? -1 : k;
-    }
-    const cp_table *t = conv_table(cp);
+    if (__builtin_expect(cp == 65000, 0)) return mb_to_utf16_utf7(s, slen, out, outlen);
+    if (__builtin_expect(cp == 42, 0)) return mb_to_utf16_symbol(s, slen, out, outlen);
+    const cp_table *t = cp == tt_acp ? tt_acp_table : (cp == 65001 ? nullptr : tt_cp_find(cp));
     if (!t) return tt_utf8_to_utf16(s, slen, out, outlen);
-    int n = slen < 0 ? (int)strlen(s) + 1 : slen;
+    int n = slen;
+    if (n < 0) { size_t l = 0; while (s[l]) l++; n = (int)l + 1; }
     if (!out) return tt_cp_mbstowcs(t, 0, s, n, nullptr, 0);
     if (!n) return 0;
     if (outlen <= 0) return -1;
     return tt_cp_mbstowcs(t, 0, s, n, out, outlen);
 }
-WINAPI int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
+WINAPI __attribute__((no_stack_protector)) int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
-    if (cp == 65000) {
-        int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
-        if (!n) return 0;
-        if (out && outlen <= 0) return -1;
-        return tt_utf7_wcstombs(w, n, out, out ? outlen : 0);
-    }
-    if (cp == 42) {
-        int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
-        if (!n) return 0;
-        if (out && outlen <= 0) return -1;
-        for (int i = 0; i < n; i++) {
-            if (w[i] >= 0x20 && (w[i] < 0xF020 || w[i] >= 0xF100)) return -1;
-        }
-        if (!out) return n;
-        int k = n < outlen ? n : outlen;
-        for (int i = 0; i < k; i++) out[i] = w[i] < 0x20 ? (char)w[i] : (char)(w[i] - 0xF000);
-        return k < n ? -1 : k;
-    }
-    const cp_table *t = conv_table(cp);
+    if (__builtin_expect(cp == 65000, 0)) return utf16_to_mb_utf7(w, wlen, out, outlen);
+    if (__builtin_expect(cp == 42, 0)) return utf16_to_mb_symbol(w, wlen, out, outlen);
+    const cp_table *t = cp == tt_acp ? tt_acp_table : (cp == 65001 ? nullptr : tt_cp_find(cp));
     if (!t) return tt_utf16_to_utf8(w, wlen, out, outlen);
     int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
     if (!n) return 0;

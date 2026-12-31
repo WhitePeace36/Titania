@@ -618,11 +618,13 @@ WINAPI TT_NOSP int64_t tt_suspend_bias_ns(void) { return suspend_bias_at_inline(
 
 WINAPI size_t tt_wcslen(const WCHAR *w) { return w ? tt_u16_len(w) : 0; }
 
-static __attribute__((noinline)) int u8_to_u16(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
+static WINAPI __attribute__((noinline, no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+int u8_to_u16(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
 {
     size_t n;
     if (slen < 0) {
-        size_t l = strlen(s);
+        size_t l = 0;
+        while (s[l]) l++;
         if (l >= (size_t)INT_MAX) return -1;
         n = l + 1;
     } else {
@@ -631,7 +633,7 @@ static __attribute__((noinline)) int u8_to_u16(const char *s, int slen, WCHAR *o
     return tt_u8_to_u16(s, n, out, outlen, wtf8);
 }
 
-WINAPI int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+WINAPI __attribute__((no_stack_protector)) int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
 {
     return u8_to_u16(s, slen, out, outlen, false);
 }
@@ -641,7 +643,7 @@ int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
     return u8_to_u16(s, slen, out, outlen, true);
 }
 
-int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
+WINAPI __attribute__((no_stack_protector)) int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
 {
     size_t n;
     if (wlen < 0) {

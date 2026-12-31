@@ -89,8 +89,8 @@ WEAK void tt_log(const char *fmt, ...)
 }
 
 /* ---- strings ---- */
-WEAK size_t tt_wcslen(const WCHAR *w) { size_t n = 0; while (w[n]) n++; return n; }
-WEAK int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+WEAK WINAPI size_t tt_wcslen(const WCHAR *w) { size_t n = 0; while (w[n]) n++; return n; }
+WEAK WINAPI int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
 {
     size_t n = slen < 0 ? strlen(s) + 1 : (size_t)slen;
     const uint8_t *p = (const uint8_t *)s, *e = p + n;
@@ -117,7 +117,7 @@ WEAK int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
     }
     return k;
 }
-WEAK int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
+WEAK WINAPI int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
 {
     size_t n = wlen < 0 ? tt_wcslen(w) + 1 : (size_t)wlen;
     int k = 0;
@@ -135,7 +135,7 @@ WEAK int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
     }
     return k;
 }
-WEAK char *tt_w2u(const WCHAR *w, int len)
+WEAK WINAPI char *tt_w2u(const WCHAR *w, int len)
 {
     if (!w) return nullptr;
     int n = tt_utf16_to_utf8(w, len, nullptr, 0);
@@ -144,7 +144,7 @@ WEAK char *tt_w2u(const WCHAR *w, int len)
     s[n] = 0;
     return s;
 }
-WEAK WCHAR *tt_u2w(const char *s, int len)
+WEAK WINAPI WCHAR *tt_u2w(const char *s, int len)
 {
     if (!s) return nullptr;
     int n = tt_utf8_to_utf16(s, len, nullptr, 0);
@@ -154,7 +154,7 @@ WEAK WCHAR *tt_u2w(const char *s, int len)
     return w;
 }
 /* every code page but UTF-8 is Latin-1 here */
-WEAK int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
+WEAK WINAPI int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
 {
     if (cp == 65001) return tt_utf8_to_utf16(s, slen, out, outlen);
     size_t n = slen < 0 ? strlen(s) + 1 : (size_t)slen;
@@ -163,7 +163,7 @@ WEAK int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int ou
     for (size_t i = 0; i < n; i++) out[i] = (uint8_t)s[i];
     return (int)n;
 }
-WEAK int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
+WEAK WINAPI int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
 {
     if (cp == 65001) return tt_utf16_to_utf8(w, wlen, out, outlen);
     size_t n = wlen < 0 ? tt_wcslen(w) + 1 : (size_t)wlen;
@@ -172,7 +172,7 @@ WEAK int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int ou
     for (size_t i = 0; i < n; i++) out[i] = w[i] < 0x100 ? (char)w[i] : '?';
     return (int)n;
 }
-WEAK WCHAR *tt_a2w(const char *s, int len, unsigned cp)
+WEAK WINAPI WCHAR *tt_a2w(const char *s, int len, unsigned cp)
 {
     if (!s) return nullptr;
     int n = tt_mb_to_utf16(cp, s, len, nullptr, 0);
@@ -190,8 +190,8 @@ WEAK char *tt_w2a(const WCHAR *w, int len, unsigned cp)
     s[n < 0 ? 0 : n] = 0;
     return s;
 }
-WEAK bool tt_cp_ascii(unsigned) { return true; }
-WEAK bool tt_str_ascii(const char *s) { for (; *s; s++) if ((uint8_t)*s >= 0x80) return false; return true; }
+WEAK WINAPI bool tt_cp_ascii(unsigned) { return true; }
+WEAK WINAPI bool tt_str_ascii(const char *s) { for (; *s; s++) if ((uint8_t)*s >= 0x80) return false; return true; }
 WEAK WINAPI bool tt_acp_lead(unsigned char) { return false; }
 WEAK bool tt_acp_dbcs(void) { return false; }
 

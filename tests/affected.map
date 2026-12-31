@@ -28592,3 +28592,7 @@ src/setupapi_inf.cpp                  ^test_sib_faultvm_1440\b
 src/gdi.cpp                           ^test_sib_faultvm_1440\b
 src/wintrust_cat.cpp                  ^test_sib_faultvm_1440\b
 tests/test_sib_faultvm_1440.c         ^test_sib_faultvm_1440\b
+include/titania.h                      ^test_h65_p1_perf3_1440\b
+src/process.cpp                        ^test_h65_p1_perf3_1440\b
+src/codepage.cpp                       ^test_h65_p1_perf3_1440\b
+tests/test_h65_p1_perf3_1440.c         ^test_h65_p1_perf3_1440\b

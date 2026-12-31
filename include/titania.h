@@ -2321,7 +2321,7 @@ WINAPI char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF
 WINAPI WCHAR *tt_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
 WINAPI size_t tt_wcslen(const WCHAR *w);
 WINAPI int    tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
-int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
+WINAPI int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
 /* ---- the ANSI and OEM code pages (src/codepage.cpp). Text is UTF-8 inside Titania; "A" functions
  * take and return it in the ANSI code page (GetACP), the file functions in the OEM one after
  * SetFileApisToOEM. Every conversion below is an identity (or a plain copy) when that page is UTF-8,

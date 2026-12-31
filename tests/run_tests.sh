@@ -10940,6 +10940,7 @@ print("TEST_BODYCAM_P28_1440 OK")
 '
 run "test_ph1_p3_tail_1440 (PerfHunt 1 P3 tail: SIB-PH1-LCK-09 file.cpp get_prefix_real + msi_package.cpp off-lock dir/file/costing + Win11 RTL_RESOURCE parity)" "TEST_PH1_P3_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ph1_p3_tail_1440.exe
 run "test_sib_faultvm_1440 (Option A stale tt_peek_fault_vm/addr clearing on early-return probes & cross-page AV / x64 #GP parity across InitOnce, GetProcessAffinityMask, GetProcessDEPPolicy, GetProcessInformation, GetCurrentProcessorNumberEx, GetThreadDescription, winmm_mci, thread_profiling, rtl_env)" "TEST_SIB_FAULTVM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_faultvm_1440.exe
+run "test_h65_p1_perf3_1440 (Hunt 65 H65-PRF-03: 0-spill tt_utf8_to_utf16, tt_utf16_to_utf8, tt_mb_to_utf16, tt_utf16_to_mb & cold UTF-7/CP_SYMBOL)" "TEST_H65_P1_PERF3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p1_perf3_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
