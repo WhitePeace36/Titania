@@ -571,6 +571,9 @@ static void popup_map(struct tt_wl_window *ww)
     if (!parent_layer && !xp->attached_buf && !xp->vk_surface && !xp->vk_extras) return;
     if (xp->is_popup && !xp->popup) return;
     if (!ensure_popup_surface(ww)) return;
+    if ((ww->grab && wl.seat && !tt::try_vec_grow(grab_stack, grab_stack.size() + 1)) ||
+        !tt::try_vec_grow(mapped_popups, mapped_popups.size() + 1))
+        return;
     ww->geom_w = ww->geom_h = 0;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     if (!ww->xdg) return;
@@ -592,12 +595,6 @@ static void popup_map(struct tt_wl_window *ww)
     ww->surf_role = 1;
     xdg_popup_add_listener(ww->popup, &popup_listener, ww);
     if (ww->grab && wl.seat) {
-        if (!tt::try_vec_grow(grab_stack, grab_stack.size() + 1)) {
-            xdg_popup_destroy(ww->popup); ww->popup = NULL;
-            xdg_surface_destroy(ww->xdg); ww->xdg = NULL;
-            ww->surf_role = 0;
-            return;
-        }
         xdg_popup_grab(ww->popup, wl.seat, wl.last_serial);
         grab_stack.push_back(ww);
         ngrab = (int)grab_stack.size();

@@ -2170,6 +2170,7 @@ public:
                     return E_POINTER_;
                 }
             } else if (!tt_poke_copy(inout, &out_n, sizeof out_n)) {
+                if (cleared_overflow) __atomic_store_n(&dv->overflow, true, __ATOMIC_RELEASE);
                 return E_POINTER_;
             }
         }

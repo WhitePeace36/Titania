@@ -467,12 +467,16 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     if (data && !tt_probe_write_range(data, max ? (size_t)max : 1, &probe_st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     DWORD time = 0;
     bool found = false, oom = false;
+    uintptr_t taken_stack[64];
+    std::vector<uintptr_t> taken_vec;
+    size_t taken_n = 0;
     msgq_lock(q);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
     msgq_drop_if(q, [&](int r) {
         bool keep = true;
         if (q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_) && !next && !oom) {
-            int i = raw_index_locked((uintptr_t)q->e[r].msg.lParam);
+            uintptr_t lp = (uintptr_t)q->e[r].msg.lParam;
+            int i = raw_index_locked(lp);
             if (!data) {                                     /* the size of the first block only */
                 if (i >= 0 && (raw_ring[i].dwType != 2 || raw_hid[i])) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
             } else if (i < 0 || (raw_ring[i].dwType == 2 && !raw_hid[i])) keep = false;   /* its data is gone: drop it */
@@ -483,6 +487,10 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                 uint64_t end = pos + bsize;
                 if (end > max) next = bsize;
                 else {
+                    if (taken_n >= 64) {
+                        size_t want = taken_vec.empty() ? 65u : taken_vec.size() + 1u;
+                        if (!tt::try_vec_grow(taken_vec, want)) { oom = true; return false; }
+                    }
                     if (end > rib_cap) {
                         uint64_t ncap = rib_cap ? (uint64_t)rib_cap : 4096u;
                         while (ncap < end) ncap = ncap <= (UINT_MAX / 2u) ? ncap * 2 : end;
@@ -504,18 +512,23 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                         memcpy(o + ohdr, &ri.d, 8);
                         if (hlen) memcpy(o + ohdr + 8, raw_hid[i], hlen);
                     }
-                    __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE); /* taken: GetRawInputData no longer finds it */
+                    if (taken_n < 64) {
+                        taken_stack[taken_n] = lp;
+                    } else {
+                        if (taken_vec.empty()) taken_vec.assign(taken_stack, taken_stack + 64);
+                        taken_vec.push_back(lp);
+                    }
+                    taken_n++;
                     total = (UINT)end;
                     time = q->e[r].msg.time;
                     count++;
-                    keep = false;
                 }
             }
         }
         return !keep;
     });
     pthread_mutex_unlock(&raw_lock);
-    if (data && !next && !oom) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
+    if (data && !taken_n && !msgq_n(q, QS_RAWINPUT_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);
     msgq_unlock(q);
     if (!data) {
         if (!tt_poke(size, found ? next : 0u)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
@@ -523,6 +536,42 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     }
     if (oom && !count) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
     if (total && !tt_poke_copy(data, rib_buf, total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+    if (taken_n) {
+        const uintptr_t *tptr = taken_vec.empty() ? taken_stack : taken_vec.data();
+        size_t ti = 0;
+        msgq_lock(q);
+        pthread_mutex_lock(&raw_lock);
+        msgq_drop_if(q, [&](int r) {
+            if (ti < taken_n && q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_)) {
+                uintptr_t lp = (uintptr_t)q->e[r].msg.lParam;
+                if (lp == tptr[ti]) {
+                    int i = raw_index_locked(lp);
+                    if (i >= 0) __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE);
+                    ti++;
+                    return true;
+                }
+            }
+            return false;
+        });
+        if (__builtin_expect(ti < taken_n, 0)) {
+            msgq_drop_if(q, [&](int r) {
+                if (q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_)) {
+                    uintptr_t lp = (uintptr_t)q->e[r].msg.lParam;
+                    for (size_t k = ti; k < taken_n; k++) {
+                        if (lp == tptr[k]) {
+                            int i = raw_index_locked(lp);
+                            if (i >= 0) __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            });
+        }
+        pthread_mutex_unlock(&raw_lock);
+        if (!msgq_n(q, QS_RAWINPUT_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);
+        msgq_unlock(q);
+    }
     /* Win11 26100: GetRawInputBuffer does not advance GetMessageTime() (user32:input 2612/2673) */
     (void)time;
     if (oom) return count;
