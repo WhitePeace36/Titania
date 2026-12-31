@@ -108,6 +108,7 @@ struct Effect final : PropsT<ID2D1Effect> {
     Effect(const Effect &o);               /* the same properties, no inputs */
     void publish();
     void unpublish();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
     ~Effect();
     const float *f(UINT32 i) const { return entries[i].f; }
     UINT32 u(UINT32 i) const { return entries[i].u[0]; }

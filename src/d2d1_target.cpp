@@ -345,6 +345,8 @@ struct RT {
     HRESULT release_dc(const RECT *update);
     void gdi_free();
     void gdi_cache_free();
+    bool destroy_submitted = false;
+    void destroy_members();
 
     ~RT();
     UINT32 width() const { return target ? target->w : 0; }
@@ -1514,47 +1516,75 @@ void RT::pop_layer()
     clips.pop_back();
     unwind_layer(e, drawing);
 }
-RT::~RT()
+void RT::destroy_members()
 {
-    Bitmap *old_target = nullptr;
-    CommandList *old_list = nullptr;
-    tt::ComBox<IDWriteRenderingParams> old_params;
-    {
-        /* the device's batch is shared with other targets (other threads on multithreaded factories) */
-        FLock l(factory);
-        while (!clips.empty()) {
-            ClipEntry e = std::move(clips.back());
-            clips.pop_back();
-            if (e.layer) unwind_layer(e, false);
-        }
+    if (!destroy_submitted) {
+        destroy_submitted = true;
         if (dev) leave();
-        for (Bitmap *b : pool) b->Release();
-        for (Bitmap *b : tiles) b->Release();
-        effects.trim(0, 0);
-        scratch_release(scratch);
-        set_srv_own(nullptr);
-        set_op_own(nullptr);
-        old_target = target; target = nullptr;
-        old_list = swap_list(nullptr);
-        old_params = std::move(params);
     }
-    old_params.reset();
-    if (old_list) old_list->Release();
-    if (old_target) old_target->Release();
-    d3d::release(swapchain);
-    d3d::release(staging);
+    /* All member releases run OUTSIDE FLock so DXVK/guest D3D11 Release() never runs under factory->lock,
+     * and every pointer is detached before Release() so chained-SEH destroy(void*) never leaks on unwind. */
+    while (!clips.empty()) {
+        ClipEntry &e = clips.back();
+        if (Bitmap *sb = e.saved) { e.saved = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sb->Release(); }
+        if (tt::IUnknown *ob = e.opacity_brush) { e.opacity_brush = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); ob->Release(); }
+        if (Layer *lo = e.layer_obj) { e.layer_obj = nullptr; lo->in_use = false; __atomic_signal_fence(__ATOMIC_SEQ_CST); lo->Release(); }
+        clips.pop_back();
+    }
+    while (!pool.empty()) {
+        Bitmap *b = pool.back();
+        pool.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (b) b->Release();
+    }
+    while (!tiles.empty()) {
+        Bitmap *b = tiles.back();
+        tiles.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (b) b->Release();
+    }
+    while (!effects.free.empty()) {
+        Bitmap *b = effects.free.back().b;
+        effects.free.pop_back();
+        effects.bytes = 0;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (b) b->Release();
+    }
+    if (ContextObj *sc = scratch) { scratch = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); scratch_release(sc); }
+    if (tt::IUnknown *so = srv_own) { srv_own = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); so->Release(); }
+    if (tt::IUnknown *oo = op_own) { op_own = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); oo->Release(); }
+    if (Bitmap *t = target) { target = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); t->Release(); }
+    if (CommandList *cl = list) { list = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); cl->Release(); }
+    if (auto *pn = params.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); pn->release(); }
+    if (void *sc = swapchain) { swapchain = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(sc); }
+    if (void *st = staging) { staging = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(st); }
     gdi_free();
     gdi_cache_free();
-    if (memdc) {
+    if (HDC mdc = memdc) {
+        void *ob = old_bmp, *db = dib;
+        memdc = nullptr; old_bmp = nullptr; dib = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         const auto &gu = gdi_user();
-        gu.SelectObject(memdc, old_bmp);
-        gu.DeleteObject(dib);
-        gu.DeleteDC(memdc);
+        gu.SelectObject(mdc, ob);
+        gu.DeleteObject(db);
+        gu.DeleteDC(mdc);
     }
-    if (wic_lock) { if (tt_probe_com_iface(wic_lock, 3, true)) { tt::AppCall ac; wic_lock->Release(); } wic_lock = nullptr; }
-    if (wic && tt_probe_com_iface(wic, 3, true)) { tt::AppCall ac; wic->Release(); }
-    if (dev) dev->Release();
-    if (factory) factory->Release();
+    if (IWICBitmapLock_ *wl = wic_lock) {
+        wic_lock = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (tt_probe_com_iface(wl, 3, true)) { tt::AppCall ac; wl->Release(); }
+    }
+    if (IWICBitmap_ *wb = wic) {
+        wic = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (tt_probe_com_iface(wb, 3, true)) { tt::AppCall ac; wb->Release(); }
+    }
+    if (Device *d = dev) { dev = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+    if (Factory *f = factory) { factory = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); f->Release(); }
+}
+RT::~RT()
+{
+    destroy_members();
 }
 
 /* the target's pixels (B8G8R8A8 rows) through a staging copy; runs D3D11 calls off FLock with UnwindUndo */
@@ -4997,11 +5027,23 @@ template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void
     return E_NOINTERFACE;
 }
 
+template <class T>
+[[gnu::noinline, gnu::cold]] static void rt_obj_destroy(void *p)
+{
+    auto *self = static_cast<T *>(p);
+    if (!self || tt_unwind_ending) return;
+    self->unpublish();
+    tt::UnwindUndo retry(self, rt_obj_destroy<T>, false, true);
+    self->core.destroy_members();
+    retry.end();
+    delete self;
+}
 struct PlainRTObj final : Com<PlainRTObj, RTFront<ID2D1RenderTarget>> {
     RT core;
     PlainRTObj() { r = &core; core.self = this; }
     void publish() { live_reg_obj(static_cast<ID2D1RenderTarget *>(this), &core, this, ObjKind::RenderTarget); }
     void unpublish() { live_unreg(static_cast<ID2D1RenderTarget *>(this)); }
+    static void destroy(void *p) { rt_obj_destroy<PlainRTObj>(p); }
     ~PlainRTObj() { unpublish(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, {}); }
 };
@@ -5011,6 +5053,17 @@ struct BitmapRTObj final : Com<BitmapRTObj, RTFront<ID2D1BitmapRenderTarget>> {
     BitmapRTObj() { r = &core; core.self = this; }
     void publish() { live_reg_obj(static_cast<ID2D1BitmapRenderTarget *>(this), &core, this, ObjKind::RenderTarget); }
     void unpublish() { live_unreg(static_cast<ID2D1BitmapRenderTarget *>(this)); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BitmapRTObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (Bitmap *b = self->bitmap) { self->bitmap = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->Release(); }
+        self->core.destroy_members();
+        retry.end();
+        delete self;
+    }
     ~BitmapRTObj() { unpublish(); if (bitmap) bitmap->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1BitmapRenderTarget }); }
     HRESULT WINAPI GetBitmap(ID2D1Bitmap **b) override
@@ -5030,6 +5083,7 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     HwndRTObj() { r = &core; core.self = this; }
     void publish() { live_reg_obj(static_cast<ID2D1HwndRenderTarget *>(this), &core, this, ObjKind::RenderTarget); }
     void unpublish() { live_unreg(static_cast<ID2D1HwndRenderTarget *>(this)); }
+    static void destroy(void *p) { rt_obj_destroy<HwndRTObj>(p); }
     ~HwndRTObj() { unpublish(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1HwndRenderTarget }); }
     UINT32 WINAPI CheckWindowState() override
@@ -5102,6 +5156,7 @@ struct DCRTObj final : Com<DCRTObj, RTFront<ID2D1DCRenderTarget>> {
     DCRTObj() { r = &core; core.self = this; }
     void publish() { live_reg_obj(static_cast<ID2D1DCRenderTarget *>(this), &core, this, ObjKind::RenderTarget); }
     void unpublish() { live_unreg(static_cast<ID2D1DCRenderTarget *>(this)); }
+    static void destroy(void *p) { rt_obj_destroy<DCRTObj>(p); }
     ~DCRTObj() { unpublish(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1DCRenderTarget }); }
     HRESULT WINAPI BindDC(HDC dc, const RECT *rc) override;
@@ -5111,6 +5166,7 @@ struct ContextObj final : Com<ContextObj, DCFront> {
     ContextObj() { r = &core; core.self = this; }
     void publish() { live_reg_obj(static_cast<ID2D1DeviceContext7 *>(this), &core, this, ObjKind::RenderTarget); }
     void unpublish() { live_unreg(static_cast<ID2D1DeviceContext7 *>(this)); }
+    static void destroy(void *p) { rt_obj_destroy<ContextObj>(p); }
     ~ContextObj() { unpublish(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

@@ -35,6 +35,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include <linux/futex.h>
 #include <pthread.h>
 #include <string.h>
@@ -495,6 +496,7 @@ struct Doc {
     std::vector<ElemRef *> open;        /* opened elements (not roots) */
     std::list<Copied> copying;          /* through a program's IStorage, which may lead back into this file */
     uint32_t copies_ended = 0;          /* futex (Storage::after_copies) */
+    Doc *next_retired = nullptr;
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
@@ -524,6 +526,56 @@ struct Doc {
     void forget(ElemRef *e) { open.erase(std::remove(open.begin(), open.end(), e), open.end()); }
     ~Doc() { pthread_mutex_destroy(&lock); }
 };
+static Doc *g_retired_docs = nullptr;
+static void ole32_drain_retired_docs(void);
+TT_RETIRE_DRAIN_HOOK(g_ole32_doc_drain_hook, ole32_drain_retired_docs)
+static void doc_unref_at_end(void *x)
+{
+    auto *d = static_cast<Doc *>(x);
+    if (!d) return;
+    if (__atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
+    do { d->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_docs, &head, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ole32_doc_drain_hook);
+}
+static void ole32_repush_docs(void *p)
+{
+    auto *list = static_cast<Doc *>(p);
+    if (!list) return;
+    Doc *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_docs, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ole32_doc_drain_hook);
+}
+static void ole32_drain_retired_docs(void)
+{
+    if (!__atomic_load_n(&g_retired_docs, __ATOMIC_ACQUIRE)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_ole32_doc_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_u(nullptr, ole32_repush_docs, /*at_end=*/true);
+    Doc *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_docs, (Doc *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        Doc *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush_u.held(list);
+        }
+        Doc::destroy(cur);
+    }
+    repush_u.end();
+}
 
 /* A thread that is ended in a call finishes it first, the document is half changed until then. It cannot when it is in,
  * or gets to, a method of the program's ILockBytes: then the document is broken. */
@@ -1047,18 +1099,23 @@ public:
                     self->me->alive = false;
                     self->me->ov.reset();
                 }
-                tt::UnwindUndo d_unref_u(d, [](void *x) { if (x && !tt_unwind_ending) static_cast<Doc *>(x)->unref(); });
+                tt::UnwindUndo d_unref_u(d, doc_unref_at_end, /*at_end=*/true);
                 if (raw_bk_destroy && raw_bk) raw_bk_destroy(raw_bk);
                 if (do_del) {
                     tt::KeepErrno keep_errno;
                     K32(DeleteFileW, BOOL (WINAPI *)(const WCHAR *));
                     DeleteFileW_((const WCHAR *)del_path.c_str());
                 }
-                d_unref_u.end();
-                d->unref();
+                {
+                    tt::NoStop ns;
+                    d_unref_u.end();
+                    doc_unref_at_end(d);
+                }
+                ole32_drain_retired_docs();
             }
             retry.end();
         }
+        ole32_drain_retired_docs();
         delete self;
     }
     ULONG drop_ref()

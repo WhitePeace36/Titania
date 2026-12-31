@@ -3159,17 +3159,24 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
 
     if (!tt_poke(phReference, href)) {
         tt::ScopedLock dlk(e.doc->mtx);
-        {
-            tt::ScopedLock hlk(g_handle_lock);
-            g_handles.erase((uintptr_t)href);
-        }
+        tt::ScopedLock hlk(g_handle_lock);
+        g_handles.erase((uintptr_t)href);
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
-            if (!ss.refs.empty() && ss.refs.back()->handle == href) {
-                ss.refs.pop_back();
-                ss.pub_ref_ptrs.pop_back();
-                ss.pub->SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
-                ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.empty() ? nullptr : ss.pub_ref_ptrs.data();
+            for (size_t i = ss.refs.size(); i-- > 0; ) {
+                if (ss.refs[i]->handle == href) {
+                    ss.refs.erase(ss.refs.begin() + (ptrdiff_t)i);
+                    for (size_t j = i; j + 1 < ss.pub_ref_ptrs.size(); ++j)
+                        ss.pub_ref_ptrs.data()[j] = ss.pub_ref_ptrs.data()[j + 1];
+                    ss.pub_ref_ptrs.pop_back();
+                    for (size_t j = i; j < ss.refs.size(); ++j) {
+                        auto hit = g_handles.find((uintptr_t)ss.refs[j]->handle);
+                        if (hit != g_handles.end()) hit->second.ref_idx = j;
+                    }
+                    ss.pub->SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
+                    ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.empty() ? nullptr : ss.pub_ref_ptrs.data();
+                    break;
+                }
             }
         }
         return HR_E_INVALIDARG;

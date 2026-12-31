@@ -40,6 +40,7 @@ bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &targ
 #include "util/http_url.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/http_verb.h"
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
@@ -12263,10 +12264,19 @@ static WINAPI DWORD tt_HttpWebSocketReceive(void *h, void *buf, DWORD len, DWORD
     if (!tt_poke(got, (DWORD)0) || !tt_poke(type, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     InetWsObj *ws = ws_acquire(h);
     if (!ws) return ERROR_INVALID_HANDLE;
-    if (DWORD be = tt_ws_recv_try_begin(ws->conn)) { ws_release(ws); return be; }
+    tt::UnwindUndo rx_u(nullptr, [](void *p) { if (p) tt_ws_recv_end(static_cast<tt_ws_conn *>(p)); }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        if (DWORD be = tt_ws_recv_try_begin(ws->conn)) { ws_release(ws); return be; }
+        rx_u.held(ws->conn);
+    }
     DWORD g = 0, t = 0;
     DWORD e = tt_ws_recv_frame(ws->conn, buf, len, &g, &t, true);
-    tt_ws_recv_end(ws->conn);
+    {
+        tt::NoStop ns;
+        tt_ws_recv_end(ws->conn);
+        rx_u.end();
+    }
     if (e == 12030u && __atomic_load_n(&ws->closed, __ATOMIC_ACQUIRE)) e = 12017u /* ERROR_INTERNET_OPERATION_CANCELLED */;
     ws_release(ws);
     if (!e && (!tt_poke(got, g) || !tt_poke(type, t))) return ERROR_INVALID_PARAMETER;

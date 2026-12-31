@@ -5088,6 +5088,7 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
     if (!tt_mem_writable(out_handle, sizeof *out_handle)) return ERR_NOACCESS;
     tt_object *o = nullptr;
     HANDLE h = nullptr;
+    tt::Ref pin;
     {
         tt::ScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
@@ -5106,9 +5107,11 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
         o->u.custom.kind = TT_HTTP_QUEUE_KIND;
         o->u.custom.last_close = http_queue_last_close;
         o->u.custom.destroy = http_queue_destroy;
+        pin = tt::Ref(tt_object_try_ref(o) ? o : nullptr);
         h = tt_handle_alloc(o);
         if (!h) {
             lk.unlock();
+            pin = tt::Ref();
             tt_object_release(o);
             return ERR_NOT_ENOUGH_MEMORY;
         }
@@ -5116,7 +5119,7 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
         __atomic_add_fetch(&g_http_queue_count, 1u, __ATOMIC_RELEASE);
     }
     if (!tt_poke_copy(out_handle, &h, sizeof h)) {
-        tt_handle_close_if(h, o);
+        if (pin) tt_handle_close_if(h, pin.get());
         return ERR_NOACCESS;
     }
     return NO_ERROR;
@@ -5711,13 +5714,15 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
                     tt_object_handle_unpin(pinned);
                     return ae;
                 }
+                tt::Ref pin(tt_object_try_ref(pinned) ? pinned : nullptr);
                 HANDLE oh = tt_handle_alloc_counted(pinned, granted, sa_ptr && tt_sa_inherit(sa_ptr), true);
                 if (!oh) {
+                    pin = tt::Ref();
                     tt_object_release(pinned); /* handle_alloc_counted already dropped the counted handle on failure */
                     return ERR_NOT_ENOUGH_MEMORY;
                 }
                 if (!tt_poke_copy(out_handle, &oh, sizeof oh)) {
-                    tt_handle_close_if(oh, pinned);
+                    if (pin) tt_handle_close_if(oh, pin.get());
                     return ERR_NOACCESS;
                 }
                 return NO_ERROR;
@@ -5748,18 +5753,22 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
         o->u.custom.last_close = http_queue_last_close;
         o->u.custom.destroy = http_queue_destroy;
         if (!sd_raw.empty()) tt_object_sd_set_raw(o, sd_raw.data(), sd_raw.size());
+        tt::Ref pin_create(tt_object_try_ref(o) ? o : nullptr);
         h = tt_handle_alloc_sa(o, sa_ptr);
         if (!h) {
             lk.unlock();
+            pin_create = tt::Ref();
             tt_object_release(o);
             return ERR_NOT_ENOUGH_MEMORY;
         }
         g_queues.push_back(q);
         __atomic_add_fetch(&g_http_queue_count, 1u, __ATOMIC_RELEASE);
-    }
-    if (!tt_poke_copy(out_handle, &h, sizeof h)) {
-        tt_handle_close_if(h, o);
-        return ERR_NOACCESS;
+        lk.unlock();
+        if (!tt_poke_copy(out_handle, &h, sizeof h)) {
+            if (pin_create) tt_handle_close_if(h, pin_create.get());
+            return ERR_NOACCESS;
+        }
+        return NO_ERROR;
     }
     return NO_ERROR;
 }

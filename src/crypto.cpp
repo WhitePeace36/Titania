@@ -19,6 +19,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/wipe.h"
 #include "com.h"
 #include "crypt_int.h"

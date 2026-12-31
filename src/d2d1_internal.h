@@ -1239,46 +1239,44 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         pthread_mutexattr_destroy(&a);
         f->AddRef();
     }
-    /* the factory's shared device is found by Factory::shared_device under the factory lock: the
-     * last Release happens under it too */
-    ULONG WINAPI Release() override
+    /* the factory's shared device is found by Factory::shared_device under the factory lock:
+     * detach factory->idev under FLock, then run chained-SEH destroy() outside FLock so DXVK/guest
+     * D3D11 Release() never runs while holding factory->lock. */
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
+        if (!own) {
+            LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+            return (ULONG)r;
+        }
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
         Factory *f = factory;
         f->AddRef();
-        ULONG r;
+        LONG r;
         {
             FLock l(f);
-            r = tt::Com<Device, ID2D1Device7>::Release();
+            r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r && f->idev == this) f->idev = nullptr;
+        }
+        if (!r) {
+            tt::UnwindUndo f_u(f, [](void *q) { if (q && !tt_unwind_ending) static_cast<Factory *>(q)->Release(); });
+            destroy(this);
+            f_u.end();
         }
         f->Release();
-        return r;
+        return (ULONG)r;
     }
     ~Device()
     {
-        if (factory->idev == this) factory->idev = nullptr;
-        for (auto &s : loaded_shaders) d3d::release(s.ps);
-        for (auto &kv : resource_textures) if (kv.second) kv.second->Release();
-        for (auto &kv : vertex_buffers) if (kv.second) kv.second->Release();
-        if (cpu_stg_cache) { tt::IUnknown *c = cpu_stg_cache; cpu_stg_cache = nullptr; c->Release(); }
-        for (void *p : { state, vs, ps, ps_op, cb_op, ps_fx, ps_kernel, rs, cb, mask, mask_srv }) d3d::release(p);
-        for (void *b : blend) d3d::release(b);
-        for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
-        SubmitBatch *leftover = nullptr;
-        {
-            tt::ScopedLock ql(q_mu);
-            leftover = submit_head;
-            submit_head = submit_tail = nullptr;
-            active_submits = 0;
-        }
-        if (leftover) d2d_drop_submit_queue(leftover);
-        drop_cmds();
-        atlas_reset();
-        masks_trim(0);
-        for (void *p : { atlas_srv, atlas, gbuf_srv, gbuf }) d3d::release(p);
-        d3d::release(ctx1); d3d::release(ctx); d3d::release(dev);
         pthread_mutex_destroy(&ctx_mu);
         pthread_mutex_destroy(&q_mu);
-        factory->Release();
     }
     HRESULT init(void *d3d_dev);
     void *sampler(bool linear, UINT ex, UINT ey);
@@ -1400,13 +1398,23 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     explicit Bitmap(Device *d) : dev(d) { dev->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1Bitmap1 *>(this), this, this, ObjKind::Bitmap); }
     void unpublish() { live_unreg(static_cast<ID2D1Bitmap1 *>(this)); }
-    ~Bitmap()
+    ~Bitmap() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        unpublish();
-        d3d::release(shared_lock);
-        if (color) color->Release();
-        d3d::release(rtv); d3d::release(srv); d3d::release(tex);
-        dev->Release();
+        auto *self = static_cast<Bitmap *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->shared_lock || self->color || self->rtv || self->srv || self->tex || self->dev) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (tt::IUnknown *sl = self->shared_lock) { self->shared_lock = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(sl); }
+            if (ColorContext *cc = self->color) { self->color = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); cc->Release(); }
+            if (void *v = self->rtv) { self->rtv = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+            if (void *v = self->srv) { self->srv = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+            if (void *v = self->tex) { self->tex = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+            if (Device *d = self->dev) { self->dev = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+            retry.end();
+        }
+        delete self;
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
@@ -1467,7 +1475,26 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
     explicit GradientStops(Factory *f) : factory(f) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1GradientStopCollection1 *>(this), this, this, ObjKind::GradientStops); }
     void unpublish() { live_unreg(static_cast<ID2D1GradientStopCollection1 *>(this)); }
-    ~GradientStops() { unpublish(); for (auto &r : ramps) { d3d::release(r.srv); d3d::release(r.tex); d3d::release(r.dev); } factory->Release(); }
+    ~GradientStops() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<GradientStops *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (!self->ramps.empty() || self->factory) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->ramps.empty()) {
+                Ramp &r = self->ramps.back();
+                if (void *v = r.srv) { r.srv = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+                if (void *v = r.tex) { r.tex = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+                if (void *v = r.dev) { r.dev = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+                self->ramps.pop_back();
+            }
+            if (Factory *f = self->factory) { self->factory = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); f->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientStopCollection, &IID_ID2D1GradientStopCollection1 });
@@ -1586,7 +1613,22 @@ template <class D, class I> struct BrushT : Com<D, I> {
     }
     void publish() { live_reg_obj(static_cast<ID2D1Brush *>(this), &core, static_cast<D *>(this), ObjKind::Brush); }
     void unpublish() { live_unreg(static_cast<ID2D1Brush *>(this)); }
-    ~BrushT() { unpublish(); if (core.stops) core.stops->Release(); if (core.bmp) core.bmp->Release(); if (core.img) core.img->Release(); core.factory->Release(); }
+    ~BrushT() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<D *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->core.stops || self->core.bmp || self->core.img || self->core.factory) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (GradientStops *g = self->core.stops) { self->core.stops = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->Release(); }
+            if (Bitmap *b = self->core.bmp) { self->core.bmp = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->Release(); }
+            if (ID2D1Image *img = self->core.img) { self->core.img = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); img->Release(); }
+            if (Factory *f = self->core.factory) { self->core.factory = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); f->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
     void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(core.factory, reinterpret_cast<void **>(f)); }
     void WINAPI SetOpacity(FLOAT o) override { if (core.frozen) return; core.opacity = o; }
     void WINAPI TT_NOSP SetTransform(const D2D1_MATRIX_3X2_F *m) override { if (core.frozen || !m) return; Mat v; if (d2d_peek_copy_ms(&v, m, sizeof v)) core.xf = v; }

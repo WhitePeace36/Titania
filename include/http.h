@@ -190,6 +190,7 @@ template <class C> struct tt_url_components {
 /* InternetCrackUrl / WinHttpCrackUrl (wininet.cpp): 0 or a Windows error */
 template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp);
 
+namespace tt { class UnwindUndo; }
 /* async completions: a Windows thread per request runs queued jobs (callbacks) in order */
 struct tt_http_worker {
     pthread_mutex_t mu; pthread_cond_t cv;
@@ -201,6 +202,12 @@ struct tt_http_worker {
     ~tt_http_worker();
     int try_enter_inline();               /* 0=busy/quit, 1=already active on this thread, 2=claimed idle strand (must leave_inline) */
     void leave_inline();                  /* release a claim from try_enter_inline()==2; schedules queued jobs or quit on_exit */
-    bool post(std::function<void()> f);   /* starts the thread on first use; false if thread creation failed */
+    void leave_inline_guarded(tt::UnwindUndo *outer_u, void *st);
+    static void *inline_state_alloc();
+    static void inline_state_bind(void *st, tt_http_worker *w);
+    static void inline_state_free(void *st);
+    static void inline_undo(void *arg);
+    static void drain_rescued();
+    bool post(std::function<void()> f, tt::UnwindUndo *disarm_on_push = nullptr);   /* starts the thread on first use; false if thread creation failed */
     void finish(std::function<void()> last);   /* run `last` after the queued jobs, then exit; runs inline when idle */
 };

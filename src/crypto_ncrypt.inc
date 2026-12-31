@@ -1863,9 +1863,90 @@ struct NcNotifyReg {
     int stop_efd = -1;
     pthread_t thr{};
     bool started = false;
+    bool in_map = false;
+    LONG refs = 1;
+    NcNotifyReg *next_retired = nullptr;
 };
 pthread_mutex_t nc_notify_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HANDLE, NcNotifyReg *> *nc_notify_map;
+NcNotifyReg *g_nc_notify_retired = nullptr;
+static void nc_notify_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_nc_notify_drain_hook, nc_notify_drain_retired)
+
+static void nc_notify_destroy(NcNotifyReg *reg)
+{
+    if (!reg) return;
+    tt::KeepErrno keep_errno;
+    if (reg->stop_efd >= 0) {
+        uint64_t one = 1;
+        while (write(reg->stop_efd, &one, sizeof one) < 0 && errno == EINTR) {}
+    }
+    if (reg->started) pthread_join(reg->thr, nullptr);
+    if (reg->ifd >= 0) close(reg->ifd);
+    if (reg->stop_efd >= 0) close(reg->stop_efd);
+    if (reg->ev_handle && reg->ev_obj) tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
+    delete reg;
+}
+static void nc_notify_retire_at_end(void *arg)
+{
+    auto *reg = static_cast<NcNotifyReg *>(arg);
+    if (!reg) return;
+    NcNotifyReg *head = __atomic_load_n(&g_nc_notify_retired, __ATOMIC_RELAXED);
+    do { reg->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_nc_notify_retired, &head, reg, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_nc_notify_drain_hook);
+}
+static void nc_notify_repush_list(void *arg)
+{
+    auto *list = static_cast<NcNotifyReg *>(arg);
+    if (!list) return;
+    NcNotifyReg *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    NcNotifyReg *head = __atomic_load_n(&g_nc_notify_retired, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_nc_notify_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_nc_notify_drain_hook);
+}
+static void nc_notify_drain_retired(void)
+{
+    if (!__atomic_load_n(&g_nc_notify_retired, __ATOMIC_ACQUIRE)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_nc_notify_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_u(nullptr, nc_notify_repush_list, /*at_end=*/true);
+    NcNotifyReg *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_nc_notify_retired, (NcNotifyReg *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        NcNotifyReg *reg = list;
+        {
+            tt::NoStop ns;
+            list = reg->next_retired;
+            reg->next_retired = nullptr;
+            repush_u.held(list);
+        }
+        bool erased_map = false;
+        if (reg->in_map) {
+            tt::ScopedLock lk(nc_notify_lock);
+            if (nc_notify_map) {
+                auto it = nc_notify_map->find(reg->ev_handle);
+                if (it != nc_notify_map->end() && it->second == reg) {
+                    nc_notify_map->erase(it);
+                    reg->in_map = false;
+                    erased_map = true;
+                }
+            }
+        }
+        if (erased_map) __atomic_sub_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL);
+        if (__atomic_sub_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            nc_notify_destroy(reg);
+    }
+    repush_u.end();
+}
 
 void *nc_notify_thread(void *arg)
 {
@@ -1919,19 +2000,14 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
                 auto it = nc_notify_map->find(h);
                 if (it != nc_notify_map->end()) {
                     reg = it->second;
+                    reg->in_map = false;
                     nc_notify_map->erase(it);
                 }
             }
         }
         if (!reg) return NTE_INVALID_HANDLE__;
-        tt::KeepErrno keep_errno;
-        uint64_t one = 1;
-        while (write(reg->stop_efd, &one, sizeof one) < 0 && errno == EINTR) {}
-        if (reg->started) pthread_join(reg->thr, nullptr);
-        if (reg->ifd >= 0) close(reg->ifd);
-        if (reg->stop_efd >= 0) close(reg->stop_efd);
-        tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
-        delete reg;
+        if (__atomic_sub_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            nc_notify_destroy(reg);
         HANDLE z = nullptr;
         (void)tt_poke_copy(event, &z, sizeof z);
         return 0;
@@ -1954,60 +2030,95 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
     }
     tt::KeepErrno keep_errno;
     std::string dir = cr::key_dir("cng", (flags & NCRYPT_MACHINE_KEY) != 0);
-    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (ifd < 0) return NTE_FAIL__;
-    int wd = inotify_add_watch(ifd, dir.c_str(), IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE);
-    if (wd < 0) { close(ifd); return NTE_FAIL__; }
-    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (efd < 0) { close(ifd); return NTE_FAIL__; }
+    tt::UnwindUndo reg_u(nullptr, nc_notify_retire_at_end, /*at_end=*/true);
+    NcNotifyReg *reg = nullptr;
+    {
+        tt::NoStop ns;
+        reg = new (std::nothrow) NcNotifyReg();
+        if (!reg) return NTE_NO_MEMORY__;
+        reg_u.held(reg);
+        int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (ifd < 0) { reg_u.end(); delete reg; return NTE_FAIL__; }
+        reg->ifd = ifd;
+        int wd = inotify_add_watch(ifd, dir.c_str(), IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE);
+        if (wd < 0) { close(ifd); reg_u.end(); delete reg; return NTE_FAIL__; }
+        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (efd < 0) { close(ifd); reg_u.end(); delete reg; return NTE_FAIL__; }
+        reg->stop_efd = efd;
+    }
 
     tt_object *ev_raw = tt_object_new(TT_OBJ_EVENT);
-    if (!ev_raw) { close(efd); close(ifd); return NTE_NO_MEMORY__; }
-    tt_evs(ev_raw)->manual = false;
-    tt_evs(ev_raw)->signaled = false;
-    tt::Ref ev(tt_object_try_ref(ev_raw) ? ev_raw : nullptr);
-    HANDLE h = tt_handle_alloc_access(ev_raw, 0x001F0003u /* EVENT_ALL_ACCESS */);
-    if (!h) { tt_object_release(ev_raw); close(efd); close(ifd); return NTE_NO_MEMORY__; }
-
-    NcNotifyReg *reg = new (std::nothrow) NcNotifyReg();
-    if (!reg) { tt_handle_close_if(h, ev.get()); close(efd); close(ifd); return NTE_NO_MEMORY__; }
-    reg->ev_handle = h;
-    reg->ev_obj = std::move(ev);
-    reg->ifd = ifd;
-    reg->stop_efd = efd;
-    if (pthread_create(&reg->thr, nullptr, nc_notify_thread, reg) != 0) {
-        tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
-        close(efd); close(ifd); delete reg;
+    if (!ev_raw) {
+        { tt::NoStop ns; reg_u.end(); nc_notify_retire_at_end(reg); }
+        nc_notify_drain_retired();
         return NTE_NO_MEMORY__;
     }
-    reg->started = true;
+    tt_evs(ev_raw)->manual = false;
+    tt_evs(ev_raw)->signaled = false;
+    HANDLE h = nullptr;
+    {
+        tt::NoStop ns;
+        tt::Ref ev(tt_object_try_ref(ev_raw) ? ev_raw : nullptr);
+        h = tt_handle_alloc_access(ev_raw, 0x001F0003u /* EVENT_ALL_ACCESS */);
+        if (!h) {
+            tt_object_release(ev_raw);
+            reg_u.end();
+            nc_notify_retire_at_end(reg);
+        } else {
+            reg->ev_handle = h;
+            reg->ev_obj = std::move(ev);
+        }
+    }
+    if (!h) {
+        nc_notify_drain_retired();
+        return NTE_NO_MEMORY__;
+    }
+
+    bool thr_ok = false;
+    {
+        tt::NoStop ns;
+        if (pthread_create(&reg->thr, nullptr, nc_notify_thread, reg) == 0) {
+            reg->started = true;
+            thr_ok = true;
+        }
+    }
+    if (!thr_ok) {
+        { tt::NoStop ns; reg_u.end(); nc_notify_retire_at_end(reg); }
+        nc_notify_drain_retired();
+        return NTE_NO_MEMORY__;
+    }
+    bool map_ok = false;
     {
         tt::ScopedLock lk(nc_notify_lock);
-        (*nc_notify_map)[h] = reg;
+        if (nc_notify_map && tt::try_hash_insert_probe(*nc_notify_map)) {
+            __atomic_add_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL);
+            reg->in_map = true;
+            (*nc_notify_map)[h] = reg;
+            map_ok = true;
+        }
+    }
+    if (!map_ok) {
+        { tt::NoStop ns; reg_u.end(); nc_notify_retire_at_end(reg); }
+        nc_notify_drain_retired();
+        return NTE_NO_MEMORY__;
     }
     if (!tt_poke_copy(event, &h, sizeof h)) {
-        bool own = false;
-        {
-            tt::ScopedLock lk(nc_notify_lock);
-            if (nc_notify_map) {
-                auto it = nc_notify_map->find(h);
-                if (it != nc_notify_map->end() && it->second == reg) {
-                    nc_notify_map->erase(it);
-                    own = true;
-                }
-            }
-        }
-        if (own) {
-            uint64_t one = 1;
-            while (write(reg->stop_efd, &one, sizeof one) < 0 && errno == EINTR) {}
-            if (reg->started) pthread_join(reg->thr, nullptr);
-            if (reg->ifd >= 0) close(reg->ifd);
-            if (reg->stop_efd >= 0) close(reg->stop_efd);
-            tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
-            delete reg;
-        }
+        { tt::NoStop ns; reg_u.end(); nc_notify_retire_at_end(reg); }
+        nc_notify_drain_retired();
         return NTE_INVALID_PARAMETER__;
     }
+    bool need_drain = false;
+    {
+        tt::NoStop ns;
+        reg_u.end();
+        if (__atomic_sub_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            /* Concurrent UNREGISTER already erased reg and dropped the map's ref while we poked. */
+            reg->refs = 1;
+            nc_notify_retire_at_end(reg);
+            need_drain = true;
+        }
+    }
+    if (need_drain) nc_notify_drain_retired();
     return 0;
 }
 namespace {

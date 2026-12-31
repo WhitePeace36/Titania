@@ -722,6 +722,27 @@ template <class I> struct FormatImpl : I {
 };
 
 struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat3>> {
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TextFormat *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->fd.coll || self->fd.sign || self->fd.fallback) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (self->fd.coll) { auto tmp = std::move(self->fd.coll); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; }
+            if (self->fd.sign) { auto tmp = std::move(self->fd.sign); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; }
+            if (self->fd.fallback) { auto tmp = std::move(self->fd.fallback); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextFormat1, &IID_IDWriteTextFormat2, &IID_IDWriteTextFormat3 });
@@ -1338,6 +1359,7 @@ void drop_laid(Laid *p) { LaidRef::drop(p); }
 /* a layout is also an IDWriteTextFormat3 (a second vtable: FormatImpl's methods implement both) */
 struct LayoutIfaces : IDWriteTextLayout4, IDWriteTextFormat3 {};
 struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
+    LONG own_refs_ = 1;
     ws text;                           /* never changes */
     FLOAT maxw = 0, maxh = 0;
     int mode = 0; FLOAT ppd = 1; DWRITE_MATRIX_ xform = { 1, 0, 0, 1, 0, 0 }; bool has_xform = false;
@@ -1347,30 +1369,64 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
 
     TextLayout() { mu.owner = static_cast<IDWriteTextLayout4 *>(this); }
 
-    ~TextLayout()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        settle();
+        auto *self = static_cast<TextLayout *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        self->settle();
         /* the last Release of a program's object may still ask the layout (q1440.effect.layout_Release.Release.GetMetrics), or
-         * take and give back a reference to it: all of them go while it is whole, those too that such a call has set or that
-         * its analysis has taken */
-        AddRef();
+         * take and give back a reference to it: keep own_refs_ >= 1 while draining so nested Release() never re-enters destroy(). */
+        if (__atomic_load_n(&self->own_refs_, __ATOMIC_ACQUIRE) == 0)
+            __atomic_store_n(&self->own_refs_, 1, __ATOMIC_RELEASE);
         unsigned c;
         do {
-            c = changes;
-            dirty = true;
-            {
-                LaidData laid;
-                if (L.get()) laid = std::move(*L.get());   /* nobody else has it: Draw holds the layout */
-                auto coll = std::move(fd.coll); auto sign = std::move(fd.sign); auto fallback = std::move(fd.fallback);
-                for (auto it = spans.begin(); it != spans.end(); ) {
-                    UINT32 at = it->first;
-                    { RangeObjects o = std::move(static_cast<RangeObjects &>(it->second)); }
-                    it = spans.upper_bound(at);
+            c = self->changes;
+            self->dirty = true;
+            while (Laid *lp = self->L.get()) {
+                if (!lp->runs.empty()) {
+                    if (lp->runs.back().face) { auto tmp = std::move(lp->runs.back().face); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; continue; }
+                    lp->runs.pop_back();
+                    continue;
                 }
+                if (!lp->spans.empty()) {
+                    Span &sp = lp->spans.back();
+                    if (sp.p.coll) { auto tmp = std::move(sp.p.coll); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; continue; }
+                    if (sp.p.effect) { auto tmp = std::move(sp.p.effect); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; continue; }
+                    if (sp.p.inl) { auto tmp = std::move(sp.p.inl); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; continue; }
+                    if (sp.p.typo) { auto tmp = std::move(sp.p.typo); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; continue; }
+                    lp->spans.pop_back();
+                    continue;
+                }
+                if (lp->sign) { auto tmp = std::move(lp->sign); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; continue; }
+                lp->cl.clear();
+                lp->lines.clear();
+                break;
             }
-            settle();
-        } while (c != changes || (L.get() && !L->spans.empty()) || fd.sign || fd.fallback);
+            if (self->fd.coll) { auto tmp = std::move(self->fd.coll); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; }
+            if (self->fd.sign) { auto tmp = std::move(self->fd.sign); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; }
+            if (self->fd.fallback) { auto tmp = std::move(self->fd.fallback); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; }
+            for (auto it = self->spans.begin(); it != self->spans.end(); ) {
+                UINT32 at = it->first;
+                if (it->second.coll) { auto tmp = std::move(it->second.coll); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; it = self->spans.lower_bound(at); continue; }
+                if (it->second.effect) { auto tmp = std::move(it->second.effect); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; it = self->spans.lower_bound(at); continue; }
+                if (it->second.inl) { auto tmp = std::move(it->second.inl); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; it = self->spans.lower_bound(at); continue; }
+                if (it->second.typo) { auto tmp = std::move(it->second.typo); __atomic_signal_fence(__ATOMIC_SEQ_CST); (void)tmp; it = self->spans.lower_bound(at); continue; }
+                it = self->spans.upper_bound(at);
+            }
+            self->settle();
+        } while (c != self->changes || (self->L.get() && (!self->L->spans.empty() || !self->L->runs.empty() || self->L->sign)) || self->fd.coll || self->fd.sign || self->fd.fallback);
+        retry.end();
+        delete self;
     }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
+    }
+    ~TextLayout() = default;
     /* an analysis that was left half way may have left L as anything: it stays behind */
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
     __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = 1; new (&L) LaidRef(); }

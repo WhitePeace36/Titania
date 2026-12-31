@@ -986,7 +986,20 @@ struct TransformedImageSource final : Com<TransformedImageSource, ID2D1Transform
     { src->AddRef(); }
     void publish(Effect *efx) { live_reg_obj(static_cast<ID2D1TransformedImageSource *>(this), efx, this, ObjKind::Effect); }
     void unpublish() { live_unreg(static_cast<ID2D1TransformedImageSource *>(this)); }
-    ~TransformedImageSource() { unpublish(); fx->Release(); src->Release(); }
+    ~TransformedImageSource() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TransformedImageSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->fx || self->src) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (tt::IUnknown *e = self->fx) { self->fx = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); e->Release(); }
+            if (ID2D1ImageSource *s = self->src) { self->src = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

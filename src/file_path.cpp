@@ -35,6 +35,8 @@
 #include "util/dos_device.h"
 #include "util/traced.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
+#include "util/retire_drain.h"
 #include "util/readlink_str.h"
 #include "util/readdir.h"
 #include "util/unwind_undo.h"
@@ -1558,6 +1560,7 @@ struct copy_state {
     int ads_in = -1, ads_w = -1;
     bool can_delete_dst = false;
     std::vector<copy_part> parts;
+    copy_state *next_retired = nullptr;
     static void cleanup(void *p) {
         auto *st = (copy_state *)p;
         if (!st) return;
@@ -1576,7 +1579,57 @@ struct copy_state {
         }
         delete st;
     }
+    static void retire_at_end(void *p);
 };
+static copy_state *g_retired_copies = nullptr;
+static void copy_state_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_copy_state_drain_hook, copy_state_drain_retired)
+void copy_state::retire_at_end(void *p)
+{
+    auto *st = static_cast<copy_state *>(p);
+    if (!st) return;
+    copy_state *head = __atomic_load_n(&g_retired_copies, __ATOMIC_RELAXED);
+    do { st->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_copies, &head, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_copy_state_drain_hook);
+}
+static void copy_state_repush_list(void *p)
+{
+    auto *list = static_cast<copy_state *>(p);
+    if (!list) return;
+    copy_state *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    copy_state *head = __atomic_load_n(&g_retired_copies, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_copies, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_copy_state_drain_hook);
+}
+static void copy_state_drain_retired(void)
+{
+    if (!__atomic_load_n(&g_retired_copies, __ATOMIC_ACQUIRE)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_copy_state_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_u(nullptr, copy_state_repush_list, /*at_end=*/true);
+    copy_state *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_copies, (copy_state *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        copy_state *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush_u.held(list);
+        }
+        copy_state::cleanup(cur);
+    }
+    repush_u.end();
+}
 static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call)
 {
     tt::Malloc<char> own_a(call.own_a), own_b(call.own_b);
@@ -1669,15 +1722,20 @@ static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_cal
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    st->h1 = h1; st->s = s.release();
-    st->h2 = h2; st->d = d.release();
-    st->ubp = ub.release();
-    st->can_delete_dst = can_delete_dst;
-    st->parts = std::move(parts);
+    tt::UnwindUndo drain_u((void *)1, [](void *) { copy_state_drain_retired(); }, /*at_end=*/false);
+    tt::UnwindUndo copy_undo(nullptr, copy_state::retire_at_end, /*at_end=*/true);
     const size_t room = (size_t)std::min<uint64_t>(std::max<uint64_t>(total + 1, 4096), 1 << 20);   /* (one more byte: a small file ends with its first read) */
-    st->buf = (char *)malloc(room);
+    {
+        tt::NoStop ns;
+        st->h1 = h1; st->s = s.release();
+        st->h2 = h2; st->d = d.release();
+        st->ubp = ub.release();
+        st->can_delete_dst = can_delete_dst;
+        st->parts = std::move(parts);
+        st->buf = (char *)malloc(room);
+        copy_undo.held(st);
+    }
     if (!st->buf && !err) err = ERROR_NOT_ENOUGH_MEMORY;
-    tt::UnwindUndo copy_undo(st, copy_state::cleanup, /*at_end=*/false);
     size_t k = 0;
     uint64_t part_done = 0, chunk = 0;
     auto answer = [&](int r) {
@@ -1744,10 +1802,10 @@ static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_cal
         bool told = !err && !report(C2_STREAM_FINISHED);
         if (k) {
             if (int e = call.sync && !err ? tt_fd_sync(w, false) : 0) err = tt_errno_to_win(e);
-            st->ads_w = -1;
-            if (close(w) && !err) err = tt_errno_to_win(errno);
-            st->ads_in = -1;
-            close(in);
+            int cw = 0, cerr = 0;
+            { tt::NoStop ns; st->ads_w = -1; cw = close(w); cerr = errno; }
+            if (cw && !err) err = tt_errno_to_win(cerr);
+            { tt::NoStop ns; st->ads_in = -1; close(in); }
         }
         /* (sweep117: a routine that cancels hears once more, but not when it was told the end of the stream) */
         if (err && !told && call.two && tt_code_callable((const void *)call.two)) {
@@ -1778,8 +1836,13 @@ static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_cal
     }
     st->can_delete_dst = !keep && can_delete_dst;
     if (!err) tt_shortcuts_changed_unix(st->ubp);
-    copy_undo.end();
-    copy_state::cleanup(st);
+    {
+        tt::NoStop ns;
+        copy_undo.end();
+        drain_u.end();
+        copy_state::retire_at_end(st);
+    }
+    copy_state_drain_retired();
     if (err) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(0);
     return TRUE;

@@ -578,25 +578,57 @@ void Effect::unpublish()
     live_unreg(static_cast<ID2D1Effect *>(this));
     live_unreg(static_cast<ID2D1Image *>(&output));
 }
+[[gnu::noinline, gnu::cold]] void Effect::destroy(void *p)
+{
+    auto *self = static_cast<Effect *>(p);
+    if (!self || tt_unwind_ending) return;
+    self->unpublish();
+    tt::UnwindUndo retry(self, destroy, false, true);
+    for (;;) {
+        Bitmap *b = nullptr;
+        std::shared_ptr<WicSrcHold> wic;
+        {
+            tt::ScopedLock l(g_bmpsrc_lock);
+            auto it = g_bmpsrc_map.find(static_cast<const void *>(self));
+            if (it == g_bmpsrc_map.end()) break;
+            if (it->second.bmp) {
+                b = it->second.bmp;
+                it->second.bmp = nullptr;
+            } else {
+                wic = std::move(it->second.wic);
+                g_bmpsrc_map.erase(it);
+            }
+        }
+        if (b) { __atomic_signal_fence(__ATOMIC_SEQ_CST); b->Release(); continue; }
+        if (wic) { __atomic_signal_fence(__ATOMIC_SEQ_CST); wic.reset(); }
+        break;
+    }
+    for (Entry &e : self->entries) {
+        if (is_iface_prop(e.type) && e.color && e.name != "WicBitmapSource") {
+            auto *u = reinterpret_cast<tt::IUnknown *>(e.color);
+            e.color = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            u->Release();
+        }
+    }
+    for (ID2D1Image *&i : self->inputs) {
+        if (ID2D1Image *u = i) {
+            i = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            u->Release();
+        }
+    }
+    if (Device *d = self->dev) {
+        self->dev = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        d->Release();
+    }
+    retry.end();
+    delete self;
+}
 Effect::~Effect()
 {
     unpublish();
-    BitmapSourceSlot bslot;
-    {
-        tt::ScopedLock l(g_bmpsrc_lock);
-        auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
-        if (it != g_bmpsrc_map.end()) {
-            bslot = std::move(it->second);
-            g_bmpsrc_map.erase(it);
-        }
-    }
-    if (bslot.bmp) bslot.bmp->Release();
-    bslot.wic.reset();
-    for (Entry &e : entries)
-        if (is_iface_prop(e.type) && e.color && e.name != "WicBitmapSource")
-            reinterpret_cast<tt::IUnknown *>(e.color)->Release();
-    for (ID2D1Image *i : inputs) if (i) i->Release();
-    dev->Release();
 }
 static thread_local std::vector<Effect *> *t_effect_dying;
 static void effect_dying_unwind(void *p)
@@ -610,7 +642,7 @@ static void effect_dying_unwind(void *p)
         while (!q->empty()) {
             Effect *e = q->back();
             q->pop_back();
-            delete e;
+            Effect::destroy(e);
         }
         t_effect_dying = nullptr;
         again.end();
@@ -629,13 +661,13 @@ ULONG Effect::Release()
             t_effect_dying->push_back(this);
             return 0;
         }
-        delete this;
+        Effect::destroy(this);
         return 0;
     }
     auto *q = new (std::nothrow) std::vector<Effect *>();
     if (!q || !tt::try_vec_grow(*q, 1)) {
         delete q;
-        delete this;
+        Effect::destroy(this);
         return 0;
     }
     q->push_back(this);
@@ -644,7 +676,7 @@ ULONG Effect::Release()
     while (!q->empty()) {
         Effect *e = q->back();
         q->pop_back();
-        delete e;
+        Effect::destroy(e);
     }
     t_effect_dying = nullptr;
     dying_u.end();

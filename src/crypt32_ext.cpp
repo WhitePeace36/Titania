@@ -1764,17 +1764,31 @@ static void asn1_mod_unpin_plain(void *p)
     tt_mutex_unlock_plain(&asn1_mod_lock);
 }
 
+static void asn1_mod_unremove_plain(void *p)
+{
+    if (!p) return;
+    size_t idx = (size_t)(uintptr_t)p - 1u;
+    tt_mutex_lock_plain(&asn1_mod_lock);
+    if (idx < g_asn1_mods.size() && g_asn1_mods[idx].active && g_asn1_mods[idx].removing) {
+        g_asn1_mods[idx].removing = false;
+    }
+    tt_mutex_unlock_plain(&asn1_mod_lock);
+}
+
 static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
 {
     void *enc = nullptr, *dec = nullptr;
+    tt::UnwindUndo rm_u(nullptr, asn1_mod_unremove_plain, /*at_end=*/true);
     {
         tt::ScopedLock lk(asn1_mod_lock);
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing)
             return fail(E_INVALIDARG_);
         g_asn1_mods[h - 1].removing = true;
+        rm_u.held((void *)(uintptr_t)h);
         while (g_asn1_mods[h - 1].pins > 0 && !tt_process_only_exiter()) {
             tt_cond_wait_look(&asn1_mod_cv, &asn1_mod_lock);
         }
+        rm_u.end();
         enc = g_asn1_mods[h - 1].encoder;
         dec = g_asn1_mods[h - 1].decoder;
         uint64_t keep_gen = g_asn1_mods[h - 1].gen;

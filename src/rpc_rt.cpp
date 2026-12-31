@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/rwlock.h"
@@ -232,8 +233,6 @@ BindShard &bind_shard(const void *p)
     v *= 0x45d9f3bu;
     return g_bind_shards[(v >> 4) & (BIND_SHARDS - 1)];
 }
-alignas(64) pthread_mutex_t g_srv_drain_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t g_bind_cv = PTHREAD_COND_INITIALIZER;
 void *binding_publish(Binding *b)
 {
     BindShard &s = bind_shard(b);
@@ -245,21 +244,15 @@ void *binding_publish(Binding *b)
 extern "C" {
 void tt_rpcrt4_ext_binding_freed(void *binding);
 }
+void server_call_delete(struct ServerCall *c);
 void binding_release(Binding *b)
 {
     if (!b) return;
-    /* Lock-free CAS fast path while refs stays above the teardown/drain threshold (1 for client, 2 for server). */
-    LONG floor = b->server ? 2 : 1;
+    /* Lock-free CAS fast path while refs stays above 1. */
     LONG cur = __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE);
-    while (cur > floor) {
+    while (cur > 1) {
         if (__atomic_compare_exchange_n(&b->refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return;
-    }
-    if (b->server) {
-        tt::ScopedLock sl(g_srv_drain_lock);
-        if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 1)
-            pthread_cond_broadcast(&g_bind_cv);
-        return;
     }
     bool del = false;
     {
@@ -270,7 +263,8 @@ void binding_release(Binding *b)
     }
     if (del) {
         tt_rpcrt4_ext_binding_freed(b);
-        delete b;
+        if (b->server) server_call_delete(b->call);
+        else delete b;
     }
 }
 /* a reference to a live binding for the scope of a call */
@@ -291,6 +285,7 @@ BindingRef binding_acquire(void *h)
     tt::ScopedRdLock l(s.lock);
     if (!s.bindings.count(h)) return BindingRef();
     Binding *b = (Binding *)h;
+    if (b->server && __atomic_load_n(&b->freed, __ATOMIC_ACQUIRE)) return BindingRef();
     __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);
     return BindingRef(b);
 }
@@ -601,7 +596,24 @@ struct ServerCall {
     void *client_tok = nullptr;
     uint32_t client_imp_level = 2;
     std::vector<CallCtx> ctxs;
+    std::shared_ptr<Itf> itf;
+    RPC_MESSAGE_ msg = {};
+    uint8_t *req_payload = nullptr;
+    ServerCall *outer_call = nullptr;
+    bool live = false;
+    bool published = false;
+    bool t_call_set = false;
+    bool outer_imp = false;
+    ServerCall *next_retired = nullptr;
     ~ServerCall() { tt_sec_release_pipe_token(client_tok); }
+};
+void server_call_delete(ServerCall *c) { delete c; }
+struct ConnState {
+    int fd = -1;
+    Assoc *assoc = nullptr;
+    void *conn_tok = nullptr;
+    uint8_t *buf = nullptr;
+    ConnState *next_retired = nullptr;
 };
 static std::atomic<bool> g_dont_serialize_ctx{ false };
 static std::unordered_set<NDR_SCONTEXT_ *> g_live_sctx;   /* protected by srv_lock */
@@ -677,26 +689,154 @@ std::shared_ptr<Itf> find_itf_locked(const GUID &id, uint16_t vmaj, uint16_t vmi
 }
 
 static SCtx *g_retired_sctx = nullptr;
-static std::atomic<uint32_t> g_has_retired_sctx{ 0 };
+static ServerCall *g_retired_calls = nullptr;
+static ConnState *g_retired_conns = nullptr;
+static std::atomic<uint32_t> g_has_retired_rpc{ 0 };
+static void rpc_drain_retired_sctx(void);
+TT_RETIRE_DRAIN_HOOK(g_rpc_sctx_drain_hook, rpc_drain_retired_sctx)
+void assoc_end(Assoc *a);
+static DWORD WINAPI assoc_end_thread(void *p)
+{
+    assoc_end(static_cast<Assoc *>(p));
+    return 0;
+}
+static void rpc_repush_calls(void *arg)
+{
+    auto *list = static_cast<ServerCall *>(arg);
+    if (!list) return;
+    ServerCall *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt::PlainLock l(srv_lock);
+    tail->next_retired = g_retired_calls;
+    g_retired_calls = list;
+    g_has_retired_rpc.store(1u, std::memory_order_release);
+    tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+}
+static void rpc_repush_conns(void *arg)
+{
+    auto *list = static_cast<ConnState *>(arg);
+    if (!list) return;
+    ConnState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt::PlainLock l(srv_lock);
+    tail->next_retired = g_retired_conns;
+    g_retired_conns = list;
+    g_has_retired_rpc.store(1u, std::memory_order_release);
+    tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+}
 static void rpc_drain_retired_sctx(void)
 {
-    if (!g_has_retired_sctx.load(std::memory_order_acquire)) return;
-    SCtx *list = nullptr;
+    if (!g_has_retired_rpc.load(std::memory_order_acquire)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+        return;
+    }
+    tt::UnwindUndo calls_u(nullptr, rpc_repush_calls, /*at_end=*/true);
+    tt::UnwindUndo conns_u(nullptr, rpc_repush_conns, /*at_end=*/true);
+    ServerCall *calls = nullptr;
+    ConnState *conns = nullptr;
+    SCtx *sctxs = nullptr;
     {
         tt::ScopedLock l(srv_lock);
-        list = g_retired_sctx;
+        calls = g_retired_calls;
+        g_retired_calls = nullptr;
+        conns = g_retired_conns;
+        g_retired_conns = nullptr;
+        sctxs = g_retired_sctx;
         g_retired_sctx = nullptr;
-        g_has_retired_sctx.store(0u, std::memory_order_release);
-        for (SCtx *it = list; it; it = it->next_retired)
+        g_has_retired_rpc.store(0u, std::memory_order_release);
+        for (SCtx *it = sctxs; it; it = it->next_retired)
             g_live_sctx.erase(&it->h);
+        calls_u.held(calls);
+        conns_u.held(conns);
     }
-    while (list) {
-        SCtx *nx = list->next_retired;
-        delete list;
-        list = nx;
+    while (calls) {
+        ServerCall *call = calls;
+        {
+            tt::NoStop ns;
+            calls = call->next_retired;
+            call->next_retired = nullptr;
+            calls_u.held(calls);
+        }
+        if (call->msg.Buffer && call->msg.Buffer != call->req_payload) {
+            rpc_buf_free(call->msg.Buffer);
+            call->msg.Buffer = nullptr;
+        }
+        if (call->published) {
+            BindShard &s = bind_shard(&call->binding);
+            tt::ScopedWrLock l(s.lock);
+            s.bindings.erase(&call->binding);
+            call->published = false;
+        }
+        LONG cur = __atomic_load_n(&call->binding.refs, __ATOMIC_ACQUIRE);
+        if (cur == 0 || __atomic_sub_fetch(&call->binding.refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            tt_rpcrt4_ext_binding_freed(&call->binding);
+            delete call;
+        }
     }
+    while (conns) {
+        ConnState *cs = conns;
+        {
+            tt::NoStop ns;
+            conns = cs->next_retired;
+            cs->next_retired = nullptr;
+            conns_u.held(conns);
+        }
+        if (cs->buf) { tt_heap_free(cs->buf); cs->buf = nullptr; }
+        if (cs->conn_tok) { tt_sec_release_pipe_token(cs->conn_tok); cs->conn_tok = nullptr; }
+        if (cs->fd >= 0) { close(cs->fd); cs->fd = -1; }
+        Assoc *a = cs->assoc;
+        cs->assoc = nullptr;
+        delete cs;
+        if (a) {
+            bool last = false;
+            std::string k = assoc_key(a->pid, a->id);
+            {
+                tt::ScopedLock l(srv_lock);
+                last = !--a->conns;
+                if (last && assocs) assocs->erase(k);
+            }
+            if (last) {
+                bool has_rundown = false;
+                if (!tt_process_is_terminating()) {
+                    for (auto &kv : a->ctxs) {
+                        if (kv.second && kv.second->rundown && kv.second->h.userContext) {
+                            has_rundown = true;
+                            break;
+                        }
+                    }
+                }
+                bool spawned = false;
+                if (has_rundown) {
+                    DWORD err = 0;
+                    HANDLE t = tt_thread_create_internal(tt_rpc_get_server_stack_size(), assoc_end_thread, a, 0, nullptr, &err);
+                    if (t) {
+                        if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
+                        spawned = true;
+                    }
+                }
+                if (!spawned) {
+                    std::vector<SCtx *> list;
+                    for (auto &kv : a->ctxs) list.push_back(kv.second);
+                    a->ctxs.clear();
+                    {
+                        tt::ScopedLock l(srv_lock);
+                        for (SCtx *s : list) g_live_sctx.erase(&s->h);
+                    }
+                    for (SCtx *s : list) delete s;
+                    delete a;
+                }
+            }
+        }
+    }
+    while (sctxs) {
+        SCtx *nx = sctxs->next_retired;
+        delete sctxs;
+        sctxs = nx;
+    }
+    calls_u.end();
+    conns_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_rpc_sctx_drain_hook, rpc_drain_retired_sctx)
 
 static void undo_sctx_waiter(void *p)
 {
@@ -734,7 +874,7 @@ static void undo_sctx_lock_wait(void *p)
         s->retired = true;
         s->next_retired = g_retired_sctx;
         g_retired_sctx = s;
-        g_has_retired_sctx.store(1u, std::memory_order_release);
+        g_has_retired_rpc.store(1u, std::memory_order_release);
         tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
     }
 }
@@ -781,114 +921,166 @@ static void sctx_release_call(ServerCall *call)
     }
 }
 
+static void serve_call_unwind(void *p)
+{
+    auto *call = static_cast<ServerCall *>(p);
+    if (!call) return;
+    __atomic_store_n(&call->binding.freed, true, __ATOMIC_RELEASE);
+    if (!tt_unwind_ending && call->t_call_set) {
+        t_call = call->outer_call;
+        t_call_impersonating = call->outer_imp;
+        call->t_call_set = false;
+    }
+    if (call->live) {
+        call->live = false;
+        int rem_itf = __atomic_sub_fetch(call->itf->calls.get(), 1, __ATOMIC_SEQ_CST);
+        int rem_all = __atomic_sub_fetch(&active_calls, 1, __ATOMIC_SEQ_CST);
+        if ((rem_itf == 0 || rem_all == 0) && __atomic_load_n(&srv_waiters, __ATOMIC_SEQ_CST) > 0) {
+            tt::PlainLock l(srv_lock);
+            pthread_cond_broadcast(&srv_cond);
+        }
+    }
+    {
+        tt::PlainLock l(srv_lock);
+        for (CallCtx &e : call->ctxs) {
+            if (e.released) continue;
+            e.released = true;
+            SCtx *s = e.s;
+            if (!s || s->retired) continue;
+            if (e.hold == HOLD_EXCL && s->excl > 0) --s->excl;
+            else if (e.hold == HOLD_SHARED && s->shared > 0) --s->shared;
+            if (s->users > 0) --s->users;
+            if (e.hold != HOLD_NONE && sctx_waiters > 0) pthread_cond_broadcast(&srv_cond);
+            if (!s->registered && s->users == 0 && !s->retired) {
+                s->retired = true;
+                s->next_retired = g_retired_sctx;
+                g_retired_sctx = s;
+            }
+        }
+        call->next_retired = g_retired_calls;
+        g_retired_calls = call;
+        g_has_retired_rpc.store(1u, std::memory_order_release);
+        tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+    }
+}
+static void serve_call_revert_imp(void *p)
+{
+    auto *call = static_cast<ServerCall *>(p);
+    if (call && (call->impersonating || (call->t_call_set && t_call_impersonating))) {
+        call->impersonating = false;
+        if (call->t_call_set) t_call_impersonating = false;
+        revert_thread();
+    }
+}
 /* one call on a server connection: dispatch, then the reply */
 bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc *a, DWORD pid, void *conn_tok, uint32_t conn_imp_level)
 {
-    std::shared_ptr<Itf> itf;
-    bool live = false;
+    tt::UnwindUndo call_u(nullptr, serve_call_unwind, /*at_end=*/true);
+    ServerCall *call = nullptr;
+    {
+        tt::NoStop ns;
+        call = new (std::nothrow) ServerCall;
+        if (call) call_u.held(call);
+    }
+    if (!call) {
+        RepHdr r = { (uint32_t)sizeof(RepHdr), T_FAULT, RPC_S_OUT_OF_MEMORY, 0 };
+        return write_all(fd, &r, sizeof r, rpc_srv_snd_timeout_ms());
+    }
+    tt::UnwindUndo imp_u(call, serve_call_revert_imp, /*at_end=*/false);
     {
         tt::ScopedRdLock rl(itf_lock);
-        itf = find_itf_locked(h.itf, h.vmaj, h.vmin);
-        if (itf) {
+        call->itf = find_itf_locked(h.itf, h.vmaj, h.vmin);
+        if (call->itf) {
             bool can_listen = (__atomic_load_n(&g_listen_state, __ATOMIC_ACQUIRE) == 1u);
-            live = can_listen || (itf->flags & 1u /* RPC_IF_AUTOLISTEN */);
-            if (live) {
+            if (can_listen || (call->itf->flags & 1u /* RPC_IF_AUTOLISTEN */)) {
                 __atomic_add_fetch(&active_calls, 1, __ATOMIC_ACQ_REL);
-                __atomic_add_fetch(itf->calls.get(), 1, __ATOMIC_ACQ_REL);
+                __atomic_add_fetch(call->itf->calls.get(), 1, __ATOMIC_ACQ_REL);
+                call->live = true;
             }
         }
     }
     DWORD st = 0;
-    RPC_MESSAGE_ msg = {};
-    ServerCall call;
-    call.binding.server = true;
-    call.binding.call = &call;
-    call.assoc = a;
-    call.client_pid = pid;
-    call.binding.object = h.object;
-    call.binding.protseq = PROTSEQ_NAME[a->ps];
-    call.auth = h.flags;
-    if (conn_tok) { tt_sec_ref_pipe_token(conn_tok); call.client_tok = conn_tok; call.client_imp_level = conn_imp_level; }
-    /* the call's binding is a handle while the call runs; its frame unwinds only once no other thread holds it */
-    struct Published {
-        Binding *b;
-        ~Published()
-        {
-            if (!b) return;
-            {
-                BindShard &s = bind_shard(b);
-                tt::ScopedWrLock l(s.lock);
-                s.bindings.erase(b);
-            }
-            if (__builtin_expect(__atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 1, 0)) {
-                tt::ScopedLock sl(g_srv_drain_lock);
-                while (__atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 1 && !tt_process_only_exiter())
-                    tt_cond_wait_look(&g_bind_cv, &g_srv_drain_lock);
-            }
-            tt_rpcrt4_ext_binding_freed(b);
+    call->req_payload = payload;
+    call->binding.server = true;
+    call->binding.call = call;
+    call->assoc = a;
+    call->client_pid = pid;
+    call->binding.object = h.object;
+    call->binding.protseq = PROTSEQ_NAME[a->ps];
+    call->auth = h.flags;
+    if (conn_tok) {
+        tt::NoStop ns;
+        tt_sec_ref_pipe_token(conn_tok);
+        call->client_tok = conn_tok;
+        call->client_imp_level = conn_imp_level;
+    }
+    {
+        BindShard &s = bind_shard(&call->binding);
+        tt::ScopedWrLock l(s.lock);
+        if (tt::try_hash_insert_probe(s.bindings)) {
+            s.bindings.insert(&call->binding);
+            call->published = true;
         }
-    } published{ (Binding *)binding_publish(&call.binding) };
-    if (!published.b) st = RPC_S_OUT_OF_MEMORY;
-    else if (!itf) st = RPC_S_UNKNOWN_IF;
-    else if (!live) st = RPC_S_SERVER_TOO_BUSY;
-    else if (!itf->spec->DispatchTable || h.procnum >= itf->spec->DispatchTable->DispatchTableCount) st = RPC_S_PROCNUM_OUT_OF_RANGE;
+    }
+    if (!call->published) st = RPC_S_OUT_OF_MEMORY;
+    else if (!call->itf) st = RPC_S_UNKNOWN_IF;
+    else if (!call->live) st = RPC_S_SERVER_TOO_BUSY;
+    else if (!call->itf->spec->DispatchTable || h.procnum >= call->itf->spec->DispatchTable->DispatchTableCount) st = RPC_S_PROCNUM_OUT_OF_RANGE;
     /* documented: with this flag calls over ncacn_* are refused, except ncacn_np */
-    else if ((itf->flags & 0x20 /* RPC_IF_ALLOW_LOCAL_ONLY */) && a->ps == PS_TCP) st = RPC_S_ACCESS_DENIED;
-    else if ((itf->flags & 8 /* RPC_IF_ALLOW_SECURE_ONLY */) && a->ps != PS_LRPC && (h.flags & 0xFF) <= 1 /* RPC_C_AUTHN_LEVEL_NONE */) st = RPC_S_ACCESS_DENIED;
-    else if (itf->max_size && a->ps != PS_LRPC && plen > itf->max_size) st = RPC_S_ACCESS_DENIED;
-    if (!st && !itf->sd.empty()) {
-        if (!call.client_tok || call.client_imp_level == 0 || !tt_sec_impersonate_token(call.client_tok)) {
+    else if ((call->itf->flags & 0x20 /* RPC_IF_ALLOW_LOCAL_ONLY */) && a->ps == PS_TCP) st = RPC_S_ACCESS_DENIED;
+    else if ((call->itf->flags & 8 /* RPC_IF_ALLOW_SECURE_ONLY */) && a->ps != PS_LRPC && (h.flags & 0xFF) <= 1 /* RPC_C_AUTHN_LEVEL_NONE */) st = RPC_S_ACCESS_DENIED;
+    else if (call->itf->max_size && a->ps != PS_LRPC && plen > call->itf->max_size) st = RPC_S_ACCESS_DENIED;
+    if (!st && !call->itf->sd.empty()) {
+        if (!call->client_tok || call->client_imp_level == 0 || !tt_sec_impersonate_token(call->client_tok)) {
             st = RPC_S_ACCESS_DENIED;
         } else {
-            DWORD ac = tt_sd_buf_access_check(itf->sd, TT_OBJ_CUSTOM, tt_alpc::KIND_PORT_CONN, tt_alpc::PORT_CONNECT, nullptr);
+            call->impersonating = true;
+            DWORD ac = tt_sd_buf_access_check(call->itf->sd, TT_OBJ_CUSTOM, tt_alpc::KIND_PORT_CONN, tt_alpc::PORT_CONNECT, nullptr);
+            call->impersonating = false;
             revert_thread();
             if (ac) st = RPC_S_ACCESS_DENIED;
         }
     }
     if (!st) {
-        msg.Handle = &call.binding;
-        msg.DataRepresentation = 0x10;
-        msg.Buffer = payload;
-        msg.BufferLength = plen;
-        msg.ProcNum = h.procnum;
-        msg.RpcInterfaceInformation = (void *)itf->spec;
-        msg.ManagerEpv = itf->epv;
-        static_assert(alignof(ServerCall) >= 2, "ServerCall alignment for tagged unwind undo");
-        ServerCall *outer = nullptr;
-        bool outer_imp = false;
-        tt::UnwindUndo call_undo([&]() -> void * {
-            outer = t_call;
-            outer_imp = t_call_impersonating;
-            return (void *)((uintptr_t)outer | (uintptr_t)(outer_imp ? 1u : 0u));
-        }, [](void *p) {
-            uintptr_t v = (uintptr_t)p;
-            if (t_call_impersonating) revert_thread();
-            t_call = (ServerCall *)(v & ~(uintptr_t)1u);
-            t_call_impersonating = (v & 1u) != 0;
-        });
-        t_call = &call;
+        call->msg.Handle = &call->binding;
+        call->msg.DataRepresentation = 0x10;
+        call->msg.Buffer = payload;
+        call->msg.BufferLength = plen;
+        call->msg.ProcNum = h.procnum;
+        call->msg.RpcInterfaceInformation = (void *)call->itf->spec;
+        call->msg.ManagerEpv = call->itf->epv;
+        call->outer_call = t_call;
+        call->outer_imp = t_call_impersonating;
+        t_call = call;
         t_call_impersonating = false;
-        if (itf->callback) {
+        call->t_call_set = true;
+        if (call->itf->callback) {
             /* the interface's security callback: anything but RPC_S_OK refuses the call */
             struct CbArg { DWORD (WINAPI *fn)(const void *, void *); const void *spec; void *binding; DWORD r; };
-            CbArg ca = { (DWORD (WINAPI *)(const void *, void *))itf->callback, itf->spec, &call.binding, 0 };
+            CbArg ca = { (DWORD (WINAPI *)(const void *, void *))call->itf->callback, call->itf->spec, &call->binding, 0 };
             DWORD code = 0;
             if (!tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; tt::AppCall app; a->r = a->fn(a->spec, a->binding); }, &ca, nullptr, nullptr, &code))
                 st = code ? code : RPC_S_ACCESS_DENIED;
             else if (ca.r) st = RPC_S_ACCESS_DENIED;
         }
-        if (!st) st = ndr::dispatch(&msg, itf->spec->DispatchTable->DispatchTable[h.procnum]);
-        call_undo.back();
-        sctx_release_call(&call);   /* RCM-22: release [in] context handles unmarshalled by /Os stubs or faulted calls */
-        bool need_revert = call.impersonating || t_call_impersonating;
-        call_undo.end();
-        t_call = outer;
-        t_call_impersonating = outer_imp;
+        if (!st) st = ndr::dispatch(&call->msg, call->itf->spec->DispatchTable->DispatchTable[h.procnum]);
+        imp_u.back();
+        sctx_release_call(call);   /* RCM-22: release [in] context handles unmarshalled by /Os stubs or faulted calls */
+        bool need_revert = call->impersonating || t_call_impersonating;
+        call->impersonating = false;
+        t_call = call->outer_call;
+        t_call_impersonating = call->outer_imp;
+        call->t_call_set = false;
         if (need_revert) revert_thread();   /* a routine that did not revert: the thread is the server again */
     }
-    uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
-    if (st && msg.Buffer && msg.Buffer != payload) rpc_buf_free(msg.Buffer);   /* a /Os stub that faulted after I_RpcGetBuffer */
-    uint32_t rlen = (!st && reply) ? msg.BufferLength : 0;
+    imp_u.end();
+    uint8_t *reply = st || call->msg.Buffer == payload ? nullptr : (uint8_t *)call->msg.Buffer;
+    if (st && call->msg.Buffer && call->msg.Buffer != payload) {
+        void *fb = nullptr;
+        { tt::NoStop ns; fb = call->msg.Buffer; call->msg.Buffer = nullptr; }
+        rpc_buf_free(fb);   /* a /Os stub that faulted after I_RpcGetBuffer */
+    }
+    uint32_t rlen = (!st && reply) ? call->msg.BufferLength : 0;
     RepHdr r = { (uint32_t)sizeof(RepHdr) + rlen, st ? T_FAULT : T_REPLY, st, 0 };
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
     static const int reply_delay = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RPC_REPLY_DELAY") ? atoi(getenv("TITANIA_TEST_RPC_REPLY_DELAY")) : 0;
@@ -896,19 +1088,51 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     const int snd_ms = rpc_srv_snd_timeout_ms();
     bool ok = write_all(fd, &r, sizeof r, snd_ms);
     if (ok && rlen) ok = write_all(fd, reply, rlen, snd_ms);
-    if (reply) rpc_buf_free(reply);
+    if (reply) {
+        void *fb = nullptr;
+        { tt::NoStop ns; fb = reply; call->msg.Buffer = nullptr; }
+        rpc_buf_free(fb);
+    }
     /* The call is complete once its reply is with the client, as on Windows, where RpcMgmtWaitServerListen and
      * RpcServerUnregisterIf(wait) return after the calls in progress have completed. Bug: it counted as over
      * before the reply was written, so the server of a "stop listening" call (its main thread returning from
      * RpcMgmtWaitServerListen and exiting) could die with the reply unsent: the client's call failed with
      * RPC_S_CALL_FAILED (the i386 client of an x64 server about one run in ten). */
-    if (live) {
-        int rem_itf = __atomic_sub_fetch(itf->calls.get(), 1, __ATOMIC_SEQ_CST);
+    if (call->live) {
+        tt::NoStop ns;
+        call->live = false;
+        int rem_itf = __atomic_sub_fetch(call->itf->calls.get(), 1, __ATOMIC_SEQ_CST);
         int rem_all = __atomic_sub_fetch(&active_calls, 1, __ATOMIC_SEQ_CST);
         if ((rem_itf == 0 || rem_all == 0) && __builtin_expect(__atomic_load_n(&srv_waiters, __ATOMIC_SEQ_CST) > 0, 0)) {
             tt::ScopedLock l(srv_lock);
             pthread_cond_broadcast(&srv_cond);
         }
+    }
+    __atomic_store_n(&call->binding.freed, true, __ATOMIC_RELEASE);
+    if (call->published) {
+        BindShard &s = bind_shard(&call->binding);
+        tt::ScopedWrLock l(s.lock);
+        s.bindings.erase(&call->binding);
+        call->published = false;
+    }
+    bool del = false;
+    {
+        tt::NoStop ns;
+        if (__atomic_sub_fetch(&call->binding.refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            del = true;
+        } else {
+            call_u.end();
+        }
+    }
+    if (del) {
+        tt_rpcrt4_ext_binding_freed(&call->binding);
+        void *ctok = nullptr;
+        { tt::NoStop ns; ctok = call->client_tok; call->client_tok = nullptr; }
+        tt_sec_release_pipe_token(ctok);
+        call->itf.reset();
+        tt::NoStop ns;
+        call_u.end();
+        delete call;
     }
     return ok;
 }
@@ -935,10 +1159,34 @@ void assoc_end(Assoc *a)
 }
 struct ConnArg { int fd; DWORD pid; Protseq ps; };
 struct AcceptArg { int fd; Protseq ps; };
+static void conn_thread_unwind(void *p)
+{
+    auto *cs = static_cast<ConnState *>(p);
+    if (!cs) return;
+    if (cs->fd >= 0) {
+        close(cs->fd);
+        cs->fd = -1;
+    }
+    tt::PlainLock l(srv_lock);
+    cs->next_retired = g_retired_conns;
+    g_retired_conns = cs;
+    g_has_retired_rpc.store(1u, std::memory_order_release);
+    tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+}
 DWORD WINAPI conn_thread(void *p)
 {
-    ConnArg arg = *(ConnArg *)p;
-    delete (ConnArg *)p;
+    tt::UnwindUndo conn_u(nullptr, conn_thread_unwind, /*at_end=*/true);
+    ConnArg arg;
+    ConnState *cs = nullptr;
+    {
+        tt::NoStop ns;
+        arg = *(ConnArg *)p;
+        delete (ConnArg *)p;
+        cs = new (std::nothrow) ConnState;
+        if (!cs) { close(arg.fd); return 0; }
+        cs->fd = arg.fd;
+        conn_u.held(cs);
+    }
     int fd = arg.fd;
     Hello hello;
     Assoc *a = nullptr;
@@ -959,9 +1207,8 @@ DWORD WINAPI conn_thread(void *p)
             }
         }
         else a = it->second;
-        if (a) a->conns++;
+        if (a) { a->conns++; cs->assoc = a; }
     }
-    void *conn_tok = nullptr;
     uint32_t conn_imp_level = 2;
     while (a) {
         ReqHdr h;
@@ -974,39 +1221,74 @@ DWORD WINAPI conn_thread(void *p)
         }
         if (h.type == T_TOKEN && h.len >= sizeof h && h.len <= MAX_MSG) {
             uint32_t tlen = h.len - (uint32_t)sizeof h;
-            uint8_t *blob = tlen ? (uint8_t *)tt_heap_alloc(tlen, false) : nullptr;
+            uint8_t *blob = nullptr;
+            if (tlen) {
+                tt::NoStop ns;
+                blob = (uint8_t *)tt_heap_alloc(tlen, false);
+                cs->buf = blob;
+            }
             if (tlen && !blob) break;
-            if (tlen && !read_all(fd, blob, tlen)) { tt_heap_free(blob); break; }
+            if (tlen && !read_all(fd, blob, tlen)) break;
             uint32_t imp = h.flags & 3u;
             void *ntok = tlen ? tt_sec_pipe_token_from_blob(blob, tlen, (int)imp) : nullptr;
-            if (blob) tt_heap_free(blob);
+            if (blob) {
+                { tt::NoStop ns; cs->buf = nullptr; }
+                tt_heap_free(blob);
+            }
             if (!ntok) break;
-            tt_sec_release_pipe_token(conn_tok);
-            conn_tok = ntok;
+            void *old_tok = nullptr;
+            { tt::NoStop ns; old_tok = cs->conn_tok; cs->conn_tok = ntok; }
+            tt_sec_release_pipe_token(old_tok);
             conn_imp_level = imp;
             continue;
         }
         if (h.type != T_CALL || h.len < sizeof h || h.len > MAX_MSG) break;   /* a malformed stream ends the connection */
         uint32_t plen = h.len - (uint32_t)sizeof h;
-        uint8_t *payload = (uint8_t *)tt_heap_alloc(plen + 8, false);
+        uint8_t *payload = nullptr;
+        {
+            tt::NoStop ns;
+            payload = (uint8_t *)tt_heap_alloc(plen + 8, false);
+            cs->buf = payload;
+        }
         if (!payload) break;
-        if (plen && !read_all(fd, payload, plen)) { tt_heap_free(payload); break; }
-        bool sent_ok = serve_call(fd, h, payload, plen, a, arg.pid, conn_tok, conn_imp_level);
+        if (plen && !read_all(fd, payload, plen)) break;
+        bool sent_ok = serve_call(fd, h, payload, plen, a, arg.pid, cs->conn_tok, conn_imp_level);
+        { tt::NoStop ns; cs->buf = nullptr; }
         tt_heap_free(payload);
         if (!sent_ok) break;
     }
-    tt_sec_release_pipe_token(conn_tok);
-    close(fd);
-    if (a) {
-        bool last;
-        std::string k = assoc_key(a->pid, a->id);
-        {
-            tt::ScopedLock l(srv_lock);
-            last = !--a->conns;
-            if (last) assocs->erase(k);
-        }
-        if (last) assoc_end(a);
+    if (cs->buf) {
+        uint8_t *b = nullptr;
+        { tt::NoStop ns; b = cs->buf; cs->buf = nullptr; }
+        tt_heap_free(b);
     }
+    if (cs->conn_tok) {
+        void *tok = nullptr;
+        { tt::NoStop ns; tok = cs->conn_tok; cs->conn_tok = nullptr; }
+        tt_sec_release_pipe_token(tok);
+    }
+    if (cs->fd >= 0) {
+        tt::NoStop ns;
+        close(cs->fd);
+        cs->fd = -1;
+    }
+    Assoc *end_a = nullptr;
+    if (cs->assoc) {
+        std::string k = assoc_key(cs->assoc->pid, cs->assoc->id);
+        tt::ScopedLock l(srv_lock);
+        Assoc *aa = cs->assoc;
+        cs->assoc = nullptr;
+        if (!--aa->conns) {
+            assocs->erase(k);
+            end_a = aa;
+        }
+    }
+    {
+        tt::NoStop ns;
+        conn_u.end();
+        delete cs;
+    }
+    if (end_a) assoc_end(end_a);
     return 0;
 }
 DWORD WINAPI accept_thread(void *p)

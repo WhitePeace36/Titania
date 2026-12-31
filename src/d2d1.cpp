@@ -613,6 +613,117 @@ void d2d_drop_submit_queue(SubmitBatch *head)
         submit_batch_cleanup(b);
     }
 }
+[[gnu::noinline, gnu::cold]] void Device::destroy(void *p)
+{
+    auto *self = static_cast<Device *>(p);
+    if (!self || tt_unwind_ending) return;
+    tt::UnwindUndo retry(self, destroy, false, true);
+    while (!self->loaded_shaders.empty()) {
+        void *ps = self->loaded_shaders.back().ps;
+        self->loaded_shaders.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        d3d::release(ps);
+    }
+    while (!self->resource_textures.empty()) {
+        auto it = self->resource_textures.begin();
+        tt::IUnknown *u = it->second;
+        self->resource_textures.erase(it);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (u) u->Release();
+    }
+    while (!self->vertex_buffers.empty()) {
+        auto it = self->vertex_buffers.begin();
+        tt::IUnknown *u = it->second;
+        self->vertex_buffers.erase(it);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (u) u->Release();
+    }
+    if (tt::IUnknown *c = self->cpu_stg_cache) {
+        self->cpu_stg_cache = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        c->Release();
+    }
+    void **slots[] = { &self->state, &self->vs, &self->ps, &self->ps_op, &self->cb_op, &self->ps_fx, &self->ps_kernel,
+                       &self->rs, &self->cb, &self->mask, &self->mask_srv };
+    for (void **sp : slots) {
+        if (void *v = *sp) { *sp = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+    }
+    for (void *&b : self->blend) {
+        if (void *v = b) { b = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+    }
+    for (auto &a : self->samplers)
+        for (auto &b : a)
+            for (void *&s : b)
+                if (void *v = s) { s = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+    for (;;) {
+        SubmitBatch *b = nullptr;
+        {
+            tt::ScopedLock ql(self->q_mu);
+            b = self->submit_head;
+            if (b) {
+                self->submit_head = b->next;
+                if (!self->submit_head) self->submit_tail = nullptr;
+                b->next = nullptr;
+            }
+            self->active_submits = 0;
+            self->has_cmds = false;
+        }
+        if (!b) break;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        d2d_drop_submit_queue(b);
+    }
+    self->cmds.clear();
+    self->data.clear();
+    self->mask_x = self->mask_y = self->mask_h = 0;
+    self->bound = nullptr;
+    while (!self->batch_owners.empty()) {
+        tt::IUnknown *o = self->batch_owners.back();
+        self->batch_owners.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (o) o->Release();
+    }
+    while (!self->mask_retire.empty()) {
+        void *v = self->mask_retire.back();
+        self->mask_retire.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        d3d::release(v);
+    }
+    self->glyph_slots.clear();
+    self->shelf_x = self->shelf_y = self->shelf_h = 0;
+    while (!self->faces.empty()) {
+        tt::IUnknown *f = self->faces.back();
+        self->faces.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::com_release_safe(f);
+    }
+    self->tiles = 0;
+    while (!self->lru.empty()) {
+        auto it = self->masks.find(self->lru.front());
+        self->lru.pop_front();
+        if (it == self->masks.end()) continue;
+        self->mask_bytes = (self->mask_bytes >= it->second.bytes()) ? (self->mask_bytes - it->second.bytes()) : 0;
+        void *srv = it->second.srv, *tex = it->second.tex;
+        self->masks.erase(it);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::UnwindUndo tex_u(tex, d3d::rel_unwind);
+        d3d::release(srv);
+        tex_u.end();
+        d3d::release(tex);
+    }
+    self->masks.clear();
+    self->mask_bytes = 0;
+    void **tail_slots[] = { &self->atlas_srv, &self->atlas, &self->gbuf_srv, &self->gbuf, &self->ctx1, &self->ctx, &self->dev };
+    for (void **sp : tail_slots) {
+        if (void *v = *sp) { *sp = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d3d::release(v); }
+    }
+    if (Factory *f = self->factory) {
+        self->factory = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        f->Release();
+    }
+    retry.end();
+    delete self;
+}
 void Device::submit()
 {
     bool need_drain = false;

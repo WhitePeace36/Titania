@@ -2691,17 +2691,19 @@ void *xfer_worker(void *)
 bool xfer_submit(tt_http_req *r)
 {
     XferPool &p = xfer_pool();
-    pthread_mutex_lock(&p.mu);
-    p.q.push_back(r);
-    if (p.idle > 0) {
-        p.idle--;
-        p.claimed++;
-        pthread_cond_signal(&p.cv);
-        pthread_mutex_unlock(&p.mu);
-        return true;
+    tt::NoStop ns;
+    {
+        tt::ScopedLock lk(p.mu);
+        if (!tt::try_deque_push_ok(p.q)) return false;
+        p.q.push_back(r);
+        if (p.idle > 0) {
+            p.idle--;
+            p.claimed++;
+            pthread_cond_signal(&p.cv);
+            return true;
+        }
+        p.total++;
     }
-    p.total++;
-    pthread_mutex_unlock(&p.mu);
 
     pthread_t th;
     pthread_attr_t a; pthread_attr_init(&a);
@@ -2711,20 +2713,15 @@ bool xfer_submit(tt_http_req *r)
     pthread_attr_destroy(&a);
     if (!e) return true;
 
-    pthread_mutex_lock(&p.mu);
+    tt::ScopedLock lk(p.mu);
     p.total--;
     auto it = std::find(p.q.begin(), p.q.end(), r);
-    if (it == p.q.end()) {
-        pthread_mutex_unlock(&p.mu);
-        return true;
-    }
+    if (it == p.q.end()) return true;
     if (p.total > 0) {
         if (p.idle > 0) { p.idle--; p.claimed++; pthread_cond_signal(&p.cv); }
-        pthread_mutex_unlock(&p.mu);
         return true;
     }
     p.q.erase(it);
-    pthread_mutex_unlock(&p.mu);
     return false;
 }
 } // namespace
@@ -2853,16 +2850,25 @@ bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
             boff = 0; blen = take;
         }
         size_t k = 0;
-        c->senders++;
-        pthread_mutex_lock(&c->io);
-        c->senders--;
+        tt::UnwindUndo snd_u(nullptr, [](void *x) { if (x) static_cast<tt_ws_conn *>(x)->senders--; }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            c->senders++;
+            snd_u.held(c);
+        }
+        tt::ScopedLock iolk(c->io);
+        {
+            tt::NoStop ns;
+            c->senders--;
+            snd_u.end();
+        }
         CURLcode e = CURLE_OK;
         out = ws_flush(c);
         size_t rem = blen - boff;
         if (rem && out > 0 && !(e = cu.easy_send(c->h, buf + boff, rem, &k))) out = ws_flush(c);
         bool other = e == CURLE_AGAIN && c->in && c->readers;   /* a renegotiation (TLS 1.2) that a reader goes on with */
         int again = e == CURLE_AGAIN && !other ? ws_pull(c) : 0;
-        pthread_mutex_unlock(&c->io);
+        iolk.unlock();
         if (out < 0 || again < 0 || (e != CURLE_OK && e != CURLE_AGAIN)) return false;
         boff += k;
         if (other) usleep(1000);
@@ -2903,9 +2909,18 @@ static long ws_recv_some(tt_ws_conn *c, void *p, size_t n)
 }
 long tt_ws_recv_some(tt_ws_conn *c, void *p, size_t n)
 {
-    c->readers++;
+    tt::UnwindUndo rdr_u(nullptr, [](void *x) { if (x) static_cast<tt_ws_conn *>(x)->readers--; }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        c->readers++;
+        rdr_u.held(c);
+    }
     long r = ws_recv_some(c, p, n);
-    c->readers--;
+    {
+        tt::NoStop ns;
+        c->readers--;
+        rdr_u.end();
+    }
     return r;
 }
 void tt_ws_cancel(tt_ws_conn *c)
@@ -2942,11 +2957,11 @@ static DWORD ws_read_exact(tt_ws_conn *c, void *p, size_t n)
     while (n) {
         if (c->rpos == c->rbuf.size()) {
             c->rbuf.clear(); c->rpos = 0;
-            if (!tt::try_vec_grow(c->rbuf, 16384)) return ERROR_NOT_ENOUGH_MEMORY;
-            c->rbuf.resize(16384);
-            long k = tt_ws_recv_some(c, &c->rbuf[0], c->rbuf.size());
-            if (k <= 0) { c->rbuf.clear(); return WS_ERR_CONN_; }
-            c->rbuf.resize((size_t)k);
+            char tmp[8192];
+            long k = tt_ws_recv_some(c, tmp, sizeof tmp);
+            if (k <= 0) return WS_ERR_CONN_;
+            if (!tt::try_vec_grow(c->rbuf, (size_t)k)) return ERROR_NOT_ENOUGH_MEMORY;
+            c->rbuf.assign(tmp, tmp + k);
         }
         size_t k = std::min(n, c->rbuf.size() - c->rpos);
         memcpy(o, c->rbuf.data() + c->rpos, k);
@@ -3071,20 +3086,50 @@ DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len)
     tt_ws_send_end(c);
     return ok ? 0 : WS_ERR_CONN_;
 }
-DWORD tt_ws_send_async_begin(tt_ws_conn *c, DWORD type, const void *snap, DWORD len, char **out_f, size_t *out_flen, int *out_prev_frag)
+static void ws_send_pending_clear(void *p)
+{
+    if (p) static_cast<tt_ws_conn *>(p)->send_pending = false;
+}
+DWORD tt_ws_send_async_begin(tt_ws_conn *c, DWORD type, const void *snap, DWORD len, char **out_f, size_t *out_flen, int *out_prev_frag,
+                             tt::UnwindUndo *arm_u = nullptr, void *arm_obj = nullptr)
 {
     if (type > WS_BT_UTF8_FRAG_) return ERROR_INVALID_PARAMETER;
     bool text = type >= WS_BT_UTF8_MSG_, fin = type == WS_BT_BINARY_MSG_ || type == WS_BT_UTF8_MSG_;
     if (c->state.load() != WS_ST_OPEN_ || c->close_received) return WS_ERR_INVAL_OP_;
-    if (c->send_pending.exchange(true)) return WS_ERR_INVAL_OP_;
-    if (!ws_type_ok_(c->send_frag, type)) { c->send_pending = false; return ERROR_INVALID_PARAMETER; }
+    tt::UnwindUndo sp_u(nullptr, ws_send_pending_clear, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        if (c->send_pending.exchange(true)) return WS_ERR_INVAL_OP_;
+        sp_u.held(c);
+    }
+    if (!ws_type_ok_(c->send_frag, type)) {
+        tt::NoStop ns;
+        c->send_pending = false;
+        sp_u.end();
+        return ERROR_INVALID_PARAMETER;
+    }
     int op = c->send_frag ? WS_OP_CONT_ : text ? WS_OP_TEXT_ : WS_OP_BINARY_;
     char *f = tt_ws_build_frame(op, fin, snap, len, out_flen);
-    if (!f) { c->send_pending = false; return ERROR_NOT_ENOUGH_MEMORY; }
-    *out_prev_frag = c->send_frag;
-    c->send_frag = fin ? 0 : (text ? WS_OP_TEXT_ : WS_OP_BINARY_);
-    *out_f = f;
+    if (!f) {
+        tt::NoStop ns;
+        c->send_pending = false;
+        sp_u.end();
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    {
+        tt::NoStop ns;
+        *out_prev_frag = c->send_frag;
+        c->send_frag = fin ? 0 : (text ? WS_OP_TEXT_ : WS_OP_BINARY_);
+        *out_f = f;
+        if (arm_u) arm_u->held(arm_obj);
+        sp_u.end();
+    }
     return 0;
+}
+void tt_ws_send_async_abort_plain(tt_ws_conn *c, int prev_frag)
+{
+    c->send_frag = prev_frag;
+    c->send_pending = false;
 }
 void tt_ws_send_async_abort(tt_ws_conn *c, char *f, int prev_frag)
 {
@@ -3272,20 +3317,23 @@ bool tt_http_start(tt_http_req *r)
     r->effective_url = r->url; r->tls = tt_http_tls(); r->conn_info = tt_http_conn_info();
     if (!ready) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     if (!r->share) r->share = tt_http_share_global();
-    r->xfer_share = share_ref(r->share);
-    r->trust_gen = tgen;
-    r->started = true; r->joined = false;
-    pthread_mutex_unlock(&r->mu);
-    if (!xfer_submit(r)) {
-        pthread_mutex_lock(&r->mu);
-        share_unref(r->xfer_share); r->xfer_share = nullptr;
-        r->started = false; r->joined = true;
-        r->err = TT_HTTP_OTHER; r->done = r->headers_done = true;
-        pthread_cond_broadcast(&r->cv);
+    bool ok = false;
+    {
+        tt::NoStop ns;
+        r->xfer_share = share_ref(r->share);
+        r->trust_gen = tgen;
+        r->started = true; r->joined = false;
         pthread_mutex_unlock(&r->mu);
-        return false;
+        ok = xfer_submit(r);
+        if (!ok) {
+            tt::ScopedLock lk(r->mu);
+            share_unref(r->xfer_share); r->xfer_share = nullptr;
+            r->started = false; r->joined = true;
+            r->err = TT_HTTP_OTHER; r->done = r->headers_done = true;
+            pthread_cond_broadcast(&r->cv);
+        }
     }
-    return true;
+    return ok;
 }
 /* (r->mu) */
 static size_t unsent(const tt_http_req *r) { return r->up.size() - r->up_pos; }
@@ -3853,15 +3901,6 @@ static bool schedule_worker(tt_http_worker *w);
 static void cb_drain_rescued(void);
 TT_RETIRE_DRAIN_HOOK(g_cb_rescue_hook, cb_drain_rescued)
 
-static bool cb_spawn_pool_thread(void)
-{
-    DWORD err = 0;
-    HANDLE t = tt_thread_create_internal(0, cb_worker_main, nullptr, 0, nullptr, &err);
-    if (!t) return false;
-    if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
-    return true;
-}
-
 static void cb_clear_stranded_worker(tt_http_worker *w)
 {
     if (!w) return;
@@ -3993,15 +4032,19 @@ static void cb_drain_rescued(void)
             }
         }
         if (do_spawn) {
-            DWORD err = 0;
-            HANDLE t = tt_thread_create_internal(0, cb_worker_main, nullptr, 0, nullptr, &err);
-            if (t) {
-                {
-                    tt::NoStop ns;
+            HANDLE t = nullptr;
+            tt::Ref ho;
+            {
+                tt::NoStop ns;
+                DWORD err = 0;
+                t = tt_thread_create_internal(0, cb_worker_main, nullptr, 0, nullptr, &err);
+                if (t) {
                     respawn_u.held(nullptr);
+                    ho = tt::handle(t, TT_OBJ_THREAD);
+                    if (ho) tt_handle_close_if(t, ho.get());
                 }
-                if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
-            } else {
+            }
+            if (!t) {
                 std::deque<tt_http_worker *> stranded;
                 {
                     tt::ScopedLock lk(p.mu);
@@ -4203,35 +4246,80 @@ static WINAPI DWORD cb_worker_main(void *)
 static bool schedule_worker(tt_http_worker *w)
 {
     CbPool &p = cb_pool();
+    tt::Ref ho;
     {
-        tt::ScopedLock lk(p.mu);
-        if (!tt::try_deque_push_ok(p.q)) return false;
-        p.q.push_back(w);
-        if (p.idle > 0) {
-            p.idle--;
-            p.claimed++;
-            pthread_cond_signal(&p.cv);
+        tt::NoStop ns;
+        {
+            tt::ScopedLock lk(p.mu);
+            if (!tt::try_deque_push_ok(p.q)) return false;
+            p.q.push_back(w);
+            if (p.idle > 0) {
+                p.idle--;
+                p.claimed++;
+                pthread_cond_signal(&p.cv);
+                return true;
+            }
+            p.total++;
+        }
+
+        DWORD err = 0;
+        HANDLE t = tt_thread_create_internal(0, cb_worker_main, nullptr, 0, nullptr, &err);
+        if (t) {
+            ho = tt::handle(t, TT_OBJ_THREAD);
+            if (ho) tt_handle_close_if(t, ho.get());
             return true;
         }
-        p.total++;
-    }
 
-    if (cb_spawn_pool_thread()) return true;
-
-    tt::ScopedLock lk(p.mu);
-    p.total--;
-    auto it = std::find(p.q.begin(), p.q.end(), w);
-    if (it == p.q.end()) return true;
-    if (p.total > 0) {
-        if (p.idle > 0) { p.idle--; p.claimed++; pthread_cond_signal(&p.cv); }
-        return true;
+        tt::ScopedLock lk(p.mu);
+        p.total--;
+        auto it = std::find(p.q.begin(), p.q.end(), w);
+        if (it == p.q.end()) return true;
+        if (p.total > 0) {
+            if (p.idle > 0) { p.idle--; p.claimed++; pthread_cond_signal(&p.cv); }
+            return true;
+        }
+        p.q.erase(it);
+        return false;
     }
-    p.q.erase(it);
-    return false;
 }
 } // namespace
 tt_http_worker::tt_http_worker() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
 tt_http_worker::~tt_http_worker() { pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
+void *tt_http_worker::inline_state_alloc()
+{
+    auto *st = new (std::nothrow) CbWorkerState;
+    if (!st) return nullptr;
+    st->rnode = new (std::nothrow) CbRescueNode;
+    return st;
+}
+void tt_http_worker::inline_state_bind(void *st, tt_http_worker *w)
+{
+    if (st) static_cast<CbWorkerState *>(st)->active_w = w;
+}
+void tt_http_worker::inline_state_free(void *st)
+{
+    if (!st) return;
+    auto *s = static_cast<CbWorkerState *>(st);
+    delete s->rnode;
+    delete s;
+}
+void tt_http_worker::inline_undo(void *arg)
+{
+    if (!arg) return;
+    if ((uintptr_t)arg & 1u) {
+        auto *w = reinterpret_cast<tt_http_worker *>((uintptr_t)arg & ~(uintptr_t)1u);
+        tt::PlainLock lk(w->mu);
+        w->active = false;
+        w->running = false;
+        pthread_cond_broadcast(&w->cv);
+        return;
+    }
+    cb_inline_job_undo(arg);
+}
+void tt_http_worker::drain_rescued()
+{
+    cb_drain_rescued();
+}
 int tt_http_worker::try_enter_inline()
 {
     tt::ScopedLock lk(mu);
@@ -4248,10 +4336,16 @@ int tt_http_worker::try_enter_inline()
     }
     return st;
 }
-void tt_http_worker::leave_inline()
+void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
 {
-    CbWorkerState *ist = nullptr;
-    tt::UnwindUndo job_undo(nullptr, cb_inline_job_undo, true);
+    auto *ist = static_cast<CbWorkerState *>(st_in);
+    tt::UnwindUndo local_u(nullptr, inline_undo, /*at_end=*/true);
+    tt::UnwindUndo *u = outer_u ? outer_u : &local_u;
+    if (!outer_u) {
+        tt::NoStop ns;
+        if (ist) { ist->active_w = this; u->held(ist); }
+        else u->held((void *)((uintptr_t)this | 1u));
+    }
     for (;;) {
         bool has_jobs = false;
         std::function<void()> last;
@@ -4263,27 +4357,33 @@ void tt_http_worker::leave_inline()
             } else {
                 if (quit) last = std::move(on_exit);
                 running = false;
+                u->end();
                 pthread_cond_broadcast(&cv);
             }
         }
         if (!has_jobs) {
-            job_undo.end();
-            if (ist) { delete ist->rnode; delete ist; }
+            inline_state_free(ist);
             if (last) last();   /* may free the worker */
             return;
         }
         /* Keep running=true so no other thread races into the strand; schedule worker pool. */
-        if (schedule_worker(this)) {
-            job_undo.end();
-            if (ist) { delete ist->rnode; delete ist; }
+        bool scheduled = false;
+        {
+            tt::NoStop ns;
+            scheduled = schedule_worker(this);
+            if (scheduled) u->end();
+        }
+        if (scheduled) {
+            inline_state_free(ist);
             return;
         }
         /* Thread creation failed with 0 pool threads alive: drain queued jobs here so strand never stalls. */
         if (!ist) {
-            ist = new (std::nothrow) CbWorkerState;
+            ist = static_cast<CbWorkerState *>(inline_state_alloc());
             if (ist) {
-                ist->rnode = new (std::nothrow) CbRescueNode;
-                job_undo.held(ist);
+                tt::NoStop ns;
+                ist->active_w = this;
+                u->held(ist);
             }
         }
         std::function<void()> f;
@@ -4299,39 +4399,58 @@ void tt_http_worker::leave_inline()
         }
         if (!f) continue;
         f();
-        job_undo.back();
+        u->back();
         {
             tt::ScopedLock lk(mu);
             active = false;
-            if (ist) ist->active_w = nullptr;
         }
     }
 }
-bool tt_http_worker::post(std::function<void()> f)
+void tt_http_worker::leave_inline()
 {
+    leave_inline_guarded(nullptr, inline_state_alloc());
+}
+bool tt_http_worker::post(std::function<void()> f, tt::UnwindUndo *disarm_on_push)
+{
+    tt::UnwindUndo post_u(nullptr, inline_undo, /*at_end=*/true);
     bool need_sched = false;
+    bool ok = true;
     {
-        tt::ScopedLock lk(mu);
-        if (!tt::try_deque_push_ok(q)) return false;
-        q.push_back(std::move(f));
-        need_sched = !running;
-        if (need_sched) running = true;
-    }
-    if (!need_sched) return true;
-    if (schedule_worker(this)) return true;
-
-    /* Our job is the front: the queue is empty whenever the strand is free. Jobs other threads posted
-       meanwhile saw running and were promised a run (bug: pop_back dropped theirs and kept ours, which
-       our caller then freed), so leave_inline hands them on like any strand owner. */
-    {
+        tt::NoStop ns;
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_deque_push_ok(q)) return false;
+            q.push_back(std::move(f));
+            need_sched = !running;
+            if (need_sched) running = true;
+        }
+        if (!need_sched) {
+            if (disarm_on_push) disarm_on_push->end();
+            return true;
+        }
+        ok = schedule_worker(this);
+        if (ok) {
+            if (disarm_on_push) disarm_on_push->end();
+            return true;
+        }
         tt::ScopedLock lk(mu);
         q.pop_front();
+        post_u.held((void *)((uintptr_t)this | 1u));
     }
-    leave_inline();
+    /* Our job is popped; jobs other threads posted meanwhile saw running and were promised a run,
+       so leave_inline_guarded hands them on like any strand owner. */
+    void *st = inline_state_alloc();
+    if (st) {
+        tt::NoStop ns;
+        inline_state_bind(st, this);
+        post_u.held(st);
+    }
+    leave_inline_guarded(&post_u, st);
     return false;
 }
 void tt_http_worker::finish(std::function<void()> last)
 {
+    cb_drain_rescued();
     {
         tt::ScopedLock lk(mu);
         if (!running) { lk.unlock(); last(); return; }
