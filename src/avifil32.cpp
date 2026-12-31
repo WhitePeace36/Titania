@@ -5481,14 +5481,14 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke_zero(out, sizeof(void *))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
-        GUID g; memcpy(&g, p, sizeof g);
+        GUID g;
+        if (!p || !tt_probe_read_guid(p, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IClassFactory) {
             AddRef();
-            *out = static_cast<IClassFactory_ *>(this);
+            void *iface = static_cast<IClassFactory_ *>(this);
+            if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -5551,15 +5551,16 @@ static const GUID exp_IID_IGetFrame            = IID_IGetFrame_;
 
 static HRESULT WINAPI tt_avifil32_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER;
-    *ppv = nullptr;
-    if (!rclsid || !riid) return E_INVALIDARG;
-    if (!(*rclsid == CLSID_AVIFile_ || *rclsid == CLSID_WAVFile_ ||
-          *rclsid == CLSID_ICMStream_ || *rclsid == CLSID_ACMStream_))
+    void *z = nullptr;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv)) || !tt_probe_poke_copy(ppv, &z, sizeof z)) return E_POINTER;
+    GUID clsid, iid;
+    if (!rclsid || !riid || !tt_probe_read_guid(rclsid, &clsid) || !tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
+    if (!(clsid == CLSID_AVIFile_ || clsid == CLSID_WAVFile_ ||
+          clsid == CLSID_ICMStream_ || clsid == CLSID_ACMStream_))
         return REGDB_E_CLASSNOTREG;
-    AviClassFactory *cf = new (std::nothrow) AviClassFactory(*rclsid);
+    AviClassFactory *cf = new (std::nothrow) AviClassFactory(clsid);
     if (!cf) return E_OUTOFMEMORY;
-    HRESULT hr = cf->QueryInterface(*riid, ppv);
+    HRESULT hr = cf->QueryInterface(iid, ppv);
     cf->Release();
     return hr;
 }
@@ -5618,46 +5619,61 @@ static bool avi_com_initialized(void)
 
 static HRESULT WINAPI tt_AVIFileOpenW(IAVIFile_ **ppfile, const WCHAR *szFile, UINT uMode, GUID *lpHandler)
 {
-    if (!ppfile || !tt_mem_writable(ppfile, sizeof(*ppfile))) return AVIERR_BADPARAM_;
-    *ppfile = nullptr;
-    if (lpHandler && !avi_clsid_is_known_file(lpHandler)) {
-        tt_set_last_error(0x36b7u);
-        return REGDB_E_CLASSNOTREG_;
+    IAVIFile_ *z = nullptr;
+    if (!ppfile || !tt_mem_writable(ppfile, sizeof(*ppfile)) || !tt_probe_poke_copy(ppfile, &z, sizeof z)) return AVIERR_BADPARAM_;
+    bool has_handler = false;
+    GUID handler = {};
+    if (lpHandler) {
+        if (!tt_probe_read_guid(lpHandler, &handler) || !(handler == CLSID_AVIFile_ || handler == CLSID_WAVFile_)) {
+            tt_set_last_error(0x36b7u);
+            return REGDB_E_CLASSNOTREG_;
+        }
+        has_handler = true;
     }
-    size_t flen = 0;
-    if (!szFile || !tt_safe_cwcsnlen(szFile, 32768, &flen) || flen == 0) return AVIERR_BADPARAM_;
+    std::u16string fname;
+    bool oom = false;
+    if (!szFile || !tt_peek_guest_wstr(szFile, fname, false, &oom) || fname.empty()) return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
 
     bool wav_mode = false;
-    if (lpHandler) {
-        if (*lpHandler == CLSID_WAVFile_) wav_mode = true;
-    } else if ((uMode & OF_CREATE_) && has_wav_extension(szFile)) {
+    const WCHAR *wname = reinterpret_cast<const WCHAR *>(fname.c_str());
+    if (has_handler) {
+        if (handler == CLSID_WAVFile_) wav_mode = true;
+    } else if ((uMode & OF_CREATE_) && has_wav_extension(wname)) {
         wav_mode = true;
     }
 
     AviFileImpl *f = new (std::nothrow) AviFileImpl(wav_mode);
     if (!f) return AVIERR_MEMORY_;
-    HRESULT hr = f->open_file(szFile, uMode);
+    HRESULT hr = f->open_file(wname, uMode);
     if (hr != AVIERR_OK_) {
         f->Release();
         return hr;
     }
-    *ppfile = f;
+    IAVIFile_ *out_f = f;
+    if (!tt_probe_poke_copy(ppfile, &out_f, sizeof out_f)) {
+        f->Release();
+        return AVIERR_BADPARAM_;
+    }
     return AVIERR_OK_;
 }
 
 static HRESULT WINAPI tt_AVIFileOpenA(IAVIFile_ **ppfile, const char *szFile, UINT uMode, GUID *lpHandler)
 {
-    if (!ppfile || !tt_mem_writable(ppfile, sizeof(*ppfile))) return AVIERR_BADPARAM_;
-    *ppfile = nullptr;
-    if (lpHandler && !avi_clsid_is_known_file(lpHandler)) {
-        tt_set_last_error(0x36b7u);
-        return REGDB_E_CLASSNOTREG_;
+    IAVIFile_ *z = nullptr;
+    if (!ppfile || !tt_mem_writable(ppfile, sizeof(*ppfile)) || !tt_probe_poke_copy(ppfile, &z, sizeof z)) return AVIERR_BADPARAM_;
+    GUID handler = {};
+    if (lpHandler) {
+        if (!tt_probe_read_guid(lpHandler, &handler) || !(handler == CLSID_AVIFile_ || handler == CLSID_WAVFile_)) {
+            tt_set_last_error(0x36b7u);
+            return REGDB_E_CLASSNOTREG_;
+        }
     }
-    size_t flen = 0;
-    if (!szFile || !tt_safe_cstrnlen(szFile, 32768, &flen) || flen == 0) return AVIERR_BADPARAM_;
-    WCHAR *w = tt_acp2w(szFile, -1);
+    std::string fname;
+    bool oom = false;
+    if (!szFile || !tt_peek_guest_astr(szFile, fname, false, &oom) || fname.empty()) return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
+    WCHAR *w = tt_acp2w(fname.c_str(), -1);
     if (!w) return AVIERR_MEMORY_;
-    HRESULT hr = tt_AVIFileOpenW(ppfile, w, uMode, lpHandler);
+    HRESULT hr = tt_AVIFileOpenW(ppfile, w, uMode, lpHandler ? &handler : nullptr);
     free(w);
     return hr;
 }
@@ -6677,8 +6693,8 @@ static HRESULT WINAPI tt_AVIStreamGetFrameClose(IGetFrame_ *pg)
 
 static HRESULT WINAPI tt_CreateEditableStream(IAVIStream_ **ppsEditable, IAVIStream_ *psSource)
 {
-    if (!ppsEditable || !tt_mem_writable(ppsEditable, sizeof(*ppsEditable))) return AVIERR_BADPARAM_;
-    *ppsEditable = nullptr;
+    IAVIStream_ *z = nullptr;
+    if (!ppsEditable || !tt_mem_writable(ppsEditable, sizeof(*ppsEditable)) || !tt_probe_poke_copy(ppsEditable, &z, sizeof z)) return AVIERR_BADPARAM_;
     if (psSource && !tt_probe_com_slots(psSource, { 4 })) return AVIERR_BADHANDLE_;
     EditableStreamImpl *es = new (std::nothrow) EditableStreamImpl();
     if (!es) return AVIERR_MEMORY_;
@@ -6686,8 +6702,9 @@ static HRESULT WINAPI tt_CreateEditableStream(IAVIStream_ **ppsEditable, IAVIStr
     refs.hold(es);
     HRESULT hr = es->init_from_source(psSource);
     if (hr != AVIERR_OK_) return hr;
+    IAVIStream_ *out_es = es;
+    if (!tt_probe_poke_copy(ppsEditable, &out_es, sizeof out_es)) return AVIERR_BADPARAM_;
     refs.give(es);
-    *ppsEditable = es;
     return AVIERR_OK_;
 }
 

@@ -1561,20 +1561,45 @@ public:
 
 HRESULT tt_mf_create_media_event(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value, IMFMediaEvent_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    IMFMediaEvent_ *z = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &z, sizeof z)) return out ? E_POINTER : E_INVALIDARG;
+    PROPVARIANT pv_snap = {};
+    if (value) {
+        if (!tt_probe_peek_copy(&pv_snap, value, sizeof pv_snap)) return E_POINTER;
+        value = &pv_snap;
+    }
     MediaEvent *e = new (std::nothrow) MediaEvent;
-    if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!e) return E_OUTOFMEMORY;
     e->type = type; e->ext = ext; e->status = status;
     if (value && value->vt && prop_copy(&e->value, value) < 0) memset(&e->value, 0, sizeof e->value);
-    *out = e;
+    IMFMediaEvent_ *iface = e;
+    if (!tt_probe_poke_copy(out, &iface, sizeof iface)) {
+        e->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateMediaEvent(MediaEventType type, const GUID *ext, HRESULT status, const PROPVARIANT *value, IMFMediaEvent_ **out)
 {
-    static const GUID null = {};
-    return tt_mf_create_media_event(type, ext ? *ext : null, status, value, out);
+    IMFMediaEvent_ *z = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &z, sizeof z)) return out ? E_POINTER : E_INVALIDARG;
+    GUID g = {};
+    if (ext && !tt_probe_read_guid(ext, &g)) return E_POINTER;
+    return tt_mf_create_media_event(type, g, status, value, out);
 }
-static WINAPI HRESULT tt_MFCreateEventQueue(IMFMediaEventQueue_ **out) { if (!out) return E_INVALIDARG; EventQueue *q = new (std::nothrow) EventQueue; if (!q) { *out = nullptr; return E_OUTOFMEMORY; } *out = q; return S_OK; }
+static WINAPI HRESULT tt_MFCreateEventQueue(IMFMediaEventQueue_ **out)
+{
+    IMFMediaEventQueue_ *z = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &z, sizeof z)) return out ? E_POINTER : E_INVALIDARG;
+    EventQueue *q = new (std::nothrow) EventQueue;
+    if (!q) return E_OUTOFMEMORY;
+    IMFMediaEventQueue_ *iface = q;
+    if (!tt_probe_poke_copy(out, &iface, sizeof iface)) {
+        q->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
 HRESULT tt_mf_create_event_queue(IMFMediaEventQueue_ **out) { return tt_MFCreateEventQueue(out); }
 HRESULT tt_mf_create_attributes(IMFAttributes_ **out) { return tt_MFCreateAttributes(out, 0); }
 HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out) { return tt_MFCreateAsyncResult(obj, cb, state, out); }
@@ -2732,7 +2757,7 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
             return (HRESULT)0x80028ca0;
         PROPVARIANT e = {};
         e.vt = base;
-        memcpy(&e.uhVal, p->blob.pBlobData, n);
+        if (!tt_probe_peek_copy(&e.uhVal, p->blob.pBlobData, n)) return (HRESULT)0x80028ca0;
         return pv_to_i64(&e, out, unsigned_big);
     }
     switch (p->vt) {
@@ -2761,9 +2786,11 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
     }
     case VT_LPWSTR:
     case VT_BSTR: {
-        size_t wlen = 0;
-        if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
-        char *s = tt_w2u(p->pwszVal, (int)wlen), *end = nullptr;
+        std::u16string ws;
+        bool oom = false;
+        if (!p->pwszVal || !tt_peek_guest_wstr(p->pwszVal, ws, false, &oom))
+            return oom ? E_OUTOFMEMORY : (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
+        char *s = tt_w2u(reinterpret_cast<const WCHAR *>(ws.c_str()), -1), *end = nullptr;
         if (!s) return E_OUTOFMEMORY;
         const char *p0 = s;
         if (*p0 == '+' || *p0 == '-') p0++;
@@ -2849,9 +2876,11 @@ static WINAPI HRESULT tt_PropVariantToDouble(const PROPVARIANT *p, double *out)
     if (p->vt == VT_R4) { *out = p->fltVal; return S_OK; }
     if (p->vt == VT_UI8) { *out = (double)p->uhVal; return S_OK; }
     if (p->vt == VT_LPWSTR || p->vt == VT_BSTR) {
-        size_t wlen = 0;
-        if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80028ca0;
-        char *s = tt_w2u(p->pwszVal, (int)wlen), *end = nullptr;
+        std::u16string ws;
+        bool oom = false;
+        if (!p->pwszVal || !tt_peek_guest_wstr(p->pwszVal, ws, false, &oom))
+            return oom ? E_OUTOFMEMORY : (HRESULT)0x80028ca0;
+        char *s = tt_w2u(reinterpret_cast<const WCHAR *>(ws.c_str()), -1), *end = nullptr;
         if (!s) return E_OUTOFMEMORY;
         tt::KeepErrno ke;
         double d = strtod(s, &end);
@@ -2892,9 +2921,11 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
         return S_OK;
     }
     if (p->vt == VT_LPWSTR || p->vt == VT_BSTR) {
-        size_t wlen = 0;
-        if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80020005;
-        char *s = tt_w2u(p->pwszVal, (int)wlen);
+        std::u16string ws;
+        bool oom = false;
+        if (!p->pwszVal || !tt_peek_guest_wstr(p->pwszVal, ws, false, &oom))
+            return oom ? E_OUTOFMEMORY : (HRESULT)0x80020005;
+        char *s = tt_w2u(reinterpret_cast<const WCHAR *>(ws.c_str()), -1);
         if (!s) return E_OUTOFMEMORY;
         HRESULT hr = parse_bool_ascii(s, out);
         free(s);
@@ -2902,9 +2933,11 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
     }
     if (p->vt == VT_LPSTR) {
         const char *psz = (const char *)p->punkVal;
-        size_t alen = 0;
-        if (!psz || !tt_safe_cstrnlen(psz, 512, &alen)) return (HRESULT)0x80020005;
-        return parse_bool_ascii(psz, out);
+        std::string as;
+        bool oom = false;
+        if (!psz || !tt_peek_guest_astr(psz, as, false, &oom))
+            return oom ? E_OUTOFMEMORY : (HRESULT)0x80020005;
+        return parse_bool_ascii(as.c_str(), out);
     }
     bool big; LONGLONG v;
     HRESULT hr = pv_to_i64(p, &v, &big);

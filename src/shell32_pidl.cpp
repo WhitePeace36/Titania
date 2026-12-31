@@ -4318,15 +4318,21 @@ static WINAPI HRESULT tt_SHShowManageLibraryUI(IShellItem_s32 *psiLibrary, HWND 
 }
 static WINAPI HRESULT tt_SHELL32_SHLogILFromFSIL(const void *pidlFS, void **ppidlLog)
 {
-    if (!ppidlLog || !tt_shell::can_write(ppidlLog, sizeof(*ppidlLog))) return E_POINTER;
-    *ppidlLog = nullptr;
+    void *z = nullptr;
+    if (!ppidlLog || !tt_shell::can_write(ppidlLog, sizeof(*ppidlLog)) || !tt_poke_copy(ppidlLog, &z, sizeof z)) return E_POINTER;
     if (!pidlFS) return S_OK;
     size_t sz = safe_pidl_size(pidlFS);
     if (!sz) return E_INVALIDARG;
     void *dup = sh_alloc_mem(sz);
     if (!dup) return E_OUTOFMEMORY;
-    memcpy(dup, pidlFS, sz);
-    *ppidlLog = dup;
+    if (!tt_peek_copy(dup, pidlFS, sz)) {
+        sh_free_mem(dup);
+        return E_INVALIDARG;
+    }
+    if (!tt_poke_copy(ppidlLog, &dup, sizeof dup)) {
+        sh_free_mem(dup);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, DWORD jobId, void **ppidl)

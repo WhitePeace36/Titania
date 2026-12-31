@@ -4831,16 +4831,23 @@ static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoni
 static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
-    if (!iid) return E_INVALIDARG;
-    if (outer && (!(*iid == IID_IUnknown_e) || !tt_probe_com_iface(outer, 3, true))) return E_INVALIDARG;
-    DataCache *dc = new (std::nothrow) DataCache(clsid ? *clsid : CLSID_NULL_e, outer);
+    void *z = nullptr;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+    GUID cg = CLSID_NULL_e, ig;
+    if (!iid || !tt_probe_read_guid(iid, &ig)) return E_INVALIDARG;
+    if (clsid && !tt_probe_read_guid(clsid, &cg)) return E_INVALIDARG;
+    if (outer && (!(ig == IID_IUnknown_e) || !tt_probe_com_iface(outer, 3, true))) return E_INVALIDARG;
+    DataCache *dc = new (std::nothrow) DataCache(cg, outer);
     if (!dc) return E_OUTOFMEMORY;
     if (outer) {
-        *out = dc->inner_unk();
+        void *unk = dc->inner_unk();
+        if (!tt_probe_poke_copy(out, &unk, sizeof unk)) {
+            dc->inner_unk()->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT hr = dc->QueryInterface(*iid, out);
+    HRESULT hr = dc->QueryInterface(ig, out);
     dc->Release();
     return hr;
 }

@@ -29,6 +29,8 @@
 #include "util/com_identity.h"
 #include "util/random.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include "util/com_slots.h"
 #include "util/istream_read.h"
 #include "util/call_refs.h"
@@ -701,23 +703,58 @@ static void *local_alloc_fixed(size_t n) { return tt_local_alloc(n, false); }
 static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
     if (!argc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    WCHAR self[MAX_PATH + 1];
-    if (!cl || !*cl) {   /* an empty line: the program's path, one argument */
+    if (!tt_mem_writable(argc, sizeof *argc)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
+    std::u16string cl_snap;
+    bool oom = false;
+    if (cl && !tt_peek_guest_wstr(cl, cl_snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return NULL;
+    }
+    if (cl_snap.empty()) {   /* an empty line: the program's path, one argument */
         auto gmfn = TT_BUILTIN_FN("kernel32", GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD);
-        DWORD l = gmfn(NULL, self, MAX_PATH);
-        self[l < MAX_PATH ? l : MAX_PATH] = 0;
-        size_t n = tt_wcslen(self);
+        std::vector<WCHAR> self;
+        size_t cap = MAX_PATH + 1;
+        DWORD l = 0;
+        for (;;) {
+            if (cap > (size_t)0x7FFFFFFFu || !tt::try_vec_grow(self, cap)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return NULL;
+            }
+            self.resize(cap);
+            l = gmfn(NULL, self.data(), (DWORD)cap);
+            if (l < cap) break;
+            size_t next = 0;
+            if (__builtin_mul_overflow(cap, (size_t)2u, &next)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return NULL;
+            }
+            cap = next;
+        }
+        self[l] = 0;
+        size_t n = tt_wcslen(self.data());
         WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * 2 + (n + 1) * 2, false);
         if (!argv) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        argv[0] = (WCHAR *)(argv + 2); memcpy(argv[0], self, (n + 1) * 2); argv[1] = NULL;
-        *argc = 1;
+        argv[0] = (WCHAR *)(argv + 2); memcpy(argv[0], self.data(), (n + 1) * 2); argv[1] = NULL;
+        int one = 1;
+        if (!tt_probe_poke_copy(argc, &one, sizeof one)) {
+            tt_LocalFree(argv);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return NULL;
+        }
         tt_set_last_error(0);   /* Windows reports success as 0 (oracle) */
         return argv;
     }
     /* the caller frees the result with LocalFree. Bug: "" inside quotes stayed inside (the UCRT's rule), so
      * "a""b c" was one argument where Windows makes two, and """ outside quotes opened a quoted string */
-    WCHAR **argv = tt_cmdline_to_argv(cl, false, argc, local_alloc_fixed, NULL);
-    tt_set_last_error(argv ? 0 : ERROR_NOT_ENOUGH_MEMORY);
+    int out_argc = 0;
+    WCHAR **argv = tt_cmdline_to_argv(reinterpret_cast<const WCHAR *>(cl_snap.c_str()), false, &out_argc, local_alloc_fixed, NULL);
+    if (!argv) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!tt_probe_poke_copy(argc, &out_argc, sizeof out_argc)) {
+        tt_LocalFree(argv);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return NULL;
+    }
+    tt_set_last_error(0);
     return argv;
 }
 bool tt_admin_enabled(void);   /* security.cpp */

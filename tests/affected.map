@@ -27028,3 +27028,13 @@ src/dde.cpp                            ^test_h66_p0_av1_1440\b
 src/odbc32.cpp                         ^test_h66_p0_av1_1440\b
 src/p4_satellites.cpp                  ^test_h66_p0_av1_1440\b
 tests/test_h66_p0_av1_1440.c           ^test_h66_p0_av1_1440\b
+src/ntdll.cpp                          ^test_h66_p0_av2_1440\b
+src/ole32_ext.cpp                      ^test_h66_p0_av2_1440\b
+src/mfplat.cpp                         ^test_h66_p0_av2_1440\b
+src/misc.cpp                           ^test_h66_p0_av2_1440\b
+src/avifil32.cpp                       ^test_h66_p0_av2_1440\b
+src/shell32_pidl.cpp                   ^test_h66_p0_av2_1440\b
+src/combase_ext.cpp                    ^test_h66_p0_av2_1440\b
+src/d2d1_svg.cpp                       ^test_h66_p0_av2_1440\b
+src/shlwapi_com.cpp                    ^test_h66_p0_av2_1440\b
+tests/test_h66_p0_av2_1440.c           ^test_h66_p0_av2_1440\b

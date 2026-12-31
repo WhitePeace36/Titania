@@ -367,12 +367,13 @@ static WINAPI void tt_HSTRING_UserFree(ULONG *flags, HSTRING *ph)
 static WINAPI HRESULT tt_WindowsPreallocateStringBuffer(uint32_t length, WCHAR **char_buf, void **buf_handle)
 {
     NTSTATUS st = 0;
+    void *z = nullptr;
     if (!char_buf || !buf_handle ||
         !tt_probe_write_range(char_buf, sizeof(*char_buf), &st) ||
-        !tt_probe_write_range(buf_handle, sizeof(*buf_handle), &st))
+        !tt_probe_write_range(buf_handle, sizeof(*buf_handle), &st) ||
+        !tt_poke_copy(char_buf, &z, sizeof z) ||
+        !tt_poke_copy(buf_handle, &z, sizeof z))
         return E_POINTER;
-    *char_buf = nullptr;
-    *buf_handle = nullptr;
     if (length > HSTRING_MAX_CHARS_) return E_OUTOFMEMORY;
     hstr_ *h = (hstr_ *)tt_heap_alloc(offsetof(hstr_, refs) + sizeof(int) + ((size_t)length + 1) * sizeof(WCHAR), false);
     if (!h) return E_OUTOFMEMORY;
@@ -383,8 +384,12 @@ static WINAPI HRESULT tt_WindowsPreallocateStringBuffer(uint32_t length, WCHAR *
     h->reserved[0] = h->reserved[1] = 0;
     h->buf = d;
     h->refs = 1;
-    *char_buf = d;
-    *buf_handle = h;
+    void *bh = h;
+    if (!tt_poke_copy(char_buf, &d, sizeof d) || !tt_poke_copy(buf_handle, &bh, sizeof bh)) {
+        (void)tt_poke_copy(char_buf, &z, sizeof z);
+        tt_heap_free(h);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

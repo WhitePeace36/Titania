@@ -547,7 +547,7 @@ template <class T> HRESULT read_scalar(void *bag, const WCHAR *name, T *out, VAR
     if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = bag_read(bag, name, &v, vt);
-    if (!failed(hr)) memcpy(out, &v.lVal, sizeof *out);
+    if (!failed(hr) && !tt_probe_poke_copy(out, &v.lVal, sizeof *out)) return E_INVALIDARG;
     return hr;
 }
 HRESULT write_scalar(void *bag, const WCHAR *name, VARTYPE vt, LONG val)
@@ -780,7 +780,10 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadPOINTL(IUnknown *bag, const WCHAR *na
     if (!bag_ok(bag) || !name || !out_ok(pt)) return E_INVALIDARG;
     LONG l[2];
     HRESULT hr = read_longs(bag, name, k_xy, 2, l);
-    if (!failed(hr)) { pt->x = l[0]; pt->y = l[1]; }
+    if (!failed(hr)) {
+        POINTL_ res = { l[0], l[1] };
+        if (!tt_probe_poke_copy(pt, &res, sizeof res)) return E_INVALIDARG;
+    }
     return hr;
 }
 static WINAPI HRESULT tt_SHPropertyBag_ReadPOINTS(IUnknown *bag, const WCHAR *name, POINTS_ *pt)
@@ -788,7 +791,10 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadPOINTS(IUnknown *bag, const WCHAR *na
     if (!bag_ok(bag) || !name || !out_ok(pt)) return E_INVALIDARG;
     LONG l[2];
     HRESULT hr = read_longs(bag, name, k_xy, 2, l);
-    if (!failed(hr)) { pt->x = (SHORT)l[0]; pt->y = (SHORT)l[1]; }
+    if (!failed(hr)) {
+        POINTS_ res = { (SHORT)l[0], (SHORT)l[1] };
+        if (!tt_probe_poke_copy(pt, &res, sizeof res)) return E_INVALIDARG;
+    }
     return hr;
 }
 static WINAPI HRESULT tt_SHPropertyBag_ReadRECTL(IUnknown *bag, const WCHAR *name, RECTL_ *rc)
@@ -796,7 +802,7 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadRECTL(IUnknown *bag, const WCHAR *nam
     if (!bag_ok(bag) || !name || !out_ok(rc)) return E_INVALIDARG;
     LONG l[4];
     HRESULT hr = read_longs(bag, name, k_rect, 4, l);
-    if (!failed(hr)) memcpy(rc, l, sizeof l);
+    if (!failed(hr) && !tt_probe_poke_copy(rc, l, sizeof l)) return E_INVALIDARG;
     return hr;
 }
 static WINAPI HRESULT tt_SHPropertyBag_WritePOINTL(IUnknown *bag, const WCHAR *name, const POINTL_ *pt)
@@ -827,12 +833,16 @@ static WINAPI TT_NOSP HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD 
     if (!tt_probe_com_iface(target, 7, true)) return E_INVALIDARG;
     if (data && !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
     if ((pt && !tt_mem_readable(pt, sizeof *pt)) || (effect && !tt_mem_writable(effect, sizeof *effect))) return E_INVALIDARG;
-    POINTL_ at = pt ? *pt : POINTL_{ 0, 0 };
+    POINTL_ at = { 0, 0 };
+    if (pt && !tt_probe_peek_copy(&at, pt, sizeof at)) return E_INVALIDARG;
     DWORD own = 1 | 2 | 4;   /* DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK */
-    DWORD *e = effect ? effect : &own, allowed = *e;
+    DWORD *e = effect ? effect : &own, allowed = own;
+    if (effect && !tt_probe_peek_copy(&allowed, effect, sizeof allowed)) return E_INVALIDARG;
     call<HRESULT>(target, 3 /* IDropTarget::DragEnter */, data, keys, at, e);
-    if (*e) {
-        *e = allowed;
+    DWORD cur = 0;
+    if (!tt_probe_peek_copy(&cur, e, sizeof cur)) return E_INVALIDARG;
+    if (cur) {
+        if (!tt_probe_poke_copy(e, &allowed, sizeof allowed)) return E_INVALIDARG;
         return call<HRESULT>(target, 6 /* Drop */, data, keys, at, e);
     }
     call<HRESULT>(target, 5 /* DragLeave */);
