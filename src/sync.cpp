@@ -459,7 +459,7 @@ bool tt_object_try_ref(tt_object *o)
 }
 
 HANDLE tt_handle_alloc(tt_object *o) { return tt_handle_alloc_access(o, 0); }
-static void handle_count_drop(tt_object *o);
+static inline void handle_count_drop(tt_object *o);
 /* this thread's stripe has no free slot in the arrays: the other stripes and the blocks, then a new block. The thread stays at
  * the stripe that had one, or each of its next handles would look through all of them again */
 static __attribute__((noinline, cold)) HANDLE handle_alloc_elsewhere(tt_object *o, uint8_t flags, DWORD access, bool reserved)
@@ -644,7 +644,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS handle_close_impl(HAN
     if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(o);
     return 0;
 }
-static bool handle_count_dec(tt_object *o);
+static WINAPI __attribute__((noinline, cold)) void handle_count_drop_named_last(tt_object *o);
 /* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
  * on a completion port return), even while references (pending operations) keep it alive */
 static pthread_mutex_t perm_obj_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -692,10 +692,19 @@ static WINAPI __attribute__((noinline, cold)) void ms_handle_last_close_cleanup(
 {
     handle_last_close_cleanup(o);
 }
-static void handle_count_drop(tt_object *o)
+static inline void handle_count_drop(tt_object *o)
 {
-    if (!handle_count_dec(o)) return;
-    handle_last_close_cleanup(o);
+    if (__builtin_expect(!o->name, 1)) {
+        if (__builtin_expect(__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0, 0))
+            ms_handle_last_close_cleanup(o);
+        return;
+    }
+    int h = __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
+    while (h > 1) {
+        if (__atomic_compare_exchange_n(&o->handles, &h, h - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+    handle_count_drop_named_last(o);
 }
 bool tt_object_handle_pin(tt_object *o)
 {
@@ -710,9 +719,9 @@ bool tt_object_handle_pin(tt_object *o)
             return true;
     }
 }
-WINAPI void tt_object_handle_unpin(tt_object *o)
+WINAPI TT_NOSP void tt_object_handle_unpin(tt_object *o)
 {
-    if (!o) return;
+    if (__builtin_expect(!o, 0)) return;
     handle_count_drop(o);
     tt_object_release(o);
 }
@@ -2064,21 +2073,20 @@ static void named_unregister(tt_object *o)
  * that reserves a handle (n -> n + 1 under the shared read lock) either comes first, and this is not the last handle,
  * or finds no name (bug: an OpenEvent racing the last CloseHandle got a handle to an object already out of the namespace).
  * true: the last handle */
-static bool handle_count_dec(tt_object *o)
+static WINAPI __attribute__((noinline, cold)) void handle_count_drop_named_last(tt_object *o)
 {
-    if (!o->name) return __atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0;
-    int h = __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
-    while (h > 1) {
-        if (__atomic_compare_exchange_n(&o->handles, &h, h - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return false;
+    bool last = false;
+    {
+        tt::ScopedWrLock l(named_lock);
+        if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (!tt_object_is_permanent(o)) {
+                auto it = named_index.find(o->name);
+                if (it != named_index.end() && it->second == o) named_index.erase(it);   /* (the rest in name_last_close) */
+            }
+            last = true;
+        }
     }
-    tt::ScopedWrLock l(named_lock);
-    if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL)) return false;
-    if (!tt_object_is_permanent(o)) {
-        auto it = named_index.find(o->name);
-        if (it != named_index.end() && it->second == o) named_index.erase(it);   /* (the rest in name_last_close) */
-    }
-    return true;
+    if (last) handle_last_close_cleanup(o);
 }
 /* reserve: an object of that type (a timer: with that is_ir_timer; -1: of any type) also counts the handle the caller makes with
  * handle_alloc_flags_access(..., true); another type gets no count */

@@ -872,7 +872,8 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attr
 static __thread int tt_sys_fiber_parked;
 extern char tt_sud_nt_entry[], tt_sud_nt_leave[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[],
-    tt_sud_step_jmp1[], tt_sud_step_jmp2[];
+    tt_sud_step_jmp1[], tt_sud_step_jmp2[],
+    tt_host_syscall3_ins[], tt_host_syscall3_restore[], tt_host_syscall6_ins[], tt_host_syscall6_restore[];
 }
 void tt_syscall_stack_init(void *lo, void *top)
 {
@@ -1225,6 +1226,11 @@ static uintptr_t sud_restorer;        /* libc's __restore_rt */
 static struct sigaction prev_sigsys;
 
 static inline bool in_span(uintptr_t pc, const char *lo, const char *hi) { return pc - (uintptr_t)lo < (uintptr_t)(hi - lo); }
+static inline bool in_host_syscall_window(uintptr_t pc)
+{
+    return in_span(pc, tt_host_syscall3_ins, tt_host_syscall3_restore + 1) ||
+           in_span(pc, tt_host_syscall6_ins, tt_host_syscall6_restore + 1);
+}
 /* The selector for a thread that goes on at pc: ALLOW only inside tt_sud_host_entry's window. A stopped thread
  * whose context is replaced (SetThreadContext, a stop taken there by force), NtContinue, an exit through exit_jmp:
  * the selector must not stay at ALLOW, or every later "syscall" of the program runs as a Linux system call with
@@ -1232,7 +1238,9 @@ static inline bool in_span(uintptr_t pc, const char *lo, const char *hi) { retur
 void tt_syscall_pc_set(uintptr_t pc)
 {
     if (!sud_on) return;
-    bool allow = in_span(pc, tt_sud_host_syscall, tt_sud_host_block + 1) || in_span(pc, tt_sud_host_int80, tt_sud_host_block32 + 1);
+    bool allow = in_span(pc, tt_sud_host_syscall, tt_sud_host_block + 1) ||
+                 in_span(pc, tt_sud_host_int80, tt_sud_host_block32 + 1) ||
+                 in_host_syscall_window(pc);
     __atomic_store_n(&tt_sud_selector, allow ? 0 : 1, __ATOMIC_RELAXED);
 }
 /* The calling thread's context is replaced while it was at old_pc (SuspendThread's stop with SetThreadContext): one
@@ -1294,7 +1302,7 @@ static void sud_leave(uintptr_t to, bool sp_known, uintptr_t pc)
 {
     if (!sud_on || !tt_sud_sp) return;   /* (a thread without dispatch) */
     if (__atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED) && tt_sud_sp == tt_sud_resume && !tt_sud_rsp32) return;
-    if (in_span(pc, tt_sud_host_entry, tt_sud_host_popped) || in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end)) {
+    if (in_span(pc, tt_sud_host_entry, tt_sud_host_popped) || in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end) || in_host_syscall_window(pc)) {
         tt_syscall_pc_set(pc);
         return;
     }
@@ -1401,7 +1409,7 @@ __attribute__((visibility("default"))) int swapcontext(ucontext_t *oucp, const u
 {
     if (sud_on && tt_sud_sp) {
         uintptr_t pc = (uintptr_t)ucp->uc_mcontext.gregs[REG_RIP];
-        if (in_span(pc, tt_sud_host_entry, tt_sud_host_popped) || in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end)) tt_syscall_pc_set(pc);
+        if (in_span(pc, tt_sud_host_entry, tt_sud_host_popped) || in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end) || in_host_syscall_window(pc)) tt_syscall_pc_set(pc);
         else __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
     }
     return ((swapctx_fn)real_ctx_fn(&real_swapctx, "swapcontext"))(oucp, ucp);
@@ -1445,7 +1453,7 @@ static void host_sig_call(int sig, siginfo_t *si, void *ucv, void *h)
     uintptr_t pc = (uintptr_t)g[REG_RIP], rsp = (uintptr_t)g[REG_RSP];
     if (!sud_on || !tt_sud_sp ||
         (__atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED) && !in_span(pc, tt_sud_host_entry, tt_sud_host_popped) &&
-         !in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end))) {
+         !in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end) && !in_host_syscall_window(pc))) {
         ((sa_fn)h)(sig, si, ucv);   /* (no window: three arguments whatever the flags, as the kernel passes them) */
         return;
     }
@@ -2342,35 +2350,83 @@ void tt_syscall_arm_eos_orig_thread(void *teb)
         prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, lo, len, sel);
 }
 bool tt_syscall_dispatch_active(void) { return sud_on; }
-/* Zero-SIGSYS, errno-preserving, ms_abi-safe host Linux syscall helpers for hot WINAPI fast paths
- * (COD-SUD-SYSCALL): invoke libc syscall(2) (inside SUD's allow-range) so hot VM/Winsock/RPC callers
- * emit 0 raw syscall instructions, trigger 0 SIGSYS traps, keep 0 XMM6-15 spills, and preserve errno. */
-extern "C" {
-WINAPI __attribute__((visibility("hidden"), noinline, noipa, no_stack_protector))
-long tt_host_syscall3_ms(long nr, long a1, long a2, long a3)
-{
-    int se = errno;
-    long r = syscall(nr, a1, a2, a3);
-    if (__builtin_expect(r == -1, 0)) {
-        int e = errno;
-        errno = se;
-        return -(long)e;
-    }
-    return r;
-}
-WINAPI __attribute__((visibility("hidden"), noinline, noipa, no_stack_protector))
-long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
-{
-    int se = errno;
-    long r = syscall(nr, a1, a2, a3, a4, a5, a6);
-    if (__builtin_expect(r == -1, 0)) {
-        int e = errno;
-        errno = se;
-        return -(long)e;
-    }
-    return r;
-}
-}
+/* Zero-SIGSYS, zero-XMM-spill, errno-preserving, ms_abi-safe host Linux syscall leaf stubs (H65-PRF-01):
+ * save/clear/restore %fs:tt_sud_selector@tpoff around kernel `syscall` (safe on SUD threads, non-SUD threads,
+ * and EOS TID==PID where selector == 0), preserve all ms_abi callee-saved GPRs and XMM6-15, never touch errno,
+ * and return kernel %rax (-errno on error) directly. */
+__asm__(".pushsection .text\n"
+        ".p2align 4\n"
+        ".globl tt_host_syscall3_ms\n.hidden tt_host_syscall3_ms\n.type tt_host_syscall3_ms,@function\n"
+        ".globl tt_host_syscall3_ins\n.hidden tt_host_syscall3_ins\n"
+        ".globl tt_host_syscall3_restore\n.hidden tt_host_syscall3_restore\n"
+        "tt_host_syscall3_ms:\n"
+        "    .cfi_startproc\n"
+        "    pushq %rdi\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_rel_offset %rdi, 0\n"
+        "    pushq %rsi\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_rel_offset %rsi, 0\n"
+        "    movq %rcx, %rax\n"
+        "    movq %rdx, %rdi\n"
+        "    movq %r8,  %rsi\n"
+        "    movq %r9,  %rdx\n"
+        "    movzbl %fs:tt_sud_selector@tpoff, %r10d\n"
+        "    movb $0, %fs:tt_sud_selector@tpoff\n"
+        "tt_host_syscall3_ins:\n"
+        "    syscall\n"
+        "tt_host_syscall3_restore:\n"
+        "    movb %r10b, %fs:tt_sud_selector@tpoff\n"
+        "    popq %rsi\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_restore %rsi\n"
+        "    popq %rdi\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_restore %rdi\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_host_syscall3_ms, .-tt_host_syscall3_ms\n"
+        ".p2align 4\n"
+        ".globl tt_host_syscall6_ms\n.hidden tt_host_syscall6_ms\n.type tt_host_syscall6_ms,@function\n"
+        ".globl tt_host_syscall6_ins\n.hidden tt_host_syscall6_ins\n"
+        ".globl tt_host_syscall6_restore\n.hidden tt_host_syscall6_restore\n"
+        "tt_host_syscall6_ms:\n"
+        "    .cfi_startproc\n"
+        "    pushq %rdi\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_rel_offset %rdi, 0\n"
+        "    pushq %rsi\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_rel_offset %rsi, 0\n"
+        "    pushq %rbx\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_rel_offset %rbx, 0\n"
+        "    movq %rcx, %rax\n"
+        "    movq %rdx, %rdi\n"
+        "    movq %r8,  %rsi\n"
+        "    movq %r9,  %rdx\n"
+        "    movq 64(%rsp), %r10\n"
+        "    movq 72(%rsp), %r8\n"
+        "    movq 80(%rsp), %r9\n"
+        "    movzbl %fs:tt_sud_selector@tpoff, %ebx\n"
+        "    movb $0, %fs:tt_sud_selector@tpoff\n"
+        "tt_host_syscall6_ins:\n"
+        "    syscall\n"
+        "tt_host_syscall6_restore:\n"
+        "    movb %bl, %fs:tt_sud_selector@tpoff\n"
+        "    popq %rbx\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_restore %rbx\n"
+        "    popq %rsi\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_restore %rsi\n"
+        "    popq %rdi\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    .cfi_restore %rdi\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_host_syscall6_ms, .-tt_host_syscall6_ms\n"
+        ".popsection\n");
 #else
 /* ---- WOW64's transition (i386): "call dword ptr fs:[0xC0]" with eax = the number, [esp] the return into the
  * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. NT syscalls switch to a per-thread host

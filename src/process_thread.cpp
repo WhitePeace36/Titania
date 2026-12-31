@@ -870,14 +870,27 @@ extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_thread_has_teb_ms(
 {
     return tt_process::bound_thread != NULL;
 }
+#ifdef __x86_64__
+extern "C" {
+WINAPI uint64_t tt_qpc_fast_100ns(void);
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+}
+#endif
 extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_yield_ms(void)
 {
+#ifdef __x86_64__
+    uint64_t a = tt_qpc_fast_100ns();
+    tt_host_syscall3_ms(SYS_sched_yield, 0, 0, 0);
+    uint64_t b = tt_qpc_fast_100ns();
+    return (int64_t)(b - a) >= 15;   /* >= 1500 ns */
+#else
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
     sched_yield();   /* libc's: Syscall User Dispatch catches a system call made here with SIGSYS, which took longer than the limit below */
     clock_gettime(CLOCK_MONOTONIC, &b);
     int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
     return ns >= 1500;
+#endif
 }
 bool tt_yield(void) { return tt_yield_ms(); }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_SwitchToThread(void) { return tt_yield_ms(); }
@@ -1793,13 +1806,17 @@ WINAPI __attribute__((no_stack_protector)) bool tt_process_is_terminating(void)
     return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0 ||
            __atomic_load_n(&process_terminating, __ATOMIC_ACQUIRE) != 0;
 }
+static WINAPI __attribute__((noinline, cold)) bool process_only_exiter_slow(void)
+{
+    pid_t stid = __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE);
+    return stid && stid == (pid_t)syscall(SYS_gettid);
+}
 /* the caller is in ExitProcess, which has ended the others: nobody comes who could end a wait of it */
 WINAPI __attribute__((no_stack_protector)) bool tt_process_only_exiter(void)
 {
     tt_look_arm();
-    if (!__atomic_load_n(&shutdown_threads_dead, __ATOMIC_ACQUIRE)) return false;
-    pid_t stid = __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE);
-    return stid && stid == (pid_t)syscall(SYS_gettid);
+    if (__builtin_expect(!__atomic_load_n(&shutdown_threads_dead, __ATOMIC_ACQUIRE), 1)) return false;
+    return process_only_exiter_slow();
 }
 bool tt_process_orphaned_cs_exit(void)
 {

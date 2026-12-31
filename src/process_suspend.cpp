@@ -2929,7 +2929,7 @@ uint32_t tt_look_waiters;
 static __thread uint32_t tl_look_epoch;
 static __thread bool tl_look_armed;
 __thread bool tt_look_in_wait;
-void tt_look_arm(void)
+WINAPI __attribute__((no_stack_protector)) void tt_look_arm(void)
 {
     if (!tl_look_armed) {
         tl_look_epoch = __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE);

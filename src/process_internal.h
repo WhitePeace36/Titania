@@ -55,7 +55,7 @@ extern pthread_mutex_t tt_env_lock;
 extern char **tt_env;
 void tt_suspend_init(void);
 void tt_suspended_peb_restore(void);
-void tt_look_arm(void);
+WINAPI __attribute__((no_stack_protector)) void tt_look_arm(void);
 void tt_look_wake(void);
 tt_object *tt_thread_object_by_id(DWORD tid);
 /* syscall.cpp (C++ linkage: the block-scope declaration in extern "C" tt_pe_ret_apply took C linkage without an earlier one) */

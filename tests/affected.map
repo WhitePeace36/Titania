@@ -26995,3 +26995,9 @@ src/comm.cpp                           ^test_h65_p2_dlk4_1440\b
 src/audio.cpp                          ^test_h65_p2_dlk4_1440\b
 src/com_runtime.cpp                    ^test_h65_p2_dlk4_1440\b
 tests/test_h65_p2_dlk4_1440.c          ^test_h65_p2_dlk4_1440\b
+src/syscall.cpp                        ^test_h65_p1_perf1_1440\b
+src/process_internal.h                 ^test_h65_p1_perf1_1440\b
+src/process_suspend.cpp                ^test_h65_p1_perf1_1440\b
+src/process_thread.cpp                 ^test_h65_p1_perf1_1440\b
+src/sync.cpp                           ^test_h65_p1_perf1_1440\b
+tests/test_h65_p1_perf1_1440.c         ^test_h65_p1_perf1_1440\b
