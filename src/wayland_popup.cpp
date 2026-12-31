@@ -35,7 +35,8 @@ static void grab_remove(struct tt_wl_window *ww)
 }
 static void mapped_popup_add(struct tt_wl_window *ww)
 {
-    if (std::find(mapped_popups.begin(), mapped_popups.end(), ww) == mapped_popups.end())
+    if (std::find(mapped_popups.begin(), mapped_popups.end(), ww) == mapped_popups.end() &&
+        tt::try_vec_grow(mapped_popups, mapped_popups.size() + 1))
         mapped_popups.push_back(ww);
 }
 static void mapped_popup_remove(struct tt_wl_window *ww)
@@ -591,6 +592,12 @@ static void popup_map(struct tt_wl_window *ww)
     ww->surf_role = 1;
     xdg_popup_add_listener(ww->popup, &popup_listener, ww);
     if (ww->grab && wl.seat) {
+        if (!tt::try_vec_grow(grab_stack, grab_stack.size() + 1)) {
+            xdg_popup_destroy(ww->popup); ww->popup = NULL;
+            xdg_surface_destroy(ww->xdg); ww->xdg = NULL;
+            ww->surf_role = 0;
+            return;
+        }
         xdg_popup_grab(ww->popup, wl.seat, wl.last_serial);
         grab_stack.push_back(ww);
         ngrab = (int)grab_stack.size();

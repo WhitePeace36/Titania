@@ -395,8 +395,9 @@ uint64_t joy_ev_seq = 0;                      /* monotonic order of joystick con
 std::deque<joy_stamp> joy_added_log, joy_gone_log;
 void record_joy_stamp_locked(std::deque<joy_stamp> &log, uint32_t id)
 {
+    if (log.size() >= 64) log.pop_front();
+    if (!tt::try_deque_push_ok(log)) return;
     log.push_back({ id, ++joy_ev_seq });
-    if (log.size() > 64) log.pop_front();
 }
 uint64_t find_joy_stamp_locked(const std::deque<joy_stamp> &log, uint32_t id)
 {
@@ -411,8 +412,14 @@ std::string owner_get_locked(const GUID &g)
 }
 void owner_set_locked(const GUID &g, const std::string &u)
 {
-    for (DevOwner &o : g_owners) if (o.guid == g) { o.user = u; return; }
-    g_owners.push_back({ g, u });
+    for (DevOwner &o : g_owners) if (o.guid == g) {
+        if (tt::try_str_reserve(o.user, u.size())) o.user.assign(u.data(), u.size());
+        return;
+    }
+    std::string copy;
+    if (!tt::try_str_reserve(copy, u.size()) || !tt::try_vec_grow(g_owners, g_owners.size() + 1)) return;
+    copy.assign(u.data(), u.size());
+    g_owners.push_back({ g, std::move(copy) });
 }
 WINAPI TT_NOSP bool valid_hwnd(HWND h);
 HWND ensure_di_emwin()
@@ -821,6 +828,7 @@ void Device::signal_locked()
 void Device::queue_put(const dobj &o, DWORD value)
 {
     if (queue.size() >= buffer_size) { queue.pop_front(); __atomic_store_n(&overflow, true, __ATOMIC_RELEASE); }
+    if (!tt::try_deque_push_ok(queue)) { __atomic_store_n(&overflow, true, __ATOMIC_RELEASE); return; }
     queue.push_back({ (DWORD)o.ofs, value, now_ms(), __atomic_fetch_add(&g_seq, 1, __ATOMIC_RELAXED), o.appdata });
     __atomic_store_n(&queue_len, (uint32_t)queue.size(), __ATOMIC_RELEASE);
 }
@@ -1879,18 +1887,22 @@ public:
                 for (Device *o : acquired)
                     if (o != dv && (__atomic_load_n(&o->coop, __ATOMIC_ACQUIRE) & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
             if (!hr) {
-                /* Publish acquired count before sync_state_locked (Dekker-ordered with lock-free g_keys/g_buttons fast exit). */
-                if (dv->d.kind == KBD) __atomic_add_fetch(&g_di_kbd_count, 1, __ATOMIC_SEQ_CST);
-                else if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_SEQ_CST);
-                else if (dv->d.kind == JOY) __atomic_add_fetch(&g_di_joy_count, 1, __ATOMIC_SEQ_CST);
-                /* Windows resets the device and sends the object's gain (recorded: dinput:force_feedback, expect_acquire) */
-                if ((reset = dv->d.ff && (dv->coop & DISCL_EXCLUSIVE))) { dv->paused = false; dv->actuators = true; }
-                dv->sync_state_locked();
-                if (dv->d.kind == JOY) positions();            /* (another thread may read the device from here on) */
-                __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
-                dv->publish_snap_locked();
-                acquired.push_back(dv);
+                if (!tt::try_vec_grow(acquired, acquired.size() + 1)) {
+                    hr = DIERR_OUTOFMEMORY;
+                } else {
+                    /* Publish acquired count before sync_state_locked (Dekker-ordered with lock-free g_keys/g_buttons fast exit). */
+                    if (dv->d.kind == KBD) __atomic_add_fetch(&g_di_kbd_count, 1, __ATOMIC_SEQ_CST);
+                    else if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_SEQ_CST);
+                    else if (dv->d.kind == JOY) __atomic_add_fetch(&g_di_joy_count, 1, __ATOMIC_SEQ_CST);
+                    /* Windows resets the device and sends the object's gain (recorded: dinput:force_feedback, expect_acquire) */
+                    if ((reset = dv->d.ff && (dv->coop & DISCL_EXCLUSIVE))) { dv->paused = false; dv->actuators = true; }
+                    dv->sync_state_locked();
+                    if (dv->d.kind == JOY) positions();            /* (another thread may read the device from here on) */
+                    __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);
+                    __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
+                    dv->publish_snap_locked();
+                    acquired.push_back(dv);
+                }
             }
         }
         bool joy = !hr && dv->d.kind == JOY;
@@ -1996,6 +2008,8 @@ public:
                 else tmp = hbuf.get();
             }
         }
+        uint32_t saved_nrel = 0;
+        int32_t saved_rdel[Device::MAX_REL_AXES];
         if (!hr && size) {
             if (__builtin_expect(dv->overlay_open(), 0)) {
                 dv->fill_neutral_state(tmp, size);
@@ -2008,9 +2022,11 @@ public:
                 if (dv->relative) {                               /* relative axes report the motion since the last call */
                     uint32_t nrel = __atomic_load_n(&dv->rel_axis_count, __ATOMIC_RELAXED);
                     if (nrel > 0) {
+                        saved_nrel = nrel;
                         for (uint32_t i = 0; i < nrel; i++) {
                             int32_t d = __atomic_load_n(&dv->rel_axes[i].delta, __ATOMIC_RELAXED);
                             if (d != 0) d = __atomic_exchange_n(&dv->rel_axes[i].delta, 0, __ATOMIC_ACQ_REL);
+                            saved_rdel[i] = d;
                             DWORD ofs = dv->rel_axes[i].ofs;
                             if ((size_t)ofs + 4 <= size) memcpy(tmp + ofs, &d, 4);
                         }
@@ -2021,7 +2037,11 @@ public:
             }
         }
         pthread_mutex_unlock(&dv->lock);
-        if (!hr && size && !tt_poke_copy(data, tmp, size)) hr = E_POINTER_;
+        if (!hr && size && !tt_poke_copy(data, tmp, size)) {
+            for (uint32_t i = 0; i < saved_nrel; i++)
+                if (saved_rdel[i] != 0) __atomic_add_fetch(&dv->rel_axes[i].delta, saved_rdel[i], __ATOMIC_ACQ_REL);
+            hr = E_POINTER_;
+        }
         return hr;
     }
     __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
@@ -2051,6 +2071,7 @@ public:
                 if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
                     NTSTATUS pst = 0;
                     if (!tt_probe_write_range(data, sz, &pst)) return E_POINTER_;
+                    int32_t rdel[Device::MAX_REL_AXES];
                     if (nrel > 0) {
                         uint8_t *tb = (uint8_t *)tmp;
                         for (uint32_t i = 0; i < nrel; i++) {
@@ -2059,9 +2080,14 @@ public:
                                 d = __atomic_exchange_n(&dv->rel_axes[i].delta, 0, __ATOMIC_ACQ_REL);
                                 memcpy(tb + rofs[i], &d, 4);
                             }
+                            rdel[i] = d;
                         }
                     }
-                    copy_small_0xmm(data, tmp, sz);
+                    if (__builtin_expect(!tt_poke_copy(data, tmp, sz), 0)) {
+                        for (uint32_t i = 0; i < nrel; i++)
+                            if (rdel[i] != 0) __atomic_add_fetch(&dv->rel_axes[i].delta, rdel[i], __ATOMIC_ACQ_REL);
+                        return E_POINTER_;
+                    }
                     return DI_OK;
                 }
             }
@@ -2115,8 +2141,19 @@ public:
         }
         pthread_mutex_unlock(&dv->lock);
         if (!FAILED(hr)) {
+            DWORD out_n = (DWORD)n;
             if (out && n) {
-                if (!tt_probe_write_range(out, n * (size_t)objsize, &pst)) {
+                bool wrote = tt_probe_write_range(out, n * (size_t)objsize, &pst);
+                if (wrote) {
+                    if (objsize == sizeof(DIDEVICEOBJECTDATA_)) {
+                        wrote = tt_poke_copy(out, snap, n * (size_t)objsize);
+                    } else {
+                        for (size_t i = 0; i < n; i++)
+                            if (!tt_poke_copy((BYTE *)out + i * objsize, &snap[i], objsize)) { wrote = false; break; }
+                    }
+                }
+                if (wrote) wrote = tt_poke_copy(inout, &out_n, sizeof out_n);
+                if (!wrote) {
                     if (!(flags & DIGDD_PEEK)) {
                         pthread_mutex_lock(&dv->lock);
                         if (dv->buffer_size) {
@@ -2132,9 +2169,9 @@ public:
                     }
                     return E_POINTER_;
                 }
-                for (size_t i = 0; i < n; i++) memcpy((BYTE *)out + i * objsize, &snap[i], objsize);
+            } else if (!tt_poke_copy(inout, &out_n, sizeof out_n)) {
+                return E_POINTER_;
             }
-            *inout = (DWORD)n;
         }
         return hr;
     }
@@ -2157,7 +2194,8 @@ public:
                              __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED) &&
                              __atomic_load_n(&dv->queue_len, __ATOMIC_ACQUIRE) == 0 &&
                              !__atomic_load_n(&dv->overflow, __ATOMIC_ACQUIRE), 1)) {
-            *inout = 0;
+            DWORD zero = 0;
+            if (__builtin_expect(!tt_poke_copy(inout, &zero, sizeof zero), 0)) return E_POINTER_;
             return DI_OK;
         }
         return get_device_data_slow(dv, objsize, out, inout, flags, req);

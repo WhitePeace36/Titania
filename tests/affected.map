@@ -26686,3 +26686,10 @@ src/dcomp_clock.cpp                    ^test_sj_p1_dxvk_vblank_1440\b
 patches/dxvk/                          ^test_sj_p1_dxvk_vblank_1440\b
 tests/d3d_native_mock.c                ^test_sj_p1_dxvk_vblank_1440\b
 tests/test_sj_p1_dxvk_vblank_1440.c    ^test_sj_p1_dxvk_vblank_1440\b
+src/hid.cpp                            ^test_h64_wsi_input_1440\b
+src/user32_rawinput.cpp                ^test_h64_wsi_input_1440\b
+src/dinput.cpp                         ^test_h64_wsi_input_1440\b
+src/winmm_joy.cpp                      ^test_h64_wsi_input_1440\b
+src/wayland_popup.cpp                  ^test_h64_wsi_input_1440\b
+src/wayland_input.cpp                  ^test_h64_wsi_input_1440\b
+tests/test_h64_wsi_input_1440.c        ^test_h64_wsi_input_1440\b

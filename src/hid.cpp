@@ -1667,7 +1667,7 @@ int tt_hid_refresh(void)
                     snprintf(d->node, sizeof d->node, "%s", f->node);   /* hidrawN may change on reconnect */
                     snprintf(d->sysname, sizeof d->sysname, "%s", f->sysname);
                     __atomic_store_n(&d->present, true, __ATOMIC_RELEASE);
-                } else if (tt::try_vec_grow(devs, devs.size() + 1)) {
+                } else if (tt::try_vec_grow(devs, devs.size() + 1) && tt::try_vec_grow(seen, seen.size() + 1)) {
                     devs.push_back(f);
                     seen.push_back(1);
                     f = nullptr;
@@ -1733,9 +1733,17 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
         if (!d) continue;
         for (size_t k = 0; k < devs.size() && dev[i] < 0; k++)
             if (devs[k]->evdev && devs[k]->hash == d->hash && devs[k]->ver == d->ver && same_dev(devs[k], d)) dev[i] = (int)k;
-        if (dev[i] >= 0) free_dev(d);
-        else { dev[i] = (int)devs.size(); devs.push_back(d); }
-        evdev_joy_ids[dev[i]] = pads[i].joy->id;
+        if (dev[i] >= 0) {
+            free_dev(d);
+            if (evdev_joy_ids.find(dev[i]) != evdev_joy_ids.end() || tt::try_hash_insert_probe(evdev_joy_ids))
+                evdev_joy_ids[dev[i]] = pads[i].joy->id;
+        } else if (tt::try_vec_grow(devs, devs.size() + 1) && tt::try_hash_insert_probe(evdev_joy_ids)) {
+            dev[i] = (int)devs.size();
+            devs.push_back(d);
+            evdev_joy_ids[dev[i]] = pads[i].joy->id;
+        } else {
+            free_dev(d);
+        }
     }
     for (size_t k = 0; k < devs.size(); k++)
         if (devs[k]->evdev) __atomic_store_n(&devs[k]->present, std::find(dev, dev + n, (int)k) != dev + n, __ATOMIC_RELEASE);
@@ -2421,10 +2429,14 @@ void tt_hid_release(tt_object *o)
 }
 int tt_hid_handle_dev(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->u.file.hid ? o->u.file.hid->dev : -1; }
 
-/* queues an overlapped request on q (h->m held); false: its OVERLAPPED is gone */
-static bool hid_pend_locked(tt_object *o, std::deque<tt_hidh::pend> &q, OVL *ov, uint8_t *buf, tt_hidh::apc_t apc, tt_thread *apc_th)
+/* queues an overlapped request on q (h->m held); false: its OVERLAPPED is gone or OOM (out_err if set) */
+static bool hid_pend_locked(tt_object *o, std::deque<tt_hidh::pend> &q, OVL *ov, uint8_t *buf, tt_hidh::apc_t apc, tt_thread *apc_th, DWORD *out_err = nullptr)
 {
-    if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) return false;
+    if (!tt::try_deque_push_ok(q)) { if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+        if (out_err) *out_err = 998 /* ERROR_NOACCESS */;
+        return false;
+    }
     if (apc) tt_thread_pin(apc_th);
     void *hev = nullptr;
     bool busy = !apc && !tt_is_nt_req(ov) &&
@@ -2535,8 +2547,9 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
         if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
             fail_err = 995 /* ERROR_OPERATION_ABORTED */;
         } else if (!h->count && !h->dead && ov && o->u.file.overlapped) {
-            bool queued = hid_pend_locked(o, h->pending, ov, (uint8_t *)buf, apc, apc_th);
-            if (!queued) fail_err = 998 /* ERROR_NOACCESS */;
+            DWORD pend_err = 998 /* ERROR_NOACCESS */;
+            bool queued = hid_pend_locked(o, h->pending, ov, (uint8_t *)buf, apc, apc_th, &pend_err);
+            if (!queued) fail_err = pend_err;
             else if (apc) apc_ret = true;
             else pending_ret = true;
         } else {
@@ -2724,9 +2737,9 @@ enum hid_wr { WR_NOW, WR_SENT, WR_QUEUED, WR_FAILED };
 static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t wlen, tt_hidh::apc_t apc, tt_thread *apc_th)
 {
     tt_hidh *h = o->u.file.hid;
-    tt_hidh::HidBuf data;                      /* the program's memory: not under the lock */
+    tt_hidh::HidBuf data;                      /* b is already staged in host memory */
     if (!data.alloc(wlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return WR_FAILED; }
-    if (!tt_peek_copy(data.data(), b, wlen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return WR_FAILED; }
+    memcpy(data.data(), b, wlen);
     tt::ScopedLock l(h->m);
     if (tt_io_closed(o)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
     if (h->dead) return WR_NOW;                /* unplugged: fails at once */
@@ -2740,7 +2753,8 @@ static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t 
         pthread_attr_destroy(&a);
         if (!h->wth_started) return WR_NOW;    /* slower, but sent */
     }
-    if (!hid_pend_locked(o, h->writes, ov, nullptr, apc, apc_th)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return WR_FAILED; }
+    DWORD pend_err = 998 /* ERROR_NOACCESS */;
+    if (!hid_pend_locked(o, h->writes, ov, nullptr, apc, apc_th, &pend_err)) { tt_set_last_error(pend_err); return WR_FAILED; }
     h->writes.back().seq = ++h->wseq;
     h->writes.back().data = std::move(data);
     pthread_cond_signal(&h->wc);
@@ -2760,23 +2774,35 @@ BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, voi
     if ((ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) || !tt_probe_read_range(buf, n, &pst)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }
-    const uint8_t *b = (const uint8_t *)buf;
-    uint8_t rid = b[0];
+    uint8_t rid = 0;
+    if (!tt_peek_copy(&rid, buf, 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     uint32_t L = h->len[1];
     if (!has_id(h->ids[1], rid) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->fd < 0) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; }
     uint32_t wlen = h->rlen[1][rid];
     if (!wlen || wlen > L) wlen = L;
+    uint8_t sbuf[256];
+    std::unique_ptr<uint8_t[]> hbuf;
+    uint8_t *tmp = sbuf;
+    if (wlen > sizeof sbuf) {
+        hbuf.reset(new (std::nothrow) uint8_t[wlen]);
+        if (!hbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tmp = hbuf.get();
+    }
+    tmp[0] = rid;
+    if (wlen > 1 && !tt_peek_copy(tmp + 1, (const uint8_t *)buf + 1, wlen - 1)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    }
     if (ov && !apc) tt_overlapped_start(ov);
     ssize_t r = 0;
-    hid_wr how = ov && o->u.file.overlapped && h->usb ? hid_write_queue(o, (OVL *)ov, b, wlen, apc, apc_th) : WR_NOW;
+    hid_wr how = ov && o->u.file.overlapped && h->usb ? hid_write_queue(o, (OVL *)ov, tmp, wlen, apc, apc_th) : WR_NOW;
     if (how == WR_FAILED) return FALSE;
     if (how == WR_QUEUED) {
         if (apc) return TRUE;
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
     }
-    if (how == WR_NOW) do r = write(h->fd, b, wlen); while (r < 0 && errno == EINTR);
+    if (how == WR_NOW) do r = write(h->fd, tmp, wlen); while (r < 0 && errno == EINTR);
     if (r < 0) {
         int er = errno;
         DWORD e = xfer_errno(er);
@@ -2829,8 +2855,8 @@ static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
     if (n <= 0) n = 1;
     w[n - 1] = 0;
     DWORD bytes = std::min<DWORD>(out_len & ~1u, (DWORD)n * 2);
-    memcpy(out, w, bytes);
-    ((WCHAR *)out)[bytes / 2 - 1] = 0;
+    w[bytes / 2 - 1] = 0;
+    if (!tt_poke_copy(out, w, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (ret) *ret = bytes;
     return TRUE;
 }
@@ -2895,27 +2921,29 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         struct { ULONG DescriptorSize; BOOLEAN Polled; UCHAR Reserved1; USHORT VendorID, ProductID, VersionNumber; } info = {};
         if (!out || out_len < sizeof info) { tt_set_last_error(234 /* ERROR_MORE_DATA: STATUS_BUFFER_OVERFLOW */); return FALSE; }
         info.DescriptorSize = c->pp_len; info.VendorID = d->vid; info.ProductID = d->pid; info.VersionNumber = d->ver;
-        memcpy(out, &info, sizeof info);
+        if (!tt_poke_copy(out, &info, sizeof info)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = sizeof info;
         return TRUE;
     }
     case IOCTL_HID_GET_COLLECTION_DESCRIPTOR:
         if (!out || out_len < c->pp_len) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
-        memcpy(out, c->pp, c->pp_len);
+        if (c->pp_len && !tt_poke_copy(out, c->pp, c->pp_len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = c->pp_len;
         return TRUE;
     case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS: {
         if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         ULONG nbuf;
         pthread_mutex_lock(&h->m); nbuf = h->nbuf; pthread_mutex_unlock(&h->m);
-        memcpy(out, &nbuf, 4);
+        if (!tt_poke_copy(out, &nbuf, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = 4;
         return TRUE;
     }
     case IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS: {
         if (!in || in_len != 4) { tt_set_last_error(234 /* ERROR_MORE_DATA: STATUS_BUFFER_OVERFLOW */); return FALSE; }
         ULONG n = 0;
-        memcpy(&n, in, 4);
+        if (probe_in ? !tt_peek_copy(&n, in, 4) : (memcpy(&n, in, 4), false)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         if (n < 2 || n > 512) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint32_t L = h->len[0] ? h->len[0] : 1;
         uint8_t *ring = (uint8_t *)calloc(n, L);
@@ -2932,14 +2960,16 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         if (!out || out_len < sizeof(HID_DRIVER_CONFIG)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         HID_DRIVER_CONFIG cfg = { sizeof cfg, 0 };
         pthread_mutex_lock(&h->m); cfg.RingBufferSize = h->nbuf; pthread_mutex_unlock(&h->m);
-        memcpy(out, &cfg, sizeof cfg);
+        if (!tt_poke_copy(out, &cfg, sizeof cfg)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = sizeof cfg;
         return TRUE;
     }
     case IOCTL_HID_SET_DRIVER_CONFIG: {
         HID_DRIVER_CONFIG cfg;
         if (!in || in_len < sizeof cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(&cfg, in, sizeof cfg);
+        if (probe_in ? !tt_peek_copy(&cfg, in, sizeof cfg) : (memcpy(&cfg, in, sizeof cfg), false)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         return hid_ioctl(h, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &cfg.RingBufferSize, 4, NULL, 0, ret, false);
     }
     case IOCTL_HID_FLUSH_QUEUE:
@@ -2949,14 +2979,16 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         ULONG z = 0;
         pthread_mutex_lock(&h->m); z = h->poll_freq_msec; pthread_mutex_unlock(&h->m);
-        memcpy(out, &z, 4);
+        if (!tt_poke_copy(out, &z, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = 4;
         return TRUE;
     }
     case IOCTL_HID_SET_POLL_FREQUENCY_MSEC: {
         if (!in || in_len < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ULONG v = 0;
-        memcpy(&v, in, 4);
+        if (probe_in ? !tt_peek_copy(&v, in, 4) : (memcpy(&v, in, 4), false)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         if (v > 10000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         pthread_mutex_lock(&h->m); h->poll_freq_msec = v; pthread_mutex_unlock(&h->m);
         return TRUE;
@@ -2993,7 +3025,7 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         multi.push_back(0);
         DWORD need = (DWORD)(multi.size() * sizeof(WCHAR));
         if (out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(out, multi.data(), need);
+        if (!tt_poke_copy(out, multi.data(), need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = need;
         return TRUE;
     }
@@ -3009,25 +3041,38 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         uint8_t *b = (uint8_t *)(get ? out : in);
         DWORD n = get ? out_len : in_len;
         if (!b || !n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
-        NTSTATUS pst = 0;
-        if (!tt_probe_read_range(b, 1, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        uint8_t rid = b[0];
+        uint8_t rid = 0;
+        if (!tt_peek_copy(&rid, b, 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         uint32_t L = h->len[type];
         if (!L || L > 0x3FFFu || !has_id(h->ids[type], rid) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint32_t wlen = h->rlen[type][rid];
         if (!wlen || wlen > L) wlen = L;
+        NTSTATUS pst = 0;
         if (get ? !tt_probe_write_range(b, L, &pst) : !tt_probe_read_range(b, L, &pst)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
         }
         if (h->fd < 0) { tt_set_last_error(h->ev || h->ev_write ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_ACCESS_DENIED); return FALSE; }
+        uint8_t sbuf[256];
+        std::unique_ptr<uint8_t[]> hbuf;
+        uint8_t *tmp = sbuf;
+        if (L > sizeof sbuf) {
+            hbuf.reset(new (std::nothrow) uint8_t[L]);
+            if (!hbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            tmp = hbuf.get();
+        }
+        tmp[0] = rid;
+        if (get) {
+            if (L > 1) memset(tmp + 1, 0, L - 1);
+        } else if (wlen > 1 && !tt_peek_copy(tmp + 1, b + 1, wlen - 1)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(wlen) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(wlen)
                           : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(wlen) : HIDIOCSOUTPUT(wlen);
-        if (get) memset(b + 1, 0, L - 1);
         int r;
-        do { r = ioctl(h->fd, req, b); } while (r < 0 && errno == EINTR);
+        do { r = ioctl(h->fd, req, tmp); } while (r < 0 && errno == EINTR);
         if (r < 0 && errno == ENOTTY && code == IOCTL_HID_SET_OUTPUT_REPORT) {
             ssize_t w;
-            do { w = write(h->fd, b, wlen); } while (w < 0 && errno == EINTR);
+            do { w = write(h->fd, tmp, wlen); } while (w < 0 && errno == EINTR);
             r = (int)w;   /* kernels before 5.11 */
         }
         if (r < 0) {
@@ -3042,7 +3087,10 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
             tt_set_last_error(e);
             return FALSE;
         }
-        if (get && !h->numbered) b[0] = 0;
+        if (get) {
+            if (!h->numbered) tmp[0] = 0;
+            if (!tt_poke_copy(b, tmp, L)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        }
         *ret = get ? L : 0;
         return TRUE;
     }
@@ -3050,7 +3098,9 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         if (!in || in_len < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!out || out_len < 2) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
         ULONG idx = 0;
-        memcpy(&idx, in, 4);
+        if (probe_in ? !tt_peek_copy(&idx, in, 4) : (memcpy(&idx, in, 4), false)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         std::string usb = hid_usb_dev_dir(d);
         if (!usb.empty()) {
             char direct[256] = "";
@@ -3080,7 +3130,9 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         if (!found) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         if (!out) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
         if (bytes.size() > out_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!bytes.empty()) memcpy(out, bytes.data(), bytes.size());
+        if (!bytes.empty() && !tt_poke_copy(out, bytes.data(), bytes.size())) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         *ret = (DWORD)bytes.size();
         return TRUE;
     }
@@ -3099,7 +3151,9 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
     }
     BOOL ok = hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &n);
     bool more = !ok && tt_get_last_error() == 234 /* ERROR_MORE_DATA */;
-    if ((ok || more) && ret) *ret = n;
+    if ((ok || more) && ret && !tt_poke_copy(ret, &n, sizeof n)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    }
     if (ov) {
         if (ok) tt_overlapped_complete(o, ov, 0, n, true);
         else if (more) {
@@ -3145,7 +3199,8 @@ static WINAPI TT_NOSP BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES
     if (!a || !tt_mem_writable(a, sizeof *a)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_hid_dev *d = hid_dev_of(o->u.file.hid);
     if (!d) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    a->Size = sizeof *a; a->VendorID = d->vid; a->ProductID = d->pid; a->VersionNumber = d->ver;
+    HIDD_ATTRIBUTES out = { sizeof out, d->vid, d->pid, d->ver };
+    if (!tt_poke_copy(a, &out, sizeof out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static pthread_mutex_t g_hid_pp_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3160,7 +3215,19 @@ static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
     void *p = tt_heap_alloc(c->pp_len, false);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(p, c->pp, c->pp_len);
-    { tt::ScopedLock l(g_hid_pp_lock); g_hid_pp_bufs.insert(p); }
+    bool tracked = false;
+    {
+        tt::ScopedLock l(g_hid_pp_lock);
+        if (tt::try_hash_insert_probe(g_hid_pp_bufs)) {
+            g_hid_pp_bufs.insert(p);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        tt_heap_free(p);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     if (!tt_poke_copy(pd, &p, sizeof p)) {
         bool owned = false;
         { tt::ScopedLock l(g_hid_pp_lock); owned = g_hid_pp_bufs.erase(p) != 0; }
@@ -3202,17 +3269,19 @@ static WINAPI BOOLEAN tt_HidD_GetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, 
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(c, sizeof *c, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!hidd_ioctl(f, IOCTL_HID_GET_DRIVER_CONFIG, NULL, 0, &c->cfg, sizeof c->cfg)) return FALSE;
-    c->cookie = (void *)&tt_HidD_GetConfiguration;   /* hid.dll's mark: Set takes only what Get filled */
+    void *cookie = (void *)&tt_HidD_GetConfiguration;   /* hid.dll's mark: Set takes only what Get filled */
+    if (!tt_poke_copy(&c->cookie, &cookie, sizeof cookie)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOLEAN tt_HidD_SetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
 {
-    NTSTATUS pst = 0;
-    if (c && n == sizeof *c && !tt_probe_read_range(c, sizeof *c, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!c || n != sizeof *c || c->cookie != (void *)&tt_HidD_GetConfiguration || c->cfg.Size != sizeof c->cfg) {
+    if (!c || n != sizeof *c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    HIDD_CONFIGURATION snap;
+    if (!tt_peek_copy(&snap, c, sizeof snap)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (snap.cookie != (void *)&tt_HidD_GetConfiguration || snap.cfg.Size != sizeof snap.cfg) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    return hidd_ioctl(f, IOCTL_HID_SET_DRIVER_CONFIG, &c->cfg, sizeof c->cfg, NULL, 0);
+    return hidd_ioctl(f, IOCTL_HID_SET_DRIVER_CONFIG, &snap.cfg, sizeof snap.cfg, NULL, 0, false);
 }
 /* hid.dll's self-test: copies "Hello\n" (truncated, always terminated) and returns its size */
 static WINAPI TT_NOSP ULONG tt_HidD_Hello(char *b, ULONG n)

@@ -310,22 +310,24 @@ static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, U
 {
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     NTSTATUS pst = 0;
-    if (!n || !tt_probe_write_range(n, sizeof *n, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-    UINT cap = *n;
+    UINT cap = 0;
+    if (!n || !tt_peek_copy(&cap, n, sizeof cap) || !tt_probe_write_range(n, sizeof *n, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
+    }
     if (d && !cap && !TT_64) d = NULL;   /* the WoW64 thunk passes no buffer for a count of 0 */
     if (d && !cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     pthread_mutex_lock(&raw_lock);
     const std::vector<RAWINPUTDEVICE> regs = raw_regs;   /* (a fault in the program's buffers must not happen under the lock) */
     pthread_mutex_unlock(&raw_lock);
     UINT count = (UINT)regs.size();
-    if (!d || cap < count) *n = count;   /* a buffer that fits leaves *n alone */
+    if (!d || cap < count) {
+        if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    }
     if (d && cap >= count) {
         if (count) {
-            if (!tt_probe_write_range(d, (size_t)count * sizeof *d, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-            memcpy(d, regs.data(), count * sizeof *d);
+            if (!tt_poke_copy(d, regs.data(), (size_t)count * sizeof *d)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         } else if (!TT_64 && cap) {   /* WoW64 thunk writes back to the 32-bit buffer even for 0 devices */
-            if (!tt_probe_write_range(d, sizeof *d, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-            memset(d, 0, sizeof *d);
+            if (!tt_poke_zero(d, sizeof *d)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         }
     }
     if (!d) return 0;
@@ -340,12 +342,12 @@ static UINT raw_data_size(const RAWINPUT &ri)   /* RAWMOUSE, RAWKEYBOARD, RAWHID
     raw_hid_head h = raw_hid_head_of(ri);
     return (UINT)sizeof h + h.dwSizeHid * h.dwCount;
 }
-/* bRawData of the controller's entry h, n bytes, to o (checked before) */
-static WINAPI __attribute__((noinline)) bool ms_raw_hid_bytes(HANDLE h, uint8_t *o, UINT n)
+/* bRawData of the controller's entry h, n bytes, to o (1: ok, 0: missing/oom, -1: fault) */
+static WINAPI __attribute__((noinline)) int ms_raw_hid_bytes(HANDLE h, uint8_t *o, UINT n)
 {
     uint8_t sbo[256];                        /* (a fault in the program's buffer must not happen under the lock) */
     uint8_t *b = n <= sizeof sbo ? sbo : (uint8_t *)malloc(n);
-    if (!b) return false;
+    if (!b) return 0;
     bool ok = false;
     {
         tt::ScopedLock l(raw_lock);
@@ -355,9 +357,10 @@ static WINAPI __attribute__((noinline)) bool ms_raw_hid_bytes(HANDLE h, uint8_t 
             ok = true;
         }
     }
-    if (ok && n) memcpy(o, b, n);
+    int res = ok ? 1 : 0;
+    if (ok && n && !tt_poke_copy(o, b, n)) res = -1;
     if (b != sbo) free(b);
-    return ok;
+    return res;
 }
 static WINAPI __attribute__((noinline, cold)) bool ms_raw_get_slow(HANDLE h, RAWINPUT *out) { return raw_get(h, out); }
 static inline __attribute__((always_inline)) bool raw_get_fast(HANDLE h, RAWINPUT *out)
@@ -400,20 +403,40 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
     }
     /* bad size / data pointers are ERROR_NOACCESS, like win32k's probe and GetRawInputBuffer below (zero-syscall) */
     NTSTATUS pst;
-    if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT cap = 0;
+    if (__builtin_expect(!size || !tt_peek_u32(size, &cap) || !tt_probe_write_range(size, sizeof *size, &pst), 0)) {
+        tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
+    }
     UINT dsz = raw_data_size(ri), full = hsize + dsz, need = cmd == 0x10000005 ? hsize : full;
-    if (!data) { *size = need; return 0; }
-    if (__builtin_expect(*size < need, 0)) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
-    if (__builtin_expect(!tt_probe_write_range(data, need, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    if (!data) {
+        if (__builtin_expect(!tt_poke(size, need), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        return 0;
+    }
+    if (__builtin_expect(cap < need, 0)) {
+        if (__builtin_expect(!tt_poke(size, need), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return (UINT)-1;
+    }
     ri.dwSize = full;                                        /* the whole event's size, also in RID_HEADER */
-    /* Constant-size copies inline cleanly without a SysV memcpy call (0 XMM6-15 spills). */
-    if (cmd == 0x10000005) memcpy(data, &ri, hsize);
-    else if (ri.dwType == 0) memcpy(data, &ri, hsize + 24u);
-    else if (ri.dwType == 1) memcpy(data, &ri, hsize + 16u);
-    else {
+    /* Fault-safe ms_abi copies (0 XMM6-15 spills). */
+    if (cmd == 0x10000005) {
+        if (__builtin_expect(!tt_poke_copy(data, &ri, hsize), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    } else if (ri.dwType == 0) {
+        if (__builtin_expect(!tt_poke_copy(data, &ri, hsize + 24u), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    } else if (ri.dwType == 1) {
+        if (__builtin_expect(!tt_poke_copy(data, &ri, hsize + 16u), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    } else {
+        if (__builtin_expect(!tt_probe_write_range(data, need, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         const UINT head = hsize + (UINT)sizeof(raw_hid_head);
-        if (!ms_raw_hid_bytes(h, (uint8_t *)data + head, full - head)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
-        if (TT_64) memcpy(data, &ri, 32); else memcpy(data, &ri, 24);
+        int hr = ms_raw_hid_bytes(h, (uint8_t *)data + head, full - head);
+        if (__builtin_expect(hr <= 0, 0)) {
+            tt_set_last_error(hr < 0 ? ERROR_NOACCESS_ : ERROR_INVALID_HANDLE);
+            return (UINT)-1;
+        }
+        if (__builtin_expect(!tt_poke_copy(data, &ri, TT_64 ? 32u : 24u), 0)) {
+            tt_set_last_error(ERROR_NOACCESS_);
+            return (UINT)-1;
+        }
     }
     return need;
 }
@@ -431,13 +454,16 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
  * swallowed stopped all input for good). */
 static __thread uint8_t *rib_buf;
 static __thread UINT rib_cap;
-static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *data, UINT *size)
+static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *data, UINT *size, UINT max)
 {
     const UINT ohdr = 24, big = 48;                          /* RAWINPUTHEADER and sizeof(RAWINPUT) of 64-bit Windows */
     struct tt_msgq *q = my_queue();
-    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }
+    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) {
+        if (!tt_poke(size, 0u)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+        return 0;
+    }
     NTSTATUS probe_st = 0;
-    UINT max = *size, total = 0, next = 0, count = 0;
+    UINT total = 0, next = 0, count = 0;
     if (data && !tt_probe_write_range(data, max ? (size_t)max : 1, &probe_st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     DWORD time = 0;
     bool found = false, oom = false;
@@ -491,17 +517,27 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     pthread_mutex_unlock(&raw_lock);
     if (data && !next && !oom) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
     msgq_unlock(q);
-    if (!data) { *size = found ? next : 0; return 0; }
+    if (!data) {
+        if (!tt_poke(size, found ? next : 0u)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+        return 0;
+    }
     if (oom && !count) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
-    if (total) memcpy(data, rib_buf, total);
+    if (total && !tt_poke_copy(data, rib_buf, total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     /* Win11 26100: GetRawInputBuffer does not advance GetMessageTime() (user32:input 2612/2673) */
     (void)time;
     if (oom) return count;
     if (!next) {
-        if (!count) { *size = 0; return 0; }
+        if (!count) {
+            if (!tt_poke(size, 0u)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+            return 0;
+        }
         next = big;
     }
-    if (!count || max <= next) { *size = next; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    if (!count || max <= next) {
+        if (!tt_poke(size, next)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return (UINT)-1;
+    }
     return count;
 }
 static WINAPI TT_NOSP UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
@@ -510,15 +546,18 @@ static WINAPI TT_NOSP UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr
     /* a bad size or buffer is ERROR_NOACCESS, found before anything is taken out of the queue (Windows probes
      * them; bug: a fault, review 85). Zero-syscall tt_probe_write_range avoids per-page process_vm_readv/writev. */
     NTSTATUS probe_st = 0;
-    if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &probe_st), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+    UINT cap = 0;
+    if (__builtin_expect(!tt_peek_u32(size, &cap) || !tt_probe_write_range(size, sizeof *size, &probe_st), 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1;
+    }
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
     if (__builtin_expect(q && q != &dead_queue &&
         __atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE), 1)) {
-        *size = 0;
+        if (__builtin_expect(!tt_poke(size, 0u), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
         return 0;
     }
-    return get_raw_input_buffer_slow(data, size);
+    return get_raw_input_buffer_slow(data, size, cap);
 }
 /* a thread ends (process.cpp, on the thread, after DLL_THREAD_DETACH): its raw input scratch goes, and its
  * message queue when no window of it is left (bug: that of every thread that ever looked at messages was
@@ -698,15 +737,33 @@ static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT
 {
     if (sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     NTSTATUS pst = 0;
-    if (!n || !tt_probe_write_range(n, sizeof *n, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT cap = 0;
+    if (!n || !tt_peek_copy(&cap, n, sizeof cap) || !tt_probe_write_range(n, sizeof *n, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
+    }
     std::vector<tt_joy_info> js = raw_joysticks();
     UINT count = 2 + (UINT)js.size();
-    if (!l) { *n = count; return 0; }
-    if (*n < count) { *n = count; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
-    if (!tt_probe_write_range(l, (size_t)count * sizeof *l, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-    l[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
-    l[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
-    for (size_t i = 0; i < js.size(); i++) l[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
+    if (!l) {
+        if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        return 0;
+    }
+    if (cap < count) {
+        if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return (UINT)-1;
+    }
+    RAWINPUTDEVICELIST sbuf[32];
+    std::unique_ptr<RAWINPUTDEVICELIST[]> hbuf;
+    RAWINPUTDEVICELIST *out = sbuf;
+    if (count > 32) {
+        hbuf.reset(new (std::nothrow) RAWINPUTDEVICELIST[count]);
+        if (!hbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
+        out = hbuf.get();
+    }
+    out[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
+    out[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
+    for (size_t i = 0; i < js.size(); i++) out[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
+    if (!tt_poke_copy(l, out, (size_t)count * sizeof *out)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     return count;
 }
 struct raw_guid { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
@@ -778,7 +835,10 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
 static WINAPI UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool wide)
 {
     NTSTATUS pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT cap = 0;
+    if (!size || !tt_peek_copy(&cap, size, sizeof cap) || !tt_probe_write_range(size, sizeof *size, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
+    }
     uintptr_t v = (uintptr_t)dev;
     bool joy = false;
     raw_pad_ref pad;
@@ -794,9 +854,19 @@ static WINAPI UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size,
         char name[256] = {};
         if (!raw_device_name(dev, name, sizeof name)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
         UINT need = (UINT)strlen(name) + 1;
-        if (!data || *size < need) { *size = need; if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
-        if (!tt_probe_write_range(data, (size_t)need * (wide ? 2 : 1), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-        if (wide) tt_utf8_to_utf16(name, -1, (WCHAR *)data, (int)need); else memcpy(data, name, need);
+        if (!data || cap < need) {
+            if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+            if (!data) return 0;
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return (UINT)-1;
+        }
+        if (wide) {
+            WCHAR wname[256] = {};
+            tt_utf8_to_utf16(name, -1, wname, (int)need);
+            if (!tt_poke_copy(data, wname, (size_t)need * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        } else {
+            if (!tt_poke_copy(data, name, need)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        }
         return need;
     }
     if (cmd == 0x2000000b /* RIDI_DEVICEINFO */) {
@@ -804,30 +874,35 @@ static WINAPI UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size,
             struct { DWORD dwType, dwSubType, dwKeyboardMode, dwNumberOfFunctionKeys, dwNumberOfIndicators, dwNumberOfKeysTotal; } keyboard;
             struct { DWORD dwVendorId, dwProductId, dwVersionNumber; USHORT usUsagePage, usUsage; } hid; }; };
         static_assert(sizeof(RID_DEVICE_INFO_) == 32);
-        if (!data || *size < sizeof(RID_DEVICE_INFO_)) { *size = sizeof(RID_DEVICE_INFO_); if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
-        if (!tt_probe_write_range(data, sizeof(RID_DEVICE_INFO_), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-        RID_DEVICE_INFO_ *o = (RID_DEVICE_INFO_ *)data;
-        memset(o, 0, sizeof *o);
-        o->cbSize = sizeof *o;
-        if (v == 1) { o->dwType = 0; o->mouse.dwId = 256; o->mouse.dwNumberOfButtons = 5; o->mouse.dwSampleRate = 1000; o->mouse.fHasHorizontalWheel = TRUE; }
-        else if (v == 2) { o->dwType = 1; o->keyboard.dwType = 4; o->keyboard.dwSubType = 0; o->keyboard.dwKeyboardMode = 1; o->keyboard.dwNumberOfFunctionKeys = 12;
-                           o->keyboard.dwNumberOfIndicators = 3; o->keyboard.dwNumberOfKeysTotal = 101; }
-        else { o->dwType = 2; o->hid.dwVendorId = pad->vid; o->hid.dwProductId = pad->pid; o->hid.dwVersionNumber = pad->ver;
-               o->hid.usUsagePage = 1; o->hid.usUsage = pad->usage; }
-        *size = sizeof *o;
-        return sizeof *o;
+        UINT need = sizeof(RID_DEVICE_INFO_);
+        if (!data || cap < need) {
+            if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+            if (!data) return 0;
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return (UINT)-1;
+        }
+        RID_DEVICE_INFO_ o = {};
+        o.cbSize = sizeof o;
+        if (v == 1) { o.dwType = 0; o.mouse.dwId = 256; o.mouse.dwNumberOfButtons = 5; o.mouse.dwSampleRate = 1000; o.mouse.fHasHorizontalWheel = TRUE; }
+        else if (v == 2) { o.dwType = 1; o.keyboard.dwType = 4; o.keyboard.dwSubType = 0; o.keyboard.dwKeyboardMode = 1; o.keyboard.dwNumberOfFunctionKeys = 12;
+                           o.keyboard.dwNumberOfIndicators = 3; o.keyboard.dwNumberOfKeysTotal = 101; }
+        else { o.dwType = 2; o.hid.dwVendorId = pad->vid; o.hid.dwProductId = pad->pid; o.hid.dwVersionNumber = pad->ver;
+               o.hid.usUsagePage = 1; o.hid.usUsage = pad->usage; }
+        if (!tt_poke_copy(data, &o, sizeof o) || !tt_poke_copy(size, &need, sizeof need)) {
+            tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
+        }
+        return sizeof o;
     }
     if (cmd == 0x20000005 /* RIDI_PREPARSEDDATA */) {               /* as HidD_GetPreparsedData; the mouse and the keyboard have none here */
         UINT need = pad && pad->coll ? pad->coll->pp_len : 0;
-        if (!data || !need || *size < need) {
+        if (!data || !need || cap < need) {
             bool small = data && need;
-            *size = need;
+            if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
             if (!small) return 0;
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return (UINT)-1;
         }
-        if (!tt_probe_write_range(data, need, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-        memcpy(data, pad->coll->pp, need);
+        if (!tt_poke_copy(data, pad->coll->pp, need)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         return need;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);

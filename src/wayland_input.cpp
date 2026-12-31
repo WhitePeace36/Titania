@@ -2,6 +2,7 @@
 #include "wayland_internal.h"
 #include "tsf_ime_bridge.h"
 #include "user_focus.h"
+#include "util/try_alloc.h"
 #include <cmath>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -491,6 +492,7 @@ static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
     double sx, sy;
     if (!pw.mgr || !wl.pointer || !wl.pointer_serial || !wl.pointer_focus || wl.locked) return false;
     if (!ww->surface || !ww->shown || !ww->configured || !app_to_surface(ww, ax, ay, false, &sx, &sy)) return false;
+    if (!tt::try_deque_push_ok(pw.fifo)) return false;
     if (!__builtin_expect(tt_wl_h15a_fail_proxy, 0))
         wp_pointer_warp_v1_warp_pointer(pw.mgr, ww->surface, wl.pointer, wl_fixed_from_double(sx), wl_fixed_from_double(sy), wl.pointer_serial);
     struct wl_callback *cb = __builtin_expect(tt_wl_h15a_fail_proxy, 0) ? NULL : wl_display_sync(pw.wrapper);
@@ -1292,7 +1294,8 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ngrab) { keyboard_grabbed_away = true; tt_wl_unlock(); return; }   /* to our own menu: the window stays active */
     tt_window *win = ww ? ww->win : NULL;
     if (ww && ww->is_layer && !ww->layer_note && ww->shown && win) {
-        if (std::find(pending_layer_leaves.begin(), pending_layer_leaves.end(), ww) == pending_layer_leaves.end())
+        if (std::find(pending_layer_leaves.begin(), pending_layer_leaves.end(), ww) == pending_layer_leaves.end() &&
+            tt::try_vec_grow(pending_layer_leaves, pending_layer_leaves.size() + 1))
             pending_layer_leaves.push_back(ww);
         __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE);
     }
@@ -1598,7 +1601,7 @@ static void touch_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t ti
     tt_wl_map_surface_point(ww, vk, ax, ay, &ax, &ay);
     if (wl_touch_slot *s = touch_find_locked(id)) {
         s->ww = ww; s->vk = vk; s->sx = ax; s->sy = ay; s->state = 1; s->dirty = true;
-    } else {
+    } else if (tt::try_vec_grow(touch_slots, touch_slots.size() + 1)) {
         touch_slots.push_back({ id, ww, vk, ax, ay, 0.0, 0.0, 0, 1, true });
     }
     tt_wl_unlock();
@@ -1882,6 +1885,13 @@ static void tab_seat_tool_added(void *d, struct zwp_tablet_seat_v2 *s, struct zw
     }
     st->tool = tool;
     tt_wl_lock();
+    if (!tt::try_vec_grow(tablet_tools, tablet_tools.size() + 1)) {
+        zwp_tablet_tool_v2_destroy(tool);
+        wl_mark_flush();
+        tt_wl_unlock();
+        delete st;
+        return;
+    }
     st->id = next_tablet_tool_id++;
     tablet_tools.push_back(st);
     zwp_tablet_tool_v2_add_listener(tool, &tablet_tool_listener, st);

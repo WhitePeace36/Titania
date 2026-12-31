@@ -10,6 +10,7 @@
  */
 #include "com.h"
 #include "joystick.h"
+#include "util/guest_copy.h"
 #include "util/pad_layout.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
@@ -88,16 +89,17 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     if (!c) return MMSYSERR_INVALPARAM;
     if (size != sizeof(JOYCAPSW) && size != sizeof(JOYCAPS2W)) return JOYERR_PARMS;
     if (!tt_mem_writable(c, size)) return MMSYSERR_INVALPARAM;
-    memset(c, 0, size);
+    JOYCAPS2W out = {};
     static const char16_t key[] = u"DINPUT.DLL";
-    memcpy(c->szRegKey, key, sizeof key);
-    if (id == (UINT_PTR)-1) return JOYERR_NOERROR;   /* only the registry key */
-    if (id >= MAX_JOY) return MMSYSERR_NODRIVER;
+    memcpy(out.c.szRegKey, key, sizeof key);
+    if (id == (UINT_PTR)-1) return tt_poke_copy(c, &out, size) ? JOYERR_NOERROR : MMSYSERR_INVALPARAM;   /* only the registry key */
+    if (id >= MAX_JOY) return tt_poke_copy(c, &out, size) ? MMSYSERR_NODRIVER : MMSYSERR_INVALPARAM;
     tt_joy_info j;
     {
         tt::ScopedLock l(lock);
         refresh();
-        if (!slots[id].id || slots[id].unplugged || !tt_joy_info_of(slots[id].id, &j)) return JOYERR_PARMS;
+        if (!slots[id].id || slots[id].unplugged || !tt_joy_info_of(slots[id].id, &j))
+            return tt_poke_copy(c, &out, size) ? JOYERR_PARMS : MMSYSERR_INVALPARAM;
     }
     tt_joy_layout lay;
     tt_joy_layout_of(&j, &lay);
@@ -105,30 +107,33 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     tt_pad_layout_of(&j, &play);
     int ax[6];
     axis_codes(j, play, ax);
-    c->wMid = j.vendor; c->wPid = j.product;
+    out.c.wMid = j.vendor; out.c.wPid = j.product;
     WCHAR *w = tt_u2w(j.name, -1);
     if (w) {
-        for (int i = 0; i < 31 && w[i]; i++) c->szPname[i] = w[i];
+        for (int i = 0; i < 31 && w[i]; i++) out.c.szPname[i] = w[i];
         free(w);
     }
-    c->wXmax = c->wYmax = c->wZmax = c->wRmax = c->wUmax = c->wVmax = 0xFFFF;
+    out.c.wXmax = out.c.wYmax = out.c.wZmax = out.c.wRmax = out.c.wUmax = out.c.wVmax = 0xFFFF;
     int nbtn = play.xbox ? play.nbuttons : lay.nbuttons;
-    c->wNumButtons = nbtn < 32 ? nbtn : 32;
-    c->wPeriodMin = PERIOD_MIN; c->wPeriodMax = PERIOD_MAX;
-    if (ax[2] != -1) c->wCaps |= JOYCAPS_HASZ;
-    if (ax[3] != -1) c->wCaps |= JOYCAPS_HASR;
-    if (ax[4] != -1) c->wCaps |= JOYCAPS_HASU;
-    if (ax[5] != -1) c->wCaps |= JOYCAPS_HASV;
-    if (lay.nhats) c->wCaps |= JOYCAPS_HASPOV | JOYCAPS_POV4DIR | JOYCAPS_POVCTS;
-    c->wMaxAxes = 6;
-    for (int a : ax) if (a != -1) c->wNumAxes++;
-    c->wMaxButtons = 32;
-    return JOYERR_NOERROR;
+    out.c.wNumButtons = nbtn < 32 ? nbtn : 32;
+    out.c.wPeriodMin = PERIOD_MIN; out.c.wPeriodMax = PERIOD_MAX;
+    if (ax[2] != -1) out.c.wCaps |= JOYCAPS_HASZ;
+    if (ax[3] != -1) out.c.wCaps |= JOYCAPS_HASR;
+    if (ax[4] != -1) out.c.wCaps |= JOYCAPS_HASU;
+    if (ax[5] != -1) out.c.wCaps |= JOYCAPS_HASV;
+    if (lay.nhats) out.c.wCaps |= JOYCAPS_HASPOV | JOYCAPS_POV4DIR | JOYCAPS_POVCTS;
+    out.c.wMaxAxes = 6;
+    for (int a : ax) if (a != -1) out.c.wNumAxes++;
+    out.c.wMaxButtons = 32;
+    return tt_poke_copy(c, &out, size) ? JOYERR_NOERROR : MMSYSERR_INVALPARAM;
 }
 
 UINT pos_ex(UINT id, JOYINFOEX *info)
 {
-    if (!info || id >= MAX_JOY || !tt_mem_writable(info, sizeof(JOYINFOEX)) || info->dwSize < sizeof(JOYINFOEX)) return JOYERR_PARMS;
+    JOYINFOEX snap;
+    if (!info || id >= MAX_JOY || !tt_mem_writable(info, sizeof(JOYINFOEX)) ||
+        !tt_peek_copy(&snap, info, sizeof snap) || snap.dwSize < sizeof(JOYINFOEX))
+        return JOYERR_PARMS;
     uint32_t joy;
     UINT threshold;
     {
@@ -149,7 +154,7 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
     tt_pad_layout_of(&j, &play);
     int ax[6];
     axis_codes(j, play, ax);
-    DWORD fl = info->dwFlags, *out[6] = { &info->dwXpos, &info->dwYpos, &info->dwZpos, &info->dwRpos, &info->dwUpos, &info->dwVpos };
+    DWORD fl = snap.dwFlags, *out[6] = { &snap.dwXpos, &snap.dwYpos, &snap.dwZpos, &snap.dwRpos, &snap.dwUpos, &snap.dwVpos };
     for (int a = 0; a < 6; a++) {
         if (!(fl & (JOY_RETURNX << a))) continue;
         DWORD v = 32767;
@@ -173,16 +178,16 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
         if (lay.nhats) tt_joy_hat_state(&lay, 0, abs, keys, &x, &y);
         static const DWORD cts[3][3] = { { 31500, 0, 4500 }, { 27000, 0xFFFF, 9000 }, { 22500, 18000, 13500 } };
         static const DWORD dir4[3][3] = { { 27000, 0, 0 }, { 27000, 0xFFFF, 9000 }, { 18000, 18000, 9000 } };   /* diagonals: the preceding direction clockwise */
-        info->dwPOV = (fl & JOY_RETURNPOVCTS) ? cts[y + 1][x + 1] : dir4[y + 1][x + 1];
+        snap.dwPOV = (fl & JOY_RETURNPOVCTS) ? cts[y + 1][x + 1] : dir4[y + 1][x + 1];
     }
     if (fl & JOY_RETURNBUTTONS) {
-        info->dwButtons = info->dwButtonNumber = 0;
+        snap.dwButtons = snap.dwButtonNumber = 0;
         const int *btns = play.xbox ? play.buttons : lay.buttons;
         int nbtn = play.xbox ? play.nbuttons : lay.nbuttons;
         for (int b = 0; b < nbtn && b < 32; b++)
-            if (tt_joy_bit(keys, btns[b])) { info->dwButtons |= 1u << b; info->dwButtonNumber++; }
+            if (tt_joy_bit(keys, btns[b])) { snap.dwButtons |= 1u << b; snap.dwButtonNumber++; }
     }
-    return JOYERR_NOERROR;
+    return tt_poke_copy(info, &snap, sizeof snap) ? JOYERR_NOERROR : JOYERR_PARMS;
 }
 
 UINT pos(UINT id, JOYINFO *info)
@@ -193,8 +198,8 @@ UINT pos(UINT id, JOYINFO *info)
     ex.dwFlags = JOY_RETURNX | JOY_RETURNY | JOY_RETURNZ | JOY_RETURNBUTTONS;
     UINT r = pos_ex(id, &ex);
     if (r) return r;
-    info->wXpos = ex.dwXpos; info->wYpos = ex.dwYpos; info->wZpos = ex.dwZpos; info->wButtons = ex.dwButtons & 0xF;
-    return JOYERR_NOERROR;
+    JOYINFO out = { ex.dwXpos, ex.dwYpos, ex.dwZpos, ex.dwButtons & 0xF };
+    return tt_poke_copy(info, &out, sizeof out) ? JOYERR_NOERROR : MMSYSERR_INVALPARAM;
 }
 
 bool near(UINT a, UINT b, UINT t) { return (a > b ? a - b : b - a) <= t; }
@@ -254,18 +259,18 @@ static WINAPI UINT tt_joyGetDevCapsA(UINT_PTR id, JOYCAPSA *c, UINT size)
     JOYCAPS2W w;
     UINT r = caps_w(id, &w.c, size == sizeof(JOYCAPSA) ? sizeof(JOYCAPSW) : sizeof(JOYCAPS2W));
     if (r) return r;
-    memset(c, 0, size);
+    JOYCAPS2A out = {};
     auto narrow = [](const WCHAR *src, char *dst, int n) {
         api<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte")(0, 0, src, -1, dst, n, nullptr, nullptr);
         dst[n - 1] = 0;
     };
-    c->wMid = w.c.wMid; c->wPid = w.c.wPid;
-    narrow(w.c.szPname, c->szPname, 32);
-    memcpy(&c->wXmin, &w.c.wXmin, sizeof(UINT) * 19);
-    narrow(w.c.szRegKey, c->szRegKey, 32);
-    narrow(w.c.szOEMVxD, c->szOEMVxD, 260);
-    if (size == sizeof(JOYCAPS2A)) { auto *c2 = (JOYCAPS2A *)c; c2->ManufacturerGuid = w.ManufacturerGuid; c2->ProductGuid = w.ProductGuid; c2->NameGuid = w.NameGuid; }
-    return JOYERR_NOERROR;
+    out.c.wMid = w.c.wMid; out.c.wPid = w.c.wPid;
+    narrow(w.c.szPname, out.c.szPname, 32);
+    memcpy(&out.c.wXmin, &w.c.wXmin, sizeof(UINT) * 19);
+    narrow(w.c.szRegKey, out.c.szRegKey, 32);
+    narrow(w.c.szOEMVxD, out.c.szOEMVxD, 260);
+    if (size == sizeof(JOYCAPS2A)) { out.ManufacturerGuid = w.ManufacturerGuid; out.ProductGuid = w.ProductGuid; out.NameGuid = w.NameGuid; }
+    return tt_poke_copy(c, &out, size) ? JOYERR_NOERROR : MMSYSERR_INVALPARAM;
 }
 static WINAPI UINT tt_joyGetPosEx(UINT id, JOYINFOEX *info) { return pos_ex(id, info); }
 static WINAPI UINT tt_joyGetPos(UINT id, JOYINFO *info) { return pos(id, info); }
@@ -280,8 +285,7 @@ static WINAPI UINT tt_joyGetThreshold(UINT id, UINT *t)
         if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
         out = slots[id].threshold;
     }
-    *t = out;
-    return JOYERR_NOERROR;
+    return tt_poke_copy(t, &out, sizeof out) ? JOYERR_NOERROR : MMSYSERR_INVALPARAM;
 }
 static WINAPI UINT tt_joySetThreshold(UINT id, UINT t)
 {
