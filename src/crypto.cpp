@@ -834,11 +834,12 @@ typedef LONG (WINAPI *capi_reg_close_t)(HANDLE);
 typedef int (WINAPI *capi_mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
 typedef int (WINAPI *capi_wc2mb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
 
+#define CRYPTO_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
+
 static std::vector<WCHAR> acp_to_w(const char *s, size_t alen)
 {
     std::vector<WCHAR> w;
-    static void *s_mb2wc;
-    auto mb2wc = (capi_mb2wc_t)tt_cached_builtin(&s_mb2wc, "kernel32", "MultiByteToWideChar");
+    auto mb2wc = (capi_mb2wc_t)CRYPTO_CACHED_BUILTIN("kernel32", "MultiByteToWideChar");
     if (mb2wc && alen <= (size_t)INT_MAX) {
         int n = mb2wc(0 /* CP_ACP */, 0, s, (int)alen, nullptr, 0);
         if (n > 0 && tt::try_vec_grow(w, (size_t)n + 1)) {
@@ -861,8 +862,7 @@ static std::string w_to_acp(const std::vector<WCHAR> &w)
     size_t wlen = 0;
     while (wlen < w.size() && w[wlen] != 0) wlen++;
     if (wlen == 0) return "";
-    static void *s_wc2mb;
-    auto wc2mb = (capi_wc2mb_t)tt_cached_builtin(&s_wc2mb, "kernel32", "WideCharToMultiByte");
+    auto wc2mb = (capi_wc2mb_t)CRYPTO_CACHED_BUILTIN("kernel32", "WideCharToMultiByte");
     if (wc2mb) {
         int n = wc2mb(0 /* CP_ACP */, 0, w.data(), (int)wlen, nullptr, 0, nullptr, nullptr);
         if (n > 0) {
@@ -884,10 +884,9 @@ static std::vector<WCHAR> prov_type_reg_subkey(DWORD type, bool user)
 }
 static bool read_reg_default_provider(HANDLE root, DWORD type, bool user, std::vector<WCHAR> &out)
 {
-    static void *s_ropen, *s_rquery, *s_rclose;
-    auto ropen = (capi_reg_open_t)tt_cached_builtin(&s_ropen, "advapi32", "RegOpenKeyExW");
-    auto rquery = (capi_reg_query_t)tt_cached_builtin(&s_rquery, "advapi32", "RegQueryValueExW");
-    auto rclose = (capi_reg_close_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
+    auto ropen = (capi_reg_open_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rquery = (capi_reg_query_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+    auto rclose = (capi_reg_close_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return false;
     std::vector<WCHAR> subkey = prov_type_reg_subkey(type, user);
     HANDLE hk = nullptr;
@@ -927,10 +926,9 @@ static int validate_provider_for_type(const std::string &pname, const WCHAR *wna
         if (*p == '\\' || *p == '/') return 2;
     }
     /* Fall back to HKLM\SOFTWARE\Microsoft\Cryptography\Defaults\Provider\<name> (Type REG_DWORD) */
-    static void *s_ropen, *s_rquery, *s_rclose;
-    auto ropen = (capi_reg_open_t)tt_cached_builtin(&s_ropen, "advapi32", "RegOpenKeyExW");
-    auto rquery = (capi_reg_query_t)tt_cached_builtin(&s_rquery, "advapi32", "RegQueryValueExW");
-    auto rclose = (capi_reg_close_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
+    auto ropen = (capi_reg_open_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rquery = (capi_reg_query_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+    auto rclose = (capi_reg_close_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (ropen && rquery && rclose) {
         static const char16_t prefix[] = u"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\";
         std::vector<WCHAR> key_path(prefix, prefix + (sizeof prefix / sizeof prefix[0]) - 1);
@@ -1002,10 +1000,9 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_provider_ex_w_ms(const WC
     std::vector<WCHAR> subkey = prov_type_reg_subkey(type, user);
 
     if (flags & CRYPT_DELETE_DEFAULT_) {
-        static void *s_ropen, *s_rdel, *s_rclose;
-        auto ropen = (capi_reg_open_t)tt_cached_builtin(&s_ropen, "advapi32", "RegOpenKeyExW");
-        auto rdel = (capi_reg_delval_t)tt_cached_builtin(&s_rdel, "advapi32", "RegDeleteValueW");
-        auto rclose = (capi_reg_close_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
+        auto ropen = (capi_reg_open_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegOpenKeyExW");
+        auto rdel = (capi_reg_delval_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegDeleteValueW");
+        auto rclose = (capi_reg_close_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegCloseKey");
         if (!ropen || !rdel || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         HANDLE hk = nullptr;
         LONG r = ropen(root, subkey.data(), 0, 0x0002 /* KEY_SET_VALUE */, &hk);
@@ -1026,10 +1023,9 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_provider_ex_w_ms(const WC
     if (vr == 1) return fail(0x8009001B /* NTE_PROV_TYPE_NO_MATCH */);
     if (vr != 0) return fail(0x80090013 /* NTE_BAD_PROVIDER */);
 
-    static void *s_rcreate, *s_rset, *s_rclose;
-    auto rcreate = (capi_reg_create_t)tt_cached_builtin(&s_rcreate, "advapi32", "RegCreateKeyExW");
-    auto rset = (capi_reg_set_t)tt_cached_builtin(&s_rset, "advapi32", "RegSetValueExW");
-    auto rclose = (capi_reg_close_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
+    auto rcreate = (capi_reg_create_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegCreateKeyExW");
+    auto rset = (capi_reg_set_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegSetValueExW");
+    auto rclose = (capi_reg_close_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (!rcreate || !rset || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
     HANDLE hk = nullptr;
     LONG r = rcreate(root, subkey.data(), 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &hk, nullptr);

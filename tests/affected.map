@@ -28461,3 +28461,13 @@ tests/test_h59_64_p3_tail_1440.c       ^test_h59_64_p3_tail_1440\b
 src/coremessaging.cpp                  ^test_h68_p3_misc_1440\b
 src/ws2_32_ext.cpp                     ^test_h68_p3_misc_1440\b
 tests/test_h68_p3_misc_1440.c          ^test_h68_p3_misc_1440\b
+src/devenum.cpp                        ^test_sib_cxa_api_direct13_1440\b
+src/webservices_channel.cpp            ^test_sib_cxa_api_direct13_1440\b
+src/schannel.cpp                       ^test_sib_cxa_api_direct13_1440\b
+src/msctf.cpp                          ^test_sib_cxa_api_direct13_1440\b
+src/rtworkq.cpp                        ^test_sib_cxa_api_direct13_1440\b
+src/crypto.cpp                         ^test_sib_cxa_api_direct13_1440\b
+src/crypto_capi_rsa.inc                ^test_sib_cxa_api_direct13_1440\b
+src/dshow_base.cpp                     ^test_sib_cxa_api_direct13_1440\b
+src/ddraw.cpp                          ^test_sib_cxa_api_direct13_1440\b
+tests/test_sib_cxa_api_direct13_1440.c ^test_sib_cxa_api_direct13_1440\b

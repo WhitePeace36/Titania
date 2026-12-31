@@ -1129,6 +1129,7 @@ std::vector<uint8_t> acp_to_u16_bytes(const BYTE *buf, DWORD size, bool *oom = n
     tt_mb_to_utf16(tt_acp, (const char *)buf, (int)size, (WCHAR *)out.data(), n);
     return out;
 }
+#define DEVENUM_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 bool is_local_machine(const std::string &name)
 {
     if (name.empty()) return true;
@@ -1137,7 +1138,7 @@ bool is_local_machine(const std::string &name)
     if (!*n) return false;
     WCHAR cw[64]; DWORD cl = 64;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
-    return ((gcn_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(cw, &cl) && !strcasecmp(n, w2s(cw).c_str());
+    return ((gcn_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetComputerNameW"))(cw, &cl) && !strcasecmp(n, w2s(cw).c_str());
 }
 
 const HANDLE HKEY_CURRENT_USER_   = (HANDLE)(ULONG_PTR)0x80000001u;
@@ -1157,22 +1158,22 @@ LONG reg_open_or_create(HANDLE root, const std::string &path, DWORD access, bool
     tt::U16 wp(path.c_str());
     *out = NULL;
     LONG r = open_existing
-        ? ((reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))(root, wp, 0, access, out)
-        : ((reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))(root, wp, 0, NULL, 0, access, NULL, out, NULL);
+        ? ((reg_open_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegOpenKeyExW"))(root, wp, 0, access, out)
+        : ((reg_create_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCreateKeyExW"))(root, wp, 0, NULL, 0, access, NULL, out, NULL);
     if (r) *out = NULL;
     return r;
 }
 LONG reg_delete_tree(HANDLE root, const std::string &path)
 {
     tt::U16 wp(path.c_str());
-    return ((reg_deltree_t)tt_builtin_lookup("advapi32", "RegDeleteTreeW"))(root, wp);
+    return ((reg_deltree_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegDeleteTreeW"))(root, wp);
 }
 void reg_prune_empty_enum_parents(const std::string &enum_path)
 {
     size_t sl = enum_path.rfind('\\');
     if (sl != std::string::npos && sl > strlen("SYSTEM\\CurrentControlSet\\Enum\\")) {
         tt::U16 pp(enum_path.substr(0, sl).c_str());
-        ((reg_deltree_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW"))(HKEY_LOCAL_MACHINE_, pp);
+        ((reg_deltree_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegDeleteKeyW"))(HKEY_LOCAL_MACHINE_, pp);
     }
 }
 bool reg_read_val(HANDLE root, const std::string &path, const char *val_name, DWORD *type, std::vector<uint8_t> &out)
@@ -1180,7 +1181,7 @@ bool reg_read_val(HANDLE root, const std::string &path, const char *val_name, DW
     HANDLE k = NULL;
     if (reg_open_or_create(root, path, 0x20019 /* KEY_READ */, true, &k) != 0) return false;
     tt::U16 wn(val_name);
-    auto rq = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rq = (reg_query_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
     DWORD t = 0, sz = 0;
     bool ok = false;
     LONG r = rq(k, wn, NULL, &t, NULL, &sz);
@@ -1193,7 +1194,7 @@ bool reg_read_val(HANDLE root, const std::string &path, const char *val_name, DW
         sz = cap;
         r = 0;
     }
-    ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+    ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
     return ok;
 }
 LONG reg_delete_val(HANDLE root, const std::string &path, const char *val_name, bool *existed = nullptr)
@@ -1204,8 +1205,8 @@ LONG reg_delete_val(HANDLE root, const std::string &path, const char *val_name, 
     LONG r = reg_open_or_create(root, path, 0x20006 /* KEY_WRITE */, true, &k);
     if (r == 2 || r == 3) return 0;   /* already absent */
     if (r) return r;
-    r = ((reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW"))(k, wn);
-    ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+    r = ((reg_delval_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegDeleteValueW"))(k, wn);
+    ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
     if (r == 0 && existed) *existed = true;
     return r == 2 ? 0 : r;
 }
@@ -1216,8 +1217,8 @@ LONG reg_write_val(HANDLE root, const std::string &path, const char *val_name, D
     LONG r = reg_open_or_create(root, path, 0x20006 /* KEY_WRITE */, false, &k);
     if (r) return r;
     static const BYTE empty_byte = 0;
-    r = ((reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(k, wn, 0, type, size ? data : &empty_byte, size);
-    ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+    r = ((reg_set_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegSetValueExW"))(k, wn, 0, type, size ? data : &empty_byte, size);
+    ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
     return r;
 }
 bool reg_is_string(DWORD t) { return t == 1 || t == 2 || t == 7; }
@@ -1444,7 +1445,7 @@ void seed_builtin_nodes()
         std::string ep = "SYSTEM\\ControlSet001\\Enum\\" + nd.id;
         HANDLE tmp = NULL;
         if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, ep + "\\Device Parameters", 0x20006, false, &tmp))
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(tmp);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(tmp);
         if (nd.kind == K_PORT && nd.dev > 0)
             write_sz(ep + "\\Device Parameters", "PortName", fmt("COM%d", nd.dev));
         write_sz(ep, "Driver", drv);
@@ -1555,7 +1556,7 @@ void seed_builtin_class_key(const GUID *cls, bool iface, const std::string &path
     tt_reg_system reg_sys_;
     HANDLE tmp = NULL;
     if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, path, 0x20006 /* KEY_WRITE */, false, &tmp))
-        ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(tmp);
+        ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(tmp);
 }
 bool class_exists(const GUID &cls, bool iface)
 {
@@ -1567,7 +1568,7 @@ bool class_exists(const GUID &cls, bool iface)
     }
     HANDLE k = NULL;
     if (reg_open_or_create(HKEY_LOCAL_MACHINE_, class_reg_key_path(cls, iface), 0x20019, true, &k) == 0) {
-        ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+        ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
         return true;
     }
     return false;
@@ -2276,7 +2277,7 @@ bool lookup_class_name(const GUID &cls, bool desc, std::string &out, bool *key_e
         if (key_exists) *key_exists = false;
         return false;
     }
-    ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+    ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
     if (key_exists) *key_exists = true;
     DWORD rt = 0;
     std::vector<uint8_t> rv;
@@ -2305,7 +2306,7 @@ std::vector<GUID> lookup_class_guids_by_name(const std::string &name)
     for (auto &c : classes) if (!strcasecmp(c.name, name.c_str())) push_unique(c.guid);
     HANDLE root = NULL;
     if (reg_open_or_create(HKEY_LOCAL_MACHINE_, "SYSTEM\\CurrentControlSet\\Control\\Class", 0x20019 /* KEY_READ */, true, &root) == 0) {
-        auto rek = (reg_enumk_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
+        auto rek = (reg_enumk_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegEnumKeyExW");
         if (rek) {
             for (DWORD idx = 0; ; idx++) {
                 WCHAR sub[64];
@@ -2319,7 +2320,7 @@ std::vector<GUID> lookup_class_guids_by_name(const std::string &name)
                 if (lookup_class_name(g, false, cname) && !strcasecmp(cname.c_str(), name.c_str())) push_unique(g);
             }
         }
-        ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(root);
+        ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(root);
     }
     return out;
 }
@@ -2506,9 +2507,9 @@ bool tt_devenum_ensure_pnp_registry()
     busy = true;
     {
         tt_reg_system reg_sys_;
-        auto rq = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-        auto rs = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-        auto rc = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto rq = (reg_query_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+        auto rs = (reg_set_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegSetValueExW");
+        auto rc = (reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey");
         auto put_missing_sz = [&](HANDLE k, const char *name, const std::string &val) {
             if (val.empty()) return;
             tt::U16 wn(name);
@@ -3073,7 +3074,7 @@ void prune_deleted_custom_nodes()
     for (auto &kv : check) {
         HANDLE k = NULL;
         if (reg_open_or_create(HKEY_LOCAL_MACHINE_, "SYSTEM\\CurrentControlSet\\Enum\\" + kv.second, 0x20019 /* KEY_READ */, true, &k) == 0) {
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
         } else {
             dead.push_back(kv.first);
         }
@@ -3237,7 +3238,7 @@ void install_inf_reg_section(HANDLE inf, const WCHAR *sect, HANDLE key)
     memcpy(wsec.get(), sect, slen * sizeof(WCHAR));
     wsec.get()[slen] = 0;
     typedef BOOL (WINAPI *ifis_t)(HWND, HANDLE, const WCHAR *, UINT, HANDLE, const WCHAR *, UINT, void *, void *, HANDLE, void *);
-    if (auto fn = (ifis_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionW"))
+    if (auto fn = (ifis_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupInstallFromInfSectionW"))
         fn(NULL, inf, wsec.get(), 4 /* SPINST_REGISTRY */, key, NULL, 0, NULL, NULL, NULL, NULL);
 }
 HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enum, HANDLE existing, DWORD flags, const std::string &machine)
@@ -3532,7 +3533,7 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
             if (find_id_locked(uname.c_str()) >= 0) { tt_set_last_error(ERROR_DEVINST_ALREADY_EXISTS); return FALSE; }
             HANDLE ek = NULL;
             if (reg_open_or_create(HKEY_LOCAL_MACHINE_, "SYSTEM\\CurrentControlSet\\Enum\\" + uname, 0x20019 /* KEY_READ */, true, &ek) == 0) {
-                ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(ek);
+                ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(ek);
                 tt_set_last_error(ERROR_DEVINST_ALREADY_EXISTS);
                 return FALSE;
             }
@@ -3547,7 +3548,7 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
         std::string reg_path = "SYSTEM\\CurrentControlSet\\Enum\\" + node_copy(ni).id;
         HANDLE ek = NULL;
         if (reg_open_or_create(HKEY_LOCAL_MACHINE_, reg_path, 0x20006 /* KEY_WRITE */, false, &ek) == 0) {
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(ek);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(ek);
             DWORD phantom = 1;
             reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "Phantom", 4 /* REG_DWORD */, (const BYTE *)&phantom, 4);
             std::string cls_s = guid_str(c);
@@ -3718,7 +3719,7 @@ static BOOL register_devinfo_locked(DevSet *s, SP_DEVINFO_DATA *dev, bool has_du
     if (custom && !reg_path.empty()) {
         HANDLE k = NULL;
         if (reg_open_or_create(HKEY_LOCAL_MACHINE_, reg_path, 0x20006 /* KEY_WRITE */, false, &k) == 0) {
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(k);
             reg_delete_val(HKEY_LOCAL_MACHINE_, reg_path, "Phantom");
             for (char &ch : cls_s) if ((unsigned char)ch < 128) ch = (char)tolower((unsigned char)ch);
             tt::U16 wcls(cls_s.c_str());
@@ -3880,7 +3881,7 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
         IfaceRef ir{ ni, c, ref_str, active, tok, false };
         HANDLE pk = NULL;
         if (reg_open_or_create(HKEY_LOCAL_MACHINE_, iface_parent_key_path(ir), 0x20006 /* KEY_WRITE */, false, &pk) == 0)
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(pk);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(pk);
     }
     if (out) {
         SP_DEVICE_INTERFACE_DATA res{ sizeof res, c, active ? 1u : 0u, tok };
@@ -4425,7 +4426,7 @@ static BOOL open_devinfo(HANDLE h, const std::string &id, DWORD flags, SP_DEVINF
         std::string rpath = "SYSTEM\\CurrentControlSet\\Enum\\" + uid;
         HANDLE ek = NULL;
         if (reg_open_or_create(HKEY_LOCAL_MACHINE_, rpath, 0x20019 /* KEY_READ */, true, &ek) == 0) {
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(ek);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(ek);
             DWORD pt = 0; std::vector<uint8_t> pv;
             if (reg_read_val(HKEY_LOCAL_MACHINE_, rpath, "Phantom", &pt, pv) && pt == 4 && pv.size() >= 4) {
                 DWORD ph = 0; memcpy(&ph, pv.data(), 4);
@@ -4594,15 +4595,15 @@ static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE h, SP_DEVINFO_DATA *dev, DWO
         if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, path, 0x20006 /* KEY_WRITE */, false, &w)) {
             if (keytype == 1 && n.kind == K_MONITOR && n.mon && n.mon->edid_ok) {
                 static const WCHAR edid_name[] = { 'E', 'D', 'I', 'D', 0 };
-                ((reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(w, edid_name, 0, 3 /* REG_BINARY */, n.mon->edid, (DWORD)n.mon->edid_len);
+                ((reg_set_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegSetValueExW"))(w, edid_name, 0, 3 /* REG_BINARY */, n.mon->edid, (DWORD)n.mon->edid_len);
             }
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(w);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(w);
         }
     }
     LONG r = reg_open_or_create(HKEY_LOCAL_MACHINE_, path, access ? access : 0x20019 /* KEY_READ */, true, &key);
     if (r) { tt_set_last_error(r == 2 ? ERROR_KEY_DOES_NOT_EXIST : (DWORD)r); return INVALID_HANDLE_VALUE; }
     if (!access) {
-        ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(key);
+        ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(key);
         tt_set_last_error(ERROR_INVALID_DATA);
         return INVALID_HANDLE_VALUE;
     }
@@ -4882,8 +4883,8 @@ static bool read_inf_version_field(HANDLE hinf, const WCHAR *key, std::string &o
 {
     typedef BOOL (WINAPI *ffl_t)(HANDLE, const WCHAR *, const WCHAR *, INFCONTEXT_ *);
     typedef BOOL (WINAPI *gsf_t)(INFCONTEXT_ *, DWORD, WCHAR *, DWORD, DWORD *);
-    auto ffl = (ffl_t)tt_builtin_lookup("setupapi", "SetupFindFirstLineW");
-    auto gsf = (gsf_t)tt_builtin_lookup("setupapi", "SetupGetStringFieldW");
+    auto ffl = (ffl_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupFindFirstLineW");
+    auto gsf = (gsf_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupGetStringFieldW");
     if (!ffl || !gsf) return false;
     static const WCHAR sect_ver[] = { 'V','e','r','s','i','o','n',0 };
     INFCONTEXT_ ctx{};
@@ -4900,9 +4901,9 @@ static bool read_inf_class_info(const WCHAR *inf_path, HANDLE *out_hinf, GUID &o
     typedef HANDLE (WINAPI *oif_t)(const WCHAR *, const WCHAR *, UINT, UINT *);
     typedef void (WINAPI *cif_t)(HANDLE);
     typedef LONG (WINAPI *glc_t)(HANDLE, const WCHAR *);
-    auto oif = (oif_t)tt_builtin_lookup("setupapi", "SetupOpenInfFileW");
-    auto cif = (cif_t)tt_builtin_lookup("setupapi", "SetupCloseInfFile");
-    auto glc = (glc_t)tt_builtin_lookup("setupapi", "SetupGetLineCountW");
+    auto oif = (oif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupOpenInfFileW");
+    auto cif = (cif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupCloseInfFile");
+    auto glc = (glc_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupGetLineCountW");
     if (!oif || !cif || !glc) { tt_set_last_error(ERROR_INVALID_DATA); return false; }
     HANDLE hinf = oif(inf_path, NULL, 3 /* INF_STYLE_OLDNT | INF_STYLE_WIN4 */, NULL);
     if (hinf == INVALID_HANDLE_VALUE) {
@@ -5010,7 +5011,7 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
     bool has_guid = false;
     if (!read_inf_class_info(inf, &hinf, g, cls_name, has_guid)) return FALSE;
     typedef void (WINAPI *cif_t)(HANDLE);
-    auto cif = (cif_t)tt_builtin_lookup("setupapi", "SetupCloseInfFile");
+    auto cif = (cif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupCloseInfFile");
     if (!has_guid) {
         if (cif) cif(hinf);
         tt_set_last_error(ERROR_INVALID_DATA);
@@ -5029,9 +5030,9 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
         std::vector<WCHAR> wv(need);
         put_w(cls_name, wv.data(), need);
         static const WCHAR v_cls[] = { 'C','l','a','s','s',0 };
-        LONG sr = ((reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(ckey, v_cls, 0, 1 /* REG_SZ */, (const BYTE *)wv.data(), need * 2);
+        LONG sr = ((reg_set_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegSetValueExW"))(ckey, v_cls, 0, 1 /* REG_SZ */, (const BYTE *)wv.data(), need * 2);
         if (sr) {
-            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(ckey);
+            ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(ckey);
             if (cif) cif(hinf);
             tt_set_last_error((DWORD)sr);
             return FALSE;
@@ -5040,9 +5041,9 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
     typedef BOOL (WINAPI *gast_t)(HANDLE, const WCHAR *, WCHAR *, DWORD, DWORD *, WCHAR **);
     typedef LONG (WINAPI *glc_t)(HANDLE, const WCHAR *);
     typedef BOOL (WINAPI *ifis_t)(HWND, HANDLE, const WCHAR *, UINT, HANDLE, const WCHAR *, UINT, void *, void *, HANDLE, void *);
-    auto gast = (gast_t)tt_builtin_lookup("setupapi", "SetupDiGetActualSectionToInstallW");
-    auto glc = (glc_t)tt_builtin_lookup("setupapi", "SetupGetLineCountW");
-    auto ifis = (ifis_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionW");
+    auto gast = (gast_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupDiGetActualSectionToInstallW");
+    auto glc = (glc_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupGetLineCountW");
+    auto ifis = (ifis_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupInstallFromInfSectionW");
     static const WCHAR base_sect[] = { 'C','l','a','s','s','I','n','s','t','a','l','l','3','2',0 };
     WCHAR actual[260]{};
     const WCHAR *sect = base_sect;
@@ -5051,7 +5052,7 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
     if (glc && ifis && glc(hinf, sect) >= 0)
         ok = ifis(hwnd, hinf, sect, 4 /* SPINST_REGISTRY */, ckey, NULL, 0, NULL, NULL, NULL, NULL);
     DWORD saved_err = ok ? 0 : tt_get_last_error();
-    ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(ckey);
+    ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(ckey);
     if (cif) cif(hinf);
     if (!ok) tt_set_last_error(saved_err ? saved_err : ERROR_INVALID_DATA);
     return ok;
@@ -5082,7 +5083,7 @@ static int class_icon_index_of(const GUID *cls)
 static HANDLE create_class_icon(int icon_idx, int sz)
 {
     typedef HANDLE (WINAPI *ci_t)(HANDLE, int, int, BYTE, BYTE, const BYTE *, const BYTE *);
-    auto ci = (ci_t)tt_builtin_lookup("user32", "CreateIcon");
+    auto ci = (ci_t)DEVENUM_CACHED_BUILTIN("user32", "CreateIcon");
     if (!ci || sz <= 0) return NULL;
     static const uint32_t palette[] = {
         0xFF808080u, /* 0: unknown */
@@ -5160,10 +5161,10 @@ static WINAPI INT tt_SetupDiDrawMiniIcon(HDC hdc, RECT rc, INT idx, DWORD flags)
         typedef HANDLE (WINAPI *csb_t)(DWORD);
         typedef int (WINAPI *fr_t)(HDC, const RECT *, HANDLE);
         typedef BOOL (WINAPI *do_t)(HANDLE);
-        auto gbc = (gbc_t)tt_builtin_lookup("gdi32", "GetBkColor");
-        auto csb = (csb_t)tt_builtin_lookup("gdi32", "CreateSolidBrush");
-        auto fr = (fr_t)tt_builtin_lookup("user32", "FillRect");
-        auto del = (do_t)tt_builtin_lookup("gdi32", "DeleteObject");
+        auto gbc = (gbc_t)DEVENUM_CACHED_BUILTIN("gdi32", "GetBkColor");
+        auto csb = (csb_t)DEVENUM_CACHED_BUILTIN("gdi32", "CreateSolidBrush");
+        auto fr = (fr_t)DEVENUM_CACHED_BUILTIN("user32", "FillRect");
+        auto del = (do_t)DEVENUM_CACHED_BUILTIN("gdi32", "DeleteObject");
         if (gbc && csb && fr && del) {
             HANDLE br = csb(gbc(hdc));
             if (br) {
@@ -5179,8 +5180,8 @@ static WINAPI INT tt_SetupDiDrawMiniIcon(HDC hdc, RECT rc, INT idx, DWORD flags)
     }
     typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
     typedef BOOL (WINAPI *di_t)(HANDLE);
-    auto die = (die_t)tt_builtin_lookup("user32", "DrawIconEx");
-    auto di = (di_t)tt_builtin_lookup("user32", "DestroyIcon");
+    auto die = (die_t)DEVENUM_CACHED_BUILTIN("user32", "DrawIconEx");
+    auto di = (di_t)DEVENUM_CACHED_BUILTIN("user32", "DestroyIcon");
     BOOL ok = die ? die(hdc, rc.left, rc.top, icon, w, h, 0, NULL, (flags & 1u /* DMI_MASK */) ? 1u /* DI_MASK */ : 3u /* DI_NORMAL */) : FALSE;
     if (di) di(icon);
     return ok ? w : 0;
@@ -5194,10 +5195,10 @@ static WINAPI BOOL tt_SetupDiGetClassImageList(SP_CLASSIMAGELIST_DATA *data)
     typedef int (WINAPI *ilai_t)(HANDLE, HANDLE);
     typedef BOOL (WINAPI *ild_t)(HANDLE);
     typedef BOOL (WINAPI *di_t)(HANDLE);
-    auto ilc = (ilc_t)tt_builtin_lookup("comctl32", "ImageList_Create");
-    auto ilai = (ilai_t)tt_builtin_lookup("comctl32", "ImageList_AddIcon");
-    auto ild = (ild_t)tt_builtin_lookup("comctl32", "ImageList_Destroy");
-    auto di = (di_t)tt_builtin_lookup("user32", "DestroyIcon");
+    auto ilc = (ilc_t)DEVENUM_CACHED_BUILTIN("comctl32", "ImageList_Create");
+    auto ilai = (ilai_t)DEVENUM_CACHED_BUILTIN("comctl32", "ImageList_AddIcon");
+    auto ild = (ild_t)DEVENUM_CACHED_BUILTIN("comctl32", "ImageList_Destroy");
+    auto di = (di_t)DEVENUM_CACHED_BUILTIN("user32", "DestroyIcon");
     if (!ilc || !ilai || !ild || !di) { tt_set_last_error(ERROR_CANT_LOAD_CLASS_ICON); return FALSE; }
     int count = (int)(sizeof classes / sizeof classes[0]) + 1;
     HANDLE himl = ilc(16, 16, 0x21u /* ILC_MASK | ILC_COLOR32 */, count, 4);
@@ -5253,7 +5254,7 @@ static WINAPI BOOL tt_SetupDiDestroyClassImageList(SP_CLASSIMAGELIST_DATA *data)
         class_imagelists.erase(it);
     }
     typedef BOOL (WINAPI *ild_t)(HANDLE);
-    auto ild = (ild_t)tt_builtin_lookup("comctl32", "ImageList_Destroy");
+    auto ild = (ild_t)DEVENUM_CACHED_BUILTIN("comctl32", "ImageList_Destroy");
     if (ild && cil->himl) ild(cil->himl);
     tt::kill_magic(cil->magic);
     delete cil;
@@ -5608,7 +5609,7 @@ static bool parse_driver_ver(const std::string &date_s, const std::string &ver_s
                 (WORD)y, (WORD)m, 0, (WORD)d, 0, 0, 0, 0
             };
             typedef BOOL (WINAPI *st2ft_t)(const void *, FILETIME_ *);
-            auto fn = (st2ft_t)tt_builtin_lookup("kernel32", "SystemTimeToFileTime");
+            auto fn = (st2ft_t)DEVENUM_CACHED_BUILTIN("kernel32", "SystemTimeToFileTime");
             if (fn) fn(&st, &ft);
         }
     }
@@ -5630,12 +5631,12 @@ static void scan_inf_for_drivers(const std::string &inf_win_path, DWORD type, bo
     typedef BOOL (WINAPI *fnl_t)(INFCONTEXT_ *, INFCONTEXT_ *);
     typedef BOOL (WINAPI *gsf_t)(INFCONTEXT_ *, DWORD, WCHAR *, DWORD, DWORD *);
     typedef DWORD (WINAPI *gfc_t)(INFCONTEXT_ *);
-    auto oif = (oif_t)tt_builtin_lookup("setupapi", "SetupOpenInfFileW");
-    auto cif = (cif_t)tt_builtin_lookup("setupapi", "SetupCloseInfFile");
-    auto ffl = (ffl_t)tt_builtin_lookup("setupapi", "SetupFindFirstLineW");
-    auto fnl = (fnl_t)tt_builtin_lookup("setupapi", "SetupFindNextLine");
-    auto gsf = (gsf_t)tt_builtin_lookup("setupapi", "SetupGetStringFieldW");
-    auto gfc = (gfc_t)tt_builtin_lookup("setupapi", "SetupGetFieldCount");
+    auto oif = (oif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupOpenInfFileW");
+    auto cif = (cif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupCloseInfFile");
+    auto ffl = (ffl_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupFindFirstLineW");
+    auto fnl = (fnl_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupFindNextLine");
+    auto gsf = (gsf_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupGetStringFieldW");
+    auto gfc = (gfc_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupGetFieldCount");
     if (!oif || !cif || !ffl || !fnl || !gsf || !gfc) return;
     tt::U16 winf(inf_win_path.c_str());
     HANDLE hinf = oif(winf.c_str(), NULL, 3 /* INF_STYLE_OLDNT | INF_STYLE_WIN4 */, NULL);
@@ -5673,9 +5674,9 @@ static void scan_inf_for_drivers(const std::string &inf_win_path, DWORD type, bo
             typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
             typedef BOOL (WINAPI *gft_t)(HANDLE, FILETIME_ *, FILETIME_ *, FILETIME_ *);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-            auto gft = (gft_t)tt_builtin_lookup("kernel32", "GetFileTime");
-            auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            auto cf = (cf_t)DEVENUM_CACHED_BUILTIN("kernel32", "CreateFileW");
+            auto gft = (gft_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetFileTime");
+            auto ch = (ch_t)DEVENUM_CACHED_BUILTIN("kernel32", "CloseHandle");
             if (cf && gft && ch) {
                 HANDLE hf = cf(winf.c_str(), 0, 7, NULL, 3 /* OPEN_EXISTING */, 0, NULL);
                 if (hf != INVALID_HANDLE_VALUE) { gft(hf, NULL, NULL, &ft); ch(hf); }
@@ -5695,7 +5696,7 @@ static void scan_inf_for_drivers(const std::string &inf_win_path, DWORD type, bo
     {
         typedef void (WINAPI *gsi_t)(void *);
         struct { WORD arch; WORD res; DWORD ps; void *min, *max; ULONG_PTR am; DWORD np, pt, ag; WORD pl, pr; } nsi{};
-        if (auto gnsi = (gsi_t)tt_builtin_lookup("kernel32", "GetNativeSystemInfo")) {
+        if (auto gnsi = (gsi_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetNativeSystemInfo")) {
             gnsi(&nsi);
             if (nsi.arch == 0) my_arch = "ntx86";
             else if (nsi.arch == 12) my_arch = "ntarm64";
@@ -6136,18 +6137,18 @@ static bool install_selected_driver_files_impl(const DriverEntry &sel, const Ins
     typedef BOOL (WINAPI *ifisa_t)(HWND, HANDLE, const char *, UINT, HANDLE, const char *, UINT, void *, void *, HANDLE, void *);
     typedef LONG (WINAPI *dsf_t)(const WCHAR *, void *, void *, WORD, void *, WCHAR *, DWORD *);
     typedef void (WINAPI *gsi_t)(void *);
-    auto oif = (oif_t)tt_builtin_lookup("setupapi", "SetupOpenInfFileW");
-    auto cif = (cif_t)tt_builtin_lookup("setupapi", "SetupCloseInfFile");
-    auto ffl = (ffl_t)tt_builtin_lookup("setupapi", "SetupFindFirstLineW");
-    auto ifisw = (ifisw_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionW");
-    auto ifisa = (ifisa_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionA");
-    auto dsf = (dsf_t)tt_builtin_lookup("setupapi", "DriverStoreFindDriverPackageW");
+    auto oif = (oif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupOpenInfFileW");
+    auto cif = (cif_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupCloseInfFile");
+    auto ffl = (ffl_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupFindFirstLineW");
+    auto ifisw = (ifisw_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupInstallFromInfSectionW");
+    auto ifisa = (ifisa_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupInstallFromInfSectionA");
+    auto dsf = (dsf_t)DEVENUM_CACHED_BUILTIN("setupapi", "DriverStoreFindDriverPackageW");
     if (!oif || !cif || !ffl || !ifisw) return true;
 
     std::string inf_to_open = sel.inf_file;
     struct { WORD arch; WORD res; DWORD ps; void *min, *max; ULONG_PTR am; DWORD np, pt, ag; WORD pl, pr; } si{}, nsi{};
-    if (auto gsi = (gsi_t)tt_builtin_lookup("kernel32", "GetSystemInfo")) gsi(&si);
-    if (auto gnsi = (gsi_t)tt_builtin_lookup("kernel32", "GetNativeSystemInfo")) gnsi(&nsi);
+    if (auto gsi = (gsi_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetSystemInfo")) gsi(&si);
+    if (auto gnsi = (gsi_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetNativeSystemInfo")) gnsi(&nsi);
     else nsi = si;
     std::string src_root;
     /* If the selected INF is a published C:\windows\inf\oem*.inf, resolve its DriverStore package dir for source files. */
@@ -6188,9 +6189,9 @@ static bool install_selected_driver_files_impl(const DriverEntry &sel, const Ins
 
     typedef void *(WINAPI *init_cb_t)(HWND);
     typedef void (WINAPI *term_cb_t)(void *);
-    auto init_cb = (init_cb_t)tt_builtin_lookup("setupapi", "SetupInitDefaultQueueCallback");
-    auto term_cb = (term_cb_t)tt_builtin_lookup("setupapi", "SetupTermDefaultQueueCallback");
-    void *def_cb_fn = tt_builtin_lookup("setupapi", "SetupDefaultQueueCallbackW");
+    auto init_cb = (init_cb_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupInitDefaultQueueCallback");
+    auto term_cb = (term_cb_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupTermDefaultQueueCallback");
+    void *def_cb_fn = DEVENUM_CACHED_BUILTIN("setupapi", "SetupDefaultQueueCallbackW");
     if (ip && ip->InstallMsgHandler && !tt_code_callable(ip->InstallMsgHandler)) {
         cif(hinf);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -6198,13 +6199,13 @@ static bool install_selected_driver_files_impl(const DriverEntry &sel, const Ins
     }
     tt::UnwindUndo hinf_undo(hinf, [](void *p) {
         if (p && p != INVALID_HANDLE_VALUE) {
-            if (auto f = (void (WINAPI *)(HANDLE))tt_builtin_lookup("setupapi", "SetupCloseInfFile")) f((HANDLE)p);
+            if (auto f = (void (WINAPI *)(HANDLE))DEVENUM_CACHED_BUILTIN("setupapi", "SetupCloseInfFile")) f((HANDLE)p);
         }
     });
     void *def_ctx = (!ip || !ip->InstallMsgHandler) && init_cb ? init_cb(NULL) : NULL;
     tt::UnwindUndo ctx_undo(def_ctx, [](void *p) {
         if (p) {
-            if (auto f = (void (WINAPI *)(void *))tt_builtin_lookup("setupapi", "SetupTermDefaultQueueCallback")) f(p);
+            if (auto f = (void (WINAPI *)(void *))DEVENUM_CACHED_BUILTIN("setupapi", "SetupTermDefaultQueueCallback")) f(p);
         }
     });
 
@@ -6347,9 +6348,9 @@ static bool load_installer_entry(const std::string &spec, const char *default_en
     typedef HMODULE (WINAPI *lla_t)(const char *);
     typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
     typedef BOOL (WINAPI *fl_t)(HMODULE);
-    auto lla = (lla_t)tt_builtin_lookup("kernel32", "LoadLibraryA");
-    auto gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto fl  = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto lla = (lla_t)DEVENUM_CACHED_BUILTIN("kernel32", "LoadLibraryA");
+    auto gpa = (gpa_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetProcAddress");
+    auto fl  = (fl_t)DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
     if (!lla || !gpa) return false;
     HMODULE m = lla(dll.c_str());
     if (!m) return false;
@@ -6361,7 +6362,7 @@ static bool load_installer_entry(const std::string &spec, const char *default_en
 static void free_installer_mod_undo(void *p)
 {
     if (!p) return;
-    if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary"))
+    if (auto fl = (BOOL (WINAPI *)(HMODULE))DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary"))
         fl((HMODULE)p);
 }
 static void load_class_installers(const GUID &cls, std::string &out_ci, std::vector<std::string> &out_co)
@@ -6394,7 +6395,7 @@ static void invoke_destroy_private_data(HANDLE h, bool has_cls, const GUID &cls)
     tt::UnwindUndo specs_undo(specs, delete_installer_specs);
     load_class_installers(cls, specs->ci, specs->co);
     typedef BOOL (WINAPI *fl_t)(HMODULE);
-    auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto fl = (fl_t)DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
     for (const std::string &cs : specs->co) {
         HMODULE m = NULL; void *fn = nullptr;
         if (load_installer_entry(cs, "CoDeviceInstall", m, fn)) {
@@ -6442,14 +6443,14 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
     if (has_cls) load_class_installers(cls, specs->ci, specs->co);
 
     typedef BOOL (WINAPI *fl_t)(HMODULE);
-    auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto fl = (fl_t)DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
     struct LoadedCo { HMODULE mod; coinst_fn fn; COINSTALLER_CTX_ ctx; bool want_post; };
     auto *cos = new (std::nothrow) std::vector<LoadedCo>();
     if (!cos) { specs_undo.end(); delete specs; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo cos_undo(cos, [](void *p) {
         auto *v = static_cast<std::vector<LoadedCo> *>(p);
         if (!v) return;
-        auto fl_fn = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+        auto fl_fn = (fl_t)DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
         for (auto it = v->rbegin(); it != v->rend(); ++it) {
             if (it->mod && fl_fn) fl_fn(it->mod);
         }
@@ -6623,7 +6624,7 @@ static WINAPI BOOL tt_SetupDiInstallClassExW(HWND hwnd, const WCHAR *inf, DWORD 
             /* Non-elevated callers may still query/create when INF is absent; report access denied only if open failed */
             r = reg_open_or_create(HKEY_LOCAL_MACHINE_, key_path, 0x20019 /* KEY_READ */, true, &hk);
         }
-        if (hk) ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(hk);
+        if (hk) ((reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey"))(hk);
         if (!inf || !*inf) {
             if (r) { tt_set_last_error((DWORD)r); return FALSE; }
             return TRUE;
@@ -6894,14 +6895,14 @@ static std::vector<DWORD> enum_hw_profiles(DWORD *active_out)
     std::vector<DWORD> profs;
     DWORD active = 1;
     typedef LONG (WINAPI *reg_enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    auto renum = (reg_enum_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto renum = (reg_enum_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegEnumKeyExW");
+    auto rclose = (reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey");
     HANDLE hk = NULL;
     if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, "SYSTEM\\CurrentControlSet\\Control\\IDConfigDB",
                             0x20019 /* KEY_READ */, true, &hk) && hk) {
         DWORD type = 0, val = 1, sz = sizeof(val);
         typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-        auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+        auto rqv = (rqv_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
         static const WCHAR cc_name[] = { 'C','u','r','r','e','n','t','C','o','n','f','i','g',0 };
         if (rqv && !rqv(hk, cc_name, NULL, &type, (BYTE *)&val, &sz) && type == 4 && val != 0)
             active = val;
@@ -7018,8 +7019,8 @@ static BOOL hw_profile_friendly_name_impl(DWORD prof, void *buf, DWORD buf_size,
     HANDLE hk = NULL;
     if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, key_path, 0x20019 /* KEY_READ */, true, &hk) && hk) {
         typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-        auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-        auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto rqv = (rqv_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
+        auto rclose = (reg_close_t)DEVENUM_CACHED_BUILTIN("advapi32", "RegCloseKey");
         static const WCHAR fn_name[] = { 'F','r','i','e','n','d','l','y','N','a','m','e',0 };
         if (rqv) {
             std::vector<WCHAR> val;
@@ -8423,10 +8424,9 @@ std::vector<HWND> own_windows()
     typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef DWORD (WINAPI *wtp_t)(HWND, DWORD *);
     typedef DWORD (WINAPI *gcp_t)(void);
-    static void *ew_s, *wtp_s, *gcp_s;
-    const ew_t ew = (ew_t)tt_cached_builtin(&ew_s, "user32", "EnumWindows");
-    const wtp_t wtp = (wtp_t)tt_cached_builtin(&wtp_s, "user32", "GetWindowThreadProcessId");
-    const gcp_t gcp = (gcp_t)tt_cached_builtin(&gcp_s, "kernel32", "GetCurrentProcessId");
+    const ew_t ew = (ew_t)DEVENUM_CACHED_BUILTIN("user32", "EnumWindows");
+    const wtp_t wtp = (wtp_t)DEVENUM_CACHED_BUILTIN("user32", "GetWindowThreadProcessId");
+    const gcp_t gcp = (gcp_t)DEVENUM_CACHED_BUILTIN("kernel32", "GetCurrentProcessId");
     struct EnumLocalCtx { std::vector<HWND> wins; wtp_t wtp; DWORD pid; } ectx{ {}, wtp, gcp ? gcp() : 0 };
     if (ew) ew([](HWND h, LPARAM lp) WINAPI -> BOOL {
         auto *c = (EnumLocalCtx *)lp;
@@ -8444,8 +8444,7 @@ std::vector<HWND> own_windows()
 void send_devnodes_changed(HWND hwnd)
 {
     typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
-    static void *snm_s;
-    const snm_t snm = (snm_t)tt_cached_builtin(&snm_s, "user32", "SendNotifyMessageW");
+    const snm_t snm = (snm_t)DEVENUM_CACHED_BUILTIN("user32", "SendNotifyMessageW");
     if (snm) snm(hwnd, 0x0219 /* WM_DEVICECHANGE */, 0x0007 /* DBT_DEVNODES_CHANGED */, 0);
 }
 
@@ -8465,8 +8464,7 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
         }
     }
     typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-    static void *smto_s;
-    const smto_t smto = (smto_t)tt_cached_builtin(&smto_s, "user32", "SendMessageTimeoutW");
+    const smto_t smto = (smto_t)DEVENUM_CACHED_BUILTIN("user32", "SendMessageTimeoutW");
 
     std::vector<std::pair<HWND, DWORD>> targets;
     std::map<uintptr_t, size_t> target_idx;
@@ -8693,9 +8691,8 @@ void deliver(const Node &n, bool arrival)
                 memcpy(data.data(), hdr, 12);
                 memcpy(data.data() + 12, ic, 16);
                 typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-                static void *smto_w_s, *smto_a_s;
-                const smto_t smto_w = (smto_t)tt_cached_builtin(&smto_w_s, "user32", "SendMessageTimeoutW");
-                const smto_t smto_a = (smto_t)tt_cached_builtin(&smto_a_s, "user32", "SendMessageTimeoutA");
+                const smto_t smto_w = (smto_t)DEVENUM_CACHED_BUILTIN("user32", "SendMessageTimeoutW");
+                const smto_t smto_a = (smto_t)DEVENUM_CACHED_BUILTIN("user32", "SendMessageTimeoutA");
                 smto_t fn = is_wide ? smto_w : smto_a;
                 if (fn && !data.empty()) {
                     void *guest_buf = tt_heap_alloc(data.size(), false);
@@ -9221,8 +9218,7 @@ static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD
         if (!recipient || recipient == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     } else {
         typedef BOOL (WINAPI *iw_t)(HWND);
-        static void *is_win_s;
-        const iw_t is_win = (iw_t)tt_cached_builtin(&is_win_s, "user32", "IsWindow");
+        const iw_t is_win = (iw_t)DEVENUM_CACHED_BUILTIN("user32", "IsWindow");
         if (!recipient || (is_win && !is_win((HWND)recipient))) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return NULL;

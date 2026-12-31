@@ -219,12 +219,13 @@ Win32 w32 = {
     F(SetForegroundWindow), F(SetFocus), F(ShowCursor),
     F(StretchDIBits), F(SetStretchBltMode), F(PatBlt), F(CreateSolidBrush), F(SelectObject), F(DeleteObject), F(timeGetTime) };
 #undef F
+#define DS_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 static pthread_once_t w32_once = PTHREAD_ONCE_INIT;
 static void w32_init()
 {
-#define K(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("kernel32", #fn)
-#define U(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("user32", #fn)
-#define G(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("gdi32", #fn)
+#define K(fn) w32.fn = (decltype(w32.fn))DS_CACHED_BUILTIN("kernel32", #fn)
+#define U(fn) w32.fn = (decltype(w32.fn))DS_CACHED_BUILTIN("user32", #fn)
+#define G(fn) w32.fn = (decltype(w32.fn))DS_CACHED_BUILTIN("gdi32", #fn)
     K(CreateEventW); K(SetEvent); K(ResetEvent); K(ReleaseSemaphore); K(CloseHandle); K(WaitForSingleObject); K(CreateThread);
     K(GetLastError); K(CreateFileW); K(ReadFile); K(SetFilePointerEx); K(GetFileSizeEx); K(GetCurrentThreadId); K(GetThreadId);
     U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow); U(DefWindowProcW); U(GetMessageW); U(TranslateMessage); U(DispatchMessageW);
@@ -233,13 +234,13 @@ static void w32_init()
     U(SetWindowTextW); U(GetWindowTextW); U(InvalidateRect); U(BeginPaint); U(EndPaint); U(GetDC); U(ReleaseDC); U(GetSystemMetrics);
     U(SetForegroundWindow); U(SetFocus); U(ShowCursor);
     G(StretchDIBits); G(SetStretchBltMode); G(PatBlt); G(CreateSolidBrush); G(SelectObject); G(DeleteObject);
-    w32.timeGetTime = (decltype(w32.timeGetTime))tt_builtin_lookup("winmm", "timeGetTime");
+    w32.timeGetTime = (decltype(w32.timeGetTime))DS_CACHED_BUILTIN("winmm", "timeGetTime");
 #ifdef __x86_64__
     U(SetWindowLongPtrW); U(GetWindowLongPtrW);
 #else
     /* 32-bit user32 exports SetWindowLongW/GetWindowLongW only (never a nullptr here in between: another thread may call already) */
-    w32.SetWindowLongPtrW = (decltype(w32.SetWindowLongPtrW))tt_builtin_lookup("user32", "SetWindowLongW");
-    w32.GetWindowLongPtrW = (decltype(w32.GetWindowLongPtrW))tt_builtin_lookup("user32", "GetWindowLongW");
+    w32.SetWindowLongPtrW = (decltype(w32.SetWindowLongPtrW))DS_CACHED_BUILTIN("user32", "SetWindowLongW");
+    w32.GetWindowLongPtrW = (decltype(w32.GetWindowLongPtrW))DS_CACHED_BUILTIN("user32", "GetWindowLongW");
 #endif
 #undef K
 #undef U

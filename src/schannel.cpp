@@ -15,6 +15,7 @@
  */
 #include "titania.h"
 #define TT_NOSP __attribute__((no_stack_protector))
+#define SCH_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/idn.h"
@@ -716,7 +717,7 @@ static void ctx_destroy(sch_ctx *c)
     free_chain(c->pending_chain);
     if (c->imp_token) {
         typedef BOOL (WINAPI *close_t)(HANDLE);
-        if (auto closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle")) closeh(c->imp_token);
+        if (auto closeh = (close_t)SCH_CACHED_BUILTIN("kernel32", "CloseHandle")) closeh(c->imp_token);
         c->imp_token = nullptr;
     }
     explicit_bzero(c->sign_key, sizeof c->sign_key);
@@ -1242,10 +1243,10 @@ static std::string capture_current_sam_user()
     typedef BOOL (WINAPI *las_t)(const char *, void *, char *, DWORD *, char *, DWORD *, DWORD *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     typedef BOOLEAN (WINAPI *ex_t)(int, char *, ULONG *);
-    auto ott = (ott_t)tt_builtin_lookup("advapi32", "OpenThreadToken");
-    auto gti = (gti_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
-    auto las = (las_t)tt_builtin_lookup("advapi32", "LookupAccountSidA");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto ott = (ott_t)SCH_CACHED_BUILTIN("advapi32", "OpenThreadToken");
+    auto gti = (gti_t)SCH_CACHED_BUILTIN("advapi32", "GetTokenInformation");
+    auto las = (las_t)SCH_CACHED_BUILTIN("advapi32", "LookupAccountSidA");
+    auto ch = (ch_t)SCH_CACHED_BUILTIN("kernel32", "CloseHandle");
     DWORD saved_err = tt_get_last_error();
     HANDLE tok = nullptr;
     if (ott && gti && las && ott((HANDLE)(intptr_t)-2, 0x0008 /* TOKEN_QUERY */, TRUE, &tok)) {
@@ -1266,7 +1267,7 @@ static std::string capture_current_sam_user()
         }
         if (ch) ch(tok);
     }
-    auto ex = (ex_t)tt_builtin_lookup("secur32", "GetUserNameExA");
+    auto ex = (ex_t)SCH_CACHED_BUILTIN("secur32", "GetUserNameExA");
     ULONG n = 0;
     if (ex && !ex(2 /* NameSamCompatible */, nullptr, &n) && n > 0) {
         tt::guest_array<char, 256> s(n);
@@ -1480,9 +1481,9 @@ static SECURITY_STATUS validate_schannel_certs(DWORD cCreds, const void *paCred,
     typedef BOOL (WINAPI *acpk_t)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
     typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
     typedef LONG (WINAPI *nfo_t)(ULONG_PTR);
-    auto acpk = (acpk_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
-    auto crc = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
-    auto nfo = (nfo_t)tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+    auto acpk = (acpk_t)SCH_CACHED_BUILTIN("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto crc = (crc_t)SCH_CACHED_BUILTIN("advapi32", "CryptReleaseContext");
+    auto nfo = (nfo_t)SCH_CACHED_BUILTIN("ncrypt", "NCryptFreeObject");
     struct CertCtxPrefix { DWORD enc; const BYTE *der; DWORD der_len; };
     bool missing_key = false;
     X509 *first_cert = nullptr;
@@ -1559,7 +1560,7 @@ static bool load_hrootstore(const void *hRootStore, bool want_ca_list, X509_STOR
     if (out_ca_list) *out_ca_list = nullptr;
     if (!cr::store_is((void *)hRootStore)) return false;
     typedef const void *(WINAPI *enum_fn)(void *, const void *);
-    auto pEnum = (enum_fn)tt_builtin_lookup("crypt32", "CertEnumCertificatesInStore");
+    auto pEnum = (enum_fn)SCH_CACHED_BUILTIN("crypt32", "CertEnumCertificatesInStore");
     if (!pEnum) return false;
     X509_STORE *st = X509_STORE_new();
     if (!st) return false;
@@ -2391,7 +2392,7 @@ static ULONG ntlm_server_attr(ULONG req, ULONG flags, bool stage1)
 static std::u16string ntlm_workstation_name()
 {
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
-    auto gcn = (gcn_t)tt_builtin_lookup("kernel32", "GetComputerNameW");
+    auto gcn = (gcn_t)SCH_CACHED_BUILTIN("kernel32", "GetComputerNameW");
     WCHAR w[64] = {};
     DWORD n = 64;
     if (gcn && gcn(w, &n) && n > 0 && n < 64) return std::u16string((const char16_t *)w, n);
@@ -4105,10 +4106,9 @@ void *local_cert(sch_ctx *c)
     typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     typedef BOOL (WINAPI *add_fn)(void *, DWORD, const BYTE *, DWORD, DWORD, void **);
     typedef BOOL (WINAPI *close_fn)(void *, DWORD);
-    static void *open_slot, *add_slot, *close_slot;
-    auto open = (open_fn)tt_cached_builtin(&open_slot, "crypt32", "CertOpenStore");
-    auto add = (add_fn)tt_cached_builtin(&add_slot, "crypt32", "CertAddEncodedCertificateToStore");
-    auto close = (close_fn)tt_cached_builtin(&close_slot, "crypt32", "CertCloseStore");
+    open_fn open = (open_fn)SCH_CACHED_BUILTIN("crypt32", "CertOpenStore");
+    add_fn add = (add_fn)SCH_CACHED_BUILTIN("crypt32", "CertAddEncodedCertificateToStore");
+    close_fn close = (close_fn)SCH_CACHED_BUILTIN("crypt32", "CertCloseStore");
     X509 *leaf = c->ssl ? SSL_get_certificate(c->ssl) : nullptr;
     if (!leaf || !open || !add) return nullptr;
     void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
@@ -5218,9 +5218,9 @@ static HANDLE dup_current_imp_token()
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
     typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
     typedef BOOL (WINAPI *close_t)(HANDLE);
-    opt_t opt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
-    dup_t dup = (dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx");
-    close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    opt_t opt = (opt_t)SCH_CACHED_BUILTIN("advapi32", "OpenProcessToken");
+    dup_t dup = (dup_t)SCH_CACHED_BUILTIN("advapi32", "DuplicateTokenEx");
+    close_t closeh = (close_t)SCH_CACHED_BUILTIN("kernel32", "CloseHandle");
     if (!opt || !dup || !closeh) return nullptr;
     HANDLE ptok = nullptr, itok = nullptr;
     if (!opt((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &ptok)) return nullptr;
@@ -5234,7 +5234,7 @@ static HANDLE dup_imp_token_from(HANDLE src)
 {
     if (!src) return dup_current_imp_token();
     typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
-    dup_t dup = (dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx");
+    dup_t dup = (dup_t)SCH_CACHED_BUILTIN("advapi32", "DuplicateTokenEx");
     if (!dup) return nullptr;
     HANDLE itok = nullptr;
     if (!dup(src, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 2 /* TokenImpersonation */, &itok))
@@ -5273,8 +5273,8 @@ static WINAPI SECURITY_STATUS tt_ImpersonateSecurityContext(SecHandle *h)
     }
     typedef BOOL (WINAPI *stt_t)(HANDLE *, HANDLE);
     typedef BOOL (WINAPI *close_t)(HANDLE);
-    stt_t stt = (stt_t)tt_builtin_lookup("advapi32", "SetThreadToken");
-    close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    stt_t stt = (stt_t)SCH_CACHED_BUILTIN("advapi32", "SetThreadToken");
+    close_t closeh = (close_t)SCH_CACHED_BUILTIN("kernel32", "CloseHandle");
     if (!stt || !closeh) return SEC_E_INTERNAL_ERROR;
     HANDLE tok = dup_imp_token_from(src);
     if (!tok) return SEC_E_INTERNAL_ERROR;
@@ -5286,7 +5286,7 @@ static WINAPI SECURITY_STATUS tt_RevertSecurityContext(SecHandle *h)
 {
     if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     typedef BOOL (WINAPI *rts_t)(void);
-    rts_t rts = (rts_t)tt_builtin_lookup("advapi32", "RevertToSelf");
+    rts_t rts = (rts_t)SCH_CACHED_BUILTIN("advapi32", "RevertToSelf");
     if (!rts || !rts()) return SEC_E_INTERNAL_ERROR;
     return SEC_E_OK;
 }
@@ -5594,7 +5594,7 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
         if (!c) {
             if (dup_tok) {
                 typedef BOOL (WINAPI *close_t)(HANDLE);
-                if (auto closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle")) closeh(dup_tok);
+                if (auto closeh = (close_t)SCH_CACHED_BUILTIN("kernel32", "CloseHandle")) closeh(dup_tok);
             }
             wipe_nh();
             return SEC_E_INSUFFICIENT_MEMORY;
@@ -5964,7 +5964,7 @@ bool ansi_bytes_to_u16(const char *src, size_t len, std::u16string &out)
     out.clear();
     if (!len) return true;
     typedef int (WINAPI *mb_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
-    mb_t mb = (mb_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+    mb_t mb = (mb_t)SCH_CACHED_BUILTIN("kernel32", "MultiByteToWideChar");
     if (!mb) return false;
     int need = mb(0 /* CP_ACP */, 0, src, (int)len, nullptr, 0);
     if (need <= 0) return false;

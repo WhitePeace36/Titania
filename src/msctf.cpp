@@ -824,12 +824,14 @@ static void obj_dec(void) { __atomic_sub_fetch(&g_msctf_live_objects, 1, __ATOMI
 
 /* ================================================================== Generic helpers */
 
+#define MSCTF_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
+
 static HKL_ current_hkl(void)
 {
-    auto fn = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("user32", "GetKeyboardLayout");
+    auto fn = (HANDLE (WINAPI *)(DWORD))MSCTF_CACHED_BUILTIN("user32", "GetKeyboardLayout");
     HANDLE h = fn ? fn(0) : nullptr;
     if (!h) {
-        auto lcid_fn = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetUserDefaultLCID");
+        auto lcid_fn = (DWORD (WINAPI *)(void))MSCTF_CACHED_BUILTIN("kernel32", "GetUserDefaultLCID");
         DWORD lcid = lcid_fn ? lcid_fn() : 0x0409u;
         WORD lang = (WORD)(lcid & 0xFFFFu);
         h = (HANDLE)(uintptr_t)(((uintptr_t)lang << 16) | lang);
@@ -847,7 +849,7 @@ static LANGID current_langid(void)
 static std::vector<HKL_> query_hkl_list(void)
 {
     std::vector<HKL_> list;
-    auto fn = (int (WINAPI *)(int, HANDLE *))tt_builtin_lookup("user32", "GetKeyboardLayoutList");
+    auto fn = (int (WINAPI *)(int, HANDLE *))MSCTF_CACHED_BUILTIN("user32", "GetKeyboardLayoutList");
     if (fn) {
         int n = fn(0, nullptr);
         if (n > 0 && n <= 256) {
@@ -3521,7 +3523,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             GUID iid{};
             if (SinkTable::read_refguid(riid, &iid) && iid == IID_ITfUIElementSink_) {
                 typedef HRESULT (WINAPI *cgat_t)(int *, int *);
-                auto cgat = (cgat_t)tt_builtin_lookup("ole32", "CoGetApartmentType");
+                auto cgat = (cgat_t)MSCTF_CACHED_BUILTIN("ole32", "CoGetApartmentType");
                 int apt = -1, qual = 0;
                 if (cgat && cgat(&apt, &qual) == S_OK && apt == 1 /* APTTYPE_MTA */) {
                     if (pdwCookie && tt_mem_writable(pdwCookie, sizeof(DWORD))) *pdwCookie = TF_INVALID_COOKIE_;
@@ -3874,28 +3876,28 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         HRESULT WINAPI PeekMessageA(MSG_ *pMsg, HWND hwnd, UINT minM, UINT maxM, UINT removeM, BOOL *pfResult) override
         {
             if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_INVALIDARG;
-            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageA");
+            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT))MSCTF_CACHED_BUILTIN("user32", "PeekMessageA");
             *pfResult = fn ? fn(pMsg, hwnd, minM, maxM, removeM) : FALSE;
             return S_OK;
         }
         HRESULT WINAPI GetMessageA(MSG_ *pMsg, HWND hwnd, UINT minM, UINT maxM, BOOL *pfResult) override
         {
             if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_INVALIDARG;
-            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT))tt_builtin_lookup("user32", "GetMessageA");
+            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT))MSCTF_CACHED_BUILTIN("user32", "GetMessageA");
             *pfResult = fn ? fn(pMsg, hwnd, minM, maxM) : FALSE;
             return S_OK;
         }
         HRESULT WINAPI PeekMessageW(MSG_ *pMsg, HWND hwnd, UINT minM, UINT maxM, UINT removeM, BOOL *pfResult) override
         {
             if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_INVALIDARG;
-            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageW");
+            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT))MSCTF_CACHED_BUILTIN("user32", "PeekMessageW");
             *pfResult = fn ? fn(pMsg, hwnd, minM, maxM, removeM) : FALSE;
             return S_OK;
         }
         HRESULT WINAPI GetMessageW(MSG_ *pMsg, HWND hwnd, UINT minM, UINT maxM, BOOL *pfResult) override
         {
             if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_INVALIDARG;
-            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT))tt_builtin_lookup("user32", "GetMessageW");
+            auto fn = (BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT))MSCTF_CACHED_BUILTIN("user32", "GetMessageW");
             *pfResult = fn ? fn(pMsg, hwnd, minM, maxM) : FALSE;
             return S_OK;
         }
@@ -3989,7 +3991,7 @@ public:
                 s->old_hook = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 typedef BOOL (WINAPI *uh_t)(HANDLE);
-                if (auto uh = (uh_t)tt_builtin_lookup("user32", "UnhookWindowsHookEx")) uh(h);
+                if (auto uh = (uh_t)MSCTF_CACHED_BUILTIN("user32", "UnhookWindowsHookEx")) uh(h);
             }
             while (!s->old_tips.empty()) {
                 auto *n = s->old_tips.back().second.detach();
@@ -4067,7 +4069,7 @@ public:
         pthread_mutex_unlock(&lock_);
         if (have) return;
         typedef HANDLE (WINAPI *swh_t)(int, LRESULT (WINAPI *)(int, WPARAM, LPARAM), HINSTANCE, DWORD);
-        auto swh = (swh_t)tt_builtin_lookup("user32", "SetWindowsHookExW");
+        auto swh = (swh_t)MSCTF_CACHED_BUILTIN("user32", "SetWindowsHookExW");
         if (!swh) return;
         HANDLE h = swh(5 /* WH_CBT */, msctf_cbt_hook, nullptr, tid);
         if (!h) return;
@@ -4076,7 +4078,7 @@ public:
         pthread_mutex_unlock(&lock_);
         if (h) {
             typedef BOOL (WINAPI *uh_t)(HANDLE);
-            if (auto uh = (uh_t)tt_builtin_lookup("user32", "UnhookWindowsHookEx")) uh(h);
+            if (auto uh = (uh_t)MSCTF_CACHED_BUILTIN("user32", "UnhookWindowsHookEx")) uh(h);
         }
     }
 
@@ -4176,7 +4178,7 @@ public:
     static void sync_imm_for_current_focus()
     {
         typedef HWND (WINAPI *gf_t)(void);
-        auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus");
+        auto gf = (gf_t)MSCTF_CACHED_BUILTIN("user32", "GetFocus");
         if (gf) {
             if (HWND fh = gf()) tt_imm_sync_text_input(fh);
         }
@@ -4509,7 +4511,7 @@ public:
         ensure_cbt_hook();
         if (hwnd) {
             typedef HWND (WINAPI *gf_t)(void);
-            auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus");
+            auto gf = (gf_t)MSCTF_CACHED_BUILTIN("user32", "GetFocus");
             if (gf && gf() == hwnd) {
                 if (current_focus_raw() != pdimNew) SetFocus(pdimNew);
                 else tt_imm_sync_text_input(hwnd);
@@ -4570,7 +4572,7 @@ public:
             if (!client_id_) {
                 GUID g{};
                 typedef HRESULT (WINAPI *ccg_t)(GUID *);
-                auto ccg = (ccg_t)tt_builtin_lookup("ole32", "CoCreateGuid");
+                auto ccg = (ccg_t)MSCTF_CACHED_BUILTIN("ole32", "CoCreateGuid");
                 if (!ccg || ccg(&g) != S_OK) {
                     static uint32_t seq = 1;
                     g.d1 = 0x54464349u;
@@ -4682,7 +4684,7 @@ static LRESULT WINAPI msctf_cbt_hook(int code, WPARAM wp, LPARAM lp)
         }
     }
     typedef LRESULT (WINAPI *cnh_t)(HANDLE, int, WPARAM, LPARAM);
-    auto cnh = (cnh_t)tt_builtin_lookup("user32", "CallNextHookEx");
+    auto cnh = (cnh_t)MSCTF_CACHED_BUILTIN("user32", "CallNextHookEx");
     return cnh ? cnh(nullptr, code, wp, lp) : 0;
 }
 
@@ -5745,14 +5747,14 @@ public:
         typedef SAFEARRAY *(WINAPI *sacv_t)(VARTYPE, LONG, ULONG);
         typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
         typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
-        auto psacv = (sacv_t)tt_builtin_lookup("oleaut32", "SafeArrayCreateVector");
-        auto psape = (sape_t)tt_builtin_lookup("oleaut32", "SafeArrayPutElement");
-        auto psad  = (sad_t)tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
+        auto psacv = (sacv_t)MSCTF_CACHED_BUILTIN("oleaut32", "SafeArrayCreateVector");
+        auto psape = (sape_t)MSCTF_CACHED_BUILTIN("oleaut32", "SafeArrayPutElement");
+        auto psad  = (sad_t)MSCTF_CACHED_BUILTIN("oleaut32", "SafeArrayDestroy");
         if (!psacv || !psape || !psad) return E_FAIL;
         SAFEARRAY *sa = psacv(VT_VARIANT, 0, (ULONG)tracked_.size());
         if (!sa) return E_OUTOFMEMORY;
         tt::UnwindUndo sa_guard(sa, [](void *p) {
-            auto d = (HRESULT (WINAPI *)(SAFEARRAY *))tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
+            auto d = (HRESULT (WINAPI *)(SAFEARRAY *))MSCTF_CACHED_BUILTIN("oleaut32", "SafeArrayDestroy");
             if (d && p) d(static_cast<SAFEARRAY *>(p));
         });
         for (ULONG i = 0; i < tracked_.size(); i++) {
@@ -8250,7 +8252,7 @@ static void activate_tips_for_thread(ThreadMgrImpl *tm)
     if (active->empty()) { delete active; return; }
 
     typedef HRESULT (WINAPI *cci_t)(const GUID *, IUnknown *, DWORD, const GUID *, void **);
-    auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+    auto cci = (cci_t)MSCTF_CACHED_BUILTIN("ole32", "CoCreateInstance");
     if (!cci) { delete active; return; }
 
     tt::UnwindUndo active_guard(active, [](void *p) { delete static_cast<std::vector<StoredProfile> *>(p); });
@@ -10283,7 +10285,7 @@ static HRESULT WINAPI tt_TF_GetGlobalCompartment(ITfCompartmentMgr_ **ppcomp)
 static HANDLE WINAPI tt_TF_CreateCicLoadMutex(BOOL *pfWinLogon)
 {
     if (pfWinLogon && tt_mem_writable(pfWinLogon, sizeof(BOOL))) *pfWinLogon = FALSE;
-    auto fn = (HANDLE (WINAPI *)(void *, BOOL, LPCWSTR))tt_builtin_lookup("kernel32", "CreateMutexW");
+    auto fn = (HANDLE (WINAPI *)(void *, BOOL, LPCWSTR))MSCTF_CACHED_BUILTIN("kernel32", "CreateMutexW");
     return fn ? fn(nullptr, FALSE, nullptr) : nullptr;
 }
 
@@ -10759,7 +10761,7 @@ void tt_msctf_focus_changed(HWND old_focus, HWND new_focus)
     tt::UnwindUndo tm_guard(tm, [](void *p) { static_cast<ThreadMgrImpl *>(p)->Release(); });
     typedef HWND (WINAPI *gf_t)(void);
     HWND cur_focus = nullptr;
-    if (auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus")) cur_focus = gf();
+    if (auto gf = (gf_t)MSCTF_CACHED_BUILTIN("user32", "GetFocus")) cur_focus = gf();
     /* When activation_run passes new_focus == NULL after WM_ACTIVATE redirected focus to another live
      * window on this thread, cancel only old_focus's own doc and do not wipe cur_focus's TSF focus. */
     bool redirected = (!new_focus && cur_focus && cur_focus != old_focus);

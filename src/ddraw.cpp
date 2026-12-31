@@ -500,19 +500,20 @@ struct W32 {
     void *(WINAPI *VirtualAlloc)(void *, SIZE_T, DWORD, DWORD);
 };
 W32 w32;
+#define DD_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 void w32_load()
 {
     static bool done;
     if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
-#define U(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("user32", #fn)
-#define G(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("gdi32", #fn)
-#define K(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("kernel32", #fn)
+#define U(fn) w32.fn = (decltype(w32.fn))DD_CACHED_BUILTIN("user32", #fn)
+#define G(fn) w32.fn = (decltype(w32.fn))DD_CACHED_BUILTIN("gdi32", #fn)
+#define K(fn) w32.fn = (decltype(w32.fn))DD_CACHED_BUILTIN("kernel32", #fn)
     U(GetDC); U(ReleaseDC); U(GetClientRect); U(ClientToScreen); U(IsWindow); U(GetWindowLongW); U(SetWindowLongW); U(GetWindowRect);
     U(GetWindowLongPtrW); U(SetWindowLongPtrW); U(GetWindowLongPtrA); U(SetWindowLongPtrA); U(IsWindowUnicode);
     U(CallWindowProcW); U(CallWindowProcA); U(SendMessageW); U(PostMessageW); U(ShowWindow); U(IsIconic); U(InvalidateRect);
     U(ClipCursor); U(SetTimer); U(KillTimer); U(PeekMessageW); U(GetWindowThreadProcessId);
     U(SetWindowPos); U(SetForegroundWindow); U(SetActiveWindow); U(SetFocus); U(GetForegroundWindow); U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow);
-    w32.DefWindowProcW = tt_builtin_lookup("user32", "DefWindowProcW");
+    w32.DefWindowProcW = DD_CACHED_BUILTIN("user32", "DefWindowProcW");
     U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
     G(CreateDIBSection); G(D3DKMTCreateDCFromMemory); G(D3DKMTDestroyDCFromMemory);
     G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);

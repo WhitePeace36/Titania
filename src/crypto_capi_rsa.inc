@@ -34,12 +34,15 @@ const struct { const char *name; DWORD type; } prov_names[] = {
     { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 },
     { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 },
 };
+#ifndef CRYPTO_CACHED_BUILTIN
+#define CRYPTO_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
+#endif
+
 std::string user_container()
 {
     char name[256]; DWORD n = sizeof name;
     typedef BOOL (WINAPI *gun_t)(char *, DWORD *);
-    static void *s_gun;
-    gun_t f = (gun_t)tt_cached_builtin(&s_gun, "advapi32", "GetUserNameA");
+    gun_t f = (gun_t)CRYPTO_CACHED_BUILTIN("advapi32", "GetUserNameA");
     if (f && f(name, &n)) return name;
     return "user";
 }
@@ -883,10 +886,9 @@ static WINAPI __attribute__((noinline)) BOOL crypt_get_prov_param_ms(ULONG_PTR h
         typedef LONG (WINAPI *ro_t)(HANDLE, const char *, DWORD, DWORD, HANDLE *);
         typedef LONG (WINAPI *rq_t)(HANDLE, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
         typedef LONG (WINAPI *rc_t)(HANDLE);
-        static void *s_ropen, *s_rquery, *s_rclose;
-        auto ropen = (ro_t)tt_cached_builtin(&s_ropen, "advapi32", "RegOpenKeyExA");
-        auto rquery = (rq_t)tt_cached_builtin(&s_rquery, "advapi32", "RegQueryValueExA");
-        auto rclose = (rc_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
+        auto ropen = (ro_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegOpenKeyExA");
+        auto rquery = (rq_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegQueryValueExA");
+        auto rclose = (rc_t)CRYPTO_CACHED_BUILTIN("advapi32", "RegCloseKey");
         HANDLE hk = nullptr;
         char guid[128] = {}; DWORD gsz = sizeof guid;
         if (ropen && rquery && rclose &&

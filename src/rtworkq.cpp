@@ -905,6 +905,7 @@ struct Win32 {
     LRESULT (WINAPI *DispatchMessageW)(const void *);
 };
 
+#define RTWQ_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 static Win32 g_w32_val = {};
 static uint32_t g_w32_ready = 0;
 static pthread_mutex_t g_w32_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -913,13 +914,13 @@ static WINAPI __attribute__((noinline, cold)) const Win32 *w32_init_cold(void)
     tt::ScopedLock l(g_w32_mu);
     if (!__atomic_load_n(&g_w32_ready, __ATOMIC_RELAXED)) {
         g_w32_val = {
-            (decltype(Win32::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
-            (decltype(Win32::SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
-            (decltype(Win32::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
-            (decltype(Win32::MsgWaitForMultipleObjectsEx))tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx"),
-            (decltype(Win32::PeekMessageW))tt_builtin_lookup("user32", "PeekMessageW"),
-            (decltype(Win32::TranslateMessage))tt_builtin_lookup("user32", "TranslateMessage"),
-            (decltype(Win32::DispatchMessageW))tt_builtin_lookup("user32", "DispatchMessageW"),
+            (decltype(Win32::CreateEventW))RTWQ_CACHED_BUILTIN("kernel32", "CreateEventW"),
+            (decltype(Win32::SetEvent))RTWQ_CACHED_BUILTIN("kernel32", "SetEvent"),
+            (decltype(Win32::CloseHandle))RTWQ_CACHED_BUILTIN("kernel32", "CloseHandle"),
+            (decltype(Win32::MsgWaitForMultipleObjectsEx))RTWQ_CACHED_BUILTIN("user32", "MsgWaitForMultipleObjectsEx"),
+            (decltype(Win32::PeekMessageW))RTWQ_CACHED_BUILTIN("user32", "PeekMessageW"),
+            (decltype(Win32::TranslateMessage))RTWQ_CACHED_BUILTIN("user32", "TranslateMessage"),
+            (decltype(Win32::DispatchMessageW))RTWQ_CACHED_BUILTIN("user32", "DispatchMessageW"),
         };
         __atomic_store_n(&g_w32_ready, 1u, __ATOMIC_RELEASE);
     }
@@ -1724,14 +1725,14 @@ static WINAPI __attribute__((noinline, cold)) const Tp *tp_init_cold(void)
     tt::ScopedLock l(g_tp_mu);
     if (!__atomic_load_n(&g_tp_ready, __ATOMIC_RELAXED)) {
         g_tp_val = {
-            (decltype(Tp::create_timer))tt_builtin_lookup("kernel32", "CreateThreadpoolTimer"),
-            (decltype(Tp::set_timer))tt_builtin_lookup("kernel32", "SetThreadpoolTimer"),
-            (decltype(Tp::wait_timer))tt_builtin_lookup("kernel32", "WaitForThreadpoolTimerCallbacks"),
-            (decltype(Tp::close_timer))tt_builtin_lookup("kernel32", "CloseThreadpoolTimer"),
-            (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
-            (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
-            (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
-            (decltype(Tp::disassociate))tt_builtin_lookup("kernel32", "DisassociateCurrentThreadFromCallback"),
+            (decltype(Tp::create_timer))RTWQ_CACHED_BUILTIN("kernel32", "CreateThreadpoolTimer"),
+            (decltype(Tp::set_timer))RTWQ_CACHED_BUILTIN("kernel32", "SetThreadpoolTimer"),
+            (decltype(Tp::wait_timer))RTWQ_CACHED_BUILTIN("kernel32", "WaitForThreadpoolTimerCallbacks"),
+            (decltype(Tp::close_timer))RTWQ_CACHED_BUILTIN("kernel32", "CloseThreadpoolTimer"),
+            (decltype(Tp::create_wait))RTWQ_CACHED_BUILTIN("kernel32", "CreateThreadpoolWait"),
+            (decltype(Tp::wait_wait))RTWQ_CACHED_BUILTIN("kernel32", "WaitForThreadpoolWaitCallbacks"),
+            (decltype(Tp::close_wait))RTWQ_CACHED_BUILTIN("kernel32", "CloseThreadpoolWait"),
+            (decltype(Tp::disassociate))RTWQ_CACHED_BUILTIN("kernel32", "DisassociateCurrentThreadFromCallback"),
         };
         __atomic_store_n(&g_tp_ready, 1u, __ATOMIC_RELEASE);
     }

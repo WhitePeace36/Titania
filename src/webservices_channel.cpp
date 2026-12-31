@@ -1638,30 +1638,39 @@ struct WsK32PipeApi {
     DWORD  (WINAPI *GetLastError)(void);
 };
 
-static const WsK32PipeApi *g_ws_k32 = nullptr;
-static WINAPI __attribute__((noinline, cold)) const WsK32PipeApi *ws_k32_init_slow() {
-    static const WsK32PipeApi api = {
-        (decltype(api.CreateNamedPipeW))tt_builtin_lookup("kernel32", "CreateNamedPipeW"),
-        (decltype(api.ConnectNamedPipe))tt_builtin_lookup("kernel32", "ConnectNamedPipe"),
-        (decltype(api.WaitNamedPipeW))tt_builtin_lookup("kernel32", "WaitNamedPipeW"),
-        (decltype(api.CreateFileW))tt_builtin_lookup("kernel32", "CreateFileW"),
-        (decltype(api.ReadFile))tt_builtin_lookup("kernel32", "ReadFile"),
-        (decltype(api.WriteFile))tt_builtin_lookup("kernel32", "WriteFile"),
-        (decltype(api.GetOverlappedResult))tt_builtin_lookup("kernel32", "GetOverlappedResult"),
-        (decltype(api.CancelIoEx))tt_builtin_lookup("kernel32", "CancelIoEx"),
-        (decltype(api.CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
-        (decltype(api.SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
-        (decltype(api.ResetEvent))tt_builtin_lookup("kernel32", "ResetEvent"),
-        (decltype(api.WaitForMultipleObjects))tt_builtin_lookup("kernel32", "WaitForMultipleObjects"),
-        (decltype(api.CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
-        (decltype(api.GetLastError))tt_builtin_lookup("kernel32", "GetLastError"),
+#define WS_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
+
+static WsK32PipeApi g_ws_k32_val = {};
+static uint32_t g_ws_k32_ready = 0;
+static pthread_mutex_t g_ws_k32_mu = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI __attribute__((noinline, cold)) const WsK32PipeApi *ws_k32_init_cold() {
+    WsK32PipeApi tmp = {
+        (decltype(tmp.CreateNamedPipeW))WS_CACHED_BUILTIN("kernel32", "CreateNamedPipeW"),
+        (decltype(tmp.ConnectNamedPipe))WS_CACHED_BUILTIN("kernel32", "ConnectNamedPipe"),
+        (decltype(tmp.WaitNamedPipeW))WS_CACHED_BUILTIN("kernel32", "WaitNamedPipeW"),
+        (decltype(tmp.CreateFileW))WS_CACHED_BUILTIN("kernel32", "CreateFileW"),
+        (decltype(tmp.ReadFile))WS_CACHED_BUILTIN("kernel32", "ReadFile"),
+        (decltype(tmp.WriteFile))WS_CACHED_BUILTIN("kernel32", "WriteFile"),
+        (decltype(tmp.GetOverlappedResult))WS_CACHED_BUILTIN("kernel32", "GetOverlappedResult"),
+        (decltype(tmp.CancelIoEx))WS_CACHED_BUILTIN("kernel32", "CancelIoEx"),
+        (decltype(tmp.CreateEventW))WS_CACHED_BUILTIN("kernel32", "CreateEventW"),
+        (decltype(tmp.SetEvent))WS_CACHED_BUILTIN("kernel32", "SetEvent"),
+        (decltype(tmp.ResetEvent))WS_CACHED_BUILTIN("kernel32", "ResetEvent"),
+        (decltype(tmp.WaitForMultipleObjects))WS_CACHED_BUILTIN("kernel32", "WaitForMultipleObjects"),
+        (decltype(tmp.CloseHandle))WS_CACHED_BUILTIN("kernel32", "CloseHandle"),
+        (decltype(tmp.GetLastError))WS_CACHED_BUILTIN("kernel32", "GetLastError"),
     };
-    __atomic_store_n(&g_ws_k32, &api, __ATOMIC_RELEASE);
-    return &api;
+    tt::ScopedLock l(g_ws_k32_mu);
+    if (!__atomic_load_n(&g_ws_k32_ready, __ATOMIC_RELAXED)) {
+        g_ws_k32_val = tmp;
+        __atomic_store_n(&g_ws_k32_ready, 1u, __ATOMIC_RELEASE);
+    }
+    return &g_ws_k32_val;
 }
-static inline const WsK32PipeApi &ws_k32() {
-    const WsK32PipeApi *p = __atomic_load_n(&g_ws_k32, __ATOMIC_ACQUIRE);
-    return __builtin_expect(p != nullptr, 1) ? *p : *ws_k32_init_slow();
+static inline __attribute__((always_inline)) const WsK32PipeApi &ws_k32() {
+    if (__builtin_expect(__atomic_load_n(&g_ws_k32_ready, __ATOMIC_ACQUIRE) != 0u, 1))
+        return g_ws_k32_val;
+    return *ws_k32_init_cold();
 }
 
 struct WsSspiApi {
@@ -1677,26 +1686,33 @@ struct WsSspiApi {
     LONG (WINAPI *FreeCredentialsHandle)(WsSecHandle *);
 };
 
-static const WsSspiApi *g_ws_sspi_api = nullptr;
-static WINAPI __attribute__((noinline, cold)) const WsSspiApi *ws_sspi_api_init_slow() {
-    static const WsSspiApi api = {
-        (decltype(api.AcquireCredentialsHandleW))tt_builtin_lookup("secur32", "AcquireCredentialsHandleW"),
-        (decltype(api.InitializeSecurityContextW))tt_builtin_lookup("secur32", "InitializeSecurityContextW"),
-        (decltype(api.AcceptSecurityContext))tt_builtin_lookup("secur32", "AcceptSecurityContext"),
-        (decltype(api.EncryptMessage))tt_builtin_lookup("secur32", "EncryptMessage"),
-        (decltype(api.DecryptMessage))tt_builtin_lookup("secur32", "DecryptMessage"),
-        (decltype(api.MakeSignature))tt_builtin_lookup("secur32", "MakeSignature"),
-        (decltype(api.VerifySignature))tt_builtin_lookup("secur32", "VerifySignature"),
-        (decltype(api.QueryContextAttributesW))tt_builtin_lookup("secur32", "QueryContextAttributesW"),
-        (decltype(api.DeleteSecurityContext))tt_builtin_lookup("secur32", "DeleteSecurityContext"),
-        (decltype(api.FreeCredentialsHandle))tt_builtin_lookup("secur32", "FreeCredentialsHandle"),
+static WsSspiApi g_ws_sspi_val = {};
+static uint32_t g_ws_sspi_ready = 0;
+static pthread_mutex_t g_ws_sspi_mu = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI __attribute__((noinline, cold)) const WsSspiApi *ws_sspi_init_cold() {
+    WsSspiApi tmp = {
+        (decltype(tmp.AcquireCredentialsHandleW))WS_CACHED_BUILTIN("secur32", "AcquireCredentialsHandleW"),
+        (decltype(tmp.InitializeSecurityContextW))WS_CACHED_BUILTIN("secur32", "InitializeSecurityContextW"),
+        (decltype(tmp.AcceptSecurityContext))WS_CACHED_BUILTIN("secur32", "AcceptSecurityContext"),
+        (decltype(tmp.EncryptMessage))WS_CACHED_BUILTIN("secur32", "EncryptMessage"),
+        (decltype(tmp.DecryptMessage))WS_CACHED_BUILTIN("secur32", "DecryptMessage"),
+        (decltype(tmp.MakeSignature))WS_CACHED_BUILTIN("secur32", "MakeSignature"),
+        (decltype(tmp.VerifySignature))WS_CACHED_BUILTIN("secur32", "VerifySignature"),
+        (decltype(tmp.QueryContextAttributesW))WS_CACHED_BUILTIN("secur32", "QueryContextAttributesW"),
+        (decltype(tmp.DeleteSecurityContext))WS_CACHED_BUILTIN("secur32", "DeleteSecurityContext"),
+        (decltype(tmp.FreeCredentialsHandle))WS_CACHED_BUILTIN("secur32", "FreeCredentialsHandle"),
     };
-    __atomic_store_n(&g_ws_sspi_api, &api, __ATOMIC_RELEASE);
-    return &api;
+    tt::ScopedLock l(g_ws_sspi_mu);
+    if (!__atomic_load_n(&g_ws_sspi_ready, __ATOMIC_RELAXED)) {
+        g_ws_sspi_val = tmp;
+        __atomic_store_n(&g_ws_sspi_ready, 1u, __ATOMIC_RELEASE);
+    }
+    return &g_ws_sspi_val;
 }
-static inline const WsSspiApi &ws_sspi_api() {
-    const WsSspiApi *p = __atomic_load_n(&g_ws_sspi_api, __ATOMIC_ACQUIRE);
-    return __builtin_expect(p != nullptr, 1) ? *p : *ws_sspi_api_init_slow();
+static inline __attribute__((always_inline)) const WsSspiApi &ws_sspi_api() {
+    if (__builtin_expect(__atomic_load_n(&g_ws_sspi_ready, __ATOMIC_ACQUIRE) != 0u, 1))
+        return g_ws_sspi_val;
+    return *ws_sspi_init_cold();
 }
 
 struct WsSspi {
@@ -4240,9 +4256,9 @@ static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_
     X509 *x = d2i_X509(nullptr, &p, (long)cp.der_len);
     if (!x) { ERR_clear_error(); return WS_E_SECURITY_SYSTEM_FAILURE; }
     auto acpk = (BOOL (WINAPI *)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *))
-        tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
-    auto crc = (BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext");
-    auto nfo = (LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+        WS_CACHED_BUILTIN("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto crc = (BOOL (WINAPI *)(ULONG_PTR, DWORD))WS_CACHED_BUILTIN("advapi32", "CryptReleaseContext");
+    auto nfo = (LONG (WINAPI *)(ULONG_PTR))WS_CACHED_BUILTIN("ncrypt", "NCryptFreeObject");
     ULONG_PTR hkey = 0;
     DWORD key_spec = 0;
     BOOL free_key = FALSE;
@@ -4268,7 +4284,7 @@ static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_
 
 static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS *ep, WS_ERROR *error) {
     if (!ch->security.clientCertType) return S_OK;
-    auto freeCert = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateContext");
+    auto freeCert = (BOOL (WINAPI *)(const void *))WS_CACHED_BUILTIN("crypt32", "CertFreeCertificateContext");
     const void *certCtx = nullptr;
     if (ch->security.clientCertType == 3 /* CUSTOM */) {
         if (!tt_code_callable((const void *)ch->security.getCertCb)) return E_INVALIDARG;
@@ -4281,10 +4297,10 @@ static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS 
         if (!certCtx) return WS_E_SECURITY_SYSTEM_FAILURE;
     } else {
         auto openStore = (void *(WINAPI *)(const void *, DWORD, ULONG_PTR, DWORD, const void *))
-            tt_builtin_lookup("crypt32", "CertOpenStore");
+            WS_CACHED_BUILTIN("crypt32", "CertOpenStore");
         auto findCert = (const void *(WINAPI *)(void *, DWORD, DWORD, DWORD, const void *, const void *))
-            tt_builtin_lookup("crypt32", "CertFindCertificateInStore");
-        auto closeStore = (BOOL (WINAPI *)(void *, DWORD))tt_builtin_lookup("crypt32", "CertCloseStore");
+            WS_CACHED_BUILTIN("crypt32", "CertFindCertificateInStore");
+        auto closeStore = (BOOL (WINAPI *)(void *, DWORD))WS_CACHED_BUILTIN("crypt32", "CertCloseStore");
         if (!openStore || !findCert || !closeStore) return WS_E_SECURITY_SYSTEM_FAILURE;
         void *store = openStore((const void *)(uintptr_t)10 /* CERT_STORE_PROV_SYSTEM_W */, 0, 0,
                                 ch->security.clientCertStoreLoc | 0x8000u /* CERT_STORE_READONLY_FLAG */,
@@ -5216,11 +5232,11 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
         struct SecBufDesc_ { DWORD ulVersion, cBuffers; SecBuf_ *pBuffers; };
         struct AuthIdW_ { const WCHAR *User; DWORD UserLength; const WCHAR *Domain; DWORD DomainLength; const WCHAR *Password; DWORD PasswordLength; DWORD Flags; };
         auto acq = (LONG (WINAPI *)(const WCHAR *, const WCHAR *, ULONG, void *, void *, void *, void *, SecHandle_ *, int64_t *))
-            tt_builtin_lookup("secur32", "AcquireCredentialsHandleW");
+            WS_CACHED_BUILTIN("secur32", "AcquireCredentialsHandleW");
         auto isc = (LONG (WINAPI *)(SecHandle_ *, SecHandle_ *, const WCHAR *, ULONG, ULONG, ULONG, SecBufDesc_ *, ULONG, SecHandle_ *, SecBufDesc_ *, ULONG *, int64_t *))
-            tt_builtin_lookup("secur32", "InitializeSecurityContextW");
-        auto delCtx = (LONG (WINAPI *)(SecHandle_ *))tt_builtin_lookup("secur32", "DeleteSecurityContext");
-        auto freeCred = (LONG (WINAPI *)(SecHandle_ *))tt_builtin_lookup("secur32", "FreeCredentialsHandle");
+            WS_CACHED_BUILTIN("secur32", "InitializeSecurityContextW");
+        auto delCtx = (LONG (WINAPI *)(SecHandle_ *))WS_CACHED_BUILTIN("secur32", "DeleteSecurityContext");
+        auto freeCred = (LONG (WINAPI *)(SecHandle_ *))WS_CACHED_BUILTIN("secur32", "FreeCredentialsHandle");
 
         SecHandle_ sspiCred{}, sspiCtx{};
         bool haveCred = false, haveCtx = false;
