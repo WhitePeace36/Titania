@@ -2846,6 +2846,80 @@ uint64_t tt_env_generation(void) { return __atomic_load_n(&env_gen_counter, __AT
 static inline void env_gen_bump(void) { __atomic_fetch_add(&env_gen_counter, 1, __ATOMIC_RELEASE); }
 static WCHAR *peb_env_written;        /* what peb_env_sync_locked last wrote to the PEB block (env_import_peb_wrlocked) */
 static size_t peb_env_written_n;
+/* Version-tagged open-addressed hash index for the current PEB environment block (protected by env_rwlock).
+ * Lookup always verifies the live guest key bytes and reads the live guest value bytes via tt_peek_*. */
+struct PebEnvIdxEnt {
+    uint32_t hash;   /* 0 = empty slot */
+    size_t key_off;  /* WCHAR offset from PEB->Environment */
+    size_t key_len;  /* WCHAR length of key before '=' */
+};
+static PebEnvIdxEnt *peb_env_idx = nullptr;
+static size_t peb_env_idx_cap = 0;   /* power of 2 */
+static const WCHAR *peb_env_idx_base = nullptr;
+static ULONG_PTR peb_env_idx_ver = 0;
+static bool peb_env_idx_valid = false;
+static inline WCHAR env_fold(WCHAR c) { return tt_downcase16_hot(tt_upcase16_hot(c)); }   /* as tt_name_eq, which env_find sets by */
+static inline uint32_t env_key_hash_w(const WCHAR *s, size_t n)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        WCHAR c = env_fold(s[i]);
+        h ^= (uint32_t)(c & 0xFFu); h *= 16777619u;
+        h ^= (uint32_t)(c >> 8);    h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+static void peb_env_idx_rebuild_locked(const WCHAR *target, RTL_USER_PROCESS_PARAMETERS *pp, const WCHAR *buf, size_t chars)
+{
+    peb_env_idx_valid = false;
+    void *ver = nullptr;
+    if (!target || !pp || !buf || chars < 2 || !tt_peek_ptr(&pp->EnvironmentVersion, &ver)) return;
+    size_t count = 0;
+    for (size_t pos = 0; pos < chars && buf[pos]; ) {
+        size_t len = 0;
+        while (pos + len < chars && buf[pos + len]) len++;
+        count++;
+        pos += len + 1;
+    }
+    size_t cap = 16;
+    while (cap < count * 2 + 1) cap <<= 1;
+    if (cap > peb_env_idx_cap) {
+        PebEnvIdxEnt *nt = (PebEnvIdxEnt *)malloc(cap * sizeof *nt);
+        if (!nt) return;
+        free(peb_env_idx);
+        peb_env_idx = nt;
+        peb_env_idx_cap = cap;
+    }
+    memset(peb_env_idx, 0, peb_env_idx_cap * sizeof *peb_env_idx);
+    const size_t mask = peb_env_idx_cap - 1;
+    for (size_t pos = 0; pos < chars && buf[pos]; ) {
+        size_t len = 0;
+        while (pos + len < chars && buf[pos + len]) len++;
+        size_t eq = 1;
+        while (eq < len && buf[pos + eq] != '=') eq++;
+        if (eq < len) {
+            uint32_t h = env_key_hash_w(buf + pos, eq);
+            for (size_t slot = h & mask; ; slot = (slot + 1) & mask) {
+                PebEnvIdxEnt &e = peb_env_idx[slot];
+                if (!e.hash) {
+                    e = { h, pos, eq };
+                    break;
+                }
+                if (e.hash == h && e.key_len == eq) {
+                    bool same = true;
+                    for (size_t k = 0; k < eq; k++) {
+                        if (env_fold(buf[e.key_off + k]) != env_fold(buf[pos + k])) { same = false; break; }
+                    }
+                    if (same) break;   /* first occurrence wins */
+                }
+            }
+        }
+        pos += len + 1;
+    }
+    peb_env_idx_base = target;
+    peb_env_idx_ver = (ULONG_PTR)ver;
+    peb_env_idx_valid = true;
+}
 static constexpr unsigned PEB_ENV_RETIRED_N = 16;
 static void *peb_env_retired[PEB_ENV_RETIRED_N];
 static unsigned peb_env_retired_idx;
@@ -2926,10 +3000,12 @@ static void *peb_env_sync_locked(bool *fault = nullptr)
     if (fault && old && old_sz >= bytes && !tt_mem_writable(old, bytes)) {
         *fault = true;
         peb_env_written_n = 0;   /* (the next set reads the block again) */
+        peb_env_idx_valid = false;
         return NULL;
     }
     if (old && old_sz >= bytes && tt_heap_size(old) == old_sz && tt_poke_copy(old, b, bytes)) {
         peb_env_changed_locked(pp);
+        peb_env_idx_rebuild_locked((const WCHAR *)old, pp, b, chars);
         return NULL;
     }
     WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
@@ -2938,6 +3014,7 @@ static void *peb_env_sync_locked(bool *fault = nullptr)
     if (!tt_poke<true>(&pp->Environment, (void *)w)) return w;
     if (bytes > old_sz) tt_poke<true>(&pp->EnvironmentSize, (ULONG_PTR)bytes);
     peb_env_changed_locked(pp);
+    peb_env_idx_rebuild_locked(w, pp, b, chars);
     void *evict = NULL;
     if (old) {
         evict = peb_env_retired[peb_env_retired_idx];
@@ -3040,6 +3117,7 @@ bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out)
             tt_env = next;
             tt_env_n = next_n;
             peb_env_written_n = 0;
+            peb_env_idx_valid = false;
             env_gen_bump();
         }
         for (unsigned i = 0; done && i < PEB_ENV_RETIRED_N; i++)
@@ -3164,29 +3242,44 @@ void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
     return env_set_wrlocked(name, nl, value, &fault);
 }
 
-static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out);
+static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out);
 
 /* returns malloc'd copy or NULL; reads live PEB->ProcessParameters->Environment first */
 char *tt_env_get(const char *name)
 {
     if (!name) return NULL;
-    WCHAR *nw = tt_u2w(name, -1);
-    WCHAR *vw = NULL;
+    WCHAR kstack[128], vstack[256];
+    WCHAR *nw_heap = NULL, *nw = NULL, *vw = NULL;
+    size_t nlen = 0, vlen = 0;
+    bool ascii = true;
+    for (; name[nlen]; nlen++) {
+        unsigned char c = (unsigned char)name[nlen];
+        if (c >= 0x80 || nlen >= 128) { ascii = false; break; }
+        kstack[nlen] = (WCHAR)c;
+    }
+    if (ascii) {
+        nw = kstack;
+    } else {
+        nw_heap = tt_u2w(name, -1);
+        nw = nw_heap;
+        if (nw) nlen = tt_wcslen(nw);
+    }
     bool from_peb = false;
     {
         tt::ScopedFastRdLock rl(env_rwlock);
-        if (nw) from_peb = peb_env_get_w_locked(nw, tt_wcslen(nw), &vw);
+        if (nw) from_peb = peb_env_get_w_sbo_locked(nw, nlen, &vw, vstack, 256, &vlen);
         if (!from_peb) {
-            int i = env_find(name, strlen(name));
-            char *r = i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;
-            free(nw);
+            size_t slen = ascii ? nlen : strlen(name);
+            int i = env_find(name, slen);
+            char *r = i >= 0 ? strdup(tt_env[i] + slen + 1) : NULL;
+            free(nw_heap);
             return r;
         }
     }
-    free(nw);
+    free(nw_heap);
     if (!vw) return NULL;
-    char *u = tt_w2u(vw, -1);
-    free(vw);
+    char *u = tt_w2u(vw, (int)vlen);
+    if (vw != vstack) free(vw);
     return u;
 }
 
@@ -3622,7 +3715,6 @@ static bool peb_env_snapshot_locked(tt::TryBuf &out)
     }
     return true;
 }
-static inline WCHAR env_fold(WCHAR c) { return tt_downcase16_hot(tt_upcase16_hot(c)); }   /* as tt_name_eq, which env_find sets by */
 /* The NUL that ends the string at p, or NULL (unreadable, or none before end). Eight bytes at a time: an aligned load
  * never crosses into a page the string does not reach. */
 static const WCHAR *peb_env_nul(const WCHAR *p, const WCHAR *end)
@@ -3647,19 +3739,66 @@ static WINAPI __attribute__((noinline, cold)) void env_free_w_cold(WCHAR *p)
 {
     free(p);
 }
-/* Look up name in live PEB->ProcessParameters->Environment, in place: the block is scanned on every call, so what the
- * program wrote there itself counts at once (caller holds env_rwlock).
- * Returns true if PEB Environment exists (setting *val_out to malloc'd WCHAR value or NULL if absent). What the block
- * does not say up to where it gets unreadable is absent: tt_env may be out of date. */
+static WINAPI __attribute__((noinline)) bool env_peek_copy_ms(void *dst, const void *src, size_t n)
+{
+    return tt_peek_copy(dst, src, n);
+}
+/* Look up name in live PEB->ProcessParameters->Environment, in place: uses the version-tagged hash index when
+ * PEB->Environment and EnvironmentVersion match, verifying live guest key bytes and reading live guest value bytes
+ * via tt_peek_*, and falling back to full linear scan on any in-place guest edit or version mismatch. */
 static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out)
 {
-    const WCHAR *p = peb_env_ptr_locked();
-    if (!p) return false;
+    RTL_USER_PROCESS_PARAMETERS *pp = peb_params_locked();
+    void *envp = nullptr;
+    if (!pp || !tt_peek_ptr(&pp->Environment, &envp) || !envp) return false;
+    const WCHAR *p = (const WCHAR *)envp;
     const WCHAR *end = (const WCHAR *)(UINTPTR_MAX & ~(uintptr_t)7u);
     *val_out = NULL;
     if (len_out) *len_out = 0;
     if (!nl) return true;
     for (size_t i = 1; i < nl; i++) if (name[i] == '=') return true;   /* (a name ends at the first '=' after its first character) */
+
+    void *ver = nullptr;
+    if (__builtin_expect(peb_env_idx_valid && p == peb_env_idx_base &&
+                         tt_peek_ptr(&pp->EnvironmentVersion, &ver) && (ULONG_PTR)ver == peb_env_idx_ver, 1)) {
+        const uint32_t h = env_key_hash_w(name, nl);
+        const size_t mask = peb_env_idx_cap - 1;
+        bool fallback = false;
+        for (size_t slot = h & mask; ; slot = (slot + 1) & mask) {
+            const PebEnvIdxEnt &e = peb_env_idx[slot];
+            if (!e.hash) {
+                /* Confirmed absent only if live PEB block still matches peb_env_written; otherwise fall back to linear scan. */
+                if (peb_env_untouched_locked()) return true;
+                fallback = true;
+                break;
+            }
+            if (e.hash == h && e.key_len == nl) {
+                uint16_t ch = 0;
+                bool ok = (e.key_off == 0) || (tt_peek_u16(p + e.key_off - 1, &ch) && ch == 0);
+                for (size_t i = 0; ok && i < nl; i++)
+                    ok = tt_peek_u16(p + e.key_off + i, &ch) && env_fold(ch) == env_fold(name[i]);
+                if (ok && tt_peek_u16(p + e.key_off + nl, &ch) && ch == '=') {
+                    const WCHAR *v = p + e.key_off + nl + 1;
+                    const WCHAR *ve = peb_env_nul(v, end);
+                    if (!ve) { fallback = true; break; }
+                    size_t vl = (size_t)(ve - v);
+                    WCHAR *out = (sbuf && vl + 1 <= scap) ? sbuf : env_alloc_w_cold(vl + 1);
+                    if (out && vl && !env_peek_copy_ms(out, v, vl * sizeof(WCHAR))) {
+                        if (out != sbuf) env_free_w_cold(out);
+                        return true;
+                    }
+                    if (out) out[vl] = 0;
+                    *val_out = out;
+                    if (len_out) *len_out = vl;
+                    return true;
+                }
+                /* If key at e.key_off didn't match name, could be a hash collision or an in-place guest edit: keep probing,
+                 * and note mismatch only if it was an actual edit (which peb_env_untouched_locked catches if miss). */
+            }
+        }
+        if (!fallback) return true;
+    }
+
     for (;;) {
         uint16_t ch;
         if (!tt_peek_u16(p, &ch) || !ch) return true;
@@ -3673,9 +3812,9 @@ static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl
             const WCHAR *v = p + nl + 1;
             size_t vl = (size_t)(e - v);
             WCHAR *out = (sbuf && vl + 1 <= scap) ? sbuf : env_alloc_w_cold(vl + 1);
-            for (size_t k = 0; out && k < vl; k++) {
-                if (!tt_peek_u16(v + k, &ch)) { if (out != sbuf) env_free_w_cold(out); return true; }
-                out[k] = (WCHAR)ch;
+            if (out && vl && !env_peek_copy_ms(out, v, vl * sizeof(WCHAR))) {
+                if (out != sbuf) env_free_w_cold(out);
+                return true;
             }
             if (out) out[vl] = 0;
             *val_out = out;

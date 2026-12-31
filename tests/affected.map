@@ -27328,3 +27328,14 @@ tests/test_h63_p0_dlk_rec_1440.c       ^test_h63_p0_dlk_rec_1440\b
 src/process_env.cpp                    ^test_sib_ph1_cap_env_1440\b
 src/msvcrt_file.cpp                    ^test_sib_ph1_cap_env_1440\b
 tests/test_sib_ph1_cap_env_1440.c      ^test_sib_ph1_cap_env_1440\b
+src/process_suspend.cpp                ^test_ph1_syn_core_1440\b
+src/process_thread.cpp                 ^test_ph1_syn_core_1440\b
+src/process.cpp                        ^test_ph1_syn_core_1440\b
+src/process_env.cpp                    ^test_ph1_syn_core_1440\b
+src/sync.cpp                           ^test_ph1_syn_core_1440\b
+src/shobj.cpp                          ^test_ph1_syn_core_1440\b
+src/hbroker.cpp                        ^test_ph1_syn_core_1440\b
+src/ntdll_workerfactory.cpp            ^test_ph1_syn_core_1440\b
+src/ntdll_obj.cpp                      ^test_ph1_syn_core_1440\b
+src/util/io_threads.h                  ^test_ph1_syn_core_1440\b
+tests/test_ph1_syn_core_1440.c         ^test_ph1_syn_core_1440\b

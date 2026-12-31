@@ -180,6 +180,41 @@ struct wf_wait_guard {
 };
 
 wf_wait_guard *g_retired_wf_waits = nullptr;
+static __thread wf_wait_guard *tls_wf_guard = nullptr;
+static pthread_key_t tls_wf_guard_key;
+static pthread_once_t tls_wf_guard_once = PTHREAD_ONCE_INIT;
+static bool tls_wf_guard_key_ready = false;
+static void tls_wf_guard_dtor(void *) { delete tls_wf_guard; tls_wf_guard = nullptr; }
+static void tls_wf_guard_init(void)
+{
+    if (pthread_key_create(&tls_wf_guard_key, tls_wf_guard_dtor) == 0)
+        __atomic_store_n(&tls_wf_guard_key_ready, true, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) bool tls_wf_guard_arm(void)
+{
+    pthread_once(&tls_wf_guard_once, tls_wf_guard_init);
+    return __atomic_load_n(&tls_wf_guard_key_ready, __ATOMIC_ACQUIRE) &&
+           pthread_setspecific(tls_wf_guard_key, (void *)1) == 0;
+}
+static inline wf_wait_guard *wf_guard_alloc(pid_t tid)
+{
+    wf_wait_guard *g = tls_wf_guard;
+    if (__builtin_expect(g != nullptr, 1)) {
+        tls_wf_guard = nullptr;
+        *g = { nullptr, nullptr, nullptr, tid, false, nullptr };
+        return g;
+    }
+    return new (std::nothrow) wf_wait_guard{ nullptr, nullptr, nullptr, tid, false, nullptr };
+}
+static inline void wf_guard_recycle(wf_wait_guard *g)
+{
+    if (!g) return;
+    if (__builtin_expect(!tls_wf_guard && !tt_unwind_ending, 1) && tls_wf_guard_arm()) {
+        tls_wf_guard = g;
+        return;
+    }
+    delete g;
+}
 static inline void drain_retired_wf_waits();
 static void wf_drain_retired_hook(void) { drain_retired_wf_waits(); }
 TT_RETIRE_DRAIN_HOOK(g_wf_drain_hook, wf_drain_retired_hook)
@@ -621,7 +656,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
 
     tt_thread *me = tt_current();
     tt::UnwindUndo wait_undo(nullptr, wf_wait_undo, /*at_end=*/true);
-    wf_wait_guard *guard = new (std::nothrow) wf_wait_guard{ nullptr, nullptr, nullptr, me->tid, false, nullptr };
+    wf_wait_guard *guard = wf_guard_alloc(me->tid);
     if (!guard) return ST_NO_MEMORY;
     worker_factory_obj *wf = nullptr;
     NTSTATUS ref_err = ST_OK;
@@ -636,19 +671,22 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
         }
     }
     if (ref_err) {
-        delete guard;
+        wf_guard_recycle(guard);
         return ref_err;
     }
 
     bool has_timeout = false;
     int64_t raw_timeout = 0;
     bool is_shutdown = false;
+    tt_object *drop_obj = nullptr;
+    tt_thread *drop_th = nullptr;
     {
         tt::ScopedLock lk(wf->lock);
         if (wf->shutdown) {
             is_shutdown = true;
+            drop_obj = guard->obj; guard->obj = nullptr;
+            guard->wf = nullptr;
             wait_undo.end();
-            wf_wait_undo(guard);
         } else {
             if (wf->has_timeout) {
                 has_timeout = true;
@@ -661,7 +699,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
         }
     }
     if (is_shutdown) {
-        drain_retired_wf_waits();
+        if (drop_obj) tt_object_release(drop_obj);
+        wf_guard_recycle(guard);
         ULONG z = 0;
         if (!tt_poke_copy(packets_returned, &z, sizeof z)) return ST_ACCESS_VIOLATION;
         return ST_TIMEOUT;
@@ -671,13 +710,20 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
     LONG st = tt_iocp_dequeue_fioci(wf->iocp, mini_packets, count, &got, has_timeout ? &raw_timeout : nullptr, false, &wf->shutdown_flag);
 
     {
-        tt::ScopedLock lk(wf->lock);
-        wf->waiting.leave(guard->tid);
-        guard->entered = false;
-        wait_undo.end();
-        wf_wait_undo(guard);
+        tt::NoSuspend ns;
+        {
+            tt::ScopedLock lk(wf->lock);
+            wf->waiting.leave(guard->tid);
+            guard->entered = false;
+            drop_obj = guard->obj; guard->obj = nullptr;
+            drop_th = guard->th; guard->th = nullptr;
+            guard->wf = nullptr;
+            wait_undo.end();
+        }
+        if (drop_th) tt_thread_unref(drop_th);
+        if (drop_obj) tt_object_release(drop_obj);
+        wf_guard_recycle(guard);
     }
-    drain_retired_wf_waits();
 
     ULONG ret_n = (ULONG)got;
     if (!tt_poke_copy(packets_returned, &ret_n, sizeof ret_n)) return ST_ACCESS_VIOLATION;

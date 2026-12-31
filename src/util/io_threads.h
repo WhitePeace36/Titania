@@ -27,7 +27,8 @@ struct tt_io_threads {
     {
         auto it = std::find(tids.begin(), tids.end(), tid);
         if (it == tids.end()) return false;
-        tids.erase(it);
+        *it = tids.back();
+        tids.pop_back();
         return true;
     }
     template <typename F> void drop_ended(F gone)
@@ -35,7 +36,8 @@ struct tt_io_threads {
         for (size_t i = 0; i < tids.size();) {
             pid_t tid = tids[i];
             if (!tt_thread_tid_stopped(tid, false)) { i++; continue; }
-            tids.erase(tids.begin() + (ptrdiff_t)i);
+            tids[i] = tids.back();
+            tids.pop_back();
             gone(tid);
         }
     }

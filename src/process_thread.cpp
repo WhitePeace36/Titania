@@ -1936,12 +1936,12 @@ static void freeze_others(bool event)
             if (stop && k < cap) { tt_thread_ref(t); stops[k].t = t; stops[k++].gen = gen; }
         }
     }
+    pthread_mutex_unlock(&suspend_lock);
     for (size_t i = 0; i < k; i++) {
         suspend_wait(stops[i].t, stops[i].gen, signalled, 0, true);
         tt_thread_unref(stops[i].t);
     }
     if (stops != stack_stops) free(stops);
-    pthread_mutex_unlock(&suspend_lock);
     if (__builtin_expect(pause != 0, 0)) usleep(pause);
 }
 void tt_freeze_others(void) { freeze_others(false); }
@@ -2000,8 +2000,8 @@ void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed)
                 if (__atomic_sub_fetch(&x.t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(x.t);
             }
         }
-        for (size_t i = done; i < ts.size(); i++) if (ts[i].wait) suspend_wait(ts[i].t, ts[i].gen, signalled, 0);
         pthread_mutex_unlock(&suspend_lock);
+        for (size_t i = done; i < ts.size(); i++) if (ts[i].wait) suspend_wait(ts[i].t, ts[i].gen, signalled, 0);
         done = ts.size();
     }
     if (!resume && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);   /* (as suspend_thread) */
@@ -2174,10 +2174,12 @@ static bool terminate_other_threads(UINT code, bool teardown)
             }
         }
     }
+    pthread_mutex_unlock(&suspend_lock);
     for (size_t i = 0; i < nstops; i++) {
         suspend_wait(stops[i].t, stops[i].gen, signalled, signalled);
         tt_thread_unref(stops[i].t);
     }
+    pthread_mutex_lock(&suspend_lock);
     /* (after the wait: whoever is stopped by now claims nothing any more) */
     const bool done = !__atomic_load_n(&exit_tid, __ATOMIC_ACQUIRE);
     for (size_t i = 0; done && i < ntargets; i++) {
@@ -2296,6 +2298,8 @@ static void terminate_thread(tt_thread *t, DWORD code)
         tt_obj_lock(o);
         t->exit_code = code;
         __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+        extern void tt_susp_in_wake(tt_thread *t);
+        tt_susp_in_wake(t);
         tt_obj_wake_locked(o);
         tt_obj_unlock(o);
         tt_look_wake();
@@ -2305,8 +2309,11 @@ static void terminate_thread(tt_thread *t, DWORD code)
         t->dbg_frozen = 0;
         if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);   /* SuspendThread or a freeze had stopped it on its way: let it get to its end */
     } else {
-        DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
-        tt_asleep_to_handler_locked(t, false);
+        for (;;) {
+            DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
+            tt_asleep_to_handler_locked(t, false);
+            if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0) break;
+        }
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;

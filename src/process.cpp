@@ -1925,30 +1925,40 @@ static void dead_threads_push(tt_thread *t)
 {
     dead_lock_enter();
     t->reap_next = dead_threads;
-    dead_threads = t;
+    __atomic_store_n(&dead_threads, t, __ATOMIC_RELEASE);
     dead_lock_leave();
 }
 static void reap_threads(tt_thread *ended, bool push = true)
 {
-    tt_thread *gone = NULL;
+    if (!ended && !__atomic_load_n(&dead_threads, __ATOMIC_ACQUIRE)) return;
+    tt_thread *cand = NULL, *gone = NULL, *keep = NULL, *keep_tail = NULL;
     tt_nosuspend_enter();   /* also across the frees: the heap's lock is one a thread start needs, too */
-    for (int tries = 0; ; tries++) {
-        bool wait_dead = false;
-        dead_lock_enter();
-        if (ended && push && !tries) { ended->reap_next = dead_threads; dead_threads = ended; }
-        for (tt_thread **pp = &dead_threads; *pp; ) {
-            tt_thread *l = *pp;
-            if (l == ended || pthread_tryjoin_np(l->pthread, NULL) != 0) { pp = &l->reap_next; continue; }
-            *pp = l->reap_next;
-            l->reap_next = gone; gone = l;
+    dead_lock_enter();
+    cand = dead_threads;
+    if (ended && push) {
+        ended->reap_next = NULL;
+        __atomic_store_n(&dead_threads, ended, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&dead_threads, (tt_thread *)NULL, __ATOMIC_RELEASE);
+    }
+    dead_lock_leave();
+    while (cand) {
+        tt_thread *l = cand;
+        cand = l->reap_next;
+        if (l != ended && pthread_tryjoin_np(l->pthread, NULL) == 0) {
+            l->reap_next = gone;
+            gone = l;
+        } else {
+            l->reap_next = keep;
+            if (!keep_tail) keep_tail = l;
+            keep = l;
         }
-        /* Give a just-finished thread a brief chance to exit glibc start_thread before CreateThread allocates
-         * an extra THREAD_BLOCK + NPTL pthread stack cache entry when block_pool is empty. */
-        wait_dead = !ended && !gone && dead_threads && !block_pool_n && tries < 16;
+    }
+    if (keep) {
+        dead_lock_enter();
+        keep_tail->reap_next = dead_threads;
+        __atomic_store_n(&dead_threads, keep, __ATOMIC_RELEASE);
         dead_lock_leave();
-        if (!wait_dead) break;
-        if (tries < 8) sched_yield();
-        else { struct timespec ts = { 0, 100000 }; nanosleep(&ts, NULL); }
     }
     while (gone) { tt_thread *l = gone; gone = l->reap_next; thread_free_memory(l); tt_thread_unref(l); }
     tt_nosuspend_leave();
@@ -2214,6 +2224,7 @@ static void ensure_thread_dtor(void *p)
     tt_object *o = t->handle_obj;
     tt_thread_finished(t);
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
+    { extern void tt_susp_in_wake(tt_thread *t); tt_susp_in_wake(t); }
     if (o) tt_object_release(o);   /* drop creator ref that tt_ensure_thread never handed to a HANDLE */
     prctl(59 /* PR_SET_SYSCALL_USER_DISPATCH */, 0 /* PR_SYS_DISPATCH_OFF */, 0, 0, 0);
     stack_t ss = {}; ss.ss_flags = SS_DISABLE;
@@ -3372,6 +3383,7 @@ static void *thread_trampoline(void *p)
     tt_thread_finished(t);
     /* a SuspendThread that signalled after the mask waits for an answer that will not come */
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
+    { extern void tt_susp_in_wake(tt_thread *t); tt_susp_in_wake(t); }
     reap_threads(t, false);
     return NULL;
 }
@@ -3396,6 +3408,7 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
     tt_thread_finished(a.t);
     if (!a.killed && __atomic_load_n(&a.t->susp_count, __ATOMIC_SEQ_CST) > 0)
         tt_futex_wake(&a.t->susp_ack, INT32_MAX);
+    { extern void tt_susp_in_wake(tt_thread *t); tt_susp_in_wake(a.t); }
     tt_fiber_park_wait_and_release(a.park);
     if (a.ef) tt_real_siglongjmp(a.ef->jb, 2);
     for (;;) pause();

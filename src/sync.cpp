@@ -38,6 +38,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -107,6 +108,7 @@ struct alignas(64) HandleStripe {
     uint32_t count = 0;        /* exact open handles in this stripe */
     /* the same for the slots behind the arrays: a list of closed ones < block_fresh (closed_tail: with a closed_head only) */
     uint32_t closed_head = 0, closed_tail = 0, block_fresh = 0;
+    uint32_t inherit_count = 0; /* exact open inheritable handles in this stripe */
 };
 static HandleStripe g_hstripes[HSTRIPE_CNT];
 static uint32_t g_hstripe_rr = 0;
@@ -156,6 +158,10 @@ static inline __attribute__((always_inline)) void stripe_count_add(HandleStripe 
     const uint32_t n = st.count + (uint32_t)d;
     __atomic_store_n(&st.count, n, __ATOMIC_RELAXED);
     __atomic_store_n(&g_open[&st - g_hstripes].n, n, __ATOMIC_RELAXED);
+}
+static inline __attribute__((always_inline)) void stripe_inherit_add(HandleStripe &st, int32_t d)
+{
+    __atomic_store_n(&st.inherit_count, st.inherit_count + (uint32_t)d, __ATOMIC_RELAXED);
 }
 static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
 {
@@ -308,9 +314,11 @@ static pthread_key_t tls_free_objs_key;
 static pthread_once_t tls_free_objs_once = PTHREAD_ONCE_INIT;
 static bool tls_free_objs_key_ready = false;
 static void tls_multi_ref_flush(void);
+static void tls_apc_flush(void);
 static void tls_free_objs_flush(void)
 {
     tls_multi_ref_flush();
+    tls_apc_flush();
     if (!tls_free_objs) return;
     tt_object *head = tls_free_objs, *tail = head;
     while (*(tt_object **)&tail->name) tail = *(tt_object **)&tail->name;
@@ -493,6 +501,7 @@ static __attribute__((noinline, cold)) HANDLE handle_alloc_elsewhere(tt_object *
                 __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED);
                 __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED);
                 stripe_count_add(st, 1);
+                if (flags & 1u) stripe_inherit_add(st, 1);
                 if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
                 __atomic_store_n(e.obj, o, __ATOMIC_RELEASE);
                 hstripe_unlock(s);
@@ -518,6 +527,7 @@ static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD acces
         __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
         __atomic_store_n(&handle_access[i], grant(o, access), __ATOMIC_RELAXED);
         stripe_count_add(st, 1);
+        if (flags & 1u) stripe_inherit_add(st, 1);
         if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
         hstripe_unlock(s);
@@ -612,8 +622,10 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, 
     NTSTATUS st = !o || (expect && o != expect) ? (NTSTATUS)0xC0000008 : (*e.flags & 2) && !force_unprotect ? (NTSTATUS)0xC0000235 : 0;
     if (!st) {
         HandleStripe &hs = g_hstripes[s];
+        const uint8_t fl = *e.flags;
         __atomic_store_n(e.obj, (tt_object *)NULL, __ATOMIC_RELEASE);
         stripe_count_add(hs, -1);
+        if (fl & 1u) stripe_inherit_add(hs, -1);
         if (idx < hs.block_fresh) {
             next_closed(idx) = 0;
             (hs.closed_head ? next_closed(hs.closed_tail) : hs.closed_head) = idx;
@@ -644,9 +656,11 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS handle_close_impl(HAN
         hstripe_unlock(s);
         return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     }
+    const uint8_t fl = handle_flags[idx];
     __atomic_store_n(&handles[idx], (tt_object *)NULL, __ATOMIC_RELEASE);
     HandleStripe &st = g_hstripes[s];
     stripe_count_add(st, -1);
+    if (fl & 1u) stripe_inherit_add(st, -1);
     if (st.next_fresh && idx < st.next_fresh)
         handle_free_ring[s][st.free_tail++ & (HSTRIPE_SLOTS - 1)] = (uint16_t)idx;
     hstripe_unlock(s);
@@ -805,7 +819,11 @@ void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
     if (!mask || !e.obj) return;
     uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
-    if (*e.obj) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | (value & mask)), __ATOMIC_RELAXED);
+    if (*e.obj) {
+        const uint8_t old_fl = *e.flags, new_fl = (uint8_t)((old_fl & ~mask) | (value & mask));
+        __atomic_store_n(e.flags, new_fl, __ATOMIC_RELAXED);
+        if ((old_fl ^ new_fl) & 1u) stripe_inherit_add(g_hstripes[s], (new_fl & 1u) ? 1 : -1);
+    }
     hstripe_unlock(s);
 }
 uint8_t tt_handle_flags(HANDLE h)
@@ -825,7 +843,11 @@ void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value)
     if (!mask || !e.obj) return;
     uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
-    if (*e.obj) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | (value & mask)), __ATOMIC_RELAXED);
+    if (*e.obj) {
+        const uint8_t old_fl = *e.flags, new_fl = (uint8_t)((old_fl & ~mask) | (value & mask));
+        __atomic_store_n(e.flags, new_fl, __ATOMIC_RELAXED);
+        if ((old_fl ^ new_fl) & 1u) stripe_inherit_add(g_hstripes[s], (new_fl & 1u) ? 1 : -1);
+    }
     hstripe_unlock(s);
 }
 uint8_t tt_handle_get_internal_flags(HANDLE h)
@@ -972,6 +994,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
             }
         }
         __atomic_store_n(e.flags, fl, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, 0), __ATOMIC_RELAXED); stripe_count_add(st, 1);
+        if (fl & 1u) stripe_inherit_add(st, 1);
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(e.obj, o, __ATOMIC_RELEASE);
     }
@@ -988,7 +1011,12 @@ static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t fl
     uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     bool ok = *e.obj == expect && !(*e.flags & 2);
-    if (ok) { __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED); if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(e.obj, o, __ATOMIC_RELEASE); }
+    if (ok) {
+        const uint8_t old_fl = *e.flags;
+        __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED);
+        if ((old_fl ^ flags) & 1u) stripe_inherit_add(g_hstripes[s], (flags & 1u) ? 1 : -1);
+        __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED); if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(e.obj, o, __ATOMIC_RELEASE);
+    }
     hstripe_unlock(s);
     if (ok) { handle_count_drop(expect); tt_object_release(expect); }
     return ok;
@@ -996,20 +1024,27 @@ static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t fl
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 {
     int n = 0;
-    if (!out && !inheritable_only) {
+    if (!out) {
         for (uint32_t s = 0; s < HSTRIPE_CNT; s++)
-            n += (int)__atomic_load_n(&g_hstripes[s].count, __ATOMIC_RELAXED);
+            n += (int)__atomic_load_n(inheritable_only ? &g_hstripes[s].inherit_count : &g_hstripes[s].count, __ATOMIC_RELAXED);
         return n;
     }
-    for (uint32_t s = 0; s < HSTRIPE_CNT; s++) hstripe_lock(s);
-    for (uint32_t s = 0; s < HSTRIPE_CNT && (!out || n < max); s++) {
-        const uint32_t lim = g_hstripes[s].high_water;
-        for (uint32_t i = hstripe_first(s); i < lim && (!out || n < max); i = hstripe_next(i)) {
+    for (uint32_t s = 0; s < HSTRIPE_CNT && n < max; s++) {
+        if (__atomic_load_n(&g_hstripes[s].count, __ATOMIC_RELAXED) == 0) continue;
+        if (inheritable_only && __atomic_load_n(&g_hstripes[s].inherit_count, __ATOMIC_RELAXED) == 0) continue;
+        hstripe_lock(s);
+        const HandleStripe &st = g_hstripes[s];
+        uint32_t rem = inheritable_only ? st.inherit_count : st.count;
+        const uint32_t lim = st.high_water;
+        for (uint32_t i = hstripe_first(s); rem && i < lim && n < max; i = hstripe_next(i)) {
             const HandleSlot e = slot_at(i);
-            if (e.obj && *e.obj && (!inheritable_only || (*e.flags & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
+            if (e.obj && *e.obj && (!inheritable_only || (*e.flags & 1))) {
+                out[n++] = (HANDLE)(uintptr_t)(i * 4);
+                rem--;
+            }
         }
+        hstripe_unlock(s);
     }
-    for (int s = (int)HSTRIPE_CNT - 1; s >= 0; s--) hstripe_unlock((uint32_t)s);
     return n;
 }
 
@@ -1929,6 +1964,7 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                         __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
                         __atomic_store_n(&handle_access[i], want, __ATOMIC_RELAXED);
                         stripe_count_add(st, 1);
+                        if (flags & 1u) stripe_inherit_add(st, 1);
                         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
                         hstripe_unlock(ds);
                         HANDLE nh = (HANDLE)(uintptr_t)(i * 4);
@@ -1990,7 +2026,11 @@ static WINAPI __attribute__((noinline, cold)) BOOL set_handle_info_slow(HANDLE h
             bool ok = (*e.obj != nullptr);
             if (ok) {
                 uint8_t mask = (uint8_t)(m & 3u);
-                if (mask) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | ((uint8_t)f & mask)), __ATOMIC_RELAXED);
+                if (mask) {
+                    const uint8_t old_fl = *e.flags, new_fl = (uint8_t)((old_fl & ~mask) | ((uint8_t)f & mask));
+                    __atomic_store_n(e.flags, new_fl, __ATOMIC_RELAXED);
+                    if ((old_fl ^ new_fl) & 1u) stripe_inherit_add(g_hstripes[s], (new_fl & 1u) ? 1 : -1);
+                }
             }
             hstripe_unlock(s);
             if (ok) return TRUE;
@@ -2011,7 +2051,11 @@ static WINAPI TT_NOSP BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
     bool ok = (handles[idx] != nullptr);
     if (__builtin_expect(ok, 1)) {
         uint8_t mask = (uint8_t)(m & 3u);
-        if (mask) __atomic_store_n(&handle_flags[idx], (uint8_t)((handle_flags[idx] & ~mask) | ((uint8_t)f & mask)), __ATOMIC_RELAXED);
+        if (mask) {
+            const uint8_t old_fl = handle_flags[idx], new_fl = (uint8_t)((old_fl & ~mask) | ((uint8_t)f & mask));
+            __atomic_store_n(&handle_flags[idx], new_fl, __ATOMIC_RELAXED);
+            if ((old_fl ^ new_fl) & 1u) stripe_inherit_add(g_hstripes[s], (new_fl & 1u) ? 1 : -1);
+        }
     }
     hstripe_unlock(s);
     if (__builtin_expect(ok, 1)) return TRUE;
@@ -2023,7 +2067,17 @@ static WINAPI TT_NOSP BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
  * handle_lock (30 us, and every other thread's handle lookups waited) - Godot asks for
  * OpenMutex("NarratorRunning") every frame. Entries are weak: an object being destroyed
  * (refs 0) is skipped, and object_destroy removes its entry before freeing it. */
-static std::unordered_map<std::string, tt_object *> named_index;
+struct NamedHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string &s) const noexcept { return std::hash<std::string_view>{}(s); }
+    size_t operator()(const char *s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+struct NamedEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+static std::unordered_map<std::string, tt_object *, NamedHash, NamedEq> named_index;
 static pthread_rwlock_t named_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* Proton's lsteamclient signals the named manual-reset event "__wine_steamclient_GameOverlayActivated" while
@@ -2076,7 +2130,7 @@ static WINAPI BOOL tt_TitaniaTestNamedGap(volatile LONG *gap)   /* NULL turns it
 static void named_unregister(tt_object *o)
 {
     tt::ScopedWrLock l(named_lock);
-    auto it = named_index.find(o->name);
+    auto it = named_index.find(std::string_view(o->name));
     if (it != named_index.end() && it->second == o) named_index.erase(it);
     if (o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED)) {
         __atomic_store_n(&steam_overlay_ev, NULL, __ATOMIC_RELEASE);
@@ -2094,7 +2148,7 @@ static WINAPI __attribute__((noinline, cold)) void handle_count_drop_named_last(
         tt::ScopedWrLock l(named_lock);
         if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
             if (!tt_object_is_permanent(o)) {
-                auto it = named_index.find(o->name);
+                auto it = named_index.find(std::string_view(o->name));
                 if (it != named_index.end() && it->second == o) named_index.erase(it);   /* (the rest in name_last_close) */
             }
             last = true;
@@ -2109,7 +2163,7 @@ static tt_object *named_find(const char *name, int type, int reserve = 0, bool i
     if (!name) return NULL;
     tt_object *r = NULL;
     tt::ScopedRdLock l(named_lock);
-    auto it = named_index.find(name);
+    auto it = named_index.find(std::string_view(name));
     if (it != named_index.end() && (!type || it->second->type == type)) {
         tt_object *o = it->second;
         auto n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
@@ -2143,7 +2197,7 @@ tt_object *tt_named_insert(tt_object *o)
 {
     NamedGap gap;
     tt::ScopedWrLock l(named_lock);
-    auto it = named_index.find(o->name);
+    auto it = named_index.find(std::string_view(o->name));
     if (it == named_index.end()) {
         std::string key;
         if (!tt::try_str_reserve(key, strlen(o->name)) ||
@@ -2984,28 +3038,66 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
 /* the queue's head keeps its tail: appending is O(1) without a field in tt_thread */
 struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; void (*drop)(ULONG_PTR); struct tt_apc *next, *tail;
                 uint32_t held; };   /* atomic, futex: util/apc_hold.h */
-enum { APC_HELD = 1, APC_AWAITED, APC_DROPPED, APC_POOL_CAP = 64 };   /* the thread sleeps on it; it has ended, the completer frees it */
-static uint32_t g_apc_pool_lock = 0;
-static struct tt_apc *g_apc_pool_head = NULL;
-static size_t g_apc_pool_n = 0;
-static TT_AI void apc_pool_lock(void) { tt_nosuspend_enter(); lk(&g_apc_pool_lock); }
+enum { APC_HELD = 1, APC_AWAITED, APC_DROPPED, APC_POOL_CAP = 64, TLS_APC_CAP = 4 };   /* the thread sleeps on it; it has ended, the completer frees it */
+struct alignas(64) ApcPoolState {
+    uint32_t lock = 0;
+    struct tt_apc *head = NULL;
+    size_t n = 0;
+};
+static ApcPoolState g_apc_pool;
+static __thread struct tt_apc *tls_free_apcs = nullptr;
+static __thread uint32_t tls_free_apcs_n = 0;
+static TT_AI void apc_pool_lock(void) { tt_nosuspend_enter(); lk(&g_apc_pool.lock); }
 static TT_AI void apc_pool_unlock(void)
 {
-    unlk(&g_apc_pool_lock);
+    unlk(&g_apc_pool.lock);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0, 0)) {
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
     }
 }
+static void tls_apc_flush(void)
+{
+    struct tt_apc *head = tls_free_apcs;
+    if (!head) return;
+    tls_free_apcs = nullptr;
+    tls_free_apcs_n = 0;
+    struct tt_apc *excess = nullptr;
+    apc_pool_lock();
+    while (head) {
+        struct tt_apc *a = head;
+        head = a->next;
+        if (g_apc_pool.n < APC_POOL_CAP) {
+            a->next = g_apc_pool.head;
+            g_apc_pool.head = a;
+            __atomic_store_n(&g_apc_pool.n, g_apc_pool.n + 1, __ATOMIC_RELAXED);
+        } else {
+            a->next = excess;
+            excess = a;
+        }
+    }
+    apc_pool_unlock();
+    while (excess) {
+        struct tt_apc *a = excess;
+        excess = a->next;
+        free(a);
+    }
+}
 static struct tt_apc *apc_alloc(void)
 {
-    struct tt_apc *a = NULL;
-    if (__atomic_load_n(&g_apc_pool_n, __ATOMIC_RELAXED) > 0) {
+    struct tt_apc *a = tls_free_apcs;
+    if (__builtin_expect(a != nullptr, 1)) {
+        tls_free_apcs = a->next;
+        tls_free_apcs_n--;
+        memset(a, 0, sizeof *a);
+        return a;
+    }
+    if (__atomic_load_n(&g_apc_pool.n, __ATOMIC_RELAXED) > 0) {
         apc_pool_lock();
-        if ((a = g_apc_pool_head)) {
-            g_apc_pool_head = a->next;
-            __atomic_store_n(&g_apc_pool_n, g_apc_pool_n - 1, __ATOMIC_RELAXED);
+        if ((a = g_apc_pool.head)) {
+            g_apc_pool.head = a->next;
+            __atomic_store_n(&g_apc_pool.n, g_apc_pool.n - 1, __ATOMIC_RELAXED);
         }
         apc_pool_unlock();
     }
@@ -3015,12 +3107,20 @@ static struct tt_apc *apc_alloc(void)
 static void apc_free(struct tt_apc *a)
 {
     if (!a) return;
-    if (__atomic_load_n(&g_apc_pool_n, __ATOMIC_RELAXED) < APC_POOL_CAP) {
+    if (__builtin_expect(tls_free_apcs_n < TLS_APC_CAP && !tt_unwind_ending, 1)) {
+        if (tls_free_apcs_n > 0 || tls_free_objs_arm()) {
+            a->next = tls_free_apcs;
+            tls_free_apcs = a;
+            tls_free_apcs_n++;
+            return;
+        }
+    }
+    if (__atomic_load_n(&g_apc_pool.n, __ATOMIC_RELAXED) < APC_POOL_CAP) {
         apc_pool_lock();
-        if (g_apc_pool_n < APC_POOL_CAP) {
-            a->next = g_apc_pool_head;
-            g_apc_pool_head = a;
-            __atomic_store_n(&g_apc_pool_n, g_apc_pool_n + 1, __ATOMIC_RELAXED);
+        if (g_apc_pool.n < APC_POOL_CAP) {
+            a->next = g_apc_pool.head;
+            g_apc_pool.head = a;
+            __atomic_store_n(&g_apc_pool.n, g_apc_pool.n + 1, __ATOMIC_RELAXED);
             apc_pool_unlock();
             return;
         }
@@ -9088,6 +9188,7 @@ struct GLOBAL_FLS_DATA_ {
 struct TEB_FLS_DATA_ {
     FLS_LIST_ENTRY_  fls_list_entry;
     void           **fls_data_chunks[FLS_CHUNKS];
+    bool             unlinked;   /* host-private trailing flag (preserves Win11 offsets & Flink/Blink invariant) */
 };
 static_assert(offsetof(FLS_INFO_CHUNK_, callbacks) == sizeof(ULONG_PTR), "FLS_INFO_CHUNK layout");
 static_assert(offsetof(TEB_FLS_DATA_, fls_list_entry) == 0, "TEB_FLS_DATA list entry offset");
@@ -9580,14 +9681,13 @@ void **tt_fls_swap(void **values)
 }
 static void fls_unlink_locked(TEB_FLS_DATA_ *d)
 {
-    for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
-        if (e == &d->fls_list_entry) {
-            /* RemoveEntryList without clobbering d->fls_list_entry.Flink/Blink (Win11 invariant) */
-            e->Blink->Flink = e->Flink;
-            e->Flink->Blink = e->Blink;
-            break;
-        }
+    if (d->unlinked) return;
+    /* RemoveEntryList without clobbering d->fls_list_entry.Flink/Blink (Win11 invariant) */
+    if (d->fls_list_entry.Blink && d->fls_list_entry.Flink) {
+        d->fls_list_entry.Blink->Flink = d->fls_list_entry.Flink;
+        d->fls_list_entry.Flink->Blink = d->fls_list_entry.Blink;
     }
+    d->unlinked = true;
 }
 static void fls_run_callbacks(TEB_FLS_DATA_ *d)
 {

@@ -360,12 +360,14 @@ void job_done(pid_t peer, int kind)
     if (__atomic_exchange_n(&put_off, false, __ATOMIC_SEQ_CST)) listener_wake();
 }
 /* connections that a worker has answered on and that serve more requests (HB_KEEP): the listener takes them back */
-int back[JOB_MAX], n_back;
-void give_back(int c)
+struct back_conn { int fd; pid_t verified_pid; };
+back_conn back[JOB_MAX];
+int n_back;
+void give_back(int c, pid_t verified_pid = 0)
 {
     {
         tt::ScopedLock l(jobs_lock);
-        if (n_back < JOB_MAX) { back[n_back++] = c; c = -1; }
+        if (n_back < JOB_MAX) { back[n_back++] = { c, verified_pid }; c = -1; }
     }
     if (c >= 0) close(c); else listener_wake();
 }
@@ -539,31 +541,101 @@ bool thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
     turn_leave(&t);
     return answered;
 }
-/* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
- * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread
- * held every broker request of this process meanwhile) */
-struct thread_job { int c; hb_msg m; tt_ctx_ymm<CONTEXT> ctx; size_t ctx_got; pid_t peer; };
-void *thread_worker(void *arg)
+/* thread operations on a small reusable worker pool (kind 2, at most 4 per sender): SuspendThread and GetThreadContext
+ * wait for the thread to stop, and the one listener never waits. Up to TPOOL_IDLE_KEEP idle workers stay alive for
+ * 5 s on CLOCK_MONOTONIC to avoid per-RPC pthread_create/stack teardown churn. */
+struct thread_job { int c; hb_msg m; tt_ctx_ymm<CONTEXT> ctx; size_t ctx_got; pid_t peer; thread_job *next; };
+enum { TPOOL_MAX = JOB_MAX, TPOOL_IDLE_KEEP = 4, TPOOL_FREE_CAP = 8 };
+pthread_mutex_t tpool_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t tpool_cond = PTHREAD_COND_INITIALIZER;
+thread_job *tpool_head, *tpool_tail, *tpool_free;
+int tpool_workers, tpool_idle, tpool_free_n;
+void *thread_worker_loop(void *)
 {
-    thread_job *j = (thread_job *)arg;
-    const bool keep = j->m.status == HB_KEEP;
-    if (!keep) set_timeouts(j->c, 250);
-    const bool answered = thread_op(j->c, j->m, &j->ctx.c, j->ctx_got, j->peer);
-    job_done(j->peer, 2);
-    if (keep && answered) give_back(j->c); else close(j->c);
-    delete j;
-    return NULL;
+    for (;;) {
+        thread_job *j = nullptr;
+        {
+            tt::ScopedLock l(tpool_lock);
+            while (!tpool_head) {
+                if (tpool_idle >= TPOOL_IDLE_KEEP) { tpool_workers--; return NULL; }
+                tpool_idle++;
+                struct timespec dl;
+                clock_gettime(CLOCK_MONOTONIC, &dl);
+                dl.tv_sec += 5;
+                int wr = pthread_cond_clockwait(&tpool_cond, &tpool_lock, CLOCK_MONOTONIC, &dl);
+                tpool_idle--;
+                if (wr == ETIMEDOUT && !tpool_head) { tpool_workers--; return NULL; }
+            }
+            j = tpool_head;
+            tpool_head = j->next;
+            if (!tpool_head) tpool_tail = nullptr;
+            j->next = nullptr;
+        }
+        const bool keep = j->m.status == HB_KEEP;
+        if (!keep) set_timeouts(j->c, 250);
+        const bool answered = thread_op(j->c, j->m, &j->ctx.c, j->ctx_got, j->peer);
+        job_done(j->peer, 2);
+        if (keep && answered) give_back(j->c, j->peer); else close(j->c);
+        {
+            tt::ScopedLock l(tpool_lock);
+            if (tpool_free_n < TPOOL_FREE_CAP) {
+                j->next = tpool_free;
+                tpool_free = j;
+                tpool_free_n++;
+                j = nullptr;
+            }
+        }
+        delete j;
+    }
 }
 bool thread_job_start(int c, const hb_msg &m, const tt_ctx_ymm<CONTEXT> &ctx, size_t ctx_got, pid_t peer)
 {
     if (!job_admit(peer, 2)) return false;
-    thread_job *j = new (std::nothrow) thread_job{ c, m, ctx, ctx_got, peer };
-    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-    bool ok = j && !pthread_create(&t, &at, thread_worker, j);
-    pthread_attr_destroy(&at);
-    if (!ok) { delete j; job_done(peer, 2); }
-    return ok;
+    thread_job *j = nullptr;
+    {
+        tt::ScopedLock l(tpool_lock);
+        if (tpool_free) { j = tpool_free; tpool_free = j->next; tpool_free_n--; }
+    }
+    if (!j) j = new (std::nothrow) thread_job;
+    if (!j) { job_done(peer, 2); return false; }
+    j->c = c; j->m = m; j->ctx = ctx; j->ctx_got = ctx_got; j->peer = peer; j->next = nullptr;
+    bool need_spawn = false;
+    {
+        tt::ScopedLock l(tpool_lock);
+        if (tpool_tail) tpool_tail->next = j; else tpool_head = j;
+        tpool_tail = j;
+        if (tpool_idle > 0) pthread_cond_signal(&tpool_cond);
+        else if (tpool_workers < TPOOL_MAX) { tpool_workers++; need_spawn = true; }
+    }
+    if (need_spawn) {
+        pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+        int rc = pthread_create(&t, &at, thread_worker_loop, NULL);
+        pthread_attr_destroy(&at);
+        if (rc != 0) {
+            bool removed = false;
+            {
+                tt::ScopedLock l(tpool_lock);
+                tpool_workers--;
+                if (tpool_workers == 0) {
+                    /* No worker left to drain j: remove j from queue so caller falls back inline. */
+                    thread_job *prev = nullptr;
+                    for (thread_job **pp = &tpool_head; *pp; ) {
+                        if (*pp == j) {
+                            *pp = j->next;
+                            if (tpool_tail == j) tpool_tail = prev;
+                            removed = true;
+                            break;
+                        }
+                        prev = *pp;
+                        pp = &(*pp)->next;
+                    }
+                }
+            }
+            if (removed) { delete j; job_done(peer, 2); return false; }
+        }
+    }
+    return true;
 }
 /* what serve did for a caller that gave up meanwhile (recv_answer): it was told that it failed */
 void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD moved_access, uint64_t uo_put_gen, int out_fd)
@@ -617,7 +689,7 @@ void refuse_thread_op(int c, const hb_msg &m)
     hb_msg r = {}; r.op = m.op; r.status = ERROR_ACCESS_DENIED;
     send_msg(c, r, -1, NULL, 0, 50);
 }
-[[gnu::noinline]] int serve(int c, bool need_pidfd)
+[[gnu::noinline]] int serve(int c, bool need_pidfd, pid_t *verified_pid = nullptr)
 {
     hb_msg m = {}; int fd; pid_t sender; uid_t suid; int spfd;
     /* HB_THREAD's CONTEXT or a thread's name, in the request's record (R2: was a second record, 50 ms later at most) */
@@ -625,11 +697,14 @@ void refuse_thread_op(int c, const hb_msg &m)
     size_t ctx_got;
     if (!recv_msg(c, &m, &fd, &sender, &suid, &spfd, MSG_DONTWAIT, extra, sizeof extra, &ctx_got)) { refuse_thread_op(c, m); return SV_CLOSE; }
     /* H1: the process that sent this request, not the one that connected (it may have handed the socket on, or run
-     * Titania only to connect) */
+     * Titania only to connect). On persistent HB_KEEP sockets, cache the already-verified sender pid to avoid per-RPC
+     * /proc/<pid>/ns/pid + /proc/<pid>/exe + poll(pidfd) syscalls while re-verifying whenever sender changes. */
     static const bool foreign = test_delay("TITANIA_TEST_HB_FOREIGN") == 2;
-    bool ok = !foreign && suid == getuid() && peer_same_ns(sender) && peer_is_titania(sender, spfd, need_pidfd);
+    const bool cached_ok = verified_pid && *verified_pid > 0 && sender == *verified_pid && (!need_pidfd || spfd >= 0);
+    bool ok = !foreign && suid == getuid() && (cached_ok || (peer_same_ns(sender) && peer_is_titania(sender, spfd, need_pidfd)));
     if (spfd >= 0) close(spfd);
     if (!ok) { if (fd >= 0) close(fd); refuse_thread_op(c, m); return SV_CLOSE; }
+    if (verified_pid) *verified_pid = sender;
     /* the credentials were for this check: a connection handed over (window channels) or reading HB_THREAD's context
      * gets no SCM_CREDENTIALS/SCM_PIDFD with its messages (the channels' control buffers hold one fd: MSG_CTRUNC made
      * xwindow drop every message, and a pidfd would be installed per message). The listening socket set both; its
@@ -817,6 +892,9 @@ void refuse_thread_op(int c, const hb_msg &m)
             r.status = (int32_t)tt_thread_value_serve(m.flags, m.handle == TTX_THREAD_SET, q.arg, extra_reply);
             if (r.status || extra_reply.size() > TT_RT_MAX) extra_reply.clear();
             break;
+        }
+        if (m.op == HB_TTHREAD && (m.handle == TT_MT_INFO || m.handle == TT_MT_LIST) && !__atomic_load_n(&jobs, __ATOMIC_ACQUIRE)) {
+            return thread_op_work(c, m, (CONTEXT *)extra, ctx_got, sender) && keep ? SV_KEEP : SV_CLOSE;
         }
         if (thread_job_start(c, m, *(const tt_ctx_ymm<CONTEXT> *)extra, ctx_got, sender)) return SV_TAKEN;   /* (the worker answers and closes c) */
         return thread_op(c, m, (CONTEXT *)extra, ctx_got, sender) && keep ? SV_KEEP : SV_CLOSE;   /* no worker (no memory): here */
@@ -1152,7 +1230,7 @@ void *listener(void *arg)
     int busy = test_delay("TITANIA_TEST_HB_BUSY");   /* before the first request is served, once */
     enum { MAXC = 64, KEEP_MS = 1000 };
     const int hook_max = test_delay("TITANIA_TEST_HB_CLIENTS"), maxc = hook_max > 0 && hook_max < MAXC ? hook_max : MAXC;
-    struct client { int fd; uint64_t deadline; bool idle, later; } cl[MAXC];   /* idle: served before, kept for more (HB_KEEP); later: not_yet */
+    struct client { int fd; uint64_t deadline; bool idle, later; pid_t verified_pid; } cl[MAXC];   /* idle: served before, kept for more (HB_KEEP); later: not_yet */
     int n = 0;
     pollfd p[MAXC + 2];
     uint64_t no_accept_until = 0;   /* L9: out of descriptors, the listening socket stays readable: wait before the next accept */
@@ -1195,14 +1273,19 @@ void *listener(void *arg)
                 if (pn == 4 && (op == HB_THREAD || op == HB_TTHREAD))
                     usleep((useconds_t)accept_delay * 1000);   /* (the hook: thread calls are slow on a connection that was kept, too) */
             }
-            const int sv = here ? serve(cl[i].fd, listen_pidfd) : SV_CLOSE;
-            if (sv == SV_KEEP) cl[kept++] = { cl[i].fd, now + KEEP_MS, true, false };
+            pid_t vpid = cl[i].idle ? cl[i].verified_pid : 0;
+            const int sv = here ? serve(cl[i].fd, listen_pidfd, &vpid) : SV_CLOSE;
+            if (sv == SV_KEEP) cl[kept++] = { cl[i].fd, now + KEEP_MS, true, false, vpid };
             else if (sv == SV_CLOSE) close(cl[i].fd);
         }
         n = kept;
         if (p_wake) {
             tt::ScopedLock l(jobs_lock);
-            for (; n_back; n_back--) if (n < maxc) cl[n++] = { back[n_back - 1], now + KEEP_MS, true, false }; else close(back[n_back - 1]);
+            for (; n_back; n_back--) {
+                const back_conn &bc = back[n_back - 1];
+                if (n < maxc) cl[n++] = { bc.fd, now + KEEP_MS, true, false, bc.verified_pid };
+                else close(bc.fd);
+            }
         }
         if (!(p[0].revents & POLLIN)) continue;
         for (;;) {
@@ -1227,7 +1310,7 @@ void *listener(void *arg)
                 if (x < 0) while (cl[++x].later) { }   /* (one is not: all_later) */
                 close(cl[x].fd); memmove(cl + x, cl + x + 1, (size_t)(--n - x) * sizeof *cl);
             }
-            cl[n++] = { c, now + 5000, false, false };
+            cl[n++] = { c, now + 5000, false, false, 0 };
         }
     }
 }
@@ -1571,11 +1654,43 @@ bool proc_ours()
     return m > 0;
 }
 uint64_t start_of(pid_t pid, bool *unknown = nullptr) { return proc_ours() ? read_start(pid, unknown) : tt_pidfs_start(pid, unknown); }
-struct pcache { pid_t pid; uint64_t start; int pidfd; bool dead; bool dead_tag; };
+struct pcache { pid_t pid; uint64_t start; int pidfd; bool dead; bool dead_tag; uint32_t refs; bool retire_fd; };
 pcache pc[128];
 unsigned pc_next;
 pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
 uint64_t self_start;
+/* Poll a ref-pinned pcache slot's pidfd completely off pc_lock; returns >0 if exited, 0 if alive, <0 on poll error. */
+int pcache_poll_pinned(pcache *slot, int pfd, int *close_fd_out)
+{
+    pollfd p = { pfd, POLLIN, 0 };
+    int pr;
+    do { pr = poll(&p, 1, 0); } while (pr < 0 && errno == EINTR);
+    int close_fd = -1;
+    {
+        tt::ScopedLock l(pc_lock);
+        slot->refs--;
+        if (pr > 0 && slot->pidfd == pfd) {
+            slot->dead = true;
+            slot->dead_tag = false;
+            slot->retire_fd = true;
+        }
+        if (slot->refs == 0 && slot->retire_fd && slot->pidfd >= 0) {
+            close_fd = slot->pidfd;
+            slot->pidfd = -1;
+            slot->retire_fd = false;
+        }
+    }
+    *close_fd_out = close_fd;
+    return pr;
+}
+pcache *pcache_pick_evict_locked(void)
+{
+    for (unsigned k = 0; k < 128; k++) {
+        pcache *slot = &pc[pc_next++ % 128];
+        if (slot->refs == 0) return slot;
+    }
+    return nullptr;
+}
 }
 bool tt_proc_ours(void) { return proc_ours(); }
 uint64_t tt_proc_start(pid_t pid)
@@ -1586,20 +1701,26 @@ uint64_t tt_proc_start(pid_t pid)
         if (!s) { s = start_of(pid); __atomic_store_n(&self_start, s, __ATOMIC_RELAXED); }
         return s;
     }
-    int close_fd = -1;
-    uint64_t hit = 0;
+    pcache *pinned = nullptr;
+    int pfd = -1;
+    uint64_t cand_start = 0;
     {
         tt::ScopedLock l(pc_lock);
         for (pcache &c : pc) {
-            if (c.pid != pid || c.dead || c.pidfd < 0) continue;
-            pollfd p = { c.pidfd, POLLIN, 0 };
-            int pr = poll(&p, 1, 0);
-            if (pr == 0) { hit = c.start; break; }
-            if (pr > 0) { close_fd = c.pidfd; c.pidfd = -1; c.dead = true; c.dead_tag = false; break; }
+            if (c.pid != pid || c.dead || c.pidfd < 0 || c.retire_fd) continue;
+            c.refs++;
+            pinned = &c;
+            pfd = c.pidfd;
+            cand_start = c.start;
+            break;
         }
     }
-    if (close_fd >= 0) close(close_fd);
-    if (hit) return hit;
+    if (pinned) {
+        int close_fd = -1;
+        int pr = pcache_poll_pinned(pinned, pfd, &close_fd);
+        if (close_fd >= 0) close(close_fd);
+        if (pr == 0) return cand_start;
+    }
     return start_of(pid);
 }
 /* tag: the low bits of a start time with the top bit set (never 0), what 32-bit table slots keep */
@@ -1615,19 +1736,26 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
         return same(c.start);
     };
     if (pid == getpid()) return same(tt_proc_start(pid));
-    int close_fd = -1;
+    pcache *pinned = nullptr;
+    int pfd = -1;
     {
         tt::ScopedLock l(pc_lock);
         for (pcache &c : pc) {
             if (!match_entry(c)) continue;
             if (c.dead) return false;
-            if (c.pidfd < 0) break;   /* no pidfd: ask /proc again */
-            pollfd p = { c.pidfd, POLLIN, 0 };
-            if (poll(&p, 1, 0) > 0) { close_fd = c.pidfd; c.pidfd = -1; c.dead = true; c.dead_tag = false; break; }   /* it exited */
-            return true;
+            if (c.pidfd < 0 || c.retire_fd) break;   /* no live pidfd: ask /proc again */
+            c.refs++;
+            pinned = &c;
+            pfd = c.pidfd;
+            break;
         }
     }
-    if (close_fd >= 0) { close(close_fd); return false; }
+    if (pinned) {
+        int close_fd = -1;
+        int pr = pcache_poll_pinned(pinned, pfd, &close_fd);
+        if (close_fd >= 0) close(close_fd);
+        return pr <= 0;
+    }
     /* Probe /proc/<pid>/stat and SYS_pidfd_open completely off pc_lock. */
     bool unknown = false;
     uint64_t st = start_of(pid, &unknown);
@@ -1647,17 +1775,20 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
             for (pcache &c : pc) {
                 if (!match_entry(c)) continue;
                 if (!c.dead) {
-                    if (c.pidfd >= 0) drop_fd = c.pidfd;
-                    c.pidfd = -1;
+                    if (c.pidfd >= 0) {
+                        if (c.refs == 0) { drop_fd = c.pidfd; c.pidfd = -1; c.retire_fd = false; }
+                        else c.retire_fd = true;
+                    }
                     c.dead = true;
                 }
                 found = true;
                 break;
             }
             if (!found) {
-                pcache *slot = &pc[pc_next++ % 128];
-                if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;
-                *slot = { pid, want, -1, true, tag };
+                if (pcache *slot = pcache_pick_evict_locked()) {
+                    if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;
+                    *slot = { pid, want, -1, true, tag, 0, false };
+                }
             }
         } else {
             pcache *slot = NULL;
@@ -1671,9 +1802,13 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
                 }
             }
             if (!slot) {
-                slot = &pc[pc_next++ % 128];
-                if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;
-                *slot = { pid, st, fd, false, false };
+                slot = pcache_pick_evict_locked();
+                if (slot) {
+                    if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;
+                    *slot = { pid, st, fd, false, false, 0, false };
+                } else {
+                    drop_fd = fd;
+                }
             }
         }
     }

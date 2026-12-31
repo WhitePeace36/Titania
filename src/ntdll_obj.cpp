@@ -3342,6 +3342,31 @@ static void keyed_undo(void *p)
     while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_keyed_drain_hook);
 }
+static __thread keyed_entry *tls_keyed_entry = nullptr;
+static pthread_key_t tls_keyed_key;
+static pthread_once_t tls_keyed_once = PTHREAD_ONCE_INIT;
+static bool tls_keyed_key_ready = false;
+static void tls_keyed_dtor(void *) { delete tls_keyed_entry; tls_keyed_entry = nullptr; }
+static void tls_keyed_init(void)
+{
+    if (pthread_key_create(&tls_keyed_key, tls_keyed_dtor) == 0)
+        __atomic_store_n(&tls_keyed_key_ready, true, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) bool tls_keyed_arm(void)
+{
+    pthread_once(&tls_keyed_once, tls_keyed_init);
+    return __atomic_load_n(&tls_keyed_key_ready, __ATOMIC_ACQUIRE) &&
+           pthread_setspecific(tls_keyed_key, (void *)1) == 0;
+}
+static inline void keyed_entry_recycle(keyed_entry *me)
+{
+    if (!me) return;
+    if (__builtin_expect(!tls_keyed_entry && !tt_unwind_ending, 1) && tls_keyed_arm()) {
+        tls_keyed_entry = me;
+        return;
+    }
+    delete me;
+}
 /* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o guarded by o_undo if non-NULL). */
 static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, tt::UnwindUndo *o_undo, const void *key,
                                                                        BOOLEAN alertable, bool has_timeout, int64_t tv,
@@ -3361,9 +3386,12 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
             return ST_USER_APC;
         }
     }
-    /* Release b before heap allocation and UnwindUndo registration (o stays guarded by *o_undo). */
-    keyed_bucket_unlock(b);
-    auto match_peer_locked = [&](tt::UnwindUndo *u, keyed_entry *me) -> bool {
+    if (has_timeout && tv == 0) {
+        keyed_bucket_unlock(b);
+        if (o) keyed_oref_drop_unguard(o, *o_undo);
+        return ST_TIMEOUT;
+    }
+    auto match_peer_locked = [&](tt::UnwindUndo *u, keyed_entry *me, bool recycle) -> bool {
         keyed_entry *prev = nullptr;
         for (keyed_entry **pp = &b->head; *pp; ) {
             keyed_entry *e = *pp;
@@ -3388,7 +3416,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
                     wake_keyed_thread(peer);
                     keyed_nosuspend_leave();
                 }
-                delete me;
+                if (recycle) keyed_entry_recycle(me); else delete me;
                 if (o) keyed_oref_drop_unguard(o, *o_undo);
                 return true;
             }
@@ -3399,11 +3427,11 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     };
     obj_deadline deadline = has_timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     if (!me_t) {
+        keyed_bucket_unlock(b);
         keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, b, nullptr, key, nullptr, release, 0, 0 };
         if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
         keyed_bucket_lock(b);
-        if (match_peer_locked(nullptr, me)) return ST_SUCCESS;
-        if (has_timeout && tv == 0) { keyed_bucket_unlock(b); delete me; if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_TIMEOUT; }
+        if (match_peer_locked(nullptr, me, false)) return ST_SUCCESS;
         if (b->tail) b->tail->next = me; else __atomic_store_n(&b->head, me, __ATOMIC_RELEASE);
         b->tail = me;
         keyed_bucket_unlock(b);
@@ -3430,34 +3458,48 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         if (o) keyed_oref_drop_unguard(o, *o_undo);
         return res;
     }
-    tt_undo_left_below();
-    keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
-    if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
-    tt::UnwindUndo undo(me, keyed_undo, /*at_end=*/true);
-    keyed_bucket_lock(b);
-    if (alertable) {
-        bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
-        bool got_apc = !got_alert && tt_apc_due(me_t);
-        if (got_alert || got_apc) {
-            undo.end();
-            keyed_bucket_unlock(b);
-            delete me;
-            if (o) keyed_oref_drop_unguard(o, *o_undo);
-            if (got_alert) {
-                __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
-                return ST_ALERTED;
-            }
-            tt_run_apcs();
-            return ST_USER_APC;
+    /* Fast path: reuse TLS keyed_entry and keep b locked when UnwindUndo has pre-allocated room (1 lock, 1 scan, 0 allocs). */
+    const bool fast_locked = (tls_keyed_entry != nullptr) &&
+                             (tt_undos.top < tt_undos.limit) &&
+                             (tt_undos.top[-1].frame > (uintptr_t)__builtin_frame_address(0));
+    keyed_entry *me = nullptr;
+    if (fast_locked) {
+        me = tls_keyed_entry;
+        tls_keyed_entry = nullptr;
+        *me = { nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
+    } else {
+        /* Release b before heap allocation and UnwindUndo registration (o stays guarded by *o_undo). */
+        keyed_bucket_unlock(b);
+        tt_undo_left_below();
+        me = tls_keyed_entry;
+        if (me) {
+            tls_keyed_entry = nullptr;
+            *me = { nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
+        } else {
+            me = new (std::nothrow) keyed_entry{ nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
+            if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
         }
     }
-    if (match_peer_locked(&undo, me)) return ST_SUCCESS;
-    if (has_timeout && tv == 0) {
-        undo.end();
-        keyed_bucket_unlock(b);
-        delete me;
-        if (o) keyed_oref_drop_unguard(o, *o_undo);
-        return ST_TIMEOUT;
+    tt::UnwindUndo undo(me, keyed_undo, /*at_end=*/true);
+    if (!fast_locked) {
+        keyed_bucket_lock(b);
+        if (alertable) {
+            bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
+            bool got_apc = !got_alert && tt_apc_due(me_t);
+            if (got_alert || got_apc) {
+                undo.end();
+                keyed_bucket_unlock(b);
+                keyed_entry_recycle(me);
+                if (o) keyed_oref_drop_unguard(o, *o_undo);
+                if (got_alert) {
+                    __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
+                    return ST_ALERTED;
+                }
+                tt_run_apcs();
+                return ST_USER_APC;
+            }
+        }
+        if (match_peer_locked(&undo, me, true)) return ST_SUCCESS;
     }
     me->b = b;
     if (b->tail) b->tail->next = me; else __atomic_store_n(&b->head, me, __ATOMIC_RELEASE);
@@ -3513,7 +3555,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         if (!ok) { res = unlink_if_unmatched() ? ST_SUCCESS : ST_TIMEOUT; break; }
     }
     undo.end();
-    delete me;
+    keyed_entry_recycle(me);
     if (o) keyed_oref_drop_unguard(o, *o_undo);
     if (do_apc) tt_run_apcs();
     return res;

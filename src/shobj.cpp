@@ -32,6 +32,7 @@
 #include "util/open_eintr.h"
 #include "util/random.h"
 #include "util/run_dir.h"
+#include "util/rwlock.h"
 #include "util/sd_tail.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -278,18 +279,114 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
 }
 
 /* ---- the named namespace ---- */
+pthread_rwlock_t ns_dir_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+std::string ns_dir_str;
+std::string ns_dir_real;
+std::string ns_dir_parent;
+int ns_dir_fd = -1;
+dev_t ns_dir_dev = 0;
+ino_t ns_dir_ino = 0;
+bool ns_dir_valid = false;
+bool ns_dir_primary = false;
+const char *ns_dir_pfx = nullptr;
+uint64_t ns_dir_pidns = 0;
+char ns_dir_leaf[64];
+
+const uid_t ns_uid = getuid();
+static bool ns_parent_safe(const char *p)
+{
+    struct stat st;
+    return p && *p && !stat(p, &st) && S_ISDIR(st.st_mode) &&
+           (st.st_uid == 0 || st.st_uid == ns_uid) &&
+           (!(st.st_mode & 022) || (st.st_mode & S_ISVTX));
+}
+static bool ns_dir_fast_ok_locked(const char *pfx, uint64_t pidns, bool verify_dir)
+{
+    if (!ns_dir_valid || ns_dir_pfx != pfx || ns_dir_pidns != pidns || ns_dir_fd < 0) return false;
+    if (!verify_dir) {
+        if (!ns_dir_primary) return false;
+        struct stat st;
+        return !fstat(ns_dir_fd, &st) && st.st_nlink > 0 && st.st_uid == ns_uid && !(st.st_mode & 077);
+    }
+    if (!ns_dir_primary) return false;
+    struct stat st;
+    return ns_parent_safe(ns_dir_parent.c_str()) &&
+           !lstat(ns_dir_str.c_str(), &st) && S_ISDIR(st.st_mode) &&
+           st.st_uid == ns_uid && !(st.st_mode & 077) &&
+           st.st_dev == ns_dir_dev && st.st_ino == ns_dir_ino;
+}
+static bool ns_dir_refresh(bool verify_dir, std::string *dir_out = nullptr)
+{
+    const char *pfx = tt_prefix ? tt_prefix : "";
+    const uint64_t pidns = tt_pidns_id();
+    {
+        tt::ScopedRdLock rl(ns_dir_rwlock);
+        if (ns_dir_fast_ok_locked(pfx, pidns, verify_dir)) {
+            if (dir_out) *dir_out = ns_dir_str;
+            return true;
+        }
+    }
+    tt::ScopedWrLock wl(ns_dir_rwlock);
+    if (ns_dir_fast_ok_locked(pfx, pidns, verify_dir)) {
+        if (dir_out) *dir_out = ns_dir_str;
+        return true;
+    }
+    if (ns_dir_pfx != pfx || ns_dir_pidns != pidns || !ns_dir_leaf[0]) {
+        uint64_t h = tt_fnv1a_64(pfx, strlen(pfx));
+        snprintf(ns_dir_leaf, sizeof ns_dir_leaf, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)pidns);
+    }
+    char t[PATH_MAX];
+    if (!tt_shared_run_dir(ns_dir_leaf, t, sizeof t)) {
+        if (ns_dir_fd >= 0) { close(ns_dir_fd); ns_dir_fd = -1; }
+        ns_dir_valid = false;
+        ns_dir_primary = false;
+        return false;
+    }
+#ifdef O_PATH
+    int dfd = tt_open_eintr(t, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#else
+    int dfd = tt_open_eintr(t, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#endif
+    struct stat st = {};
+    if (dfd >= 0 && (fstat(dfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ns_uid || (st.st_mode & 077))) {
+        close(dfd);
+        dfd = -1;
+    }
+    if (ns_dir_fd >= 0) close(ns_dir_fd);
+    ns_dir_fd = dfd;
+    ns_dir_str.assign(t);
+    ns_dir_dev = st.st_dev;
+    ns_dir_ino = st.st_ino;
+    size_t slash = ns_dir_str.rfind('/');
+    ns_dir_parent = slash != std::string::npos ? ns_dir_str.substr(0, slash) : std::string();
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    ns_dir_primary = (rt && *rt && ns_dir_parent == rt);
+    tt::Malloc<char> rp(realpath(t, nullptr));
+    ns_dir_real.assign(rp ? rp.get() : t);
+    ns_dir_pfx = pfx;
+    ns_dir_pidns = pidns;
+    ns_dir_valid = (dfd >= 0);
+    if (dir_out) *dir_out = ns_dir_str;
+    return true;
+}
 std::string ns_dir(void)
 {
+    std::string out;
+    if (ns_dir_refresh(true, &out)) return out;
     const char *pfx = tt_prefix ? tt_prefix : "";
     uint64_t h = tt_fnv1a_64(pfx, strlen(pfx));
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
-    tt::Malloc<char> t((char *)malloc(PATH_MAX));
-    return (t && tt_shared_run_dir(b, t.get(), PATH_MAX)) ? std::string(t.get()) : "/nonexistent/" + std::string(b);
+    return "/nonexistent/" + std::string(b);
 }
 }
 /* path (from /proc) is a file of the folder of named objects, a section's for one: nothing the program knows as a file */
 bool tt_shobj_host_path(const char *path)
 {
+    if (ns_dir_refresh(false)) {
+        tt::ScopedRdLock rl(ns_dir_rwlock);
+        if (!ns_dir_real.empty())
+            return !strncmp(path, ns_dir_real.c_str(), ns_dir_real.size()) && path[ns_dir_real.size()] == '/';
+    }
     const std::string dir = ns_dir();
     const tt::Malloc<char> real(realpath(dir.c_str(), nullptr));
     const char *d = real ? real.get() : dir.c_str();
@@ -304,19 +401,47 @@ const char *strip_namespace(const char *n)
     if (!strncmp(n, "Session\\", 8)) { const char *s = strchr(n + 8, '\\'); return s ? s + 1 : n; }
     return n;
 }
+/* Format the escaped leaf name onto a stack buffer (zero heap allocs, byte-identical to ns_path). */
+size_t ns_leaf(const char *kind, const char *name, char *out, size_t cap)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    const size_t klen = strlen(kind);
+    h = tt_fnv1a_64_update(h, kind, klen);
+    if (klen < cap) memcpy(out, kind, klen);
+    size_t n = klen;
+    for (const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c == '%' || c == '\\') {
+            char e[3] = { '%', hex[c >> 4], hex[c & 15] };
+            h = tt_fnv1a_64_update(h, e, 3);
+            if (n + 3 < cap) { out[n] = e[0]; out[n + 1] = e[1]; out[n + 2] = e[2]; }
+            n += 3;
+        } else {
+            h = tt_fnv1a_64_update(h, &c, 1);
+            if (n + 1 < cap) out[n] = (char)c;
+            n++;
+        }
+    }
+    if (n > 200) {
+        int w = snprintf(out, cap, "%s#%016llx", kind, (unsigned long long)h);
+        return w > 0 ? (size_t)w : 0;
+    }
+    if (n < cap) out[n] = 0;
+    else if (cap) out[cap - 1] = 0;
+    return n;
+}
 /* object names are case-sensitive; '/' and '%' are escaped, long names hashed */
 std::string ns_path(const char *kind, const char *name, const std::string &dir)
 {
-    std::string n = kind;
-    for (const char *p = name; *p; p++) {   /* name: canonical (tt_pns_translate) */
-        if (*p == '/' || *p == '%' || *p == '\\') { char e[4]; snprintf(e, sizeof e, "%%%02X", (unsigned char)*p); n += e; }
-        else n += *p;
-    }
-    if (n.size() > 200) {
-        uint64_t h = tt_fnv1a_64(n.data(), n.size());
-        char b[40]; snprintf(b, sizeof b, "%s#%016llx", kind, (unsigned long long)h); n = b;
-    }
-    return dir + "/" + n;
+    char leaf[256];
+    size_t len = ns_leaf(kind, name, leaf, sizeof leaf);
+    std::string out;
+    out.reserve(dir.size() + 1 + len);
+    out.append(dir);
+    out.push_back('/');
+    out.append(leaf, len);
+    return out;
 }
 /* the descriptor still is the file its path names, not one its last holder unlinked meanwhile (exact: a name is
  * linked only while absent and unlinked only under a hold, and a namespace file has no other name) */
@@ -329,25 +454,47 @@ static bool ns_linked(int fd)
  * or failed before initialising it (we hold a shared lock and no creator holds it any more). The name goes, so the
  * next comer starts afresh (bug: a waiter got the uninitialised file: ERROR_INVALID_HANDLE, a 0-byte section or
  * FILE_NOT_FOUND). The caller closes the descriptor. */
-static void ns_discard(int fd, const std::string &path)
+static void ns_discard_cached(int fd, const char *leaf, const char *full_path)
 {
-    if (ns_linked(fd)) unlink(path.c_str());
+    if (ns_linked(fd)) {
+        bool unlinked = false;
+        if (leaf) {
+            tt::ScopedRdLock rl(ns_dir_rwlock);
+            if (ns_dir_fd >= 0) { unlinkat(ns_dir_fd, leaf, 0); unlinked = true; }
+        }
+        if (!unlinked && full_path) unlink(full_path);
+    }
     while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
 }
-/* a new namespace file that appears under its name already locked exclusively: an anonymous file (O_TMPFILE, or a
- * private temporary name) is locked, then linked to the name. Bug: the creator made the name with O_EXCL and locked
- * it after; a second creator in between found an unlocked file, took it for a dead process's leftover and
- * initialised it as well (both "created"), and the first then waited for its lock as long as the object lived.
- * -1 + errno (EEXIST: the name exists).
- * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_NS_CREATE_DELAY=ms): the creator waits that long with the name visible. */
-static int ns_create(const std::string &path)
+static void ns_discard(int fd, const std::string &path)
+{
+    ns_discard_cached(fd, nullptr, path.c_str());
+}
+static int ns_create_cached(const char *leaf, const std::string *dir)
 {
     static const int delay_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_NS_CREATE_DELAY"); return h && h[0] == '1' && d ? atoi(d) : 0; }();
-    int fd = tt_open_eintr(path.substr(0, path.rfind('/')).c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    int fd = -1;
+    bool used_dfd = false;
+    {
+        tt::ScopedRdLock rl(ns_dir_rwlock);
+        if (ns_dir_fd >= 0) {
+            fd = tt_openat_eintr(ns_dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+            used_dfd = true;
+        }
+    }
+    if (!used_dfd && dir) fd = tt_open_eintr(dir->c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd >= 0) {
         tt_flock_eintr_blocked(fd, LOCK_EX);
         char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
-        if (!linkat(AT_FDCWD, p, AT_FDCWD, path.c_str(), AT_SYMLINK_FOLLOW)) { if (delay_ms) usleep(delay_ms * 1000); return fd; }
+        int lr = -1;
+        if (used_dfd) {
+            tt::ScopedRdLock rl(ns_dir_rwlock);
+            if (ns_dir_fd >= 0) lr = linkat(AT_FDCWD, p, ns_dir_fd, leaf, AT_SYMLINK_FOLLOW);
+            else if (dir) lr = linkat(AT_FDCWD, p, AT_FDCWD, (*dir + "/" + leaf).c_str(), AT_SYMLINK_FOLLOW);
+        } else if (dir) {
+            lr = linkat(AT_FDCWD, p, AT_FDCWD, (*dir + "/" + leaf).c_str(), AT_SYMLINK_FOLLOW);
+        }
+        if (!lr) { if (delay_ms) usleep(delay_ms * 1000); return fd; }
         int e = errno; close(fd);
         if (e == EEXIST) { errno = e; return -1; }
     }
@@ -355,6 +502,30 @@ static int ns_create(const std::string &path)
     static unsigned seq;
     char sfx[48];   /* '%' only appears escaped in an object's name: no Open meets this one */
     snprintf(sfx, sizeof sfx, "%%tmp%ld.%u", (long)syscall(SYS_gettid), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    if (used_dfd) {
+        char tmp[320];
+        snprintf(tmp, sizeof tmp, "%s%s", leaf, sfx);
+        {
+            tt::ScopedRdLock rl(ns_dir_rwlock);
+            fd = ns_dir_fd >= 0 ? tt_openat_eintr(ns_dir_fd, tmp, O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600) : (errno = ENOENT, -1);
+        }
+        if (fd < 0) return -1;
+        tt_flock_eintr_blocked(fd, LOCK_EX);
+        int r = -1, e = ENOENT;
+        {
+            tt::ScopedRdLock rl(ns_dir_rwlock);
+            if (ns_dir_fd >= 0) {
+                r = linkat(ns_dir_fd, tmp, ns_dir_fd, leaf, 0);
+                e = errno;
+                unlinkat(ns_dir_fd, tmp, 0);
+            }
+        }
+        if (r) { close(fd); errno = e; return -1; }
+        if (delay_ms) usleep(delay_ms * 1000);
+        return fd;
+    }
+    if (!dir) { errno = ENOENT; return -1; }
+    std::string path = *dir + "/" + leaf;
     std::string tmp = path + sfx;
     fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
@@ -392,19 +563,27 @@ static void names_sweep(const std::string &dir)
     }
     closedir(d);
 }
-/* open a namespace file and take our shared hold. *fresh: we initialise it (under the exclusive lock, then
- * downgrade); otherwise ready(fd) says its creator did. -1 + *err on failure */
-int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
+static int ns_open_cached(const char *leaf, bool use_cached_dfd, const std::string *dir, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
 {
     *fresh = false;
-    /* A round is lost when others made or removed the name meanwhile. That is no error, and it can happen many times in a row: a
-     * thread that creates and closes the name in a loop is faster than we wake up (bug: after 16 rounds CreateMutex failed with
-     * "access denied", which a program takes for a copy of itself with higher rights). The end is for a file that nobody can remove. */
+    std::string fallback_path;
+    auto full_path = [&]() -> const char * {
+        if (fallback_path.empty() && dir) fallback_path = *dir + "/" + leaf;
+        return fallback_path.empty() ? nullptr : fallback_path.c_str();
+    };
     for (int attempt = 0; attempt < 10000; attempt++) {
-        int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CLOEXEC);
+        int fd = -1;
+        if (use_cached_dfd) {
+            tt::ScopedRdLock rl(ns_dir_rwlock);
+            if (ns_dir_fd >= 0) fd = tt_openat_eintr(ns_dir_fd, leaf, O_RDWR | O_CLOEXEC);
+            else if (full_path()) fd = tt_open_eintr(full_path(), O_RDWR | O_CLOEXEC);
+            else { errno = ENOENT; fd = -1; }
+        } else {
+            fd = full_path() ? tt_open_eintr(full_path(), O_RDWR | O_CLOEXEC) : (errno = ENOENT, -1);
+        }
         if (fd < 0 && errno == ENOENT) {
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
-            fd = ns_create(path);
+            fd = use_cached_dfd ? ns_create_cached(leaf, dir) : (dir ? ns_create_cached(leaf, dir) : (errno = ENOENT, -1));
             if (fd < 0 && errno == EEXIST) continue;   /* lost a race: open the winner's */
             if (fd < 0) { *err = ns_error(errno); return -1; }
             *fresh = true;
@@ -415,7 +594,7 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
         if (fr == 0) {
             /* nobody holds it (a new name is locked): left over from a dead process, or its last holder is just
              * removing it. A new object gets a new file: a process may still map this one's page. */
-            ns_discard(fd, path); close(fd);
+            ns_discard_cached(fd, use_cached_dfd ? leaf : nullptr, use_cached_dfd ? nullptr : full_path()); close(fd);
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
             continue;
         }
@@ -425,11 +604,17 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
         /* the holder we waited for was the last one and removed the name: the object is gone, start again (bug: we
          * opened that orphan, which no later creator or opener of the name meets) */
         if (!ns_linked(fd)) { while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {} close(fd); continue; }
-        if (!ready(fd)) { ns_discard(fd, path); close(fd); continue; }   /* its creator died or failed */
+        if (!ready(fd)) { ns_discard_cached(fd, use_cached_dfd ? leaf : nullptr, use_cached_dfd ? nullptr : full_path()); close(fd); continue; }   /* its creator died or failed */
         return fd;
     }
     *err = ERROR_ACCESS_DENIED;
     return -1;
+}
+int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
+{
+    size_t slash = path.rfind('/');
+    std::string dir = path.substr(0, slash);
+    return ns_open_cached(path.c_str() + slash + 1, false, &dir, create, fresh, err, ready);
 }
 /* (a no-suspend region, and the exclusive hold ends here, not when the caller closes the descriptor: a thread
  * stopped by SuspendThread, or ended by TerminateThread, with that hold blocked every open of the name) */
@@ -725,9 +910,16 @@ void tt_shobj_destroy(tt_object *o)
 }
 
 /* the namespace file of path is in use (another kind of object holds the name): one name has one type */
-static bool ns_held(const std::string &path)
+static bool ns_held_cached(const char *leaf, bool use_cached_dfd, const std::string *dir)
 {
-    int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = -1;
+    if (use_cached_dfd) {
+        tt::ScopedRdLock rl(ns_dir_rwlock);
+        if (ns_dir_fd >= 0) fd = tt_openat_eintr(ns_dir_fd, leaf, O_RDONLY | O_CLOEXEC);
+        else if (dir) fd = tt_open_eintr((*dir + "/" + leaf).c_str(), O_RDONLY | O_CLOEXEC);
+    } else if (dir) {
+        fd = tt_open_eintr((*dir + "/" + leaf).c_str(), O_RDONLY | O_CLOEXEC);
+    }
     if (fd < 0) return false;
     int r = tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB);
     bool held = r != 0;
@@ -736,6 +928,12 @@ static bool ns_held(const std::string &path)
     else if (!tt_flock_lock_ns_for(fd, LOCK_SH, 50)) { held = ns_linked(fd); tt_flock_unlock_ns(fd); }
     close(fd);
     return held;
+}
+static bool ns_held(const std::string &path)
+{
+    size_t slash = path.rfind('/');
+    std::string dir = path.substr(0, slash);
+    return ns_held_cached(path.c_str() + slash + 1, false, &dir);
 }
 /* The exclusive flock a creator holds while it initialises a namespace file is a lock of Titania's like any
  * mutex: creating or opening a named object is a no-suspend region. (A thread stopped by SuspendThread between
@@ -784,53 +982,89 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     std::vector<BYTE> init_sd;
     bool built_sd = create && sa && tt_sa_build_sd_for_type(type, 0, sa, &init_sd);
     if (DWORD e = alive_token()) { *err = e; return NULL; }
-    const std::string dir = ns_dir();   /* checked once for the call */
-    std::string path = ns_path("o.", name, dir);
-    std::string spath = ns_path("s.", name, dir);
-    tt_object *o = tt_object_new(type);
-    if (!o) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-    char *pdup = strdup(path.c_str());
-    char *ndup = strdup(name);
-    tt_shobj *sh = new (std::nothrow) tt_shobj{ nullptr, -1, pdup, 0 };
-    if (!pdup || !ndup || !sh) {
-        free(pdup); free(ndup); delete sh; tt_object_release(o);
-        *err = ERROR_NOT_ENOUGH_MEMORY;
-        return NULL;
-    }
+    std::string dir;
+    const bool have_cached = ns_dir_refresh(create, create ? &dir : nullptr);
+    char oleaf[256];
+    ns_leaf("o.", name, oleaf, sizeof oleaf);
     bool fresh = false;
     int fd = -1;
     tt_shared_page *p = nullptr;
-    tt::UnwindUndo sh_undo(sh, shobj_pending_undo, /*at_end=*/true);
+    tt_object *o = nullptr;
+    char *pdup = nullptr, *ndup = nullptr;
+    tt_shobj *sh = nullptr;
+    std::string path;
+    tt::UnwindUndo sh_undo(nullptr, shobj_pending_undo, /*at_end=*/true);
     {
         NoSuspend region;
-        fd = ns_open(path, create, &fresh, err, page_ready);
-        if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(spath)) *err = ERROR_INVALID_HANDLE;   /* a section's name */
-        if (fd >= 0) {
-            if (fresh && ns_held(spath)) { ns_discard(fd, path); close(fd); fd = -1; *err = ERROR_INVALID_HANDLE; }   /* a section's name */
-            else if (fresh && !tt_fd_fill(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); fd = -1; *err = ERROR_NOT_ENOUGH_MEMORY; }
-            else {
-                void *m = mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                if (m == MAP_FAILED) {
-                    if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str());
-                    close(fd); fd = -1; *err = ERROR_NOT_ENOUGH_MEMORY;
+        fd = ns_open_cached(oleaf, have_cached, dir.empty() ? nullptr : &dir, create, &fresh, err, page_ready);
+        if (fd < 0) {
+            if (*err == ERROR_FILE_NOT_FOUND) {
+                char sleaf[256];
+                ns_leaf("s.", name, sleaf, sizeof sleaf);
+                if (ns_held_cached(sleaf, have_cached, dir.empty() ? nullptr : &dir)) *err = ERROR_INVALID_HANDLE;   /* a section's name */
+            }
+            sh_undo.end();
+            return NULL;
+        }
+        if (fresh) {
+            char sleaf[256];
+            ns_leaf("s.", name, sleaf, sizeof sleaf);
+            if (ns_held_cached(sleaf, have_cached, dir.empty() ? nullptr : &dir)) {
+                std::string fp = dir.empty() ? std::string() : (dir + "/" + oleaf);
+                ns_discard_cached(fd, have_cached ? oleaf : nullptr, fp.empty() ? nullptr : fp.c_str()); close(fd);
+                *err = ERROR_INVALID_HANDLE;
+                sh_undo.end();
+                return NULL;
+            }
+            if (!tt_fd_fill(fd, PAGE_SIZE_)) {
+                std::string fp = dir.empty() ? std::string() : (dir + "/" + oleaf);
+                ns_discard_cached(fd, have_cached ? oleaf : nullptr, fp.empty() ? nullptr : fp.c_str()); close(fd);
+                *err = ERROR_NOT_ENOUGH_MEMORY;
+                sh_undo.end();
+                return NULL;
+            }
+        }
+        if (dir.empty()) {
+            tt::ScopedRdLock rl(ns_dir_rwlock);
+            dir = ns_dir_str;
+        }
+        path.reserve(dir.size() + 1 + strlen(oleaf));
+        path.append(dir);
+        path.push_back('/');
+        path.append(oleaf);
+        o = tt_object_new(type);
+        pdup = o ? strdup(path.c_str()) : nullptr;
+        ndup = pdup ? strdup(name) : nullptr;
+        sh = ndup ? new (std::nothrow) tt_shobj{ nullptr, -1, pdup, 0 } : nullptr;
+        if (!o || !pdup || !ndup || !sh) {
+            if (fresh) ns_discard_cached(fd, have_cached ? oleaf : nullptr, path.c_str()); else ns_release(fd, path.c_str());
+            close(fd);
+            free(pdup); free(ndup); delete sh; if (o) tt_object_release(o);
+            *err = ERROR_NOT_ENOUGH_MEMORY;
+            sh_undo.end();
+            return NULL;
+        }
+        sh_undo.held(sh);
+        void *m = mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) {
+            if (fresh) ns_discard_cached(fd, have_cached ? oleaf : nullptr, path.c_str()); else ns_release(fd, path.c_str());
+            close(fd); fd = -1; *err = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
+            p = (tt_shared_page *)m;
+            if (fresh) {
+                init_page(p, type, init);
+                if (built_sd && !tt_shobj_sd_put(fd, p, init_sd)) {
+                    munmap(p, PAGE_SIZE_); ns_discard_cached(fd, have_cached ? oleaf : nullptr, path.c_str()); close(fd);
+                    p = nullptr; fd = -1; *err = 1450 /* ERROR_NO_SYSTEM_RESOURCES */;
                 } else {
-                    p = (tt_shared_page *)m;
-                    if (fresh) {
-                        init_page(p, type, init);
-                        if (built_sd && !tt_shobj_sd_put(fd, p, init_sd)) {
-                            munmap(p, PAGE_SIZE_); ns_discard(fd, path); close(fd);
-                            p = nullptr; fd = -1; *err = 1450 /* ERROR_NO_SYSTEM_RESOURCES */;
-                        } else {
-                            tt_flock_eintr_blocked(fd, LOCK_SH);   /* downgrade: others may use it now */
-                        }
-                    } else {
-                        if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC || p->type != (uint32_t)type) {
-                            munmap(p, PAGE_SIZE_); ns_release(fd, NULL); close(fd);
-                            p = nullptr; fd = -1; *err = ERROR_INVALID_HANDLE;   /* the name belongs to another kind of object */
-                        } else {
-                            *existed = true;
-                        }
-                    }
+                    tt_flock_eintr_blocked(fd, LOCK_SH);   /* downgrade: others may use it now */
+                }
+            } else {
+                if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC || p->type != (uint32_t)type) {
+                    munmap(p, PAGE_SIZE_); ns_release(fd, NULL); close(fd);
+                    p = nullptr; fd = -1; *err = ERROR_INVALID_HANDLE;   /* the name belongs to another kind of object */
+                } else {
+                    *existed = true;
                 }
             }
         }

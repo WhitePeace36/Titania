@@ -2011,6 +2011,8 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_unwind_locks_end();
     tt_win_stack_of(t)->idle = false;   /* (this may run on it) */
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
+    extern void tt_susp_in_wake(tt_thread *t);
+    tt_susp_in_wake(t);
     for (;;) {
         uint32_t v = __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST);
         if (v) futex_op(&t->term_deferred, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
@@ -2364,6 +2366,8 @@ static bool susp_ret_disarm(void *ucv)
             syscall(SYS_futex, srw, FUTEX_WAKE_BITSET_PRIVATE, 0x7FFFFFFF, NULL, NULL, 2u /* SRW_BIT_SHARED */);
     }
     __atomic_store_n(&t->susp_in, tt_unwind_locks.n ? 5 : 1, __ATOMIC_SEQ_CST);
+    extern void tt_susp_in_wake(tt_thread *t);
+    tt_susp_in_wake(t);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
     for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
@@ -3163,6 +3167,17 @@ static bool asleep_stop_it(tt_thread *t)
     __atomic_store_n(&nasleep, nasleep + 1, __ATOMIC_RELAXED);
     return true;
 }
+/* Waiter count for futex waits on tt_thread::susp_in in thread_context_regs (zero-cost when 0). */
+static uint32_t g_susp_in_waiters = 0;
+void tt_susp_in_wake(tt_thread *t)
+{
+    if (__builtin_expect(__atomic_load_n(&g_susp_in_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+        futex_op(&t->susp_in, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
+}
+static void susp_in_waiter_undo(void *p)
+{
+    if (p) __atomic_sub_fetch(&g_susp_in_waiters, 1u, __ATOMIC_SEQ_CST);
+}
 /* t's registers are asked for, or it is being terminated (under suspend_lock): promote it out of asleep[] so it stops
  * in suspend_handler (susp_in == 1 or 5). broadcast=true (Get/SetThreadContext) signals all asleep threads side by side. */
 void tt_asleep_to_handler_locked(tt_thread *t, bool broadcast)
@@ -3182,15 +3197,20 @@ void tt_asleep_to_handler_locked(tt_thread *t, bool broadcast)
             for (unsigned i = 0; i < nasleep; i++)
                 if (!asleep[i].signalled && asleep[i].t != t) asleep[i].signalled = suspend_signal(asleep[i].t);
     }
+    tt_thread_ref(t);
+    pthread_mutex_unlock(&suspend_lock);
     suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
-    if (a) asleep_drop(a);
+    pthread_mutex_lock(&suspend_lock);
+    tt_thread_unref(t);
+    if ((a = asleep_find(t))) asleep_drop(a);
 }
 static void asleep_to_handler(tt_thread *t)
 {
     if (!__atomic_load_n(&nasleep, __ATOMIC_RELAXED) &&
         __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != TT_SUSP_IN_SLEEP) return;
-    tt::ScopedLock l(suspend_lock);
+    pthread_mutex_lock(&suspend_lock);
     tt_asleep_to_handler_locked(t, true);
+    pthread_mutex_unlock(&suspend_lock);
 }
 void tt_stop_self(void) { if (tt_thread_has_teb()) stop_signal(tt_current(), true); }
 /* the stop count fell to 0 (suspend_lock): the thread goes on, from the suspend handler or the freeze gate. The one
@@ -3199,7 +3219,11 @@ void tt_process::susp_release(tt_thread *t)
 {
     if (t->dr7 && !t->suspended) tt_dr_ran(t);
     t->susp_slow = false;   /* (the next suspension waits for its stop again) */
+    const uint32_t prev_req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+    const bool had_pending = (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - prev_req) < 0;
     __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    if (had_pending) futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
+    tt_susp_in_wake(t);
     asleep_stop *a = asleep_find(t);
     if (a) asleep_drop(a);
     if (a || __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == TT_SUSP_IN_SLEEP) {
@@ -3400,7 +3424,9 @@ extern bool tt_dbg_waits_for_event(const tt_thread *t);   /* debugapi.cpp */
 void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen, bool event)
 {
     uint64_t last_kick = start;
-    for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
+    for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 &&
+         !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+         __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0; ) {
         uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
         uint64_t now = tt_monotonic_100ns_ms();
         if (st == 3) {
@@ -3409,7 +3435,9 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
              * return slowed the load down (review 100 F7), so it is asked again after 200 us. */
             struct timespec nap = { 0, now - start > 2500000 ? 1000000 : __atomic_load_n(&t->susp_dl, __ATOMIC_RELAXED) ? 200000 : 30000 };
             futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &nap);
-            if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0) break;
+            if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0 ||
+                __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
             uint32_t busy = 3;
             __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             if (now - start > 50000000) stop_signal(t, true);   /* 5 s inside libc: stuck there */
@@ -3458,10 +3486,19 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
         if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t, true, true); return prev; }   /* sleeps here until resumed */
         const bool sleeps = !locked && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
         bool signalled = sleeps || suspend_signal(t);
-        if (signalled && !sleeps) suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
+        if (signalled && !sleeps) {
+            tt_thread_ref(t);
+            pthread_mutex_unlock(&suspend_lock);
+            suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
+            pthread_mutex_lock(&suspend_lock);
+            tt_thread_unref(t);
+        }
         if (!signalled || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
                            (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
-            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            if (!signalled || __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE) == gen) {
+                if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 &&
+                    __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            }
             if (!locked) pthread_mutex_unlock(&suspend_lock);
             return fail(ERROR_ACCESS_DENIED);
         }
@@ -4147,33 +4184,77 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         tt_temp_resume_drain_retired();
         TempResumeRetire *rn = temp_resume_node_alloc();
         if (!rn) return ERROR_NOT_ENOUGH_MEMORY;
-        DWORD err = 0;
         pthread_mutex_lock(&suspend_lock);
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&suspend_lock);
             temp_resume_node_free(rn);
             return ERROR_ACCESS_DENIED;
         }
-        if (suspend_thread(t, true, &err) == (DWORD)-1) {
+        DWORD prev = (DWORD)(t->susp_count - t->dbg_frozen) + (t->suspended ? 1 : 0);
+        if (prev >= 127) {
             pthread_mutex_unlock(&suspend_lock);
             temp_resume_node_free(rn);
-            return err;
+            return 156 /* ERROR_SIGNAL_REFUSED */;
         }
-        temp_guard.arm_locked(t, rn);
+        uint32_t gen = 0;
+        bool need_wait = suspend_begin(t, &gen);
+        bool signalled = !need_wait || suspend_signal(t);
+        if (signalled) temp_guard.arm_locked(t, rn);
+        if (need_wait && signalled) {
+            tt_thread_ref(t);
+            pthread_mutex_unlock(&suspend_lock);
+            suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
+            pthread_mutex_lock(&suspend_lock);
+            tt_thread_unref(t);
+        }
+        if (!signalled || (need_wait && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                           (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
+            if (!signalled) {
+                if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 &&
+                    __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+                pthread_mutex_unlock(&suspend_lock);
+                temp_resume_node_free(rn);
+            } else {
+                pthread_mutex_unlock(&suspend_lock);
+                temp_guard.disarm();
+            }
+            return ERROR_ACCESS_DENIED;
+        }
         pthread_mutex_unlock(&suspend_lock);
+        if (t == main_thread && tt_spawn_info)
+            __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);
     }
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
     if (t->suspended || !__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) return ERROR_NOT_SUPPORTED;
     asleep_to_handler(t);
     /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
-     * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
-     * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
-     * stops. Bug: SetThreadContext failed with ERROR_NOT_SUPPORTED for such a thread. */
-    for (uint64_t start = tt_monotonic_100ns_ms(); !t->susp_slow && (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
-        if (tt_monotonic_100ns_ms() - start > 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
-        struct timespec nap = { 0, 50000 };
-        nanosleep(&nap, NULL);
+     * 4): wait for the stop via futex on t->susp_in (zero 50 us nanosleep polling), as Windows' GetThreadContext
+     * waits for the thread to leave the kernel. If it stays in there (250 ms), Get returns what it was doing when
+     * the request arrived and Set is applied when it stops. */
+    if (!t->susp_slow && (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3u) != 1u &&
+        !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0) {
+        tt::UnwindUndo wait_u(nullptr, susp_in_waiter_undo, /*at_end=*/true);
+        tt_nosuspend_enter();
+        __atomic_add_fetch(&g_susp_in_waiters, 1u, __ATOMIC_SEQ_CST);
+        wait_u.held((void *)1);
+        tt_nosuspend_leave();
+        const uint64_t start = tt_monotonic_100ns_ms();
+        for (;;) {
+            uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
+            if ((st & 3u) == 1u || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
+            uint64_t now = tt_monotonic_100ns_ms();
+            if (now - start >= 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
+            uint64_t rem_100ns = 2500000 - (now - start);
+            struct timespec nap = { 0, (long)(rem_100ns * 100) };
+            futex_op(&t->susp_in, FUTEX_WAIT_PRIVATE, (int)st, &nap);
+        }
+        tt_nosuspend_enter();
+        wait_u.held(nullptr);
+        wait_u.end();
+        __atomic_sub_fetch(&g_susp_in_waiters, 1u, __ATOMIC_SEQ_CST);
+        tt_nosuspend_leave();
     }
     DWORD f = c->ContextFlags;
     CONTEXT mine;
