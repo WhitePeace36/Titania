@@ -27541,3 +27541,8 @@ src/oleaut32_var.cpp                   ^test_h68_p1_perf2_1440\b
 src/gdi_dc.cpp                         ^test_h68_p1_perf2_1440\b
 src/uxtheme_ext.cpp                    ^test_h68_p1_perf2_1440\b
 tests/test_h68_p1_perf2_1440.c         ^test_h68_p1_perf2_1440\b
+src/comctl32.cpp                       ^test_h68_p2_guards_1440\b
+src/shreg.cpp                          ^test_h68_p2_guards_1440\b
+src/winmm_midi.cpp                     ^test_h68_p2_guards_1440\b
+src/file.cpp                           ^test_h68_p2_guards_1440\b
+tests/test_h68_p2_guards_1440.c        ^test_h68_p2_guards_1440\b

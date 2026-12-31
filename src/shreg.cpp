@@ -33,7 +33,6 @@ enum { ENUM_DEFAULT = 0, ENUM_HKCU = 1, ENUM_HKLM = 0x10, ENUM_BOTH = 0x11 };
 enum { SET_HKCU = 1, SET_FORCE_HKCU = 2, SET_HKLM = 4, SET_FORCE_HKLM = 8 };
 
 namespace {
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define REG(var, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t const var = (name##_t)tt_cached_builtin(&var##_slot_, "advapi32", #name)
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
@@ -47,10 +46,10 @@ typedef LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *,
 typedef LONG (WINAPI *RegQueryInfoKeyW_t)(HANDLE, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, void *);
 typedef LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 typedef LONG (WINAPI *RegGetValueA_t)(HANDLE, const char *, const char *, DWORD, DWORD *, void *, DWORD *);
-RegOpenKeyExW_t reg_open() { static RegOpenKeyExW_t f = api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW"); return f; }
-RegCreateKeyExW_t reg_create() { static RegCreateKeyExW_t f = api<RegCreateKeyExW_t>("advapi32", "RegCreateKeyExW"); return f; }
-RegCloseKey_t reg_close() { static RegCloseKey_t f = api<RegCloseKey_t>("advapi32", "RegCloseKey"); return f; }
-RegQueryValueExW_t reg_query() { static RegQueryValueExW_t f = api<RegQueryValueExW_t>("advapi32", "RegQueryValueExW"); return f; }
+RegOpenKeyExW_t reg_open() { static void *s_; return (RegOpenKeyExW_t)tt_cached_builtin(&s_, "advapi32", "RegOpenKeyExW"); }
+RegCreateKeyExW_t reg_create() { static void *s_; return (RegCreateKeyExW_t)tt_cached_builtin(&s_, "advapi32", "RegCreateKeyExW"); }
+RegCloseKey_t reg_close() { static void *s_; return (RegCloseKey_t)tt_cached_builtin(&s_, "advapi32", "RegCloseKey"); }
+RegQueryValueExW_t reg_query() { static void *s_; return (RegQueryValueExW_t)tt_cached_builtin(&s_, "advapi32", "RegQueryValueExW"); }
 
 const uint32_t USKEY_MAGIC = 0x59454b55;   /* 'UKEY' */
 struct BothEntry { HANDLE key; std::u16string name; };
@@ -554,7 +553,8 @@ static LONG enum_us_key_w(void *h, DWORD i, WCHAR *name, DWORD *len, int flags, 
 {
     USRef uk = us_acquire(h);
     if (!len || !tt_mem_writable(len, sizeof(*len)) || (!is_predef(h) && !uk)) return ERROR_INVALID_PARAMETER;
-    static RegEnumKeyExW_t ek = api<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
+    static void *ek_slot_;
+    RegEnumKeyExW_t const ek = (RegEnumKeyExW_t)tt_cached_builtin(&ek_slot_, "advapi32", "RegEnumKeyExW");
     if (flags == ENUM_BOTH && uk) {
         HANDLE k; std::u16string n;
         if (!both_entry(uk.k, i, true, &k, &n, rebuild_zero)) return ERROR_NO_MORE_ITEMS_;
@@ -604,7 +604,8 @@ static LONG enum_us_value_w(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *t
 {
     USRef uk = us_acquire(h);
     if (!nlen || !tt_mem_writable(nlen, sizeof(*nlen)) || (!is_predef(h) && !uk)) return ERROR_INVALID_PARAMETER;
-    static RegEnumValueW_t ev = api<RegEnumValueW_t>("advapi32", "RegEnumValueW");
+    static void *ev_slot_;
+    RegEnumValueW_t const ev = (RegEnumValueW_t)tt_cached_builtin(&ev_slot_, "advapi32", "RegEnumValueW");
     if (flags == ENUM_BOTH && uk) {
         HANDLE k; std::u16string n;
         if (!both_entry(uk.k, i, false, &k, &n, rebuild_zero)) return ERROR_NO_MORE_ITEMS_;
@@ -668,7 +669,8 @@ static WINAPI LONG tt_SHRegQueryInfoUSKeyW(void *h, DWORD *subs, DWORD *maxsub, 
 {
     USRef uk = us_acquire(h);
     if (!is_predef(h) && !uk) return ERROR_INVALID_PARAMETER;
-    static RegQueryInfoKeyW_t info = api<RegQueryInfoKeyW_t>("advapi32", "RegQueryInfoKeyW");
+    static void *info_slot_;
+    RegQueryInfoKeyW_t const info = (RegQueryInfoKeyW_t)tt_cached_builtin(&info_slot_, "advapi32", "RegQueryInfoKeyW");
     if (flags == ENUM_BOTH && uk) {
         USKey *k = uk.k;
         DWORD ns = 0, nv = 0, ms = 0, mv = 0;
@@ -711,11 +713,12 @@ static WINAPI LONG tt_SHRegQueryInfoUSKeyA(void *h, DWORD *subs, DWORD *maxsub, 
 /* ------------------------------------------------------------------ the smaller helpers */
 
 /* a path value (REG_EXPAND_SZ expanded), at most MAX_PATH characters */
-static WINAPI DWORD tt_SHRegGetPathW(HANDLE k, const WCHAR *sub, const WCHAR *value, WCHAR *path, DWORD flags)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_SHRegGetPathW(HANDLE k, const WCHAR *sub, const WCHAR *value, WCHAR *path, DWORD flags)
 {
     (void)flags;
     if (!k || !path) return ERROR_INVALID_PARAMETER;
-    static RegGetValueW_t gv = api<RegGetValueW_t>("advapi32", "RegGetValueW");
+    static void *gv_slot_;
+    RegGetValueW_t const gv = (RegGetValueW_t)tt_cached_builtin(&gv_slot_, "advapi32", "RegGetValueW");
     DWORD n = 260 * 2;
     return gv(k, sub, value, 0x2 | 0x4 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, path, &n);
 }
@@ -733,7 +736,8 @@ static WINAPI DWORD tt_SHRegSetPathW(HANDLE k, const WCHAR *sub, const WCHAR *va
 {
     (void)flags;
     typedef LONG (WINAPI *RegSetKeyValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD);
-    static RegSetKeyValueW_t sv = api<RegSetKeyValueW_t>("advapi32", "RegSetKeyValueW");
+    static void *sv_slot_;
+    RegSetKeyValueW_t const sv = (RegSetKeyValueW_t)tt_cached_builtin(&sv_slot_, "advapi32", "RegSetKeyValueW");
     std::u16string p_s;
     if (!path || !tt_read_guest_wstr(path, p_s, 32768)) return ERROR_INVALID_PARAMETER;
     return sv(k, sub, value, REG_SZ_, (const WCHAR *)p_s.c_str(), (DWORD)(p_s.size() + 1) * 2);
@@ -745,7 +749,7 @@ static WINAPI DWORD tt_SHRegSetPathA(HANDLE k, const char *sub, const char *valu
     return tt_SHRegSetPathW(k, wp(sub, s), wp(value, v), wp(path, p), flags);
 }
 /* a decimal string value as a number, else the default */
-static WINAPI int tt_SHRegGetIntW(HANDLE k, const WCHAR *value, int def)
+static WINAPI __attribute__((no_stack_protector)) int tt_SHRegGetIntW(HANDLE k, const WCHAR *value, int def)
 {
     WCHAR b[32] = { 0 }; DWORD n = sizeof b - 2, t = 0;
     if (reg_query()(k, value, nullptr, &t, (BYTE *)b, &n) || (t != REG_SZ_ && t != REG_EXPAND_SZ_)) return def;
@@ -755,7 +759,7 @@ static WINAPI int tt_SHRegGetIntW(HANDLE k, const WCHAR *value, int def)
     for (const WCHAR *p = b; *p >= '0' && *p <= '9'; p++) v = v * 10u + (uint32_t)(*p - '0');
     return (int)v;
 }
-static WINAPI HANDLE tt_SHRegDuplicateHKey(HANDLE k)
+static WINAPI __attribute__((no_stack_protector)) HANDLE tt_SHRegDuplicateHKey(HANDLE k)
 {
     HANDLE r = nullptr;
     if (reg_open()(k, nullptr, 0, 0x02000000, &r)) return nullptr;

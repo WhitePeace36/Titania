@@ -3195,7 +3195,9 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 {
     tt_undo_left();
     drain_retired_chains();
-    static BOOL (WINAPI *is_win)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindow");
+    typedef BOOL (WINAPI *is_win_t)(HWND);
+    static void *is_win_slot_;
+    is_win_t const is_win = (is_win_t)tt_cached_builtin(&is_win_slot_, "user32", "IsWindow");
     if (!h || !proc || !tt_code_callable((const void *)proc) || (is_win && !is_win(h))) return FALSE;
     subclass_chain *fresh = nullptr;
     tt::UnwindUndo install_undo((void *)nullptr, [](void *p) {
@@ -3292,7 +3294,9 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     static void *gwl_slot_, *swl_slot_;
     gwl_t const gwl = (gwl_t)tt_cached_builtin(&gwl_slot_, "user32", "GetWindowLongPtrW");
     swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW");
-    static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
+    typedef BOOL (WINAPI *is_unicode_t)(HWND);
+    static void *is_unicode_slot_;
+    is_unicode_t const is_unicode = (is_unicode_t)tt_cached_builtin(&is_unicode_slot_, "user32", "IsWindowUnicode");
     bool ansi = !is_unicode(h);
     WNDPROC_ pre = gwl ? (WNDPROC_)gwl(h, -4 /* GWLP_WNDPROC */) : NULL;
     if (pre && tt_builtin_thunk_target((const void *)pre) != (const void *)subclass_wndproc) {
@@ -3554,7 +3558,8 @@ struct strip {
     ~strip()
     {
         typedef BOOL (WINAPI *do_t)(HANDLE);
-        static do_t del = g32<do_t>("DeleteObject");
+        static void *del_slot_;
+        do_t const del = (do_t)tt_cached_builtin(&del_slot_, "gdi32", "DeleteObject");
         if (bmp) del(bmp);
         if (mask) del(mask);
         free(mask_bits);
@@ -3646,7 +3651,8 @@ struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *b
 bool bitmap_info(HANDLE bmp, BITMAP_ *b)
 {
     typedef int (WINAPI *go_t)(HANDLE, int, void *);
-    static go_t go = g32<go_t>("GetObjectW");
+    static void *go_slot_;
+    go_t const go = (go_t)tt_cached_builtin(&go_slot_, "gdi32", "GetObjectW");
     *b = {};
     return bmp && go && go(bmp, sizeof *b, b) && b->width > 0;
 }
@@ -3755,8 +3761,12 @@ HANDLE copy_bitmap(HANDLE src, imagelist *p = nullptr)
     if (!bitmap_info(src, &b)) return nullptr;
     typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
     typedef BOOL (WINAPI *dd_t)(HDC); typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
-    static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static bb_t bb = g32<bb_t>("BitBlt");
-    static dd_t dd = g32<dd_t>("DeleteDC"); static cb_t cb = g32<cb_t>("CreateBitmap");
+    static void *ccdc_slot_, *so_slot_, *bb_slot_, *dd_slot_, *cb_slot_;
+    ccdc_t const ccdc = (ccdc_t)tt_cached_builtin(&ccdc_slot_, "gdi32", "CreateCompatibleDC");
+    so_t const so = (so_t)tt_cached_builtin(&so_slot_, "gdi32", "SelectObject");
+    bb_t const bb = (bb_t)tt_cached_builtin(&bb_slot_, "gdi32", "BitBlt");
+    dd_t const dd = (dd_t)tt_cached_builtin(&dd_slot_, "gdi32", "DeleteDC");
+    cb_t const cb = (cb_t)tt_cached_builtin(&cb_slot_, "gdi32", "CreateBitmap");
     HDC s = ccdc(NULL), d = ccdc(NULL);
     if (!s || !d) { if (s) dd(s); if (d) dd(d); return nullptr; }
     HANDLE os = so(s, src);
@@ -3774,7 +3784,11 @@ HANDLE copy_bitmap(HANDLE src, imagelist *p = nullptr)
 COLORREF corner_pixel(HANDLE bmp)
 {
     typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef DWORD (WINAPI *gp_t)(HDC, int, int); typedef BOOL (WINAPI *dd_t)(HDC);
-    static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static gp_t gp = g32<gp_t>("GetPixel"); static dd_t dd = g32<dd_t>("DeleteDC");
+    static void *ccdc_slot_, *so_slot_, *gp_slot_, *dd_slot_;
+    ccdc_t const ccdc = (ccdc_t)tt_cached_builtin(&ccdc_slot_, "gdi32", "CreateCompatibleDC");
+    so_t const so = (so_t)tt_cached_builtin(&so_slot_, "gdi32", "SelectObject");
+    gp_t const gp = (gp_t)tt_cached_builtin(&gp_slot_, "gdi32", "GetPixel");
+    dd_t const dd = (dd_t)tt_cached_builtin(&dd_slot_, "gdi32", "DeleteDC");
     HDC dc = ccdc(NULL);
     HANDLE o = so(dc, bmp);
     COLORREF c = gp(dc, 0, 0);
@@ -4524,8 +4538,13 @@ static WINAPI void draw_one(imagelist *p, const image &im, HDC dc, int x, int y,
         return;
     typedef HDC (WINAPI *ccdc_t)(HDC); typedef HANDLE (WINAPI *so_t)(HDC, HANDLE); typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD); typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *tb_t)(HDC, int, int, int, int, HDC, int, int, int, int, UINT); typedef BOOL (WINAPI *mb_t)(HDC, int, int, int, int, HDC, int, int, HANDLE, int, int, DWORD);
-    static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static bb_t bb = g32<bb_t>("BitBlt"); static dd_t dd = g32<dd_t>("DeleteDC");
-    static tb_t tblt = g32<tb_t>("GdiTransparentBlt"); static mb_t mblt = g32<mb_t>("MaskBlt");
+    static void *ccdc_slot_, *so_slot_, *bb_slot_, *dd_slot_, *tblt_slot_, *mblt_slot_;
+    ccdc_t const ccdc = (ccdc_t)tt_cached_builtin(&ccdc_slot_, "gdi32", "CreateCompatibleDC");
+    so_t const so = (so_t)tt_cached_builtin(&so_slot_, "gdi32", "SelectObject");
+    bb_t const bb = (bb_t)tt_cached_builtin(&bb_slot_, "gdi32", "BitBlt");
+    dd_t const dd = (dd_t)tt_cached_builtin(&dd_slot_, "gdi32", "DeleteDC");
+    tb_t const tblt = (tb_t)tt_cached_builtin(&tblt_slot_, "gdi32", "GdiTransparentBlt");
+    mb_t const mblt = (mb_t)tt_cached_builtin(&mblt_slot_, "gdi32", "MaskBlt");
     HDC src = nullptr;
     {
         tt::ScopedLock l(p->draw_cache.mu);
@@ -6063,10 +6082,12 @@ struct com_IImageList {
 extern const com_IImageListVtbl iml_vtbl;
 
 pthread_mutex_t g_iml_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<com_IImageList *> &iml_live_set()
+std::unordered_set<com_IImageList *> *g_iml_live = nullptr;
+WINAPI __attribute__((noinline, cold)) std::unordered_set<com_IImageList *> *iml_live_init_cold()
 {
-    static auto *s = new std::unordered_set<com_IImageList *>();
-    return *s;
+    auto *s = new (std::nothrow) std::unordered_set<com_IImageList *>();
+    g_iml_live = s;
+    return s;
 }
 
 bool iml_try_addref(com_IImageList *c)
@@ -6085,9 +6106,9 @@ com_IImageList *iml_from_handle(void *h)
     if (!h) return nullptr;
     auto *c = static_cast<com_IImageList *>(h);
     tt::ScopedLock l(g_iml_mu);
-    auto &live = iml_live_set();
-    auto it = live.find(c);
-    if (it == live.end()) return nullptr;
+    if (!g_iml_live) return nullptr;
+    auto it = g_iml_live->find(c);
+    if (it == g_iml_live->end()) return nullptr;
     return __atomic_load_n(&(*it)->ref, __ATOMIC_ACQUIRE) > 0 ? *it : nullptr;
 }
 
@@ -6096,9 +6117,9 @@ com_IImageList *iml_retain_handle(void *h)
     if (!h) return nullptr;
     auto *c = static_cast<com_IImageList *>(h);
     tt::ScopedLock l(g_iml_mu);
-    auto &live = iml_live_set();
-    auto it = live.find(c);
-    return (it != live.end() && iml_try_addref(*it)) ? *it : nullptr;
+    if (!g_iml_live) return nullptr;
+    auto it = g_iml_live->find(c);
+    return (it != g_iml_live->end() && iml_try_addref(*it)) ? *it : nullptr;
 }
 
 com_IImageList *iml_alloc(imagelist *state)
@@ -6106,13 +6127,13 @@ com_IImageList *iml_alloc(imagelist *state)
     com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, IL_MAGIC, 1, state, nullptr };
     if (obj) {
         tt::ScopedLock l(g_iml_mu);
-        auto &live = iml_live_set();
-        if (!tt::try_hash_insert_probe(live)) {
+        auto *live = g_iml_live ? g_iml_live : iml_live_init_cold();
+        if (!live || !tt::try_hash_insert_probe(*live)) {
             l.unlock();
             delete obj;
             return nullptr;
         }
-        live.insert(obj);
+        live->insert(obj);
     }
     return obj;
 }
@@ -6157,29 +6178,31 @@ HRESULT WINAPI iml_QI(com_IImageList *self, const GUID *riid, void **ppv)
     return E_NOINTERFACE;
 }
 ULONG WINAPI iml_AddRef(com_IImageList *self) { return (ULONG)__atomic_add_fetch(&self->ref, 1, __ATOMIC_RELAXED); }
-ULONG WINAPI iml_Release(com_IImageList *self)
+WINAPI __attribute__((noinline, cold)) void iml_destroy_cold(com_IImageList *self)
+{
+    iml_cb_box *cb = nullptr;
+    {
+        tt::ScopedLock l(g_iml_mu);
+        if (g_iml_live) g_iml_live->erase(self);
+        cb = self->callback;
+        self->callback = nullptr;
+    }
+    imagelist *p = __atomic_exchange_n(&self->state, (imagelist *)nullptr, __ATOMIC_ACQ_REL);
+    if (p) {
+        il_free_atlas(p);
+        for (image &i : p->images) destroy_icon(i.icon);
+        tt::kill_magic(p->magic);
+        delete p;
+    }
+    self->lpVtbl = nullptr;
+    tt::kill_magic(self->magic);
+    delete self;
+    if (cb) cb->unpin();
+}
+ULONG WINAPI __attribute__((no_stack_protector)) iml_Release(com_IImageList *self)
 {
     LONG r = __atomic_sub_fetch(&self->ref, 1, __ATOMIC_ACQ_REL);
-    if (r == 0) {
-        iml_cb_box *cb = nullptr;
-        {
-            tt::ScopedLock l(g_iml_mu);
-            iml_live_set().erase(self);
-            cb = self->callback;
-            self->callback = nullptr;
-        }
-        imagelist *p = __atomic_exchange_n(&self->state, (imagelist *)nullptr, __ATOMIC_ACQ_REL);
-        if (p) {
-            il_free_atlas(p);
-            for (image &i : p->images) destroy_icon(i.icon);
-            tt::kill_magic(p->magic);
-            delete p;
-        }
-        self->lpVtbl = nullptr;
-        tt::kill_magic(self->magic);
-        delete self;
-        if (cb) cb->unpin();
-    }
+    if (__builtin_expect(r == 0, 0)) iml_destroy_cold(self);
     return (ULONG)r;
 }
 HRESULT WINAPI iml_Add(com_IImageList *s, HANDLE b, HANDLE m, int *pi)
@@ -8228,27 +8251,33 @@ TT_COMCTL_WRAP(TextOutWrap, "gdi32", "TextOutW", BOOL,
  * with no hwndTo notifies hwndFrom's parent. Bad pointers answer 0 instead of faulting. */
 static LRESULT send_notify(HWND to, HWND from, UINT code, PNMHDR_ *hdr)
 {
-    static auto send = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW");
-    static auto ctrl_id = u32<int (WINAPI *)(HWND)>("GetDlgCtrlID");
-    if (!to || !send || !ctrl_id) return 0;
+    typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef int (WINAPI *ctrl_id_t)(HWND);
+    static void *send_slot_, *ctrl_id_slot_;
+    send_t const send_msg = (send_t)tt_cached_builtin(&send_slot_, "user32", "SendMessageW");
+    ctrl_id_t const ctrl_id = (ctrl_id_t)tt_cached_builtin(&ctrl_id_slot_, "user32", "GetDlgCtrlID");
+    if (!to || !send_msg || !ctrl_id) return 0;
     PNMHDR_ local = {};
     if (from == (HWND)(LONG_PTR)-1) {
         if (!hdr || !tt_mem_readable(hdr, sizeof *hdr)) return 0;
-        return send(to, 0x004E /* WM_NOTIFY */, hdr->idFrom, (LPARAM)hdr);
+        return send_msg(to, 0x004E /* WM_NOTIFY */, hdr->idFrom, (LPARAM)hdr);
     }
     if (hdr && !tt_mem_writable(hdr, sizeof *hdr)) return 0;
     PNMHDR_ *nm = hdr ? hdr : &local;
     nm->hwndFrom = from;
     nm->idFrom = from ? (UINT_PTR)(UINT)ctrl_id(from) : 0;
     nm->code = code;
-    return send(to, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm);
+    return send_msg(to, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm);
 }
-static WINAPI LRESULT tt_SendNotify(HWND to, HWND from, UINT code, PNMHDR_ *hdr) { return send_notify(to, from, code, hdr); }
-static WINAPI LRESULT tt_SendNotifyEx(HWND to, HWND from, UINT code, PNMHDR_ *hdr, BOOL unicode)
+static WINAPI __attribute__((no_stack_protector)) LRESULT tt_SendNotify(HWND to, HWND from, UINT code, PNMHDR_ *hdr) { return send_notify(to, from, code, hdr); }
+static WINAPI __attribute__((no_stack_protector)) LRESULT tt_SendNotifyEx(HWND to, HWND from, UINT code, PNMHDR_ *hdr, BOOL unicode)
 {
     (void)unicode;   /* the form of the caller's notification data: WM_NOTIFY carries it unchanged */
-    static auto is_win = u32<BOOL (WINAPI *)(HWND)>("IsWindow");
-    static auto parent = u32<HWND (WINAPI *)(HWND)>("GetParent");
+    typedef BOOL (WINAPI *is_win_t)(HWND);
+    typedef HWND (WINAPI *parent_t)(HWND);
+    static void *is_win_slot_, *parent_slot_;
+    is_win_t const is_win = (is_win_t)tt_cached_builtin(&is_win_slot_, "user32", "IsWindow");
+    parent_t const parent = (parent_t)tt_cached_builtin(&parent_slot_, "user32", "GetParent");
     if (!to && is_win && parent && from != (HWND)(LONG_PTR)-1 && is_win(from)) to = parent(from);
     return send_notify(to, from, code, hdr);
 }
@@ -8267,10 +8296,12 @@ int WINAPI tt_path_word_break(LPWSTR s, int cur, int len, int code)   /* the Edi
     for (int i = cur < 0 ? 0 : cur >= len ? len : cur + 1; i < len; i++) if (path_delim(s[i])) return i;
     return len;
 }
-static WINAPI LRESULT tt_SetPathWordBreakProc(HWND hwnd, BOOL set)
+static WINAPI __attribute__((no_stack_protector)) LRESULT tt_SetPathWordBreakProc(HWND hwnd, BOOL set)
 {
-    static auto send = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW");
-    return send ? send(hwnd, 0x00D0 /* EM_SETWORDBREAKPROC */, 0, set ? (LPARAM)tt_path_word_break : 0) : 0;
+    typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *send_slot_;
+    send_t const send_msg = (send_t)tt_cached_builtin(&send_slot_, "user32", "SendMessageW");
+    return send_msg ? send_msg(hwnd, 0x00D0 /* EM_SETWORDBREAKPROC */, 0, set ? (LPARAM)tt_path_word_break : 0) : 0;
 }
 
 /* SmoothScrollWindow (#382): ScrollWindowEx (or the caller's scroll function with SSIF_SCROLLPROC, x2 bit 0)
@@ -8294,7 +8325,9 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
     if (ss.update && !tt_mem_writable(ss.update, sizeof *upd)) return FALSE;
     bool use_cb = (ss.x2 & 1) && ss.scrollfun;
     if (use_cb && !tt_code_callable((const void *)ss.scrollfun)) return FALSE;
-    static auto sw = u32<int (WINAPI *)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT)>("ScrollWindowEx");
+    typedef int (WINAPI *sw_t)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT);
+    static void *sw_slot_;
+    sw_t const sw = (sw_t)tt_cached_builtin(&sw_slot_, "user32", "ScrollWindowEx");
     if (ss.dwSize == sizeof ss && !use_cb) {
         if (!sw || (ss.scroll && !tt_mem_readable(ss.scroll, sizeof(RECT))) ||
             (ss.clip && !tt_mem_readable(ss.clip, sizeof(RECT))))
@@ -8321,13 +8354,16 @@ static HANDLE mirror_bitmap(HANDLE bmp, bool mono)
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
     typedef int (WINAPI *sdib_t)(HDC, HANDLE, UINT, UINT, const void *, const void *, UINT);
-    static auto gob = g32<gob_t>("GetObjectW");
-    static auto gdib = g32<gdib_t>("GetDIBits");
-    static auto cdib = g32<cdib_t>("CreateDIBSection");
-    static auto cb = g32<cb_t>("CreateBitmap");
-    static auto sdib = g32<sdib_t>("SetDIBits");
-    static auto ccdc = g32<HDC (WINAPI *)(HDC)>("CreateCompatibleDC");
-    static auto ddc = g32<BOOL (WINAPI *)(HDC)>("DeleteDC");
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    static void *gob_slot_, *gdib_slot_, *cdib_slot_, *cb_slot_, *sdib_slot_, *ccdc_slot_, *ddc_slot_;
+    gob_t const gob = (gob_t)tt_cached_builtin(&gob_slot_, "gdi32", "GetObjectW");
+    gdib_t const gdib = (gdib_t)tt_cached_builtin(&gdib_slot_, "gdi32", "GetDIBits");
+    cdib_t const cdib = (cdib_t)tt_cached_builtin(&cdib_slot_, "gdi32", "CreateDIBSection");
+    cb_t const cb = (cb_t)tt_cached_builtin(&cb_slot_, "gdi32", "CreateBitmap");
+    sdib_t const sdib = (sdib_t)tt_cached_builtin(&sdib_slot_, "gdi32", "SetDIBits");
+    ccdc_t const ccdc = (ccdc_t)tt_cached_builtin(&ccdc_slot_, "gdi32", "CreateCompatibleDC");
+    ddc_t const ddc = (ddc_t)tt_cached_builtin(&ddc_slot_, "gdi32", "DeleteDC");
     struct { LONG type, w, h, wb; WORD planes, bits; void *bits_ptr; } bm = {};
     if (!gob || !gdib || !cdib || !cb || !sdib || !ccdc || !ddc || !gob(bmp, sizeof bm, &bm) || bm.w <= 0 || bm.h <= 0) return nullptr;
     size_t px = 0, row_bytes = 0;
@@ -8357,9 +8393,13 @@ static HANDLE mirror_bitmap(HANDLE bmp, bool mono)
 }
 static HICON mirror_icon(HICON icon)
 {
-    static auto gii = u32<BOOL (WINAPI *)(HICON, ICONINFO_ *)>("GetIconInfo");
-    static auto cii = u32<HICON (WINAPI *)(ICONINFO_ *)>("CreateIconIndirect");
-    static auto del = g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject");
+    typedef BOOL (WINAPI *gii_t)(HICON, ICONINFO_ *);
+    typedef HICON (WINAPI *cii_t)(ICONINFO_ *);
+    typedef BOOL (WINAPI *del_t)(HANDLE);
+    static void *gii_slot_, *cii_slot_, *del_slot_;
+    gii_t const gii = (gii_t)tt_cached_builtin(&gii_slot_, "user32", "GetIconInfo");
+    cii_t const cii = (cii_t)tt_cached_builtin(&cii_slot_, "user32", "CreateIconIndirect");
+    del_t const del = (del_t)tt_cached_builtin(&del_slot_, "gdi32", "DeleteObject");
     ICONINFO_ ii = {};
     if (!gii || !cii || !del || !icon || !gii(icon, &ii)) return nullptr;
     HICON out = nullptr;
@@ -8378,7 +8418,9 @@ static HICON mirror_icon(HICON icon)
 }
 static WINAPI BOOL tt_MirrorIcon(HICON *small_icon, HICON *large_icon)
 {
-    static auto destroy = u32<BOOL (WINAPI *)(HICON)>("DestroyIcon");
+    typedef BOOL (WINAPI *destroy_t)(HICON);
+    static void *destroy_slot_;
+    destroy_t const destroy = (destroy_t)tt_cached_builtin(&destroy_slot_, "user32", "DestroyIcon");
     HICON *slot[2] = { small_icon, large_icon }, old[2] = {}, mirrored[2] = {};
     for (int i = 0; i < 2; i++) {
         if (!slot[i] || (i && slot[1] == slot[0]) || !tt_mem_writable(slot[i], sizeof(HICON))) continue;   /* one slot twice: once */
