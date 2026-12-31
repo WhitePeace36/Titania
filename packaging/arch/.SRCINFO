@@ -22,6 +22,7 @@ pkgbase = titania-git
 	makedepends = ninja
 	makedepends = glslang
 	makedepends = mingw-w64-gcc
+	makedepends = wine
 	makedepends = wayland-protocols>=1.34
 	makedepends = python
 	makedepends = harfbuzz
@@ -84,7 +85,8 @@ pkgbase = titania-git
 	source = SPIRV-Headers::git+https://github.com/KhronosGroup/SPIRV-Headers.git#commit=04f10f650d514df88b76d25e83db360142c7b174
 	source = libdisplay-info::git+https://github.com/doitsujin/libdisplay-info.git#commit=e31831929007a7b46c4150a43597a2ba73d0db76
 	source = dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=2ecf5bc90a18faf8ed54d2e54f5bb973fdfc445f
-	source = https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst
+	source = vkd3d-proton::git+https://github.com/HansKristian-Work/vkd3d-proton.git#commit=f5210c14b390d2d8000f5d234a3e4d97b3e6d415
+	source = dxil-spirv::git+https://github.com/HansKristian-Work/dxil-spirv.git#commit=7ce4a2d2aae92fd4a078c10a59178bafa0668af0
 	source = https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
 	source = x264::git+https://code.videolan.org/videolan/x264.git#commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 	source = dxvk-nvapi::git+https://github.com/jp7677/dxvk-nvapi.git#commit=9c0f214cb66b543ed6604ef04c29fde98832dc77
@@ -100,7 +102,8 @@ pkgbase = titania-git
 	sha256sums = c3a970c135f3f65130ee980e9531aa62651b7c2c210cd91e83a0b70b5554de83
 	sha256sums = db770cba741cd5bba0c63174d8f0b5ec75759622b69f78d3a3ff24a1dc0c03ed
 	sha256sums = fa06485c866d864634ccca5ca7a39b5b4e63a7b3c59c84baa6900b41fea50fef
-	sha256sums = b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
+	sha256sums = b838bafaea6ea756bba34197541040d42eb7c8dc7e89274386945b46fb08be75
+	sha256sums = 6a8ad44aff3e554e5b65f6da39095ce3fff30f38765c68fcc8f8bce697d8c931
 	sha256sums = 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 	sha256sums = e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e
 	sha256sums = 126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c

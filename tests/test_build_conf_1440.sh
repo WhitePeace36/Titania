@@ -16,7 +16,8 @@ assert_eq() {
 
 # ---- 1. Syntax check all packaging scripts ----
 for s in packaging/build-conf.sh packaging/apply-patches.sh packaging/deps.sh \
-         packaging/corelibs.sh packaging/ffmpeg.sh packaging/vkd3d.sh packaging/build-pkg.sh; do
+         packaging/corelibs.sh packaging/ffmpeg.sh packaging/vkd3d.sh packaging/build-pkg.sh \
+         packaging/prereq.sh packaging/install.sh; do
     sh -n "$top/$s" || fail "sh -n failed on $s"
 done
 bash -n "$top/packaging/arch/PKGBUILD" || fail "bash -n failed on PKGBUILD"
@@ -240,5 +241,122 @@ fi
 # audit-guardrails passes --no-obj when LTO != none
 dry_audit=$(make -C "$top" -n BUILD="$T/dry-lto" CC=gcc CXX=g++ LTO=auto audit-guardrails 2>&1)
 printf '%s\n' "$dry_audit" | grep -q -- 'audit_guardrails.py --no-obj' || fail "audit-guardrails with LTO=auto must pass --no-obj"
+
+# ---- 5. deps.sh stale_dxvk/stale_vkd3d native .so + titania_d3d_host.h stamp checks & prereq widl ----
+dtop=$T/dtop
+ddeps=$T/ddeps
+minbin=$T/minbin
+mkdir -p "$dtop/packaging" "$dtop/patches" "$dtop/include" "$minbin"
+cp "$top/build.conf" "$dtop/build.conf"
+cp "$top/packaging/deps.sh" "$top/packaging/build-conf.sh" "$top/packaging/apply-patches.sh" \
+   "$top/packaging/prereq.sh" "$top/packaging/ffmpeg.sh" "$dtop/packaging/"
+cp -r "$top/patches/dxvk" "$top/patches/vkd3d-proton" "$dtop/patches/"
+printf '/* abi v1 */\n' >"$dtop/include/titania_d3d_host.h"
+
+# Minimal PATH without meson/ninja/glslangValidator/widl so any stale trigger fails fast in prereq_check
+for cmd in sh cat cut dirname env head mkdir mktemp mv rm sed sha256sum sort tr; do
+    p=$(command -v "$cmd")
+    ln -sf "$p" "$minbin/$cmd"
+done
+
+dxvk_commit=$(sed -n 's/^DXVK_COMMIT=\([^ #]*\).*/\1/p' "$top/packaging/deps.sh")
+vkd3d_commit=$(sed -n 's/^VKD3D_COMMIT=\([^ #]*\).*/\1/p' "$top/packaging/deps.sh")
+dxvk_phash=$(sh "$dtop/packaging/apply-patches.sh" --hash "$dtop/patches/dxvk")
+vkd3d_phash=$(sh "$dtop/packaging/apply-patches.sh" --hash "$dtop/patches/vkd3d-proton")
+abi_h1=$(sha256sum <"$dtop/include/titania_d3d_host.h" | cut -d' ' -f1)
+bc_sig="opt=-O3|lto=none|m64=x86-64|m32=i686"
+
+mkdir -p "$ddeps/dxvk/x64" "$ddeps/dxvk/x32" "$ddeps/dxvk/native/x86_64" "$ddeps/dxvk/native/i386" \
+         "$ddeps/vkd3d-proton/x64" "$ddeps/vkd3d-proton/x86" "$ddeps/vkd3d-proton/native/x86_64" "$ddeps/vkd3d-proton/native/i386"
+: >"$ddeps/dxvk/x64/d3d11.dll"
+: >"$ddeps/dxvk/x32/d3d11.dll"
+: >"$ddeps/dxvk/native/x86_64/libtitania_dxvk.so"
+: >"$ddeps/dxvk/native/i386/libtitania_dxvk.so"
+printf '%s\n' "$dxvk_commit patches=$dxvk_phash abi=$abi_h1 $bc_sig" >"$ddeps/dxvk/.stamp"
+: >"$ddeps/vkd3d-proton/x64/d3d12.dll"
+: >"$ddeps/vkd3d-proton/x64/d3d12core.dll"
+: >"$ddeps/vkd3d-proton/x86/d3d12.dll"
+: >"$ddeps/vkd3d-proton/x86/d3d12core.dll"
+: >"$ddeps/vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so"
+: >"$ddeps/vkd3d-proton/native/i386/libtitania_vkd3d_proton.so"
+printf '%s\n' "$vkd3d_commit patches=$vkd3d_phash abi=$abi_h1 $bc_sig" >"$ddeps/vkd3d-proton/.stamp"
+
+run_deps_min() {
+    env -i PATH="$minbin" DEPS_ONLY="$1" TT_BUILD_CONF_PORTABLE=1 sh "$dtop/packaging/deps.sh" "$ddeps"
+}
+
+# 5a. Up-to-date stamps + native .so files skip rebuild cleanly
+run_deps_min dxvk >/dev/null || fail "up-to-date dxvk should not be stale"
+run_deps_min vkd3d >/dev/null || fail "up-to-date vkd3d should not be stale"
+
+# 5b. Missing native .so triggers stale_dxvk / stale_vkd3d
+for f in dxvk/native/x86_64/libtitania_dxvk.so dxvk/native/i386/libtitania_dxvk.so; do
+    rm -f "$ddeps/$f"
+    if run_deps_min dxvk >/dev/null 2>"$T/deps-err.txt"; then
+        fail "missing $f should trigger stale_dxvk"
+    fi
+    grep -q 'missing build tools:' "$T/deps-err.txt" || fail "missing $f did not hit prereq_check"
+    : >"$ddeps/$f"
+done
+for f in vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so vkd3d-proton/native/i386/libtitania_vkd3d_proton.so vkd3d-proton/x86/d3d12core.dll; do
+    rm -f "$ddeps/$f"
+    if run_deps_min vkd3d >/dev/null 2>"$T/deps-err.txt"; then
+        fail "missing $f should trigger stale_vkd3d"
+    fi
+    grep -q 'missing build tools:.*widl' "$T/deps-err.txt" || fail "missing $f did not check widl in prereq_check"
+    : >"$ddeps/$f"
+done
+
+# 5c. Changed include/titania_d3d_host.h invalidates both dxvk and vkd3d stamps
+printf '/* abi v2 */\n' >>"$dtop/include/titania_d3d_host.h"
+if run_deps_min dxvk >/dev/null 2>"$T/deps-err.txt"; then
+    fail "changed titania_d3d_host.h should trigger stale_dxvk"
+fi
+if run_deps_min vkd3d >/dev/null 2>"$T/deps-err.txt"; then
+    fail "changed titania_d3d_host.h should trigger stale_vkd3d"
+fi
+
+# 5d. prereq.sh widl detection (widl and x86_64-w64-mingw32-widl) and distro hints
+if env -i PATH="$minbin" sh -eu -c '. "$1/packaging/prereq.sh"; prereq_check test widl' _ "$top" 2>"$T/pq-err.txt"; then
+    fail "prereq_check widl should fail without widl in PATH"
+fi
+grep -q 'Arch:.*wine' "$T/pq-err.txt" || fail "prereq widl missing Arch wine hint"
+grep -q 'Fedora:.*mingw-w64-tools' "$T/pq-err.txt" || fail "prereq widl missing Fedora mingw-w64-tools hint"
+grep -q 'Debian/Ubuntu:.*mingw-w64-tools' "$T/pq-err.txt" || fail "prereq widl missing Debian mingw-w64-tools hint"
+
+wbin=$T/wbin
+mkdir -p "$wbin"
+cp -a "$minbin"/. "$wbin/"
+printf '#!/bin/sh\nexit 0\n' >"$wbin/x86_64-w64-mingw32-widl"
+chmod 755 "$wbin/x86_64-w64-mingw32-widl"
+env -i PATH="$wbin" sh -eu -c '. "$1/packaging/prereq.sh"; prereq_check test widl' _ "$top" || fail "prereq_check widl should accept x86_64-w64-mingw32-widl"
+rm -f "$wbin/x86_64-w64-mingw32-widl"
+printf '#!/bin/sh\nexit 0\n' >"$wbin/widl"
+chmod 755 "$wbin/widl"
+env -i PATH="$wbin" sh -eu -c '. "$1/packaging/prereq.sh"; prereq_check test widl' _ "$top" || fail "prereq_check widl should accept widl"
+
+# ---- 6. packaging/install.sh installs native/{x86_64,i386}/*.so with mode 755 ----
+fbuild=$T/fbuild
+fdest=$T/fdest
+mkdir -p "$fbuild"
+for f in titania ntdll.so wine64-preloader; do
+    printf '#!/bin/sh\n' >"$fbuild/$f"
+    chmod 755 "$fbuild/$f"
+done
+chmod 644 "$ddeps/dxvk/native/x86_64/libtitania_dxvk.so" "$ddeps/dxvk/native/i386/libtitania_dxvk.so" \
+          "$ddeps/vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so" "$ddeps/vkd3d-proton/native/i386/libtitania_vkd3d_proton.so"
+DESTDIR="$fdest" PREFIX=/usr BUILD="$fbuild" BUILD32="$T/no32" DEPS="$ddeps" ALLOW_PARTIAL=1 \
+    sh "$top/packaging/install.sh" install >/dev/null 2>&1
+for so in dxvk/native/x86_64/libtitania_dxvk.so dxvk/native/i386/libtitania_dxvk.so \
+          vkd3d-proton/native/x86_64/libtitania_vkd3d_proton.so vkd3d-proton/native/i386/libtitania_vkd3d_proton.so; do
+    p="$fdest/usr/lib/titania/$so"
+    [ -f "$p" ] || fail "install.sh did not install $so"
+    assert_eq "$(stat -c %a "$p")" "755" "mode of installed $so"
+    grep -qx "/usr/lib/titania/$so" "$fdest/usr/lib/titania/install-manifest" || fail "manifest missing $so"
+done
+assert_eq "$(stat -c %a "$fdest/usr/lib/titania/dxvk/x64/d3d11.dll")" "644" "mode of installed PE dll"
+DESTDIR="$fdest" PREFIX=/usr BUILD="$fbuild" BUILD32="$T/no32" DEPS="$ddeps" \
+    sh "$top/packaging/install.sh" uninstall >/dev/null 2>&1
+[ ! -e "$fdest/usr/lib/titania/dxvk/native/x86_64/libtitania_dxvk.so" ] || fail "uninstall did not remove native .so"
 
 echo "TEST_BUILD_CONF_1440 OK"

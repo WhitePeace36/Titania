@@ -13,8 +13,8 @@
 #                                           wine-preloader (static ELF) and wine (hard link of i386/titania)
 #   $LIBDIR/titania/i386/wine64-preloader   hard link of x86_64/wine64-preloader (32-bit bootstrapper's 64-bit game)
 #   $LIBDIR/titania/i386/wine64             hard link of x86_64/titania (mapped by i386/wine64-preloader)
-#   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
-#   $LIBDIR/titania/vkd3d-proton/{x64,x86}
+#   $LIBDIR/titania/dxvk/{x64,x32,native/{x86_64,i386}}        Titania's own DXVK and VKD3D-Proton (deps/, make deps)
+#   $LIBDIR/titania/vkd3d-proton/{x64,x86,native/{x86_64,i386}}
 #   $LIBDIR/titania/vkd3d/{x64,x86}         Titania's own vkd3d (HLSL compiler for d3dcompiler, LGPL-2.1-or-later)
 #   $LIBDIR/titania/ffmpeg/{x86_64,i386}    Titania's own FFmpeg (GPL-2.0-or-later with libx264), used before the system's
 #   $LIBDIR/titania/lib/{x86_64,i386}       Titania's own ICU, libxml2, libxslt, libturbojpeg (licences: lib/LICENSE.*)
@@ -101,7 +101,10 @@ tree() {   # src dst
         own_dir "$2/${d#./}"
     done
     (cd "$1" && find . -type f ! -name '.*' | LC_ALL=C sort) | while IFS= read -r f; do
-        file 644 "$1/${f#./}" "$2/${f#./}"
+        case $f in
+            *.so|*.so.*) file 755 "$1/${f#./}" "$2/${f#./}" ;;
+            *) file 644 "$1/${f#./}" "$2/${f#./}" ;;
+        esac
     done
 }
 

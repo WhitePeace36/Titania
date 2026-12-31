@@ -45,6 +45,7 @@ Build-Depends:
  make,
  meson,
  mingw-w64,
+ mingw-w64-tools,
  nasm,
  ninja-build,
  perl,

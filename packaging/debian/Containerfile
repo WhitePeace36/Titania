@@ -46,6 +46,7 @@ RUN dpkg --add-architecture i386 && \
         make \
         meson \
         mingw-w64 \
+        mingw-w64-tools \
         nasm \
         ninja-build \
         perl \

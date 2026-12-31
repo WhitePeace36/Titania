@@ -49,6 +49,7 @@ BuildRequires:  libstdc++-static%{?_isa}
 BuildRequires:  libstdc++-static(x86-32)
 BuildRequires:  make
 BuildRequires:  meson
+BuildRequires:  mingw-w64-tools
 BuildRequires:  mingw32-gcc
 BuildRequires:  mingw32-gcc-c++
 BuildRequires:  mingw32-winpthreads-static
