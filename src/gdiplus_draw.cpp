@@ -26,7 +26,7 @@ using namespace gp;
 
 #define TT_NOSP __attribute__((no_stack_protector))
 
-extern bool tt_gdi_dib32_info(HANDLE h, uint8_t **top, int *pitch, int *w, int *h_out);
+extern bool tt_gdi_dc_dib32_info(HDC hdc, HANDLE *out_bm, bool *out_mono, uint8_t **top, int *pitch, int *w, int *h_out);
 
 namespace {
 WINAPI TT_NOSP bool gp_mem_readable(const void *p, size_t n)
@@ -206,6 +206,7 @@ struct Surf {
     HDC dib_dc = nullptr; HANDLE dib_old = nullptr;
     HANDLE cur_bm = nullptr;
     bool cur_bm_known = false;
+    bool mono_ddb = false;
     bool direct_dib = false;
     ~Surf() {
         if (dib_dc) {
@@ -260,7 +261,7 @@ const wic_pf *pf_pbgra() { return wic_pf_find(GUID_WICPixelFormat32bppPBGRA); }
 GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s, bool overwrite = false)
 {
     s.x0 = x0; s.y0 = y0; s.w = x1 - x0; s.h = y1 - y0;
-    s.cur_bm = nullptr; s.cur_bm_known = false; s.direct_dib = false;
+    s.cur_bm = nullptr; s.cur_bm_known = false; s.mono_ddb = false; s.direct_dib = false;
     if (g->bmp) {
         GpBitmap *b = g->bmp;
         if (b->locked) return WrongState;
@@ -273,17 +274,23 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s, bool
         return gp_bitmap_read(b, GpRect{ x0, y0, s.w, s.h }, pf_pbgra(), s.p, s.stride);
     }
     const Gdi &f = gdi();
-    HANDLE cur_bm = f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr;
-    s.cur_bm = cur_bm;
-    s.cur_bm_known = (f.GetCurrentObject != nullptr);
-    /* Fast direct rasterization into an unmodified 32bpp BI_RGB DIB section (zero BitBlt / zero GetObjectW). */
-    if (g->hdc_dib_top && cur_bm == g->hdc_dib && g->hdc_clip_valid &&
-        x0 >= 0 && y0 >= 0 && x1 <= g->hdc_dib_w && y1 <= g->hdc_dib_h) {
-        s.p = g->hdc_dib_top + (intptr_t)y0 * g->hdc_dib_stride + (size_t)x0 * 4;
-        s.stride = g->hdc_dib_stride;
+    /* Live query under one GDI shared-lock: gets cur_bm, mono_ddb, and live 32bpp DIB backing with zero handle-reuse risk. */
+    uint8_t *dtop = nullptr;
+    int dpitch = 0, dw = 0, dh = 0;
+    HANDLE cur_bm = nullptr;
+    bool mono_ddb = false;
+    bool is_dib32 = tt_gdi_dc_dib32_info(g->hdc, &cur_bm, &mono_ddb, &dtop, &dpitch, &dw, &dh);
+    if (is_dib32 && cur_bm == g->hdc_dib && g->hdc_clip_valid &&
+        x0 >= 0 && y0 >= 0 && x1 <= dw && y1 <= dh) {
+        s.p = dtop + (intptr_t)y0 * dpitch + (size_t)x0 * 4;
+        s.stride = dpitch;
         s.direct_dib = true;
         return Ok;
     }
+    if (!cur_bm && f.GetCurrentObject) cur_bm = f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */);
+    s.cur_bm = cur_bm;
+    s.cur_bm_known = (cur_bm != nullptr || f.GetCurrentObject != nullptr);
+    s.mono_ddb = mono_ddb;
     if (!g->memdc || s.w > g->dibw || s.h > g->dibh) {
         INT w = std::max(s.w, g->dibw), h = std::max(s.h, g->dibh);
         BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
@@ -356,20 +363,13 @@ GpStatus surf_end(GpGraphics *g, Surf &s)
         }
     }
     /* A 1 bpp monochrome DDB matches against memdc's 0x00ffffff bk_color (alpha 0); clear alpha and threshold */
-    if (dst_dc == g->hdc && cur_bm) {
-        if (cur_bm != g->last_bm) {
-            BITMAP_ bm = {};
-            g->last_bm = cur_bm;
-            g->last_bm_mono = (f.GetObjectW(cur_bm, sizeof bm, &bm) >= (int)sizeof bm && bm.bmBitsPixel == 1 && !bm.bmBits);
-        }
-        if (g->last_bm_mono) {
-            for (INT y = 0; y < s.h; y++) {
-                uint32_t *row = (uint32_t *)(s.p + (intptr_t)y * s.stride);
-                for (INT x = 0; x < s.w; x++) {
-                    uint32_t p = row[x];
-                    UINT lum = (((p >> 16) & 0xff) * 77 + ((p >> 8) & 0xff) * 150 + (p & 0xff) * 29) >> 8;
-                    row[x] = lum >= 128 ? 0x00ffffffu : 0u;
-                }
+    if (dst_dc == g->hdc && s.mono_ddb) {
+        for (INT y = 0; y < s.h; y++) {
+            uint32_t *row = (uint32_t *)(s.p + (intptr_t)y * s.stride);
+            for (INT x = 0; x < s.w; x++) {
+                uint32_t p = row[x];
+                UINT lum = (((p >> 16) & 0xff) * 77 + ((p >> 8) & 0xff) * 150 + (p & 0xff) * 29) >> 8;
+                row[x] = lum >= 128 ? 0x00ffffffu : 0u;
             }
         }
     }
@@ -1623,20 +1623,8 @@ WINAPI TT_NOSP GpGraphics *new_hdc_graphics(HDC hdc)
         HANDLE cur_bm = f.GetCurrentObject(hdc, 7 /* OBJ_BITMAP */);
         if (cur_bm) {
             DIBSECTION_ ds = {};
-            int got = f.GetObjectW(cur_bm, sizeof ds, &ds);
-            g->last_bm = cur_bm;
-            g->last_bm_mono = (got >= (int)sizeof(BITMAP_) && ds.dsBm.bmBitsPixel == 1 && !ds.dsBm.bmBits);
-            if (got == (int)sizeof ds && ds.dsBm.bmBits) {
+            if (f.GetObjectW(cur_bm, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits)
                 g->hdc_dib = cur_bm;
-                uint8_t *dtop = nullptr;
-                int dpitch = 0, dw = 0, dh = 0;
-                if (tt_gdi_dib32_info(cur_bm, &dtop, &dpitch, &dw, &dh)) {
-                    g->hdc_dib_top = dtop;
-                    g->hdc_dib_stride = dpitch;
-                    g->hdc_dib_w = dw;
-                    g->hdc_dib_h = dh;
-                }
-            }
         }
     }
     POINT_ vorg = { 0, 0 }, worg = { 0, 0 };
@@ -2932,8 +2920,6 @@ static WINAPI GpStatus tt_GdipSetImageAttributesWrapMode(GpImageAttributes *a, I
     return Ok;
 }
 
-
-
 namespace {
 /* Per-draw precomputed adjustment tables: 256-byte gamma LUT (0 per-pixel powf) + O(log M) sorted remap. */
 struct FastAdj {
@@ -3359,7 +3345,6 @@ void gp_font_dc_release(void *tok, tt::UnwindUndo *u);
 void gp_font_dc_retire(void *tok);
 }
 
-
 namespace {
 struct GpFontDC {
     HDC dc = nullptr;
@@ -3623,8 +3608,6 @@ static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out)
     if (!tt_probe_poke_copy(out, &fam, sizeof(fam))) { gp_family_release(fam); return InvalidParameter; }
     return Ok;
 }
-
-
 
 namespace {
 /* the em size in device pixels and the world -> device scale of the text */

@@ -2563,17 +2563,28 @@ void tt_gdi::select_ref(HGDIOBJ h)
     if (((uint32_t)(uintptr_t)h & 0x00800000u) != 0u) return;
     if (gdi_obj *o = gdi_get_locked(h)) if (!o->stock) o->selected++;
 }
-bool tt_gdi_dib32_info(HGDIOBJ h, uint8_t **top, int *pitch, int *w, int *h_out)
+bool tt_gdi_dc_dib32_info(HDC hdc, HGDIOBJ *out_bm, bool *out_mono, uint8_t **top, int *pitch, int *w, int *h_out)
 {
-    if (!h) return false;
+    if (out_bm) *out_bm = nullptr;
+    if (out_mono) *out_mono = false;
+    if (!hdc) return false;
     gdi_shared_guard_ms sg;
-    gdi_bitmap *b = static_cast<gdi_bitmap *>(sg ? gdi_get_shared(h, G_BITMAP) : gdi_get_locked_raw(h, G_BITMAP));
-    if (!b || !b->dib || !b->argb() || !b->top || b->w <= 0 || b->h <= 0) return false;
-    *top = b->top;
-    *pitch = b->pitch;
-    *w = b->w;
-    *h_out = b->h;
-    return true;
+    gdi_dc *dc = static_cast<gdi_dc *>(sg ? gdi_get_shared(hdc, G_DC) : gdi_get_locked_raw(hdc, G_DC));
+    if (!dc || dc->type != G_MEMDC) return false;
+    if (sg) gdi_obj_fast_lock(dc);
+    HGDIOBJ bm = dc->s.bitmap;
+    if (out_bm) *out_bm = bm;
+    gdi_bitmap *b = bm ? static_cast<gdi_bitmap *>(sg ? gdi_get_shared(bm, G_BITMAP) : gdi_get_locked_raw(bm, G_BITMAP)) : nullptr;
+    if (out_mono && b) *out_mono = (!b->dib && b->bpp == 1);
+    bool ok = (b && b->dib && b->argb() && b->top && b->w > 0 && b->h > 0);
+    if (ok) {
+        *top = b->top;
+        *pitch = b->pitch;
+        *w = b->w;
+        *h_out = b->h;
+    }
+    if (sg) gdi_obj_fast_unlock(dc);
+    return ok;
 }
 
 static WINAPI TT_NOSP BOOL tt_UnrealizeObject(HGDIOBJ h)

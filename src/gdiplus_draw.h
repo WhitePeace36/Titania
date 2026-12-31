@@ -208,10 +208,6 @@ struct GpGraphics {
     bool printer = false;     /* GetDeviceCaps(TECHNOLOGY) == DT_RASPRINTER: UnitDisplay = 1/100 inch */
     bool enhmeta = false;     /* GetObjectType(hdc) == OBJ_ENHMETADC (cached at GdipCreateFromHDC) */
     HANDLE hdc_dib = nullptr; /* DIB section selected in hdc at GdipCreateFromHDC */
-    BYTE *hdc_dib_top = nullptr; /* top-row pointer for direct 32bpp BI_RGB DIB access */
-    INT hdc_dib_stride = 0, hdc_dib_w = 0, hdc_dib_h = 0;
-    HANDLE last_bm = nullptr; /* last OBJ_BITMAP seen on hdc (caches mono DDB check) */
-    bool last_bm_mono = false;
     bool hdc_clip_valid = false;
     INT hdc_clip[4] = {};     /* initial HDC clip box in device coords cached at GdipCreateFromHDC */
     GpMatrix dc_xform;        /* HDC GDI transform captured at GdipCreateFromHDC */

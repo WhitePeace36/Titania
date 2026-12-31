@@ -85,15 +85,20 @@ static void test_ph1_gfx_01_opengl(void)
     glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
     CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0, "PH1-GFX-01: red preserved (%u,%u,%u)", px[0], px[1], px[2]);
 
-    /* Now actually attach a peer context from another thread; peer must see/write back cleanly */
+    /* Now create an unused unshared peer context, draw blue, and do rapid same-context rebinds
+     * (<100ms): peer handoff MUST still see fresh blue (not stale red or blank sentinel). */
     HGLRC rc_peer = wglCreateContext(dc1);
     CHECK(rc_peer != NULL, "PH1-GFX-01: create peer rc");
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 4; i++)
+        CHECK(wglMakeCurrent(dc1, rc1), "PH1-GFX-01: pre-peer same-ctx rebind %d", i);
     GlPeerArg pa = { dc1, rc_peer, 0, FALSE };
     HANDLE th = CreateThread(NULL, 0, gl_peer_thread, &pa, 0, NULL);
     CHECK(th != NULL && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0, "PH1-GFX-01: peer thread");
     CloseHandle(th);
     CHECK(pa.ok, "PH1-GFX-01: peer drew ok");
-    CHECK(pa.seen_rgb == 0xff0000u, "PH1-GFX-01: peer saw red got %06lx", (unsigned long)pa.seen_rgb);
+    CHECK(pa.seen_rgb == 0x0000ffu, "PH1-GFX-01: peer saw blue got %06lx", (unsigned long)pa.seen_rgb);
     CHECK(wglMakeCurrent(NULL, NULL) && wglMakeCurrent(dc1, rc1), "PH1-GFX-01: rebind after peer");
     glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
     CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0, "PH1-GFX-01: saw peer green (%u,%u,%u)", px[0], px[1], px[2]);
@@ -305,7 +310,14 @@ static HRESULT WINAPI dmr_qi(DsMockRes *t, REFIID r, void **p) { (void)t;(void)r
 static ULONG WINAPI dmr_ar(DsMockRes *t) { return (ULONG)InterlockedIncrement(&t->refs); }
 static ULONG WINAPI dmr_rl(DsMockRes *t) {
     LONG r = InterlockedDecrement(&t->refs);
-    if (!r && t->buf) { free(t->buf); t->buf = NULL; free(t); }
+    if (!r) {
+        if (t->buf) {
+            if (t->row_pitch == 0xDEADu) VirtualFree(t->buf, 0, MEM_RELEASE);
+            else free(t->buf);
+            t->buf = NULL;
+        }
+        free(t);
+    }
     return (ULONG)r;
 }
 static HRESULT WINAPI dmr_stub(DsMockRes *t, ...) { (void)t; return E_NOTIMPL; }
@@ -325,6 +337,7 @@ static UINT64 g_ds_stg_sizes[8] = {0};
 static LONG g_ds_exec_calls = 0;
 static LONG g_ds_tex_copies = 0;
 static UINT32 g_ds_fp_pitch_override = 0;
+static int g_ds_stg_ro_mode = 0; /* 1: allocate staging as PAGE_READONLY to verify SIB-PH1-ALC-10 fault recovery */
 static DsMockFence g_ds_int_fence = { g_dmf_vtbl, 1, 0, NULL, 0, 0 };
 
 static HRESULT WINAPI dmo_qi(DsMockObj *t, REFIID r, void **p) { (void)t;(void)r; *p=NULL; return E_NOINTERFACE; }
@@ -399,7 +412,12 @@ static HRESULT WINAPI dmd_res(DsMockObj *t, const void *hp, INT32 hf, const DS_D
     res->vtbl = g_dmr_vtbl;
     res->refs = 1;
     res->size = (size_t)rd->Width;
-    res->buf = (uint8_t *)calloc(1, res->size ? res->size : 1);
+    if (g_ds_stg_ro_mode) {
+        res->row_pitch = 0xDEADu;
+        res->buf = (uint8_t *)VirtualAlloc(NULL, res->size ? res->size : 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    } else {
+        res->buf = (uint8_t *)calloc(1, res->size ? res->size : 1);
+    }
     *p = res;
     return S_OK;
 }
@@ -446,6 +464,7 @@ typedef struct {
     HANDLE stop_ev;
     LONG max_batch_seen;
     LONG total_served;
+    LONG fail_next_first;
 } CustomDecompCtx;
 
 static DWORD WINAPI custom_decomp_worker(void *arg)
@@ -463,11 +482,15 @@ static DWORD WINAPI custom_decomp_worker(void *arg)
         if ((LONG)n > ctx->max_batch_seen) ctx->max_batch_seen = (LONG)n;
         DS_CUSTOM_RES res[16];
         for (UINT32 i = 0; i < n; i++) {
+            res[i].Id = reqs[i].Id;
+            if (i == 0 && InterlockedCompareExchange(&ctx->fail_next_first, 0, 1) == 1) {
+                res[i].Result = E_FAIL;
+                continue;
+            }
             const uint8_t *s = (const uint8_t *)reqs[i].SrcBuffer;
             uint8_t *d = (uint8_t *)reqs[i].DstBuffer;
             for (UINT64 k = 0; k < reqs[i].DstSize && k < reqs[i].SrcSize; k++)
                 d[k] = (uint8_t)(s[k] ^ 0x5Au);
-            res[i].Id = reqs[i].Id;
             res[i].Result = S_OK;
         }
         ctx->cq->lpVtbl->SetRequestResults(ctx->cq, n, res);
@@ -622,7 +645,7 @@ static void test_ph1_gfx_02_03_04_dstorage(void)
     IDStorageCustomDecompQueue1 *cq = NULL;
     CHECK(fac->lpVtbl->QueryInterface(fac, &IID_DSCustom1, (void **)&cq) == S_OK && cq, "PH1-GFX-03: QI custom queue");
     if (cq) {
-        CustomDecompCtx cctx = { cq, CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0 };
+        CustomDecompCtx cctx = { cq, CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0, 0 };
         HANDLE cth = CreateThread(NULL, 0, custom_decomp_worker, &cctx, 0, NULL);
         const int N = 8;
         uint8_t c_in[8][256], c_out[8][256];
@@ -653,6 +676,26 @@ static void test_ph1_gfx_02_03_04_dstorage(void)
         done_mem_chk:;
         }
         CHECK(cctx.max_batch_seen > 1, "PH1-GFX-03: mem custom queue depth > 1 (max_batch=%ld)", cctx.max_batch_seen);
+
+        /* Review item 4: submission-order FirstFailure on MEMORY custom batch with mid-batch prep error */
+        InterlockedExchange(&cctx.fail_next_first, 1);
+        for (int i = 0; i < 3; i++) {
+            DS_REQUEST cr = {0};
+            cr.Options.CompressionFormat = DS_COMP_CUSTOM_0;
+            cr.Options.Types = DS_SOURCE_MEMORY | (DS_DST_MEMORY << 1);
+            cr.Source.Memory.Source = c_in[i];
+            cr.Source.Memory.Size = 256;
+            cr.Destination.Memory.Buffer = c_out[i];
+            cr.Destination.Memory.Size = (i == 1) ? 128u : 256u; /* item 1 fails prep */
+            cr.UncompressedSize = 256;
+            q->lpVtbl->EnqueueRequest(q, &cr);
+        }
+        q->lpVtbl->EnqueueStatus(q, sa, 3);
+        q->lpVtbl->Submit(q);
+        for (int i = 0; i < 5000 && !sa->lpVtbl->IsComplete(sa, 3); i++) Sleep(1);
+        CHECK(sa->lpVtbl->GetHResult(sa, 3) == E_FAIL,
+              "PH1-GFX-03: mem batch preserves item 0 E_FAIL before item 1 prep err (got 0x%08lx)",
+              (unsigned long)sa->lpVtbl->GetHResult(sa, 3));
 
         /* Wave 3 on FILE queue */
         WCHAR tmpdir[MAX_PATH], tmpfile[MAX_PATH];
@@ -692,6 +735,26 @@ static void test_ph1_gfx_02_03_04_dstorage(void)
                 for (int j = 0; j < 256; j++)
                     if (c_out[i][j] != (uint8_t)(i * 31 + j)) { CHECK(0, "PH1-GFX-03: file data mismatch"); goto done_file_chk; }
         done_file_chk:;
+            /* Review item 4: submission-order FirstFailure on FILE custom batch with mid-batch prep error */
+            InterlockedExchange(&cctx.fail_next_first, 1);
+            for (int i = 0; i < 3; i++) {
+                DS_REQUEST cr = {0};
+                cr.Options.CompressionFormat = DS_COMP_CUSTOM_0;
+                cr.Options.Types = DS_SOURCE_FILE | (DS_DST_MEMORY << 1);
+                cr.Source.File.File = dsf;
+                cr.Source.File.Offset = (UINT64)i * 256u;
+                cr.Source.File.Size = 256;
+                cr.Destination.Memory.Buffer = (i == 1) ? (void *)(uintptr_t)0x1000u : c_out[i];
+                cr.Destination.Memory.Size = 256;
+                cr.UncompressedSize = 256;
+                fq->lpVtbl->EnqueueRequest(fq, &cr);
+            }
+            fq->lpVtbl->EnqueueStatus(fq, sa, 3);
+            fq->lpVtbl->Submit(fq);
+            for (int i = 0; i < 5000 && !sa->lpVtbl->IsComplete(sa, 3); i++) Sleep(1);
+            CHECK(sa->lpVtbl->GetHResult(sa, 3) == E_FAIL,
+                  "PH1-GFX-03: file batch preserves item 0 E_FAIL before item 1 prep err (got 0x%08lx)",
+                  (unsigned long)sa->lpVtbl->GetHResult(sa, 3));
             fq->lpVtbl->Close(fq);
             fq->lpVtbl->Release(fq);
             dsf->lpVtbl->Close(dsf);
@@ -705,11 +768,37 @@ static void test_ph1_gfx_02_03_04_dstorage(void)
         cq->lpVtbl->Release(cq);
     }
 
+    q->lpVtbl->Close(q);
+    q->lpVtbl->Release(q);
+
+    /* SIB-PH1-ALC-10: PAGE_READONLY staging pointer caught cleanly via tt_poke_copy_raw without crashing */
+    g_ds_stg_ro_mode = 1;
+    IDStorageQueue *q_ro = NULL;
+    CHECK(fac->lpVtbl->CreateQueue(fac, &qd, &IID_DSQueue, (void **)&q_ro) == S_OK && q_ro, "SIB-PH1-ALC-10: CreateQueue RO");
+    if (q_ro) {
+        DS_REQUEST r = {0};
+        r.Options.CompressionFormat = DS_COMP_NONE;
+        r.Options.Types = DS_SOURCE_MEMORY | (DS_DST_BUFFER << 1);
+        r.Source.Memory.Source = src_data;
+        r.Source.Memory.Size = 4096;
+        r.Destination.Buffer.Resource = dst_buf;
+        r.Destination.Buffer.Offset = 0;
+        r.Destination.Buffer.Size = 4096;
+        r.UncompressedSize = 4096;
+        q_ro->lpVtbl->EnqueueRequest(q_ro, &r);
+        q_ro->lpVtbl->EnqueueStatus(q_ro, sa, 0);
+        q_ro->lpVtbl->Submit(q_ro);
+        for (int i = 0; i < 5000 && !sa->lpVtbl->IsComplete(sa, 0); i++) Sleep(1);
+        CHECK(sa->lpVtbl->IsComplete(sa, 0) && sa->lpVtbl->GetHResult(sa, 0) == (HRESULT)0x89240038u,
+              "SIB-PH1-ALC-10: RO staging returns E_DS_ACCESS_VIOLATION (hr=0x%08lx)", (unsigned long)sa->lpVtbl->GetHResult(sa, 0));
+        q_ro->lpVtbl->Close(q_ro);
+        q_ro->lpVtbl->Release(q_ro);
+    }
+    g_ds_stg_ro_mode = 0;
+
     CloseHandle(user_fe.ev);
     dmr_rl(dst_buf);
     free(src_data);
-    q->lpVtbl->Close(q);
-    q->lpVtbl->Release(q);
     sa->lpVtbl->Release(sa);
     fac->lpVtbl->Release(fac);
     FreeLibrary(hds);
@@ -1322,6 +1411,40 @@ static void test_ph1_gfx_11_gdiplus(void)
         pDelG(g);
         SelectObject(hdc, old);
         DeleteObject(dib24);
+        DeleteDC(hdc);
+    }
+
+    /* 4. Review item 9: DIB deselected + deleted + 8-bit handle-gen wrap + smaller DIB selected */
+    {
+        HDC hdc = CreateCompatibleDC(NULL);
+        BITMAPINFO bi = {0};
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = 64; bi.bmiHeader.biHeight = -64;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        DWORD *bits1 = NULL;
+        HBITMAP dib1 = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, (void **)&bits1, NULL, 0);
+        HGDIOBJ old = SelectObject(hdc, dib1);
+        void *g = NULL;
+        CHECK(pFromHdc(hdc, &g) == 0 && g, "PH1-GFX-11: wrap CreateFromHDC");
+        CHECK(pClear(g, 0xFF00FF00u) == 0, "PH1-GFX-11: wrap initial clear");
+        SelectObject(hdc, old);
+        DeleteObject(dib1);
+        bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16;
+        for (int i = 0; i < 260; i++) {
+            DWORD *tmp_bits = NULL;
+            HBITMAP tmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, (void **)&tmp_bits, NULL, 0);
+            if (tmp) DeleteObject(tmp);
+        }
+        DWORD *bits2 = NULL;
+        HBITMAP dib2 = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, (void **)&bits2, NULL, 0);
+        SelectObject(hdc, dib2);
+        CHECK(pFillR(g, br_red, 0, 0, 64, 64) == 0, "PH1-GFX-11: draw after DIB delete+gen wrap");
+        CHECK(bits2[0] == 0xFFFF0000u && bits2[15 * 16 + 15] == 0xFFFF0000u,
+              "PH1-GFX-11: live smaller DIB drawn safely (%#lx,%#lx)",
+              (unsigned long)bits2[0], (unsigned long)bits2[15 * 16 + 15]);
+        pDelG(g);
+        SelectObject(hdc, old);
+        DeleteObject(dib2);
         DeleteDC(hdc);
     }
 

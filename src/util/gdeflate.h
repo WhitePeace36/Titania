@@ -1128,7 +1128,6 @@ struct DecompPool {
     {
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid != 0 && opid != tt_self_pid()) return;
-        std::vector<pthread_t> to_join;
         {
             tt::ScopedLock lk(mu);
             shutting_down = true;
@@ -1136,15 +1135,18 @@ struct DecompPool {
                 if (wp && wp->started) {
                     __atomic_or_fetch(&wp->state, kStateStop, __ATOMIC_ACQ_REL);
                     tt_futex_wake(&wp->state, 1);
-                    if (tt::try_vec_grow(to_join, to_join.size() + 1u))
-                        to_join.push_back(wp->th);
-                    wp->started = false;
                 }
             }
             for (DecompScratch *sc : scratch_free) delete sc;
             scratch_free.clear();
         }
-        for (pthread_t th : to_join) pthread_join(th, nullptr);
+        /* shutting_down == true makes slots immutable for the rest of teardown. */
+        for (auto &wp : slots) {
+            if (wp && wp->started) {
+                wp->started = false;
+                pthread_join(wp->th, nullptr);
+            }
+        }
     }
 
     DecompScratch *acquire_scratch()

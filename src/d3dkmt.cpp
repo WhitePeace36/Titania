@@ -3848,10 +3848,11 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
             tt::ScopedLock hl(g_kmt_hwmon_mu);
             KmtHwmonCacheSlot &slot = g_kmt_hwmon_cache[ent.adapter_idx];
             uint32_t s = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
-            __atomic_store_n(&slot.seq, s + 1u, __ATOMIC_RELEASE);
-            slot.temp = ap.Temperature;
-            slot.fan = ap.FanRPM;
-            slot.at_100ns = now;
+            __atomic_store_n(&slot.seq, s + 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&slot.temp, ap.Temperature, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.fan, ap.FanRPM, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.at_100ns, now, __ATOMIC_RELAXED);
             __atomic_store_n(&slot.seq, s + 2u, __ATOMIC_RELEASE);
         }
         return tt_poke_copy(d.pPrivateDriverData, &ap, sizeof ap) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;

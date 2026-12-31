@@ -2520,6 +2520,16 @@ static void gl_flush_peer_to_surf()
     pthread_mutex_unlock(&gl_lock);
     free(old_px);
 }
+static bool gl_has_peer_eligible_ctx_locked(const glctx *self)
+{
+    for (const auto &kv : contexts) {
+        const glctx *o = kv.second;
+        if (o && o != self && !o->is_bitmap && !o->used && !o->share &&
+            (!o->group || o->group.use_count() == 1))
+            return true;
+    }
+    return false;
+}
 static void gl_snapshot_surf_for_peer(bool rebind = false)
 {
     if (!cur_ctx || cur_ctx->is_peer || cur_ctx->is_bitmap || !cur_draw) return;
@@ -2529,8 +2539,9 @@ static void gl_snapshot_surf_for_peer(bool rebind = false)
     h = cur_draw->h;
     int64_t now = tt_vblank_now(), before = cur_draw->peer_ns;
     if (rebind) cur_draw->peer_ns = now;
-    /* a loop of frames with no active peer contexts: skip full-screen glReadPixels until a peer actually attaches */
-    if (rebind && peer_ctx_count == 0 && before && now - before < 100000000) {
+    /* a loop of frames with no active or peer-eligible contexts: skip full-screen glReadPixels */
+    if (rebind && peer_ctx_count == 0 && !gl_has_peer_eligible_ctx_locked(cur_ctx) &&
+        before && now - before < 100000000) {
         __atomic_store_n(&cur_draw->peer_skipped, true, __ATOMIC_RELAXED);
         cur_ctx->seen_peer_gen = cur_draw->peer_gen;
         w = 0;
