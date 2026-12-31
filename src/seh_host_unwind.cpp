@@ -509,6 +509,24 @@ extern "C" WINAPI __attribute__((noinline, cold)) void *tt_fiber_tls_get_or_init
     if (dtor) dtor(obj);
     return existing;
 }
+static uint64_t g_next_fiber_id;
+extern "C" WINAPI __attribute__((noinline, cold)) uint64_t tt_fiber_id_slow(void)
+{
+    tt_fiber_tls *t = tt_cur_fiber_tls;
+    if (!t) {
+        free_at_thread_end();
+        tt_nosuspend_enter();
+        t = tt_cur_fiber_tls;
+        if (!t) {
+            t = (tt_fiber_tls *)calloc(1, sizeof *t);
+            if (t) tt_cur_fiber_tls = t;
+        }
+        tt_nosuspend_leave();
+        if (!t) return (1ull << 63) | (uint64_t)(uintptr_t)pthread_self();
+    }
+    if (!t->id) t->id = __atomic_add_fetch(&g_next_fiber_id, 1u, __ATOMIC_RELAXED);
+    return t->id;
+}
 extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
 {
     tt_undo_list::entry e = tt_undos.e[i];

@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
@@ -1897,7 +1898,7 @@ struct FwpSubPtr {
 };
 struct ActiveSubCb {
     FwpSubPtr sub;
-    std::thread::id tid;
+    uint64_t fid;
     ActiveSubCb *next_retired = nullptr;
 };
 
@@ -2999,7 +3000,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
     if (!q) { notifs.clear(); return; }
     tt::UnwindUndo q_unwind(q, [](void *p) { delete static_cast<std::vector<DispatchedNotif> *>(p); });
     FwpEngine &eng = engine();
-    auto self = std::this_thread::get_id();
+    uint64_t self = tt_fiber_id();
     for (auto &n : *q) {
         ActiveSubCb *rec = nullptr;
         void *cb = nullptr;
@@ -3073,12 +3074,12 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
 
 void drain_sub_locked(FwpEngine &eng, const FwpSubPtr &sub)
 {
-    auto self = std::this_thread::get_id();
+    uint64_t self = tt_fiber_id();
     for (;;) {
         if (tt_process_only_exiter()) break;
         bool busy = false;
         for (const ActiveSubCb *r : sub->active_cbs)
-            if (r->tid != self) { busy = true; break; }
+            if (r->fid != self) { busy = true; break; }
         if (!busy) break;
         tt_cond_wait_look(&eng.sub_cv, &eng.lock);
     }

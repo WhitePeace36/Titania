@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/fiber_tls.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -843,7 +844,7 @@ public:
     FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
     struct ChangeToken {
         Graph *g = nullptr;
-        pthread_t tid{};
+        uint64_t tid = 0;
         ChangeToken *next_retired = nullptr;
         static inline ChangeToken *retired_head = nullptr;
         static void drain_retired()
@@ -863,13 +864,13 @@ public:
     static inline tt_retire_drain_hook quartz_drain_hook_ = {
         [] { AsyncGate::drain_retired(); ChangeToken::drain_retired(); }, nullptr, 0u, 0u
     };
-    struct Changer { pthread_t thread; enum Kind { Change, Start, Stop } kind; };
-    std::vector<Changer> changers_;       /* the threads in start_filters() (Start), in stop() (Stop) and those with another Changing */
-    unsigned late_stops_ = 0;             /* Stops of threads that are not in changers_ */
+    struct Changer { uint64_t thread; enum Kind { Change, Start, Stop } kind; };
+    std::vector<Changer> changers_;       /* the fibers in start_filters() (Start), in stop() (Stop) and those with another Changing */
+    unsigned late_stops_ = 0;             /* Stops of fibers that are not in changers_ */
     HANDLE async_thread_ = nullptr;
     pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for async_cond_ and the members above from run_pending_ on */
     pthread_cond_t async_cond_ = PTHREAD_COND_INITIALIZER;   /* with async_lock_ (non-recursive) */
-    pthread_t async_tid_{};
+    uint64_t async_tid_ = 0;
     bool async_tid_set_ = false;
     REFERENCE_TIME start_ = 0, pause_stream_ = 0;
     bool started_ = false;           /* the filters were told to run at start_ since the state became State_Running */
@@ -2781,32 +2782,34 @@ public:
             tt::cond_wait_answering(&async_cond_, &async_lock_);
         }
         if (!tok || !tt::try_vec_grow(changers_, changers_.size() + 1)) return;
-        pthread_t tid = pthread_self();
+        uint64_t tid = tt_fiber_id();
         changers_.push_back({ tid, Changer::Stop });
         tok->tid = tid;
         tok->g = this;
     }
-    /* called from a filter's Run (`start`) or from any change of state on this thread (async_lock_ held) */
+    /* called from a filter's Run (`start`) or from any change of state on this fiber (async_lock_ held) */
     bool changing_here_locked(bool start = false)
     {
-        for (const Changer &c : changers_) if (pthread_equal(c.thread, pthread_self()) && (c.kind == Changer::Start || !start)) return true;
+        uint64_t self = tt_fiber_id();
+        for (const Changer &c : changers_) if (c.thread == self && (c.kind == Changer::Start || !start)) return true;
         return false;
     }
-    /* another thread is in the middle of a change, or the worker still has the graph's reference from one (async_lock_ held;
+    /* another fiber is in the middle of a change, or the worker still has the graph's reference from one (async_lock_ held;
      * bug: GetState came back first, and the graph lived on for a moment after its last Release). stops: a Stop counts too */
     bool changing_elsewhere_locked(bool stops = false)
     {
-        if (worker_ref_ && !(async_tid_set_ && pthread_equal(pthread_self(), async_tid_))) return true;
+        if (worker_ref_ && !(async_tid_set_ && async_tid_ == tt_fiber_id())) return true;
         if (changing_here_locked()) return false;
         for (const Changer &c : changers_) if (stops || c.kind != Changer::Stop) return true;
         return false;
     }
-    /* a Run or Pause gave up waiting for another thread's Stop, which waits for this very thread (a streaming thread that it
+    /* a Run or Pause gave up waiting for another fiber's Stop, which waits for this very fiber (a streaming thread that it
      * joins; Windows hangs there): the Stop wins, no filter is started behind its back */
     bool stop_elsewhere()
     {
+        uint64_t self = tt_fiber_id();
         tt::ScopedLock al(async_lock_);
-        for (const Changer &c : changers_) if (c.kind == Changer::Stop && !pthread_equal(c.thread, pthread_self())) return true;
+        for (const Changer &c : changers_) if (c.kind == Changer::Stop && c.thread != self) return true;
         return false;
     }
     /* This thread changes the filters' state or is about to, and the calls of other threads wait for it. Windows holds the graph's lock over the whole of Run, Pause and a seek (bug: Stop on another thread
@@ -2845,15 +2848,15 @@ public:
         tt::ScopedLock al(async_lock_);
         while (changing_elsewhere_locked(true) && tt_monotonic_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
         if (!tok || !tt::try_vec_grow(changers_, changers_.size() + 1)) return;
-        pthread_t tid = pthread_self();
+        uint64_t tid = tt_fiber_id();
         changers_.push_back({ tid, Changer::Change });
         tok->tid = tid;
         tok->g = this;
     }
-    void change_over_locked(pthread_t tid)
+    void change_over_locked(uint64_t tid)
     {
         for (size_t i = changers_.size(); i--;)
-            if (pthread_equal(changers_[i].thread, tid)) { changers_.erase(changers_.begin() + (long)i); break; }
+            if (changers_[i].thread == tid) { changers_.erase(changers_.begin() + (long)i); break; }
         pthread_cond_broadcast(&async_cond_);
     }
     static void change_over(void *p)   /* at_end=true safe: an exception, longjmp, or TerminateThread leaves the change */
@@ -2900,7 +2903,7 @@ public:
                 started_ = true;
                 told_ = INT64_MIN;
                 if (tok && tt::try_vec_grow(changers_, changers_.size() + 1)) {
-                    pthread_t tid = pthread_self();
+                    uint64_t tid = tt_fiber_id();
                     changers_.push_back({ tid, Changer::Start });
                     tok->tid = tid;
                     tok->g = this;
@@ -2939,7 +2942,7 @@ public:
         size_t base = 0;
         {
             tt::ScopedLock al(async_lock_);
-            on_worker = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
+            on_worker = async_tid_set_ && async_tid_ == tt_fiber_id();
             if (on_worker) {
                 base = worker_boxes_.size();
                 worker_boxes_.insert(worker_boxes_.end(), fs.begin(), fs.end());
@@ -3006,7 +3009,7 @@ public:
         }
         if (async_tid_set_) {
             for (size_t i = changers_.size(); i--;)
-                if (pthread_equal(changers_[i].thread, async_tid_))
+                if (changers_[i].thread == async_tid_)
                     changers_.erase(changers_.begin() + (long)i);
         }
         pthread_cond_broadcast(&async_cond_);
@@ -3045,7 +3048,7 @@ public:
             if (__atomic_load_n(&gate->abandoned, __ATOMIC_ACQUIRE) || g->async_quit_ || tt_process_only_exiter()) {
                 g = nullptr;
             } else {
-                g->async_tid_ = pthread_self();
+                g->async_tid_ = tt_fiber_id();
                 g->async_tid_set_ = true;
             }
         }
@@ -3395,7 +3398,7 @@ public:
         {
             const uint64_t start_deadline = std::max(deadline, now0 + 10000000);
             tt::ScopedLock al(async_lock_);
-            bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
+            bool on_async = async_tid_set_ && async_tid_ == tt_fiber_id();
             const bool in_sent = in_sent_message();   /* that can be from the filter's Run, which waits for this very handler */
             while (!on_async) {
                 const uint64_t end = run_pending_ ? deadline : !in_sent && changing_elsewhere_locked() ? start_deadline : 0;

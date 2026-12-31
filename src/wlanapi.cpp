@@ -13,6 +13,7 @@
 #include "netlist.h"
 #include "iphlpapi_shared.h"
 #include "util/box_vec.h"
+#include "util/fiber_tls.h"
 #include "util/poll_eintr.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -1095,7 +1096,7 @@ bool find_wlan_if(const GUID *guid, wlan_if_snap *out)
 struct active_cb_rec {
     size_t idx;
     uint32_t gen;
-    pthread_t tid;
+    uint64_t fid;
     uint32_t epoch;
     active_cb_rec *next_retired = nullptr;
 };
@@ -1220,9 +1221,9 @@ wlan_handle *lookup_handle_locked(wlan_state &st, HANDLE h, size_t *idx_out = nu
 
 bool has_other_cb_locked(const wlan_handle &h, bool filter_epoch = false, uint32_t max_epoch = 0)
 {
-    pthread_t self = pthread_self();
+    uint64_t self = tt_fiber_id();
     for (const active_cb_rec *r : h.active_cbs) {
-        if (pthread_equal(r->tid, self)) continue;
+        if (r->fid == self) continue;
         if (filter_epoch && (int32_t)(r->epoch - max_epoch) > 0) continue;
         return true;
     }
@@ -1291,7 +1292,7 @@ TT_RETIRE_DRAIN_HOOK(g_wlan_cb_drain_hook, wlan_drain_retired_cbs_hook)
     nd.InterfaceGuid = guid;
     nd.dwDataSize = data_size;
     nd.pData = const_cast<void *>(data);
-    pthread_t self = pthread_self();
+    uint64_t self = tt_fiber_id();
     for (const target &t : targets) {
         WLAN_NOTIFICATION_CALLBACK_ cb = nullptr;
         void *ctx = nullptr;
@@ -1695,7 +1696,7 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
         e->callback_ctx = nullptr;
         e->cb_epoch++;
         if (has_other_cb_locked(st.handles[idx]) && !tt_process_only_exiter()) {
-            wrec = new (std::nothrow) active_cb_rec{ idx, my_gen, pthread_t{}, 0 };
+            wrec = new (std::nothrow) active_cb_rec{ idx, my_gen, 0, 0 };
             if (wrec) {
                 e->waiters++;
                 w_undo.held(wrec);
@@ -1770,7 +1771,7 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
         e->callback_ctx = new_ctx;
         e->has_last = false;
         if (need_drain && has_other_cb_locked(st.handles[idx], true, drain_epoch) && !tt_process_only_exiter()) {
-            active_cb_rec *wrec = new (std::nothrow) active_cb_rec{ idx, my_gen, pthread_t{}, 0 };
+            active_cb_rec *wrec = new (std::nothrow) active_cb_rec{ idx, my_gen, 0, 0 };
             if (wrec) {
                 e->waiters++;
                 w_undo.held(wrec);

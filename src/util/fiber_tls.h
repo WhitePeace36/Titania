@@ -14,6 +14,7 @@ struct tt_fiber_tls_slot {
 struct tt_fiber_tls {
     tt_fiber_tls_slot *slots;
     uint32_t cap;
+    uint64_t id;
 };
 
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_fiber_tls *tt_cur_fiber_tls;
@@ -21,7 +22,16 @@ extern "C" WINAPI __attribute__((visibility("hidden"), noinline, cold)) uint32_t
 extern "C" WINAPI __attribute__((visibility("hidden"), noinline, cold)) tt_fiber_tls *tt_fiber_tls_ensure(uint32_t key);
 extern "C" WINAPI __attribute__((visibility("hidden"), noinline, cold)) void *tt_fiber_tls_get_or_init(
     uint32_t key, void *(*init)(void), void (*dtor)(void *));
+extern "C" WINAPI __attribute__((visibility("hidden"), noinline, cold)) uint64_t tt_fiber_id_slow(void);
 extern "C" __attribute__((visibility("hidden"))) void tt_fiber_tls_free(void *raw);
+
+/* Stable monotonic per-fiber ID (swapped on SwitchToFiber, preserved across ConvertThreadToFiber/ConvertFiberToThread). */
+static inline __attribute__((always_inline)) uint64_t tt_fiber_id(void)
+{
+    tt_fiber_tls *t = tt_cur_fiber_tls;
+    if (__builtin_expect(t != nullptr && t->id != 0, 1)) return t->id;
+    return tt_fiber_id_slow();
+}
 
 namespace tt {
 

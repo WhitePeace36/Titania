@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "util/audio_keep.h"
+#include "util/fiber_tls.h"
 #include "util/known_wait.h"
 #include "util/com_alloc.h"
 #include "util/code_ptr.h"
@@ -253,6 +254,7 @@ struct wave_out {
     UINT32 bufsize = 0;
     HANDLE thread = nullptr, event = nullptr;
     DWORD tid = 0;
+    uint64_t worker_fid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
     wave_out() = default;
@@ -754,6 +756,7 @@ DWORD WINAPI worker(void *arg)
     }
     {
         tt::ScopedLock l(w->lock);
+        __atomic_store_n(&w->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
         w->init_hr = hr;
         w->ready = true;
     }
@@ -1014,7 +1017,9 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
         }
     }
     if (exiting) return MMSYSERR_NOERROR;
-    bool self = tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
+    uint64_t wfid = __atomic_load_n(&w->worker_fid, __ATOMIC_ACQUIRE);
+    bool self = (wfid && wfid == tt_fiber_id()) ||
+                (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid);
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
@@ -1371,6 +1376,7 @@ struct wave_in {
     IAudioCaptureClient_ *capture = nullptr;
     HANDLE thread = nullptr, event = nullptr;
     DWORD tid = 0;
+    uint64_t worker_fid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
     wave_in() = default;
@@ -1470,6 +1476,7 @@ DWORD WINAPI in_worker(void *arg)
     }
     {
         tt::ScopedLock l(w->lock);
+        __atomic_store_n(&w->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
         w->init_hr = hr;
         w->ready = true;
     }
@@ -1683,7 +1690,9 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         }
     }
     if (exiting) return MMSYSERR_NOERROR;
-    bool self = tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
+    uint64_t wfid = __atomic_load_n(&w->worker_fid, __ATOMIC_ACQUIRE);
+    bool self = (wfid && wfid == tt_fiber_id()) ||
+                (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid);
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);

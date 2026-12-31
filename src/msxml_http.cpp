@@ -12,6 +12,7 @@
 #include "oleauto.h"
 #include "util/oleaut_decl.h"
 #include "util/disp_table.h"
+#include "util/fiber_tls.h"
 #include "http.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -330,7 +331,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
     pthread_cond_t sink_cv = PTHREAD_COND_INITIALIZER;
-    struct SinkPinRec { HttpRequest *req; IDispatch *disp; pthread_t tid; SinkPinRec *next_retired = nullptr; };
+    struct SinkPinRec { HttpRequest *req; IDispatch *disp; uint64_t fid; SinkPinRec *next_retired = nullptr; };
     std::vector<SinkPinRec *> sink_pinners;
     SinkPinRec *retired_sink_pins = nullptr;
     LONG state = UNINITIALIZED;        /* what the caller sees; async changes arrive through `pending` */
@@ -732,7 +733,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         drain_retired_sink_pins();
         IDispatch *d = NULL;
         SinkPinRec *rec = NULL;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt::UnwindUndo pin_unwind(nullptr, sink_pin_undo, true);
         {
             tt::ScopedLock l(mu);
@@ -1535,7 +1536,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         for (;;) {
             IDispatch *d = NULL;
             SinkPinRec *rec = NULL;
-            pthread_t self = pthread_self();
+            uint64_t self = tt_fiber_id();
             tt::UnwindUndo deliv_unwind(nullptr, [](void *p) {
                 if (!p) return;
                 auto *x = static_cast<HttpRequest *>(p);
@@ -1779,7 +1780,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             d->AddRef();
         }
         IDispatch *old = NULL;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
             tt::ScopedLock l(mu);
@@ -1790,7 +1791,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     if (tt_process_only_exiter()) break;
                     bool busy = false;
                     for (const SinkPinRec *p : sink_pinners) {
-                        if (p->disp == old && !pthread_equal(p->tid, self)) { busy = true; break; }
+                        if (p->disp == old && p->fid != self) { busy = true; break; }
                     }
                     if (!busy) break;
                     tt_cond_wait_look(&sink_cv, &mu);

@@ -10,6 +10,7 @@
  */
 #include "http.h"
 #include "util/ascii.h"
+#include "util/fiber_tls.h"
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/guest_copy.h"
@@ -4070,6 +4071,7 @@ static void cb_worker_job_undo(void *arg)
     {
         tt::PlainLock lk(w->mu);
         w->active = false;
+        w->active_fid = 0;
         if ((!w->q.empty() || (w->quit && w->on_exit && !tt_process_is_terminating())) && st->rnode) {
             /* Keep w->running=true and hand off intrusively so queued jobs and on_exit still run */
             need_rescue = true;
@@ -4225,7 +4227,7 @@ static WINAPI DWORD cb_worker_main(void *)
                     f = std::move(w->q.front());
                     w->q.pop_front();
                     w->active = true;
-                    w->active_tid = pthread_self();
+                    w->active_fid = tt_fiber_id();
                     job_undo.held(st);
                 }
             }
@@ -4238,6 +4240,7 @@ static WINAPI DWORD cb_worker_main(void *)
             {
                 tt::ScopedLock wlk(w->mu);
                 w->active = false;
+                w->active_fid = 0;
                 job_undo.held(nullptr);
             }
         }
@@ -4310,6 +4313,7 @@ void tt_http_worker::inline_undo(void *arg)
         auto *w = reinterpret_cast<tt_http_worker *>((uintptr_t)arg & ~(uintptr_t)1u);
         tt::PlainLock lk(w->mu);
         w->active = false;
+        w->active_fid = 0;
         w->running = false;
         pthread_cond_broadcast(&w->cv);
         return;
@@ -4322,15 +4326,16 @@ void tt_http_worker::drain_rescued()
 }
 int tt_http_worker::try_enter_inline()
 {
+    uint64_t self = tt_fiber_id();
     tt::ScopedLock lk(mu);
     int st = 0;
     if (!quit && q.empty()) {
         if (!running) {
             running = true;
             active = true;
-            active_tid = pthread_self();
+            active_fid = self;
             st = 2;
-        } else if (active && pthread_equal(active_tid, pthread_self())) {
+        } else if (active && active_fid == self) {
             st = 1;
         }
     }
@@ -4352,6 +4357,7 @@ void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
         {
             tt::ScopedLock lk(mu);
             active = false;
+            active_fid = 0;
             if (!q.empty()) {
                 has_jobs = true;
             } else {
@@ -4393,7 +4399,7 @@ void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
                 f = std::move(q.front());
                 q.pop_front();
                 active = true;
-                active_tid = pthread_self();
+                active_fid = tt_fiber_id();
                 if (ist) ist->active_w = this;
             }
         }
@@ -4403,6 +4409,7 @@ void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
         {
             tt::ScopedLock lk(mu);
             active = false;
+            active_fid = 0;
         }
     }
 }

@@ -26,6 +26,7 @@
 #include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/fiber_tls.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -2641,7 +2642,7 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     bool poll_running_ = false;
     bool poll_stop_ = false;
     bool has_poll_tid_ = false;
-    pthread_t poll_tid_{};
+    uint64_t poll_tid_ = 0;
     LONGLONG last_start_offset_ = 0;
     uint64_t next_timer_order_ = 0;
     uint64_t poll_gen_ = 0;
@@ -3259,7 +3260,7 @@ void PresentationClock::stop_poll()
     tt::ScopedLock l(lock_);
     poll_stop_ = true;
     pthread_cond_broadcast(&poll_cond_);
-    if (has_poll_tid_ && pthread_equal(pthread_self(), poll_tid_)) return;
+    if (has_poll_tid_ && poll_tid_ == tt_fiber_id()) return;
     while (poll_running_ && poll_stop_ && !tt_process_only_exiter()) tt_cond_wait_look(&poll_cond_, &lock_);
 }
 void PresentationClock::poll_proc(void *arg)
@@ -3272,7 +3273,7 @@ void PresentationClock::poll_proc(void *arg)
     constexpr int64_t MIN_WAIT_NS = 1000000LL;        /* 1 ms floor against stalled custom clocks / huge rates */
     constexpr int64_t MAX_WAIT_NS = 3600000000000LL;  /* 1 h cap so tv_sec never overflows 32-bit time_t on i386 */
     pthread_mutex_lock(&c->lock_);
-    c->poll_tid_ = pthread_self();
+    c->poll_tid_ = tt_fiber_id();
     c->has_poll_tid_ = true;
     while (!c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING && c->source_ && !c->is_sys_source_ && !tt_process_only_exiter()) {
         std::vector<ClockTimerKey *> to_release;
@@ -3857,7 +3858,7 @@ public:
     bool draining_ = false;
     bool shutdown_requested_ = false;
     bool shutdown_done_ = false;
-    pthread_t drain_tid_ = {};
+    uint64_t drain_tid_ = 0;
     bool drain_tid_set_ = false;
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&srefs_, 1, __ATOMIC_ACQ_REL); }
@@ -5133,7 +5134,7 @@ public:
         tt::UnwindUndo drain_undo((void *)this, unwind_drain, /*at_end=*/true);
         {
             tt::ScopedLock lk(lock_);
-            drain_tid_ = pthread_self();
+            drain_tid_ = tt_fiber_id();
             drain_tid_set_ = true;
         }
         for (;;) {
@@ -5932,13 +5933,14 @@ public:
             state_ = SHUTDOWN;
             shutdown_requested_ = true;
             if (clock_) { clk = clock_; clk->grab_ref(); clk_undo.held(clk); }
+            uint64_t self = tt_fiber_id();
             if (!draining_) {
                 draining_ = true;
-                drain_tid_ = pthread_self();
+                drain_tid_ = self;
                 drain_tid_set_ = true;
                 drain_undo.held(this);
                 run_here = true;
-            } else if (!(drain_tid_set_ && pthread_equal(drain_tid_, pthread_self()))) {
+            } else if (!(drain_tid_set_ && drain_tid_ == self)) {
                 wait_drain = true;
             }
         }
@@ -5948,7 +5950,7 @@ public:
             while (!shutdown_done_ && draining_ && !tt_process_only_exiter()) tt_cond_wait_look(&drain_cond_, &lock_);
             if (!shutdown_done_ && !draining_ && !tt_process_only_exiter()) {
                 draining_ = true;
-                drain_tid_ = pthread_self();
+                drain_tid_ = tt_fiber_id();
                 drain_tid_set_ = true;
                 drain_undo.held(this);
                 run_here = true;
@@ -7676,7 +7678,7 @@ class StandardQualityManager final : public IMFQualityManager_ {
     IMFPresentationClock_ *clock_ = nullptr;
     IMFPresentationClock_ *sink_clock_ = nullptr;
     std::vector<IMFPresentationClock_ *> deferred_releases_;
-    pthread_t clock_sync_owner_{};
+    uint64_t clock_sync_owner_ = 0;
     bool clock_syncing_ = false;
     bool shutdown_ = false;
 
@@ -7686,12 +7688,13 @@ class StandardQualityManager final : public IMFQualityManager_ {
         auto *self = (StandardQualityManager *)p;
         tt_mutex_lock_plain(&self->lock_);
         self->clock_syncing_ = false;
+        self->clock_sync_owner_ = 0;
         pthread_cond_broadcast(&self->clock_sync_cv_);
         tt_mutex_unlock_plain(&self->lock_);
     }
     void sync_clock_sink()
     {
-        pthread_t me = pthread_self();
+        uint64_t me = tt_fiber_id();
         std::vector<IMFPresentationClock_ *> rel;
         bool entered = false;
         tt::UnwindUndo pin_undo((void *)nullptr, [](void *p) { if (p) static_cast<StandardQualityManager *>(p)->Release(); });
@@ -7699,7 +7702,7 @@ class StandardQualityManager final : public IMFQualityManager_ {
         {
             tt::ScopedLock l(lock_);
             while (clock_syncing_ && !tt_process_only_exiter()) {
-                if (pthread_equal(clock_sync_owner_, me)) return;
+                if (clock_sync_owner_ == me) return;
                 tt_cond_wait_look(&clock_sync_cv_, &lock_);
             }
             if (clock_syncing_) return;
@@ -7724,6 +7727,7 @@ class StandardQualityManager final : public IMFQualityManager_ {
                 tt::ScopedLock l(lock_);
                 if (sink_clock_ == clock_) {
                     clock_syncing_ = false;
+                    clock_sync_owner_ = 0;
                     sync_undo.end();
                     rel.swap(deferred_releases_);
                     pthread_cond_broadcast(&clock_sync_cv_);

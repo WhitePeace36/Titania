@@ -21,6 +21,7 @@
 #include "ndr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/fiber_tls.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
@@ -584,7 +585,7 @@ struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
  * RpcSsDontSerializeContext calls take shared (wait only for excl); users keeps SCtx alive until all in-flight
  * calls finish even if a concurrent call closes it (RCM-12). */
 enum CtxHold : uint8_t { HOLD_NONE = 0, HOLD_SHARED = 1, HOLD_EXCL = 2 };
-struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int excl; int shared; int users; pthread_t owner; bool retired = false; SCtx *next_retired = nullptr; };
+struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int excl; int shared; int users; uint64_t owner; bool retired = false; SCtx *next_retired = nullptr; };
 struct CallCtx { SCtx *s; CtxHold hold; bool released; };
 struct Assoc { DWORD pid; uint64_t id; Protseq ps; int conns = 0; std::unordered_map<GUID, SCtx *, tt::GuidHash, GuidEq> ctxs; };
 struct ServerCall {
@@ -1938,7 +1939,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
     }
     (void)in;
     bool noserialize = (flags & 0x04u) || (!(flags & 0x02u) && g_dont_serialize_ctx.load(std::memory_order_acquire));
-    pthread_t self = pthread_self();
+    uint64_t self = tt_fiber_id();
     tt::UnwindUndo wait_u(nullptr, undo_sctx_waiter, /*at_end=*/true);
     tt::ScopedLock l(srv_lock);
     for (;;) {   /* looked up again after every wait: the call that had it may have closed it */
@@ -1947,7 +1948,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
         SCtx *x = it->second;
         if (!noserialize) {
             int own_sh = call_shared_count_locked(call, x);
-            if ((x->excl && !pthread_equal(x->owner, self)) || x->shared > own_sh) {
+            if ((x->excl && x->owner != self) || x->shared > own_sh) {
                 if (tt_process_only_exiter()) { *status = 1818u /* RPC_S_CALL_CANCELLED */; return nullptr; }
                 sctx_waiters++;
                 wait_u.held((void *)1);
@@ -1966,7 +1967,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
             x->users++;
             call->ctxs.push_back({ x, HOLD_EXCL, false });
         } else {
-            if (x->excl && !pthread_equal(x->owner, self)) {
+            if (x->excl && x->owner != self) {
                 if (tt_process_only_exiter()) { *status = 1818u /* RPC_S_CALL_CANCELLED */; return nullptr; }
                 sctx_waiters++;
                 wait_u.held((void *)1);
@@ -2872,7 +2873,7 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
     BindingRef ref;
     ServerCall *c = call_of(binding, ref);
     if (!c) return binding ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
-    pthread_t self = pthread_self();
+    uint64_t self = tt_fiber_id();
     SCtx *del_sctx = nullptr;
     LONG rc = 0;
     {
@@ -2897,7 +2898,7 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
             s->users++;   /* pin s across unlocked cond_wait against sctx_release_call freeing it */
             sctx_waiters++;
             wait_u.held(s);
-            while ((s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self))) && !tt_process_only_exiter())
+            while ((s->shared > 0 || (s->excl > 0 && s->owner != self)) && !tt_process_only_exiter())
                 tt_cond_wait_look(&srv_cond, &srv_lock);
             wait_u.end();
             sctx_waiters--;

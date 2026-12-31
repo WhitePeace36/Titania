@@ -17,6 +17,7 @@
 #include "http.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
+#include "util/fiber_tls.h"
 #include "util/file_url.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -2016,7 +2017,7 @@ struct SafeHostLock {
 class MediaSource;
 struct IoLeaveToken {
     MediaSource *src;
-    pthread_t tid;
+    uint64_t tid;
     IoLeaveToken *next_retired;
 };
 static IoLeaveToken *g_retired_io_tokens = nullptr;
@@ -2041,7 +2042,7 @@ public:
     tt::ComBox<IMFByteStream_> io_bytes_;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
-    std::vector<pthread_t> io_tids_;
+    std::vector<uint64_t> io_tids_;
     bool pending_close_ = false;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
@@ -2527,10 +2528,10 @@ public:
         }
         tt_av_close(&drop_fmt, &drop_io);
     }
-    void io_pop_tid(pthread_t target)
+    void io_pop_tid(uint64_t target)
     {
         for (size_t i = io_tids_.size(); i--;)
-            if (pthread_equal(io_tids_[i], target)) { io_tids_.erase(io_tids_.begin() + (long)i); return; }
+            if (io_tids_[i] == target) { io_tids_.erase(io_tids_.begin() + (long)i); return; }
     }
     static void io_leave(void *p)
     {
@@ -2555,7 +2556,7 @@ public:
         if (!fmt_ || state_ == SHUTDOWN) return;
         tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
         if (!tt::try_vec_grow(io_tids_, io_tids_.size() + 1u)) return;
-        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
+        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, tt_fiber_id(), nullptr };
         if (!tok) return;
         {
             tt::NoStop ns;
@@ -2694,9 +2695,7 @@ public:
                 s->detach_source();
                 s->st = nullptr;
             }
-            bool self_io = false;
-            for (pthread_t t : io_tids_) if (pthread_equal(t, pthread_self())) { self_io = true; break; }
-            if (self_io) {
+            if (!io_tids_.empty()) {
                 pending_close_ = true;
             } else {
                 drop_fmt = fmt_; fmt_ = nullptr;
@@ -2750,7 +2749,7 @@ public:
             demux_eof_ = true;
             return;
         }
-        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
+        IoLeaveToken *tok = new (std::nothrow) IoLeaveToken{ this, tt_fiber_id(), nullptr };
         if (!tok) {
             free_p.end();
             av.av_packet_free(&p);

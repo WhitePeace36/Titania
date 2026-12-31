@@ -33,6 +33,7 @@
  */
 #include "rasapi32_pbk.h"
 #include "util/try_alloc.h"
+#include "util/fiber_tls.h"
 #include <arpa/inet.h>
 #include <climits>
 #include <pthread.h>
@@ -2128,7 +2129,7 @@ struct RasNotifCtx {
     std::atomic<uint32_t> refs{1};
     bool cancelled = false;
     bool in_cb = false;
-    pthread_t cb_tid{};
+    uint64_t cb_fid = 0;
     void *pfn_callback = nullptr;
     void *pv_context = nullptr;
     HANDLE h_event = nullptr;
@@ -2842,7 +2843,7 @@ static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
         if (c->cancelled) return;
         c->refs.fetch_add(1, std::memory_order_relaxed);
         c->in_cb = true;
-        c->cb_tid = pthread_self();
+        c->cb_fid = tt_fiber_id();
         cb_undo.held(c);
         cb = c->pfn_callback;
         pv = c->pv_context;
@@ -2884,7 +2885,7 @@ static void ras_notif_destroy(RasNotifCtx *ctx)
     {
         tt::ScopedLock lk(ctx->lock);
         ctx->cancelled = true;
-        self_cb = ctx->in_cb && pthread_equal(ctx->cb_tid, pthread_self());
+        self_cb = ctx->in_cb && ctx->cb_fid == tt_fiber_id();
         tp_wait = ctx->tp_wait;
         ctx->tp_wait = nullptr;
         h_ev = ctx->h_event;

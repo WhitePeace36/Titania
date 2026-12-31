@@ -10085,7 +10085,7 @@ struct XslProcessor final : IXSLProcessor {
     /* dedicated leaf mutex for guest-facing input/output COM pointers (never nested with msx_lock) */
     pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
-    struct IoPinRec { XslProcessor *proc; IUnknown *obj; pthread_t tid; IoPinRec *next_retired = nullptr; };
+    struct IoPinRec { XslProcessor *proc; IUnknown *obj; uint64_t fid; IoPinRec *next_retired = nullptr; };
     struct ExtPinsGuard { XslProcessor *proc; std::vector<IoPinRec *> recs; ExtPinsGuard *next_retired = nullptr; };
     static inline IoPinRec *retired_io_pins = nullptr;
     static inline ExtPinsGuard *retired_ext_guards = nullptr;
@@ -10152,7 +10152,7 @@ struct XslProcessor final : IXSLProcessor {
         tt::SelfPin<IUnknown> spin(this);
         IoPinRec *rec = nullptr;
         IUnknown *obj = nullptr;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt::UnwindUndo pin_unwind(nullptr, io_pin_undo, true);
         {
             tt::ScopedLock l(io_lock);
@@ -10160,7 +10160,7 @@ struct XslProcessor final : IXSLProcessor {
             if (out_is_resp) *out_is_resp = output_is_response;
             if (obj) {
                 rec = new (std::nothrow) IoPinRec{ this, obj, self };
-                if (!rec) return E_OUTOFMEMORY;
+                if (!rec || !tt::try_vec_grow(io_pinners, io_pinners.size() + 1u)) { delete rec; return E_OUTOFMEMORY; }
                 io_pinners.push_back(rec);
                 pin_unwind.held(rec);
             }
@@ -10176,14 +10176,14 @@ struct XslProcessor final : IXSLProcessor {
         *out_obj = obj;
         return S_OK;
     }
-    void wait_io_unpinned_locked(IUnknown *old, pthread_t self)
+    void wait_io_unpinned_locked(IUnknown *old, uint64_t self)
     {
         if (!old) return;
         for (;;) {
             if (tt_process_only_exiter()) break;
             bool busy = false;
             for (const IoPinRec *p : io_pinners) {
-                if (p->obj == old && !pthread_equal(p->tid, self)) { busy = true; break; }
+                if (p->obj == old && p->fid != self) { busy = true; break; }
             }
             if (!busy) break;
             tt_cond_wait_look(&io_cv, &io_lock);
@@ -10265,7 +10265,7 @@ struct XslProcessor final : IXSLProcessor {
         refs.undo(sv);
         if (hr < 0) return hr;
         IXMLDOMNode *old = NULL;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
             tt::ScopedLock l(io_lock);
@@ -10367,7 +10367,7 @@ struct XslProcessor final : IXSLProcessor {
         } else if (v.vt != VT_EMPTY) return E_FAIL;
         IUnknown *old = NULL;
         IUnknown *old_extra = NULL;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
             tt::ScopedLock l(io_lock);
@@ -10469,7 +10469,7 @@ struct XslProcessor final : IXSLProcessor {
                 }
                 retire_ext_guard(g);
             }, true);
-            pthread_t self = pthread_self();
+            uint64_t self = tt_fiber_id();
             tt::BoxVec<std::pair<std::string, IDispatch *>> raw_exts;
             bool oom = !raw_exts.v;
             if (!oom) {
@@ -10710,7 +10710,7 @@ struct XslProcessor final : IXSLProcessor {
             refs.hold(obj, release_com_safe);
         }
         IDispatch *old = NULL;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
             tt::ScopedLock l(io_lock);

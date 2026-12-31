@@ -35,6 +35,7 @@
 #include "com.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/fiber_tls.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -1030,6 +1031,7 @@ struct Stream {
     BYTE running = 0;
     HANDLE thread = nullptr;
     DWORD tid = 0;
+    uint64_t worker_fid = 0;
 
     Stream()
     {
@@ -1072,6 +1074,7 @@ void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
 DWORD WINAPI player(void *arg)
 {
     Stream *s = (Stream *)arg;
+    __atomic_store_n(&s->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
     tt_mmcss_scope mmcss("Audio");
     struct UnlockGuard {
         pthread_mutex_t &m;
@@ -1390,7 +1393,9 @@ WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream 
         if (it != handles.end()) handles.erase(it);
     }
     if (Stream *s = o->strm) {
-        bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == s->tid;
+        uint64_t sfid = __atomic_load_n(&s->worker_fid, __ATOMIC_ACQUIRE);
+        bool self = (sfid && sfid == tt_fiber_id()) ||
+                    (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == s->tid);
         {
             tt::ScopedLock l(s->lock);
             s->quit = true;
@@ -1500,6 +1505,7 @@ struct MidiIn {
     int wake_pipe[2] = { -1, -1 };
     HANDLE thread = nullptr;
     DWORD tid = 0;
+    uint64_t worker_fid = 0;
     std::atomic<bool> quit{false};
 };
 
@@ -1756,6 +1762,7 @@ void deliver_virtual_long(const uint8_t *data, DWORD len)
 DWORD WINAPI alsa_in_thread(void *arg)
 {
     MidiIn *m = (MidiIn *)arg;
+    __atomic_store_n(&m->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
     std::vector<uint8_t> sysex;
     uint8_t dec[1024];
     while (!m->quit.load(std::memory_order_acquire)) {
@@ -2290,7 +2297,9 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     }
     if (m->thread) {
-        bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == m->tid;
+        uint64_t mfid = __atomic_load_n(&m->worker_fid, __ATOMIC_ACQUIRE);
+        bool self = (mfid && mfid == tt_fiber_id()) ||
+                    (tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == m->tid);
         {
             tt::ScopedLock l(in_lock);
             if (self) m->self_close = true;

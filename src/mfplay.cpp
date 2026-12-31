@@ -24,6 +24,7 @@
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/fiber_tls.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/istream_read.h"
@@ -329,7 +330,7 @@ public:
     pthread_cond_t io_cv_ = PTHREAD_COND_INITIALIZER;
     bool io_busy_ = false;
     unsigned io_depth_ = 0;
-    pthread_t io_owner_{};
+    uint64_t io_owner_ = 0;
     tt::ComBox<IMFByteStream_> bs_;
     tt::ComBox<IMFPresentationDescriptor_> pd_;
     tt::ComBox<IMFMediaEventQueue_> qref_;
@@ -522,6 +523,7 @@ public:
         tt_mutex_lock_plain(&self->lock_);
         if (self->io_depth_ > 0 && --self->io_depth_ == 0) {
             self->io_busy_ = false;
+            self->io_owner_ = 0;
             pthread_cond_broadcast(&self->io_cv_);
         }
         tt_mutex_unlock_plain(&self->lock_);
@@ -537,14 +539,14 @@ public:
         QWORD cur_pos = 0, off = 0, to_read = 0;
         bool at_eos = false;
         bool own_io = false;
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         tt::CallRefs refs;
         tt::UnwindUndo io_undo((void *)nullptr, unwind_io, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            while (io_busy_ && !shutdown_ && !pthread_equal(io_owner_, self) && !tt_process_only_exiter())
+            while (io_busy_ && !shutdown_ && io_owner_ != self && !tt_process_only_exiter())
                 tt_cond_wait_look(&io_cv_, &lock_);
-            if (shutdown_ || (io_busy_ && !pthread_equal(io_owner_, self))) return MF_E_SHUTDOWN;
+            if (shutdown_ || (io_busy_ && io_owner_ != self)) return MF_E_SHUTDOWN;
             if (!started_) return MF_E_MEDIA_SOURCE_WRONGSTATE;
             if (cursor_ >= data_size_) {
                 at_eos = !eos_sent_;
@@ -627,6 +629,7 @@ public:
                 if (own_io) {
                     if (io_depth_ > 0 && --io_depth_ == 0) {
                         io_busy_ = false;
+                        io_owner_ = 0;
                         pthread_cond_broadcast(&io_cv_);
                     }
                     io_undo.end();

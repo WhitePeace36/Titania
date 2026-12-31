@@ -13,6 +13,7 @@
 #include "ndr.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -173,7 +174,7 @@ struct AsyncCall {
     bool worker_done = false;
     bool completing = false;
     bool notifying = false;
-    pthread_t notify_tid = {};
+    uint64_t notify_fid = 0;
     bool cancelled = false;
     bool abort_cancel = false;
     DWORD cancel_code = 0;
@@ -367,7 +368,7 @@ DWORD WINAPI async_recv_worker(void *p)
         tt::ScopedLock l(ac->lock);
         ac->worker_done = true;
         ac->notifying = true;
-        ac->notify_tid = pthread_self();
+        ac->notify_fid = tt_fiber_id();
         pthread_cond_broadcast(&ac->cv);
     }
     async_notify_snap(as, ntype, nu, 0, apc_th);
@@ -734,7 +735,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
         if (ac) lookup_undo.held(ac);
     }
     if (ac) {
-        pthread_t self = pthread_self();
+        uint64_t self = tt_fiber_id();
         bool pending = false;
         {
             tt::ScopedLock l(ac->lock);
@@ -748,7 +749,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
                 }
             }
             if (!pending) {
-                while (ac->notifying && !pthread_equal(ac->notify_tid, self) && !tt_process_is_shutting_down() && !tt_process_only_exiter())
+                while (ac->notifying && ac->notify_fid != self && !tt_process_is_shutting_down() && !tt_process_only_exiter())
                     tt_cond_wait_look(&ac->cv, &ac->lock);
             }
         }

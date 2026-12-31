@@ -196,7 +196,7 @@ struct tt_http_worker {
     pthread_mutex_t mu; pthread_cond_t cv;
     std::deque<std::function<void()>> q;
     bool quit = false, running = false, active = false;
-    pthread_t active_tid{};
+    uint64_t active_fid = 0;
     std::function<void()> on_exit;   /* runs on the worker after the last job (frees the owner) */
     tt_http_worker();
     ~tt_http_worker();

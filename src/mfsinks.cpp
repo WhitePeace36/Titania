@@ -17,6 +17,7 @@
 #include "util/audio_keep.h"
 #include "util/clock_sync.h"
 #include "util/endian.h"
+#include "util/fiber_tls.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/istream_read.h"
@@ -429,10 +430,10 @@ public:
     int preroll_samples_ = 0;
     LONGLONG preroll_dur_ = 0;
     bool preroll_has_dur_ = false;
-    pthread_t presenter_tid_ = 0;
+    uint64_t presenter_tid_ = 0;
     struct RenderToken {
         Sink *sink = nullptr;
-        pthread_t tid = 0;
+        uint64_t tid = 0;
         bool removed = false;
         RenderToken *next_retired = nullptr;
         static inline RenderToken *retired_head = nullptr;
@@ -478,16 +479,16 @@ public:
         }
         void retire();
     };
-    std::vector<pthread_t> render_tids_;   /* threads currently inside r_->render() */
-    void render_over_locked(pthread_t tid, bool plain = false)
+    std::vector<uint64_t> render_tids_;   /* fibers currently inside r_->render() */
+    void render_over_locked(uint64_t tid, bool plain = false)
     {
         for (size_t i = 0; i < render_tids_.size(); i++) {
-            if (pthread_equal(render_tids_[i], tid)) {
+            if (render_tids_[i] == tid) {
                 render_tids_.erase(render_tids_.begin() + (long)i);
                 break;
             }
         }
-        if (shutdown_ && render_tids_.empty()) {
+        if (shutdown_) {
             if (plain || tt_unwind_ending) cond_broadcast_plain();
             else cond_broadcast();
         }
@@ -740,11 +741,13 @@ public:
         tt_mutex_lock_plain(&s->lock_);
         if (s->has_presenter_tid_) {
             for (size_t i = 0; i < s->render_tids_.size(); i++) {
-                if (pthread_equal(s->render_tids_[i], s->presenter_tid_)) {
+                if (s->render_tids_[i] == s->presenter_tid_) {
                     s->render_tids_.erase(s->render_tids_.begin() + (long)i);
                     break;
                 }
             }
+            s->has_presenter_tid_ = false;
+            s->presenter_tid_ = 0;
         }
         LONG cur = __atomic_load_n(&s->int_refs_, __ATOMIC_ACQUIRE);
         while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -762,9 +765,10 @@ public:
     }
     [[gnu::noinline]] bool presenter_loop(tt::UnwindUndo &pres_undo)
     {
+        const uint64_t pres_fid = tt_fiber_id();
         {
             tt::UnwindLock l(lock_);
-            presenter_tid_ = pthread_self();
+            presenter_tid_ = pres_fid;
             has_presenter_tid_ = true;
         }
         for (;;) {
@@ -782,6 +786,8 @@ public:
                         pres_undo.end();
                         bool last = !__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL);
                         thread_running_ = false;
+                        has_presenter_tid_ = false;
+                        presenter_tid_ = 0;
                         cond_broadcast();
                         return last;
                     }
@@ -828,7 +834,7 @@ public:
                     continue;
                 }
                 items_.pop_front();
-                if (d == Renderer::RENDER) render_tids_.push_back(pthread_self());
+                if (d == Renderer::RENDER) render_tids_.push_back(pres_fid);
             }
             {
                 tt::UnwindUndo smp_undo(smp, release_sample_unwind);
@@ -838,7 +844,7 @@ public:
             }
             {
                 tt::UnwindLock l(lock_);
-                if (d == Renderer::RENDER) render_over_locked(pthread_self());
+                if (d == Renderer::RENDER) render_over_locked(pres_fid);
                 request_more();
             }
         }
@@ -1057,14 +1063,14 @@ public:
                 timer_gen_++;
                 wake();
                 r_->abort();   /* a long chunked render() would otherwise hold this wait for the whole sample */
-                bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
-                for (pthread_t tid : render_tids_) {
-                    if (pthread_equal(pthread_self(), tid)) { self = true; break; }
-                }
-                if (!self) {
-                    while ((!render_tids_.empty() || thread_running_) && !tt_process_only_exiter())
-                        cond_wait_until(-1);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
-                }
+                uint64_t self_fid = tt_fiber_id();
+                auto has_other_render = [&]() -> bool {
+                    for (uint64_t fid : render_tids_) if (fid != self_fid) return true;
+                    return false;
+                };
+                bool is_pres = has_presenter_tid_ && presenter_tid_ == self_fid;
+                while ((has_other_render() || (thread_running_ && !is_pres)) && !tt_process_only_exiter())
+                    cond_wait_until(-1);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
             /* Register LIFO teardown matching original order on both normal return and SEH unwind:
              * CancelTimer -> k/t drop -> queued samples Release -> queues Shutdown ->
@@ -1482,7 +1488,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
                 refs.give(tok);
                 sink->ref();
                 tok->sink = sink;
-                tok->tid = pthread_self();
+                tok->tid = tt_fiber_id();
                 sink->render_tids_.push_back(tok->tid);
                 render_u.held(tok);
                 render_sync = true;
@@ -1895,7 +1901,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                         refs.give(tok);
                         sink->ref();
                         tok->sink = sink;
-                        tok->tid = pthread_self();
+                        tok->tid = tt_fiber_id();
                         sink->render_tids_.push_back(tok->tid);
                         render_u.held(tok);
                     } else {
@@ -3927,7 +3933,7 @@ public:
     }
     /* Exclusive FFmpeg / IMFByteStream I/O state (never hold lock_ across FFmpeg or COM callbacks) */
     bool io_busy_ = false;
-    pthread_t io_tid_{};
+    uint64_t io_tid_ = 0;
     /* what the I/O works on: members, so that they are dropped when the byte stream raises (io_unwound) */
     tt::ComBox<IMFByteStream_> io_bs_;
     std::vector<ArchiveStreamSink *> io_streams_;
@@ -4225,6 +4231,7 @@ public:
             }
 #endif
             s->io_busy_ = false;
+            s->io_tid_ = 0;
             pthread_cond_broadcast(&s->io_cond_);
         }
 #ifdef TT_HAVE_FFMPEG
@@ -4253,6 +4260,7 @@ public:
             {
                 tt::ScopedLock l(lock_);
                 io_busy_ = false;
+                io_tid_ = 0;
                 if (u_guest) u_guest->end();
                 if (u_host) u_host->end();
                 bs.swap(io_bs_);
@@ -4445,8 +4453,9 @@ public:
         tt::UnwindUndo u_guest(nullptr, io_unwound_guest, /*at_end=*/false);
         {
             tt::ScopedLock l(lock_);
+            uint64_t self = tt_fiber_id();
             while (io_busy_ && !tt_process_only_exiter()) {
-                if (pthread_equal(pthread_self(), io_tid_)) {
+                if (io_tid_ == self) {
 #ifdef TT_HAVE_FFMPEG
                     delete rnode;
 #endif
@@ -4468,7 +4477,7 @@ public:
                 return err;
             }
             io_busy_ = true;
-            io_tid_ = pthread_self();
+            io_tid_ = self;
             io_bs_ = bs_;
             io_data_.swap(data.bytes);
 #ifdef TT_HAVE_FFMPEG
@@ -4790,7 +4799,7 @@ public:
                 sink_q = event_queue_;
                 queues = snapshot_queues_locked();
                 if (io_busy_) {
-                    if (pthread_equal(pthread_self(), io_tid_)) {
+                    if (io_tid_ == tt_fiber_id()) {
                         /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
                         close_pending_ = true;
                     } else {
@@ -4841,8 +4850,9 @@ public:
         tt::UnwindUndo u_guest(nullptr, io_unwound_guest, /*at_end=*/false);
         {
             tt::ScopedLock l(lock_);
+            uint64_t self = tt_fiber_id();
             while (io_busy_ && !tt_process_only_exiter()) {
-                if (pthread_equal(pthread_self(), io_tid_)) {
+                if (io_tid_ == self) {
 #ifdef TT_HAVE_FFMPEG
                     delete rnode;
 #endif
@@ -4861,7 +4871,7 @@ public:
             }
             finalized_ = true;
             io_busy_ = true;
-            io_tid_ = pthread_self();
+            io_tid_ = self;
             io_bs_ = bs_;
 #ifdef TT_HAVE_FFMPEG
             io_retire_node_ = rnode;
