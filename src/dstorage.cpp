@@ -3737,7 +3737,8 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::CompressBuffer(
 
     size_t out_sz = 0;
     if (!tt_gdeflate::decompress(src_buf.ptr, compressedDataSize,
-                                 dst_buf.ptr, parsed_u, &out_sz, num_threads)) {
+                                 dst_buf.ptr, parsed_u, &out_sz, num_threads,
+                                 &src_buf.ptr, &dst_buf.ptr, tt_heap_free)) {
         return E_DS_DECOMPRESSION_ERROR;
     }
     if (out_sz > 0 && !tt_poke_copy(uncompressedBuffer, dst_buf.ptr, out_sz))

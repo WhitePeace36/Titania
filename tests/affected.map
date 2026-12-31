@@ -27461,3 +27461,8 @@ src/kernel32_vm.cpp                    ^test_h68_p1_perf1_1440\b
 src/ntdll_thread.cpp                   ^test_h68_p1_perf1_1440\b
 src/user32_misc.cpp                    ^test_h68_p1_perf1_1440\b
 tests/test_h68_p1_perf1_1440.c         ^test_h68_p1_perf1_1440\b
+src/vblank.cpp                         ^test_h68_p0_dlk2_1440\b
+src/d3dkmt.cpp                         ^test_h68_p0_dlk2_1440\b
+src/util/gdeflate.h                    ^test_h68_p0_dlk2_1440\b
+src/dstorage.cpp                       ^test_h68_p0_dlk2_1440\b
+tests/test_h68_p0_dlk2_1440.c          ^test_h68_p0_dlk2_1440\b

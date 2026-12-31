@@ -32,6 +32,8 @@
 #include "user.h"
 #include "display.h"
 #include "frame_trace.h"
+#include "util/plain_lock.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -418,11 +420,8 @@ void tt_vblank_ev_register(tt_vblank_ev_reg *node, void *ev_obj)
     if (prev == 0) tt_wl_pres_rearm_now(false);
 }
 
-void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
+static void vblank_ev_unlink_locked(tt_vblank_ev_reg *node)
 {
-    if (!node) return;
-    tt_nosuspend_enter();
-    pthread_mutex_lock(&ev_wait_lock);
     if (node->ev) {
         auto *p = (tt_vblank_ev_reg *)node->prev;
         auto *nx = (tt_vblank_ev_reg *)node->next;
@@ -432,8 +431,25 @@ void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
         node->ev = node->prev = node->next = nullptr;
         __atomic_sub_fetch(&ev_wait_count, 1u, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&ev_wait_lock);
-    tt_nosuspend_leave();
+}
+
+void tt_vblank_ev_unregister_plain(tt_vblank_ev_reg *node)
+{
+    if (!node) return;
+    tt::PlainLock l(ev_wait_lock);
+    vblank_ev_unlink_locked(node);
+}
+
+void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
+{
+    if (!node) return;
+    if (tt_unwind_ending || tt_nosuspend) {
+        tt::PlainLock l(ev_wait_lock);
+        vblank_ev_unlink_locked(node);
+        return;
+    }
+    tt::ScopedLock l(ev_wait_lock);
+    vblank_ev_unlink_locked(node);
 }
 
 bool tt_vblank_has_waiters(int64_t now_ns)
