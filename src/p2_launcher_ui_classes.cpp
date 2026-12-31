@@ -3021,16 +3021,36 @@ class DirectManipulationViewportImpl final : public IDirectManipulationViewport_
     UINT32 tag_id_ = 0;
     DirectManipulationContentImpl *primary_ = nullptr;
 
-    ~DirectManipulationViewportImpl()
+    ~DirectManipulationViewportImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (primary_) {
-            primary_->detach_viewport();
-            primary_->Release();
+        auto *self = static_cast<DirectManipulationViewportImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->primary_ || self->tag_box_ || !self->handlers_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (DirectManipulationContentImpl *pr = self->primary_) {
+                self->primary_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pr->detach_viewport();
+                pr->Release();
+            }
+            if (ComBox *tb = self->tag_box_) {
+                self->tag_box_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tb->unpin();
+            }
+            while (!self->handlers_.empty()) {
+                auto it = self->handlers_.begin();
+                tt::IUnknown *h = it->second;
+                self->handlers_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (h) guest_release(h);
+            }
+            retry.end();
         }
-        if (tag_box_) tag_box_->unpin();
-        for (auto &kv : handlers_) if (kv.second) guest_release(kv.second);
-        pthread_mutex_destroy(&mu_);
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(void *p) { destroy(p); }
 
 public:
     DirectManipulationViewportImpl()
@@ -3060,10 +3080,10 @@ public:
         }
         return false;
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI Enable() override { pthread_mutex_lock(&mu_); status_ = 1 /* DIRECTMANIPULATION_ENABLED */; pthread_mutex_unlock(&mu_); return S_OK; }

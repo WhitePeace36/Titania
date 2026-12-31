@@ -7709,11 +7709,19 @@ bool tt_loader_in_callout(void)
 static void builtin_ref(tt_module *m, bool dependency)
 {
     const bool again = m->refcount <= 0;   /* (from 0 only under the lock) */
-    if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    if (!again) {
+        module_ref(m);
+        ldr_sync_refs(m);
+        return;
+    }
+    tt::UnwindUndo ru_undo((void *)nullptr, [](void *p) { if (p) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        ru_undo.held((void *)1);
+    }
     module_ref(m);
     ldr_sync_refs(m);
-    if (!again) return;
-    tt::UnwindUndo ru_undo(nullptr, [](void *) { __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
     /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
     if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
     builtin_listed(m, true);
@@ -7722,8 +7730,11 @@ static void builtin_ref(tt_module *m, bool dependency)
     base_name_lower(m->name, lname, sizeof lname, true);
     if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
     builtin_richedit_attach(lname);
-    ru_undo.end();
-    __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    {
+        tt::NoStop ns;
+        ru_undo.end();
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    }
 }
 /* The DLLs that Windows loads with the builtin m (builtin_deps), in that order; m holds one reference to each until its own
  * last one goes (builtin_release_deps). A module the program has under such a name serves, as for an import. Loader lock

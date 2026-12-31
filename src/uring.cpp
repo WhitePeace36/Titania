@@ -27,6 +27,7 @@
  *  - each request holds a reference on the file object until it completes
  */
 #include "titania.h"
+#include "util/nosuspend.h"
 #include "nt_io.h"
 #include "async_behind.h"
 #include "util/guest_copy.h"
@@ -771,32 +772,31 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         return 1;
     }
     if (errno != EAGAIN) return refused(done);
+    ring *R = my_ring();   /* only now: what the page cache answers needs no ring and thread of its own */
+    void *hev = nullptr;
+    bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
+                  !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
+    tt_nosuspend_enter();   /* guards op alloc, ov->Internal, pin/refs/nt_busy, and listing-before-submit against TerminateThread */
     op *x = new (std::nothrow) op{ o, ov, h, n, write, apc, tt_current() };
-    if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) (void)tt_poke(done, (DWORD)0); return 0; }
+    if (!x) { tt_nosuspend_leave(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) (void)tt_poke(done, (DWORD)0); return 0; }
     if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
         delete x;
+        tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOACCESS);
         if (done) (void)tt_poke(done, (DWORD)0);
         return 0;
     }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
-    ring *R = my_ring();   /* only now: what the page cache answers needs no ring and thread of its own */
     x->r = R; x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     x->issuer_th = tt_current_or_null();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    {
-        void *hev = nullptr;
-        bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
-                      !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
-        if (evless) {
-            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
-            x->busy = true;
-        }
+    if (evless) {
+        __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+        x->busy = true;
     }
     submit_res sr = SUBMIT_OK;
     bool closed = false;
-    tt_nosuspend_enter();   /* listed, but not submitted: CloseHandle would wait for a thread stopped in between */
     {
         tt::ScopedLock l(R->pending_lock);
         uring_inflight_begin(x);
@@ -862,15 +862,15 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     if (!ring_ready(rings[0])) return false;
     ring *R = rings;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    tt_nosuspend_enter();   /* guards op alloc, o->refs, and listing-before-submit against TerminateThread */
     op *x = new (std::nothrow) op{ o, ov, h, 0, false, apc, tt_current_or_null() };
-    if (!x) return false;
+    if (!x) { tt_nosuspend_leave(); return false; }
     x->r = R; x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
     if (issuer_override) x->issuer = issuer_override;
     x->issuer_th = issuer_th ? issuer_th : (issuer_override ? nullptr : tt_current_or_null());
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     submit_res sr = SUBMIT_OK;
     bool closed = false, waits = false;
-    tt_nosuspend_enter();   /* listed, but not submitted: CloseHandle would wait for a thread stopped in between */
     {
         tt::ScopedLock l(R->pending_lock);
         uring_inflight_begin(x);
@@ -1022,6 +1022,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
         if (__atomic_load_n(&R.state, __ATOMIC_ACQUIRE) <= 0) continue;
         for (;;) {
             size_t n = 0;
+            tt::NoSuspend ns;   /* mark x->cancelled and submit NOP/ASYNC_CANCEL atomically w.r.t. TerminateThread */
             {
                 tt::ScopedLock l(R.pending_lock);
                 any_pending_locked(R, o, [&](op *x) {

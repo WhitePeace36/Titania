@@ -1115,6 +1115,12 @@ static inline void region_ensure_slack_locked(void)
             region_pool_grow_locked();
     }
 }
+static WINAPI __attribute__((noinline, cold)) void region_ensure_slack_ms(void)
+{
+    region_ensure_slack_locked();
+    if (!region_in_fault && region_free_count < REGION_FAULT_SLACK + 2)
+        region_pool_grow_locked();
+}
 static WINAPI region_node *region_node_alloc(void)
 {
     /* Pre-reserve slack on normal paths so fault handlers never allocate; even if consecutive faults
@@ -6077,6 +6083,9 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
             if (__builtin_expect(mr == 0, 1)) {
                 if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
                 if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
+                    if (pinned && (n->r.base != a || n->r.size != len) &&
+                        __builtin_expect(region_free_count < REGION_FAULT_SLACK + 2, 0))
+                        region_ensure_slack_ms();
                     region_set_single_locked(n, a, len, sp, MEM_COMMIT);
                     if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
                     mem_lock_leave(true);
@@ -6815,6 +6824,9 @@ WINAPI TT_NOSP BOOL tt_virtual_free_fast_ms(void *addr, SIZE_T size, DWORD type,
                     if (__builtin_expect(ok, 1)) {
                         if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
                         if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
+                            if (pinned && (n->r.base != a || n->r.size != len) &&
+                                __builtin_expect(region_free_count < REGION_FAULT_SLACK + 2, 0))
+                                region_ensure_slack_ms();
                             region_set_single_locked(n, a, len, 0, MEM_RESERVE);
                             vm_unmap_gen++;
                             if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
@@ -8336,7 +8348,8 @@ WINAPI TT_NOSP NTSTATUS tt_virtual_protect_fast_ms(void *addr, SIZE_T size, DWOR
                              !(n->r.flags & (1 | 16 | REG_F_SECURED | REG_F_RVIEW | REG_F_WRITE_WATCH | REG_F_COW_OPEN)) &&
                              n->r.base + n->r.size >= a + len &&
                              (n->r.prot & 0xFF) != 0x01 &&
-                             ((n->r.base == a && n->r.size == len) || region_free_count >= REGION_FAULT_SLACK + 4), 1)) {
+                             ((n->r.base == a && n->r.size == len && !vm_should_offlock_locked(len)) ||
+                              region_free_count >= REGION_FAULT_SLACK + 4), 1)) {
             const DWORD sp = ((prot & 0xFF) == 0x01) ? prot : (prot | (n->r.alloc_prot & 0x600u));
             const DWORD old_prot = n->r.prot;
             const int old_kprot = win_to_prot_pure(old_prot, false);
@@ -8360,6 +8373,9 @@ WINAPI TT_NOSP NTSTATUS tt_virtual_protect_fast_ms(void *addr, SIZE_T size, DWOR
             if (__builtin_expect(mr == 0, 1)) {
                 if (pinned && __builtin_expect(vm_region_gen != g0, 0)) n = region_find(a);
                 if (__builtin_expect(n && n->r.base + n->r.size >= a + len, 1)) {
+                    if (pinned && (n->r.base != a || n->r.size != len) &&
+                        __builtin_expect(region_free_count < REGION_FAULT_SLACK + 2, 0))
+                        region_ensure_slack_ms();
                     region_set_single_locked(n, a, len, sp);
                     if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)a + len);
                     mem_lock_leave(true);

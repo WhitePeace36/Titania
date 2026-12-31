@@ -367,6 +367,44 @@ static void run_at_end(tt_undo_list &l)
     while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj);
     tt_unwind_ending = prev;
 }   /* the thread ended in a callback */
+static void swap_unwind_locks(tt_unwind_list &other)
+{
+    unsigned na = tt_unwind_locks.n, nb = other.n;
+    if (!na && !nb) return;
+    constexpr unsigned cap = (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e);
+    if (na > cap) na = cap;
+    if (nb > cap) nb = cap;
+    if (!nb) memcpy(other.e, tt_unwind_locks.e, na * sizeof tt_unwind_locks.e[0]);
+    else if (!na) memcpy(tt_unwind_locks.e, other.e, nb * sizeof tt_unwind_locks.e[0]);
+    else {
+        unsigned k = na > nb ? na : nb;
+        for (unsigned i = 0; i < k; i++) std::swap(tt_unwind_locks.e[i], other.e[i]);
+    }
+    other.n = na;
+    tt_unwind_locks.n = nb;
+}
+void tt_undo_run_at_end(tt_undo_list &l, tt_pin_list &pins, tt_unwind_list &locks)
+{
+    if (!locks.n && (!l.cap || l.top == l.e)) return;
+    tt_nosuspend_enter();
+    const bool prev = tt_unwind_ending;
+    tt_unwind_ending = true;
+    if (locks.n) {
+        swap_unwind_locks(locks);
+        while (tt_unwind_locks.n) {
+            const tt_unwind_lock &e = tt_unwind_locks.e[--tt_unwind_locks.n];
+            e.drop(e.obj);
+        }
+        swap_unwind_locks(locks);
+    }
+    if (l.cap && l.top != l.e) {
+        std::swap(tt_pins, pins);
+        run_at_end(l);
+        std::swap(tt_pins, pins);
+    }
+    tt_unwind_ending = prev;
+    tt_nosuspend_leave();
+}
 /* TerminateThread (ExitProcess does not come here): t stopped for good, or it is this thread and ends itself, by TerminateThread or as the main
  * thread or on a fiber's stack (bug: it stays parked, its thread_locals are never destroyed, and who waited for the end of its call waited for good). It stopped outside of every no-suspend region: it holds none
  * of the locks an undo takes, and its lists are whole. The undos drop its pins, not this thread's. */

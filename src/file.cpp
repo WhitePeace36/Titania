@@ -613,24 +613,40 @@ WINAPI void tt_retire_obj_drain(void)
     for (;;) {
         if (__builtin_expect(!__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE), 1)) break;
         if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0)) return;
-        tt_retire_obj_node *list = __atomic_exchange_n(&g_retire_obj_head, (tt_retire_obj_node *)nullptr, __ATOMIC_SEQ_CST);
-        if (!list) break;
+        tt::UnwindUndo repush((void *)nullptr, [](void *p) { if (p) retire_obj_push_list((tt_retire_obj_node *)p); }, /*at_end=*/true);
+        tt_retire_obj_node *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&g_retire_obj_head, (tt_retire_obj_node *)nullptr, __ATOMIC_SEQ_CST);
+            repush.held(list);
+        }
+        if (!list) { repush.end(); break; }
         if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
-            retire_obj_push_list(list);
+            {
+                tt::NoStop ns;
+                repush.end();
+                retire_obj_push_list(list);
+            }
             if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
             return;
         }
         save_le();
         while (list) {
             tt_retire_obj_node *n = list;
-            list = n->next;
-            n->next = nullptr;
+            tt_retire_obj_node *nxt = n->next;
+            {
+                tt::NoStop ns;
+                repush.held(nxt);
+                n->next = nullptr;
+            }
+            list = nxt;
             HANDLE h = __atomic_load_n(&n->h, __ATOMIC_ACQUIRE);
             tt_object *o = n->obj;
             tt_retire_obj_free(n);
             if (h) tt_handle_close_if(h, o);
             if (o) tt_object_release(o);
         }
+        repush.end();
         break;
     }
     if (__builtin_expect(__atomic_load_n(&g_retire_drain_pending, __ATOMIC_ACQUIRE) != 0, 0)) {

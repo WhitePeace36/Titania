@@ -33,6 +33,7 @@
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -2155,6 +2156,22 @@ class ContextImpl final : public ITfContext_ {
     AcpSinkImpl *acp_sink_ = nullptr;                  /* guarded by lock_; detached before release */
     WaylandImeState wl_ime_;                           /* guarded by lock_ */
     bool ime_sess_pending_ = false;                    /* guarded by lock_ */
+    bool ime_clear_pending_ = false;                   /* guarded by lock_; deferred queue clear from at_end=true */
+    void flush_ime_clear_locked()
+    {
+        if (ime_clear_pending_) {
+            ime_queue_.clear();
+            ime_clear_pending_ = false;
+        }
+    }
+    static void reset_ime_pending_at_end(void *p)
+    {
+        if (!p) return;
+        auto *c = static_cast<ContextImpl *>(p);
+        tt::PlainLock l(c->lock_);
+        c->ime_sess_pending_ = false;
+        c->ime_clear_pending_ = true;
+    }
     bool in_cursor_query_ = false;                     /* guarded by lock_; prevents recursive RequestLock */
     bool has_cached_cursor_rc_ = false;                /* guarded by lock_ */
     RECT_ cached_cursor_rc_{};                         /* guarded by lock_; screen coordinates */
@@ -2519,6 +2536,7 @@ public:
         ocs = std::move(owner_comp_sink_);
         if (drop_pending) drop_pending->swap(pending_sessions_);
         ime_queue_.clear();
+        ime_clear_pending_ = false;
         ime_sess_pending_ = false;
         wl_ime_.active = false;
         drop_comp = wl_ime_.comp;
@@ -6166,6 +6184,7 @@ ContextImpl::~ContextImpl()
         if (ph) ph->release();
     }
     self->ime_queue_.clear();
+    self->ime_clear_pending_ = false;
     self->ime_sess_pending_ = false;
     self->wl_ime_.active = false;
     if (CompositionImpl *c = self->wl_ime_.comp) {
@@ -7732,14 +7751,7 @@ public:
 HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
 {
     tt::SelfPin<ContextImpl> self_pin(this);
-    auto reset_ime_pending = [](void *p) {
-        auto *c = static_cast<ContextImpl *>(p);
-        pthread_mutex_lock(&c->lock_);
-        c->ime_queue_.clear();
-        c->ime_sess_pending_ = false;
-        pthread_mutex_unlock(&c->lock_);
-    };
-    tt::UnwindUndo ime_unwind(this, reset_ime_pending);
+    tt::UnwindUndo ime_unwind(this, reset_ime_pending_at_end, /*at_end=*/true);
     auto sync_active_comp = [&]() {
         CompositionImpl *stale = nullptr;
         pthread_mutex_lock(&lock_);
@@ -7780,8 +7792,10 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
     for (;;) {
         PendingImeEdit ev;
         pthread_mutex_lock(&lock_);
+        flush_ime_clear_locked();
         if (ime_queue_.empty()) {
             ime_sess_pending_ = false;
+            ime_unwind.held(nullptr);
             pthread_mutex_unlock(&lock_);
             break;
         }
@@ -7793,7 +7807,9 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
         if (!acp) {
             pthread_mutex_lock(&lock_);
             ime_queue_.clear();
+            ime_clear_pending_ = false;
             ime_sess_pending_ = false;
+            ime_unwind.held(nullptr);
             pthread_mutex_unlock(&lock_);
             break;
         }
@@ -8007,7 +8023,9 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
     if (!has_advised_text_store()) return false;
     bool need_req = false;
     TfClientId tid = owner_tid_;
+    tt::UnwindUndo pend_guard((void *)nullptr, reset_ime_pending_at_end, /*at_end=*/true);
     pthread_mutex_lock(&lock_);
+    flush_ime_clear_locked();
     bool is_noop = ev.cancel_only ? (!wl_ime_.active && ime_queue_.empty())
                                   : (!wl_ime_.active && ime_queue_.empty() && ev.preedit.empty() &&
                                      ev.commit.empty() && ev.del_before == 0 && ev.del_after == 0);
@@ -8023,47 +8041,49 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
     if (!ime_sess_pending_) {
         ime_sess_pending_ = true;
         need_req = true;
+        pend_guard.held(this);
     }
     pthread_mutex_unlock(&lock_);
     if (!need_req) return true;
 
-    auto reset_ime_pending = [](void *p) {
-        auto *c = static_cast<ContextImpl *>(p);
-        pthread_mutex_lock(&c->lock_);
-        c->ime_queue_.clear();
-        c->ime_sess_pending_ = false;
-        pthread_mutex_unlock(&c->lock_);
-    };
     auto *sess = new (std::nothrow) WaylandImeEditSession(this);
     if (!sess) {
-        reset_ime_pending(this);
+        pthread_mutex_lock(&lock_);
+        pend_guard.end();
+        ime_queue_.clear();
+        ime_clear_pending_ = false;
+        ime_sess_pending_ = false;
+        pthread_mutex_unlock(&lock_);
         return true;
     }
-    tt::UnwindUndo pend_guard(this, reset_ime_pending);
     tt::UnwindUndo sg(sess, [](void *p) { static_cast<WaylandImeEditSession *>(p)->Release(); });
     HRESULT hr_sess = E_FAIL;
     HRESULT hr = RequestEditSession(tid, sess, 0x6u /* TF_ES_READWRITE | TF_ES_ASYNCDONTCARE */, &hr_sess);
     bool ran = sess->did_run();
     sg.end();
-    pend_guard.end();
-    sess->Release();
-    if (hr < 0 || (hr_sess < 0 && hr_sess != TS_S_ASYNC_)) {
-        reset_ime_pending(this);
-    } else if (hr_sess != TS_S_ASYNC_) {
-        if (!ran) {
-            /* No-op RequestLock returned S_OK without invoking OnLockGranted: do not wedge future edits. */
-            reset_ime_pending(this);
-        } else {
+    bool need_reset = (hr < 0 || (hr_sess < 0 && hr_sess != TS_S_ASYNC_)) || (hr_sess != TS_S_ASYNC_ && !ran);
+    if (need_reset) {
+        pthread_mutex_lock(&lock_);
+        pend_guard.end();
+        ime_queue_.clear();
+        ime_clear_pending_ = false;
+        ime_sess_pending_ = false;
+        pthread_mutex_unlock(&lock_);
+    } else {
+        pend_guard.end();
+        if (hr_sess != TS_S_ASYNC_) {
             /* Synchronous edit finished: push refreshed cursor rect to Wayland text-input-v3 off-lock. */
             ThreadMgrImpl::sync_imm_for_current_focus();
         }
     }
+    sess->Release();
     return true;
 }
 
 void ContextImpl::cancel_wayland_composition()
 {
     pthread_mutex_lock(&lock_);
+    flush_ime_clear_locked();
     bool active = wl_ime_.active || !ime_queue_.empty();
     pthread_mutex_unlock(&lock_);
     if (!active) return;

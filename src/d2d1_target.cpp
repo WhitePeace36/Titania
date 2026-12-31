@@ -367,20 +367,28 @@ struct RT {
         if (unit == D2D1_UNIT_MODE_PIXELS) return xf;
         return mul(xf, Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 });
     }
-    Bitmap *swap_target(Bitmap *b)
+    Bitmap *swap_target(Bitmap *b, void **old_staging)
     {
         if (gdi_dc) gdi_free();
         if (b) b->AddRef();
         Bitmap *old = target;
         target = b;
-        d3d::release(staging);
+        *old_staging = staging;
         staging = nullptr;
         if (dev && dev->bound == this) dev->bound = nullptr;   /* the next draw records the new one */
         return old;
     }
     void set_target(Bitmap *b)
     {
-        if (Bitmap *old = swap_target(b)) old->Release();
+        void *old_staging = nullptr;
+        Bitmap *old = swap_target(b, &old_staging);
+        if (old || old_staging) {
+            FUnlock u(factory);
+            tt::UnwindUndo su(old_staging, d3d::rel_unwind);
+            if (old) old->Release();
+            su.end();
+            d3d::release(old_staging);
+        }
     }
     CommandList *swap_list(CommandList *l)
     {
@@ -1382,16 +1390,27 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
         if (pool[i]->w == width() && pool[i]->h == height() && pool[i]->pf.format == f.format) { t = pool[i]; pool.erase(pool.begin() + i); break; }
     if (!t) {
         HRESULT hr = bitmap_create(dev, { width(), height() }, nullptr, 0, f, dpix, dpiy, D2D1_BITMAP_OPTIONS_TARGET, &t);
-        if (FAILED(hr)) { if (lo) { lo->in_use = false; lo->Release(); } set_error(hr); return; }
+        if (FAILED(hr)) {
+            if (lo) lo->in_use = false;
+            set_error(hr);
+            if (lo) { FUnlock u(factory); lo->Release(); }
+            return;
+        }
     }
     dev->keep_owner(t);
     dev->record(Device::C_CLEAR, t->rtv);   /* transparent */
     if (ob) {
         e.opacity_brush = brush_clone(*ob);
         if (!e.opacity_brush) {
-            t->Release();
-            if (lo) { lo->in_use = false; lo->Release(); }
+            if (lo) lo->in_use = false;
             set_error(E_OUTOFMEMORY);
+            {
+                FUnlock u(factory);
+                tt::UnwindUndo lu(lo, [](void *p) { if (p) static_cast<Layer *>(p)->Release(); });
+                t->Release();
+                lu.end();
+                if (lo) lo->Release();
+            }
             return;
         }
         e.brush_xf = xf; e.brush_unit = unit; e.brush_dpix = dpix; e.brush_dpiy = dpiy;
@@ -1414,36 +1433,48 @@ static void layer_unwind_cleanup(void *p)
     if (!st) return;
     tt::UnwindUndo again(st, layer_unwind_cleanup);
     if (!tt_unwind_ending) {
-        FLock l(st->rt->factory);
-        if (st->restore_state) {
-            st->restore_state = false;
-            st->rt->blend = st->saved_blend;
-            st->rt->opacity = false;
-        }
-        if (st->e.tex) {
-            Bitmap *lt = st->e.tex;
-            st->e.tex = nullptr;
-            if (tt::try_vec_grow(st->rt->pool, st->rt->pool.size() + 1)) {
-                st->rt->pool.push_back(lt);
-                if (st->rt->pool.size() > st->rt->pool_max) {
-                    Bitmap *ev = st->rt->pool.front();
-                    st->rt->pool.erase(st->rt->pool.begin());
-                    ev->Release();
+        Bitmap *rel_bmp = nullptr;
+        ID2D1Brush *rel_brush = nullptr;
+        Layer *rel_layer = nullptr;
+        {
+            FLock l(st->rt->factory);
+            if (st->restore_state) {
+                st->restore_state = false;
+                st->rt->blend = st->saved_blend;
+                st->rt->opacity = false;
+            }
+            if (st->e.tex) {
+                Bitmap *lt = st->e.tex;
+                st->e.tex = nullptr;
+                if (tt::try_vec_grow(st->rt->pool, st->rt->pool.size() + 1)) {
+                    st->rt->pool.push_back(lt);
+                    if (st->rt->pool.size() > st->rt->pool_max) {
+                        rel_bmp = st->rt->pool.front();
+                        st->rt->pool.erase(st->rt->pool.begin());
+                    }
+                } else {
+                    rel_bmp = lt;
                 }
-            } else {
-                lt->Release();
+            }
+            if (st->e.opacity_brush) {
+                rel_brush = st->e.opacity_brush;
+                st->e.opacity_brush = nullptr;
+            }
+            if (st->e.layer_obj) {
+                rel_layer = st->e.layer_obj;
+                st->e.layer_obj = nullptr;
+                rel_layer->in_use = false;
             }
         }
-        if (st->e.opacity_brush) {
-            ID2D1Brush *ob = st->e.opacity_brush;
-            st->e.opacity_brush = nullptr;
-            ob->Release();
-        }
-        if (st->e.layer_obj) {
-            Layer *lo = st->e.layer_obj;
-            st->e.layer_obj = nullptr;
-            lo->in_use = false;
-            lo->Release();
+        if (rel_bmp || rel_brush || rel_layer) {
+            FUnlock u(st->rt->factory);
+            tt::UnwindUndo lu(rel_layer, [](void *q) { if (q) static_cast<Layer *>(q)->Release(); });
+            tt::UnwindUndo bu(rel_brush, [](void *q) { if (q) static_cast<ID2D1Brush *>(q)->Release(); });
+            if (rel_bmp) rel_bmp->Release();
+            bu.end();
+            if (rel_brush) rel_brush->Release();
+            lu.end();
+            if (rel_layer) rel_layer->Release();
         }
     }
     again.end();
@@ -1453,21 +1484,40 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
 {
     Bitmap *layer_tex = e.tex;
     /* back to the previous target (set_target adds a reference; drop the one the entry held) */
-    set_target(e.saved);
-    e.saved->Release();
+    Bitmap *saved = e.saved;
     e.saved = nullptr;
+    set_target(saved);
+    if (saved) { FUnlock u(factory); saved->Release(); }
+    auto release_entry = [&](Bitmap *lt, ID2D1Brush *ob, Layer *lo) {
+        Bitmap *rel_bmp = nullptr;
+        if (lt) {
+            if (tt::try_vec_grow(pool, pool.size() + 1)) {
+                pool.push_back(lt);
+                if (pool.size() > pool_max) { rel_bmp = pool.front(); pool.erase(pool.begin()); }   /* the target's size may never come back */
+            } else {
+                rel_bmp = lt;
+            }
+        }
+        if (lo) lo->in_use = false;
+        if (rel_bmp || ob || lo) {
+            FUnlock u(factory);
+            tt::UnwindUndo lu(lo, [](void *q) { if (q) static_cast<Layer *>(q)->Release(); });
+            tt::UnwindUndo bu(ob, [](void *q) { if (q) static_cast<ID2D1Brush *>(q)->Release(); });
+            if (rel_bmp) rel_bmp->Release();
+            bu.end();
+            if (ob) ob->Release();
+            lu.end();
+            if (lo) lo->Release();
+        }
+    };
     if (composite && !(e.has_mask && e.mask.a.empty())) {
         auto *st = new (std::nothrow) LayerUnwindState{ this, std::move(e), blend, false };
         if (!st) {
             set_error(E_OUTOFMEMORY);
-            if (tt::try_vec_grow(pool, pool.size() + 1)) {
-                pool.push_back(layer_tex);
-                if (pool.size() > pool_max) { Bitmap *ev = pool.front(); pool.erase(pool.begin()); ev->Release(); }
-            } else {
-                layer_tex->Release();
-            }
-            if (e.opacity_brush) e.opacity_brush->Release();
-            if (e.layer_obj) { e.layer_obj->in_use = false; e.layer_obj->Release(); }
+            ID2D1Brush *ob = e.opacity_brush; e.opacity_brush = nullptr;
+            Layer *lo = e.layer_obj; e.layer_obj = nullptr;
+            e.tex = nullptr;
+            release_entry(layer_tex, ob, lo);
             return;
         }
         tt::UnwindUndo st_u(st, layer_unwind_cleanup);
@@ -1498,14 +1548,10 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         layer_unwind_cleanup(st);
         return;
     }
-    if (tt::try_vec_grow(pool, pool.size() + 1)) {
-        pool.push_back(layer_tex);
-        if (pool.size() > pool_max) { Bitmap *ev = pool.front(); pool.erase(pool.begin()); ev->Release(); }   /* the target's size may never come back */
-    } else {
-        layer_tex->Release();
-    }
-    if (e.opacity_brush) e.opacity_brush->Release();
-    if (e.layer_obj) { e.layer_obj->in_use = false; e.layer_obj->Release(); }
+    ID2D1Brush *ob = e.opacity_brush; e.opacity_brush = nullptr;
+    Layer *lo = e.layer_obj; e.layer_obj = nullptr;
+    e.tex = nullptr;
+    release_entry(layer_tex, ob, lo);
 }
 void RT::pop_layer()
 {
@@ -3577,18 +3623,19 @@ void WINAPI DCFront::SetTarget(ID2D1Image *img)
 {
     ComPin pin(r->self);
     Bitmap *old_target = nullptr;
+    void *old_staging = nullptr;
     CommandList *old_list = nullptr;
     auto l = img ? list_of(img) : Pin<CommandList>{};
     auto b = (img && !l) ? bitmap_of(img) : Pin<Bitmap>{};
     {
         RTL;
         if (!img) {
-            old_target = r->swap_target(nullptr);
+            old_target = r->swap_target(nullptr, &old_staging);
             old_list = r->swap_list(nullptr);
         } else if (l) {
             if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
             bool usable = l->owner == r && !l->closed;   /* only its context records into a list, until it is closed */
-            old_target = r->swap_target(nullptr);
+            old_target = r->swap_target(nullptr, &old_staging);
             old_list = r->swap_list(usable ? l.get() : nullptr);
             r->pf = { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN };
             if (!usable) r->set_error(D2DERR_INVALID_TARGET);
@@ -3598,13 +3645,20 @@ void WINAPI DCFront::SetTarget(ID2D1Image *img)
             if (b->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
             if (!b->rtv) { r->set_error(D2DERR_INVALID_TARGET); return; }
             old_list = r->swap_list(nullptr);
-            old_target = r->swap_target(b.get());
+            old_target = r->swap_target(b.get(), &old_staging);
             r->pf = b->pf;
             if (!r->drawing) r->leave();
         }
     }
-    if (old_list) old_list->Release();
-    if (old_target) old_target->Release();
+    if (old_list || old_target || old_staging) {
+        tt::UnwindUndo su(old_staging, d3d::rel_unwind);
+        tt::UnwindUndo tu(old_target, [](void *p) { if (p) static_cast<Bitmap *>(p)->Release(); });
+        if (old_list) old_list->Release();
+        tu.end();
+        if (old_target) old_target->Release();
+        su.end();
+        d3d::release(old_staging);
+    }
 }
 void WINAPI TT_NOSP DCFront::GetTarget(ID2D1Image **img)
 {
@@ -5119,8 +5173,6 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         unwind_clips();
         D2D1_PIXEL_FORMAT pf = core.pf;
         core.set_target(nullptr);
-        d3d::release(core.staging);
-        core.staging = nullptr;
         void *sc = core.swapchain;
         if (!sc) { abort_frame(); return E_FAIL; }
         HRESULT hr;
@@ -5142,11 +5194,9 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         if (core.gdi_dc) core.gdi_free();
         if (core.drawing) core.leave();
         if (!core.clips.empty()) unwind_clips();
-        d3d::release(core.staging);
-        core.staging = nullptr;
         b->pf = pf;
         core.set_target(b);
-        b->Release();
+        { FUnlock u(core.factory); b->Release(); }
         return S_OK;
     }
     HWND WINAPI GetHwnd() override { return core.hwnd; }
@@ -5334,8 +5384,6 @@ HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
     if (!core.memdc) return E_FAIL;
     if (core.dib) { gu.SelectObject(core.memdc, core.old_bmp); gu.DeleteObject(core.dib); core.dib = nullptr; }
     core.set_target(nullptr);
-    d3d::release(core.staging);
-    core.staging = nullptr;
     core.dib_w = core.dib_h = 0;
     if (!w || !h) return S_OK;
     BMIH bi = { sizeof bi, (LONG)w, -(LONG)h, 1, 32, 0, 0, 0, 0, 0, 0 };
@@ -5349,8 +5397,8 @@ HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
                                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE, &b);
     if (FAILED(hr)) return hr;
     core.set_target(b);
-    b->Release();
     core.dib_w = (UINT32)w; core.dib_h = (UINT32)h;
+    { FUnlock u(core.factory); b->Release(); }
     return S_OK;
 }
 

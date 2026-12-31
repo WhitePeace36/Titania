@@ -2503,6 +2503,7 @@ struct seh_fiber_slot {
     bool top_filter_unhandled;
     guard_list guards;
     tt_undo_list undos;
+    tt_pin_list pins;
     tt_unwind_list unwind_locks;
 };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
@@ -2534,6 +2535,7 @@ static __attribute__((always_inline)) inline void fiber_swap_fields(seh_fiber_sl
     std::swap(s->top_filter_unhandled, top_filter_unhandled);
     std::swap(s->guards, guards);
     tt_undo_swap(s->undos);
+    tt_pin_swap(s->pins);
     tt_unwind_locks_swap(s->unwind_locks);
 }
 static __attribute__((noinline, cold)) void fiber_swap_oom(void)
@@ -2544,8 +2546,10 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
     lost.veh_calls.drop_all();
     tt_nosuspend_leave();
     if (lost.top_filter_exc_frame) tt_top_filter_exc_leave(true);
+    tt_undo_run_at_end(lost.undos, lost.pins, lost.unwind_locks);
     lost.dstack.drop_heap();
     lost.undos.drop();
+    free(lost.pins.e);
     free(lost.guards.e);
 }
 [[gnu::no_stack_protector]] static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot *slot, bool used)
@@ -2566,12 +2570,23 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
 extern "C" void *tt_seh_fiber_swap(void *to)
 {
     auto *slot = (seh_fiber_slot *)to;
-    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || tt_special_run || host_fault_ctx || top_filter_frame || top_filter_exc_frame || tt_undos.top != tt_undos.e || tt_unwind_locks.n != 0;
+    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || tt_special_run || host_fault_ctx || top_filter_frame || top_filter_exc_frame || tt_undos.top != tt_undos.e || tt_pins.n != 0 || tt_unwind_locks.n != 0;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();   /* calls in progress may have lost their entries: no memory */
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { auto *s = (seh_fiber_slot *)raw; if (s->top_filter_exc_frame) tt_top_filter_exc_leave(true); s->veh_calls.drop_all(); s->dstack.drop_heap(); s->undos.drop(); free(s->guards.e); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw)
+{
+    auto *s = (seh_fiber_slot *)raw;
+    if (s->top_filter_exc_frame) tt_top_filter_exc_leave(true);
+    tt_undo_run_at_end(s->undos, s->pins, s->unwind_locks);
+    s->veh_calls.drop_all();
+    s->dstack.drop_heap();
+    s->undos.drop();
+    free(s->pins.e);
+    free(s->guards.e);
+    free(raw);
+}
 /* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
  * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
  * makes the guard decline (logged), the exception is unhandled. */

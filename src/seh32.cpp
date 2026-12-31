@@ -673,6 +673,7 @@ struct seh32_fiber_state {
     bool top_filter_unhandled;
     int dispatch_held;
     tt_undo_list undos;   /* what runs on the fiber's own stack (seh.cpp) */
+    tt_pin_list pins;
     tt_unwind_list unwind_locks;
 };
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
@@ -686,6 +687,7 @@ static __attribute__((always_inline)) inline void fiber_swap_fields(seh32_fiber_
     std::swap(s->top_filter_unhandled, top_filter_unhandled);
     std::swap(s->dispatch_held, dispatch_held);
     tt_undo_swap(s->undos);
+    tt_pin_swap(s->pins);
     tt_unwind_locks_swap(s->unwind_locks);
 }
 static __attribute__((noinline, cold)) void fiber_swap_oom(void)
@@ -696,7 +698,9 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
     lost.veh_calls.drop_all();
     tt_nosuspend_leave();
     if (lost.top_filter_exc_frame) tt_top_filter_exc_leave(true);
+    tt_undo_run_at_end(lost.undos, lost.pins, lost.unwind_locks);
     lost.undos.drop();
+    free(lost.pins.e);
 }
 [[gnu::no_stack_protector]] static __attribute__((noinline)) seh32_fiber_state *fiber_swap_used(seh32_fiber_state *slot, bool used)
 {
@@ -711,12 +715,21 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
 extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */
 {
     auto *slot = (seh32_fiber_state *)to;
-    const bool used = veh_calls.n || top_filter_frame || top_filter_exc_frame || dispatch_held || tt_undos.top != tt_undos.e || tt_unwind_locks.n != 0;
+    const bool used = veh_calls.n || top_filter_frame || top_filter_exc_frame || dispatch_held || tt_undos.top != tt_undos.e || tt_pins.n != 0 || tt_unwind_locks.n != 0;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { auto *s = (seh32_fiber_state *)raw; if (s->top_filter_exc_frame) tt_top_filter_exc_leave(true); s->veh_calls.drop_all(); s->undos.drop(); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw)
+{
+    auto *s = (seh32_fiber_state *)raw;
+    if (s->top_filter_exc_frame) tt_top_filter_exc_leave(true);
+    tt_undo_run_at_end(s->undos, s->pins, s->unwind_locks);
+    s->veh_calls.drop_all();
+    s->undos.drop();
+    free(s->pins.e);
+    free(raw);
+}
 
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present.

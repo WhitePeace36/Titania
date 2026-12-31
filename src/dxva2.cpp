@@ -72,13 +72,17 @@ struct StagedSurfaces {
 void dxva2_free_staged(void *p)
 {
     auto *s = static_cast<StagedSurfaces *>(p);
-    if (!s) return;
-    UINT n = s->count;
-    s->count = 0;
-    for (UINT i = n; i-- > 0;) {
-        void *obj = s->items[i];
-        s->items[i] = nullptr;
-        if (obj) tt::com_release_safe(tt_d3d::unk(obj));
+    if (!s || tt_unwind_ending) return;
+    if (s->count) {
+        tt::UnwindUndo retry(s, dxva2_free_staged, false, true);
+        while (s->count > 0) {
+            UINT i = --s->count;
+            void *obj = s->items[i];
+            s->items[i] = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (obj) tt::com_release_safe(tt_d3d::unk(obj));
+        }
+        retry.end();
     }
     free(s);
 }
@@ -331,6 +335,7 @@ inline bool zero_out(void *p) { void *z = nullptr; return tt_probe_poke_copy(p, 
 constexpr UINT DXVA2_MAX_BUFFER_TYPE_ = 7;
 
 class VideoDecoder final : public tt::Com<VideoDecoder, IDirectXVideoDecoder_> {
+    LONG own_refs_ = 1;
     IDirectXVideoDecoderService_ *service_;
     GUID guid_;
     DXVA2_VideoDesc_ desc_;
@@ -341,6 +346,7 @@ class VideoDecoder final : public tt::Com<VideoDecoder, IDirectXVideoDecoder_> {
     void *cur_rt_ = nullptr;
     struct Buf { BYTE *data = nullptr; UINT size = 0; bool locked = false; };
     Buf bufs_[DXVA2_MAX_BUFFER_TYPE_ + 1];
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(void *p) { destroy(p); }
 public:
     VideoDecoder(IDirectXVideoDecoderService_ *svc, const GUID &g, const DXVA2_VideoDesc_ &desc,
                  const DXVA2_ConfigPictureDecode_ &cfg, StagedSurfaces *rts)
@@ -348,14 +354,36 @@ public:
     {
         service_->AddRef();
     }
-    ~VideoDecoder()
+    ~VideoDecoder() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (auto &b : bufs_) {
+        auto *self = static_cast<VideoDecoder *>(p);
+        if (!self || tt_unwind_ending) return;
+        for (auto &b : self->bufs_) {
             if (b.data) { tt_heap_free(b.data); b.data = nullptr; b.size = 0; }
         }
-        dxva2_free_staged(rts_);
-        service_->Release();
-        pthread_mutex_destroy(&lock_);
+        if (self->rts_ || self->service_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (StagedSurfaces *rts = self->rts_) {
+                self->rts_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dxva2_free_staged(rts);
+            }
+            if (IDirectXVideoDecoderService_ *svc = self->service_) {
+                self->service_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                svc->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

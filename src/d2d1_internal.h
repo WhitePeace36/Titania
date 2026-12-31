@@ -1831,7 +1831,21 @@ struct Realization final : Com<Realization, ID2D1GeometryRealization> {
     { d->AddRef(); g->AddRef(); if (s) s->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1GeometryRealization *>(this), this, this, ObjKind::Realization); }
     void unpublish() { live_unreg(static_cast<ID2D1GeometryRealization *>(this)); }
-    ~Realization() { unpublish(); if (style) style->Release(); geometry->Release(); dev->Release(); }
+    ~Realization() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Realization *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->style || self->geometry || self->dev) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (ID2D1StrokeStyle *s = self->style) { self->style = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->Release(); }
+            if (ID2D1Geometry *g = self->geometry) { self->geometry = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->Release(); }
+            if (Device *d = self->dev) { self->dev = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); d->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GeometryRealization });

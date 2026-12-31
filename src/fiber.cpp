@@ -16,6 +16,7 @@
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/fiber_tls.h"
 #include "util/wow64_mirror.h"
@@ -1060,8 +1061,53 @@ static void fiber_retire_at_end(void *p)
     }
     tt_retire_drain_mark(&g_fiber_drain_hook);
 }
+static void fiber_repush_fibers(void *p)
+{
+    auto *list = (tt_fiber *)p;
+    if (!list) return;
+    tt_fiber *tail = list;
+    while (tail->retire_next) tail = tail->retire_next;
+    {
+        tt::PlainLock pl(conv_fiber_lock);
+        tail->retire_next = retired_fibers;
+        retired_fibers = list;
+        __atomic_store_n(&retired_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_fiber_drain_hook);
+}
+static void fiber_repush_convs(void *p)
+{
+    auto *list = (tt_conv_stack *)p;
+    if (!list) return;
+    tt_conv_stack *tail = list;
+    while (tail->retire_next) tail = tail->retire_next;
+    {
+        tt::PlainLock pl(conv_fiber_lock);
+        tail->retire_next = retired_conv_stacks;
+        retired_conv_stacks = list;
+        __atomic_store_n(&retired_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_fiber_drain_hook);
+}
+static void fiber_repush_parks(void *p)
+{
+    auto *list = (tt_fiber_park *)p;
+    if (!list) return;
+    tt_fiber_park *tail = list;
+    while (tail->next) tail = tail->next;
+    {
+        tt::PlainLock pl(conv_fiber_lock);
+        tail->next = retired_parks;
+        retired_parks = list;
+        __atomic_store_n(&retired_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_fiber_drain_hook);
+}
 static void fiber_drain_retired(void)
 {
+    tt::UnwindUndo repush_f((void *)nullptr, fiber_repush_fibers, /*at_end=*/true);
+    tt::UnwindUndo repush_c((void *)nullptr, fiber_repush_convs, /*at_end=*/true);
+    tt::UnwindUndo repush_p((void *)nullptr, fiber_repush_parks, /*at_end=*/true);
     tt_fiber *flist = nullptr;
     tt_conv_stack *clist = nullptr;
     tt_fiber_park *plist = nullptr;
@@ -1071,25 +1117,49 @@ static void fiber_drain_retired(void)
         clist = retired_conv_stacks; retired_conv_stacks = nullptr;
         plist = retired_parks; retired_parks = nullptr;
         __atomic_store_n(&retired_pending, 0u, __ATOMIC_RELEASE);
+        repush_f.held(flist);
+        repush_c.held(clist);
+        repush_p.held(plist);
     }
     while (flist) {
         tt_fiber *f = flist;
-        flist = f->retire_next;
+        tt_fiber *nxt = f->retire_next;
+        {
+            tt::NoStop ns;
+            repush_f.held(nxt);
+            f->retire_next = nullptr;
+        }
+        flist = nxt;
         if (f->alloc_size) tt_pe_stack_gone(f->mem, f->mem + f->alloc_size);
         else tt_pe_stack_gone(f->stack_limit, f->stack_base);
         if (f->alloc_size) tt_vm_stack_free(f->mem);
         fiber_free(f);
     }
+    repush_f.end();
     while (clist) {
         tt_conv_stack *e = clist;
-        clist = e->retire_next;
+        tt_conv_stack *nxt = e->retire_next;
+        {
+            tt::NoStop ns;
+            repush_c.held(nxt);
+            e->retire_next = nullptr;
+        }
+        clist = nxt;
         free(e);
     }
+    repush_c.end();
     while (plist) {
         tt_fiber_park *p = plist;
-        plist = p->next;
+        tt_fiber_park *nxt = p->next;
+        {
+            tt::NoStop ns;
+            repush_p.held(nxt);
+            p->next = nullptr;
+        }
+        plist = nxt;
         tt_fiber_park_release(p);
     }
+    repush_p.end();
 }
 static void fiber_drain_retired_undo(void *) { fiber_drain_retired(); }
 static void fiber_finish_delete(tt_fiber *f)
@@ -1198,6 +1268,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         fiber_finish_delete(f);
     }
     u_seh.end();
+    if (__builtin_expect(__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE) != 0, 0)) fiber_drain_retired();
 }
 
 TT_EXPORTS("kernel32", fibers,

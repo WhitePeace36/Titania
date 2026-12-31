@@ -1334,7 +1334,24 @@ struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
     FallibleVec<ID2D1Geometry *> src;
     UINT32 fill;
     GroupGeometry(Factory *f, UINT32 fill_) : Geom(f), fill(fill_) { core.path.fill_mode = fill; }
-    ~GroupGeometry() { for (auto *g : src) g->Release(); }
+    ~GroupGeometry() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<GroupGeometry *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (!self->src.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->src.empty()) {
+                ID2D1Geometry *g = self->src.back();
+                self->src.shrink_to(self->src.size() - 1);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (g) g->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1GeometryGroup }); }
     UINT32 WINAPI GetFillMode() override { return fill; }
     UINT32 WINAPI GetSourceGeometryCount() override { return (UINT32)src.size(); }
@@ -1371,7 +1388,19 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
         src->AddRef();
         core.sync_fn = sync_cb;
     }
-    ~XformGeometry() { src->Release(); pthread_mutex_destroy(&sync_lock); }
+    ~XformGeometry() { pthread_mutex_destroy(&sync_lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<XformGeometry *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        if (self->src) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (ID2D1Geometry *g = self->src) { self->src = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
     void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return; *g = src; src->AddRef(); }
     void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = m; }

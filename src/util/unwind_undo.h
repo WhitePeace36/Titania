@@ -83,10 +83,17 @@ static inline void tt_undo_swap(tt_undo_list &other)
     if (tt_undos.seq > tt_unwind_seq) tt_unwind_seq = tt_undos.seq;
     tt_nosuspend_leave();
 }
-/* What this thread (all its fibers) keeps from going away while it calls the program; who waits for the end of such calls
- * must not wait for these. false: no memory. */
+/* What this fiber (swapped on SwitchToFiber) keeps from going away while it calls the program; who waits for the end of
+ * such calls must not wait for these. false: no memory. */
 struct tt_pin_list { unsigned n, cap; void **e; };
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_pin_list tt_pins;   /* seh_host_unwind.cpp */
+static inline void tt_pin_swap(tt_pin_list &other)
+{
+    tt_nosuspend_enter();
+    std::swap(tt_pins, other);
+    tt_nosuspend_leave();
+}
+__attribute__((visibility("hidden"))) void tt_undo_run_at_end(tt_undo_list &l, tt_pin_list &pins, tt_unwind_list &locks);
 extern "C" __attribute__((visibility("hidden"))) bool tt_pin_grow(void);
 extern "C" __attribute__((visibility("hidden"))) void tt_pin_drop_older(void *what);
 extern "C" __attribute__((visibility("hidden"))) unsigned tt_pin_count(const void *what);

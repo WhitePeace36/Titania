@@ -30,6 +30,7 @@
 #include "util/pe_view.h"
 #include "util/pe_res.h"
 #include "util/try_alloc.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -135,20 +136,82 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
         return out ? pst : ST_ACCESS_VIOLATION;
     return ldr_find_entry_for_address_internal(addr, out);
 }
+struct ldr_enum_walk {
+    std::vector<LDR_DATA_TABLE_ENTRY *> all;
+    std::vector<tt_module *> pinned;
+    unsigned rel0;
+    ldr_enum_walk *retire_next = nullptr;
+};
+static ldr_enum_walk *g_ldr_enum_retired = nullptr;
+static void ldr_enum_push_list(ldr_enum_walk *list)
+{
+    if (!list) return;
+    ldr_enum_walk *tail = list;
+    while (tail->retire_next) tail = tail->retire_next;
+    ldr_enum_walk *head = __atomic_load_n(&g_ldr_enum_retired, __ATOMIC_RELAXED);
+    do { tail->retire_next = head; }
+    while (!__atomic_compare_exchange_n(&g_ldr_enum_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void ldr_enum_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_ldr_enum_drain_hook, ldr_enum_drain_retired)
+static void ldr_enum_retire_at_end(void *p)
+{
+    auto *w = static_cast<ldr_enum_walk *>(p);
+    if (!w) return;
+    ldr_enum_push_list(w);
+    tt_retire_drain_mark(&g_ldr_enum_drain_hook);
+}
+static void ldr_enum_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_ldr_enum_retired, __ATOMIC_ACQUIRE), 1)) return;
+    tt::UnwindUndo repush((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
+    ldr_enum_walk *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_ldr_enum_retired, (ldr_enum_walk *)nullptr, __ATOMIC_SEQ_CST);
+        repush.held(list);
+    }
+    while (list) {
+        ldr_enum_walk *w = list;
+        ldr_enum_walk *nxt = w->retire_next;
+        {
+            tt::NoStop ns;
+            repush.held(nxt);
+            w->retire_next = nullptr;
+        }
+        list = nxt;
+        tt::UnwindUndo w_del(w, [](void *p) { if (!tt_unwind_ending) delete static_cast<ldr_enum_walk *>(p); }, /*at_end=*/false);
+        {
+            tt::UnwindLock l(tt_loader_lock);
+            tt_loader::release_snapshot(w->pinned, w->rel0);
+        }
+        w_del.end();
+        delete w;
+    }
+    repush.end();
+}
 /* callback(entry, context, &stop) for each module in load order, the loader lock held (Windows) */
 static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI *cb)(LDR_DATA_TABLE_ENTRY *, void *, BOOLEAN *), void *ctx)
 {
     if (reserved || !cb) return ST_INVALID_PARAMETER;
     if (!tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
+    ldr_enum_drain_retired();
     tt::UnwindLock l(tt_loader_lock);   /* (bug: an exception that left cb kept the lock, every other thread's next loader call hung) */
     uint8_t *peb = tt_current_peb();
     void *ldr_raw = nullptr;
     if (!peb || !tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
     PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
-    struct walk { std::vector<LDR_DATA_TABLE_ENTRY *> all; std::vector<tt_module *> pinned; unsigned rel0; } *w = new (std::nothrow) walk{ {}, {}, tt_loader::module_releases };
+    ldr_enum_walk *w = new (std::nothrow) ldr_enum_walk{ {}, {}, tt_loader::module_releases, nullptr };
     if (!w) return ST_NO_MEMORY;
-    __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
+    tt::UnwindUndo w_seh((void *)nullptr, [](void *p) { if (p) ldr_enum_drain_retired(); }, /*at_end=*/false);
+    tt::UnwindUndo w_end((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
+        w_end.held(w);
+        w_seh.held((void *)1);
+    }
     void *list_head = &ldr->InLoadOrderModuleList;
     void *cur = nullptr;
     bool oom = false;
@@ -166,7 +229,11 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
                 oom = true;
                 break;
             }
-            if (pin) { __atomic_add_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST); w->pinned.push_back(m); }
+            if (pin) {
+                tt::NoStop ns;
+                __atomic_add_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST);
+                w->pinned.push_back(m);
+            }
             w->all.push_back(d);
             cur = next;
             if (adv_slow) {
@@ -178,19 +245,26 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
             if (cur && cur == slow) break;
         }
     }
-    auto done = [](void *p) { walk *w = (walk *)p; tt_loader::release_snapshot(w->pinned, w->rel0); delete w; };
-    if (oom) { done(w); return ST_NO_MEMORY; }
+    auto release_now = [&]() {
+        {
+            tt::NoStop ns;
+            w_end.end();
+        }
+        w_seh.end();
+        tt::UnwindUndo w_del(w, [](void *p) { if (!tt_unwind_ending) delete static_cast<ldr_enum_walk *>(p); }, /*at_end=*/false);
+        tt_loader::release_snapshot(w->pinned, w->rel0);
+        w_del.end();
+        delete w;
+    };
+    if (oom) { release_now(); return ST_NO_MEMORY; }
     BOOLEAN stop = FALSE;
     NTSTATUS ret = ST_SUCCESS;
-    {
-        tt::UnwindUndo on_unwind(w, done);
-        for (LDR_DATA_TABLE_ENTRY *d : w->all) {
-            if (!tt_code_callable((const void *)cb)) { ret = ST_ACCESS_VIOLATION; break; }
-            { tt::AppCall app; cb(d, ctx, &stop); }
-            if (stop) break;
-        }
+    for (LDR_DATA_TABLE_ENTRY *d : w->all) {
+        if (!tt_code_callable((const void *)cb)) { ret = ST_ACCESS_VIOLATION; break; }
+        { tt::AppCall app; cb(d, ctx, &stop); }
+        if (stop) break;
     }
-    done(w);
+    release_now();
     return ret;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */

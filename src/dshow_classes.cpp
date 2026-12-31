@@ -9406,7 +9406,73 @@ protected:
     }
 };
 
-class AudioStreamSampleImpl final : public tt::Com<AudioStreamSampleImpl, IAudioStreamSample_>, public AMQueuedSample {
+template <class Derived, class I> class AggComDestroy : public I {
+    struct InnerUnk final : tt::IUnknown {
+        AggComDestroy *self_;
+        explicit InnerUnk(AggComDestroy *s) : self_(s) {}
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return static_cast<Derived *>(self_)->inner_qi(g, out);
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
+    };
+    LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) release_cold(uintptr_t self, uintptr_t o_raw)
+    {
+        if (auto *o = reinterpret_cast<tt::IUnknown *>(o_raw))
+            return tt::com_agg_cold<>::release(o);
+        Derived::destroy(static_cast<Derived *>(reinterpret_cast<AggComDestroy *>(self)));
+        return 0;
+    }
+public:
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<I *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return static_cast<Derived *>(this)->inner_qi(g, out);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
+        return inner_addref();
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        tt::IUnknown *o = outer_;
+        if (__builtin_expect(o == nullptr, 1)) {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(r != 0, 1)) return (ULONG)r;
+        }
+        return (ULONG)TT_COLD_CALL(release_cold, this, o);
+    }
+};
+
+class AudioStreamSampleImpl final : public IAudioStreamSample_, public AMQueuedSample {
+    LONG refs_ = 1;
+    bool forgotten_ = false;
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(void *p) { destroy(p); }
 public:
     IMediaStream_ *stream_;
     IAudioData_ *audio_data_;
@@ -9416,7 +9482,15 @@ public:
         if (stream_) stream_->AddRef();
         if (audio_data_) audio_data_->AddRef();
     }
-    ~AudioStreamSampleImpl();
+    ~AudioStreamSampleImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -9592,12 +9666,22 @@ public:
         if (a) a->AddRef();
         return S_OK;
     }
+    void drain_com()
+    {
+        using_stream_alloc_ = false;
+        if (audio_has_fmt_) *audio_has_fmt_ = false;
+        while (!recvs_.empty()) {
+            IMediaSample_ *s = recvs_.back().s;
+            recvs_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (s) s->Release();
+        }
+        if (peer_) { std::shared_ptr<IPin_> p; p.swap(peer_); __atomic_signal_fence(__ATOMIC_SEQ_CST); p.reset(); }
+        if (alloc_) { std::shared_ptr<IMemAllocator_> a; a.swap(alloc_); __atomic_signal_fence(__ATOMIC_SEQ_CST); a.reset(); }
+        if (mt_) { std::shared_ptr<AM_MEDIA_TYPE> m; m.swap(mt_); __atomic_signal_fence(__ATOMIC_SEQ_CST); m.reset(); }
+    }
     ~AMStreamPin()
     {
-        for (auto &r : recvs_) r.s->Release();
-        peer_.reset();
-        alloc_.reset();
-        mt_.reset();
         pthread_cond_destroy(&cv_);
     }
     bool is_audio() const { return major_ == MEDIATYPE_Audio; }
@@ -10549,11 +10633,21 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
     return E_NOTIMPL;
 }
 
-AudioStreamSampleImpl::~AudioStreamSampleImpl()
+[[gnu::noinline, gnu::cold]] void AudioStreamSampleImpl::destroy(void *p)
 {
-    qpin_->forget(this);
-    if (audio_data_) audio_data_->Release();
-    if (stream_) stream_->Release();
+    auto *self = static_cast<AudioStreamSampleImpl *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (!self->forgotten_) {
+        self->forgotten_ = true;
+        self->qpin_->forget(self);
+    }
+    if (self->audio_data_ || self->stream_) {
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IAudioData_ *ad = self->audio_data_) { self->audio_data_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); ad->Release(); }
+        if (IMediaStream_ *st = self->stream_) { self->stream_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); st->Release(); }
+        retry.end();
+    }
+    delete self;
 }
 /* the sample times, and the stream time now (0: not running) */
 [[gnu::noinline]] static WINAPI HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur)
@@ -10595,7 +10689,7 @@ HRESULT WINAPI AudioStreamSampleImpl::SetSampleTimes(const STREAM_TIME_ *st, con
 HRESULT WINAPI AudioStreamSampleImpl::Update(DWORD flags, HANDLE ev, void *apc, DWORD apc_data) { return qpin_->update(this, flags, ev, apc, apc_data); }
 HRESULT WINAPI AudioStreamSampleImpl::CompletionStatus(DWORD flags, DWORD ms) { return qpin_->completion_status(this, flags, ms); }
 
-class AMAudioStreamImpl final : public tt::AggCom<AMAudioStreamImpl, IAudioMediaStream_> {
+class AMAudioStreamImpl final : public AggComDestroy<AMAudioStreamImpl, IAudioMediaStream_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     GUID purpose_ = MSPID_PrimaryAudio;
@@ -10617,7 +10711,16 @@ public:
         fmt_.nBlockAlign = 2;
         fmt_.nAvgBytesPerSec = 22050;
     }
-    ~AMAudioStreamImpl() { pin_.Disconnect(); pthread_mutex_destroy(&lock_); }
+    ~AMAudioStreamImpl() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AMAudioStreamImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        self->pin_.drain_com();
+        retry.end();
+        delete self;
+    }
 
     HRESULT inner_qi(const GUID &iid, void **out)
     {
@@ -10984,7 +11087,10 @@ public:
     HRESULT WINAPI LockMediaSamplePointer() override { return S_OK; }
 };
 
-class DDStreamSampleImpl final : public tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_>, public AMQueuedSample {
+class DDStreamSampleImpl final : public IDirectDrawStreamSample_, public AMQueuedSample {
+    LONG refs_ = 1;
+    bool forgotten_ = false;
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(void *p) { destroy(p); }
 public:
     IMediaStream_ *stream_;
     IAMMultiMediaStream_ *mm_;
@@ -11007,19 +11113,38 @@ public:
             pthread_mutex_unlock(qpin_->lock_);
         }
     }
-    ~DDStreamSampleImpl()
+    ~DDStreamSampleImpl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        qpin_->forget(this);
-        if (active_counter_) {
-            pthread_mutex_lock(qpin_->lock_);
-            --(*active_counter_);
-            pthread_mutex_unlock(qpin_->lock_);
+        auto *self = static_cast<DDStreamSampleImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->forgotten_) {
+            self->forgotten_ = true;
+            self->qpin_->forget(self);
+            if (self->active_counter_) {
+                pthread_mutex_lock(self->qpin_->lock_);
+                --(*self->active_counter_);
+                pthread_mutex_unlock(self->qpin_->lock_);
+                self->active_counter_ = nullptr;
+            }
         }
-        if (surf_) surf_->Release();
-        if (mm_) mm_->Release();
-        if (stream_) stream_->Release();
+        if (self->surf_ || self->mm_ || self->stream_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IDDSurf_AMS *sf = self->surf_) { self->surf_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sf->Release(); }
+            if (IAMMultiMediaStream_ *mm = self->mm_) { self->mm_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); mm->Release(); }
+            if (IMediaStream_ *st = self->stream_) { self->stream_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); st->Release(); }
+            retry.end();
+        }
+        delete self;
     }
-    void ref_internal() { tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_>::AddRef(); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
+    void ref_internal() { AddRef(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -11372,7 +11497,7 @@ public:
     HRESULT WINAPI JoinFilterGraph(IFilterGraph_ *fg) override;
 };
 
-class AMDirectDrawStreamImpl final : public tt::AggCom<AMDirectDrawStreamImpl, IDirectDrawMediaStream_> {
+class AMDirectDrawStreamImpl final : public AggComDestroy<AMDirectDrawStreamImpl, IDirectDrawMediaStream_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     GUID purpose_ = MSPID_PrimaryVideo;
@@ -11585,10 +11710,18 @@ public:
 
     ~AMDirectDrawStreamImpl()
     {
-        pin_.Disconnect();
-        palette_.reset();
-        ddraw_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AMDirectDrawStreamImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        self->pin_.drain_com();
+        if (self->palette_) { auto pal = std::move(self->palette_); __atomic_signal_fence(__ATOMIC_SEQ_CST); pal.reset(); }
+        if (self->ddraw_) { auto dd = std::move(self->ddraw_); __atomic_signal_fence(__ATOMIC_SEQ_CST); dd.reset(); }
+        retry.end();
+        delete self;
     }
 
     HRESULT inner_qi(const GUID &iid, void **out)
