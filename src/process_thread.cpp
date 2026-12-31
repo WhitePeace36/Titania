@@ -1748,6 +1748,7 @@ static bool terminate_other_threads(UINT code, bool teardown);
 static void exit_wait_other(void) { if (__atomic_load_n(&exit_tid, __ATOMIC_ACQUIRE)) for (;;) pause(); }
 /* If a terminated Windows thread was holding tt_loader_lock (e.g. via LdrLockLoaderLock), reclaim it
  * now that every other Windows thread has been stopped so the surviving caller never deadlocks. */
+WINAPI bool tt_process_only_exiter(void);
 static void reclaim_abandoned_loader_lock(void)
 {
     if (tt::loader_trylock()) {
@@ -1756,7 +1757,15 @@ static void reclaim_abandoned_loader_lock(void)
     }
     pid_t owner = __atomic_load_n(&tt_loader_owner_tid, __ATOMIC_ACQUIRE);
     pid_t me = (pid_t)syscall(SYS_gettid);
-    if (owner <= 0 || owner == me) return;
+    if (owner <= 0) return;
+    if (owner == me) {
+        /* A parked fiber on this OS thread holds tt_loader_cm and can never resume during ExitProcess. */
+        if (!tt_loader_cm.owned_by_self() && tt_process_only_exiter()) {
+            extern void tt_loader_reset_abandoned_lock(void);
+            tt_loader_reset_abandoned_lock();
+        }
+        return;
+    }
     bool dead_win_thread = false;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);

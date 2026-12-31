@@ -605,13 +605,70 @@ static void test_h62_dlk_05_06_retire_and_bth(void)
     }
 }
 
-int main(void)
+static LPVOID g_exit_fib_main = NULL;
+static void WINAPI exit_parked_ldr_fiber_b(LPVOID param)
 {
+    (void)param;
+    typedef LONG (WINAPI *ldr_lock_fn_t)(ULONG, ULONG *, ULONG_PTR *);
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    ldr_lock_fn_t fn_lock = ntdll ? (ldr_lock_fn_t)(void *)GetProcAddress(ntdll, "LdrLockLoaderLock") : NULL;
+    ULONG disp = 0;
+    ULONG_PTR cookie = 0;
+    if (fn_lock && fn_lock(0, &disp, &cookie) == 0 && disp == 1)
+        SwitchToFiber(g_exit_fib_main);
+    ExitProcess(77);
+}
+
+static void run_exit_parked_ldr_child(void)
+{
+    g_exit_fib_main = ConvertThreadToFiber(NULL);
+    if (!g_exit_fib_main) ExitProcess(78);
+    LPVOID fb = CreateFiber(0, exit_parked_ldr_fiber_b, NULL);
+    if (!fb) ExitProcess(79);
+    SwitchToFiber(fb);
+    /* Fiber B is now parked on this OS thread while holding tt_loader_cm; ExitProcess(0) must not hang. */
+    ExitProcess(0);
+}
+
+static void test_h62_dlk_01_exit_parked_fiber_loader_lock(void)
+{
+    char exe[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    CHECK(n > 0 && n < sizeof exe);
+    if (!n || n >= sizeof exe) return;
+    char cmd[MAX_PATH + 64];
+    snprintf(cmd, sizeof cmd, "\"%s\" --exit-parked-ldr", exe);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok);
+    if (!ok) return;
+    DWORD w = WaitForSingleObject(pi.hProcess, 4000);
+    CHECK(w == WAIT_OBJECT_0);
+    DWORD ec = 999;
+    if (w == WAIT_OBJECT_0) {
+        CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 0);
+    } else {
+        TerminateProcess(pi.hProcess, 99);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--exit-parked-ldr") == 0)
+        run_exit_parked_ldr_child();
+
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
 
     test_h62_dlk_01_same_thread_region_nosuspend();
     test_h62_dlk_01_cross_thread_loader_lock();
     test_h62_dlk_01_d2d_callmutex_fiber();
+    test_h62_dlk_01_exit_parked_fiber_loader_lock();
     test_h62_dlk_02_opc_fiber_migration();
     test_h62_dlk_04_07_seh_and_coreui();
     test_h62_dlk_05_06_retire_and_bth();

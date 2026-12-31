@@ -43,21 +43,76 @@ static inline __attribute__((always_inline)) void loader_unlock()
     tt_loader_cm.unlock();
 }
 static inline void loader_unlock_cb(void *) { loader_unlock(); }
+static inline void loader_scoped_unlock_cb(void *v)
+{
+    if (!v) return;
+    loader_unlock();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (tt_nosuspend > 0 && --tt_nosuspend == 0) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+    }
+}
+static WINAPI __attribute__((noinline, cold)) void loader_scoped_wait_ms(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (--tt_nosuspend == 0) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+    }
+    may_end();
+    for (bool got = false; !got; ) {
+        NoStop s;
+        if ((got = tt_loader_cm.wait())) tt_nosuspend_enter();
+    }
+}
 
-/* Short host-only loader critical section: finish=true defers TerminateThread until scope exit. */
+/* Short host-only loader critical section: holds tt_nosuspend + CallEntry(finish=true), matching
+ * former named_regions SuspendThread/TerminateThread safety across host-only loader sections. */
 struct LoaderScopedLock {
     CallEntry entry;
-    __attribute__((always_inline)) LoaderScopedLock() : entry(loader_unlock_cb)
+    bool locked = false;
+    struct TryTag {};
+    struct DeferTag {};
+    __attribute__((always_inline)) LoaderScopedLock() : entry(loader_scoped_unlock_cb) { lock(); }
+    __attribute__((always_inline)) explicit LoaderScopedLock(TryTag) : entry(loader_scoped_unlock_cb)
     {
-        entry.lock(&tt_loader_cm, &tt_loader_cm, /*finish=*/true);
+        tt_nosuspend_enter();
+        if (loader_trylock()) {
+            entry.held(&tt_loader_cm);
+            entry.mark();
+            locked = true;
+        } else {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (--tt_nosuspend == 0) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+            }
+        }
+    }
+    __attribute__((always_inline)) explicit LoaderScopedLock(DeferTag) : entry(loader_scoped_unlock_cb) {}
+    __attribute__((always_inline)) void lock()
+    {
+        if (locked) return;
+        tt_nosuspend_enter();
+        if (__builtin_expect(!tt_loader_cm.try_lock(), 0))
+            loader_scoped_wait_ms();
         loader_note_tid();
+        entry.held(&tt_loader_cm);
+        entry.mark();
+        locked = true;
     }
     __attribute__((always_inline)) ~LoaderScopedLock()
     {
-        NoStop s;
-        loader_clear_tid_if_last();
-        tt_loader_cm.unlock();
+        if (!locked) return;
+        locked = false;
         entry.pop();
+        loader_unlock();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        }
     }
     LoaderScopedLock(const LoaderScopedLock &) = delete;
     LoaderScopedLock &operator=(const LoaderScopedLock &) = delete;

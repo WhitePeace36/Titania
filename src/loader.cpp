@@ -9115,7 +9115,7 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
 }
 
 static void d3d_without_device(tt_module *m, bool need_mprotect = false);   /* below, at steam_redirect */
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, const tt_load_call_save *call_save)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, const tt_load_call_save *call_save, tt::UnwindUndo *keep_locked_undo)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -9203,9 +9203,42 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
         if (m) { refs_settle(); return m; }
     }
-    tt::loader_lock();
+    struct LoadLockGuard {
+        tt::CallEntry entry{ tt::loader_unlock_cb };
+        bool held = true;
+        __attribute__((always_inline)) LoadLockGuard()
+        {
+            entry.lock(&tt_loader_cm, &tt_loader_cm, /*finish=*/true);
+            tt::loader_note_tid();
+        }
+        void unlock()
+        {
+            if (!held) return;
+            held = false;
+            tt::NoStop ns;
+            tt::loader_clear_tid_if_last();
+            tt_loader_cm.unlock();
+            entry.pop();
+        }
+        void handoff(tt::UnwindUndo *dst)
+        {
+            if (!held) return;
+            held = false;
+            tt::NoStop ns;
+            if (dst) dst->held(&tt_loader_cm);
+            entry.pop();
+        }
+        ~LoadLockGuard()
+        {
+            if (!held) return;
+            held = false;
+            tt::NoStop ns;
+            tt::loader_clear_tid_if_last();
+            tt_loader_cm.unlock();
+            entry.pop();
+        }
+    } lk_guard;
     struct LoadSlowUndo {
-        bool lock_held = true;
         bool unsettled = false;
         bool has_cs = false;
         char *dir = nullptr;
@@ -9224,7 +9257,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
     }
     auto *su = new (std::nothrow) LoadSlowUndo{};
-    if (!su) { tt::loader_unlock(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!su) { lk_guard.unlock(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (call_save) {
         su->has_cs = true;
         su->dir = call_save->dir;
@@ -9237,8 +9270,6 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         auto *s = (LoadSlowUndo *)p;
         if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
             __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_exchange_n(&s->lock_held, false, __ATOMIC_ACQ_REL))
-            tt::loader_unlock();
         if (s->has_cs) {
             load_dir = s->prev_dir;
             load_flags = s->prev_flags;
@@ -9252,8 +9283,6 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         auto *s = (LoadSlowUndo *)p;
         if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
             __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_exchange_n(&s->lock_held, false, __ATOMIC_ACQ_REL))
-            tt::loader_unlock();
         LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
         do { s->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
@@ -9277,16 +9306,15 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
-        su->lock_held = false;
-        if (!keep_locked || m->builtin) tt::loader_unlock();
+        if (keep_locked && !m->builtin) lk_guard.handoff(keep_locked_undo);
+        else lk_guard.unlock();
         return m;
     };
     m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
     if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
-        su->lock_held = false;
-        tt::loader_unlock();
+        lk_guard.unlock();
         *err = ERROR_MOD_NOT_FOUND;
         return NULL;
     }
@@ -9327,7 +9355,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     /* API-set redirects and bare KnownDLLs (e.g. ucrtbase.dll, clbcatq.dll) resolve from system32/builtin only. */
     bool sys_only_disk = from_apiset || (known && !by_path && ovr == OVR_NONE);
 
-    if (!lp.ensure()) { su->lock_held = false; tt::loader_unlock(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!lp.ensure()) { lk_guard.unlock(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     char (&path)[4096] = lp.p->path;
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
@@ -9597,8 +9625,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 if (m->ldr) ddag_unlink_and_free(m->ldr->DdagNode);
                 tt_heap_free(m->ldr);
                 drop_image(m);
-                su->lock_held = false;
-                tt::loader_unlock(); *err = ierr; return NULL;
+                lk_guard.unlock(); *err = ierr; return NULL;
             }
             /* Initialize MSVC /GS SecurityCookie from IMAGE_LOAD_CONFIG_DIRECTORY before sections become read-only. */
             if (!no_resolve) {
@@ -9679,11 +9706,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (__atomic_exchange_n(&su->unsettled, false, __ATOMIC_ACQ_REL))
             __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     }
-    {
-        tt::NoStop ns;
-        __atomic_store_n(&su->lock_held, false, __ATOMIC_RELEASE);
-        if (!(keep_locked && m && !m->builtin)) tt::loader_unlock();
-    }
+    if (keep_locked && m && !m->builtin) lk_guard.handoff(keep_locked_undo);
+    else lk_guard.unlock();
     /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
      * before its DComp device: review 107 R-L7). For a load-time import (before processes_attached), defer until
      * tt_process_attach_all finishes and releases tt_loader_lock (GFX-22). */

@@ -177,18 +177,20 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     }
     return m->base;
 }
-static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller)
+static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller, tt::UnwindUndo &ldr_undo)
 {
     ExplicitPathClear exp_clear;
-    tt::UnwindUndo ldr_undo(&tt_loader_cm, tt::loader_unlock_cb, /*at_end=*/true);
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
          * p10.ldr.img.dllmain_av: ERROR_DLL_INIT_FAILED, not ERROR_NOACCESS) */
         if (m->refcount > 0) tt_free_library((HMODULE)m->base);
         else unload_freed_in_load();   /* (it had freed itself) */
-        ldr_undo.end();
-        tt::loader_unlock();
+        {
+            tt::NoStop ns;
+            ldr_undo.end();
+            tt::loader_unlock();
+        }
         refs_left_check();
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
         tt_diag_note_fail("dll", name, 0xC0000142u, caller);
@@ -197,8 +199,11 @@ static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPC
     }
     HMODULE h = (HMODULE)m->base;
     if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();   /* (one that freed itself: its handle all the same, as recorded in run 24) */
-    ldr_undo.end();
-    tt::loader_unlock();
+    {
+        tt::NoStop ns;
+        ldr_undo.end();
+        tt::loader_unlock();
+    }
     refs_left_check();
     return h;
 }
@@ -214,9 +219,10 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
     bool locked = false;
     tt_module *m;
     const tt_load_call_save call_save = { dir, prev_dir, prev_flags, prev_img };
+    tt::UnwindUndo handoff_u(nullptr, tt::loader_unlock_cb, /*at_end=*/true);
 again:
     load_dir = dir; load_flags = flags;
-    m = tt_load_library_impl(name, &err, &locked, false, &call_save);
+    m = tt_load_library_impl(name, &err, &locked, false, &call_save, &handoff_u);
     load_dir = prev_dir; load_flags = prev_flags;
     NTSTATUS cur_img = image_status;
     image_status = prev_img;
@@ -254,7 +260,7 @@ again:
         return m->base;
     }
     if (!locked) return m->base;   /* loaded and initialised before */
-    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0));
+    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0), handoff_u);
 }
 static TT_COLD_FN HMODULE load_library_w_chained(LPCWSTR name, bool *handled)
 {
@@ -816,7 +822,7 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
                 const dll_notif &n = snap[j];
                 bool live = false;
                 for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
-                if (live && tt_code_callable((const void *)n.fn)) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+                if (live && tt_code_callable((const void *)n.fn)) { tt::CallOut app; n.fn(reason, &d, n.ctx); }
             }
             callout_undo.back();
             callout_undo.end();
@@ -1437,7 +1443,8 @@ int tt_module_hold(HMODULE h, int d)
             }
         }
     }
-    if (!tt::loader_trylock()) return -2;
+    tt::LoaderScopedLock lk(tt::LoaderScopedLock::TryTag{});
+    if (!lk.locked) return -2;
     tt_module *m = find();
     int r = m != nullptr;
     if (m) {
@@ -1449,7 +1456,6 @@ int tt_module_hold(HMODULE h, int d)
         if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= internal_refs) r = -1;
     }
     if (r > 0) { __atomic_fetch_add(&m->refcount, d, __ATOMIC_SEQ_CST); ldr_sync_refs(m); }
-    tt::loader_unlock();
     return r;
 }
 /* The other half of tt_module_hold(h, -1) when that could not do it, with the waiters of the callback woken. While others hold the DLL, or its
@@ -1478,16 +1484,25 @@ void tt_module_free(HMODULE h)
 bool tt_loader::refs_left;
 void tt_loader::refs_left_go(void)
 {
-    while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST) && tt::loader_trylock()) {
-        tt::UnwindUndo lk_u(&tt_loader_cm, tt::loader_unlock_cb, /*at_end=*/true);
+    while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST)) {
+        tt::UnwindUndo lk_u(nullptr, tt::loader_unlock_cb, /*at_end=*/true);
+        bool got = false;
+        {
+            tt::NoStop ns;
+            if ((got = tt::loader_trylock())) lk_u.held(&tt_loader_cm);
+        }
+        if (!got) break;
         const bool inside = tt_loader_cm.self_depth() > 1;   /* (a DllMain that loads or frees: after the outermost one) */
         if (!inside) {
             __atomic_store_n(&refs_left, false, __ATOMIC_SEQ_CST);
             unload_freed_in_load();
             for (tt_module *x = tt_modules; x; ) x = collect_cycle(x) ? tt_modules : x->next;
         }
-        lk_u.end();
-        tt::loader_unlock();
+        {
+            tt::NoStop ns;
+            lk_u.end();
+            tt::loader_unlock();
+        }
         if (inside) return;
     }
 }

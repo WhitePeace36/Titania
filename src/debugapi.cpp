@@ -562,7 +562,8 @@ std::vector<DWORD> attach_tids_told;   /* RBV-6: tids reported by attach_events(
 std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
 {
     std::vector<mod_info> v;
-    if (!attach) tt::loader_lock();
+    tt::LoaderScopedLock lk(tt::LoaderScopedLock::DeferTag{});
+    if (!attach) lk.lock();
     for (tt_module *m = tt_modules; m; m = m->next) {
         if ((skip_main && m == tt_main_module) || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
         if (attach) {
@@ -571,7 +572,6 @@ std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
         }
         mod_info i; module_info(m, &i); v.push_back(i);
     }
-    if (!attach) tt::loader_unlock();
     return v;
 }
 void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)

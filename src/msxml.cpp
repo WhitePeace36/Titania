@@ -904,8 +904,8 @@ pthread_rwlock_t wrappers_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct Document;
 struct NodeUnk;
 static Document *doc_try_pin(Document *d);
-static void doc_lock_pin(Document *d);
-static void doc_unlock_unpin(Document *d);
+static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out);
+static void doc_unlock_unpin_pop(Document *d, unsigned at);
 static void doc_unlock_unpin_unwind(void *p);
 static void doc_unlock_unpin_extra(Document *d);
 static Document *node_unk_doc_read(NodeUnk *u);
@@ -1464,12 +1464,12 @@ struct MiscLock {
     MiscLock &operator=(const MiscLock &) = delete;
 };
 
-static WINAPI Document *node_doc_hold_doc(Document *doc)
+static WINAPI Document *node_doc_hold_doc(Document *doc, uintptr_t fp, unsigned *at_out)
 {
-    if (doc) doc_lock_pin(doc);
+    if (doc) doc_lock_pin_push(doc, fp, at_out);
     return doc;
 }
-static WINAPI Document *node_doc_hold_unk(NodeUnk *u, Document *fallback)
+static WINAPI Document *node_doc_hold_unk(NodeUnk *u, Document *fallback, uintptr_t fp, unsigned *at_out)
 {
     for (;;) {
         Document *cand = nullptr;
@@ -1480,45 +1480,46 @@ static WINAPI Document *node_doc_hold_unk(NodeUnk *u, Document *fallback)
             cand = doc_try_pin(fallback);
         }
         if (!cand) return nullptr;
-        doc_lock_pin(cand);
+        doc_lock_pin_push(cand, fp, at_out);
         if (!u || node_unk_doc_read(u) == cand) {
-            /* release extra try_pin ref (doc_lock_pin holds its own ref) */
+            /* release extra try_pin ref (doc_lock_pin_push holds its own ref) */
             doc_unlock_unpin_extra(cand);
             return cand;
         }
-        doc_unlock_unpin(cand);
+        doc_unlock_unpin_pop(cand, *at_out);
         doc_unlock_unpin_extra(cand);
     }
 }
-static WINAPI void node_doc_release(Document *d)
+static WINAPI void node_doc_release(Document *d, unsigned at)
 {
-    doc_unlock_unpin(d);
+    doc_unlock_unpin_pop(d, at);
 }
 struct NodeDocHold {
     Document *d = nullptr;
-    __attribute__((always_inline)) explicit NodeDocHold(Document *doc) : d(node_doc_hold_doc(doc)) {}
-    __attribute__((always_inline)) NodeDocHold(NodeUnk *u, Document *fallback) : d(node_doc_hold_unk(u, fallback)) {}
-    __attribute__((always_inline)) ~NodeDocHold() { if (d) node_doc_release(d); }
+    unsigned at = 0;
+    __attribute__((always_inline)) NodeDocHold(Document *doc, uintptr_t fp) : d(node_doc_hold_doc(doc, fp, &at)) {}
+    __attribute__((always_inline)) NodeDocHold(NodeUnk *u, Document *fallback, uintptr_t fp) : d(node_doc_hold_unk(u, fallback, fp, &at)) {}
+    __attribute__((always_inline)) ~NodeDocHold() { if (d) node_doc_release(d, at); }
     NodeDocHold(const NodeDocHold &) = delete;
     NodeDocHold &operator=(const NodeDocHold &) = delete;
 };
 
 struct NodeDocLock {
     NodeDocHold hold_;
-    tt_unwind_entry on_unwind_;
     PolicyScope policy_{ &no_loads };
     __attribute__((always_inline)) explicit NodeDocLock(Document *doc)
-        : hold_(doc), on_unwind_(hold_.d, doc_unlock_unpin_unwind) {}
+        : hold_(doc, (uintptr_t)__builtin_frame_address(0)) {}
     __attribute__((always_inline)) NodeDocLock(NodeUnk *u, Document *fallback)
-        : hold_(u, fallback), on_unwind_(hold_.d, doc_unlock_unpin_unwind) {}
+        : hold_(u, fallback, (uintptr_t)__builtin_frame_address(0)) {}
     NodeDocLock(const NodeDocLock &) = delete;
     NodeDocLock &operator=(const NodeDocLock &) = delete;
 };
 
 struct DocMultiHold {
     Document *locked[3] = {};
+    unsigned at[3] = {};
     int n = 0;
-    DocMultiHold(NodeUnk *u0, Document *fb0, const void *p1, const void *p2 = nullptr)
+    DocMultiHold(NodeUnk *u0, Document *fb0, const void *p1, const void *p2, uintptr_t fp)
     {
         for (;;) {
             NodeUnk *unks[3] = { u0, nullptr, nullptr };
@@ -1540,13 +1541,14 @@ struct DocMultiHold {
                 for (int j = i + 1; j < cnt; j++)
                     if ((uintptr_t)docs[j] < (uintptr_t)docs[i]) std::swap(docs[i], docs[j]);
             Document *uniq[3] = {};
+            unsigned u_at[3] = {};
             int nu = 0;
             for (int i = 0; i < cnt; i++) {
                 if (nu == 0 || uniq[nu - 1] != docs[i]) uniq[nu++] = docs[i];
                 else doc_unlock_unpin_extra(docs[i]);
             }
             for (int i = 0; i < nu; i++) {
-                doc_lock_pin(uniq[i]);
+                doc_lock_pin_push(uniq[i], fp, &u_at[i]);
                 doc_unlock_unpin_extra(uniq[i]);
             }
             bool ok = true;
@@ -1558,47 +1560,23 @@ struct DocMultiHold {
                 if (!found) { ok = false; break; }
             }
             if (ok) {
-                for (int i = 0; i < nu; i++) locked[i] = uniq[i];
+                for (int i = 0; i < nu; i++) { locked[i] = uniq[i]; at[i] = u_at[i]; }
                 n = nu;
                 return;
             }
-            for (int i = nu - 1; i >= 0; i--) doc_unlock_unpin(uniq[i]);
+            for (int i = nu - 1; i >= 0; i--) doc_unlock_unpin_pop(uniq[i], u_at[i]);
         }
     }
-    ~DocMultiHold() { for (int i = n - 1; i >= 0; i--) doc_unlock_unpin(locked[i]); }
+    ~DocMultiHold() { for (int i = n - 1; i >= 0; i--) doc_unlock_unpin_pop(locked[i], at[i]); }
     DocMultiHold(const DocMultiHold &) = delete;
     DocMultiHold &operator=(const DocMultiHold &) = delete;
 };
 
-struct DocMultiUnwind {
-    unsigned at;
-    __attribute__((always_inline)) explicit DocMultiUnwind(const DocMultiHold &h) : at(tt_unwind_locks.n)
-    {
-        uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-        for (int i = 0; i < h.n; i++) {
-            unsigned idx = tt_unwind_locks.n;
-            if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[idx] = { fp, h.locked[i], doc_unlock_unpin_unwind, ++tt_unwind_seq };
-                tt_unwind_locks.n = idx + 1;
-            } else tt_unwind_list_full();
-        }
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    }
-    __attribute__((always_inline)) ~DocMultiUnwind()
-    {
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-    }
-    DocMultiUnwind(const DocMultiUnwind &) = delete;
-    DocMultiUnwind &operator=(const DocMultiUnwind &) = delete;
-};
-
 struct DocMultiLock {
     DocMultiHold hold_;
-    DocMultiUnwind on_unwind_;
     PolicyScope policy_{ &no_loads };
     __attribute__((always_inline)) DocMultiLock(NodeUnk *u0, Document *fb0, const void *p1, const void *p2 = nullptr)
-        : hold_(u0, fb0, p1, p2), on_unwind_(hold_) {}
+        : hold_(u0, fb0, p1, p2, (uintptr_t)__builtin_frame_address(0)) {}
     DocMultiLock(const DocMultiLock &) = delete;
     DocMultiLock &operator=(const DocMultiLock &) = delete;
 };
@@ -3560,14 +3538,43 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
 };
 
 static Document *doc_try_pin(Document *d) { return (d && d->try_addref()) ? d : nullptr; }
-static void doc_lock_pin(Document *d)
+static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out)
 {
-    d->AddRef();
-    d->mu.lock_blocking();
+    {
+        tt::NoStop ns;
+        if (__builtin_expect(d->mu.try_lock(), 1)) {
+            d->AddRef();
+            unsigned idx = tt_unwind_locks.n;
+            if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                tt_unwind_locks.e[idx] = { fp, d, doc_unlock_unpin_unwind, ++tt_unwind_seq };
+                tt_unwind_locks.n = idx + 1;
+            } else tt_unwind_list_full();
+            *at_out = idx;
+            return;
+        }
+    }
+    tt::may_end();
+    for (;;) {
+        tt::NoStop ns;
+        if (d->mu.wait()) {
+            d->AddRef();
+            unsigned idx = tt_unwind_locks.n;
+            if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                tt_unwind_locks.e[idx] = { fp, d, doc_unlock_unpin_unwind, ++tt_unwind_seq };
+                tt_unwind_locks.n = idx + 1;
+            } else tt_unwind_list_full();
+            *at_out = idx;
+            return;
+        }
+    }
 }
-static void doc_unlock_unpin(Document *d)
+static void doc_unlock_unpin_pop(Document *d, unsigned at)
 {
-    d->mu.unlock();
+    {
+        tt::NoStop ns;
+        d->mu.unlock();
+        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+    }
     d->Release();
 }
 static void doc_unlock_unpin_unwind(void *p)
