@@ -5605,7 +5605,7 @@ struct SessionExclusive {
             if (w.done || w.gen == session->sock_gen) return false;
         s = session;
         s->exclusive_fid = tt_fiber_id();
-        s->exclusive_tid = tt_current()->tid;
+        s->exclusive_tid = u ? 0 : tt_current()->tid;
         undo = u;
         if (undo) undo->held(s);
         return true;
@@ -5619,7 +5619,7 @@ struct SessionExclusive {
         if (session->unbound || session->exclusive_fid == self_fid) return;
         s = session;
         s->exclusive_fid = self_fid;   /* before the wait for the others, or new requests could keep it waiting */
-        s->exclusive_tid = tt_current()->tid;
+        s->exclusive_tid = u ? 0 : tt_current()->tid;
         undo = u;
         if (undo) undo->held(s);
         auto busy = [&] {

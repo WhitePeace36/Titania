@@ -13,7 +13,6 @@
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
-#include "util/retire_drain.h"
 #include <float.h>
 
 namespace d2d {
@@ -943,9 +942,9 @@ struct BoundsState {
     BoundsState *next_retired = nullptr;
     bool shrink_tls = true;
 };
+void d2d_drain_retired_play_states();
+
 static BoundsState *g_d2d_retired_bounds_states = nullptr;
-static void d2d_drain_retired_bounds_states();
-TT_RETIRE_DRAIN_HOOK(g_d2d_bounds_state_drain_hook, d2d_drain_retired_bounds_states)
 
 static void bounds_state_repush_list(BoundsState *list)
 {
@@ -955,7 +954,6 @@ static void bounds_state_repush_list(BoundsState *list)
     BoundsState *h = __atomic_load_n(&g_d2d_retired_bounds_states, __ATOMIC_RELAXED);
     do { tail->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_d2d_retired_bounds_states, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_d2d_bounds_state_drain_hook);
 }
 static void bounds_state_repush_cb(void *p) { bounds_state_repush_list(static_cast<BoundsState *>(p)); }
 static void bounds_state_end_cleanup(void *raw)
@@ -965,13 +963,20 @@ static void bounds_state_end_cleanup(void *raw)
     st->shrink_tls = false;
     bounds_state_repush_list(st);
 }
-static void bounds_state_cleanup(void *raw)
+static void bounds_state_cleanup(void *raw);
+static void bounds_state_cleanup_handoff(BoundsState *st, tt::UnwindUndo *outer_end, tt::UnwindUndo *outer_st)
 {
-    auto *st = static_cast<BoundsState *>(raw);
     if (!st) return;
     if (tt_unwind_ending) { bounds_state_end_cleanup(st); return; }
-    tt::UnwindUndo again(st, bounds_state_cleanup);
-    tt::UnwindUndo again_end(st, bounds_state_end_cleanup, /*at_end=*/true);
+    tt::UnwindUndo again((void *)nullptr, bounds_state_cleanup);
+    tt::UnwindUndo again_end((void *)nullptr, bounds_state_end_cleanup, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        again.held(st);
+        again_end.held(st);
+        if (outer_end) outer_end->end();
+        if (outer_st) outer_st->end();
+    }
     if (Measure *m = st->measure) {
         if (CommandList *sub = m->pending_sub) {
             m->pending_sub = nullptr;
@@ -988,17 +993,23 @@ static void bounds_state_cleanup(void *raw)
     if (st->shrink_tls && !tt_unwind_ending && tt_cur_fiber_tls) {
         if (auto *bv = tl_list_bounds.peek(); bv && bv->size() > st->active_prev) bv->resize(st->active_prev);
     }
-    again_end.end();
-    again.end();
+    {
+        tt::NoStop ns;
+        again_end.end();
+        again.end();
+    }
     delete st;
 }
-static void d2d_drain_retired_bounds_states()
+static void bounds_state_cleanup(void *raw)
+{
+    bounds_state_cleanup_handoff(static_cast<BoundsState *>(raw), nullptr, nullptr);
+}
+/* Drained strictly from unlocked D2D1 entry points (never inside TT_RETIRE_DRAIN_HOOK, as pin_release invokes guest COM). */
+void d2d_drain_retired_bounds_states()
 {
     if (__builtin_expect(!__atomic_load_n(&g_d2d_retired_bounds_states, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0)) {
-        tt_retire_drain_mark(&g_d2d_bounds_state_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0))
         return;
-    }
     tt::UnwindUndo repush((void *)nullptr, bounds_state_repush_cb, /*at_end=*/true);
     BoundsState *list = nullptr;
     {
@@ -1020,8 +1031,8 @@ static void d2d_drain_retired_bounds_states()
 }
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
-    if (__builtin_expect(__atomic_load_n(&g_d2d_retired_bounds_states, __ATOMIC_ACQUIRE) != nullptr, 0))
-        d2d_drain_retired_bounds_states();
+    d2d_drain_retired_bounds_states();
+    d2d_drain_retired_play_states();
     auto *bv0 = tl_list_bounds.get();
     if (!bv0) return E_OUTOFMEMORY;
     if (std::find(bv0->begin(), bv0->end(), l) != bv0->end())
@@ -1105,9 +1116,7 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
         m->clips.swap(parent.clips);
         m->put(done);
     }
-    end_undo.end();
-    st_undo.end();
-    bounds_state_cleanup(st);
+    bounds_state_cleanup_handoff(st, &end_undo, &st_undo);
     return hr;
 }
 

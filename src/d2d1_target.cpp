@@ -10,7 +10,6 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
-#include "util/retire_drain.h"
 #include <array>
 #include <float.h>
 #include <new>
@@ -3508,8 +3507,13 @@ HRESULT WINAPI DCFront::CreateBitmapBrush1(ID2D1Bitmap *b, const D2D1_BITMAP_BRU
     if (!br) return E_OUTOFMEMORY;
     return d2d_publish_out(out, br);
 }
+void d2d_drain_retired_play_states();
+void d2d_drain_retired_bounds_states();
+
 HRESULT WINAPI DCFront::CreateCommandList(ID2D1CommandList **out)
 {
+    d2d_drain_retired_play_states();
+    d2d_drain_retired_bounds_states();
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     auto *cl = new (std::nothrow) CommandList(r->dev, r);
     if (!cl) return E_OUTOFMEMORY;
@@ -3546,6 +3550,8 @@ HRESULT DCFront::image_bounds(CommandList *l, const Mat &world, D2D1_RECT_F *out
 }
 HRESULT WINAPI DCFront::GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *out)
 {
+    d2d_drain_retired_play_states();
+    d2d_drain_retired_bounds_states();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     if (is_custom_effect(img)) {
         ComPin pin(r->self);
@@ -3739,6 +3745,8 @@ void WINAPI DCFront::DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN 
 }
 void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
 {
+    d2d_drain_retired_play_states();
+    d2d_drain_retired_bounds_states();
     tt::CallRefs self_ref;
     this->AddRef();
     self_ref.hold(static_cast<tt::IUnknown *>(this));
@@ -5485,8 +5493,6 @@ static void play_pop_frame(PlayState *st, bool unwinding)
     }
 }
 static PlayState *g_d2d_retired_play_states = nullptr;
-static void d2d_drain_retired_play_states();
-TT_RETIRE_DRAIN_HOOK(g_d2d_play_state_drain_hook, d2d_drain_retired_play_states)
 
 static void play_state_repush_list(PlayState *list)
 {
@@ -5496,7 +5502,6 @@ static void play_state_repush_list(PlayState *list)
     PlayState *h = __atomic_load_n(&g_d2d_retired_play_states, __ATOMIC_RELAXED);
     do { tail->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_d2d_retired_play_states, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_d2d_play_state_drain_hook);
 }
 static void play_state_repush_cb(void *p) { play_state_repush_list(static_cast<PlayState *>(p)); }
 static void play_state_repush_end_cb(void *p)
@@ -5537,17 +5542,19 @@ static void play_state_drain_retired_one(void *raw)
         st->scratch = nullptr;
         pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
     }
-    end_repush.end();
-    again.end();
+    {
+        tt::NoStop ns;
+        end_repush.end();
+        again.end();
+    }
     delete st;
 }
-static void d2d_drain_retired_play_states()
+/* Drained strictly from unlocked D2D1 entry points (never inside TT_RETIRE_DRAIN_HOOK, as pin_release invokes guest COM). */
+void d2d_drain_retired_play_states()
 {
     if (__builtin_expect(!__atomic_load_n(&g_d2d_retired_play_states, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0)) {
-        tt_retire_drain_mark(&g_d2d_play_state_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0))
         return;
-    }
     tt::UnwindUndo repush((void *)nullptr, play_state_repush_cb, /*at_end=*/true);
     PlayState *list = nullptr;
     {
@@ -5577,20 +5584,28 @@ static void play_state_end_cleanup(void *raw)
         if (st->scratch) {
             __atomic_store_n(&st->scratch->core.drawing, false, __ATOMIC_RELEASE);
             __atomic_store_n(&st->scratch->core.outer, (const RT *)nullptr, __ATOMIC_RELEASE);
-            st->scratch->core.tile_targets = st->prev_tile_targets;
         }
     }
+    if (st->scratch && st->scratch->core.tile_targets == &st->tile_targets)
+        st->scratch->core.tile_targets = st->prev_tile_targets;
     st->root_r = nullptr;
     st->dev = nullptr;
     play_state_repush_list(st);
 }
-static void play_state_cleanup(void *raw)
+static void play_state_cleanup(void *raw);
+static void play_state_cleanup_handoff(PlayState *st, tt::UnwindUndo *outer_end, tt::UnwindUndo *outer_guest)
 {
-    auto *st = static_cast<PlayState *>(raw);
     if (!st) return;
     if (tt_unwind_ending) { play_state_end_cleanup(st); return; }
-    tt::UnwindUndo again(st, play_state_cleanup);
-    tt::UnwindUndo again_end(st, play_state_end_cleanup, /*at_end=*/true);
+    tt::UnwindUndo again((void *)nullptr, play_state_cleanup);
+    tt::UnwindUndo again_end((void *)nullptr, play_state_end_cleanup, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        again.held(st);
+        again_end.held(st);
+        if (outer_end) outer_end->end();
+        if (outer_guest) outer_guest->end();
+    }
     {
         FLock fl(st->root_r->factory);
         while (!st->frames.empty()) play_pop_frame(st, true);
@@ -5604,9 +5619,16 @@ static void play_state_cleanup(void *raw)
     if (!tt_unwind_ending && tt_cur_fiber_tls) {
         if (auto *rv = tl_list_replay.peek(); rv && rv->size() > st->active_prev) rv->resize(st->active_prev);
     }
-    again_end.end();
-    again.end();
+    {
+        tt::NoStop ns;
+        again_end.end();
+        again.end();
+    }
     delete st;
+}
+static void play_state_cleanup(void *raw)
+{
+    play_state_cleanup_handoff(static_cast<PlayState *>(raw), nullptr, nullptr);
 }
 void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 composite)
 {
@@ -5931,9 +5953,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         if (op.op != ListOp::IMAGE) play_release_prebaked(st->frames.back(), r, true);
     }
 
-    end_undo.end();
-    guest_undo.end();
-    play_state_cleanup(st);
+    play_state_cleanup_handoff(st, &end_undo, &guest_undo);
 }
 
 HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
