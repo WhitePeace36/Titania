@@ -3798,8 +3798,6 @@ void tt_sock_cancel_thread(tt_thread *t)
         if (o->u.file.sock && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) tt_sock_cancel(o, nullptr, t);
         tt_object_release(o);
     }
-    drain_sock_op_pool();
-    drain_apc_args_pool();
 }
 void tt_sock_destroy(tt_object *o)
 {
@@ -4253,8 +4251,6 @@ void tt_sock_ev_flush(tt_object *ev)
         }
         tt_object_release(o);
     }
-    drain_sock_op_pool();
-    drain_apc_args_pool();
 }
 /* WSAEventSelect: these calls re-enable the network events they consume.
  * consumed == true: data/event was actually consumed (clear s->recorded and re-enable bits).
