@@ -9,6 +9,7 @@
 #include "util/stdcall_takes.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "user.h"
 #include "xwindow.h"
 #include "com.h"
@@ -1248,8 +1249,11 @@ struct dtpb_ex_slot_ {
     UINT prev_bounds;
     RECT prev_bounds_rc;
 };
-static thread_local dtpb_ex_slot_ g_dtpb_ex_active[8];
-static thread_local int g_dtpb_ex_depth;
+struct dtpb_ex_state_ {
+    dtpb_ex_slot_ active[8];
+    int depth;
+};
+static tt::FiberObj<dtpb_ex_state_> g_dtpb_ex_tls;
 static WINAPI TT_NOSP void dtpb_ex_restore_ms(dtpb_ex_slot_ *s)
 {
     static void *s_sel, *s_org, *s_del, *s_sbr;
@@ -1269,9 +1273,14 @@ static WINAPI TT_NOSP void dtpb_ex_restore_ms(dtpb_ex_slot_ *s)
         if (s->clip && del_obj) del_obj(s->clip);
         s->clip = nullptr;
     }
-    g_dtpb_ex_depth--;
 }
-static void dtpb_ex_restore(void *p) { dtpb_ex_restore_ms(static_cast<dtpb_ex_slot_ *>(p)); }
+static void dtpb_ex_restore(void *)
+{
+    dtpb_ex_state_ *st = g_dtpb_ex_tls.peek();
+    if (!st || st->depth <= 0) return;
+    dtpb_ex_slot_ s = st->active[--st->depth];
+    dtpb_ex_restore_ms(&s);
+}
 
 static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
 {
@@ -1325,12 +1334,14 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc,
     }
 
     tt_undo_left();
-    for (int i = 0; i < g_dtpb_ex_depth; i++) if (g_dtpb_ex_active[i].w == hwnd) return UX_S_OK;
-    if (g_dtpb_ex_depth >= (int)(sizeof(g_dtpb_ex_active) / sizeof(g_dtpb_ex_active[0]))) return UX_S_OK;
-    dtpb_ex_slot_ &slot = g_dtpb_ex_active[g_dtpb_ex_depth];
+    dtpb_ex_state_ *st = g_dtpb_ex_tls.get();
+    if (!st) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+    for (int i = 0; i < st->depth; i++) if (st->active[i].w == hwnd) return UX_S_OK;
+    if (st->depth >= (int)(sizeof(st->active) / sizeof(st->active[0]))) return UX_S_OK;
+    dtpb_ex_slot_ &slot = st->active[st->depth];
     slot = { hwnd, hdc, {}, nullptr, prc != nullptr, false, false, false, 0, {} };
-    tt::UnwindUndo on_unwind(&slot, dtpb_ex_restore);
-    g_dtpb_ex_depth++;
+    tt::UnwindUndo on_unwind(nullptr, dtpb_ex_restore);
+    st->depth++;
 
     RECT rt{};
     if (prc && create_rgn && get_clip && isect_clip) {
@@ -1362,15 +1373,17 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc,
         static void *s_sbr, *s_gbr;
         auto set_bounds = ux_fn<UINT (WINAPI *)(HDC, const RECT *, UINT)>(&s_sbr, "gdi32", "SetBoundsRect");
         auto get_bounds = ux_fn<UINT (WINAPI *)(HDC, RECT *, UINT)>(&s_gbr, "gdi32", "GetBoundsRect");
+        bool bounds_saved = false;
         if (set_bounds && get_bounds) {
-            UINT st = get_bounds(hdc, &slot.prev_bounds_rc, 0);
+            UINT st_b = get_bounds(hdc, &slot.prev_bounds_rc, 0);
             slot.prev_bounds = set_bounds(hdc, nullptr, 1u /* DCB_RESET */ | 4u /* DCB_ENABLE */);
-            slot.had_prev_bounds = (st == 3u /* DCB_SET */);
-            slot.bounds_saved = (st != 0 && slot.prev_bounds != 0);
+            slot.had_prev_bounds = (st_b == 3u /* DCB_SET */);
+            bounds_saved = (st_b != 0 && slot.prev_bounds != 0);
+            slot.bounds_saved = bounds_saved;
         }
         LRESULT r = send_msg ? send_msg(parent, 0x0014u /* WM_ERASEBKGND */, (WPARAM)hdc, 0) : 0;
         bool painted = (r != 0);
-        if (slot.bounds_saved && get_bounds) {
+        if (bounds_saved && get_bounds) {
             RECT erased_rc{};
             UINT cur = get_bounds(hdc, &erased_rc, 1u /* DCB_RESET */);
             painted = painted && (cur == 3u /* DCB_SET */);
@@ -1382,7 +1395,10 @@ static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc,
     }
     on_unwind.back();
     on_unwind.end();
-    dtpb_ex_restore_ms(&slot);
+    if (dtpb_ex_state_ *st2 = g_dtpb_ex_tls.peek(); st2 && st2->depth > 0) {
+        dtpb_ex_slot_ s = st2->active[--st2->depth];
+        dtpb_ex_restore_ms(&s);
+    }
     return hr;
 }
 

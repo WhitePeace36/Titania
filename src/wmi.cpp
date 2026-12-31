@@ -15,6 +15,7 @@
  */
 #include "wmi_internal.h"
 #include "util/call_refs.h"
+#include "util/fiber_tls.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
@@ -8170,8 +8171,10 @@ public:
         if (flags != WBEM_FLAG_REFRESH_AUTO_RECONNECT && flags != WBEM_FLAG_REFRESH_NO_AUTO_RECONNECT)
             return WBEM_E_INVALID_PARAMETER;
         tt_undo_left();
-        static thread_local std::vector<Refresher *> active_refreshers;
-        for (Refresher *r : active_refreshers) if (r == this) return S_OK;
+        static tt::FiberObj<std::vector<Refresher *>> active_refreshers_tls;
+        if (auto *ar = active_refreshers_tls.peek()) {
+            for (Refresher *r : *ar) if (r == this) return S_OK;
+        }
 
         struct RefreshScratch {
             IWbemClassObject *fresh;
@@ -8180,7 +8183,7 @@ public:
             LONG cim;
         };
         struct RefreshState {
-            std::vector<Refresher *> *active = nullptr;
+            bool in_active = false;
             Refresher *self = nullptr;
             std::vector<obj_entry> snap_objs;
             std::vector<enum_entry> snap_enums;
@@ -8190,13 +8193,14 @@ public:
             RefreshScratch *gs = nullptr;
             void unlink_active()
             {
-                if (active) {
-                    auto *av = active;
-                    active = nullptr;
-                    for (size_t i = av->size(); i-- > 0;) {
-                        if ((*av)[i] == self) {
-                            av->erase(av->begin() + (ptrdiff_t)i);
-                            break;
+                if (in_active) {
+                    in_active = false;
+                    if (auto *av = active_refreshers_tls.peek()) {
+                        for (size_t i = av->size(); i-- > 0;) {
+                            if ((*av)[i] == self) {
+                                av->erase(av->begin() + (ptrdiff_t)i);
+                                break;
+                            }
                         }
                     }
                 }
@@ -8282,12 +8286,13 @@ public:
             delete st;
             if (s && !tt_unwind_ending) s->Release();
         };
-        if (!tt::try_vec_grow(active_refreshers, active_refreshers.size() + 1)) {
+        auto *ar = active_refreshers_tls.get();
+        if (!ar || !tt::try_vec_grow(*ar, ar->size() + 1)) {
             finish_state();
             return WBEM_E_OUT_OF_MEMORY;
         }
-        active_refreshers.push_back(this);
-        st->active = &active_refreshers;
+        ar->push_back(this);
+        st->in_active = true;
 
         bool snap_oom = false;
         tt::ScopedLock lk2(lock_);

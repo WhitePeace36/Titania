@@ -27,6 +27,7 @@
 #include "orpc.h"
 #include "ndr.h"
 #include "util/call_refs.h"
+#include "util/fiber_tls.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -430,8 +431,8 @@ Apt *sta_here(void)
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
     if (id <= 0 || tt_process_is_shutting_down()) return nullptr;   /* (a window's locks may belong to a thread that was ended) */
-    static __thread bool making;   /* a WH_CBT hook sees the window below made: its own COM call must not make another (CWR-3) */
-    if (making) return nullptr;
+    static tt::FiberVal<bool> making;   /* a WH_CBT hook sees the window below made: its own COM call must not make another (CWR-3) */
+    if (making.get()) return nullptr;
     static bool ole32_loaded;
     if (!__atomic_load_n(&ole32_loaded, __ATOMIC_ACQUIRE)) {
         if (tt_load_library("ole32.dll", nullptr))
@@ -451,11 +452,11 @@ Apt *sta_here(void)
     wc.proc = (void *)apt_wndproc; wc.name = cls;
     fn<WORD (WINAPI *)(const WNDCLASSW_ *)>("user32", "RegisterClassW")(&wc);   /* fails harmlessly when registered */
     {
-        tt::UnwindUndo on_unwind(&making, [](void *m) { *(bool *)m = false; });   /* the hook may longjmp */
-        making = true;
+        tt::UnwindUndo on_unwind(nullptr, [](void *m) { if (m) making.set(false); });   /* the hook may longjmp */
+        if (making.set(true)) on_unwind.held((void *)1);
         a->hwnd = fn<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
             0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
-        making = false;
+        making.set(false);
     }
     {
         tt::ScopedWrLock l(apts_lock);

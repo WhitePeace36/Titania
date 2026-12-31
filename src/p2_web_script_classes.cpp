@@ -20,6 +20,7 @@
  */
 #include "titania.h"
 #include "util/box_vec.h"
+#include "util/fiber_tls.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -8474,25 +8475,28 @@ static inline bool double_fits_i4(double v)
 {
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
-static void script_count_unwound(void *p) { if (p) --*(int *)p; }
-static thread_local int g_script_enter_depth = 0;
+static tt::FiberVal<int> g_script_enter_depth;
+static void script_enter_unwound(void *p) { if (p) g_script_enter_depth.dec(); }
 struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
     bool fired = false;
     bool tracked = false;
+    bool bumped = false;
     tt::UnwindUndo on_unwind;
     __attribute__((always_inline)) explicit ScriptEnterGuard(IActiveScriptSite_ *s, bool track_nesting = true)
-        : site(s && probe_com_vtable(s, 11) ? enter(s, !track_nesting || g_script_enter_depth == 0) : nullptr), fired(site && (!track_nesting || g_script_enter_depth == 0)),
-          tracked(track_nesting), on_unwind(site && track_nesting ? &g_script_enter_depth : nullptr, script_count_unwound) {
-        if (site) {
-            if (tracked) g_script_enter_depth++;
+        : site(s && probe_com_vtable(s, 11) ? enter(s, !track_nesting || g_script_enter_depth.get() == 0) : nullptr),
+          fired(site && (!track_nesting || g_script_enter_depth.get() == 0)),
+          tracked(track_nesting), on_unwind(nullptr, script_enter_unwound) {
+        if (site && tracked) {
+            bumped = g_script_enter_depth.inc();
+            if (bumped) on_unwind.held((void *)1);
         }
     }
     static IActiveScriptSite_ *enter(IActiveScriptSite_ *s, bool fire) { if (fire) { tt::AppCall app; s->OnEnterScript(); } return s; }
     ~ScriptEnterGuard() {
         on_unwind.end();   /* (bug: an exception out of OnLeaveScript took the depth down twice) */
         if (site) {
-            if (tracked) g_script_enter_depth--;
+            if (bumped) g_script_enter_depth.dec();
             if (fired && probe_com_vtable(site, 11)) { tt::AppCall app; site->OnLeaveScript(); }
         }
     }
@@ -8500,8 +8504,10 @@ struct ScriptEnterGuard {
 struct ScriptEnterSuppress {
     bool active;
     tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) explicit ScriptEnterSuppress(bool on) : active(on), on_unwind(on ? &g_script_enter_depth : nullptr, script_count_unwound) { if (active) g_script_enter_depth++; }
-    ~ScriptEnterSuppress() { if (active) g_script_enter_depth--; }
+    __attribute__((always_inline)) explicit ScriptEnterSuppress(bool on) : active(false), on_unwind(nullptr, script_enter_unwound) {
+        if (on && g_script_enter_depth.inc()) { active = true; on_unwind.held((void *)1); }
+    }
+    ~ScriptEnterSuppress() { if (active) g_script_enter_depth.dec(); }
 };
 
 static inline std::u16string script_ascii_lower(const std::u16string &s) { return tt_u16_ascii_lower(s); }
@@ -9334,20 +9340,22 @@ struct ScriptRuntimeState {
 /* A call or a text of the program's is running, also a builtin. When the outermost one of the thread is over and the live objects
  * have doubled, those that only have each other are freed (bug: they stayed until the engine was closed, and each call that makes
  * a function is one). Never within an evaluation, which has pointers without a reference. */
-static thread_local int g_script_running = 0;
-static void script_run_unwound(void *running) { if (running) { g_script_running--; __atomic_sub_fetch((LONG *)running, 1, __ATOMIC_ACQ_REL); } }
+static tt::FiberVal<int> g_script_running;
+static void script_run_unwound(void *running) { if (running) { g_script_running.dec(); __atomic_sub_fetch((LONG *)running, 1, __ATOMIC_ACQ_REL); } }
+static void script_running_dec_unwound(void *p) { if (p) g_script_running.dec(); }
 static void script_collect_grown(const std::shared_ptr<ScriptRuntimeState> &st);
 struct ScriptRunning {
     std::shared_ptr<ScriptRuntimeState> st;
     tt::UnwindUndo on_unwind;
     __attribute__((always_inline)) ScriptRunning(bool on, const std::shared_ptr<ScriptRuntimeState> &of)
-        : st(on ? of : nullptr), on_unwind(st ? &st->running : nullptr, script_run_unwound) { if (st) { g_script_running++; __atomic_add_fetch(&st->running, 1, __ATOMIC_ACQ_REL); } }
+        : st(on ? of : nullptr), on_unwind(st ? &st->running : nullptr, script_run_unwound) { if (st) { g_script_running.inc(); __atomic_add_fetch(&st->running, 1, __ATOMIC_ACQ_REL); } }
     ~ScriptRunning()
     {
         on_unwind.end();
         if (!st) return;
         const LONG others = __atomic_sub_fetch(&st->running, 1, __ATOMIC_ACQ_REL);
-        if (--g_script_running == 0 && !others && !st->is_vbscript) script_collect_grown(st);
+        g_script_running.dec();
+        if (g_script_running.get() == 0 && !others && !st->is_vbscript) script_collect_grown(st);
     }
 };
 static void script_exec_unwound(void *p)   /* an exception out of a script call: the runtime does not run a script any more */
@@ -12575,11 +12583,12 @@ static void script_collect_grown(const std::shared_ptr<ScriptRuntimeState> &st)
     const bool due = st->js_live_objects.size() >= st->js_collect_at;
     pthread_mutex_unlock(&st->mu);
     if (!due) return;
-    g_script_running++;   /* what the program does in a Release starts no other one */
-    tt::UnwindUndo on_unwind(&g_script_running, script_count_unwound);
+    tt::UnwindUndo on_unwind(nullptr, script_running_dec_unwound);
+    bool bumped = g_script_running.inc();   /* what the program does in a Release starts no other one */
+    if (bumped) on_unwind.held((void *)1);
     script_collect_garbage(st);
     on_unwind.end();
-    g_script_running--;
+    if (bumped) g_script_running.dec();
     pthread_mutex_lock(&st->mu);
     st->js_collect_at = std::max<size_t>(1024, st->js_live_objects.size() * 2);
     pthread_mutex_unlock(&st->mu);

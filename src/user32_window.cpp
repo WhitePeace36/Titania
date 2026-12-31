@@ -4,6 +4,7 @@
 #include "user_focus.h"
 #include "proclist.h"
 #include "util/box_vec.h"
+#include "util/fiber_tls.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -299,16 +300,17 @@ struct tt_wehook { uint32_t min, max, idproc, idthread, flags; WINEVENTPROC_ fn;
 static tt_wehook *wehooks;
 static int wehooks_live;   /* live hooks of this process (the fast path of an event without any) */
 static pthread_mutex_t wehook_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread int wev_depth;
+static tt::FiberVal<int> wev_depth;
 static __attribute__((noinline)) void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
 {
     tt_undo_left();
-    if (wev_depth >= 32) return;   /* a callback that makes the event again, without end */
-    tt::UnwindUndo on_unwind(&wev_depth, [](void *p) { --*(int *)p; });   /* a longjmp */
+    if (wev_depth.get() >= 32) return;   /* a callback that makes the event again, without end */
+    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) wev_depth.dec(); });   /* a longjmp */
     tt::KernelCallback kernel;
-    wev_depth++;
+    bool bumped = wev_depth.inc();
+    if (bumped) on_unwind.held((void *)1);
     k->fn((HANDLE)k, ev, h, obj, child, tt_win_id(tid), time);
-    wev_depth--;
+    if (bumped) wev_depth.dec();
 }
 static void wev_unref(tt_wehook *k) { if (!__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL)) free(k); }
 /* a sent message nobody waits for, freed (a WinEvent lets go of its hook) */

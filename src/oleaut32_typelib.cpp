@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/fiber_tls.h"
 #include "oaidl.h"
 #include "ndr.h"
 #include "util/guid.h"
@@ -1200,18 +1201,18 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
             } else if (x32_on_64 && (avt == VT_R8 || avt == VT_CY || avt == VT_DATE || avt == VT_I8 || avt == VT_UI8 || avt == VT_DECIMAL)) {
                 a->cbAlignment = sizeof(void *);
             } else if (avt == VT_USERDEFINED) {
-                static __thread int alias_depth = 0;
+                static tt::FiberVal<int> alias_depth;
                 tt_undo_left_below();
-                if (alias_depth < 16) {
+                if (alias_depth.get() < 16) {
                     int saved_depth = 0;
                     tt::UnwindUndo depth_undo(
-                        [&] { return (void *)(uintptr_t)(saved_depth = alias_depth); },
-                        [](void *p) { alias_depth = (int)(uintptr_t)p; });
+                        [&] { return (void *)(uintptr_t)(saved_depth = alias_depth.get()); },
+                        [](void *p) { alias_depth.set((int)(uintptr_t)p); });
                     struct AliasDepthGuard {
-                        int &d; int saved; tt::UnwindUndo &u;
-                        AliasDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
-                        ~AliasDepthGuard() { u.back(); d = saved; }
-                    } dg(alias_depth, saved_depth, depth_undo);
+                        int saved; tt::UnwindUndo &u;
+                        AliasDepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { alias_depth.set(s + 1); }
+                        ~AliasDepthGuard() { u.back(); alias_depth.set(saved); }
+                    } dg(saved_depth, depth_undo);
                     ITypeInfo *ref = nullptr;
                     TYPEATTR *ra = nullptr;
                     if (GetRefTypeInfo(t->alias.hreftype, &ref) >= 0 && ref) {

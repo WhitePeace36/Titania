@@ -10,6 +10,7 @@
  */
 #include "crypt_int.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
@@ -148,32 +149,32 @@ struct SipCacheEntry {
 pthread_mutex_t sip_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<SipCacheEntry> *g_sip_cache;
 
-/* Thread-local cycle & stack guard for custom SIP delegation (catches relay-trampoline self-recursion too) */
+/* Per-fiber cycle & stack guard for custom SIP delegation (catches relay-trampoline self-recursion too) */
 struct SipFrame {
     const void *op;
     GUID_ guid;
     SipFrame *prev;
 };
-__thread SipFrame *tls_sip_head = nullptr;
+static tt::FiberVal<SipFrame *> tls_sip_head;
 struct SipDepthGuard {
     tt::UnwindUndo undo;
     SipFrame frame;
     bool ok;
-    static void restore(void *v) { tls_sip_head = static_cast<SipFrame *>(v); }
+    static void restore(void *v) { tls_sip_head.set(static_cast<SipFrame *>(v)); }
     __attribute__((always_inline)) SipDepthGuard(const void *op, const GUID_ &g)
-        : undo([]() -> void * { return tls_sip_head; }, restore),
-          frame{ op, g, tls_sip_head },
+        : undo([]() -> void * { return tls_sip_head.get(); }, restore),
+          frame{ op, g, tls_sip_head.get() },
           ok(!tt_stack_ends(65536))
     {
-        for (SipFrame *f = tls_sip_head; ok && f; f = f->prev) {
+        for (SipFrame *f = frame.prev; ok && f; f = f->prev) {
             if (f->op == op && guid_eq(f->guid, g)) ok = false;
         }
-        if (ok) tls_sip_head = &frame;
-        else undo.end();
+        if (ok && !tls_sip_head.set(&frame)) ok = false;
+        if (!ok) undo.end();
     }
     __attribute__((always_inline)) ~SipDepthGuard()
     {
-        if (ok) { undo.back(); tls_sip_head = frame.prev; }
+        if (ok) { undo.back(); tls_sip_head.set(frame.prev); }
     }
     SipDepthGuard(const SipDepthGuard &) = delete;
     SipDepthGuard &operator=(const SipDepthGuard &) = delete;

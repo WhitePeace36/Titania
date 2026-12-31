@@ -4,6 +4,7 @@
  * Not here: effects of the application (ID2D1EffectImpl); Factory::RegisterEffectFromStream and -String fail. */
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
+#include "util/fiber_tls.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -3288,25 +3289,35 @@ bool is_custom_effect(tt::IUnknown *o)
     return ce.get() != nullptr;
 }
 
-/* the custom effects being bounded / drawn on this thread. A fault unwinding past guards cuts the stack back through
+/* the custom effects being bounded / drawn on this fiber. A fault unwinding past guards cuts the stack back through
  * their tt_unwind_entry, whose obj is the depth before the push (no stack address); nests deeper than the entry array
  * are cut by an outer guard's entry */
-static thread_local std::vector<const CustomEffect *> tl_ce_bounds, tl_ce_draw;
-static void ce_bounds_cut(void *k) { if (tl_ce_bounds.size() > (size_t)(uintptr_t)k) tl_ce_bounds.resize((size_t)(uintptr_t)k); }
-static void ce_draw_cut(void *k) { if (tl_ce_draw.size() > (size_t)(uintptr_t)k) tl_ce_draw.resize((size_t)(uintptr_t)k); }
+static tt::FiberObj<std::vector<const CustomEffect *>> tl_ce_bounds, tl_ce_draw;
+static void ce_bounds_cut(void *k) { if (auto *v = tl_ce_bounds.peek(); v && v->size() > (size_t)(uintptr_t)k) v->resize((size_t)(uintptr_t)k); }
+static void ce_draw_cut(void *k) { if (auto *v = tl_ce_draw.peek(); v && v->size() > (size_t)(uintptr_t)k) v->resize((size_t)(uintptr_t)k); }
 struct EffectCycleGuard {
-    std::vector<const CustomEffect *> &s;
+    tt::FiberObj<std::vector<const CustomEffect *>> *slot;
     size_t depth;
     bool ok;
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) EffectCycleGuard(std::vector<const CustomEffect *> &s_, void (*cut)(void *), const CustomEffect *p)
-        : s(s_), depth(s_.size()),
-          ok(!tt_stack_ends(65536) && std::find(s_.begin(), s_.end(), p) == s_.end() && tt::try_vec_grow(s_, depth + 1u)),
-          on_unwind((void *)(uintptr_t)(ok ? depth : SIZE_MAX), cut)
+    static void *prep(tt::FiberObj<std::vector<const CustomEffect *>> &sl, const CustomEffect *p, size_t *out_depth, bool *out_ok)
     {
-        if (ok) s.push_back(p);
+        auto *v = sl.get();
+        if (!v) { *out_depth = 0; *out_ok = false; return (void *)(uintptr_t)SIZE_MAX; }
+        size_t d = v->size();
+        *out_depth = d;
+        *out_ok = !tt_stack_ends(65536) && std::find(v->begin(), v->end(), p) == v->end() && tt::try_vec_grow(*v, d + 1u);
+        if (*out_ok) { v->push_back(p); return (void *)(uintptr_t)d; }
+        return (void *)(uintptr_t)SIZE_MAX;
     }
-    __attribute__((always_inline)) ~EffectCycleGuard() { if (ok && s.size() > depth) s.resize(depth); }
+    __attribute__((always_inline)) EffectCycleGuard(tt::FiberObj<std::vector<const CustomEffect *>> &slot_, void (*cut)(void *), const CustomEffect *p)
+        : slot(&slot_), depth(0), ok(false), on_unwind(prep(slot_, p, &depth, &ok), cut) {}
+    __attribute__((always_inline)) ~EffectCycleGuard()
+    {
+        if (ok) {
+            if (auto *v = slot->peek(); v && v->size() > depth) v->resize(depth);
+        }
+    }
 };
 
 static D2D1_RECT_L_ rectf_to_rectl(const D2D1_RECT_F &r)

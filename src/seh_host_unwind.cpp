@@ -352,11 +352,14 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 #include "titania.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "stack_room.h"
 #include <limits.h>
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread uint64_t tt_unwind_seq;  /* monotonic push order across tt_unwind_locks and tt_undos */
 __thread tt_pin_list tt_pins;
+__thread tt_fiber_tls *tt_cur_fiber_tls;
+static uint32_t g_fiber_tls_next_key;
 static void run_at_end(tt_undo_list &l)
 {
     const bool prev = tt_unwind_ending;
@@ -386,8 +389,80 @@ static void free_at_thread_end()
     static thread_local struct at_end { ~at_end() {
         run_at_end(tt_undos);
         tt_undos.drop(); tt_undos = {}; free(tt_pins.e); tt_pins = {};
+        if (tt_fiber_tls *ft = tt_cur_fiber_tls) { tt_cur_fiber_tls = nullptr; tt_fiber_tls_free(ft); }
     } } at_end;
     (void)&at_end;
+}
+extern "C" void tt_fiber_tls_free(void *raw)
+{
+    auto *t = static_cast<tt_fiber_tls *>(raw);
+    if (!t) return;
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (t->slots[i].dtor && t->slots[i].val)
+            t->slots[i].dtor((void *)t->slots[i].val);
+    }
+    free(t->slots);
+    free(t);
+}
+extern "C" WINAPI __attribute__((noinline, cold)) uint32_t tt_fiber_tls_key_init(uint32_t *slot)
+{
+    uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cur) return cur - 1u;
+    uint32_t fresh = __atomic_add_fetch(&g_fiber_tls_next_key, 1u, __ATOMIC_RELAXED);
+    if (__atomic_compare_exchange_n(slot, &cur, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh - 1u;
+    return cur - 1u;
+}
+extern "C" WINAPI __attribute__((noinline, cold)) tt_fiber_tls *tt_fiber_tls_ensure(uint32_t key)
+{
+    free_at_thread_end();
+    tt_fiber_tls *t = tt_cur_fiber_tls;
+    if (t && key < t->cap) return t;
+    uint32_t old_cap = t ? t->cap : 0;
+    uint32_t new_cap = old_cap ? old_cap : 8u;
+    while (new_cap <= key) {
+        if (new_cap > UINT32_MAX / 2u) { new_cap = key + 1u; break; }
+        new_cap *= 2u;
+    }
+    if (new_cap <= key) return nullptr;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)new_cap, sizeof(tt_fiber_tls_slot), &bytes)) return nullptr;
+    tt_nosuspend_enter();
+    tt_fiber_tls *nt = t ? t : (tt_fiber_tls *)calloc(1, sizeof *nt);
+    if (!nt) { tt_nosuspend_leave(); return nullptr; }
+    auto *ns = (tt_fiber_tls_slot *)realloc(nt->slots, bytes);
+    if (!ns) {
+        if (!t) free(nt);
+        tt_nosuspend_leave();
+        return nullptr;
+    }
+    memset(ns + old_cap, 0, (size_t)(new_cap - old_cap) * sizeof *ns);
+    nt->slots = ns;
+    nt->cap = new_cap;
+    tt_cur_fiber_tls = nt;
+    tt_nosuspend_leave();
+    return nt;
+}
+extern "C" WINAPI __attribute__((noinline, cold)) void *tt_fiber_tls_get_or_init(
+    uint32_t key, void *(*init)(void), void (*dtor)(void *))
+{
+    tt_fiber_tls *t = tt_fiber_tls_ensure(key);
+    if (!t) return nullptr;
+    if (t->slots[key].val) return (void *)t->slots[key].val;
+    void *obj = init();
+    if (!obj) return nullptr;
+    tt_nosuspend_enter();
+    t = tt_cur_fiber_tls;
+    if (t && key < t->cap && !t->slots[key].val) {
+        t->slots[key].dtor = dtor;
+        t->slots[key].val = (uintptr_t)obj;
+        tt_nosuspend_leave();
+        return obj;
+    }
+    void *existing = (t && key < t->cap) ? (void *)t->slots[key].val : nullptr;
+    tt_nosuspend_leave();
+    if (dtor) dtor(obj);
+    return existing;
 }
 extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
 {

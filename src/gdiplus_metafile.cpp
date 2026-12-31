@@ -13,6 +13,7 @@
 #include "gdiplus_draw.h"
 #include "istream.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -2340,26 +2341,26 @@ static void unwind_enumerate(void *p)
 static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     tt_undo_left();
-    static thread_local int play_depth = 0;
+    static tt::FiberVal<int> play_depth;
     GpMeta *m = meta_of(img);
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !dst || count != 3 || !src) return InvalidParameter;
     if (!tt_mem_readable(dst, 3 * sizeof(*dst)) || !tt_mem_readable(src, sizeof(*src))) return InvalidParameter;
     if (!m || !m->emf) return InvalidParameter;
     if (__atomic_load_n(&m->enumerating, __ATOMIC_ACQUIRE)) return ObjectBusy;
     if (!cb || !tt_code_callable((const void *)cb)) return InvalidParameter;
-    if (play_depth >= 16) return GenericError;
+    if (play_depth.get() >= 16) return GenericError;
     GpPointF ldst[3] = { dst[0], dst[1], dst[2] };
     GpRectF lsrc = *src;
     GP_LOCK(g);
     int saved_depth = 0;
     tt::UnwindUndo depth_undo(
-        [&] { return (void *)(uintptr_t)(saved_depth = play_depth); },
-        [](void *p) { play_depth = (int)(uintptr_t)p; });
+        [&] { return (void *)(uintptr_t)(saved_depth = play_depth.get()); },
+        [](void *p) { play_depth.set((int)(uintptr_t)p); });
     struct DepthGuard {
-        int &d; int saved; tt::UnwindUndo &u;
-        DepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
-        ~DepthGuard() { u.back(); d = saved; }
-    } dg(play_depth, saved_depth, depth_undo);
+        int saved; tt::UnwindUndo &u;
+        DepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { play_depth.set(s + 1); }
+        ~DepthGuard() { u.back(); play_depth.set(saved); }
+    } dg(saved_depth, depth_undo);
     const Gdi &gd = gdi();
     UINT n = gd.GetEnhMetaFileBits(m->emf, 0, nullptr);
     if (n < 88) return GenericError;

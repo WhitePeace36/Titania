@@ -37,6 +37,7 @@ DWORD tt_ws_close_wait(tt_ws_conn *c);                                          
 DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);                       /* src/http.cpp */
 int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, const char *data, size_t len, DWORD flags, bool keep_trailing = false); /* src/http.cpp */
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/box_vec.h"
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
@@ -343,13 +344,18 @@ void *publish(whandle *h)
     return h->self;
 }
 whandle *session_of(whandle *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
-static thread_local int winhttp_cb_depth = 0;
+static tt::FiberVal<int> winhttp_cb_depth;
 constexpr int WINHTTP_MAX_INLINE_DEPTH = 5;
 struct WinHttpDepthGuard {
-    int &d;
     tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) WinHttpDepthGuard(int &x) : d(x), on_unwind(&x, [](void *p) { --*(int *)p; }) { d++; }
-    ~WinHttpDepthGuard() { d--; }
+    bool bumped;
+    __attribute__((always_inline)) WinHttpDepthGuard()
+        : on_unwind(nullptr, [](void *p) { if (p) winhttp_cb_depth.dec(); }),
+          bumped(winhttp_cb_depth.inc())
+    {
+        if (bumped) on_unwind.held((void *)1);
+    }
+    ~WinHttpDepthGuard() { if (bumped) winhttp_cb_depth.dec(); }
 };
 void notify(whandle *h, DWORD status, void *info, DWORD len)
 {
@@ -362,7 +368,7 @@ void notify(whandle *h, DWORD status, void *info, DWORD len)
         tt_undo_left();
         if (tt_stack_ends(64 * 1024)) return;
         tt::AppCall app;
-        WinHttpDepthGuard dg(winhttp_cb_depth);
+        WinHttpDepthGuard dg;
         /* the call that was left keeps the handle on Windows 11: WinHttpCloseHandle works, HANDLE_CLOSING never comes (recorded
          * for synchronous requests) */
         tt::UnwindUndo on_unwind(h->async ? nullptr : h, [](void *p) { if (p) __atomic_store_n(&((whandle *)p)->left, true, __ATOMIC_RELEASE); }, true);
@@ -1863,7 +1869,7 @@ struct WinHttpInlineStrand {
 };
 static BOOL finish_async_inline(whandle *hp, WinHttpInlineStrand &strand, int max_depth, std::function<void()> fn)
 {
-    if (winhttp_cb_depth < max_depth) {
+    if (winhttp_cb_depth.get() < max_depth) {
         tt_set_last_error(0);
         {
             tt::UnwindUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); });   /* an exception out of the status callback (not at the thread's end: it can call the program) */

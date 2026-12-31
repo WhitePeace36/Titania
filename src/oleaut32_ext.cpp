@@ -12,6 +12,7 @@
 #include "istream.h"
 #include "snap_enum.h"
 #include "util/dib.h"
+#include "util/fiber_tls.h"
 #include "util/file_save.h"
 #include "util/host_io.h"
 #include "util/file_url.h"
@@ -6834,8 +6835,8 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
 
 void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
 {
-    static __thread int layout_depth = 0;
-    if (rec_depth >= 16 || layout_depth >= 16) return;
+    static tt::FiberVal<int> layout_depth;
+    if (rec_depth >= 16 || layout_depth.get() >= 16) return;
     tt_undo_left();
     tt::SelfPin<CreateTypeInfo2Impl> self_pin(this);
     tt::BoxVec<std::pair<int, CtlTypeDesc>> var_snap_b;
@@ -6859,13 +6860,13 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
     }
     int saved_ldepth = 0;
     tt::UnwindUndo ldepth_undo(
-        [&] { return (void *)(uintptr_t)(saved_ldepth = layout_depth); },
-        [](void *p) { layout_depth = (int)(uintptr_t)p; });
+        [&] { return (void *)(uintptr_t)(saved_ldepth = layout_depth.get()); },
+        [](void *p) { layout_depth.set((int)(uintptr_t)p); });
     struct LayoutDepthGuard {
-        int &d; int saved; tt::UnwindUndo &u;
-        LayoutDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
-        ~LayoutDepthGuard() { u.back(); d = saved; }
-    } ldg(layout_depth, saved_ldepth, ldepth_undo);
+        int saved; tt::UnwindUndo &u;
+        LayoutDepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { layout_depth.set(s + 1); }
+        ~LayoutDepthGuard() { u.back(); layout_depth.set(saved); }
+    } ldg(saved_ldepth, ldepth_undo);
     int sk = ctl_lib_syskind(this);
     uint32_t ptr_sz = (sk == 3 /* SYS_WIN64 */) ? 8u : 4u;
     int depth = 0;
@@ -7590,18 +7591,18 @@ struct LiveTypeComp final : ITypeComp {
         }
         if (name_seen) return (HRESULT)0x80028CA0; /* TYPE_E_TYPEMISMATCH */
         if (tk == 3 /* TKIND_INTERFACE */ && nimpl > 0) {
-            static __thread int bind_depth = 0;
+            static tt::FiberVal<int> bind_depth;
             tt_undo_left_below();
-            if (bind_depth < 16) {
+            if (bind_depth.get() < 16) {
                 int saved_depth = 0;
                 tt::UnwindUndo depth_undo(
-                    [&] { return (void *)(uintptr_t)(saved_depth = bind_depth); },
-                    [](void *p) { bind_depth = (int)(uintptr_t)p; });
+                    [&] { return (void *)(uintptr_t)(saved_depth = bind_depth.get()); },
+                    [](void *p) { bind_depth.set((int)(uintptr_t)p); });
                 struct BindDepthGuard {
-                    int &d; int saved; tt::UnwindUndo &u;
-                    BindDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
-                    ~BindDepthGuard() { u.back(); d = saved; }
-                } dg(bind_depth, saved_depth, depth_undo);
+                    int saved; tt::UnwindUndo &u;
+                    BindDepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { bind_depth.set(s + 1); }
+                    ~BindDepthGuard() { u.back(); bind_depth.set(saved); }
+                } dg(saved_depth, depth_undo);
                 HREFTYPE href = 0;
                 ITypeInfo *base_ti = nullptr;
                 if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &base_ti) >= 0 && base_ti) {

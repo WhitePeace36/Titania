@@ -17,6 +17,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/wow64_mirror.h"
 #include <unordered_set>
 #include <vector>
@@ -48,6 +49,7 @@ struct tt_fiber {
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
     void *seh_state;              /* per-fiber SEH TLS (dstack/veh_calls/top_filter) while not running */
     void *cxx_eh_state;           /* per-fiber C++ EH TLS while not running (cxx_eh64.cpp, msvcrt_eh32.cpp) */
+    void *fiber_tls;              /* per-fiber host TLS slots while not running (util/fiber_tls.h) */
 #ifdef __x86_64__
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
     tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
@@ -414,6 +416,7 @@ extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
  * and wakes any parked creator thread whose borrowed stack t has now left. */
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
 {
+    if (tt_fiber_tls *ft = tt_cur_fiber_tls) { tt_cur_fiber_tls = nullptr; tt_fiber_tls_free(ft); }
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
         fiber_release_held_slow(t, cur_sp, true);
     if (__builtin_expect(__atomic_load_n(&cross_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
@@ -903,6 +906,11 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     tt_thread *t = tt_current();
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
+    tt_nosuspend_enter();
+    from->fiber_tls = tt_cur_fiber_tls;
+    tt_cur_fiber_tls = (tt_fiber_tls *)to->fiber_tls;
+    to->fiber_tls = nullptr;
+    tt_nosuspend_leave();
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
     from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);   /* and its own C++ EH TLS */
@@ -964,6 +972,11 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     tt_thread *t = tt_current();
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
+    tt_nosuspend_enter();
+    from->fiber_tls = tt_cur_fiber_tls;
+    tt_cur_fiber_tls = (tt_fiber_tls *)to->fiber_tls;
+    to->fiber_tls = nullptr;
+    tt_nosuspend_leave();
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
@@ -1172,6 +1185,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
             tt_fiber_reclaim_parked(tt_current());
         if (f->seh_state) { tt_seh_fiber_free(f->seh_state); f->seh_state = nullptr; }
         if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }
+        if (void *ft = f->fiber_tls) { f->fiber_tls = nullptr; tt_fiber_tls_free(ft); }
         if (f->actctx) { tt_actctx_fiber_free(f->actctx); f->actctx = nullptr; }
         fls = f->fls;
         f->fls = nullptr;

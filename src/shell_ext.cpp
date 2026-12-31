@@ -7,6 +7,7 @@
  */
 #include "user.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/plain_lock.h"
 #include "xwindow.h"
 #include "nls.h"
@@ -4871,17 +4872,18 @@ static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE h, int part, 
  * WM_ERASEBKGND/WM_PRINTCLIENT: a call for a window already being drawn on this thread draws nothing, so a parent
  * that answers by asking the child again cannot recurse without end. */
 struct dtpb_slot { HWND w; HDC dc; POINT org; UXOBJ clip; bool has_r, org_set; };
-static thread_local dtpb_slot dtpb_active[8];
-static thread_local int dtpb_depth;
-static void dtpb_restore(void *p)
+struct dtpb_state { dtpb_slot active[8]; int depth; };
+static tt::FiberObj<dtpb_state> dtpb_tls;
+static void dtpb_restore(void *)
 {
-    auto *s = static_cast<dtpb_slot *>(p);
+    dtpb_state *st = dtpb_tls.peek();
+    if (!st || st->depth <= 0) return;
+    dtpb_slot s = st->active[--st->depth];
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", SetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
     UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
-    if (s->org_set) pSetViewportOrgEx(s->dc, s->org.x, s->org.y, nullptr);
-    if (s->has_r) { pSelectClipRgn(s->dc, s->clip); if (s->clip) pDeleteObject(s->clip); s->clip = nullptr; }
-    dtpb_depth--;
+    if (s.org_set) pSetViewportOrgEx(s.dc, s.org.x, s.org.y, nullptr);
+    if (s.has_r) { pSelectClipRgn(s.dc, s.clip); if (s.clip) pDeleteObject(s.clip); }
 }
 static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r)
 {
@@ -4903,12 +4905,14 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     HWND parent = pGetAncestor(w, 1 /* GA_PARENT */);
     if (!parent || parent == pGetDesktopWindow()) return 0;
     tt_undo_left();
-    for (int i = 0; i < dtpb_depth; i++) if (dtpb_active[i].w == w) return 0;
-    if (dtpb_depth == (int)(sizeof dtpb_active / sizeof dtpb_active[0])) return 0;
-    dtpb_slot &slot = dtpb_active[dtpb_depth];
+    dtpb_state *st = dtpb_tls.get();
+    if (!st) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+    for (int i = 0; i < st->depth; i++) if (st->active[i].w == w) return 0;
+    if (st->depth >= (int)(sizeof st->active / sizeof st->active[0])) return 0;
+    dtpb_slot &slot = st->active[st->depth];
     slot = { w, dc, {}, nullptr, r != nullptr, false };
-    tt::UnwindUndo on_unwind(&slot, dtpb_restore);   /* an exception out of the parent's procedure */
-    dtpb_depth++;
+    tt::UnwindUndo on_unwind(nullptr, dtpb_restore);   /* an exception out of the parent's procedure */
+    st->depth++;
     RECT rt;
     if (r) {
         rt = r_copy;
@@ -4923,7 +4927,7 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     pSendMessageW(parent, 0x0318 /* WM_PRINTCLIENT */, (WPARAM)dc, 4 /* PRF_CLIENT */);
     on_unwind.back();
     on_unwind.end();
-    dtpb_restore(&slot);
+    dtpb_restore(nullptr);
     return 0;
 }
 /* EnableThemeDialogTexture: per-window ETDT_* bitmask + TABP_BODY pattern brush cached for dialog WM_CTLCOLOR* */

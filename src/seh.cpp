@@ -2503,9 +2503,28 @@ struct seh_fiber_slot {
     bool top_filter_unhandled;
     guard_list guards;
     tt_undo_list undos;
+    tt_unwind_list unwind_locks;
 };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
+static inline void unwind_locks_swap(tt_unwind_list &other)
+{
+    unsigned na = tt_unwind_locks.n, nb = other.n;
+    if (!na && !nb) return;
+    constexpr unsigned cap = (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e);
+    if (na > cap) na = cap;
+    if (nb > cap) nb = cap;
+    tt_nosuspend_enter();
+    if (!nb) memcpy(other.e, tt_unwind_locks.e, na * sizeof tt_unwind_locks.e[0]);
+    else if (!na) memcpy(tt_unwind_locks.e, other.e, nb * sizeof tt_unwind_locks.e[0]);
+    else {
+        unsigned k = na > nb ? na : nb;
+        for (unsigned i = 0; i < k; i++) std::swap(tt_unwind_locks.e[i], other.e[i]);
+    }
+    other.n = na;
+    tt_unwind_locks.n = nb;
+    tt_nosuspend_leave();
+}
 static __attribute__((always_inline)) inline void fiber_swap_fields(seh_fiber_slot *s)
 {
     int da = ddepth > 0 ? std::min((int)DSTACK_INLINE, ddepth) : 0;
@@ -2533,6 +2552,7 @@ static __attribute__((always_inline)) inline void fiber_swap_fields(seh_fiber_sl
     std::swap(s->top_filter_unhandled, top_filter_unhandled);
     std::swap(s->guards, guards);
     tt_undo_swap(s->undos);
+    unwind_locks_swap(s->unwind_locks);
 }
 static __attribute__((noinline, cold)) void fiber_swap_oom(void)
 {
@@ -2564,7 +2584,7 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
 extern "C" void *tt_seh_fiber_swap(void *to)
 {
     auto *slot = (seh_fiber_slot *)to;
-    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || tt_special_run || host_fault_ctx || top_filter_frame || top_filter_exc_frame || tt_undos.top != tt_undos.e;
+    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || tt_special_run || host_fault_ctx || top_filter_frame || top_filter_exc_frame || tt_undos.top != tt_undos.e || tt_unwind_locks.n != 0;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();   /* calls in progress may have lost their entries: no memory */
     return slot;

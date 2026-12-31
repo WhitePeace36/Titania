@@ -27,6 +27,7 @@
 #include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/box_vec.h"
+#include "util/fiber_tls.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
@@ -3861,9 +3862,9 @@ static void uia_release_subs(void *p)
 
 static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD, DWORD)
 {
-    static thread_local bool in_hook = false;
+    static tt::FiberVal<bool> in_hook;
     tt_undo_left();
-    if (in_hook || !hwnd) return;
+    if (in_hook.get() || !hwnd) return;
     if (ev == 0x8001u /* EVENT_OBJECT_DESTROY */ && obj == 0 /* OBJID_WINDOW */ && child == 0) {
         pthread_mutex_lock(&g_uia_lock);
         for (const auto &kv : g_events)
@@ -3888,8 +3889,8 @@ static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LON
     pthread_mutex_unlock(&g_uia_lock);
     if (!subs) return;
 
-    tt::UnwindUndo hook_undo(&in_hook, [](void *p) { *static_cast<bool *>(p) = false; });
-    in_hook = true;
+    tt::UnwindUndo hook_undo(nullptr, [](void *p) { if (p) in_hook.set(false); });
+    if (in_hook.set(true)) hook_undo.held((void *)1);
     {
         tt::UnwindUndo subs_undo(subs, uia_release_subs);
 
@@ -3991,7 +3992,7 @@ static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LON
         uia_release_subs(subs);
     }
     hook_undo.back();
-    in_hook = false;
+    in_hook.set(false);
 }
 
 void uia_com_event_hook_inc()
