@@ -27477,3 +27477,7 @@ src/dshow_base.cpp                     ^test_h65_p0_dlk2_1440\b
 src/threadpool.cpp                     ^test_h65_p0_dlk2_1440\b
 tests/test_h65_p0_dlk2_1440.c          ^test_h65_p0_dlk2_1440\b
 src/fiber.cpp                          ^test_h65_p0_dlk2_1440\b
+src/threadpool.cpp                     ^test_h68_dlk5_orpc_1440\b
+src/orpc.cpp                           ^test_h68_dlk5_orpc_1440\b
+src/misc.cpp                           ^test_h68_dlk5_orpc_1440\b
+tests/test_h68_dlk5_orpc_1440.c        ^test_h68_dlk5_orpc_1440\b

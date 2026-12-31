@@ -442,17 +442,151 @@ __thread Apt *my_apt;
 }
 extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 namespace {
-struct ComCallCtx {
-    uintptr_t id;
-    uint64_t serial;
-    uintptr_t fiber_id;
-    DWORD client;
-    bool imp;
+struct ComCallNode {
+    uint64_t owner_serial = 0;
+    uint64_t thr_seq = 0;
+    DWORD client = 0;
+    uint8_t imp = 0;       /* atomic 0/1 */
+    uint8_t active = 1;    /* atomic 1=live, 0=popped/unwound */
+    int refs = 0;          /* atomic refcount: call(1) + thr_stack(1) + fib_stack(0..1) */
+    ComCallNode *thr_prev = nullptr;
+    ComCallNode *fib_prev = nullptr;
+    ComCallNode *next_retired = nullptr;
 };
-pthread_mutex_t g_com_call_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<ComCallCtx> g_com_calls;
-uintptr_t g_com_call_seq = 0;
-int g_com_call_active = 0;
+ComCallNode *g_retired_call_nodes = nullptr;
+void drain_retired_call_nodes(void);
+TT_RETIRE_DRAIN_HOOK(g_orpc_call_ctx_drain_hook, drain_retired_call_nodes)
+inline void com_call_node_retire(ComCallNode *n)
+{
+    ComCallNode *h = __atomic_load_n(&g_retired_call_nodes, __ATOMIC_RELAXED);
+    do { n->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_call_nodes, &h, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_orpc_call_ctx_drain_hook);
+}
+void drain_retired_call_nodes(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_call_nodes, __ATOMIC_RELAXED) == nullptr, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_orpc_call_ctx_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *l = static_cast<ComCallNode *>(p);
+        if (!l) return;
+        while (l) { auto *nx = l->next_retired; com_call_node_retire(l); l = nx; }
+    }, /*at_end=*/true);
+    ComCallNode *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_call_nodes, (ComCallNode *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        tt::NoStop ns;
+        ComCallNode *nx = list->next_retired;
+        repush.held(nx);
+        delete list;
+        list = nx;
+    }
+    repush.end();
+}
+__thread ComCallNode *t_com_call_thr_top = nullptr;
+__thread ComCallNode *t_com_call_free = nullptr;
+__thread uint32_t t_com_call_free_cnt = 0;
+__thread uint64_t t_com_call_seq = 0;
+__thread bool t_com_call_dtor_armed = false;
+inline void com_call_node_unref(ComCallNode *n, bool defer)
+{
+    if (!n) return;
+    if (__atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (!defer && !tt_unwind_ending && t_com_call_dtor_armed && t_com_call_free_cnt < 4) {
+        n->next_retired = t_com_call_free;
+        t_com_call_free = n;
+        t_com_call_free_cnt++;
+        return;
+    }
+    if (defer || tt_unwind_ending) {
+        com_call_node_retire(n);
+        return;
+    }
+    delete n;
+}
+struct ComCallFibState {
+    ComCallNode *top = nullptr;
+    ~ComCallFibState()
+    {
+        while (top) {
+            ComCallNode *n = top;
+            top = n->fib_prev;
+            n->fib_prev = nullptr;
+            com_call_node_unref(n, /*defer=*/true);
+        }
+    }
+};
+tt::FiberObj<ComCallFibState> f_com_call_fib;
+void com_call_arm_thr_dtor(void)
+{
+    if (__builtin_expect(t_com_call_dtor_armed, 1)) return;
+    static thread_local struct ThrDtor {
+        ~ThrDtor()
+        {
+            while (ComCallNode *n = t_com_call_thr_top) {
+                t_com_call_thr_top = n->thr_prev;
+                n->thr_prev = nullptr;
+                com_call_node_unref(n, /*defer=*/true);
+            }
+            while (ComCallNode *n = t_com_call_free) {
+                t_com_call_free = n->next_retired;
+                n->next_retired = nullptr;
+                if (tt_nosuspend || tt_unwind_ending) com_call_node_retire(n);
+                else delete n;
+            }
+            t_com_call_free_cnt = 0;
+            t_com_call_dtor_armed = false;
+        }
+    } dtor;
+    (void)&dtor;
+    t_com_call_dtor_armed = true;
+}
+inline ComCallNode *com_call_prune_thr(void)
+{
+    ComCallNode *n = t_com_call_thr_top;
+    if (__builtin_expect(!n || __atomic_load_n(&n->active, __ATOMIC_ACQUIRE), 1)) return n;
+    tt::NoStop ns;
+    n = t_com_call_thr_top;
+    while (n && !__atomic_load_n(&n->active, __ATOMIC_ACQUIRE)) {
+        t_com_call_thr_top = n->thr_prev;
+        n->thr_prev = nullptr;
+        com_call_node_unref(n, false);
+        n = t_com_call_thr_top;
+    }
+    return n;
+}
+inline ComCallNode *com_call_prune_fib(void)
+{
+    ComCallFibState *fs = f_com_call_fib.peek();
+    if (!fs) return nullptr;
+    ComCallNode *n = fs->top;
+    if (__builtin_expect(!n || __atomic_load_n(&n->active, __ATOMIC_ACQUIRE), 1)) return n;
+    tt::NoStop ns;
+    n = fs->top;
+    while (n && !__atomic_load_n(&n->active, __ATOMIC_ACQUIRE)) {
+        fs->top = n->fib_prev;
+        n->fib_prev = nullptr;
+        com_call_node_unref(n, false);
+        n = fs->top;
+    }
+    return n;
+}
+inline ComCallNode *com_call_current(void)
+{
+    ComCallNode *tn = com_call_prune_thr();
+    ComCallNode *fn = com_call_prune_fib();
+    if (!tn) return fn;
+    if (!fn || tn == fn) return tn;
+    if (fn->owner_serial == tn->owner_serial) return (tn->thr_seq >= fn->thr_seq) ? tn : fn;
+    return fn;
+}
 tt::FiberVal<uintptr_t> exp_fiber_id;
 uintptr_t exp_fiber_seq = 0;
 inline uintptr_t exp_owner_id()
@@ -465,78 +599,108 @@ inline uintptr_t exp_owner_id()
     }
     return id;
 }
-uintptr_t com_call_ctx_push(DWORD client, tt::UnwindUndo *u)
+ComCallNode *com_call_ctx_push(DWORD client, tt::UnwindUndo *u)
 {
-    uintptr_t id = __atomic_add_fetch(&g_com_call_seq, 1u, __ATOMIC_RELAXED);
-    if (!id) id = __atomic_add_fetch(&g_com_call_seq, 1u, __ATOMIC_RELAXED);
-    uintptr_t fid = exp_owner_id();
+    drain_retired_call_nodes();
+    com_call_arm_thr_dtor();
+    com_call_prune_thr();
+    com_call_prune_fib();
+    ComCallFibState *fs = f_com_call_fib.get();
     uint64_t ser = tt_current()->serial;
-    tt::ScopedLock l(g_com_call_lock);
-    if (!tt::try_vec_grow(g_com_calls, g_com_calls.size() + 1)) return 0;
-    g_com_calls.push_back({ id, ser, fid, client, false });
-    __atomic_add_fetch(&g_com_call_active, 1, __ATOMIC_RELEASE);
-    u->held((void *)id);
-    return id;
-}
-void com_call_ctx_pop(uintptr_t id, bool plain, tt::UnwindUndo *u = nullptr)
-{
-    if (!id) return;
-    auto erase_locked = [](uintptr_t tok) {
-        for (size_t i = g_com_calls.size(); i-- > 0; ) {
-            if (g_com_calls[i].id == tok) {
-                g_com_calls.erase(g_com_calls.begin() + (ptrdiff_t)i);
-                __atomic_sub_fetch(&g_com_call_active, 1, __ATOMIC_RELEASE);
-                break;
-            }
-        }
-    };
-    if (plain) {
-        tt::PlainLock l(g_com_call_lock);
-        erase_locked(id);
+    tt::NoStop ns;
+    ComCallNode *n = nullptr;
+    if (t_com_call_free) {
+        n = t_com_call_free;
+        t_com_call_free = n->next_retired;
+        t_com_call_free_cnt--;
     } else {
-        tt::ScopedLock l(g_com_call_lock);
-        erase_locked(id);
-        if (u) u->held(nullptr);
+        n = new (std::nothrow) ComCallNode{};
+        if (!n) return nullptr;
     }
+    n->owner_serial = ser;
+    n->thr_seq = ++t_com_call_seq;
+    n->client = client;
+    n->imp = 0;
+    n->active = 1;
+    n->refs = fs ? 3 : 2;
+    n->next_retired = nullptr;
+    n->thr_prev = t_com_call_thr_top;
+    t_com_call_thr_top = n;
+    if (fs) {
+        n->fib_prev = fs->top;
+        fs->top = n;
+    } else {
+        n->fib_prev = nullptr;
+    }
+    u->held(n);
+    return n;
 }
-void com_call_ctx_pop_unwind(void *p) { if (p) com_call_ctx_pop((uintptr_t)p, tt_unwind_ending); }
+void com_call_ctx_pop(ComCallNode *n, tt::UnwindUndo *u = nullptr)
+{
+    if (!n) return;
+    tt::NoStop ns;
+    if (u) u->held(nullptr);
+    __atomic_store_n(&n->active, (uint8_t)0, __ATOMIC_RELEASE);
+    com_call_prune_thr();
+    com_call_prune_fib();
+    com_call_node_unref(n, false);
+}
+void com_call_ctx_pop_unwind(void *p)
+{
+    auto *n = static_cast<ComCallNode *>(p);
+    if (!n) return;
+    if (!tt_unwind_ending) {
+        tt::NoStop ns;
+        __atomic_store_n(&n->active, (uint8_t)0, __ATOMIC_RELEASE);
+        com_call_prune_thr();
+        com_call_prune_fib();
+        com_call_node_unref(n, false);
+        return;
+    }
+    __atomic_store_n(&n->active, (uint8_t)0, __ATOMIC_RELEASE);
+    com_call_node_unref(n, true);
+}
+}
+void tt_orpc_call_thread_terminated(tt_thread *t)
+{
+    if (!t) return;
+    const bool self = pthread_equal(t->pthread, pthread_self());
+    if (!self && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1) return;
+    const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();
+    auto &thr_top = *(ComCallNode **)((intptr_t)&t_com_call_thr_top + there);
+    auto &free_head = *(ComCallNode **)((intptr_t)&t_com_call_free + there);
+    auto &free_cnt = *(uint32_t *)((intptr_t)&t_com_call_free_cnt + there);
+    auto &dtor_armed = *(bool *)((intptr_t)&t_com_call_dtor_armed + there);
+    while (ComCallNode *n = thr_top) {
+        thr_top = n->thr_prev;
+        n->thr_prev = nullptr;
+        com_call_node_unref(n, /*defer=*/true);
+    }
+    while (ComCallNode *n = free_head) {
+        free_head = n->next_retired;
+        n->next_retired = nullptr;
+        com_call_node_retire(n);
+    }
+    free_cnt = 0;
+    dtor_armed = false;
 }
 DWORD tt_com_call_client_get(void)
 {
-    if (__builtin_expect(__atomic_load_n(&g_com_call_active, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
-    uint64_t ser = tt_current()->serial;
-    uintptr_t fid = exp_fiber_id.get();
-    tt::ScopedLock l(g_com_call_lock);
-    for (size_t i = g_com_calls.size(); i-- > 0; )
-        if (g_com_calls[i].serial == ser || (fid && g_com_calls[i].fiber_id == fid))
-            return g_com_calls[i].client;
-    return 0;
+    ComCallNode *n = com_call_current();
+    return n ? n->client : 0;
 }
 bool tt_com_call_impersonating_get(void)
 {
-    if (__builtin_expect(__atomic_load_n(&g_com_call_active, __ATOMIC_ACQUIRE) == 0, 1)) return false;
-    uint64_t ser = tt_current()->serial;
-    uintptr_t fid = exp_fiber_id.get();
-    tt::ScopedLock l(g_com_call_lock);
-    for (size_t i = g_com_calls.size(); i-- > 0; )
-        if (g_com_calls[i].serial == ser || (fid && g_com_calls[i].fiber_id == fid))
-            return g_com_calls[i].imp;
-    return false;
+    ComCallNode *n = com_call_current();
+    return n && __atomic_load_n(&n->imp, __ATOMIC_ACQUIRE) != 0;
 }
 bool tt_com_call_impersonating_set(bool v, DWORD expected_pid)
 {
-    if (__builtin_expect(__atomic_load_n(&g_com_call_active, __ATOMIC_ACQUIRE) == 0, 1)) return false;
-    uint64_t ser = tt_current()->serial;
-    uintptr_t fid = exp_fiber_id.get();
-    tt::ScopedLock l(g_com_call_lock);
-    for (size_t i = g_com_calls.size(); i-- > 0; ) {
-        if (g_com_calls[i].serial == ser || (fid && g_com_calls[i].fiber_id == fid)) {
-            if (expected_pid ? g_com_calls[i].client != expected_pid : g_com_calls[i].client == 0) return false;
-            g_com_calls[i].imp = v;
-            return true;
-        }
-    }
-    return false;
+    ComCallNode *n = com_call_current();
+    if (!n) return false;
+    if (expected_pid ? n->client != expected_pid : n->client == 0) return false;
+    __atomic_store_n(&n->imp, (uint8_t)(v ? 1 : 0), __ATOMIC_RELEASE);
+    return true;
 }
 extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
@@ -2511,7 +2675,7 @@ void exec_call(void *arg)
             j.st = RPC_E_DISCONNECTED_;
         } else {
             tt::UnwindUndo call_ctx_u(nullptr, com_call_ctx_pop_unwind, /*at_end=*/true);
-            uintptr_t call_ctx_id = com_call_ctx_push(j.client, &call_ctx_u);   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
+            ComCallNode *call_ctx = com_call_ctx_push(j.client, &call_ctx_u);   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
             st->saved_ei = tt_com_ei_take();
             st->has_saved_ei = true;
             struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
@@ -2526,7 +2690,7 @@ void exec_call(void *arg)
                 st->saved_ei = nullptr;
                 safe_release(sei);
             }
-            com_call_ctx_pop(call_ctx_id, false, &call_ctx_u);   /* a callee that did not revert: reverted with the call's end, as on Windows */
+            com_call_ctx_pop(call_ctx, &call_ctx_u);   /* a callee that did not revert: reverted with the call's end, as on Windows */
             call_ctx_u.end();
             if (!ok) {
                 if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
@@ -3007,7 +3171,7 @@ void exec_ndr(CallJob &j)
     msg.DataRepresentation = 0x10;
     ServerChannel chan;
     tt::UnwindUndo call_ctx_u(nullptr, com_call_ctx_pop_unwind, /*at_end=*/true);
-    uintptr_t call_ctx_id = com_call_ctx_push(j.client, &call_ctx_u);   /* CoGetCallContext in the callee: the caller's process */
+    ComCallNode *call_ctx = com_call_ctx_push(j.client, &call_ctx_u);   /* CoGetCallContext in the callee: the caller's process */
     tt::IUnknown *saved_ei = tt_com_ei_take();
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
@@ -3023,7 +3187,7 @@ void exec_ndr(CallJob &j)
     tt::IUnknown *call_ei = tt_com_ei_take();
     tt_com_ei_set(saved_ei);
     if (saved_ei) safe_release(saved_ei);
-    com_call_ctx_pop(call_ctx_id, false, &call_ctx_u);
+    com_call_ctx_pop(call_ctx, &call_ctx_u);
     call_ctx_u.end();
     if (disconnect_stub) safe_disconnect(stub);
     safe_release(stub);

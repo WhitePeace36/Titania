@@ -853,6 +853,7 @@ static void com_thread_at_end(ComThreadHolds *h)
         __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
     }
 }
+extern void tt_orpc_call_thread_terminated(tt_thread *t);
 void tt_com_thread_terminated(tt_thread *t)
 {
     if (!t) return;
@@ -862,6 +863,7 @@ void tt_com_thread_terminated(tt_thread *t)
     auto *h = (ComThreadHolds *)((intptr_t)&com_holds + there);
     tt::NoStop ns;
     com_thread_at_end(h);
+    tt_orpc_call_thread_terminated(t);
 }
 void tt_com_mark_security_initialized(void)
 {

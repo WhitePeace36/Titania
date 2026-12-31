@@ -854,6 +854,85 @@ void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 static void disassociate_impl(instance *in, bool from_owner_fiber);
 WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in);
 
+struct cb_run_state {
+    disassoc_frame df{ nullptr, nullptr, nullptr, 0 };
+    tp_worker_cb *slot = nullptr;
+    uintptr_t gen = 0;
+    cb_run_state *next_retired = nullptr;
+};
+struct cb_run_cache {
+    cb_run_state *head = nullptr;
+    uint32_t cnt = 0;
+    ~cb_run_cache()
+    {
+        while (head) {
+            cb_run_state *n = head->next_retired;
+            delete head;
+            head = n;
+        }
+    }
+};
+static tt::FiberObj<cb_run_cache> tp_cb_run_cache;
+static cb_run_state *retired_cb_runs = nullptr;
+static void tp_drain_retired_cb_runs(void);
+TT_RETIRE_DRAIN_HOOK(g_tp_cb_run_drain_hook, tp_drain_retired_cb_runs)
+static void tp_drain_retired_cb_runs(void)
+{
+    if (__builtin_expect(__atomic_load_n(&retired_cb_runs, __ATOMIC_RELAXED) == nullptr, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_tp_cb_run_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *arg) {
+        auto *l = static_cast<cb_run_state *>(arg);
+        if (!l) return;
+        while (l) { auto *n = l->next_retired; tp_retire_push(retired_cb_runs, l); l = n; }
+        tt_retire_drain_mark(&g_tp_cb_run_drain_hook);
+    }, /*at_end=*/true);
+    cb_run_state *c = nullptr;
+    {
+        tt::NoStop ns;
+        c = __atomic_exchange_n(&retired_cb_runs, (cb_run_state *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(c);
+    }
+    while (c) {
+        tt::NoStop ns;
+        auto *n = c->next_retired;
+        repush.held(n);
+        delete c;
+        c = n;
+    }
+    repush.end();
+}
+static inline cb_run_state *cb_run_alloc(void)
+{
+    if (cb_run_cache *c = tp_cb_run_cache.peek(); __builtin_expect(c && c->head, 1)) {
+        cb_run_state *s = c->head;
+        c->head = s->next_retired;
+        c->cnt--;
+        s->df = { nullptr, nullptr, nullptr, 0 };
+        s->slot = nullptr;
+        s->gen = 0;
+        s->next_retired = nullptr;
+        return s;
+    }
+    return new (std::nothrow) cb_run_state{};
+}
+static inline void cb_run_release(cb_run_state *s)
+{
+    if (!s) return;
+    if (cb_run_cache *c = tp_cb_run_cache.get(); c && c->cnt < 4) {
+        s->df = { nullptr, nullptr, nullptr, 0 };
+        s->slot = nullptr;
+        s->gen = 0;
+        s->next_retired = c->head;
+        c->head = s;
+        c->cnt++;
+        return;
+    }
+    delete s;
+}
+
 /* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
  * -> CallbackMayRunLong ran in it. noinline keeps cb_undo's frame distinct from worker_main/waiter_main's cb_slot_undo. */
 __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p, uint64_t fire_gen = 0)
@@ -869,44 +948,58 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
         return false;
     }
     instance in; in.owner = o; in.pool = p; in.fire_gen = fire_gen;
-    disassoc_frame df{ nullptr, nullptr, nullptr, 0 };
-    in.disassoc_node = &df;
     tp_worker_cb *slot = tp_thr_cb;
     uintptr_t slot_gen = 0;
     uint8_t init_flags = (o->kind == 'P') ? TP_CB_SIMPLE : 0;
     if (o->kind != 'S' && !o->free_legacy && tt_code_is_titania(o->cb))
         init_flags |= TP_CB_OWN;
-    if (slot) {
-        slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
-        if ((uint32_t)slot_gen == 0u) slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
-        in.thr_cb = slot;
-        in.thr_cb_gen = slot_gen;
+    /* Heap/pooled invocation state (never stack &cus/&df): safe across silent longjmp, fiber switch, DeleteFiber, ExitThread. */
+    tt::UnwindUndo cb_undo(nullptr, [](void *ptr) {
+        auto *u = (cb_run_state *)ptr;
+        if (!tt_unwind_ending) {
+            tp_worker_cb *s = u ? u->slot : tp_cb_slot.get();
+            uintptr_t g = u ? u->gen : tp_cb_gen.get();
+            if (s && s == tp_thr_cb) tp_thr_cb_clear(s, g);
+            if (s) tt_fiber_run_watch_clear(s, (uint32_t)g);
+            if (u && u->df.g) { tp_disassoc_unlink(&u->df); u->df.g = nullptr; }
+            tp_current.set(nullptr);
+            tp_cb_flags.set(0);
+            tp_cb_slot.set(nullptr);
+            tp_cb_gen.set(0);
+        } else if (u && u->slot && u->slot == tp_thr_cb) {
+            tp_thr_cb_clear(u->slot, u->gen);
+        }
+        if (u) {
+            tp_retire_push(retired_cb_runs, u);
+            tt_retire_drain_mark(&g_tp_cb_run_drain_hook);
+        }
+    }, /*at_end=*/true);
+    cb_run_state *crs = nullptr;
+    {
+        tt::NoStop ns;
+        crs = cb_run_alloc();
+        if (slot) {
+            slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
+            if ((uint32_t)slot_gen == 0u) slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot->flags, init_flags, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&slot->refs, 1u, __ATOMIC_RELAXED);
+            tt_fiber_run_watch_set(&slot->cb_run_state, (uint32_t)slot_gen, tp_worker_cb_fiber_dtor, slot);
+            __atomic_store_n(&slot->current, o, __ATOMIC_RELEASE);
+            in.thr_cb = slot;
+            in.thr_cb_gen = slot_gen;
+        }
+        if (crs) {
+            crs->slot = slot;
+            crs->gen = slot_gen;
+            in.disassoc_node = &crs->df;
+            cb_undo.held(crs);
+        }
     }
-    struct cb_unwind_state { tp_worker_cb *slot; uintptr_t gen; disassoc_frame *df; };
-    cb_unwind_state cus{ slot, slot_gen, &df };
-    /* at_end=false: on SEH unwind stack &cus is still live; on thread exit cb_slot_undo (heap) clears slot. */
-    tt::UnwindUndo cb_undo(&cus, [](void *ptr) {
-        auto *u = (cb_unwind_state *)ptr;
-        tp_thr_cb_clear(u->slot, u->gen);
-        if (u->slot) tt_fiber_run_watch_clear(u->slot, (uint32_t)u->gen);
-        if (u->df->g) { tp_disassoc_unlink(u->df); u->df->g = nullptr; }
-        tp_current.set(nullptr);
-        tp_cb_flags.set(0);
-        tp_cb_slot.set(nullptr);
-        tp_cb_gen.set(0);
-    }, /*at_end=*/false);
     tp_current.set(o);
     tp_cb_flags.set(init_flags);
     tp_cb_slot.set(slot);
     tp_cb_gen.set(slot_gen);
-    if (slot) {
-        tt::NoSuspend ns;
-        __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot->flags, init_flags, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&slot->refs, 1u, __ATOMIC_RELAXED);
-        tt_fiber_run_watch_set(&slot->cb_run_state, (uint32_t)slot_gen, tp_worker_cb_fiber_dtor, slot);
-        __atomic_store_n(&slot->current, o, __ATOMIC_RELEASE);
-    }
     o->run(o, &in, arg);
     tp_current.set(nullptr);
     tp_cb_flags.set((uint8_t)(tp_cb_flags.get() & (TP_CB_LET_GO | TP_CB_OWN_DISASSOC)));
@@ -955,10 +1048,10 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
             fin_unwind *fs = new (std::nothrow) fin_unwind{};
             tt_nosuspend_enter();
             if (fs) {
-                if (df.g) {
-                    fs->df = df;
-                    tp_disassoc_replace(&df, &fs->df);
-                    df.g = nullptr;
+                if (crs && crs->df.g) {
+                    fs->df = crs->df;
+                    tp_disassoc_replace(&crs->df, &fs->df);
+                    crs->df.g = nullptr;
                 }
                 fs->owner = in.disassociated ? nullptr : o;
                 fs->disassoc_group = in.disassoc_group;
@@ -984,10 +1077,15 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
             if (fs) {
                 in.fin_guard = nullptr;
                 if (fs->df.g) {
-                    df = fs->df;
-                    tp_disassoc_replace(&fs->df, &df);
+                    if (crs) {
+                        crs->df = fs->df;
+                        tp_disassoc_replace(&fs->df, &crs->df);
+                    } else {
+                        tp_disassoc_unlink(&fs->df);
+                    }
+                    fs->df.g = nullptr;
                 }
-                in.disassoc_node = &df;
+                in.disassoc_node = crs ? &crs->df : nullptr;
                 tp_retire_push(retired_fins, fs);
             }
             tt_nosuspend_leave();
@@ -996,9 +1094,9 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
         }
     }
     if (in.disassociated) {
-        if (df.g) {
-            tp_disassoc_unlink(&df);
-            df.g = nullptr;
+        if (crs && crs->df.g) {
+            tp_disassoc_unlink(&crs->df);
+            crs->df.g = nullptr;
         }
         if (in.disassoc_group) group_disassoc_done(in.disassoc_group);
     } else {
@@ -1009,7 +1107,12 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
     tp_cb_flags.set(0);
     tp_cb_slot.set(nullptr);
     tp_cb_gen.set(0);
-    cb_undo.end();
+    {
+        tt::NoStop ns;
+        cb_undo.end();
+        cb_run_release(crs);
+        crs = nullptr;
+    }
     if (__builtin_expect(in.at_end, 0) && in.held) {
         tp_test_hold(200);
         in.owner = nullptr;   /* (it may be freed) */
@@ -1676,6 +1779,7 @@ static void tp_drain_retired(bool force_pin)
         group_batch_state *b = __atomic_exchange_n(&retired_batches, (group_batch_state *)nullptr, __ATOMIC_ACQ_REL);
         while (b) { auto *n = b->next_retired; delete b; b = n; }
     }
+    tp_drain_retired_cb_runs();
     if (__builtin_expect(__atomic_load_n(&retired_fins, __ATOMIC_RELAXED) != nullptr, 0)) {
         fin_unwind *f = __atomic_exchange_n(&retired_fins, (fin_unwind *)nullptr, __ATOMIC_ACQ_REL);
         while (f) { auto *n = f->next_retired; delete f; f = n; }
