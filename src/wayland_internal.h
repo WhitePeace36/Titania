@@ -138,6 +138,7 @@ struct tt_wl_window {
     struct gdi_rect_list { RECT rects[8]; int count; bool full; };
     struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; uint32_t busy; bool alpha, writing, retired, valid; uint32_t compose_gen; gdi_rect_list dirty; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
+    bool gdi_deferred;      /* gdi[gdi_last] holds newer pixels not yet committed to ww->surface (e.g. skipped while opaque content covered it) */
     uint64_t gdi_committed_seq, gdi_min_seq;   /* serialize concurrent presents and drop pre-resize snapshots */
     uint32_t compose_gen;   /* bumped whenever pixel-affecting compose settings change */
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
@@ -447,6 +448,16 @@ void ensure_vk_surface(struct tt_wl_window *ww);
 uint32_t fs_settled(struct tt_wl_window *ww);
 bool max_settled(struct tt_wl_window *ww);
 void gdi_buf_free(tt_wl_window::gdi_buf *g);
+bool gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage);
+bool gdi_flush_deferred_locked(struct tt_wl_window *ww);
+bool content_covers_parent_opaque(const struct tt_wl_window *ww);
+bool parent_surface_in_sync(const struct tt_wl_window *ww);
+static inline bool vk_primary_active(const struct tt_wl_window *ww)
+{
+    int extras = 0;
+    for (auto *x = ww->vk_extras; x; x = x->next) extras++;
+    return ww->local_presenters > extras;
+}
 void grab_end(void);
 void grab_resize_state(struct tt_wl_window *ww, bool resizing);
 extern const struct xdg_toplevel_icon_manager_v1_listener icon_manager_listener;

@@ -360,18 +360,20 @@ static void attach_background_buf(struct tt_wl_window *ww, bool allow_unlock)
                 return;
             }
             g = NULL;
-        } else if (g->busy > 0 && ww->attached_buf == g->b) {
-            /* Never re-attach an already-busy wl_buffer: refcounting compositors only emit
-             * wl_buffer.release on 1->0, so keeping the existing buffer avoids busy++ starvation. */
+        } else if (ww->attached_buf == g->b && (g->busy > 0 || (ww->attached_compose_gen == g->compose_gen && !ww->gdi_deferred))) {
+            /* Never re-attach an already-busy or unchanged committed wl_buffer: refcounting compositors only emit
+             * wl_buffer.release on 1->0, and re-attaching an unchanged buffer emits spurious parent damage. */
             declare_opaque(ww, g->alpha);
             apply_alpha_modifier(ww);
-            if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+            if (ww->viewport && (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h))
+                wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
             ww->attached_surf_w = ww->surf_w;
             ww->attached_surf_h = ww->surf_h;
             return;
         } else if (g->busy > 0) {
             if (ww->attached_buf) {
-                if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+                if (ww->viewport && (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h))
+                    wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
                 ww->attached_surf_w = ww->surf_w;
                 ww->attached_surf_h = ww->surf_h;
                 return;
@@ -382,6 +384,7 @@ static void attach_background_buf(struct tt_wl_window *ww, bool allow_unlock)
             declare_opaque(ww, g->alpha);
             apply_alpha_modifier(ww);
             g->busy++;
+            ww->gdi_deferred = false;
             wl_surface_attach(ww->surface, g->b, 0, 0);
             __atomic_store_n(&ww->attached_buf, g->b, __ATOMIC_RELEASE);
             ww->attached_surf_w = ww->surf_w;
@@ -397,10 +400,12 @@ static void attach_background_buf(struct tt_wl_window *ww, bool allow_unlock)
         declare_opaque(ww, fill >> 24 != 0xFF);
         apply_alpha_modifier(ww);
         bool same = ww->bg && ww->bg_fill == fill, attached = ww->bg && ww->attached_buf == ww->bg->b;
-        if (same && attached && ww->bg->busy > 0) {
-            wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
-            ww->attached_surf_w = ww->surf_w;
-            ww->attached_surf_h = ww->surf_h;
+        if (same && attached) {
+            if (ww->viewport && (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h)) {
+                wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+                ww->attached_surf_w = ww->surf_w;
+                ww->attached_surf_h = ww->surf_h;
+            }
             return;
         }
         if (ww->bg && (!same || ww->bg->busy > 0)) {
@@ -781,28 +786,70 @@ static void gdi_mark_committed_locked(struct tt_wl_window *ww, int slot, uint32_
         }
     }
 }
-static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
+bool tt_wl::content_covers_parent_opaque(const struct tt_wl_window *ww)
+{
+    if (!ww || !ww->attached_buf || ww->vk_stale || ww->local_presenters <= 0) return false;
+    if (ww->probe_x >= 0) return false;
+    if (ww->surf_w <= 0 || ww->surf_h <= 0) return false;
+    if (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h) return false;
+    if (ww->vk_x != 0 || ww->vk_y != 0 || ww->vk_w != ww->surf_w || ww->vk_h != ww->surf_h) return false;
+    struct wl_surface *top = top_content((struct tt_wl_window *)ww);
+    if (!top) return false;
+    if (top == ww->vk_surface) return ww->vk_opaque_state == 1;
+    for (auto *x = ww->vk_extras; x; x = x->next)
+        if (x->s == top) return x->opaque_state == 1;
+    return false;
+}
+bool tt_wl::parent_surface_in_sync(const struct tt_wl_window *ww)
+{
+    if (!ww || !ww->attached_buf) return false;
+    if (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h) return false;
+    if (ww->xdg && (ww->geom_w != ww->surf_w || ww->geom_h != ww->surf_h)) return false;
+    if (ww->gdi_deferred && !content_covers_parent_opaque(ww)) return false;
+    if (ww->bg && ww->attached_buf == ww->bg->b && ww->bg_fill != background_fill(ww)) return false;
+    return true;
+}
+bool tt_wl::gdi_flush_deferred_locked(struct tt_wl_window *ww)
+{
+    if (!ww || !ww->gdi_deferred) return false;
+    if (!ww->configured || !ww->shown || !ww->surface) return false;
+    if (content_covers_parent_opaque(ww)) return false;
+    if (ww->gdi_last < 0) { ww->gdi_deferred = false; return false; }
+    tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
+    if (!g->b || !g->valid || g->retired) { ww->gdi_deferred = false; return false; }
+    if (g->writing || g->busy > 0) return false;
+    return gdi_commit(ww, g, NULL);
+}
+bool tt_wl::gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
 {
     /* Without wp_viewporter, attaching a pre-resize buffer larger than the configured fullscreen/maximized
      * state would violate xdg-shell bounds (error 4); wait for the resized frame instead. */
     if (!ww->viewport && ww->xdg && !ww->is_popup && (ww->cfg_fullscreen || ww->cfg_maximized) &&
         (g->w > ww->surf_w || g->h > ww->surf_h))
-        return;
+        return false;
     /* The last frame of a swapchain stays until GDI paints: a program that makes the next one at once shows no gap.
      * (bug: it stayed for good and hid every paint after it) */
-    if (__builtin_expect(ww->vk_stale, 0) && !ww->local_presenters && !ww->remote_content) {
+    if (__builtin_expect(ww->vk_stale, 0) && !vk_primary_active(ww) && !ww->remote_content) {
         if (ww->vk_surface) {
             wl_surface_attach(ww->vk_surface, NULL, 0, 0);
             wl_surface_commit(ww->vk_surface);
         }
         ww->vk_stale = false;
     }
+    /* Never attach, damage, pace, or commit the occluded parent surface while an opaque content subsurface covers 100% of it
+     * (breaks compositor direct scanout and injects off-cadence VRR refreshes). Latest pixels stay in gdi[gdi_last]. */
+    if (content_covers_parent_opaque(ww)) {
+        ww->gdi_deferred = true;
+        return false;
+    }
     /* DGR-3: fullscreen aspect-fit bars beside a content subsurface stay opaque black rather than attaching an alpha GDI glass buffer */
     if (fullscreen_content_bars(ww) && g->alpha) {
         attach_background_impl(ww, true);
-        if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
-        return;
+        if (ww->configured && ww->shown && ww->surface) { wl_surface_commit(ww->surface); return true; }
+        return false;
     }
+    bool force_full = ww->gdi_deferred;
+    ww->gdi_deferred = false;
     bool prev_gdi = false;
     if (ww->attached_buf && ww->attached_compose_gen == g->compose_gen &&
         ww->attached_surf_w == ww->surf_w && ww->attached_surf_h == ww->surf_h) {
@@ -826,8 +873,8 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (ww->viewport && !prev_gdi) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     RECT rec_dmg = { 0, 0, g->w, g->h };
     /* wl_surface_damage_buffer takes buffer coordinates [0, g->w] x [0, g->h] regardless of viewport scaling;
-     * force full damage on first attach, bg->gdi switch, resize, alpha/compose change, or viewport resize. */
-    if (damage && prev_gdi) {
+     * force full damage on first attach, bg->gdi switch, resize, alpha/compose change, viewport resize, or deferred flush. */
+    if (damage && prev_gdi && !force_full) {
         RECT c = rect_clamp(*damage, g->w, g->h);
         rec_dmg = c;
         if (!rect_empty(c)) {
@@ -859,6 +906,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
         }
     }
     tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
+    return true;
 }
 /* the compositor gave a buffer back: a frame that found no free buffer goes out now. Compositors may
  * hold several buffers at once (KWin keeps them until it has drawn its next frame); such a frame used
@@ -930,10 +978,10 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
             ww->gdi_last = slot;
             gdi_mark_committed_locked(ww, slot, eff_gen, pfull ? NULL : &pdmg);
             if (ww->configured && ww->shown && ww->surface) {
-                gdi_commit(ww, g, pfull ? NULL : &pdmg);
-                need_flush = true;
+                if (gdi_commit(ww, g, pfull ? NULL : &pdmg)) need_flush = true;
                 break;
             }
+            ww->gdi_deferred = true;
         } else {
             if (ww->gdi_last == slot) ww->gdi_last = -1;
             g->valid = false;
@@ -1497,10 +1545,13 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
                 if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + std::min(2, w - 1)], px[(long)(h / 2) * pitch + w / 2]);
             }
             if (ww->configured && ww->shown && ww->surface) {
-                gdi_commit(ww, g, has_dmg ? &dmg : NULL);
-                tt_wl_unlock();
-                flush();
-                return;
+                if (gdi_commit(ww, g, has_dmg ? &dmg : NULL)) {
+                    tt_wl_unlock();
+                    flush();
+                    return;
+                }
+            } else {
+                ww->gdi_deferred = true;
             }
             if (g->busy == 0) {
                 if (drain_pend_unlock(ww, g)) flush();
@@ -1602,10 +1653,13 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             ww->gdi_last = pick;
             gdi_mark_committed_locked(ww, pick, cs.gen, has_dmg ? &dmg : NULL);
             if (ww->configured && ww->shown && ww->surface) {
-                gdi_commit(ww, g, has_dmg ? &dmg : NULL);
-                tt_wl_unlock();
-                flush();
-                return;
+                if (gdi_commit(ww, g, has_dmg ? &dmg : NULL)) {
+                    tt_wl_unlock();
+                    flush();
+                    return;
+                }
+            } else {
+                ww->gdi_deferred = true;
             }
             if (g->busy == 0) {
                 if (drain_pend_unlock(ww, g)) flush();

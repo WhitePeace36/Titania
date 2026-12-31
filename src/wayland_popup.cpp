@@ -1564,6 +1564,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     ww->win = NULL;
     if (ww->surface) embeds_detach(ww->surface);
     ww->gdi_last = -1;
+    ww->gdi_deferred = false;
     for (int i = 0; i < 3; i++) {
         ww->gdi[i].owner = NULL;
         if (ww->gdi[i].writing || ww->gdi[i].busy > 0) ww->gdi[i].retired = true;
@@ -1681,6 +1682,9 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     }
     if (w <= 0) w = 1;
     if (h <= 0) h = 1;
+    int old_app_w = ww->app_w, old_app_h = ww->app_h;
+    int old_surf_w = ww->surf_w, old_surf_h = ww->surf_h;
+    bool old_resizable = ww->resizable;
     ww->app_w = w; ww->app_h = h;
     ww->resizable = resizable;
     /* keep the compositor-configured surface size while maximized/fullscreen until xdg_configure confirms exit */
@@ -1705,6 +1709,16 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
         }
     }
     bool limits_changed = size_limits(ww);
+    bool unchanged = ww->app_w == old_app_w && ww->app_h == old_app_h &&
+                     ww->surf_w == old_surf_w && ww->surf_h == old_surf_h &&
+                     ww->resizable == old_resizable && !limits_changed;
+    if (unchanged && (!ww->configured || !ww->shown || !ww->surface || parent_surface_in_sync(ww))) {
+        bool moved = (ww->configured && ww->shown && ww->surface) && reposition_child_popups_locked(ww, true);
+        tt_wl_unlock();
+        if (moved) flush();
+        return;
+    }
+    bool committed = false;
     if (ww->configured && ww->shown && ww->surface) {
         prepare_background_locked(ww);
         if (ww->configured && ww->shown && ww->surface) {
@@ -1713,12 +1727,14 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
             update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
             reposition_child_popups_locked(ww, false);
             wl_surface_commit(ww->surface);
+            committed = true;
         }
     } else if (limits_changed && ww->shown && ww->surface) {
         wl_surface_commit(ww->surface);
+        committed = true;
     }
     tt_wl_unlock();
-    flush();
+    if (committed || limits_changed) flush();
 }
 
 /* under the lock. A fixed size is taken back once the window may change size (WS_THICKFRAME, fullscreen, maximized):
@@ -1749,7 +1765,11 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
     if (ww->content_x == x && ww->content_y == y) { tt_wl_unlock(); return; }
     ww->content_x = x; ww->content_y = y;
     bool sent = ww->configured && ww->shown && ww->surface && (ww->vk_sub || ww->vk_extras || ww->gl_children);
-    if (sent) { update_vk_viewport(ww); update_constraint(ww); wl_surface_commit(ww->surface); }
+    if (sent) {
+        update_vk_viewport(ww);
+        update_constraint(ww);
+        if (!gdi_flush_deferred_locked(ww)) wl_surface_commit(ww->surface);
+    }
     tt_wl_unlock();
     if (sent) flush();
 }
@@ -2388,9 +2408,10 @@ int tt_wl_wsi_extras;   /* live siblings in the process: vulkan.cpp's present pa
 /* under the lock: the content surface stacked highest */
 struct wl_surface *tt_wl::top_content(struct tt_wl_window *ww)
 {
-    struct wl_surface *top = ww->vk_surface;
-    uint32_t z = ww->vk_surface ? ww->vk_z : 0;
-    for (auto *x = ww->vk_extras; x; x = x->next) if (x->z > z) { z = x->z; top = x->s; }
+    bool use_vk = ww->vk_surface && (!ww->vk_extras || vk_primary_active(ww) || ww->remote_content || ww->vk_stale);
+    struct wl_surface *top = use_vk ? ww->vk_surface : NULL;
+    uint32_t z = use_vk ? ww->vk_z : 0;
+    for (auto *x = ww->vk_extras; x; x = x->next) if (!top || x->z > z) { z = x->z; top = x->s; }
     return top;
 }
 /* under the lock: x's subsurface role on the toplevel's surface, above the other content surfaces */
@@ -2505,6 +2526,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     }
     ensure_vk_surface(ww);
     if (!ww->vk_surface) { tt_wl_unlock(); return NULL; }
+    ww->vk_stale = false;
     if (wsi) ww->wsi_surfaces++;   /* before own_tearing: the WSI owns fifo, commit timer and tearing control on it now */
     own_tearing(ww, !wsi);
     content_type_swapchain(ww);
@@ -2541,16 +2563,32 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
         destroy_extra(ww, x);
         if (dc || (!ww->local_presenters && !ww->remote_content)) update_constraint();
         if (di) sync_idle_inhibit_locked();
+        gdi_flush_deferred_locked(ww);
     } else if (ww->vk_surface == wls) {
-        if (ww->local_presenters > 0) ww->local_presenters--;
+        if (vk_primary_active(ww)) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
-        ww->vk_stale = true;
         if (ww->wsi_surfaces == 0 && ww->vk_opaque_state == 1) {
             wl_surface_set_opaque_region(ww->vk_surface, NULL);
             ww->vk_opaque_state = -1;
             changed = true;
         }
-        if (!ww->local_presenters && !ww->remote_content) { update_constraint(); changed = true; }
+        if (!vk_primary_active(ww) && !ww->remote_content) {
+            if (ww->vk_extras) {
+                /* Another content subsurface covers the window: unmap vk_surface immediately so two stacked
+                 * fullscreen subsurfaces do not inhibit direct scanout. */
+                wl_surface_attach(ww->vk_surface, NULL, 0, 0);
+                wl_surface_commit(ww->vk_surface);
+                ww->vk_stale = false;
+                if (ww->fb_content && ww->fb_content->s == ww->vk_surface) {
+                    ww->fb_content = NULL;
+                    pres_request(ww, true);
+                }
+            } else {
+                ww->vk_stale = true;
+            }
+            update_constraint();
+            changed = true;
+        }
     }
     return changed;
 }
@@ -2617,6 +2655,7 @@ void tt_wl_vulkan_set_opaque(struct tt_wl_window *ww, void *wls, bool opaque)
         } else {
             *state = want;
             wl_surface_set_opaque_region(s, NULL);
+            gdi_flush_deferred_locked(ww);
             sent = true;
         }
     }
@@ -2698,7 +2737,8 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         ww->vk_opaque_state = -1;
         if (ww->local_presenters > 0) ww->local_presenters--;
     }
-    if (had_sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* the subsurface's removal is the parent's state */
+    bool flushed = gdi_flush_deferred_locked(ww);
+    if (!flushed && had_sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* the subsurface's removal is the parent's state */
     if (s && (dropped_constraint || (!ww->local_presenters && !ww->remote_content))) update_constraint();   /* re-establish on remaining/window surface */
     if (dropped_inhibit) sync_idle_inhibit_locked();
     tt_wl_unlock();
@@ -3106,7 +3146,8 @@ void *tt_wl_child_detach(struct tt_wl_child *c)
     }
     bool had_sub = c->sub != NULL;
     gl_child_teardown_role_locked(c);
-    if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    bool flushed = ww && gdi_flush_deferred_locked(ww);
+    if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
     struct wl_surface *s = c->s;
     if (s) wl_surface_set_user_data(s, NULL);
     delete c;
@@ -3218,7 +3259,8 @@ void *tt_wl_finish_deferred_detach(struct tt_wl_detached_role *r)
         struct tt_wl_window *ww = r->ww;
         bool had_sub = c->sub != NULL;
         gl_child_teardown_role_locked(c);
-        if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        bool flushed = ww && gdi_flush_deferred_locked(ww);
+    if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
         struct wl_surface *s = c->s;
         if (s) wl_surface_set_user_data(s, NULL);
         delete c;
@@ -3242,7 +3284,8 @@ void *tt_wl_finish_deferred_detach(struct tt_wl_detached_role *r)
         if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
         wl_surface_set_user_data(s, NULL);
     }
-    if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    bool flushed = ww && gdi_flush_deferred_locked(ww);
+    if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
     if (s && (dropped_constraint || (ww && !ww->local_presenters && !ww->remote_content))) update_constraint();
     if (dropped_inhibit) sync_idle_inhibit_locked();
     delete r;
@@ -3290,7 +3333,8 @@ void tt_wl_child_destroy(struct tt_wl_child *c)
         }
         c->s = NULL;
     }
-    if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    bool flushed = ww && gdi_flush_deferred_locked(ww);
+    if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
     if (c->wsi) __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
     delete c;
     tt_wl_unlock();
@@ -3527,4 +3571,412 @@ int tt_wl_test_h18a_popup(tt_window *w)
     tt_wl_unlock();
     return bits;
 }
+
+/* Test hook (TITANIA_TEST_HOOKS=1): Hunt 66 WSI / direct-scanout / VRR cadence fixes (H66-WSI-01, H66-WSI-02, H66-WSI-03). */
+int tt_wl_test_h66_wsi(void)
+{
+    struct wire_counts {
+        int top_attach, top_damage, top_damage_full, top_commit;
+        int vk_attach_null, vk_commit;
+        int vp_set_dest, pace_ops;
+    };
+    auto drain_wire = [](int fd, struct wl_display *dpy, wire_counts *c,
+                         uint32_t id_top, uint32_t id_vk, uint32_t id_vp_top,
+                         uint32_t id_fifo, uint32_t id_timer) {
+        if (c) memset(c, 0, sizeof *c);
+        wl_display_flush(dpy);
+        std::vector<uint8_t> raw;
+        uint8_t buf[4096];
+        char cbuf[CMSG_SPACE(sizeof(int) * 32)];
+        for (;;) {
+            struct iovec iov = { buf, sizeof buf };
+            struct msghdr msg = {};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof cbuf;
+            ssize_t r = recvmsg(fd, &msg, MSG_DONTWAIT);
+            if (r <= 0) break;
+            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                    size_t nfd = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                    int *fds = (int *)CMSG_DATA(cm);
+                    for (size_t i = 0; i < nfd; i++) if (fds[i] >= 0) close(fds[i]);
+                }
+            }
+            raw.insert(raw.end(), buf, buf + r);
+        }
+        if (!c) return;
+        size_t off = 0;
+        while (off + 8 <= raw.size()) {
+            uint32_t hdr[2];
+            memcpy(hdr, raw.data() + off, 8);
+            uint32_t obj = hdr[0];
+            uint16_t op = (uint16_t)(hdr[1] & 0xFFFFu);
+            uint16_t sz = (uint16_t)(hdr[1] >> 16);
+            if (sz < 8 || (sz & 3) || off + sz > raw.size()) break;
+            if (obj == id_top) {
+                if (op == WL_SURFACE_ATTACH) c->top_attach++;
+                else if (op == WL_SURFACE_DAMAGE || op == WL_SURFACE_DAMAGE_BUFFER) {
+                    c->top_damage++;
+                    if (sz >= 24) {
+                        int32_t args[4];
+                        memcpy(args, raw.data() + off + 8, 16);
+                        if (args[2] == INT32_MAX || args[3] == INT32_MAX) c->top_damage_full++;
+                    }
+                } else if (op == WL_SURFACE_COMMIT) c->top_commit++;
+            } else if (obj == id_vk) {
+                if (op == WL_SURFACE_ATTACH && sz >= 12) {
+                    uint32_t bid = 0;
+                    memcpy(&bid, raw.data() + off + 8, 4);
+                    if (bid == 0) c->vk_attach_null++;
+                } else if (op == WL_SURFACE_COMMIT) c->vk_commit++;
+            } else if (id_vp_top && obj == id_vp_top) {
+                if (op == WP_VIEWPORT_SET_DESTINATION) c->vp_set_dest++;
+            } else if ((id_fifo && obj == id_fifo) || (id_timer && obj == id_timer)) {
+                c->pace_ops++;
+            }
+            off += sz;
+        }
+    };
+
+    int bits = 0;
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return 0;
+    struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);
+    if (!dpy) { close(sv[0]); close(sv[1]); return 0; }
+
+    struct wl_registry *reg = wl_display_get_registry(dpy);
+    auto *comp = (struct wl_compositor *)wl_registry_bind(reg, 1, &wl_compositor_interface, 4);
+    auto *subc = (struct wl_subcompositor *)wl_registry_bind(reg, 2, &wl_subcompositor_interface, 1);
+    auto *vp_mgr = (struct wp_viewporter *)wl_registry_bind(reg, 3, &wp_viewporter_interface, 1);
+    auto *shm = (struct wl_shm *)wl_registry_bind(reg, 4, &wl_shm_interface, 1);
+    auto *ptr = (struct wl_pointer *)wl_registry_bind(reg, 5, &wl_pointer_interface, 1);
+    auto *cons = (struct zwp_pointer_constraints_v1 *)wl_registry_bind(reg, 6, &zwp_pointer_constraints_v1_interface, 1);
+    auto *fmgr = (struct wp_fifo_manager_v1 *)wl_registry_bind(reg, 7, &wp_fifo_manager_v1_interface, 1);
+    auto *tmgr = (struct wp_commit_timing_manager_v1 *)wl_registry_bind(reg, 8, &wp_commit_timing_manager_v1_interface, 1);
+    auto *b_bg = (struct wl_buffer *)wl_registry_bind(reg, 9, &wl_buffer_interface, 1);
+    auto *b_gdi = (struct wl_buffer *)wl_registry_bind(reg, 10, &wl_buffer_interface, 1);
+    struct wl_surface *s_top = comp ? wl_compositor_create_surface(comp) : NULL;
+    struct wl_surface *s_vk = comp ? wl_compositor_create_surface(comp) : NULL;
+    struct wl_subsurface *vk_sub = (subc && s_top && s_vk) ? wl_subcompositor_get_subsurface(subc, s_vk, s_top) : NULL;
+    struct wp_viewport *vp_top = (vp_mgr && s_top) ? wp_viewporter_get_viewport(vp_mgr, s_top) : NULL;
+    struct wp_fifo_v1 *fifo = (fmgr && s_top) ? wp_fifo_manager_v1_get_fifo(fmgr, s_top) : NULL;
+    struct wp_commit_timer_v1 *timer = (tmgr && s_top) ? wp_commit_timing_manager_v1_get_timer(tmgr, s_top) : NULL;
+
+    if (comp && subc && vp_mgr && shm && ptr && cons && fmgr && tmgr && b_bg && b_gdi &&
+        s_top && s_vk && vk_sub && vp_top && fifo && timer) {
+        uint32_t id_top = wl_proxy_get_id((struct wl_proxy *)s_top);
+        uint32_t id_vk = wl_proxy_get_id((struct wl_proxy *)s_vk);
+        uint32_t id_vp_top = wl_proxy_get_id((struct wl_proxy *)vp_top);
+        uint32_t id_fifo = wl_proxy_get_id((struct wl_proxy *)fifo);
+        uint32_t id_timer = wl_proxy_get_id((struct wl_proxy *)timer);
+
+        tt_wl_lock();
+        bool saved_ok = wl.ok;
+        auto *saved_dpy = wl.display;
+        auto *saved_cb_dpy = wl.cb_display;
+        auto *saved_cb_q = wl.cb_queue;
+        auto *saved_comp = wl.compositor;
+        auto *saved_subc = wl.subcompositor;
+        auto *saved_vp = wl.viewporter;
+        auto *saved_shm = wl.shm;
+        auto *saved_ptr = wl.pointer;
+        auto *saved_cons = wl.constraints;
+        auto *saved_fmgr = wl.fifo_mgr;
+        auto *saved_tmgr = wl.timing_mgr;
+        auto *saved_pres = wl.presentation;
+        unsigned saved_pmodes = wl.pace_modes;
+        bool saved_ptrack = wl.pace_track;
+        auto *saved_pf = wl.pointer_focus;
+        auto *saved_kf = wl.keyboard_focus;
+        auto *saved_cw = wl.confine_ww;
+        bool saved_wl_lock = wl.want_lock;
+        bool saved_chr = wl.confine_has_rect;
+        auto *saved_conf = wl.confined;
+        auto *saved_cs = wl.confined_surface;
+        auto *saved_lk = wl.locked;
+        auto *saved_ls = wl.locked_surface;
+
+        wl.ok = true;
+        wl.display = dpy;
+        wl.cb_display = NULL;
+        wl.cb_queue = NULL;
+        wl.compositor = comp;
+        wl.subcompositor = subc;
+        wl.viewporter = vp_mgr;
+        wl.shm = shm;
+        wl.pointer = ptr;
+        wl.constraints = cons;
+        wl.fifo_mgr = fmgr;
+        wl.timing_mgr = tmgr;
+        wl.presentation = NULL;
+        wl.pace_modes = TT_PACE_FIFO | TT_PACE_TIME;
+        wl.pace_track = false;
+        wl.confined = NULL; wl.confined_surface = NULL;
+        wl.locked = NULL; wl.locked_surface = NULL;
+        wl.confine_has_rect = false;
+        wl.want_lock = false;
+        wl.confine_ww = NULL;
+
+        tt_window dummy_win = {};
+        dummy_win.rect = { 0, 0, 1920, 1080 };
+        dummy_win.client = { 0, 0, 1920, 1080 };
+
+        struct tt_wl_window tmp = {};
+        tmp.win = &dummy_win;
+        tmp.surface = s_top;
+        tmp.viewport = vp_top;
+        tmp.fifo = fifo;
+        tmp.timer = timer;
+        tmp.vk_surface = s_vk;
+        tmp.vk_sub = vk_sub;
+        tmp.vk_z = 1;
+        tmp.vk_z_next = 1;
+        tmp.app_w = 1920; tmp.app_h = 1080;
+        tmp.surf_w = 1920; tmp.surf_h = 1080;
+        tmp.geom_w = 1920; tmp.geom_h = 1080;
+        tmp.vk_x = 0; tmp.vk_y = 0; tmp.vk_w = 1920; tmp.vk_h = 1080;
+        tmp.configured = true;
+        tmp.shown = true;
+        tmp.want_show = true;
+        tmp.c_alpha = 255;
+        tmp.amod_sent = UINT32_MAX;
+        tmp.opaque_state = 1;
+        tmp.vk_opaque_state = 1;
+        tmp.probe_x = -1;
+        tmp.local_presenters = 1;
+        tmp.wsi_surfaces = 1;
+        tmp.bg = new (std::nothrow) tt_wl_buf{ b_bg, 0, false };
+        tmp.bg_fill = 0xFF000000u;
+        tmp.attached_buf = b_bg;
+        tmp.attached_surf_w = 1920;
+        tmp.attached_surf_h = 1080;
+        tmp.gdi_last = 0;
+        tmp.gdi[0].b = b_gdi;
+        tmp.gdi[0].w = 1920;
+        tmp.gdi[0].h = 1080;
+        tmp.gdi[0].valid = true;
+        tmp.gdi[0].owner = &tmp;
+        wl.pointer_focus = &tmp;
+        wl.keyboard_focus = &tmp;
+
+        wire_counts wc = {};
+        RECT small_dmg = { 0, 0, 16, 16 };
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+
+        /* H66-WSI-01a: covered parent gdi_commit emits zero attach/damage/pace/commit and marks gdi_deferred */
+        bool c1 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (!c1 && tmp.gdi_deferred && tmp.gdi[0].busy == 0 &&
+            wc.top_attach == 0 && wc.top_damage == 0 && wc.top_commit == 0 && wc.pace_ops == 0)
+            bits |= 0x001;
+
+        /* H66-WSI-01b: release vk_surface (vk_stale=true) -> gdi_commit detaches vk_surface and flushes full damage */
+        tt_wl_unlock();
+        tt_wl_vulkan_surface_release(&tmp, s_vk);
+        tt_wl_lock();
+        bool stale_after_rel = tmp.vk_stale && tmp.local_presenters == 0 && tmp.wsi_surfaces == 0;
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        bool c2 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (stale_after_rel && c2 && !tmp.vk_stale && !tmp.gdi_deferred && tmp.gdi[0].busy == 1 &&
+            wc.vk_attach_null == 1 && wc.vk_commit == 1 &&
+            wc.top_attach == 1 && wc.top_damage_full >= 1 && wc.top_commit == 1)
+            bits |= 0x002;
+        tmp.gdi[0].busy = 0;
+
+        /* H66-WSI-01c: sequential swapchain reuse clears vk_stale and re-enables covered gdi_commit suppression */
+        tmp.vk_stale = true;
+        void *dpy_out = NULL;
+        tt_wl_unlock();
+        void *reused = tt_wl_vulkan_surface(&tmp, &dpy_out);
+        tt_wl_vulkan_set_opaque(&tmp, reused, true);
+        tt_wl_lock();
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        bool c3 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (reused == s_vk && !tmp.vk_stale && tmp.vk_opaque_state == 1 &&
+            !c3 && tmp.gdi_deferred && wc.top_attach == 0 && wc.top_damage == 0 && wc.top_commit == 0)
+            bits |= 0x004;
+
+        /* H66-WSI-01d: non-opaque flushes deferred GDI; partial/shrunk vk_w allows gdi_commit */
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        tt_wl_unlock();
+        tt_wl_vulkan_set_opaque(&tmp, s_vk, false);
+        tt_wl_lock();
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        bool uncov_flush = (!tmp.gdi_deferred && wc.top_attach == 1 && wc.top_commit == 1);
+        tmp.gdi[0].busy = 0;
+        tt_wl_unlock();
+        tt_wl_vulkan_set_opaque(&tmp, s_vk, true);
+        tt_wl_lock();
+        tmp.vk_w = 1600;
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        bool c4 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (uncov_flush && c4 && wc.top_attach == 1 && wc.top_commit == 1)
+            bits |= 0x008;
+        tmp.gdi[0].busy = 0;
+        tmp.vk_w = 1920;
+
+        /* H66-WSI-02a: attach_background_buf with bg->busy == 0 (compositor released 1x1 SHM) emits zero attach/damage/vp */
+        tmp.gdi_last = -1;
+        tmp.attached_buf = b_bg;
+        tmp.attached_surf_w = 1920; tmp.attached_surf_h = 1080;
+        if (tmp.bg) tmp.bg->busy = 0;
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        attach_background(&tmp);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (tmp.bg && tmp.bg->busy == 0 && wc.top_attach == 0 && wc.top_damage == 0 && wc.vp_set_dest == 0)
+            bits |= 0x010;
+
+        /* H66-WSI-02b: resize updates viewport destination without re-attach/damage; unchanged GDI reuse also skips attach/damage */
+        tmp.surf_w = 1280; tmp.surf_h = 720;
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        attach_background(&tmp);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        bool bg_resize_ok = (wc.top_attach == 0 && wc.top_damage == 0 && wc.vp_set_dest == 1 &&
+                             tmp.attached_surf_w == 1280 && tmp.attached_surf_h == 720);
+        tmp.surf_w = 1920; tmp.surf_h = 1080;
+        tmp.attached_surf_w = 1920; tmp.attached_surf_h = 1080;
+        tmp.gdi_last = 0;
+        tmp.gdi_deferred = false;
+        tmp.attached_buf = b_gdi;
+        tmp.gdi[0].busy = 0;
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        attach_background(&tmp);
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (bg_resize_ok && wc.top_attach == 0 && wc.top_damage == 0 && wc.vp_set_dest == 0 && tmp.gdi[0].busy == 0)
+            bits |= 0x020;
+
+        /* H66-WSI-02c: repeated no-op tt_wl_set_app_size emits zero parent attach/damage/commit; real resize commits */
+        tmp.gdi_last = -1;
+        tmp.attached_buf = b_bg;
+        tmp.attached_surf_w = 1920; tmp.attached_surf_h = 1080;
+        tmp.geom_w = 1920; tmp.geom_h = 1080;
+        tmp.app_w = 1920; tmp.app_h = 1080;
+        tmp.surf_w = 1920; tmp.surf_h = 1080;
+        tmp.resizable = false;
+        if (tmp.bg) tmp.bg->busy = 0;
+        drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        tt_wl_unlock();
+        for (int i = 0; i < 5; i++) tt_wl_set_app_size(&tmp, 1920, 1080, false);
+        tt_wl_lock();
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        bool noop_ok = (wc.top_attach == 0 && wc.top_damage == 0 && wc.top_commit == 0);
+        tt_wl_unlock();
+        tt_wl_set_app_size(&tmp, 1280, 720, false);
+        tt_wl_lock();
+        drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+        if (noop_ok && wc.top_commit == 1 && tmp.surf_w == 1280 && tmp.surf_h == 720 && wc.top_attach == 0 && wc.top_damage == 0)
+            bits |= 0x040;
+
+        /* Restore 1920x1080 for H66-WSI-03 */
+        tmp.app_w = tmp.surf_w = tmp.attached_surf_w = tmp.geom_w = tmp.vk_w = 1920;
+        tmp.app_h = tmp.surf_h = tmp.attached_surf_h = tmp.geom_h = tmp.vk_h = 1080;
+        tmp.gdi_last = 0;
+        tmp.gdi_deferred = false;
+        tmp.gdi[0].busy = 0;
+
+        /* H66-WSI-03a: release primary vk_surface while vk_extra is active -> unmaps vk_surface, updates top_content, migrates pointer lock */
+        wl.want_lock = true;
+        update_constraint();
+        bool locked_vk_before = (wl.locked != NULL && wl.locked_surface == s_vk);
+        tt_wl_unlock();
+        void *s_ex = tt_wl_vulkan_surface(&tmp, &dpy_out);
+        tt_wl_vulkan_set_opaque(&tmp, s_ex, true);
+        tt_wl_lock();
+        if (s_ex && tmp.vk_extras && tmp.vk_extras->s == s_ex) {
+            /* Ensure primary vk_z > extra z before release to verify top_content skips detached vk_surface */
+            tmp.vk_z = tmp.vk_extras->z + 1;
+            tmp.vk_z_next = tmp.vk_z;
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            tt_wl_unlock();
+            tt_wl_vulkan_surface_release(&tmp, s_vk);
+            tt_wl_lock();
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            if (locked_vk_before && wc.vk_attach_null == 1 && wc.vk_commit == 1 &&
+                !tmp.vk_stale && tmp.local_presenters == 1 && tmp.wsi_surfaces == 0 &&
+                tmp.vk_opaque_state == -1 && top_content(&tmp) == s_ex &&
+                wl.locked != NULL && wl.locked_surface == s_top)
+                bits |= 0x080;
+
+            /* H66-WSI-03b: confinement also targets live s_top (not dead s_vk); covered gdi_commit still suppressed by opaque s_ex */
+            wl.want_lock = false;
+            wl.confine_ww = &tmp;
+            update_constraint();
+            bool conf_top = (wl.locked == NULL && wl.confined != NULL && wl.confined_surface == s_top);
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            bool c5 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            if (conf_top && !c5 && tmp.gdi_deferred && wc.top_attach == 0 && wc.top_damage == 0 && wc.top_commit == 0)
+                bits |= 0x100;
+
+            /* H66-WSI-03c: releasing remaining s_ex drops local_presenters to 0 and flushes deferred GDI onto s_top */
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            tt_wl_unlock();
+            tt_wl_vulkan_surface_release(&tmp, s_ex);
+            tt_wl_lock();
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            if (tmp.local_presenters == 0 && tmp.vk_extras == NULL &&
+                wl.confined != NULL && wl.confined_surface == s_top &&
+                !tmp.gdi_deferred && wc.top_attach == 1 && wc.top_commit == 1)
+                bits |= 0x200;
+        }
+
+        if (wl.locked) drop_lock(false);
+        if (wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+        while (tmp.vk_extras) destroy_extra(&tmp, tmp.vk_extras, false);
+        if (tmp.vk_viewport) { wp_viewport_destroy(tmp.vk_viewport); tmp.vk_viewport = NULL; }
+        if (tmp.bg) { tmp.bg->busy = 0; buf_retire(tmp.bg); tmp.bg = NULL; b_bg = NULL; }
+
+        wl.ok = saved_ok;
+        wl.display = saved_dpy;
+        wl.cb_display = saved_cb_dpy;
+        wl.cb_queue = saved_cb_q;
+        wl.compositor = saved_comp;
+        wl.subcompositor = saved_subc;
+        wl.viewporter = saved_vp;
+        wl.shm = saved_shm;
+        wl.pointer = saved_ptr;
+        wl.constraints = saved_cons;
+        wl.fifo_mgr = saved_fmgr;
+        wl.timing_mgr = saved_tmgr;
+        wl.presentation = saved_pres;
+        wl.pace_modes = saved_pmodes;
+        wl.pace_track = saved_ptrack;
+        wl.pointer_focus = saved_pf;
+        wl.keyboard_focus = saved_kf;
+        wl.confine_ww = saved_cw;
+        wl.want_lock = saved_wl_lock;
+        wl.confine_has_rect = saved_chr;
+        wl.confined = saved_conf; wl.confined_surface = saved_cs;
+        wl.locked = saved_lk; wl.locked_surface = saved_ls;
+        tt_wl_unlock();
+    }
+
+    if (timer) wp_commit_timer_v1_destroy(timer);
+    if (fifo) wp_fifo_v1_destroy(fifo);
+    if (vp_top) wp_viewport_destroy(vp_top);
+    if (vk_sub) wl_subsurface_destroy(vk_sub);
+    if (s_vk) wl_surface_destroy(s_vk);
+    if (s_top) wl_surface_destroy(s_top);
+    if (b_gdi) wl_buffer_destroy(b_gdi);
+    if (b_bg) wl_buffer_destroy(b_bg);
+    if (tmgr) wp_commit_timing_manager_v1_destroy(tmgr);
+    if (fmgr) wp_fifo_manager_v1_destroy(fmgr);
+    if (cons) zwp_pointer_constraints_v1_destroy(cons);
+    if (ptr) wl_pointer_destroy(ptr);
+    if (shm) wl_shm_destroy(shm);
+    if (vp_mgr) wp_viewporter_destroy(vp_mgr);
+    if (subc) wl_subcompositor_destroy(subc);
+    if (comp) wl_compositor_destroy(comp);
+    if (reg) wl_registry_destroy(reg);
+    drain_wire(sv[1], dpy, NULL, 0, 0, 0, 0, 0);
+    wl_display_disconnect(dpy);
+    close(sv[1]);
+    return bits;
+}
+
 

@@ -579,7 +579,7 @@ void tt_wl::drop_lock(bool unlock)
 {
     /* a hint on the content surface waits for its next commit: without pointer-warp nothing else puts the pointer
      * there, so commit it only when no local Vulkan WSI or EGL presenter owns vk_surface (races syncobj/fifo) */
-    if (unlock && pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface && !pw.lock_ww->local_presenters)
+    if (unlock && pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface && !vk_primary_active(pw.lock_ww))
         wl_surface_commit(pw.lock_ww->vk_surface);
     pw.hint_vk_pending = false;
     zwp_locked_pointer_v1_destroy(wl.locked);
@@ -619,7 +619,7 @@ static bool confine_region(struct tt_wl_window *ww, bool vk, int r[4], bool *emp
 }
 /* prefer the content subsurface only while something actually presents on it (a destroyed probe VkSurfaceKHR leaves
  * vk_surface allocated but unmapped, so constraints on it would never activate) */
-static bool use_vk_surface(struct tt_wl_window *ww) { return ww->vk_surface && (ww->local_presenters > 0 || ww->remote_content); }
+static bool use_vk_surface(struct tt_wl_window *ww) { return ww->vk_surface && (vk_primary_active(ww) || ww->remote_content); }
 /* The one pointer constraint, locked (mouse-look) or confined (ClipCursor), on the surface that gets the pointer: the content
  * subsurface when active (Vulkan, OpenGL, remote frames), else the toplevel's. Bug: the confinement went on the toplevel's
  * surface, which never has the pointer over a Vulkan window (it stayed free, stuck on the window's border), and a lock taken

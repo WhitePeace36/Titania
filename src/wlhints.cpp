@@ -300,6 +300,7 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
 extern int tt_imm_test_text_input_wanted(HWND h);
 extern int tt_wl_test_text_input(struct tt_wl_window *ww);
 extern int tt_wl_test_tray_classify(const tt_window *w);
+extern int tt_wl_test_h66_wsi(void);
 
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
@@ -326,6 +327,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     }
     if (what == 0x66 && w) return tt_wl_test_h24_input(w);
     if (what == 0x67 && w) return tt_wl_test_h24_foreign(h);
+    if (what == 0x68) return hooks_on() ? tt_wl_test_h66_wsi() : -1;
     if (what == 0x60 && w) return (int)icon_images(w).size();
     if (what >= 0x1000 && what <= 0x1400 && w) {
         int want = what - 0x1000;

@@ -26379,3 +26379,9 @@ src/loader.cpp                         ^test_bodycam_p22_1440\b
 src/kernel32_vm.cpp                    ^test_bodycam_p22_1440\b
 src/wine_preloader.c                   ^test_bodycam_p22_1440\b
 tests/test_bodycam_p22_1440.c          ^test_bodycam_p22_1440\b
+src/wayland_internal.h                 ^test_h66_p1_wsi_1440\b
+src/wayland_surface.cpp                ^test_h66_p1_wsi_1440\b
+src/wayland_popup.cpp                  ^test_h66_p1_wsi_1440\b
+src/wayland_input.cpp                  ^test_h66_p1_wsi_1440\b
+src/wlhints.cpp                        ^test_h66_p1_wsi_1440\b
+tests/test_h66_p1_wsi_1440.c           ^test_h66_p1_wsi_1440\b
