@@ -80,6 +80,13 @@ static volatile LONG g_mci_stop_flag = 0;
 static volatile LONG g_mci_status_ok = 0;
 static MCIDEVICEID g_mci_dev2 = 0;
 
+static DWORD WINAPI mci_stop_once(LPVOID arg)
+{
+    MCIDEVICEID id = (MCIDEVICEID)(uintptr_t)arg;
+    mciSendCommandA(id, MCI_STOP, 0, 0);
+    return 0;
+}
+
 static DWORD WINAPI mci_status_hammer(LPVOID arg)
 {
     MCIDEVICEID id1 = (MCIDEVICEID)(uintptr_t)arg;
@@ -146,6 +153,40 @@ static void test_ph1_aud_01_mci_stop_unlock(void)
     CHECK(g_mci_status_ok > 0, "concurrent MCI_STATUS completed %ld times", (long)g_mci_status_ok);
     CHECK(mciSendCommandA(op1.wDeviceID, MCI_CLOSE, 0, 0) == 0, "MCI_CLOSE dev1");
     CHECK(mciSendCommandA(op2.wDeviceID, MCI_CLOSE, 0, 0) == 0, "MCI_CLOSE dev2");
+
+    /* Review #1 & #2: TerminateThread during MCI_STOP must not strand d->stopping or UAF d,
+     * and concurrent MCI_PLAY|MCI_NOTIFY + MCI_STOP/MCI_SEEK must not start overlapping players. */
+    MCI_OPEN_PARMSA op3;
+    memset(&op3, 0, sizeof(op3));
+    op3.lpstrDeviceType = "waveaudio";
+    op3.lpstrElementName = path;
+    op3.lpstrAlias = "ph1dev3";
+    if (mciSendCommandA(0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_ELEMENT | MCI_OPEN_ALIAS, (DWORD_PTR)&op3) == 0) {
+        HWND nw = CreateWindowA("STATIC", "mci_notify", 0, 0, 0, 1, 1, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        for (int iter = 0; iter < 4; iter++) {
+            MCI_PLAY_PARMS pp;
+            memset(&pp, 0, sizeof(pp));
+            pp.dwCallback = (DWORD_PTR)nw;
+            pp.dwFrom = 0;
+            CHECK(mciSendCommandA(op3.wDeviceID, MCI_PLAY, MCI_FROM | (nw ? MCI_NOTIFY : 0), (DWORD_PTR)&pp) == 0,
+                  "MCI_PLAY notify iter %d", iter);
+            Sleep(5);
+            /* Spawn a thread to call MCI_STOP and terminate it mid-flight on odd iterations */
+            struct { MCIDEVICEID id; } sarg = { op3.wDeviceID };
+            HANDLE sth = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)mci_stop_once, (LPVOID)(uintptr_t)sarg.id, 0, NULL);
+            if (sth) {
+                if (iter & 1) TerminateThread(sth, 1);
+                WaitForSingleObject(sth, 2000);
+                CloseHandle(sth);
+            }
+            /* Subsequent MCI_STOP must NEVER hang even if prior stopper was terminated */
+            uint64_t st0 = now_ms();
+            CHECK(mciSendCommandA(op3.wDeviceID, MCI_STOP, 0, 0) == 0, "post-terminate MCI_STOP iter %d", iter);
+            CHECK(now_ms() - st0 < 2000, "post-terminate MCI_STOP hung (%llu ms)", (unsigned long long)(now_ms() - st0));
+        }
+        CHECK(mciSendCommandA(op3.wDeviceID, MCI_CLOSE, 0, 0) == 0, "MCI_CLOSE dev3 after terminate");
+        if (nw) DestroyWindow(nw);
+    }
     DeleteFileA(path);
 }
 
@@ -289,6 +330,75 @@ static void test_ph1_aud_08_midi_ring_and_big_sysex(void)
     CHECK(midiOutReset(hmo) == MMSYSERR_NOERROR, "midiOutReset");
     CHECK(midiOutClose(hmo) == MMSYSERR_NOERROR, "midiOutClose");
 }
+
+/* ---- Minimal in-place passthrough IXAPO to observe live filter state across SetEffectChain (Review #5) ---- */
+typedef struct ProbeXapo ProbeXapo;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(ProbeXapo *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(ProbeXapo *);
+    ULONG   (WINAPI *Release)(ProbeXapo *);
+    HRESULT (WINAPI *GetRegistrationProperties)(ProbeXapo *, void **);
+    HRESULT (WINAPI *IsInputFormatSupported)(ProbeXapo *, const WAVEFORMATEX *, const WAVEFORMATEX *, WAVEFORMATEX **);
+    HRESULT (WINAPI *IsOutputFormatSupported)(ProbeXapo *, const WAVEFORMATEX *, const WAVEFORMATEX *, WAVEFORMATEX **);
+    HRESULT (WINAPI *Initialize)(ProbeXapo *, const void *, UINT32);
+    void    (WINAPI *Reset)(ProbeXapo *);
+    HRESULT (WINAPI *LockForProcess)(ProbeXapo *, UINT32, const void *, UINT32, const void *);
+    void    (WINAPI *UnlockForProcess)(ProbeXapo *);
+    void    (WINAPI *Process)(ProbeXapo *, UINT32, const void *, UINT32, void *, BOOL);
+    UINT32  (WINAPI *CalcInputFrames)(ProbeXapo *, UINT32);
+    UINT32  (WINAPI *CalcOutputFrames)(ProbeXapo *, UINT32);
+} ProbeXapoVtbl;
+
+struct ProbeXapo {
+    const ProbeXapoVtbl *vtbl;
+    LONG ref;
+    volatile LONG seen;
+    volatile float first_sample;
+};
+
+#pragma pack(push, 1)
+typedef struct { void *pBuffer; UINT32 BufferFlags; UINT32 ValidFrameCount; } ProbeXapoBuf;
+typedef struct {
+    GUID clsid;
+    WCHAR FriendlyName[256];
+    WCHAR CopyrightInfo[256];
+    UINT32 MajorVersion, MinorVersion, Flags, MinInputBufferCount, MaxInputBufferCount, MinOutputBufferCount, MaxOutputBufferCount;
+} ProbeXapoRegProps;
+#pragma pack(pop)
+
+static HRESULT WINAPI px_qi(ProbeXapo *s, REFIID riid, void **out) { (void)riid; if (!out) return E_POINTER; *out = s; InterlockedIncrement(&s->ref); return S_OK; }
+static ULONG WINAPI px_addref(ProbeXapo *s) { return (ULONG)InterlockedIncrement(&s->ref); }
+static ULONG WINAPI px_release(ProbeXapo *s) { return (ULONG)InterlockedDecrement(&s->ref); }
+static HRESULT WINAPI px_getprops(ProbeXapo *s, void **pp) {
+    (void)s;
+    ProbeXapoRegProps *rp = (ProbeXapoRegProps *)CoTaskMemAlloc(sizeof(*rp));
+    if (!rp) return E_OUTOFMEMORY;
+    memset(rp, 0, sizeof(*rp));
+    rp->Flags = 0x1F; /* INPLACE_SUPPORTED | CHANNELS_MUST_MATCH | FRAMERATE_MUST_MATCH | BITSPERSAMPLE_MUST_MATCH | BUFFERCOUNT_MUST_MATCH */
+    rp->MinInputBufferCount = rp->MaxInputBufferCount = 1;
+    rp->MinOutputBufferCount = rp->MaxOutputBufferCount = 1;
+    *pp = rp;
+    return S_OK;
+}
+static HRESULT WINAPI px_sup(ProbeXapo *s, const WAVEFORMATEX *a, const WAVEFORMATEX *b, WAVEFORMATEX **c) { (void)s; (void)a; (void)b; if (c) *c = NULL; return S_OK; }
+static HRESULT WINAPI px_init(ProbeXapo *s, const void *d, UINT32 sz) { (void)s; (void)d; (void)sz; return S_OK; }
+static void WINAPI px_reset(ProbeXapo *s) { (void)s; }
+static HRESULT WINAPI px_lock(ProbeXapo *s, UINT32 a, const void *b, UINT32 c, const void *d) { (void)s; (void)a; (void)b; (void)c; (void)d; return S_OK; }
+static void WINAPI px_unlock(ProbeXapo *s) { (void)s; }
+static void WINAPI px_process(ProbeXapo *s, UINT32 ic, const void *ip, UINT32 oc, void *op, BOOL en) {
+    (void)oc; (void)op; (void)en;
+    if (ic >= 1 && ip) {
+        const ProbeXapoBuf *ib = (const ProbeXapoBuf *)ip;
+        if (ib->pBuffer && ib->ValidFrameCount > 0 && !InterlockedCompareExchange(&s->seen, 1, 0))
+            s->first_sample = ((const float *)ib->pBuffer)[0];
+    }
+}
+static UINT32 WINAPI px_calc(ProbeXapo *s, UINT32 n) { (void)s; return n; }
+
+static const ProbeXapoVtbl g_probe_xapo_vtbl = {
+    px_qi, px_addref, px_release, px_getprops, px_sup, px_sup, px_init, px_reset, px_lock, px_unlock, px_process, px_calc, px_calc
+};
+static void probe_xapo_init(ProbeXapo *s) { s->vtbl = &g_probe_xapo_vtbl; s->ref = 1; s->seen = 0; s->first_sample = 0.0f; }
 
 /* ---- 4. PH1-AUD-05, 06, 07, 10: XAudio2 no-fault submit, RT filter/send presize, O(1) opsets & sorted submixes ---- */
 static void test_ph1_aud_05_07_10_xaudio2(void)
@@ -436,6 +546,41 @@ static void test_ph1_aud_05_07_10_xaudio2(void)
         CHECK(IXAudio2SourceVoice_Start(srcs[i], 0, XAUDIO2_COMMIT_NOW) == S_OK, "Re-start %d", i);
     }
     Sleep(25);
+    /* Review #5: SetEffectChain on an active filtered voice must preserve live fstate (no reset click). */
+    {
+        IXAudio2SourceVoice *vf = NULL;
+        hr = IXAudio2_CreateSourceVoice(xa, &vf, &wfx, XAUDIO2_VOICE_USEFILTER, 2.0f, NULL, NULL, NULL);
+        CHECK(SUCCEEDED(hr) && vf != NULL, "CreateSourceVoice(fstate_keep) failed");
+        if (vf) {
+            /* Constant +0.8f DC signal (int16 26214) through a slow LowPassOnePoleFilter (freq = 0.05) */
+            static int16_t dc_pcm[480 * 2 * 2];
+            for (int i = 0; i < 480 * 2 * 2; i++) dc_pcm[i] = 26214;
+            XAUDIO2_FILTER_PARAMETERS lpf = { (XAUDIO2_FILTER_TYPE)4 /* LowPassOnePoleFilter */, 0.05f, 1.0f };
+            CHECK(IXAudio2SourceVoice_SetFilterParameters(vf, &lpf, XAUDIO2_COMMIT_NOW) == S_OK, "SetFilterParameters(one-pole)");
+            XAUDIO2_BUFFER b;
+            memset(&b, 0, sizeof(b));
+            b.AudioBytes = sizeof(dc_pcm);
+            b.pAudioData = (const BYTE *)dc_pcm;
+            b.LoopCount = XAUDIO2_LOOP_INFINITE;
+            CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(vf, &b, NULL) == S_OK, "Submit DC buf");
+            CHECK(IXAudio2SourceVoice_Start(vf, 0, XAUDIO2_COMMIT_NOW) == S_OK, "Start DC voice");
+            Sleep(60); /* > 2800 samples at freq=0.05: filter state charges to ~0.8f */
+
+            ProbeXapo xapo;
+            probe_xapo_init(&xapo);
+            XAUDIO2_EFFECT_DESCRIPTOR ed = { (IUnknown *)&xapo.vtbl, TRUE, 2 };
+            XAUDIO2_EFFECT_CHAIN ec = { 1, &ed };
+            CHECK(IXAudio2SourceVoice_SetEffectChain(vf, &ec) == S_OK, "SetEffectChain on active filtered voice");
+            for (int w = 0; w < 100 && !xapo.seen; w++) Sleep(5);
+            CHECK(xapo.seen != 0, "ProbeXapo::Process did not run");
+            /* If presize_dsp() wiped fstate to 0, first_sample would drop to 0.05 * 0.8 = 0.04f;
+             * preserving fstate keeps first_sample near ~0.8f (> 0.5f). */
+            CHECK(xapo.first_sample > 0.5f, "Review #5 regression: SetEffectChain wiped live filter state (first_sample=%.4f, expected >0.5)", xapo.first_sample);
+            IXAudio2SourceVoice_Stop(vf, 0, XAUDIO2_COMMIT_NOW);
+            IXAudio2SourceVoice_DestroyVoice(vf);
+        }
+    }
+
     for (int i = 0; i < NVOICES; i++) if (srcs[i]) IXAudio2SourceVoice_DestroyVoice(srcs[i]);
     for (int i = 0; i < 4; i++) if (subs[i]) IXAudio2SubmixVoice_DestroyVoice(subs[i]);
     IXAudio2MasteringVoice_DestroyVoice(master);

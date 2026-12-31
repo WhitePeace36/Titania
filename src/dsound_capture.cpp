@@ -277,6 +277,10 @@ public:
             }
         }
         for (HANDLE h : hs_out) k32().SetEvent(h);
+        if (!hs_out.empty()) {
+            tt::ScopedLock l(lock);
+            if (pend.empty()) { hs_out.clear(); pend.swap(hs_out); }
+        }
         return DS_OK_;
     }
     HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) override

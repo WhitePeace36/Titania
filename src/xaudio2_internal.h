@@ -815,7 +815,7 @@ struct Voice : Settings {
         UINT32 mch = out_ch > in_ch ? out_ch : in_ch;
         size_t sz = 0;
         if (flags & XAUDIO2_VOICE_USEFILTER) {
-            if (tt::try_vec_grow(fstate, in_ch)) fstate.assign(in_ch, Svf{});
+            if (fstate.size() < in_ch && tt::try_vec_grow(fstate, in_ch)) fstate.resize(in_ch);
         }
         if (kind == SOURCE) {
             if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) a.reserve(sz);

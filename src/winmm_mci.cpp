@@ -1245,17 +1245,22 @@ void mci_drain_retired_io(void)
     }
     rest_u.end();
 }
+void retire_mci_orphan(Device *dev);
 static void mci_run_unwind(void *arg)
 {
     Device *d = static_cast<Device *>(arg);
     if (!d) return;
+    bool orphan = false;
     {
         tt::PlainLock l(d->lock);
         d->running = false;
         d->recording = false;
         d->cur_level = 0;
+        if (d->waiters > 0) d->waiters--;
+        orphan = d->closed && d->waiters == 0;
     }
     pthread_cond_broadcast(&d->cv);
+    if (orphan) retire_mci_orphan(d);
 }
 static void mci_io_unwind(void *arg)
 {
@@ -1477,19 +1482,24 @@ DWORD WINAPI player(void *arg)
     }
     mci_drain_retired_io();
     HWND notify = nullptr;
+    UINT nid = 0;
+    bool orphan = false;
     {
         tt::ScopedLock l(d->lock);
         bool natural = !d->stop_req;
         d->running = false;
         if (natural) {
             d->pos_ms = d->to_ms;
-            if (d->notify_pending) { notify = d->notify_hwnd; d->notify_pending = false; }
+            if (d->notify_pending) { notify = d->notify_hwnd; nid = d->id; d->notify_pending = false; }
             if (d->auto_open) d->zombie = true;   /* auto-opened: closed when it is done (cleaned up by the next command) */
         }
         run_undo.end();
+        if (d->waiters > 0) d->waiters--;
+        orphan = d->closed && d->waiters == 0;
         pthread_cond_broadcast(&d->cv);
     }
-    if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
+    if (orphan) retire_mci_orphan(d);
+    if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, nid);
     return 0;
 }
 
@@ -1600,6 +1610,8 @@ DWORD WINAPI recorder_thread(void *arg)
     mci_drain_retired_io();
     d->cur_level = 0;
     HWND notify = nullptr;
+    UINT nid = 0;
+    bool orphan = false;
     {
         tt::ScopedLock l(d->lock);
         d->out = d->out_event = nullptr;
@@ -1607,7 +1619,7 @@ DWORD WINAPI recorder_thread(void *arg)
         d->recording = false;
         if (!d->stop_req) {
             if (f && f->nAvgBytesPerSec) d->pos_ms = (double)d->rec_buf.size() * 1000.0 / f->nAvgBytesPerSec;
-            if (d->notify_pending) { notify = d->notify_hwnd; d->notify_pending = false; }
+            if (d->notify_pending) { notify = d->notify_hwnd; nid = d->id; d->notify_pending = false; }
         }
         if (!d->rec_buf.empty()) {
             delete d->src;
@@ -1615,9 +1627,12 @@ DWORD WINAPI recorder_thread(void *arg)
             d->data_len = d->rec_buf.size();
         }
         run_undo.end();
+        if (d->waiters > 0) d->waiters--;
+        orphan = d->closed && d->waiters == 0;
         pthread_cond_broadcast(&d->cv);
     }
-    if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
+    if (orphan) retire_mci_orphan(d);
+    if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, nid);
     return 0;
 }
 
@@ -1651,10 +1666,12 @@ MCIERROR start_recorder(Device *d, double limit_ms)
     d->to_ms = limit_ms > 0.0 ? limit_ms : 1e15;
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
+    d->waiters++;   /* pins d while recorder_thread is alive; released at thread exit / mci_run_unwind */
     pthread_cond_broadcast(&d->cv);
     DWORD err;
     d->thread = tt_thread_create_native((void *)recorder_thread, st, &err);
     if (!d->thread) {
+        d->waiters--;
         d->running = false;
         d->recording = false;
         d->out = d->out_event = nullptr;
@@ -1734,6 +1751,13 @@ bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock *lk = nullp
 {
     for (;;) {
         HANDLE t = nullptr;
+        tt::UnwindUndo stop_undo(nullptr, [](void *p) {
+            auto *dev = static_cast<Device *>(p);
+            if (!dev) return;
+            tt::PlainLock l(dev->lock);
+            dev->stopping = false;
+            pthread_cond_broadcast(&dev->cv);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(d->lock);
             if (only_gen && d->play_gen != only_gen) return true;
@@ -1765,29 +1789,20 @@ bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock *lk = nullp
                 return false;
             }
             t = d->thread;
-            d->thread = nullptr;
             d->stopping = true;
+            stop_undo.held(d);   /* armed inside d->lock: zero terminate window; keeps d->thread & stop_req intact */
         }
         pthread_cond_broadcast(&d->cv);
-        tt::UnwindUndo stop_undo(d, [](void *p) {
-            auto *dev = static_cast<Device *>(p);
-            tt::PlainLock l(dev->lock);
-            dev->stopping = false;
-            dev->running = false;
-            dev->recording = false;
-            dev->stop_req = false;
-            pthread_cond_broadcast(&dev->cv);
-        }, /*at_end=*/true);
         {
             CmdUnlock u(lk);
             K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);   /* joined: never freed under it */
-            K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
         }
         HWND nh = nullptr;
         UINT nid = 0;
         {
             tt::ScopedLock l(d->lock);
             stop_undo.end();
+            d->thread = nullptr;
             d->stopping = false;
             d->running = false;
             d->recording = false;
@@ -1795,7 +1810,8 @@ bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock *lk = nullp
             if (abort_notify && d->notify_pending) { nh = d->notify_hwnd; nid = d->id; d->notify_pending = false; }
             pthread_cond_broadcast(&d->cv);
         }
-        if (nh) { CmdUnlock u(lk); post_notify(nh, MCI_NOTIFY_ABORTED, nid); }
+        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
+        if (nh) { CmdUnlock u(lk); post_notify(nh, MCI_NOTIFY_ABORTED, nid); continue; }
         return true;
     }
 }
@@ -1821,10 +1837,12 @@ MCIERROR start_player(Device *d)
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
+    d->waiters++;   /* pins d while player thread is alive; released at thread exit / mci_run_unwind */
     pthread_cond_broadcast(&d->cv);
     DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
     d->thread = tt_thread_create_native((void *)player, st, &err);
     if (!d->thread) {
+        d->waiters--;
         d->running = false;
         bool is_pcm = d->pcm();
         HANDLE out = d->out, out_ev = d->out_event;
@@ -1898,6 +1916,16 @@ struct PendingHwnd { HWND h; PendingHwnd *next; };
 PendingHwnd *pending_orphan_hwnds = nullptr;
 void drain_closed_orphans(void);
 TT_RETIRE_DRAIN_HOOK(g_mci_orphan_drain_hook, drain_closed_orphans)
+void retire_mci_orphan(Device *dev)
+{
+    if (!dev) return;
+    {
+        tt::PlainLock ol(orphan_lock);
+        dev->next_orphan = closed_orphans;
+        __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_mci_orphan_drain_hook);
+}
 void retire_mci_waiter_unwind(void *p)
 {
     Device *dev = (Device *)p;
@@ -1908,14 +1936,7 @@ void retire_mci_waiter_unwind(void *p)
         dev->waiters--;
         orphan = dev->closed && dev->waiters == 0;
     }
-    if (orphan) {
-        {
-            tt::PlainLock ol(orphan_lock);
-            dev->next_orphan = closed_orphans;
-            __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
-        }
-        tt_retire_drain_mark(&g_mci_orphan_drain_hook);
-    }
+    if (orphan) retire_mci_orphan(dev);
 }
 void drain_closed_orphans(void)
 {
@@ -1936,6 +1957,7 @@ void drain_closed_orphans(void)
         d->next_orphan = nullptr;
         HWND vh = d->video_hwnd, ch = d->child_hwnd;
         d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
+        if (HANDLE th = d->thread) { d->thread = nullptr; K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(th); }
         delete d;
         /* TT_RETIRE_DRAIN_HOOK must stay 100% host-only: never invoke user32!DestroyWindow here. */
         HWND hs[2] = { ch, vh };

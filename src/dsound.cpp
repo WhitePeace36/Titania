@@ -588,15 +588,19 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
                 UINT32 n = d->bufsize - pad;
                 if (pad) d->lead_in = false;
                 d->recalc_stale_unlocked(recalc_pins);
+                /* Drop recalc buffer pins off-lock BEFORE run_app_fx so a guest DMO unwind cannot leak them
+                 * and Buffer::pins stays exact in mix_end. */
+                if (!recalc_pins.empty()) {
+                    d->lock.unlock();
+                    for (Buffer *rb : recalc_pins) rb->iface_down();
+                    recalc_pins.clear();
+                    d->lock.lock();
+                }
                 if (!d->dead && !d->lead_in) d->run_app_fx(n);
-                bool can_render = !d->dead;
                 bool is_lead_in = d->lead_in;
                 d->lock.unlock();
-                /* Drop recalc buffer pins off-lock before mix_pass so Buffer::pins stays exact in mix_end. */
-                for (Buffer *rb : recalc_pins) rb->iface_down();
-                recalc_pins.clear();
                 BYTE *out = nullptr;
-                HRESULT gb_hr = can_render ? d->render->GetBuffer(n, &out) : E_FAIL;
+                HRESULT gb_hr = !__atomic_load_n(&d->dead, __ATOMIC_ACQUIRE) ? d->render->GetBuffer(n, &out) : E_FAIL;
                 if (gb_hr == S_OK && is_lead_in) {
                     d->render->ReleaseBuffer(n, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
                     d->lock.lock();

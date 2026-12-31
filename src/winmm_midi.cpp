@@ -196,13 +196,24 @@ bool ring_wait_room(uint32_t need, const struct timespec &deadline_ts)
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec > deadline_ts.tv_sec || (now.tv_sec == deadline_ts.tv_sec && now.tv_nsec >= deadline_ts.tv_nsec))
             return false;
-        __atomic_fetch_add(&g.ring_waiters, 1, __ATOMIC_SEQ_CST);
+        tt::UnwindUndo wait_undo(nullptr, [](void *p) {
+            if (p) __atomic_fetch_sub(static_cast<uint32_t *>(p), 1, __ATOMIC_SEQ_CST);
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            __atomic_fetch_add(&g.ring_waiters, 1, __ATOMIC_SEQ_CST);
+            wait_undo.held(&g.ring_waiters);
+        }
         uint32_t cur_r = ring_load_r(__ATOMIC_SEQ_CST);
         uint32_t cur_w = g.w.load(std::memory_order_acquire);
         bool room = (RING - (cur_w - cur_r) >= need);
         if (!room && !g.quit.load(std::memory_order_acquire) && !tt_process_only_exiter())
             syscall(SYS_futex, &g.r, FUTEX_WAIT_BITSET_PRIVATE, cur_r, &deadline_ts, nullptr, FUTEX_BITSET_MATCH_ANY);
-        __atomic_fetch_sub(&g.ring_waiters, 1, __ATOMIC_SEQ_CST);
+        {
+            tt::NoStop ns;
+            wait_undo.end();
+            __atomic_fetch_sub(&g.ring_waiters, 1, __ATOMIC_SEQ_CST);
+        }
         if (room) return true;
         uint32_t r2 = ring_load_r(__ATOMIC_ACQUIRE), w2 = g.w.load(std::memory_order_acquire);
         if (RING - (w2 - r2) >= need) return true;
@@ -1079,7 +1090,12 @@ MMRESULT send_long_unlocked(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 
             tt::ScopedLock l(g.lock);
             for (; i < n; i++) {
                 BYTE b = p[i];
-                if (b == 0xF0) { o->sysex.clear(); o->sysex.push_back(b); continue; }
+                if (b == 0xF0) {
+                    o->sysex.clear();
+                    if (!tt::try_vec_grow(o->sysex, o->sysex.size() + 1)) return MMSYSERR_NOMEM;
+                    o->sysex.push_back(b);
+                    continue;
+                }
                 if (b >= 0xF8) continue;   /* realtime bytes may sit anywhere */
                 if (o->sysex.empty()) continue;
                 if (b & 0x80 && b != 0xF7) { o->sysex.clear(); continue; }   /* another status byte cuts the message */
