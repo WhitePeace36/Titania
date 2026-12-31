@@ -626,6 +626,7 @@ struct DdLockGuard {
         if (__builtin_expect(!m->try_lock(), 0))
             dd_lock_wait_ms(m);
         entry.held(m);
+        entry.set_region(true);
         entry.mark();
     }
     __attribute__((always_inline)) ~DdLockGuard()

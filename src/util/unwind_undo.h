@@ -204,7 +204,7 @@ template <class Locks, class Left> static inline void tt_unwind_entries_drop(Loc
         while (i && (tt_undos.e[i - 1].quiet || !left(tt_undos.e[i - 1].frame, sp))) i--;
 #endif
         if (i && !(lock && (lock_frame < tt_undos.e[i - 1].frame ||
-            (lock_frame == tt_undos.e[i - 1].frame && locks.e[locks.n - 1].seq > tt_undos.e[i - 1].seq))))
+            (lock_frame == tt_undos.e[i - 1].frame && (locks.e[locks.n - 1].seq & ~TT_UNWIND_REGION) > tt_undos.e[i - 1].seq))))
             tt_undo_take(i - 1, false);
         else if (lock) {
             auto e = locks.e[--locks.n];

@@ -28596,3 +28596,16 @@ include/titania.h                      ^test_h65_p1_perf3_1440\b
 src/process.cpp                        ^test_h65_p1_perf3_1440\b
 src/codepage.cpp                       ^test_h65_p1_perf3_1440\b
 tests/test_h65_p1_perf3_1440.c         ^test_h65_p1_perf3_1440\b
+src/seh_diag.h                         ^test_sib_unwind_regions_1440\b
+src/util/unwind_lock.h                 ^test_sib_unwind_regions_1440\b
+src/util/unwind_undo.h                 ^test_sib_unwind_regions_1440\b
+src/gdi_internal.h                     ^test_sib_unwind_regions_1440\b
+src/ddraw.cpp                          ^test_sib_unwind_regions_1440\b
+src/xaudio2_internal.h                 ^test_sib_unwind_regions_1440\b
+src/msxml.cpp                          ^test_sib_unwind_regions_1440\b
+src/msvcrt_io.cpp                      ^test_sib_unwind_regions_1440\b
+src/mfsource.cpp                       ^test_sib_unwind_regions_1440\b
+src/dshow.h                            ^test_sib_unwind_regions_1440\b
+src/mfsinks.cpp                        ^test_sib_unwind_regions_1440\b
+src/winmm_mci.cpp                      ^test_sib_unwind_regions_1440\b
+tests/test_sib_unwind_regions_1440.c   ^test_sib_unwind_regions_1440\b

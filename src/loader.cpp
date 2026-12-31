@@ -9568,6 +9568,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 tt::loader_wait_ms(true);
             tt::loader_note_tid();
             entry.held(&tt_loader_cm);
+            entry.set_region(true);
             entry.mark();
         }
         void unlock()

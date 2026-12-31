@@ -1502,6 +1502,7 @@ struct MsxCallLock {
         if (__builtin_expect(!m_->try_lock(), 0))
             msx_call_wait_ms(m_);
         entry_.held(m_);
+        entry_.set_region(true);
     }
     __attribute__((always_inline)) ~MsxCallLock()
     {
@@ -3647,7 +3648,7 @@ static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out)
             d->AddRef();
             unsigned idx = tt_unwind_locks.n;
             if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[idx] = { fp, d, tt_msx_doc_unlock_unwind, ++tt_unwind_seq };
+                tt_unwind_locks.e[idx] = { fp, d, tt_msx_doc_unlock_unwind, ++tt_unwind_seq | TT_UNWIND_REGION };
                 tt_unwind_locks.n = idx + 1;
             } else tt_unwind_list_full();
             *at_out = idx;
@@ -3662,7 +3663,7 @@ static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out)
             d->AddRef();
             unsigned idx = tt_unwind_locks.n;
             if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[idx] = { fp, d, tt_msx_doc_unlock_unwind, ++tt_unwind_seq };
+                tt_unwind_locks.e[idx] = { fp, d, tt_msx_doc_unlock_unwind, ++tt_unwind_seq | TT_UNWIND_REGION };
                 tt_unwind_locks.n = idx + 1;
             } else tt_unwind_list_full();
             *at_out = idx;

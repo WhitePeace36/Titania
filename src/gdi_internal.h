@@ -269,7 +269,7 @@ struct gdi_shared_hold {
  * stripe was given back twice, the next gdi_lock() waited for ever) */
 struct gdi_shared_guard : gdi_shared_hold {
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) gdi_shared_guard() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
+    __attribute__((always_inline)) gdi_shared_guard() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind, stripe >= 0) {}
     explicit operator bool() const { return stripe >= 0; }
     gdi_shared_guard(const gdi_shared_guard &) = delete;
     gdi_shared_guard &operator=(const gdi_shared_guard &) = delete;
@@ -281,7 +281,7 @@ struct gdi_shared_hold_ms {
 };
 struct gdi_shared_guard_ms : gdi_shared_hold_ms {
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) gdi_shared_guard_ms() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
+    __attribute__((always_inline)) gdi_shared_guard_ms() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind, stripe >= 0) {}
     __attribute__((always_inline)) ~gdi_shared_guard_ms() {}
     explicit operator bool() const { return stripe >= 0; }
     gdi_shared_guard_ms(const gdi_shared_guard_ms &) = delete;

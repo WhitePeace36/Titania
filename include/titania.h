@@ -1837,6 +1837,7 @@ void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop it
 void tt_sock_unwound(tt_thread *t, uintptr_t sp);   /* an unwind/longjmp to the frame at sp: Winsock calls below it are gone */
 /* A lock held while the runtime touches program memory or calls the program (the CRT's stream locks). A fault or longjmp
  * that leaves its frame skips the destructor; seh.cpp/seh32.cpp then run drop, as a __finally does on Windows. */
+static constexpr uint64_t TT_UNWIND_REGION = 1ULL << 63;   /* bit 63 of tt_unwind_lock::seq: entry holds a tt_nosuspend region */
 struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); uint64_t seq; };   /* frame: of the function that holds the lock; bit 0: tt::CallEntry (util/unwind_lock.h) */
 /* The entries are the thread's own memory: after a jump nobody reports (a C++ throw of mingw's SJLJ kind out of an
  * invalid-parameter handler) an entry outlives its frame. obj therefore is nothing on the stack and is never freed.
@@ -1849,11 +1850,22 @@ class tt_unwind_entry {
 protected:
     unsigned at;
 public:
-    __attribute__((always_inline)) tt_unwind_entry(void *obj, void (*drop)(void *)) : at(tt_unwind_locks.n)
+    __attribute__((always_inline)) tt_unwind_entry(void *obj, void (*drop)(void *), bool region = false) : at(tt_unwind_locks.n)
     {
-        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) { tt_unwind_locks.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, drop, ++tt_unwind_seq }; tt_unwind_locks.n = at + 1; }
-        else tt_unwind_list_full();
+        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+            tt_unwind_locks.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, drop, ++tt_unwind_seq | (region ? TT_UNWIND_REGION : 0ULL) };
+            tt_unwind_locks.n = at + 1;
+        } else tt_unwind_list_full();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
+    }
+    __attribute__((always_inline)) void set_region(bool on)
+    {
+        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (on) tt_unwind_locks.e[at].seq |= TT_UNWIND_REGION;
+            else tt_unwind_locks.e[at].seq &= ~TT_UNWIND_REGION;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
     }
     __attribute__((always_inline)) ~tt_unwind_entry()
     {

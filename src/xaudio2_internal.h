@@ -1016,6 +1016,7 @@ public:
         : hold_{ (l.acquire(), l) }, on_unwind_([](void *p) { if (auto *e = static_cast<EngineLock *>(p)) { e->depth--; e->m.unlock(); if (tt_nosuspend > 0) tt_nosuspend_leave(); } })
     {
         on_unwind_.held(&l);
+        on_unwind_.set_region(true);
         if (l.depth == 1) l.entry = &on_unwind_;
     }
     __attribute__((always_inline)) ~EngineHold() = default;
@@ -1028,8 +1029,8 @@ class EngineFree {
     EngineLock &l_;
     EngineEntry *entry_;
 public:
-    explicit EngineFree(EngineLock &l) : l_(l), entry_(l.entry) { entry_->held(nullptr); l_.release(); }
-    ~EngineFree() { l_.acquire(); l_.entry = entry_; entry_->held(&l_); }
+    explicit EngineFree(EngineLock &l) : l_(l), entry_(l.entry) { entry_->set_region(false); entry_->held(nullptr); l_.release(); }
+    ~EngineFree() { l_.acquire(); l_.entry = entry_; entry_->held(&l_); entry_->set_region(true); }
     EngineFree(const EngineFree &) = delete;
     EngineFree &operator=(const EngineFree &) = delete;
 };

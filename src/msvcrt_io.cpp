@@ -1684,8 +1684,7 @@ __attribute__((constructor)) void files_mutex_init(void)
 struct FilesHold { FilesHold() { pthread_mutex_lock(&files_mutex); } ~FilesHold() { pthread_mutex_unlock(&files_mutex); } };
 struct FilesLock : FilesHold {
     __attribute__((always_inline)) FilesLock() {}
-    /* dropped with the plain unlock: the region ended when the program's code ran (tt::AppCall, around the invalid-parameter handler) */
-    tt_unwind_entry unwind{&files_mutex, [](void *m) { tt_mutex_unlock_plain((pthread_mutex_t *)m); }};
+    tt_unwind_entry unwind{&files_mutex, [](void *m) { tt_mutex_unlock_unwind((pthread_mutex_t *)m); }, true};
 };
 
 /* ensure UCRT stream array & std streams 0..2 are initialized; files_mutex held by caller or fast-path */

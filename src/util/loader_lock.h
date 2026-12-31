@@ -102,6 +102,7 @@ struct LoaderScopedLock {
     {
         if (loader_trylock()) {
             entry.held(&tt_loader_cm);
+            entry.set_region(true);
             entry.mark();
             locked = true;
         }
@@ -115,6 +116,7 @@ struct LoaderScopedLock {
             loader_wait_ms(true);
         loader_note_tid();
         entry.held(&tt_loader_cm);
+        entry.set_region(true);
         entry.mark();
         locked = true;
     }
@@ -140,6 +142,7 @@ struct LoaderUnwindLock {
             loader_wait_ms(true);
         loader_note_tid();
         entry.held(&tt_loader_cm);
+        entry.set_region(true);
     }
     __attribute__((always_inline)) ~LoaderUnwindLock()
     {

@@ -103,7 +103,12 @@ struct CallEntry : tt_unwind_entry {
     {
         {
             NoStop s;
-            if (!m || try_lock(m)) { held(obj); if (finish) mark(); return; }
+            if (!m || try_lock(m)) {
+                held(obj);
+                if (m && is_region(m)) set_region(true);
+                if (finish) mark();
+                return;
+            }
         }
         may_end();
         wait(m, obj);
@@ -112,8 +117,10 @@ struct CallEntry : tt_unwind_entry {
     /* the entry goes with the lock: the object may be gone right after */
     template <class M> __attribute__((always_inline)) void unlock(M *m) { NoStop s; if (m) give(m); pop(); }
 private:
+    static __attribute__((always_inline)) bool is_region(CallMutex *) { return false; }
+    static __attribute__((always_inline)) bool is_region(pthread_mutex_t *m) { return tt_mutex_is_region(m); }
     static __attribute__((always_inline)) bool try_lock(CallMutex *m) { return m->try_lock(); }
-    static __attribute__((always_inline)) bool try_lock(pthread_mutex_t *m) { return !pthread_mutex_trylock(m); }
+    static __attribute__((always_inline)) bool try_lock(pthread_mutex_t *m) { int r = pthread_mutex_trylock(m); return !r || r == EOWNERDEAD; }
     static __attribute__((always_inline)) void give(CallMutex *m) { m->unlock(); }
     static __attribute__((always_inline)) void give(pthread_mutex_t *m) { pthread_mutex_unlock(m); }
     __attribute__((always_inline)) void wait(CallMutex *m, void *obj) { for (bool got = false; !got; ) { NoStop s; if ((got = m->wait())) held(obj); } }
@@ -121,8 +128,14 @@ private:
     {
         /* (ended while it waited: here, nothing is changed yet. A region counts for itself: in a NoStop too, the waiter would
          * count as one that holds a lock, and go on with it) */
-        if (tt_mutex_is_region(m)) { pthread_mutex_lock(m); held(obj); }
-        else { NoStop s; tt_mutex_lock_blocked(m); held(obj); }
+        if (tt_mutex_is_region(m)) {
+            int r = pthread_mutex_lock(m);
+            if (!r || r == EOWNERDEAD) { held(obj); set_region(true); }
+        } else {
+            NoStop s;
+            int r = tt_mutex_lock_blocked(m);
+            if (!r || r == EOWNERDEAD) held(obj);
+        }
     }
 };
 /* a call of the program in such a call: tt::AppCall, and from before its look for a stop on the thread ends where it is.
@@ -191,6 +204,7 @@ struct HostCallLock {
         if (__builtin_expect(!m->try_lock(), 0))
             tt_call_mutex_ns_wait_ms(m);
         entry.held(m);
+        entry.set_region(true);
         entry.mark();
     }
     __attribute__((always_inline)) ~HostCallLock()
@@ -231,21 +245,28 @@ template <class M> PlainAnyLock(M &) -> PlainAnyLock<M>;
  * full recursion depth + entries atomically on relock(). */
 struct CallMutexTempUnlock {
     static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
+    static_assert(kCap <= 32);
     CallMutex *m_ = nullptr;
     unsigned depth_ = 0;
     unsigned saved_[kCap];
     unsigned nsaved_ = 0;
+    uint32_t saved_reg_ = 0;
     void unlock(CallMutex *m)
     {
         if (!m || !m->owned_by_self()) return;
         m_ = m;
         depth_ = 0;
         nsaved_ = 0;
+        saved_reg_ = 0;
         NoStop ns;
         unsigned n = tt_unwind_locks.n;
         if (n > kCap) n = kCap;
         for (unsigned i = 0; i < n; i++) {
             if (tt_unwind_locks.e[i].obj == (void *)m) {
+                if (tt_unwind_locks.e[i].seq & TT_UNWIND_REGION) {
+                    saved_reg_ |= 1u << nsaved_;
+                    tt_unwind_locks.e[i].seq &= ~TT_UNWIND_REGION;
+                }
                 tt_unwind_locks.e[i].obj = nullptr;
                 saved_[nsaved_++] = i;
             }
@@ -267,11 +288,15 @@ struct CallMutexTempUnlock {
                 got = true;
                 m_->depth += d - 1;
                 for (unsigned k = 0; k < nsaved_; k++)
-                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                    if (saved_[k] < tt_unwind_locks.n) {
+                        tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                        if (saved_reg_ & (1u << k)) tt_unwind_locks.e[saved_[k]].seq |= TT_UNWIND_REGION;
+                    }
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
             }
         }
         nsaved_ = 0;
+        saved_reg_ = 0;
     }
 };
 
