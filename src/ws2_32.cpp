@@ -3819,7 +3819,7 @@ void tt_sock_destroy(tt_object *o)
 /* ---- socket lookup */
 
 __thread FARPROC tt_ws2::blocking_hook;
-__thread bool tt_ws2::in_blocking, tt_ws2::cancel_blocking;
+tt::FiberVal<bool> tt_ws2::in_blocking, tt_ws2::cancel_blocking;
 bool tt_ws2::winsock2_caller() { return (BYTE)__atomic_load_n(&wsa_version, __ATOMIC_RELAXED) >= 2; }
 struct alignas(64) adopt_stripe { pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; };
 static adopt_stripe adopt_locks[16];
@@ -4107,12 +4107,29 @@ static void close_all_sockets()
 static pthread_mutex_t ev_bind_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<tt_object *, std::vector<tt_sock *>> ev_binds;
 
+static bool ev_bind_insert_locked(tt_object *ev, tt_sock *s)
+{
+    auto it = ev_binds.find(ev);
+    if (it == ev_binds.end()) {
+        if (!tt::try_hash_insert_probe(ev_binds)) return false;
+        it = ev_binds.emplace(ev, std::vector<tt_sock *>()).first;
+    }
+    auto &v = it->second;
+    if (std::find(v.begin(), v.end(), s) == v.end()) {
+        if (!tt::try_vec_grow(v, v.size() + 1)) {
+            if (v.empty()) ev_binds.erase(it);
+            return false;
+        }
+        v.push_back(s);
+    }
+    return true;
+}
+
 void tt_ws2::ev_bind_attach(tt_object *ev, tt_sock *s)
 {
     if (!ev) return;
     tt::ScopedLock l(ev_bind_lock);
-    auto &v = ev_binds[ev];
-    if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+    s->ev_bind_oom = !ev_bind_insert_locked(ev, s);
 }
 tt_object *tt_ws2::ev_bind_set_locked(tt_sock *s, tt_object *new_ev)
 {
@@ -4138,10 +4155,7 @@ tt_object *tt_ws2::ev_bind_set_locked(tt_sock *s, tt_object *new_ev)
                 if (v.empty()) ev_binds.erase(it);
             }
         }
-        if (new_ev) {
-            auto &v = ev_binds[new_ev];
-            if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
-        }
+        s->ev_bind_oom = new_ev ? !ev_bind_insert_locked(new_ev, s) : false;
     }
     return old;
 }
@@ -4217,39 +4231,45 @@ void tt_sock_ev_flush(tt_object *ev)
 {
     if (!ev || !__atomic_load_n(&ev->sock_ev_dirty, __ATOMIC_ACQUIRE)) return;
     tt_object *stk[16];
-    size_t n = 0;
     std::vector<tt_object *> heap;
-    pthread_mutex_lock(&ev_bind_lock);
-    auto it = ev_binds.find(ev);
-    if (it != ev_binds.end()) {
-        for (tt_sock *s : it->second) {
-            if (!__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE)) continue;
-            tt_object *o = s->o;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
-            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-            if (refs <= 0) continue;
-            if (n < 16) stk[n++] = o;
-            else heap.push_back(o);
+    for (;;) {
+        size_t n = 0;
+        bool more = false;
+        pthread_mutex_lock(&ev_bind_lock);
+        auto it = ev_binds.find(ev);
+        if (it != ev_binds.end()) {
+            for (tt_sock *s : it->second) {
+                if (!__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE)) continue;
+                if (n >= 16 && !tt::try_vec_grow(heap, heap.size() + 1)) { more = true; break; }
+                tt_object *o = s->o;
+                int refs = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+                while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+                if (refs <= 0) continue;
+                if (n < 16) stk[n++] = o;
+                else heap.push_back(o);
+            }
         }
-    }
-    pthread_mutex_unlock(&ev_bind_lock);
-    for (size_t i = 0; i < n; i++) {
-        tt_sock *s = stk[i]->u.file.sock;
-        if (s) {
-            pthread_mutex_lock(&s->m);
-            flush_deferred_locked(s);
-            pthread_mutex_unlock(&s->m);
+        pthread_mutex_unlock(&ev_bind_lock);
+        for (size_t i = 0; i < n; i++) {
+            tt_sock *s = stk[i]->u.file.sock;
+            if (s) {
+                pthread_mutex_lock(&s->m);
+                flush_deferred_locked(s);
+                pthread_mutex_unlock(&s->m);
+            }
+            tt_object_release(stk[i]);
         }
-        tt_object_release(stk[i]);
-    }
-    for (tt_object *o : heap) {
-        tt_sock *s = o->u.file.sock;
-        if (s) {
-            pthread_mutex_lock(&s->m);
-            flush_deferred_locked(s);
-            pthread_mutex_unlock(&s->m);
+        for (tt_object *o : heap) {
+            tt_sock *s = o->u.file.sock;
+            if (s) {
+                pthread_mutex_lock(&s->m);
+                flush_deferred_locked(s);
+                pthread_mutex_unlock(&s->m);
+            }
+            tt_object_release(o);
         }
-        tt_object_release(o);
+        heap.clear();
+        if (!more || !n) break;
     }
 }
 /* WSAEventSelect: these calls re-enable the network events they consume.
@@ -4264,7 +4284,7 @@ static void reenable_locked(tt_sock *s, LONG bits, bool consumed, bool call_upda
     if (consumed) {
         __atomic_store_n(&s->recorded, s->recorded & ~bits, __ATOMIC_RELAXED);   /* a recorded but unread event of these kinds is gone, too */
         bool oob_more = (bits & WS_FD_OOB) && s->type == SOCK_STREAM && !s->oob_q.empty() && !s->oob_inline && selected(s) && (s->mask & WS_FD_OOB);
-        if (s->ev && !s->ev->sh && !s->hwnd && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0 && !oob_more) {
+        if (s->ev && !s->ev->sh && !s->hwnd && !s->ev_bind_oom && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0 && !oob_more) {
             if ((s->enabled & bits) != bits || s->quiet) {
                 LONG prev = s->deferred_reenable;
                 LONG next = prev | bits;
@@ -4513,13 +4533,15 @@ static bool udp_err_nothing(tt_sock *s, const pollfd &p, short ev)
 struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *); void *ctx; };
 extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);
 extern void tt_wait_q_pop(tt_wait_q_hook *h);
+extern __thread bool tt_unwind_ending;
 namespace {
 struct SockWaitCancelCtx {
     tt_sock *s;
     sock_waiter *w;
     tt_thread *me;
     bool has_sio;
-    bool *in_blocking_ptr;
+    bool clear_blocking;
+    uint64_t fiber_id;
 };
 void sock_wait_q_cancel(void *p)
 {
@@ -4527,18 +4549,28 @@ void sock_wait_q_cancel(void *p)
     if (c->me) __atomic_and_fetch(&c->me->sock_wait, ~1u, __ATOMIC_RELEASE);
     tt_ws2::waiter_remove(c->s, c->w);
     if (c->has_sio && c->w->t) tt_sio_drop(c->w->t);
-    if (c->in_blocking_ptr) *c->in_blocking_ptr = false;
+    if (c->clear_blocking && tt_cur_fiber_tls && tt_cur_fiber_tls->id == c->fiber_id) {
+        tt_ws2::in_blocking.set(false);
+        tt_ws2::cancel_blocking.set(false);
+    }
+}
+void blocking_hook_undo(void *p)
+{
+    if (p && !tt_unwind_ending) {
+        tt_ws2::in_blocking.set(false);
+        tt_ws2::cancel_blocking.set(false);
+    }
 }
 struct SockWaitQGuard {
     tt_wait_q_hook hook;
     SockWaitCancelCtx ctx;
-    SockWaitQGuard(tt_sock *s, sock_waiter *w, tt_thread *me, bool has_sio, bool *in_blk)
-        : ctx{ s, w, me, has_sio, in_blk } { tt_wait_q_push(&hook, sock_wait_q_cancel, &ctx); }
+    SockWaitQGuard(tt_sock *s, sock_waiter *w, tt_thread *me, bool has_sio, bool clr_blk = false, uint64_t fid = 0)
+        : ctx{ s, w, me, has_sio, clr_blk, fid } { tt_wait_q_push(&hook, sock_wait_q_cancel, &ctx); }
     ~SockWaitQGuard() { tt_wait_q_pop(&hook); }
 };
 } // namespace
 /* alertable: a Winsock call (Windows runs APCs in them); ReadFile/WriteFile on a socket are not */
-bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable, const queue_wait *q)
+[[gnu::noinline]] bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable, const queue_wait *q)
 {
     int r;
     const sigset_t *open = sockwake_open_mask();
@@ -4555,10 +4587,16 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         waiter_remove(s, &w);
         return true;
     };
-    if (blocking_hook && !winsock2_caller() && !in_blocking) {
+    if (blocking_hook && !winsock2_caller()) {
+        if (__builtin_expect(in_blocking.get(), 0)) tt_undo_left();
+    }
+    if (blocking_hook && !winsock2_caller() && !in_blocking.get()) {
         int64_t now0 = timeout_ns >= 0 ? mono_ns() : 0;
         int64_t end = timeout_ns >= 0 ? (timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns) : 0;
-        in_blocking = true; cancel_blocking = false;
+        tt::UnwindUndo blk_undo((void *)1, blocking_hook_undo);
+        in_blocking.set(true);
+        cancel_blocking.set(false);
+        uint64_t fid = tt_fiber_id();
         bool ok = false;
         for (;;) {
             for (;;) {
@@ -4566,12 +4604,15 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
                 if (!hook || !tt_code_callable((const void *)hook)) break;
                 BOOL more;
                 { tt::AppCall app; more = ((BOOL (WINAPI *)(void))hook)(); }
-                if (!more || cancel_blocking) break;
+                if (!more || cancel_blocking.get()) break;
             }
-            if (cancel_blocking) { errno = EINTR; break; }
+            if (cancel_blocking.get()) { errno = EINTR; break; }
             pollfd p = { -1, ev, 0 };
+            open = sockwake_open_mask();
+            w.tid = sockwake_tid;
+            w.t = sock_thread();
             {
-                SockWaitQGuard wg(s, &w, nullptr, false, &in_blocking);
+                SockWaitQGuard wg(s, &w, nullptr, false, true, fid);
                 int fd = waiter_add(s, &w, cfd);
                 if (fd < 0) break;
                 if (queue_over()) { ok = true; break; }
@@ -4585,7 +4626,10 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
             if (r > 0 && !udp_err_nothing(s, p, ev)) { ok = true; break; }
             if (timeout_ns >= 0 && mono_ns() >= end) { errno = ETIMEDOUT; break; }
         }
-        in_blocking = cancel_blocking = false;
+        blk_undo.back();
+        blk_undo.end();
+        in_blocking.set(false);
+        cancel_blocking.set(false);
         return ok;
     }
     /* alertable, as Windows' blocking calls are: queued user APCs run (unregistered: they may close
@@ -4603,7 +4647,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         pollfd p = { -1, ev, 0 };   /* (none for a queue: its operations take the readiness) */
         int e = 0;
         {
-            SockWaitQGuard wg(s, &w, me, s->sync_io != 0, nullptr);
+            SockWaitQGuard wg(s, &w, me, s->sync_io != 0);
             int fd = waiter_add(s, &w, cfd);
             if (fd < 0) return false;
             if (queue_over()) return true;

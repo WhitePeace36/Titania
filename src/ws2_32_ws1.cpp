@@ -56,11 +56,16 @@ static WINAPI int tt_WSACancelBlockingCall(void)
 {
     if (not_started()) return SOCKET_ERROR;
     if (winsock2_caller()) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
-    if (!in_blocking) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no blocking call is running a hook */
-    cancel_blocking = true;
+    tt_undo_left();
+    if (!in_blocking.get()) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no blocking call is running a hook */
+    cancel_blocking.set(true);
     return 0;
 }
-static WINAPI BOOL tt_WSAIsBlocking(void) { return in_blocking; }
+static WINAPI BOOL tt_WSAIsBlocking(void)
+{
+    tt_undo_left();
+    return in_blocking.get() ? TRUE : FALSE;
+}
 /* WSApSetPostRoutine: WOW's hook for the messages of WSAAsyncSelect and WSAAsyncGetXByY (Winsock's
  * WPUPostMessage). With a routine set they go to it instead of PostMessage, in order, from a Winsock
  * thread (the reactor and resolver threads run no Windows code); NULL goes back to PostMessage. */

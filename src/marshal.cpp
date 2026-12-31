@@ -36,6 +36,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/try_alloc.h"
 #include "util/box_vec.h"
 #include <deque>
 #include <memory>
@@ -1445,7 +1446,12 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
             for (const auto &it : sm->ifaces) {
                 if (it.iid == iid) { drop_cache = got; found = true; break; }
             }
-            if (!found) sm->ifaces.push_back({ iid, got });
+            if (!found) {
+                if (tt::try_vec_grow(sm->ifaces, sm->ifaces.size() + 1))
+                    sm->ifaces.push_back({ iid, got });
+                else
+                    drop_cache = got;
+            }
             *out_owned = got;
         }
         queued = stub_unpin_and_queue_locked(sm);
@@ -1554,7 +1560,15 @@ public:
         size_t sz = msg->BufferLength ? msg->BufferLength : 16;
         void *buf = tt_heap_alloc(sz, true);
         if (!buf) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(bufs_lock_); alloc_bufs_.insert(buf); }
+        bool ok = false;
+        {
+            tt::ScopedLock l(bufs_lock_);
+            if (tt::try_hash_insert_probe(alloc_bufs_)) {
+                alloc_bufs_.insert(buf);
+                ok = true;
+            }
+        }
+        if (!ok) { tt_heap_free(buf); return E_OUTOFMEMORY; }
         msg->Buffer = buf;
         return S_OK;
     }
@@ -1602,9 +1616,26 @@ static void *g_proxymarshal_vtbl = nullptr;
 static void *g_ftm_vtbl = nullptr;
 
 class StdMarshal final : public tt::Com<StdMarshal, IMarshal_> {
+    LONG own_refs_ = 1;
     tt::IUnknown *object_;   /* the marshalled object (null for an unmarshaller) */
     long apt_override_;
     bool from_proxy_;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StdMarshal *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (tt::IUnknown *o = self->object_) {
+                self->object_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                safe_release(o);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(StdMarshal *self) { destroy(self); }
 public:
     explicit StdMarshal(tt::IUnknown *o, long apt_override = -1, bool from_proxy = false)
         : object_(nullptr), apt_override_(apt_override), from_proxy_(from_proxy)
@@ -1617,6 +1648,13 @@ public:
         }
     }
     ~StdMarshal() { if (object_) safe_release(object_); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy_ms(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = qi(iid, out, { &IID_IMarshal_ });
@@ -1829,16 +1867,20 @@ public:
                         }
                     }
                 }
-                if (!reused && need_ec_pin &&
-                    (!tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1) ||
-                     !(pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid }))) {
+                bool has_ps = !ps_found;
+                if (ps_found) {
+                    for (const GUID &g : sm->ps_created_iids) if (g == iid) { has_ps = true; break; }
+                }
+                auto &ent_list = sm->entries[flags != MSHLFLAGS_NORMAL];
+                if ((!reused && (!tt::try_hash_insert_probe(table) ||
+                                 !tt::try_vec_grow(ent_list, ent_list.size() + 1))) ||
+                    (!has_ps && !tt::try_vec_grow(sm->ps_created_iids, sm->ps_created_iids.size() + 1)) ||
+                    (!reused && need_ec_pin &&
+                     (!tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1) ||
+                      !(pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid })))) {
                     oom = true;
                 } else {
-                    if (ps_found) {
-                        bool has_ps = false;
-                        for (const GUID &g : sm->ps_created_iids) if (g == iid) { has_ps = true; break; }
-                        if (!has_ps) sm->ps_created_iids.push_back(iid);
-                    }
+                    if (!has_ps) sm->ps_created_iids.push_back(iid);
                     if (add_weak) sm->weak_refs++;
                     if (reused) {
                         if (Entry *e = table_find(cookie)) e->marshals++;
@@ -2903,6 +2945,7 @@ struct InprocProxyManager {
                         { tt::AppCall app; chr = pb->Connect(ch); }
                         if (chr < 0) return chr;
                         bool raced_disc = false;
+                        bool oom_bind = false;
                         void *existing_iface = nullptr;
                         pthread_mutex_lock(&lock);
                         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) {
@@ -2911,11 +2954,15 @@ struct InprocProxyManager {
                             for (const auto &b : ps_bindings) {
                                 if (b.iid == local_iid) { existing_iface = b.iface_ptr; break; }
                             }
-                            if (!existing_iface)
-                                ps_bindings.push_back({ local_iid, pb, sb, ch, iface_ptr });
+                            if (!existing_iface) {
+                                if (tt::try_vec_grow(ps_bindings, ps_bindings.size() + 1))
+                                    ps_bindings.push_back({ local_iid, pb, sb, ch, iface_ptr });
+                                else
+                                    oom_bind = true;
+                            }
                         }
                         pthread_mutex_unlock(&lock);
-                        if (raced_disc || existing_iface) {
+                        if (raced_disc || existing_iface || oom_bind) {
                             ch->mark_disconnected();
                             { tt::AppCall app; pb->Disconnect(); }
                             { tt::AppCall app; sb->Disconnect(); }
@@ -2924,7 +2971,7 @@ struct InprocProxyManager {
                                 if (!tt_poke(out, existing_iface)) { release(); return E_POINTER; }
                                 return S_OK;
                             }
-                            return CO_E_OBJNOTCONNECTED;
+                            return oom_bind ? E_OUTOFMEMORY : CO_E_OBJNOTCONNECTED;
                         }
                         refs.give(ch);
                         refs.give(pb);
@@ -4686,6 +4733,7 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
     if (cur_apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(ps_lock);
     for (auto &p : ps_registered) if (p.iid == local_iid) { p.clsid = local_clsid; p.apt = cur_apt; return S_OK; }
+    if (!tt::try_vec_grow(ps_registered, ps_registered.size() + 1)) return E_OUTOFMEMORY;
     ps_registered.push_back({ local_iid, local_clsid, cur_apt });
     __atomic_store_n(&ps_registered_count, (uint32_t)ps_registered.size(), __ATOMIC_RELEASE);
     return S_OK;

@@ -81,7 +81,7 @@ struct sref_fast {
     uintptr_t mark;
     __attribute__((always_inline)) bool acquire(SOCKET h)
     {
-        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking, 0))
+        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking.get(), 0))
             return false;
         tt_object *obj = tt_handle_get_ms((HANDLE)h, TT_OBJ_FILE, nullptr);
         if (__builtin_expect(!obj, 0)) return false;
@@ -3756,7 +3756,7 @@ again:
 static WINAPI TT_NOSP int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *es, const WS_TIMEVAL *tv)
 {
 #if TT_64
-    if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0 && !in_blocking &&
+    if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0 && !in_blocking.get() &&
                          tv != nullptr && es == nullptr && ((rs != nullptr) ^ (ws != nullptr)), 1)) {
         uint32_t sec = 1, usec = 1;
         if (tt_peek_u32(&tv->tv_sec, &sec) && tt_peek_u32(&tv->tv_usec, &usec) && sec == 0 && usec == 0) {
@@ -3941,7 +3941,7 @@ static WINAPI __attribute__((noinline, cold)) int wsapoll_slow(WSAPOLLFD *fds, U
 WINAPI TT_NOSP int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 {
 #if TT_64
-    if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0 && !in_blocking &&
+    if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0 && !in_blocking.get() &&
                          n == 1 && timeout == 0 && fds != nullptr, 1)) {
         void *sp = nullptr;
         uint16_t in_ev_u = 0;

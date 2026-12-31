@@ -43,7 +43,9 @@
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
+#include "util/fiber_tls.h"
 #include "util/unwind_undo.h"
+extern __thread bool tt_unwind_ending;
 #include "util/url_pct.h"
 #include "util/win_id.h"
 #include <algorithm>
@@ -155,7 +157,7 @@ DWORD clip_seq = 1;
 bool clip_changed;
 bool clip_synth_ready = true;
 std::vector<DWORD> clip_render_tids;   /* owner threads currently inside WM_RENDERFORMAT */
-thread_local bool in_render_format;
+tt::FiberVal<bool> in_render_format;
 thread_local bool clip_get_oom;
 DWORD clip_render_all_tid;   /* the owner's thread in its WM_RENDERALLFORMATS: data it sets again is not a change */
 DWORD cur_tid() { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
@@ -2093,7 +2095,7 @@ static void render_tid_undo_fn(void *p)
     for (size_t i = clip_render_tids.size(); i-- > 0;)
         if ((uintptr_t)clip_render_tids[i] == tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
 }
-static void render_flag_undo_fn(void *p) { if (p) in_render_format = false; }
+static void render_flag_undo_fn(void *p) { if (p && !tt_unwind_ending) in_render_format.set(false); }
 /* formats derived from others: text from text, images from images */
 HANDLE synthesize(UINT want);
 HANDLE get(UINT fmt)
@@ -2105,20 +2107,24 @@ HANDLE get(UINT fmt)
             std::string mime = e->mime;
             return render_foreign(fmt, mime);
         }
-        if (!e->data && clip_owner && !in_render_format) {   /* delayed rendering: drop clip_lock to prevent cross-thread ABBA deadlock */
+        if (!e->data && clip_owner && !in_render_format.get()) {   /* delayed rendering: drop clip_lock to prevent cross-thread ABBA deadlock */
             HWND owner = clip_owner;
             tt_window *ow = tt_window_get(owner);
             pid_t xpid = ow ? getpid() : tt_xwin_owner(owner, nullptr);
             if (!ow && !xpid) return nullptr;
             DWORD owner_tid = (ow && ow->thread) ? tt_win_id(ow->thread->tid) : (clip_owner_thread ? tt_win_id(clip_owner_thread->tid) : cur_tid());
             bool remote = !ow;
+            if (!remote && !tt::try_vec_grow(clip_render_tids, clip_render_tids.size() + 1)) {
+                clip_get_oom = true;
+                return nullptr;
+            }
             tt::UnwindUndo render_tid_undo((void *)nullptr, render_tid_undo_fn, /*at_end=*/true);
             tt::UnwindUndo render_flag_undo((void *)nullptr, render_flag_undo_fn);
             if (!remote) {
                 clip_render_tids.push_back(owner_tid);
                 render_tid_undo.held((void *)(uintptr_t)owner_tid);
             }
-            in_render_format = true;
+            in_render_format.set(true);
             render_flag_undo.held((void *)1);
             pthread_mutex_unlock(&clip_lock);
             uint32_t prev_rpid = 0;
@@ -2143,7 +2149,7 @@ HANDLE get(UINT fmt)
             if (remote) shm_update_hdr([&](ShmClipHdr &hdr) { hdr.render_pid = prev_rpid; });
             pthread_mutex_lock(&clip_lock);
             render_flag_undo.end();
-            in_render_format = false;
+            in_render_format.set(false);
             render_tid_undo.end();
             if (!remote) {
                 for (size_t i = clip_render_tids.size(); i-- > 0;)
@@ -2596,17 +2602,17 @@ void render_delayed(void *p)
 
 /* sent without waiting, as Windows does (Wine user32:clipboard: a viewer's thread that waits for the caller hung both);
  * suppress same-thread re-entrant WM_DRAWCLIPBOARD when a viewer modifies the clipboard inside its handler (msg.c:18844) */
-thread_local bool in_draw_clipboard;
+tt::FiberVal<bool> in_draw_clipboard;
 void draw_clipboard(HWND viewer, HWND owner)
 {
     tt_undo_left();
-    if (in_draw_clipboard) return;
-    tt::UnwindUndo on_unwind((void *)1, [](void *) { in_draw_clipboard = false; });   /* a viewer of this thread may not come back */
-    in_draw_clipboard = true;
+    if (in_draw_clipboard.get()) return;
+    tt::UnwindUndo on_unwind((void *)1, [](void *) { if (!tt_unwind_ending) in_draw_clipboard.set(false); });   /* a viewer of this thread may not come back */
+    in_draw_clipboard.set(true);
     u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
     on_unwind.back();
     on_unwind.end();
-    in_draw_clipboard = false;
+    in_draw_clipboard.set(false);
 }
 extern "C" bool tt_xproc_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool notify);
 void notify_listeners(bool local_on, bool remote_on)
@@ -3084,7 +3090,7 @@ void tt_clip_process_exit(void)
 {
     DWORD o = __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE);
     if (!o || o != cur_tid()) return;
-    if (tt_window_get(__atomic_load_n(&clip_viewer, __ATOMIC_ACQUIRE))) in_draw_clipboard = true;
+    if (tt_window_get(__atomic_load_n(&clip_viewer, __ATOMIC_ACQUIRE))) in_draw_clipboard.set(true);
     tt_CloseClipboard();
 }
 void tt_ole_thread_exit(tt_thread *t);   /* oledrag.cpp */

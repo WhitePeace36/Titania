@@ -16730,6 +16730,19 @@ class SpeechSynthesizerImpl final : public ISpeechSynthesizer_ {
     };
     ClosableTearOff closable_;
     ~SpeechSynthesizerImpl() { weak_.destroy(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SpeechSynthesizerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            self->weak_.destroy();
+            self->voice_.drain_for_destroy();
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(SpeechSynthesizerImpl *self) { destroy(self); }
 public:
     SpeechSynthesizerImpl()
     {
@@ -16750,7 +16763,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechSynthesizer_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechSynthesis.SpeechSynthesizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

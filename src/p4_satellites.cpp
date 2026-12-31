@@ -1777,9 +1777,20 @@ struct MimeBodyImpl final : IMimeBody_sat {
     bool is_attachment_ = false;
     std::unordered_map<DWORD, MimeOptionVal> options_;
     ~MimeBodyImpl() {
-        src_stream_.reset();
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<MimeBodyImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (tt::ComBoxNode<IStream_sat> *n = self->src_stream_.detach()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            n->release();
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(MimeBodyImpl *self) { destroy(self); }
     static std::string trim_ws(const std::string &s) {
         size_t a = 0, b = s.size();
         while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
@@ -1886,7 +1897,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         *ppv = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
         if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
         *p = IID_IMimeBody_;

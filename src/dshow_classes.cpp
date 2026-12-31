@@ -3658,14 +3658,39 @@ struct ColorConvState {
 };
 
 class ColorConvInAlloc final : public tt::Com<ColorConvInAlloc, IMemAllocator_> {
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ColorConvInAlloc *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IMemAllocator_ *in = self->inner_) {
+                self->inner_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(in);
+            }
+            if (self->state_) {
+                DsRefPtr<ColorConvState> st = std::move(self->state_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                st.reset();
+            }
+            retry.end();
+        }
+        delete self;
+    }
 public:
     IMemAllocator_ *inner_ = nullptr;
     DsRefPtr<ColorConvState> state_;
     ColorConvInAlloc(IMemAllocator_ *in, DsRefPtr<ColorConvState> st)
         : inner_(in), state_(std::move(st)) {}
-    ~ColorConvInAlloc()
+    ~ColorConvInAlloc() = default;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
     {
-        if (inner_) inner_->Release();
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMemAllocator }); }
     HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *act) override { return inner_->SetProperties(req, act); }

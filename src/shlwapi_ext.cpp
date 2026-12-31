@@ -618,10 +618,27 @@ struct PropertyBag final : IPropertyBag_ {
     PropertyBag(HKEY k, DWORD m) : reg_key(k), mode(m) {}
     ~PropertyBag()
     {
-        for (auto &kv : mem) kv.second->release();
         if (reg_key) ADV(RegCloseKey, LONG, HKEY)(reg_key);
         pthread_mutex_destroy(&mu);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PropertyBag *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->mem.empty()) {
+                auto it = self->mem.begin();
+                VariantBox *vb = it->second;
+                self->mem.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (vb) vb->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(PropertyBag *self) { destroy(self); }
 
     bool can_read() const { return (mode & 3u) != STGM_WRITE_; }
     bool can_write() const { return (mode & 3u) == STGM_WRITE_ || (mode & 3u) == STGM_READWRITE_; }
@@ -643,7 +660,7 @@ struct PropertyBag final : IPropertyBag_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) destroy_ms(this);
         return (ULONG)r;
     }
 

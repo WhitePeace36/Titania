@@ -899,7 +899,7 @@ struct ext_sref_fast {
     uintptr_t mark;
     __attribute__((always_inline)) bool acquire(SOCKET h)
     {
-        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking, 0))
+        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking.get(), 0))
             return false;
         tt_object *obj = tt_handle_get_ms((HANDLE)h, TT_OBJ_FILE, nullptr);
         if (__builtin_expect(!obj, 0)) return false;
@@ -2171,8 +2171,10 @@ struct WahNotifyWaiter {
     HANDLE helper = nullptr;
     tt_thread *issuer = nullptr;
     ws_cb apc = nullptr;
+    WahNotifyWaiter *next = nullptr;
 };
-std::vector<WahNotifyWaiter> *g_wah_notify_waiters;
+WahNotifyWaiter *g_wah_notify_head;
+WahNotifyWaiter *g_wah_notify_tail;
 std::atomic<int> g_wah_nonifs_refs{ 0 };
 std::atomic<uint64_t> g_wah_notify_epoch{ 1 };
 
@@ -2464,25 +2466,32 @@ uint32_t tt_wah_notify_waiter_count = 0;
 
 bool tt_wah_notify_cancel(tt_object *o, void *ov, tt_thread *only)
 {
-    std::vector<WahNotifyWaiter> cancel;
+    WahNotifyWaiter *cancel_head = nullptr, **cancel_tail = &cancel_head;
+    uint32_t n = 0;
     pthread_mutex_lock(&g_wah_notify_mu);
-    if (g_wah_notify_waiters) {
-        for (size_t i = 0; i < g_wah_notify_waiters->size(); ) {
-            auto &w = (*g_wah_notify_waiters)[i];
-            if ((!o || w.o.get() == o) && (!ov || w.ov == ov) && (!only || w.issuer == only)) {
-                cancel.push_back(std::move(w));
-                g_wah_notify_waiters->erase(g_wah_notify_waiters->begin() + (ptrdiff_t)i);
-            } else {
-                i++;
-            }
+    WahNotifyWaiter **pp = &g_wah_notify_head, *prev = nullptr;
+    while (WahNotifyWaiter *w = *pp) {
+        if ((!o || w->o.get() == o) && (!ov || w->ov == ov) && (!only || w->issuer == only)) {
+            *pp = w->next;
+            if (w == g_wah_notify_tail) g_wah_notify_tail = prev;
+            w->next = nullptr;
+            *cancel_tail = w;
+            cancel_tail = &w->next;
+            n++;
+        } else {
+            prev = w;
+            pp = &w->next;
         }
     }
-    const uint32_t n = (uint32_t)cancel.size();
     if (n) {
         g_wah_notify_completing.begin();
         pthread_mutex_unlock(&g_wah_notify_mu);
-        for (auto &w : cancel) wah_complete_waiter(w, S_CANCELLED, WSA_OPERATION_ABORTED);
-        cancel.clear();
+        for (WahNotifyWaiter *w = cancel_head; w; ) {
+            WahNotifyWaiter *nx = w->next;
+            wah_complete_waiter(*w, S_CANCELLED, WSA_OPERATION_ABORTED);
+            delete w;
+            w = nx;
+        }
         pthread_mutex_lock(&g_wah_notify_mu);
         g_wah_notify_completing.end(&g_wah_cv);
         __atomic_sub_fetch(&tt_wah_notify_waiter_count, n, __ATOMIC_SEQ_CST);
@@ -2497,7 +2506,8 @@ static WINAPI DWORD tt_WahCloseNotificationHandleHelper(HANDLE h)
 {
     if (!h) return ERROR_INVALID_PARAMETER;
     bool ok = false;
-    std::vector<WahNotifyWaiter> cancel;
+    WahNotifyWaiter *cancel_head = nullptr, **cancel_tail = &cancel_head;
+    uint32_t n = 0;
     {
         tt::ScopedWrLock wl(g_wah_mu);
         if (g_wah_helpers) {
@@ -2509,25 +2519,31 @@ static WINAPI DWORD tt_WahCloseNotificationHandleHelper(HANDLE h)
         }
         if (ok) {
             pthread_mutex_lock(&g_wah_notify_mu);
-            if (g_wah_notify_waiters) {
-                for (size_t i = 0; i < g_wah_notify_waiters->size(); ) {
-                    auto &w = (*g_wah_notify_waiters)[i];
-                    if (w.helper == h) {
-                        cancel.push_back(std::move(w));
-                        g_wah_notify_waiters->erase(g_wah_notify_waiters->begin() + (ptrdiff_t)i);
-                    } else {
-                        i++;
-                    }
+            WahNotifyWaiter **pp = &g_wah_notify_head, *prev = nullptr;
+            while (WahNotifyWaiter *w = *pp) {
+                if (w->helper == h) {
+                    *pp = w->next;
+                    if (w == g_wah_notify_tail) g_wah_notify_tail = prev;
+                    w->next = nullptr;
+                    *cancel_tail = w;
+                    cancel_tail = &w->next;
+                    n++;
+                } else {
+                    prev = w;
+                    pp = &w->next;
                 }
             }
-            if (!cancel.empty()) g_wah_notify_completing.begin();
+            if (n) g_wah_notify_completing.begin();
             pthread_mutex_unlock(&g_wah_notify_mu);
         }
     }
-    const uint32_t n = (uint32_t)cancel.size();
     if (n) {
-        for (auto &w : cancel) wah_complete_waiter(w, S_CANCELLED, WSA_OPERATION_ABORTED);
-        cancel.clear();
+        for (WahNotifyWaiter *w = cancel_head; w; ) {
+            WahNotifyWaiter *nx = w->next;
+            wah_complete_waiter(*w, S_CANCELLED, WSA_OPERATION_ABORTED);
+            delete w;
+            w = nx;
+        }
         pthread_mutex_lock(&g_wah_notify_mu);
         g_wah_notify_completing.end(&g_wah_cv);
         __atomic_sub_fetch(&tt_wah_notify_waiter_count, n, __ATOMIC_SEQ_CST);
@@ -2566,6 +2582,8 @@ static WINAPI DWORD tt_WahWaitForNotification(HANDLE helper, HANDLE h, WSAOV *ov
         if (apc && !tt_code_callable(apc)) return ERROR_INVALID_PARAMETER;
         tt_thread *issuer = tt_thread_has_teb() ? tt_current() : nullptr;
         if (apc && !issuer) return ERROR_INVALID_PARAMETER;
+        WahNotifyWaiter *node = new (std::nothrow) WahNotifyWaiter();
+        if (!node) return ERROR_NOT_ENOUGH_MEMORY;
         if (!apc) tt_overlapped_start(ov);
         if (issuer) tt_thread_ref(issuer);
         /* Dekker-paired with TT_PORT_IO_CLOSED in tt_io_last_close and tt_io_thread_exit. */
@@ -2587,27 +2605,31 @@ static WINAPI DWORD tt_WahWaitForNotification(HANDLE helper, HANDLE h, WSAOV *ov
                 if (tt_io_closed(o.get()) || __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) == 0) {
                     g_wah_notify_completing.begin();
                     closed_fast = true;
+                } else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)0x103u /* STATUS_PENDING */)) {
+                    __atomic_sub_fetch(&tt_wah_notify_waiter_count, 1u, __ATOMIC_SEQ_CST);
+                    err = ERROR_INVALID_PARAMETER;
                 } else {
-                    if (!g_wah_notify_waiters) g_wah_notify_waiters = new (std::nothrow) std::vector<WahNotifyWaiter>;
-                    if (!g_wah_notify_waiters || !tt::try_vec_grow(*g_wah_notify_waiters, g_wah_notify_waiters->size() + 1)) {
-                        __atomic_sub_fetch(&tt_wah_notify_waiter_count, 1u, __ATOMIC_SEQ_CST);
-                        err = ERROR_NOT_ENOUGH_MEMORY;
-                    } else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)0x103u /* STATUS_PENDING */)) {
-                        __atomic_sub_fetch(&tt_wah_notify_waiter_count, 1u, __ATOMIC_SEQ_CST);
-                        err = ERROR_INVALID_PARAMETER;
-                    } else {
-                        g_wah_notify_waiters->push_back(WahNotifyWaiter{ std::move(o), ov, helper, issuer, (ws_cb)apc });
-                    }
+                    node->o = std::move(o);
+                    node->ov = ov;
+                    node->helper = helper;
+                    node->issuer = issuer;
+                    node->apc = (ws_cb)apc;
+                    node->next = nullptr;
+                    if (g_wah_notify_tail) g_wah_notify_tail->next = node;
+                    else g_wah_notify_head = node;
+                    g_wah_notify_tail = node;
+                    node = nullptr;
                 }
                 pthread_mutex_unlock(&g_wah_notify_mu);
             }
         }
+        delete node;
         if (err) {
             if (issuer) tt_thread_unref(issuer);
             return err;
         }
         if (closed_fast) {
-            WahNotifyWaiter w{ std::move(o), ov, helper, issuer, (ws_cb)apc };
+            WahNotifyWaiter w{ std::move(o), ov, helper, issuer, (ws_cb)apc, nullptr };
             wah_complete_waiter(w, S_CANCELLED, WSA_OPERATION_ABORTED);
             pthread_mutex_lock(&g_wah_notify_mu);
             g_wah_notify_completing.end(&g_wah_cv);
@@ -2623,22 +2645,26 @@ static WINAPI DWORD tt_WahNotifyAllProcesses(HANDLE helper)
 {
     if (!wah_helper_valid(helper, 3)) return ERROR_INVALID_PARAMETER;
     g_wah_notify_epoch.fetch_add(1, std::memory_order_acq_rel);
-    std::vector<WahNotifyWaiter> ready;
+    WahNotifyWaiter *ready = nullptr;
     pthread_mutex_lock(&g_wah_notify_mu);
-    if (g_wah_notify_waiters && !g_wah_notify_waiters->empty()) {
-        ready.swap(*g_wah_notify_waiters);
+    if (g_wah_notify_head) {
+        ready = g_wah_notify_head;
+        g_wah_notify_head = g_wah_notify_tail = nullptr;
         g_wah_notify_completing.begin();
     }
     pthread_mutex_unlock(&g_wah_notify_mu);
-    const uint32_t n = (uint32_t)ready.size();
-    if (n) {
-        for (auto &w : ready) {
-            if (tt_io_closed(w.o.get()) || __atomic_load_n(&w.o->handles, __ATOMIC_ACQUIRE) == 0)
-                wah_complete_waiter(w, S_CANCELLED, WSA_OPERATION_ABORTED);
+    if (ready) {
+        uint32_t n = 0;
+        for (WahNotifyWaiter *w = ready; w; ) {
+            WahNotifyWaiter *nx = w->next;
+            if (tt_io_closed(w->o.get()) || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) == 0)
+                wah_complete_waiter(*w, S_CANCELLED, WSA_OPERATION_ABORTED);
             else
-                wah_complete_waiter(w, 0, 0);
+                wah_complete_waiter(*w, 0, 0);
+            delete w;
+            w = nx;
+            n++;
         }
-        ready.clear();
         pthread_mutex_lock(&g_wah_notify_mu);
         g_wah_notify_completing.end(&g_wah_cv);
         __atomic_sub_fetch(&tt_wah_notify_waiter_count, n, __ATOMIC_SEQ_CST);

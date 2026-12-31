@@ -6,6 +6,8 @@ bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include "nt_io.h"
 #include "fingerprint.h"
 #include "util/try_alloc.h"
+#include "util/fiber_tls.h"
+#include "util/unwind_undo.h"
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
@@ -304,7 +306,7 @@ struct alignas(64) tt_sock {
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
      * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
      * it. WSAEventSelect keeps both; WSAAsyncSelect starts over. */
-    tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0, deferred_reenable = 0; int errs[10] = {};
+    tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0, deferred_reenable = 0; bool ev_bind_oom = false; int errs[10] = {};
     HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
     int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
     std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
@@ -363,7 +365,7 @@ typedef struct { SOCKET fd; SHORT events, revents; } WSAPOLLFD;
 /* defined in one ws2_32*.cpp file and used by the others */
 namespace tt_ws2 {
 struct sref; struct pin_table;
-extern __thread bool in_blocking, cancel_blocking;
+extern tt::FiberVal<bool> in_blocking, cancel_blocking;
 extern int ep_fd, ep_wake, nt_fd;
 void notify_drain();
 int notify_arm_locked(tt_sock *s, int fd);
@@ -557,7 +559,7 @@ int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);
 struct queue_wait { const uint32_t *len; uint32_t *waiting; const bool *shut; };   /* a wait for a queue of the socket instead of its fd */
 bool wait_fd(sref &r, short ev, DWORD ms, bool alertable = true, const queue_wait *q = nullptr);
-bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true, const queue_wait *q = nullptr);
+[[gnu::noinline]] bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true, const queue_wait *q = nullptr);
 int wait_queue(sref &r, bool read, DWORD ms, bool alertable = true, bool mind_shut = true);
 bool winsock2_caller();
 extern __thread int wsa_error;
@@ -708,7 +710,10 @@ struct sref {
     bool get(SOCKET h)
     {
         if (not_started()) return false;
-        if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
+        if (__builtin_expect(in_blocking.get(), 0)) {
+            tt_undo_left();
+            if (in_blocking.get()) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
+        }
         owner = sock_thread();
         if (!mark) mark = (uintptr_t)this;
         if (owner) if (pin_table *pt = (pin_table *)owner->sock_pins; pt && pt->n && pt->low < cur_sp())

@@ -571,10 +571,23 @@ struct AggStdMarshalInner final : tt::IUnknown {
     {
         marshal_iface.owner = this;
     }
-    ~AggStdMarshalInner()
+    ~AggStdMarshalInner() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (stdm) stdm->Release();
+        auto *self = static_cast<AggStdMarshalInner *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IMarshal_ *m = self->stdm) {
+                self->stdm = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(m);
+            }
+            retry.end();
+        }
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(AggStdMarshalInner *self) { destroy(self); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -607,7 +620,7 @@ struct AggStdMarshalInner final : tt::IUnknown {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) tt_com_delete_ms(this);
+        if (r == 0) destroy_ms(this);
         return (ULONG)r;
     }
 };

@@ -26970,3 +26970,16 @@ src/seh_host_unwind.cpp                ^test_h65_p0_dlk1_1440\b
 src/fiber.cpp                          ^test_h65_p0_dlk1_1440\b
 src/rpc_rt.cpp                         ^test_h65_p0_dlk1_1440\b
 tests/test_h65_p0_dlk1_1440.c          ^test_h65_p0_dlk1_1440\b
+src/ws2_32.cpp                         ^test_h65_p1_dlk3_1440\b
+src/ws2_32_ext.cpp                     ^test_h65_p1_dlk3_1440\b
+src/ws2_32_internal.h                  ^test_h65_p1_dlk3_1440\b
+src/ws2_32_sock.cpp                    ^test_h65_p1_dlk3_1440\b
+src/ws2_32_ws1.cpp                     ^test_h65_p1_dlk3_1440\b
+src/clipboard.cpp                      ^test_h65_p1_dlk3_1440\b
+src/shlwapi_ext.cpp                    ^test_h65_p1_dlk3_1440\b
+src/p4_satellites.cpp                  ^test_h65_p1_dlk3_1440\b
+src/winrt_classes_ext.cpp              ^test_h65_p1_dlk3_1440\b
+src/dshow_classes.cpp                  ^test_h65_p1_dlk3_1440\b
+src/marshal.cpp                        ^test_h65_p1_dlk3_1440\b
+src/combase_winrt_co_ext.cpp           ^test_h65_p1_dlk3_1440\b
+tests/test_h65_p1_dlk3_1440.c          ^test_h65_p1_dlk3_1440\b
