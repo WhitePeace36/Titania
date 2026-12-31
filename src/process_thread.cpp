@@ -2015,9 +2015,9 @@ static void rundown_terminated_body(tt_thread *t)
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
     ::tt_com_thread_terminated(t);   /* COM apartment/MTA holds of a thread that bypassed tt_com_thread_exit */
     ::tt_user_thread_terminated(t);   /* the senders of its messages */
-    ::tt_fiber_thread_terminated(t);   /* per-fiber TLS, held_parks, cross_parks, and borrowed conv_stacks */
     thread_let_go(t, THREAD_STOPPED);
     susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
+    ::tt_fiber_thread_terminated(t);   /* per-fiber TLS, held_parks, cross_parks, and borrowed conv_stacks */
     ::tt_console_thread_gone(t);
 }
 void tt_process::rundown_terminated(tt_thread *t)

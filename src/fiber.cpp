@@ -175,7 +175,7 @@ static bool ntb_rec_in_range(const tt_ntb_host_frame *r, uintptr_t lo, uintptr_t
 /* Release any migrated host-stack park holds owned by another thread once this thread has left them. */
 static void fiber_release_held_slow(tt_thread *t, uintptr_t cur_sp, bool exiting)
 {
-    pthread_mutex_lock(&conv_fiber_lock);
+    tt::ScopedLock l(conv_fiber_lock);
     for (size_t i = 0; i < held_parks.size(); ) {
         tt_held_park &h = held_parks[i];
         if (h.holder_serial != t->serial) { i++; continue; }
@@ -206,7 +206,6 @@ static void fiber_release_held_slow(tt_thread *t, uintptr_t cur_sp, bool exiting
         i++;
     }
     sync_park_pending_locked();
-    pthread_mutex_unlock(&conv_fiber_lock);
 }
 static void fiber_reclaim_parked_slow(tt_thread *t, uintptr_t cur_sp)
 {
@@ -500,7 +499,8 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
     if (!t) return;
     const bool self = pthread_equal(t->pthread, pthread_self());
     const bool stopped = self || __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == 1;
-    if (stopped) {
+    if (!stopped) return;
+    {
         const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();
         auto &ft_slot = *(tt_fiber_tls **)((intptr_t)&tt_cur_fiber_tls + there);
         tt_fiber_tls *ft = nullptr;
@@ -514,7 +514,7 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
         fiber_release_held_slow(t, 0, true);
     if (__builtin_expect(__atomic_load_n(&cross_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
-        pthread_mutex_lock(&conv_fiber_lock);
+        tt::ScopedLock l(conv_fiber_lock);
         for (size_t i = 0; i < cross_parks.size(); ) {
             if (cross_parks[i].owner_serial == t->serial) {
                 cross_parks[i] = cross_parks.back();
@@ -524,51 +524,51 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
             i++;
         }
         sync_park_pending_locked();
-        pthread_mutex_unlock(&conv_fiber_lock);
     }
     if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
     const uintptr_t cur_sp = self ? (uintptr_t)__builtin_frame_address(0) : 0;
     tt_fiber_park *to_wake = nullptr;
     struct stack_unmap { void *base, *end; };
     std::vector<stack_unmap> to_unmap;
-    pthread_mutex_lock(&conv_fiber_lock);
-    for (size_t i = 0; i < conv_stacks.size(); ) {
-        tt_conv_stack *e = conv_stacks[i];
-        if (e->orig_serial == t->serial) {
-            if (!e->borrower_serial && !e->park && (!e->fiber || e->fiber->runner == t)) {
-                if (e->fiber) {
-                    e->fiber->runner = nullptr;
-                    e->fiber->conv = nullptr;
+    {
+        tt::ScopedLock l(conv_fiber_lock);
+        for (size_t i = 0; i < conv_stacks.size(); ) {
+            tt_conv_stack *e = conv_stacks[i];
+            if (e->orig_serial == t->serial) {
+                if (!e->borrower_serial && !e->park && (!e->fiber || e->fiber->runner == t)) {
+                    if (e->fiber) {
+                        e->fiber->runner = nullptr;
+                        e->fiber->conv = nullptr;
+                    }
+                    conv_stack_erase_locked(i);
+                    free(e);
+                    continue;
                 }
+                e->orig_serial = 0;
+            }
+            const bool off_stack = !self || cur_sp < (uintptr_t)e->dealloc || cur_sp >= (uintptr_t)e->stack_base;
+            if (e->borrower_serial == t->serial && off_stack) {
+                if (e->park) {
+                    e->park->next = to_wake;
+                    to_wake = e->park;
+                    e->park = nullptr;
+                }
+                if (e->alloc_size) to_unmap.push_back({ e->dealloc, e->stack_base });
                 conv_stack_erase_locked(i);
                 free(e);
                 continue;
             }
-            e->orig_serial = 0;
-        }
-        const bool off_stack = stopped && (!self || cur_sp < (uintptr_t)e->dealloc || cur_sp >= (uintptr_t)e->stack_base);
-        if (e->borrower_serial == t->serial && off_stack) {
-            if (e->park) {
-                e->park->next = to_wake;
-                to_wake = e->park;
-                e->park = nullptr;
+            if (e->fiber && e->fiber->runner == t && off_stack) {
+                e->fiber->runner = nullptr;
+                if (e->park) {
+                    e->park->next = to_wake;
+                    to_wake = e->park;
+                    e->park = nullptr;
+                }
             }
-            if (e->alloc_size) to_unmap.push_back({ e->dealloc, e->stack_base });
-            conv_stack_erase_locked(i);
-            free(e);
-            continue;
+            i++;
         }
-        if (e->fiber && e->fiber->runner == t && off_stack) {
-            e->fiber->runner = nullptr;
-            if (e->park) {
-                e->park->next = to_wake;
-                to_wake = e->park;
-                e->park = nullptr;
-            }
-        }
-        i++;
     }
-    pthread_mutex_unlock(&conv_fiber_lock);
     for (const auto &u : to_unmap) {
         tt_pe_stack_gone(u.base, u.end);
         tt_vm_stack_free(u.base);

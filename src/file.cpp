@@ -3489,7 +3489,7 @@ static void file_nt_req_repush(void *p)
 static void file_nt_req_drain(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_file_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_file_nt_req_drain_hook);
         return;
     }

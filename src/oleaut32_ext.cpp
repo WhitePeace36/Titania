@@ -6262,7 +6262,12 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             }
             t->disown();
         }
-        self->custdata.clear();
+        while (!self->custdata.empty()) {
+            auto sp = std::move(self->custdata.back().second);
+            self->custdata.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            sp.reset();
+        }
         while (!self->imp_entries.empty()) {
             auto *ti = self->imp_entries.back().ti;
             self->imp_entries.pop_back();

@@ -740,7 +740,7 @@ static void repush_retired_exp_pins(void *p)
 static void drain_retired_exp_pins(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_exp_pin_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_orpc_exp_pin_drain_hook);
         return;
     }
@@ -3543,7 +3543,7 @@ void drain_retired_calls()
     if (!__atomic_load_n(&retired_sta_head, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&retired_mta_head, __ATOMIC_ACQUIRE))
         return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_orpc_call_drain_hook);
         return;
     }

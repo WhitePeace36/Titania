@@ -53,7 +53,7 @@ void afd_nt_req_repush(void *p)
 void afd_nt_req_drain(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_afd_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_afd_nt_req_drain_hook);
         return;
     }
@@ -684,7 +684,7 @@ static void afd_probe_repush(void *p)
 static void afd_drain_retired_probes()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_afd_probes, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_afd_probe_drain_hook);
         return;
     }
