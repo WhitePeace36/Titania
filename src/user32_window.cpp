@@ -2405,7 +2405,7 @@ static WINAPI BOOL destroy_window_ms(tt_window *w, destroy_how how)
     { tt_gl_window_destroyed(w->hwnd, false); }   /* its EGL surface, before the Wayland one goes */
     { tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (old_wl) tt_wl_destroy(old_wl);
-    w->fullscreen = false; w->fs_pending = false; w->fs_req = 0; w->fs_stripped_style = 0;
+    w->fullscreen = false; w->fs_pending = false; w->fs_req = 0; w->fs_saved = false;
     if (w->fs_emu_mode) {
         int em = w->fs_emu_mon;
         w->fs_emu_mode = false;
