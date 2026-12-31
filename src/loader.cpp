@@ -1159,8 +1159,13 @@ static const BuiltinAddrIndex *builtin_addr_index_get()
         int pri = builtin_dll_priority(t->dll);
         for (size_t i = 0; i < count; i++) {
             const void *fn = t->exports[i].fn;
-            if (fn && !hidden_export(t->exports[i].name))
+            if (fn && !hidden_export(t->exports[i].name)) {
+                if (!tt::try_vec_grow(ni->entries, ni->entries.size() + 1u)) {
+                    delete ni;
+                    return idx;
+                }
                 ni->entries.push_back({ fn, t->dll, pri, order });
+            }
         }
     }
     std::sort(ni->entries.begin(), ni->entries.end(), [](const BuiltinAddrEntry &a, const BuiltinAddrEntry &b) {

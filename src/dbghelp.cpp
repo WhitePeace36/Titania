@@ -483,7 +483,8 @@ module_info *insert_mod_sorted(sym_process *p, module_info &&mi)
                                [](const module_info &m, DWORD64 b) { return m.base < b; });
     if (it != p->mods.end() && it->base == mi.base) return &*it;
     size_t pos = (size_t)(it - p->mods.begin());
-    p->mods.insert(it, std::move(mi));
+    if (!tt::try_vec_grow(p->mods, p->mods.size() + 1u)) return nullptr;
+    p->mods.insert(p->mods.begin() + (ptrdiff_t)pos, std::move(mi));
     if (pos > 0 && p->mods[pos - 1].size && p->mods[pos - 1].base + p->mods[pos - 1].size > p->mods[pos].base)
         p->mods_overlap = true;
     if (pos + 1 < p->mods.size() && p->mods[pos].size && p->mods[pos].base + p->mods[pos].size > p->mods[pos + 1].base)
@@ -1332,6 +1333,15 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
             return 0;
         }
         /* overlap: if new base falls strictly inside an existing module, unload that existing module */
+        size_t drop_n = 0;
+        for (const auto &em : p->mods) {
+            if (base > em.base && em.size && base < em.base + em.size && em.dia_session_box) drop_n++;
+        }
+        if ((drop_n && !tt::try_vec_grow(drop_dia, drop_n)) ||
+            !tt::try_vec_grow(p->mods, p->mods.size() + 1u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
         for (size_t i = 0; i < p->mods.size(); ) {
             if (base > p->mods[i].base && p->mods[i].size && base < p->mods[i].base + p->mods[i].size) {
                 if (p->mods[i].dia_session_box)
@@ -1944,8 +1954,9 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
             for (size_t i = 0; i < mod.syms.size(); i++) {
                 std::string dn = sym_display_name(mod.syms[i], mod, p->options);
                 if (!wild_match(fnpat.c_str(), dn.c_str())) continue;
-                hits.push_back({ mod.syms[i], mod.base, (ULONG)(i + 1) });
-                hits.back().s.name = std::move(dn);
+                if (!tt::try_vec_grow(hits, hits.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                sym cp{ mod.syms[i].addr, std::move(dn), mod.syms[i].size, mod.syms[i].flags, mod.syms[i].tag };
+                hits.push_back({ std::move(cp), mod.base, (ULONG)(i + 1) });
             }
         }
     }
@@ -3718,9 +3729,11 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         case 7: /* TI_FINDCHILDREN */ {
             size_t avail = fc_start < eff->children.size()
                 ? std::min((size_t)fc_count, eff->children.size() - fc_start) : 0;
-            if (avail > 0)
+            if (avail > 0) {
+                if (!tt::try_vec_grow(out_children, avail)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 out_children.assign(eff->children.begin() + (ptrdiff_t)fc_start,
                                     eff->children.begin() + (ptrdiff_t)(fc_start + avail));
+            }
             out_kind = 4; break;
         }
         case 8: /* TI_GET_DATAKIND */
@@ -4720,7 +4733,12 @@ BOOL sym_find_file_in_path_t(HANDLE process, const C *raw_search, const C *raw_f
         if (!p) return FALSE;
         if (!has_sp) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { st.sp.assign(u); free(u); }
+            if (u) {
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(st.sp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                st.sp.assign(u, ulen);
+                free(u);
+            }
         }
     }
 
@@ -4815,7 +4833,12 @@ BOOL sym_get_symbol_file_t(HANDLE process, const std::string *opt_sym_path, cons
         tt::ScopedLock l(sym_lock);
         if (sym_process *p = find_proc(process)) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { sp.assign(u); free(u); }
+            if (u) {
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(sp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                sp.assign(u, ulen);
+                free(u);
+            }
         }
     }
     std::string img_dir = dir_of_path(image_file);
@@ -5129,7 +5152,11 @@ static BOOL add_symbol_impl(HANDLE process, ULONG64 base, const std::string &nam
     load_symbols(p, *m);
     sym ns;
     ns.addr = addr;
-    ns.name = name;
+    if (!tt::try_str_reserve(ns.name, name.size()) || !tt::try_vec_grow(m->syms, m->syms.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    ns.name.assign(name);
     ns.size = size;
     ns.flags = flags | 0x1000u /* SYMFLAG_VIRTUAL */;
     auto it = std::lower_bound(m->syms.begin(), m->syms.end(), addr, [](const sym &s, DWORD64 a) { return s.addr < a; });
@@ -5246,15 +5273,25 @@ static BOOL enum_source_files_t(HANDLE process, ULONG64 base, const C *raw_mask,
             found_mod = true;
             load_pdb(p, mod);
             std::unordered_set<std::string> seen;
-            auto add_if = [&](const std::string &fn) {
-                if (fn.empty()) return;
+            auto add_if = [&](const std::string &fn) -> bool {
+                if (fn.empty()) return true;
                 if (!wild_match(filepat.c_str(), fn.c_str()) &&
                     !wild_match(filepat.c_str(), file_of_path(fn).c_str()))
-                    return;
-                if (seen.insert(fn).second) hits.push_back({ mod.base, fn });
+                    return true;
+                if (seen.find(fn) != seen.end()) return true;
+                std::string k, hfn;
+                if (!tt::try_str_reserve(k, fn.size()) || !tt::try_str_reserve(hfn, fn.size()) ||
+                    !tt::try_vec_grow(hits, hits.size() + 1u))
+                    return false;
+                k.assign(fn);
+                hfn.assign(fn);
+                if (!tt::try_hash_insert_probe(seen)) return false;
+                seen.insert(std::move(k));
+                hits.push_back({ mod.base, std::move(hfn) });
+                return true;
             };
-            for (const auto &le : mod.lines) add_if(le.file);
-            for (const auto &se : mod.srcsrv) add_if(se.file);
+            for (const auto &le : mod.lines) if (!add_if(le.file)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            for (const auto &se : mod.srcsrv) if (!add_if(se.file)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
         if (!found_mod) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
     }
@@ -5534,7 +5571,13 @@ static WINAPI BOOL tt_SymEnumerateModules64(HANDLE process, BOOL (WINAPI *cb)(co
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
         if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-        for (const auto &m : p->mods) st_box->hits.push_back({ m.name, m.base });
+        if (!tt::try_vec_grow(st_box->hits, p->mods.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (const auto &m : p->mods) {
+            std::string nm;
+            if (!tt::try_str_reserve(nm, m.name.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            nm.assign(m.name);
+            st_box->hits.push_back({ std::move(nm), m.base });
+        }
     }
     DbgGuestBuf gbuf;
     for (const auto &h : st_box->hits) {
@@ -5559,7 +5602,13 @@ static WINAPI BOOL tt_SymEnumerateModulesW64(HANDLE process, BOOL (WINAPI *cb)(c
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
         if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-        for (const auto &m : p->mods) st_box->hits.push_back({ m.name, m.base });
+        if (!tt::try_vec_grow(st_box->hits, p->mods.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (const auto &m : p->mods) {
+            std::string nm;
+            if (!tt::try_str_reserve(nm, m.name.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            nm.assign(m.name);
+            st_box->hits.push_back({ std::move(nm), m.base });
+        }
     }
     DbgGuestBuf gbuf;
     for (const auto &h : st_box->hits) {
@@ -5585,7 +5634,13 @@ static WINAPI BOOL tt_SymEnumerateModules(HANDLE process, BOOL (WINAPI *cb)(cons
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
         if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-        for (const auto &m : p->mods) st_box->hits.push_back({ m.name, m.base });
+        if (!tt::try_vec_grow(st_box->hits, p->mods.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (const auto &m : p->mods) {
+            std::string nm;
+            if (!tt::try_str_reserve(nm, m.name.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            nm.assign(m.name);
+            st_box->hits.push_back({ std::move(nm), m.base });
+        }
     }
     DbgGuestBuf gbuf;
     for (const auto &h : st_box->hits) {
@@ -5695,6 +5750,7 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
                     if (sym_tag && s.tag != sym_tag) continue;
                     std::string dn = sym_display_name(s, m, p->options);
                     if (mask && *mask && !sym_match_impl(dn.c_str(), mask, case_sens)) continue;
+                    if (!tt::try_vec_grow(hits, hits.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                     hits.push_back({ m.base, s.addr, sidx, 0, s.size, s.flags, s.tag, std::move(dn) });
                 }
             }
@@ -5707,7 +5763,10 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
                     if (sym_tag && t.tag != sym_tag) continue;
                     if (address) continue;
                     if (mask && *mask && !sym_match_impl(t.name.c_str(), mask, case_sens)) continue;
-                    hits.push_back({ m.base, 0, t.id, t.id, t.has_length ? (ULONG)t.length : 0u, 0, t.tag, t.name });
+                    std::string tn;
+                    if (!tt::try_str_reserve(tn, t.name.size()) || !tt::try_vec_grow(hits, hits.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    tn.assign(t.name);
+                    hits.push_back({ m.base, 0, t.id, t.id, t.has_length ? (ULONG)t.length : 0u, 0, t.tag, std::move(tn) });
                 }
             }
         }
@@ -8409,8 +8468,19 @@ static WINAPI void *tt_MapDebugInformation(HANDLE file_handle, char *file_name, 
             free(up);
         }
     }
-    tt::ScopedLock l(sym_lock);
-    mapped_dbg_infos.insert(info);
+    bool inserted = false;
+    {
+        tt::ScopedLock l(sym_lock);
+        if (tt::try_hash_insert_probe(mapped_dbg_infos)) {
+            mapped_dbg_infos.insert(info);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        free(info);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return info;
 }
 
@@ -8574,7 +8644,7 @@ static WINAPI BOOL tt_SymEnumProcesses(BOOL (WINAPI *cb)(HANDLE, void *), void *
     auto &handles = *handles_box;
     {
         tt::ScopedLock l(sym_lock);
-        handles.reserve(procs.size());
+        if (!tt::try_vec_grow(handles, procs.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         for (sym_process *p : procs) handles.push_back(p->handle);
     }
     for (HANDLE h : handles) {
@@ -8598,7 +8668,13 @@ static WINAPI BOOL tt_SymEnumSourceFileTokens(HANDLE process, ULONG64 base, BOOL
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_pdb(p, *m);
-        for (const auto &e : m->srcsrv) toks.push_back(e.token_a);
+        if (!tt::try_vec_grow(toks, m->srcsrv.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (const auto &e : m->srcsrv) {
+            std::string tk;
+            if (!tt::try_str_reserve(tk, e.token_a.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            tk.assign(e.token_a);
+            toks.push_back(std::move(tk));
+        }
     }
     DbgGuestBuf gbuf;
     for (const auto &t : toks) {
@@ -8644,13 +8720,18 @@ static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C>
                                    [](const sym &s, DWORD64 a) { return s.addr < a; });
         for (size_t i = (size_t)(lo - m->syms.begin()), end = (size_t)(hi - m->syms.begin()); i < end; i++) {
             const sym &s = m->syms[i];
-            if (s.addr == addr || (s.addr <= addr && s.size > 0 && addr < s.addr + s.size))
-                hits.push_back({ m->base, s.addr, (ULONG)(i + 1), s.size, s.flags, s.tag, sym_display_name(s, *m, p->options) });
+            if (s.addr == addr || (s.addr <= addr && s.size > 0 && addr < s.addr + s.size)) {
+                std::string dn = sym_display_name(s, *m, p->options);
+                if (!tt::try_vec_grow(hits, hits.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                hits.push_back({ m->base, s.addr, (ULONG)(i + 1), s.size, s.flags, s.tag, std::move(dn) });
+            }
         }
         if (hits.empty()) {
             std::string n; DWORD64 sa = 0, mb = 0; ULONG idx = 0; const sym *hs = nullptr;
-            if (lookup(p, addr, &n, &sa, &mb, &idx, &hs))
-                hits.push_back({ mb, sa, idx, hs ? hs->size : 0, hs ? hs->flags : 0, hs ? hs->tag : 10u, n });
+            if (lookup(p, addr, &n, &sa, &mb, &idx, &hs)) {
+                if (!tt::try_vec_grow(hits, hits.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                hits.push_back({ mb, sa, idx, hs ? hs->size : 0, hs ? hs->flags : 0, hs ? hs->tag : 10u, std::move(n) });
+            }
         }
     }
     struct { SYMBOL_INFO_T<C> si; C extra[512]; } buf;
@@ -8759,7 +8840,12 @@ static WINAPI HANDLE tt_SymFindDebugInfoFile(HANDLE process, const char *file_na
         if (!p) return nullptr;
         if (!p->search.empty()) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { st->sp.assign(u); free(u); }
+            if (u) {
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(st->sp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                st->sp.assign(u, ulen);
+                free(u);
+            }
         }
     }
     if (st->fn.empty()) return nullptr;
@@ -8777,7 +8863,12 @@ static WINAPI HANDLE tt_SymFindDebugInfoFileW(HANDLE process, const WCHAR *file_
         if (!p) return nullptr;
         if (!p->search.empty()) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { st->sp.assign(u); free(u); }
+            if (u) {
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(st->sp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                st->sp.assign(u, ulen);
+                free(u);
+            }
         }
     }
     if (!read_guest_wstr(file_name, st->fn) || st->fn.empty() || !debug_file_path) {
@@ -8802,7 +8893,12 @@ static WINAPI HANDLE tt_SymFindExecutableImage(HANDLE process, const char *file_
         if (!p) return nullptr;
         if (!p->search.empty()) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { st->sp.assign(u); free(u); }
+            if (u) {
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(st->sp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                st->sp.assign(u, ulen);
+                free(u);
+            }
         }
     }
     return find_file_in_path_open<char>(*st, image_file_path, cb, caller_data);
@@ -8819,7 +8915,12 @@ static WINAPI HANDLE tt_SymFindExecutableImageW(HANDLE process, const WCHAR *fil
         if (!p) return nullptr;
         if (!p->search.empty()) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { st->sp.assign(u); free(u); }
+            if (u) {
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(st->sp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                st->sp.assign(u, ulen);
+                free(u);
+            }
         }
     }
     if (!read_guest_wstr(file_name, st->fn) || st->fn.empty() || !image_file_path) {
@@ -10367,9 +10468,13 @@ static WINAPI void tt_wdbg_lminfo(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG 
             for (const auto &m : p->mods) {
                 if (!a.empty() && strcasecmp(m.name.c_str(), a.c_str())) continue;
                 char row[256];
-                snprintf(row, sizeof(row), "%016llx %016llx %s (syms=%zu)\n",
+                int rn = snprintf(row, sizeof(row), "%016llx %016llx %s (syms=%zu)\n",
                          (unsigned long long)m.base, (unsigned long long)(m.base + m.size), m.name.c_str(), m.syms.size());
-                lines.emplace_back(row);
+                size_t rlen = rn > 0 ? std::min<size_t>((size_t)rn, sizeof(row) - 1u) : 0u;
+                std::string rs;
+                if (!tt::try_str_reserve(rs, rlen) || !tt::try_vec_grow(lines, lines.size() + 1u)) break;
+                rs.assign(row, rlen);
+                lines.push_back(std::move(rs));
             }
         }
     }
@@ -10442,11 +10547,17 @@ static WINAPI void tt_wdbg_srcfiles(HANDLE proc, HANDLE thread, ULONG64 pc, ULON
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(proc);
         if (p) {
+            bool oom = false;
             for (const auto &m : p->mods) {
                 for (const auto &se : m.srcsrv) {
-                    if (a.empty() || strcasestr(se.file.c_str(), a.c_str()))
-                        files.push_back(se.file);
+                    if (a.empty() || strcasestr(se.file.c_str(), a.c_str())) {
+                        std::string sf;
+                        if (!tt::try_str_reserve(sf, se.file.size()) || !tt::try_vec_grow(files, files.size() + 1u)) { oom = true; break; }
+                        sf.assign(se.file);
+                        files.push_back(std::move(sf));
+                    }
                 }
+                if (oom) break;
             }
         }
     }

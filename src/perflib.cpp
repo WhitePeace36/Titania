@@ -1076,13 +1076,16 @@ static WINAPI ULONG tt_PerfQueryCounterData(HANDLE hQuery, PerfDataHeader *pData
                     for (const InstEntry *ie : p->instances) {
                         if (!(ie->set_guid == item.set_guid)) continue;
                         if (!multi_set) {
+                            if (!tt::try_vec_grow(matches, matches.size() + 1u)) return ERR_OUTOFMEMORY;
                             matches.push_back({ ie, pcs });
                             break;
                         }
                         if (item.instance_id != PERF_WILDCARD_INST_ID && ie->instance_id != item.instance_id)
                             continue;
-                        if (wildcard_inst || u16_ieq(ie->name, item.instance_name))
+                        if (wildcard_inst || u16_ieq(ie->name, item.instance_name)) {
+                            if (!tt::try_vec_grow(matches, matches.size() + 1u)) return ERR_OUTOFMEMORY;
                             matches.push_back({ ie, pcs });
+                        }
                     }
                     if (!multi_set && !matches.empty()) break;
                 }
@@ -1191,7 +1194,10 @@ static WINAPI ULONG tt_PerfEnumerateCounterSet(const WCHAR *szMachine, GUID *pCo
                 for (Counterset *s : p->sets) {
                     bool dup = false;
                     for (const GUID &g : guids) if (g == s->info.CounterSetGuid) { dup = true; break; }
-                    if (!dup) guids.push_back(s->info.CounterSetGuid);
+                    if (!dup) {
+                        if (!tt::try_vec_grow(guids, guids.size() + 1u)) return ERR_OUTOFMEMORY;
+                        guids.push_back(s->info.CounterSetGuid);
+                    }
                 }
             }
         }
@@ -1312,14 +1318,15 @@ static WINAPI ULONG tt_PerfQueryCounterSetRegistrationInfo(const WCHAR *szMachin
         case PERF_REG_COUNTER_HELP_STRINGS: {
             bool help = (requestCode == PERF_REG_COUNTER_HELP_STRINGS);
             std::vector<std::u16string> strs;
-            strs.reserve(cs->counters.size());
+            if (!tt::try_vec_grow(strs, cs->counters.size())) return ERR_OUTOFMEMORY;
             for (const PerfCounterInfo &c : cs->counters) {
                 if (help) {
-                    strs.push_back(u"");
+                    strs.emplace_back();
                 } else {
                     char buf[32];
-                    snprintf(buf, sizeof buf, "Counter_%lu", (unsigned long)c.CounterId);
+                    int n = snprintf(buf, sizeof buf, "Counter_%lu", (unsigned long)c.CounterId);
                     std::u16string ws;
+                    if (n > 0 && !tt::try_str_reserve(ws, (size_t)n)) return ERR_OUTOFMEMORY;
                     for (const char *p = buf; *p; p++) ws.push_back((char16_t)(unsigned char)*p);
                     strs.push_back(std::move(ws));
                 }

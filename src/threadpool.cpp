@@ -3887,7 +3887,7 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
     p->stack_reserve = reserve; p->stack_commit = commit;   /* a new pool's workers get the program's stack sizes, as threads do */
     pthread_mutex_lock(&pools_lock);
     if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
-    if (!live_pools) { pthread_mutex_unlock(&pools_lock); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!live_pools || !tt::try_vec_grow(*live_pools, live_pools->size() + 1u)) { pthread_mutex_unlock(&pools_lock); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     live_pools->push_back(p);
     pthread_mutex_unlock(&pools_lock);
     tp_reg(p, TP_KIND_POOL);
@@ -4384,7 +4384,7 @@ static tp_pool *timer_thread_pool(void)
         tp_reg(p, TP_KIND_POOL);
         tt::ScopedLock l(pools_lock);
         if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
-        if (live_pools) live_pools->push_back(p);
+        if (live_pools && tt::try_vec_grow(*live_pools, live_pools->size() + 1u)) live_pools->push_back(p);
         return p;
     }();
     return d;
@@ -4756,7 +4756,14 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     if (self && !(self->flags & WT_EXECUTEINTIMERTHREAD)) self_dropping = (__atomic_load_n(&self->tp->owner.state, __ATOMIC_ACQUIRE) & ST_DROP) != 0;
     /* a queue being deleted already (a second DeleteTimerQueueEx; review 246 L2: it replaced the first one's event,
      * which then waited for ever), or self's other callback waits for this one (review 246 L1): fails at once */
-    if (q->deleting || self_dropping) {
+    size_t ts_n = 0;
+    if (!q->deleting && !self_dropping) {
+        for (legacy_timer *l = q->timers_head; l; l = l->q_next)
+            if (l != self && !l->deleted) ts_n++;
+    }
+    std::vector<legacy_timer *> ts;
+    const bool ts_oom = !q->deleting && !self_dropping && ts_n && !tt::try_vec_grow(ts, ts_n);
+    if (q->deleting || self_dropping || ts_oom) {
         pthread_mutex_unlock(&q->lock);
         if (tr) {
             tt_object *ev_obj = nullptr;
@@ -4774,11 +4781,10 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
             ev_pin = tt::Ref();
             tq_unref(q);
         }
-        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+        tt_set_last_error(ts_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_HANDLE); return FALSE;
     }
     /* the timers this call deletes: those no DeleteTimerQueueTimer claimed (review 246 M1); the others are already
      * going and only waited for (they stay in q->timers until freed) */
-    std::deque<legacy_timer *> ts;
     for (legacy_timer *l = q->timers_head; l; l = l->q_next) if (l != self && !l->deleted) { l->deleted = true; ts.push_back(l); }
     size_t live = q->timers_count;
     bool going = live > ts.size() + (self ? 1 : 0);   /* claimed by others, not gone yet */

@@ -1272,8 +1272,19 @@ static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u
         pCH(h);
         if (!ok) { tt_set_last_error(err); return FALSE; }
     }
+    std::string key = to_lower_ascii(ms);
+    VolMountEntry val{ ms, vs };
     tt::ScopedWrLock lk(g_dosdev_lock);
-    g_vol_mounts[to_lower_ascii(ms)] = { ms, vs };
+    auto it = g_vol_mounts.find(key);
+    if (it != g_vol_mounts.end()) {
+        it->second = std::move(val);
+    } else {
+        if (!tt::try_hash_insert_probe(g_vol_mounts)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_vol_mounts.emplace(std::move(key), std::move(val));
+    }
     return TRUE;
 }
 
@@ -1588,7 +1599,16 @@ static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16stri
     if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
     const std::string key = { (char)('a' + drive), ':', '\\' };
     tt::ScopedWrLock lk(g_dosdev_lock);
-    g_vol_labels[key] = std::move(lbl);
+    auto it = g_vol_labels.find(key);
+    if (it != g_vol_labels.end()) {
+        it->second = std::move(lbl);
+    } else {
+        if (!tt::try_hash_insert_probe(g_vol_labels)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_vol_labels.emplace(key, std::move(lbl));
+    }
     return TRUE;
 }
 
@@ -3458,12 +3478,25 @@ static mailslot_core *mailslot_attach_core(int io_fd, mailslot_shm_hdr *hdr, con
     }
     auto *c = new (std::nothrow) mailslot_core();
     if (!c) { munmap(hdr, 4096); close(io_fd); return nullptr; }
+    if (!tt::try_str_reserve(c->key, key.size()) ||
+        !tt::try_str_reserve(c->shm_path, shm_path.size())) {
+        delete c;
+        munmap(hdr, 4096);
+        close(io_fd);
+        return nullptr;
+    }
+    c->key.assign(key);
+    c->shm_path.assign(shm_path);
+    if (!tt::try_hash_insert_probe(g_mailslots_by_id)) {
+        delete c;
+        munmap(hdr, 4096);
+        close(io_fd);
+        return nullptr;
+    }
     c->id = id;
-    c->key = key;
-    c->shm_path = shm_path;
     c->io_fd = io_fd;
     c->hdr = hdr;
-    g_mailslots_by_id[id] = c;
+    g_mailslots_by_id.emplace(id, c);
     return c;
 }
 
@@ -4011,8 +4044,10 @@ bool tt_mailslot_get_sd(tt_object *o, std::vector<BYTE> *out)
     pthread_mutex_lock(&c->mu);
     mailslot_file_lock(c);
     if (c->hdr && c->hdr->sd_len > 0 && c->hdr->sd_len <= TT_SD_MAX) {
-        out->resize(c->hdr->sd_len);
-        if (!tt_pread_all(c->io_fd, out->data(), out->size(), MAILSLOT_SD_OFF)) out->clear();
+        if (tt::try_vec_grow(*out, c->hdr->sd_len)) {
+            out->resize(c->hdr->sd_len);
+            if (!tt_pread_all(c->io_fd, out->data(), out->size(), MAILSLOT_SD_OFF)) out->clear();
+        }
     }
     mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
@@ -6991,8 +7026,14 @@ static WINAPI DWORD tt_MapLS(void *ptr)
         if (cand != 0 && !g_ls_to_ptr.count(cand)) { sel = cand; break; }
     }
     if (!sel) return 0;
-    g_ls_to_ptr[sel] = { ptr, 1u };
-    g_ptr_to_ls[ptr] = sel;
+    size_t b1 = 0, b2 = 0, tot = 0;
+    if (!tt::hash_insert_probe_bytes(g_ls_to_ptr, &b1) ||
+        !tt::hash_insert_probe_bytes(g_ptr_to_ls, &b2) ||
+        __builtin_add_overflow(b1, b2, &tot) ||
+        !tt::try_alloc_probe(tot))
+        return 0;
+    g_ls_to_ptr.emplace(sel, LsEntry{ ptr, 1u });
+    g_ptr_to_ls.emplace(ptr, sel);
     return sel;
 }
 

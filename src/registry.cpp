@@ -6503,24 +6503,31 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
         }
     }
     std::sort(files.begin(), files.end());
+    std::vector<std::pair<u16, std::string>> entries;
+    if (!files.empty() && tt::try_vec_grow(entries, files.size())) {
+        for (auto &fn : files) {
+            size_t dot = fn.rfind('.');
+            std::string disp = fn.substr(0, dot);
+            for (char &ch : disp) if (ch == '_' || ch == '-') ch = ' ';
+            while (!disp.empty() && disp.front() == ' ') disp.erase(disp.begin());
+            while (!disp.empty() && disp.back() == ' ') disp.pop_back();
+            if (disp.empty()) disp = fn.substr(0, dot);
+            size_t need = 0;
+            if (__builtin_add_overflow(disp.size(), (size_t)11u, &need) || !tt::try_str_reserve(disp, need)) break;
+            disp += " (TrueType)";
+            entries.emplace_back(utf16(disp), std::move(fn));
+        }
+    }
     tt::ScopedLock fl(mu);
     if (__atomic_load_n(&done, __ATOMIC_RELAXED)) return;
-    if (!files.empty()) {
+    if (!entries.empty()) {
         RegLock l;
         refresh_all();
         if (!reg.no_seed) {
             Txn t0(0);
             Key *fk = walk(&reg.machine, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", true);
-            for (const auto &fn : files) {
-                size_t dot = fn.rfind('.');
-                std::string disp = fn.substr(0, dot);
-                for (char &ch : disp) if (ch == '_' || ch == '-') ch = ' ';
-                while (!disp.empty() && disp.front() == ' ') disp.erase(disp.begin());
-                while (!disp.empty() && disp.back() == ' ') disp.pop_back();
-                if (disp.empty()) disp = fn.substr(0, dot);
-                disp += " (TrueType)";
-                u16 wname = utf16(disp);
-                if (!has(fk, wname.c_str())) set_sz(fk, wname.c_str(), fn);
+            for (const auto &e : entries) {
+                if (!has(fk, e.first.c_str())) set_sz(fk, e.first.c_str(), e.second);
             }
         }
     }

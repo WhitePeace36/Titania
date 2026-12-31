@@ -598,8 +598,7 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
     if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
     const uintptr_t cur_sp = self ? (uintptr_t)__builtin_frame_address(0) : 0;
     tt_fiber_park *to_wake = nullptr;
-    struct stack_unmap { void *base, *end; };
-    std::vector<stack_unmap> to_unmap;
+    tt_conv_stack *to_unmap = nullptr;
     {
         tt::ScopedLock l(conv_fiber_lock);
         for (size_t i = 0; i < conv_stacks.size(); ) {
@@ -623,9 +622,13 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
                     to_wake = e->park;
                     e->park = nullptr;
                 }
-                if (e->alloc_size) to_unmap.push_back({ e->dealloc, e->stack_base });
                 conv_stack_erase_locked(i);
-                free(e);
+                if (e->alloc_size) {
+                    e->retire_next = to_unmap;
+                    to_unmap = e;
+                } else {
+                    free(e);
+                }
                 continue;
             }
             if (e->fiber && e->fiber->runner == t && off_stack) {
@@ -639,9 +642,12 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
             i++;
         }
     }
-    for (const auto &u : to_unmap) {
-        tt_pe_stack_gone(u.base, u.end);
-        tt_vm_stack_free(u.base);
+    while (to_unmap) {
+        tt_conv_stack *next = to_unmap->retire_next;
+        tt_pe_stack_gone(to_unmap->dealloc, to_unmap->stack_base);
+        tt_vm_stack_free(to_unmap->dealloc);
+        free(to_unmap);
+        to_unmap = next;
     }
     while (to_wake) {
         tt_fiber_park *next = to_wake->next;

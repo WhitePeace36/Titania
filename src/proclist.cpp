@@ -797,7 +797,15 @@ page_ref map_page(DWORD pid, uint64_t start, int *err = nullptr)
     });
     if (!p) { if (err) *err = ENOMEM; return nullptr; }
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) return nullptr;
-    { tt::ScopedLock lk(extra_tids_lock); mapped_page_ids[p.get()] = { pid, start }; }
+    bool mapped_ok = false;
+    {
+        tt::ScopedLock lk(extra_tids_lock);
+        if (mapped_page_ids.find(p.get()) != mapped_page_ids.end() || tt::try_hash_insert_probe(mapped_page_ids)) {
+            mapped_page_ids[p.get()] = { pid, start };
+            mapped_ok = true;
+        }
+    }
+    if (!mapped_ok) { if (err) *err = ENOMEM; return nullptr; }
     return p;
 }
 /* (members_lock held) the running process pid when it is kept */
@@ -830,7 +838,21 @@ static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr
     /* (no peb: its parent wrote it, not final; no page: perhaps no descriptor was left just now) */
     page_ref pg = out.peb || exit ? map_page(pid, start, err) : nullptr;
     if (exit) *exit = exit_of(pg);
-    if (pg && out.peb) members[pid] = { start, out, std::move(pg) };
+    if (pg && out.peb) {
+        tt_procinfo copy = { out.pid, out.ppid, {}, {}, out.peb, out.session, out.main_tid,
+                             out.wow64, out.host, out.kernel, out.create_time };
+        if (tt::try_str_reserve(copy.image, out.image.size()) &&
+            tt::try_str_reserve(copy.cmd, out.cmd.size())) {
+            copy.image.assign(out.image);
+            copy.cmd.assign(out.cmd);
+            auto it = members.find(pid);
+            if (it != members.end()) {
+                it->second = { start, std::move(copy), std::move(pg) };
+            } else if (tt::try_hash_insert_probe(members)) {
+                members.emplace(pid, member{ start, std::move(copy), std::move(pg) });
+            }
+        }
+    }
     return true;
 }
 /* f(page, start time) for the page of the running process pid, also of one that is still starting. false: there is none */
@@ -1291,7 +1313,8 @@ bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_tab
     if (tt_monotonic_100ns() >= until) {
         tt::ScopedLock l(members_lock);
         if (waited.size() >= 64) waited.clear();
-        waited[p.pid] = tag;
+        if (waited.find(p.pid) != waited.end() || tt::try_hash_insert_probe(waited))
+            waited[p.pid] = tag;
     }
     return false;
 }

@@ -503,13 +503,26 @@ token *token_copy(token *src, DWORD kind)
     {
         tt::ScopedLock l(src->lock);
         t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
-        t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
+        t->deny_only = src->deny_only; t->nrestrict = src->nrestrict;
         t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
         t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
-        t->lua = src->lua; t->appcontainer = src->appcontainer; t->modified_state = src->modified_state; t->pkg_sid = src->pkg_sid; t->caps = src->caps;
-        if (src->dacl) {
-            t->dacl = new (std::nothrow) std::vector<BYTE>(*src->dacl);
-            if (!t->dacl) oom = true;
+        t->lua = src->lua; t->appcontainer = src->appcontainer; t->modified_state = src->modified_state; t->pkg_sid = src->pkg_sid;
+        if (!tt::try_vec_grow(t->restrict_sids, src->restrict_sids.size()) ||
+            !tt::try_vec_grow(t->caps, src->caps.size())) {
+            oom = true;
+        } else {
+            t->restrict_sids.assign(src->restrict_sids.begin(), src->restrict_sids.end());
+            t->caps.assign(src->caps.begin(), src->caps.end());
+            if (src->dacl) {
+                auto *dv = new (std::nothrow) std::vector<BYTE>();
+                if (!dv || !tt::try_vec_grow(*dv, src->dacl->size())) {
+                    delete dv;
+                    oom = true;
+                } else {
+                    dv->assign(src->dacl->begin(), src->dacl->end());
+                    t->dacl = dv;
+                }
+            }
         }
     }
     if (oom) { token_unref(t); return nullptr; }
@@ -1634,15 +1647,23 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         int ng = 1 + token_groups(tk, g.data() + 1);
         int nrg = 0, np = 0;
         struct { DWORD luid, attrs; } ps[MAX_PRIVS];
+        bool oom = false;
         {
             tt::ScopedLock l(tk->lock);
             nrg = tk->nrestrict;
-            rg.resize(nrg);
-            for (int i = 0; i < nrg; i++) rg[i] = { tk->restrict_sids[i], 7 };
-            np = tk->nprivs;
-            if (np > MAX_PRIVS) np = MAX_PRIVS;
-            for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+            if (nrg < 0) nrg = 0;
+            if (nrg > (int)tk->restrict_sids.size()) nrg = (int)tk->restrict_sids.size();
+            if (!tt::try_vec_grow(rg, (size_t)nrg)) {
+                oom = true;
+            } else {
+                rg.resize((size_t)nrg);
+                for (int i = 0; i < nrg; i++) rg[i] = { tk->restrict_sids[i], 7 };
+                np = tk->nprivs;
+                if (np > MAX_PRIVS) np = MAX_PRIVS;
+                for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+            }
         }
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         DWORD g_start = (o.len + P - 1) & ~(P - 1);
         void **g_slots = ng ? (void **)reserve(o, 2 * P * (DWORD)ng, P) : nullptr;
         for (int i = 0; i < ng; i++) {
@@ -1723,17 +1744,26 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         bool is_ac = false;
         sid_buf pkg = {};
         struct { DWORD luid, attrs; } ps[MAX_PRIVS];
+        bool oom = false;
         {
             tt::ScopedLock l(tk->lock);
             nrg = tk->nrestrict;
-            rg.resize(nrg);
-            for (int i = 0; i < nrg; i++) rg[i] = { tk->restrict_sids[i], 7 };
-            np = tk->nprivs;
-            if (np > MAX_PRIVS) np = MAX_PRIVS;
-            for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+            if (nrg < 0) nrg = 0;
+            if (nrg > (int)tk->restrict_sids.size()) nrg = (int)tk->restrict_sids.size();
             is_ac = tk->appcontainer;
-            if (is_ac) { pkg = tk->pkg_sid; cg = tk->caps; }
+            if (!tt::try_vec_grow(rg, (size_t)nrg) ||
+                (is_ac && !tt::try_vec_grow(cg, tk->caps.size()))) {
+                oom = true;
+            } else {
+                rg.resize((size_t)nrg);
+                for (int i = 0; i < nrg; i++) rg[i] = { tk->restrict_sids[i], 7 };
+                np = tk->nprivs;
+                if (np > MAX_PRIVS) np = MAX_PRIVS;
+                for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+                if (is_ac) { pkg = tk->pkg_sid; cg.assign(tk->caps.begin(), tk->caps.end()); }
+            }
         }
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         auto fill_sid_hash = [&](sid_hash_ *dst, const group_def *list, int count) {
             void **slots = count ? (void **)reserve(o, 2 * P * (DWORD)count, P) : nullptr;
             if (dst) {
@@ -1793,7 +1823,13 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
     }
     case 30: {   /* TokenCapabilities: TOKEN_GROUPS { count, SID_AND_ATTRIBUTES[] } */
         std::vector<group_def> cg;
-        { tt::ScopedLock l(tk->lock); cg = tk->caps; }
+        bool oom = false;
+        {
+            tt::ScopedLock l(tk->lock);
+            if (!tt::try_vec_grow(cg, tk->caps.size())) oom = true;
+            else cg.assign(tk->caps.begin(), tk->caps.end());
+        }
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         int n = (int)cg.size();
         DWORD *count = (DWORD *)reserve(o, sizeof(void *) + 2 * sizeof(void *) * (DWORD)n);
         void **slots = count ? (void **)((BYTE *)count + sizeof(void *)) : nullptr;

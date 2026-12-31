@@ -1496,39 +1496,45 @@ static void cwd_publish_impl(bool force_reopen)
             if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
             tt::Ref hobj = h ? tt::handle(h, TT_OBJ_FILE) : tt::Ref();
             if (h) tt_handle_set_access(h, 0x00100020u | 0x00800000u /* TT_ACCESS_TRACKED */);
-            std::u16string name((const char16_t *)w, n);
-            if (slash) name += u'\\';
-            size_t max = std::min<size_t>(cwd_peb_chars * sizeof(WCHAR), 0xFFFE);
-            void *old = NULL;
-            /* The parameters and the buffer are the program's: a write they refuse leaves the PEB as it is, no fault under
-             * the lock (bug: that ended the process). The handle written back tells first whether they can be written (bug: the
-             * new text with the old length). Buffer before the lengths (one store), for the program's own readers. */
-            tt::ScopedFastWrLock wl(cwd_lock);
-            __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
-            if (tt_peek_ptr(&pp->CurrentDirectoryHandle, &old) && tt_poke(&pp->CurrentDirectoryHandle, (HANDLE)old) &&
-                tt_poke_copy(buf, name.c_str(), (name.size() + 1) * sizeof(WCHAR)) && tt_poke(&pp->CurrentDirectoryPath.Buffer, buf) &&
-                tt_poke((uint32_t *)&pp->CurrentDirectoryPath.Length, (uint32_t)(max << 16 | name.size() * sizeof(WCHAR))) &&
-                tt_poke(&pp->CurrentDirectoryHandle, h)) {
-                stale = old;
-                stale_obj = cwd_peb_obj;
-                cwd_peb_obj = hobj ? hobj.get() : NULL;
-                if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
-                cwd_published_w = std::move(name);
-                size_t pub_n = cwd_published_w.size();
-                if (pub_n <= CWD_PUB_FAST_CAP) {
-                    for (size_t i = 0; i < pub_n; i++)
-                        __atomic_store_n(&cwd_pub_fast_buf[i], (WCHAR)cwd_published_w[i], __ATOMIC_RELAXED);
-                }
-                __atomic_store_n(&cwd_pub_fast_len, pub_n, __ATOMIC_RELAXED);
-            } else {
-                stale = h;   /* nobody took it */
+            std::u16string name;
+            if (!tt::try_str_reserve(name, n + (slash ? 1u : 0u))) {
+                stale = h;
                 stale_obj = hobj.release();
-            }
-            __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
-            wl.unlock();
+            } else {
+                name.assign((const char16_t *)w, n);
+                if (slash) name += u'\\';
+                size_t max = std::min<size_t>(cwd_peb_chars * sizeof(WCHAR), 0xFFFE);
+                void *old = NULL;
+                /* The parameters and the buffer are the program's: a write they refuse leaves the PEB as it is, no fault under
+                 * the lock (bug: that ended the process). The handle written back tells first whether they can be written (bug: the
+                 * new text with the old length). Buffer before the lengths (one store), for the program's own readers. */
+                tt::ScopedFastWrLock wl(cwd_lock);
+                __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
+                if (tt_peek_ptr(&pp->CurrentDirectoryHandle, &old) && tt_poke(&pp->CurrentDirectoryHandle, (HANDLE)old) &&
+                    tt_poke_copy(buf, name.c_str(), (name.size() + 1) * sizeof(WCHAR)) && tt_poke(&pp->CurrentDirectoryPath.Buffer, buf) &&
+                    tt_poke((uint32_t *)&pp->CurrentDirectoryPath.Length, (uint32_t)(max << 16 | name.size() * sizeof(WCHAR))) &&
+                    tt_poke(&pp->CurrentDirectoryHandle, h)) {
+                    stale = old;
+                    stale_obj = cwd_peb_obj;
+                    cwd_peb_obj = hobj ? hobj.get() : NULL;
+                    if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
+                    cwd_published_w = std::move(name);
+                    size_t pub_n = cwd_published_w.size();
+                    if (pub_n <= CWD_PUB_FAST_CAP) {
+                        for (size_t i = 0; i < pub_n; i++)
+                            __atomic_store_n(&cwd_pub_fast_buf[i], (WCHAR)cwd_published_w[i], __ATOMIC_RELAXED);
+                    }
+                    __atomic_store_n(&cwd_pub_fast_len, pub_n, __ATOMIC_RELAXED);
+                } else {
+                    stale = h;   /* nobody took it */
+                    stale_obj = hobj.release();
+                }
+                __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
+                wl.unlock();
 #if !TT_64
-            tt_process::peb64_params_sync_cwd();
+                tt_process::peb64_params_sync_cwd();
 #endif
+            }
         }
         pthread_mutex_unlock(&cwd_publish_lock);
         break;
@@ -2028,21 +2034,25 @@ char *tt_unix_to_win(const char *up)
                         }
                     }
                     match_targets(scanned);
-                    tt::ScopedFastWrLock lk(cache.mu);
-                    cache.targets = std::move(scanned);
-                    cache.prefix.assign(tt_prefix, plen);
-                    cache.have_dir = have_dir;
-                    if (have_dir) {
-                        cache.mtim = dst.st_mtim;
-                        cache.ctim = dst.st_ctim;
-                        cache.dev = dst.st_dev;
-                        cache.ino = dst.st_ino;
-                        cache.size = dst.st_size;
+                    std::string pfx;
+                    if (tt::try_str_reserve(pfx, plen)) {
+                        pfx.assign(tt_prefix, plen);
+                        tt::ScopedFastWrLock lk(cache.mu);
+                        cache.targets = std::move(scanned);
+                        cache.prefix = std::move(pfx);
+                        cache.have_dir = have_dir;
+                        if (have_dir) {
+                            cache.mtim = dst.st_mtim;
+                            cache.ctim = dst.st_ctim;
+                            cache.dev = dst.st_dev;
+                            cache.ino = dst.st_ino;
+                            cache.size = dst.st_size;
+                        }
+                        cache.dir_gen = cur_gen;
+                        __atomic_store_n(&cache.stamp_ns, mono_coarse_ns(), __ATOMIC_RELEASE);
+                        cache.settled = settled;
+                        cache.valid = true;
                     }
-                    cache.dir_gen = cur_gen;
-                    __atomic_store_n(&cache.stamp_ns, mono_coarse_ns(), __ATOMIC_RELEASE);
-                    cache.settled = settled;
-                    cache.valid = true;
                 }
             }
         }
@@ -4688,12 +4698,17 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     LONG q = reg_query(hk, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb);
     bool readable = !q || q == ERROR_FILE_NOT_FOUND;
     if (!q && type == 7 /* REG_MULTI_SZ */ && cb >= sizeof(WCHAR)) {
-        std::vector<BYTE> raw((size_t)cb + sizeof(WCHAR), 0);   /* (bug: with more than 16 MB every later call failed) */
+        std::vector<BYTE> raw;
+        if (!tt::try_vec_grow(raw, (size_t)cb + sizeof(WCHAR))) {
+            reg_close(hk);
+            return false;
+        }
+        raw.resize((size_t)cb + sizeof(WCHAR), 0);   /* (bug: with more than 16 MB every later call failed) */
         DWORD got = (DWORD)(raw.size() - sizeof(WCHAR));
         readable = !reg_query(hk, (const WCHAR *)val_name, nullptr, &type, raw.data(), &got) && type == 7;
         if (readable) pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
     }
-    if (!readable) {   /* not taken for empty: what other programs recorded would be lost */
+    if (!readable || !tt::try_vec_grow(pairs, pairs.size() + 1u)) {   /* not taken for empty: what other programs recorded would be lost */
         reg_close(hk);
         return false;
     }

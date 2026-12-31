@@ -1070,8 +1070,14 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         if (st->newly_stopped.empty()) return;
         tt::ScopedLock lock(rm_lock);
         if (!st->sess->ended) {
-            for (auto &sp : st->newly_stopped)
-                st->sess->stopped_procs[sp.proc.dwProcessId] = std::move(sp);
+            for (auto &sp : st->newly_stopped) {
+                auto it = st->sess->stopped_procs.find(sp.proc.dwProcessId);
+                if (it != st->sess->stopped_procs.end()) {
+                    it->second = std::move(sp);
+                } else if (tt::try_hash_insert_probe(st->sess->stopped_procs)) {
+                    st->sess->stopped_procs.emplace(sp.proc.dwProcessId, std::move(sp));
+                }
+            }
         }
         st->newly_stopped.clear();
     };
@@ -1195,6 +1201,8 @@ static WINAPI DWORD tt_RmAddFilter(DWORD dwSessionHandle, const WCHAR *strModule
             return RM_ERR_SUCCESS;
         }
     }
+    if (!tt::try_vec_grow(sess->filters, sess->filters.size() + 1u))
+        return RM_ERR_NOT_ENOUGH_MEMORY;
     sess->filters.push_back(std::move(entry));
     return RM_ERR_SUCCESS;
 }

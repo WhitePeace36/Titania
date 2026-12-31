@@ -69,6 +69,7 @@
 #include "util/readdir.h"
 #include "util/readlink_str.h"
 #include "util/stale_temp.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/vdf.h"
@@ -1213,8 +1214,16 @@ static void proton_stage_sync(void)
     }
 
     std::vector<std::string> extra;
-    for (const StageRec &r : recs)
-        if (!in_list(r.name.c_str(), list)) extra.push_back(r.name);
+    for (const StageRec &r : recs) {
+        if (in_list(r.name.c_str(), list)) continue;
+        std::string nm;
+        if (!tt::try_str_reserve(nm, r.name.size()) || !tt::try_vec_grow(extra, extra.size() + 1u)) {
+            copy_fail = true;
+            break;
+        }
+        nm.assign(r.name);
+        extra.push_back(std::move(nm));
+    }
     for (const std::string &nm : extra) {
         if (!strcasecmp(nm.c_str(), "ddraw.dll")) {
             if (!TT_64 && ddraw_probed)
@@ -1494,6 +1503,11 @@ static void nvngx_stage(const std::string &sys, const std::string &drv, bool wri
             ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
             if (r < 0) { had.clear(); break; }
             if (r == 0) break;
+            size_t need = 0;
+            if (__builtin_add_overflow(had.size(), (size_t)r, &need) || !tt::try_str_reserve(had, need)) {
+                had.clear();
+                break;
+            }
             had.append(buf, (size_t)r);
         }
         close(fd);

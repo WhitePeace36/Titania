@@ -1265,7 +1265,8 @@ static SqRef<DbHooks> get_or_create_db_hooks(sqlite3 *db)
     if (it != sh.map.end()) return it->second;
     SqRef<DbHooks> h(new (std::nothrow) DbHooks());
     if (!h) return nullptr;
-    sh.map[db] = h;
+    if (!tt::try_hash_insert_probe(sh.map)) return nullptr;
+    sh.map.emplace(db, h);
     g_hooks_count.fetch_add(1, std::memory_order_release);
     return h;
 }
@@ -3936,10 +3937,25 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
     std::unique_ptr<RtreeGeomCtx> rc(new (std::nothrow) RtreeGeomCtx{ xGeom, pContext });
     if (!rc) return SQLITE_NOMEM_;
     RtreeGeomCtx *raw = rc.get();
+    {
+        tt::ScopedWrLock lk(hook_shard(db).lock);
+        if (!tt::try_vec_grow(hk->rtree_geoms, hk->rtree_geoms.size() + 1u))
+            return SQLITE_NOMEM_;
+    }
     int r = h->rtree_geometry_callback(db, zGeom, sysv_rtree_geom_tramp, raw);
     if (r == SQLITE_OK_) {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
-        hk->rtree_geoms.push_back(std::move(rc));
+        bool stored = false;
+        {
+            tt::ScopedWrLock lk(hook_shard(db).lock);
+            if (tt::try_vec_grow(hk->rtree_geoms, hk->rtree_geoms.size() + 1u)) {
+                hk->rtree_geoms.push_back(std::move(rc));
+                stored = true;
+            }
+        }
+        if (!stored) {
+            h->rtree_geometry_callback(db, zGeom, nullptr, nullptr);
+            return SQLITE_NOMEM_;
+        }
     }
     return r;
 }

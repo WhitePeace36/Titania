@@ -294,20 +294,17 @@ std::map<UINT, LegacyScheme> g_legacy_schemes;
 std::unordered_set<PwrNotifyEntry *> g_live_pwr_notify;
 uint64_t g_pwr_notify_gen = 0;
 
-void init_power_state_locked()
+bool init_power_state_locked()
 {
-    if (g_pwr_inited) return;
-    g_pwr_inited = true;
-    memset(&g_global_policy, 0, sizeof(g_global_policy));
-    g_global_policy.user.Revision = 1;
-    g_global_policy.mach.Revision = 1;
-    g_global_policy.mach.BroadcastCapacityResolution = 100;
-
-    auto make_scheme = [](UINT id, const char16_t *name, const char16_t *desc, ULONG vid_ac, ULONG vid_dc, ULONG idle_ac) {
-        LegacyScheme s = {};
+    if (g_pwr_inited) return true;
+    auto make_scheme = [](LegacyScheme &s, UINT id, const char16_t *name, const char16_t *desc, ULONG vid_ac, ULONG vid_dc, ULONG idle_ac) -> bool {
+        s = {};
         s.id = id;
-        s.name = name;
-        s.desc = desc;
+        size_t nlen = std::char_traits<char16_t>::length(name);
+        size_t dlen = std::char_traits<char16_t>::length(desc);
+        if (!tt::try_str_reserve(s.name, nlen) || !tt::try_str_reserve(s.desc, dlen)) return false;
+        s.name.assign(name, nlen);
+        s.desc.assign(desc, dlen);
         s.policy.user.Revision = 1;
         s.policy.mach.Revision = 1;
         s.policy.user.VideoTimeoutAc = vid_ac;
@@ -322,11 +319,23 @@ void init_power_state_locked()
         s.proc.Revision = 1;
         s.proc.ProcessorPolicyAc.Revision = 1;
         s.proc.ProcessorPolicyDc.Revision = 1;
-        return s;
+        return true;
     };
-    g_legacy_schemes[0] = make_scheme(0, u"Balanced", u"Automatically balances performance with energy consumption.", 600, 300, 1800);
-    g_legacy_schemes[1] = make_scheme(1, u"High performance", u"Favors performance, but may use more energy.", 900, 600, 0);
-    g_legacy_schemes[2] = make_scheme(2, u"Power saver", u"Saves energy by reducing performance where possible.", 300, 180, 900);
+    LegacyScheme s0, s1, s2;
+    if (!make_scheme(s0, 0, u"Balanced", u"Automatically balances performance with energy consumption.", 600, 300, 1800) ||
+        !make_scheme(s1, 1, u"High performance", u"Favors performance, but may use more energy.", 900, 600, 0) ||
+        !make_scheme(s2, 2, u"Power saver", u"Saves energy by reducing performance where possible.", 300, 180, 900) ||
+        !tt::try_alloc_probe(3u * (sizeof(decltype(g_legacy_schemes)::value_type) + 64u)))
+        return false;
+    memset(&g_global_policy, 0, sizeof(g_global_policy));
+    g_global_policy.user.Revision = 1;
+    g_global_policy.mach.Revision = 1;
+    g_global_policy.mach.BroadcastCapacityResolution = 100;
+    g_legacy_schemes.insert_or_assign(0u, std::move(s0));
+    g_legacy_schemes.insert_or_assign(1u, std::move(s1));
+    g_legacy_schemes.insert_or_assign(2u, std::move(s2));
+    g_pwr_inited = true;
+    return true;
 }
 
 long read_fd_long(int fd)
@@ -510,6 +519,26 @@ static PwrExtState &pwr_ext()
     PwrExtState *p = __atomic_load_n(&g_pwr_ext, __ATOMIC_ACQUIRE);
     return __builtin_expect(p != nullptr, 1) ? *p : *pwr_ext_init_slow();
 }
+template <typename M, typename K>
+static typename M::mapped_type *pwr_map_ensure(M &m, const K &k) noexcept
+{
+    auto it = m.find(k);
+    if (it != m.end()) return &it->second;
+    if (!tt::try_alloc_probe(sizeof(typename M::value_type) + 64u)) return nullptr;
+    return &m.emplace(k, typename M::mapped_type{}).first->second;
+}
+static PwrSettingMeta::PossibleVal *pwr_possible_ensure(const GUID &subg, const GUID &setg, ULONG idx) noexcept
+{
+    auto &meta = pwr_ext().meta;
+    const std::pair<GUID, GUID> mk{ subg, setg };
+    auto mit = meta.find(mk);
+    if (mit != meta.end()) return pwr_map_ensure(mit->second.possible, idx);
+    const size_t need = (sizeof(decltype(PwrExtState::meta)::value_type) + 64u) +
+                        (sizeof(decltype(PwrSettingMeta::possible)::value_type) + 64u);
+    if (!tt::try_alloc_probe(need)) return nullptr;
+    auto &m = meta.emplace(mk, PwrSettingMeta{}).first->second;
+    return &m.possible.emplace(idx, PwrSettingMeta::PossibleVal{}).first->second;
+}
 static inline bool pwr_peek_guid(const GUID *g, GUID *out)
 {
     return g && tt_peek_copy(out, g, sizeof(GUID));
@@ -597,7 +626,9 @@ DWORD write_index_impl(HANDLE root, const GUID *scheme, const GUID *sub, const G
     if (si < 0) return ERROR_FILE_NOT_FOUND;
     if (pwr_ext().custom_schemes.count(sg)) {
         auto &cmap = ac ? pwr_ext().custom_ac : pwr_ext().custom_dc;
-        cmap[{ sg, subg, setg }] = val;
+        DWORD *slot = pwr_map_ensure(cmap, PwrSchemeKey{ sg, subg, setg });
+        if (!slot) return ERROR_NOT_ENOUGH_MEMORY;
+        *slot = val;
         return ERROR_SUCCESS;
     }
     for (auto &e : g_pwr_settings) {
@@ -897,7 +928,7 @@ static WINAPI BOOLEAN tt_IsAdminOverrideActive(ADMINISTRATOR_POWER_POLICY_ *papp
                      copy.MinVideoTimeout != 0 || copy.MaxVideoTimeout != 0 ||
                      copy.MinSpindownTimeout != 0 || copy.MaxSpindownTimeout != 0);
     tt::ScopedLock lk(g_pwr_lock);
-    init_power_state_locked();
+    if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return (non_zero && g_admin_policy_set) ? TRUE : FALSE;
 }
 
@@ -926,7 +957,7 @@ static WINAPI BOOLEAN tt_GetActivePwrScheme(UINT *puiID)
     UINT id = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
+        if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         id = g_active_legacy_id;
     }
     if (!tt_poke(puiID, id)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -942,7 +973,7 @@ static WINAPI BOOLEAN tt_ReadGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
     GLOBAL_POWER_POLICY_ snap{};
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
+        if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         snap = g_global_policy;
     }
     if (!tt_poke_copy(pGlobal, &snap, sizeof snap)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -958,7 +989,7 @@ static WINAPI BOOLEAN tt_WriteGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
         return FALSE;
     }
     tt::ScopedLock lk(g_pwr_lock);
-    init_power_state_locked();
+    if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     g_global_policy = copy;
     return TRUE;
 }
@@ -972,7 +1003,7 @@ static WINAPI BOOLEAN tt_ReadPwrScheme(UINT uiID, POWER_POLICY_ *pPowerPolicy)
     POWER_POLICY_ snap{};
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
+        if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         auto it = g_legacy_schemes.find(uiID);
         if (it == g_legacy_schemes.end()) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -1004,16 +1035,17 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
     UINT out_id = in_id;
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
+        if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (out_id == (UINT)-1 /* NEWSCHEME */) {
             out_id = 0;
             while (g_legacy_schemes.count(out_id)) out_id++;
         }
-        LegacyScheme &s = g_legacy_schemes[out_id];
-        s.id = out_id;
-        if (lpszName) s.name = std::move(name_str);
-        if (lpszDescription) s.desc = std::move(desc_str);
-        s.policy = policy;
+        LegacyScheme *s = pwr_map_ensure(g_legacy_schemes, out_id);
+        if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        s->id = out_id;
+        if (lpszName) s->name = std::move(name_str);
+        if (lpszDescription) s->desc = std::move(desc_str);
+        s->policy = policy;
     }
     if (in_id == (UINT)-1 /* NEWSCHEME */) *puiID = out_id;
     return TRUE;
@@ -1022,7 +1054,7 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
 static WINAPI BOOLEAN tt_DeletePwrScheme(UINT uiIndex)
 {
     tt::ScopedLock lk(g_pwr_lock);
-    init_power_state_locked();
+    if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (uiIndex == g_active_legacy_id) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -1044,7 +1076,7 @@ static WINAPI BOOLEAN tt_SetActivePwrScheme(UINT uiID, GLOBAL_POWER_POLICY_ *lpG
     if (lpPower && pwr_ok) pcopy = *lpPower;
 
     tt::ScopedLock lk(g_pwr_lock);
-    init_power_state_locked();
+    if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto it = g_legacy_schemes.find(uiID);
     if (it == g_legacy_schemes.end()) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -1070,7 +1102,7 @@ static WINAPI BOOLEAN tt_GetCurrentPowerPolicies(GLOBAL_POWER_POLICY_ *pGlobal, 
     POWER_POLICY_ psnap{};
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
+        if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         gsnap = g_global_policy;
         auto it = g_legacy_schemes.find(g_active_legacy_id);
         if (it != g_legacy_schemes.end()) psnap = it->second.policy;
@@ -1092,7 +1124,7 @@ static WINAPI BOOLEAN tt_ReadProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_POW
     MACHINE_PROCESSOR_POWER_POLICY_ snap{};
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
+        if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         auto it = g_legacy_schemes.find(uiID);
         if (it == g_legacy_schemes.end()) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -1112,7 +1144,7 @@ static WINAPI BOOLEAN tt_WriteProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_PO
         return FALSE;
     }
     tt::ScopedLock lk(g_pwr_lock);
-    init_power_state_locked();
+    if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto it = g_legacy_schemes.find(uiID);
     if (it == g_legacy_schemes.end()) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -1134,11 +1166,29 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
     if (!box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     struct BoxGuard { EnumSchemesBox *p; ~BoxGuard() { delete p; } } guard{ box };
     tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; });
+    bool oom = false;
     {
         tt::ScopedLock lk(g_pwr_lock);
-        init_power_state_locked();
-        for (const auto &kv : g_legacy_schemes) box->snapshot.push_back(kv.second);
+        if (!init_power_state_locked() || !tt::try_vec_grow(box->snapshot, g_legacy_schemes.size())) {
+            oom = true;
+        } else {
+            for (const auto &kv : g_legacy_schemes) {
+                LegacyScheme cp = {};
+                cp.id = kv.second.id;
+                cp.policy = kv.second.policy;
+                cp.proc = kv.second.proc;
+                if (!tt::try_str_reserve(cp.name, kv.second.name.size()) ||
+                    !tt::try_str_reserve(cp.desc, kv.second.desc.size())) {
+                    oom = true;
+                    break;
+                }
+                cp.name.assign(kv.second.name);
+                cp.desc.assign(kv.second.desc);
+                box->snapshot.push_back(std::move(cp));
+            }
+        }
     }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (auto &s : box->snapshot) {
         size_t nbytes = (s.name.size() + 1) * sizeof(WCHAR);
         size_t dbytes = (s.desc.size() + 1) * sizeof(WCHAR);
@@ -1272,7 +1322,9 @@ static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUI
     if (spec == 16 /* ACCESS_SCHEME */) {
         items = { GUID_BALANCED, GUID_HIGH_PERF, GUID_POWER_SAVER };
         tt::ScopedLock lk(g_pwr_lock);
-        for (const auto &kv : pwr_ext().custom_schemes) items.push_back(kv.first);
+        auto &cs = pwr_ext().custom_schemes;
+        if (!tt::try_vec_grow(items, items.size() + cs.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        for (const auto &kv : cs) items.push_back(kv.first);
     } else if (spec == 17 /* ACCESS_SUBGROUP */) {
         items = { SUB_VIDEO, SUB_SLEEP, SUB_BUTTONS, SUB_PROC, SUB_DISK, SUB_BATTERY };
     } else if (spec == 18 /* ACCESS_INDIVIDUAL_SETTING */) {
@@ -1527,9 +1579,10 @@ static DWORD pwr_copy_wstr(const char *ascii, BYTE *buf, DWORD *size)
 static HANDLE pwr_alloc_handle_locked(uint32_t kind)
 {
     auto &ex = pwr_ext();
+    if (!tt::try_alloc_probe(sizeof(decltype(ex.handles)::value_type) + 64u)) return nullptr;
     HANDLE h = (HANDLE)ex.next_handle;
     ex.next_handle += 4u;
-    ex.handles[h] = kind;
+    ex.handles.emplace(h, kind);
     return h;
 }
 static DWORD pwr_close_handle(HANDLE h, uint32_t kind)
@@ -1691,28 +1744,49 @@ static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID *
         else if (scheme_index_locked(&dst) >= 0) err = ERROR_ALREADY_EXISTS;   /* (PowerDuplicateScheme's page) */
         else {
             auto &x = pwr_ext();
-            x.custom_schemes[dst] = si == 0 ? GUID_BALANCED : si == 1 ? GUID_HIGH_PERF : GUID_POWER_SAVER;
-            auto copy = [&](auto &m) {
-                auto of = m;
-                for (auto &kv : of) if (guid_eq(kv.first.scheme, from)) m[{ dst, kv.first.sub, kv.first.setting }] = kv.second;
-            };
-            copy(x.custom_ac); copy(x.custom_dc);
-            std::vector<std::pair<PwrSchemeKey, PwrTextMeta>> cloned_tm;
-            for (const auto &kv : x.text_meta) {
-                if (!guid_eq(kv.first.scheme, from)) continue;
-                PwrTextMeta cm;
-                if (!kv.second.friendly.clone(cm.friendly) || !kv.second.desc.clone(cm.desc) || !kv.second.icon.clone(cm.icon)) {
-                    err = ERROR_NOT_ENOUGH_MEMORY;
-                    break;
+            using ValEntry = std::pair<PwrSchemeKey, decltype(x.custom_ac)::mapped_type>;
+            std::vector<ValEntry> cloned_ac, cloned_dc;
+            auto collect_vals = [&](const auto &m, std::vector<ValEntry> &out) -> bool {
+                for (const auto &kv : m) {
+                    if (!guid_eq(kv.first.scheme, from)) continue;
+                    if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+                    out.emplace_back(PwrSchemeKey{ dst, kv.first.sub, kv.first.setting }, kv.second);
                 }
-                cloned_tm.emplace_back(PwrSchemeKey{ dst, kv.first.sub, kv.first.setting }, std::move(cm));
+                return true;
+            };
+            std::vector<std::pair<PwrSchemeKey, PwrTextMeta>> cloned_tm;
+            if (!collect_vals(x.custom_ac, cloned_ac) || !collect_vals(x.custom_dc, cloned_dc)) {
+                err = ERROR_NOT_ENOUGH_MEMORY;
             }
             if (!err) {
-                for (auto &kv : cloned_tm) x.text_meta[kv.first] = std::move(kv.second);
-            } else {
-                x.custom_schemes.erase(dst);
-                auto drop = [&](const auto &kv) { return guid_eq(kv.first.scheme, dst); };
-                std::erase_if(x.custom_ac, drop); std::erase_if(x.custom_dc, drop);
+                for (const auto &kv : x.text_meta) {
+                    if (!guid_eq(kv.first.scheme, from)) continue;
+                    PwrTextMeta cm;
+                    if (!kv.second.friendly.clone(cm.friendly) || !kv.second.desc.clone(cm.desc) || !kv.second.icon.clone(cm.icon) ||
+                        !tt::try_vec_grow(cloned_tm, cloned_tm.size() + 1u)) {
+                        err = ERROR_NOT_ENOUGH_MEMORY;
+                        break;
+                    }
+                    cloned_tm.emplace_back(PwrSchemeKey{ dst, kv.first.sub, kv.first.setting }, std::move(cm));
+                }
+            }
+            if (!err) {
+                size_t b_cs = sizeof(decltype(x.custom_schemes)::value_type) + 64u;
+                size_t b_ac = 0, b_dc = 0, b_tm = 0, tot = b_cs;
+                if (__builtin_mul_overflow(cloned_ac.size(), sizeof(decltype(x.custom_ac)::value_type) + 64u, &b_ac) ||
+                    __builtin_mul_overflow(cloned_dc.size(), sizeof(decltype(x.custom_dc)::value_type) + 64u, &b_dc) ||
+                    __builtin_mul_overflow(cloned_tm.size(), sizeof(decltype(x.text_meta)::value_type) + 64u, &b_tm) ||
+                    __builtin_add_overflow(tot, b_ac, &tot) ||
+                    __builtin_add_overflow(tot, b_dc, &tot) ||
+                    __builtin_add_overflow(tot, b_tm, &tot) ||
+                    !tt::try_alloc_probe(tot)) {
+                    err = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
+                    x.custom_schemes.emplace(dst, si == 0 ? GUID_BALANCED : si == 1 ? GUID_HIGH_PERF : GUID_POWER_SAVER);
+                    for (auto &kv : cloned_ac) x.custom_ac.insert_or_assign(kv.first, kv.second);
+                    for (auto &kv : cloned_dc) x.custom_dc.insert_or_assign(kv.first, kv.second);
+                    for (auto &kv : cloned_tm) x.text_meta.insert_or_assign(kv.first, std::move(kv.second));
+                }
             }
         }
     }
@@ -1903,7 +1977,7 @@ static WINAPI DWORD tt_PowerCreateSetting(HANDLE root, const GUID *sub, const GU
     if (root || !pwr_peek_guid(sub, &subg) || !pwr_peek_guid(setting, &setg))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().meta[{ subg, setg }];
+    if (!pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg })) return ERROR_NOT_ENOUGH_MEMORY;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerCreatePossibleSetting(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx)
@@ -1912,7 +1986,7 @@ static WINAPI DWORD tt_PowerCreatePossibleSetting(HANDLE root, const GUID *sub, 
     if (root || !pwr_peek_guid(sub, &subg) || !pwr_peek_guid(setting, &setg))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().meta[{ subg, setg }].possible[idx];
+    if (!pwr_possible_ensure(subg, setg, idx)) return ERROR_NOT_ENOUGH_MEMORY;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerRemovePowerSetting(const GUID *sub, const GUID *setting)
@@ -1979,7 +2053,9 @@ static WINAPI DWORD tt_PowerWriteFriendlyName(HANDLE root, const GUID *scheme, c
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().text_meta[{ sg, subg, setg }].friendly = std::move(staged);
+    auto *tm = pwr_map_ensure(pwr_ext().text_meta, PwrSchemeKey{ sg, subg, setg });
+    if (!tm) return ERROR_NOT_ENOUGH_MEMORY;
+    tm->friendly = std::move(staged);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadDescription(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
@@ -2021,7 +2097,9 @@ static WINAPI DWORD tt_PowerWriteDescription(HANDLE root, const GUID *scheme, co
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().text_meta[{ sg, subg, setg }].desc = std::move(staged);
+    auto *tm = pwr_map_ensure(pwr_ext().text_meta, PwrSchemeKey{ sg, subg, setg });
+    if (!tm) return ERROR_NOT_ENOUGH_MEMORY;
+    tm->desc = std::move(staged);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadIconResourceSpecifier(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
@@ -2059,7 +2137,9 @@ static WINAPI DWORD tt_PowerWriteIconResourceSpecifier(HANDLE root, const GUID *
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().text_meta[{ sg, subg, setg }].icon = std::move(staged);
+    auto *tm = pwr_map_ensure(pwr_ext().text_meta, PwrSchemeKey{ sg, subg, setg });
+    if (!tm) return ERROR_NOT_ENOUGH_MEMORY;
+    tm->icon = std::move(staged);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadPossibleDescription(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx,
@@ -2091,7 +2171,9 @@ static WINAPI DWORD tt_PowerWritePossibleDescription(HANDLE root, const GUID *su
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().meta[{ subg, setg }].possible[idx].desc = std::move(staged);
+    auto *pv = pwr_possible_ensure(subg, setg, idx);
+    if (!pv) return ERROR_NOT_ENOUGH_MEMORY;
+    pv->desc = std::move(staged);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadPossibleFriendlyName(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx,
@@ -2123,7 +2205,9 @@ static WINAPI DWORD tt_PowerWritePossibleFriendlyName(HANDLE root, const GUID *s
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().meta[{ subg, setg }].possible[idx].friendly = std::move(staged);
+    auto *pv = pwr_possible_ensure(subg, setg, idx);
+    if (!pv) return ERROR_NOT_ENOUGH_MEMORY;
+    pv->friendly = std::move(staged);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadPossibleValue(HANDLE root, const GUID *sub, const GUID *setting, ULONG *type, ULONG idx,
@@ -2160,9 +2244,10 @@ static WINAPI DWORD tt_PowerWritePossibleValue(HANDLE root, const GUID *sub, con
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    auto &pv = pwr_ext().meta[{ subg, setg }].possible[idx];
-    pv.type = type;
-    pv.data = std::move(staged);
+    auto *pv = pwr_possible_ensure(subg, setg, idx);
+    if (!pv) return ERROR_NOT_ENOUGH_MEMORY;
+    pv->type = type;
+    pv->data = std::move(staged);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadSecurityDescriptor(DWORD access_flags, const GUID *power_guid, WCHAR **sddl_out)
@@ -2206,7 +2291,9 @@ static WINAPI DWORD tt_PowerWriteSettingAttributes(const GUID *sub, const GUID *
     GUID subg{}, setg{};
     if (!pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().meta[{ subg, setg }].attributes = attrs;
+    auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
+    if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+    m->attributes = attrs;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadValueMin(HANDLE root, const GUID *sub, const GUID *setting, DWORD *out)
@@ -2231,8 +2318,9 @@ static WINAPI DWORD tt_PowerWriteValueMin(HANDLE root, const GUID *sub, const GU
     if (root || !pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
-    auto &m = pwr_ext().meta[{ subg, setg }];
-    m.val_min = v; m.range_set = true;
+    auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
+    if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+    m->val_min = v; m->range_set = true;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadValueMax(HANDLE root, const GUID *sub, const GUID *setting, DWORD *out)
@@ -2257,8 +2345,9 @@ static WINAPI DWORD tt_PowerWriteValueMax(HANDLE root, const GUID *sub, const GU
     if (root || !pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
-    auto &m = pwr_ext().meta[{ subg, setg }];
-    m.val_max = v; m.range_set = true;
+    auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
+    if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+    m->val_max = v; m->range_set = true;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadValueIncrement(HANDLE root, const GUID *sub, const GUID *setting, DWORD *out)
@@ -2283,8 +2372,9 @@ static WINAPI DWORD tt_PowerWriteValueIncrement(HANDLE root, const GUID *sub, co
     if (root || !pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
-    auto &m = pwr_ext().meta[{ subg, setg }];
-    m.val_inc = v; m.range_set = true;
+    auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
+    if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+    m->val_inc = v; m->range_set = true;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadValueUnitsSpecifier(HANDLE root, const GUID *sub, const GUID *setting, BYTE *buf, DWORD *size)
@@ -2316,7 +2406,9 @@ static WINAPI DWORD tt_PowerWriteValueUnitsSpecifier(HANDLE root, const GUID *su
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
     tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().meta[{ subg, setg }].units = std::move(staged);
+    auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
+    if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+    m->units = std::move(staged);
     return ERROR_SUCCESS;
 }
 
@@ -2335,6 +2427,7 @@ static WINAPI DWORD tt_PowerRegisterEnvironmentalMonitor(const void *params, HAN
         tt::ScopedLock lk(g_pwr_lock);
         h = pwr_alloc_handle_locked(1u);
     }
+    if (!h) return ERROR_NOT_ENOUGH_MEMORY;
     if (!tt_poke(out, h)) { pwr_close_handle(h, 1u); return ERROR_INVALID_PARAMETER; }
     return ERROR_SUCCESS;
 }
@@ -2364,6 +2457,7 @@ static WINAPI DWORD tt_PowerRegisterLimitsPolicy(const void *params, HANDLE *out
         tt::ScopedLock lk(g_pwr_lock);
         h = pwr_alloc_handle_locked(2u);
     }
+    if (!h) return ERROR_NOT_ENOUGH_MEMORY;
     if (!tt_poke(out, h)) { pwr_close_handle(h, 2u); return ERROR_INVALID_PARAMETER; }
     return ERROR_SUCCESS;
 }
@@ -2377,6 +2471,7 @@ static WINAPI DWORD tt_PowerRegisterLimitsMitigation(const void *params, HANDLE 
         tt::ScopedLock lk(g_pwr_lock);
         h = pwr_alloc_handle_locked(3u);
     }
+    if (!h) return ERROR_NOT_ENOUGH_MEMORY;
     if (!tt_poke(out, h)) { pwr_close_handle(h, 3u); return ERROR_INVALID_PARAMETER; }
     return ERROR_SUCCESS;
 }

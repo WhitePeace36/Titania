@@ -900,26 +900,37 @@ static bool env_path_merge(const std::string &dirs)
 {
     pthread_mutex_lock(&tt_env_lock);
     int i = env_find("PATH", 4);
-    std::string path = i >= 0 ? tt_env[i] + 5 : "";
+    const char *cur = i >= 0 ? tt_env[i] + 5 : "";
+    size_t cur_len = strlen(cur);
+    std::string path;
+    if (!tt::try_str_reserve(path, cur_len)) { pthread_mutex_unlock(&tt_env_lock); return false; }
+    path.assign(cur, cur_len);
     bool changed = false;
     for (size_t s = 0; s <= dirs.size();) {
         size_t e = dirs.find(';', s);
         if (e == std::string::npos) e = dirs.size();
-        std::string d = dirs.substr(s, e - s);
+        const char *dp = dirs.data() + s;
+        size_t dlen = e - s;
         s = e + 1;
-        if (d.empty()) continue;
-        size_t dn = d.size() - (d.back() == '\\' ? 1 : 0);
+        if (!dlen) continue;
+        size_t dn = dlen - (dp[dlen - 1] == '\\' ? 1 : 0);
         bool have = false;
         for (size_t q = 0; q <= path.size() && !have;) {
             size_t qe = path.find(';', q);
             if (qe == std::string::npos) qe = path.size();
             size_t pn = qe - q - (qe > q && path[qe - 1] == '\\' ? 1 : 0);
-            have = pn == dn && !strncasecmp(path.c_str() + q, d.c_str(), pn);
+            have = pn == dn && !strncasecmp(path.c_str() + q, dp, pn);
             q = qe + 1;
         }
         if (have) continue;
-        if (!path.empty() && path.back() != ';') path += ';';
-        path += d;
+        const bool need_sep = !path.empty() && path.back() != ';';
+        size_t add = dlen + (need_sep ? 1u : 0u), need = 0;
+        if (__builtin_add_overflow(path.size(), add, &need) || !tt::try_str_reserve(path, need)) {
+            pthread_mutex_unlock(&tt_env_lock);
+            return false;
+        }
+        if (need_sep) path += ';';
+        path.append(dp, dlen);
         changed = true;
     }
     void *evict = changed ? env_set_locked("PATH", 4, path.c_str()) : NULL;

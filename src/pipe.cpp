@@ -330,6 +330,9 @@ struct pipe_pr {
     tt_thread *apc_thread = nullptr;
     tt_thread *issuer_thread = nullptr;
     PipeIssuerTrack issuer_track;
+    NTSTATUS ovf_st = 0;
+    DWORD ovf_bytes = 0;
+    pipe_pr *next_free = nullptr;
     ~pipe_pr() { if (issuer_thread) tt_thread_unref(issuer_thread); }
 };
 struct sync_rd_efd_ent {
@@ -406,16 +409,67 @@ struct PipeDone {
     bool is_write = false;
 };
 static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_apc_fn apc, tt_thread *th, bool write);
+static void flush_pipe_done_one(const PipeDone &d)
+{
+    bool skip_done = !d.apc && ov_skip_pipe_done(d.ov);
+    if (d.apc && d.ov) pipe_complete_apc(d.ov, d.st, d.bytes, d.apc, d.apc_thread, d.is_write);
+    else if (d.ov) tt_overlapped_complete(d.o, d.ov, (DWORD)d.st, d.bytes, false);
+    if (!skip_done) tt_pipe_transfer_done(d.o);
+    tt_object_release(d.o);
+}
 static void flush_pipe_done(std::vector<PipeDone> &done)
 {
-    for (PipeDone &d : done) {
-        bool skip_done = !d.apc && ov_skip_pipe_done(d.ov);
-        if (d.apc && d.ov) pipe_complete_apc(d.ov, d.st, d.bytes, d.apc, d.apc_thread, d.is_write);
-        else if (d.ov) tt_overlapped_complete(d.o, d.ov, (DWORD)d.st, d.bytes, false);
-        if (!skip_done) tt_pipe_transfer_done(d.o);
-        tt_object_release(d.o);
-    }
+    for (PipeDone &d : done) flush_pipe_done_one(d);
     done.clear();
+}
+struct PipeDoneList {
+    std::vector<PipeDone> v;
+    pipe_pw *pw_head = nullptr, *pw_tail = nullptr;
+    pipe_pr *pr_head = nullptr, *pr_tail = nullptr;
+    bool empty() const { return v.empty() && !pw_head && !pr_head; }
+    void push_pw(pipe_pw *w, NTSTATUS st) {
+        if (tt::try_vec_grow(v, v.size() + 1u)) {
+            v.push_back({ w->writer_obj, w->ov, st, st ? 0u : w->orig_n, w->apc, w->apc_thread, true });
+            delete w;
+        } else {
+            w->sync_st = st;
+            w->next_free = nullptr;
+            if (pw_tail) pw_tail->next_free = w; else pw_head = w;
+            pw_tail = w;
+        }
+    }
+    void push_pr(pipe_pr *r, NTSTATUS st, DWORD bytes) {
+        if (tt::try_vec_grow(v, v.size() + 1u)) {
+            v.push_back({ r->reader_obj, r->ov, st, bytes, r->apc, r->apc_thread, false });
+            delete r;
+        } else {
+            r->ovf_st = st;
+            r->ovf_bytes = bytes;
+            r->next_free = nullptr;
+            if (pr_tail) pr_tail->next_free = r; else pr_head = r;
+            pr_tail = r;
+        }
+    }
+};
+static void flush_pipe_done(PipeDoneList &done)
+{
+    flush_pipe_done(done.v);
+    pipe_pw *pw = done.pw_head;
+    done.pw_head = done.pw_tail = nullptr;
+    while (pw) {
+        pipe_pw *nx = pw->next_free;
+        flush_pipe_done_one({ pw->writer_obj, pw->ov, pw->sync_st, pw->sync_st ? 0u : pw->orig_n, pw->apc, pw->apc_thread, true });
+        delete pw;
+        pw = nx;
+    }
+    pipe_pr *pr = done.pr_head;
+    done.pr_head = done.pr_tail = nullptr;
+    while (pr) {
+        pipe_pr *nx = pr->next_free;
+        flush_pipe_done_one({ pr->reader_obj, pr->ov, pr->ovf_st, pr->ovf_bytes, pr->apc, pr->apc_thread, false });
+        delete pr;
+        pr = nx;
+    }
 }
 /* (tt_completing's rules, util/completing.h: the thread cannot be stopped between the two) */
 static inline void pipe_conn_completing_add(pipe_conn *c)
@@ -457,7 +511,7 @@ static void pipe_conn_finishing(pipe_conn *c)
 struct ConnDone {
     pipe_conn *c;
     bool armed = false;
-    std::vector<PipeDone> items;
+    PipeDoneList items;
     explicit ConnDone(pipe_conn *conn) : c(conn) {}
     void mark_locked() {
         if (c && !armed && !items.empty()) {
@@ -474,7 +528,7 @@ struct ConnDone {
     }
     ~ConnDone() { flush(); }
 };
-static inline void pipe_pw_finish_locked(pipe_pw *w, NTSTATUS st, std::vector<PipeDone> &done)
+static inline void pipe_pw_finish_locked(pipe_pw *w, NTSTATUS st, PipeDoneList &done)
 {
     if (w->sync_efd >= 0) {
         w->sync_st = st;
@@ -484,18 +538,14 @@ static inline void pipe_pw_finish_locked(pipe_pw *w, NTSTATUS st, std::vector<Pi
         pipe_pw_drop(w);
         return;
     }
-    if (w->ov) done.push_back({ w->writer_obj, w->ov, st, st ? 0u : w->orig_n, w->apc, w->apc_thread, true });
-    else if (w->writer_obj) tt_object_release(w->writer_obj);
+    if (w->ov) { done.push_pw(w, st); return; }
+    if (w->writer_obj) tt_object_release(w->writer_obj);
     delete w;
 }
 static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, uint64_t issuer,
                               const char *src, size_t rem, DWORD orig_n, bool is_msg, NTSTATUS *st_out,
                               pipe_apc_fn apc = nullptr, tt_thread *apc_thread = nullptr)
 {
-    if (!tt::try_deque_push_ok(dq.writes)) {
-        *st_out = (NTSTATUS)0xC000009A;
-        return nullptr;
-    }
     size_t next_wb = 0;
     if (!tt::checked_add(dq.write_bytes, rem, &next_wb)) {
         *st_out = (NTSTATUS)0xC000009A;
@@ -511,6 +561,12 @@ static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, ui
     if (!pw) { free(buf); *st_out = (NTSTATUS)0xC000009A; return nullptr; }
     pw->cap = rem;
     if (wo && ov && issuer) pw->issuer_track.set(issuer);
+    /* Non-reserving deque probe MUST run after all preceding allocations so zero allocs occur before dq.writes.push_back. */
+    if (!tt::try_deque_push_ok(dq.writes)) {
+        delete pw;
+        *st_out = (NTSTATUS)0xC000009A;
+        return nullptr;
+    }
     dq.write_bytes = next_wb;
     return pw;
 }
@@ -842,7 +898,8 @@ ns *ns_open(const std::string &base, bool create)
             }
             if (!existing) {
                 ns *n = new (std::nothrow) ns{ base, fd, (ns_page *)m, 1, {}, {}, {}, {}, {} };
-                if (!n) {
+                if (!n || !tt::try_vec_grow(nss, nss.size() + 1u)) {
+                    delete n;
                     munmap(m, sizeof(ns_page_ext));
                     close(fd);
                     return NULL;
@@ -4143,7 +4200,7 @@ static int conn_sock_push(tt_pipe *wp, int wfd, const char *buf, size_t n, bool 
     return 0;
 }
 /* Under conn->mu: push front pending writes into AF_UNIX as soon as their remaining bytes fit in Q. */
-static void conn_drain_writes_locked(pipe_conn *c, int d, ns_slot *sl, std::vector<PipeDone> &done)
+static void conn_drain_writes_locked(pipe_conn *c, int d, ns_slot *sl, PipeDoneList &done)
 {
     pipe_dir_q &dq = c->dir[d];
     if (dq.writes.empty()) return;
@@ -4176,7 +4233,7 @@ static void conn_drain_writes_locked(pipe_conn *c, int d, ns_slot *sl, std::vect
     pipe_fd_unref(wp);
     if (dq.writes.empty()) conn_wake_flush(dq);
 }
-static void conn_fail_dir_locked(pipe_conn *c, int d, bool writes, bool reads, NTSTATUS st, std::vector<PipeDone> &done)
+static void conn_fail_dir_locked(pipe_conn *c, int d, bool writes, bool reads, NTSTATUS st, PipeDoneList &done)
 {
     pipe_dir_q &dq = c->dir[d];
     if (writes && !dq.writes.empty()) {
@@ -4194,15 +4251,14 @@ static void conn_fail_dir_locked(pipe_conn *c, int d, bool writes, bool reads, N
         while (!dq.reads.empty()) {
             pipe_pr *r = dq.reads.front();
             dq.reads.pop_front();
-            done.push_back({ r->reader_obj, r->ov, st, 0, r->apc, r->apc_thread, false });
-            delete r;
+            done.push_pr(r, st, 0);
         }
     }
     if (!dq.sync_rd_efds.empty()) conn_wake_flush(dq);
 }
 /* Under conn->mu: satisfy a read directly from non-empty dq.writes when AF_UNIX is empty. */
 static void conn_read_from_writes_locked(pipe_conn *c, int d, tt_pipe *p, ns_slot *sl, void *buf, DWORD n,
-                                         bool msg_mode, DWORD *got_out, NTSTATUS *st_out, std::vector<PipeDone> &done)
+                                         bool msg_mode, DWORD *got_out, NTSTATUS *st_out, PipeDoneList &done)
 {
     pipe_dir_q &dq = c->dir[d];
     DWORD got = 0;
@@ -5443,10 +5499,8 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
             for (auto it = rqs.begin(); it != rqs.end(); ) {
                 pipe_pr *r = *it;
                 if (r->reader_obj == o && (!ovp || r->ov == (OVERLAPPED_ *)ovp) && (!only_serial || r->issuer == only_serial)) {
-                    if (!tt::try_vec_grow(done.items, done.items.size() + 1)) break;
                     it = rqs.erase(it);
-                    done.items.push_back({ r->reader_obj, r->ov, (NTSTATUS)status, 0, r->apc, r->apc_thread, false });
-                    delete r;
+                    done.items.push_pr(r, (NTSTATUS)status, 0);
                     any = true;
                 } else ++it;
             }
@@ -5455,11 +5509,9 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
             for (auto it = wqs.begin(); it != wqs.end(); ) {
                 pipe_pw *w = *it;
                 if (w->ov && w->writer_obj == o && (!ovp || w->ov == (OVERLAPPED_ *)ovp) && (!only_serial || w->issuer == only_serial)) {
-                    if (!tt::try_vec_grow(done.items, done.items.size() + 1)) break;
                     pipe_pw_dec_bytes(c->dir[wr_dir], w->len - w->off);
                     it = dq_erase_pw(c->dir[wr_dir], it);
-                    done.items.push_back({ w->writer_obj, w->ov, (NTSTATUS)status, 0, w->apc, w->apc_thread, true });
-                    delete w;
+                    done.items.push_pw(w, (NTSTATUS)status);
                     any = true;
                     removed_w = true;
                 } else ++it;
@@ -5605,16 +5657,14 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                             if (!p->message) break;
                             dq.reads.pop_front();
                             if (rp && rp->server && sl) __atomic_store_n(&rp->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                            done.items.push_back({ pr->reader_obj, pr->ov, 0, 0, pr->apc, pr->apc_thread, false });
-                            delete pr;
+                            done.items.push_pr(pr, 0, 0);
                             consumed_all = true;
                             break;
                         }
                         if (pr->n == 0) {
                             dq.reads.pop_front();
                             if (rp && rp->server && sl) __atomic_store_n(&rp->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                            done.items.push_back({ pr->reader_obj, pr->ov, rmsg ? ST_BUFFER_OVERFLOW : 0, 0, pr->apc, pr->apc_thread, false });
-                            delete pr;
+                            done.items.push_pr(pr, rmsg ? ST_BUFFER_OVERFLOW : 0, 0);
                             continue;   /* 0-byte read leaves the data for the next queued read */
                         }
                         DWORD rem = eff_n - woff;
@@ -5629,15 +5679,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                                 break;
                             }
                             dq.reads.pop_front();
-                            done.items.push_back({ pr->reader_obj, pr->ov, (NTSTATUS)0xC0000005, 0, pr->apc, pr->apc_thread, false });
-                            delete pr;
+                            done.items.push_pr(pr, (NTSTATUS)0xC0000005, 0);
                             continue;
                         }
                         woff += k;
                         dq.reads.pop_front();
                         if (rp && rp->server && sl) __atomic_store_n(&rp->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                        done.items.push_back({ pr->reader_obj, pr->ov, (rmsg && woff < eff_n) ? ST_BUFFER_OVERFLOW : 0, k, pr->apc, pr->apc_thread, false });
-                        delete pr;
+                        done.items.push_pr(pr, (rmsg && woff < eff_n) ? ST_BUFFER_OVERFLOW : 0, k);
                         if (woff >= eff_n) { consumed_all = true; break; }
                     }
                 }
@@ -5979,14 +6027,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     }
                     uint64_t used = conn_sock_used(sl, d);
                     if (!dq.reads.empty() && used == 0 && dq.writes.empty()) {
-                        while (!dq.reads.empty() && woff < n && tt::try_vec_grow(done.items, done.items.size() + 1)) {
+                        while (!dq.reads.empty() && woff < n) {
                             pipe_pr *pr = dq.reads.front();
                             tt_pipe *rp = pr->reader_obj->u.file.pipe;
                             if (pr->n == 0) {
                                 dq.reads.pop_front();
                                 if (rp && rp->server && sl) __atomic_store_n(&rp->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                                done.items.push_back({ pr->reader_obj, pr->ov, 0, 0, pr->apc, pr->apc_thread, false });
-                                delete pr;
+                                done.items.push_pr(pr, 0, 0);
                                 continue;
                             }
                             DWORD k = pr->n < (n - woff) ? pr->n : (n - woff);
@@ -5994,16 +6041,14 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                             if (!pipe_copy_guest_dst(pr->buf, src + woff, k)) {
                                 if (!tt_mem_readable(src + woff, k)) { wst = (NTSTATUS)0xC0000005; break; }
                                 dq.reads.pop_front();
-                                done.items.push_back({ pr->reader_obj, pr->ov, (NTSTATUS)0xC0000005, 0, pr->apc, pr->apc_thread, false });
-                                delete pr;
+                                done.items.push_pr(pr, (NTSTATUS)0xC0000005, 0);
                                 continue;
                             }
                             woff += k;
                             progressed = true;
                             dq.reads.pop_front();
                             if (rp && rp->server && sl) __atomic_store_n(&rp->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                            done.items.push_back({ pr->reader_obj, pr->ov, 0, k, pr->apc, pr->apc_thread, false });
-                            delete pr;
+                            done.items.push_pr(pr, 0, k);
                         }
                         if (wst) break;
                     }
@@ -6529,8 +6574,7 @@ void tt_pipe_last_close(tt_object *o)
                         pipe_pr *r = *it;
                         if (r->reader_obj == o) {
                             it = rqs.erase(it);
-                            done.items.push_back({ r->reader_obj, r->ov, self_st, 0, r->apc, r->apc_thread, false });
-                            delete r;
+                            done.items.push_pr(r, self_st, 0);
                         } else ++it;
                     }
                     if (!sh) {
@@ -6751,7 +6795,9 @@ bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
     auto it = p->attrs.find(key);
     if (it == p->attrs.end()) return false;
     const uint8_t *d = (const uint8_t *)it->second.data();
-    out.assign(d, d + it->second.size());
+    size_t n = it->second.size();
+    if (!tt::try_vec_grow(out, n)) return false;
+    out.assign(d, d + n);
     return true;
 }
 
@@ -8598,8 +8644,8 @@ void tt_pipe_shared(tt_object *o)
     }
     pipe_conn *c = conn_acquire(o, p, true);
     if (!c) return;
-    std::vector<pipe_pw *> pws[2];
-    std::vector<pipe_pr *> prs[2];
+    pipe_pw *pws_head[2] = { nullptr, nullptr }, *pws_tail[2] = { nullptr, nullptr };
+    pipe_pr *prs_head[2] = { nullptr, nullptr }, *prs_tail[2] = { nullptr, nullptr };
     tt_object *end_ref[2] = { nullptr, nullptr };
     {
         tt::ScopedLock l(c->mu);
@@ -8610,30 +8656,38 @@ void tt_pipe_shared(tt_object *o)
                 end_ref[d] = c->ends[d];
             }
             while (!c->dir[d].writes.empty()) {
-                pws[d].push_back(c->dir[d].writes.front());
+                pipe_pw *w = c->dir[d].writes.front();
                 c->dir[d].writes.pop_front();
+                w->next_free = nullptr;
+                if (pws_tail[d]) pws_tail[d]->next_free = w; else pws_head[d] = w;
+                pws_tail[d] = w;
             }
             c->dir[d].write_bytes = 0;
             c->dir[d].waiting_writes = 0;
             while (!c->dir[d].reads.empty()) {
-                prs[d].push_back(c->dir[d].reads.front());
+                pipe_pr *r = c->dir[d].reads.front();
                 c->dir[d].reads.pop_front();
+                r->next_free = nullptr;
+                if (prs_tail[d]) prs_tail[d]->next_free = r; else prs_head[d] = r;
+                prs_tail[d] = r;
             }
             conn_wake_flush(c->dir[d]);
         }
-        if (!pws[0].empty() || !pws[1].empty() || !prs[0].empty() || !prs[1].empty())
+        if (pws_head[0] || pws_head[1] || prs_head[0] || prs_head[1])
             pipe_conn_completing_add(c);
     }
-    bool armed_shared = !pws[0].empty() || !pws[1].empty() || !prs[0].empty() || !prs[1].empty();
+    bool armed_shared = pws_head[0] || pws_head[1] || prs_head[0] || prs_head[1];
     /* tt_pipe_shared can be invoked on hbroker's host listener thread (no guest TEB):
      * never touch tt_get_last_error/tt_set_last_error unless tt_thread_has_teb(). */
     bool has_teb = tt_thread_has_teb();
     DWORD saved_err = has_teb ? tt_get_last_error() : 0;
-    std::vector<PipeDone> done;
+    PipeDoneList done;
     /* 1. Flush or defer every pending write onto AF_UNIX first so migrated reads see them in FIFO order. */
     for (int d = 0; d < 2; d++) {
         bool deferred = false;
-        for (pipe_pw *pw : pws[d]) {
+        for (pipe_pw *pw = pws_head[d], *pw_nx = nullptr; pw; pw = pw_nx) {
+            pw_nx = pw->next_free;
+            pw->next_free = nullptr;
             tt_object *wo = pw->writer_obj ? pw->writer_obj : end_ref[d];
             tt_pipe *wp = wo && wo->type == TT_OBJ_FILE ? wo->u.file.pipe : nullptr;
             size_t rem = pw->len > pw->off ? pw->len - pw->off : 0;
@@ -8668,16 +8722,16 @@ void tt_pipe_shared(tt_object *o)
                 continue;
             }
             if (!wo || !wp) {
-                if (pw->ov && pw->writer_obj) done.push_back({ pw->writer_obj, pw->ov, ST_PIPE_BROKEN, 0, pw->apc, pw->apc_thread, true });
-                else if (pw->writer_obj) tt_object_release(pw->writer_obj);
+                if (pw->ov && pw->writer_obj) { done.push_pw(pw, ST_PIPE_BROKEN); continue; }
+                if (pw->writer_obj) tt_object_release(pw->writer_obj);
                 delete pw;
                 continue;
             }
             PipeFdPin pin;
             NTSTATUS pst = end_fd_pin(wo, wp, pin);
             if (pst) {
-                if (pw->ov && pw->writer_obj) done.push_back({ pw->writer_obj, pw->ov, pst, 0, pw->apc, pw->apc_thread, true });
-                else if (pw->writer_obj) tt_object_release(pw->writer_obj);
+                if (pw->ov && pw->writer_obj) { done.push_pw(pw, pst); continue; }
+                if (pw->writer_obj) tt_object_release(pw->writer_obj);
                 delete pw;
                 continue;
             }
@@ -8685,8 +8739,8 @@ void tt_pipe_shared(tt_object *o)
             size_t pushed = 0;
             int rc = defer_now ? EAGAIN : conn_sock_push(wp, pin.fd, pw->data ? pw->data + pw->off : "", rem, pw->is_msg, &pushed);
             if (rc == 0) {
-                if (pw->ov && pw->writer_obj) done.push_back({ pw->writer_obj, pw->ov, 0, pw->orig_n, pw->apc, pw->apc_thread, true });
-                else if (pw->writer_obj) tt_object_release(pw->writer_obj);
+                if (pw->ov && pw->writer_obj) { done.push_pw(pw, 0); continue; }
+                if (pw->writer_obj) tt_object_release(pw->writer_obj);
                 delete pw;
             } else if (rc == EAGAIN) {
                 deferred = true;
@@ -8702,19 +8756,24 @@ void tt_pipe_shared(tt_object *o)
                     qd->is_msg = pw->is_msg; qd->skip_done = !pw->apc && ov_skip_pipe_done(pw->ov);
                     qd->apc = pw->apc; qd->apc_thread = pw->apc_thread;
                     if (!xpw_enqueue_deferred(wo, wp, qd)) {
-                        if (qd->ov && qd->o) done.push_back({ qd->o, qd->ov, ST_PIPE_BROKEN, 0, qd->apc, qd->apc_thread, true });
-                        else if (qd->o) tt_object_release(qd->o);
+                        if (qd->ov && qd->o) {
+                            if (tt::try_vec_grow(done.v, done.v.size() + 1u))
+                                done.v.push_back({ qd->o, qd->ov, ST_PIPE_BROKEN, 0, qd->apc, qd->apc_thread, true });
+                            else
+                                flush_pipe_done_one({ qd->o, qd->ov, ST_PIPE_BROKEN, 0, qd->apc, qd->apc_thread, true });
+                        } else if (qd->o) tt_object_release(qd->o);
                         delete qd;
                     }
+                    delete pw;
                 } else {
-                    if (pw->ov && pw->writer_obj) done.push_back({ pw->writer_obj, pw->ov, (NTSTATUS)0xC000009A, 0, pw->apc, pw->apc_thread, true });
-                    else if (pw->writer_obj) tt_object_release(pw->writer_obj);
+                    if (pw->ov && pw->writer_obj) { done.push_pw(pw, (NTSTATUS)0xC000009A); continue; }
+                    if (pw->writer_obj) tt_object_release(pw->writer_obj);
+                    delete pw;
                 }
-                delete pw;
             } else {
                 NTSTATUS est = rc == EFAULT ? (NTSTATUS)0xC0000005 : (client_dropped(wp) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN);
-                if (pw->ov && pw->writer_obj) done.push_back({ pw->writer_obj, pw->ov, est, 0, pw->apc, pw->apc_thread, true });
-                else if (pw->writer_obj) tt_object_release(pw->writer_obj);
+                if (pw->ov && pw->writer_obj) { done.push_pw(pw, est); continue; }
+                if (pw->writer_obj) tt_object_release(pw->writer_obj);
                 delete pw;
             }
         }
@@ -8722,7 +8781,9 @@ void tt_pipe_shared(tt_object *o)
     flush_pipe_done(done);
     /* 2. Migrate every armed overlapped read onto tt_async_io (AF_UNIX POLLIN + xpw Dekker guard). */
     for (int d = 0; d < 2; d++) {
-        for (pipe_pr *pr : prs[d]) {
+        for (pipe_pr *pr = prs_head[d], *pr_nx = nullptr; pr; pr = pr_nx) {
+            pr_nx = pr->next_free;
+            pr->next_free = nullptr;
             if (pr->apc && (!has_teb || pr->apc_thread != tt_current())) {
                 pipe_complete_apc(pr->ov, ST_CANCELLED, 0, pr->apc, pr->apc_thread, false);
                 tt_pipe_transfer_done(pr->reader_obj);

@@ -2759,6 +2759,10 @@ HANDLE alloc_handle(std::shared_ptr<EvtObj> obj)
     for (uint32_t tries = 0; tries < 0xFFFFu; tries++) {
         if (!id) id = 1;
         if (g_handles->find(id) == g_handles->end()) {
+            if (!tt::try_hash_insert_probe(*g_handles)) {
+                pthread_mutex_unlock(&g_evt_lock);
+                return nullptr;
+            }
             g_handles->emplace(id, std::move(obj));
             g_next_id = id + 1;
             if (!g_next_id) g_next_id = 1;
@@ -4857,19 +4861,40 @@ static WINAPI BOOL tt_EvtSetObjectArrayProperty(HANDLE object_array, DWORD prop_
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    bool oom = false;
     pthread_mutex_lock(&obj->lock);
     size_t n = obj->items.size();
     if (array_index < n) {
         uint64_t k = ((uint64_t)array_index << 32) | prop_id;
         if (is_str) {
-            obj->obj_array_props.erase(k);
-            obj->obj_array_strs[k] = std::move(s);
+            auto it = obj->obj_array_strs.find(k);
+            if (it != obj->obj_array_strs.end()) {
+                obj->obj_array_props.erase(k);
+                it->second = std::move(s);
+            } else if (tt::try_hash_insert_probe(obj->obj_array_strs)) {
+                obj->obj_array_props.erase(k);
+                obj->obj_array_strs.emplace(k, std::move(s));
+            } else {
+                oom = true;
+            }
         } else {
-            obj->obj_array_strs.erase(k);
-            obj->obj_array_props[k] = v;
+            auto it = obj->obj_array_props.find(k);
+            if (it != obj->obj_array_props.end()) {
+                obj->obj_array_strs.erase(k);
+                it->second = v;
+            } else if (tt::try_hash_insert_probe(obj->obj_array_props)) {
+                obj->obj_array_strs.erase(k);
+                obj->obj_array_props.emplace(k, v);
+            } else {
+                oom = true;
+            }
         }
     }
     pthread_mutex_unlock(&obj->lock);
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     if (array_index >= n) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

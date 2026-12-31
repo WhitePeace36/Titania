@@ -1312,7 +1312,9 @@ static void child_il_record_locked(pid_t pid, DWORD il)
         size_t sz = child_ils.size();
         child_il_next_prune = sz < 128 ? 256 : (sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
-    child_ils[pid] = child_il_entry{ start, il };
+    auto it = child_ils.find(pid);
+    if (it != child_ils.end()) it->second = child_il_entry{ start, il };
+    else if (tt::try_hash_insert_probe(child_ils)) child_ils.emplace(pid, child_il_entry{ start, il });
 }
 static void child_il_forget(pid_t pid)
 {
@@ -5036,7 +5038,12 @@ void job_sweep(void)
     std::vector<job *> gone;
     {
         tt::ScopedLock l(job_lock);
-        for (job *j : all_jobs) if (!j->obj && !j->asked && !j->has_self && j->procs.empty() && job_no_holder(j)) gone.push_back(j);
+        for (job *j : all_jobs) {
+            if (!j->obj && !j->asked && !j->has_self && j->procs.empty() && job_no_holder(j)) {
+                if (!tt::try_vec_grow(gone, gone.size() + 1u)) break;
+                gone.push_back(j);
+            }
+        }
         for (job *j : gone) job_unlist_locked(j);
     }
     for (job *j : gone) job_free(j);
@@ -5874,6 +5881,7 @@ NTSTATUS job_plan_assign_locked(job *j, uint32_t cur, std::vector<job *> &attach
     job_sync_from_shm_locked(j);
     if (!j->bound) {
         if (cur && j->ui) return (NTSTATUS)0xC00000BBu;   /* STATUS_NOT_SUPPORTED: it would nest a job with UI restrictions (Win11) */
+        if (!tt::try_vec_grow(attach, 1u)) return (NTSTATUS)0xC0000017u;   /* STATUS_NO_MEMORY */
         j->parent_id = cur;
         j->bound = true;
         attach.push_back(j);
@@ -5883,14 +5891,19 @@ NTSTATUS job_plan_assign_locked(job *j, uint32_t cur, std::vector<job *> &attach
     uint32_t p = j->parent_id;
     bool matched = (p == cur);
     std::unordered_set<uint32_t> seen_parents;
-    while (!matched && p && seen_parents.insert(p).second) {
+    while (!matched && p) {
+        if (seen_parents.find(p) != seen_parents.end()) break;
+        if (!tt::try_hash_insert_probe(seen_parents)) return (NTSTATUS)0xC0000017u;
+        seen_parents.insert(p);
         job *pj = job_find_locked(p);
         if (!pj) { if (!cur) matched = true; break; }
+        if (!tt::try_vec_grow(chain, chain.size() + 1u)) return (NTSTATUS)0xC0000017u;
         chain.push_back(pj);
         p = pj->parent_id;
         if (p == cur) matched = true;
     }
     if (matched) {
+        if (!tt::try_vec_grow(attach, chain.size() + 1u)) return (NTSTATUS)0xC0000017u;
         for (size_t i = chain.size(); i-- > 0;) attach.push_back(chain[i]);
         attach.push_back(j);
         return J_SUCCESS;
@@ -5917,11 +5930,14 @@ bool job_chain_add(tt_spawn_shared *sh, pid_t holder, uint32_t id, pid_t pid = 0
     return job_chain_add_at(sh, pid ? pid : getpid(), holder, id);
 }
 /* attach child process object `o` to job `j` (job_lock held); far: holder already posted NEW_PROCESS */
-void job_attach_locked(job *j, tt_object *o, bool far = false, bool record_chain = true)
+bool job_attach_locked(job *j, tt_object *o, bool far = false, bool record_chain = true)
 {
     bool already = (o->u.process.job_id == j->id);
     if (!already && o->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == o->u.process.pid) { already = true; break; }
-    if (already) return;
+    if (already) return true;
+    if (!tt::try_vec_grow(j->member_pids, j->member_pids.size() + 1u) ||
+        !tt::try_vec_grow(j->procs, j->procs.size() + 1u))
+        return false;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);    /* the job keeps this reference while it runs */
     o->u.process.job_id = j->id;
     j->member_pids.push_back(o->u.process.pid);
@@ -5940,6 +5956,7 @@ void job_attach_locked(job *j, tt_object *o, bool far = false, bool record_chain
         }
         tt_object_release(o);
     }
+    return true;
 }
 bool job_active_limit_hit_locked(const job *aj)
 {
@@ -5998,6 +6015,9 @@ NTSTATUS job_put_self_locked(job *j, bool far = false)
     std::vector<job *> attach;
     if (NTSTATUS st = job_plan_assign_locked(j, cur, attach)) return st;
     if (!far && job_limit_hit_locked(attach)) { j->bound = was_bound; j->parent_id = was_parent; return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */; }
+    size_t add_self = 0;
+    for (job *aj : attach) if (!aj->has_self) add_self++;
+    if (add_self && !tt::try_vec_grow(self_jobs, self_jobs.size() + add_self)) { j->bound = was_bound; j->parent_id = was_parent; return (NTSTATUS)0xC0000017u; }
     if (!was_bound && j->bound) job_bound_publish(j);
     for (job *aj : attach)
         if (!aj->has_self) { aj->has_self = true; aj->self_far = far && aj->owner; aj->held_below = held_jobs(); self_jobs.push_back(aj); aj->total++; job_post(aj, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); job_self_line_locked(aj); }
@@ -6020,6 +6040,13 @@ NTSTATUS job_put_locked(job *j, tt_object *o, std::vector<job_send> &lines, bool
     std::vector<job *> attach;
     if (NTSTATUS st = job_plan_assign_locked(j, o->u.process.job_id, attach)) return st;
     if (job_limit_hit_locked(attach)) { j->bound = was_bound; j->parent_id = was_parent; return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */; }
+    for (job *aj : attach) {
+        if (!tt::try_vec_grow(aj->member_pids, aj->member_pids.size() + 1u) ||
+            !tt::try_vec_grow(aj->procs, aj->procs.size() + 1u)) {
+            j->bound = was_bound; j->parent_id = was_parent;
+            return (NTSTATUS)0xC0000017u;
+        }
+    }
     if (!was_bound && j->bound) job_bound_publish(j);
     for (job *aj : attach) { job_attach_locked(aj, o); job_lifelines_locked(aj, lines); }
     return J_SUCCESS;
@@ -6063,7 +6090,10 @@ WINAPI NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
         tt::ScopedLock l(job_lock);
         if (far && f.found) job_sync_limits_locked(j, f);
         if (self) st = job_put_self_locked(j, far);
-        else if (far) { j->bound = true; job_attach_locked(j, o, true); }   /* (its limits, messages and lifeline are the holder's) */
+        else if (far) {
+            if (job_attach_locked(j, o, true)) j->bound = true;   /* (its limits, messages and lifeline are the holder's) */
+            else st = (NTSTATUS)0xC0000017u;
+        }
         else st = job_put_locked(j, o, lines, check_proc_access);
     }
     job_lines_send(lines);
@@ -6865,6 +6895,12 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const tt::TryBuf &job_list, bool
                 job_post(self_jobs[idx], JOB_MSG_ACTIVE_PROCESS_LIMIT, 0);
                 return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
             }
+        if (keep && !tt::try_vec_grow(in, in.size() + keep)) return (NTSTATUS)0xC0000017u;
+        for (size_t idx = 0; idx < keep; idx++) {
+            if (!tt::try_vec_grow(self_jobs[idx]->member_pids, self_jobs[idx]->member_pids.size() + 1u) ||
+                !tt::try_vec_grow(self_jobs[idx]->procs, self_jobs[idx]->procs.size() + 1u))
+                return (NTSTATUS)0xC0000017u;
+        }
         for (size_t idx = keep; idx-- > 0;) {
             in.push_back({ (uint32_t)job_holder(self_jobs[idx]), job_hid(self_jobs[idx]) });
             job_attach_locked(self_jobs[idx], o, false, false);
@@ -7059,8 +7095,8 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
         if (j && (c->u.process.ppid == sender || job_live_member_locked(j, c->u.process.ppid))) {
             if (job_ends_member_locked(j, sender)) *out = JOB_DENIED;
             else if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; }
-            else {
-                job_attach_locked(j, c); *out = JOB_IN;
+            else if (job_attach_locked(j, c)) {
+                *out = JOB_IN;
                 std::vector<job_send> lines;   /* the child's, and nobody else's: the others have theirs */
                 job_lifelines_locked(j, lines);
                 for (const job_send &s : lines) if (life && s.pid == child && *life < 0) *life = s.fd; else close(s.fd);

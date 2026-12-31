@@ -1605,7 +1605,14 @@ static WINAPI ULONG tt_TdhSetDecodingParameter(HANDLE handle, const tdh_context_
     memcpy(&p, ctx_param, sizeof(p));
     tt::ScopedLock lock(tdh_lock);
     if (!decoding_valid_locked(handle)) return ERROR_INVALID_HANDLE;
-    ((TdhDecodingCtx *)handle)->params[p.ParameterType] = { p.ParameterValue, p.ParameterSize };
+    auto *ctx = (TdhDecodingCtx *)handle;
+    auto it = ctx->params.find(p.ParameterType);
+    if (it != ctx->params.end()) {
+        it->second = { p.ParameterValue, p.ParameterSize };
+    } else {
+        if (!tt::try_hash_insert_probe(ctx->params)) return ERROR_NOT_ENOUGH_MEMORY;
+        ctx->params.emplace(p.ParameterType, std::make_pair(p.ParameterValue, p.ParameterSize));
+    }
     return ERROR_SUCCESS;
 }
 

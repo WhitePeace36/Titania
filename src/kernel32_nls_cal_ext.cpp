@@ -959,15 +959,17 @@ std::vector<std::u16string> g_alt_comp_names;
 
 std::atomic<ULONG> g_complus_status{TT_64 ? 1u : 0u};
 
-static void ensure_comp_names_init_locked()
+static bool ensure_comp_names_init_locked()
 {
-    if (g_comp_names_init) return;
+    if (g_comp_names_init) return true;
     std::string host = tt_fp::dns_host_name();
     if (host.empty()) host = tt_fp::computer_name();
     if (host.empty()) host = "TITANIA";
     g_primary_comp_name.clear();
+    if (!tt::try_str_reserve(g_primary_comp_name, host.size())) return false;
     for (char c : host) g_primary_comp_name.push_back((char16_t)(unsigned char)c);
     g_comp_names_init = true;
+    return true;
 }
 
 static bool valid_computer_name_str(const std::u16string &s)
@@ -984,15 +986,18 @@ static bool valid_computer_name_str(const std::u16string &s)
 static DWORD add_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
 {
     if (ulFlags != 0 || !valid_computer_name_str(name)) return ERR_INVALID_PARAMETER_K2;
+    std::u16string copy;
+    if (!tt::try_str_reserve(copy, name.size())) return ERR_NOT_ENOUGH_MEMORY_K2;
+    copy.assign(name);
     tt::ScopedLock l(g_comp_names_lock);
-    ensure_comp_names_init_locked();
-    if (u16_ieq(g_primary_comp_name, name)) return ERR_ALREADY_EXISTS_K2;
+    if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
+    if (u16_ieq(g_primary_comp_name, copy)) return ERR_ALREADY_EXISTS_K2;
     for (const auto &e : g_alt_comp_names) {
-        if (u16_ieq(e, name)) return ERR_ALREADY_EXISTS_K2;
+        if (u16_ieq(e, copy)) return ERR_ALREADY_EXISTS_K2;
     }
     if (!tt::try_vec_grow(g_alt_comp_names, g_alt_comp_names.size() + 1u))
         return ERR_NOT_ENOUGH_MEMORY_K2;
-    g_alt_comp_names.push_back(name);
+    g_alt_comp_names.push_back(std::move(copy));
     return ERR_SUCCESS_K2;
 }
 
@@ -1000,7 +1005,7 @@ static DWORD remove_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags
 {
     if (ulFlags != 0 || name.empty() || name.size() > 255) return ERR_INVALID_PARAMETER_K2;
     tt::ScopedLock l(g_comp_names_lock);
-    ensure_comp_names_init_locked();
+    if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
     for (auto it = g_alt_comp_names.begin(); it != g_alt_comp_names.end(); ++it) {
         if (u16_ieq(*it, name)) {
             g_alt_comp_names.erase(it);
@@ -1013,19 +1018,20 @@ static DWORD remove_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags
 static DWORD set_primary_comp_name_impl(const std::u16string &name, ULONG ulFlags)
 {
     if (ulFlags != 0 || !valid_computer_name_str(name)) return ERR_INVALID_PARAMETER_K2;
+    std::u16string copy;
+    if (!tt::try_str_reserve(copy, name.size())) return ERR_NOT_ENOUGH_MEMORY_K2;
+    copy.assign(name);
     tt::ScopedLock l(g_comp_names_lock);
-    ensure_comp_names_init_locked();
-    if (u16_ieq(g_primary_comp_name, name)) return ERR_SUCCESS_K2;
+    if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
+    if (u16_ieq(g_primary_comp_name, copy)) return ERR_SUCCESS_K2;
     /* Promote existing alternate or replace primary */
     for (auto it = g_alt_comp_names.begin(); it != g_alt_comp_names.end(); ++it) {
-        if (u16_ieq(*it, name)) {
-            std::u16string old_primary = g_primary_comp_name;
-            g_primary_comp_name = *it;
-            *it = old_primary;
+        if (u16_ieq(*it, copy)) {
+            std::swap(g_primary_comp_name, *it);
             return ERR_SUCCESS_K2;
         }
     }
-    g_primary_comp_name = name;
+    g_primary_comp_name = std::move(copy);
     return ERR_SUCCESS_K2;
 }
 
@@ -1033,14 +1039,26 @@ static DWORD collect_comp_names(int nameType, ULONG ulFlags, std::vector<std::u1
 {
     if (ulFlags != 0 || nameType < 0 || nameType > 2) return ERR_INVALID_PARAMETER_K2;
     tt::ScopedLock l(g_comp_names_lock);
-    ensure_comp_names_init_locked();
+    if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
     out.clear();
     size_t want = (nameType == 0 || nameType == 2 ? 1u : 0u) +
                   (nameType == 1 || nameType == 2 ? g_alt_comp_names.size() : 0u);
     if (!tt::try_vec_grow(out, want)) return ERR_NOT_ENOUGH_MEMORY_K2;
-    if (nameType == 0 || nameType == 2) out.push_back(g_primary_comp_name);
+    auto push_copy = [&](const std::u16string &s) -> bool {
+        std::u16string c;
+        if (!tt::try_str_reserve(c, s.size())) return false;
+        c.assign(s);
+        out.push_back(std::move(c));
+        return true;
+    };
+    if ((nameType == 0 || nameType == 2) && !push_copy(g_primary_comp_name)) {
+        out.clear();
+        return ERR_NOT_ENOUGH_MEMORY_K2;
+    }
     if (nameType == 1 || nameType == 2) {
-        for (const auto &e : g_alt_comp_names) out.push_back(e);
+        for (const auto &e : g_alt_comp_names) {
+            if (!push_copy(e)) { out.clear(); return ERR_NOT_ENOUGH_MEMORY_K2; }
+        }
     }
     return ERR_SUCCESS_K2;
 }

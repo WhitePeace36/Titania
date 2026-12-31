@@ -1339,8 +1339,14 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, void *buf, ULONG size,
         if (g_alpc_cl_by_chan.count((uintptr_t)chan) ||
             g_alpc_cl_by_buf.count((uintptr_t)buf))
             return ST_CONFLICTING_ADDR_;
-        g_alpc_cl_by_chan[(uintptr_t)chan] = cl;
-        g_alpc_cl_by_buf[(uintptr_t)buf] = cl;
+        size_t b1 = 0, b2 = 0, tot = 0;
+        if (!tt::hash_insert_probe_bytes(g_alpc_cl_by_chan, &b1) ||
+            !tt::hash_insert_probe_bytes(g_alpc_cl_by_buf, &b2) ||
+            __builtin_add_overflow(b1, b2, &tot) ||
+            !tt::try_alloc_probe(tot))
+            return ST_NO_MEMORY;
+        g_alpc_cl_by_chan.emplace((uintptr_t)chan, cl);
+        g_alpc_cl_by_buf.emplace((uintptr_t)buf, cl);
     }
     return ST_SUCCESS;
 }
@@ -1592,6 +1598,9 @@ static WINAPI void *tt_AlpcGetMessageFromCompletionList(void *cl_buf, void **msg
         tt::ScopedLock lk(cl->mu);
         if (cl->queued.empty()) return nullptr;
         s = cl->queued.front();
+        if (cl->active.find(s.msg_ptr) == cl->active.end() &&
+            !tt::try_hash_insert_probe(cl->active))
+            return nullptr;
         cl->queued.pop_front();
         cl->active[s.msg_ptr] = s;
         cl->last_msg_id = s.msg_id;
