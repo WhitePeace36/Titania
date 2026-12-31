@@ -7642,18 +7642,31 @@ static vk_raw_bias_cache_t vk_raw_bias_cache;
 static pthread_mutex_t vk_raw_bias_mu = PTHREAD_MUTEX_INITIALIZER;
 static __attribute__((noinline, cold)) int64_t vk_boottime_minus_mono_raw_refresh(void)
 {
-    int64_t off = vk_boottime_minus_mono_raw_measure();
+    tt::ScopedLock lk(vk_raw_bias_mu);
     struct timespec mt;
     clock_gettime(CLOCK_MONOTONIC, &mt);
     int64_t now_mono = (int64_t)mt.tv_sec * 1000000000LL + mt.tv_nsec;
     int64_t sbias = tt_suspend_bias_ns_at(now_mono);
-    tt::ScopedLock lk(vk_raw_bias_mu);
     uint32_t s = __atomic_load_n(&vk_raw_bias_cache.seq, __ATOMIC_RELAXED);
+    if (s && vk_raw_bias_cache.sbias_ns == sbias &&
+        now_mono >= vk_raw_bias_cache.mono_ns && (now_mono - vk_raw_bias_cache.mono_ns) < 50000000LL)
+        return vk_raw_bias_cache.off_ns;
+    int64_t off = 0, sbias2 = sbias;
+    bool stable = false;
+    for (int tries = 0; tries < 4; tries++) {
+        int64_t sbias1 = tt_suspend_bias_ns();
+        off = vk_boottime_minus_mono_raw_measure();
+        clock_gettime(CLOCK_MONOTONIC, &mt);
+        now_mono = (int64_t)mt.tv_sec * 1000000000LL + mt.tv_nsec;
+        sbias2 = tt_suspend_bias_ns_at(now_mono);
+        if (sbias1 == sbias2) { stable = true; break; }
+    }
+    if (!stable) return off;
     __atomic_store_n(&vk_raw_bias_cache.seq, s + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&vk_raw_bias_cache.off_ns, off, __ATOMIC_RELAXED);
     __atomic_store_n(&vk_raw_bias_cache.mono_ns, now_mono, __ATOMIC_RELAXED);
-    __atomic_store_n(&vk_raw_bias_cache.sbias_ns, sbias, __ATOMIC_RELAXED);
+    __atomic_store_n(&vk_raw_bias_cache.sbias_ns, sbias2, __ATOMIC_RELAXED);
     uint32_t next = s + 2u;
     if (!next) next = 2u;
     __atomic_store_n(&vk_raw_bias_cache.seq, next, __ATOMIC_RELEASE);
