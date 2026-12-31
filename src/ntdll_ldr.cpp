@@ -2832,23 +2832,16 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
     KeepLastError keep;
     (void)parent; (void)flags;
     if (!dll_name || !proc_name) return ST_INVALID_PARAMETER;
-    size_t dlen = 0, plen = 0;
-    if (!tt_safe_cstrnlen(dll_name, 4096, &dlen)) return ST_ACCESS_VIOLATION;
+    std::string dll_s, proc_s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(dll_name, dll_s, false, &oom))
+        return oom ? ST_NO_MEMORY : ST_ACCESS_VIOLATION;
     const bool by_ord = (uintptr_t)proc_name < 0x10000u;
-    if (!by_ord && !tt_safe_cstrnlen(proc_name, 4096, &plen)) return ST_ACCESS_VIOLATION;
-    tt::guest_array<char, 256> dbuf(dlen + 1);
-    if (!dbuf.p) return ST_NO_MEMORY;
-    if (!dbuf.read(dll_name, dlen)) return ST_ACCESS_VIOLATION;
-    dbuf.p[dlen] = 0;
-    tt::guest_array<char, 256> pbuf(by_ord ? 1 : plen + 1);
-    if (!by_ord) {
-        if (!pbuf.p) return ST_NO_MEMORY;
-        if (!pbuf.read(proc_name, plen)) return ST_ACCESS_VIOLATION;
-        pbuf.p[plen] = 0;
-    }
+    if (!by_ord && !tt_peek_guest_astr(proc_name, proc_s, false, &oom))
+        return oom ? ST_NO_MEMORY : ST_ACCESS_VIOLATION;
     std::u16string wdll;
-    if (!tt_acp_to_u16(dbuf.p, wdll)) return ST_NO_MEMORY;
-    if (wdll.size() >= 0x7FFFu) return ST_PROCEDURE_NOT_FOUND_;
+    if (!tt_acp_to_u16(dll_s.c_str(), wdll)) return ST_NO_MEMORY;
+    if (wdll.size() >= 0x7FFFu || (!by_ord && proc_s.size() >= 0xFFFFu)) return ST_PROCEDURE_NOT_FOUND_;
     struct DelayAnsiStr { USHORT Length; USHORT MaximumLength; char *Buffer; };
     struct DelayScratch {
         UNICODE_STRING dll_us;
@@ -2857,7 +2850,7 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
         void *proc;
     };
     size_t wbytes = (wdll.size() + 1) * sizeof(WCHAR);
-    size_t pbytes = by_ord ? 1 : (plen + 1);
+    size_t pbytes = by_ord ? 1 : (proc_s.size() + 1);
     auto *sc = (DelayScratch *)tt_heap_alloc(sizeof(DelayScratch) + wbytes + pbytes, true);
     if (!sc) return ST_NO_MEMORY;
     WCHAR *wbuf = (WCHAR *)(sc + 1);
@@ -2867,9 +2860,9 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
     sc->dll_us.Buffer = wbuf;
     if (!by_ord) {
         char *abuf = (char *)wbuf + wbytes;
-        memcpy(abuf, pbuf.p, plen + 1);
-        sc->proc_as.Length = (USHORT)plen;
-        sc->proc_as.MaximumLength = (USHORT)(plen + 1);
+        memcpy(abuf, proc_s.c_str(), proc_s.size() + 1);
+        sc->proc_as.Length = (USHORT)proc_s.size();
+        sc->proc_as.MaximumLength = (USHORT)(proc_s.size() + 1);
         sc->proc_as.Buffer = abuf;
     }
     API(ldhe, "ntdll", LdrGetDllHandleEx, WINAPI NTSTATUS (*LdrGetDllHandleEx_t)(ULONG, const WCHAR *, ULONG *, const UNICODE_STRING *, HMODULE *));

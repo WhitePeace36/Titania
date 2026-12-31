@@ -373,7 +373,7 @@ struct AvSource : Source {
                 pend.drop_front(pend.size());
                 pend_off = 0;
                 size_t need = 0;
-                if (max > 0 && !__builtin_mul_overflow((size_t)max, (size_t)(2 * ch), &need) && need <= (64u << 20)) {
+                if (max > 0 && !__builtin_mul_overflow((size_t)max, (size_t)(2 * ch), &need)) {
                     if (need > swr_cap) {
                         uint8_t *q = (uint8_t *)realloc(swr_buf, need);
                         if (!q) { av.av_frame_unref(fr); return false; }

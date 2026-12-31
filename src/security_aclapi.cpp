@@ -1,6 +1,7 @@
 /* security_aclapi.cpp: descriptor parts, descriptor -> SDDL, trustees and explicit access (split from security.cpp) */
 #include "security_internal.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/stack_room.h"
 #include "util/str_conv.h"
@@ -768,17 +769,12 @@ static bool trustee_sid(const TRUSTEE_W_ *trustee, sid_buf &out)
     if (!t->ptstrName) return false;
     if (t->TrusteeForm == TRUSTEE_IS_SID) return sid_copy(out, t->ptstrName);
     if (t->TrusteeForm != TRUSTEE_IS_NAME) return false;
-    size_t nlen = 0;
-    if (!tt_safe_cwcsnlen(t->ptstrName, 4096, &nlen)) return false;
-    std::vector<WCHAR> name;
-    if (!tt::try_vec_grow(name, nlen + 1u)) return false;
-    name.resize(nlen + 1u);
-    if (nlen && !tt_peek_copy(name.data(), t->ptstrName, nlen * sizeof(WCHAR))) return false;
-    name[nlen] = 0;
+    std::u16string name;
+    if (!tt_peek_guest_wstr(t->ptstrName, name)) return false;
     static const WCHAR cu[] = { 'C','U','R','R','E','N','T','_','U','S','E','R',0 };
-    if (nlen == 12 && memcmp(name.data(), cu, 12 * sizeof(WCHAR)) == 0) { out = user_sid(); return true; }
+    if (name.size() == 12 && memcmp(name.data(), cu, 12 * sizeof(WCHAR)) == 0) { out = user_sid(); return true; }
     DWORD sl = sizeof out.b, dl = 64; WCHAR dom[64]; int use;
-    return tt_LookupAccountNameW(NULL, name.data(), out.b, &sl, dom, &dl, &use);
+    return tt_LookupAccountNameW(NULL, (const WCHAR *)name.c_str(), out.b, &sl, dom, &dl, &use);
 }
 /* Windows' merge: REVOKE and SET drop the trustee's existing explicit ACEs; new denies go first,
  * then the kept explicit ACEs, new grants, and finally the inherited ACEs */
@@ -1026,6 +1022,17 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
     }
     return 0;
 }
+static DWORD trustee_name_a2w(const void *ansi_ptr, WCHAR **out)
+{
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr((const char *)ansi_ptr, s, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    WCHAR *w = tt_acp2w(s.c_str(), -1);
+    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+    *out = w;
+    return 0;
+}
 static WINAPI DWORD tt_BuildSecurityDescriptorA(TRUSTEE_W_ *owner, TRUSTEE_W_ *group, ULONG nacc, EXPLICIT_ACCESS_W_ *acc,
                                                  ULONG naud, EXPLICIT_ACCESS_W_ *aud, SD_ *old, ULONG *size, void **out)
 {
@@ -1039,13 +1046,8 @@ static WINAPI DWORD tt_BuildSecurityDescriptorA(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
     std::vector<WCHAR *> names;
     auto conv = [&](TRUSTEE_W_ &t) -> DWORD {
         if (t.TrusteeForm != TRUSTEE_IS_NAME || !t.ptstrName) return 0;
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen((const char *)t.ptstrName, 4096, &slen)) return ERROR_INVALID_PARAMETER;
-        char sbuf[4097];
-        if (slen && !tt_peek_copy(sbuf, t.ptstrName, slen)) return ERROR_INVALID_PARAMETER;
-        sbuf[slen] = 0;
-        WCHAR *w = tt_acp2w(sbuf, -1);
-        if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+        WCHAR *w = nullptr;
+        if (DWORD ce = trustee_name_a2w(t.ptstrName, &w)) return ce;
         if (!tt::try_vec_grow(names, names.size() + 1)) { free(w); return ERROR_NOT_ENOUGH_MEMORY; }
         t.ptstrName = w;
         names.push_back(w);
@@ -1103,13 +1105,8 @@ static WINAPI DWORD tt_SetEntriesInAclA(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
     for (EXPLICIT_ACCESS_W_ &e : w) {
         if (e.grfAccessMode == NOT_USED_ACCESS) continue;
         if (e.Trustee.TrusteeForm == TRUSTEE_IS_NAME && e.Trustee.ptstrName) {
-            size_t slen = 0;
-            if (!tt_safe_cstrnlen((const char *)e.Trustee.ptstrName, 4096, &slen)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; }
-            char sbuf[4097];
-            if (slen && !tt_peek_copy(sbuf, e.Trustee.ptstrName, slen)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; }
-            sbuf[slen] = 0;
-            WCHAR *wn = tt_acp2w(sbuf, -1);
-            if (!wn) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
+            WCHAR *wn = nullptr;
+            if (DWORD ce = trustee_name_a2w(e.Trustee.ptstrName, &wn)) { for (WCHAR *x : names) free(x); return ce; }
             if (!tt::try_vec_grow(names, names.size() + 1)) { free(wn); for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
             e.Trustee.ptstrName = wn;
             names.push_back(wn);
@@ -1167,13 +1164,8 @@ static WINAPI DWORD tt_GetEffectiveRightsFromAclA(ACL_ *acl, TRUSTEE_W_ *t, DWOR
     if (!tt_peek_copy(&w, t, sizeof w)) return ERROR_INVALID_PARAMETER;
     WCHAR *n = nullptr;
     if (w.TrusteeForm == TRUSTEE_IS_NAME && w.ptstrName) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen((const char *)w.ptstrName, 4096, &slen)) return ERROR_INVALID_PARAMETER;
-        char sbuf[4097];
-        if (slen && !tt_peek_copy(sbuf, w.ptstrName, slen)) return ERROR_INVALID_PARAMETER;
-        sbuf[slen] = 0;
-        w.ptstrName = n = tt_acp2w(sbuf, -1);
-        if (!n) return ERROR_NOT_ENOUGH_MEMORY;
+        if (DWORD ce = trustee_name_a2w(w.ptstrName, &n)) return ce;
+        w.ptstrName = n;
     }
     DWORD r = tt_GetEffectiveRightsFromAclW(acl, &w, mask);
     free(n);

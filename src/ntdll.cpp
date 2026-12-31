@@ -6330,7 +6330,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
 }
 /* NtSetInformationThread's classes kernel32 keeps the state of (process_thread.cpp); sizes and the handle checked.
  * The caller's last error is kept, kernel32's turned into the status. */
-static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
+static NTSTATUS_ set_thread_k32(HANDLE h, int cls, const void *in_buf, void *out_buf, ULONG len, bool probe_guest)
 {
     extern BOOL tt_set_thread_priority_local(HANDLE h, int p);
     FN(sti, "kernel32", SetThreadInformation, BOOL (WINAPI *SetThreadInformation_t)(HANDLE, int, void *, DWORD));
@@ -6339,7 +6339,7 @@ static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool pr
     FN(sga, "kernel32", SetThreadGroupAffinity, BOOL (WINAPI *SetThreadGroupAffinity_t)(HANDLE, const void *, void *));
     if (!sti || !sip || !sipx || !sga) return ST_UNSUCCESSFUL;
     uint8_t v[16] = {};
-    memcpy(v, buf, len < sizeof v ? len : sizeof v);
+    memcpy(v, in_buf, len < sizeof v ? len : sizeof v);
     LONG l; memcpy(&l, v, 4);
     DWORD saved = tt_get_last_error();
     BOOL ok = FALSE;
@@ -6361,9 +6361,15 @@ static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool pr
     }
     case 33: {   /* ThreadIdealProcessorEx: PROCESSOR_NUMBER in, the previous one back in the same buffer */
         NTSTATUS pst = 0;
-        if (probe_guest && !tt_probe_write_range(buf, 4, &pst)) { st = (NTSTATUS_)pst; break; }
+        if (probe_guest && !tt_probe_write_range(out_buf, 4, &pst)) { st = (NTSTATUS_)pst; break; }
         uint8_t prev[4] = {};
-        if ((ok = sipx(h, v, prev))) memcpy(buf, prev, 4);
+        if ((ok = sipx(h, v, prev))) {
+            if (probe_guest) {
+                if (!tt_poke_copy(out_buf, prev, 4)) st = ST_ACCESS_VIOLATION;
+            } else {
+                memcpy(out_buf, prev, 4);
+            }
+        }
         break;
     }
     }
@@ -6480,13 +6486,23 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         return ST_INVALID_INFO_CLASS;
     }
     NTSTATUS pst = 0;
-    if (probe_guest && buf && len && cls != 29 && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    uint8_t snap[16] = {};
+    if (buf && len && cls != 29) {
+        if (probe_guest && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        if (cls != 38 && cls != 39 && len <= sizeof snap) {
+            if (probe_guest) {
+                if (!tt_peek_copy(snap, buf, len)) return ST_ACCESS_VIOLATION;
+            } else {
+                memcpy(snap, buf, len);
+            }
+        }
+    }
     /* Win11 checks privilege / value before handle resolution on cls 2, 4(x86), 9(x86), 18, 24, 25 */
-    if (cls == 2) { LONG p = 0; memcpy(&p, buf, 4); if (p <= 0 || p > 31) return ST_INVALID_PARAMETER; }
+    if (cls == 2) { LONG p = 0; memcpy(&p, snap, 4); if (p <= 0 || p > 31) return ST_INVALID_PARAMETER; }
     if (cls == 18) { if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; }
-    if (cls == 24) { ULONG v = 0; memcpy(&v, buf, 4); if (v == 0 || v > 5) return ST_INVALID_PARAMETER; }
-    if (cls == 25) { LONG v = 0; memcpy(&v, buf, 4); if (v <= 0 || v > 31) return ST_INVALID_PARAMETER; }
-    if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); ULONG_PTR sysm = tt_ncpus() < 32 ? (((ULONG_PTR)1 << tt_ncpus()) - 1) : ~(ULONG_PTR)0; if (!(m & sysm)) return ST_INVALID_PARAMETER; }
+    if (cls == 24) { ULONG v = 0; memcpy(&v, snap, 4); if (v == 0 || v > 5) return ST_INVALID_PARAMETER; }
+    if (cls == 25) { LONG v = 0; memcpy(&v, snap, 4); if (v <= 0 || v > 31) return ST_INVALID_PARAMETER; }
+    if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, snap, sizeof m); ULONG_PTR sysm = tt_ncpus() < 32 ? (((ULONG_PTR)1 << tt_ncpus()) - 1) : ~(ULONG_PTR)0; if (!(m & sysm)) return ST_INVALID_PARAMETER; }
     tt::Ref href;
     tt_thread *t = NULL;
     bool remote = false;
@@ -6516,7 +6532,7 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
         HANDLE tok = NULL;
-        memcpy(&tok, buf, sizeof tok);
+        memcpy(&tok, snap, sizeof tok);
         FN(stt, "advapi32", SetThreadToken, BOOL (WINAPI *SetThreadToken_t)(HANDLE *, HANDLE));
         DWORD saved = tt_get_last_error();
         HANDLE th = h;
@@ -6561,14 +6577,14 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
      * both read the same values back (bug: these reported success and dropped the value) */
     switch (cls) {
     case 3: case 13: case 24: case 25: case 33: case 42: case 30: case 49:
-        return set_thread_k32(h, cls, buf, len, probe_guest);
+        return set_thread_k32(h, cls, snap, buf, len, probe_guest);
     }
     /* the rest: accepted Windows classes Titania has no state for (never altering host Linux thread priorities) */
     switch (cls) {
     case 2: {   /* ThreadPriority: 1..31; realtime band (>= 16) requires SeIncreaseBasePriorityPrivilege on non-realtime process */
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
-        LONG p = 0; memcpy(&p, buf, 4);
+        LONG p = 0; memcpy(&p, snap, 4);
         if (p <= 0 || p > 31) return ST_INVALID_PARAMETER;
         if (p >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         if (remote) {
@@ -6585,11 +6601,17 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         if (!buf) return ST_ACCESS_VIOLATION;
         if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         ULONG v = 0;
-        memcpy(&v, buf, 4);
+        memcpy(&v, snap, 4);
         if (!remote && t) {
             tt::ScopedLock l(g_thread_break_on_term_lock);
-            if (v) g_thread_break_on_term.insert(t->serial);
-            else g_thread_break_on_term.erase(t->serial);
+            if (v) {
+                if (!g_thread_break_on_term.count(t->serial)) {
+                    if (!tt::try_hash_insert_probe(g_thread_break_on_term)) return ST_NO_MEMORY;
+                    g_thread_break_on_term.insert(t->serial);
+                }
+            } else {
+                g_thread_break_on_term.erase(t->serial);
+            }
         }
         return ST_SUCCESS;
     }
@@ -6600,7 +6622,7 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
         ULONG idx = 0;
-        memcpy(&idx, buf, 4);
+        memcpy(&idx, snap, 4);
         if (idx >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS) return ST_SUCCESS;
         void *zero_val = nullptr;
         pid_t me_pid = getpid();
@@ -6630,7 +6652,7 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
         ULONG_PTR m = 0;
-        memcpy(&m, buf, sizeof m);
+        memcpy(&m, snap, sizeof m);
         if (remote) {
             uint8_t req[12];
             uint64_t m64 = (uint64_t)m;
@@ -6647,7 +6669,7 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
         void *sa = nullptr;
-        if (!tt_peek_copy(&sa, buf, sizeof sa)) return ST_ACCESS_VIOLATION;
+        memcpy(&sa, snap, sizeof sa);
         __atomic_store_n(&t->win32_start, sa, __ATOMIC_RELEASE);
         return ST_SUCCESS;
     }

@@ -7975,8 +7975,6 @@ void flush_index_unlocked(const CacheIndexSnap &s)
                 g_cache_idx_ctim = ast.post.st_ctim;
             }
         }
-    } else if (g_cache_pending.size() >= (4u << 20)) {
-        g_cache_pending.clear();
     }
 }
 

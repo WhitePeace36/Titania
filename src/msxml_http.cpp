@@ -162,6 +162,21 @@ bool try_utf8(const WCHAR *w, std::string &out)
     free(u);
     return ok;
 }
+HRESULT peek_bstr_utf8(BSTR s, std::string &out, bool allow_null = false, bool wipe_tmp = false)
+{
+    out.clear();
+    if (!s) return allow_null ? S_OK : E_INVALIDARG;
+    std::u16string tmp;
+    bool oom = false;
+    bool ok = tt_peek_guest_wstr(s, tmp, false, &oom);
+    if (!ok) {
+        if (wipe_tmp && !tmp.empty()) tt_wipe(tmp);
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    }
+    bool cok = try_utf8((const WCHAR *)tmp.c_str(), out);
+    if (wipe_tmp && !tmp.empty()) tt_wipe(tmp);
+    return cok ? S_OK : E_OUTOFMEMORY;
+}
 BSTR bstr_n(const char *s, size_t n)
 {
     if (n > (size_t)INT_MAX) return NULL;
@@ -771,9 +786,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI open(BSTR m, BSTR u, VARIANT async, VARIANT usr, VARIANT pwd) override
     {
         tt::SelfPin<HttpRequest> pin(this);
-        size_t mlen = 0, ulen = 0;
-        if (!m || !u || !tt_safe_cwcsnlen(m, 256, &mlen) || !tt_safe_cwcsnlen(u, 65536, &ulen)) return E_INVALIDARG;
-        std::string mm = utf8(m), uu = utf8(u);
+        std::string mm, uu;
+        HRESULT hr = peek_bstr_utf8(m, mm);
+        if (hr < 0) return hr;
+        hr = peek_bstr_utf8(u, uu);
+        if (hr < 0) return hr;
         if (mm.empty() || uu.empty() || mm.find_first_of(" \t\r\n") != std::string::npos) return E_INVALIDARG;
         std::string base;
         bool oom = false;
@@ -850,13 +867,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setRequestHeader(BSTR h, BSTR v) override
     {
-        size_t hlen = 0, vlen = 0;
-        if (!h || !tt_safe_cwcsnlen(h, 65536, &hlen) || !hlen) return E_INVALIDARG;
-        std::string hh = utf8(h);
-        std::string vv;
+        std::string hh, vv;
+        HRESULT hr = peek_bstr_utf8(h, hh);
+        if (hr < 0) return hr;
+        if (hh.empty()) return E_INVALIDARG;
         if (v) {
-            if (!tt_safe_cwcsnlen(v, 1024 * 1024, &vlen)) return E_INVALIDARG;
-            vv = utf8(v);
+            hr = peek_bstr_utf8(v, vv);
+            if (hr < 0) return hr;
         }
         tt::ScopedLock l(mu);
         if (state != LOADING) return version >= 6 ? (HRESULT)0xc00c023e : E_FAIL;
@@ -879,11 +896,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI getResponseHeader(BSTR h, BSTR *v) override
     {
-        size_t hlen = 0;
-        if (!h || !tt_safe_cwcsnlen(h, 65536, &hlen)) return E_INVALIDARG;
+        std::string hh, all;
+        HRESULT hr = peek_bstr_utf8(h, hh);
+        if (hr < 0) return hr;
         BSTR null_b = NULL;
         if (!v || !tt_mem_writable(v, sizeof *v) || !tt_probe_poke_copy(v, &null_b, sizeof null_b)) return E_POINTER;
-        std::string hh = utf8(h), all;
         bool found = false;
         {
             tt::ScopedLock l(mu);
@@ -1928,11 +1945,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setProxyCredentials(BSTR user_name, BSTR password) override
     {
-        size_t ulen = 0, plen = 0;
-        if (user_name && !tt_safe_cwcsnlen(user_name, 65536, &ulen)) return E_INVALIDARG;
-        if (password && !tt_safe_cwcsnlen(password, 65536, &plen)) return E_INVALIDARG;
-        std::string u = utf8(user_name), p = utf8(password);
+        std::string u, p;
         tt_wipe_on_exit<std::string> wipe_p{ p };
+        HRESULT hr = peek_bstr_utf8(user_name, u, true);
+        if (hr < 0) return hr;
+        hr = peek_bstr_utf8(password, p, true, true);
+        if (hr < 0) return hr;
         tt::ScopedLock l(mu);
         proxy_user.swap(u);
         proxy_pass.swap(p);

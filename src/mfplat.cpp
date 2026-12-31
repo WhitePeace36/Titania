@@ -3088,21 +3088,17 @@ public:
     {
         if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
         if (!valid_plugin_type(type) || !selector) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(selector, 4096, &len)) return E_POINTER;
-        if (!len) return E_INVALIDARG;
-        std::vector<WCHAR> sel;
-        if (!tt::try_vec_grow(sel, len + 1)) return E_OUTOFMEMORY;
-        sel.resize(len + 1);
-        if (!tt_peek_copy(sel.data(), selector, len * sizeof(WCHAR))) return E_POINTER;
-        sel[len] = 0;
-        if (!sel[0]) return E_INVALIDARG;
+        std::u16string sel_u16;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(selector, sel_u16, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (sel_u16.empty()) return E_INVALIDARG;
         GUID found;
         bool ok = false;
         {
             tt::ScopedLock l(plugin_lock);
             for (const auto &e : preferred_plugins())
-                if (e.type == type && pc_selector_eq(e.selector.data(), sel.data())) {
+                if (e.type == type && pc_selector_eq(e.selector.data(), (const WCHAR *)sel_u16.c_str())) {
                     found = e.clsid;
                     ok = true;
                     break;
@@ -3159,19 +3155,20 @@ public:
     HRESULT WINAPI SetPreferredClsid(DWORD type, const WCHAR *selector, const GUID *clsid) override
     {
         if (!valid_plugin_type(type) || !selector) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(selector, 4096, &len)) return E_POINTER;
-        if (!len) return E_INVALIDARG;
+        std::u16string sel_u16;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(selector, sel_u16, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (sel_u16.empty()) return E_INVALIDARG;
         GUID g = {};
         if (clsid) {
             if (!tt_peek_copy(&g, clsid, sizeof(GUID))) return E_POINTER;
         }
         std::vector<WCHAR> sel;
-        if (!tt::try_vec_grow(sel, len + 1)) return E_OUTOFMEMORY;
-        sel.resize(len + 1);
-        if (!tt_peek_copy(sel.data(), selector, len * sizeof(WCHAR))) return E_POINTER;
-        sel[len] = 0;
-        if (!sel[0]) return E_INVALIDARG;
+        if (!tt::try_vec_grow(sel, sel_u16.size() + 1u)) return E_OUTOFMEMORY;
+        sel.resize(sel_u16.size() + 1u);
+        memcpy(sel.data(), sel_u16.data(), sel_u16.size() * sizeof(WCHAR));
+        sel[sel_u16.size()] = 0;
         tt::ScopedLock l(plugin_lock);
         auto &prefs = preferred_plugins();
         for (size_t i = 0; i < prefs.size(); i++) {

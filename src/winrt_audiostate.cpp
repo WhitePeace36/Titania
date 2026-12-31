@@ -6,8 +6,12 @@
  * background categories), so the level is Full for every monitor and never changes.
  */
 #include "com.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <pthread.h>
+#include <string>
 #include <vector>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -35,15 +39,24 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioStateMonitor }); }
     HRESULT WINAPI RegisterCallback(void *callback, void *context, LONGLONG *registration) override
     {
-        if (!registration || !tt_mem_writable(registration, sizeof *registration)) return E_POINTER;
         LONGLONG zero = 0;
-        memcpy(registration, &zero, sizeof zero);   /* LONGLONG at 4 mod 8 from i386 callers */
+        if (!registration || !tt_mem_writable(registration, sizeof *registration) ||
+            !tt_poke_copy(registration, &zero, sizeof zero))
+            return E_POINTER;
         if (!callback) return E_INVALIDARG;
-        pthread_mutex_lock(&lock_);
-        LONGLONG id = next_id_++;
-        regs_.push_back({ id, callback, context });
-        pthread_mutex_unlock(&lock_);
-        memcpy(registration, &id, sizeof id);
+        LONGLONG id = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(regs_, regs_.size() + 1u)) return E_OUTOFMEMORY;
+            id = next_id_++;
+            regs_.push_back({ id, callback, context });
+        }
+        if (!tt_poke_copy(registration, &id, sizeof id)) {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < regs_.size(); i++)
+                if (regs_[i].id == id) { regs_.erase(regs_.begin() + (ptrdiff_t)i); break; }
+            return E_POINTER;
+        }
         return S_OK;
     }
     void WINAPI UnregisterCallback(LONGLONG registration) override
@@ -59,36 +72,44 @@ public:
 HRESULT create(void **out)
 {
     /* Win11 26100 dereferences out directly (*out = nullptr) without a NULL check. */
-    if (!out || !tt_mem_writable(out, sizeof *out)) {
+    void *nul = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke_copy(out, &nul, sizeof nul)) {
         ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         return E_POINTER;
     }
-    *out = nullptr;
     AudioStateMonitor *m = new (std::nothrow) AudioStateMonitor();
     if (!m) return E_OUTOFMEMORY;
-    *out = static_cast<IAudioStateMonitor *>(m);
+    void *iface = static_cast<IAudioStateMonitor *>(m);
+    if (!tt_poke_copy(out, &iface, sizeof iface)) {
+        m->Release();
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
 HRESULT create_checked(int category, int role, const WCHAR *device_id, bool want_id, void **out)
 {
     (void)category; (void)role;
-    if (!out || !tt_mem_writable(out, sizeof *out)) {
+    void *nul = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke_copy(out, &nul, sizeof nul)) {
         ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         return E_POINTER;
     }
-    *out = nullptr;
     /* Win11 26100 accepts any category/role and NULL device_id (default endpoint), while empty L"" -> E_OUTOFMEMORY. */
     if (want_id && device_id) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(device_id, 4096, &len)) {
+        std::u16string dev;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(device_id, dev, false, &oom)) {
+            if (oom) return E_OUTOFMEMORY;
             ULONG_PTR info[2] = { 0, (ULONG_PTR)device_id };
             tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
             return E_POINTER;
         }
-        if (!len) return E_OUTOFMEMORY;
+        if (dev.empty()) return E_OUTOFMEMORY;
     }
     return create(out);
 }

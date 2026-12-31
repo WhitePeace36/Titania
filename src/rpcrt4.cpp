@@ -303,8 +303,7 @@ static WINAPI int tt_I_RpcExceptionFilter(DWORD code) { return tt_rpc_exception_
 static ULONG g_rpc_server_stack_size = 256u << 10;
 ULONG tt_rpc_get_server_stack_size(void)
 {
-    ULONG n = __atomic_load_n(&g_rpc_server_stack_size, __ATOMIC_ACQUIRE);
-    return n > (16u << 20) ? (16u << 20) : n;
+    return __atomic_load_n(&g_rpc_server_stack_size, __ATOMIC_ACQUIRE);
 }
 bool tt_rpc_server_started;
 static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)

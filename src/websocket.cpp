@@ -1384,9 +1384,9 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
 
     std::string subproto_sel;
     if (pszSubprotocolSelected) {
-        size_t n = 0;
-        if (!tt_safe_cstrnlen(pszSubprotocolSelected, 4096, &n)) return WS_E_INVALIDARG;
-        subproto_sel.assign(pszSubprotocolSelected, n);
+        bool oom = false;
+        if (!tt_peek_guest_astr(pszSubprotocolSelected, subproto_sel, false, &oom))
+            return oom ? WS_E_OUTOFMEMORY : WS_E_INVALIDARG;
     }
     std::vector<std::pair<std::string, std::string>> req_hdrs;
     std::vector<std::string> ext_sels;

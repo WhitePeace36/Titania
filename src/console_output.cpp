@@ -127,7 +127,7 @@ struct Buffer {
             need > (size_t)INT64_MAX) return false;
         struct stat st;
         if (fstat(alt_fd, &st) != 0) return false;
-        if ((size_t)st.st_size < need) {
+        if (st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)need) {
             if (!grow_fd || !tt_fd_fill(alt_fd, need)) return false;
         }
         if (alt_map_bytes < need) {
@@ -190,7 +190,7 @@ struct Buffer {
             need > (size_t)INT64_MAX) return false;
         struct stat st;
         if (fstat(sess->fd, &st) != 0) return false;
-        if ((size_t)st.st_size < need) {
+        if (st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)need) {
             if (!grow_fd || !tt_fd_fill(sess->fd, need)) return false;
         }
         if (shm_map_bytes < need) {
@@ -2828,7 +2828,8 @@ tt_object *tt_console_obj_import_alt(int sfd, int afd, uint64_t meta)
     if (!s) { if (afd >= 0) close(afd); return nullptr; }
     if (afd < 0) { tt_console_sess_release(s); return nullptr; }
     struct stat st;
-    if (fstat(afd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(tt_alt_buf_shm)) {
+    if (fstat(afd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(tt_alt_buf_shm) ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         close(afd); tt_console_sess_release(s); return nullptr;
     }
     size_t map_sz = (size_t)st.st_size;

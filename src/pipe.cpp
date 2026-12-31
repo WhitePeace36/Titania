@@ -693,7 +693,8 @@ static ns_slab *ns_slab_get(ns *n, int chunk, bool create)
     if (fd < 0) return nullptr;
     struct stat a = {};
     bool ok = !fstat(fd, &a) && S_ISREG(a.st_mode) && a.st_uid == geteuid() &&
-              (create || (size_t)a.st_size >= sizeof(ns_slab)) && tt_fd_fill(fd, sizeof(ns_slab));
+              (create || (a.st_size >= 0 && (uint64_t)a.st_size >= (uint64_t)sizeof(ns_slab))) &&
+              tt_fd_fill(fd, sizeof(ns_slab));
     void *m = ok ? mmap(NULL, sizeof(ns_slab), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
     if (m == MAP_FAILED) return nullptr;
@@ -796,8 +797,9 @@ ns *ns_open(const std::string &base, bool create)
             if (!create || (stat_ok && !trusted)) return NULL;
             continue;
         }
-        if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page_ext))) {   /* (the size alone: its maker was killed) */
-            if ((size_t)a.st_size < sizeof(ns_page)) (void)!tt_ftruncate_eintr(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
+        const bool short_ns = a.st_size < 0 || (uint64_t)a.st_size < (uint64_t)sizeof(ns_page);
+        if ((!create && short_ns) || !tt_fd_fill(fd, sizeof(ns_page_ext))) {   /* (the size alone: its maker was killed) */
+            if (short_ns && a.st_size >= 0) (void)!tt_ftruncate_eintr(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
             lk(fd, F_OFD_SETLK, F_UNLCK, 0);
             tt_nosuspend_leave();
             close(fd);
@@ -1617,7 +1619,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
     spill_hdr h = { sizeof(spill_hdr), sizeof(spill_hdr) };
     const bool st_ok = fstat(sfd, &st) == 0;
     const bool fresh = !st_ok || st.st_size == 0;
-    if (st_ok && (size_t)st.st_size >= sizeof(spill_hdr)) {
+    if (st_ok && st.st_size >= 0 && (uint64_t)st.st_size >= (uint64_t)sizeof(spill_hdr)) {
         if (!tt_pread_all(sfd, &h, sizeof h, 0) || h.head < sizeof(spill_hdr) || h.tail < h.head)
             h = { sizeof(spill_hdr), sizeof(spill_hdr) };
     }
@@ -8446,7 +8448,7 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
         if (lk(fd, F_OFD_SETLKW, F_RDLCK, 0)) {   /* do NOT hold ns_lock: avoids lock inversion with guard(n) */
             struct stat st;
             uint32_t magic = 0;   /* read, not mapped: a file of a killed maker may have no pages */
-            if (!fstat(fd, &st) && (size_t)st.st_size >= sizeof(ns_page) && tt_pread_all(fd, &magic, sizeof magic, 0) && magic == NS_MAGIC) {
+            if (!fstat(fd, &st) && st.st_size >= 0 && (uint64_t)st.st_size >= (uint64_t)sizeof(ns_page) && tt_pread_all(fd, &magic, sizeof magic, 0) && magic == NS_MAGIC) {
                 void *m = mmap(NULL, sizeof(ns_page), PROT_READ, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
                     const ns_page *pg = (const ns_page *)m;
@@ -8467,7 +8469,7 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
                             int sfd = tt_open_eintr(sp.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                             if (sfd < 0) continue;
                             struct stat sst{};
-                            if (!fstat(sfd, &sst) && (size_t)sst.st_size >= sizeof(ns_slab)) {
+                            if (!fstat(sfd, &sst) && sst.st_size >= 0 && (uint64_t)sst.st_size >= (uint64_t)sizeof(ns_slab)) {
                                 void *sm = mmap(NULL, sizeof(ns_slab), PROT_READ, MAP_SHARED, sfd, 0);
                                 if (sm != MAP_FAILED) {
                                     const ns_slab *sb = (const ns_slab *)sm;

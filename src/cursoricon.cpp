@@ -375,10 +375,10 @@ static void shm_cur_init_once(void)
             }
         } wr_guard{ fd };
         struct stat st = {};
-        if (fstat(fd, &st) != 0) return;
+        if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) return;
         constexpr size_t base_sz = sizeof(shm_cursor_table) + SHM_PROC_INIT * sizeof(shm_proc_slot);
-        size_t map_sz = (st.st_size > 0 && (size_t)st.st_size > base_sz) ? (size_t)st.st_size : base_sz;
-        if ((size_t)st.st_size < map_sz && !tt_fd_fill(fd, map_sz)) return;
+        size_t map_sz = (uint64_t)st.st_size > (uint64_t)base_sz ? (size_t)st.st_size : base_sz;
+        if ((uint64_t)st.st_size < (uint64_t)map_sz && !tt_fd_fill(fd, map_sz)) return;
         void *p = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) return;
         shm_cursor_table *t = (shm_cursor_table *)p;

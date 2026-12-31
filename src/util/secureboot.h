@@ -73,9 +73,14 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
         if (errno_out) *errno_out = e;
         return false;
     }
-    const size_t limit = max_bytes + 4;
+    const size_t limit = max_bytes <= SIZE_MAX - 5u ? max_bytes + 4u : SIZE_MAX - 1u;
     std::vector<uint8_t> raw;
-    raw.reserve(fst.st_size > 0 && (size_t)fst.st_size <= limit ? (size_t)fst.st_size : 64);
+    const size_t hint = (fst.st_size > 0 && (uint64_t)fst.st_size <= (uint64_t)limit) ? (size_t)fst.st_size : 64u;
+    if (!tt::try_vec_grow(raw, hint)) {
+        close(fd);
+        if (errno_out) *errno_out = ENOMEM;
+        return false;
+    }
     uint8_t chunk[1024];
     int rd_err = 0;
     for (;;) {
@@ -89,6 +94,11 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
             break;
         }
         if (r == 0) break;
+        size_t need = 0;
+        if (__builtin_add_overflow(raw.size(), (size_t)r, &need) || !tt::try_vec_grow(raw, need)) {
+            rd_err = ENOMEM;
+            break;
+        }
         raw.insert(raw.end(), chunk, chunk + r);
     }
     close(fd);
@@ -99,6 +109,10 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
     uint32_t attr = 0;
     memcpy(&attr, raw.data(), 4);
     if (attrs_out) *attrs_out = attr;
+    if (raw.size() > 4 && !tt::try_vec_grow(data_out, raw.size() - 4)) {
+        if (errno_out) *errno_out = ENOMEM;
+        return false;
+    }
     data_out.assign(raw.begin() + 4, raw.end());
     return true;
 }
