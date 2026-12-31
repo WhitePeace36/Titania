@@ -898,11 +898,15 @@ typedef struct { char *s_name; char **s_aliases; short s_port; char *s_proto; } 
 NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr);   /* rtl.cpp */
 WINAPI ULONG tt_ws2::tt_inet_addr(const char *s)
 {
-    size_t n = 0;
-    if (!s || !tt_safe_cstrnlen(s, 256, &n)) { set_wsa(WSAEFAULT); return 0xFFFFFFFFu; }
-    if (s[0] == ' ' && !s[1]) return 0;   /* Windows: a lone space is 0.0.0.0 */
+    std::string snap;
+    bool oom = false;
+    if (!s || !tt_peek_guest_astr(s, snap, false, &oom)) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return 0xFFFFFFFFu;
+    }
+    if (snap.size() == 1 && snap[0] == ' ') return 0;   /* Windows: a lone space is 0.0.0.0 */
     const char *t; uint32_t a;
-    if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
+    if (tt_ipv4_parse_a(snap.c_str(), false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
     return a;
 }
 static WINAPI char *tt_inet_ntoa(struct in_addr a)
@@ -926,10 +930,19 @@ static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
 {
     if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(src, 256, &n) || !user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
+    const size_t dlen = af == AF_INET ? 4 : 16;
+    std::string snap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(src, snap, false, &oom)) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return -1;
+    }
+    if (!user_writable(dst, dlen)) { set_wsa(WSAEFAULT); return -1; }
+    uint8_t tmp[16] = {};
+    (void)tt_peek_copy(tmp, dst, dlen);
     const char *t = nullptr;
-    NTSTATUS st = af == AF_INET ? tt_ipv4_parse_a(src, true, &t, (uint32_t *)dst) : tt_ipv6_parse_a(src, &t, dst);
+    NTSTATUS st = af == AF_INET ? tt_ipv4_parse_a(snap.c_str(), true, &t, (uint32_t *)tmp) : tt_ipv6_parse_a(snap.c_str(), &t, tmp);
+    if (!tt_probe_poke_copy(dst, tmp, dlen)) { set_wsa(WSAEFAULT); return -1; }
     return !st && t && !*t;
 }
 /* Windows' text (RtlIpv4/6AddressToStringEx): IPv6 with ISATAP and IPv4-compatible/mapped tails as
@@ -1574,42 +1587,57 @@ static WINAPI HANDLE tt_WSAAsyncGetHostByName(HWND hwnd, UINT msg, const char *n
 static WINAPI HANDLE tt_WSAAsyncGetHostByAddr(HWND hwnd, UINT msg, const char *addr, int len, int type, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    if (!addr || len <= 0 || len > 16 || !user_readable(addr, (size_t)len)) { set_wsa(WSAEFAULT); return nullptr; }
+    char abuf[16];
+    if (!addr || len <= 0 || len > 16 || !user_readable(addr, (size_t)len) || !tt_peek_copy(abuf, addr, (size_t)len)) { set_wsa(WSAEFAULT); return nullptr; }
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 1);
     if (!q) return nullptr;
-    q->a.assign(addr, (size_t)len); q->alen = len; q->atype = type;
+    if (!tt::try_str_reserve(q->a, (size_t)len)) { delete q; set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
+    q->a.assign(abuf, (size_t)len); q->alen = len; q->atype = type;
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetServByName(HWND hwnd, UINT msg, const char *name, const char *proto, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    size_t nlen = 0, plen = 0;
-    if (!name || !tt_safe_cstrnlen(name, 256, &nlen) || (proto && !tt_safe_cstrnlen(proto, 256, &plen))) { set_wsa(WSAEFAULT); return nullptr; }
+    std::string sname, sproto;
+    bool oom = false;
+    if (!name || !tt_peek_guest_astr(name, sname, false, &oom) ||
+        (proto && !tt_peek_guest_astr(proto, sproto, false, &oom))) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return nullptr;
+    }
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 0);
     if (!q) return nullptr;
-    q->a.assign(name, nlen);
-    if (proto) { q->b.assign(proto, plen); q->has_b = true; }
+    q->a = std::move(sname);
+    if (proto) { q->b = std::move(sproto); q->has_b = true; }
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetServByPort(HWND hwnd, UINT msg, int port, const char *proto, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    size_t plen = 0;
-    if (proto && !tt_safe_cstrnlen(proto, 256, &plen)) { set_wsa(WSAEFAULT); return nullptr; }
+    std::string sproto;
+    bool oom = false;
+    if (proto && !tt_peek_guest_astr(proto, sproto, false, &oom)) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return nullptr;
+    }
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 1);
     if (!q) return nullptr;
     q->num = port;   /* network byte order, as getservbyport */
-    if (proto) { q->b.assign(proto, plen); q->has_b = true; }
+    if (proto) { q->b = std::move(sproto); q->has_b = true; }
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetProtoByName(HWND hwnd, UINT msg, const char *name, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    size_t nlen = 0;
-    if (!name || !tt_safe_cstrnlen(name, 256, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
+    std::string sname;
+    bool oom = false;
+    if (!name || !tt_peek_guest_astr(name, sname, false, &oom)) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return nullptr;
+    }
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 0);
     if (!q) return nullptr;
-    q->a.assign(name, nlen);
+    q->a = std::move(sname);
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetProtoByNumber(HWND hwnd, UINT msg, int num, char *buf, int buflen)

@@ -2327,11 +2327,13 @@ public:
     ~TranscodeSinkActivate() { bs_activate_ = nullptr; profile_ = nullptr; pthread_mutex_destroy(&cfg_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IMFTranscodeSinkInfoProvider) { AddRef(); *out = &info_; return S_OK; }
-        return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFActivate });
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IMFTranscodeSinkInfoProvider) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, &info_, &info_);
+        }
+        return qi(g, out, { &IID_IMFAttributes, &IID_IMFActivate });
     }
     HRESULT set_file(const WCHAR *path)
     {
@@ -4986,6 +4988,7 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
                 refs.give(u);
             }
             GuestObjRef<tt::IUnknown> *old = nullptr;
+            bool oom = false;
             {
                 tt::ScopedLock l(o->lock_);
                 for (auto it = o->unk_map_.begin(); it != o->unk_map_.end(); ++it) {
@@ -4996,10 +4999,18 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
                         break;
                     }
                 }
-                if (nr) o->unk_map_.push_back({ g, nr });
+                if (nr) {
+                    if (tt::try_vec_grow(o->unk_map_, o->unk_map_.size() + 1u)) {
+                        o->unk_map_.push_back({ g, nr });
+                        nr = nullptr;
+                    } else {
+                        oom = true;
+                    }
+                }
             }
+            if (nr) nr->drop();
             if (old) old->drop();
-            return S_OK;
+            return oom ? E_OUTOFMEMORY : S_OK;
         }
     };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;

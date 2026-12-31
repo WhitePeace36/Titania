@@ -170,14 +170,25 @@ BOOL dwrite_is_monospaced(FaceData *d)
 
 HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ranges, UINT32 *count)
 {
-    if (!count) return E_INVALIDARG;
-    *count = 0;
+    UINT32 zero = 0;
+    if (!count || !tt_probe_poke_copy(count, &zero, sizeof zero)) return E_INVALIDARG;
     if (max && !ranges) return E_INVALIDARG;
+    bool oom = false;
     {
         tt::ScopedLock l(d->lock);
         if (!d->have_ranges) {
             FT_Face f = d->face;
             bool from_cmap = false;
+            auto push_range = [&](uint32_t first, uint32_t last) -> bool {
+                if (first > last) return true;
+                if (!d->ranges.empty() && d->ranges.back().last < UINT32_MAX && d->ranges.back().last + 1u == first) {
+                    d->ranges.back().last = last;
+                    return true;
+                }
+                if (!tt::try_vec_grow(d->ranges, d->ranges.size() + 1u)) { oom = true; return false; }
+                d->ranges.push_back({ first, last });
+                return true;
+            };
             FT_ULong cmap_len = 0;
             if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &cmap_len) && cmap_len >= 4) {
                 std::unique_ptr<uint8_t, decltype(&free)> cmap_own((uint8_t *)malloc((size_t)cmap_len), free);
@@ -199,11 +210,6 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
                         }
                     }
                     uint32_t sub = off_full ? off_full : off_bmp;
-                    auto push_range = [&](uint32_t first, uint32_t last) {
-                        if (first > last) return;
-                        if (!d->ranges.empty() && d->ranges.back().last < UINT32_MAX && d->ranges.back().last + 1u == first) d->ranges.back().last = last;
-                        else d->ranges.push_back({ first, last });
-                    };
                     if (sub && (size_t)sub < cmap_len && cmap_len - (size_t)sub >= 2u) {
                         uint16_t fmt = rd16(sub);
                         if (fmt == 4 && cmap_len - (size_t)sub >= 14u) {
@@ -216,7 +222,7 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
                                     for (uint16_t j = 0; j < segs; j++) {
                                         uint16_t endc = rd16(end_off + (size_t)j * 2u);
                                         if (endc == 0xFFFFu) break;
-                                        push_range(rd16(start_off + (size_t)j * 2u), endc);
+                                        if (!push_range(rd16(start_off + (size_t)j * 2u), endc)) break;
                                     }
                                 }
                             }
@@ -227,27 +233,39 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
                                 from_cmap = true;
                                 for (uint32_t j = 0; j < ngroups; j++) {
                                     size_t go = g_off + (size_t)j * 12u;
-                                    push_range(rd32(go), rd32(go + 4u));
+                                    if (!push_range(rd32(go), rd32(go + 4u))) break;
                                 }
                             }
                         }
                     }
                 }
             }
-            if (!from_cmap) {
+            if (!from_cmap && !oom) {
                 dwrite_select_charmap(f);
                 FT_UInt g = 0;
                 for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
-                    if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
-                    else d->ranges.push_back({ (UINT32)c, (UINT32)c });
+                    if (!push_range((UINT32)c, (UINT32)c)) break;
                 }
             }
-            d->have_ranges = true;
+            if (oom) {
+                d->ranges.clear();
+            } else {
+                d->have_ranges = true;
+            }
         }
     }
-    *count = (UINT32)d->ranges.size();
-    if (size_t n = std::min<size_t>(max, d->ranges.size())) memcpy(ranges, d->ranges.data(), n * sizeof *ranges);
-    return max < *count ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
+    if (oom) return E_OUTOFMEMORY;
+    UINT32 total = (UINT32)d->ranges.size();
+    size_t n = std::min<size_t>(max, d->ranges.size());
+    if (n) {
+        size_t bytes = 0;
+        if (!tt::checked_mul(n, sizeof *ranges, &bytes) || !tt_probe_poke_copy(ranges, d->ranges.data(), bytes))
+            return E_INVALIDARG;
+    } else if (max && !tt_mem_writable(ranges, sizeof *ranges)) {
+        return E_INVALIDARG;
+    }
+    if (!tt_probe_poke_copy(count, &total, sizeof total)) return E_INVALIDARG;
+    return max < total ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
 }
 
 /* ================================================================== kerning: the 'kern' table (GPOS is the text analyzer's) */
@@ -287,16 +305,24 @@ struct Gsub {
     std::vector<uint8_t> t;
     std::unordered_map<UINT16, UINT16> &out;
     size_t budget = 1 << 20;
+    bool oom = false;
     /* one step of any loop: tables that share or overlap others cannot multiply the work */
-    bool spend() { return budget && budget--; }
+    bool spend() { return !oom && budget && budget--; }
 
     uint32_t u16(size_t o) const { return o + 2 <= t.size() && o + 2 > o ? (uint32_t)t[o] << 8 | t[o + 1] : 0; }
     uint32_t u32(size_t o) const { return u16(o) << 16 | u16(o + 2); }
 
     void put(size_t sub, int format, uint32_t glyph, uint32_t index)
     {
-        if (format == 1) out.emplace((UINT16)glyph, (UINT16)(glyph + u16(sub + 4)));
-        else if (index < u16(sub + 4)) { if (uint32_t v = u16(sub + 6 + 2 * (size_t)index)) out.emplace((UINT16)glyph, (UINT16)v); }
+        if (format == 1) {
+            if (!tt::try_hash_insert_probe(out)) { oom = true; return; }
+            out.emplace((UINT16)glyph, (UINT16)(glyph + u16(sub + 4)));
+        } else if (index < u16(sub + 4)) {
+            if (uint32_t v = u16(sub + 6 + 2 * (size_t)index)) {
+                if (!tt::try_hash_insert_probe(out)) { oom = true; return; }
+                out.emplace((UINT16)glyph, (UINT16)v);
+            }
+        }
     }
     void single(size_t sub)
     {
@@ -335,7 +361,9 @@ struct Gsub {
         if (t.size() < 10 || u16(0) != 1) return;
         size_t features = u16(6), lookups = u16(8);
         uint32_t nf = u16(features), nl = u16(lookups);
-        std::vector<bool> seen(nl);   /* the same feature is listed once per script */
+        std::vector<uint8_t> seen;   /* the same feature is listed once per script */
+        if (!tt::try_vec_grow(seen, nl)) { oom = true; return; }
+        seen.assign(nl, 0);
         for (uint32_t i = 0; i < nf && spend(); i++) {
             size_t rec = features + 2 + 6 * (size_t)i;
             if (u32(rec) != 0x76657274 /* 'vert' */) continue;
@@ -344,7 +372,7 @@ struct Gsub {
             for (uint32_t k = 0; k < n && spend(); k++) {
                 uint32_t index = u16(ft + 4 + 2 * (size_t)k);
                 if (index >= nl || seen[index]) continue;
-                seen[index] = true;
+                seen[index] = 1;
                 lookup(lookups + u16(lookups + 2 + 2 * (size_t)index));
             }
         }
@@ -357,10 +385,11 @@ const std::unordered_map<UINT16, UINT16> &vertical_locked(FaceData *d)
     FT_ULong len = 0;
     if (FT_Load_Sfnt_Table(d->face, 0x47535542 /* GSUB */, 0, nullptr, &len) || !len) return d->vertical;
     std::vector<uint8_t> buf;
-    if (!tt::try_vec_grow(buf, (size_t)len)) return d->vertical;
+    if (!tt::try_vec_grow(buf, (size_t)len)) { d->have_vertical = false; return d->vertical; }
     buf.resize((size_t)len);
     Gsub g{ std::move(buf), d->vertical };
     if (!FT_Load_Sfnt_Table(d->face, 0x47535542, 0, g.t.data(), &len)) g.read();
+    if (g.oom) { d->vertical.clear(); d->have_vertical = false; }
     return d->vertical;
 }
 } // namespace

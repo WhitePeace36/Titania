@@ -4587,7 +4587,12 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
 {
     auto *h = sq();
     if (type != 1 && type != 2) return SQLITE_ERROR_;
-    if (zValue && !probe_cstr_opt(zValue)) return SQLITE_ERROR_;
+    std::string zsnap;
+    if (zValue) {
+        bool oom = false;
+        if (!tt_peek_guest_astr(zValue, zsnap, false, &oom))
+            return oom ? SQLITE_NOMEM_ : SQLITE_ERROR_;
+    }
 
 #ifdef __x86_64__
     char **target = (type == 1) ? &g_sqlite3_data_directory : &g_sqlite3_temp_directory;
@@ -4600,12 +4605,10 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
 
     char *new_win = nullptr;
     char *new_host = nullptr;
-    if (zValue && zValue[0]) {
-        size_t zlen = 0;
-        if (!tt_safe_cstrnlen(zValue, 65536, &zlen)) return SQLITE_ERROR_;
-        new_win = sqlite_dup_bytes(zValue, zlen + 1, false);
+    if (!zsnap.empty()) {
+        new_win = sqlite_dup_bytes(zsnap.c_str(), zsnap.size() + 1, false);
         if (!new_win) return SQLITE_NOMEM_;
-        std::string unix_dir = translate_sqlite_path_utf8(zValue);
+        std::string unix_dir = translate_sqlite_path_utf8(zsnap.c_str());
         new_host = sqlite_dup_bytes(unix_dir.c_str(), unix_dir.size() + 1, false);
         if (!new_host) {
             if (h->free_fn) h->free_fn(new_win); else tt_heap_free(new_win);
@@ -4629,8 +4632,11 @@ static WINAPI int tt_sqlite3_win32_set_directory16(DWORD type, const void *zValu
 {
     if (type != 1 && type != 2) return SQLITE_ERROR_;
     if (!zValue) return tt_sqlite3_win32_set_directory8(type, nullptr);
-    if (!probe_wstr_opt(zValue)) return SQLITE_ERROR_;
-    tt::U8 u(static_cast<const WCHAR *>(zValue));
+    std::u16string wsnap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(static_cast<const WCHAR *>(zValue), wsnap, false, &oom))
+        return oom ? SQLITE_NOMEM_ : SQLITE_ERROR_;
+    tt::U8 u(reinterpret_cast<const WCHAR *>(wsnap.c_str()));
     if (!u.c_str()) return SQLITE_NOMEM_;
     return tt_sqlite3_win32_set_directory8(type, u.c_str());
 }

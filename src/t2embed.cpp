@@ -422,17 +422,17 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     if (!ef || !ef->data.append(sfnt, sfnt_len)) { delete ef; free_raw(); return T2_E_NOFREEMEMORY; }
     free_raw();
     if (szWinFamilyName) {
-        size_t wlen = 0;
-        if (tt_safe_cwcsnlen(szWinFamilyName, 256, &wlen)) {
-            if (wlen > 64) wlen = 64;
-            ef->win_family.assign((const char16_t *)szWinFamilyName, wlen);
+        std::u16string tmp;
+        if (tt_peek_guest_wstr(szWinFamilyName, tmp)) {
+            if (tmp.size() > 64) tmp.resize(64);
+            ef->win_family = std::move(tmp);
         }
     }
     if (szMacFamilyName) {
-        size_t mlen = 0;
-        if (tt_safe_cstrnlen(szMacFamilyName, 256, &mlen)) {
-            if (mlen > 64) mlen = 64;
-            ef->mac_family.assign(szMacFamilyName, mlen);
+        std::string tmp;
+        if (tt_peek_guest_astr(szMacFamilyName, tmp)) {
+            if (tmp.size() > 64) tmp.resize(64);
+            ef->mac_family = std::move(tmp);
         }
     }
     DWORD num_fonts = 0;

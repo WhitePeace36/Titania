@@ -19,6 +19,7 @@
 #include "proclist.h"
 #include "util/handle_rights.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/host_name.h"
 #include "util/traced.h"
 #include "util/try_alloc.h"
@@ -259,20 +260,31 @@ pthread_mutex_t tt_unix_env_lock = PTHREAD_MUTEX_INITIALIZER;   /* Titania's wri
 static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsigned int len)
 {
     if (!name || !val) return ST_INVALID_PARAMETER;
-    size_t nlen = 0;
-    if (!tt_safe_cstrnlen(name, 32768, &nlen)) return (NTSTATUS)0xC0000005;
-    std::string key(name, nlen), out;
+    std::string key, out;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, key, false, &oom))
+        return oom ? ST_NO_MEMORY : (NTSTATUS)0xC0000005;
+    bool found = false;
     {
         tt::ScopedLock l(tt_unix_env_lock);
         const char *s = getenv(key.c_str());
-        if (!s) return ST_VARIABLE_NOT_FOUND;
-        out = s;
+        if (s) {
+            found = true;
+            size_t slen = strlen(s);
+            if (!tt::try_str_reserve(out, slen)) {
+                oom = true;
+            } else {
+                out.assign(s, slen);
+            }
+        }
     }
+    if (oom) return ST_NO_MEMORY;
+    if (!found) return ST_VARIABLE_NOT_FOUND;
     size_t n = out.size() + 1;
     if (n > len) return ST_BUFFER_TOO_SMALL;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(val, n, &pst)) return pst;
-    memcpy(val, out.c_str(), n);
+    if (!tt_probe_poke_copy(val, out.c_str(), n)) return (NTSTATUS)0xC0000005;
     return ST_SUCCESS;
 }
 /* Copy-on-write environ updates under tt_unix_env_lock: never mutate or free a previously published
@@ -353,9 +365,10 @@ bool tt_unix_env_set_default(const char *name, const char *val, const char *mark
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 {
     if (!name) return ST_INVALID_PARAMETER;
-    size_t nlen = 0;
-    if (!tt_safe_cstrnlen(name, 32768, &nlen)) return (NTSTATUS)0xC0000005;
-    std::string key(name, nlen);
+    std::string key;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, key, false, &oom))
+        return oom ? ST_NO_MEMORY : (NTSTATUS)0xC0000005;
     if (key.empty() || key.find('=') != std::string::npos) return ST_INVALID_PARAMETER;
     /* Titania's own knobs (TITANIA_TEST_HOOKS, TITANIA_TEST_*, TITANIA_STRICT, ...) are read from the host
      * environment with getenv and inherited by child processes: a program must not switch them on or off.
@@ -363,9 +376,8 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
     if (!strncasecmp(key.c_str(), "TITANIA_", 8)) return ST_ACCESS_DENIED;
     std::string sval;
     if (val) {
-        size_t vlen = 0;
-        if (!tt_safe_cstrnlen(val, 131072, &vlen)) return (NTSTATUS)0xC0000005;
-        sval.assign(val, vlen);
+        if (!tt_peek_guest_astr(val, sval, false, &oom))
+            return oom ? ST_NO_MEMORY : (NTSTATUS)0xC0000005;
     }
     tt::ScopedLock l(tt_unix_env_lock);
     if (!val) env_unset_locked(key.c_str());
@@ -379,7 +391,7 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(size, sizeof(ULONG), &pst)) return pst;
     ULONG cap = 0;
-    memcpy(&cap, size, sizeof cap);
+    if (!tt_probe_peek_copy(&cap, size, sizeof cap)) return (NTSTATUS)0xC0000005;
     OBJECT_ATTRIBUTES_ oa = {};
     if (!tt_probe_read_val(attr, &oa, &pst)) return pst;
     if (!oa.ObjectName) return ST_INVALID_PARAMETER;
@@ -390,7 +402,7 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     if (ulen && !tt_probe_read_range(us.Buffer, ulen, &pst)) return pst;
     std::u16string wbuf;
     if (!tt::try_str_reset_resize(wbuf, ulen / 2)) return ST_NO_MEMORY;
-    if (ulen >= 2) memcpy(wbuf.data(), us.Buffer, (size_t)(ulen & ~1u));
+    if (ulen >= 2 && !tt_peek_copy(wbuf.data(), us.Buffer, (size_t)(ulen & ~1u))) return (NTSTATUS)0xC0000005;
     std::string nt;
     if (!try_narrow((const WCHAR *)wbuf.data(), wbuf.size(), nt)) return ST_NO_MEMORY;
     if (oa.RootDirectory) {                                      /* relative to a directory handle */
@@ -446,9 +458,9 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     ULONG need = (ULONG)out.size() + 1;
     if (name && cap >= need) {
         if (!tt_probe_write_range(name, need, &pst)) return pst;
-        memcpy(name, out.c_str(), need);
+        if (!tt_probe_poke_copy(name, out.c_str(), need)) return (NTSTATUS)0xC0000005;
     } else st = ST_BUFFER_TOO_SMALL;
-    memcpy(size, &need, sizeof need);
+    if (!tt_probe_poke_copy(size, &need, sizeof need)) return (NTSTATUS)0xC0000005;
     return st;
 }
 NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition)

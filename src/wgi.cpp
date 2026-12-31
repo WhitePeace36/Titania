@@ -376,6 +376,10 @@ public:
 
 template <class T> inline bool zero_out(T **p) { return tt_poke(p, (T *)nullptr); }
 inline bool zero_out(void *p, size_t n) { return tt_poke_zero(p, n); }
+template <class T> inline HRESULT wgi_poke_out(T *dst, T val)
+{
+    return (dst && tt_probe_poke_copy(dst, &val, sizeof val)) ? S_OK : E_POINTER;
+}
 
 template <class T> HRESULT wgi_out_ptr(T **out, T *obj, bool addref = false)
 {
@@ -409,13 +413,14 @@ public:
     ~View() { for (auto *p : items) p->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == *ids->view) { AddRef(); *out = static_cast<IVectorView *>(this); return S_OK; }
-        if (*piid == *ids->iterable) { AddRef(); *out = static_cast<IIterable *>(&iterable); return S_OK; }
-        return E_NOINTERFACE;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *r = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == *ids->view) r = static_cast<IVectorView *>(this);
+        else if (g == *ids->iterable) r = static_cast<IIterable *>(&iterable);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, r, static_cast<IVectorView *>(this));
     }
     HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { ids->view, ids->iterable }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(ids->name, n); }
@@ -426,13 +431,14 @@ public:
         if (i >= items.size()) return E_BOUNDS;
         return wgi_out_ptr(v, items[i], true);
     }
-    HRESULT WINAPI get_Size(UINT32 *v) override { if (!v) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
+    HRESULT WINAPI get_Size(UINT32 *v) override { return wgi_poke_out(v, (UINT32)items.size()); }
     HRESULT WINAPI IndexOf(IInspectable *item, UINT32 *i, BYTE *found) override
     {
         if (!i || !found) return E_POINTER;
-        *i = 0; *found = 0;
-        for (UINT32 k = 0; k < items.size(); k++) if (items[k] == item) { *i = k; *found = 1; break; }
-        return S_OK;
+        UINT32 idx = 0;
+        BYTE f = 0;
+        for (UINT32 k = 0; k < items.size(); k++) if (items[k] == item) { idx = k; f = 1; break; }
+        return (tt_probe_poke_copy(i, &idx, sizeof idx) && tt_probe_poke_copy(found, &f, sizeof f)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
@@ -465,11 +471,12 @@ Iterator::Iterator(View *v) : v_(v) { v_->AddRef(); }
 Iterator::~Iterator() { v_->Release(); }
 HRESULT WINAPI Iterator::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) return E_POINTER;
-    if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == *v_->ids->iterator) { AddRef(); *out = this; return S_OK; }
+    GUID g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+    if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == *v_->ids->iterator) {
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IIterator *>(this), static_cast<IIterator *>(this));
+    }
     return E_NOINTERFACE;
 }
 HRESULT WINAPI Iterator::GetIids(ULONG *c, GUID **g) { return tt_winrt_iids(c, g, { v_->ids->iterator }); }
@@ -479,12 +486,13 @@ HRESULT WINAPI Iterator::get_Current(IInspectable **v)
     if (i_ >= v_->items.size()) return E_BOUNDS;
     return wgi_out_ptr(v, v_->items[i_], true);
 }
-HRESULT WINAPI Iterator::get_HasCurrent(BYTE *v) { if (!v) return E_POINTER; *v = i_ < v_->items.size(); return S_OK; }
+HRESULT WINAPI Iterator::get_HasCurrent(BYTE *v) { return wgi_poke_out(v, (BYTE)(i_ < v_->items.size())); }
 HRESULT WINAPI Iterator::MoveNext(BYTE *v)
 {
-    if (!v) return E_POINTER;
-    if (i_ < v_->items.size()) i_++;
-    *v = i_ < v_->items.size();
+    size_t next = i_ < v_->items.size() ? i_ + 1 : i_;
+    BYTE has = next < v_->items.size() ? 1 : 0;
+    if (!v || !tt_probe_poke_copy(v, &has, sizeof has)) return E_POINTER;
+    i_ = next;
     return S_OK;
 }
 HRESULT WINAPI Iterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
@@ -817,7 +825,7 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
         if (box) box->release();
         return wgi_out_ptr(v, h);
     }
-    HRESULT WINAPI get_IsWireless(BYTE *v) override { if (!v) return E_POINTER; *v = this->o_->dev->info.bustype == BUS_BLUETOOTH; return S_OK; }
+    HRESULT WINAPI get_IsWireless(BYTE *v) override { return wgi_poke_out(v, (BYTE)(this->o_->dev->info.bustype == BUS_BLUETOOTH)); }
     HRESULT WINAPI get_User(IInspectable **v) override
     {
         return wgi_out_ptr(v, this->o_->dev->paired_user, true);
@@ -850,7 +858,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IReferenceInt32 }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Foundation.IReference`1<Int32>", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_Value(INT32 *v) override { if (!v) return E_POINTER; *v = v_; return S_OK; }
+    HRESULT WINAPI get_Value(INT32 *v) override { return wgi_poke_out(v, v_); }
 };
 /* a snapshot of the battery (values < 0: not reported) */
 class BatteryReport final : public tt::Com<BatteryReport, IBatteryReport> {
@@ -872,7 +880,7 @@ public:
     HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) override { return make_i32_ref(design, v); }
     HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) override { return make_i32_ref(full, v); }
     HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) override { return make_i32_ref(remaining, v); }
-    HRESULT WINAPI get_Status(INT32 *v) override { if (!v) return E_POINTER; *v = status; return S_OK; }
+    HRESULT WINAPI get_Status(INT32 *v) override { return wgi_poke_out(v, status); }
 };
 
 /* the controller's battery (cached async snapshot from src/xinput.cpp's battery_thread) */
@@ -902,18 +910,15 @@ template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O
  * give the main interface, IGameController and the battery info their parts */
 template <class O, class Main> HRESULT controller_qi(O *o, Main *main, const GUID &main_iid, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) return E_POINTER;
+    GUID g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
     tt::IUnknown *r = nullptr;
-    if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == main_iid) r = main;
-    else if (*piid == IID_IGameController) r = &o->ctl;
-    else if (*piid == IID_IGameControllerBatteryInfo) r = &o->battery;
+    if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == main_iid) r = main;
+    else if (g == IID_IGameController) r = &o->ctl;
+    else if (g == IID_IGameControllerBatteryInfo) r = &o->battery;
     if (!r) return E_NOINTERFACE;
     r->AddRef();
-    *out = r;
-    return S_OK;
+    return tt_com_qi_publish_ref(out, r, r);
 }
 
 INT32 xbox_label(UINT32 b)
@@ -995,11 +1000,13 @@ public:
     ~GamepadObj() { dev->release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IGamepad2) { AddRef(); *out = static_cast<IGamepad2 *>(&pad2); return S_OK; }
-        return controller_qi(this, static_cast<IGamepad *>(this), IID_IGamepad, *piid, out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IGamepad2) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IGamepad2 *>(&pad2), static_cast<IGamepad *>(this));
+        }
+        return controller_qi(this, static_cast<IGamepad *>(this), IID_IGamepad, g, out);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IGamepad, &IID_IGamepad2, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.Gamepad", n); }
@@ -1119,17 +1126,19 @@ public:
     ~RawObj() { dev->release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IRawGameController2) { AddRef(); *out = static_cast<IRawGameController2 *>(&raw2); return S_OK; }
-        return controller_qi(this, static_cast<IRawGameController *>(this), IID_IRawGameController, *piid, out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IRawGameController2) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IRawGameController2 *>(&raw2), static_cast<IRawGameController *>(this));
+        }
+        return controller_qi(this, static_cast<IRawGameController *>(this), IID_IRawGameController, g, out);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IRawGameController, &IID_IRawGameController2, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.RawGameController", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_AxisCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_axis_count(); return S_OK; }
-    HRESULT WINAPI get_ButtonCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_button_count(); return S_OK; }
+    HRESULT WINAPI get_AxisCount(INT32 *v) override { return wgi_poke_out(v, dev->raw_axis_count()); }
+    HRESULT WINAPI get_ButtonCount(INT32 *v) override { return wgi_poke_out(v, dev->raw_button_count()); }
     HRESULT WINAPI get_ForceFeedbackMotors(IInspectable **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
@@ -1138,19 +1147,17 @@ public:
         if (IInspectable *m = dev->ff_motor()) view->items.push_back(m);
         return wgi_out_ptr(v, static_cast<IInspectable *>(static_cast<IVectorView *>(view)));
     }
-    HRESULT WINAPI get_HardwareProductId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.product; return S_OK; }
-    HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.vendor; return S_OK; }
-    HRESULT WINAPI get_SwitchCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_switch_count(); return S_OK; }
+    HRESULT WINAPI get_HardwareProductId(UINT16 *v) override { return wgi_poke_out(v, dev->info.product); }
+    HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override { return wgi_poke_out(v, dev->info.vendor); }
+    HRESULT WINAPI get_SwitchCount(INT32 *v) override { return wgi_poke_out(v, dev->raw_switch_count()); }
     HRESULT WINAPI GetButtonLabel(INT32 i, INT32 *label) override
     {
-        if (!label) return E_POINTER;
-        *label = 0;
+        if (wgi_poke_out(label, (INT32)0) != S_OK) return E_POINTER;
         return i >= 0 && i < dev->raw_button_count() ? S_OK : E_INVALIDARG;   /* generic controllers carry no labels */
     }
     HRESULT WINAPI GetSwitchKind(INT32 i, INT32 *kind) override
     {
-        if (!kind) return E_POINTER;
-        *kind = 2;   /* EightWay */
+        if (wgi_poke_out(kind, (INT32)2) != S_OK) return E_POINTER;   /* EightWay */
         return i >= 0 && i < dev->raw_switch_count() ? S_OK : E_INVALIDARG;
     }
     static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(
@@ -1269,11 +1276,11 @@ public:
     int axis_wheel() const { return dev->info.abs[ABS_WHEEL].present ? ABS_WHEEL : ABS_X; }
     int axis_throttle() const { const tt_joy_axis *a = dev->info.abs; return a[ABS_GAS].present ? ABS_GAS : a[ABS_Z].present ? ABS_Z : a[ABS_THROTTLE].present ? ABS_THROTTLE : -1; }
     int axis_brake() const { const tt_joy_axis *a = dev->info.abs; return a[ABS_BRAKE].present ? ABS_BRAKE : a[ABS_RZ].present ? ABS_RZ : -1; }
-    HRESULT WINAPI get_HasClutch(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }   /* evdev has no clutch axis */
-    HRESULT WINAPI get_HasHandbrake(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_HasPatternShifter(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_MaxPatternShifterGear(INT32 *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_MaxWheelAngle(DOUBLE *v) override { if (!v) return E_POINTER; *v = 900; return S_OK; }   /* the usual lock-to-lock range; evdev does not report it */
+    HRESULT WINAPI get_HasClutch(BYTE *v) override { return wgi_poke_out(v, (BYTE)0); }   /* evdev has no clutch axis */
+    HRESULT WINAPI get_HasHandbrake(BYTE *v) override { return wgi_poke_out(v, (BYTE)0); }
+    HRESULT WINAPI get_HasPatternShifter(BYTE *v) override { return wgi_poke_out(v, (BYTE)0); }
+    HRESULT WINAPI get_MaxPatternShifterGear(INT32 *v) override { return wgi_poke_out(v, (INT32)0); }
+    HRESULT WINAPI get_MaxWheelAngle(DOUBLE *v) override { return wgi_poke_out(v, (DOUBLE)900); }   /* the usual lock-to-lock range; evdev does not report it */
     HRESULT WINAPI get_WheelMotor(IInspectable **v) override
     {
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
@@ -1281,8 +1288,7 @@ public:
     }
     HRESULT WINAPI GetButtonLabel(UINT32 b, INT32 *label) override
     {
-        if (!label) return E_POINTER;
-        *label = 0;
+        if (wgi_poke_out(label, (INT32)0) != S_OK) return E_POINTER;
         return b && !(b & (b - 1)) && b <= 0x40000000 ? S_OK : E_INVALIDARG;
     }
     static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(WheelObj *self, RacingWheelReading *r)
@@ -1363,11 +1369,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IFlightStick, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.FlightStick", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_HatSwitchKind(INT32 *v) override { if (!v) return E_POINTER; *v = 2; return S_OK; }   /* EightWay */
+    HRESULT WINAPI get_HatSwitchKind(INT32 *v) override { return wgi_poke_out(v, (INT32)2); }   /* EightWay */
     HRESULT WINAPI GetButtonLabel(UINT32 b, INT32 *label) override
     {
-        if (!label) return E_POINTER;
-        *label = 0;
+        if (wgi_poke_out(label, (INT32)0) != S_OK) return E_POINTER;
         return b == 1 || b == 2 ? S_OK : E_INVALIDARG;
     }
     static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(Dev *d, FlightStickReading *r)
@@ -1555,17 +1560,11 @@ public:
         using Part::Part;
         HRESULT WINAPI get_UsageId(UINT16 *v) override
         {
-            if (!v) return E_POINTER;
-            UINT16 uid = o_->dev->gamepad ? 0x0005 : 0x0004;   /* Generic Desktop: Game Pad / Joystick */
-            memcpy(v, &uid, sizeof uid);
-            return S_OK;
+            return wgi_poke_out(v, (UINT16)(o_->dev->gamepad ? 0x0005 : 0x0004));   /* Generic Desktop: Game Pad / Joystick */
         }
         HRESULT WINAPI get_UsagePage(UINT16 *v) override
         {
-            if (!v) return E_POINTER;
-            UINT16 up = 0x0001;   /* Generic Desktop */
-            memcpy(v, &up, sizeof up);
-            return S_OK;
+            return wgi_poke_out(v, (UINT16)0x0001);   /* Generic Desktop */
         }
         HRESULT WINAPI GetFeatureReport(BYTE reportId, UINT32 len, BYTE *buf) override
         {
@@ -1627,38 +1626,17 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_FirmwareVersionInfo(GameControllerVersionInfo *v) override
     {
-        if (!v) return E_POINTER;
         GameControllerVersionInfo info = {};
-        memcpy(v, &info, sizeof info);
-        return S_OK;
+        return wgi_poke_out(v, info);
     }
-    HRESULT WINAPI get_HardwareProductId(UINT16 *v) override
-    {
-        if (!v) return E_POINTER;
-        UINT16 pid = dev->info.product;
-        memcpy(v, &pid, sizeof pid);
-        return S_OK;
-    }
-    HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override
-    {
-        if (!v) return E_POINTER;
-        UINT16 vid = dev->info.vendor;
-        memcpy(v, &vid, sizeof vid);
-        return S_OK;
-    }
+    HRESULT WINAPI get_HardwareProductId(UINT16 *v) override { return wgi_poke_out(v, dev->info.product); }
+    HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override { return wgi_poke_out(v, dev->info.vendor); }
     HRESULT WINAPI get_HardwareVersionInfo(GameControllerVersionInfo *v) override
     {
-        if (!v) return E_POINTER;
         GameControllerVersionInfo info = { (UINT16)(dev->info.version >> 8), (UINT16)(dev->info.version & 0xff), 0, 0 };
-        memcpy(v, &info, sizeof info);
-        return S_OK;
+        return wgi_poke_out(v, info);
     }
-    HRESULT WINAPI get_IsConnected(BYTE *v) override
-    {
-        if (!v) return E_POINTER;
-        *v = dev->is_connected() ? 1 : 0;
-        return S_OK;
-    }
+    HRESULT WINAPI get_IsConnected(BYTE *v) override { return wgi_poke_out(v, (BYTE)(dev->is_connected() ? 1 : 0)); }
 };
 
 constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
@@ -1707,16 +1685,19 @@ public:
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject) { AddRef(); *out = static_cast<IInspectable *>(this); return S_OK; }
-        if (*piid == IID_IGameController) { AddRef(); *out = static_cast<IGameController *>(&ctl); return S_OK; }
-        if (*piid == IID_IGameControllerBatteryInfo) { AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK; }
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *r = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject) r = static_cast<IInspectable *>(this);
+        else if (g == IID_IGameController) r = static_cast<IGameController *>(&ctl);
+        else if (g == IID_IGameControllerBatteryInfo) r = static_cast<IGameControllerBatteryInfo *>(&battery);
+        if (r) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, r, static_cast<IInspectable *>(this));
+        }
         if (!inner || !tt_probe_com_slots(inner, { 0 }, false)) return E_NOINTERFACE;
         tt::AppCall app;
-        return inner->QueryInterface(*piid, out);
+        return inner->QueryInterface(g, out);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
@@ -2594,7 +2575,11 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* static classes */
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override
+    {
+        if (out && !tt_poke(out, (IInspectable *)nullptr)) return E_POINTER;
+        return E_NOTIMPL;   /* static classes */
+    }
 };
 Factory factories[K_COUNT] = { Factory(K_GAMEPAD), Factory(K_RAW), Factory(K_WHEEL), Factory(K_STICK), Factory(K_ARCADE) };
 
@@ -2649,7 +2634,11 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* static class */
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override
+    {
+        if (out && !tt_poke(out, (IInspectable *)nullptr)) return E_POINTER;
+        return E_NOTIMPL;   /* static class */
+    }
 } factory_mgr;
 HRESULT get_factory_mgr(const GUID &iid, void **out)
 {

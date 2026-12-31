@@ -4683,6 +4683,10 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             ComBox<IUnknown> box = adopt_com(sink);
             if (!box) return E_OUTOFMEMORY;
             pthread_mutex_lock(&cpc_->mu_);
+            if (!tt::try_vec_grow(cpc_->sinks_, cpc_->sinks_.size() + 1u)) {
+                pthread_mutex_unlock(&cpc_->mu_);
+                return E_OUTOFMEMORY;
+            }
             DWORD ck = cpc_->next_cookie_++;
             if (ck == 0) ck = cpc_->next_cookie_++;
             cpc_->sinks_.push_back({ ck, box.detach() });
@@ -17536,6 +17540,7 @@ public:
         for (auto &v : nd->vals) {
             if (ascii_ieq(v.name, k)) { v.kind = 1; v.str = std::move(s); pthread_mutex_unlock(&nd->mu); return S_OK; }
         }
+        if (!tt::try_vec_grow(nd->vals, nd->vals.size() + 1u)) { pthread_mutex_unlock(&nd->mu); return E_OUTOFMEMORY; }
         SpDataKeyNode::Val nv; nv.name = std::move(k); nv.kind = 1; nv.str = std::move(s);
         nd->vals.push_back(std::move(nv));
         pthread_mutex_unlock(&nd->mu);
@@ -17544,8 +17549,7 @@ public:
     HRESULT WINAPI GetStringValue(const WCHAR *nm, WCHAR **out) override
     {
         std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
-        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(WCHAR *)) || !tt_poke_zero(out, sizeof(WCHAR *))) return E_POINTER;
         HANDLE hk = nullptr; bool ro = false; SharedBox<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
@@ -17570,7 +17574,7 @@ public:
             std::u16string res(ws, chars);
             WCHAR *p = alloc_cotask_wstr(res);
             if (!p) return E_OUTOFMEMORY;
-            *out = p;
+            if (!tt_probe_poke_copy(out, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
             return S_OK;
         }
         std::u16string s; bool found = false;
@@ -17582,7 +17586,7 @@ public:
         if (!found) return SPERR_NOT_FOUND_;
         WCHAR *p = alloc_cotask_wstr(s);
         if (!p) return E_OUTOFMEMORY;
-        *out = p;
+        if (!tt_probe_poke_copy(out, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetDWORD(const WCHAR *nm, DWORD dw) override
@@ -17598,6 +17602,7 @@ public:
         for (auto &v : nd->vals) {
             if (ascii_ieq(v.name, k)) { v.kind = 2; v.dw = dw; pthread_mutex_unlock(&nd->mu); return S_OK; }
         }
+        if (!tt::try_vec_grow(nd->vals, nd->vals.size() + 1u)) { pthread_mutex_unlock(&nd->mu); return E_OUTOFMEMORY; }
         SpDataKeyNode::Val nv; nv.name = std::move(k); nv.kind = 2; nv.dw = dw;
         nd->vals.push_back(std::move(nv));
         pthread_mutex_unlock(&nd->mu);
@@ -17615,8 +17620,7 @@ public:
             LONG err = sp_reg_query(hk, vn, &type, reinterpret_cast<BYTE *>(&val), &cb);
             if (err != 0) return sp_reg_err_to_hr(err);
             if (type != SP_REG_DWORD_) return SPERR_NOT_FOUND_;
-            *pdw = val;
-            return S_OK;
+            return tt_probe_poke_copy(pdw, &val, sizeof val) ? S_OK : E_POINTER;
         }
         bool found = false;
         DWORD val = 0;
@@ -17625,14 +17629,13 @@ public:
             if (ascii_ieq(v.name, k) && v.kind == 2) { val = v.dw; found = true; break; }
         }
         pthread_mutex_unlock(&nd->mu);
-        if (found) { *pdw = val; return S_OK; }
+        if (found) return tt_probe_poke_copy(pdw, &val, sizeof val) ? S_OK : E_POINTER;
         return SPERR_NOT_FOUND_;
     }
     HRESULT WINAPI OpenKey(const WCHAR *sub, ISpDataKey_ **pp) override
     {
         std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
-        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *)) || !tt_poke_zero(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
         HANDLE hk = nullptr; bool ro = false; SharedBox<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
@@ -17643,7 +17646,8 @@ public:
             if (err != 0) return sp_reg_err_to_hr(err);
             auto *obj = new (std::nothrow) SpDataKeyObj(subhk, ro);
             if (!obj) { sp_reg_close(subhk); return E_OUTOFMEMORY; }
-            *pp = obj;
+            ISpDataKey_ *out_p = obj;
+            if (!tt_probe_poke_copy(pp, &out_p, sizeof out_p)) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
         SharedBox<SpDataKeyNode> child;
@@ -17655,14 +17659,14 @@ public:
         if (!child) return SPERR_NOT_FOUND_;
         auto *obj = new (std::nothrow) SpDataKeyObj(std::move(child));
         if (!obj) return E_OUTOFMEMORY;
-        *pp = obj;
+        ISpDataKey_ *out_p = obj;
+        if (!tt_probe_poke_copy(pp, &out_p, sizeof out_p)) { obj->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateKey(const WCHAR *sub, ISpDataKey_ **pp) override
     {
         std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
-        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *)) || !tt_poke_zero(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
         HANDLE hk = nullptr; bool ro = false; SharedBox<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
@@ -17671,7 +17675,8 @@ public:
             if (err != 0) return sp_reg_err_to_hr(err);
             auto *obj = new (std::nothrow) SpDataKeyObj(subhk, false);
             if (!obj) { sp_reg_close(subhk); return E_OUTOFMEMORY; }
-            *pp = obj;
+            ISpDataKey_ *out_p = obj;
+            if (!tt_probe_poke_copy(pp, &out_p, sizeof out_p)) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
         SharedBox<SpDataKeyNode> child;
@@ -17680,6 +17685,7 @@ public:
             if (ascii_ieq(s.first, k)) { child = s.second; break; }
         }
         if (!child) {
+            if (!tt::try_vec_grow(nd->subs, nd->subs.size() + 1u)) { pthread_mutex_unlock(&nd->mu); return E_OUTOFMEMORY; }
             child = make_shared_nothrow<SpDataKeyNode>();
             if (!child) { pthread_mutex_unlock(&nd->mu); return E_OUTOFMEMORY; }
             nd->subs.emplace_back(std::move(k), child);
@@ -17687,7 +17693,8 @@ public:
         pthread_mutex_unlock(&nd->mu);
         auto *obj = new (std::nothrow) SpDataKeyObj(std::move(child));
         if (!obj) return E_OUTOFMEMORY;
-        *pp = obj;
+        ISpDataKey_ *out_p = obj;
+        if (!tt_probe_poke_copy(pp, &out_p, sizeof out_p)) { obj->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI DeleteKey(const WCHAR *sub) override

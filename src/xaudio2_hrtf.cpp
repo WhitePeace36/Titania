@@ -410,11 +410,13 @@ public:
     ~HrtfParams() { d_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOHrtfParameters) { AddRef(); *out = this; return S_OK; }
-        return d_->QueryInterface(*piid, out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IXAPOHrtfParameters) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IXAPOHrtfParameters *>(this), static_cast<IXAPOHrtfParameters *>(this));
+        }
+        return d_->QueryInterface(g, out);
     }
     HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override;
     HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *o) override;
@@ -465,17 +467,14 @@ HRESULT WINAPI TT_NOSP HrtfParams::SetEnvironment(int env)
 
 HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IXAPOHrtfParameters) {
+    GUID g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+    if (g == IID_IXAPOHrtfParameters) {
         IXAPOHrtfParameters *p = new (std::nothrow) HrtfParams(this);
         if (!p) return E_OUTOFMEMORY;
-        void *vp = p;
-        if (!tt_poke_copy(out, &vp, sizeof(vp))) { p->Release(); return E_POINTER; }
-        return S_OK;
+        return tt_com_qi_publish_ref(out, p, p);
     }
-    return qi(*piid, out, { &IID_IXAPO });
+    return qi(g, out, { &IID_IXAPO });
 }
 
 /* the documented limits; NULL members (or a NULL init) take the defaults: natural decay, +12/-96 dB, unity

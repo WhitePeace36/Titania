@@ -8633,16 +8633,14 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IWbemConfigureRefresher) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IWbemConfigureRefresher) {
             AddRef();
-            *out = static_cast<IWbemConfigureRefresher *>(&cfg_);
-            return S_OK;
+            IWbemConfigureRefresher *p = &cfg_;
+            return tt_com_qi_publish_ref(out, p, p);
         }
-        return qi(*piid, out, { &IID_IWbemRefresher });
+        return qi(g, out, { &IID_IWbemRefresher });
     }
 
     HRESULT add_object_by_path(IWbemServices *ns, LPCWSTR path, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)

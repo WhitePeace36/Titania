@@ -1790,16 +1790,13 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IDWriteFontFaceReference || *piid == IID_IDWriteFontFaceReference1) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IDWriteFontFaceReference || g == IID_IDWriteFontFaceReference1) {
             AddRef();
-            *out = static_cast<IDWriteFontFaceReference1 *>(&face_ref_);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IDWriteFontFaceReference1 *>(&face_ref_), static_cast<IDWriteFontFace *>(this));
         }
-        return qi(*piid, out, { &IID_IDWriteFontFace, &IID_IDWriteFontFace1, &IID_IDWriteFontFace2, &IID_IDWriteFontFace3,
+        return qi(g, out, { &IID_IDWriteFontFace, &IID_IDWriteFontFace1, &IID_IDWriteFontFace2, &IID_IDWriteFontFace3,
             &IID_IDWriteFontFace4, &IID_IDWriteFontFace5, &IID_IDWriteFontFace6, &IID_IDWriteFontFace7 });
     }
     int WINAPI GetType() override { return type; }
@@ -3388,11 +3385,12 @@ struct Font final : tt::LiveCom<Font, IDWriteFont3> {
     {
         if (!p) return;
         if (auto d = face_data()) dwrite_panose(d.get(), p);
-        else memset(p, 0, sizeof *p);
+        else (void)tt_poke_zero(p, sizeof *p);
     }
     HRESULT WINAPI GetUnicodeRanges(UINT32 max, DWRITE_UNICODE_RANGE_ *ranges, UINT32 *count) override
     {
-        if (count) *count = 0;
+        UINT32 zero = 0;
+        if (count && !tt_probe_poke_copy(count, &zero, sizeof zero)) return E_INVALIDARG;
         auto d = face_data();
         return d ? dwrite_unicode_ranges(d.get(), max, ranges, count) : DWRITE_E_FILEFORMAT;
     }
@@ -4178,6 +4176,7 @@ HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ 
                                 }
                             }
                         }
+                        if (!tt::try_vec_grow(a->glyphs, a->glyphs.size() + 1u)) { oom = true; break; }
                         RECT_ r = { g.x, g.y, g.x + g.w, g.y + g.h };
                         if (first) { a->bounds = r; first = false; }
                         else { a->bounds.left = std::min(a->bounds.left, r.left); a->bounds.top = std::min(a->bounds.top, r.top); a->bounds.right = std::max(a->bounds.right, r.right); a->bounds.bottom = std::max(a->bounds.bottom, r.bottom); }

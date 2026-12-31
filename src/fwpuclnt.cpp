@@ -1093,9 +1093,16 @@ void *fwp_alloc(size_t sz)
     size_t actual = sz ? sz : 16;
     void *p = tt_heap_alloc(actual, true);
     if (!p) return nullptr;
-    AllocTracker &t = alloc_tracker();
-    tt::ScopedLock g(t.lock);
-    t.live.insert(p);
+    bool inserted = false;
+    {
+        AllocTracker &t = alloc_tracker();
+        tt::ScopedLock g(t.lock);
+        if (tt::try_hash_insert_probe(t.live)) {
+            t.live.insert(p);
+            inserted = true;
+        }
+    }
+    if (!inserted) { tt_heap_free(p); return nullptr; }
     return p;
 }
 
@@ -2508,7 +2515,7 @@ template <class Fill>
 DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &&fill)
 {
     if (DWORD e = probe_write_out(enumHandle)) return e;
-    *enumHandle = nullptr;
+    if (!tt_poke(enumHandle, (HANDLE)nullptr)) return FWP_E_INVALID_PARAMETER_;
     HANDLE h;
     {
         FwpEngine &eng = engine();
@@ -2518,6 +2525,7 @@ DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &
         er.kind = kind;
         er.engine = engineHandle;
         fill(eng, eng.read_db_locked(engineHandle), er);
+        if (!tt::try_hash_insert_probe(eng.enums)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         h = eng.alloc_handle_locked();
         eng.enums.emplace(h, std::move(er));
     }
@@ -3046,10 +3054,15 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
             if (!n.sub->unsubscribed && n.sub->callback) {
                 rec = new (std::nothrow) ActiveSubCb{ n.sub, self };
                 if (rec) {
-                    n.sub->active_cbs.push_back(rec);
-                    cb = n.sub->callback;
-                    ctx = n.sub->context;
-                    cb_unwind.held(rec);
+                    if (tt::try_vec_grow(n.sub->active_cbs, n.sub->active_cbs.size() + 1u)) {
+                        n.sub->active_cbs.push_back(rec);
+                        cb = n.sub->callback;
+                        ctx = n.sub->context;
+                        cb_unwind.held(rec);
+                    } else {
+                        delete rec;
+                        rec = nullptr;
+                    }
                 }
             }
         }
@@ -3193,20 +3206,21 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
                         void *callback, void *context, HANDLE *changeHandle)
 {
     if (DWORD e = probe_write_out(changeHandle)) return e;
-    *changeHandle = nullptr;
+    if (!tt_poke(changeHandle, (HANDLE)nullptr)) return FWP_E_INVALID_PARAMETER_;
     if (!callback) return FWP_E_NULL_POINTER_;
     if (!tt_code_callable(callback)) return FWP_E_INVALID_PARAMETER_;
     if (flags & ~(FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_ADD_ | FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE_))
         return FWP_E_INVALID_FLAGS_;
 
+    FwpSubPtr sub(new (std::nothrow) SubscriptionRec());
+    if (!sub) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     HANDLE h = nullptr;
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
         if (!s) return FwpEngine::invalid_engine_err(engineHandle);
-        FwpSubPtr sub(new (std::nothrow) SubscriptionRec());
-        if (!sub) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+        if (!tt::try_hash_insert_probe(eng.subs)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         h = eng.alloc_handle_locked();
         sub->handle = h;
         sub->engine = engineHandle;
@@ -3218,7 +3232,18 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
         sub->context = context;
         eng.subs.emplace(h, std::move(sub));
     }
-    *changeHandle = h;
+    if (!tt_poke(changeHandle, h)) {
+        FwpEngine &eng = engine();
+        tt::ScopedLock g(eng.lock);
+        auto it = eng.subs.find(h);
+        if (it != eng.subs.end()) {
+            FwpSubPtr drop_sub = it->second;
+            drop_sub->unsubscribed = true;
+            eng.subs.erase(it);
+            drain_sub_locked(eng, drop_sub);
+        }
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 
@@ -3512,6 +3537,7 @@ static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         if (find_provider(db, rec.key)) return FWP_E_ALREADY_EXISTS_;
         if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+        if (!tt::try_vec_grow(db.providers, db.providers.size() + 1u)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         PendingChange ch = make_provider_change(FWPM_CHANGE_ADD_, rec);
         db.providers.push_back(std::move(rec));
         eng.record_change_locked(engineHandle, ch, notifs);

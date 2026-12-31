@@ -1004,11 +1004,12 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     case PT_CLSID: {
         const GUID *g = src.Value.lpguid;
         if (g) {
-            if (!tt_mem_readable(g, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
+            GUID tmp{};
+            if (!tt_peek_copy(&tmp, g, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
             SCODE sc = alloc(sizeof(GUID), &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, g, sizeof(GUID));
+            memcpy(mem, &tmp, sizeof(GUID));
             lpDest->Value.lpguid = (GUID *)mem;
         }
         break;
@@ -1016,14 +1017,15 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     case PT_STRING8: {
         const char *s = src.Value.lpszA;
         if (s) {
-            size_t l = 0;
-            if (!tt_safe_cstrnlen(s, SIZE_MAX, &l)) return MAPI_E_INVALID_PARAMETER;
-            if (l >= UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
+            std::string snap;
+            bool oom = false;
+            if (!tt_peek_guest_astr(s, snap, false, &oom))
+                return oom ? MAPI_E_NOT_ENOUGH_MEMORY : MAPI_E_INVALID_PARAMETER;
+            if (snap.size() >= UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
             LPVOID mem = nullptr;
-            SCODE sc = alloc((ULONG)(l + 1), &mem);
+            SCODE sc = alloc((ULONG)(snap.size() + 1), &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, s, l);
-            ((LPSTR)mem)[l] = 0;
+            memcpy(mem, snap.c_str(), snap.size() + 1);
             lpDest->Value.lpszA = (LPSTR)mem;
         }
         break;
@@ -1031,14 +1033,17 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     case PT_UNICODE: {
         const WCHAR *w = src.Value.lpszW;
         if (w) {
-            size_t l = 0, bytes = 0;
-            if (!tt_safe_cwcsnlen(w, SIZE_MAX / sizeof(WCHAR), &l)) return MAPI_E_INVALID_PARAMETER;
-            if (!checked_mul_sz(l + 1, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
+            std::u16string snap;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(w, snap, false, &oom))
+                return oom ? MAPI_E_NOT_ENOUGH_MEMORY : MAPI_E_INVALID_PARAMETER;
+            size_t bytes = 0;
+            if (!checked_mul_sz(snap.size() + 1, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
+                return MAPI_E_NOT_ENOUGH_MEMORY;
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)bytes, &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, w, bytes);
-            ((LPWSTR)mem)[l] = 0;
+            memcpy(mem, snap.c_str(), bytes);
             lpDest->Value.lpszW = (LPWSTR)mem;
         }
         break;
@@ -1124,18 +1129,19 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 if (sc != S_OK) return sc;
                 LPSTR *arr = (LPSTR *)mem;
                 for (ULONG i = 0; i < c; i++) {
-                    if (!tt_mem_readable(&src_a[i], sizeof(LPSTR)))
+                    const char *sp = nullptr;
+                    if (!tt_peek_copy(&sp, &src_a[i], sizeof(LPSTR)))
                         return MAPI_E_INVALID_PARAMETER;
-                    const char *sp = src_a[i];
                     if (sp) {
-                        size_t l = 0;
-                        if (!tt_safe_cstrnlen(sp, SIZE_MAX, &l)) return MAPI_E_INVALID_PARAMETER;
-                        if (l >= UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
+                        std::string snap;
+                        bool oom = false;
+                        if (!tt_peek_guest_astr(sp, snap, false, &oom))
+                            return oom ? MAPI_E_NOT_ENOUGH_MEMORY : MAPI_E_INVALID_PARAMETER;
+                        if (snap.size() >= UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
                         LPVOID s = nullptr;
-                        sc = alloc((ULONG)(l + 1), &s);
+                        sc = alloc((ULONG)(snap.size() + 1), &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, sp, l);
-                        ((LPSTR)s)[l] = 0;
+                        memcpy(s, snap.c_str(), snap.size() + 1);
                         arr[i] = (LPSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -1153,18 +1159,21 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 if (sc != S_OK) return sc;
                 LPWSTR *arr = (LPWSTR *)mem;
                 for (ULONG i = 0; i < c; i++) {
-                    if (!tt_mem_readable(&src_w[i], sizeof(LPWSTR)))
+                    const WCHAR *wp = nullptr;
+                    if (!tt_peek_copy(&wp, &src_w[i], sizeof(LPWSTR)))
                         return MAPI_E_INVALID_PARAMETER;
-                    const WCHAR *wp = src_w[i];
                     if (wp) {
-                        size_t l = 0, sb = 0;
-                        if (!tt_safe_cwcsnlen(wp, SIZE_MAX / sizeof(WCHAR), &l)) return MAPI_E_INVALID_PARAMETER;
-                        if (!checked_mul_sz(l + 1, sizeof(WCHAR), &sb) || sb > UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
+                        std::u16string snap;
+                        bool oom = false;
+                        if (!tt_peek_guest_wstr(wp, snap, false, &oom))
+                            return oom ? MAPI_E_NOT_ENOUGH_MEMORY : MAPI_E_INVALID_PARAMETER;
+                        size_t sb = 0;
+                        if (!checked_mul_sz(snap.size() + 1, sizeof(WCHAR), &sb) || sb > UINT32_MAX)
+                            return MAPI_E_NOT_ENOUGH_MEMORY;
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)sb, &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, wp, sb);
-                        ((LPWSTR)s)[l] = 0;
+                        memcpy(s, snap.c_str(), sb);
                         arr[i] = (LPWSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -2762,19 +2771,23 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
     std::string upath;
     if (lpszFileName) {
         if (unicode) {
-            WCHAR *wp = (WCHAR *)lpszFileName;
-            size_t len = 0;
-            if (!tt_safe_cwcsnlen(wp, SIZE_MAX / sizeof(WCHAR), &len) || len > (size_t)INT_MAX) return MAPI_E_INVALID_PARAMETER;
-            char *utf8 = tt_w2u(wp, (int)len);
+            std::u16string wsnap;
+            bool oom = false;
+            if (!tt_peek_guest_wstr((const WCHAR *)lpszFileName, wsnap, false, &oom))
+                return oom ? MAPI_E_NOT_ENOUGH_MEMORY : MAPI_E_INVALID_PARAMETER;
+            if (wsnap.size() > (size_t)INT_MAX) return MAPI_E_INVALID_PARAMETER;
+            char *utf8 = tt_w2u((const WCHAR *)wsnap.c_str(), (int)wsnap.size());
             if (utf8) {
                 char *u = tt_win_to_unix(utf8);
                 if (u) { upath = u; free(u); }
                 free(utf8);
             }
         } else {
-            size_t len = 0;
-            if (!tt_safe_cstrnlen(lpszFileName, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
-            tt::AU utf8(lpszFileName);
+            std::string asnap;
+            bool oom = false;
+            if (!tt_peek_guest_astr(lpszFileName, asnap, false, &oom))
+                return oom ? MAPI_E_NOT_ENOUGH_MEMORY : MAPI_E_INVALID_PARAMETER;
+            tt::AU utf8(asnap.c_str());
             char *u = utf8.c_str() ? tt_win_to_unix(utf8.c_str()) : nullptr;
             if (u) { upath = u; free(u); }
         }
@@ -2876,21 +2889,25 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
 static WINAPI BOOL tt_FBinFromHex(LPSTR lpsz, BYTE *lpb)
 {
     if (!lpsz) return FALSE;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return FALSE;
+    std::string snap;
+    if (!tt_peek_guest_astr(lpsz, snap)) return FALSE;
+    const size_t len = snap.size();
     if (len & 1u) return FALSE;
-    if (lpb && len > 0 && !tt_mem_writable(lpb, len / 2)) return FALSE;
     auto hex_nibble = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
+    const size_t out_n = len / 2;
+    tt::TryBuf out;
+    if (lpb && out_n > 0 && !out.resize(out_n)) return FALSE;
     for (size_t i = 0; i < len; i += 2) {
-        int hi = hex_nibble(lpsz[i]), lo = hex_nibble(lpsz[i + 1]);
+        int hi = hex_nibble(snap[i]), lo = hex_nibble(snap[i + 1]);
         if (hi < 0 || lo < 0) return FALSE;
-        if (lpb) lpb[i / 2] = (BYTE)((hi << 4) | lo);
+        if (lpb) out.bytes()[i / 2] = (BYTE)((hi << 4) | lo);
     }
+    if (lpb && out_n > 0 && !tt_probe_poke_copy(lpb, out.bytes(), out_n)) return FALSE;
     return TRUE;
 }
 
@@ -5673,23 +5690,20 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
     auto copy_str = [&](LPSTR &ptr, bool uni) -> bool {
         if (!ptr) return true;
         size_t max_chars = uni ? ((size_t)(end - cur) / sizeof(WCHAR)) : (size_t)(end - cur);
-        size_t len = 0;
         if (uni) {
-            if (!tt_safe_cwcsnlen((const WCHAR *)ptr, max_chars, &len)) return false;
-            size_t n = (len + 1) * sizeof(WCHAR);
+            std::u16string wsnap;
+            if (tt_peek_cstr_u16((const WCHAR *)ptr, wsnap, max_chars, false) != TT_PROBE_STR_OK) return false;
+            size_t n = (wsnap.size() + 1) * sizeof(WCHAR);
             BYTE *b = alloc_cur(n);
-            if (!b) return false;
-            memcpy(b, ptr, n);
-            ((LPWSTR)b)[len] = 0;
+            if (!b || !tt_poke_copy(b, wsnap.c_str(), n)) return false;
             ptr = (LPSTR)b;
             return true;
         }
-        if (!tt_safe_cstrnlen(ptr, max_chars, &len)) return false;
-        size_t n = len + 1;
+        std::string asnap;
+        if (tt_peek_cstr_u8(ptr, asnap, max_chars, false) != TT_PROBE_STR_OK) return false;
+        size_t n = asnap.size() + 1;
         BYTE *b = alloc_cur(n);
-        if (!b) return false;
-        memcpy(b, ptr, n);
-        b[len] = 0;
+        if (!b || !tt_poke_copy(b, asnap.c_str(), n)) return false;
         ptr = (LPSTR)b;
         return true;
     };
@@ -5700,10 +5714,10 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
         if (pt == PT_UNICODE) { LPSTR q = (LPSTR)p.Value.lpszW; bool ok = copy_str(q, true); p.Value.lpszW = (LPWSTR)q; return ok; }
         if (pt == PT_BINARY) return copy_bin(p.Value.bin.cb, p.Value.bin.lpb);
         if (pt == PT_CLSID && p.Value.lpguid) {
-            if (!tt_mem_readable(p.Value.lpguid, sizeof(GUID))) return false;
+            GUID tmp{};
+            if (!tt_peek_copy(&tmp, p.Value.lpguid, sizeof(GUID))) return false;
             GUID *g = (GUID *)alloc_cur(sizeof(GUID));
-            if (!g) return false;
-            *g = *p.Value.lpguid;
+            if (!g || !tt_poke_copy(g, &tmp, sizeof(GUID))) return false;
             p.Value.lpguid = g;
             return true;
         }

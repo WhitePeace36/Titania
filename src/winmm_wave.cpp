@@ -450,7 +450,12 @@ void wasapi_format(const WAVEFORMATEX_ *f, WFX_EXT *x)
  * WHDR_INQUEUE failed with WAVERR_STILLPLAYING) */
 MMRESULT prepare(WAVEHDR_ *hdr)
 {
-    if (!(hdr->dwFlags & WHDR_PREPARED)) hdr->dwFlags = (hdr->dwFlags & ~(WHDR_DONE | WHDR_INQUEUE)) | WHDR_PREPARED;   /* loop flags stay */
+    DWORD f = 0;
+    if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
+    if (!(f & WHDR_PREPARED)) {
+        DWORD nf = (f & ~(WHDR_DONE | WHDR_INQUEUE)) | WHDR_PREPARED;   /* loop flags stay */
+        if (!tt_poke(&hdr->dwFlags, nf)) return MMSYSERR_INVALPARAM;
+    }
     return MMSYSERR_NOERROR;
 }
 /* waveOut/waveInGetPosition: a short MMTIME is MMSYSERR_ERROR, and TIME_MS is answered in
@@ -1100,7 +1105,9 @@ static WINAPI TT_NOSP MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, 
 static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & WHDR_PREPARED)) return MMSYSERR_NOERROR;
+    DWORD f = 0;
+    if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
+    if (!(f & WHDR_PREPARED)) return MMSYSERR_NOERROR;
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
@@ -1110,12 +1117,12 @@ static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT s
 static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
+    WAVEHDR_ s;
+    if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
+    if (!(s.dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
-    WAVEHDR_ s;
-    if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
     if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
         tt::ScopedLock l(w->lock);
@@ -1799,7 +1806,9 @@ static WINAPI TT_NOSP MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, U
 static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & WHDR_PREPARED)) return MMSYSERR_NOERROR;
+    DWORD f = 0;
+    if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
+    if (!(f & WHDR_PREPARED)) return MMSYSERR_NOERROR;
     WaveInUse u(h);
     wave_in *w = u.get();
     if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
@@ -1809,12 +1818,12 @@ static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT si
 static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
+    WAVEHDR_ s;
+    if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
+    if (!(s.dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    WAVEHDR_ s;
-    if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
     if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
         tt::ScopedLock l(w->lock);

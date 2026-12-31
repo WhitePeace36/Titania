@@ -1743,12 +1743,12 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesW(LPCWSTR lpszDeviceName, DWORD iMod
     }
     std::u16string dev_copy;
     if (lpszDeviceName) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(lpszDeviceName, 256u, &len)) {
-            tt_set_last_error(U32_ERR_NOACCESS);
+        bool oom = false;
+        if (!tt_peek_guest_wstr(lpszDeviceName, dev_copy, false, &oom)) {
+            tt_set_last_error(oom ? U32_ERR_NOT_ENOUGH_MEMORY : U32_ERR_NOACCESS);
             return FALSE;
         }
-        dev_copy.assign((const char16_t *)lpszDeviceName, len);
+        if (dev_copy.size() > 256u) dev_copy.resize(256u);
     }
     typedef BOOL (WINAPI *eds_t)(LPCWSTR, DWORD, DEVMODEW_U32_ *, DWORD);
     static void *slot = nullptr;
@@ -1766,7 +1766,10 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesW(LPCWSTR lpszDeviceName, DWORD iMod
     }
     BOOL ok = pEds(lpszDeviceName ? sc->dev : nullptr, iModeNum, &sc->dm, 0u);
     if (!ok) return FALSE;
-    memcpy(lpDevMode, &sc->dm, disp_sz);
+    if (!tt_probe_poke_copy(lpDevMode, &sc->dm, disp_sz)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1783,12 +1786,12 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesA(LPCSTR lpszDeviceName, DWORD iMode
     }
     std::string dev_copy;
     if (lpszDeviceName) {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen(lpszDeviceName, 256u, &len)) {
-            tt_set_last_error(U32_ERR_NOACCESS);
+        bool oom = false;
+        if (!tt_peek_guest_astr(lpszDeviceName, dev_copy, false, &oom)) {
+            tt_set_last_error(oom ? U32_ERR_NOT_ENOUGH_MEMORY : U32_ERR_NOACCESS);
             return FALSE;
         }
-        dev_copy.assign(lpszDeviceName, len);
+        if (dev_copy.size() > 256u) dev_copy.resize(256u);
     }
     typedef BOOL (WINAPI *eds_t)(LPCSTR, DWORD, DEVMODEA_U32_ *, DWORD);
     static void *slot = nullptr;
@@ -1806,7 +1809,10 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesA(LPCSTR lpszDeviceName, DWORD iMode
     }
     BOOL ok = pEds(lpszDeviceName ? sc->dev : nullptr, iModeNum, &sc->dm, 0u);
     if (!ok) return FALSE;
-    memcpy(lpDevMode, &sc->dm, disp_sz);
+    if (!tt_probe_poke_copy(lpDevMode, &sc->dm, disp_sz)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

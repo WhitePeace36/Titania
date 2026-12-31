@@ -5680,15 +5680,18 @@ static WINAPI HRESULT tt_MimeOleStripHeaders(IMimeMessageTree_w4 *pMsg, HANDLE h
 static WINAPI HRESULT tt_MimeOleUnEscapeStringInPlace(LPSTR pszIn)
 {
     if (!pszIn) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(pszIn, 65536, &len)) return E_INVALIDARG;
-    if (!tt_mem_writable(pszIn, len + 1u)) return E_INVALIDARG;
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszIn, s, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    const size_t len = s.size();
     size_t r = 0, w = 0;
     while (r < len) {
-        if (pszIn[r] == '\\' && r + 1u < len) r++;
-        pszIn[w++] = pszIn[r++];
+        if (s[r] == '\\' && r + 1u < len) r++;
+        s[w++] = s[r++];
     }
-    pszIn[w] = 0;
+    s.resize(w);
+    if (!tt_probe_poke_copy(pszIn, s.c_str(), w + 1u)) return E_INVALIDARG;
     return S_OK;
 }
 
