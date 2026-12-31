@@ -244,6 +244,7 @@ typedef struct {
     LONG refs;
     LONG exec_calls;
     LONG signal_calls;
+    HRESULT fail_signal_hr;
 } MockCmdQueue;
 
 typedef struct {
@@ -350,6 +351,7 @@ static void WINAPI mcq_exec(MockCmdQueue *self, UINT32 n, MockCmdList **lists)
 static HRESULT WINAPI mcq_signal(MockCmdQueue *self, MockFence *fe, UINT64 val)
 {
     InterlockedIncrement(&self->signal_calls);
+    if (self->fail_signal_hr < 0) return self->fail_signal_hr;
     if (fe) fe->completed_val = val;
     return S_OK;
 }
@@ -470,7 +472,7 @@ static void test_h62_prf_01_dstorage_batching(void)
     MockFence fe = { g_mfe_vtbl, 1, 0 };
     MockCmdAlloc ca = { g_mca_vtbl, 1, 0 };
     MockCmdList cl = { g_mcl_vtbl, 1, 0, 0, 0, FALSE, {{0}}, 0 };
-    MockCmdQueue cq = { g_mcq_vtbl, 1, 0, 0 };
+    MockCmdQueue cq = { g_mcq_vtbl, 1, 0, 0, S_OK };
     MockDev dev = { g_mdev_vtbl, 1, &cq, &ca, &cl, &fe, &stg };
 
     /* Create test file with 32 * 4 KiB = 128 KiB deterministic pattern */
@@ -660,6 +662,43 @@ static void test_h62_prf_01_dstorage_batching(void)
         }
         if (big_dst) VirtualFree(big_dst, 0, MEM_RELEASE);
         free(big_src);
+    }
+
+    /* 1g: Error-ordering parity — earlier failing deferred GPU upload must be recorded before a later failing request */
+    if (dsf && sa) {
+        MockCmdQueue cq_fail = { g_mcq_vtbl, 1, 0, 0, E_FAIL };
+        MockRes stg_ord = { g_mres_vtbl, 1, stg_buf, STG_CAP, 0, 0 };
+        MockDev dev_ord = { g_mdev_vtbl, 1, &cq_fail, &ca, &cl, &fe, &stg_ord };
+        DS_QUEUE_DESC qdo = { DS_SOURCE_FILE, DS_MIN_QUEUE_CAP, DS_PRIO_NORMAL, "h62_err_order", &dev_ord };
+        IDStorageQueue2_ *qo = NULL;
+        CHECK(fac->lpVtbl->CreateQueue(fac, &qdo, &IID_IDStorageQueue2_, (void **)&qo) == S_OK && qo, "1g CreateQueue");
+        if (qo) {
+            DS_REQUEST r_gpu, r_eof;
+            memset(&r_gpu, 0, sizeof r_gpu);
+            r_gpu.Options.Types = DS_TYPES(DS_SOURCE_FILE, DS_DST_BUFFER);
+            r_gpu.Source.File.Source = dsf; r_gpu.Source.File.Offset = 0; r_gpu.Source.File.Size = 4096;
+            r_gpu.Destination.Buffer.Resource = &dst; r_gpu.Destination.Buffer.Offset = 0; r_gpu.Destination.Buffer.Size = 4096;
+            r_gpu.UncompressedSize = 4096;
+            r_gpu.Name = "h62_earlier_gpu";
+            r_eof = r_gpu;
+            r_eof.Source.File.Offset = FILE_SZ - 100;
+            r_eof.Name = "h62_later_eof";
+            qo->lpVtbl->EnqueueRequest(qo, &r_gpu);
+            qo->lpVtbl->EnqueueRequest(qo, &r_eof);
+            qo->lpVtbl->EnqueueStatus(qo, sa, 5);
+            qo->lpVtbl->Submit(qo);
+            CHECK(wait_status(sa, 5) && sa->lpVtbl->GetHResult(sa, 5) == E_FAIL,
+                  "1g status hr=0x%lx (want E_FAIL from earlier GPU flush)", (unsigned long)sa->lpVtbl->GetHResult(sa, 5));
+            DS_ERROR_RECORD er; memset(&er, 0, sizeof er);
+            qo->lpVtbl->RetrieveErrorRecord(qo, &er);
+            CHECK(er.FailureCount == 2 && er.FirstFailure.HResult == E_FAIL &&
+                  strcmp(er.FirstFailure.Request.RequestName, "h62_earlier_gpu") == 0,
+                  "1g first error count=%u hr=0x%lx name='%s'",
+                  er.FailureCount, (unsigned long)er.FirstFailure.HResult, er.FirstFailure.Request.RequestName);
+            qo->lpVtbl->Close(qo);
+            qo->lpVtbl->Release(qo);
+            CHECK(stg_ord.unmap_calls == stg_ord.map_calls, "1g Unmap balanced");
+        }
     }
 
     /* H62-PRF-04 check on LiveCom (DsFile + DsStatusArray) Release() fast path + XMM preservation */

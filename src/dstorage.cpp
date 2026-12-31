@@ -1331,10 +1331,12 @@ class DsD3D12Uploader {
         if (bytes == 0) bytes = 256;
         if (staging_ && staging_cap_ >= bytes) return staging_;
         if (staging_) {
+            if (staging_mapped_) {
+                staging_mapped_ = nullptr;
+                unmap_staging(staging_);
+            }
             tt::IUnknown *p = staging_;
-            bool was_mapped = staging_mapped_ != nullptr;
-            staging_ = nullptr; staging_cap_ = 0; staging_mapped_ = nullptr; staging_used_ = 0;
-            if (was_mapped) unmap_staging(p);
+            staging_ = nullptr; staging_cap_ = 0; staging_used_ = 0;
             safe_guest_release(p);
         }
         auto create_res = (HRESULT (WINAPI *)(tt::IUnknown *, const DS_D3D12_HEAP_PROPERTIES *, INT32,
@@ -1477,10 +1479,12 @@ public:
     {
         tt::UnwindUndo cont(this, cleanup_unwind, /*at_end=*/false);
         if (staging_) {
+            if (staging_mapped_) {
+                staging_mapped_ = nullptr;
+                unmap_staging(staging_);
+            }
             tt::IUnknown *p = staging_;
-            bool was_mapped = staging_mapped_ != nullptr;
-            staging_ = nullptr; staging_cap_ = 0; staging_mapped_ = nullptr; staging_used_ = 0;
-            if (was_mapped) unmap_staging(p);
+            staging_ = nullptr; staging_cap_ = 0; staging_used_ = 0;
             safe_guest_release(p);
         }
         if (fence_)   { tt::IUnknown *p = fence_;   fence_   = nullptr; safe_guest_release(p); }
@@ -1530,8 +1534,8 @@ private:
         if (!staging_mapped_) {
             if (!map_staging(stg, &staging_mapped_, need_bytes)) return E_FAIL;
         } else if (need_bytes > 0 && !tt_mem_writable(staging_mapped_, (size_t)need_bytes)) {
-            unmap_staging(stg);
             staging_mapped_ = nullptr;
+            unmap_staging(stg);
             return E_FAIL;
         }
         *out_stg = stg;
@@ -1961,7 +1965,8 @@ class DsQueue final : public IDStorageQueue2 {
         std::vector<DsBuf> bufs;
         DsBuf src_scratch;
         DsBuf decomp_scratch;
-        std::vector<size_t> gpu_pending;
+        size_t gpu_pending[128] = {};
+        size_t gpu_pending_n = 0;
         std::vector<uint8_t> direct_mem;
         std::vector<uint8_t> acquired_fd;
         std::vector<HRESULT> prep_hr;
@@ -1981,18 +1986,18 @@ class DsQueue final : public IDStorageQueue2 {
 
     void flush_gpu_batch(WorkerState *ws, HRESULT &batch_first_err)
     {
-        if (!uploader_.has_pending() && ws->gpu_pending.empty()) return;
+        if (!uploader_.has_pending() && ws->gpu_pending_n == 0) return;
         HRESULT fhr = uploader_.flush();
         if (fhr < 0) {
             if (batch_first_err == S_OK) batch_first_err = fhr;
-            for (size_t gi : ws->gpu_pending) {
+            for (size_t idx = 0; idx < ws->gpu_pending_n; idx++) {
+                size_t gi = ws->gpu_pending[idx];
                 if (gi < ws->work.size() && !ws->work[gi].cancelled)
                     record_error(fhr, ws->work[gi]);
             }
         }
-        while (!ws->gpu_pending.empty()) {
-            size_t gi = ws->gpu_pending.back();
-            ws->gpu_pending.pop_back();
+        while (ws->gpu_pending_n > 0) {
+            size_t gi = ws->gpu_pending[--ws->gpu_pending_n];
             if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
         }
     }
@@ -2081,9 +2086,8 @@ class DsQueue final : public IDStorageQueue2 {
         ws->ring.destroy();
         if (!tt_unwind_ending) {
             tt::UnwindUndo cont(ws, worker_state_unwind_seh, /*at_end=*/false);
-            while (!ws->gpu_pending.empty()) {
-                size_t gi = ws->gpu_pending.back();
-                ws->gpu_pending.pop_back();
+            while (ws->gpu_pending_n > 0) {
+                size_t gi = ws->gpu_pending[--ws->gpu_pending_n];
                 if (gi < ws->work.size()) release_cmd_refs(ws->work[gi]);
             }
             while (ws->work_idx < ws->work.size()) {
@@ -2151,7 +2155,6 @@ class DsQueue final : public IDStorageQueue2 {
             ws_seh.held(ws);
         }
         ws->ring.init(128);
-        ws->gpu_pending.reserve(128);
 
         HRESULT batch_first_err = S_OK;
         GpuFlushCtx flush_ctx = { this, ws, &batch_first_err };
@@ -2275,7 +2278,7 @@ class DsQueue final : public IDStorageQueue2 {
                             acquired_fd[k] = 0;
                             c.file->release_fd();
                         }
-                        if (ws->gpu_pending.size() >= 128) flush_gpu_batch(ws, batch_first_err);
+                        if (ws->gpu_pending_n >= 128) flush_gpu_batch(ws, batch_first_err);
                         HRESULT rhr = prep_hr[k] < 0 ? prep_hr[k] : jobs[k].hr;
                         bool deferred_gpu = false;
                         HRESULT hr = execute_single_request(c, direct_mem[k] ? nullptr : &bufs[k],
@@ -2283,11 +2286,12 @@ class DsQueue final : public IDStorageQueue2 {
                                                             ws->src_scratch, ws->decomp_scratch,
                                                             flush_gpu_batch_cb, &flush_ctx, &deferred_gpu);
                         if (hr < 0) {
+                            flush_gpu_batch(ws, batch_first_err);
                             if (batch_first_err == S_OK) batch_first_err = hr;
                             if (!c.cancelled) record_error(hr, c);
                         }
                         if (deferred_gpu) {
-                            ws->gpu_pending.push_back(i + k);
+                            ws->gpu_pending[ws->gpu_pending_n++] = i + k;
                         } else {
                             release_cmd_refs(c);
                         }
@@ -2298,7 +2302,7 @@ class DsQueue final : public IDStorageQueue2 {
                     if (bufs.size() > 128) bufs.resize(128);
                     ws->src_scratch.trim(4ull << 20);
                     ws->decomp_scratch.trim(4ull << 20);
-                    if (ws->gpu_pending.empty()) account_completed_reqs(ws, run_end);
+                    if (ws->gpu_pending_n == 0) account_completed_reqs(ws, run_end);
                     i = run_end;
                     continue;
                 }
@@ -2306,22 +2310,23 @@ class DsQueue final : public IDStorageQueue2 {
                 ws->work_idx = i;
                 Cmd &c = work[i++];
                 if (c.type == DS_CMD_REQUEST) {
-                    if (ws->gpu_pending.size() >= 128) flush_gpu_batch(ws, batch_first_err);
+                    if (ws->gpu_pending_n >= 128) flush_gpu_batch(ws, batch_first_err);
                     bool deferred_gpu = false;
                     HRESULT hr = execute_single_request(c, nullptr, false, 0, S_OK,
                                                         ws->src_scratch, ws->decomp_scratch,
                                                         flush_gpu_batch_cb, &flush_ctx, &deferred_gpu);
                     if (hr < 0) {
+                        flush_gpu_batch(ws, batch_first_err);
                         if (batch_first_err == S_OK) batch_first_err = hr;
                         if (!c.cancelled) record_error(hr, c);
                     }
                     if (deferred_gpu) {
-                        ws->gpu_pending.push_back(i - 1);
+                        ws->gpu_pending[ws->gpu_pending_n++] = i - 1;
                     } else {
                         release_cmd_refs(c);
                     }
                     ws->work_idx = i;
-                    if (ws->gpu_pending.empty()) account_completed_reqs(ws, i);
+                    if (ws->gpu_pending_n == 0) account_completed_reqs(ws, i);
                 } else if (c.type == DS_CMD_STATUS) {
                     flush_gpu_batch(ws, batch_first_err);
                     if (c.status_arr) c.status_arr->complete(c.status_idx, batch_first_err);
