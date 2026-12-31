@@ -15,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -357,6 +358,8 @@ typedef struct {
     LONG refs;
     ITextStoreACPSink_ *sink;
     int fail_after_grant;
+    int jump_in_req;
+    jmp_buf jb;
 } MockStore;
 
 static HRESULT WINAPI ms_QI(void *self, REFIID riid, void **out)
@@ -397,6 +400,10 @@ static HRESULT WINAPI ms_UnadviseSink(void *self, IUnknown *punk)
 static HRESULT WINAPI ms_RequestLock(void *self, DWORD flags, HRESULT *phrSession)
 {
     MockStore *s = (MockStore *)self;
+    if (s->jump_in_req) {
+        s->jump_in_req = 0;
+        longjmp(s->jb, 1);
+    }
     if (!s->sink) { *phrSession = E_FAIL; return E_FAIL; }
     *phrSession = s->sink->lpVtbl->OnLockGranted(s->sink, flags);
     return s->fail_after_grant ? E_FAIL : S_OK;
@@ -485,6 +492,17 @@ static void test_msctf_edit_sessions(void)
             hr_s = E_FAIL;
             CHECK(SUCCEEDED(ctx->lpVtbl->RequestEditSession(ctx, tid, (ITfEditSession_ *)&es, 0x6u, &hr_s)));
             CHECK(hr_s == S_OK && es.runs == 3);
+
+            /* Exercise longjmp out of RequestLock -> UnwindUndo cleanup must remain valid & reusable */
+            store.jump_in_req = 1;
+            if (setjmp(store.jb) == 0) {
+                hr_s = E_FAIL;
+                (void)ctx->lpVtbl->RequestEditSession(ctx, tid, (ITfEditSession_ *)&es, 0x6u, &hr_s);
+                CHECK(0); /* unreachable */
+            }
+            hr_s = E_FAIL;
+            CHECK(SUCCEEDED(ctx->lpVtbl->RequestEditSession(ctx, tid, (ITfEditSession_ *)&es, 0x6u, &hr_s)));
+            CHECK(hr_s == S_OK && es.runs == 4);
 
             dm->lpVtbl->Pop(dm, 0);
             ctx->lpVtbl->Release(ctx);

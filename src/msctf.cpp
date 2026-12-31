@@ -33,7 +33,9 @@
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -2151,7 +2153,14 @@ class ContextImpl final : public ITfContext_ {
     bool ime_sess_pending_ = false;                    /* guarded by lock_ */
     uint64_t ime_sess_gen_ = 0;                        /* monotonic session generation, guarded by lock_ */
     bool ime_clear_pending_ = false;                   /* guarded by lock_; deferred queue clear from at_end=true */
-    struct ImePendToken { ContextImpl *ctx; uint64_t gen; };
+    struct ImePendToken {
+        ContextImpl *ctx;
+        uint64_t gen;
+        ImePendToken *next_retired = nullptr;
+    };
+    static inline ImePendToken *g_retired_ime_pend_ = nullptr;
+    static void retire_ime_pend_token(ImePendToken *tok);
+    static void repush_retired_ime_pend(void *p);
     void flush_ime_clear_locked()
     {
         if (ime_clear_pending_) {
@@ -2163,12 +2172,14 @@ class ContextImpl final : public ITfContext_ {
     {
         if (!p) return;
         auto *t = static_cast<ImePendToken *>(p);
-        if (!t->ctx) return;
-        tt::PlainLock l(t->ctx->lock_);
-        if (t->ctx->ime_sess_pending_ && t->ctx->ime_sess_gen_ == t->gen) {
-            t->ctx->ime_sess_pending_ = false;
-            t->ctx->ime_clear_pending_ = true;
+        if (t->ctx) {
+            tt::PlainLock l(t->ctx->lock_);
+            if (t->ctx->ime_sess_pending_ && t->ctx->ime_sess_gen_ == t->gen) {
+                t->ctx->ime_sess_pending_ = false;
+                t->ctx->ime_clear_pending_ = true;
+            }
         }
+        retire_ime_pend_token(t);
     }
     bool in_cursor_query_ = false;                     /* guarded by lock_; prevents recursive RequestLock */
     bool has_cached_cursor_rc_ = false;                /* guarded by lock_ */
@@ -2407,6 +2418,7 @@ public:
     bool notify_owner_start_comp(CompositionImpl *comp, BOOL *pfOk);
     void notify_owner_update_comp(CompositionImpl *comp, LONG s, LONG e);
     void notify_owner_end_comp(CompositionImpl *comp);
+    static void drain_retired_ime_pend();
     HRESULT run_wayland_ime_edits(TfEditCookie ec, uint64_t sess_gen);
     bool enqueue_wayland_ime_edit(PendingImeEdit ev);
     void cancel_wayland_composition();
@@ -7685,11 +7697,73 @@ public:
     }
 };
 
+static void msctf_drain_retired_ime_pend(void) { ContextImpl::drain_retired_ime_pend(); }
+TT_RETIRE_DRAIN_HOOK(g_msctf_ime_pend_drain_hook, msctf_drain_retired_ime_pend)
+
+void ContextImpl::retire_ime_pend_token(ImePendToken *tok)
+{
+    if (!tok) return;
+    ImePendToken *h = __atomic_load_n(&g_retired_ime_pend_, __ATOMIC_RELAXED);
+    do { tok->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_ime_pend_, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_msctf_ime_pend_drain_hook);
+}
+
+void ContextImpl::repush_retired_ime_pend(void *p)
+{
+    auto *list = static_cast<ImePendToken *>(p);
+    if (!list) return;
+    ImePendToken *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    ImePendToken *h = __atomic_load_n(&g_retired_ime_pend_, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_ime_pend_, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_msctf_ime_pend_drain_hook);
+}
+
+void ContextImpl::drain_retired_ime_pend()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_ime_pend_, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_msctf_ime_pend_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_ime_pend, /*at_end=*/true);
+    ImePendToken *list = nullptr;
+    {
+        tt::NoSuspend ns;
+        list = __atomic_exchange_n(&g_retired_ime_pend_, (ImePendToken *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ImePendToken *cur = list;
+        {
+            tt::NoSuspend ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
+}
+
 HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec, uint64_t sess_gen)
 {
+    drain_retired_ime_pend();
     tt::SelfPin<ContextImpl> self_pin(this);
-    ImePendToken ime_tok{ this, sess_gen };
-    tt::UnwindUndo ime_unwind(&ime_tok, reset_ime_pending_at_end, /*at_end=*/true);
+    auto *ime_tok = new (std::nothrow) ImePendToken{ this, sess_gen };
+    if (!ime_tok) {
+        pthread_mutex_lock(&lock_);
+        if (ime_sess_pending_ && ime_sess_gen_ == sess_gen) {
+            ime_queue_.clear();
+            ime_clear_pending_ = false;
+            ime_sess_pending_ = false;
+        }
+        pthread_mutex_unlock(&lock_);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo ime_unwind(ime_tok, reset_ime_pending_at_end, /*at_end=*/true);
     auto sync_active_comp = [&]() {
         CompositionImpl *stale = nullptr;
         pthread_mutex_lock(&lock_);
@@ -7733,7 +7807,7 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec, uint64_t sess_gen)
         flush_ime_clear_locked();
         if (ime_queue_.empty()) {
             if (ime_sess_gen_ == sess_gen) ime_sess_pending_ = false;
-            ime_unwind.held(nullptr);
+            ime_tok->ctx = nullptr;
             pthread_mutex_unlock(&lock_);
             break;
         }
@@ -7747,7 +7821,7 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec, uint64_t sess_gen)
             ime_queue_.clear();
             ime_clear_pending_ = false;
             if (ime_sess_gen_ == sess_gen) ime_sess_pending_ = false;
-            ime_unwind.held(nullptr);
+            ime_tok->ctx = nullptr;
             pthread_mutex_unlock(&lock_);
             break;
         }
@@ -7953,16 +8027,21 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec, uint64_t sess_gen)
         unref_com_holder<ITextStoreACP_>(ah);
     }
     ime_unwind.end();
+    delete ime_tok;
     return S_OK;
 }
 
 bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
 {
     if (!has_advised_text_store()) return false;
+    drain_retired_ime_pend();
+    tt::SelfPin<ContextImpl> self_pin(this);
     bool need_req = false;
+    uint64_t sess_gen = 0;
     TfClientId tid = owner_tid_;
-    ImePendToken pend_tok{ this, 0 };
-    tt::UnwindUndo pend_guard((void *)nullptr, reset_ime_pending_at_end, /*at_end=*/true);
+    auto *pend_tok = new (std::nothrow) ImePendToken{ nullptr, 0 };
+    if (!pend_tok) return false;
+    tt::UnwindUndo pend_guard(pend_tok, reset_ime_pending_at_end, /*at_end=*/true);
     pthread_mutex_lock(&lock_);
     flush_ime_clear_locked();
     bool is_noop = ev.cancel_only ? (!wl_ime_.active && ime_queue_.empty())
@@ -7970,32 +8049,43 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
                                      ev.commit.empty() && ev.del_before == 0 && ev.del_after == 0);
     if (is_noop) {
         pthread_mutex_unlock(&lock_);
+        pend_guard.end();
+        delete pend_tok;
         return true;
     }
     if (!ctf_deque_can_push(ime_queue_)) {
         pthread_mutex_unlock(&lock_);
+        pend_guard.end();
+        delete pend_tok;
         return false;
     }
     ime_queue_.push_back(std::move(ev));
     if (!ime_sess_pending_) {
         ime_sess_pending_ = true;
-        pend_tok.gen = ++ime_sess_gen_;
+        sess_gen = ++ime_sess_gen_;
+        pend_tok->gen = sess_gen;
+        pend_tok->ctx = this;
         need_req = true;
-        pend_guard.held(&pend_tok);
     }
     pthread_mutex_unlock(&lock_);
-    if (!need_req) return true;
+    if (!need_req) {
+        pend_guard.end();
+        delete pend_tok;
+        return true;
+    }
 
-    auto *sess = new (std::nothrow) WaylandImeEditSession(this, pend_tok.gen);
+    auto *sess = new (std::nothrow) WaylandImeEditSession(this, sess_gen);
     if (!sess) {
         pthread_mutex_lock(&lock_);
-        pend_guard.end();
-        if (ime_sess_pending_ && ime_sess_gen_ == pend_tok.gen) {
+        if (ime_sess_pending_ && ime_sess_gen_ == sess_gen) {
             ime_queue_.clear();
             ime_clear_pending_ = false;
             ime_sess_pending_ = false;
         }
+        pend_tok->ctx = nullptr;
         pthread_mutex_unlock(&lock_);
+        pend_guard.end();
+        delete pend_tok;
         return true;
     }
     tt::UnwindUndo sg(sess, [](void *p) { static_cast<WaylandImeEditSession *>(p)->Release(); });
@@ -8003,18 +8093,24 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
     HRESULT hr = RequestEditSession(tid, sess, 0x6u /* TF_ES_READWRITE | TF_ES_ASYNCDONTCARE */, &hr_sess);
     bool ran = sess->did_run();
     bool need_reset = (hr < 0 || (hr_sess < 0 && hr_sess != TS_S_ASYNC_)) || (hr_sess != TS_S_ASYNC_ && !ran);
-    if (!need_reset) pend_guard.end();
+    if (!need_reset) {
+        pend_guard.end();
+        delete pend_tok;
+        pend_tok = nullptr;
+    }
     sg.end();
     sess->Release();
     if (need_reset) {
         pthread_mutex_lock(&lock_);
-        pend_guard.end();
-        if (ime_sess_pending_ && ime_sess_gen_ == pend_tok.gen) {
+        if (ime_sess_pending_ && ime_sess_gen_ == sess_gen) {
             ime_queue_.clear();
             ime_clear_pending_ = false;
             ime_sess_pending_ = false;
         }
+        pend_tok->ctx = nullptr;
         pthread_mutex_unlock(&lock_);
+        pend_guard.end();
+        delete pend_tok;
     } else if (hr_sess != TS_S_ASYNC_) {
         /* Synchronous edit finished: push refreshed cursor rect to Wayland text-input-v3 off-lock. */
         ThreadMgrImpl::sync_imm_for_current_focus();
