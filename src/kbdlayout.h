@@ -16,9 +16,9 @@ bool   tt_kbd_altgr(HANDLE hkl);                       /* right Alt is AltGr (KL
 int    tt_kbd_key_chars(HANDLE hkl, uint32_t evdev, UINT vk, const BYTE *state, WCHAR out[2], bool *dead);
 int    tt_kbd_vk_chars(HANDLE hkl, UINT vk, const BYTE *state, WCHAR out[2], bool *dead);
 WCHAR  tt_kbd_compose(WCHAR dead_spacing, WCHAR base); /* the composed character, 0 if none */
-SHORT  tt_kbd_vk_scan(HANDLE hkl, WCHAR ch);
+WINAPI SHORT  tt_kbd_vk_scan(HANDLE hkl, WCHAR ch);
 UINT   tt_kbd_map_vk(HANDLE hkl, UINT code, UINT type);
-HANDLE tt_kbd_active(void);
+WINAPI HANDLE tt_kbd_active(void);
 int    tt_kbd_list(int n, HANDLE *out);
 bool   tt_kbd_name(HANDLE hkl, WCHAR out[9]);
 HANDLE tt_kbd_load(const WCHAR *klid, UINT flags);

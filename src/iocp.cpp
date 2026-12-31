@@ -4214,12 +4214,61 @@ struct NtPinsBox {
     tt_nt_req *pins[32];
 };
 static NtPinsBox *g_retired_nt_pins = nullptr;
+static pthread_mutex_t g_nt_pins_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static NtPinsBox *g_nt_pins_pool_head = nullptr;
+static size_t g_nt_pins_pool_cnt = 0;
+static constexpr size_t NT_PINS_POOL_CAP = 16;
+
+static NtPinsBox *nt_pins_box_alloc(void)
+{
+    NtPinsBox *b = nullptr;
+    {
+        tt::ScopedLock l(g_nt_pins_pool_lock);
+        if (g_nt_pins_pool_head) {
+            b = g_nt_pins_pool_head;
+            g_nt_pins_pool_head = b->retire_next;
+            g_nt_pins_pool_cnt--;
+        }
+    }
+    if (!b) b = (NtPinsBox *)malloc(sizeof(NtPinsBox));
+    if (b) { b->retire_next = nullptr; b->idx = 0; b->count = 0; }
+    return b;
+}
+static void nt_pins_box_free(NtPinsBox *b)
+{
+    if (!b) return;
+    {
+        tt::ScopedLock l(g_nt_pins_pool_lock);
+        if (g_nt_pins_pool_cnt < NT_PINS_POOL_CAP) {
+            b->retire_next = g_nt_pins_pool_head;
+            b->idx = 0;
+            b->count = 0;
+            g_nt_pins_pool_head = b;
+            g_nt_pins_pool_cnt++;
+            return;
+        }
+    }
+    free(b);
+}
+static struct NtPinsPoolCleanup {
+    ~NtPinsPoolCleanup() {
+        if (pthread_mutex_trylock(&g_nt_pins_pool_lock) == 0) {
+            while (g_nt_pins_pool_head) {
+                NtPinsBox *b = g_nt_pins_pool_head;
+                g_nt_pins_pool_head = b->retire_next;
+                free(b);
+            }
+            g_nt_pins_pool_cnt = 0;
+            pthread_mutex_unlock(&g_nt_pins_pool_lock);
+        }
+    }
+} g_nt_pins_pool_cleanup;
 static void unpin_nt_pins_box(NtPinsBox *b)
 {
     if (!b) return;
     for (size_t i = 0; i < b->count; i++)
         if (b->pins[i]) { tt_nt_req *q = b->pins[i]; b->pins[i] = nullptr; tt_nt_req_unpin(q); }
-    free(b);
+    nt_pins_box_free(b);
 }
 static void drain_retired_nt_pins(void);
 TT_RETIRE_DRAIN_HOOK(g_nt_pins_drain_hook, drain_retired_nt_pins)
@@ -4275,7 +4324,7 @@ struct UnwindNtPins : tt_unwind_entry {
     size_t count = 0;
     [[gnu::always_inline]] explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, retire_nt_pins_box) {
         if (__builtin_expect(__atomic_load_n(&tt_nt_req_live, __ATOMIC_ACQUIRE) == 0, 1)) return;
-        NtPinsBox *pre = (NtPinsBox *)malloc(sizeof(NtPinsBox));
+        NtPinsBox *pre = nt_pins_box_alloc();
         if (!pre) return;
         bool keep = false;
         tt_nosuspend_enter();
@@ -4293,7 +4342,7 @@ struct UnwindNtPins : tt_unwind_entry {
             keep = true;
         }
         tt_nosuspend_leave();
-        if (!keep) free(pre);
+        if (!keep) nt_pins_box_free(pre);
     }
     tt_nt_req *pin_at(size_t i) const { return box ? box->pins[i] : nullptr; }
     void unpin_next() {
@@ -4335,7 +4384,7 @@ struct UnwindNtPins : tt_unwind_entry {
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
         tt_nosuspend_leave();
-        if (free_box) free(free_box);
+        if (free_box) nt_pins_box_free(free_box);
         if (__builtin_expect(need_drain, 0)) tt_retire_obj_drain();
     }
     UnwindNtPins(const UnwindNtPins &) = delete;

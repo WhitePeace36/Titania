@@ -517,13 +517,13 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
-static WINAPI __attribute__((noinline)) SHORT vk_scan_w(WCHAR c, HANDLE l)
+static WINAPI TT_NOSP __attribute__((noinline)) SHORT vk_scan_w(WCHAR c, HANDLE l)
 {
     return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c);
 }
 static WINAPI TT_NOSP SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return vk_scan_w(c, l); }
 static WINAPI TT_NOSP SHORT tt_VkKeyScanW(WCHAR c) { return vk_scan_w(c, NULL); }
-static WINAPI __attribute__((noinline)) SHORT vk_scan_a(char c, HANDLE l)
+static WINAPI TT_NOSP __attribute__((noinline)) SHORT vk_scan_a(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
@@ -550,15 +550,21 @@ static uint64_t find_live_thread_serial_kbd(DWORD tid)
 bool tt_kbd_exists_raw(HANDLE hkl);
 bool tt_kbd_test_set_keymap(const char *layout);
 
-static HANDLE thread_hkl_get(uint64_t ser)
+static WINAPI __attribute__((noinline, cold)) HANDLE thread_hkl_get_slow(uint64_t ser)
 {
     HANDLE found = nullptr;
-    if (__atomic_load_n(&thread_hkls_n, __ATOMIC_ACQUIRE)) {
+    {
         tt::ScopedLock g(thread_hkl_lock);
         for (const auto &e : thread_hkls) if (e.first == ser) { found = e.second; break; }
     }
     if (found && !tt_kbd_exists_raw(found) && !tt_imm_is_installed_hkl(found)) found = nullptr;
     return found ? found : tt_kbd_active();
+}
+static WINAPI TT_NOSP HANDLE thread_hkl_get(uint64_t ser)
+{
+    if (__builtin_expect(__atomic_load_n(&thread_hkls_n, __ATOMIC_ACQUIRE) != 0, 0))
+        return thread_hkl_get_slow(ser);
+    return tt_kbd_active();
 }
 HANDLE tt_user32::thread_hkl_of(tt_thread *t)
 {
@@ -600,7 +606,7 @@ static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
     thread_hkls.push_back({ ser, hkl });
     __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
-static WINAPI __attribute__((noinline)) HANDLE get_keyboard_layout_impl(DWORD t)
+static WINAPI TT_NOSP __attribute__((noinline)) HANDLE get_keyboard_layout_impl(DWORD t)
 {
     uint64_t ser = find_live_thread_serial_kbd(t);
     HANDLE r = ser ? thread_hkl_get(ser) : NULL;   /* no such thread: NULL, the last error as it was (Windows) */

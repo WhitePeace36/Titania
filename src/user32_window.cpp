@@ -115,26 +115,9 @@ static void implicit_attach_update(HWND h, DWORD child_tid, DWORD parent_tid)
     tt_set_last_error(saved_err);
 }
 
-static bool zlist_endpoints_locked(HWND parent, bool msg_only, tt_window **zp_out, uint8_t *kind_out,
-                                   tt_window ***first_out, tt_window ***last_out, bool create)
+static WINAPI __attribute__((noinline, cold)) bool zlist_endpoints_foreign_locked(
+    HWND parent, tt_window **zp_out, uint8_t *kind_out, tt_window ***first_out, tt_window ***last_out, bool create)
 {
-    if (!parent) {
-        zlist &zl = msg_only ? msg_zlist : top_zlist;
-        *kind_out = msg_only ? 2 : 1;
-        *zp_out = nullptr;
-        *first_out = &zl.first;
-        *last_out = &zl.last;
-        return true;
-    }
-    int pi = hwnd_index(parent);
-    tt_window *p = (pi >= 0) ? __atomic_load_n(&windows[pi], __ATOMIC_ACQUIRE) : nullptr;
-    if (p && (uint32_t)(uintptr_t)p->hwnd == (uint32_t)(uintptr_t)parent) {
-        *kind_out = 3;
-        *zp_out = p;
-        *first_out = &p->first_child;
-        *last_out = &p->last_child;
-        return true;
-    }
     if (create) {
         zlist &zl = foreign_zlists[parent];
         *kind_out = 4;
@@ -150,6 +133,29 @@ static bool zlist_endpoints_locked(HWND parent, bool msg_only, tt_window **zp_ou
     *first_out = &it->second.first;
     *last_out = &it->second.last;
     return true;
+}
+static WINAPI TT_NOSP __attribute__((noipa)) bool zlist_endpoints_locked(
+    HWND parent, bool msg_only, tt_window **zp_out, uint8_t *kind_out,
+    tt_window ***first_out, tt_window ***last_out, bool create)
+{
+    if (!parent) {
+        zlist &zl = msg_only ? msg_zlist : top_zlist;
+        *kind_out = msg_only ? 2 : 1;
+        *zp_out = nullptr;
+        *first_out = &zl.first;
+        *last_out = &zl.last;
+        return true;
+    }
+    int pi = hwnd_index(parent);
+    tt_window *p = (pi >= 0) ? __atomic_load_n(&windows[pi], __ATOMIC_ACQUIRE) : nullptr;
+    if (__builtin_expect(p && (uint32_t)(uintptr_t)p->hwnd == (uint32_t)(uintptr_t)parent, 1)) {
+        *kind_out = 3;
+        *zp_out = p;
+        *first_out = &p->first_child;
+        *last_out = &p->last_child;
+        return true;
+    }
+    return zlist_endpoints_foreign_locked(parent, zp_out, kind_out, first_out, last_out, create);
 }
 static void zlist_unlink_locked(tt_window *w)
 {
@@ -3451,10 +3457,17 @@ static tt_window *sibling_edge(HWND parent, bool top, bool msg_only = false)
     }
     return NULL;
 }
-static tt_window *sibling_step(tt_window *w, bool next)
+static WINAPI __attribute__((noinline, cold)) void zlist_insert_by_zorder_locked_ms(tt_window *w)
+{
+    zlist_insert_by_zorder_locked(w);
+}
+static WINAPI TT_NOSP __attribute__((noipa)) tt_window *sibling_step(tt_window *w, bool next)
 {
     if (!w || !w->zlist_kind) return NULL;
-    zlist_sync_locked(w);
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    bool found = zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, false);
+    if (__builtin_expect(!found || w->zlist_kind != kind || w->zparent != zp || w->zparent_hwnd != w->parent, 0))
+        zlist_insert_by_zorder_locked_ms(w);
     for (tt_window *c = next ? w->next_sib : w->prev_sib; c; c = next ? c->next_sib : c->prev_sib) {
         if (!c->destroyed && c->parent == w->parent && (w->parent || c->message_only == w->message_only)) return c;
     }
@@ -3544,11 +3557,11 @@ static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign_child(HWND
     foreign_children(h, kids);
     return kids.empty() ? NULL : kids[0].hwnd;
 }
-static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
+static WINAPI TT_NOSP HWND tt_GetWindow(HWND h, UINT cmd)
 {
     tt_window *w = tt_window_get(h), *r = NULL;
     if (__builtin_expect(!w, 0)) return get_window_foreign(h, cmd);
-    pthread_mutex_lock(&win_lock);
+    tt_mutex_lock_ms(&win_lock);
     switch (cmd) {
     case 0: r = sibling_edge(w->parent, true, w->message_only); break;   /* GW_HWNDFIRST */
     case 1: r = sibling_edge(w->parent, false, w->message_only); break;  /* GW_HWNDLAST */
@@ -3566,9 +3579,9 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
             }
         }
         break;
-    default: pthread_mutex_unlock(&win_lock); tt_set_last_error(1443 /* ERROR_INVALID_GW_COMMAND */); return NULL;
+    default: tt_mutex_unlock_ms(&win_lock); tt_set_last_error(1443 /* ERROR_INVALID_GW_COMMAND */); return NULL;
     }
-    pthread_mutex_unlock(&win_lock);
+    tt_mutex_unlock_ms(&win_lock);
     if (!r && cmd == 5) return get_window_foreign_child(h);
     return r ? r->hwnd : NULL;
 }

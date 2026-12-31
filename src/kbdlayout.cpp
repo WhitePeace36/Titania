@@ -540,7 +540,7 @@ int tt_kbd_vk_chars(HANDLE hkl, UINT vk, const BYTE *state, WCHAR out[2], bool *
 }
 
 /* VkKeyScanEx: the key and shift state (1 Shift, 2 Ctrl, 4 Alt) that types a character */
-SHORT tt_kbd_vk_scan(HANDLE hkl, WCHAR ch)
+WINAPI SHORT tt_kbd_vk_scan(HANDLE hkl, WCHAR ch)
 {
     KbdLock g;
     Layout *l = get_locked(hkl);
@@ -614,7 +614,7 @@ UINT tt_kbd_map_vk(HANDLE hkl, UINT code, UINT type)
 }
 
 /* the layouts themselves */
-HANDLE tt_kbd_active(void) { KbdLock g; ensure_locked(); return active_hkl ? active_hkl : (HANDLE)(uintptr_t)0x04090409; }
+WINAPI HANDLE tt_kbd_active(void) { KbdLock g; ensure_locked(); return active_hkl ? active_hkl : (HANDLE)(uintptr_t)0x04090409; }
 int tt_kbd_list(int n, HANDLE *out)
 {
     HANDLE sbuf[16];

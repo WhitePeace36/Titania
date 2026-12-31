@@ -1784,7 +1784,7 @@ static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE
 {
     return nt_flush_virtual_memory_impl(process, base, size, iosb, true);
 }
-NTSTATUS tt_nt_flush_virtual_memory_internal(HANDLE hp, void **base, SIZE_T *size, void *iosb)
+WINAPI NTSTATUS tt_nt_flush_virtual_memory_internal(HANDLE hp, void **base, SIZE_T *size, void *iosb)
 {
     return nt_flush_virtual_memory_impl(hp, base, size, iosb, false);
 }

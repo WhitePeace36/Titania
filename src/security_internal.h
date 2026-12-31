@@ -294,7 +294,7 @@ void token_changed(token *t);
 const GENERIC_MAPPING_ *object_mapping(const tt_object *o);
 WINAPI bool priv_enabled(DWORD luid);
 int priv_index(token *t, DWORD luid);
-token *process_token(void);
+WINAPI token *process_token(void);
 eff_dacl profile_root(void);
 bool sddl_sid(const char *&p, sid_buf *out);
 extern uint64_t sd_gen;

@@ -38,7 +38,7 @@ NTSTATUS tt_nt_query_key_internal(HANDLE k, int cls, void *buf, ULONG len, ULONG
 
 /* src/ntdll_vm.cpp */
 NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE hp, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot);
-NTSTATUS tt_nt_flush_virtual_memory_internal(HANDLE hp, void **base, SIZE_T *size, void *iosb);
+WINAPI NTSTATUS tt_nt_flush_virtual_memory_internal(HANDLE hp, void **base, SIZE_T *size, void *iosb);
 
 /* src/ntdll_thread.cpp */
 NTSTATUS tt_nt_create_thread_ex_internal(HANDLE *out, DWORD access, const void *oa, HANDLE hp, void *start, void *arg,

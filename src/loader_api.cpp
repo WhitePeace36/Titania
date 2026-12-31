@@ -3124,9 +3124,8 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     return p;
 }
 
-static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_w_heap_ms(HMODULE h, LPWSTR buf, DWORD size)
 {
-    /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
     void *target = (void *)h;
     bool from_peb = false;
     if (!target) {
@@ -3137,8 +3136,6 @@ static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE 
             from_peb = true;
         }
     }
-    /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
-     * the caller's buffer is written outside it (a fault there raises an exception) */
     WCHAR *path = NULL;
     auto copy_win_path = [&](tt_module *m) {
         if (!m || (target && m->base != (uint8_t *)target) || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0))
@@ -3172,6 +3169,66 @@ static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE 
     else { memcpy(buf, path, (n + 1) * 2); tt_set_last_error(0); }
     free(path);
     return r;
+}
+static WINAPI TT_NOSP __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
+{
+    /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
+    void *target = (void *)h;
+    bool from_peb = false;
+    if (!target) {
+        uint8_t *peb = tt_current_peb();
+        void *img_base = nullptr;
+        if (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img_base) && img_base) {
+            target = img_base;
+            from_peb = true;
+        }
+    }
+    /* Copy into a stack buffer inside ModListRead (FreeLibrary on another thread frees it) and write
+     * the caller's buffer outside it (a fault there raises an exception). Paths >= 512 chars fall back to heap. */
+    WCHAR sbo[512];
+    bool found = false;
+    bool overflow = false;
+    auto copy_win_path = [&](tt_module *m) {
+        if (!m || (target && m->base != (uint8_t *)target) || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0))
+            return;
+        UNICODE_STRING fdn = {};
+        if (m->ldr && tt_peek_copy(&fdn, &m->ldr->FullDllName, sizeof fdn)) {
+            size_t chars = fdn.Length / sizeof(WCHAR);
+            if (chars > 0 && fdn.Buffer) {
+                if (__builtin_expect(chars >= 512, 0)) { overflow = true; return; }
+                if (tt_peek_copy(sbo, fdn.Buffer, chars * sizeof(WCHAR))) {
+                    sbo[chars] = 0;
+                    found = true;
+                    return;
+                }
+            }
+        }
+        if (m->win_path) {
+            const WCHAR *src = m->win_path;
+            size_t l = tt_wcslen(src);
+            if (__builtin_expect(l >= 512, 0)) { overflow = true; return; }
+            for (size_t i = 0; i <= l; i++) { sbo[i] = src[i]; __asm__ volatile("" ::: "memory"); }
+            found = true;
+        }
+    };
+    if (target) tt::with_module_by_addr(target, copy_win_path);
+    else if (!from_peb) copy_win_path(tt_main_module);
+    if (__builtin_expect(overflow, 0)) return get_module_file_name_w_heap_ms(h, buf, size);
+    if (!found) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    size_t n = tt_wcslen(sbo);
+    if (__builtin_expect(n >= 512, 0)) return get_module_file_name_w_heap_ms(h, buf, size);
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n >= size) {
+        size_t copy = (size_t)size - 1;
+        for (size_t i = 0; i < copy; i++) { buf[i] = sbo[i]; __asm__ volatile("" ::: "memory"); }
+        buf[copy] = 0;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return size;
+    }
+    for (size_t i = 0; i <= n; i++) { buf[i] = sbo[i]; __asm__ volatile("" ::: "memory"); }
+    tt_set_last_error(0);
+    return (DWORD)n;
 }
 static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {

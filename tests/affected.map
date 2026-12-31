@@ -27183,3 +27183,16 @@ src/winhttp.cpp                        ^test_h67_p2_dlk3_1440\b
 src/dwrite.cpp                         ^test_h67_p2_dlk3_1440\b
 src/winmm_mci.cpp                      ^test_h67_p2_dlk3_1440\b
 tests/test_h67_p2_dlk3_1440.c          ^test_h67_p2_dlk3_1440\b
+src/loader_api.cpp                     ^test_h67_p1_perf2_1440\b
+src/iocp.cpp                           ^test_h67_p1_perf2_1440\b
+src/security.cpp                       ^test_h67_p1_perf2_1440\b
+src/security_internal.h                ^test_h67_p1_perf2_1440\b
+src/user32_input.cpp                   ^test_h67_p1_perf2_1440\b
+src/kbdlayout.cpp                      ^test_h67_p1_perf2_1440\b
+src/kbdlayout.h                        ^test_h67_p1_perf2_1440\b
+src/file_map.cpp                       ^test_h67_p1_perf2_1440\b
+src/ntdll_vm.cpp                       ^test_h67_p1_perf2_1440\b
+src/nt_internal.h                      ^test_h67_p1_perf2_1440\b
+src/user32_window.cpp                  ^test_h67_p1_perf2_1440\b
+src/gdi_text.cpp                       ^test_h67_p1_perf2_1440\b
+tests/test_h67_p1_perf2_1440.c         ^test_h67_p1_perf2_1440\b

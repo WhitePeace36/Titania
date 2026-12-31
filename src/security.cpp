@@ -546,10 +546,15 @@ void proc_init(void)
     t->primary_in_use = true;
     __atomic_store_n(&proc_tok, t, __ATOMIC_RELEASE);
 }
-token *process_token(void)
+static WINAPI __attribute__((noinline, cold)) token *process_token_slow(void)
+{
+    pthread_once(&proc_once, proc_init);
+    return __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
+}
+WINAPI __attribute__((no_stack_protector)) token *process_token(void)
 {
     token *t = __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!t, 0)) { pthread_once(&proc_once, proc_init); t = proc_tok; }
+    if (__builtin_expect(!t, 0)) return process_token_slow();
     return t;
 }
 }
@@ -571,7 +576,7 @@ namespace tt_sec {
 /* the thread's impersonation token: imp_token is a token* with a reference, swapped under imp_lock
  * so that another thread reading it (OpenThreadToken) never sees a freed one */
 pthread_mutex_t imp_lock = PTHREAD_MUTEX_INITIALIZER;
-WINAPI token *thread_token(tt_thread *t)   /* + a reference, or NULL */
+WINAPI __attribute__((no_stack_protector)) token *thread_token(tt_thread *t)   /* + a reference, or NULL */
 {
     if (!t || !__atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE)) return nullptr;
     if (tt_as_process && t == tt_current()) return nullptr;   /* util/as_process.h */
@@ -650,7 +655,7 @@ HANDLE token_handle(token *t, DWORD access, tt::Ref *hold_out) { return token_ha
 /* the token a handle names (+ a reference); -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
  * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's). `need`: the rights the
  * call needs (ERROR_ACCESS_DENIED without them; pseudo handles have all). NULL with the error. */
-WINAPI token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
+WINAPI __attribute__((no_stack_protector)) token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
 {
     *err = 0;
     if (granted_out) *granted_out = 0;
