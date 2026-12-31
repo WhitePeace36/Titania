@@ -3770,7 +3770,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
     GpMatrix dm = device_matrix(g);
     if (dm.m[1] != 0 || dm.m[2] != 0) {
         /* rotated/sheared text: outline path flattened through full device affine transform */
-        auto add_str = (GpStatus (WINAPI *)(GpPath *, const WCHAR *, INT, const GpFontFamily *, INT, REAL, const GpRectF *, const GpStringFormat *))gp_api("gdiplus", "GdipAddPathString");
+        auto add_str = (GpStatus (WINAPI *)(GpPath *, const WCHAR *, INT, const GpFontFamily *, INT, REAL, const GpRectF *, const GpStringFormat *))GP_API("gdiplus", "GdipAddPathString");
         if (!add_str) return GenericError;
         GpFontFamily *fam = gp_collection_family(font->family.coll, font->family.name);
         if (!fam) return OutOfMemory;
@@ -3895,7 +3895,9 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
         if (!fd.ok()) return OutOfMemory;
         HDC dc = fd.dc;
         REAL k = font_em_world(g, font) / ref;
-        auto ext = (BOOL (WINAPI *)(HDC, const WORD *, int, int, int *, int *, void *))gp_api("gdi32", (flags & 1) ? "GetTextExtentExPointW" : "GetTextExtentExPointI");
+        typedef BOOL (WINAPI *ext_t)(HDC, const WORD *, int, int, int *, int *, void *);
+        auto ext = (flags & 1) ? (ext_t)GP_API("gdi32", "GetTextExtentExPointW")
+                               : (ext_t)GP_API("gdi32", "GetTextExtentExPointI");
         GpPath path;
         GpPointF cur_pos = pos[0];
         GpStatus st = Ok;
@@ -3927,7 +3929,9 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
     std::unique_ptr<GpPointF[], decltype(&free)> dp((GpPointF *)malloc(dp_bytes), &free);
     GuestStage<INT, 256> dx;
     if (!dp || !dx.alloc((size_t)n)) return OutOfMemory;
-    auto ext = (BOOL (WINAPI *)(HDC, const WORD *, int, int, int *, int *, void *))gp_api("gdi32", (flags & 1) ? "GetTextExtentExPointW" : "GetTextExtentExPointI");
+    typedef BOOL (WINAPI *ext_t)(HDC, const WORD *, int, int, int *, int *, void *);
+    auto ext = (flags & 1) ? (ext_t)GP_API("gdi32", "GetTextExtentExPointW")
+                           : (ext_t)GP_API("gdi32", "GetTextExtentExPointI");
     bool has_surr = false;
     if (flags & 1) for (INT i = 0; i < n; i++) if (text[i] >= 0xD800 && text[i] <= 0xDFFF) { has_surr = true; break; }
     LONG sz_tot[2] = {};
@@ -3970,8 +3974,8 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
                 HANDLE oldb = f.SelectObject(dc, tdib.c.dib);
                 f.SetBkMode(dc, 1);
                 f.SetTextColor(dc, 0xffffff);
-                auto textout = (BOOL (WINAPI *)(HDC, int, int, UINT, const void *, const WORD *, UINT, const INT *))gp_api("gdi32", "ExtTextOutW");
-                auto align = (UINT (WINAPI *)(HDC, UINT))gp_api("gdi32", "SetTextAlign");
+                auto textout = (BOOL (WINAPI *)(HDC, int, int, UINT, const void *, const WORD *, UINT, const INT *))GP_API("gdi32", "ExtTextOutW");
+                auto align = (UINT (WINAPI *)(HDC, UINT))GP_API("gdi32", "SetTextAlign");
                 UINT old_align = align(dc, 24 /* TA_BASELINE */);
                 const UINT eto = (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */;
                 if (has_surr || (font->style & 12)) {

@@ -23,8 +23,6 @@
 #include <new>
 
 namespace {
-template <class F> F api(const char *n) { return (F)gp_api("gdiplus", n); }
-
 struct PropertyItem_ { UINT id; ULONG length; WORD type; void *value; };
 
 enum : UINT {
@@ -773,17 +771,17 @@ static WINAPI GpStatus tt_GdipGetImageThumbnail(GpImage *img, UINT w, UINT h, Gp
     GpStatus st = gp_bitmap_new(w, h, PF_32bppPARGB, &t);
     if (st != Ok) return st;
     UINT sw = 0, sh = 0;
-    api<GpStatus (WINAPI *)(GpImage *, UINT *)>("GdipGetImageWidth")(img, &sw);
-    api<GpStatus (WINAPI *)(GpImage *, UINT *)>("GdipGetImageHeight")(img, &sh);
+    reinterpret_cast<GpStatus (WINAPI *)(GpImage *, UINT *)>(GP_API("gdiplus", "GdipGetImageWidth"))(img, &sw);
+    reinterpret_cast<GpStatus (WINAPI *)(GpImage *, UINT *)>(GP_API("gdiplus", "GdipGetImageHeight"))(img, &sh);
     GpGraphics *g = nullptr;
-    st = api<GpStatus (WINAPI *)(GpImage *, GpGraphics **)>("GdipGetImageGraphicsContext")(t, &g);
+    st = reinterpret_cast<GpStatus (WINAPI *)(GpImage *, GpGraphics **)>(GP_API("gdiplus", "GdipGetImageGraphicsContext"))(t, &g);
     if (st == Ok) {
         /* Windows draws the thumbnail with high quality bicubic filtering */
-        api<GpStatus (WINAPI *)(GpGraphics *, INT)>("GdipSetInterpolationMode")(g, 7 /* HighQualityBicubic */);
-        api<GpStatus (WINAPI *)(GpGraphics *, INT)>("GdipSetPixelOffsetMode")(g, 4 /* Half */);
-        st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, INT, INT, INT, INT, INT, INT, INT, INT, INT, void *, void *, void *)>
-            ("GdipDrawImageRectRectI")(g, img, 0, 0, (INT)w, (INT)h, 0, 0, (INT)sw, (INT)sh, UnitPixel, nullptr, nullptr, nullptr);
-        api<GpStatus (WINAPI *)(GpGraphics *)>("GdipDeleteGraphics")(g);
+        reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *, INT)>(GP_API("gdiplus", "GdipSetInterpolationMode"))(g, 7 /* HighQualityBicubic */);
+        reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *, INT)>(GP_API("gdiplus", "GdipSetPixelOffsetMode"))(g, 4 /* Half */);
+        st = reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *, GpImage *, INT, INT, INT, INT, INT, INT, INT, INT, INT, void *, void *, void *)>
+            (GP_API("gdiplus", "GdipDrawImageRectRectI"))(g, img, 0, 0, (INT)w, (INT)h, 0, 0, (INT)sw, (INT)sh, UnitPixel, nullptr, nullptr, nullptr);
+        reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *)>(GP_API("gdiplus", "GdipDeleteGraphics"))(g);
     }
     if (st != Ok) { delete t; return st; }
     t->dpix = img->dpix; t->dpiy = img->dpiy;
@@ -965,11 +963,11 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromResource(HANDLE inst, const WCHAR 
     GpBitmap *nil = nullptr;
     if (!out || !tt_probe_poke_copy(out, &nil, sizeof nil)) return InvalidParameter;
     if (!name) return InvalidParameter;
-    auto load = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, UINT, int, int, UINT))gp_api("user32", "LoadImageW");
-    auto del = (BOOL (WINAPI *)(HANDLE))gp_api("gdi32", "DeleteObject");
+    auto load = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, UINT, int, int, UINT))GP_API("user32", "LoadImageW");
+    auto del = (BOOL (WINAPI *)(HANDLE))GP_API("gdi32", "DeleteObject");
     HANDLE hbm = load ? load(inst, name, 0 /* IMAGE_BITMAP */, 0, 0, 0x2000 /* LR_CREATEDIBSECTION */) : nullptr;
     if (!hbm) return InvalidParameter;
-    GpStatus st = api<GpStatus (WINAPI *)(HANDLE, HANDLE, GpBitmap **)>("GdipCreateBitmapFromHBITMAP")(hbm, nullptr, out);
+    GpStatus st = reinterpret_cast<GpStatus (WINAPI *)(HANDLE, HANDLE, GpBitmap **)>(GP_API("gdiplus", "GdipCreateBitmapFromHBITMAP"))(hbm, nullptr, out);
     del(hbm);
     return st;
 }
@@ -1115,8 +1113,8 @@ static WINAPI GpStatus tt_GdipDrawCachedBitmap(GpGraphics *g, GpCachedBitmap *c,
     g->st.world = GpMatrix{};
     g->st.world.m[4] = saved.m[4]; g->st.world.m[5] = saved.m[5];
     g->st.page_unit = UnitPixel; g->st.page_scale = 1;
-    GpStatus st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, INT, INT, INT, INT, INT, INT, INT, INT, INT, void *, void *, void *)>
-        ("GdipDrawImageRectRectI")(g, c->b, x, y, (INT)c->b->w, (INT)c->b->h, 0, 0, (INT)c->b->w, (INT)c->b->h, UnitPixel, nullptr, nullptr, nullptr);
+    GpStatus st = reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *, GpImage *, INT, INT, INT, INT, INT, INT, INT, INT, INT, void *, void *, void *)>
+        (GP_API("gdiplus", "GdipDrawImageRectRectI"))(g, c->b, x, y, (INT)c->b->w, (INT)c->b->h, 0, 0, (INT)c->b->w, (INT)c->b->h, UnitPixel, nullptr, nullptr, nullptr);
     g->st.world = saved; g->st.page_unit = unit; g->st.page_scale = scale;
     return st;
 }
@@ -1132,7 +1130,7 @@ static WINAPI HANDLE tt_GdipCreateHalftonePalette(void)
     bool ok;
     std::vector<WICColor> c = wic_predefined_palette(WICBitmapPaletteTypeFixedHalftone256, false, &ok);
     for (UINT i = 0; i < 256 && i < c.size(); i++) lp.e[i] = (c[i] >> 16 & 0xff) | (c[i] & 0xff00) | (c[i] & 0xff) << 16;
-    auto create = (HANDLE (WINAPI *)(const void *))gp_api("gdi32", "CreatePalette");
+    auto create = (HANDLE (WINAPI *)(const void *))GP_API("gdi32", "CreatePalette");
     return create ? create(&lp) : nullptr;
 }
 static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired, BOOL transparent, GpBitmap *b)
@@ -1770,8 +1768,8 @@ static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *
     }
     GpMatrix saved = g->st.world;
     if (xform) g->st.world = mul(*xform, saved);
-    GpStatus st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, REAL, REAL, REAL, REAL, REAL, REAL, REAL, REAL, INT, void *, void *, void *)>
-        ("GdipDrawImageRectRect")(g, tmp ? tmp : b, 0, 0, r.Width, r.Height, r.X, r.Y, r.Width, r.Height, unit, attrs, nullptr, nullptr);
+    GpStatus st = reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *, GpImage *, REAL, REAL, REAL, REAL, REAL, REAL, REAL, REAL, INT, void *, void *, void *)>
+        (GP_API("gdiplus", "GdipDrawImageRectRect"))(g, tmp ? tmp : b, 0, 0, r.Width, r.Height, r.X, r.Y, r.Width, r.Height, unit, attrs, nullptr, nullptr);
     g->st.world = saved;
     delete tmp;
     return st;

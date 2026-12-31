@@ -429,10 +429,7 @@ struct GuestRefPin {
 
 /* ================================================================== Utility Helpers */
 
-template <class F> static inline F api_fn(const char *dll, const char *name)
-{
-    return (F)tt_builtin_lookup(dll, name);
-}
+#define P123_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars = SIZE_MAX)
 {
@@ -1140,10 +1137,10 @@ static HRESULT p123_publish_bool(VARIANT *res, VARIANT_BOOL val)
 /* Helper to build a 1-D SAFEARRAY of bytes (VT_UI1) */
 static HRESULT bytes_to_safearray_variant(const std::vector<uint8_t> &data, VARIANT *out)
 {
-    auto sa_create = api_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-    auto sa_access = api_fn<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
-    auto sa_unaccess = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
-    auto sa_destroy = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+    auto sa_create = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>(P123_API("oleaut32", "SafeArrayCreate"));
+    auto sa_access = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, void **)>(P123_API("oleaut32", "SafeArrayAccessData"));
+    auto sa_unaccess = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(P123_API("oleaut32", "SafeArrayUnaccessData"));
+    auto sa_destroy = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(P123_API("oleaut32", "SafeArrayDestroy"));
     if (!sa_create || !sa_access || !sa_unaccess || !sa_destroy) return E_UNEXPECTED_;
     if (data.size() > (size_t)UINT32_MAX) return E_OUTOFMEMORY;
     SAFEARRAYBOUND b = { (ULONG)data.size(), 0 };
@@ -1441,7 +1438,7 @@ public:
             memcpy(&local_guid, pGUID, sizeof(GUID));
             guid_arg = &local_guid;
         }
-        auto ddc = api_fn<HRESULT (WINAPI *)(GUID *, void **, void *)>("ddraw", "DirectDrawCreate");
+        auto ddc = reinterpret_cast<HRESULT (WINAPI *)(GUID *, void **, void *)>(P123_API("ddraw", "DirectDrawCreate"));
         if (!ddc) return E_FAIL;
         void *dd = nullptr;
         HRESULT hr = ddc(guid_arg, &dd, nullptr);
@@ -1461,7 +1458,7 @@ public:
     HRESULT WINAPI DirectDrawEnumerate(void *lpCallback, void *lpContext) override
     {
         if (!lpCallback) return E_INVALIDARG;
-        auto dde = api_fn<HRESULT (WINAPI *)(void *, void *)>("ddraw", "DirectDrawEnumerateW");
+        auto dde = reinterpret_cast<HRESULT (WINAPI *)(void *, void *)>(P123_API("ddraw", "DirectDrawEnumerateW"));
         if (!dde) return E_FAIL;
         return dde(lpCallback, lpContext);
     }
@@ -1662,7 +1659,7 @@ class WinHttpRequestObj final : public IWinHttpRequest_ {
 
     static void close_handles(HANDLE s, HANDLE c, HANDLE r)
     {
-        auto fn = api_fn<BOOL (WINAPI *)(HANDLE)>("winhttp", "WinHttpCloseHandle");
+        auto fn = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(P123_API("winhttp", "WinHttpCloseHandle"));
         if (!fn) return;
         if (r) fn(r);
         if (c) fn(c);
@@ -2119,10 +2116,10 @@ public:
                     req_body.assign(s.begin(), s.end());
                 } else if (bval.vt == (VT_ARRAY | VT_UI1)) {
                     if (!bval.parray || !probe_safearray(bval.parray, true)) return E_INVALIDARG;
-                    auto sa_lbound = api_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-                    auto sa_ubound = api_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
-                    auto sa_access = api_fn<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
-                    auto sa_unaccess = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
+                    auto sa_lbound = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(P123_API("oleaut32", "SafeArrayGetLBound"));
+                    auto sa_ubound = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(P123_API("oleaut32", "SafeArrayGetUBound"));
+                    auto sa_access = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, void **)>(P123_API("oleaut32", "SafeArrayAccessData"));
+                    auto sa_unaccess = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(P123_API("oleaut32", "SafeArrayUnaccessData"));
                     if (!sa_lbound || !sa_ubound || !sa_access || !sa_unaccess) return E_UNEXPECTED_;
                     LONG lb = 0, ub = -1;
                     HRESULT h1 = sa_lbound(bval.parray, 1, &lb);
@@ -2223,20 +2220,20 @@ public:
         } guard{ this, my_gen, prev_state, nullptr, false };
 
         /* Crack URL using WinHttpCrackUrl */
-        auto wh_crack = api_fn<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, WinHttpUrlComponentsW_ *)>("winhttp", "WinHttpCrackUrl");
-        auto wh_open  = api_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("winhttp", "WinHttpOpen");
-        auto wh_conn  = api_fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, DWORD)>("winhttp", "WinHttpConnect");
-        auto wh_req   = api_fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD)>("winhttp", "WinHttpOpenRequest");
-        auto wh_to    = api_fn<BOOL (WINAPI *)(HANDLE, INT, INT, INT, INT)>("winhttp", "WinHttpSetTimeouts");
-        auto wh_addh  = api_fn<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD)>("winhttp", "WinHttpAddRequestHeaders");
-        auto wh_setopt= api_fn<BOOL (WINAPI *)(HANDLE, DWORD, const void *, DWORD)>("winhttp", "WinHttpSetOption");
-        auto wh_setcb = api_fn<void *(WINAPI *)(HANDLE, void (WINAPI *)(HANDLE, DWORD_PTR, DWORD, void *, DWORD), DWORD, DWORD_PTR)>("winhttp", "WinHttpSetStatusCallback");
-        auto wh_send  = api_fn<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR)>("winhttp", "WinHttpSendRequest");
-        auto wh_recv  = api_fn<BOOL (WINAPI *)(HANDLE, void *)>("winhttp", "WinHttpReceiveResponse");
-        auto wh_qhdr  = api_fn<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR *, void *, DWORD *, DWORD *)>("winhttp", "WinHttpQueryHeaders");
-        auto wh_qdata = api_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("winhttp", "WinHttpQueryDataAvailable");
-        auto wh_read  = api_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("winhttp", "WinHttpReadData");
-        auto get_le   = api_fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+        auto wh_crack = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, WinHttpUrlComponentsW_ *)>(P123_API("winhttp", "WinHttpCrackUrl"));
+        auto wh_open  = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>(P123_API("winhttp", "WinHttpOpen"));
+        auto wh_conn  = reinterpret_cast<HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, DWORD)>(P123_API("winhttp", "WinHttpConnect"));
+        auto wh_req   = reinterpret_cast<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD)>(P123_API("winhttp", "WinHttpOpenRequest"));
+        auto wh_to    = reinterpret_cast<BOOL (WINAPI *)(HANDLE, INT, INT, INT, INT)>(P123_API("winhttp", "WinHttpSetTimeouts"));
+        auto wh_addh  = reinterpret_cast<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD)>(P123_API("winhttp", "WinHttpAddRequestHeaders"));
+        auto wh_setopt= reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD, const void *, DWORD)>(P123_API("winhttp", "WinHttpSetOption"));
+        auto wh_setcb = reinterpret_cast<void *(WINAPI *)(HANDLE, void (WINAPI *)(HANDLE, DWORD_PTR, DWORD, void *, DWORD), DWORD, DWORD_PTR)>(P123_API("winhttp", "WinHttpSetStatusCallback"));
+        auto wh_send  = reinterpret_cast<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR)>(P123_API("winhttp", "WinHttpSendRequest"));
+        auto wh_recv  = reinterpret_cast<BOOL (WINAPI *)(HANDLE, void *)>(P123_API("winhttp", "WinHttpReceiveResponse"));
+        auto wh_qhdr  = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR *, void *, DWORD *, DWORD *)>(P123_API("winhttp", "WinHttpQueryHeaders"));
+        auto wh_qdata = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD *)>(P123_API("winhttp", "WinHttpQueryDataAvailable"));
+        auto wh_read  = reinterpret_cast<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>(P123_API("winhttp", "WinHttpReadData"));
+        auto get_le   = reinterpret_cast<DWORD (WINAPI *)(void)>(P123_API("kernel32", "GetLastError"));
 
         if (!wh_crack || !wh_open || !wh_conn || !wh_req || !wh_send || !wh_recv || !wh_qhdr || !wh_qdata || !wh_read)
             return E_UNEXPECTED_;
@@ -2507,7 +2504,7 @@ public:
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             bytes = resp_body_;
         }
-        auto mk_stm  = api_fn<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal");
+        auto mk_stm  = reinterpret_cast<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>(P123_API("ole32", "CreateStreamOnHGlobal"));
         if (!mk_stm) return E_UNEXPECTED_;
         void *stm = nullptr;
         if (bytes.empty()) {
@@ -4704,7 +4701,7 @@ public:
             reset_doc();
             return S_OK;
         }
-        auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto close_h = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(P123_API("kernel32", "CloseHandle"));
         if (!close_h) return E_FAIL;
         HANDLE hf = tt_open_local_url_file(s, false);
         if (hf == (HANDLE)(LONG_PTR)-1) return (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */;
@@ -5017,7 +5014,7 @@ public:
     {
         LiveComMap<MsiRecordObj>::instance().remove(static_cast<IDispatch *>(this));
         if (h_) {
-            auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+            auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
             if (ch) ch(h_);
         }
     }
@@ -5069,7 +5066,7 @@ public:
         switch (id) {
         case 0: { /* FieldCount */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            auto gfc = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordGetFieldCount");
+            auto gfc = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiRecordGetFieldCount"));
             UINT c = gfc ? gfc(h_) : 0;
             return p123_publish_i4(res, (LONG)c);
         }
@@ -5079,10 +5076,10 @@ public:
                 LONG fld = 0;
                 std::u16string s;
                 if (!msi_strict_long(args[1], &fld) || variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
-                auto gfc = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordGetFieldCount");
+                auto gfc = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiRecordGetFieldCount"));
                 UINT fc = gfc ? gfc(h_) : 0;
                 if (fld < 0 || (UINT)fld > fc) return msi_throw(ex, u"StringData,Field");
-                auto ssw = api_fn<UINT (WINAPI *)(DWORD, UINT, const WCHAR *)>("msi", "MsiRecordSetStringW");
+                auto ssw = reinterpret_cast<UINT (WINAPI *)(DWORD, UINT, const WCHAR *)>(P123_API("msi", "MsiRecordSetStringW"));
                 UINT r = ssw ? ssw(h_, (UINT)fld, reinterpret_cast<const WCHAR *>(s.c_str())) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"StringData,Field");
             }
@@ -5091,7 +5088,7 @@ public:
             LONG fld = 0;
             if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
             if (fld < 0) return msi_throw(ex, u"StringData,Field");
-            auto gsw = api_fn<UINT (WINAPI *)(DWORD, UINT, WCHAR *, DWORD *)>("msi", "MsiRecordGetStringW");
+            auto gsw = reinterpret_cast<UINT (WINAPI *)(DWORD, UINT, WCHAR *, DWORD *)>(P123_API("msi", "MsiRecordGetStringW"));
             if (!gsw) return E_FAIL;
             DWORD sz = 0;
             UINT r = gsw(h_, (UINT)fld, nullptr, &sz);
@@ -5123,10 +5120,10 @@ public:
                 if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
                 LONG fld = 0, val = 0;
                 if (!msi_strict_long(args[1], &fld) || !msi_strict_long(args[0], &val)) return DISP_E_TYPEMISMATCH;
-                auto gfc = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordGetFieldCount");
+                auto gfc = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiRecordGetFieldCount"));
                 UINT fc = gfc ? gfc(h_) : 0;
                 if (fld < 0 || (UINT)fld > fc) return msi_throw(ex, u"IntegerData,Field");
-                auto si = api_fn<UINT (WINAPI *)(DWORD, UINT, INT)>("msi", "MsiRecordSetInteger");
+                auto si = reinterpret_cast<UINT (WINAPI *)(DWORD, UINT, INT)>(P123_API("msi", "MsiRecordSetInteger"));
                 UINT r = si ? si(h_, (UINT)fld, (INT)val) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"IntegerData,Field");
             }
@@ -5135,7 +5132,7 @@ public:
             LONG fld = 0;
             if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
             if (fld < 0) return msi_throw(ex, u"IntegerData,Field");
-            auto gi = api_fn<INT (WINAPI *)(DWORD, UINT)>("msi", "MsiRecordGetInteger");
+            auto gi = reinterpret_cast<INT (WINAPI *)(DWORD, UINT)>(P123_API("msi", "MsiRecordGetInteger"));
             INT val = gi ? gi(h_, (UINT)fld) : (INT)0x80000000;
             return p123_publish_i4(res, (LONG)val);
         }
@@ -5143,19 +5140,19 @@ public:
             if (!(flags & DISPATCH_PROPERTYGET_) || dp.cArgs != 1) return DISP_E_MEMBERNOTFOUND;
             LONG fld = 0;
             if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
-            auto ds = api_fn<DWORD (WINAPI *)(DWORD, UINT)>("msi", "MsiRecordDataSize");
+            auto ds = reinterpret_cast<DWORD (WINAPI *)(DWORD, UINT)>(P123_API("msi", "MsiRecordDataSize"));
             return p123_publish_i4(res, (LONG)(ds ? ds(h_, (UINT)fld) : 0));
         }
         case 6: { /* IsNull */
             if (!(flags & DISPATCH_PROPERTYGET_) || dp.cArgs != 1) return DISP_E_MEMBERNOTFOUND;
             LONG fld = 0;
             if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
-            auto isn = api_fn<BOOL (WINAPI *)(DWORD, UINT)>("msi", "MsiRecordIsNull");
+            auto isn = reinterpret_cast<BOOL (WINAPI *)(DWORD, UINT)>(P123_API("msi", "MsiRecordIsNull"));
             return p123_publish_bool(res, (isn && isn(h_, (UINT)fld)) ? VARIANT_TRUE : VARIANT_FALSE);
         }
         case 7: { /* ClearData */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            auto cd = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordClearData");
+            auto cd = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiRecordClearData"));
             if (cd) cd(h_);
             return S_OK;
         }
@@ -5189,7 +5186,7 @@ public:
     ~MsiSummaryInfoObj()
     {
         if (h_) {
-            auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+            auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
             if (ch) ch(h_);
         }
     }
@@ -5223,7 +5220,7 @@ public:
         if (res) tt_VariantInit(res);
         if (id == 2) {
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            auto gpc = api_fn<UINT (WINAPI *)(DWORD, UINT *)>("msi", "MsiSummaryInfoGetPropertyCount");
+            auto gpc = reinterpret_cast<UINT (WINAPI *)(DWORD, UINT *)>(P123_API("msi", "MsiSummaryInfoGetPropertyCount"));
             UINT cnt = 0;
             if (gpc) gpc(h_, &cnt);
             if (res) { res->vt = VT_I4; res->lVal = (LONG)cnt; }
@@ -5231,7 +5228,7 @@ public:
         }
         if (id == 3) {
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            auto per = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiSummaryInfoPersist");
+            auto per = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiSummaryInfoPersist"));
             UINT r = per ? per(h_) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"Persist");
         }
@@ -5243,7 +5240,7 @@ public:
             if (pid < 0 || pid > 19) return msi_throw(ex, u"Property,Pid");
             VARIANT val;
             if (unwrap_variant_value(p->rgvarg[0], &val) < 0) return DISP_E_TYPEMISMATCH;
-            auto sp = api_fn<UINT (WINAPI *)(DWORD, UINT, UINT, INT, FILETIME_ *, const WCHAR *)>("msi", "MsiSummaryInfoSetPropertyW");
+            auto sp = reinterpret_cast<UINT (WINAPI *)(DWORD, UINT, UINT, INT, FILETIME_ *, const WCHAR *)>(P123_API("msi", "MsiSummaryInfoSetPropertyW"));
             if (!sp) return E_FAIL;
             UINT r = 87;
             if (val.vt == VT_I2) {
@@ -5255,9 +5252,9 @@ public:
                 if (!safe_read_wstr(val.bstrVal, &s)) return E_INVALIDARG;
                 r = sp(h_, (UINT)pid, 30 /* VT_LPSTR */, 0, nullptr, reinterpret_cast<const WCHAR *>(s.c_str()));
             } else if (val.vt == VT_DATE) {
-                auto vt2st = api_fn<INT (WINAPI *)(double, SYSTEMTIME_ *)>("oleaut32", "VariantTimeToSystemTime");
-                auto st2ft = api_fn<BOOL (WINAPI *)(const SYSTEMTIME_ *, FILETIME_ *)>("kernel32", "SystemTimeToFileTime");
-                auto lft2ft = api_fn<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>("kernel32", "LocalFileTimeToFileTime");
+                auto vt2st = reinterpret_cast<INT (WINAPI *)(double, SYSTEMTIME_ *)>(P123_API("oleaut32", "VariantTimeToSystemTime"));
+                auto st2ft = reinterpret_cast<BOOL (WINAPI *)(const SYSTEMTIME_ *, FILETIME_ *)>(P123_API("kernel32", "SystemTimeToFileTime"));
+                auto lft2ft = reinterpret_cast<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>(P123_API("kernel32", "LocalFileTimeToFileTime"));
                 SYSTEMTIME_ st = {};
                 FILETIME_ lft = {}, ft = {};
                 if (vt2st && st2ft && lft2ft && vt2st(val.dblVal, &st) && st2ft(&st, &lft) && lft2ft(&lft, &ft))
@@ -5274,7 +5271,7 @@ public:
         LONG pid = 0;
         if (!msi_strict_long(p->rgvarg[0], &pid)) return DISP_E_TYPEMISMATCH;
         if (pid < 0 || pid > 19) return msi_throw(ex, u"Property,Pid");
-        auto gp = api_fn<UINT (WINAPI *)(DWORD, UINT, UINT *, INT *, FILETIME_ *, WCHAR *, DWORD *)>("msi", "MsiSummaryInfoGetPropertyW");
+        auto gp = reinterpret_cast<UINT (WINAPI *)(DWORD, UINT, UINT *, INT *, FILETIME_ *, WCHAR *, DWORD *)>(P123_API("msi", "MsiSummaryInfoGetPropertyW"));
         if (!gp) return E_FAIL;
         UINT dt = 0;
         INT ival = 0;
@@ -5302,9 +5299,9 @@ public:
             res->vt = VT_BSTR;
             res->bstrVal = b;
         } else if (dt == 64 /* VT_FILETIME */) {
-            auto ft2lft = api_fn<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>("kernel32", "FileTimeToLocalFileTime");
-            auto ft2st = api_fn<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>("kernel32", "FileTimeToSystemTime");
-            auto st2vt = api_fn<INT (WINAPI *)(SYSTEMTIME_ *, double *)>("oleaut32", "SystemTimeToVariantTime");
+            auto ft2lft = reinterpret_cast<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>(P123_API("kernel32", "FileTimeToLocalFileTime"));
+            auto ft2st = reinterpret_cast<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>(P123_API("kernel32", "FileTimeToSystemTime"));
+            auto st2vt = reinterpret_cast<INT (WINAPI *)(SYSTEMTIME_ *, double *)>(P123_API("oleaut32", "SystemTimeToVariantTime"));
             FILETIME_ lft = {};
             SYSTEMTIME_ st = {};
             double d = 0.0;
@@ -5324,7 +5321,7 @@ public:
     ~MsiViewObj()
     {
         if (h_) {
-            auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+            auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
             if (ch) ch(h_);
         }
     }
@@ -5363,13 +5360,13 @@ public:
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
             DWORD hrec = 0;
             if (p->cArgs >= 1 && !msi_extract_record_handle(p->rgvarg[p->cArgs - 1], &hrec)) return DISP_E_TYPEMISMATCH;
-            auto exfn = api_fn<UINT (WINAPI *)(DWORD, DWORD)>("msi", "MsiViewExecute");
+            auto exfn = reinterpret_cast<UINT (WINAPI *)(DWORD, DWORD)>(P123_API("msi", "MsiViewExecute"));
             UINT r = exfn ? exfn(h_, hrec) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"Execute,Params");
         }
         case 2: { /* Fetch() */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            auto ffn = api_fn<UINT (WINAPI *)(DWORD, DWORD *)>("msi", "MsiViewFetch");
+            auto ffn = reinterpret_cast<UINT (WINAPI *)(DWORD, DWORD *)>(P123_API("msi", "MsiViewFetch"));
             DWORD hrec = 0;
             UINT r = ffn ? ffn(h_, &hrec) : 1;
             if (r == 259 /* ERROR_NO_MORE_ITEMS */) {
@@ -5379,7 +5376,7 @@ public:
             if (r != 0) return msi_throw(ex, u"Fetch");
             auto *rec = new (std::nothrow) MsiRecordObj(hrec);
             if (!rec) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hrec);
                 return E_OUTOFMEMORY;
             }
@@ -5394,13 +5391,13 @@ public:
             if (!msi_strict_long(p->rgvarg[1], &mode) || !msi_extract_record_handle(p->rgvarg[0], &hrec))
                 return DISP_E_TYPEMISMATCH;
             if (!hrec) return msi_throw(ex, u"Modify,Mode,Record");
-            auto mfn = api_fn<UINT (WINAPI *)(DWORD, INT, DWORD)>("msi", "MsiViewModify");
+            auto mfn = reinterpret_cast<UINT (WINAPI *)(DWORD, INT, DWORD)>(P123_API("msi", "MsiViewModify"));
             UINT r = mfn ? mfn(h_, (INT)mode, hrec) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"Modify,Mode,Record");
         }
         case 4: { /* Close() */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            auto cfn = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiViewClose");
+            auto cfn = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiViewClose"));
             UINT r = cfn ? cfn(h_) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"Close");
         }
@@ -5418,7 +5415,7 @@ public:
     ~MsiDatabaseObj()
     {
         if (h_) {
-            auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+            auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
             if (ch) ch(h_);
         }
     }
@@ -5455,7 +5452,7 @@ public:
         switch (id) {
         case 1: { /* DatabaseState */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            auto ds = api_fn<INT (WINAPI *)(DWORD)>("msi", "MsiGetDatabaseState");
+            auto ds = reinterpret_cast<INT (WINAPI *)(DWORD)>(P123_API("msi", "MsiGetDatabaseState"));
             if (res) { res->vt = VT_I4; res->lVal = (LONG)(ds ? ds(h_) : -1); }
             return S_OK;
         }
@@ -5464,13 +5461,13 @@ public:
             LONG upd = 0;
             if (p->cArgs >= 1 && !msi_opt_arg_empty(p->rgvarg[0]) && !msi_strict_long(p->rgvarg[0], &upd))
                 return DISP_E_TYPEMISMATCH;
-            auto gsi = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, UINT, DWORD *)>("msi", "MsiGetSummaryInformationW");
+            auto gsi = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, UINT, DWORD *)>(P123_API("msi", "MsiGetSummaryInformationW"));
             DWORD hsum = 0;
             UINT r = gsi ? gsi(h_, nullptr, (UINT)upd, &hsum) : 1;
             if (r != 0) return msi_throw(ex, u"SummaryInformation,UpdateCount");
             auto *si = new (std::nothrow) MsiSummaryInfoObj(hsum);
             if (!si) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hsum);
                 return E_OUTOFMEMORY;
             }
@@ -5482,13 +5479,13 @@ public:
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string sql;
             if (!msi_strict_bstr(p->rgvarg[0], &sql)) return DISP_E_TYPEMISMATCH;
-            auto ov = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, DWORD *)>("msi", "MsiDatabaseOpenViewW");
+            auto ov = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, DWORD *)>(P123_API("msi", "MsiDatabaseOpenViewW"));
             DWORD hv = 0;
             UINT r = ov ? ov(h_, reinterpret_cast<const WCHAR *>(sql.c_str()), &hv) : 1;
             if (r != 0) return msi_throw(ex, u"OpenView,Sql");
             auto *vo = new (std::nothrow) MsiViewObj(hv);
             if (!vo) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hv);
                 return E_OUTOFMEMORY;
             }
@@ -5497,7 +5494,7 @@ public:
         }
         case 4: { /* Commit() */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            auto cm = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiDatabaseCommit");
+            auto cm = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiDatabaseCommit"));
             UINT r = cm ? cm(h_) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"Commit");
         }
@@ -5520,7 +5517,7 @@ public:
     {
         if (installer_) installer_->Release();
         if (h_) {
-            auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+            auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
             if (ch) ch(h_);
         }
     }
@@ -5574,7 +5571,7 @@ public:
                 std::u16string val;
                 if (!msi_strict_bstr(args[1], &*nm) || variant_to_bstr(args[0], &val) < 0) return DISP_E_TYPEMISMATCH;
                 if (nm->empty()) return msi_throw(ex, u"Property,Name");
-                auto sp = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *)>("msi", "MsiSetPropertyW");
+                auto sp = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *)>(P123_API("msi", "MsiSetPropertyW"));
                 UINT r = sp ? sp(h_, reinterpret_cast<const WCHAR *>(nm->c_str()), reinterpret_cast<const WCHAR *>(val.c_str())) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"Property,Name");
             }
@@ -5582,7 +5579,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string nm;
             if (!msi_strict_bstr(args[0], &nm)) return DISP_E_TYPEMISMATCH;
-            auto gp = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, WCHAR *, DWORD *)>("msi", "MsiGetPropertyW");
+            auto gp = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, WCHAR *, DWORD *)>(P123_API("msi", "MsiGetPropertyW"));
             DWORD sz = 0;
             UINT r = gp ? gp(h_, reinterpret_cast<const WCHAR *>(nm.c_str()), nullptr, &sz) : 1;
             if (r == 234 || r == 0) {
@@ -5609,7 +5606,7 @@ public:
         }
         case 3: { /* Language */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            auto gl = api_fn<WORD (WINAPI *)(DWORD)>("msi", "MsiGetLanguage");
+            auto gl = reinterpret_cast<WORD (WINAPI *)(DWORD)>(P123_API("msi", "MsiGetLanguage"));
             return p123_publish_i4(res, (LONG)(gl ? gl(h_) : 0));
         }
         case 4: { /* Mode */
@@ -5617,7 +5614,7 @@ public:
                 if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
                 LONG flg = 0, val = 0;
                 if (!msi_strict_long(args[1], &flg) || !msi_strict_long(args[0], &val)) return DISP_E_TYPEMISMATCH;
-                auto sm = api_fn<UINT (WINAPI *)(DWORD, INT, BOOL)>("msi", "MsiSetMode");
+                auto sm = reinterpret_cast<UINT (WINAPI *)(DWORD, INT, BOOL)>(P123_API("msi", "MsiSetMode"));
                 UINT r = sm ? sm(h_, (INT)flg, val ? TRUE : FALSE) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"Mode,Flag");
             }
@@ -5625,17 +5622,17 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG flg = 0;
             if (!msi_strict_long(args[0], &flg)) return DISP_E_TYPEMISMATCH;
-            auto gm = api_fn<BOOL (WINAPI *)(DWORD, INT)>("msi", "MsiGetMode");
+            auto gm = reinterpret_cast<BOOL (WINAPI *)(DWORD, INT)>(P123_API("msi", "MsiGetMode"));
             return p123_publish_bool(res, (gm && gm(h_, (INT)flg)) ? VARIANT_TRUE : VARIANT_FALSE);
         }
         case 5: { /* Database */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            auto gdb = api_fn<DWORD (WINAPI *)(DWORD)>("msi", "MsiGetActiveDatabase");
+            auto gdb = reinterpret_cast<DWORD (WINAPI *)(DWORD)>(P123_API("msi", "MsiGetActiveDatabase"));
             DWORD hdb = gdb ? gdb(h_) : 0;
             if (!hdb) return msi_throw(ex, u"Database");
             auto *db = new (std::nothrow) MsiDatabaseObj(hdb);
             if (!db) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hdb);
                 return E_OUTOFMEMORY;
             }
@@ -5646,7 +5643,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string act;
             if (!msi_strict_bstr(args[0], &act)) return DISP_E_TYPEMISMATCH;
-            auto da = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *)>("msi", "MsiDoActionW");
+            auto da = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *)>(P123_API("msi", "MsiDoActionW"));
             UINT r = da ? da(h_, reinterpret_cast<const WCHAR *>(act.c_str())) : 1603;
             LONG st = (r == 0) ? 1 : (r == 1626) ? 0 : (r == 1602) ? 2 : (r == 259) ? 4 : 3;
             return p123_publish_i4(res, st);
@@ -5657,7 +5654,7 @@ public:
             std::u16string cond;
             bool is_null = false;
             if (!msi_strict_bstr(args[0], &cond, &is_null)) return DISP_E_TYPEMISMATCH;
-            auto ec = api_fn<INT (WINAPI *)(DWORD, const WCHAR *)>("msi", "MsiEvaluateConditionW");
+            auto ec = reinterpret_cast<INT (WINAPI *)(DWORD, const WCHAR *)>(P123_API("msi", "MsiEvaluateConditionW"));
             INT r = ec ? ec(h_, is_null ? nullptr : reinterpret_cast<const WCHAR *>(cond.c_str())) : 2;
             return p123_publish_i4(res, (LONG)r);
         }
@@ -5668,7 +5665,7 @@ public:
             DWORD hrec = 0;
             if (!msi_strict_long(args[1], &kind) || !msi_extract_record_handle(args[0], &hrec))
                 return DISP_E_TYPEMISMATCH;
-            auto pm = api_fn<INT (WINAPI *)(DWORD, INT, DWORD)>("msi", "MsiProcessMessage");
+            auto pm = reinterpret_cast<INT (WINAPI *)(DWORD, INT, DWORD)>(P123_API("msi", "MsiProcessMessage"));
             INT r = pm ? pm(h_, (INT)kind, hrec) : 0;
             return p123_publish_i4(res, (LONG)r);
         }
@@ -5677,7 +5674,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG lv = 0;
             if (!msi_strict_long(args[0], &lv)) return DISP_E_TYPEMISMATCH;
-            auto sil = api_fn<UINT (WINAPI *)(DWORD, INT)>("msi", "MsiSetInstallLevel");
+            auto sil = reinterpret_cast<UINT (WINAPI *)(DWORD, INT)>(P123_API("msi", "MsiSetInstallLevel"));
             UINT r = sil ? sil(h_, (INT)lv) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"SetInstallLevel,InstallLevel");
         }
@@ -5686,7 +5683,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string feat;
             if (!msi_strict_bstr(args[0], &feat)) return DISP_E_TYPEMISMATCH;
-            auto gfs = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, INT *, INT *)>("msi", "MsiGetFeatureStateW");
+            auto gfs = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, INT *, INT *)>(P123_API("msi", "MsiGetFeatureStateW"));
             INT cur = -1, req = -1;
             UINT r = gfs ? gfs(h_, reinterpret_cast<const WCHAR *>(feat.c_str()), &cur, &req) : 1;
             if (r != 0) return msi_throw(ex, u"FeatureCurrentState,Feature");
@@ -5698,7 +5695,7 @@ public:
                 std::u16string feat;
                 LONG st = 0;
                 if (!msi_strict_bstr(args[1], &feat) || !msi_strict_long(args[0], &st)) return DISP_E_TYPEMISMATCH;
-                auto sfs = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, INT)>("msi", "MsiSetFeatureStateW");
+                auto sfs = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, INT)>(P123_API("msi", "MsiSetFeatureStateW"));
                 UINT r = sfs ? sfs(h_, reinterpret_cast<const WCHAR *>(feat.c_str()), (INT)st) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"FeatureRequestState,Feature");
             }
@@ -5706,7 +5703,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string feat;
             if (!msi_strict_bstr(args[0], &feat)) return DISP_E_TYPEMISMATCH;
-            auto gfs = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, INT *, INT *)>("msi", "MsiGetFeatureStateW");
+            auto gfs = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, INT *, INT *)>(P123_API("msi", "MsiGetFeatureStateW"));
             INT cur = -1, req = -1;
             UINT r = gfs ? gfs(h_, reinterpret_cast<const WCHAR *>(feat.c_str()), &cur, &req) : 1;
             if (r != 0) return msi_throw(ex, u"FeatureRequestState,Feature");
@@ -5746,8 +5743,8 @@ class MsiInstallerObj final : public IDispatch {
         tt_VariantInit(&vval);
         if (dp.cArgs == 3 && unwrap_variant_value(args[0], &vval) < 0) return DISP_E_TYPEMISMATCH;
 
-        auto ropen = api_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-        auto rclose = api_fn<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+        auto ropen = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>(P123_API("advapi32", "RegOpenKeyExW"));
+        auto rclose = reinterpret_cast<LONG (WINAPI *)(HANDLE)>(P123_API("advapi32", "RegCloseKey"));
         if (!ropen || !rclose) return E_FAIL;
         HANDLE hk = nullptr;
         LONG lr = ropen(msi_reg_root(root), reinterpret_cast<const WCHAR *>(subkey.c_str()), 0, 0x20019 /* KEY_READ */, &hk);
@@ -5761,7 +5758,7 @@ class MsiInstallerObj final : public IDispatch {
             std::u16string vname;
             bool is_null = (vval.bstrVal == nullptr);
             if (!is_null && !safe_read_wstr(vval.bstrVal, &vname)) { rclose(hk); return E_INVALIDARG; }
-            auto rqv = api_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
+            auto rqv = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>(P123_API("advapi32", "RegQueryValueExW"));
             if (!rqv) { rclose(hk); return E_FAIL; }
             DWORD type = 0, cb = 0;
             lr = rqv(hk, is_null ? nullptr : reinterpret_cast<const WCHAR *>(vname.c_str()), nullptr, &type, nullptr, &cb);
@@ -5784,7 +5781,7 @@ class MsiInstallerObj final : public IDispatch {
                 return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             case 2 /* REG_EXPAND_SZ */: {
-                auto ees = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+                auto ees = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(P123_API("kernel32", "ExpandEnvironmentStringsW"));
                 const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 DWORD need = ees ? ees(ws, nullptr, 0) : 0;
                 size_t exp_bytes = 0;
@@ -5835,7 +5832,7 @@ class MsiInstallerObj final : public IDispatch {
         LONG idx = 0;
         if (!msi_strict_long(vval, &idx)) { rclose(hk); return DISP_E_TYPEMISMATCH; }
         if (idx == 0) {
-            auto rqi = api_fn<LONG (WINAPI *)(HANDLE, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, FILETIME_ *)>("advapi32", "RegQueryInfoKeyW");
+            auto rqi = reinterpret_cast<LONG (WINAPI *)(HANDLE, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, FILETIME_ *)>(P123_API("advapi32", "RegQueryInfoKeyW"));
             WCHAR cls[256] = {};
             DWORD csz = 256;
             if (!rqi || rqi(hk, cls, &csz, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != 0) csz = 0;
@@ -5845,7 +5842,7 @@ class MsiInstallerObj final : public IDispatch {
             return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
         }
         if (idx > 0) {
-            auto rev = api_fn<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegEnumValueW");
+            auto rev = reinterpret_cast<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)>(P123_API("advapi32", "RegEnumValueW"));
             WCHAR nm[512] = {};
             DWORD nsz = 512;
             lr = rev ? rev(hk, (DWORD)(idx - 1), nm, &nsz, nullptr, nullptr, nullptr, nullptr) : 259;
@@ -5856,7 +5853,7 @@ class MsiInstallerObj final : public IDispatch {
             }
             return S_OK;
         }
-        auto rek = api_fn<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FILETIME_ *)>("advapi32", "RegEnumKeyExW");
+        auto rek = reinterpret_cast<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FILETIME_ *)>(P123_API("advapi32", "RegEnumKeyExW"));
         WCHAR nm[512] = {};
         DWORD nsz = 512;
         lr = rek ? rek(hk, (DWORD)(-(uint32_t)idx - 1u), nm, &nsz, nullptr, nullptr, nullptr, nullptr) : 259;
@@ -5940,12 +5937,12 @@ public:
             LONG cnt = 0;
             if (!msi_strict_long(a0, &cnt)) return DISP_E_TYPEMISMATCH;
             if (cnt < 0 || cnt > 65535) return msi_throw(ex, u"CreateRecord,Count");
-            auto cr = api_fn<DWORD (WINAPI *)(UINT)>("msi", "MsiCreateRecord");
+            auto cr = reinterpret_cast<DWORD (WINAPI *)(UINT)>(P123_API("msi", "MsiCreateRecord"));
             DWORD hrec = cr ? cr((UINT)cnt) : 0;
             if (!hrec) return msi_throw(ex, u"CreateRecord,Count");
             auto *rec = new (std::nothrow) MsiRecordObj(hrec);
             if (!rec) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hrec);
                 return E_OUTOFMEMORY;
             }
@@ -5971,13 +5968,13 @@ public:
             }
             bool is_abs = path.size() >= 2 && ((path[1] == u':') || (path[0] == u'\\' && path[1] == u'\\') || path[0] == u'#');
             if (!is_abs) return msi_throw(ex, u"OpenPackage,PackagePath,Options");
-            auto ope = api_fn<UINT (WINAPI *)(const WCHAR *, DWORD, DWORD *)>("msi", "MsiOpenPackageExW");
+            auto ope = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, DWORD, DWORD *)>(P123_API("msi", "MsiOpenPackageExW"));
             DWORD hprod = 0;
             UINT r = ope ? ope(reinterpret_cast<const WCHAR *>(path.c_str()), (DWORD)opts, &hprod) : 1;
             if (r != 0 || !hprod) return msi_throw(ex, u"OpenPackage,PackagePath,Options");
             auto *sess = new (std::nothrow) MsiSessionObj(hprod, this);
             if (!sess) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hprod);
                 return E_OUTOFMEMORY;
             }
@@ -5988,13 +5985,13 @@ public:
             if (dp.cArgs != 1) return DISP_E_TYPEMISMATCH;
             std::u16string pc;
             if (!msi_strict_bstr(args[0], &pc)) return DISP_E_TYPEMISMATCH;
-            auto op = api_fn<UINT (WINAPI *)(const WCHAR *, DWORD *)>("msi", "MsiOpenProductW");
+            auto op = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, DWORD *)>(P123_API("msi", "MsiOpenProductW"));
             DWORD hprod = 0;
             UINT r = op ? op(reinterpret_cast<const WCHAR *>(pc.c_str()), &hprod) : 1;
             if (r != 0 || !hprod) return msi_throw(ex, u"OpenProduct,ProductCode");
             auto *sess = new (std::nothrow) MsiSessionObj(hprod, this);
             if (!sess) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hprod);
                 return E_OUTOFMEMORY;
             }
@@ -6005,7 +6002,7 @@ public:
             if (dp.cArgs != 2) return DISP_E_TYPEMISMATCH;
             std::u16string path;
             if (!msi_strict_bstr(args[1], &path)) return DISP_E_TYPEMISMATCH;
-            auto odb = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD *)>("msi", "MsiOpenDatabaseW");
+            auto odb = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD *)>(P123_API("msi", "MsiOpenDatabaseW"));
             DWORD hdb = 0;
             LONG mode = 0;
             std::u16string mstr;
@@ -6021,7 +6018,7 @@ public:
             if (r != 0 || !hdb) return msi_throw(ex, u"OpenDatabase,DatabasePath,OpenMode");
             auto *db = new (std::nothrow) MsiDatabaseObj(hdb);
             if (!db) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hdb);
                 return E_OUTOFMEMORY;
             }
@@ -6037,13 +6034,13 @@ public:
             if (dp.cArgs == 2 && !msi_opt_arg_empty(args[0]) && !msi_strict_long(args[0], &upd))
                 return DISP_E_TYPEMISMATCH;
             if (is_null || path.empty()) return msi_throw(ex, u"SummaryInformation,PackagePath,UpdateCount");
-            auto gsi = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, UINT, DWORD *)>("msi", "MsiGetSummaryInformationW");
+            auto gsi = reinterpret_cast<UINT (WINAPI *)(DWORD, const WCHAR *, UINT, DWORD *)>(P123_API("msi", "MsiGetSummaryInformationW"));
             DWORD hsum = 0;
             UINT r = gsi ? gsi(0, reinterpret_cast<const WCHAR *>(path.c_str()), (UINT)upd, &hsum) : 1;
             if (r != 0 || !hsum) return msi_throw(ex, u"SummaryInformation,PackagePath,UpdateCount");
             auto *si = new (std::nothrow) MsiSummaryInfoObj(hsum);
             if (!si) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hsum);
                 return E_OUTOFMEMORY;
             }
@@ -6055,7 +6052,7 @@ public:
                 LONG lv = 0;
                 if (!msi_strict_long(args[0], &lv)) return DISP_E_TYPEMISMATCH;
                 { tt::ScopedLock lk(mu_); ui_level_ = lv; }
-                auto sui = api_fn<DWORD (WINAPI *)(DWORD, HWND *)>("msi", "MsiSetInternalUI");
+                auto sui = reinterpret_cast<DWORD (WINAPI *)(DWORD, HWND *)>(P123_API("msi", "MsiSetInternalUI"));
                 if (sui) sui((DWORD)lv, nullptr);
                 return S_OK;
             }
@@ -6076,7 +6073,7 @@ public:
                 if (!msi_strict_bstr(args[0], &props, &pnull)) return DISP_E_TYPEMISMATCH;
                 has_props = !pnull;
             }
-            auto ip = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *)>("msi", "MsiInstallProductW");
+            auto ip = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, const WCHAR *)>(P123_API("msi", "MsiInstallProductW"));
             UINT r = ip ? ip(reinterpret_cast<const WCHAR *>(path.c_str()),
                              has_props ? reinterpret_cast<const WCHAR *>(props.c_str()) : nullptr) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"InstallProduct,PackagePath,PropertyValues");
@@ -6090,12 +6087,12 @@ public:
             return S_OK;
         case 10: { /* LastErrorRecord */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            auto gler = api_fn<DWORD (WINAPI *)(void)>("msi", "MsiGetLastErrorRecord");
+            auto gler = reinterpret_cast<DWORD (WINAPI *)(void)>(P123_API("msi", "MsiGetLastErrorRecord"));
             DWORD hrec = gler ? gler() : 0;
             if (!hrec) return p123_publish_disp(res, nullptr);
             auto *rec = new (std::nothrow) MsiRecordObj(hrec);
             if (!rec) {
-                auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
+                auto ch = reinterpret_cast<UINT (WINAPI *)(DWORD)>(P123_API("msi", "MsiCloseHandle"));
                 if (ch) ch(hrec);
                 return E_OUTOFMEMORY;
             }
@@ -6111,7 +6108,7 @@ public:
                 if (!nm) return E_OUTOFMEMORY;
                 std::u16string val;
                 if (!msi_strict_bstr(args[1], &*nm) || variant_to_bstr(args[0], &val) < 0) return DISP_E_TYPEMISMATCH;
-                auto se = api_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("kernel32", "SetEnvironmentVariableW");
+                auto se = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>(P123_API("kernel32", "SetEnvironmentVariableW"));
                 if (se) se(reinterpret_cast<const WCHAR *>(nm->c_str()), val.empty() ? nullptr : reinterpret_cast<const WCHAR *>(val.c_str()));
                 return S_OK;
             }
@@ -6119,7 +6116,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string name;
             if (variant_to_bstr(args[0], &name) < 0) return DISP_E_TYPEMISMATCH;
-            auto ge = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
+            auto ge = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(P123_API("kernel32", "GetEnvironmentVariableW"));
             const WCHAR *wname = reinterpret_cast<const WCHAR *>(name.c_str());
             DWORD need = ge ? ge(wname, nullptr, 0) : 0;
             if (need > 0) {
@@ -6153,7 +6150,7 @@ public:
             if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &a0)) return E_INVALIDARG;
             std::u16string path;
             if (variant_to_bstr(a0, &path) < 0) return DISP_E_TYPEMISMATCH;
-            auto gfv = api_fn<UINT (WINAPI *)(const WCHAR *, WCHAR *, DWORD *, WCHAR *, DWORD *)>("msi", "MsiGetFileVersionW");
+            auto gfv = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, WCHAR *, DWORD *, WCHAR *, DWORD *)>(P123_API("msi", "MsiGetFileVersionW"));
             if (!gfv) return E_FAIL;
             DWORD vsz = 128;
             std::vector<WCHAR> ver;
@@ -6181,7 +6178,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string pc;
             if (!msi_strict_bstr(args[0], &pc)) return DISP_E_TYPEMISMATCH;
-            auto qps = api_fn<INT (WINAPI *)(const WCHAR *)>("msi", "MsiQueryProductStateW");
+            auto qps = reinterpret_cast<INT (WINAPI *)(const WCHAR *)>(P123_API("msi", "MsiQueryProductStateW"));
             INT st = qps ? qps(reinterpret_cast<const WCHAR *>(pc.c_str())) : -1;
             return p123_publish_i4(res, (LONG)st);
         }
@@ -6193,7 +6190,7 @@ public:
             if (!msi_strict_bstr(args[1], &pc, &pnull) || !msi_strict_bstr(args[0], &attr, &anull))
                 return DISP_E_TYPEMISMATCH;
             if (pnull || anull) return msi_throw(ex, u"ProductInfo,Product,Attribute");
-            auto gpi = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *)>("msi", "MsiGetProductInfoW");
+            auto gpi = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *)>(P123_API("msi", "MsiGetProductInfoW"));
             if (!gpi) return E_FAIL;
             DWORD sz = 1024;
             std::vector<WCHAR> buf;
@@ -6217,7 +6214,7 @@ public:
         }
         case 35: { /* Products */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            auto ep = api_fn<UINT (WINAPI *)(DWORD, WCHAR *)>("msi", "MsiEnumProductsW");
+            auto ep = reinterpret_cast<UINT (WINAPI *)(DWORD, WCHAR *)>(P123_API("msi", "MsiEnumProductsW"));
             std::vector<std::u16string> list;
             if (ep) {
                 WCHAR buf[64];
@@ -6235,7 +6232,7 @@ public:
             if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string uc;
             if (!msi_strict_bstr(args[0], &uc)) return DISP_E_TYPEMISMATCH;
-            auto erp = api_fn<UINT (WINAPI *)(const WCHAR *, DWORD, DWORD, WCHAR *)>("msi", "MsiEnumRelatedProductsW");
+            auto erp = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, DWORD, DWORD, WCHAR *)>(P123_API("msi", "MsiEnumRelatedProductsW"));
             std::vector<std::u16string> list;
             if (erp) {
                 WCHAR buf[64];
@@ -7024,7 +7021,7 @@ struct IADsADSystemInfo_ : IDispatch {
 
 static std::u16string query_host_computer_name()
 {
-    auto gcn = api_fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
+    auto gcn = reinterpret_cast<BOOL (WINAPI *)(WCHAR *, DWORD *)>(P123_API("kernel32", "GetComputerNameW"));
     WCHAR buf[256] = {};
     DWORD sz = 256;
     if (gcn && gcn(buf, &sz) && sz > 0) return std::u16string((const char16_t *)buf, sz);
@@ -7116,7 +7113,7 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
         *retval = nullptr;
-        auto gune = api_fn<BOOLEAN (WINAPI *)(int, WCHAR *, ULONG *)>("secur32", "GetUserNameExW");
+        auto gune = reinterpret_cast<BOOLEAN (WINAPI *)(int, WCHAR *, ULONG *)>(P123_API("secur32", "GetUserNameExW"));
         WCHAR buf[1024] = {};
         ULONG sz = 1024;
         if (!gune || !gune(1 /* NameFullyQualifiedDN */, buf, &sz)) {
@@ -7129,7 +7126,7 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
         *retval = nullptr;
-        auto gcon = api_fn<BOOLEAN (WINAPI *)(int, WCHAR *, ULONG *)>("secur32", "GetComputerObjectNameW");
+        auto gcon = reinterpret_cast<BOOLEAN (WINAPI *)(int, WCHAR *, ULONG *)>(P123_API("secur32", "GetComputerObjectNameW"));
         WCHAR buf[1024] = {};
         ULONG sz = 1024;
         if (!gcon || !gcon(1 /* NameFullyQualifiedDN */, buf, &sz)) {
@@ -7191,7 +7188,7 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(retval);
-        auto sa_create = api_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
+        auto sa_create = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>(P123_API("oleaut32", "SafeArrayCreate"));
         if (!sa_create) return E_UNEXPECTED_;
         SAFEARRAYBOUND b = { 0, 0 };
         SAFEARRAY *sa = sa_create(VT_VARIANT, 1, &b);
@@ -7358,15 +7355,15 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
         if (!as_array || (b->v.vt & VT_ARRAY)) {
             hr = tt_VariantCopy(pv, &b->v);
         } else {
-            auto sa_create = api_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-            auto sa_put = api_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-            auto sa_destroy = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+            auto sa_create = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>(P123_API("oleaut32", "SafeArrayCreate"));
+            auto sa_put = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(P123_API("oleaut32", "SafeArrayPutElement"));
+            auto sa_destroy = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(P123_API("oleaut32", "SafeArrayDestroy"));
             if (!sa_create || !sa_put) { b_undo.end(); b->drop(); return E_UNEXPECTED_; }
             SAFEARRAYBOUND bnd = { 1, 0 };
             SAFEARRAY *sa = sa_create(VT_VARIANT, 1, &bnd);
             if (!sa) { b_undo.end(); b->drop(); return E_OUTOFMEMORY; }
             tt::UnwindUndo sa_undo(sa, [](void *p) {
-                if (auto d = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+                if (auto d = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(P123_API("oleaut32", "SafeArrayDestroy")))
                     d(static_cast<SAFEARRAY *>(p));
             });
             LONG idx = 0;
@@ -7564,7 +7561,7 @@ public:
         bool is_ns = false;
         HRESULT hr = validate_ldap_path(s, &is_ns, true);
         if (hr == S_OK && is_ns) {
-            auto cpm = api_fn<HRESULT (WINAPI *)(IUnknown *, void **)>("ole32", "CreatePointerMoniker");
+            auto cpm = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, void **)>(P123_API("ole32", "CreatePointerMoniker"));
             if (!cpm) return E_UNEXPECTED_;
             auto *ns = new (std::nothrow) ADsNamespaceObj();
             if (!ns) return E_OUTOFMEMORY;
@@ -7744,7 +7741,7 @@ static HRESULT create_df_marshal(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    auto gsm = api_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, void *, DWORD, IMarshal_p123 **)>("ole32", "CoGetStandardMarshal");
+    auto gsm = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, void *, DWORD, IMarshal_p123 **)>(P123_API("ole32", "CoGetStandardMarshal"));
     if (!gsm) return E_UNEXPECTED_;
     IMarshal_p123 *inner = nullptr;
     HRESULT hr = gsm(&IID_IUnknown, nullptr, 0, nullptr, 0, &inner);
@@ -8095,7 +8092,7 @@ public:
         *ppmkComposite = nullptr;
         if (!pmkRight || !tt_probe_com_iface(pmkRight, 4, true)) return E_INVALIDARG;
         if (fOnlyIfNotGeneric) return MK_E_NEEDGENERIC_;
-        auto cgc = api_fn<HRESULT (WINAPI *)(IMoniker_ *, IMoniker_ *, IMoniker_ **)>("ole32", "CreateGenericComposite");
+        auto cgc = reinterpret_cast<HRESULT (WINAPI *)(IMoniker_ *, IMoniker_ *, IMoniker_ **)>(P123_API("ole32", "CreateGenericComposite"));
         return cgc ? cgc(this, pmkRight, ppmkComposite) : E_UNEXPECTED_;
     }
     HRESULT WINAPI Enum(BOOL, void **ppenumMoniker) override
@@ -8173,10 +8170,10 @@ static HRESULT create_static_picture(const GUID &iid, void **out)
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     static const GUID kIID_IPicture = { 0x7BF80980, 0xBF32, 0x101A, { 0x8B, 0xBB, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB } };
     if (*riid == kIID_IPicture) {
-        auto fn = api_fn<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>("oleaut32", "OleCreatePictureIndirect");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>(P123_API("oleaut32", "OleCreatePictureIndirect"));
         return fn ? fn(nullptr, riid, FALSE, out) : E_UNEXPECTED_;
     }
-    auto odh = api_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler");
+    auto odh = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, const GUID *, void **)>(P123_API("ole32", "OleCreateDefaultHandler"));
     return odh ? odh(Clsid, nullptr, riid, out) : E_UNEXPECTED_;
 }
 
@@ -8282,7 +8279,7 @@ class StdOleLinkObj final : public IOleObject_ {
                 if (!tt_probe_com_slots(mk, {20}, true)) { tt::com_release_safe(mk); return E_FAIL; }
                 tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMoniker_ *>(p)); });
                 IUnknown *bc = nullptr;
-                auto cbc = api_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
+                auto cbc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown **)>(P123_API("ole32", "CreateBindCtx"));
                 if (cbc && cbc(0, &bc) < 0) bc = nullptr;
                 tt::UnwindUndo bc_undo(bc, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
                 auto *out_slot = (WCHAR **)tt_heap_alloc(sizeof(WCHAR *), true);
@@ -8338,7 +8335,7 @@ class StdOleLinkObj final : public IOleObject_ {
             IUnknown *own_bc = nullptr;
             IUnknown *use_bc = pbc;
             if (!use_bc) {
-                auto cbc = api_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
+                auto cbc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown **)>(P123_API("ole32", "CreateBindCtx"));
                 if (cbc && cbc(0, &own_bc) >= 0 && own_bc) use_bc = own_bc;
             }
             tt::UnwindUndo bc_undo(own_bc, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
@@ -8408,7 +8405,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (!tt_probe_com_slots(mk, {15}, true)) { tt::com_release_safe(mk); return S_OK; }
             tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMoniker_ *>(p)); });
             IUnknown *bc = nullptr;
-            auto cbc = api_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
+            auto cbc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown **)>(P123_API("ole32", "CreateBindCtx"));
             if (cbc) cbc(0, &bc);
             tt::UnwindUndo bc_undo(bc, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
             HRESULT running = S_FALSE;
@@ -8595,7 +8592,7 @@ class StdOleLinkObj final : public IOleObject_ {
             hr = p123_stream_read_exact(stm, &has_mk, sizeof(has_mk), &got_m);
             IUnknown *loaded_mk = nullptr;
             if (hr >= 0 && got_m == sizeof(has_mk) && has_mk == 1u) {
-                auto olfs = api_fn<HRESULT (WINAPI *)(IUnknown *, const GUID *, void **)>("ole32", "OleLoadFromStream");
+                auto olfs = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, const GUID *, void **)>(P123_API("ole32", "OleLoadFromStream"));
                 if (olfs) {
                     void *mk_out = nullptr;
                     HRESULT lhr = olfs(stm, &IID_IMoniker_, &mk_out);
@@ -8698,7 +8695,7 @@ class StdOleLinkObj final : public IOleObject_ {
                 uint32_t has_mk = mk_ps ? 1u : 0u;
                 if (hr >= 0) hr = p123_stream_write_all(stm, &has_mk, sizeof(has_mk));
                 if (hr >= 0 && mk_ps) {
-                    auto osts = api_fn<HRESULT (WINAPI *)(IUnknown *, IUnknown *)>("ole32", "OleSaveToStream");
+                    auto osts = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, IUnknown *)>(P123_API("ole32", "OleSaveToStream"));
                     if (osts) hr = osts(mk_ps, stm);
                 }
             }
@@ -8742,7 +8739,7 @@ class StdOleLinkObj final : public IOleObject_ {
         { tt::ScopedLock lk(mu_); b = adv_holder_; if (b) b->grab(); }
         if (b || !create) return b;
         IOleAdviseHolder_p123_ *raw = nullptr;
-        auto fn = api_fn<HRESULT (WINAPI *)(IOleAdviseHolder_p123_ **)>("ole32", "CreateOleAdviseHolder");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(IOleAdviseHolder_p123_ **)>(P123_API("ole32", "CreateOleAdviseHolder"));
         if (!fn || fn(&raw) < 0 || !raw) return nullptr;
         auto *nb = new (std::nothrow) GuestRef<IOleAdviseHolder_p123_>(raw);
         if (!nb) { raw->Release(); return nullptr; }
@@ -8869,7 +8866,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        auto fn = api_fn<HRESULT (WINAPI *)(const GUID *, void **)>("ole32", "OleRegEnumVerbs");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void **)>(P123_API("ole32", "OleRegEnumVerbs"));
         return fn ? fn(&CLSID_StdOleLink_, pp) : E_UNEXPECTED_;
     }
     HRESULT WINAPI Update() override { return S_OK; }
@@ -9011,7 +9008,7 @@ static HRESULT create_old_font(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    auto fn = api_fn<HRESULT (WINAPI *)(void *, const GUID *, void **)>("oleaut32", "OleCreateFontIndirect");
+    auto fn = reinterpret_cast<HRESULT (WINAPI *)(void *, const GUID *, void **)>(P123_API("oleaut32", "OleCreateFontIndirect"));
     if (!fn) return E_UNEXPECTED_;
     return fn(nullptr, &iid, out);
 }
@@ -9298,7 +9295,7 @@ public:
     {
         if (mta_cookie_) {
             typedef HRESULT (WINAPI *dec_t)(void *);
-            if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(mta_cookie_);
+            if (auto dec = (dec_t)P123_API("ole32", "CoDecrementMTAUsage")) dec(mta_cookie_);
             mta_cookie_ = nullptr;
         }
     }
@@ -9342,7 +9339,7 @@ public:
             tt::ScopedLock lk(g_dm_singleton_mu);
             if (!mta_cookie_) {
                 typedef HRESULT (WINAPI *inc_t)(void **);
-                if (auto inc = (inc_t)tt_builtin_lookup("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie_);
+                if (auto inc = (inc_t)P123_API("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie_);
             }
         }
         { tt::AppCall app; driver->AddRef(); }
@@ -9561,7 +9558,7 @@ public:
         GUID c = CLSID_NULL_;
         { tt::ScopedLock lk(mu_); c = target_clsid_; }
         if (c == CLSID_NULL_) return REGDB_E_CLASSNOTREG;
-        auto cci = api_fn<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+        auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>(P123_API("ole32", "CoCreateInstance"));
         if (!cci) return E_UNEXPECTED_;
         return cci(&c, nullptr, 1 | 4 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, riid, ppvResult);
     }
@@ -9584,7 +9581,7 @@ public:
         *ppmkComposite = nullptr;
         if (!pmkRight || !tt_probe_com_iface(pmkRight, 4, true)) return E_INVALIDARG;
         if (fOnlyIfNotGeneric) return MK_E_NEEDGENERIC_;
-        auto cgc = api_fn<HRESULT (WINAPI *)(IMoniker_ *, IMoniker_ *, IMoniker_ **)>("ole32", "CreateGenericComposite");
+        auto cgc = reinterpret_cast<HRESULT (WINAPI *)(IMoniker_ *, IMoniker_ *, IMoniker_ **)>(P123_API("ole32", "CreateGenericComposite"));
         return cgc ? cgc(this, pmkRight, ppmkComposite) : E_UNEXPECTED_;
     }
     HRESULT WINAPI Enum(BOOL, void **ppenumMoniker) override
@@ -9623,7 +9620,7 @@ public:
     {
         if (!ppmk || !tt_mem_writable(ppmk, sizeof(void *))) return E_POINTER;
         *ppmk = nullptr;
-        auto cam = api_fn<HRESULT (WINAPI *)(IMoniker_ **)>("ole32", "CreateAntiMoniker");
+        auto cam = reinterpret_cast<HRESULT (WINAPI *)(IMoniker_ **)>(P123_API("ole32", "CreateAntiMoniker"));
         return cam ? cam(ppmk) : MK_E_NOINVERSE_;
     }
     HRESULT WINAPI CommonPrefixWith(IMoniker_ *, IMoniker_ **ppmkPrefix) override
@@ -9676,14 +9673,14 @@ public:
         GUID clsid = CLSID_NULL_;
         HRESULT hr = E_FAIL;
         bool from_progid = false;
-        auto cfroms = api_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+        auto cfroms = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(P123_API("ole32", "CLSIDFromString"));
         if (target[0] == u'{') {
             if (cfroms) hr = cfroms((const WCHAR *)target.c_str(), &clsid);
         } else if (is_bare_guid_u16(target)) {
             std::u16string braced = u"{" + target + u"}";
             if (cfroms) hr = cfroms((const WCHAR *)braced.c_str(), &clsid);
         } else {
-            auto cfromp = api_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
+            auto cfromp = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(P123_API("ole32", "CLSIDFromProgID"));
             if (cfromp) hr = cfromp((const WCHAR *)target.c_str(), &clsid);
             from_progid = (hr >= 0);
         }
@@ -10482,10 +10479,10 @@ class PackageObj final : public IOleObject_ {
                     return S_OK;
             }
 
-            auto get_tmp = api_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
-            auto create_f = api_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-            auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            auto del_f = api_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+            auto get_tmp = reinterpret_cast<DWORD (WINAPI *)(DWORD, WCHAR *)>(P123_API("kernel32", "GetTempPathW"));
+            auto create_f = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(P123_API("kernel32", "CreateFileW"));
+            auto close_h = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(P123_API("kernel32", "CloseHandle"));
+            auto del_f = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(P123_API("kernel32", "DeleteFileW"));
             if (get_tmp && create_f && close_h && del_f) {
                 WCHAR sbo[512] = {};
                 WCHAR *tp = sbo;
@@ -10593,7 +10590,7 @@ class PackageObj final : public IOleObject_ {
         { tt::ScopedLock lk(mu_); b = adv_holder_; if (b) b->grab(); }
         if (b || !create) return b;
         IOleAdviseHolder_p123_ *raw = nullptr;
-        auto fn = api_fn<HRESULT (WINAPI *)(IOleAdviseHolder_p123_ **)>("ole32", "CreateOleAdviseHolder");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(IOleAdviseHolder_p123_ **)>(P123_API("ole32", "CreateOleAdviseHolder"));
         if (!fn || fn(&raw) < 0 || !raw) return nullptr;
         auto *nb = new (std::nothrow) GuestRef<IOleAdviseHolder_p123_>(raw);
         if (!nb) { raw->Release(); return nullptr; }
@@ -10611,7 +10608,7 @@ public:
     ~PackageObj()
     {
         if (!temp_file_.empty()) {
-            auto del_f = api_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+            auto del_f = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(P123_API("kernel32", "DeleteFileW"));
             if (del_f) del_f((const WCHAR *)temp_file_.c_str());
         }
         pthread_mutex_destroy(&mu_);
@@ -10723,7 +10720,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        auto fn = api_fn<HRESULT (WINAPI *)(const GUID *, void **)>("ole32", "OleRegEnumVerbs");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void **)>(P123_API("ole32", "OleRegEnumVerbs"));
         return fn ? fn(&CLSID_Package_, pp) : E_UNEXPECTED_;
     }
     HRESULT WINAPI Update() override { return S_OK; }

@@ -30,6 +30,8 @@
 #include <vector>
 #include <wctype.h>
 
+#define CDLG_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 static wstr to_w(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
 static std::string to_u(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions' strings: the ANSI code page */
@@ -42,11 +44,11 @@ static wstr name_part(const wstr &p) { size_t i = last_sep(p); return i == wstr:
 static bool exists(const wstr &p)
 {
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    return ((gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(p.c_str()) != 0xFFFFFFFF;
+    return ((gfa_t)CDLG_API("kernel32", "GetFileAttributesW"))(p.c_str()) != 0xFFFFFFFF;
 }
 static wstr full_path(const WCHAR *p)
 {
-    auto gfpn = (DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    auto gfpn = (DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **))CDLG_API("kernel32", "GetFullPathNameW");
     if (!gfpn) return wstr(p);
     wstr buf;
     DWORD cap = 260;
@@ -62,7 +64,7 @@ static wstr full_path(const WCHAR *p)
 }
 static wstr current_dir()
 {
-    auto gcd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
+    auto gcd = (DWORD (WINAPI *)(DWORD, WCHAR *))CDLG_API("kernel32", "GetCurrentDirectoryW");
     if (!gcd) return wstr();
     wstr buf;
     DWORD cap = 260;
@@ -100,7 +102,7 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
     if (len && !tt_peek_copy(&local[0], path, len * sizeof(WCHAR))) return nullptr;
     if (!len || (len >= 2 && local[0] == ':' && local[1] == ':')) {   /* "" = Desktop, "::{CLSID}" = a shell folder */
         void *pidl = nullptr;
-        auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))tt_builtin_lookup("shell32", "SHParseDisplayName");
+        auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))CDLG_API("shell32", "SHParseDisplayName");
         if (fn && fn(local.c_str(), nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
         return nullptr;
     }
@@ -618,7 +620,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
             if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
             path = entries[(size_t)idx];
         }
-        auto ilc = (void *(WINAPI *)(const WCHAR *))tt_builtin_lookup("shell32", "ILCreateFromPathW");
+        auto ilc = (void *(WINAPI *)(const WCHAR *))CDLG_API("shell32", "ILCreateFromPathW");
         if (!ilc) return E_FAIL;
         void *pidl = ilc(path.c_str());
         if (!pidl) return E_OUTOFMEMORY;
@@ -914,18 +916,18 @@ static void ofn_headless_unwind(void *p)
     HWND w = st->host;
     st->host = nullptr;
     if (w) {
-        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW")) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW")) {
             if (auto *owned = (OfnHeadlessState *)swl(w, -21 /* GWLP_USERDATA */, 0))
                 owned->release();
         }
         if (!st->destroyed) {
-            if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+            if (auto dw = (BOOL (WINAPI *)(HWND))CDLG_API("user32", "DestroyWindow"))
                 dw(w);
         }
     }
     if (st->ole_inited) {
         st->ole_inited = false;
-        if (auto ou = (void (WINAPI *)(void))tt_builtin_lookup("ole32", "OleUninitialize"))
+        if (auto ou = (void (WINAPI *)(void))CDLG_API("ole32", "OleUninitialize"))
             ou();
     }
     st->release();
@@ -963,12 +965,12 @@ struct OfnNotifyCd { HWND from; UINT_PTR id; UINT code; OFN *lpOFN; void *pszFil
 
 static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
-    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
-    auto gdi = (HWND (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetDlgItem");
-    auto swta = (BOOL (WINAPI *)(HWND, const char *))tt_builtin_lookup("user32", "SetWindowTextA");
-    auto swtw = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW");
+    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))CDLG_API("user32", "GetWindowLongPtrW");
+    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "DefWindowProcW");
+    auto gdi = (HWND (WINAPI *)(HWND, int))CDLG_API("user32", "GetDlgItem");
+    auto swta = (BOOL (WINAPI *)(HWND, const char *))CDLG_API("user32", "SetWindowTextA");
+    auto swtw = (BOOL (WINAPI *)(HWND, const WCHAR *))CDLG_API("user32", "SetWindowTextW");
     if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
         if (auto *owned = (OfnHeadlessState *)swl(hwnd, -21 /* GWLP_USERDATA */, 0)) {
             owned->destroyed = true;
@@ -994,9 +996,9 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             st->last_cw = cw; st->last_ch = ch;
             if (dx || dy) {
                 struct RectCd { LONG left, top, right, bottom; };
-                auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect");
-                auto mwp = (int (WINAPI *)(HWND, HWND, void *, UINT))tt_builtin_lookup("user32", "MapWindowPoints");
-                auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos");
+                auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))CDLG_API("user32", "GetWindowRect");
+                auto mwp = (int (WINAPI *)(HWND, HWND, void *, UINT))CDLG_API("user32", "MapWindowPoints");
+                auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))CDLG_API("user32", "SetWindowPos");
                 HWND ctrls[2] = { st->edit, st->cmb1 };
                 for (HWND c : ctrls) {
                     if (!c || !gwr || !mwp || !swp) continue;
@@ -1052,7 +1054,8 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             if (id == 1 /* IDOK */) {
                 bool refused = false;
                 if (st->child && st->ofn) {
-                    auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", st->wide ? "SendMessageW" : "SendMessageA");
+                    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+                    auto sm = st->wide ? (sm_t)CDLG_API("user32", "SendMessageW") : (sm_t)CDLG_API("user32", "SendMessageA");
                     if (sm) {
                         tt::GuestScratch<OfnNotifyCd> ofn_nm;
                         if (ofn_nm) {
@@ -1197,7 +1200,7 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
                     struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
                     wc.proc = (void *)ofn_headless_wndproc;
                     wc.name = c;
-                    if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
+                    if (auto rfn = (reg_t)CDLG_API("user32", "RegisterClassW")) rfn(&wc);
                     return true;
                 }();
                 (void)done;
@@ -1206,21 +1209,21 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
         };
         Init::run(cls);
     }
-    auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
-    auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
-    auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto pm = (pm_t)tt_builtin_lookup("user32", "PeekMessageW");
-    auto tm = (tm_t)tt_builtin_lookup("user32", "TranslateMessage");
-    auto dm = (dm_t)tt_builtin_lookup("user32", "DispatchMessageW");
-    auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
-    auto gtc = (gtc_t)tt_builtin_lookup("kernel32", "GetTickCount");
-    auto sm = (sm_t)tt_builtin_lookup("user32", wide ? "SendMessageW" : "SendMessageA");
-    auto smw = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
-    auto gwtw = (gwtw_t)tt_builtin_lookup("user32", "GetWindowTextW");
+    auto cw = (cw_t)CDLG_API("user32", "CreateWindowExW");
+    auto dw = (dw_t)CDLG_API("user32", "DestroyWindow");
+    auto swl = (swl_t)CDLG_API("user32", "SetWindowLongPtrW");
+    auto pm = (pm_t)CDLG_API("user32", "PeekMessageW");
+    auto tm = (tm_t)CDLG_API("user32", "TranslateMessage");
+    auto dm = (dm_t)CDLG_API("user32", "DispatchMessageW");
+    auto mwmo = (mwmo_t)CDLG_API("user32", "MsgWaitForMultipleObjects");
+    auto gtc = (gtc_t)CDLG_API("kernel32", "GetTickCount");
+    auto sm = wide ? (sm_t)CDLG_API("user32", "SendMessageW") : (sm_t)CDLG_API("user32", "SendMessageA");
+    auto smw = (sm_t)CDLG_API("user32", "SendMessageW");
+    auto gwtw = (gwtw_t)CDLG_API("user32", "GetWindowTextW");
     if (!cw || !dw || !pm || !dm || !sm) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
 
-    auto ole_init = (oi_t)tt_builtin_lookup("ole32", "OleInitialize");
-    auto ole_uninit = (ou_t)tt_builtin_lookup("ole32", "OleUninitialize");
+    auto ole_init = (oi_t)CDLG_API("ole32", "OleInitialize");
+    auto ole_uninit = (ou_t)CDLG_API("ole32", "OleUninitialize");
     HRESULT ole_hr = ole_init ? ole_init(nullptr) : E_FAIL;
 
     auto *st = new (std::nothrow) OfnHeadlessState();
@@ -1232,9 +1235,9 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
     st->folder = start_dir;
     while (st->folder.size() > 3 && (st->folder.back() == '\\' || st->folder.back() == '/')) st->folder.pop_back();
     if (wide) {
-        if (auto rwm = (rwmw_t)tt_builtin_lookup("user32", "RegisterWindowMessageW")) st->msg_fileok = rwm((const WCHAR *)u"commdlg_FileNameOK");
+        if (auto rwm = (rwmw_t)CDLG_API("user32", "RegisterWindowMessageW")) st->msg_fileok = rwm((const WCHAR *)u"commdlg_FileNameOK");
     } else {
-        if (auto rwm = (rwma_t)tt_builtin_lookup("user32", "RegisterWindowMessageA")) st->msg_fileok = rwm("commdlg_FileNameOK");
+        if (auto rwm = (rwma_t)CDLG_API("user32", "RegisterWindowMessageA")) st->msg_fileok = rwm("commdlg_FileNameOK");
     }
     tt::UnwindUndo unwind_guard(static_cast<void *>(st), ofn_headless_unwind);
 
@@ -1279,18 +1282,18 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
     bool custom_tmpl = false;
     void *hook_fn = (snap.Flags & OFN_ENABLEHOOK) ? snap.lpfnHook : nullptr;
     if ((snap.Flags & OFN_ENABLETEMPLATEHANDLE) && snap.hInstance) {
-        if (auto fn = (cdip_t)tt_builtin_lookup("user32", wide ? "CreateDialogIndirectParamW" : "CreateDialogIndirectParamA"))
+        if (auto fn = wide ? (cdip_t)CDLG_API("user32", "CreateDialogIndirectParamW") : (cdip_t)CDLG_API("user32", "CreateDialogIndirectParamA"))
             child = fn(nullptr, (const void *)snap.hInstance, w, hook_fn, (LPARAM)o);
         custom_tmpl = (child != nullptr);
     } else if ((snap.Flags & OFN_ENABLETEMPLATE) && snap.hInstance && snap.lpTemplateName) {
-        if (auto fn = (cdp_t)tt_builtin_lookup("user32", wide ? "CreateDialogParamW" : "CreateDialogParamA"))
+        if (auto fn = wide ? (cdp_t)CDLG_API("user32", "CreateDialogParamW") : (cdp_t)CDLG_API("user32", "CreateDialogParamA"))
             child = fn(snap.hInstance, snap.lpTemplateName, w, hook_fn, (LPARAM)o);
         custom_tmpl = (child != nullptr);
     }
     if (!child) {
         struct alignas(4) MinDlgTmpl { DWORD style, ex; WORD cdit; short x, y, cx, cy; WORD menu, cls, title; };
         MinDlgTmpl tmpl = { 0x40000400u /* WS_CHILD|DS_CONTROL */, 0, 0, 0, 0, 100, 40, 0, 0, 0 };
-        if (auto fn = (cdip_t)tt_builtin_lookup("user32", wide ? "CreateDialogIndirectParamW" : "CreateDialogIndirectParamA"))
+        if (auto fn = wide ? (cdip_t)CDLG_API("user32", "CreateDialogIndirectParamW") : (cdip_t)CDLG_API("user32", "CreateDialogIndirectParamA"))
             child = fn(nullptr, &tmpl, w, hook_fn, (LPARAM)o);
     }
     if (custom_tmpl && child) {
@@ -1298,10 +1301,10 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
         typedef BOOL (WINAPI *gr_t)(HWND, RectCd *);
         typedef HWND (WINAPI *gdi_t)(HWND, int);
         typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
-        auto gwr = (gr_t)tt_builtin_lookup("user32", "GetWindowRect");
-        auto gcr = (gr_t)tt_builtin_lookup("user32", "GetClientRect");
-        auto gdi = (gdi_t)tt_builtin_lookup("user32", "GetDlgItem");
-        auto swp = (swp_t)tt_builtin_lookup("user32", "SetWindowPos");
+        auto gwr = (gr_t)CDLG_API("user32", "GetWindowRect");
+        auto gcr = (gr_t)CDLG_API("user32", "GetClientRect");
+        auto gdi = (gdi_t)CDLG_API("user32", "GetDlgItem");
+        auto swp = (swp_t)CDLG_API("user32", "SetWindowPos");
         if (gwr && gcr && gdi && swp) {
             RectCd wrcP = {}, clP = {}, clC = {};
             gwr(w, &wrcP); gcr(w, &clP); gcr(child, &clC);
@@ -1320,8 +1323,8 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
     }
     {
         struct RectCd { LONG left, top, right, bottom; };
-        auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect");
-        auto gcr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetClientRect");
+        auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))CDLG_API("user32", "GetWindowRect");
+        auto gcr = (BOOL (WINAPI *)(HWND, RectCd *))CDLG_API("user32", "GetClientRect");
         RectCd wrc = {}, crc = {};
         if (gwr && gwr(w, &wrc)) { st->min_w = wrc.right - wrc.left; st->min_h = wrc.bottom - wrc.top; }
         if (gcr && gcr(w, &crc)) { st->last_cw = crc.right - crc.left; st->last_ch = crc.bottom - crc.top; }
@@ -1342,12 +1345,12 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
         int sdw = (int)(uint32_t)(packed >> 32);
         int sdh = (int)(uint32_t)(packed & 0xffffffffu);
         if (sdw > 0 || sdh > 0) {
-            if (auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos"))
+            if (auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))CDLG_API("user32", "SetWindowPos"))
                 swp(w, nullptr, 0, 0, st->min_w + sdw, st->min_h + sdh, 0x0016 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
         }
     }
 
-    auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+    auto pqm = (void (WINAPI *)(int))CDLG_API("user32", "PostQuitMessage");
     DWORD start_ms = gtc ? gtc() : 0;
     struct MsgCd { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; };
     tt::GuestScratch<MsgCd> msg;
@@ -1385,7 +1388,7 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
         if (snap.Flags & OFN_ENABLESIZING) {
             struct RectCd { LONG left, top, right, bottom; };
             RectCd wrc = {};
-            if (auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect"); gwr && gwr(hw, &wrc)) {
+            if (auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))CDLG_API("user32", "GetWindowRect"); gwr && gwr(hw, &wrc)) {
                 int dw0 = (wrc.right - wrc.left) - st->min_w;
                 int dh0 = (wrc.bottom - wrc.top) - st->min_h;
                 uint64_t packed = ((uint64_t)(uint32_t)(dw0 > 0 ? dw0 : 0) << 32) | (uint32_t)(dh0 > 0 ? dh0 : 0);
@@ -1444,7 +1447,7 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
     if (snap.lpstrFileTitle && snap.nMaxFileTitle) str_out(snap.lpstrFileTitle, snap.nMaxFileTitle, fname, wide, nullptr);
     if (!(snap.Flags & OFN_NOCHANGEDIR)) {
         wstr d0 = dir_part(full);
-        if (!d0.empty()) ((BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
+        if (!d0.empty()) ((BOOL (WINAPI *)(const WCHAR *))CDLG_API("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
     }
     return TRUE;
 }
@@ -1585,7 +1588,7 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         o->nFileExtension = (WORD)(dot == wstr::npos ? 0 : (wide ? off + dot + 1 : to_a(files[0].substr(0, off + dot + 1).c_str()).size()));
     }
     if (snap.lpstrFileTitle && snap.nMaxFileTitle) str_out(snap.lpstrFileTitle, snap.nMaxFileTitle, first_name, wide, nullptr);
-    if (!(snap.Flags & OFN_NOCHANGEDIR)) ((BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
+    if (!(snap.Flags & OFN_NOCHANGEDIR)) ((BOOL (WINAPI *)(const WCHAR *))CDLG_API("kernel32", "SetCurrentDirectoryW"))(d0.c_str());
     return TRUE;
 }
 }   /* namespace */
@@ -1608,7 +1611,7 @@ static wstr file_title_name(const wstr &file)
     wstr query = (col != wstr::npos && (sep == wstr::npos || col > sep) && col + 1 < trimmed.size())
                  ? trimmed.substr(col + 1) : trimmed;
     struct SHFILEINFOW_gft { HANDLE hIcon; int iIcon; DWORD dwAttributes; WCHAR szDisplayName[260]; WCHAR szTypeName[80]; };
-    auto shgfi = (DWORD_PTR (WINAPI *)(const WCHAR *, DWORD, SHFILEINFOW_gft *, UINT, UINT))tt_builtin_lookup("shell32", "SHGetFileInfoW");
+    auto shgfi = (DWORD_PTR (WINAPI *)(const WCHAR *, DWORD, SHFILEINFOW_gft *, UINT, UINT))CDLG_API("shell32", "SHGetFileInfoW");
     SHFILEINFOW_gft sfi = {};
     if (shgfi && shgfi(query.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */, &sfi, sizeof sfi,
                        0x200 /* SHGFI_DISPLAYNAME */ | 0x10 /* SHGFI_USEFILEATTRIBUTES */))
@@ -1686,12 +1689,12 @@ static void browse_headless_unwind(void *p)
     HWND w = st->host;
     st->host = nullptr;
     if (w) {
-        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW")) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW")) {
             if (auto *owned = (BrowseDlgState *)swl(w, -21 /* GWLP_USERDATA */, 0))
                 owned->release();
         }
         if (!st->destroyed) {
-            if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+            if (auto dw = (BOOL (WINAPI *)(HWND))CDLG_API("user32", "DestroyWindow"))
                 dw(w);
         }
     }
@@ -1703,8 +1706,8 @@ static void browse_commit_rename(BrowseDlgState *st)
     if (!st || !st->renaming) return;
     st->renaming = false;
     if (!st->edit_hwnd || st->pending_folder.empty()) return;
-    auto gwt = (int (WINAPI *)(HWND, WCHAR *, int))tt_builtin_lookup("user32", "GetWindowTextW");
-    auto mfw = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *))tt_builtin_lookup("kernel32", "MoveFileW");
+    auto gwt = (int (WINAPI *)(HWND, WCHAR *, int))CDLG_API("user32", "GetWindowTextW");
+    auto mfw = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *))CDLG_API("kernel32", "MoveFileW");
     WCHAR buf[260] = {};
     int n = gwt ? gwt(st->edit_hwnd, buf, 260) : 0;
     wstr new_name(buf, n > 0 ? (size_t)(n < 259 ? n : 259) : 0);   /* (an ANSI window gives its whole length) */
@@ -1724,9 +1727,9 @@ static void browse_commit_rename(BrowseDlgState *st)
 
 static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
-    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))CDLG_API("user32", "GetWindowLongPtrW");
+    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "DefWindowProcW");
     if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
         if (auto *owned = (BrowseDlgState *)swl(hwnd, -21 /* GWLP_USERDATA */, 0)) {
             owned->destroyed = true;
@@ -1782,7 +1785,7 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                         if (parent.back() == '\\' || parent.back() == '/') {
                             if (!(parent.size() == 3 && parent[1] == ':')) parent.pop_back();
                         }
-                        auto cdw = (BOOL (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateDirectoryW");
+                        auto cdw = (BOOL (WINAPI *)(const WCHAR *, void *))CDLG_API("kernel32", "CreateDirectoryW");
                         wstr name = (const WCHAR *)u"New Folder";
                         wstr full;
                         for (int idx = 1; idx < 1000; idx++) {
@@ -1805,10 +1808,10 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                     }
                 }
                 if (created) {
-                    auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
-                    auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW");
-                    auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
-                    auto sf = (HWND (WINAPI *)(HWND))tt_builtin_lookup("user32", "SetFocus");
+                    auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))CDLG_API("user32", "CreateWindowExW");
+                    auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))CDLG_API("user32", "SetWindowTextW");
+                    auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "SendMessageW");
+                    auto sf = (HWND (WINAPI *)(HWND))CDLG_API("user32", "SetFocus");
                     if (!st->edit_hwnd && cw) {
                         st->edit_hwnd = cw(0, (const WCHAR *)u"Edit", name_buf, 0x50000000u /* WS_CHILD|WS_VISIBLE */, 0, 0, 200, 24, hwnd, (HMENU)(intptr_t)0x3747, nullptr, nullptr);
                     } else if (st->edit_hwnd && swt) {
@@ -1848,15 +1851,15 @@ void *browse_headless(BROWSEINFO_ *bi, const BROWSEINFO_ &snap, const void *root
     static bool sh32_loaded;
     if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
         __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
-    auto cw   = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
-    auto dw   = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
-    auto swl  = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto pm   = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageW");
-    auto tm   = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage");
-    auto dm   = (LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageW");
-    auto mwmo = (DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, DWORD))tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
-    auto gtc  = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetTickCount");
-    auto pqm  = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+    auto cw   = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))CDLG_API("user32", "CreateWindowExW");
+    auto dw   = (BOOL (WINAPI *)(HWND))CDLG_API("user32", "DestroyWindow");
+    auto swl  = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW");
+    auto pm   = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))CDLG_API("user32", "PeekMessageW");
+    auto tm   = (BOOL (WINAPI *)(const void *))CDLG_API("user32", "TranslateMessage");
+    auto dm   = (LRESULT (WINAPI *)(const void *))CDLG_API("user32", "DispatchMessageW");
+    auto mwmo = (DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, DWORD))CDLG_API("user32", "MsgWaitForMultipleObjects");
+    auto gtc  = (DWORD (WINAPI *)(void))CDLG_API("kernel32", "GetTickCount");
+    auto pqm  = (void (WINAPI *)(int))CDLG_API("user32", "PostQuitMessage");
     if (!cw || !dw || !pm || !dm) return nullptr;
 
     auto *st = new (std::nothrow) BrowseDlgState();
@@ -1956,7 +1959,7 @@ void *browse(BROWSEINFO_ *bi, bool wide)
     void *resolved_csidl = nullptr;
     if (snap.pidlRoot && ((uintptr_t)snap.pidlRoot >> 16) == 0) {
         if (snap.ulFlags & BIF_NEWDIALOGSTYLE_) return nullptr;
-        auto shgsfl = (HRESULT (WINAPI *)(HWND, int, void **))tt_builtin_lookup("shell32", "SHGetSpecialFolderLocation");
+        auto shgsfl = (HRESULT (WINAPI *)(HWND, int, void **))CDLG_API("shell32", "SHGetSpecialFolderLocation");
         if (!shgsfl || shgsfl(snap.hwndOwner, (int)((uintptr_t)snap.pidlRoot & 0xff), &resolved_csidl) < 0 || !resolved_csidl)
             return nullptr;
         effective_root = resolved_csidl;
@@ -2060,12 +2063,12 @@ static void headless_dlg_unwind(void *p)
     HWND w = st->host;
     st->host = nullptr;
     if (w) {
-        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW")) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW")) {
             if (auto *owned = (HeadlessDlgState *)swl(w, -21 /* GWLP_USERDATA */, 0))
                 owned->release();
         }
         if (!st->destroyed) {
-            if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+            if (auto dw = (BOOL (WINAPI *)(HWND))CDLG_API("user32", "DestroyWindow"))
                 dw(w);
         }
     }
@@ -2075,10 +2078,10 @@ static void headless_dlg_unwind(void *p)
 
 static LRESULT WINAPI float_sink_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "DefWindowProcW");
     if (msg == 0x0111 /* WM_COMMAND */) {
-        auto gp = (HWND (WINAPI *)(HWND))tt_builtin_lookup("user32", "GetParent");
-        auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+        auto gp = (HWND (WINAPI *)(HWND))CDLG_API("user32", "GetParent");
+        auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "SendMessageW");
         HWND parent = gp ? gp(hwnd) : nullptr;
         if (parent && sm) return sm(parent, msg, wp, lp);
     }
@@ -2088,9 +2091,9 @@ TT_IMAGE_PROCS("comdlg32", wndproc_float_sink, (void *)float_sink_wndproc)
 
 static LRESULT WINAPI headless_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
-    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))CDLG_API("user32", "GetWindowLongPtrW");
+    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))CDLG_API("user32", "SetWindowLongPtrW");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "DefWindowProcW");
     if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
         if (auto *owned = (HeadlessDlgState *)swl(hwnd, -21 /* GWLP_USERDATA */, 0)) {
             owned->destroyed = true;
@@ -2335,7 +2338,7 @@ protected:
         DWORD notify = (DWORD)((wp >> 16) & 0xFFFFu);
         if (st && st->filetype_cb && (HWND)lp == st->filetype_cb) {
             if (notify == 1 /* CBN_SELCHANGE */ || notify == 9 /* CBN_SELENDOK */) {
-                auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+                auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "SendMessageW");
                 LRESULT sel = smw ? smw(st->filetype_cb, 0x0147 /* CB_GETCURSEL */, 0, 0) : -1;
                 if (sel >= 0 && (size_t)sel < self->types_.size() && (UINT)sel + 1 != self->type_index_) {
                     self->type_index_ = (UINT)sel + 1;
@@ -2434,7 +2437,7 @@ protected:
                 static WINAPI __attribute__((noinline, cold)) void run(const WCHAR *c1, const WCHAR *c2, const WCHAR *c3)
                 {
                     static const bool done = [&]() {
-                        if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) {
+                        if (auto rfn = (reg_t)CDLG_API("user32", "RegisterClassW")) {
                             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
                             wc.proc = (void *)headless_dlg_wndproc; wc.name = c1; rfn(&wc);
                             wc.proc = (void *)float_sink_wndproc; wc.name = c2; rfn(&wc);
@@ -2448,15 +2451,15 @@ protected:
             };
             Init::run(cls, cls_sink, cls_radio);
         }
-        auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
-        auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
-        auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
-        auto pm = (pm_t)tt_builtin_lookup("user32", "PeekMessageW");
-        auto tm = (tm_t)tt_builtin_lookup("user32", "TranslateMessage");
-        auto dm = (dm_t)tt_builtin_lookup("user32", "DispatchMessageW");
-        auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
-        auto gtc = (gtc_t)tt_builtin_lookup("kernel32", "GetTickCount");
-        auto smw = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
+        auto cw = (cw_t)CDLG_API("user32", "CreateWindowExW");
+        auto dw = (dw_t)CDLG_API("user32", "DestroyWindow");
+        auto swl = (swl_t)CDLG_API("user32", "SetWindowLongPtrW");
+        auto pm = (pm_t)CDLG_API("user32", "PeekMessageW");
+        auto tm = (tm_t)CDLG_API("user32", "TranslateMessage");
+        auto dm = (dm_t)CDLG_API("user32", "DispatchMessageW");
+        auto mwmo = (mwmo_t)CDLG_API("user32", "MsgWaitForMultipleObjects");
+        auto gtc = (gtc_t)CDLG_API("kernel32", "GetTickCount");
+        auto smw = (sm_t)CDLG_API("user32", "SendMessageW");
         if (!cw || !dw || !pm || !dm) return E_FAIL;
 
         auto *st = new (std::nothrow) HeadlessDlgState();
@@ -2504,10 +2507,10 @@ protected:
                 typedef HDC (WINAPI *gdc_t)(HWND);
                 typedef int (WINAPI *rdc_t)(HWND, HDC);
                 typedef int (WINAPI *dtw_t)(HDC, const WCHAR *, int, RectCd *, UINT);
-                auto gdc = (gdc_t)tt_builtin_lookup("user32", "GetDC");
-                auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
-                auto dtw = (dtw_t)tt_builtin_lookup("user32", "DrawTextW");
-                auto ew = (BOOL (WINAPI *)(HWND, BOOL))tt_builtin_lookup("user32", "EnableWindow");
+                auto gdc = (gdc_t)CDLG_API("user32", "GetDC");
+                auto rdc = (rdc_t)CDLG_API("user32", "ReleaseDC");
+                auto dtw = (dtw_t)CDLG_API("user32", "DrawTextW");
+                auto ew = (BOOL (WINAPI *)(HWND, BOOL))CDLG_API("user32", "EnableWindow");
                 for (auto &[cid, c] : ctrls_) {
                     c.hwnd = nullptr;
                     const DWORD vis = (c.state & CDCS_VISIBLE) ? 0x10000000u /* WS_VISIBLE */ : 0u;
@@ -2582,7 +2585,7 @@ protected:
         st->pending_evs.clear();
         if (IShellItem_ *fi = st->pending_item) { st->pending_item = nullptr; tt::AppCall app; fi->Release(); }
 
-        auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+        auto pqm = (void (WINAPI *)(int))CDLG_API("user32", "PostQuitMessage");
         DWORD start_ms = gtc ? gtc() : 0;
         HRESULT out_hr = HR_CANCELLED;
         struct MsgCd { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; };
@@ -2605,7 +2608,7 @@ protected:
             }
             if (st->done) {
                 if (st->ok) {
-                    auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+                    auto gfa = (DWORD (WINAPI *)(const WCHAR *))CDLG_API("kernel32", "GetFileAttributesW");
                     {
                         if (!type_index_ && !types_.empty()) type_index_ = 1;
                         wstr base_dir = !folder_.empty() ? folder_ : default_folder_;
@@ -2999,7 +3002,7 @@ public:
         if (!read_opt_wstr(title, s)) return E_INVALIDARG;
         title_ = std::move(s);
         if (active_state_ && !active_state_->destroyed && hwnd_) {
-            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
+            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))CDLG_API("user32", "SetWindowTextW"))
                 swt(hwnd_, title_.c_str());
         }
         return S_OK;
@@ -3115,7 +3118,7 @@ public:
         if (it->second.kind == CtrlKind::Text) it->second.text = it->second.label;
         if (active_state_ && !active_state_->destroyed && it->second.hwnd &&
             (it->second.kind == CtrlKind::PushButton || it->second.kind == CtrlKind::CheckButton || it->second.kind == CtrlKind::Text)) {
-            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
+            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))CDLG_API("user32", "SetWindowTextW"))
                 swt(it->second.hwnd, it->second.label.c_str());
         }
         return S_OK;
@@ -3137,9 +3140,9 @@ public:
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
         it->second.state = state;
         if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
-            if (auto ew = (BOOL (WINAPI *)(HWND, BOOL))tt_builtin_lookup("user32", "EnableWindow"))
+            if (auto ew = (BOOL (WINAPI *)(HWND, BOOL))CDLG_API("user32", "EnableWindow"))
                 ew(it->second.hwnd, (state & CDCS_ENABLED) ? TRUE : FALSE);
-            if (auto sw = (BOOL (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "ShowWindow"))
+            if (auto sw = (BOOL (WINAPI *)(HWND, int))CDLG_API("user32", "ShowWindow"))
                 sw(it->second.hwnd, (state & CDCS_VISIBLE) ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
         }
         return S_OK;
@@ -3152,8 +3155,8 @@ public:
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
         if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
-            auto gwtl = (int (WINAPI *)(HWND))tt_builtin_lookup("user32", "GetWindowTextLengthW");
-            auto gwt  = (int (WINAPI *)(HWND, WCHAR *, int))tt_builtin_lookup("user32", "GetWindowTextW");
+            auto gwtl = (int (WINAPI *)(HWND))CDLG_API("user32", "GetWindowTextLengthW");
+            auto gwt  = (int (WINAPI *)(HWND, WCHAR *, int))CDLG_API("user32", "GetWindowTextW");
             if (gwtl && gwt) {
                 int len = gwtl(it->second.hwnd);
                 if (len >= 0 && len < 65536) {
@@ -3179,7 +3182,7 @@ public:
         if (!read_opt_wstr(text, s)) return E_INVALIDARG;
         it->second.text = std::move(s);
         if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
-            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
+            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))CDLG_API("user32", "SetWindowTextW"))
                 swt(it->second.hwnd, it->second.text.c_str());
         }
         return S_OK;
@@ -3201,7 +3204,7 @@ public:
         if (it->second.kind != CtrlKind::CheckButton) return E_NOINTERFACE;
         it->second.checked = checked ? TRUE : FALSE;
         if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
-            if (auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
+            if (auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))CDLG_API("user32", "SendMessageW"))
                 smw(it->second.hwnd, 0x00F1 /* BM_SETCHECK */, it->second.checked ? 1 : 0, 0);
         }
         return S_OK;
@@ -3403,7 +3406,7 @@ public:
                 hr = (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
             } else {
                 typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-                auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+                auto gfa = (gfa_t)CDLG_API("kernel32", "GetFileAttributesW");
                 DWORD attr = gfa ? gfa(p.c_str()) : 0xFFFFFFFFu;
                 if (attr == 0xFFFFFFFFu || (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) {
                     hr = (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
@@ -3455,7 +3458,7 @@ public:
         *ppStore = nullptr;
         if (!props_) {
             typedef HRESULT (WINAPI *pscmps_t)(const GUID *, void **);
-            auto fn = (pscmps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+            auto fn = (pscmps_t)CDLG_API("propsys", "PSCreateMemoryPropertyStore");
             if (!fn) return E_OUTOFMEMORY;
             GUID g = comdlg_shell::IID_IPropertyStore_cd;
             asm volatile("" : "+m"(g));

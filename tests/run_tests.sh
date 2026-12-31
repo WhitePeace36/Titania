@@ -10792,6 +10792,7 @@ run "test_ph1_p3_dshow_msi_1440 (PerfHunt 1 P3: PH1-AUD-15 DShow ScopedLock & Ms
 run "test_sib_cxa_api_core_1440 (cached tt_cached_builtin across 16 core/OLE/CRT/UI files: cold/warm/concurrent + Win64 XMM6-15 preservation)" "TEST_SIB_CXA_API_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_core_1440.exe
 run "test_sib_reversed_poke_1440 (scan-sib-reversed-poke: 10 reversed tt_poke_copy/raw -> tt_peek_copy + 8 guest->guest src pre-probe & overlap)" "TEST_SIB_REVERSED_POKE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_reversed_poke_1440.exe
 run "test_sib_cxa_api_tail_1440 (Cached builtin lookups across 14 tail files: zero slot aliasing, zero new cxa guards, MT safety)" "TEST_SIB_CXA_API_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_tail_1440.exe
+run "test_sib_cxa_api_ext3_1440 (Cached tt_builtin_lookup/gp_api wrappers across p2_web_script_classes, urlmon, p123_com_classes, comdlg, and gdiplus_*)" "TEST_SIB_CXA_API_EXT3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_ext3_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

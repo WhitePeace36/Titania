@@ -755,8 +755,8 @@ static WINAPI GpStatus tt_GdipGetNearestColor(GpGraphics *g, ARGB *c)
             if (f == PF_16bppRGB565) { cv = 0xff000000 | (cv & 0xf8fcf8); write_back = true; }
             else if (f == PF_16bppRGB555) { cv = 0xff000000 | (cv & 0xf8f8f8); write_back = true; }
         } else {
-            auto caps = (int (WINAPI *)(HDC, int))gp_api("gdi32", "GetDeviceCaps");
-            auto nearest = (DWORD (WINAPI *)(HDC, DWORD))gp_api("gdi32", "GetNearestColor");
+            auto caps = (int (WINAPI *)(HDC, int))GP_API("gdi32", "GetDeviceCaps");
+            auto nearest = (DWORD (WINAPI *)(HDC, DWORD))GP_API("gdi32", "GetNearestColor");
             if (caps(g->hdc, 12 /* BITSPIXEL */) <= 8) {
                 DWORD cr = (cv >> 16 & 0xff) | (cv & 0xff00) | (cv & 0xff) << 16;
                 DWORD n = nearest(g->hdc, cr);
@@ -944,7 +944,7 @@ static WINAPI GpStatus tt_GdipSetImageAttributesOutputChannelColorProfile(GpImag
 {
     if (!a || !adj_type_ok(type) || (on && !file)) return InvalidParameter;
     if (on) {
-        auto attrs = (DWORD (WINAPI *)(const WCHAR *))gp_api("kernel32", "GetFileAttributesW");
+        auto attrs = (DWORD (WINAPI *)(const WCHAR *))GP_API("kernel32", "GetFileAttributesW");
         if (attrs(file) == 0xffffffff) return Win32Error;
     }
     a->a[type].used = true;

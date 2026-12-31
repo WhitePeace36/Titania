@@ -27862,3 +27862,14 @@ src/ole32_ole1.cpp                     ^test_sib_cxa_api_tail_1440\b
 src/ole32_propset.cpp                  ^test_sib_cxa_api_tail_1440\b
 src/ole32_comcat.cpp                   ^test_sib_cxa_api_tail_1440\b
 tests/test_sib_cxa_api_tail_1440.c     ^test_sib_cxa_api_tail_1440\b
+src/p2_web_script_classes.cpp          ^test_sib_cxa_api_ext3_1440\b
+src/urlmon.cpp                         ^test_sib_cxa_api_ext3_1440\b
+src/p123_com_classes.cpp               ^test_sib_cxa_api_ext3_1440\b
+src/comdlg.cpp                         ^test_sib_cxa_api_ext3_1440\b
+src/gdiplus.h                          ^test_sib_cxa_api_ext3_1440\b
+src/gdiplus_draw.cpp                   ^test_sib_cxa_api_ext3_1440\b
+src/gdiplus_image.cpp                  ^test_sib_cxa_api_ext3_1440\b
+src/gdiplus_text.cpp                   ^test_sib_cxa_api_ext3_1440\b
+src/gdiplus_brush.cpp                  ^test_sib_cxa_api_ext3_1440\b
+src/gdiplus_region.cpp                 ^test_sib_cxa_api_ext3_1440\b
+tests/test_sib_cxa_api_ext3_1440.c     ^test_sib_cxa_api_ext3_1440\b

@@ -852,7 +852,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, L
     if (!font || !g || !lf || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(g, GP_KIND_GRAPHICS) ||
         !tt_mem_writable(lf, sizeof(*lf))) return InvalidParameter;
     LOGFONTW_ w;
-    GpStatus st = ((GpStatus (WINAPI *)(GpFont *, GpGraphics *, LOGFONTW_ *))gp_api("gdiplus", "GdipGetLogFontW"))(font, g, &w);
+    GpStatus st = ((GpStatus (WINAPI *)(GpFont *, GpGraphics *, LOGFONTW_ *))GP_API("gdiplus", "GdipGetLogFontW"))(font, g, &w);
     if (st != Ok) return st;
     LOGFONTA_ out = {};
     memcpy(&out, &w, offsetof(LOGFONTW_, lfFaceName));

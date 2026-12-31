@@ -187,6 +187,7 @@ GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *
 GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out);
 GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const BYTE *s, INT sstride);
 void *gp_api(const char *dll, const char *name);
+#define GP_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 IWICImagingFactory2_ *gp_factory();
 /* decodes frame index of dec into b (pixels, format, palette, resolution, flags) */
 GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b);

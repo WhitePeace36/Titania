@@ -1208,7 +1208,7 @@ static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *
         }
     }
     if (!tt_poke(out, h)) {
-        if (h) ((BOOL (WINAPI *)(HANDLE))gp_api("gdi32", "DeleteObject"))(h);
+        if (h) ((BOOL (WINAPI *)(HANDLE))GP_API("gdi32", "DeleteObject"))(h);
         return InvalidParameter;
     }
     return Ok;

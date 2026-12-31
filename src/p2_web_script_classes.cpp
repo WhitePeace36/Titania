@@ -335,11 +335,7 @@ TT_GUID(CLSID_wb_Neutral_,             0x369647E0, 0x17B0, 0x11CE, 0x99, 0x50, 0
 
 /* ================================================================== Helpers */
 
-template <typename Fn>
-static inline Fn lookup_fn(const char *dll, const char *name)
-{
-    return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
-}
+#define SC_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 static inline bool probe_com_vtable(const void *p, size_t min_slots) { return tt_probe_com_iface(p, min_slots, true); }
 static inline bool probe_com_ptr(const void *p) { return tt_probe_com_iface(p, 3, true); }
@@ -1160,7 +1156,7 @@ static BSTR alloc_bstr_acp_len(const char *s, size_t len)
 {
     if (len == 0) return tt_SysAllocStringLen(nullptr, 0);
     if (len > (size_t)INT32_MAX) return nullptr;
-    auto mbtwc = lookup_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    auto mbtwc = reinterpret_cast<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(SC_API("kernel32", "MultiByteToWideChar"));
     if (mbtwc) {
         int n = mbtwc(0 /* CP_ACP */, 0, s, (int)len, nullptr, 0);
         if (n > 0) {
@@ -1299,13 +1295,13 @@ static HRESULT unwrap_byref_readonly(const VARIANT *src, VARIANT *out)
 
 static SAFEARRAY *make_variant_safearray(const std::vector<VARIANT> &items)
 {
-    auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-    auto sad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+    auto sacv = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(SC_API("oleaut32", "SafeArrayCreateVector"));
+    auto sad = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy"));
     if (!sacv) return nullptr;
     SAFEARRAY *sa = sacv(VT_VARIANT, 0, (ULONG)items.size());
     if (!sa) return nullptr;
     tt::UnwindUndo sa_u(sa, [](void *x) {
-        if (auto fn = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+        if (auto fn = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy")))
             fn(static_cast<SAFEARRAY *>(x));
     });
     VARIANT *dst = static_cast<VARIANT *>(sa->pvData);
@@ -3472,7 +3468,7 @@ public:
         rpos_ = 0;
         pthread_mutex_unlock(&mu_);
         if (owns && h && h != (HANDLE)(LONG_PTR)-1) {
-            auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
             if (ch) ch(h);
         }
         return was_closed ? S_FALSE : S_OK;
@@ -3561,7 +3557,7 @@ static std::u16string fso_build_path(const std::u16string &base, const std::u16s
 static std::u16string fso_full_path(const std::u16string &p)
 {
     if (p.empty()) return p;
-    auto gfp = lookup_fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+    auto gfp = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>(SC_API("kernel32", "GetFullPathNameW"));
     if (!gfp) return p;
     WCHAR buf[1024];
     DWORD n = gfp(reinterpret_cast<const WCHAR *>(p.c_str()), 1024, buf, nullptr);
@@ -3583,14 +3579,14 @@ static HRESULT fso_map_win32_err(DWORD err, HRESULT fallback = E_FAIL)
 
 static DWORD fso_last_err()
 {
-    auto gle = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetLastError");
+    auto gle = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetLastError"));
     return gle ? gle() : 0;
 }
 
 static std::u16string fso_short_path(const std::u16string &p)
 {
     if (p.empty()) return p;
-    auto gsp = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetShortPathNameW");
+    auto gsp = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(SC_API("kernel32", "GetShortPathNameW"));
     if (!gsp) return p;
     WCHAR buf[1024];
     DWORD n = gsp(reinterpret_cast<const WCHAR *>(p.c_str()), buf, 1024);
@@ -3606,10 +3602,10 @@ static HRESULT fso_get_file_date(const std::u16string &path, int which, bool is_
     struct FILETIME_ { DWORD lo, hi; };
     struct SYSTEMTIME_ { WORD y, mo, dow, d, h, mi, s, ms; };
     struct FAD_ { DWORD attr; FILETIME_ cr, ac, wr; DWORD szh, szl; };
-    auto gfae = lookup_fn<BOOL (WINAPI *)(const WCHAR *, int, FAD_ *)>("kernel32", "GetFileAttributesExW");
-    auto ft2loc = lookup_fn<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>("kernel32", "FileTimeToLocalFileTime");
-    auto ft2st = lookup_fn<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>("kernel32", "FileTimeToSystemTime");
-    auto st2vt = lookup_fn<INT (WINAPI *)(SYSTEMTIME_ *, double *)>("oleaut32", "SystemTimeToVariantTime");
+    auto gfae = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, int, FAD_ *)>(SC_API("kernel32", "GetFileAttributesExW"));
+    auto ft2loc = reinterpret_cast<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>(SC_API("kernel32", "FileTimeToLocalFileTime"));
+    auto ft2st = reinterpret_cast<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>(SC_API("kernel32", "FileTimeToSystemTime"));
+    auto st2vt = reinterpret_cast<INT (WINAPI *)(SYSTEMTIME_ *, double *)>(SC_API("oleaut32", "SystemTimeToVariantTime"));
     FAD_ fad = {};
     if (!gfae || !gfae(reinterpret_cast<const WCHAR *>(path.c_str()), 0, &fad))
         return is_folder ? CTL_E_PATHNOTFOUND_ : CTL_E_FILENOTFOUND_;
@@ -3641,9 +3637,9 @@ static HRESULT open_text_stream_file(const std::u16string &path, LONG io_mode, b
     if (path.empty()) return E_INVALIDARG;
     if (io_mode != 1 && io_mode != 2 && io_mode != 8) return E_INVALIDARG;
 
-    auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto sfp = lookup_fn<BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD)>("kernel32", "SetFilePointerEx");
-    auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(SC_API("kernel32", "CreateFileW"));
+    auto sfp = reinterpret_cast<BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD)>(SC_API("kernel32", "SetFilePointerEx"));
+    auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
     if (!cf) return E_FAIL;
 
     DWORD access = (io_mode == 1) ? 0x80000000u /* GENERIC_READ */
@@ -3727,9 +3723,9 @@ static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, b
 {
     std::vector<std::u16string> res;
     if (dir.empty()) return res;
-    auto fff = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>("kernel32", "FindFirstFileW");
-    auto fnf = lookup_fn<BOOL (WINAPI *)(HANDLE, WIN32_FIND_DATAW_ *)>("kernel32", "FindNextFileW");
-    auto fc  = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+    auto fff = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>(SC_API("kernel32", "FindFirstFileW"));
+    auto fnf = reinterpret_cast<BOOL (WINAPI *)(HANDLE, WIN32_FIND_DATAW_ *)>(SC_API("kernel32", "FindNextFileW"));
+    auto fc  = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "FindClose"));
     if (!fff || !fnf || !fc) return res;
     std::u16string pat = fso_build_path(dir, u"*");
     WIN32_FIND_DATAW_ fd = {};
@@ -3850,7 +3846,7 @@ public:
     HRESULT WINAPI get_DriveType(LONG *pdt) override
     {
         if (!pdt || !tt_mem_writable(pdt, sizeof(LONG))) return E_POINTER;
-        auto gdt = lookup_fn<UINT (WINAPI *)(const WCHAR *)>("kernel32", "GetDriveTypeW");
+        auto gdt = reinterpret_cast<UINT (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetDriveTypeW"));
         UINT t = (gdt && !root_.empty()) ? gdt(reinterpret_cast<const WCHAR *>(root_.c_str())) : 0;
         /* Win32 DRIVE_FIXED=3 -> DriveTypeConst Fixed=2 */
         switch (t) {
@@ -3873,7 +3869,7 @@ public:
         if (!pvarAvail || !tt_mem_writable(pvarAvail, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pvarAvail);
         uint64_t avail = 0, total = 0, freeb = 0;
-        auto gdf = lookup_fn<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("kernel32", "GetDiskFreeSpaceExW");
+        auto gdf = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>(SC_API("kernel32", "GetDiskFreeSpaceExW"));
         if (gdf && !root_.empty()) gdf(reinterpret_cast<const WCHAR *>(root_.c_str()), &avail, &total, &freeb);
         fso_set_size_variant(avail, pvarAvail);
         return S_OK;
@@ -3883,7 +3879,7 @@ public:
         if (!pvarFree || !tt_mem_writable(pvarFree, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pvarFree);
         uint64_t avail = 0, total = 0, freeb = 0;
-        auto gdf = lookup_fn<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("kernel32", "GetDiskFreeSpaceExW");
+        auto gdf = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>(SC_API("kernel32", "GetDiskFreeSpaceExW"));
         if (gdf && !root_.empty()) gdf(reinterpret_cast<const WCHAR *>(root_.c_str()), &avail, &total, &freeb);
         fso_set_size_variant(freeb, pvarFree);
         return S_OK;
@@ -3893,7 +3889,7 @@ public:
         if (!pvarTotal || !tt_mem_writable(pvarTotal, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pvarTotal);
         uint64_t avail = 0, total = 0, freeb = 0;
-        auto gdf = lookup_fn<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("kernel32", "GetDiskFreeSpaceExW");
+        auto gdf = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>(SC_API("kernel32", "GetDiskFreeSpaceExW"));
         if (gdf && !root_.empty()) gdf(reinterpret_cast<const WCHAR *>(root_.c_str()), &avail, &total, &freeb);
         fso_set_size_variant(total, pvarTotal);
         return S_OK;
@@ -3902,7 +3898,7 @@ public:
     {
         if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
         WCHAR vol[260] = {};
-        auto gvi = lookup_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("kernel32", "GetVolumeInformationW");
+        auto gvi = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>(SC_API("kernel32", "GetVolumeInformationW"));
         if (gvi && !root_.empty()) gvi(reinterpret_cast<const WCHAR *>(root_.c_str()), vol, 260, nullptr, nullptr, nullptr, nullptr, 0);
         return poke_bstr(pbstrName, tt_SysAllocString(vol));
     }
@@ -3910,10 +3906,10 @@ public:
     {
         std::u16string nm;
         if (!safe_read_wstr(pbstrName, &nm, true)) return E_INVALIDARG;
-        auto svl = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("kernel32", "SetVolumeLabelW");
+        auto svl = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>(SC_API("kernel32", "SetVolumeLabelW"));
         if (!svl || root_.empty()) return E_FAIL;
         if (svl(reinterpret_cast<const WCHAR *>(root_.c_str()), reinterpret_cast<const WCHAR *>(nm.c_str()))) return S_OK;
-        auto gle = lookup_fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+        auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(SC_API("kernel32", "GetLastError"));
         DWORD err = gle ? gle() : 5u;
         return (HRESULT)(0x80070000u | (err & 0xFFFFu));
     }
@@ -3921,7 +3917,7 @@ public:
     {
         if (!pbstrFileSystem || !tt_mem_writable(pbstrFileSystem, sizeof(BSTR))) return E_POINTER;
         WCHAR fs[64] = { 'N', 'T', 'F', 'S', 0 };
-        auto gvi = lookup_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("kernel32", "GetVolumeInformationW");
+        auto gvi = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>(SC_API("kernel32", "GetVolumeInformationW"));
         if (gvi && !root_.empty()) gvi(reinterpret_cast<const WCHAR *>(root_.c_str()), nullptr, 0, nullptr, nullptr, nullptr, fs, 64);
         return poke_bstr(pbstrFileSystem, tt_SysAllocString(fs));
     }
@@ -3929,7 +3925,7 @@ public:
     {
         if (!pulSerialNumber || !tt_mem_writable(pulSerialNumber, sizeof(LONG))) return E_POINTER;
         DWORD ser = 0;
-        auto gvi = lookup_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("kernel32", "GetVolumeInformationW");
+        auto gvi = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>(SC_API("kernel32", "GetVolumeInformationW"));
         if (gvi && !root_.empty()) gvi(reinterpret_cast<const WCHAR *>(root_.c_str()), nullptr, 0, &ser, nullptr, nullptr, nullptr, 0);
         *pulSerialNumber = (LONG)ser;
         return S_OK;
@@ -3937,7 +3933,7 @@ public:
     HRESULT WINAPI get_IsReady(VARIANT_BOOL *pfReady) override
     {
         if (!pfReady || !tt_mem_writable(pfReady, sizeof(VARIANT_BOOL))) return E_POINTER;
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = (gfa && !root_.empty()) ? gfa(reinterpret_cast<const WCHAR *>(root_.c_str())) : ~0u;
         *pfReady = (a != ~0u) ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
@@ -3952,7 +3948,7 @@ class DriveCollectionObj final : public IDriveCollection_ {
 public:
     DriveCollectionObj()
     {
-        auto gld = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetLogicalDrives");
+        auto gld = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetLogicalDrives"));
         DWORD mask = gld ? gld() : 4u;
         for (int i = 0; i < 26; i++) {
             if (mask & (1u << i)) {
@@ -4152,7 +4148,7 @@ public:
         std::u16string cur = snap_path();
         if (cur.empty()) return E_FAIL;
         std::u16string dst = fso_build_path(fso_get_parent_folder(cur), nn);
-        auto mv = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+        auto mv = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(SC_API("kernel32", "MoveFileExW"));
         if (!mv || !mv(reinterpret_cast<const WCHAR *>(cur.c_str()), reinterpret_cast<const WCHAR *>(dst.c_str()), 0))
             return E_FAIL;
         pthread_mutex_lock(&mu_); path_ = std::move(dst); pthread_mutex_unlock(&mu_);
@@ -4184,7 +4180,7 @@ public:
     {
         if (!pfa || !tt_mem_writable(pfa, sizeof(LONG))) return E_POINTER;
         std::u16string cur = snap_path();
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = (gfa && !cur.empty()) ? gfa(reinterpret_cast<const WCHAR *>(cur.c_str())) : ~0u;
         if (a == ~0u) return CTL_E_FILENOTFOUND_;
         *pfa = (LONG)(a & 0x0FFFu);
@@ -4193,7 +4189,7 @@ public:
     HRESULT WINAPI put_Attributes(LONG pfa) override
     {
         std::u16string cur = snap_path();
-        auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
+        auto sfa = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD)>(SC_API("kernel32", "SetFileAttributesW"));
         if (!sfa || cur.empty()) return E_FAIL;
         return sfa(reinterpret_cast<const WCHAR *>(cur.c_str()), (DWORD)pfa) ? S_OK : E_FAIL;
     }
@@ -4205,8 +4201,8 @@ public:
         if (!pvarSize || !tt_mem_writable(pvarSize, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pvarSize);
         std::u16string cur = snap_path();
-        auto fff = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>("kernel32", "FindFirstFileW");
-        auto fc  = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+        auto fff = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>(SC_API("kernel32", "FindFirstFileW"));
+        auto fc  = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "FindClose"));
         if (!fff || !fc || cur.empty()) return CTL_E_FILENOTFOUND_;
         WIN32_FIND_DATAW_ fd = {};
         HANDLE h = fff(reinterpret_cast<const WCHAR *>(cur.c_str()), &fd);
@@ -4243,7 +4239,7 @@ public:
         std::u16string dst;
         if (!safe_read_wstr(Destination, &dst, false) || dst.empty()) return E_INVALIDARG;
         std::u16string cur = snap_path();
-        auto mv = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+        auto mv = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(SC_API("kernel32", "MoveFileExW"));
         if (!mv || cur.empty()) return E_FAIL;
         if (!mv(reinterpret_cast<const WCHAR *>(cur.c_str()), reinterpret_cast<const WCHAR *>(dst.c_str()), 0))
             return E_FAIL;
@@ -4311,7 +4307,7 @@ public:
         std::u16string nm;
         if (variant_to_u16(&Key, &nm) < 0 || nm.empty()) return E_INVALIDARG;
         std::u16string full = fso_build_path(dir_, nm);
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || (a & 0x10u)) return CTL_E_FILENOTFOUND_;
         return poke_com(ppfile, make_file(full));
@@ -4403,7 +4399,7 @@ public:
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty()) return E_INVALIDARG;
         std::u16string full = fso_build_path(dir_, nm);
-        auto cd = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+        auto cd = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, void *)>(SC_API("kernel32", "CreateDirectoryW"));
         if (!cd || !cd(reinterpret_cast<const WCHAR *>(full.c_str()), nullptr)) return CTL_E_FILEALREADYEXISTS_;
         return poke_com(ppfolder, make_folder(full));
     }
@@ -4415,7 +4411,7 @@ public:
         std::u16string nm;
         if (variant_to_u16(&Key, &nm) < 0 || nm.empty()) return E_INVALIDARG;
         std::u16string full = fso_build_path(dir_, nm);
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || !(a & 0x10u)) return CTL_E_PATHNOTFOUND_;
         return poke_com(ppfolder, make_folder(full));
@@ -4463,13 +4459,13 @@ static bool is_regular_unix_file(const std::u16string &path)
 /* Try DeleteFileW first so file symlinks unlink directly without mutating the target's read-only bit (rev-590 L2/L5, rev-601 L2-R) */
 static HRESULT fso_delete_file(const std::u16string &path, bool force)
 {
-    auto df = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    auto df = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "DeleteFileW"));
     if (!df || path.empty()) return CTL_E_FILENOTFOUND_;
     if (df(reinterpret_cast<const WCHAR *>(path.c_str()))) return S_OK;
     DWORD err = fso_last_err();
     if (!force) return fso_map_win32_err(err, CTL_E_FILENOTFOUND_);
-    auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
+    auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
+    auto sfa = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD)>(SC_API("kernel32", "SetFileAttributesW"));
     if (!gfa || !sfa) return fso_map_win32_err(err, CTL_E_FILENOTFOUND_);
     DWORD a = gfa(reinterpret_cast<const WCHAR *>(path.c_str()));
     if (a == ~0u || !(a & 0x01u) || (a & 0x10u) || (a & 0x400u) || !is_regular_unix_file(path))
@@ -4489,8 +4485,8 @@ static HRESULT delete_folder_recursive(const std::u16string &dir, bool force = f
         ((dir.size() == 6 || (dir.size() == 7 && is_sep(dir[6]))) &&
          (!dir.compare(0, 4, u"\\\\?\\") || !dir.compare(0, 4, u"\\\\.\\")) && dir[5] == ':'))
         return CTL_E_PATHNOTFOUND_;
-    auto rd = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
-    auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto rd = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "RemoveDirectoryW"));
+    auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
     if (!rd || !gfa) return CTL_E_PATHNOTFOUND_;
     DWORD a = gfa(reinterpret_cast<const WCHAR *>(dir.c_str()));
     if (a == ~0u || !(a & 0x10u)) return CTL_E_PATHNOTFOUND_;
@@ -4505,14 +4501,14 @@ static HRESULT delete_folder_recursive(const std::u16string &dir, bool force = f
             if (hr < 0) return hr;
         }
         if (force && (a & 0x01u)) {
-            if (auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW"))
+            if (auto sfa = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD)>(SC_API("kernel32", "SetFileAttributesW")))
                 sfa(reinterpret_cast<const WCHAR *>(dir.c_str()), a & ~0x01u);
         }
     }
     if (rd(reinterpret_cast<const WCHAR *>(dir.c_str())) != FALSE) return S_OK;
     DWORD err = fso_last_err();
     if (force && !(a & 0x400u) && (a & 0x01u)) {
-        if (auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW"))
+        if (auto sfa = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD)>(SC_API("kernel32", "SetFileAttributesW")))
             sfa(reinterpret_cast<const WCHAR *>(dir.c_str()), a);
     }
     return fso_map_win32_err(err, CTL_E_PATHNOTFOUND_);
@@ -4526,9 +4522,9 @@ static bool fso_has_wildcards(const std::u16string &s)
 static std::vector<std::u16string> fso_glob_dirs(const std::u16string &pat, DWORD *err)
 {
     std::vector<std::u16string> out;
-    auto fff = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>("kernel32", "FindFirstFileW");
-    auto fnf = lookup_fn<BOOL (WINAPI *)(HANDLE, WIN32_FIND_DATAW_ *)>("kernel32", "FindNextFileW");
-    auto fc  = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+    auto fff = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>(SC_API("kernel32", "FindFirstFileW"));
+    auto fnf = reinterpret_cast<BOOL (WINAPI *)(HANDLE, WIN32_FIND_DATAW_ *)>(SC_API("kernel32", "FindNextFileW"));
+    auto fc  = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "FindClose"));
     if (!fff || !fnf || !fc) return out;
     std::u16string parent = fso_get_parent_folder(pat);
     WIN32_FIND_DATAW_ fd = {};
@@ -4568,8 +4564,8 @@ static HRESULT fso_copy_folder_tree(const std::u16string &src, const std::u16str
 {
     if (tt_stack_ends(65536)) return CTL_E_PATHNOTFOUND_;
     if (depth == 0 && fso_is_same_or_subpath(src, dst)) return CTL_E_PERMISSIONDENIED_;
-    auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    auto cd  = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+    auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
+    auto cd  = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, void *)>(SC_API("kernel32", "CreateDirectoryW"));
     auto cp  = tt_copy_file_over;
     if (!gfa || !cd || !cp) return E_FAIL;
     DWORD sa = gfa(reinterpret_cast<const WCHAR *>(src.c_str()));
@@ -4602,7 +4598,7 @@ static HRESULT fso_copy_folder_tree(const std::u16string &src, const std::u16str
 static HRESULT fso_copy_folder(const std::u16string &src, const std::u16string &dst, bool overwrite)
 {
     if (src.empty() || dst.empty()) return E_INVALIDARG;
-    auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
     if (!gfa) return E_FAIL;
     if (fso_has_wildcards(src)) {
         std::u16string dclean = fso_strip_trailing_seps(dst);
@@ -4636,8 +4632,8 @@ static HRESULT fso_move_folder(const std::u16string &src, const std::u16string &
 {
     if (src.empty() || dst.empty()) return E_INVALIDARG;
     if (is_sep(src.back())) return CTL_E_ILLEGALFUNCTIONCALL_;
-    auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    auto mv  = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+    auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
+    auto mv  = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(SC_API("kernel32", "MoveFileExW"));
     if (!gfa || !mv) return E_FAIL;
     if (fso_has_wildcards(src)) {
         std::u16string dclean = fso_strip_trailing_seps(dst);
@@ -4772,7 +4768,7 @@ public:
         std::u16string cur = snap_path();
         if (cur.empty()) return E_FAIL;
         std::u16string dst = fso_build_path(fso_get_parent_folder(cur), nn);
-        auto mv = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+        auto mv = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(SC_API("kernel32", "MoveFileExW"));
         if (!mv || !mv(reinterpret_cast<const WCHAR *>(cur.c_str()), reinterpret_cast<const WCHAR *>(dst.c_str()), 0))
             return E_FAIL;
         pthread_mutex_lock(&mu_); path_ = std::move(dst); pthread_mutex_unlock(&mu_);
@@ -4806,7 +4802,7 @@ public:
     {
         if (!pfa || !tt_mem_writable(pfa, sizeof(LONG))) return E_POINTER;
         std::u16string cur = snap_path();
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = (gfa && !cur.empty()) ? gfa(reinterpret_cast<const WCHAR *>(cur.c_str())) : ~0u;
         if (a == ~0u) return CTL_E_PATHNOTFOUND_;
         *pfa = (LONG)(a & 0x0FFFu);
@@ -4815,7 +4811,7 @@ public:
     HRESULT WINAPI put_Attributes(LONG pfa) override
     {
         std::u16string cur = snap_path();
-        auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
+        auto sfa = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD)>(SC_API("kernel32", "SetFileAttributesW"));
         if (!sfa || cur.empty()) return E_FAIL;
         return sfa(reinterpret_cast<const WCHAR *>(cur.c_str()), (DWORD)pfa) ? S_OK : E_FAIL;
     }
@@ -4839,7 +4835,7 @@ public:
         std::u16string dst;
         if (!safe_read_wstr(Destination, &dst, false) || dst.empty()) return E_INVALIDARG;
         std::u16string cur = snap_path();
-        auto mv = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+        auto mv = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(SC_API("kernel32", "MoveFileExW"));
         if (!mv || cur.empty() || !mv(reinterpret_cast<const WCHAR *>(cur.c_str()), reinterpret_cast<const WCHAR *>(dst.c_str()), 0))
             return E_FAIL;
         pthread_mutex_lock(&mu_); path_ = std::move(dst); pthread_mutex_unlock(&mu_);
@@ -4878,7 +4874,7 @@ public:
         if (!safe_read_wstr(FileName, &fn, false) || fn.empty()) return E_INVALIDARG;
         std::u16string full = fso_build_path(snap_path(), fn);
         if (Overwrite == VARIANT_FALSE) {
-            auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+            auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
             if (gfa && gfa(reinterpret_cast<const WCHAR *>(full.c_str())) != ~0u) return CTL_E_FILEALREADYEXISTS_;
         }
         return open_text_stream_file(full, 2 /* ForWriting */, true, Unicode ? -1 : 0, ppts);
@@ -5227,7 +5223,7 @@ public:
                            (d.size() == 2 && d[1] == ':') ||
                            (d.size() == 3 && d[1] == ':' && is_sep(d[2])));
         if (!valid_spec) return S_OK;
-        auto gld = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetLogicalDrives");
+        auto gld = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetLogicalDrives"));
         if (gld && (gld() & (1u << (ch - 'A')))) *pfExists = VARIANT_TRUE;
         return S_OK;
     }
@@ -5237,7 +5233,7 @@ public:
         *pfExists = VARIANT_FALSE;
         std::u16string p;
         if (!safe_read_wstr(FileSpec, &p, true) || p.empty()) return S_OK;
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(p.c_str())) : ~0u;
         if (a != ~0u && !(a & 0x10u)) *pfExists = VARIANT_TRUE;
         return S_OK;
@@ -5248,7 +5244,7 @@ public:
         *pfExists = VARIANT_FALSE;
         std::u16string p;
         if (!safe_read_wstr(FolderSpec, &p, true) || p.empty()) return S_OK;
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(p.c_str())) : ~0u;
         if (a != ~0u && (a & 0x10u)) *pfExists = VARIANT_TRUE;
         return S_OK;
@@ -5266,7 +5262,7 @@ public:
                            (d.size() == 2 && d[1] == ':') ||
                            (d.size() == 3 && d[1] == ':' && (d[2] == '\\' || d[2] == '/')));
         if (!valid_spec) return E_INVALIDARG;
-        auto gld = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetLogicalDrives");
+        auto gld = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetLogicalDrives"));
         if (!gld || !(gld() & (1u << (ch - 'A')))) return CTL_E_DEVICEUNAVAILABLE_;
         std::u16string root;
         root.push_back(ch); root.push_back(':'); root.push_back('\\');
@@ -5279,7 +5275,7 @@ public:
         std::u16string p;
         if (!safe_read_wstr(FilePath, &p, false) || p.empty()) return E_INVALIDARG;
         std::u16string full = fso_full_path(p);
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || (a & 0x10u)) return CTL_E_FILENOTFOUND_;
         return poke_com(ppfile, make_file(full));
@@ -5291,7 +5287,7 @@ public:
         std::u16string p;
         if (!safe_read_wstr(FolderPath, &p, false) || p.empty()) return E_INVALIDARG;
         std::u16string full = fso_full_path(p);
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         DWORD a = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : ~0u;
         if (a == ~0u || !(a & 0x10u)) return CTL_E_PATHNOTFOUND_;
         return poke_com(ppfolder, make_folder(full));
@@ -5307,15 +5303,15 @@ public:
             if (!tt::try_vec_grow(buf, cap)) return E_OUTOFMEMORY;
             buf.resize(cap);
             if (SpecialFolder == 0) { /* WindowsFolder */
-                auto fn = lookup_fn<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
+                auto fn = reinterpret_cast<UINT (WINAPI *)(WCHAR *, UINT)>(SC_API("kernel32", "GetWindowsDirectoryW"));
                 if (!fn) return E_FAIL;
                 n = fn(buf.data(), cap);
             } else if (SpecialFolder == 1) { /* SystemFolder */
-                auto fn = lookup_fn<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetSystemDirectoryW");
+                auto fn = reinterpret_cast<UINT (WINAPI *)(WCHAR *, UINT)>(SC_API("kernel32", "GetSystemDirectoryW"));
                 if (!fn) return E_FAIL;
                 n = fn(buf.data(), cap);
             } else if (SpecialFolder == 2) { /* TemporaryFolder */
-                auto fn = lookup_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+                auto fn = reinterpret_cast<DWORD (WINAPI *)(DWORD, WCHAR *)>(SC_API("kernel32", "GetTempPathW"));
                 if (!fn) return E_FAIL;
                 n = fn(cap, buf.data());
             } else {
@@ -5346,7 +5342,7 @@ public:
         std::u16string s, d;
         if (!safe_read_wstr(Source, &s, false) || !safe_read_wstr(Destination, &d, false) || s.empty() || d.empty())
             return E_INVALIDARG;
-        auto mv = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+        auto mv = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(SC_API("kernel32", "MoveFileExW"));
         if (!mv) return E_FAIL;
         if (!mv(reinterpret_cast<const WCHAR *>(s.c_str()), reinterpret_cast<const WCHAR *>(d.c_str()), 0))
             return fso_map_win32_err(fso_last_err(), E_FAIL);
@@ -5364,7 +5360,7 @@ public:
         std::u16string s, d;
         if (!safe_read_wstr(Source, &s, false) || !safe_read_wstr(Destination, &d, false) || s.empty() || d.empty())
             return E_INVALIDARG;
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         if (gfa) {
             DWORD a = gfa(reinterpret_cast<const WCHAR *>(s.c_str()));
             if (a == ~0u || (a & 0x10u)) return CTL_E_FILENOTFOUND_;
@@ -5390,7 +5386,7 @@ public:
         std::u16string p;
         if (!safe_read_wstr(Path, &p, false) || p.empty()) return E_INVALIDARG;
         std::u16string full = fso_full_path(p);
-        auto cd = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+        auto cd = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, void *)>(SC_API("kernel32", "CreateDirectoryW"));
         if (!cd || !cd(reinterpret_cast<const WCHAR *>(full.c_str()), nullptr)) return CTL_E_FILEALREADYEXISTS_;
         return poke_com(ppfolder, make_folder(full));
     }
@@ -5401,7 +5397,7 @@ public:
         std::u16string fn;
         if (!safe_read_wstr(FileName, &fn, false) || fn.empty()) return E_INVALIDARG;
         if (Overwrite == VARIANT_FALSE) {
-            auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+            auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
             if (gfa && gfa(reinterpret_cast<const WCHAR *>(fn.c_str())) != ~0u) return CTL_E_FILEALREADYEXISTS_;
         }
         return open_text_stream_file(fn, 2 /* ForWriting */, true, Unicode ? -1 : 0, ppts);
@@ -5424,7 +5420,7 @@ public:
         else if (StandardStreamType == 1) { std_id = (DWORD)-11; mode = 2; }
         else if (StandardStreamType == 2) { std_id = (DWORD)-12; mode = 2; }
         else return E_INVALIDARG;
-        auto gsh = lookup_fn<HANDLE (WINAPI *)(DWORD)>("kernel32", "GetStdHandle");
+        auto gsh = reinterpret_cast<HANDLE (WINAPI *)(DWORD)>(SC_API("kernel32", "GetStdHandle"));
         HANDLE h = gsh ? gsh(std_id) : (HANDLE)(LONG_PTR)-1;
         if (!h || h == (HANDLE)(LONG_PTR)-1) return E_FAIL;
         auto *ts = new (std::nothrow) FileTextStreamObj(h, mode, Unicode != VARIANT_FALSE, false);
@@ -5437,12 +5433,12 @@ public:
         if (!FileVersion || !tt_mem_writable(FileVersion, sizeof(BSTR))) return E_POINTER;
         std::u16string fn;
         if (!safe_read_wstr(FileName, &fn, false)) return E_INVALIDARG;
-        auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto gfa = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "GetFileAttributesW"));
         if (gfa && gfa(reinterpret_cast<const WCHAR *>(fn.c_str())) == ~0u)
             return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-        auto gvis = lookup_fn<DWORD (WINAPI *)(const WCHAR *, DWORD *)>("version", "GetFileVersionInfoSizeW");
-        auto gvi  = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, void *)>("version", "GetFileVersionInfoW");
-        auto vqv  = lookup_fn<BOOL (WINAPI *)(const void *, const WCHAR *, void **, UINT *)>("version", "VerQueryValueW");
+        auto gvis = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, DWORD *)>(SC_API("version", "GetFileVersionInfoSizeW"));
+        auto gvi  = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, void *)>(SC_API("version", "GetFileVersionInfoW"));
+        auto vqv  = reinterpret_cast<BOOL (WINAPI *)(const void *, const WCHAR *, void **, UINT *)>(SC_API("version", "VerQueryValueW"));
         DWORD dummy = 0;
         DWORD sz = (gvis && gvi && vqv) ? gvis(reinterpret_cast<const WCHAR *>(fn.c_str()), &dummy) : 0;
         if (sz > 0) {
@@ -5631,7 +5627,7 @@ class WshCollectionObj final : public IWshCollection_ {
 
     static std::u16string query_csidl(int csidl)
     {
-        auto shg = lookup_fn<HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *)>("shell32", "SHGetFolderPathW");
+        auto shg = reinterpret_cast<HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *)>(SC_API("shell32", "SHGetFolderPathW"));
         WCHAR buf[1024] = {};
         if (shg && shg(nullptr, csidl, nullptr, 0, buf) >= 0) {
             return std::u16string(reinterpret_cast<const char16_t *>(buf));
@@ -5792,8 +5788,8 @@ class WshEnvironmentObj final : public IWshEnvironment_ {
     static std::vector<std::u16string> snapshot_env()
     {
         std::vector<std::u16string> out;
-        auto ges = lookup_fn<WCHAR *(WINAPI *)()>("kernel32", "GetEnvironmentStringsW");
-        auto fes = lookup_fn<BOOL (WINAPI *)(WCHAR *)>("kernel32", "FreeEnvironmentStringsW");
+        auto ges = reinterpret_cast<WCHAR *(WINAPI *)()>(SC_API("kernel32", "GetEnvironmentStringsW"));
+        auto fes = reinterpret_cast<BOOL (WINAPI *)(WCHAR *)>(SC_API("kernel32", "FreeEnvironmentStringsW"));
         if (!ges) return out;
         WCHAR *block = ges();
         if (!block) return out;
@@ -5887,7 +5883,7 @@ public:
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, true)) return E_INVALIDARG;
         if (nm.empty()) return finish_bstr(nullptr, 0);
-        auto gev = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
+        auto gev = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(SC_API("kernel32", "GetEnvironmentVariableW"));
         if (!gev) return finish_bstr(nullptr, 0);
         DWORD need = gev(reinterpret_cast<const WCHAR *>(nm.c_str()), nullptr, 0);
         if (need == 0) return finish_bstr(nullptr, 0);
@@ -5905,7 +5901,7 @@ public:
     {
         std::u16string nm, val;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty() || !safe_read_wstr(Value, &val, true)) return E_INVALIDARG;
-        auto sev = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("kernel32", "SetEnvironmentVariableW");
+        auto sev = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>(SC_API("kernel32", "SetEnvironmentVariableW"));
         return (sev && sev(reinterpret_cast<const WCHAR *>(nm.c_str()), reinterpret_cast<const WCHAR *>(val.c_str()))) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI Count(LONG *out_Count) override
@@ -5939,7 +5935,7 @@ public:
     {
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty()) return E_INVALIDARG;
-        auto sev = lookup_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("kernel32", "SetEnvironmentVariableW");
+        auto sev = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>(SC_API("kernel32", "SetEnvironmentVariableW"));
         return (sev && sev(reinterpret_cast<const WCHAR *>(nm.c_str()), nullptr)) ? S_OK : E_FAIL;
     }
 };
@@ -5954,7 +5950,7 @@ class WshExecObj final : public IWshExec_ {
     ~WshExecObj()
     {
         if (proc_) {
-            auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
             if (ch) ch(proc_);
         }
     }
@@ -6016,7 +6012,7 @@ public:
     {
         if (!Status || !tt_mem_writable(Status, sizeof(LONG))) return E_POINTER;
         if (proc_) {
-            auto gec = lookup_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess");
+            auto gec = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD *)>(SC_API("kernel32", "GetExitCodeProcess"));
             DWORD ec = 0;
             if (gec && gec(proc_, &ec)) {
                 if (ec == 259 /* STILL_ACTIVE */) { *Status = 0; return S_OK; }
@@ -6061,7 +6057,7 @@ public:
     {
         if (!code || !tt_mem_writable(code, sizeof(int32_t))) return E_POINTER;
         if (proc_) {
-            auto gec = lookup_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess");
+            auto gec = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD *)>(SC_API("kernel32", "GetExitCodeProcess"));
             DWORD ec = 0;
             if (gec && gec(proc_, &ec) && ec != 259 /* STILL_ACTIVE */)
                 __atomic_store_n(&exit_code_, (int32_t)ec, __ATOMIC_RELEASE);
@@ -6072,7 +6068,7 @@ public:
     HRESULT WINAPI Terminate() override
     {
         if (proc_) {
-            auto tp = lookup_fn<BOOL (WINAPI *)(HANDLE, UINT)>("kernel32", "TerminateProcess");
+            auto tp = reinterpret_cast<BOOL (WINAPI *)(HANDLE, UINT)>(SC_API("kernel32", "TerminateProcess"));
             if (tp) tp(proc_, 1);
         }
         __atomic_store_n(&status_, 1, __ATOMIC_RELEASE);
@@ -6605,7 +6601,7 @@ public:
     }
     static std::u16string expand_env_u16(const std::u16string &src)
     {
-        auto ees = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+        auto ees = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(SC_API("kernel32", "ExpandEnvironmentStringsW"));
         if (!ees) return src;
         DWORD need = ees(reinterpret_cast<const WCHAR *>(src.c_str()), nullptr, 0);
         if (need == 0) return src;
@@ -6626,9 +6622,9 @@ public:
             HANDLE hStdInput, hStdOutput, hStdError;
         };
         struct PROCESS_INFORMATION_ { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; };
-        auto cp = lookup_fn<BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, STARTUPINFOW_ *, PROCESS_INFORMATION_ *)>("kernel32", "CreateProcessW");
-        auto gle = lookup_fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-        auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto cp = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, STARTUPINFOW_ *, PROCESS_INFORMATION_ *)>(SC_API("kernel32", "CreateProcessW"));
+        auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(SC_API("kernel32", "GetLastError"));
+        auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
         if (!cp) { *out_err = 2; return false; }
 
         std::u16string expanded = expand_env_u16(raw_cmd);
@@ -6707,14 +6703,14 @@ public:
 
         int32_t code = 0;
         if (wait && hproc) {
-            auto wfso = lookup_fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-            auto gec = lookup_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess");
+            auto wfso = reinterpret_cast<DWORD (WINAPI *)(HANDLE, DWORD)>(SC_API("kernel32", "WaitForSingleObject"));
+            auto gec = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD *)>(SC_API("kernel32", "GetExitCodeProcess"));
             if (wfso) wfso(hproc, 0xFFFFFFFFu);
             DWORD ec = 0;
             if (gec && gec(hproc, &ec)) code = (int32_t)ec;
         }
         if (hproc) {
-            auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
             if (ch) ch(hproc);
         }
         *out_ExitCode = code;
@@ -6759,7 +6755,7 @@ public:
             *out_Button = -1;
             return S_OK;
         }
-        auto mbto = lookup_fn<int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT, WORD, DWORD)>("user32", "MessageBoxTimeoutW");
+        auto mbto = reinterpret_cast<int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT, WORD, DWORD)>(SC_API("user32", "MessageBoxTimeoutW"));
         if (!mbto) { *out_Button = (seconds > 0) ? -1 : 1; return S_OK; }
         DWORD ms = (seconds > 0) ? ((seconds > 2000000) ? 2000000000u : (DWORD)seconds * 1000u) : 0xFFFFFFFFu;
         int ret = mbto(nullptr, reinterpret_cast<const WCHAR *>(text.c_str()),
@@ -6784,7 +6780,7 @@ public:
         *out_Dst = nullptr;
         std::u16string src;
         if (!safe_read_wstr(Src, &src, true)) return E_INVALIDARG;
-        auto ees = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+        auto ees = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(SC_API("kernel32", "ExpandEnvironmentStringsW"));
         if (!ees) return poke_bstr(out_Dst, alloc_bstr(src));
         DWORD need = ees(reinterpret_cast<const WCHAR *>(src.c_str()), nullptr, 0);
         if (need == 0) return poke_bstr(out_Dst, tt_SysAllocStringLen(nullptr, 0));
@@ -6804,9 +6800,9 @@ public:
         bool is_key = false;
         if (!parse_wsh_reg_path(nm, &hive, &subkey, &val, &is_key)) return (HRESULT)0x80070003u /* ERROR_PATH_NOT_FOUND */;
 
-        auto ropen  = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-        auto rquery = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
-        auto rclose = lookup_fn<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+        auto ropen  = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>(SC_API("advapi32", "RegOpenKeyExW"));
+        auto rquery = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>(SC_API("advapi32", "RegQueryValueExW"));
+        auto rclose = reinterpret_cast<LONG (WINAPI *)(HANDLE)>(SC_API("advapi32", "RegCloseKey"));
         if (!ropen || !rquery || !rclose) return E_FAIL;
 
         HANDLE hkey = nullptr;
@@ -6862,7 +6858,7 @@ public:
             return S_OK;
         }
         if (type == 3 /* REG_BINARY */) {
-            auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
+            auto sacv = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(SC_API("oleaut32", "SafeArrayCreateVector"));
             if (!sacv) return E_FAIL;
             SAFEARRAY *sa = sacv(VT_VARIANT, 0, cb);
             if (!sa) return E_OUTOFMEMORY;
@@ -6886,8 +6882,8 @@ public:
                 count++;
                 if (pos < chars) pos++;
             }
-            auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-            auto sad  = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+            auto sacv = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(SC_API("oleaut32", "SafeArrayCreateVector"));
+            auto sad  = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy"));
             if (!sacv) return E_FAIL;
             SAFEARRAY *sa = sacv(VT_VARIANT, 0, (ULONG)count);
             if (!sa) return E_OUTOFMEMORY;
@@ -6945,9 +6941,9 @@ public:
         bool is_key = false;
         if (!parse_wsh_reg_path(nm, &hive, &subkey, &vname_s, &is_key)) return E_INVALIDARG;
 
-        auto rcreate = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
-        auto rset    = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
-        auto rclose  = lookup_fn<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+        auto rcreate = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>(SC_API("advapi32", "RegCreateKeyExW"));
+        auto rset    = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>(SC_API("advapi32", "RegSetValueExW"));
+        auto rclose  = reinterpret_cast<LONG (WINAPI *)(HANDLE)>(SC_API("advapi32", "RegCloseKey"));
         if (!rcreate || !rset || !rclose) return E_FAIL;
 
         HANDLE hkey = nullptr;
@@ -6955,7 +6951,7 @@ public:
                            0x20006 /* KEY_WRITE */, nullptr, &hkey, nullptr);
         if (err != 0) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         tt::UnwindUndo hkey_u(hkey, [](void *x) {
-            if (auto fn = lookup_fn<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey"))
+            if (auto fn = reinterpret_cast<LONG (WINAPI *)(HANDLE)>(SC_API("advapi32", "RegCloseKey")))
                 fn(static_cast<HANDLE>(x));
         });
 
@@ -6986,14 +6982,14 @@ public:
 
         if (is_key) {
             if (subkey.empty()) return E_INVALIDARG;
-            auto rdk = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW");
+            auto rdk = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *)>(SC_API("advapi32", "RegDeleteKeyW"));
             if (!rdk) return E_FAIL;
             LONG err = rdk(hive, reinterpret_cast<const WCHAR *>(subkey.c_str()));
             return (err == 0) ? S_OK : (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
-        auto ropen  = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-        auto rdv    = lookup_fn<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteValueW");
-        auto rclose = lookup_fn<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+        auto ropen  = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>(SC_API("advapi32", "RegOpenKeyExW"));
+        auto rdv    = reinterpret_cast<LONG (WINAPI *)(HANDLE, const WCHAR *)>(SC_API("advapi32", "RegDeleteValueW"));
+        auto rclose = reinterpret_cast<LONG (WINAPI *)(HANDLE)>(SC_API("advapi32", "RegCloseKey"));
         if (!ropen || !rdv || !rclose) return E_FAIL;
         HANDLE hkey = nullptr;
         LONG err = ropen(hive, reinterpret_cast<const WCHAR *>(subkey.c_str()), 0, 0x20006 /* KEY_WRITE */, &hkey);
@@ -7033,7 +7029,7 @@ public:
         auto *ex = new (std::nothrow) WshExecObj(0, (int32_t)pid, 0, hproc);
         if (!ex) {
             if (hproc) {
-                auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+                auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
                 if (ch) ch(hproc);
             }
             return E_OUTOFMEMORY;
@@ -7045,7 +7041,7 @@ public:
     {
         if (!out_Directory || !tt_mem_writable(out_Directory, sizeof(BSTR))) return E_POINTER;
         *out_Directory = nullptr;
-        auto gcd = lookup_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetCurrentDirectoryW");
+        auto gcd = reinterpret_cast<DWORD (WINAPI *)(DWORD, WCHAR *)>(SC_API("kernel32", "GetCurrentDirectoryW"));
         if (!gcd) return E_FAIL;
         DWORD need = gcd(0, nullptr);
         if (need == 0) return poke_bstr(out_Directory, tt_SysAllocStringLen(nullptr, 0));
@@ -7065,9 +7061,9 @@ public:
     {
         std::u16string d;
         if (!safe_read_wstr(out_Directory, &d, false) || d.empty()) return E_INVALIDARG;
-        auto scd = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "SetCurrentDirectoryW");
+        auto scd = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(SC_API("kernel32", "SetCurrentDirectoryW"));
         if (scd && scd(reinterpret_cast<const WCHAR *>(d.c_str()))) return S_OK;
-        auto gle = lookup_fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+        auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(SC_API("kernel32", "GetLastError"));
         DWORD err = gle ? gle() : 2;
         return (HRESULT)(0x80070000u | (err & 0xFFFFu));
     }
@@ -7238,7 +7234,7 @@ public:
     {
         *found = false;
         *out_bstr = nullptr;
-        auto gev = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
+        auto gev = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>(SC_API("kernel32", "GetEnvironmentVariableW"));
         if (!gev) return S_OK;
         WCHAR sbuf[256];
         DWORD n = gev(name, sbuf, 256);
@@ -7294,7 +7290,7 @@ public:
         if (!out_UserName || !tt_mem_writable(out_UserName, sizeof(BSTR))) return E_POINTER;
         BSTR nil = nullptr;
         if (!tt_poke_copy(out_UserName, &nil, sizeof(BSTR))) return E_POINTER;
-        auto gun = lookup_fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("advapi32", "GetUserNameW");
+        auto gun = reinterpret_cast<BOOL (WINAPI *)(WCHAR *, DWORD *)>(SC_API("advapi32", "GetUserNameW"));
         BSTR b = nullptr;
         if (gun) {
             WCHAR sbuf[256] = {};
@@ -7341,7 +7337,7 @@ public:
         if (!out_ComputerName || !tt_mem_writable(out_ComputerName, sizeof(BSTR))) return E_POINTER;
         BSTR nil = nullptr;
         if (!tt_poke_copy(out_ComputerName, &nil, sizeof(BSTR))) return E_POINTER;
-        auto gcn = lookup_fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
+        auto gcn = reinterpret_cast<BOOL (WINAPI *)(WCHAR *, DWORD *)>(SC_API("kernel32", "GetComputerNameW"));
         BSTR b = nullptr;
         if (gcn) {
             WCHAR sbuf[256] = {};
@@ -9732,7 +9728,7 @@ constexpr size_t SCRIPT_DIMS_MAX = 60;             /* dimensions of a VBScript a
     if (!probe_safearray_hdr(src, &hdr, bnds, SCRIPT_DIMS_MAX)) return false;
     const USHORT nd = hdr.cDims;
     for (USHORT d = 0; d < nd / 2; d++) std::swap(bnds[d], bnds[nd - 1 - d]);
-    auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
+    auto sac = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>(SC_API("oleaut32", "SafeArrayCreate"));
     *out = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
     return true;
 }
@@ -10515,7 +10511,7 @@ public:
     /* ReDim Preserve that only adds elements: done in the variable's array itself, not in copies of it. False: nothing done. */
     bool grow_array(const std::u16string &nm, SAFEARRAYBOUND *bounds, size_t dims, bool declared)
     {
-        auto redim = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayRedim");
+        auto redim = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAYBOUND *)>(SC_API("oleaut32", "SafeArrayRedim"));
         pthread_mutex_lock(&mu_);
         const int idx = find_prop_locked(nm, is_vbs());
         Prop *p = idx >= 0 ? &props_[(size_t)idx] : nullptr;
@@ -10537,7 +10533,7 @@ public:
      * clear without the lock. False: nothing done (no such element, or somebody reads the array: change a copy of it). */
     bool put_element(const std::u16string &nm, const std::vector<std::vector<LONG>> &idxs, VARIANT *val, bool declared)
     {
-        auto at = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>("oleaut32", "SafeArrayPtrOfIndex");
+        auto at = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>(SC_API("oleaut32", "SafeArrayPtrOfIndex"));
         pthread_mutex_lock(&mu_);
         const int i = find_prop_locked(nm, is_vbs());
         Prop *p = i >= 0 ? &props_[(size_t)i] : nullptr;
@@ -11106,7 +11102,7 @@ public:
         ComBox<IActiveScriptSite_> site_ref;
         uint32_t reported_before = 0;
         if (state_) {
-            auto gct = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
+            auto gct = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetCurrentThreadId"));
             DWORD cur_tid = gct ? gct() : 1;
             pthread_mutex_lock(&state_->mu);
             site_ref = state_->site;
@@ -11669,7 +11665,7 @@ public:
                     if (cur_vb && (cur_vb->v.vt & VT_ARRAY) && script_sa_is_variant(cur_vb->v.parray, pdp->cArgs - 1)) {
                         size_t abytes = 0;
                         if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
-                            auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+                            auto sape = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
                             tt::BoxVec<LONG> idxs;
                             if (!idxs.v || !tt::try_vec_grow(*idxs.v, pdp->cArgs - 1)) return E_OUTOFMEMORY;
                             idxs.v->resize(pdp->cArgs - 1);
@@ -11820,7 +11816,7 @@ public:
                 size_t abytes = 0;
                 if (use_dp->rgvarg && tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
                     tt_mem_readable(use_dp->rgvarg, abytes)) {
-                    auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
+                    auto sage = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayGetElement"));
                     tt::BoxVec<LONG> idxs;
                     if (!idxs.v || !tt::try_vec_grow(*idxs.v, use_dp->cArgs)) return E_OUTOFMEMORY;
                     idxs.v->resize(use_dp->cArgs);
@@ -12345,7 +12341,7 @@ struct VbsHostRefs {
                     VARIANT arrv; tt_VariantInit(&arrv);
                     if (r.owner->ptr->get_member(r.name, &arrv) && (arrv.vt & VT_ARRAY) &&
                         script_sa_is_variant(arrv.parray, (UINT)r.elem_idxs.size())) {
-                        auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+                        auto sape = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
                         if (sape) {
                             VARIANT c; tt_VariantInit(&c); tt_VariantCopy(&c, &args[r.arg]);
                             if (SUCCEEDED(sape(arrv.parray, const_cast<LONG *>(r.elem_idxs.data()), &c)))
@@ -13022,8 +13018,8 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
                                             const std::u16string &progid,
                                             VARIANT *out)
 {
-    auto clsid_from = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
-    auto co_create = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    auto clsid_from = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(SC_API("ole32", "CLSIDFromProgID"));
+    auto co_create = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(SC_API("ole32", "CoCreateInstance"));
     GUID clsid = {};
     if (!clsid_from || !co_create ||
         FAILED(clsid_from(reinterpret_cast<const WCHAR *>(progid.c_str()), &clsid)))
@@ -13637,7 +13633,7 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs)
     }
     case VT_DATE: {
         if (!vbs) return script_format_js_date_local(script_ole_date_to_js_ms(v.date));
-        auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
+        auto vct = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeType"));
         if (vct) {
             VARIANT s; tt_VariantInit(&s);
             if (SUCCEEDED(vct(&s, &v, 0, VT_BSTR)) && s.vt == VT_BSTR) {
@@ -13799,7 +13795,7 @@ static HRESULT script_sa_get_var(SAFEARRAY *psa, VARTYPE arr_vt, std::vector<LON
     SAFEARRAY hdr = {};
     if (!probe_safearray_hdr(psa, &hdr, nullptr, 0) || idxs.empty() || hdr.cDims != (USHORT)idxs.size())
         return DISP_E_BADINDEX;
-    auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
+    auto sage = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayGetElement"));
     if (!sage) return E_FAIL;
     if (hdr.fFeatures & 0x0800u /* FADF_VARIANT */) {
         VARIANT tmp; tt_VariantInit(&tmp);
@@ -15706,8 +15702,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (!out) { a->Release(); return S_OK; }
         std::u16string sep = u", ";
         {
-            auto gudi = lookup_fn<LCID (WINAPI *)()>("kernel32", "GetUserDefaultLCID");
-            auto gli = lookup_fn<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+            auto gudi = reinterpret_cast<LCID (WINAPI *)()>(SC_API("kernel32", "GetUserDefaultLCID"));
+            auto gli = reinterpret_cast<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(SC_API("kernel32", "GetLocaleInfoW"));
             WCHAR sb[16] = {};
             if (gudi && gli && gli(gudi(), 0x0000000Cu /* LOCALE_SLIST */, sb, 16) > 0 && sb[0]) {
                 sep = std::u16string(reinterpret_cast<const char16_t *>(sb)) + u" ";
@@ -17037,7 +17033,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         VARIANT sv; tt_VariantInit(&sv);
         LONG d = 0;
         if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
-            auto sgd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
+            auto sgd = reinterpret_cast<UINT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayGetDim"));
             if (sgd) d = (LONG)sgd(sv.parray);
         }
         tt_VariantClear(&sv);
@@ -17054,8 +17050,9 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         HRESULT hr = (HRESULT)0x800A0009u; /* JS_E_SUBSCRIPT_OUT_OF_RANGE */
         LONG bnd = 0;
         if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
-            auto sgb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(
-                "oleaut32", bid == JSB_VBARRAY_LBOUND ? "SafeArrayGetLBound" : "SafeArrayGetUBound");
+            typedef HRESULT (WINAPI *sgb_t)(SAFEARRAY *, UINT, LONG *);
+            auto sgb = (bid == JSB_VBARRAY_LBOUND) ? (sgb_t)SC_API("oleaut32", "SafeArrayGetLBound")
+                                                   : (sgb_t)SC_API("oleaut32", "SafeArrayGetUBound");
             if (sgb && SUCCEEDED(sgb(sv.parray, dim, &bnd))) hr = S_OK;
         }
         tt_VariantClear(&sv);
@@ -17070,7 +17067,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         VARIANT sv; tt_VariantInit(&sv);
         HRESULT hr = (HRESULT)0x800A0009u;
         if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
-            auto sgd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
+            auto sgd = reinterpret_cast<UINT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayGetDim"));
             UINT dims = sgd ? sgd(sv.parray) : 0;
             if (dims > 0 && args.size() >= dims) {
                 std::vector<LONG> idxs(dims);
@@ -17091,9 +17088,9 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         VARIANT sv; tt_VariantInit(&sv);
         size_t out_idx = 0;
         if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
-            auto sgd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
-            auto sgl = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-            auto sgu = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
+            auto sgd = reinterpret_cast<UINT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayGetDim"));
+            auto sgl = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(SC_API("oleaut32", "SafeArrayGetLBound"));
+            auto sgu = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(SC_API("oleaut32", "SafeArrayGetUBound"));
             UINT dims = sgd ? sgd(sv.parray) : 0;
             if (dims > 0 && sgl && sgu) {
                 std::vector<LONG> lb(dims), ub(dims), cur(dims);
@@ -17652,7 +17649,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                     if (is_num && script_to_number(args[0], &dv, true)) {
                         next_l = (LCID)script_double_to_long(dv);
                     } else {
-                        auto ln2l = lookup_fn<LCID (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "LocaleNameToLCID");
+                        auto ln2l = reinterpret_cast<LCID (WINAPI *)(const WCHAR *, DWORD)>(SC_API("kernel32", "LocaleNameToLCID"));
                         LCID resolved = ln2l ? ln2l(reinterpret_cast<const WCHAR *>(ls.c_str()), 0) : 0;
                         if (!resolved) return vbs_err(447, u"Object doesn't support current locale setting");
                         next_l = resolved;
@@ -17664,10 +17661,10 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                     next_l = (LCID)script_double_to_long(dv);
                 }
                 if (next_l == 0) {
-                    auto gudl = lookup_fn<LCID (WINAPI *)()>("kernel32", "GetUserDefaultLCID");
+                    auto gudl = reinterpret_cast<LCID (WINAPI *)()>(SC_API("kernel32", "GetUserDefaultLCID"));
                     next_l = gudl ? gudl() : def_l;
                 } else {
-                    auto ivl = lookup_fn<BOOL (WINAPI *)(LCID, DWORD)>("kernel32", "IsValidLocale");
+                    auto ivl = reinterpret_cast<BOOL (WINAPI *)(LCID, DWORD)>(SC_API("kernel32", "IsValidLocale"));
                     if (ivl && !ivl(next_l, 1 /* LCID_INSTALLED */))
                         return vbs_err(447, u"Object doesn't support current locale setting");
                 }
@@ -17843,7 +17840,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         }
         LCID lc = 0x0409;
         if (st) { pthread_mutex_lock(&st->mu); lc = st->lcid; pthread_mutex_unlock(&st->mu); }
-        auto vctex = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>("oleaut32", "VariantChangeTypeEx");
+        auto vctex = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeTypeEx"));
         VARIANT rv; tt_VariantInit(&rv);
         HRESULT chr = vctex ? vctex(&rv, &args[0], lc, 0, target_vt) : E_FAIL;
         if (FAILED(chr) && target_vt == VT_DATE && args[0].vt == VT_BSTR && vctex) {
@@ -17872,7 +17869,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (args[0].vt == VT_DISPATCH && !args[0].pdispVal) return vbs_err(91, u"Object variable not set");
         LCID lc = 0x0409;
         if (st) { pthread_mutex_lock(&st->mu); lc = st->lcid; pthread_mutex_unlock(&st->mu); }
-        auto vctex = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>("oleaut32", "VariantChangeTypeEx");
+        auto vctex = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeTypeEx"));
         VARIANT rv; tt_VariantInit(&rv);
         HRESULT chr = vctex ? vctex(&rv, &args[0], lc, 0x10 /* VARIANT_LOCALBOOL */, VT_BSTR) : E_FAIL;
         if (SUCCEEDED(chr)) {
@@ -18118,11 +18115,11 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (cmp != 0 && cmp != 1) return vbs_err(5, u"Invalid procedure call or argument");
         std::u16string needle = a_str(1);
         std::u16string ndl_cmp = (cmp == 1) ? script_ascii_lower(needle) : needle;
-        auto saglb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-        auto sagub = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
-        auto sage  = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
-        auto sacv  = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-        auto sape  = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+        auto saglb = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(SC_API("oleaut32", "SafeArrayGetLBound"));
+        auto sagub = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(SC_API("oleaut32", "SafeArrayGetUBound"));
+        auto sage  = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayGetElement"));
+        auto sacv  = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(SC_API("oleaut32", "SafeArrayCreateVector"));
+        auto sape  = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
         std::vector<std::u16string> matches;
         LONG lb = 0, ub = -1;
         if (saglb && sagub && sage && SUCCEEDED(saglb(sa, 1, &lb)) && SUCCEEDED(sagub(sa, 1, &ub))) {
@@ -18145,7 +18142,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                 sv.vt = VT_BSTR;
                 sv.bstrVal = tt_alloc_bstr(matches[k]);
                 if (!sv.bstrVal) {
-                    auto sad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+                    auto sad = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy"));
                     if (sad) sad(res);
                     return vbs_err(7, u"Out of memory");
                 }
@@ -18154,7 +18151,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             }
         }
         if (out) { out->vt = VT_ARRAY | VT_VARIANT; out->parray = res; }
-        else if (res) { auto sad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"); if (sad) sad(res); }
+        else if (res) { auto sad = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy")); if (sad) sad(res); }
         return true;
     }
     if (script_ieq(name, u"lcase") && args.size() == 1) {
@@ -18332,7 +18329,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (s.empty()) return vbs_err(5, u"Invalid procedure call or argument");
         if (script_ieq(name, u"ascw")) return ret_i2((SHORT)(uint16_t)s[0]);
         /* Asc: the character's code in the ANSI code page, lead byte first for a double-byte one (Windows) */
-        auto w2mb = lookup_fn<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
+        auto w2mb = reinterpret_cast<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(SC_API("kernel32", "WideCharToMultiByte"));
         char b[2] = {};
         int n = w2mb ? w2mb(0 /* CP_ACP */, 0, reinterpret_cast<const WCHAR *>(s.data()), 1, b, 2, nullptr, nullptr) : 0;
         if (n == 2) return ret_i2((SHORT)((BYTE)b[0] << 8 | (BYTE)b[1]));
@@ -18346,8 +18343,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         char16_t ch = (char16_t)(c & 0xFFFF);
         if (script_ieq(name, u"chr")) {
             struct CPINFO_ { UINT MaxCharSize; BYTE DefaultChar[2], LeadByte[12]; } cpi = {};
-            auto cpinfo = lookup_fn<BOOL (WINAPI *)(UINT, CPINFO_ *)>("kernel32", "GetCPInfo");
-            auto mb2w = lookup_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+            auto cpinfo = reinterpret_cast<BOOL (WINAPI *)(UINT, CPINFO_ *)>(SC_API("kernel32", "GetCPInfo"));
+            auto mb2w = reinterpret_cast<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(SC_API("kernel32", "MultiByteToWideChar"));
             if (!cpinfo || !mb2w || !cpinfo(0 /* CP_ACP */, &cpi)) cpi.MaxCharSize = 1;
             uint16_t code = (uint16_t)(c & 0xFFFF);
             if (cpi.MaxCharSize == 1 && (c < 0 || c > 255)) return vbs_err(5, u"Invalid procedure call or argument");
@@ -18369,7 +18366,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         WCHAR buf[8] = {};
         LCID lc = 0x0409;
         if (st) { pthread_mutex_lock(&st->mu); lc = st->lcid; pthread_mutex_unlock(&st->mu); }
-        auto gli = lookup_fn<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+        auto gli = reinterpret_cast<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(SC_API("kernel32", "GetLocaleInfoW"));
         if (gli && gli(lc, 0x100Cu /* LOCALE_IFIRSTDAYOFWEEK */, buf, 8) > 0 && buf[0] >= '0' && buf[0] <= '6') {
             int w = buf[0] - '0';
             return (w == 6) ? 1 : (w + 2);
@@ -18380,7 +18377,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         WCHAR buf[8] = {};
         LCID lc = 0x0409;
         if (st) { pthread_mutex_lock(&st->mu); lc = st->lcid; pthread_mutex_unlock(&st->mu); }
-        auto gli = lookup_fn<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+        auto gli = reinterpret_cast<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(SC_API("kernel32", "GetLocaleInfoW"));
         if (gli && gli(lc, 0x100Du /* LOCALE_IFIRSTWEEKOFYEAR */, buf, 8) > 0 && buf[0] >= '0' && buf[0] <= '2') {
             int v = buf[0] - '0';
             return (v == 1) ? 3 : (v == 2) ? 2 : 1; /* LOCALE: 0=Jan1->1, 1=FullWeek->3, 2=FourDays->2 */
@@ -18392,11 +18389,11 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         LCID lc = 0x0409;
         if (st) { pthread_mutex_lock(&st->mu); lc = st->lcid; pthread_mutex_unlock(&st->mu); }
         if (v.vt == VT_BSTR) {
-            auto vdfs = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>("oleaut32", "VarDateFromStr");
+            auto vdfs = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>(SC_API("oleaut32", "VarDateFromStr"));
             if (vdfs && v.bstrVal && SUCCEEDED(vdfs(v.bstrVal, lc, 0, out_dt))) return true;
             return false;
         }
-        auto vctex = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>("oleaut32", "VariantChangeTypeEx");
+        auto vctex = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeTypeEx"));
         VARIANT dv; tt_VariantInit(&dv);
         bool ok_c = (vctex && SUCCEEDED(vctex(&dv, &v, lc, 0, VT_DATE)));
         if (ok_c) *out_dt = dv.date;
@@ -18662,7 +18659,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                 if (!vbs_arg_to_date(v0, &dt)) {
                     hr = (HRESULT)0x80020005u /* DISP_E_TYPEMISMATCH */;
                 } else if (nfmt == 0 || nfmt == 2 || nfmt == 3) {
-                    auto vbdate = lookup_fn<HRESULT (WINAPI *)(double, LCID, ULONG, BSTR *)>("oleaut32", "VarBstrFromDate");
+                    auto vbdate = reinterpret_cast<HRESULT (WINAPI *)(double, LCID, ULONG, BSTR *)>(SC_API("oleaut32", "VarBstrFromDate"));
                     ULONG fl = (nfmt == 2) ? 2u /* VAR_DATEVALUEONLY */ : ((nfmt == 3) ? 1u /* VAR_TIMEVALUEONLY */ : 0u);
                     if (vbdate) hr = vbdate(dt, lc, fl, &bstr);
                 } else {
@@ -18672,7 +18669,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                     } else if (nfmt == 1) {
                         struct VbsSysTime { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
                         VbsSysTime st_sys = { (WORD)y, (WORD)m, (WORD)(dow - 1), (WORD)d, (WORD)hh, (WORD)mm, (WORD)ss, 0 };
-                        auto gdf = lookup_fn<int (WINAPI *)(DWORD, DWORD, const VbsSysTime *, const WCHAR *, WCHAR *, int)>("kernel32", "GetDateFormatW");
+                        auto gdf = reinterpret_cast<int (WINAPI *)(DWORD, DWORD, const VbsSysTime *, const WCHAR *, WCHAR *, int)>(SC_API("kernel32", "GetDateFormatW"));
                         WCHAR dbuf[128] = {};
                         if (gdf && gdf((DWORD)lc, 2u /* DATE_LONGDATE */, &st_sys, nullptr, dbuf, 128) > 0) {
                             bstr = alloc_bstr(reinterpret_cast<const char16_t *>(dbuf));
@@ -18695,19 +18692,21 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             };
             int ndig = opt_i(1, -1), lead = opt_i(2, -2), parens = opt_i(3, -2), grp = opt_i(4, -2);
             bool is_cur = script_ieq(name, u"formatcurrency");
-            const char *sym = is_cur ? "VarFormatCurrency"
-                            : (script_ieq(name, u"formatpercent") ? "VarFormatPercent" : "VarFormatNumber");
+            bool is_pct = !is_cur && script_ieq(name, u"formatpercent");
             VARIANT num_v; tt_VariantInit(&num_v);
             VARIANT *arg_p = &v0;
             if (v0.vt == VT_BSTR && lc != 0x0400 && lc != 0x0409) {
-                auto vctex = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>("oleaut32", "VariantChangeTypeEx");
+                auto vctex = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeTypeEx"));
                 if (vctex && SUCCEEDED(vctex(&num_v, &v0, lc, 0, VT_R8))) arg_p = &num_v;
             }
-            auto fn = lookup_fn<HRESULT (WINAPI *)(VARIANT *, int, int, int, int, ULONG, BSTR *)>("oleaut32", sym);
+            typedef HRESULT (WINAPI *vfmt_t)(VARIANT *, int, int, int, int, ULONG, BSTR *);
+            auto fn = is_cur ? (vfmt_t)SC_API("oleaut32", "VarFormatCurrency")
+                    : is_pct ? (vfmt_t)SC_API("oleaut32", "VarFormatPercent")
+                             : (vfmt_t)SC_API("oleaut32", "VarFormatNumber");
             if (fn) hr = fn(arg_p, ndig, lead, parens, grp, 0, &bstr);
             tt_VariantClear(&num_v);
             if (SUCCEEDED(hr) && bstr && lc != 0x0400) {
-                auto gli = lookup_fn<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+                auto gli = reinterpret_cast<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(SC_API("kernel32", "GetLocaleInfoW"));
                 auto get_loc = [&](LCID l, DWORD lt, const char16_t *fb) -> std::u16string {
                     WCHAR buf[16] = {};
                     if (gli && gli(l, lt, buf, 16) > 1) return std::u16string(reinterpret_cast<const char16_t *>(buf));
@@ -18782,8 +18781,10 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     /* Math functions (Abs/Int/Fix/Round delegate to oleaut32!Var* for exact VT preservation) */
     if (script_ieq(name, u"abs") || script_ieq(name, u"int") || script_ieq(name, u"fix")) {
         if (args.size() != 1) return vbs_err(450, u"Wrong number of arguments");
-        const char *sym = script_ieq(name, u"abs") ? "VarAbs" : (script_ieq(name, u"int") ? "VarInt" : "VarFix");
-        auto fn = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *)>("oleaut32", sym);
+        typedef HRESULT (WINAPI *vmath_t)(VARIANT *, VARIANT *);
+        auto fn = script_ieq(name, u"abs") ? (vmath_t)SC_API("oleaut32", "VarAbs")
+                : script_ieq(name, u"int") ? (vmath_t)SC_API("oleaut32", "VarInt")
+                                           : (vmath_t)SC_API("oleaut32", "VarFix");
         VARIANT in_v = args[0], res_v; tt_VariantInit(&res_v);
         HRESULT vhr = fn ? fn(&in_v, &res_v) : E_FAIL;
         if (FAILED(vhr)) {
@@ -18836,7 +18837,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             if (out) { out->vt = VT_BOOL; out->boolVal = args[0].boolVal; }
             return true;
         }
-        auto vr = lookup_fn<HRESULT (WINAPI *)(VARIANT *, int, VARIANT *)>("oleaut32", "VarRound");
+        auto vr = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, int, VARIANT *)>(SC_API("oleaut32", "VarRound"));
         VARIANT in_v = args[0], res_v; tt_VariantInit(&res_v);
         HRESULT vhr = vr ? vr(&in_v, (int)dec, &res_v) : E_FAIL;
         if (FAILED(vhr)) {
@@ -18889,8 +18890,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
 
     /* Array / Split / Join / UBound / LBound */
     if (script_ieq(name, u"array")) {
-        auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-        auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+        auto sacv = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(SC_API("oleaut32", "SafeArrayCreateVector"));
+        auto sape = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
         if (out && sacv && sape) {
             SAFEARRAY *sa = sacv(VT_VARIANT, 0, (ULONG)args.size());
             if (sa) {
@@ -18920,8 +18921,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             if (!vbs_arg_long(3, &cmp, &ec)) return vbs_raise_code(ec);
         }
         if (count < -1 || (cmp != 0 && cmp != 1)) return vbs_err(5, u"Invalid procedure call or argument");
-        auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-        auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+        auto sacv = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(SC_API("oleaut32", "SafeArrayCreateVector"));
+        auto sape = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
         std::u16string s = a_str(0);
         std::u16string sep = (args.size() >= 2 && args[1].vt != VT_ERROR) ? a_str(1) : u" ";
         std::vector<std::u16string> parts;
@@ -18962,9 +18963,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         std::u16string sep = (args.size() >= 2 && args[1].vt != VT_ERROR) ? a_str(1) : u" ";
         if (!(args[0].vt & VT_ARRAY) || !script_sa_is_variant(args[0].parray, 1))
             return vbs_err(13, u"Type mismatch");
-        auto saglb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-        auto sagub = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
-        auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
+        auto saglb = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(SC_API("oleaut32", "SafeArrayGetLBound"));
+        auto sagub = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(SC_API("oleaut32", "SafeArrayGetUBound"));
+        auto sage = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayGetElement"));
         LONG lb = 0, ub = -1;
         std::u16string res;
         if (saglb && sagub && sage && SUCCEEDED(saglb(args[0].parray, 1, &lb)) && SUCCEEDED(sagub(args[0].parray, 1, &ub))) {
@@ -19029,14 +19030,15 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             return vbs_err(9, u"Subscript out of range");
         }
         LONG dim_l = args.size() >= 2 ? script_double_to_long(a_num(1, 1.0)) : 1;
-        auto sagd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
+        auto sagd = reinterpret_cast<UINT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayGetDim"));
         if (!sagd || dim_l < 1 || (UINT)dim_l > sagd(arr_v.parray)) {
             tt_VariantClear(&arr_v);
             return vbs_err(9, u"Subscript out of range");
         }
         UINT dim = (UINT)dim_l;
-        auto fn_b = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(
-            "oleaut32", script_ieq(name, u"ubound") ? "SafeArrayGetUBound" : "SafeArrayGetLBound");
+        typedef HRESULT (WINAPI *sgb_t)(SAFEARRAY *, UINT, LONG *);
+        auto fn_b = script_ieq(name, u"ubound") ? (sgb_t)SC_API("oleaut32", "SafeArrayGetUBound")
+                                                : (sgb_t)SC_API("oleaut32", "SafeArrayGetLBound");
         LONG bnd = 0;
         HRESULT bhr = fn_b ? fn_b(arr_v.parray, dim, &bnd) : E_FAIL;
         tt_VariantClear(&arr_v);
@@ -19194,23 +19196,23 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         IUnknown *unk = nullptr;
         HRESULT hr = E_FAIL;
         if (has_cls && !has_path) {
-            auto clsid_from = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
-            auto get_active = lookup_fn<HRESULT (WINAPI *)(const GUID *, void *, IUnknown **)>("oleaut32", "GetActiveObject");
+            auto clsid_from = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(SC_API("ole32", "CLSIDFromProgID"));
+            auto get_active = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void *, IUnknown **)>(SC_API("oleaut32", "GetActiveObject"));
             GUID clsid = {};
             if (!clsid_from || !get_active) return vbs_err(429, u"ActiveX component can't create object");
             hr = clsid_from(reinterpret_cast<const WCHAR *>(progid.c_str()), &clsid);
             if (SUCCEEDED(hr)) hr = get_active(&clsid, nullptr, &unk);
         } else if (has_cls && pathname.empty()) {
-            auto clsid_from = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
-            auto co_create = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+            auto clsid_from = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(SC_API("ole32", "CLSIDFromProgID"));
+            auto co_create = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(SC_API("ole32", "CoCreateInstance"));
             GUID clsid = {};
             if (!clsid_from || !co_create) return vbs_err(429, u"ActiveX component can't create object");
             hr = clsid_from(reinterpret_cast<const WCHAR *>(progid.c_str()), &clsid);
             if (SUCCEEDED(hr)) hr = co_create(&clsid, nullptr, 0x17, &IID_IUnknown, (void **)&unk);
         } else {
-            auto create_bc = lookup_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
-            auto mk_parse  = lookup_fn<HRESULT (WINAPI *)(IUnknown *, const WCHAR *, ULONG *, IUnknown **)>("ole32", "MkParseDisplayName");
-            auto bind_mk   = lookup_fn<HRESULT (WINAPI *)(IUnknown *, DWORD, const GUID *, void **)>("ole32", "BindMoniker");
+            auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown **)>(SC_API("ole32", "CreateBindCtx"));
+            auto mk_parse  = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, const WCHAR *, ULONG *, IUnknown **)>(SC_API("ole32", "MkParseDisplayName"));
+            auto bind_mk   = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, DWORD, const GUID *, void **)>(SC_API("ole32", "BindMoniker"));
             if (!create_bc || !mk_parse || !bind_mk) return vbs_err(429, u"ActiveX component can't create object");
             IUnknown *bc = nullptr;
             hr = create_bc(0, &bc);
@@ -20276,9 +20278,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
     } else {
         /* VBS: Imp, Eqv, Xor, Or, And (delegate to oleaut32!Var* for exact Win11 type & Null rules) */
-        static const struct { const char16_t *kw; size_t len; const char *sym; } kVbsLog[] = {
-            { u"imp", 3, "VarImp" }, { u"eqv", 3, "VarEqv" }, { u"xor", 3, "VarXor" },
-            { u"or",  2, "VarOr"  }, { u"and", 3, "VarAnd" }
+        static const struct { const char16_t *kw; size_t len; } kVbsLog[] = {
+            { u"imp", 3 }, { u"eqv", 3 }, { u"xor", 3 }, { u"or", 2 }, { u"and", 3 }
         };
         for (int oi = 0; oi < 5; oi++) {
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
@@ -20298,7 +20299,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
                 if (lv.vt == VT_EMPTY) { lv.vt = VT_I4; lv.lVal = 0; }
                 if (rv.vt == VT_EMPTY) { rv.vt = VT_I4; rv.lVal = 0; }
-                auto vfn = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *, VARIANT *)>("oleaut32", kVbsLog[oi].sym);
+                typedef HRESULT (WINAPI *vbin_t)(VARIANT *, VARIANT *, VARIANT *);
+                auto vfn = oi == 0 ? (vbin_t)SC_API("oleaut32", "VarImp")
+                         : oi == 1 ? (vbin_t)SC_API("oleaut32", "VarEqv")
+                         : oi == 2 ? (vbin_t)SC_API("oleaut32", "VarXor")
+                         : oi == 3 ? (vbin_t)SC_API("oleaut32", "VarOr")
+                                   : (vbin_t)SC_API("oleaut32", "VarAnd");
                 HRESULT vhr = vfn ? vfn(&lv, &rv, out) : E_FAIL;
                 tt_VariantClear(&lv); tt_VariantClear(&rv);
                 if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
@@ -20318,7 +20324,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                           u"Object variable not set", true);
             }
             if (v.vt == VT_EMPTY) { v.vt = VT_I4; v.lVal = 0; }
-            auto vnot = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *)>("oleaut32", "VarNot");
+            auto vnot = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, VARIANT *)>(SC_API("oleaut32", "VarNot"));
             HRESULT vhr = vnot ? vnot(&v, out) : E_FAIL;
             tt_VariantClear(&v);
             if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
@@ -20597,7 +20603,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             }
                             return false;
                         }
-                        auto vr8 = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>("oleaut32", "VarR8FromStr");
+                        auto vr8 = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>(SC_API("oleaut32", "VarR8FromStr"));
                         if (vr8 && sv.bstrVal && SUCCEEDED(vr8(sv.bstrVal, lc, 0, out_d))) return true;
                         /* Fallback for locale-invariant numeric literals like "+5", "-0", "5e0" */
                         if (lc != 0x0409 && vr8 && sv.bstrVal && SUCCEEDED(vr8(sv.bstrVal, 0x0409, 0, out_d))) return true;
@@ -20605,7 +20611,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     };
                     auto vbs_cstr_simple = [&](const VARIANT &v, LCID lc) -> std::u16string {
                         if (v.vt == VT_BOOL) return v.boolVal ? u"True" : u"False";
-                        auto vctex = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>("oleaut32", "VariantChangeTypeEx");
+                        auto vctex = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeTypeEx"));
                         VARIANT bv; tt_VariantInit(&bv);
                         if (vctex && SUCCEEDED(vctex(&bv, &v, lc, 0, VT_BSTR)) && bv.vt == VT_BSTR) {
                             std::u16string r = script_to_string(bv, true);
@@ -20699,7 +20705,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         VARIANT l2 = lv, r2 = rv;
                         if (l2.vt == VT_I1) { l2.vt = VT_I2; l2.iVal = (SHORT)lv.cVal; }
                         if (r2.vt == VT_I1) { r2.vt = VT_I2; r2.iVal = (SHORT)rv.cVal; }
-                        auto vcmp = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *, LCID, ULONG)>("oleaut32", "VarCmp");
+                        auto vcmp = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, VARIANT *, LCID, ULONG)>(SC_API("oleaut32", "VarCmp"));
                         HRESULT chr = vcmp ? vcmp(&l2, &r2, lc, 0) : E_FAIL;
                         if (chr == 0 /* VARCMP_LT */) cmp = -1;
                         else if (chr == 1 /* VARCMP_EQ */) cmp = 0;
@@ -20799,7 +20805,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
         if (ops) return fold([&](VARIANT &lv, VARIANT &rv, int op) -> HRESULT {
             if (vbs) {
-                auto vfn = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *, VARIANT *)>("oleaut32", (op == '+') ? "VarAdd" : "VarSub");
+                typedef HRESULT (WINAPI *vbin_t)(VARIANT *, VARIANT *, VARIANT *);
+                auto vfn = (op == '+') ? (vbin_t)SC_API("oleaut32", "VarAdd")
+                                       : (vbin_t)SC_API("oleaut32", "VarSub");
                 HRESULT vhr = vfn ? vfn(&lv, &rv, out) : E_FAIL;
                 tt_VariantClear(&lv); tt_VariantClear(&rv);
                 if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
@@ -20849,8 +20857,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
         if (ops) return fold([&](VARIANT &lv, VARIANT &rv, int kind) -> HRESULT {
             if (vbs) {
-                const char *sym = (kind == 1) ? "VarMul" : (kind == 2) ? "VarDiv" : (kind == 3) ? "VarMod" : "VarIdiv";
-                auto vfn = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *, VARIANT *)>("oleaut32", sym);
+                typedef HRESULT (WINAPI *vbin_t)(VARIANT *, VARIANT *, VARIANT *);
+                auto vfn = (kind == 1) ? (vbin_t)SC_API("oleaut32", "VarMul")
+                         : (kind == 2) ? (vbin_t)SC_API("oleaut32", "VarDiv")
+                         : (kind == 3) ? (vbin_t)SC_API("oleaut32", "VarMod")
+                                       : (vbin_t)SC_API("oleaut32", "VarIdiv");
                 HRESULT vhr = vfn ? vfn(&lv, &rv, out) : E_FAIL;
                 if (kind == 2 && vhr == (HRESULT)0x8002000Au /* DISP_E_OVERFLOW */) {
                     /* Win11 SysWOW64 oleaut32!VarDiv returns DISP_E_OVERFLOW for x/0, but VBScript
@@ -20897,7 +20908,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&lv); return hr; }
             hr = script_eval_expr(scope, st, t.substr(pos + 1), &rv, depth + 1);
             if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&lv); tt_VariantClear(&rv); return hr; }
-            auto vpow = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *, VARIANT *)>("oleaut32", "VarPow");
+            auto vpow = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, VARIANT *, VARIANT *)>(SC_API("oleaut32", "VarPow"));
             HRESULT vhr = vpow ? vpow(&lv, &rv, out) : E_FAIL;
             tt_VariantClear(&lv); tt_VariantClear(&rv);
             if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
@@ -20940,7 +20951,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         if (FAILED(hr) || (vbs && st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&v); return hr; }
         if (vbs) {
             if (t[0] == '+') { *out = v; return S_OK; } /* VBScript unary + is a no-op */
-            auto vneg = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *)>("oleaut32", "VarNeg");
+            auto vneg = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, VARIANT *)>(SC_API("oleaut32", "VarNeg"));
             HRESULT vhr = vneg ? vneg(&v, out) : E_FAIL;
             tt_VariantClear(&v);
             if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
@@ -21137,7 +21148,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     if (vbs && script_ieq(t, u"empty")) { out->vt = VT_EMPTY; return S_OK; }
     if (vbs && t.size() >= 2 && t.front() == '#' && t.back() == '#') {
         std::u16string ds = script_trim(t.substr(1, t.size() - 2));
-        auto vdfs = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>("oleaut32", "VarDateFromStr");
+        auto vdfs = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>(SC_API("oleaut32", "VarDateFromStr"));
         double dt = 0.0;
         if (vdfs && SUCCEEDED(vdfs(reinterpret_cast<const WCHAR *>(ds.c_str()), 0x0409 /* en-US */, 0, &dt))) {
             out->vt = VT_DATE; out->date = dt; return S_OK;
@@ -21612,7 +21623,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             ev.vt = VT_ARRAY | VT_VARIANT;
                             ev.parray = nullptr;
                         } else {
-                            auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
+                            auto sac = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>(SC_API("oleaut32", "SafeArrayCreate"));
                             if (sac && m.arr_dims.size() <= SCRIPT_DIMS_MAX) {
                                 std::vector<SAFEARRAYBOUND> bnds(m.arr_dims.size());   /* (60 of them do not belong in the frame of every level) */
                                 uint64_t elems = 1;
@@ -23967,7 +23978,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             tt_VariantClear(&iv);
                             idxs.push_back(script_double_to_long(d));
                         }
-                        auto sapoi = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>("oleaut32", "SafeArrayPtrOfIndex");
+                        auto sapoi = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>(SC_API("oleaut32", "SafeArrayPtrOfIndex"));
                         VARIANT *cell = nullptr;
                         if (ok_a && sapoi && script_sa_is_variant(av.parray, (UINT)idxs.size()) &&
                             SUCCEEDED(sapoi(av.parray, idxs.data(), (void **)&cell)) && cell && (cell->vt & VT_ARRAY)) {
@@ -24092,7 +24103,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     if (!bstr.empty()) {
                         std::vector<std::u16string> dims;
                         script_split_top(bstr, ',', dims, true);
-                        auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
+                        auto sac = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>(SC_API("oleaut32", "SafeArrayCreate"));
                         if (sac && !dims.empty() && dims.size() <= SCRIPT_DIMS_MAX) {
                             std::vector<SAFEARRAYBOUND> bnds(dims.size());
                             bool ok = true;
@@ -24148,7 +24159,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                         if (FAILED(ehr)) return ehr;
                                         decl_err = true; ok = false;
                                     } else {
-                                        auto saredim = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayRedim");
+                                        auto saredim = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAYBOUND *)>(SC_API("oleaut32", "SafeArrayRedim"));
                                         if (saredim && SUCCEEDED(saredim(osa, &bnds[dims.size() - 1]))) {
                                             vv = oldv;
                                             tt_VariantInit(&oldv);
@@ -24537,8 +24548,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             if (arr_owner->put_element(cur_t, levels, &vv, true)) { tt_VariantClear(&vv); continue; }
                             VARIANT arrv; tt_VariantInit(&arrv);
                             bool ok_chain = arr_owner->get_member(cur_t, &arrv) && (arrv.vt & VT_ARRAY);
-                            auto sapoi = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>("oleaut32", "SafeArrayPtrOfIndex");
-                            auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+                            auto sapoi = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>(SC_API("oleaut32", "SafeArrayPtrOfIndex"));
+                            auto sape = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
                             SAFEARRAY *cur_sa = ok_chain ? arrv.parray : nullptr;
                             for (size_t li2 = 0; ok_chain && li2 + 1 < levels.size(); li2++) {
                                 if (!cur_sa || !sapoi || !script_sa_is_variant(cur_sa, (UINT)levels[li2].size())) { ok_chain = false; break; }
@@ -24655,7 +24666,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                                             u"Microsoft VBScript runtime error", true,
                                                             u"Subscript out of range", true);
                                 } else {
-                                    auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+                                    auto sape = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
                                     if (sape) {
                                         VARIANT c; tt_VariantInit(&c); tt_VariantCopy(&c, &vv);
                                         HRESULT shr = sape(arrv.parray, idxs.data(), &c);
@@ -27303,8 +27314,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 }
             }
             if (!handled) {
-                auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(
-                    "oleaut32", "VariantChangeTypeEx");
+                auto vct = reinterpret_cast<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, LCID, USHORT, VARTYPE)>(SC_API("oleaut32", "VariantChangeTypeEx"));
                 if (vct) hr = vct(&res, &src, lcid, 0, vtNew);
                 else hr = tt_VariantCopy(&res, &src);
             }
@@ -28220,7 +28230,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     }
                     if (!closed) return fail(1002, (ULONG)li, (LONG)st);
                     std::u16string inner = script_trim(ln.substr(st + 1, i - st - 2));
-                    auto vdfs = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>("oleaut32", "VarDateFromStr");
+                    auto vdfs = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>(SC_API("oleaut32", "VarDateFromStr"));
                     double dt = 0.0;
                     if (inner.empty() || !vdfs || FAILED(vdfs(reinterpret_cast<const WCHAR *>(inner.c_str()), 0x0409, 0, &dt)))
                         return fail(1002, (ULONG)li, (LONG)st);
@@ -29113,7 +29123,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             HRESULT rhr = resolve_exec_scope(item_name, &gd);
             if (FAILED(rhr)) return rhr;
         }
-        auto gct = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
+        auto gct = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetCurrentThreadId"));
         DWORD cur_tid = gct ? gct() : 1;
         pthread_mutex_lock(&rt_->mu);
         uint32_t reported_before = rt_->errors_reported;
@@ -30081,7 +30091,7 @@ public:
     HRESULT WINAPI GetCurrentScriptThreadID(DWORD *pstidThread) override
     {
         if (!pstidThread || !tt_mem_writable(pstidThread, sizeof(DWORD))) return E_POINTER;
-        auto gct = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
+        auto gct = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetCurrentThreadId"));
         *pstidThread = gct ? gct() : 1;
         return S_OK;
     }
@@ -30102,7 +30112,7 @@ public:
         pthread_mutex_lock(&mu_);
         LONG st = state_;
         pthread_mutex_unlock(&mu_);
-        auto gct = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
+        auto gct = reinterpret_cast<DWORD (WINAPI *)()>(SC_API("kernel32", "GetCurrentThreadId"));
         DWORD caller_tid = gct ? gct() : 1;
 
         /* Read caller EXCEPINFO outside lock (probing guest memory safely) */
@@ -31126,13 +31136,13 @@ static HRESULT script_extract_run_args(SAFEARRAY *sa, std::vector<VARIANT> &rev_
         return E_INVALIDARG;
     if (!tt::try_vec_grow(rev_args, (size_t)dim1_cnt))
         return E_OUTOFMEMORY;
-    auto saad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
-    auto sauad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
+    auto saad = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, void **)>(SC_API("oleaut32", "SafeArrayAccessData"));
+    auto sauad = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayUnaccessData"));
     if (saad && sauad) {
         void *data = nullptr;
         if (SUCCEEDED(saad(sa, &data))) {
             tt::UnwindUndo sa_u(sa, [](void *x) {
-                if (auto fn = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData"))
+                if (auto fn = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayUnaccessData")))
                     fn(static_cast<SAFEARRAY *>(x));
             });
             if (data && tt_mem_readable(data, bytes)) {
@@ -31462,15 +31472,15 @@ public:
             BSTR b = nullptr; hr = disp_arg_bstr(p, 0, &b); if (hr < 0) return hr;
             tt::CallRefs refs;
             refs.hold(b, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
-            auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, void *)>("oleaut32", "SafeArrayCreate");
-            auto sap = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, const LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-            auto sad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+            auto sac = reinterpret_cast<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, void *)>(SC_API("oleaut32", "SafeArrayCreate"));
+            auto sap = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *, const LONG *, void *)>(SC_API("oleaut32", "SafeArrayPutElement"));
+            auto sad = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy"));
             if (!sac || !sap || !sad) return E_FAIL;
             struct SAB_ { ULONG cElements; LONG lLbound; } sb = { (p && p->cArgs > 1) ? (p->cArgs - 1u) : 0u, 0 };
             SAFEARRAY *sa = sac(VT_VARIANT, 1, &sb);
             if (!sa) return E_OUTOFMEMORY;
             refs.hold(sa, [](void *x) {
-                if (auto fn = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+                if (auto fn = reinterpret_cast<HRESULT (WINAPI *)(SAFEARRAY *)>(SC_API("oleaut32", "SafeArrayDestroy")))
                     fn(static_cast<SAFEARRAY *>(x));
             });
             for (UINT i = 1; p && i < p->cArgs; i++) {
@@ -32880,9 +32890,9 @@ class ScriptControlObj final : public IScriptControl_ {
         if (!pSizel || !tt_mem_writable(pSizel, 8)) return E_POINTER;
         if (dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT_;
         int dpi_x = 96, dpi_y = 96;
-        auto get_dc = lookup_fn<HDC (WINAPI *)(HWND)>("user32", "GetDC");
-        auto rel_dc = lookup_fn<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC");
-        auto get_caps = lookup_fn<int (WINAPI *)(HDC, int)>("gdi32", "GetDeviceCaps");
+        auto get_dc = reinterpret_cast<HDC (WINAPI *)(HWND)>(SC_API("user32", "GetDC"));
+        auto rel_dc = reinterpret_cast<int (WINAPI *)(HWND, HDC)>(SC_API("user32", "ReleaseDC"));
+        auto get_caps = reinterpret_cast<int (WINAPI *)(HDC, int)>(SC_API("gdi32", "GetDeviceCaps"));
         if (get_dc && rel_dc && get_caps) {
             HDC hdc = get_dc(nullptr);
             if (hdc) {
@@ -33020,7 +33030,7 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            auto fn = lookup_fn<HRESULT (WINAPI *)(const GUID *, void **)>("ole32", "OleRegEnumVerbs");
+            auto fn = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void **)>(SC_API("ole32", "OleRegEnumVerbs"));
             return fn ? fn(&CLSID_ScriptControl_, pp) : (HRESULT)0x80040154u;
         }
         HRESULT WINAPI Update() override { return S_OK; }
@@ -33035,7 +33045,7 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            auto fn = lookup_fn<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>("ole32", "OleRegGetUserType");
+            auto fn = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>(SC_API("ole32", "OleRegGetUserType"));
             return fn ? fn(&CLSID_ScriptControl_, form, pp) : (HRESULT)0x80040154u;
         }
         HRESULT WINAPI SetExtent(DWORD dwAspect, void *pSizel) override
@@ -33055,7 +33065,7 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             IOleAdvHolder_sc *h = __atomic_load_n(&adv_holder_, __ATOMIC_ACQUIRE);
             if (h) { h->AddRef(); return h; }
-            auto fn = lookup_fn<HRESULT (WINAPI *)(void **)>("ole32", "CreateOleAdviseHolder");
+            auto fn = reinterpret_cast<HRESULT (WINAPI *)(void **)>(SC_API("ole32", "CreateOleAdviseHolder"));
             IOleAdvHolder_sc *c = nullptr;
             if (!fn || fn((void **)&c) < 0 || !c) return nullptr;
             IOleAdvHolder_sc *exp = nullptr;
@@ -33911,11 +33921,11 @@ public:
             canon = u"JScript";
             clsid = CLSID_JScript_;
         } else {
-            auto progid_fn = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
+            auto progid_fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(SC_API("ole32", "CLSIDFromProgID"));
             if (!progid_fn || FAILED(progid_fn(reinterpret_cast<const WCHAR *>(s.c_str()), &clsid)))
                 return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
         }
-        auto cci = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+        auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(SC_API("ole32", "CoCreateInstance"));
         if (!cci) return E_FAIL;
         IActiveScript_ *eng = nullptr;
         HRESULT hr = E_FAIL;
@@ -34055,7 +34065,7 @@ public:
     HRESULT WINAPI put_SitehWnd(LONG v) override
     {
         if (v != 0) {
-            auto is_win = lookup_fn<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+            auto is_win = reinterpret_cast<BOOL (WINAPI *)(HWND)>(SC_API("user32", "IsWindow"));
             if (!is_win || !is_win(reinterpret_cast<HWND>(static_cast<intptr_t>(v))))
                 return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
         }
@@ -36867,7 +36877,7 @@ public:
         else if (ascii_ieq_cstr(enc, "shift_jis") || ascii_ieq_cstr(enc, "shift-jis")) cp = 932;
         if (cp) {
             bytes.replace(ea0, ea1 - ea0, ea1 - ea0, ' ');
-            auto mb2w = lookup_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+            auto mb2w = reinterpret_cast<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(SC_API("kernel32", "MultiByteToWideChar"));
             if (mb2w && !bytes.empty()) {
                 int wn = mb2w(cp, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
                 if (wn > 0) {
@@ -36993,7 +37003,7 @@ public:
     {
         std::u16string u;
         if (!safe_read_wstr(url, &u, false) || u.empty()) return E_INVALIDARG;
-        auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
         if (!ch) return E_FAIL;
         tt::CallRefs doc_refs;   /* as in parse() */
         auto *doc = new (std::nothrow) std::string();
@@ -39560,22 +39570,22 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, IUnknown **)>("ole32", "StgCreateDocfile");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, IUnknown **)>(SC_API("ole32", "StgCreateDocfile"));
         return fn ? fn(pwcsName, grfMode, reserved, pp) : E_FAIL;
     }
     HRESULT WINAPI StgCreateDocfileOnILockBytes(IUnknown *plkbyt, DWORD grfMode, DWORD reserved, IUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(IUnknown *, DWORD, DWORD, IUnknown **)>("ole32", "StgCreateDocfileOnILockBytes");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, DWORD, DWORD, IUnknown **)>(SC_API("ole32", "StgCreateDocfileOnILockBytes"));
         return fn ? fn(plkbyt, grfMode, reserved, pp) : E_FAIL;
     }
     HRESULT WINAPI StgIsStorageFile(const WCHAR *pwcsName) override
     {
         std::u16string path;
         if (!safe_read_wstr(pwcsName, &path, false) || path.empty()) return (HRESULT)0x800300FCu /* STG_E_INVALIDNAME */;
-        auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(SC_API("kernel32", "CreateFileW"));
+        auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
         if (cf && ch) {
             HANDLE hf = cf(pwcsName, 0x80000000u, 7u, nullptr, 3u, 0, nullptr);
             if (hf != (HANDLE)(LONG_PTR)-1) {
@@ -39585,31 +39595,31 @@ public:
                 if (ok && got == 4 && memcmp(sig, "ITSF", 4) == 0) return S_OK;
             }
         }
-        auto fn = lookup_fn<HRESULT (WINAPI *)(const WCHAR *)>("ole32", "StgIsStorageFile");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *)>(SC_API("ole32", "StgIsStorageFile"));
         return fn ? fn(pwcsName) : S_FALSE;
     }
     HRESULT WINAPI StgIsStorageILockBytes(IUnknown *plkbyt) override
     {
-        auto fn = lookup_fn<HRESULT (WINAPI *)(IUnknown *)>("ole32", "StgIsStorageILockBytes");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *)>(SC_API("ole32", "StgIsStorageILockBytes"));
         return fn ? fn(plkbyt) : S_FALSE;
     }
     HRESULT WINAPI StgOpenStorage(const WCHAR *pwcsName, IUnknown *pstgPriority, DWORD grfMode, void *snbExclude, DWORD reserved, IUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, IUnknown *, DWORD, void *, DWORD, IUnknown **)>("ole32", "StgOpenStorage");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, IUnknown *, DWORD, void *, DWORD, IUnknown **)>(SC_API("ole32", "StgOpenStorage"));
         return fn ? fn(pwcsName, pstgPriority, grfMode, snbExclude, reserved, pp) : E_FAIL;
     }
     HRESULT WINAPI StgOpenStorageOnILockBytes(IUnknown *plkbyt, IUnknown *pstgPriority, DWORD grfMode, void *snbExclude, DWORD reserved, IUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(IUnknown *, IUnknown *, DWORD, void *, DWORD, IUnknown **)>("ole32", "StgOpenStorageOnILockBytes");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(IUnknown *, IUnknown *, DWORD, void *, DWORD, IUnknown **)>(SC_API("ole32", "StgOpenStorageOnILockBytes"));
         return fn ? fn(plkbyt, pstgPriority, grfMode, snbExclude, reserved, pp) : E_FAIL;
     }
     HRESULT WINAPI StgSetTimes(const WCHAR *lpszName, const void *pctime, const void *patime, const void *pmtime) override
     {
-        auto fn = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, const void *, const void *, const void *)>("ole32", "StgSetTimes");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, const void *, const void *, const void *)>(SC_API("ole32", "StgSetTimes"));
         return fn ? fn(lpszName, pctime, patime, pmtime) : E_FAIL;
     }
     HRESULT WINAPI SetControlData(void *pControlData) override { return pControlData ? S_OK : E_INVALIDARG; }
@@ -39714,8 +39724,8 @@ static std::string chm_normalize_obj_path(const std::u16string &raw)
 
 static bool chm_read_object(const std::u16string &chm_path, const std::string &norm_obj, std::vector<uint8_t> *out)
 {
-    auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(SC_API("kernel32", "CreateFileW"));
+    auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
     if (!cf || !ch) return false;
 
     HANDLE hf = cf(reinterpret_cast<const WCHAR *>(chm_path.c_str()), 0x80000000u /* GENERIC_READ */,
@@ -39983,7 +39993,7 @@ public:
             HRESULT bhr;
             { tt::AppCall app; bhr = bi->GetBindInfo(&bindf, info_buf); }
             if (bhr >= 0) {
-                if (auto rbi = lookup_fn<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                if (auto rbi = reinterpret_cast<void (WINAPI *)(void *)>(SC_API("urlmon", "ReleaseBindInfo")))
                     rbi(info_buf);
             }
         }
@@ -40019,7 +40029,7 @@ public:
             WCHAR *greq = stage_guest_wstr_s(srefs, ist->req_u16);
             if (greq) { tt::AppCall app; sink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, greq); }
 
-            auto fmd = lookup_fn<HRESULT (WINAPI *)(void *, const WCHAR *, void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
+            auto fmd = reinterpret_cast<HRESULT (WINAPI *)(void *, const WCHAR *, void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>(SC_API("urlmon", "FindMimeFromData"));
             WCHAR *mime = nullptr;
             if (fmd && fmd(nullptr, reinterpret_cast<const WCHAR *>(ist->req_u16.c_str()), nullptr, 0, nullptr, 0, &mime, 0) >= 0 && mime) {
                 srefs.hold(mime, free_cotask_safe);
@@ -40294,7 +40304,7 @@ public:
         pthread_mutex_unlock(&mu_);
         std::vector<uint8_t> content;
         if (!chm_read_object(chm, obj, &content)) return (HRESULT)0x80030002u /* STG_E_FILENOTFOUND */;
-        auto csoh = lookup_fn<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal");
+        auto csoh = reinterpret_cast<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>(SC_API("ole32", "CreateStreamOnHGlobal"));
         if (!csoh) return E_FAIL;
         HANDLE hg = tt_GlobalAlloc(0x0002u /* GMEM_MOVEABLE */, content.size());
         if (!hg) return E_OUTOFMEMORY;
@@ -40323,7 +40333,7 @@ public:
         *ppmkComposite = nullptr;
         if (!pmkRight) return E_INVALIDARG;
         if (fOnlyIfNotGeneric) return (HRESULT)0x800401E2u /* MK_E_NEEDGENERIC */;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **)>("ole32", "CreateGenericComposite");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **)>(SC_API("ole32", "CreateGenericComposite"));
         return fn ? fn(this, pmkRight, ppmkComposite) : E_FAIL;
     }
     HRESULT WINAPI Enum(BOOL, ttcom::IEnumMoniker **out) override { return enum_atomic_msit_moniker(out); }
@@ -40342,7 +40352,7 @@ public:
     HRESULT WINAPI GetTimeOfLastChange(ttcom::IBindCtx *, ttcom::IMoniker *, void *pFileTime) override
     {
         if (!pFileTime || !tt_mem_writable(pFileTime, 8)) return E_POINTER;
-        auto gfae = lookup_fn<BOOL (WINAPI *)(const WCHAR *, int, void *)>("kernel32", "GetFileAttributesExW");
+        auto gfae = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *, int, void *)>(SC_API("kernel32", "GetFileAttributesExW"));
         struct Win32FileAttrData { DWORD attr; DWORD ct[2], at[2], wt[2]; DWORD szh, szl; } fad{};
         static_assert(sizeof(Win32FileAttrData) == 36 && offsetof(Win32FileAttrData, wt) == 20);
         std::u16string chm;
@@ -40359,7 +40369,7 @@ public:
     {
         if (!ppmk || !tt_mem_writable(ppmk, sizeof(void *))) return E_POINTER;
         *ppmk = nullptr;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(ttcom::IMoniker **)>("ole32", "CreateAntiMoniker");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IMoniker **)>(SC_API("ole32", "CreateAntiMoniker"));
         return fn ? fn(ppmk) : E_FAIL;
     }
     HRESULT WINAPI CommonPrefixWith(ttcom::IMoniker *other, ttcom::IMoniker **ppmkPrefix) override
@@ -40375,7 +40385,7 @@ public:
         if (!ppmkRelPath || !tt_mem_writable(ppmkRelPath, sizeof(void *))) return E_POINTER;
         *ppmkRelPath = nullptr;
         if (!other) return E_INVALIDARG;
-        auto fn = lookup_fn<HRESULT (WINAPI *)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **, BOOL)>("ole32", "MonikerRelativePathTo");
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **, BOOL)>(SC_API("ole32", "MonikerRelativePathTo"));
         return fn ? fn(this, other, ppmkRelPath, TRUE) : E_FAIL;
     }
     HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
@@ -40536,7 +40546,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         {
             IOleAdvHolder_hh *h = __atomic_load_n(&adv_holder_, __ATOMIC_ACQUIRE);
             if (h) { h->AddRef(); return h; }
-            auto fn = lookup_fn<HRESULT (WINAPI *)(void **)>("ole32", "CreateOleAdviseHolder");
+            auto fn = reinterpret_cast<HRESULT (WINAPI *)(void **)>(SC_API("ole32", "CreateOleAdviseHolder"));
             IOleAdvHolder_hh *c = nullptr;
             if (!fn || fn((void **)&c) < 0 || !c) return nullptr;
             IOleAdvHolder_hh *exp = nullptr;
@@ -40632,7 +40642,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            auto fn = lookup_fn<HRESULT (WINAPI *)(const GUID *, void **)>("ole32", "OleRegEnumVerbs");
+            auto fn = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void **)>(SC_API("ole32", "OleRegEnumVerbs"));
             return fn ? fn(&p_->clsid_, pp) : (HRESULT)0x80040154u;
         }
         HRESULT WINAPI Update() override { return S_OK; }
@@ -40642,7 +40652,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            auto fn = lookup_fn<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>("ole32", "OleRegGetUserType");
+            auto fn = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>(SC_API("ole32", "OleRegGetUserType"));
             return fn ? fn(&p_->clsid_, form, pp) : (HRESULT)0x80040154u;
         }
         HRESULT WINAPI SetExtent(DWORD dwAspect, void *pSizel) override
@@ -40910,7 +40920,7 @@ static int wsc_hex_val(char16_t c)
 static bool wsc_read_file(const std::u16string &url, std::string *out)
 {
     out->clear();
-    auto close_h = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto close_h = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(SC_API("kernel32", "CloseHandle"));
     if (!close_h) return false;
     HANDLE hf = tt_open_local_url_file(url, false);
     if (!hf || hf == (HANDLE)(intptr_t)-1) return false;
@@ -41222,8 +41232,8 @@ static HRESULT scrobj_create_engine(const std::string &language, IActiveScript_ 
 {
     *out_eng = nullptr;
     *out_parse = nullptr;
-    auto clsid_from_progid = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
-    auto cci = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    auto clsid_from_progid = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, GUID *)>(SC_API("ole32", "CLSIDFromProgID"));
+    auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(SC_API("ole32", "CoCreateInstance"));
     if (!clsid_from_progid || !cci) return E_FAIL;
     std::u16string prog = tt_utf8_to_u16(language);
     GUID clsid = {};
@@ -41803,9 +41813,9 @@ public:
 
 static bool scrobj_reg_set_default(const std::u16string &subkey, const std::u16string &val)
 {
-    auto create_k = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, void **, DWORD *)>("advapi32", "RegCreateKeyExW");
-    auto set_v = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
-    auto close_k = lookup_fn<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey");
+    auto create_k = reinterpret_cast<LONG (WINAPI *)(void *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, void **, DWORD *)>(SC_API("advapi32", "RegCreateKeyExW"));
+    auto set_v = reinterpret_cast<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>(SC_API("advapi32", "RegSetValueExW"));
+    auto close_k = reinterpret_cast<LONG (WINAPI *)(void *)>(SC_API("advapi32", "RegCloseKey"));
     if (!create_k || !set_v || !close_k) return false;
     void *hk = nullptr;
     LONG r = create_k((void *)(intptr_t)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */,
@@ -41922,9 +41932,9 @@ static HRESULT scrobj_get_scriptlet_cf(const GUID &clsid, const GUID &iid, void 
     tt_guid_format_a(clsid, g, sizeof g, false, true);
     snprintf(gbuf, sizeof(gbuf), "CLSID\\%s\\ScriptletURL", g);
     std::u16string key = tt_ascii_to_u16(gbuf);
-    auto open_k = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
-    auto query_v = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
-    auto close_k = lookup_fn<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey");
+    auto open_k = reinterpret_cast<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>(SC_API("advapi32", "RegOpenKeyExW"));
+    auto query_v = reinterpret_cast<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>(SC_API("advapi32", "RegQueryValueExW"));
+    auto close_k = reinterpret_cast<LONG (WINAPI *)(void *)>(SC_API("advapi32", "RegCloseKey"));
     if (!open_k || !query_v || !close_k) return CLASS_E_CLASSNOTAVAILABLE_;
     void *hk = nullptr;
     if (open_k((void *)(intptr_t)(LONG)0x80000000, reinterpret_cast<const WCHAR *>(key.c_str()), 0, 0x20019u /* KEY_READ */, &hk) != 0 || !hk)
@@ -42096,9 +42106,9 @@ static HRESULT create_simple(const GUID &iid, void **out)
 static void ensure_dll_loaded(const char *dll)
 {
     DWORD saved_err = tt_get_last_error();
-    auto gmh = lookup_fn<HMODULE (WINAPI *)(const char *)>("kernel32", "GetModuleHandleA");
+    auto gmh = reinterpret_cast<HMODULE (WINAPI *)(const char *)>(SC_API("kernel32", "GetModuleHandleA"));
     if (!gmh || !gmh(dll)) {
-        auto ll = lookup_fn<HMODULE (WINAPI *)(const char *)>("kernel32", "LoadLibraryA");
+        auto ll = reinterpret_cast<HMODULE (WINAPI *)(const char *)>(SC_API("kernel32", "LoadLibraryA"));
         if (ll) (void)ll(dll);
     }
     tt_set_last_error(saved_err);
