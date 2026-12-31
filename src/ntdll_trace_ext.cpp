@@ -964,7 +964,7 @@ static WINAPI ULONG tt_EtwCreateTraceInstanceId(HANDLE reg_h, void *inst_info)
     EVENT_INSTANCE_INFO_T_ out{};
     out.RegHandle = reg_h;
     out.InstanceId = seq;
-    memcpy(inst_info, &out, sizeof out);
+    if (!tt_poke_copy(inst_info, &out, sizeof out)) return 87;
     return 0;
 }
 
@@ -975,7 +975,7 @@ static WINAPI ULONG tt_EtwTraceEventInstance(ULONG64 trace_h, const void *ev_hdr
     if (!tt_mem_readable(ev_hdr, sizeof(USHORT)) ||
         !tt_mem_readable(inst_info, sizeof(EVENT_INSTANCE_INFO_T_))) return 87;
     USHORT hdr_size = 0;
-    memcpy(&hdr_size, ev_hdr, sizeof hdr_size);
+    if (!tt_peek_copy(&hdr_size, ev_hdr, sizeof hdr_size)) return 87;
     if (hdr_size < 48 /* sizeof(EVENT_INSTANCE_HEADER) */ || !tt_mem_readable(ev_hdr, 48)) return 87;
     if (parent_info && !tt_mem_readable(parent_info, sizeof(EVENT_INSTANCE_INFO_T_))) return 87;
     return tt_etw_trace_event_instance(trace_h, ev_hdr, inst_info, parent_info);
@@ -986,7 +986,10 @@ static WINAPI NTSTATUS tt_EtwEnumerateProcessRegGuids(void *buf, ULONG size, ULO
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
     if (size && !tt_probe_write_range(buf, size, &pst)) return pst;
-    if (ret_len) *ret_len = 0;
+    if (ret_len) {
+        ULONG z = 0;
+        if (!tt_poke_copy(ret_len, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1731,7 +1734,7 @@ static WINAPI NTSTATUS tt_TpSetDefaultPoolStackInformation(const void *stack_inf
     if (!stack_info) return ST_INVALID_PARAMETER;
     SIZE_T pair[2] = {};
     if (!tt_probe_read_range(stack_info, sizeof pair, &pst)) return pst;
-    memcpy(pair, stack_info, sizeof pair);
+    if (!tt_peek_copy(pair, stack_info, sizeof pair)) return ST_ACCESS_VIOLATION;
     pthread_mutex_lock(&g_tp_ext_mu);
     g_tp_default_stack_reserve = pair[0];
     g_tp_default_stack_commit = pair[1];

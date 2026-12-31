@@ -1674,7 +1674,7 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     if (!Context) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
     RTL_RXACT_CONTEXT_ snap = {};
-    memcpy(&snap, Context, sizeof(snap));
+    if (!tt_peek_copy(&snap, Context, sizeof(snap))) return ST_ACCESS_VIOLATION;
     if (!snap.HandlesValid || !snap.RXactKey) return ST_INVALID_PARAMETER;
     {
         tt::ScopedLock l(g_rxact_lock);
@@ -1811,7 +1811,7 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
     if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
 
     RTL_RXACT_CONTEXT_ snap = {};
-    memcpy(&snap, Context, sizeof(snap));
+    if (!tt_peek_copy(&snap, Context, sizeof(snap))) return ST_ACCESS_VIOLATION;
     HANDLE root_key = snap.RootRegistryKey;
     std::vector<RxactAction> ops;
     RTL_RXACT_LOG_ *old_log = nullptr;
@@ -1832,7 +1832,8 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
         return ST_ACCESS_VIOLATION;
     }
     if (old_log) tt_heap_free(old_log);
-    Context->RXactLog = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(&Context->RXactLog, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
 
     API(nt_del_key, "ntdll", NtDeleteKey,
         NTSTATUS (WINAPI *NtDeleteKey_t)(HANDLE));
@@ -1920,7 +1921,7 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
     if (!Context) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
     RTL_RXACT_CONTEXT_ snap = {};
-    memcpy(&snap, Context, sizeof(snap));
+    if (!tt_peek_copy(&snap, Context, sizeof(snap))) return ST_ACCESS_VIOLATION;
     RTL_RXACT_LOG_ *old_log = nullptr;
     {
         tt::ScopedLock l(g_rxact_lock);
@@ -1932,7 +1933,8 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
         g_rxacts.erase(it);
     }
     if (old_log) tt_heap_free(old_log);
-    Context->RXactLog = nullptr;
+    void *nil = nullptr;
+    if (!tt_poke_copy(&Context->RXactLog, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

@@ -640,7 +640,8 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
     if (hr < 0) { c_undo.end(); c->Release(); return hr; }
     c->publish();
     c_undo.end();
-    *out = c;
+    IMFASFStreamConfig_ *res = c;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { c->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -4297,7 +4298,8 @@ static WINAPI HRESULT tt_MFCreateASFContentInfo(IMFASFContentInfo_ **out)
     ContentInfo *ci = new (std::nothrow) ContentInfo;
     if (!ci) return E_OUTOFMEMORY;
     if (!ci->publish()) { ci->Release(); return E_OUTOFMEMORY; }
-    *out = ci;
+    IMFASFContentInfo_ *res = ci;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { ci->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFProfile(IMFASFProfile_ **out)
@@ -4306,7 +4308,8 @@ static WINAPI HRESULT tt_MFCreateASFProfile(IMFASFProfile_ **out)
     if (!probe_out_ptr((void **)out)) return E_POINTER;
     Profile *p = new (std::nothrow) Profile;
     if (!p) return E_OUTOFMEMORY;
-    *out = p;
+    IMFASFProfile_ *res = p;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { p->Release(); return E_POINTER; }
     return S_OK;
 }
 /* every stream of the descriptor becomes a stream config (number: the stream identifier when it is a free

@@ -2011,8 +2011,8 @@ HRESULT tt_rtwq_unlock_platform(void)
 
 HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    IMFAsyncResult_ *null_p = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
     AsyncResult *r = AsyncResult::create(obj, cb, state);
     if (!r) return E_OUTOFMEMORY;
     {
@@ -2028,7 +2028,11 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
         }
     }
     r->publish();
-    *out = r;
+    IMFAsyncResult_ *res = r;
+    if (!tt_poke_copy(out, &res, sizeof(res))) {
+        r->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

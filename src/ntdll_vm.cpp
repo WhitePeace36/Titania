@@ -1175,7 +1175,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 NtOpenSection zeroes *out on entry; WoW64: tt_wow64_out */
+    if (TT_64) { HANDLE zero = NULL; if (!tt_poke_copy(out, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }   /* Win11 26100 NtOpenSection zeroes *out on entry; WoW64: tt_wow64_out */
     tt_probed_oa poa;
     if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, false)) return st;
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
@@ -1935,42 +1935,46 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
     }
 }
 
-static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, bool check_shared, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
+static bool ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, bool check_shared, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
 {
     extern bool tt_vm_page_is_private(const void *va);
     extern bool tt_vm_page_ws_evicted(const void *va);
-    auto record_one = [&](uintptr_t pg) {
-        if (tt_vm_page_ws_evicted((const void *)pg)) return;
+    auto record_one = [&](uintptr_t pg) -> bool {
+        if (tt_vm_page_ws_evicted((const void *)pg)) return true;
         if (*n < cap) {
             ULONG_PTR flags = mm;
             if (check_shared && !tt_vm_page_is_private((const void *)pg))
                 flags |= (1u << 5) | (1u << 8);   /* shared image/view: ShareCount=1, Shared=1 */
             ULONG_PTR entry = pg | flags;
-            memcpy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry);
+            if (!tt_poke_copy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry)) return false;
         }
         (*n)++;
+        return true;
     };
-    auto emit = [&](uintptr_t a, size_t cnt) {
+    auto emit = [&](uintptr_t a, size_t cnt) -> bool {
         for (size_t i = 0; i < cnt; i++)
-            if (vec[i] & 1) record_one(a + i * 4096);
+            if ((vec[i] & 1) && !record_one(a + i * 4096)) return false;
+        return true;
     };
-    if (!mincore((void *)base, count * 4096, vec)) { emit(base, count); return; }
-    if (errno != ENOMEM || count <= 1) return;
+    if (!mincore((void *)base, count * 4096, vec)) return emit(base, count);
+    if (errno != ENOMEM || count <= 1) return true;
     /* One concurrently unmapped page fails the whole mincore slice with ENOMEM: fall back to smaller chunks so
      * unrelated resident pages in the 4 MiB slice are not dropped. */
     for (size_t off = 0; off < count; ) {
         size_t sub = count - off < 16 ? count - off : 16;
         uintptr_t a = base + off * 4096;
-        if (!mincore((void *)a, sub * 4096, vec)) emit(a, sub);
-        else if (errno == ENOMEM && sub > 1) {
+        if (!mincore((void *)a, sub * 4096, vec)) {
+            if (!emit(a, sub)) return false;
+        } else if (errno == ENOMEM && sub > 1) {
             for (size_t i = 0; i < sub; i++) {
                 unsigned char b = 0;
                 if (!mincore((void *)(a + i * 4096), 4096, &b) && (b & 1))
-                    record_one(a + i * 4096);
+                    if (!record_one(a + i * 4096)) return false;
             }
         }
         off += sub;
     }
+    return true;
 }
 
 /* NtQueryVirtualMemory's MemoryWorkingSetInformation (this process): MEMORY_WORKING_SET_INFORMATION, a ULONG_PTR
@@ -2007,7 +2011,7 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
             if (rem > avail) rem = avail;
             for (uintptr_t a = base; rem; ) {
                 size_t pages = rem < sizeof vec ? rem : sizeof vec;
-                ws_record_pages(a, pages, mm, check_shared, vec, out, cap, &n);
+                if (!ws_record_pages(a, pages, mm, check_shared, vec, out, cap, &n)) return ST_ACCESS_VIOLATION;
                 rem -= pages;
                 if (!rem) break;
                 a += pages * 4096;
@@ -2016,10 +2020,10 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
         if (next <= at) break;   /* guard against 32-bit wraparound or non-progress */
         at = next;
     }
-    memcpy(buf, &n, sizeof n);
+    if (!tt_poke_copy(buf, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     if (n > cap) return LENGTH_MISMATCH;   /* Win11 26100 leaves *ReturnLength unchanged on STATUS_INFO_LENGTH_MISMATCH */
     SIZE_T need = sizeof(ULONG_PTR) * (n + 1);
-    if (ret) memcpy(ret, &need, sizeof need);
+    if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ST_ACCESS_VIOLATION;
     return 0;
 }
 

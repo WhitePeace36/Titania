@@ -450,12 +450,16 @@ static WINAPI NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STR
         d.Length = (USHORT)raw;
         d.MaximumLength = (USHORT)need;
         d.Buffer = buf;
-        memcpy(dst, &d, sizeof(d));
+        if (!tt_poke_copy(dst, &d, sizeof(d))) {
+            tt_heap_free(buf);
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
     if (d.MaximumLength < need) {
         if (!d.MaximumLength) {
-            dst->Length = (USHORT)raw;
+            USHORT rlen = (USHORT)raw;
+            if (!tt_poke_copy(&dst->Length, &rlen, sizeof rlen)) return ST_ACCESS_VIOLATION;
             return ST_BUFFER_OVERFLOW;
         }
         ret = ST_BUFFER_OVERFLOW;
@@ -468,9 +472,13 @@ static WINAPI NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STR
         if (fit) {
             if (NTSTATUS cst = cp_wc_to_mb(cp, d.Buffer, fit, u.Buffer, u.Length / 2, upcase, &got)) return cst;
         }
-        memset(d.Buffer + got, 0, fit - got);
-        if (nul_terminate) d.Buffer[fit] = 0;
-        dst->Length = (USHORT)fit;
+        if (fit > got && !tt_poke_zero(d.Buffer + got, fit - got)) return ST_ACCESS_VIOLATION;
+        if (nul_terminate) {
+            char z = 0;
+            if (!tt_poke_copy(d.Buffer + fit, &z, 1)) return ST_ACCESS_VIOLATION;
+        }
+        USHORT flen = (USHORT)fit;
+        if (!tt_poke_copy(&dst->Length, &flen, sizeof flen)) return ST_ACCESS_VIOLATION;
         return ret;
     }
     if (need) {
@@ -480,9 +488,13 @@ static WINAPI NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STR
         if (raw) {
             if (NTSTATUS cst = cp_wc_to_mb(cp, d.Buffer, raw, u.Buffer, u.Length / 2, upcase, &written)) return cst;
         }
-        if (nul_terminate) d.Buffer[raw] = 0;
+        if (nul_terminate) {
+            char z = 0;
+            if (!tt_poke_copy(d.Buffer + raw, &z, 1)) return ST_ACCESS_VIOLATION;
+        }
     }
-    dst->Length = (USHORT)raw;
+    USHORT rlen = (USHORT)raw;
+    if (!tt_poke_copy(&dst->Length, &rlen, sizeof rlen)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1048,7 +1060,10 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *ds
         d.Length = (USHORT)bytes;
         d.MaximumLength = (USHORT)need;
         d.Buffer = buf;
-        memcpy(dst, &d, sizeof(d));
+        if (!tt_poke_copy(dst, &d, sizeof(d))) {
+            tt_heap_free(buf);
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
     if (d.MaximumLength < need) return ST_BUFFER_OVERFLOW;
@@ -1058,8 +1073,10 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *ds
     if (wchars) {
         if (NTSTATUS cst = cp_mb_to_wc(tt_oemcp, d.Buffer, wchars, s.Buffer, s.Length, &got)) return cst;
     }
-    d.Buffer[wchars] = 0;
-    dst->Length = (USHORT)bytes;
+    WCHAR nul = 0;
+    if (!tt_poke_copy(d.Buffer + wchars, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
+    USHORT blen = (USHORT)bytes;
+    if (!tt_poke_copy(&dst->Length, &blen, sizeof blen)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

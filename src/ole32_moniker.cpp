@@ -398,7 +398,13 @@ public:
         if (only_not_generic) return MK_E_NEEDGENERIC;
         return make_composite(static_cast<IMoniker *>(this), right, out);
     }
-    HRESULT WINAPI Inverse(IMoniker **out) override { if (!out) return E_INVALIDARG; return anti_create(1, out); }
+    HRESULT WINAPI Inverse(IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        IMoniker *null_p = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
+        return anti_create(1, out);
+    }
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -1204,11 +1210,13 @@ public:
 DWORD anti_count(IMoniker *m) { auto a = ours<AntiMoniker>(m); return a ? a->count : 1; }
 HRESULT anti_create(DWORD n, IMoniker **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     AntiMoniker *a = new (std::nothrow) AntiMoniker();
     if (!a) return E_OUTOFMEMORY;
     a->count = n;
     if (!a->publish()) { a->Release(); return E_OUTOFMEMORY; }
-    *out = a;
+    IMoniker *res = a;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { a->Release(); return E_POINTER; }
     return S_OK;
 }
 

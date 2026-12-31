@@ -702,7 +702,7 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderProcess(HANDLE *out, HANDLE port_h, PO
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     PORT_MESSAGE_ mhdr{};
-    memcpy(&mhdr, msg, sizeof mhdr);
+    if (!tt_peek_copy(&mhdr, msg, sizeof mhdr)) return ST_ACCESS_VIOLATION;
     if (has_nm) return ST_INVALID_PARAMETER;
     if (!mhdr.ClientId.UniqueProcess) return ST_INVALID_CID;
 
@@ -728,7 +728,7 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderThread(HANDLE *out, HANDLE port_h, POR
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     PORT_MESSAGE_ mhdr{};
-    memcpy(&mhdr, msg, sizeof mhdr);
+    if (!tt_peek_copy(&mhdr, msg, sizeof mhdr)) return ST_ACCESS_VIOLATION;
     if (has_nm) return ST_INVALID_PARAMETER;
     if (!mhdr.ClientId.UniqueThread) return ST_INVALID_CID;
 

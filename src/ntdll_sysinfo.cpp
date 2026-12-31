@@ -128,16 +128,17 @@ static ULONG cpu_feature_bits(unsigned *out_family, unsigned *out_model, unsigne
 /* SYSTEM_PROCESSOR_INFORMATION { USHORT Architecture, Level, Revision, MaximumProcessors; ULONG FeatureBits; } */
 NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
 {
-    if (ret) *ret = 12;
+    if (ret) { ULONG sz = 12; if (!tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; }
     if (len < 12 || !buf) return ST_INFO_LENGTH_MISMATCH;
     unsigned family = 0, model = 0, stepping = 0;
     ULONG feat = cpu_feature_bits(&family, &model, &stepping);
-    uint8_t *o = (uint8_t *)buf;
+    uint8_t o[12] = {};
     tt_wr16_le(o, arch);
     tt_wr16_le(o + 2, (uint16_t)family);
     tt_wr16_le(o + 4, (uint16_t)(model << 8 | stepping));
     tt_wr16_le(o + 6, (uint16_t)tt_ncpus());
     tt_wr32_le(o + 8, feat);
+    if (!tt_poke_copy(buf, o, sizeof o)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -205,13 +206,12 @@ static void read_vmstat_faults(unsigned long long *pgfault_out, unsigned long lo
 NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
 {
     if (len < 312) {
-        if (ret) { ULONG need = 0x178; memcpy(ret, &need, sizeof need); }
+        if (ret) { ULONG need = 0x178; if (!tt_poke_copy(ret, &need, sizeof need)) return STATUS_ACCESS_VIOLATION; }
         return ST_INFO_LENGTH_MISMATCH;
     }
     ULONG size = len >= 0x178 ? 0x178 : len;
-    if (ret) memcpy(ret, &size, sizeof size);
-    uint8_t *b = (uint8_t *)buf;
-    memset(b, 0, size);
+    if (ret && !tt_poke_copy(ret, &size, sizeof size)) return STATUS_ACCESS_VIOLATION;
+    uint8_t b[0x178] = {};
     unsigned long long ctxt = 0;
     {   /* IdleTime: the sum GetSystemTimes and SystemProcessorPerformanceInformation report; single /proc/stat read with ctxt */
         int n = tt_ncpus();
@@ -242,6 +242,7 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     tt_wr32_le(b + 32 + 20 * 4, (ULONG)(mem.paged_kb / 4));                        /* PagedPoolUsage (pages) */
     tt_wr32_le(b + 32 + 21 * 4, (ULONG)(mem.nonpaged_kb / 4));                     /* NonPagedPoolUsage (pages) */
     tt_wr32_le(b + 32 + 66 * 4, (ULONG)ctxt);                                      /* ContextSwitches (offset 296) */
+    if (!tt_poke_copy(buf, b, size)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -346,10 +347,9 @@ NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
     const ULONG hdr = (ULONG)offsetof(RTL_PROCESS_MODULES_, Modules);
     const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
     const ULONG needed = hdr + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
-    if (ret) memcpy(ret, &needed, sizeof needed);
+    if (ret && !tt_poke_copy(ret, &needed, sizeof needed)) return STATUS_ACCESS_VIOLATION;
     if (buf && len >= hdr) {
-        memset(buf, 0, hdr);
-        memcpy(buf, &count, sizeof count);
+        if (!tt_poke_zero(buf, hdr) || !tt_poke_copy(buf, &count, sizeof count)) return STATUS_ACCESS_VIOLATION;
         ULONG fit = (len - hdr) / (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
         if (fit > count) fit = count;
         const bool show_bases = tt_privilege_enabled(20 /* SeDebugPrivilege */);
@@ -357,7 +357,7 @@ NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
         for (ULONG i = 0; i < fit; i++) {
             RTL_PROCESS_MODULE_INFO_ e;
             fill_kmod_entry(e, i, show_bases ? base : 0);
-            memcpy((uint8_t *)buf + hdr + i * (ULONG)sizeof e, &e, sizeof e);
+            if (!tt_poke_copy((uint8_t *)buf + hdr + i * (ULONG)sizeof e, &e, sizeof e)) return STATUS_ACCESS_VIOLATION;
             base += KMOD_STEP;
         }
     }
@@ -389,10 +389,10 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
 {
     const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
     const ULONG needed = count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_EX_) + (ULONG)sizeof(USHORT);
-    if (ret) memcpy(ret, &needed, sizeof needed);
+    if (ret && !tt_poke_copy(ret, &needed, sizeof needed)) return STATUS_ACCESS_VIOLATION;
     if (!buf || len < needed) {
 #if TT_64
-        if (buf && len >= sizeof(USHORT)) { USHORT term = 0; memcpy(buf, &term, sizeof term); }
+        if (buf && len >= sizeof(USHORT)) { USHORT term = 0; if (!tt_poke_copy(buf, &term, sizeof term)) return STATUS_ACCESS_VIOLATION; }
 #endif
         return ST_INFO_LENGTH_MISMATCH;
     }
@@ -403,11 +403,11 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
         ex.NextOffset = (USHORT)sizeof(RTL_PROCESS_MODULE_INFO_EX_);
         fill_kmod_entry(ex.BaseInfo, i, show_bases ? base : 0);
         ex.ImageChecksum = kmod_checksum(k_sys_modules[i].path);   /* TimeDateStamp and DefaultBase: 0 on Windows (recorded), with SeDebugPrivilege too */
-        memcpy((uint8_t *)buf + i * (ULONG)sizeof ex, &ex, sizeof ex);
+        if (!tt_poke_copy((uint8_t *)buf + i * (ULONG)sizeof ex, &ex, sizeof ex)) return STATUS_ACCESS_VIOLATION;
         base += KMOD_STEP;
     }
     USHORT term = 0;
-    memcpy((uint8_t *)buf + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_EX_), &term, sizeof term);
+    if (!tt_poke_copy((uint8_t *)buf + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_EX_), &term, sizeof term)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -425,16 +425,16 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret, bool probe_guest)
 #else
     (void)probe_guest;
     if (len != sizeof(PII) || !buf) {
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_INFO_LENGTH_MISMATCH;
     }
 #endif
-    PII pi;
-    memcpy(&pi, buf, sizeof pi);
+    PII pi{};
+    if (!tt_peek_copy(&pi, buf, sizeof pi)) return STATUS_ACCESS_VIOLATION;
     if (pi.ImageName.Length != 0) return ST_INVALID_PARAMETER;
     DWORD pid = tt_linux_id((DWORD)(ULONG_PTR)pi.ProcessId);
     if (tt_system_process(pid)) {   /* System has no image file: success, empty name, MaximumLength/Buffer preserved */
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     std::u16string img;
@@ -442,7 +442,7 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret, bool probe_guest)
         img = (const char16_t *)w;
         free(w);
     } else if (pid != (DWORD)getpid()) {
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_INVALID_CID;
     }
     img = nt_image_name(img);
@@ -450,9 +450,9 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret, bool probe_guest)
     if (pi.ImageName.MaximumLength < need) {
 #if TT_64   /* (the WoW64 thunk copies the structure back only on success: MaximumLength stays the caller's) */
         pi.ImageName.MaximumLength = need;
-        memcpy(buf, &pi, sizeof pi);
+        if (!tt_poke_copy(buf, &pi, sizeof pi)) return STATUS_ACCESS_VIOLATION;
 #endif
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_INFO_LENGTH_MISMATCH;
     }
     NTSTATUS pst = 0;
@@ -461,19 +461,19 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret, bool probe_guest)
      * so even a faulting Buffer leaves them set. */
     pi.ImageName.Length = (USHORT)(need - 2);
     pi.ImageName.MaximumLength = need;
-    memcpy(buf, &pi, sizeof pi);
-    if (ret) memcpy(ret, &sz, sizeof sz);
+    if (!tt_poke_copy(buf, &pi, sizeof pi)) return STATUS_ACCESS_VIOLATION;
+    if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
     if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
-    memcpy(pi.ImageName.Buffer, img.c_str(), need);
+    if (!tt_poke_copy(pi.ImageName.Buffer, img.c_str(), need)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 #else
-    if (ret) memcpy(ret, &sz, sizeof sz);
+    if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
     if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
-    memcpy(pi.ImageName.Buffer, img.c_str(), need);
+    if (!tt_poke_copy(pi.ImageName.Buffer, img.c_str(), need)) return STATUS_ACCESS_VIOLATION;
     pi.ImageName.Length = (USHORT)(need - 2);
     pi.ImageName.MaximumLength = need;
     if (probe_guest && !tt_probe_write_range(buf, sizeof pi, &pst)) return pst;
-    memcpy(buf, &pi, sizeof pi);
+    if (!tt_poke_copy(buf, &pi, sizeof pi)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 #endif
 }
@@ -484,7 +484,7 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
     /* SYSTEM_BOOT_ENVIRONMENT_INFORMATION (32 bytes): x64 takes it up to FirmwareType (20 bytes) and writes what fits;
      * WoW64 wants all of it (Win11 26100) */
     const ULONG min = TT_64 ? 20 : 32, n = len < 32 ? len : 32;
-    if (ret) { ULONG rlen = len < min ? 32u : n; memcpy(ret, &rlen, sizeof rlen); }
+    if (ret) { ULONG rlen = len < min ? 32u : n; if (!tt_poke_copy(ret, &rlen, sizeof rlen)) return STATUS_ACCESS_VIOLATION; }
     if (len < min) return ST_INFO_LENGTH_MISMATCH;
     uint8_t b[32] = {};
     std::string id;
@@ -494,29 +494,30 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
             memcpy(b, g, 16);
     }
     tt_wr32_le(b + 16, tt_efi_is_uefi() ? 2u /* FirmwareTypeUefi */ : 1u /* FirmwareTypeBios */);
-    memcpy(buf, b, n);
+    if (!tt_poke_copy(buf, b, n)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 /* SYSTEM_SECUREBOOT_INFORMATION { BOOLEAN SecureBootEnabled, SecureBootCapable; } */
 NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
 {
-    if (ret) { ULONG rlen = 2u; memcpy(ret, &rlen, sizeof rlen); }
+    if (ret) { ULONG rlen = 2u; if (!tt_poke_copy(ret, &rlen, sizeof rlen)) return STATUS_ACCESS_VIOLATION; }
     if (len < 2 || !buf) return ST_INFO_LENGTH_MISMATCH;
     if (!tt_efi_is_uefi()) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
-    uint8_t *b = (uint8_t *)buf;
-    b[0] = (uint8_t)tt_efi_secureboot_enabled();
-    b[1] = 1;
+    uint8_t b[2] = { (uint8_t)tt_efi_secureboot_enabled(), 1 };
+    if (!tt_poke_copy(buf, b, sizeof b)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 /* SYSTEM_FIRMWARE_TABLE_INFORMATION { ULONG ProviderSignature, Action, TableID, TableBufferLength; UCHAR TableBuffer[]; } */
 NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
 {
-    if (len < 16 || !buf) { if (ret) { ULONG rlen = 16u; memcpy(ret, &rlen, sizeof rlen); } return ST_INFO_LENGTH_MISMATCH; }
+    if (len < 16 || !buf) { if (ret) { ULONG rlen = 16u; if (!tt_poke_copy(ret, &rlen, sizeof rlen)) return STATUS_ACCESS_VIOLATION; } return ST_INFO_LENGTH_MISMATCH; }
+    uint8_t hdr[16] = {};
+    if (!tt_peek_copy(hdr, buf, sizeof hdr)) return STATUS_ACCESS_VIOLATION;
     uint8_t *hb = (uint8_t *)buf;
-    ULONG provider = tt_rd32_le(hb), action = tt_rd32_le(hb + 4), id = tt_rd32_le(hb + 8), room = len - 16;
+    ULONG provider = tt_rd32_le(hdr), action = tt_rd32_le(hdr + 4), id = tt_rd32_le(hdr + 8), room = len - 16;
     if (provider != 0x41435049u /* ACPI */ && provider != 0x4649524Du /* FIRM */ && provider != 0x52534D42u /* RSMB */) {
-        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+        if (ret) { ULONG z = 0; if (!tt_poke_copy(ret, &z, sizeof z)) return STATUS_ACCESS_VIOLATION; }
         return ST_NOT_IMPLEMENTED;
     }
     KeepLastError keep;
@@ -526,14 +527,20 @@ NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
     else return ST_INVALID_PARAMETER;
     if (!n) {
         DWORD err = tt_get_last_error();
-        if (!err) { tt_wr32_le(hb + 12, 0u); if (ret) { ULONG rlen = 16u; memcpy(ret, &rlen, sizeof rlen); } return ST_SUCCESS; }
-        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+        if (!err) {
+            ULONG z = 0;
+            if (!tt_poke_copy(hb + 12, &z, sizeof z)) return STATUS_ACCESS_VIOLATION;
+            if (ret) { ULONG rlen = 16u; if (!tt_poke_copy(ret, &rlen, sizeof rlen)) return STATUS_ACCESS_VIOLATION; }
+            return ST_SUCCESS;
+        }
+        if (ret) { ULONG z = 0; if (!tt_poke_copy(ret, &z, sizeof z)) return STATUS_ACCESS_VIOLATION; }
         if (err == 1168 /* ERROR_NOT_FOUND */) return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
         if (err == 5 /* ERROR_ACCESS_DENIED */) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
         return ST_NOT_IMPLEMENTED;
     }
-    tt_wr32_le(hb + 12, n);
-    if (ret) { ULONG rlen = 16u + n; memcpy(ret, &rlen, sizeof rlen); }
+    ULONG nv = n;
+    if (!tt_poke_copy(hb + 12, &nv, sizeof nv)) return STATUS_ACCESS_VIOLATION;
+    if (ret) { ULONG rlen = 16u + n; if (!tt_poke_copy(ret, &rlen, sizeof rlen)) return STATUS_ACCESS_VIOLATION; }
     return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
 }
 
@@ -602,15 +609,16 @@ NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
     if (process) if (NTSTATUS st = process_handle_nt(process)) return st;
     std::vector<cpu_rec> r = cpu_records();
     ULONG need = (ULONG)r.size() * 32;
-    if (ret) memcpy(ret, &need, sizeof need);
+    if (ret && !tt_poke_copy(ret, &need, sizeof need)) return STATUS_ACCESS_VIOLATION;
     if (len < need || !buf) return ST_BUFFER_TOO_SMALL;
-    uint8_t *b = (uint8_t *)buf;
-    memset(b, 0, need);
-    for (size_t i = 0; i < r.size(); i++, b += 32) {
-        tt_wr32_le(b, 32u); tt_wr32_le(b + 4, 0u);             /* Size, CpuSetInformation */
-        tt_wr32_le(b + 8, 0x100u + (DWORD)i);                  /* Id */
-        b[14] = (BYTE)i; b[15] = r[i].core; b[16] = r[i].llc; b[17] = r[i].node; b[18] = r[i].eff;
-        /* SchedulingClass (b + 20) stays 0: how Windows ranks favoured cores there is not recorded */
+    uint8_t *dst = (uint8_t *)buf;
+    for (size_t i = 0; i < r.size(); i++, dst += 32) {
+        uint8_t rec[32] = {};
+        tt_wr32_le(rec, 32u); tt_wr32_le(rec + 4, 0u);           /* Size, CpuSetInformation */
+        tt_wr32_le(rec + 8, 0x100u + (DWORD)i);                  /* Id */
+        rec[14] = (BYTE)i; rec[15] = r[i].core; rec[16] = r[i].llc; rec[17] = r[i].node; rec[18] = r[i].eff;
+        /* SchedulingClass (rec + 20) stays 0: how Windows ranks favoured cores there is not recorded */
+        if (!tt_poke_copy(dst, rec, sizeof rec)) return STATUS_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }
@@ -629,9 +637,9 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
     ULONG in64 = process && self64 ? 1u << 19 : 0, in32 = process && !self64 ? 1u << 19 : 0;
     ULONG e[3] = { 0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | in64, 0x14Cu | 1u << 17 | 1u << 20 | in32, 0 };
     ULONG need = sizeof e;
-    if (ret) memcpy(ret, &need, sizeof need);
+    if (ret && !tt_poke_copy(ret, &need, sizeof need)) return STATUS_ACCESS_VIOLATION;
     if (len < sizeof e || !buf) return ST_BUFFER_TOO_SMALL;
-    memcpy(buf, e, sizeof e);
+    if (!tt_poke_copy(buf, e, sizeof e)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -697,23 +705,23 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
     ULONG zero = 0;
     if (len < sizeof(ULONG)) {
-        if ((TT_64 || memory) && ret) { ULONG min_sz = (ULONG)sizeof(ULONG); memcpy(ret, &min_sz, sizeof min_sz); }
+        if ((TT_64 || memory) && ret) { ULONG min_sz = (ULONG)sizeof(ULONG); if (!tt_poke_copy(ret, &min_sz, sizeof min_sz)) return STATUS_ACCESS_VIOLATION; }
         return ST_INFO_LENGTH_MISMATCH;
     }
-    if (ret) memcpy(ret, &zero, sizeof zero);
+    if (ret && !tt_poke_copy(ret, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION;
     struct ga_t { ULONG_PTR mask; WORD group, reserved[3]; };
     static_assert(sizeof(ga_t) == (TT_64 ? 16 : 12), "GROUP_AFFINITY ABI size");
     const ULONG entry = memory ? 8u : (ULONG)sizeof(ga_t), highest = tt_numa_highest();
     const ULONG fit = len < 8 ? 0 : std::min((len - 8) / (memory ? 8u : 16u /* sizeof(GROUP_AFFINITY64), on x86 too */), highest + 1);
     ULONG n = fit ? 8u + fit * entry : (ULONG)sizeof(ULONG);
     if (!tt_probe_write_range(buf, n, &pst)) return pst;
-    memcpy(buf, &highest, sizeof highest);
+    if (!tt_poke_copy(buf, &highest, sizeof highest)) return STATUS_ACCESS_VIOLATION;
     for (ULONG i = 0; i < fit; i++) {
         const ga_t ga = { memory ? 0 : (ULONG_PTR)tt_numa_mask(i), 0, {} };
         const ULONGLONG avail = memory ? tt_numa_avail(i) : 0;
-        memcpy((char *)buf + 8 + i * entry, memory ? (const void *)&avail : (const void *)&ga, entry);
+        if (!tt_poke_copy((char *)buf + 8 + i * entry, memory ? (const void *)&avail : (const void *)&ga, entry)) return STATUS_ACCESS_VIOLATION;
     }
-    if (ret) memcpy(ret, &n, sizeof n);
+    if (ret && !tt_poke_copy(ret, &n, sizeof n)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -723,13 +731,13 @@ static NTSTATUS proc_idle_cycle_time(void *buf, ULONG len, ULONG *ret)
     int n = tt_ncpus();
     if (n < 1) n = 1;
     ULONG need = (ULONG)n * (ULONG)sizeof(uint64_t);
-    if (ret) memcpy(ret, &need, sizeof need);
+    if (ret && !tt_poke_copy(ret, &need, sizeof need)) return STATUS_ACCESS_VIOLATION;
     if (len < need || !buf) return (NTSTATUS)0xC0000023u;   /* STATUS_BUFFER_TOO_SMALL */
     std::vector<tt_cpu_time> c((size_t)n);
     tt_cpu_times(c.data(), n);
     for (int i = 0; i < n; i++) {
         uint64_t cyc = c[(size_t)i].idle * 1000ull;
-        memcpy((uint8_t *)buf + (size_t)i * sizeof(uint64_t), &cyc, sizeof cyc);
+        if (!tt_poke_copy((uint8_t *)buf + (size_t)i * sizeof(uint64_t), &cyc, sizeof cyc)) return STATUS_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }
@@ -759,7 +767,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
         };
         static_assert(sizeof(SYS_CACHE_INFO_) == (TT_64 ? 64 : 36), "SYSTEM_CACHE_INFORMATION");
         ULONG sz = sizeof(SYS_CACHE_INFO_);
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
         tt_mem m; tt_mem_snapshot(&m);
         SYS_CACHE_INFO_ o = {};
@@ -767,45 +775,40 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
         o.PeakSize = o.CurrentSize;
         o.CurrentSizeIncludingTransitionInPages = (SIZE_T)(m.cache_kb / 4ull);
         o.PeakSizeIncludingTransitionInPages = o.CurrentSizeIncludingTransitionInPages;
-        memcpy(buf, &o, sizeof o);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, &o, sizeof o) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 23: {   /* SystemInterruptInformation: 24 bytes per logical processor */
         ULONG sz = 24u * (ULONG)tt_ncpus();
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
-        memset(buf, 0, sz);
-        return ST_SUCCESS;
+        return tt_poke_zero(buf, sz) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 28: {   /* SYSTEM_TIME_ADJUSTMENT_QUERY { ULONG TimeAdjustment, TimeIncrement; BOOLEAN Enable; } */
         ULONG sz = 12;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len != 12) return ST_INFO_LENGTH_MISMATCH;
         extern void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
         DWORD adj = 156250u;
         BOOL dis = TRUE;
         tt_get_system_time_adjustment_state(&adj, &dis);
         ULONG o[3] = { adj, 156250u, dis ? 1u : 0u };
-        memcpy(buf, o, sizeof o);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, o, sizeof o) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 37: {   /* SystemRegistryQuotaInformation: SYSTEM_REGISTRY_QUOTA_INFORMATION (16B x64, 12B i386) */
         struct SYS_REG_QUOTA_ { ULONG RegistryQuotaAllowed, RegistryQuotaUsed; void *Reserved1; };
         static_assert(sizeof(SYS_REG_QUOTA_) == (TT_64 ? 16 : 12), "SYSTEM_REGISTRY_QUOTA_INFORMATION");
         ULONG sz = sizeof(SYS_REG_QUOTA_);
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
         SYS_REG_QUOTA_ o = { 0x40000000u, 0x00100000u, nullptr };
-        memcpy(buf, &o, sizeof o);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, &o, sizeof o) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 55: return numa_info(false, buf, len, ret);
     case 58: {   /* SystemRecommendedSharedDataAlignment: cache line size (64 on x86/x64) */
         ULONG sz = 4, val = 64;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
-        memcpy(buf, &val, sizeof val);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, &val, sizeof val) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 60: return numa_info(true, buf, len, ret);
     case 62: {
@@ -821,8 +824,8 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
         KeepLastError keep;
         DWORD n = len;
         BOOL ok = glpi(len ? buf : NULL, &n);
-        if (ret) memcpy(ret, &n, sizeof n);
-        if (!ok && buf && len >= 32u) memset(buf, 0, len < n ? len : n);
+        if (ret && !tt_poke_copy(ret, &n, sizeof n)) return STATUS_ACCESS_VIOLATION;
+        if (!ok && buf && len >= 32u && !tt_poke_zero(buf, len < n ? len : n)) return STATUS_ACCESS_VIOLATION;
         return ok ? ST_SUCCESS : ST_INFO_LENGTH_MISMATCH;
     }
     case 76: return firmware_table(buf, len, ret);
@@ -833,7 +836,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
     case 105: {   /* SystemProcessorBrandString: 48-byte CPUID brand string + NUL (49 bytes), 4-byte aligned buffer */
         if (buf && ((uintptr_t)buf & 3u)) return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
         ULONG sz = 49;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
         char brand[49] = {};
         unsigned int max_ext = 0, b_reg = 0, c_reg = 0, d_reg = 0;
@@ -844,91 +847,86 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
             memcpy(brand, regs, 48);
         }
         brand[48] = '\0';
-        memcpy(buf, brand, 49);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, brand, 49) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION header + bitmap payload */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 136;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < sz || !buf) return ST_BUFFER_TOO_SMALL;
-        memset(buf, 0, sz);
-        return ST_SUCCESS;
+        return tt_poke_zero(buf, sz) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 145: return secure_boot(buf, len, ret);
     case 149: {   /* SystemKernelDebuggerInformationEx: BOOLEAN DebuggerAllowed, DebuggerEnabled, DebuggerPresent */
         ULONG sz = 3;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < 3 || !buf) return ST_INFO_LENGTH_MISMATCH;
         BYTE z[3] = { 0, 0, 0 };
-        memcpy(buf, z, sizeof z);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, z, sizeof z) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 154: {   /* SystemProcessorFeaturesInformation: 32-byte SYSTEM_PROCESSOR_FEATURES_INFORMATION */
         ULONG sz = 32;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len != sz || !buf) return ST_INFO_LENGTH_MISMATCH;
         uint64_t out[4] = { (uint64_t)cpu_feature_bits(nullptr, nullptr, nullptr), 0, 0, 0 };
-        memcpy(buf, out, sizeof out);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, out, sizeof out) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 159: {   /* SystemHypervisorDetailInformation: 7 x HV_DETAILS (112 bytes); bare-metal Windows without Hyper-V returns STATUS_NOT_IMPLEMENTED */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         if (len != 112) {
-            if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+            if (ret) { ULONG zero = 0; if (!tt_poke_copy(ret, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION; }
             return (NTSTATUS)0xC00000F0u;   /* STATUS_INVALID_PARAMETER_2 */
         }
-        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+        if (ret) { ULONG zero = 0; if (!tt_poke_copy(ret, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION; }
         return ST_NOT_IMPLEMENTED;
     }
     case 163: {   /* SystemKernelDebuggerFlags: UCHAR */
         ULONG sz = 1;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len < 1 || !buf) return ST_INFO_LENGTH_MISMATCH;
         BYTE z = 0;
-        memcpy(buf, &z, sizeof z);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, &z, sizeof z) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     case 164: {   /* SystemCodeIntegrityPolicyInformation: 32-byte SYSTEM_CODEINTEGRITYPOLICY_INFORMATION */
         ULONG sz = 32;
-        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (len != sz) { if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; return ST_INFO_LENGTH_MISMATCH; }
         if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        memset(buf, 0, sz);
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (!tt_poke_zero(buf, sz)) return STATUS_ACCESS_VIOLATION;
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     case 165: {   /* SystemIsolatedUserModeInformation: 16-byte SYSTEM_ISOLATED_USER_MODE_INFORMATION (VBS/HVCI disabled) */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 16;
-        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (len != sz) { if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; return ST_INFO_LENGTH_MISMATCH; }
         if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
         if ((uintptr_t)buf & 7u) return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
-        memset(buf, 0, sz);
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (!tt_poke_zero(buf, sz)) return STATUS_ACCESS_VIOLATION;
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     case 202: {   /* SystemDmaGuardPolicyInformation: 1-byte BOOLEAN DmaGuardPolicyEnabled */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 1;
-        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (len != sz) { if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; return ST_INFO_LENGTH_MISMATCH; }
         if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        memset(buf, 0, sz);
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (!tt_poke_zero(buf, sz)) return STATUS_ACCESS_VIOLATION;
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     case 206: {   /* SystemLeapSecondInformation: 8-byte SYSTEM_LEAP_SECOND_INFORMATION { BOOLEAN Enabled; ULONG Flags; } */
         ULONG sz = 8;
-        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (len != sz) { if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; return ST_INFO_LENGTH_MISMATCH; }
         if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        memset(buf, 0, sz);
-        ((BYTE *)buf)[0] = 1;   /* Win10 1809+ / Win11 26100: leap second support enabled by default */
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        BYTE out[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };   /* Win10 1809+ / Win11 26100: leap second support enabled by default */
+        if (!tt_poke_copy(buf, out, sizeof out)) return STATUS_ACCESS_VIOLATION;
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     case 250: {   /* SystemProcessorFeaturesBitMapInformation: 16-byte bitmap for features 64..191 */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 16;
-        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
         if (len != sz || !buf) return ST_INFO_LENGTH_MISMATCH;
         uint64_t bits[2] = { 0, 0 };
         API(pfp, "ntdll", RtlIsProcessorFeaturePresent, BOOLEAN (WINAPI *RtlIsProcessorFeaturePresent_t)(UINT));
@@ -936,8 +934,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
             for (UINT i = 0; i < 128; i++)
                 if (pfp(i + 64u)) bits[i / 64] |= 1ull << (i % 64);
         }
-        memcpy(buf, bits, sizeof bits);
-        return ST_SUCCESS;
+        return tt_poke_copy(buf, bits, sizeof bits) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
     }
     /* (classes 53 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
     default:
@@ -1053,7 +1050,7 @@ static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULON
     /* Win11 26100 WoW64 RtlGetNativeSystemInformation supports only the basic/processor/emulation/native-basic classes. */
     if (cls == 114 /* SystemNativeBasicInformation */) {
         if (len != 64u || !buf) {
-            if (ret) { ULONG sz = 64u; memcpy(ret, &sz, sizeof sz); }
+            if (ret) { ULONG sz = 64u; if (!tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; }
             return ST_INFO_LENGTH_MISMATCH;
         }
         /* Fill 64-bit SYSTEM_BASIC_INFORMATION (64 bytes). */
@@ -1073,8 +1070,8 @@ static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULON
         int n = tt_ncpus();
         o.ActiveProcessorsAffinityMask = n >= 64 ? ~0ull : ((1ull << n) - 1);
         o.NumberOfProcessors = (char)n;
-        memcpy(buf, &o, sizeof o);
-        if (ret) { ULONG sz = 64u; memcpy(ret, &sz, sizeof sz); }
+        if (!tt_poke_copy(buf, &o, sizeof o)) return STATUS_ACCESS_VIOLATION;
+        if (ret) { ULONG sz = 64u; if (!tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION; }
         return ST_SUCCESS;
     }
     if (cls != 0 && cls != 62 && cls != 63) return ST_INVALID_INFO_CLASS;
@@ -1085,7 +1082,7 @@ static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULON
     /* Win11 WoW64 RtlGetNativeSystemInformation(SystemBasicInformation) reports 4 GiB limit (0xFFFEFFFF). */
     if (!qst && cls == 0 && buf && len == 44) {
         ULONG max_addr = 0xFFFEFFFFu;
-        memcpy((char *)buf + 32, &max_addr, sizeof max_addr);
+        if (!tt_poke_copy((char *)buf + 32, &max_addr, sizeof max_addr)) return STATUS_ACCESS_VIOLATION;
     }
 #endif
     return qst;
@@ -1147,12 +1144,17 @@ bool copy_ids(const ULONG *ids, ULONG count, std::vector<ULONG> &local, uint64_t
 }
 BOOL give_ids(const std::vector<ULONG> &v, ULONG *out, ULONG count, ULONG *required)
 {
-    if (!tt_mem_writable(required, sizeof(ULONG))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    *required = (ULONG)v.size();
+    ULONG req = (ULONG)v.size();
+    if (!tt_mem_writable(required, sizeof(ULONG)) || !tt_poke_copy(required, &req, sizeof req)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     if (count < v.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!v.empty()) {
-        if (!tt_mem_writable(out, v.size() * sizeof(ULONG))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        memcpy(out, v.data(), v.size() * sizeof(ULONG));
+        if (!tt_mem_writable(out, v.size() * sizeof(ULONG)) || !tt_poke_copy(out, v.data(), v.size() * sizeof(ULONG))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     } else if (count && !tt_mem_writable(out, sizeof(ULONG))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -1164,14 +1166,21 @@ BOOL give_ids(const std::vector<ULONG> &v, ULONG *out, ULONG count, ULONG *requi
 static WINAPI BOOL tt_GetSystemCpuSetInformation(void *info, ULONG len, ULONG *retlen, HANDLE process, ULONG flags)
 {
     /* the length stays 0 unless the call gets as far as the size (Win11: a bad buffer or handle) */
-    if (retlen) { if (!tt_mem_writable(retlen, sizeof *retlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } *retlen = 0; }
+    if (retlen) {
+        ULONG z = 0;
+        if (!tt_mem_writable(retlen, sizeof *retlen) || !tt_poke_copy(retlen, &z, sizeof z)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (len && !tt_mem_writable(info, len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* probed first */
     ULONG need = 0;
     NTSTATUS st = cpu_set_info(process ? process : (HANDLE)(LONG_PTR)-1, info, len, &need);
     if (st == ST_INVALID_HANDLE || st == ST_OBJECT_TYPE_MISMATCH) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (st == ST_ACCESS_DENIED) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    if (retlen) *retlen = need;
+    if (st == STATUS_ACCESS_VIOLATION) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (retlen && !tt_poke_copy(retlen, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (st) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
 }
@@ -1273,11 +1282,13 @@ static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size,
         return 0;
     }
     if (nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    std::vector<WCHAR> nbuf(nlen + 1);
-    if (nlen) memcpy(nbuf.data(), name, nlen * sizeof(WCHAR));
+    std::vector<WCHAR> nbuf;
+    if (!tt::try_vec_grow(nbuf, nlen + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    nbuf.resize(nlen + 1u);
+    if (nlen && !tt_peek_copy(nbuf.data(), name, nlen * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     nbuf[nlen] = 0;
     WCHAR gbuf[128] = {};
-    memcpy(gbuf, guid, glen * sizeof(WCHAR));
+    if (!tt_peek_copy(gbuf, guid, glen * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     gbuf[glen] = 0;
     uint8_t g16[16];
     if (!tt_guid_parse_w(gbuf, glen, &g16, TT_GUID_BRACES_OPT)) {
@@ -1296,8 +1307,11 @@ static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size,
     }
     DWORD len = (DWORD)data.size();
     if (!buf || size < len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (len) memcpy(buf, data.data(), len);
-    if (attrs) *attrs = attr_v;
+    if ((len && !tt_poke_copy(buf, data.data(), len)) ||
+        (attrs && !tt_poke_copy(attrs, &attr_v, sizeof attr_v))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     tt_set_last_error(0);
     return len;
 }
@@ -1314,7 +1328,15 @@ static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const
         return 0;
     }
     if (nlen >= 32768 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    std::string ns(name, nlen), gs(guid, glen);
+    std::string ns, gs;
+    if (!tt::try_str_reset_resize(ns, nlen) || !tt::try_str_reset_resize(gs, glen)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    if ((nlen && !tt_peek_copy(&ns[0], name, nlen)) || !tt_peek_copy(&gs[0], guid, glen)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     tt::A16 nw(ns.c_str()), gw(gs.c_str());
     return fw_get(nw, gw, buf, size, attrs);
 }
@@ -1334,7 +1356,7 @@ static BOOL fw_set(const WCHAR *name, const WCHAR *guid, const void *val, DWORD 
         return FALSE;
     }
     WCHAR gbuf[128] = {};
-    memcpy(gbuf, guid, glen * sizeof(WCHAR));
+    if (!tt_peek_copy(gbuf, guid, glen * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     gbuf[glen] = 0;
     uint8_t g16[16];
     if (!tt_guid_parse_w(gbuf, glen, &g16, TT_GUID_BRACES_OPT)) {

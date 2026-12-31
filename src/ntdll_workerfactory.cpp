@@ -361,7 +361,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_query_wf_ms(HANDLE h, ULONG 
         return ST_INVALID_INFO_CLASS;
     }
 
-    if (ret_len) memcpy(ret_len, &need, sizeof need);
+    if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
     if (info_class == 6 && len == 1) {
         /* Windows accepts either BOOLEAN (1) or ULONG (4) for WorkerFactoryPaused */
         BOOLEAN v = FALSE;
@@ -369,8 +369,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_query_wf_ms(HANDLE h, ULONG 
             tt::ScopedLock lk(wf->lock);
             v = wf->paused ? TRUE : FALSE;
         }
-        memcpy(buf, &v, 1);
-        if (ret_len) { ULONG one = 1; memcpy(ret_len, &one, sizeof one); }
+        if (!tt_poke_copy(buf, &v, 1)) return ST_ACCESS_VIOLATION;
+        if (ret_len) { ULONG one = 1; if (!tt_poke_copy(ret_len, &one, sizeof one)) return ST_ACCESS_VIOLATION; }
         return ST_OK;
     }
     if (len != need) return ST_INFO_LENGTH_MISMATCH;
@@ -419,7 +419,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_query_wf_ms(HANDLE h, ULONG 
         case 14: out.u32 = wf->thread_soft_max; break;
         }
     }
-    memcpy(buf, &out, need);
+    if (!tt_poke_copy(buf, &out, need)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_class, void *buf,
@@ -444,7 +444,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_set_wf_ms(HANDLE h, ULONG in
     case 2: /* WorkerFactoryIdleTimeout */ {
         if (len != sizeof(int64_t)) return ST_INFO_LENGTH_MISMATCH;
         int64_t v = 0;
-        memcpy(&v, buf, sizeof v);
+        if (!tt_peek_copy(&v, buf, sizeof v)) return ST_ACCESS_VIOLATION;
         tt::ScopedLock lk(wf->lock);
         if (info_class == 0) { wf->timeout = v; wf->has_timeout = true; }
         else if (info_class == 1) wf->retry_timeout = v;
@@ -462,7 +462,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_set_wf_ms(HANDLE h, ULONG in
     case 14: /* WorkerFactoryThreadSoftMaximum */ {
         if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         ULONG v = 0;
-        memcpy(&v, buf, sizeof v);
+        if (!tt_peek_copy(&v, buf, sizeof v)) return ST_ACCESS_VIOLATION;
         tt::ScopedLock lk(wf->lock);
         if (info_class == 3) wf->binding_count = v;
         else if (info_class == 4) wf->thread_min = v;
@@ -477,8 +477,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_set_wf_ms(HANDLE h, ULONG in
     case 6: /* WorkerFactoryPaused */ {
         if (len != 1 && len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         ULONG v = 0;
-        if (len == 1) { uint8_t b = 0; memcpy(&b, buf, 1); v = b; }
-        else memcpy(&v, buf, sizeof v);
+        if (len == 1) { uint8_t b = 0; if (!tt_peek_copy(&b, buf, 1)) return ST_ACCESS_VIOLATION; v = b; }
+        else if (!tt_peek_copy(&v, buf, sizeof v)) return ST_ACCESS_VIOLATION;
         tt::ScopedLock lk(wf->lock);
         wf->paused = (v != 0);
         return ST_OK;
@@ -486,7 +486,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_set_wf_ms(HANDLE h, ULONG in
     case 10: /* WorkerFactoryStackInformation */ {
         if (len != 2 * sizeof(SIZE_T)) return ST_INFO_LENGTH_MISMATCH;
         SIZE_T s[2] = {};
-        memcpy(s, buf, sizeof s);
+        if (!tt_peek_copy(s, buf, sizeof s)) return ST_ACCESS_VIOLATION;
         tt::ScopedLock lk(wf->lock);
         wf->stack_reserve = s[0];
         wf->stack_commit = s[1];

@@ -1918,7 +1918,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     SIZE_T rlen = 0;
     if (recv_sz) {
         if (!probe_wr(recv_sz, sizeof *recv_sz, &st)) return st;
-        memcpy(&rlen, recv_sz, sizeof rlen);
+        if (!tt_peek_copy(&rlen, recv_sz, sizeof rlen)) return ST_ACCESS_VIOLATION;
         if (recv_msg && rlen && !probe_wr(recv_msg, rlen, &st)) return st;
     } else if (recv_msg && !probe_wr(recv_msg, sizeof *recv_msg, &st)) {
         return st;
@@ -2850,7 +2850,7 @@ static WINAPI NTSTATUS tt_NtQueryDefaultLocale(BOOLEAN user, DWORD *lcid)
     if (!probe_wr(lcid, sizeof *lcid, &st)) return st;
     init_nls_defaults();
     DWORD v = __atomic_load_n(user ? &g_user_lcid : &g_sys_lcid, __ATOMIC_ACQUIRE);
-    memcpy(lcid, &v, sizeof v);
+    if (!tt_poke_copy(lcid, &v, sizeof v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -2868,7 +2868,7 @@ static WINAPI NTSTATUS tt_NtQueryDefaultUILanguage(WORD *lang)
     if (!probe_wr(lang, sizeof *lang, &st)) return st;
     init_nls_defaults();
     WORD v = __atomic_load_n(&g_user_ui, __ATOMIC_ACQUIRE);
-    memcpy(lang, &v, sizeof v);
+    if (!tt_poke_copy(lang, &v, sizeof v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -2885,7 +2885,7 @@ static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
     if (!probe_wr(lang, sizeof *lang, &st)) return st;
     init_nls_defaults();
     WORD v = __atomic_load_n(&g_install_ui, __ATOMIC_ACQUIRE);
-    memcpy(lang, &v, sizeof v);
+    if (!tt_poke_copy(lang, &v, sizeof v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -3097,8 +3097,11 @@ static WINAPI NTSTATUS tt_NtGetNlsSectionPtr(ULONG type, ULONG id, void *unknown
     size_t sz = 0;
     void *p = map_nls_section(type, id, &sz);
     if (!p) return ST_NO_MEMORY;
-    memcpy(ptr, &p, sizeof p);
-    if (size) { SIZE_T s = sz; memcpy(size, &s, sizeof s); }
+    SIZE_T s = sz;
+    if ((size && !tt_poke_copy(size, &s, sizeof s)) || !tt_poke_copy(ptr, &p, sizeof p)) {
+        tt_unmap_view_local(p, true);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 
@@ -3113,9 +3116,13 @@ static WINAPI NTSTATUS tt_NtInitializeNlsFiles(void **ptr, DWORD *lcid, int64_t 
     size_t sz = 0;
     void *p = map_nls_section(0xFFFFu, sys, &sz);
     if (!p) return ST_NO_MEMORY;
-    memcpy(ptr, &p, sizeof p);
-    memcpy(lcid, &sys, sizeof sys);
-    if (size) { int64_t s = 0x1000; memcpy(size, &s, sizeof s); }
+    int64_t s = 0x1000;
+    if (!tt_poke_copy(lcid, &sys, sizeof sys) ||
+        (size && !tt_poke_copy(size, &s, sizeof s)) ||
+        !tt_poke_copy(ptr, &p, sizeof p)) {
+        tt_unmap_view_local(p, true);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 
@@ -3665,9 +3672,9 @@ static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_
     if (!new_time || !probe_rd(new_time, sizeof *new_time, &st)) return new_time ? st : ST_ACCESS_VIOLATION;
     if (old_time && !probe_wr(old_time, sizeof *old_time, &st)) return st;
     int64_t now = (int64_t)tt_now_ft100();
-    if (old_time) memcpy(old_time, &now, sizeof now);
+    if (old_time && !tt_poke_copy(old_time, &now, sizeof now)) return ST_ACCESS_VIOLATION;
     int64_t req = 0;
-    memcpy(&req, new_time, sizeof req);
+    if (!tt_peek_copy(&req, new_time, sizeof req)) return ST_ACCESS_VIOLATION;
     if (req < 0) return ST_INVALID_PARAMETER;
     if (req >= now - 5000000ll && req <= now + 5000000ll) return ST_OK;
     return ST_PRIVILEGE_NOT_HELD;
@@ -3855,7 +3862,7 @@ static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_
      * ES_USER_PRESENT(4) is no longer supported (Windows 10 26100 fails it) */
     if ((new_state & ~0x80000043u) || (new_state & 0x80000040u) == 0x40u) return ST_INVALID_PARAMETER;
     ULONG prev = tls_exec_state;
-    memcpy(old_state, &prev, sizeof prev);
+    if (!tt_poke_copy(old_state, &prev, sizeof prev)) return ST_ACCESS_VIOLATION;
     if (!(new_state & 0x80000000u)) {   /* a request for once leaves the state alone */
         const uint64_t now = tt_tick_ms();
         for (int i = 0; i < 2; i++)
@@ -4185,12 +4192,23 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcess(const UNICODE_STRING *image_path,
         return ST_UNSUCCESSFUL;
     }
 
-    memset(info, 0, sizeof(RTL_USER_PROC_INFO_));
-    info->Length = sizeof(RTL_USER_PROC_INFO_);
-    info->Process = pi.hProcess;
-    info->Thread = pi.hThread;
-    info->ClientId.UniqueProcess = (HANDLE)(uintptr_t)pi.dwProcessId;
-    info->ClientId.UniqueThread  = (HANDLE)(uintptr_t)pi.dwThreadId;
+    RTL_USER_PROC_INFO_ out_info{};
+    out_info.Length = sizeof(RTL_USER_PROC_INFO_);
+    out_info.Process = pi.hProcess;
+    out_info.Thread = pi.hThread;
+    out_info.ClientId.UniqueProcess = (HANDLE)(uintptr_t)pi.dwProcessId;
+    out_info.ClientId.UniqueThread  = (HANDLE)(uintptr_t)pi.dwThreadId;
+    tt::Ref proc = tt::handle(pi.hProcess, TT_OBJ_PROCESS);
+    tt::Ref thr = tt::handle(pi.hThread, TT_OBJ_THREAD);
+    if (!tt_poke_copy(info, &out_info, sizeof out_info)) {
+        extern bool tt_spawn_terminate_obj(tt_object *o, UINT code);
+        if (proc) {
+            tt_spawn_terminate_obj(proc.get(), 1u);
+            tt_handle_close_if(pi.hProcess, proc.get());
+        }
+        if (thr) tt_handle_close_if(pi.hThread, thr.get());
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 

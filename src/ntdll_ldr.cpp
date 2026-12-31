@@ -2968,20 +2968,20 @@ static WINAPI NTSTATUS tt_LdrResFindResourceDirectory(HMODULE dll, ULONG_PTR typ
     ULONG cap = 0;
     if (culture_len) {
         if (!tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
-        memcpy(&cap, culture_len, sizeof cap);
+        if (!tt_peek_copy(&cap, culture_len, sizeof cap)) return ST_ACCESS_VIOLATION;
         if (culture && cap > 0 && !tt_probe_write_range(culture, sizeof *culture, &pst)) return pst;
     }
     if (res_dir) {
         void *nil = nullptr;
-        memcpy(res_dir, &nil, sizeof nil);
+        if (!tt_poke_copy(res_dir, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
     }
     if (culture_len) {
         ULONG zero = 0;
-        memcpy(culture_len, &zero, sizeof zero);
+        if (!tt_poke_copy(culture_len, &zero, sizeof zero)) return ST_ACCESS_VIOLATION;
     }
     if (culture && cap > 0) {
         WCHAR nul = 0;
-        memcpy(culture, &nul, sizeof nul);
+        if (!tt_poke_copy(culture, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
     }
     if (!dll) return ST_INVALID_PARAMETER;
     ULONG_PTR path[2] = { type, name };
@@ -2989,7 +2989,7 @@ static WINAPI NTSTATUS tt_LdrResFindResourceDirectory(HMODULE dll, ULONG_PTR typ
     void *dir = nullptr;
     NTSTATUS st = tt_loader::ldr_find_resource_dir(dll, path, level, &dir);
     if (st) return st;
-    if (res_dir) memcpy(res_dir, &dir, sizeof dir);
+    if (res_dir && !tt_poke_copy(res_dir, &dir, sizeof dir)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -3001,13 +3001,13 @@ static WINAPI NTSTATUS tt_LdrResSearchResource(HMODULE dll, const ULONG_PTR *pat
     if (res_buf && !tt_probe_write_range(res_buf, sizeof *res_buf, &pst)) return pst;
     if (res_len && !tt_probe_write_range(res_len, sizeof *res_len, &pst)) return pst;
     if (culture_len && !tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
-    if (res_buf) *res_buf = nullptr;
-    if (res_len) *res_len = 0;
-    if (culture_len) *culture_len = 0;
+    if (res_buf) { void *nil = nullptr; if (!tt_poke_copy(res_buf, &nil, sizeof nil)) return ST_ACCESS_VIOLATION; }
+    if (res_len) { SIZE_T zero = 0; if (!tt_poke_copy(res_len, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
+    if (culture_len) { ULONG zero = 0; if (!tt_poke_copy(culture_len, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
     if (!dll || !path || level == 0 || level > 3) return ST_INVALID_PARAMETER;
     ULONG_PTR local_path[3] = {};
     if (!tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst)) return pst;
-    memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+    if (!tt_peek_copy(local_path, path, (size_t)level * sizeof(ULONG_PTR))) return ST_ACCESS_VIOLATION;
     void *entry = nullptr;
     NTSTATUS st = ldr_find_resource_ex_internal(flags, dll, local_path, level, &entry);
     if (st) return st;
@@ -3015,8 +3015,8 @@ static WINAPI NTSTATUS tt_LdrResSearchResource(HMODULE dll, const ULONG_PTR *pat
     ULONG len = 0;
     st = tt_loader::ldr_access_resource(dll, entry, &ptr, &len);
     if (st) return st;
-    if (res_buf) *res_buf = ptr;
-    if (res_len) *res_len = len;
+    if (res_buf && !tt_poke_copy(res_buf, &ptr, sizeof ptr)) return ST_ACCESS_VIOLATION;
+    if (res_len) { SIZE_T sz = len; if (!tt_poke_copy(res_len, &sz, sizeof sz)) return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 

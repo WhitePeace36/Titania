@@ -208,8 +208,7 @@ tt::ComPtr<HGlobalLockBytes> acquire_live_lb(const void *p)
 /* hg NULL: a new moveable block of 0 bytes, always freed with the object when del says so */
 static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockBytes_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(0); return E_INVALIDARG; }
-    *out = NULL;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) { tt_set_last_error(0); return E_INVALIDARG; }
     size_t n = 0;
     bool own_hg = !hg;
     if (!hg) {
@@ -220,7 +219,13 @@ static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockByte
     HGlobalLockBytes *obj = new (std::nothrow) HGlobalLockBytes(hg, del != FALSE, n);
     if (!obj) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
     obj->publish();
-    *out = obj;
+    ILockBytes_ *res = obj;
+    if (!tt_poke_copy(out, &res, sizeof(res))) {
+        obj->del = own_hg;
+        obj->Release();
+        tt_set_last_error(0);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 /* only Titania's own HGLOBAL ILockBytes have a handle (another implementation: E_INVALIDARG) */

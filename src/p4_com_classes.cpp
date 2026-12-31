@@ -838,13 +838,14 @@ static HRESULT write_wstr_buf(const std::u16string &src, WCHAR *dst, DWORD cch, 
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
     if (!tt_mem_writable(dst, bytes)) return E_POINTER;
+    WCHAR nul = 0;
     if (src.size() + 1 > (size_t)cch) {
-        if (cch > 1) memcpy(dst, src.data(), ((size_t)cch - 1) * sizeof(WCHAR));
-        dst[cch - 1] = 0;
+        if (cch > 1 && !tt_poke_copy(dst, src.data(), ((size_t)cch - 1) * sizeof(WCHAR))) return E_POINTER;
+        if (!tt_poke_copy(dst + (cch - 1), &nul, sizeof nul)) return E_POINTER;
         return overflow_hr;
     }
-    if (!src.empty()) memcpy(dst, src.data(), src.size() * sizeof(WCHAR));
-    dst[src.size()] = 0;
+    if (!src.empty() && !tt_poke_copy(dst, src.data(), src.size() * sizeof(WCHAR))) return E_POINTER;
+    if (!tt_poke_copy(dst + src.size(), &nul, sizeof nul)) return E_POINTER;
     return S_OK;
 }
 
@@ -853,7 +854,7 @@ static HRESULT copy_bstr_out(const std::u16string &s, BSTR *out)
     if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
     BSTR b = alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
-    *out = b;
+    if (!tt_poke_copy(out, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 
@@ -865,12 +866,13 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
 {
     if (!dst) return E_POINTER;
     tt_VariantInit(dst);
-    if (!src || !tt_mem_readable(src, sizeof(VARIANT))) return E_INVALIDARG;
-
-    VARIANT cur = *src;
+    VARIANT cur{};
+    if (!src || !tt_mem_readable(src, sizeof(VARIANT)) || !tt_peek_copy(&cur, src, sizeof(cur))) return E_INVALIDARG;
     if (cur.vt == (VT_BYREF | VT_VARIANT)) {
-        if (!cur.pvarVal || !tt_mem_readable(cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        cur = *cur.pvarVal;
+        VARIANT inner{};
+        if (!cur.pvarVal || !tt_mem_readable(cur.pvarVal, sizeof(VARIANT)) || !tt_peek_copy(&inner, cur.pvarVal, sizeof(inner)))
+            return E_INVALIDARG;
+        cur = inner;
         if (cur.vt == (VT_BYREF | VT_VARIANT)) return E_INVALIDARG; /* reject cycles/nested chains */
     }
 
@@ -882,44 +884,36 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
         if (!cur.byref) return E_INVALIDARG;
         VARTYPE base = (VARTYPE)(cur.vt & ~VT_BYREF);
         if (base & VT_ARRAY) {
-            if (!tt_mem_readable(cur.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+            if (!tt_mem_readable(cur.byref, sizeof(SAFEARRAY *)) || !tt_peek_copy(&val.parray, cur.byref, sizeof(SAFEARRAY *)))
+                return E_INVALIDARG;
             val.vt = base;
-            memcpy(&val.parray, cur.byref, sizeof(SAFEARRAY *));
         } else {
             val.vt = base;
             switch (base) {
             case VT_I1: case VT_UI1:
-                if (!tt_mem_readable(cur.byref, 1)) return E_INVALIDARG;
-                memcpy(&val.bVal, cur.byref, 1);
+                if (!tt_mem_readable(cur.byref, 1) || !tt_peek_copy(&val.bVal, cur.byref, 1)) return E_INVALIDARG;
                 break;
             case VT_I2: case VT_UI2: case VT_BOOL:
-                if (!tt_mem_readable(cur.byref, 2)) return E_INVALIDARG;
-                memcpy(&val.iVal, cur.byref, 2);
+                if (!tt_mem_readable(cur.byref, 2) || !tt_peek_copy(&val.iVal, cur.byref, 2)) return E_INVALIDARG;
                 break;
             case VT_I4: case VT_UI4: case VT_R4: case VT_INT: case VT_UINT: case VT_ERROR:
-                if (!tt_mem_readable(cur.byref, 4)) return E_INVALIDARG;
-                memcpy(&val.lVal, cur.byref, 4);
+                if (!tt_mem_readable(cur.byref, 4) || !tt_peek_copy(&val.lVal, cur.byref, 4)) return E_INVALIDARG;
                 break;
             case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
-                if (!tt_mem_readable(cur.byref, 8)) return E_INVALIDARG;
-                memcpy(&val.llVal, cur.byref, 8);
+                if (!tt_mem_readable(cur.byref, 8) || !tt_peek_copy(&val.llVal, cur.byref, 8)) return E_INVALIDARG;
                 break;
             case VT_DECIMAL:
-                if (!tt_mem_readable(cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
-                memcpy(&val.decVal, cur.byref, sizeof(DECIMAL_));
+                if (!tt_mem_readable(cur.byref, sizeof(DECIMAL_)) || !tt_peek_copy(&val.decVal, cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
                 val.vt = VT_DECIMAL;
                 break;
             case VT_BSTR:
-                if (!tt_mem_readable(cur.byref, sizeof(BSTR))) return E_INVALIDARG;
-                memcpy(&val.bstrVal, cur.byref, sizeof(BSTR));
+                if (!tt_mem_readable(cur.byref, sizeof(BSTR)) || !tt_peek_copy(&val.bstrVal, cur.byref, sizeof(BSTR))) return E_INVALIDARG;
                 break;
             case VT_UNKNOWN:
-                if (!tt_mem_readable(cur.byref, sizeof(IUnknown *))) return E_INVALIDARG;
-                memcpy(&val.punkVal, cur.byref, sizeof(IUnknown *));
+                if (!tt_mem_readable(cur.byref, sizeof(IUnknown *)) || !tt_peek_copy(&val.punkVal, cur.byref, sizeof(IUnknown *))) return E_INVALIDARG;
                 break;
             case VT_DISPATCH:
-                if (!tt_mem_readable(cur.byref, sizeof(IDispatch *))) return E_INVALIDARG;
-                memcpy(&val.pdispVal, cur.byref, sizeof(IDispatch *));
+                if (!tt_mem_readable(cur.byref, sizeof(IDispatch *)) || !tt_peek_copy(&val.pdispVal, cur.byref, sizeof(IDispatch *))) return E_INVALIDARG;
                 break;
             default:
                 return DISP_E_BADVARTYPE;
@@ -937,9 +931,8 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
                             elem == VT_DATE || elem == VT_ERROR || elem == VT_INT || elem == VT_UINT);
         if (!scalar_elem) return DISP_E_BADVARTYPE;
         if (!val.parray) { dst->vt = val.vt; dst->parray = nullptr; return S_OK; }
-        if (!tt_mem_readable(val.parray, sizeof(SAFEARRAY))) return E_INVALIDARG;
         SAFEARRAY sa{};
-        memcpy(&sa, val.parray, sizeof(sa));
+        if (!tt_mem_readable(val.parray, sizeof(SAFEARRAY)) || !tt_peek_copy(&sa, val.parray, sizeof(sa))) return E_INVALIDARG;
         if (sa.cDims != 1 || sa.cbElements == 0) return E_INVALIDARG;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)sa.rgsabound[0].cElements, (size_t)sa.cbElements, &bytes)) return E_INVALIDARG;
@@ -23482,7 +23475,8 @@ public:
         if (s.find(u"ps.") != std::u16string::npos || s.find(u"ps_") != std::u16string::npos) hdr[0] = 0xFFFF0101u;
         memcpy(buf->data_, hdr, sizeof(hdr));
         buf->publish();
-        *r = static_cast<ID3DX8Buffer_ *>(buf);
+        IUnknown *res = static_cast<ID3DX8Buffer_ *>(buf);
+        if (!tt_poke_copy(r, &res, sizeof res)) { buf->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetErrorString(LONG hr, BSTR *retStr) override
@@ -23616,7 +23610,8 @@ public:
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(nfaces, nverts)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateMeshFVF(LONG nfaces, LONG nverts, LONG, LONG fvf, IUnknown *, IUnknown **r) override
@@ -23627,7 +23622,8 @@ public:
         auto *m = new (std::nothrow) Dx8MeshObj(fvf);
         if (!m || !m->init(nfaces, nverts)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateSPMesh(IUnknown *mesh, void *, void *, void *, IUnknown **r) override
@@ -23645,7 +23641,8 @@ public:
         pthread_mutex_unlock(&src->mu_);
         if (!ok) { m->Release(); return E_OUTOFMEMORY; }
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GeneratePMesh(IUnknown *mesh, void *, void *, void *, LONG, LONG, IUnknown **r) override { return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r); }
@@ -23754,7 +23751,8 @@ public:
         auto *b = new (std::nothrow) Dx8BufferObj();
         if (!b || !b->init((size_t)sz)) { if (b) b->Release(); return E_OUTOFMEMORY; }
         b->publish();
-        *r = static_cast<ID3DX8Buffer_ *>(b);
+        IUnknown *res = static_cast<ID3DX8Buffer_ *>(b);
+        if (!tt_poke_copy(r, &res, sizeof res)) { b->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI LoadMeshFromX(BSTR fn, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
@@ -23776,7 +23774,8 @@ public:
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(1, 3)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SaveMeshToX(BSTR fn, IUnknown *mesh, void *, void *, LONG, LONG) override
@@ -23819,7 +23818,8 @@ public:
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(1, 3)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TessellateNPatches(IUnknown *mesh, void *, float, VARIANT_BOOL, IUnknown **adj, IUnknown **r) override
@@ -24000,7 +24000,8 @@ public:
             m->indices_[(size_t)i * 3 + 2] = (uint32_t)(1 + ((i + 1) % sides));
         }
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateBox(IUnknown *, float w, float h, float d, IUnknown **adj, IUnknown **r) override
@@ -24024,7 +24025,8 @@ public:
         memcpy(m->verts_.data(), box_v, sizeof(box_v));
         memcpy(m->indices_.data(), box_i, sizeof(box_i));
         m->publish();
-        *r = static_cast<IUnknown *>(m);
+        IUnknown *res = static_cast<IUnknown *>(m);
+        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateCylinder(IUnknown *dev, float r1, float r2, float len, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override

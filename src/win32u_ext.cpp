@@ -909,16 +909,20 @@ struct w32_enum_fonts_ctx {
     W32_FONT_ENUM_ENTRY *buf;
     ULONG cap;
     ULONG count;
+    bool fault;
 };
 static WINAPI INT w32_enum_fonts_cb(const void *lf, const void *tm, DWORD type, LPARAM lp)
 {
     auto *ctx = (w32_enum_fonts_ctx *)lp;
     if (ctx->buf && ctx->count < ctx->cap) {
-        W32_FONT_ENUM_ENTRY &e = ctx->buf[ctx->count];
-        memset(&e, 0, sizeof(e));
+        W32_FONT_ENUM_ENTRY e{};
         e.type = type;
         if (lf) memcpy(&e.lf, lf, sizeof(W32_ENUMLOGFONTEXW));
         if (tm) memcpy(&e.tm, tm, sizeof(W32_NEWTEXTMETRICEXW));
+        if (!tt_poke_copy(&ctx->buf[ctx->count], &e, sizeof(e))) {
+            ctx->fault = true;
+            return 0;
+        }
     }
     ctx->count++;
     return 1;
@@ -929,7 +933,8 @@ static WINAPI TT_NOSP BOOL tt_NtGdiEnumFonts(HDC hdc, ULONG type, ULONG win32_co
 {
     (void)type; (void)win32_compat;
     if (!count || !w32_probe_w(count, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ULONG in_bytes = *count;
+    ULONG in_bytes = 0;
+    if (!tt_peek_copy(&in_bytes, count, sizeof in_bytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (buf && in_bytes && !w32_probe_w(buf, in_bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     W32_FN2(DWORD, "gdi32", GetObjectType, HGDIOBJ);
     if (!p_GetObjectType || !w32_is_dc_type(p_GetObjectType(hdc))) {
@@ -944,14 +949,22 @@ static WINAPI TT_NOSP BOOL tt_NtGdiEnumFonts(HDC hdc, ULONG type, ULONG win32_co
             return FALSE;
         }
         size_t n = face_name_len < 32 ? face_name_len : 31;
-        memcpy(lf.lfFaceName, face_name, n * sizeof(WCHAR));
+        if (!tt_peek_copy(lf.lfFaceName, face_name, n * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         lf.lfFaceName[n] = 0;
     }
     W32_FN(INT, "gdi32", EnumFontFamiliesExW, HDC, W32_LOGFONTW *, INT (WINAPI *)(const void *, const void *, DWORD, LPARAM), LPARAM, DWORD);
     if (!fn) return FALSE;
-    w32_enum_fonts_ctx ctx{ (W32_FONT_ENUM_ENTRY *)buf, in_bytes / (ULONG)sizeof(W32_FONT_ENUM_ENTRY), 0 };
-    if (!fn(hdc, &lf, w32_enum_fonts_cb, (LPARAM)&ctx, 0)) return FALSE;
-    *count = ctx.count * (ULONG)sizeof(W32_FONT_ENUM_ENTRY);
+    w32_enum_fonts_ctx ctx{ (W32_FONT_ENUM_ENTRY *)buf, in_bytes / (ULONG)sizeof(W32_FONT_ENUM_ENTRY), 0, false };
+    if (!fn(hdc, &lf, w32_enum_fonts_cb, (LPARAM)&ctx, 0)) {
+        if (ctx.fault) tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (ctx.fault) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    ULONG out_bytes = ctx.count * (ULONG)sizeof(W32_FONT_ENUM_ENTRY);
+    if (!tt_poke_copy(count, &out_bytes, sizeof out_bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return buf ? (ctx.count <= ctx.cap ? TRUE : FALSE) : TRUE;
 }
 
@@ -1751,7 +1764,10 @@ static WINAPI BOOL tt_NtGdiResetDC(HDC hdc, const void *devmode, BOOL *banding, 
     if (banding && !w32_probe_w(banding, sizeof(BOOL))) return FALSE;
     W32_FN(HDC, "gdi32", ResetDCW, HDC, const void *);
     if (!fn || !fn(hdc, devmode)) return FALSE;
-    if (banding) *banding = FALSE;
+    if (banding) {
+        BOOL f = FALSE;
+        if (!tt_poke_copy(banding, &f, sizeof f)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     return TRUE;
 }
 
@@ -1873,7 +1889,10 @@ static WINAPI INT tt_NtGdiStartDoc(HDC hdc, const void *doc, BOOL *banding, INT 
     if (banding && !w32_probe_w(banding, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS); return -1; }
     W32_FN(INT, "gdi32", StartDocW, HDC, const void *);
     INT r = fn ? fn(hdc, doc) : -1;
-    if (r > 0 && banding) *banding = FALSE;
+    if (r > 0 && banding) {
+        BOOL f = FALSE;
+        if (!tt_poke_copy(banding, &f, sizeof f)) { tt_set_last_error(ERROR_NOACCESS); return -1; }
+    }
     return r;
 }
 
@@ -1924,7 +1943,14 @@ static WINAPI BOOL tt_NtGdiTransformPoints(HDC hdc, const W32_POINT *points_in, 
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (points_out != points_in) memcpy(points_out, points_in, bytes);
+    if (points_out != points_in) {
+        tt::guest_array<W32_POINT, 256> tmp((size_t)count);
+        if (!tmp.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tmp.read(points_in, (size_t)count) || !tmp.write(points_out, (size_t)count)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     if (mode == 0 || mode == 2 /* NtGdiLPtoDP / NtGdiLPtoDPRaw */) {
         W32_FN(BOOL, "gdi32", LPtoDP, HDC, W32_POINT *, INT);
         return fn ? fn(hdc, points_out, count) : FALSE;
@@ -3060,7 +3086,10 @@ static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *n
     bool is_atom = false;
     if (!w32_probe_us(name, true, nbuf, &nw, &is_atom)) return 0;
     const WCHAR *orig_cls = local_wc.lpszClassName;
-    if (menu_name) *menu_name = nullptr;
+    if (menu_name) {
+        void *nil = nullptr;
+        if (!tt_poke_copy(menu_name, &nil, sizeof nil)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    }
     tt_class c;
     if (ansi) {
         tt::A8 na(is_atom ? nullptr : nw);
@@ -4308,7 +4337,10 @@ static WINAPI BOOL tt_NtUserUnregisterClass(UNICODE_STRING *name, HINSTANCE inst
     std::u16string nbuf;
     const WCHAR *nw = nullptr;
     if (!w32_probe_us(name, true, nbuf, &nw)) return FALSE;
-    if (menu_name) *menu_name = nullptr;
+    if (menu_name) {
+        void *nil = nullptr;
+        if (!tt_poke_copy(menu_name, &nil, sizeof nil)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     W32_FN(BOOL, "user32", UnregisterClassW, const WCHAR *, HINSTANCE);
     return fn ? fn(nw, instance) : FALSE;
 }

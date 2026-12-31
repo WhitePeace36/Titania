@@ -51,15 +51,16 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
 };
 HRESULT WINAPI core_animation(Core *c, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    void *null_p = NULL;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_INVALIDARG;
     auto cv = tt::try_make_shared<Curve>();
     if (!cv) return E_OUTOFMEMORY;
     auto *a = new (std::nothrow) Animation(c);
     if (!a) return E_OUTOFMEMORY;
     a->c = std::move(cv);
     a->publish();
-    *out = static_cast<IDCompAnimation *>(a);
+    void *res = static_cast<IDCompAnimation *>(a);
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { a->Release(); return E_POINTER; }
     return S_OK;
 }
 /* the curve of an animation object the program hands in (snapshot under lock); NULL: not ours or empty */
@@ -345,12 +346,13 @@ struct EffectGroup final : Obj<IDCompEffectGroup, DCompKind::EffectGroup> {
 };
 HRESULT WINAPI core_effect_group(Core *c, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    void *null_p = NULL;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_INVALIDARG;
     auto *eg = new (std::nothrow) EffectGroup(c);
     if (!eg) return E_OUTOFMEMORY;
     eg->publish();
-    *out = static_cast<IDCompEffectGroup *>(eg);
+    void *res = static_cast<IDCompEffectGroup *>(eg);
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { eg->Release(); return E_POINTER; }
     return S_OK;
 }
 /* the effect group the program hands in, with an owned COM ref; NULL: not one of this device */
@@ -370,8 +372,8 @@ template <class T> IDCompTransform *make_xform(Core *c)
 }
 HRESULT WINAPI core_xform(Core *c, XKind kind, bool d3, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    void *null_p = NULL;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_INVALIDARG;
     IDCompTransform *x = NULL;
     switch (kind) {
     case X_TRANSLATE: x = d3 ? make_xform<Translate3>(c) : make_xform<Translate2>(c); break;
@@ -382,13 +384,14 @@ HRESULT WINAPI core_xform(Core *c, XKind kind, bool d3, void **out)
     case X_GROUP: return E_NOTIMPL;   /* core_xform_group */
     }
     if (!x) return E_OUTOFMEMORY;
-    *out = x;
+    void *res = x;
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { x->Release(); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    void *null_p = NULL;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_INVALIDARG;
     size_t in_bytes = 0;
     if (n && (!in || !tt::checked_mul((size_t)n, sizeof(tt::IUnknown *), &in_bytes) || !tt_mem_readable(in, in_bytes)))
         return E_INVALIDARG;
@@ -415,6 +418,7 @@ HRESULT WINAPI core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, voi
     }
     g->members.data = std::move(raw); g->members.count = count;
     g->publish();
-    *out = static_cast<IDCompTransform *>(g);
+    void *res = static_cast<IDCompTransform *>(g);
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { g->Release(); return E_POINTER; }
     return S_OK;
 }

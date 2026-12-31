@@ -911,7 +911,8 @@ public:
         if (!c) return E_OUTOFMEMORY;
         c->pos_ = pos_;
         c->publish();
-        *out = c;
+        IStream_ *res = c;
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -1587,7 +1588,8 @@ public:
         sb->release();
         if (!st) return E_OUTOFMEMORY;
         st->publish();
-        *stream = st;
+        IStream_ *res = st;
+        if (!tt_probe_poke_copy(stream, &res, sizeof res)) { st->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -1739,7 +1741,8 @@ public:
         auto *s = new (std::nothrow) PartContentStream(buf_);
         if (!s) return E_OUTOFMEMORY;
         s->publish();
-        *stream = s;
+        IStream_ *res = s;
+        if (!tt_probe_poke_copy(stream, &res, sizeof res)) { s->Release(); return E_POINTER; }
         return S_OK;
     }
 

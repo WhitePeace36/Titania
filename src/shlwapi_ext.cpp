@@ -1154,8 +1154,8 @@ static WINAPI HRESULT tt_SHGetInverseCMAP(BYTE *pbMap, ULONG cbMap)
 /* ================================================================== Streams & COM helpers */
 static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, DWORD dwReserved, IStream_ **lppStream)
 {
-    if (!lppStream || !tt_mem_writable(lppStream, sizeof(void *))) return E_INVALIDARG;
-    *lppStream = nullptr;
+    IStream_ *null_p = nullptr;
+    if (!lppStream || !tt_mem_writable(lppStream, sizeof(void *)) || !tt_poke_copy(lppStream, &null_p, sizeof(null_p))) return E_INVALIDARG;
     if (dwReserved != 0) return E_INVALIDARG;
     if (dwDataLen > 0 && (!lpbData || !tt_mem_readable(lpbData, dwDataLen))) return E_INVALIDARG;
     auto *buf = new (std::nothrow) WrapperStreamBuf();
@@ -1168,7 +1168,8 @@ static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, D
         if (!tt_peek_copy(s->shared->data, lpbData, dwDataLen)) { s->Release(); return E_INVALIDARG; }
     }
     s->publish();
-    *lppStream = s;
+    IStream_ *res = s;
+    if (!tt_poke_copy(lppStream, &res, sizeof(res))) { s->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 

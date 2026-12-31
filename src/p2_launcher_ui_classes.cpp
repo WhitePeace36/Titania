@@ -2728,7 +2728,8 @@ class UIAnimationTransitionLibraryImpl final : public IUIAnimationTransitionLibr
             *raw = t;
         } else {
             t->publish();
-            *out = t;
+            IUIAnimationTransition_ *res = t;
+            if (!tt_probe_poke_copy(out, &res, sizeof res)) { t->Release(); return E_POINTER; }
         }
         return S_OK;
     }
@@ -2766,7 +2767,12 @@ public:
             return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_DISCRETE, delay + hold, finalValue, t, true, &raw);
-        if (hr == S_OK && raw) { raw->set_delay(delay); raw->publish(); *t = raw; }
+        if (hr == S_OK && raw) {
+            raw->set_delay(delay);
+            raw->publish();
+            IUIAnimationTransition_ *res = raw;
+            if (!tt_probe_poke_copy(t, &res, sizeof res)) { raw->Release(); return E_POINTER; }
+        }
         return hr;
     }
     HRESULT WINAPI CreateLinearTransition(double duration, double finalValue, IUIAnimationTransition_ **t) override
@@ -2778,7 +2784,12 @@ public:
         if (!std::isfinite(speed) || speed <= 0.0) return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_LINEAR_SPEED, 0.0, finalValue, t, false, &raw);
-        if (hr == S_OK && raw) { raw->set_speed(speed); raw->publish(); *t = raw; }
+        if (hr == S_OK && raw) {
+            raw->set_speed(speed);
+            raw->publish();
+            IUIAnimationTransition_ *res = raw;
+            if (!tt_probe_poke_copy(t, &res, sizeof res)) { raw->Release(); return E_POINTER; }
+        }
         return hr;
     }
     HRESULT WINAPI CreateSinusoidalTransitionFromVelocity(double duration, double period, IUIAnimationTransition_ **t) override
@@ -2792,7 +2803,12 @@ public:
             return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_SIN_RANGE, duration, maxVal, t, true, &raw);
-        if (hr == S_OK && raw) { raw->set_range(minVal, maxVal, period); raw->publish(); *t = raw; }
+        if (hr == S_OK && raw) {
+            raw->set_range(minVal, maxVal, period);
+            raw->publish();
+            IUIAnimationTransition_ *res = raw;
+            if (!tt_probe_poke_copy(t, &res, sizeof res)) { raw->Release(); return E_POINTER; }
+        }
         return hr;
     }
     HRESULT WINAPI CreateAccelerateDecelerateTransition(double duration, double finalValue, double accel, double decel, IUIAnimationTransition_ **t) override

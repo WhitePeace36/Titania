@@ -1195,15 +1195,16 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-        *out = NULL;
+        IStream_ *null_p = NULL;
+        if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_INVALIDARG;
         Stream *c = new (std::nothrow) Stream(mb);
         if (!c) return E_OUTOFMEMORY;
         { tt::ScopedLock l(mb->m); c->pos = pos; }
         c->name = name;
         __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
         c->publish();
-        *out = c;
+        IStream_ *res = c;
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };

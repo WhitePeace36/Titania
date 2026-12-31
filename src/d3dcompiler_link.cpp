@@ -4213,7 +4213,8 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         mi->flg_hlsl_body = std::move(hlsl);
         mi->flg_calls = std::move(calls_snap);
         mi->publish();
-        *instance = static_cast<ID3D11ModuleInstance_ *>(mi);
+        ID3D11ModuleInstance_ *res = static_cast<ID3D11ModuleInstance_ *>(mi);
+        if (!tt_probe_poke_copy(instance, &res, sizeof res)) { mi->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -4274,8 +4275,8 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
 static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Module_ **module)
 {
     if (!data || !size) return E_INVALIDARG;
-    if (!module || !tt_mem_writable(module, sizeof(*module))) return E_INVALIDARG;
-    *module = nullptr;
+    ID3D11Module_ *null_p = nullptr;
+    if (!module || !tt_mem_writable(module, sizeof(*module)) || !tt_probe_poke_copy(module, &null_p, sizeof null_p)) return E_INVALIDARG;
     if (size < 32) return E_FAIL;
 
     auto md = tt::try_make_shared<ModuleData>();
@@ -4308,17 +4309,19 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     if (!m) return E_OUTOFMEMORY;
     m->data = std::move(md);
     m->publish();
-    *module = static_cast<ID3D11Module_ *>(m);
+    ID3D11Module_ *res = static_cast<ID3D11Module_ *>(m);
+    if (!tt_probe_poke_copy(module, &res, sizeof res)) { m->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_D3DCreateLinker(ID3D11Linker_ **linker)
 {
-    if (!linker || !tt_mem_writable(linker, sizeof(*linker))) return E_INVALIDARG;
-    *linker = nullptr;
+    ID3D11Linker_ *null_p = nullptr;
+    if (!linker || !tt_mem_writable(linker, sizeof(*linker)) || !tt_probe_poke_copy(linker, &null_p, sizeof null_p)) return E_INVALIDARG;
     auto *l = new (std::nothrow) Linker();
     if (!l) return E_OUTOFMEMORY;
-    *linker = static_cast<ID3D11Linker_ *>(l);
+    ID3D11Linker_ *res = static_cast<ID3D11Linker_ *>(l);
+    if (!tt_probe_poke_copy(linker, &res, sizeof res)) { l->Release(); return E_POINTER; }
     return S_OK;
 }
 
