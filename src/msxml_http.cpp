@@ -216,13 +216,45 @@ struct SyncSendGuard {
     SyncSendGuard *next_retired = nullptr;
 };
 static SyncSendGuard *retired_send_guards = nullptr;
+static void drain_retired_send_guards(void);
+TT_RETIRE_DRAIN_HOOK(g_msxml_http_send_drain_hook, drain_retired_send_guards)
+static void repush_retired_send_guards(void *p)
+{
+    auto *list = static_cast<SyncSendGuard *>(p);
+    if (!list) return;
+    SyncSendGuard *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    SyncSendGuard *head = __atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&retired_send_guards, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_msxml_http_send_drain_hook);
+}
 static void drain_retired_send_guards(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED), 1)) return;
-    SyncSendGuard *list = __atomic_exchange_n(&retired_send_guards, (SyncSendGuard *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { SyncSendGuard *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_send_guards, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_msxml_http_send_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_send_guards, /*at_end=*/true);
+    SyncSendGuard *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_send_guards, (SyncSendGuard *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        SyncSendGuard *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_msxml_http_send_drain_hook, drain_retired_send_guards)
 static pthread_mutex_t xhr_msg_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<LPARAM, HttpRequest *> *xhr_msgs = nullptr;
 static uintptr_t xhr_next_tok = 1;

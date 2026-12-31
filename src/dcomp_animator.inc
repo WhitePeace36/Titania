@@ -265,7 +265,7 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
         }
     }
     tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
-    tt::UnwindUndo chain_u((void *)nullptr, rel_chain_unwind);
+    ChainGuard chain_u;
     tt::UnwindUndo other_u((void *)nullptr, com_unpin_cb);
     for (int i = 0; i < 10; i++) {   /* (not then: the program composes all the time, and those frames are animated too) */
         if (i) usleep(200);

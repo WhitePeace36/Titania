@@ -364,22 +364,60 @@ struct HandlerNode {
             tt_winrt_release_on_apt(a, h);
         });
     }
-    static void drop_handler_vec(void *p)
-    {
-        auto *v = static_cast<std::vector<HandlerNode *> *>(p);
-        if (!v) return;
-        if (!tt_unwind_ending && !v->empty()) {
-            tt::UnwindUndo retry(v, drop_handler_vec, false, true);
-            while (!v->empty()) {
-                HandlerNode *n = v->back();
-                v->pop_back();
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (n) n->release();
+    struct VecNode {
+        std::vector<HandlerNode *> v;
+        VecNode *next = nullptr;
+        static constexpr size_t kPoolCap = 16;
+        static inline pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
+        static inline VecNode *pool_head = nullptr;
+        static inline size_t pool_cnt = 0;
+        static VecNode *acquire()
+        {
+            VecNode *node = nullptr;
+            {
+                tt::ScopedLock lk(pool_mu);
+                if (pool_head) {
+                    node = pool_head;
+                    pool_head = node->next;
+                    node->next = nullptr;
+                    pool_cnt--;
+                }
             }
-            retry.end();
+            return node ? node : new (std::nothrow) VecNode();
         }
-        delete v;
-    }
+        static void recycle(VecNode *node)
+        {
+            if (!node) return;
+            node->v.clear();
+            if (node->v.capacity() <= 64) {
+                tt::ScopedLock lk(pool_mu);
+                if (pool_cnt < kPoolCap) {
+                    node->next = pool_head;
+                    pool_head = node;
+                    pool_cnt++;
+                    return;
+                }
+            }
+            delete node;
+        }
+        static void drop(void *p)
+        {
+            auto *node = static_cast<VecNode *>(p);
+            if (!node) return;
+            if (!tt_unwind_ending && !node->v.empty()) {
+                tt::UnwindUndo retry(node, drop, false, true);
+                while (!node->v.empty()) {
+                    HandlerNode *n = node->v.back();
+                    node->v.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (n) n->release();
+                }
+                retry.end();
+            }
+            if (tt_unwind_ending) return;
+            recycle(node);
+        }
+    };
 
     static void addref_cb(void *p) { static_cast<HandlerNode *>(p)->addref(); }
     static void release_cb(void *p) { static_cast<HandlerNode *>(p)->release(); }
@@ -1340,24 +1378,26 @@ public:
         /* 2. Fire ShutdownStarting handlers (TryEnqueue stays accepted per Windows semantics, M1). */
         {
             tt::CallRefs srefs;
-            auto *starting = new (std::nothrow) std::vector<HandlerNode *>();
+            auto *starting = HandlerNode::VecNode::acquire();
             if (starting) {
-                srefs.hold(starting, HandlerNode::drop_handler_vec);
+                srefs.hold(starting, HandlerNode::VecNode::drop);
                 tt::ScopedLock lk3(lock_);
-                for (auto *n : on_starting_) {
-                    if (n) { n->addref(); starting->push_back(n); }
+                if (tt::try_vec_grow(starting->v, on_starting_.size())) {
+                    for (auto *n : on_starting_) {
+                        if (n) { n->addref(); starting->v.push_back(n); }
+                    }
                 }
                 lk3.unlock();
             }
 
-            if (starting && !starting->empty()) {
+            if (starting && !starting->v.empty()) {
                 ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
                 if (args) {
                     srefs.hold(args);
                     tt::ScopedLock lk3(lock_);
                     starting_dispatching_ = true;
                     lk3.unlock();
-                    for (auto *&n : *starting) {
+                    for (auto *&n : starting->v) {
                         HandlerNode *cur = n;
                         n = nullptr;
                         if (!cur) continue;
@@ -1951,9 +1991,9 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
     tt::CallRefs refs;
     AddRef();
     refs.hold(this);
-    auto *handlers = new (std::nothrow) std::vector<HandlerNode *>();
+    auto *handlers = HandlerNode::VecNode::acquire();
     if (!handlers) return;
-    refs.hold(handlers, HandlerNode::drop_handler_vec);
+    refs.hold(handlers, HandlerNode::VecNode::drop);
     bool one_shot = false;
     tt::ScopedLock lk2(lock_);
     if (!running_) {
@@ -1964,8 +2004,10 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         running_ = false;
         one_shot = true;
     }
-    for (auto *n : ticks_) {
-        if (n) { n->addref(); handlers->push_back(n); }
+    if (tt::try_vec_grow(handlers->v, ticks_.size())) {
+        for (auto *n : ticks_) {
+            if (n) { n->addref(); handlers->v.push_back(n); }
+        }
     }
     lk2.unlock();
 
@@ -1973,7 +2015,7 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         HWND h = queue_->msg_hwnd();
         if (h) cm_kill_timer(h, timer_id_);
     }
-    for (auto *&n : *handlers) {
+    for (auto *&n : handlers->v) {
         HandlerNode *cur = n;
         n = nullptr;
         if (!cur) continue;

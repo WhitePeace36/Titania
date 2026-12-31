@@ -21,6 +21,7 @@
 #include "util/dos_attrib.h"
 #include "util/win_id.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
@@ -1115,16 +1116,45 @@ struct WriteTextBuf {
     alignas(8) char data[1];
 };
 WriteTextBuf *g_write_text_retired = nullptr;
+void write_text_retire_drain(void);
+TT_RETIRE_DRAIN_HOOK(g_write_text_drain_hook, write_text_retire_drain)
+static void write_text_repush_retired(void *p)
+{
+    auto *list = static_cast<WriteTextBuf *>(p);
+    if (!list) return;
+    WriteTextBuf *tail = list;
+    while (tail->next) tail = tail->next;
+    WriteTextBuf *head = __atomic_load_n(&g_write_text_retired, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_write_text_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_write_text_drain_hook);
+}
 void write_text_retire_drain(void)
 {
-    WriteTextBuf *list = __atomic_exchange_n(&g_write_text_retired, (WriteTextBuf *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        WriteTextBuf *nx = list->next;
-        free(list);
-        list = nx;
+    if (__builtin_expect(!__atomic_load_n(&g_write_text_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_write_text_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, write_text_repush_retired, /*at_end=*/true);
+    WriteTextBuf *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_write_text_retired, (WriteTextBuf *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        WriteTextBuf *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            repush.held(list);
+            cur->next = nullptr;
+        }
+        free(cur);
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_write_text_drain_hook, write_text_retire_drain)
 void write_text_buf_drop(void *p)
 {
     if (!p) return;

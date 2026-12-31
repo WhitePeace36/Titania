@@ -727,7 +727,7 @@ inline void retire_run_tok(QueueRunTok *t)
 void drain_retired_run_toks(void)
 {
     if (__builtin_expect(!__atomic_load_n(&retired_run_toks, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_rtworkq_runtok_drain_hook);
         return;
     }
@@ -1758,18 +1758,47 @@ void free_item(TimedItem *it)
 }
 
 TimedItem *retired_periodic_head = nullptr;
+void drain_retired_periodic(void);
+TT_RETIRE_DRAIN_HOOK(g_rtworkq_periodic_drain_hook, drain_retired_periodic)
+
+void repush_retired_periodic(void *p)
+{
+    auto *list = static_cast<TimedItem *>(p);
+    if (!list) return;
+    TimedItem *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    TimedItem *head = __atomic_load_n(&retired_periodic_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&retired_periodic_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rtworkq_periodic_drain_hook);
+}
 
 void drain_retired_periodic(void)
 {
     if (__builtin_expect(!__atomic_load_n(&retired_periodic_head, __ATOMIC_ACQUIRE), 1)) return;
-    TimedItem *list = __atomic_exchange_n(&retired_periodic_head, (TimedItem *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        TimedItem *next = list->next_retired;
-        delete list;
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_rtworkq_periodic_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, repush_retired_periodic, /*at_end=*/true);
+    TimedItem *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_periodic_head, (TimedItem *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        TimedItem *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_rtworkq_periodic_drain_hook, drain_retired_periodic)
 
 void periodic_mem_unref(TimedItem *it)
 {

@@ -33,7 +33,11 @@
 #include "com.h"
 #include "gdi.h"
 #include "display.h"
+#include "frame_trace.h"
 #define TT_NOSP __attribute__((no_stack_protector))
+#ifdef __x86_64__
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1728,12 +1732,22 @@ struct alignas(64) KmtFastRwLock {
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
+#ifdef __x86_64__
+    static WINAPI __attribute__((noinline, cold)) void wake_writer_slow(uint32_t *addr)
+    {
+        tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_BITSET_PRIVATE, 1, nullptr, nullptr, BITSET_WR);
+    }
+#endif
     WINAPI TT_NOSP __attribute__((noinline, cold)) void wake_writer()
     {
-#if TT_64
-        tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)&w, FUTEX_WAKE_BITSET_PRIVATE, 1, 0, 0, (long)BITSET_WR);
+#ifdef __x86_64__
+        if (__builtin_expect(tt_wake_syscall == syscall, 1)) {
+            tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)&w, FUTEX_WAKE_BITSET_PRIVATE, 1, 0, 0, (long)BITSET_WR);
+            return;
+        }
+        wake_writer_slow(&w);
 #else
-        syscall(SYS_futex, &w, FUTEX_WAKE_BITSET_PRIVATE, 1, nullptr, nullptr, BITSET_WR);
+        tt_wake_syscall(SYS_futex, &w, FUTEX_WAKE_BITSET_PRIVATE, 1, nullptr, nullptr, BITSET_WR);
 #endif
     }
     __attribute__((always_inline)) void rdlock()

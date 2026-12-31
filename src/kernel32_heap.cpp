@@ -298,22 +298,49 @@ struct xh_commit_pin { xheap *h; bool destroyed; xh_commit_pin *next; };
 static pthread_mutex_t xh_pin_lock = PTHREAD_MUTEX_INITIALIZER;
 static xh_commit_pin *xh_pins_head;
 static xh_commit_pin *xh_pins_retired;
+static void xh_drain_retired_pins();
+TT_RETIRE_DRAIN_HOOK(g_xh_pins_drain_hook, xh_drain_retired_pins)
+static void xh_repush_retired_pins(void *p)
+{
+    auto *list = static_cast<xh_commit_pin *>(p);
+    if (!list) return;
+    xh_commit_pin *tail = list;
+    while (tail->next) tail = tail->next;
+    {
+        tt::PlainLock lk(xh_pin_lock);
+        tail->next = xh_pins_retired;
+        __atomic_store_n(&xh_pins_retired, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_xh_pins_drain_hook);
+}
 static void xh_drain_retired_pins()
 {
     if (__builtin_expect(!__atomic_load_n(&xh_pins_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_xh_pins_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, xh_repush_retired_pins, /*at_end=*/true);
     xh_commit_pin *list = NULL;
     {
-        tt::ScopedLock lk(xh_pin_lock);
+        tt::NoStop ns;
+        tt::PlainLock lk(xh_pin_lock);
         list = xh_pins_retired;
         __atomic_store_n(&xh_pins_retired, (xh_commit_pin *)NULL, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        xh_commit_pin *next = list->next;
-        free(list);
-        list = next;
+        xh_commit_pin *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            repush.held(list);
+            cur->next = NULL;
+        }
+        free(cur);
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_xh_pins_drain_hook, xh_drain_retired_pins)
 static_assert(offsetof(xheap, sig) / 64 == offsetof(xheap, lfh) / 64 &&
               offsetof(xheap, lfh) / 64 == offsetof(xheap, owner) / 64 &&
               offsetof(xheap, lfh) / 64 == offsetof(xheap, gen) / 64 &&

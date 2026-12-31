@@ -1448,23 +1448,51 @@ DWORD check_handle(HANDLE h)
     return lookup_handle_locked(st, h) ? ERR_SUCCESS_ : ERR_INVALID_HANDLE_;
 }
 
+static void wlan_drain_retired_cbs_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_wlan_cb_drain_hook, wlan_drain_retired_cbs_hook)
+static void wlan_repush_retired_cbs(void *p)
+{
+    auto *list = static_cast<active_cb_rec *>(p);
+    if (!list) return;
+    active_cb_rec *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    wlan_state &st = state();
+    {
+        tt::PlainLock l(st.lock);
+        tail->next_retired = st.retired_cbs;
+        __atomic_store_n(&st.retired_cbs, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_wlan_cb_drain_hook);
+}
 void reap_retired_cbs(wlan_state &st)
 {
     if (__builtin_expect(!__atomic_load_n(&st.retired_cbs, __ATOMIC_ACQUIRE), 1)) return;
-    active_cb_rec *list;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_wlan_cb_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, wlan_repush_retired_cbs, /*at_end=*/true);
+    active_cb_rec *list = nullptr;
     {
-        tt::ScopedLock l(st.lock);
+        tt::NoStop ns;
+        tt::PlainLock l(st.lock);
         list = st.retired_cbs;
-        __atomic_store_n(&st.retired_cbs, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&st.retired_cbs, nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        active_cb_rec *next = list->next_retired;
-        delete list;
-        list = next;
+        active_cb_rec *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush.end();
 }
 static void wlan_drain_retired_cbs_hook(void) { reap_retired_cbs(state()); }
-TT_RETIRE_DRAIN_HOOK(g_wlan_cb_drain_hook, wlan_drain_retired_cbs_hook)
 
 [[gnu::noinline]] void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *data = nullptr, DWORD data_size = 0)
 {

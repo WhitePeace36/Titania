@@ -797,18 +797,20 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
     if ((uintptr_t)cls_name >= 0x10000) {
         if (unicode) {
             size_t clen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)cls_name, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (!tt_safe_cwcsnlen((const WCHAR *)cls_name, SIZE_MAX / sizeof(WCHAR), &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             if (clen > 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
-            if (clen) memcpy(cls_snap_w, cls_name, clen * sizeof(WCHAR));
+            if (clen && !tt_peek_copy(cls_snap_w, cls_name, clen * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             cls_snap_w[clen] = 0;
         } else {
             size_t clen = 0;
-            if (!tt_safe_cstrnlen((const char *)cls_name, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (!tt_safe_cstrnlen((const char *)cls_name, SIZE_MAX, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             if (clen > 1024) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
-            std::string ca((const char *)cls_name, clen);
-            int wn = ca.empty() ? 0 : tt_acp_to_utf16(ca.c_str(), (int)ca.size(), nullptr, 0);
+            char ca[1025];
+            if (clen && !tt_peek_copy(ca, cls_name, clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            ca[clen] = 0;
+            int wn = clen == 0 ? 0 : tt_acp_to_utf16(ca, (int)clen, nullptr, 0);
             if (wn < 0 || wn > 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
-            if (wn > 0) tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, wn);
+            if (wn > 0) tt_acp_to_utf16(ca, (int)clen, cls_snap_w, wn);
             cls_snap_w[wn] = 0;
         }
         has_cls_snap = true;
@@ -4380,18 +4382,20 @@ static WINAPI HWND find_window_ex(HWND parent, HWND after, const void *cls, cons
     if (cls && (uintptr_t)cls >= 0x10000) {
         if (unicode) {
             size_t clen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (!tt_safe_cwcsnlen((const WCHAR *)cls, SIZE_MAX / sizeof(WCHAR), &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             if (clen > 256) return NULL;
-            if (clen) memcpy(cls_snap_w, cls, clen * sizeof(WCHAR));
+            if (clen && !tt_peek_copy(cls_snap_w, cls, clen * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             cls_snap_w[clen] = 0;
         } else {
             size_t clen = 0;
-            if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (!tt_safe_cstrnlen((const char *)cls, SIZE_MAX, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
             if (clen > 1024) return NULL;
-            std::string ca((const char *)cls, clen);
-            int wn = ca.empty() ? 0 : tt_acp_to_utf16(ca.c_str(), (int)ca.size(), nullptr, 0);
+            char ca[1025];
+            if (clen && !tt_peek_copy(ca, cls, clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            ca[clen] = 0;
+            int wn = clen == 0 ? 0 : tt_acp_to_utf16(ca, (int)clen, nullptr, 0);
             if (wn < 0 || wn > 256) return NULL;
-            if (wn > 0) tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, wn);
+            if (wn > 0) tt_acp_to_utf16(ca, (int)clen, cls_snap_w, wn);
             cls_snap_w[wn] = 0;
         }
         safe_cls = cls_snap_w;

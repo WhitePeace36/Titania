@@ -544,6 +544,7 @@ ULONG ref(void *o)
 }
 void dcomp_heap_free_unwind(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
 void animator_drain_retired_waits();
+void dcomp_drain_retired_chains();
 struct QiScratch { GUID g; void *res; };
 HRESULT qi(void *o, const GUID &iid, void **out)
 {
@@ -3667,6 +3668,7 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     void destroy() override
     {
         animator_drain_retired_waits();
+        dcomp_drain_retired_chains();
         TargetJunk *junk = new (std::nothrow) TargetJunk();
         TargetJunk fallback;
         TargetJunk *jp = junk ? junk : &fallback;
@@ -5027,6 +5029,139 @@ void drop_item_vec_free(void *p)
     delete v;
 }
 void rel_chain_unwind(void *p) { if (p && !tt_unwind_ending) rel_chain(p); }
+struct RetiredChain {
+    void *chain = NULL;
+    RetiredChain *next = NULL;
+};
+RetiredChain *g_retired_chains = NULL;
+pthread_mutex_t g_retired_chain_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+RetiredChain *g_retired_chain_pool = NULL;
+int g_retired_chain_pool_n = 0;
+TT_RETIRE_DRAIN_HOOK(g_dcomp_chain_drain_hook, dcomp_drain_retired_chains)
+RetiredChain *retired_chain_alloc(void *ch)
+{
+    RetiredChain *rc = NULL;
+    {
+        tt::ScopedLock lk(g_retired_chain_pool_mu);
+        if (g_retired_chain_pool) {
+            rc = g_retired_chain_pool;
+            g_retired_chain_pool = rc->next;
+            rc->next = NULL;
+            g_retired_chain_pool_n--;
+        }
+    }
+    if (!rc) rc = new (std::nothrow) RetiredChain();
+    if (rc) rc->chain = ch;
+    return rc;
+}
+void retired_chain_recycle(RetiredChain *rc)
+{
+    if (!rc) return;
+    rc->chain = NULL;
+    rc->next = NULL;
+    {
+        tt::ScopedLock lk(g_retired_chain_pool_mu);
+        if (g_retired_chain_pool_n < 8) {
+            rc->next = g_retired_chain_pool;
+            g_retired_chain_pool = rc;
+            g_retired_chain_pool_n++;
+            return;
+        }
+    }
+    delete rc;
+}
+void dcomp_retire_chain_node(RetiredChain *rc)
+{
+    RetiredChain *head = __atomic_load_n(&g_retired_chains, __ATOMIC_RELAXED);
+    do { rc->next = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_chains, &head, rc, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dcomp_chain_drain_hook);
+}
+void dcomp_repush_retired_chains(void *p)
+{
+    auto *list = static_cast<RetiredChain *>(p);
+    if (!list) return;
+    RetiredChain *tail = list;
+    while (tail->next) tail = tail->next;
+    RetiredChain *head = __atomic_load_n(&g_retired_chains, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_chains, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dcomp_chain_drain_hook);
+}
+void dcomp_drain_retired_chains()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_chains, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dcomp_chain_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, dcomp_repush_retired_chains, /*at_end=*/true);
+    RetiredChain *list = NULL;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_chains, (RetiredChain *)NULL, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        RetiredChain *cur = list;
+        void *ch = NULL;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            repush.held(list);
+            cur->next = NULL;
+            ch = cur->chain;
+            cur->chain = NULL;
+        }
+        retired_chain_recycle(cur);
+        if (ch) rel_chain(ch);
+    }
+    repush.end();
+}
+void chain_guard_unwind(void *p)
+{
+    if (p) dcomp_retire_chain_node(static_cast<RetiredChain *>(p));
+}
+struct ChainGuard {
+    RetiredChain *rc_ = NULL;
+    tt::UnwindUndo u_;
+    explicit ChainGuard(void *init = NULL)
+        : rc_(retired_chain_alloc(init)),
+          u_(rc_ ? (void *)rc_ : init, rc_ ? chain_guard_unwind : rel_chain_unwind, rc_ != NULL)
+    {}
+    ~ChainGuard()
+    {
+        RetiredChain *rc = NULL;
+        {
+            tt::NoStop ns;
+            u_.end();
+            rc = rc_;
+            rc_ = NULL;
+        }
+        if (rc) retired_chain_recycle(rc);
+    }
+    void held(void *ch)
+    {
+        tt::NoStop ns;
+        if (rc_) rc_->chain = ch;
+        else u_.held(ch);
+    }
+    void end()
+    {
+        RetiredChain *rc = NULL;
+        {
+            tt::NoStop ns;
+            u_.end();
+            rc = rc_;
+            rc_ = NULL;
+        }
+        if (rc) retired_chain_recycle(rc);
+    }
+    ChainGuard(const ChainGuard &) = delete;
+    ChainGuard &operator=(const ChainGuard &) = delete;
+};
+std::vector<Item> *item_drop_pool[8];
+int item_drop_pool_n = 0;
 /* t's tree, at the next frame's time, into its swapchain (made when there is none); called with lock held and dev's
  * context c entered, returns with lock held. Releases lock across D3D11 chain creation/resize/draw so other threads
  * do not stall on GPU work. Returns the swapchain, referenced (t->presenting stays true, guarded by pres_undo), or NULL. */
@@ -5157,7 +5292,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             if (__atomic_load_n(&capturing, __ATOMIC_RELAXED)) capture(dev_node, c.ctx, t);
             out = t->chain; ref(out);
         }
-        tt::UnwindUndo out_u(out, rel_chain_unwind);
+        ChainGuard out_u(out);
         while (!items.empty()) {
             Item &back = items.back();
             if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
@@ -5186,7 +5321,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
     if (!items.empty() || d) {
         std::vector<Item> *drop = NULL;
         if (!items.empty()) {
-            drop = new (std::nothrow) std::vector<Item>();
+            drop = item_drop_pool_n > 0 ? item_drop_pool[--item_drop_pool_n] : new (std::nothrow) std::vector<Item>();
             if (drop) drop->swap(items);
             else items.clear();
         }
@@ -5200,11 +5335,16 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
                 ComNode *tx = back.tex; drop->pop_back(); if (tx) com_unpin(tx);
             }
             drop_u.end();
-            delete drop;
         }
         d_u.end();
         com_unpin(d);
         pthread_mutex_lock(&lock);
+        if (drop) {
+            if (t->scratch_items.empty() && t->scratch_items.capacity() < drop->capacity())
+                t->scratch_items.swap(*drop);
+            if (item_drop_pool_n < 8 && drop->capacity() <= 256) item_drop_pool[item_drop_pool_n++] = drop;
+            else delete drop;
+        }
     }
     return NULL;
 }
@@ -5244,7 +5384,7 @@ template <class P> void *compose(Target *t, ComNode *dev_node, P pick, const Ask
     for (;;) {
         void *out = NULL;
         ComNode *other = NULL, *old_adev = NULL;
-        tt::UnwindUndo out_u((void *)nullptr, rel_chain_unwind);
+        ChainGuard out_u;
         tt::UnwindUndo other_u((void *)nullptr, com_unpin_cb);
         tt::UnwindUndo old_adev_u((void *)nullptr, com_unpin_cb);
         {
@@ -5300,13 +5440,14 @@ template <class P> void *compose(Target *t, ComNode *dev_node, P pick, const Ask
  * nobody it was left to either */
 template <class P> bool show(Target *t, P pick, const Ask &a)
 {
+    dcomp_drain_retired_chains();
     void *chain = NULL;
     struct timespec until = {};
     bool left = false;
     tt::UnwindUndo claim_u((void *)nullptr, target_drop_claim, true);
     tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
     tt::UnwindUndo idle_u((void *)nullptr, idle_wait_unwind, true);
-    tt::UnwindUndo chain_u((void *)nullptr, rel_chain_unwind);
+    ChainGuard chain_u;
     for (bool late = false, busy = true; busy;) {
         ComNode *dev;
         {

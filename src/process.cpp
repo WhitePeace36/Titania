@@ -430,6 +430,7 @@ void tt_milestone_slow(int kind, const char *what)
 }
 
 #ifdef __x86_64__
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
 extern long tt_kuser_wait(long nr, long a, long b, long c, long d, long e, long f);
 static WINAPI __attribute__((noinline, cold)) int tt_futex_set_errno_ms(long r)
 {
@@ -485,7 +486,16 @@ WINAPI TT_NOSP int tt_futex_wake(uint32_t *addr, int n)
 #endif
 }
 
-WINAPI __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns_ms(void) { return tt_host_monotonic_100ns(); }
+WINAPI TT_NOSP uint64_t tt_monotonic_100ns_ms(void)
+{
+#ifdef __x86_64__
+    struct timespec ts = {};
+    tt_host_syscall3_ms(SYS_clock_gettime, CLOCK_MONOTONIC, (long)(uintptr_t)&ts, 0);
+    return (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100u;
+#else
+    return tt_host_monotonic_100ns();
+#endif
+}
 __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns(void) { return tt_host_monotonic_100ns(); }
 int32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
 __attribute__((no_stack_protector)) uint64_t tt_boottime_100ns(void) { return tt_host_boottime_100ns(); }
@@ -500,7 +510,7 @@ __attribute__((no_stack_protector)) uint64_t tt_boottime_100ns(void) { return tt
  * us apart, far below the threshold. The KUSER_SHARED_DATA updater (kuser.cpp) calls it for the page's
  * InterruptTimeBias when its tick's own two clock reads say the difference moved. */
 uint32_t tt_test_clock_slow_ns;   /* TITANIA_TEST_SLOW_CLOCK_US (tests, kuser.cpp): the bias' clock reads take that long, as with hpet */
-static __attribute__((noinline, cold, no_stack_protector)) void clock_spin(uint32_t ns)
+static WINAPI __attribute__((noinline, cold, no_stack_protector)) void clock_spin(uint32_t ns)
 {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC_RAW, &a);
     do { __builtin_ia32_pause(); clock_gettime(CLOCK_MONOTONIC_RAW, &b); } while ((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec) < (long long)ns);
@@ -514,10 +524,28 @@ static inline __attribute__((no_stack_protector)) int64_t clock_ns(clockid_t id)
     if (__builtin_expect(slow != 0, 0)) clock_spin(slow / 2);
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
+static inline TT_NOSP int64_t clock_ns_ms(clockid_t id)
+{
+#ifdef __x86_64__
+    uint32_t slow = tt_test_clock_slow_ns;
+    struct timespec ts = {};
+    if (__builtin_expect(slow != 0, 0)) clock_spin(slow / 2);
+    tt_host_syscall3_ms(SYS_clock_gettime, (long)id, (long)(uintptr_t)&ts, 0);
+    if (__builtin_expect(slow != 0, 0)) clock_spin(slow / 2);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+#else
+    return clock_ns(id);
+#endif
+}
 static inline __attribute__((no_stack_protector)) int64_t boot_ns(void)
 {
     int32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
     return clock_ns(CLOCK_BOOTTIME) + (int64_t)ms * 1000000 + (ms ? tt_suspend_test_sub_ns : 0);
+}
+static inline TT_NOSP int64_t boot_ns_ms(void)
+{
+    int32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
+    return clock_ns_ms(CLOCK_BOOTTIME) + (int64_t)ms * 1000000 + (ms ? tt_suspend_test_sub_ns : 0);
 }
 static int64_t suspend_bias = INT64_MIN;   /* INT64_MIN: not measured yet */
 /* The bias lies in [b - m2, b - m1] for every BOOTTIME reading b between two MONOTONIC readings m1 <= m2: the
@@ -575,7 +603,7 @@ static WINAPI __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64
 }
 static inline __attribute__((always_inline, no_stack_protector)) int64_t suspend_bias_at_inline(int64_t mono_ns)
 {
-    int64_t b = boot_ns();
+    int64_t b = boot_ns_ms();
     int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cached != INT64_MIN, 1)) {   /* the sentinel is tested first: b - mono_ns - INT64_MIN overflows */
         int64_t d = b - mono_ns - cached;
@@ -583,8 +611,8 @@ static inline __attribute__((always_inline, no_stack_protector)) int64_t suspend
     }
     return suspend_bias_refresh(cached);
 }
-WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_ns) { return suspend_bias_at_inline(mono_ns); }
-WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return suspend_bias_at_inline(clock_ns(CLOCK_MONOTONIC)); }
+WINAPI TT_NOSP int64_t tt_suspend_bias_ns_at(int64_t mono_ns) { return suspend_bias_at_inline(mono_ns); }
+WINAPI TT_NOSP int64_t tt_suspend_bias_ns(void) { return suspend_bias_at_inline(clock_ns_ms(CLOCK_MONOTONIC)); }
 
 /* ------------------------------------------------------------------ unicode */
 

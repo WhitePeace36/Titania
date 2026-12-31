@@ -765,6 +765,45 @@ struct StubTeardown {
 };
 static void marshal_drain_retired_all(void);
 TT_RETIRE_DRAIN_HOOK(marshal_retire_hook, marshal_drain_retired_all)
+template <class T, T *&Head>
+static void marshal_repush_retired_list(void *p)
+{
+    auto *list = static_cast<T *>(p);
+    if (!list) return;
+    T *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    T *h = __atomic_load_n(&Head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&Head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&marshal_retire_hook);
+}
+template <class T, T *&Head>
+static void marshal_drain_retired_list()
+{
+    if (__builtin_expect(!__atomic_load_n(&Head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&marshal_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, marshal_repush_retired_list<T, Head>, /*at_end=*/true);
+    T *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&Head, (T *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        T *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
+}
 struct StubMgr {
     uint64_t oid = 0;
     tt::IUnknown *identity = nullptr; /* owns 1 ref until disconnected */
@@ -800,9 +839,7 @@ struct StubMgr {
     }
     static void drain_retired()
     {
-        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
-        StubMgr *list = __atomic_exchange_n(&retired_head, (StubMgr *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { StubMgr *n = list->next_retired; delete list; list = n; }
+        marshal_drain_retired_list<StubMgr, retired_head>();
     }
 };
 static void release_cpp_disarm(StubMgr *sm, tt::UnwindUndo &u)
@@ -1163,14 +1200,8 @@ static void drop_stub_snap_unwind(void *p)
 static void marshal_drain_retired()
 {
     StubMgr::drain_retired();
-    if (__builtin_expect(__atomic_load_n(&retired_stub_pins, __ATOMIC_RELAXED) != nullptr, 0)) {
-        StubPinUndo *list = __atomic_exchange_n(&retired_stub_pins, (StubPinUndo *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { StubPinUndo *n = list->next_retired; delete list; list = n; }
-    }
-    if (__builtin_expect(__atomic_load_n(&retired_stub_snaps, __ATOMIC_RELAXED) != nullptr, 0)) {
-        StubSnap *list = __atomic_exchange_n(&retired_stub_snaps, (StubSnap *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { StubSnap *n = list->next_retired; delete list; list = n; }
-    }
+    marshal_drain_retired_list<StubPinUndo, retired_stub_pins>();
+    marshal_drain_retired_list<StubSnap, retired_stub_snaps>();
 }
 static void stub_unpin_undo_cb(void *p)
 {
@@ -3373,9 +3404,7 @@ struct FtmPinUndo { tt::IUnknown *itf; DWORD flags; size_t rels; FtmPinUndo *nex
 static FtmPinUndo *retired_ftm_pins = nullptr;
 static void ftm_drain_retired_pins()
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_ftm_pins, __ATOMIC_RELAXED), 1)) return;
-    FtmPinUndo *list = __atomic_exchange_n(&retired_ftm_pins, (FtmPinUndo *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { FtmPinUndo *n = list->next_retired; delete list; list = n; }
+    marshal_drain_retired_list<FtmPinUndo, retired_ftm_pins>();
 }
 static void marshal_drain_retired_all(void)
 {
