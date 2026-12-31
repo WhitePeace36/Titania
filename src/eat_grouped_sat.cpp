@@ -3868,6 +3868,8 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
         if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
         return ERR_NO_MORE_ITEMS_;
     }
+    if (!tt::try_alloc_probe(sizeof(decltype(g_idp_enum_ctxs)::value_type) + sizeof(void *) * 4u + 64u))
+        return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
     uintptr_t id = g_idp_enum_next_id++;
     if (!id) id = g_idp_enum_next_id++;
     while (g_idp_enum_ctxs.count(id)) {

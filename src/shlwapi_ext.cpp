@@ -1821,8 +1821,11 @@ static WINAPI DWORD tt_StopWatchA(DWORD id, const char *desc, DWORD type, DWORD 
     if (desc) { size_t n = 0; (void)tt_safe_strnlen(desc, 1, 256, &n); }
     auto &st = sw_state();
     tt::ScopedLock g(st.mu);
-    if (st.mode && st.entries.size() < 1024)
+    if (st.mode) {
+        if (!tt::try_vec_grow(st.entries, st.entries.size() + 1u))
+            return ERROR_NOT_ENOUGH_MEMORY;
         st.entries.push_back({ id, type, tt_GetPerfTime(), flags });
+    }
     return 0;
 }
 
@@ -1831,8 +1834,11 @@ static WINAPI DWORD tt_StopWatchW(DWORD id, const WCHAR *desc, DWORD type, DWORD
     if (desc) { size_t n = 0; (void)tt_safe_wcsnlen(desc, 256, &n); }
     auto &st = sw_state();
     tt::ScopedLock g(st.mu);
-    if (st.mode && st.entries.size() < 1024)
+    if (st.mode) {
+        if (!tt::try_vec_grow(st.entries, st.entries.size() + 1u))
+            return ERROR_NOT_ENOUGH_MEMORY;
         st.entries.push_back({ id, type, tt_GetPerfTime(), flags });
+    }
     return 0;
 }
 

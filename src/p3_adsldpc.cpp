@@ -4687,6 +4687,21 @@ static WINAPI HRESULT tt_ADsAbandonSearch(void *hSearchHandle)
     return S_OK_;
 }
 
+static bool ads_load_col_names_locked(AdsSearchHandle &sh, size_t row_idx)
+{
+    const auto &attrs = sh.rows[row_idx].attrs;
+    std::vector<std::u16string> names;
+    if (!tt::try_vec_grow(names, attrs.size())) return false;
+    for (const auto &akv : attrs) {
+        std::u16string s;
+        if (!tt::try_str_reserve(s, akv.second.first.size())) return false;
+        s.assign(akv.second.first);
+        names.push_back(std::move(s));
+    }
+    sh.col_names.swap(names);
+    return true;
+}
+
 static WINAPI HRESULT tt_ADsGetFirstRow(void *hSearchHandle, void *pReserved)
 {
     (void)pReserved;
@@ -4703,9 +4718,11 @@ static WINAPI HRESULT tt_ADsGetFirstRow(void *hSearchHandle, void *pReserved)
         pthread_mutex_unlock(&g_ldap_mu);
         return S_ADS_NOMORE_ROWS_;
     }
+    if (!ads_load_col_names_locked(sh, 0)) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_OUTOFMEMORY_;
+    }
     sh.cur_row = 0;
-    sh.col_names.clear();
-    for (const auto &akv : sh.rows[0].attrs) sh.col_names.push_back(akv.second.first);
     sh.col_idx = 0;
     pthread_mutex_unlock(&g_ldap_mu);
     return S_OK_;
@@ -4727,9 +4744,11 @@ static WINAPI HRESULT tt_ADsGetNextRow(void *hSearchHandle, void *pReserved)
         pthread_mutex_unlock(&g_ldap_mu);
         return S_ADS_NOMORE_ROWS_;
     }
+    if (!ads_load_col_names_locked(sh, (size_t)next)) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_OUTOFMEMORY_;
+    }
     sh.cur_row = next;
-    sh.col_names.clear();
-    for (const auto &akv : sh.rows[(size_t)next].attrs) sh.col_names.push_back(akv.second.first);
     sh.col_idx = 0;
     pthread_mutex_unlock(&g_ldap_mu);
     return S_OK_;
@@ -4750,9 +4769,11 @@ static WINAPI HRESULT tt_ADsGetPreviousRow(void *hSearchHandle, void *pReserved)
         pthread_mutex_unlock(&g_ldap_mu);
         return S_ADS_NOMORE_ROWS_;
     }
+    if (!ads_load_col_names_locked(sh, (size_t)(sh.cur_row - 1))) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_OUTOFMEMORY_;
+    }
     sh.cur_row--;
-    sh.col_names.clear();
-    for (const auto &akv : sh.rows[(size_t)sh.cur_row].attrs) sh.col_names.push_back(akv.second.first);
     sh.col_idx = 0;
     pthread_mutex_unlock(&g_ldap_mu);
     return S_OK_;

@@ -1023,13 +1023,17 @@ struct NetExtState {
     DWORD next_cfg_handle = 1;
     std::map<uintptr_t, std::u16string> cfg_handles;
 
-    void ensure_msg_init_locked()
+    bool ensure_msg_init_locked()
     {
-        if (msg_init) return;
-        msg_init = true;
-        msg_names.push_back(get_primary_computer_name());
+        if (msg_init) return true;
+        std::u16string comp = get_primary_computer_name();
         std::u16string u = local_user_u16();
-        if (!u.empty() && !ieq_u16(u, msg_names[0])) msg_names.push_back(u);
+        bool add_u = !u.empty() && !ieq_u16(u, comp);
+        if (!tt::try_vec_grow(msg_names, msg_names.size() + (add_u ? 2u : 1u))) return false;
+        msg_names.push_back(std::move(comp));
+        if (add_u) msg_names.push_back(std::move(u));
+        msg_init = true;
+        return true;
     }
 
     DfsEntryRec *find_dfs_locked(const std::u16string &path)
@@ -1206,12 +1210,17 @@ static WINAPI DWORD tt_NetDfsAdd(LPWSTR dfs_entry_path, LPWSTR server_name, LPWS
         if (flags & 1u /* DFS_ADD_VOLUME */) return ERROR_FILE_EXISTS;
         for (const auto &s : existing->storages)
             if (ieq_u16(s.server, srv) && ieq_u16(s.share, shr)) return ERROR_ALREADY_EXISTS;
-        existing->storages.push_back({ srv, shr, 2 });
+        if (!tt::try_vec_grow(existing->storages, existing->storages.size() + 1u))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        existing->storages.push_back({ std::move(srv), std::move(shr), 2 });
         return NERR_Success_;
     }
     DfsEntryRec rec;
     rec.entry_path = std::move(path);
     rec.comment = std::move(cmt);
+    if (!tt::try_vec_grow(rec.storages, 1u) ||
+        !tt::try_vec_grow(es.dfs_entries, es.dfs_entries.size() + 1u))
+        return ERROR_NOT_ENOUGH_MEMORY;
     rec.storages.push_back({ std::move(srv), std::move(shr), 2 });
     es.dfs_entries.push_back(std::move(rec));
     return NERR_Success_;
@@ -1233,16 +1242,45 @@ static WINAPI DWORD tt_NetDfsEnum(LPWSTR dfs_name, DWORD level, DWORD prefmaxlen
 
     DWORD start = resume_handle ? *resume_handle : 0;
     std::vector<DfsEntryRec> snap;
+    bool oom = false;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
         for (const auto &e : es.dfs_entries) {
-            if (root.empty() ||
-                (e.entry_path.size() >= root.size() &&
-                 ieq_u16(e.entry_path.substr(0, root.size()), root)))
-                snap.push_back(e);
+            bool match = root.empty();
+            if (!match && e.entry_path.size() >= root.size()) {
+                match = true;
+                for (size_t i = 0; i < root.size(); i++) {
+                    char16_t a = e.entry_path[i], b = root[i];
+                    if (a >= 'A' && a <= 'Z') a = (char16_t)(a + 32);
+                    if (b >= 'A' && b <= 'Z') b = (char16_t)(b + 32);
+                    if (a != b) { match = false; break; }
+                }
+            }
+            if (match) {
+                DfsEntryRec cp;
+                cp.state = e.state;
+                cp.timeout = e.timeout;
+                if (!tt::try_str_reserve(cp.entry_path, e.entry_path.size()) ||
+                    !tt::try_str_reserve(cp.comment, e.comment.size()) ||
+                    !tt::try_vec_grow(cp.storages, e.storages.size())) { oom = true; break; }
+                cp.entry_path.assign(e.entry_path);
+                cp.comment.assign(e.comment);
+                for (const auto &st : e.storages) {
+                    DfsStorageRec sc;
+                    sc.state = st.state;
+                    if (!tt::try_str_reserve(sc.server, st.server.size()) ||
+                        !tt::try_str_reserve(sc.share, st.share.size())) { oom = true; break; }
+                    sc.server.assign(st.server);
+                    sc.share.assign(st.share);
+                    cp.storages.push_back(std::move(sc));
+                }
+                if (oom || !tt::try_vec_grow(snap, snap.size() + 1u)) { oom = true; break; }
+                snap.push_back(std::move(cp));
+            }
         }
     }
+    if (oom) return ERROR_NOT_ENOUGH_MEMORY;
     if (start >= snap.size()) {
         if (resume_handle) *resume_handle = 0;
         return (start > 0 || snap.empty()) ? (DWORD)ERROR_NO_MORE_ITEMS : (DWORD)NERR_Success_;
@@ -1912,12 +1950,15 @@ static WINAPI DWORD tt_NetMessageNameAdd(LPCWSTR servername, LPCWSTR msgname)
     if (!read_guest_wstr(msgname, nm, 256)) return ERROR_NOACCESS;
     if (nm.empty() || nm.size() > 15) return ERROR_INVALID_NAME;
 
+    std::u16string up = upper_u16(nm);
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    es.ensure_msg_init_locked();
+    if (!es.ensure_msg_init_locked()) return ERROR_NOT_ENOUGH_MEMORY;
     for (const auto &m : es.msg_names)
-        if (ieq_u16(m, nm)) return NERR_DuplicateName_;
-    es.msg_names.push_back(upper_u16(nm));
+        if (ieq_u16(m, up)) return NERR_DuplicateName_;
+    if (!tt::try_vec_grow(es.msg_names, es.msg_names.size() + 1u))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    es.msg_names.push_back(std::move(up));
     return NERR_Success_;
 }
 

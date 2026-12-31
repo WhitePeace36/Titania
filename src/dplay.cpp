@@ -3115,14 +3115,27 @@ static void dp4_send_enum_udp(const std::vector<uint8_t> &pkt)
 
 static void dp4_merge_cache_entry(DP4Obj *s, const DP4Obj::CachedSession &cs)
 {
+    DP4Obj::CachedSession copy;
+    copy.sd = cs.sd;
+    copy.host_addr = cs.host_addr;
+    copy.host_port = cs.host_port;
+    if (!cs.name_w.empty()) {
+        if (!tt::try_vec_grow(copy.name_w, cs.name_w.size())) return;
+        copy.name_w.assign(cs.name_w.begin(), cs.name_w.end());
+    }
+    if (!cs.name_a.empty()) {
+        if (!tt::try_str_reserve(copy.name_a, cs.name_a.size())) return;
+        copy.name_a.assign(cs.name_a);
+    }
     tt::ScopedLock l(s->mtx);
     for (auto &ex : s->enum_cache) {
-        if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
-            ex = cs;
+        if (tt_guid_eq(ex.sd.guidInstance, copy.sd.guidInstance)) {
+            ex = std::move(copy);
             return;
         }
     }
-    s->enum_cache.push_back(cs);
+    if (!tt::try_vec_grow(s->enum_cache, s->enum_cache.size() + 1u)) return;
+    s->enum_cache.push_back(std::move(copy));
 }
 
 static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool> *stop_flag,

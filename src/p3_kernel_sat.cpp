@@ -1158,6 +1158,10 @@ static WINAPI HANDLE tt_ServerLicensingOpenW(const WCHAR *pServerName)
         }
     }
     tt::ScopedLock lk(g_winsta_lock);
+    if (!tt::try_alloc_probe(sizeof(HANDLE) + sizeof(void *) * 4u + 64u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     HANDLE h = (HANDLE)(g_winsta_next_lic++);
     g_winsta_lic_handles.insert(h);
     return h;
@@ -1815,19 +1819,23 @@ class VssBackupComponentsImpl final : public tt::Com<VssBackupComponentsImpl, IV
         std::vector<std::u16string> ranges;
     };
 
-    CompEntry &find_or_add_comp_locked(GUID writerId, int ct, const std::u16string &lp, const std::u16string &name)
+    CompEntry *find_or_add_comp_locked(GUID writerId, int ct, const std::u16string &lp, const std::u16string &name)
     {
         for (auto &c : components_) {
             if (tt_guid_eq(c.writer_id, writerId) && c.ct == ct && c.logical_path == lp && c.name == name)
-                return c;
+                return &c;
         }
         CompEntry nc{};
         nc.writer_id = writerId;
         nc.ct = ct;
-        nc.logical_path = lp;
-        nc.name = name;
+        if (!tt::try_str_reserve(nc.logical_path, lp.size()) ||
+            !tt::try_str_reserve(nc.name, name.size()) ||
+            !tt::try_vec_grow(components_, components_.size() + 1u))
+            return nullptr;
+        nc.logical_path.assign(lp);
+        nc.name.assign(name);
         components_.push_back(std::move(nc));
-        return components_.back();
+        return &components_.back();
     }
 
     static bool copy_opt_wstr(const WCHAR *p, std::u16string &out)
@@ -1915,8 +1923,9 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         if (!backup_init_) return VSS_E_BAD_STATE_;
-        CompEntry &c = find_or_add_comp_locked(writerId, ct, lp, name);
-        c.instance_id = instanceId;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->instance_id = instanceId;
         return S_OK;
     }
     HRESULT WINAPI PrepareForBackup(void **ppAsync) override
@@ -1949,9 +1958,10 @@ public:
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        CompEntry &c = find_or_add_comp_locked(writerId, ct, lp, name);
-        c.instance_id = instanceId;
-        c.backup_ok = bSucceded != 0;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->instance_id = instanceId;
+        c->backup_ok = bSucceded != 0;
         return S_OK;
     }
     HRESULT WINAPI SetBackupOptions(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, const WCHAR *wszBackupOptions) override
@@ -1960,7 +1970,9 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszBackupOptions, opts))
             return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).backup_opts = std::move(opts);
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->backup_opts = std::move(opts);
         return S_OK;
     }
     HRESULT WINAPI SetSelectedForRestore(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, BOOLEAN bSelectedForRestore) override
@@ -1968,7 +1980,9 @@ public:
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).selected_restore = bSelectedForRestore != 0;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->selected_restore = bSelectedForRestore != 0;
         return S_OK;
     }
     HRESULT WINAPI SetRestoreOptions(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, const WCHAR *wszRestoreOptions) override
@@ -1977,7 +1991,9 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRestoreOptions, opts))
             return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).restore_opts = std::move(opts);
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->restore_opts = std::move(opts);
         return S_OK;
     }
     HRESULT WINAPI SetAdditionalRestores(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, BOOLEAN bAdditionalRestores) override
@@ -1985,7 +2001,9 @@ public:
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).addl_restores = bAdditionalRestores != 0;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->addl_restores = bAdditionalRestores != 0;
         return S_OK;
     }
     HRESULT WINAPI SetPreviousBackupStamp(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, const WCHAR *wszPreviousBackupStamp) override
@@ -1994,7 +2012,9 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszPreviousBackupStamp, stamp))
             return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).prev_stamp = std::move(stamp);
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->prev_stamp = std::move(stamp);
         return S_OK;
     }
     HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
@@ -2043,8 +2063,18 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) ||
             !copy_req_wstr(wszPath, path) || !copy_req_wstr(wszFilespec, spec) || !copy_req_wstr(wszDestination, dst))
             return E_INVALIDARG;
+        size_t n1 = 0, n2 = 0, need = 0;
+        std::u16string entry;
+        if (!tt::checked_add(path.size(), spec.size(), &n1) ||
+            !tt::checked_add(n1, dst.size(), &n2) ||
+            !tt::checked_add(n2, (size_t)3u, &need) ||
+            !tt::try_str_reserve(entry, need))
+            return E_OUTOFMEMORY;
+        entry.append(path); entry.push_back(u'|'); entry.append(spec); entry.append(u"->"); entry.append(dst);
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).alt_mappings.push_back(path + u"|" + spec + u"->" + dst);
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c || !tt::try_vec_grow(c->alt_mappings, c->alt_mappings.size() + 1u)) return E_OUTOFMEMORY;
+        c->alt_mappings.push_back(std::move(entry));
         return S_OK;
     }
     HRESULT WINAPI AddRestoreSubcomponent(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
@@ -2054,8 +2084,17 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) ||
             !copy_opt_wstr(wszSubLP, slp) || !copy_req_wstr(wszSubName, sname))
             return E_INVALIDARG;
+        size_t n1 = 0, need = 0;
+        std::u16string entry;
+        if (!tt::checked_add(slp.size(), sname.size(), &n1) ||
+            !tt::checked_add(n1, (size_t)1u, &need) ||
+            !tt::try_str_reserve(entry, need))
+            return E_OUTOFMEMORY;
+        entry.append(slp); entry.push_back(u'\\'); entry.append(sname);
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).subcomponents.push_back(slp + u"\\" + sname);
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c || !tt::try_vec_grow(c->subcomponents, c->subcomponents.size() + 1u)) return E_OUTOFMEMORY;
+        c->subcomponents.push_back(std::move(entry));
         return S_OK;
     }
     HRESULT WINAPI SetFileRestoreStatus(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, int status) override
@@ -2063,7 +2102,9 @@ public:
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).restore_status = status;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c) return E_OUTOFMEMORY;
+        c->restore_status = status;
         return S_OK;
     }
     HRESULT WINAPI AddNewTarget(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
@@ -2073,8 +2114,18 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) ||
             !copy_req_wstr(wszPath, path) || !copy_req_wstr(wszFileName, fname) || !copy_req_wstr(wszAlternatePath, alt))
             return E_INVALIDARG;
+        size_t n1 = 0, n2 = 0, need = 0;
+        std::u16string entry;
+        if (!tt::checked_add(path.size(), fname.size(), &n1) ||
+            !tt::checked_add(n1, alt.size(), &n2) ||
+            !tt::checked_add(n2, (size_t)3u, &need) ||
+            !tt::try_str_reserve(entry, need))
+            return E_OUTOFMEMORY;
+        entry.append(path); entry.push_back(u'\\'); entry.append(fname); entry.append(u"->"); entry.append(alt);
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).new_targets.push_back(path + u"\\" + fname + u"->" + alt);
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c || !tt::try_vec_grow(c->new_targets, c->new_targets.size() + 1u)) return E_OUTOFMEMORY;
+        c->new_targets.push_back(std::move(entry));
         return S_OK;
     }
     HRESULT WINAPI SetRangesFilePath(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
@@ -2084,7 +2135,9 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRangesFile, rf))
             return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        find_or_add_comp_locked(writerId, ct, lp, name).ranges.push_back(std::move(rf));
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
+        if (!c || !tt::try_vec_grow(c->ranges, c->ranges.size() + 1u)) return E_OUTOFMEMORY;
+        c->ranges.push_back(std::move(rf));
         return S_OK;
     }
     HRESULT WINAPI PreRestore(void **ppAsync) override

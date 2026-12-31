@@ -1147,8 +1147,12 @@ static SQLRETURN push_diag(OdbcHandle *h, SQLRETURN rc, const char *state5, SQLI
             }
         }
         r.native_error = native_err;
-        r.message = msg ? std::u16string(msg) : u"";
-        h->diags.push_back(std::move(r));
+        if (msg) {
+            size_t mlen = std::char_traits<char16_t>::length(msg);
+            if (tt::try_str_reserve(r.message, mlen)) r.message.assign(msg, mlen);
+        }
+        if (tt::try_deque_push_ok(h->diags))
+            h->diags.push_back(std::move(r));
         h->last_rc = rc;
     }
     return rc;
@@ -1794,6 +1798,10 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
         } else {
             if (!known) {
                 if (Attribute >= 1000) {
+                    bool need_int = dbc->int_attrs.find(Attribute) == dbc->int_attrs.end();
+                    if ((need_int && !tt::try_alloc_probe(sizeof(decltype(dbc->int_attrs)::value_type) + sizeof(void *) * 4u + 64u)) ||
+                        !tt::try_vec_grow(dbc->pending_attrs, dbc->pending_attrs.size() + 1u))
+                        return push_diag(dbc, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
                     dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
                     dbc->pending_attrs.push_back(std::move(pa));
                     return SQL_SUCCESS_;
@@ -1807,8 +1815,14 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
                 if (!str_ok) {
                     return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"Invalid string pointer");
                 }
+                if (dbc->str_attrs.find(Attribute) == dbc->str_attrs.end() &&
+                    !tt::try_alloc_probe(sizeof(decltype(dbc->str_attrs)::value_type) + sizeof(void *) * 4u + 64u))
+                    return push_diag(dbc, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
                 dbc->str_attrs[Attribute] = std::move(str_val);
             } else {
+                if (dbc->int_attrs.find(Attribute) == dbc->int_attrs.end() &&
+                    !tt::try_alloc_probe(sizeof(decltype(dbc->int_attrs)::value_type) + sizeof(void *) * 4u + 64u))
+                    return push_diag(dbc, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
                 dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
             }
             return SQL_SUCCESS_;

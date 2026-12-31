@@ -1652,28 +1652,34 @@ static WINAPI HRESULT sl_register_event_impl(HSLC hSLC, LPCWSTR pwszEventId, con
     if (!sl_duplicate_event_handle(hEvent, &dup)) return SL_HRESULT_INVALID_HANDLE;
 
     std::u16string key = ascii_lower(ev_id);
-    std::vector<HANDLE> to_close;
+    HANDLE to_close = nullptr;
     HRESULT hr = S_OK;
     pthread_mutex_lock(&sl_lock);
     if (hSLC && sl_handles.find((uintptr_t)hSLC) == sl_handles.end()) {
-        to_close.push_back(dup);
+        to_close = dup;
         hr = E_INVALIDARG;
     } else {
         bool exists = false;
         for (auto &e : sl_events) {
             if (e.event_id == key && e.app_id == app_id && e.client_handle == hEvent && e.hSLC == hSLC) {
                 /* Replace duplicated handle in case client recycled the numeric handle value. */
-                if (e.dup_handle) to_close.push_back(e.dup_handle);
+                to_close = e.dup_handle;
                 e.dup_handle = dup;
                 exists = true;
                 break;
             }
         }
-        if (!exists)
-            sl_events.push_back(SLEventRegEntry{ hSLC, std::move(key), app_id, hEvent, dup });
+        if (!exists) {
+            if (!tt::try_vec_grow(sl_events, sl_events.size() + 1u)) {
+                to_close = dup;
+                hr = E_OUTOFMEMORY;
+            } else {
+                sl_events.push_back(SLEventRegEntry{ hSLC, std::move(key), app_id, hEvent, dup });
+            }
+        }
     }
     pthread_mutex_unlock(&sl_lock);
-    sl_close_handles_unlocked(to_close);
+    sl_close_handle_unlocked(to_close);
     return hr;
 }
 
@@ -1689,20 +1695,20 @@ static WINAPI HRESULT sl_unregister_event_impl(HSLC hSLC, LPCWSTR pwszEventId, c
     if (ev_id.empty()) return E_INVALIDARG;
 
     std::u16string key = ascii_lower(ev_id);
-    std::vector<HANDLE> to_close;
+    HANDLE to_close = nullptr;
     bool removed = false;
     pthread_mutex_lock(&sl_lock);
     for (auto it = sl_events.begin(); it != sl_events.end(); ++it) {
         if (it->event_id == key && it->app_id == app_id && it->client_handle == hEvent &&
             (!hSLC || it->hSLC == hSLC || it->hSLC == nullptr)) {
-            if (it->dup_handle) to_close.push_back(it->dup_handle);
+            to_close = it->dup_handle;
             sl_events.erase(it);
             removed = true;
             break;
         }
     }
     pthread_mutex_unlock(&sl_lock);
-    sl_close_handles_unlocked(to_close);
+    sl_close_handle_unlocked(to_close);
     return removed ? S_OK : SL_E_VALUE_NOT_FOUND;
 }
 

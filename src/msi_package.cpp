@@ -4634,6 +4634,14 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
                 if (a->temp) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(a->dll));
                 return r;
             };
+            {
+                tt::ScopedLock l(p->lock);
+                if (!tt::try_vec_grow(p->async_threads, p->async_threads.size() + 1u)) {
+                    if (temp) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(dll));
+                    delete arg;
+                    return ignore ? ERROR_SUCCESS : 14 /* ERROR_OUTOFMEMORY */;
+                }
+            }
             DWORD tid = 0;
             void *th = k32<void *(WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(
                 nullptr, 0, entry_fn, arg, 0, &tid);
@@ -4642,9 +4650,17 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
                 delete arg;
                 return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
             }
+            bool tracked = false;
             {
                 tt::ScopedLock l(p->lock);
-                p->async_threads.push_back(th);
+                if (tt::try_vec_grow(p->async_threads, p->async_threads.size() + 1u)) {
+                    p->async_threads.push_back(th);
+                    tracked = true;
+                }
+            }
+            if (!tracked) {
+                k32<DWORD (WINAPI *)(void *, DWORD)>("WaitForSingleObject")(th, 30000);
+                k32<BOOL (WINAPI *)(void *)>("CloseHandle")(th);
             }
             return ERROR_SUCCESS;
         }

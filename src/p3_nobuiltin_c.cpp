@@ -4547,6 +4547,9 @@ static WINAPI BOOL tt_MemProtectHeapAddRootSection(HANDLE hHeap, void *start, si
     auto h = start ? get_mph(hHeap) : nullptr;
     if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
+    if (h->root_sections.find(start) == h->root_sections.end() &&
+        !tt::try_hash_insert_probe(h->root_sections))
+        return FALSE;
     h->root_sections[start] = size;
     return TRUE;
 }
@@ -4579,7 +4582,11 @@ static WINAPI BOOL tt_MemProtectHeapProtectCurrentThread(HANDLE hHeap)
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
-    h->protected_threads.insert((uintptr_t)pthread_self());
+    uintptr_t self = (uintptr_t)pthread_self();
+    if (h->protected_threads.find(self) == h->protected_threads.end()) {
+        if (!tt::try_hash_insert_probe(h->protected_threads)) return FALSE;
+        h->protected_threads.insert(self);
+    }
     return TRUE;
 }
 
@@ -6474,12 +6481,20 @@ static WINAPI void *tt_NmHeapAllocate(DWORD dwBytes)
         s.heap_cur_size += dwBytes;
     }
     void *p = tt_heap_alloc(dwBytes ? dwBytes : 1u, true);
-    tt::ScopedLock lk(s.mu);
-    if (!p) {
-        s.heap_cur_size = (s.heap_cur_size >= dwBytes) ? (s.heap_cur_size - dwBytes) : 0;
+    bool oom = false;
+    {
+        tt::ScopedLock lk(s.mu);
+        if (!p || (s.heap_allocs.find(p) == s.heap_allocs.end() && !tt::try_hash_insert_probe(s.heap_allocs))) {
+            s.heap_cur_size = (s.heap_cur_size >= dwBytes) ? (s.heap_cur_size - dwBytes) : 0;
+            oom = true;
+        } else {
+            s.heap_allocs[p] = dwBytes;
+        }
+    }
+    if (oom) {
+        if (p) tt_heap_free(p);
         return nullptr;
     }
-    s.heap_allocs[p] = dwBytes;
     return p;
 }
 
@@ -6552,6 +6567,8 @@ static WINAPI BOOL tt_NmAddUsedEntry(void *pEntry)
     if (!pEntry) return FALSE;
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
+    if (s.used_entries.find(pEntry) != s.used_entries.end()) return FALSE;
+    if (!tt::try_hash_insert_probe(s.used_entries)) return FALSE;
     return s.used_entries.insert(pEntry).second ? TRUE : FALSE;
 }
 
@@ -6578,7 +6595,10 @@ static CDECL BOOL tt_RaiseNMEvent(HMODULE hInstance, WORD EventType, DWORD Event
             !tt_mem_readable(aInsertStrs, ptr_bytes)) return FALSE;
         for (WORD i = 0; i < nStrings; i++) {
             std::string ins;
-            if (aInsertStrs[i] && read_guest_astr(aInsertStrs[i], &ins)) rec.inserts.push_back(std::move(ins));
+            if (aInsertStrs[i] && read_guest_astr(aInsertStrs[i], &ins)) {
+                if (!tt::try_vec_grow(rec.inserts, rec.inserts.size() + 1u)) return FALSE;
+                rec.inserts.push_back(std::move(ins));
+            }
         }
     }
     if (dwDataSize > 0) {
@@ -6591,6 +6611,7 @@ static CDECL BOOL tt_RaiseNMEvent(HMODULE hInstance, WORD EventType, DWORD Event
     }
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
+    if (!tt::try_vec_grow(s.events, s.events.size() + 1u)) return FALSE;
     s.events.push_back(std::move(rec));
     return TRUE;
 }
@@ -6604,6 +6625,7 @@ static WINAPI BOOL tt_SendEvent(void *pEventData)
     rec.id = ev_id;
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
+    if (!tt::try_vec_grow(s.events, s.events.size() + 1u)) return FALSE;
     s.events.push_back(std::move(rec));
     return TRUE;
 }

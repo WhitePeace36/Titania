@@ -17348,7 +17348,13 @@ static WINAPI HRESULT tt_AdviseHook(HWND hwnd, DWORD dwFlags)
     auto is_win = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
     if (is_win && !is_win(hwnd)) return E_INVALIDARG;
     pthread_mutex_lock(&g_tiptsf_lock);
-    if (g_tiptsf_hooks.size() < 256) g_tiptsf_hooks.insert(hwnd);
+    if (g_tiptsf_hooks.find(hwnd) == g_tiptsf_hooks.end()) {
+        if (!tt::try_hash_insert_probe(g_tiptsf_hooks)) {
+            pthread_mutex_unlock(&g_tiptsf_lock);
+            return E_OUTOFMEMORY;
+        }
+        g_tiptsf_hooks.insert(hwnd);
+    }
     g_tiptsf_has_hwnd_state.store(!g_tiptsf_hooks.empty() || g_tiptsf_last_caret_hwnd != nullptr, std::memory_order_release);
     pthread_mutex_unlock(&g_tiptsf_lock);
     return S_OK;

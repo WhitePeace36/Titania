@@ -1657,14 +1657,28 @@ static void gl_sw_sem_gen(GLsizei n, GLuint *ids)
     tt::guest_array<GLuint, 16> tmp((size_t)n);
     if (!tmp.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return; }
     pthread_mutex_lock(&cur_ctx->group->lock);
-    __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
+    bool oom = false;
+    GLsizei inserted = 0;
     for (GLsizei i = 0; i < n; i++) {
         GLuint id = 0;
         do { id = cur_ctx->group->next_sw_sem_id++; }
         while (!id || cur_ctx->group->sw_sems_gen.count(id) || cur_ctx->group->sw_sems_live.count(id));
+        if (!tt::try_hash_insert_probe(cur_ctx->group->sw_sems_gen)) {
+            oom = true;
+            break;
+        }
         cur_ctx->group->sw_sems_gen.insert(id);
         tmp.p[(size_t)i] = id;
+        inserted = i + 1;
     }
+    if (oom) {
+        for (GLsizei j = 0; j < inserted; j++)
+            cur_ctx->group->sw_sems_gen.erase(tmp.p[(size_t)j]);
+        pthread_mutex_unlock(&cur_ctx->group->lock);
+        gl_set_pending_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&cur_ctx->group->lock);
     tmp.write(ids, (size_t)n);
 }
@@ -1672,23 +1686,45 @@ static void gl_sw_sem_bind(GLuint id, std::shared_ptr<kmt_sync_obj> sync)
 {
     if (!id || !cur_ctx || !cur_ctx->group) return;
     std::shared_ptr<kmt_sync_obj> old_sync;
+    bool oom = false;
     pthread_mutex_lock(&cur_ctx->group->lock);
-    __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
-    cur_ctx->group->sw_sems_gen.insert(id);
-    cur_ctx->group->sw_sems_live.insert(id);
-    if (sync) {
-        auto &slot = cur_ctx->group->sw_sem_syncs[id];
-        old_sync = std::move(slot);
-        slot = std::move(sync);
+    auto *g = cur_ctx->group.get();
+    bool need_gen = g->sw_sems_gen.find(id) == g->sw_sems_gen.end();
+    bool need_live = g->sw_sems_live.find(id) == g->sw_sems_live.end();
+    auto sync_it = g->sw_sem_syncs.find(id);
+    bool need_sync = sync && (sync_it == g->sw_sem_syncs.end());
+    size_t probe = 0, part = 0;
+    if (need_gen) {
+        if (!tt::hash_insert_probe_bytes(g->sw_sems_gen, &part) || !tt::checked_add(probe, part, &probe)) oom = true;
+    }
+    if (!oom && need_live) {
+        if (!tt::hash_insert_probe_bytes(g->sw_sems_live, &part) || !tt::checked_add(probe, part, &probe)) oom = true;
+    }
+    if (!oom && need_sync) {
+        if (!tt::hash_insert_probe_bytes(g->sw_sem_syncs, &part) || !tt::checked_add(probe, part, &probe)) oom = true;
+    }
+    if (!oom && probe && !tt::try_alloc_probe(probe)) oom = true;
+    if (oom) {
+        old_sync = std::move(sync);
     } else {
-        auto it = cur_ctx->group->sw_sem_syncs.find(id);
-        if (it != cur_ctx->group->sw_sem_syncs.end()) {
-            old_sync = std::move(it->second);
-            cur_ctx->group->sw_sem_syncs.erase(it);
+        __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
+        if (need_gen) g->sw_sems_gen.insert(id);
+        if (need_live) g->sw_sems_live.insert(id);
+        if (sync) {
+            if (sync_it != g->sw_sem_syncs.end()) {
+                old_sync = std::move(sync_it->second);
+                sync_it->second = std::move(sync);
+            } else {
+                g->sw_sem_syncs.emplace(id, std::move(sync));
+            }
+        } else if (sync_it != g->sw_sem_syncs.end()) {
+            old_sync = std::move(sync_it->second);
+            g->sw_sem_syncs.erase(sync_it);
         }
     }
     pthread_mutex_unlock(&cur_ctx->group->lock);
     old_sync.reset();
+    if (oom) gl_set_pending_error(GL_OUT_OF_MEMORY);
 }
 static std::shared_ptr<kmt_sync_obj> gl_sw_sem_sync(GLuint id)
 {

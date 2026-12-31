@@ -308,10 +308,12 @@ static inline bool creating_ime_tid_has_locked(DWORD tid)
     for (DWORD t : creating_ime_tids) if (t == tid) return true;
     return false;
 }
-static inline void creating_ime_tid_push_locked(DWORD tid)
+static inline bool creating_ime_tid_push_locked(DWORD tid)
 {
+    if (!tt::try_vec_grow(creating_ime_tids, creating_ime_tids.size() + 1u)) return false;
     creating_ime_tids.push_back(tid);
     g_imm_thr_bloom.add_locked(tid);
+    return true;
 }
 static inline void creating_ime_tid_erase_one_locked(DWORD tid)
 {
@@ -373,6 +375,7 @@ imc *default_imc_for_locked(DWORD tid)
 {
     auto it = thread_default_imcs.find(tid);
     if (it != thread_default_imcs.end()) return it->second;
+    if (!tt::try_hash_insert_probe(thread_default_imcs)) return nullptr;
     imc *c = new (std::nothrow) imc();
     if (!c) return nullptr;
     c->tid = tid;
@@ -380,11 +383,15 @@ imc *default_imc_for_locked(DWORD tid)
     c->ic.fOpen = TRUE;
     c->ic.fdwConversion = 0;
     c->ic.fdwSentence = 0;
+    if (!tt::try_hash_insert_probe(thread_default_imcs)) {
+        delete c;
+        return nullptr;
+    }
+    thread_default_imcs.emplace(tid, c);
+    g_imm_thr_bloom.add_locked(tid);
     DWORD saved_err = tt_get_last_error();
     ensure_imc_imccs_locked(c);
     tt_set_last_error(saved_err);
-    thread_default_imcs[tid] = c;
-    g_imm_thr_bloom.add_locked(tid);
     return c;
 }
 bool is_live_imc_locked(imc *c)
@@ -1130,7 +1137,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
             return it->second.def_wnd;
-        creating_ime_tid_push_locked(tid);
+        if (!creating_ime_tid_push_locked(tid)) return nullptr;
         create_undo.held((void *)(uintptr_t)tid);
     }
     DWORD saved_err = tt_get_last_error();
@@ -1155,15 +1162,33 @@ static HWND create_default_ime_wnd_for_current_thread(void)
             swp(ime, (HWND)1 /* HWND_BOTTOM */, 0, 0, 0, 0, 0x0013u /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE */ | 0x0008u /* SWP_NOREDRAW */);
         void *def_h = nullptr;
         void *cur_hkl = tt_user_thread_hkl();
+        bool oom = false;
         {
             tt::ScopedLock l(imm_lock);
-            auto [it, ins] = ime_windows.emplace(tid, ime_wnd_state{});
-            if (ins) g_imm_thr_bloom.add_locked(tid);
-            auto &st = it->second;
-            st.def_wnd = ime;
-            def_h = default_imc_for_locked(tid);
-            st.ui_himc = def_h;
-            imm_sync_ime_windows_locked();
+            auto it = ime_windows.find(tid);
+            bool ins = false;
+            if (it == ime_windows.end()) {
+                if (!tt::try_hash_insert_probe(ime_windows)) {
+                    oom = true;
+                } else {
+                    auto r = ime_windows.emplace(tid, ime_wnd_state{});
+                    it = r.first;
+                    ins = r.second;
+                }
+            }
+            if (!oom) {
+                if (ins) g_imm_thr_bloom.add_locked(tid);
+                auto &st = it->second;
+                st.def_wnd = ime;
+                def_h = default_imc_for_locked(tid);
+                st.ui_himc = def_h;
+                imm_sync_ime_windows_locked();
+            }
+        }
+        if (oom) {
+            if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(ime);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
         }
         sync_ime_ui_window(tid, cur_hkl);
     }
@@ -1622,14 +1647,20 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
             disabled_process = true;
             for (auto &kv : ime_windows) {
                 if (kv.first != cur && kv.second.def_wnd) {
-                    if (tt_window *dw = tt_window_get(kv.second.def_wnd); dw && dw->thread)
-                        other_threads.push_back(dw->thread);
+                    if (tt_window *dw = tt_window_get(kv.second.def_wnd); dw && dw->thread) {
+                        if (tt::try_vec_grow(other_threads, other_threads.size() + 1u))
+                            other_threads.push_back(dw->thread);
+                    }
                 }
             }
         } else {
             bool seen = false;
             for (DWORD d : disabled_threads) if (d == cur) { seen = true; break; }
             if (!seen) {
+                if (!tt::try_vec_grow(disabled_threads, disabled_threads.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
                 disabled_threads.push_back(cur);
                 g_imm_thr_bloom.add_locked(cur);
             }
@@ -1652,7 +1683,13 @@ static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid)
     if (tid == (DWORD)-1) tsf_disabled_process = true;
     else {
         DWORD target = tid ? tid : current_tid();
-        if (tsf_disabled_threads.insert(target).second) g_imm_thr_bloom.add_locked(target);
+        if (tsf_disabled_threads.find(target) == tsf_disabled_threads.end()) {
+            if (!tt::try_hash_insert_probe(tsf_disabled_threads)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            if (tsf_disabled_threads.insert(target).second) g_imm_thr_bloom.add_locked(target);
+        }
     }
     return TRUE;
 }

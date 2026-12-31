@@ -22924,12 +22924,19 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
         if (script_ieq(sl, u"end class")) {
             if (st && !cdef.name.empty()) {
                 cdef.owner_item = script_ascii_lower(scope->context_item());
+                VbsClassDef old_c;
                 pthread_mutex_lock(&st->mu);
                 bool updated = false;
                 for (auto &c : st->vbs_classes) {
-                    if (script_ieq(c.name, cdef.name) && c.owner_item == cdef.owner_item) { c = cdef; updated = true; break; }
+                    if (script_ieq(c.name, cdef.name) && c.owner_item == cdef.owner_item) {
+                        old_c = std::move(c);
+                        c = std::move(cdef);
+                        updated = true;
+                        break;
+                    }
                 }
-                if (!updated) st->vbs_classes.push_back(cdef);
+                if (!updated && tt::try_vec_grow(st->vbs_classes, st->vbs_classes.size() + 1u))
+                    st->vbs_classes.push_back(std::move(cdef));
                 pthread_mutex_unlock(&st->mu);
             }
             cdef = {};
@@ -29848,7 +29855,7 @@ public:
             }
         }
         ComBox<IUnknown> old_unk;
-        bool stale = false;
+        bool stale = false, oom = false;
         pthread_mutex_lock(&rt_->mu);
         if (rt_->closed || rt_->site != *site_holder) {
             stale = true;
@@ -29867,11 +29874,17 @@ public:
                     break;
                 }
             }
-            if (!merged)
-                rt_->named_items.push_back({ std::move(*nm_box), dwFlags, std::move(unk_box), {}, {}, false, false });
+            if (!merged) {
+                if (!tt::try_vec_grow(rt_->named_items, rt_->named_items.size() + 1u)) {
+                    oom = true;
+                } else {
+                    rt_->named_items.push_back({ std::move(*nm_box), dwFlags, std::move(unk_box), {}, {}, false, false });
+                }
+            }
         }
         pthread_mutex_unlock(&rt_->mu);
-        return stale ? E_UNEXPECTED_ : S_OK;
+        if (stale) return E_UNEXPECTED_;
+        return oom ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI AddTypeLib(const GUID &rguidTypeLib, DWORD dwMaj, DWORD dwMin, DWORD dwFlags) override
     {

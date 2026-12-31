@@ -390,8 +390,18 @@ static WdsPartialMsg *wds_alloc_partial_msg(DWORD severity, std::string text)
     if (!m) return nullptr;
     m->severity = severity;
     m->text = std::move(text);
-    tt::ScopedLock lk(g_wds_lock);
-    g_wds_partial_msgs.insert(m);
+    bool inserted = false;
+    {
+        tt::ScopedLock lk(g_wds_lock);
+        if (tt::try_hash_insert_probe(g_wds_partial_msgs)) {
+            g_wds_partial_msgs.insert(m);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete m;
+        return nullptr;
+    }
     return m;
 }
 
@@ -1254,20 +1264,37 @@ static BOOL wds_set_log_message_u8(void *pPartialMsg, DWORD dwSeverity, const st
 {
     WdsPartialMsg *m = nullptr;
     std::string msg;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_wds_lock);
         auto it = g_wds_partial_msgs.find(pPartialMsg);
         if (it != g_wds_partial_msgs.end()) {
             m = static_cast<WdsPartialMsg *>(*it);
             g_wds_partial_msgs.erase(it);
-            msg = m->text;
+            msg = std::move(m->text);
             if (dwSeverity == 0) dwSeverity = m->severity;
         }
-        if (g_wds_setup_log && g_wds_setup_log->entries.size() < 4096)
-            g_wds_setup_log->entries.push_back(mod + ":" + fn + " " + msg);
+        if (g_wds_setup_log) {
+            size_t n1 = 0, n2 = 0, need = 0;
+            std::string line;
+            if (tt::checked_add(mod.size(), fn.size(), &n1) &&
+                tt::checked_add(n1, msg.size(), &n2) &&
+                tt::checked_add(n2, (size_t)2u, &need) &&
+                tt::try_str_reserve(line, need) &&
+                tt::try_vec_grow(g_wds_setup_log->entries, g_wds_setup_log->entries.size() + 1u)) {
+                line.append(mod); line.push_back(':'); line.append(fn); line.push_back(' '); line.append(msg);
+                g_wds_setup_log->entries.push_back(std::move(line));
+            } else {
+                oom = true;
+            }
+        }
     }
     delete m;
     (void)dwLine; (void)file; (void)pvIP;
+    if (oom) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     TT_TRACE("wdscore[0x%x] %s!%s: %s\n", (unsigned)dwSeverity, mod.c_str(), fn.c_str(), msg.c_str());
     return TRUE;
 }
@@ -1321,9 +1348,20 @@ static WINAPI BOOL tt_WdsLogStructuredException(const void *pExceptionPointers)
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
+    std::string entry;
+    if (!tt::try_str_reserve(entry, 19u)) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
+    entry.assign("StructuredException", 19u);
     tt::ScopedLock lk(g_wds_lock);
-    if (g_wds_setup_log && g_wds_setup_log->entries.size() < 4096)
-        g_wds_setup_log->entries.push_back("StructuredException");
+    if (g_wds_setup_log) {
+        if (!tt::try_vec_grow(g_wds_setup_log->entries, g_wds_setup_log->entries.size() + 1u)) {
+            tt_set_last_error(kErrNotEnoughMemory);
+            return FALSE;
+        }
+        g_wds_setup_log->entries.push_back(std::move(entry));
+    }
     return TRUE;
 }
 
@@ -1336,6 +1374,10 @@ static WINAPI BOOL tt_WdsAddUsmtLogStack(const WCHAR *pwszPath, DWORD dwFlags, v
     }
     (void)dwFlags; (void)pReserved;
     tt::ScopedLock lk(g_wds_lock);
+    if (!tt::try_vec_grow(g_wds_usmt_stacks, g_wds_usmt_stacks.size() + 1u)) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     g_wds_usmt_stacks.push_back(std::move(path));
     return TRUE;
 }
@@ -2036,6 +2078,10 @@ static WINAPI BOOL tt_WdsPublishEx(DWORD dwGroup, const WCHAR *pwszEvent, const 
         return FALSE;
     }
     tt::ScopedLock lk(g_wds_lock);
+    if (!tt::try_vec_grow(g_wds_queue, g_wds_queue.size() + 1u)) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     g_wds_queue.push_back(std::move(q));
     return TRUE;
 }

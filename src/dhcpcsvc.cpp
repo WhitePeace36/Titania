@@ -1950,6 +1950,8 @@ static WINAPI DWORD tt_DhcpRegisterConnectionStateNotification(
     HANDLE h;
     {
         tt::ScopedLock l(g_state_lock);
+        if (!tt::try_vec_grow(g_conn_regs, g_conn_regs.size() + 1u))
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(g_next_conn_handle += 2);
         g_conn_regs.push_back({ h, std::move(akey), Callback });
     }

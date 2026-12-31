@@ -1769,7 +1769,15 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
                     if (c.active && c.session_handle == sh &&
                         !__atomic_load_n(&c.closing, __ATOMIC_ACQUIRE)) {
                         for (const auto &ev : s->events) {
-                            c.final_events.push_back(ev);
+                            BufferedEvent copy;
+                            copy.hdr = ev.hdr;
+                            copy.logger_id = ev.logger_id;
+                            if (!ev.data.empty()) {
+                                if (!tt::try_vec_grow(copy.data, ev.data.size())) break;
+                                copy.data.assign(ev.data.begin(), ev.data.end());
+                            }
+                            if (!tt::try_deque_push_ok(c.final_events)) break;
+                            c.final_events.push_back(std::move(copy));
                         }
                     }
                 }
@@ -1801,7 +1809,8 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
                         pc.match_any = 0;
                         pc.match_all = 0;
                         pc.session_handle = sh;
-                        disable_cbs.push_back(pc);
+                        if (tt::try_vec_grow(disable_cbs, disable_cbs.size() + 1u))
+                            disable_cbs.push_back(pc);
                     }
                 }
             }
@@ -3874,7 +3883,15 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                         if (c.active && c.session_handle == sh &&
                             !__atomic_load_n(&c.closing, __ATOMIC_ACQUIRE)) {
                             for (const auto &ev : s->events) {
-                                c.final_events.push_back(ev);
+                                BufferedEvent copy;
+                                copy.hdr = ev.hdr;
+                                copy.logger_id = ev.logger_id;
+                                if (!ev.data.empty()) {
+                                    if (!tt::try_vec_grow(copy.data, ev.data.size())) break;
+                                    copy.data.assign(ev.data.begin(), ev.data.end());
+                                }
+                                if (!tt::try_deque_push_ok(c.final_events)) break;
+                                c.final_events.push_back(std::move(copy));
                             }
                         }
                     }
@@ -3902,7 +3919,8 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                             pc.source_id = e.source_id;
                             pc.control = ETW_CTRL_DISABLE;
                             pc.session_handle = sh;
-                            disable_cbs.push_back(pc);
+                            if (tt::try_vec_grow(disable_cbs, disable_cbs.size() + 1u))
+                                disable_cbs.push_back(pc);
                         }
                     }
                 }

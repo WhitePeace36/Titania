@@ -105,9 +105,14 @@ static uint64_t reparse_pos_get_locked(tt_object *o)
 }
 static void reparse_pos_set_locked(tt_object *o, uint64_t pos)
 {
-    auto [it, ins] = reparse_pos_map.emplace(o, pos);
-    if (!ins) it->second = pos;
-    else reparse_pos_cnt.fetch_add(1, std::memory_order_release);
+    auto it = reparse_pos_map.find(o);
+    if (it != reparse_pos_map.end()) {
+        it->second = pos;
+        return;
+    }
+    if (!tt::try_hash_insert_probe(reparse_pos_map)) return;
+    reparse_pos_map.emplace(o, pos);
+    reparse_pos_cnt.fetch_add(1, std::memory_order_release);
 }
 static void reparse_pos_erase_locked(tt_object *o)
 {
@@ -120,16 +125,23 @@ void raw_reparse_set(dev_t dev, ino_t ino, const uint8_t *buf, size_t len)
     uint32_t tag = 0;
     if (len >= 4) memcpy(&tag, buf, 4);
     bool is_custom = !(tag & 0x80000000u);
+    std::vector<uint8_t> copy;
+    if (len) {
+        if (!tt::try_vec_grow(copy, len)) return;
+        copy.assign(buf, buf + len);
+    }
     tt::ScopedLock l(raw_reparse_lock);
     auto it = raw_reparse_map.find({ dev, ino });
     if (it != raw_reparse_map.end()) {
         uint32_t old_tag = 0;
         if (it->second.size() >= 4) memcpy(&old_tag, it->second.data(), 4);
         if (!(old_tag & 0x80000000u)) custom_reparse_cnt.fetch_sub(1, std::memory_order_release);
+        it->second = std::move(copy);
     } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(raw_reparse_map)::value_type) + sizeof(void *) * 4u + 64u)) return;
+        raw_reparse_map.emplace(InodeKey{ dev, ino }, std::move(copy));
         raw_reparse_cnt.fetch_add(1, std::memory_order_release);
     }
-    raw_reparse_map[{ dev, ino }].assign(buf, buf + len);
     if (is_custom) custom_reparse_cnt.fetch_add(1, std::memory_order_release);
 }
 void raw_reparse_del(dev_t dev, ino_t ino)
@@ -732,6 +744,7 @@ bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, 
             if (it == reparse_data_map.end()) {
                 ReparseData d;
                 if (!d.resize(end)) return false;
+                if (!tt::try_alloc_probe(sizeof(decltype(reparse_data_map)::value_type) + sizeof(void *) * 4u + 64u)) return false;
                 auto res = reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
                 it = res.first;
                 reparse_data_cnt.fetch_add(1, std::memory_order_release);
@@ -826,6 +839,7 @@ bool tt_reparse_link_truncate(tt_object *o)
     } else if (pos > 0) {
         ReparseData d;
         if (!d.resize(pos)) return false;
+        if (!tt::try_alloc_probe(sizeof(decltype(reparse_data_map)::value_type) + sizeof(void *) * 4u + 64u)) return false;
         reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
         reparse_data_cnt.fetch_add(1, std::memory_order_release);
     }

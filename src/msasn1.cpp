@@ -2952,9 +2952,17 @@ static WINAPI int tt_ASN1CEREncBeginBlk(ASN1encoding_t enc, ASN1blocktype_e eBlk
     blk->parent = enc;
     blk->type = eBlkType;
     blk->cur = nullptr;
+    bool inserted = false;
     {
         tt::ScopedLock l(g_asn1_lock);
-        g_blocks.insert(blk);
+        if (tt::try_hash_insert_probe(g_blocks)) {
+            g_blocks.insert(blk);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete blk;
+        return enc_fail(enc, ASN1_ERR_MEMORY_);
     }
     void *bptr = blk;
     if (!tt_poke_copy(ppBlk, &bptr, sizeof bptr)) {

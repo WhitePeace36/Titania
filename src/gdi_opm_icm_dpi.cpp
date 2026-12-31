@@ -1522,10 +1522,18 @@ static WINAPI HGDIOBJ tt_SetBitmapAttributes(HGDIOBJ hbm, DWORD dwFlags)
         return nullptr;
     }
     if ((dwFlags & 1u) && !o->stock) {
+        {
+            tt::ScopedLock l(g_opm_icm_lock);
+            if (g_user_stock_objs.find(o->handle) == g_user_stock_objs.end()) {
+                if (!tt::try_hash_insert_probe(g_user_stock_objs)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
+                g_user_stock_objs.insert(o->handle);
+            }
+            __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+        }
         o->stock = true;
-        tt::ScopedLock l(g_opm_icm_lock);
-        g_user_stock_objs.insert(o->handle);
-        __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
     }
     return hbm;
 }

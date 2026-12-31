@@ -1721,7 +1721,7 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_cp_nodes.find(cp);
         if (it != g_cp_nodes.end()) res = it->second;
-        else { g_cp_nodes.emplace(cp, node); res = node; node = nullptr; }
+        else if (tt::try_hash_insert_probe(g_cp_nodes)) { g_cp_nodes.emplace(cp, node); res = node; node = nullptr; }
     }
     if (node) tt_heap_free(node);
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1866,7 +1866,7 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
         tt::ScopedLock lk(g_nodes_lock);
         auto it = g_loc_nodes.find(key);
         if (it != g_loc_nodes.end()) res = it->second;
-        else { g_loc_nodes.emplace(std::move(key), node); res = node; node = nullptr; }
+        else if (tt::try_hash_insert_probe(g_loc_nodes)) { g_loc_nodes.emplace(std::move(key), node); res = node; node = nullptr; }
     }
     if (node) tt_heap_free(node);
     if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
