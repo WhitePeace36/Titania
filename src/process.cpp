@@ -4087,7 +4087,7 @@ struct ThreadCreateSdGuard {
 static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
                                     DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err, const void *sa, bool inherit,
                                     DWORD handle_access, bool hide_dbg, uint16_t teb_bits, void **teb_out,
-                                    ThreadCreateSdGuard *sd_guard)
+                                    ThreadCreateSdGuard *sd_guard, bool publish_handle = true)
 {
     auto fail = [err, nt_err](DWORD e, NTSTATUS nst = 0) {
         if (nt_err) *nt_err = nst;
@@ -4144,7 +4144,7 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
     extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     const uint8_t hflags = inherit ? 1u : 0u;
     HANDLE h = NULL;
-    if (!sa) {
+    if (!sa && publish_handle) {
         h = tt_handle_alloc_flags_access(o, hflags, handle_access);   /* handle holds a reference */
         if (!h) {   /* the handle table is full */
             TT_TRACE("CreateThread: handle table full\n");
@@ -4289,11 +4289,22 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
         if (sd_guard) sd_guard->disarm_under_nosuspend();
         tt_nosuspend_leave();
         if (tid) *tid = bound_tid;
+    } else if (!publish_handle) {
+        if (tid) *tid = tt_thread_id(t);
+        tt_object_release(o);   /* creator's ref; started thread holds its own ref until exit */
+        h = (HANDLE)(uintptr_t)1;   /* non-null success sentinel (no handle published) */
     } else if (tid) {
         *tid = tt_thread_id(t);
     }
     if (teb_out) *teb_out = t_teb;
     return h;
+}
+/* Remote CreateRemoteThread (hbroker): apply hide_dbg before start and never publish a transient handle in the target's table. */
+bool tt_thread_create_remote(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
+                             DWORD flags, bool hide_dbg, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
+{
+    return thread_create_nt_body(commit_req, reserve_req, zero_bits, start, arg, flags, tid, err, nt_err,
+                                 nullptr, false, 0, hide_dbg, 0, nullptr, nullptr, false) != NULL;
 }
 HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
                            DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err, const void *sa, bool inherit,

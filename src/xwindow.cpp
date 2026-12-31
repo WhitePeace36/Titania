@@ -2701,10 +2701,8 @@ wev_slot *wev_page;
 int wev_state;   /* 0 not tried, 1 mapped, -1 unavailable */
 pthread_mutex_t wev_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t wev_tag;
-bool wev_ready()
+static WINAPI __attribute__((noinline, cold)) bool wev_ready_slow()
 {
-    int s = __atomic_load_n(&wev_state, __ATOMIC_ACQUIRE);
-    if (s) return s > 0;
     tt::ScopedLock l(wev_lock);
     if (wev_state) return wev_state > 0;
     char name[96];
@@ -2721,6 +2719,12 @@ bool wev_ready()
     wev_page = (wev_slot *)p;
     __atomic_store_n(&wev_state, 1, __ATOMIC_RELEASE);
     return true;
+}
+bool wev_ready()
+{
+    int s = __atomic_load_n(&wev_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s != 0, 1)) return s > 0;
+    return wev_ready_slow();
 }
 uint32_t wev_own_tag()   /* this process's start tag (read once, when a hook is first registered or checked) */
 {
@@ -2759,18 +2763,11 @@ bool tt_wev_any()
     if (!wev_ready()) return false;
     return (int64_t)__atomic_load_n(&wev_page[0].word, __ATOMIC_ACQUIRE) > 0;
 }
-static WINAPI __attribute__((noinline, cold)) bool wev_ready_slow_ms()
-{
-    return wev_ready();
-}
-WINAPI __attribute__((no_stack_protector)) bool tt_wev_any_ms()
+WINAPI TT_NOSP bool tt_wev_any_ms()
 {
     int s = __atomic_load_n(&wev_state, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!s, 0)) {
-        if (!wev_ready_slow_ms()) return false;
-    } else if (s < 0) {
-        return false;
-    }
+    if (__builtin_expect(s == 0, 0) && !wev_ready_slow()) return false;
+    if (__builtin_expect(s < 0, 0)) return false;
     return (int64_t)__atomic_load_n(&wev_page[0].word, __ATOMIC_ACQUIRE) > 0;
 }
 int tt_wev_register(uint32_t min, uint32_t max, uint32_t idproc, uint32_t idthread, uint32_t flags)

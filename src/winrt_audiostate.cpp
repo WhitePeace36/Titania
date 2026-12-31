@@ -52,7 +52,7 @@ public:
         if (!tt_poke_copy(registration, &id, sizeof id)) {
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < regs_.size(); i++)
-                if (regs_[i].id == id) { regs_.erase(regs_.begin() + (ptrdiff_t)i); break; }
+                if (regs_[i].id == id) { regs_[i] = regs_.back(); regs_.pop_back(); break; }
             return E_POINTER;
         }
         return S_OK;
@@ -61,7 +61,7 @@ public:
     {
         pthread_mutex_lock(&lock_);
         for (size_t i = 0; i < regs_.size(); i++)
-            if (regs_[i].id == registration) { regs_.erase(regs_.begin() + (ptrdiff_t)i); break; }
+            if (regs_[i].id == registration) { regs_[i] = regs_.back(); regs_.pop_back(); break; }
         pthread_mutex_unlock(&lock_);
     }
     int WINAPI GetSoundLevel() override { return SOUND_LEVEL_FULL; }

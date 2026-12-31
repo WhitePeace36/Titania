@@ -41,6 +41,9 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 extern bool tt_handle_close_if_force(HANDLE h, tt_object *expect);
 extern bool tt_handle_close_force(HANDLE h);
 extern NTSTATUS tt_handle_close_nt(HANDLE h);
+extern bool tt_thread_create_remote(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits,
+                                    DWORD (WINAPI *start)(void *), void *arg, DWORD flags, bool hide_dbg,
+                                    DWORD *tid, DWORD *err, NTSTATUS *nt_err);
 #include <errno.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -1060,17 +1063,13 @@ void refuse_thread_op(int c, const hb_msg &m)
             DWORD safe_flags = (q.type & 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */) | 4u /* CREATE_SUSPENDED */;
             const bool reserve = safe_flags & 0x10000u;
             NTSTATUS nst = 0;
-            HANDLE th = tt_thread_create_ex(reserve ? 0 : (SIZE_T)q.hi, reserve ? (SIZE_T)q.hi : 0, 0, (DWORD (WINAPI *)(void *))(uintptr_t)q.addr,
-                                            (void *)(uintptr_t)q.size, safe_flags, &tid, &cerr, &nst);
-            if (!th) {
+            if (!::tt_thread_create_remote(reserve ? 0 : (SIZE_T)q.hi, reserve ? (SIZE_T)q.hi : 0, 0,
+                                           (DWORD (WINAPI *)(void *))(uintptr_t)q.addr, (void *)(uintptr_t)q.size,
+                                           safe_flags, (q.prot & 1u /* HIDE_FROM_DEBUGGER */) != 0, &tid, &cerr, &nst)) {
                 err = cerr ? cerr : ERROR_NOT_ENOUGH_MEMORY;
                 a.ntst = nst ? (uint32_t)nst : err == ERROR_ACCESS_DENIED ? 0xC0000022u : err == ERROR_INVALID_PARAMETER ? 0xC000000Du : 0xC0000017u;
                 break;
             }
-            tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
-            if ((q.prot & 1u /* HIDE_FROM_DEBUGGER */) && tr && tr->u.thread.t)
-                __atomic_store_n(&tr->u.thread.t->dbg_hidden, true, __ATOMIC_RELEASE);
-            if (tr) tt_handle_close_if(th, tr.get());
             a.addr = (uint64_t)tid;
             break;
         }

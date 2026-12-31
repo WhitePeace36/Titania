@@ -754,16 +754,23 @@ static void afd_drain_retired_probes()
     }
     while (list) {
         afd_probe_batch *cur = list;
+        ULONG n = __atomic_load_n(&cur->probed, __ATOMIC_ACQUIRE);
+        for (ULONG i = 0; i < n; i++) {
+            tt_object *so = nullptr;
+            {
+                tt::NoStop ns;
+                so = cur->items[i].o;
+                cur->items[i].o = nullptr;
+            }
+            if (so) tt_object_release(so);
+        }
         {
-            tt::NoSuspend ns;
+            tt::NoStop ns;
             list = cur->next_retired;
             repush.held(list);
             cur->next_retired = nullptr;
+            afd_probe_free(cur);
         }
-        ULONG n = __atomic_load_n(&cur->probed, __ATOMIC_ACQUIRE);
-        for (ULONG i = 0; i < n; i++)
-            if (cur->items[i].o) tt_object_release(cur->items[i].o);
-        afd_probe_free(cur);
     }
     repush.end();
 }
@@ -930,17 +937,36 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
             batch = nullptr;
             if (!b) return;
             if (tt_unwind_ending || tt_nosuspend) {
+                tt::NoStop ns;
                 undo.end();
                 afd_retire_probe_batch(b);
+                return;
+            }
+            ULONG n = __atomic_load_n(&b->probed, __ATOMIC_ACQUIRE);
+            bool any_last = false;
+            for (ULONG i = 0; i < n; i++) {
+                tt::NoStop ns;
+                tt_object *so = b->items[i].o;
+                if (!so) continue;
+                int r = __atomic_load_n(&so->refs, __ATOMIC_RELAXED);
+                while (r > 1 && !__atomic_compare_exchange_n(&so->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+                if (r > 1) b->items[i].o = nullptr;
+                else any_last = true;
+            }
+            if (__builtin_expect(any_last, 0)) {
+                {
+                    tt::NoStop ns;
+                    undo.end();
+                    afd_retire_probe_batch(b);
+                }
+                afd_drain_retired_probes();
                 return;
             }
             {
                 tt::NoStop ns;
                 undo.end();
+                afd_probe_free(b);
             }
-            ULONG n = __atomic_load_n(&b->probed, __ATOMIC_ACQUIRE);
-            for (ULONG i = 0; i < n; i++) if (b->items[i].o) tt_object_release(b->items[i].o);
-            afd_probe_free(b);
         }
         probe_guard(const probe_guard &) = delete;
         probe_guard &operator=(const probe_guard &) = delete;

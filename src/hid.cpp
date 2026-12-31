@@ -2589,7 +2589,7 @@ void tt_hid_release(tt_object *o)
 {
     tt_hidh *h = o->u.file.hid;
     if (!h) return;
-    tt::NoStop ns;
+    tt::NoStop ns; /* keep object_destroy atomic w.r.t. TerminateThread so threads/fds/pending I/O never leak */
     {
         tt::ScopedLock l(hid_list.lock);
         bool erased = false;
@@ -2605,15 +2605,18 @@ void tt_hid_release(tt_object *o)
         hid_drain_in_flight(h);
     }
     if (h->th_started) {
-        pthread_mutex_lock(&h->m); h->stop = true; pthread_mutex_unlock(&h->m);
-        uint64_t one = 1;
-        ssize_t w;
-        do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
-        {
+        pthread_mutex_lock(&h->m);
+        h->stop = true;
+        bool th_runs = h->th_started;
+        h->th_started = false;
+        pthread_mutex_unlock(&h->m);
+        if (th_runs) {
+            uint64_t one = 1;
+            ssize_t w;
+            do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
             HidNsBlocked b;
             pthread_join(h->th, NULL);
         }
-        h->th_started = false;
     }
     hid_stop_writer(h);
     for (auto *q : { &h->pending, &h->writes })

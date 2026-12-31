@@ -289,10 +289,14 @@ static void sd_tls_drain_hook(void)
     repush_frames.end();
     if (any_live) tt_retire_drain_mark(&g_sd_tls_drain_hook);
 }
+static void drain_retired_async_items(void);
 static void sd_drain_deferred(void)
 {
     sd_tls_drain_hook();
-    if (__builtin_expect(!__atomic_load_n(&g_sd_deferred_frames, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&g_sd_deferred_frames, __ATOMIC_ACQUIRE), 1)) {
+        drain_retired_async_items();
+        return;
+    }
     if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0)) return;
     for (;;) {
         ServiceDomainFrame *f = nullptr;
@@ -311,6 +315,7 @@ static void sd_drain_deferred(void)
             cfg->Release();
         }
     }
+    drain_retired_async_items();
 }
 
 struct ServiceDomainTls {
@@ -616,7 +621,26 @@ struct AsyncWorkItem {
     IMTSCall_          *mts_call;
     bool                domain_pushed;
     bool                busy_counted = false;
+    AsyncWorkItem      *next_retired = nullptr;
 };
+
+static AsyncWorkItem *g_retired_async_items = nullptr;
+static void retire_async_item(AsyncWorkItem *item)
+{
+    AsyncWorkItem *head = __atomic_load_n(&g_retired_async_items, __ATOMIC_RELAXED);
+    do { item->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_async_items, &head, item, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void repush_retired_async_items(void *p)
+{
+    auto *list = static_cast<AsyncWorkItem *>(p);
+    if (!list) return;
+    AsyncWorkItem *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    AsyncWorkItem *head = __atomic_load_n(&g_retired_async_items, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_async_items, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 
 struct MtsActivityTearOff final : IMTSActivity_ {
     ServiceActivityObj *parent_;
@@ -802,6 +826,34 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         return E_NOINTERFACE;
     }
 
+    static void drain_async_item_fields(AsyncWorkItem *item)
+    {
+        if (item->busy_counted) {
+            item->busy_counted = false;
+            __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
+        }
+        if (item->domain_pushed) {
+            item->domain_pushed = false;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pop_service_domain(nullptr);
+        }
+        if (IServiceCall_ *sc = item->svc_call) {
+            item->svc_call = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tt_probe_com_slots(sc, {2}, false)) { tt::AppCall app; sc->Release(); }
+        }
+        if (IMTSCall_ *mc = item->mts_call) {
+            item->mts_call = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (tt_probe_com_slots(mc, {2}, false)) { tt::AppCall app; mc->Release(); }
+        }
+        if (ServiceActivityObj *act = item->activity) {
+            item->activity = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            act->Release();
+        }
+    }
+
     static void cleanup_async_item(void *p)
     {
         auto *item = static_cast<AsyncWorkItem *>(p);
@@ -810,29 +862,18 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
             item->busy_counted = false;
             __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
         }
-        if (!tt_unwind_ending && (item->domain_pushed || item->svc_call || item->mts_call || item->activity)) {
-            tt::UnwindUndo retry(item, cleanup_async_item);
-            if (item->domain_pushed) {
-                item->domain_pushed = false;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                pop_service_domain(nullptr);
-            }
-            if (IServiceCall_ *sc = item->svc_call) {
-                item->svc_call = nullptr;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (tt_probe_com_slots(sc, {2}, false)) { tt::AppCall app; sc->Release(); }
-            }
-            if (IMTSCall_ *mc = item->mts_call) {
-                item->mts_call = nullptr;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (tt_probe_com_slots(mc, {2}, false)) { tt::AppCall app; mc->Release(); }
-            }
-            if (ServiceActivityObj *act = item->activity) {
-                item->activity = nullptr;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                act->Release();
-            }
+        if (tt_unwind_ending) {
+            item->domain_pushed = false;
+            retire_async_item(item);
+            return;
+        }
+        if (item->domain_pushed || item->svc_call || item->mts_call || item->activity) {
+            tt::UnwindUndo retry(item, cleanup_async_item, /*at_end=*/true);
+            drain_async_item_fields(item);
+            tt::NoStop ns;
             retry.end();
+            delete item;
+            return;
         }
         delete item;
     }
@@ -840,26 +881,32 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     static DWORD WINAPI async_worker(void *param)
     {
         auto *item = (AsyncWorkItem *)param;
-        __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
-        item->busy_counted = true;
+        tt::UnwindUndo undo_item(nullptr, cleanup_async_item, /*at_end=*/true);
         {
-            tt::UnwindUndo undo_item(item, cleanup_async_item);
-            if (push_service_domain(item->activity->config_) == S_OK) {
-                item->domain_pushed = true;
-                if (item->svc_call && tt_probe_com_slots(item->svc_call, {3}, false)) {
-                    tt::AppCall app;
-                    item->svc_call->OnCall();
-                } else if (item->mts_call && tt_probe_com_slots(item->mts_call, {3}, false)) {
-                    tt::AppCall app;
-                    item->mts_call->OnCall();
-                }
-                item->domain_pushed = false;
-                pop_service_domain(nullptr);
-            }
-            undo_item.end();
+            tt::NoStop ns;
+            __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
+            item->busy_counted = true;
+            undo_item.held(item);
         }
-        cleanup_async_item(item);
+        if (push_service_domain(item->activity->config_) == S_OK) {
+            item->domain_pushed = true;
+            if (item->svc_call && tt_probe_com_slots(item->svc_call, {3}, false)) {
+                tt::AppCall app;
+                item->svc_call->OnCall();
+            } else if (item->mts_call && tt_probe_com_slots(item->mts_call, {3}, false)) {
+                tt::AppCall app;
+                item->mts_call->OnCall();
+            }
+            item->domain_pushed = false;
+            pop_service_domain(nullptr);
+        }
+        drain_async_item_fields(item);
+        {
+            tt::NoStop ns;
+            undo_item.end();
+            delete item;
+        }
         return 0;
     }
 
@@ -879,6 +926,7 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
 
     HRESULT WINAPI AsynchronousCall(IServiceCall_ *pIServiceCall) override
     {
+        sd_drain_deferred();
         if (!pIServiceCall || !tt_probe_com_slots(pIServiceCall, {3}, true)) return E_INVALIDARG;
         AddRef();
         tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(this), [](void *p) {
@@ -942,6 +990,7 @@ HRESULT WINAPI MtsActivityTearOff::SynchronousCall(IMTSCall_ *pCall)
 
 HRESULT WINAPI MtsActivityTearOff::AsyncCall(IMTSCall_ *pCall)
 {
+    sd_drain_deferred();
     if (!pCall || !tt_probe_com_slots(pCall, {3}, true)) return E_INVALIDARG;
     parent_->AddRef();
     tt::UnwindUndo self_undo(static_cast<IServiceActivity_ *>(parent_), [](void *p) {
@@ -971,6 +1020,37 @@ HRESULT WINAPI MtsActivityTearOff::AsyncCall(IMTSCall_ *pCall)
 
 HRESULT WINAPI MtsActivityTearOff::BindToCurrentThread() { return parent_->BindToCurrentThread(); }
 HRESULT WINAPI MtsActivityTearOff::UnbindFromThread()    { return parent_->UnbindFromThread(); }
+
+static void drain_retired_async_items(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_async_items, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, repush_retired_async_items, /*at_end=*/true);
+    AsyncWorkItem *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_async_items, (AsyncWorkItem *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        AsyncWorkItem *cur = list;
+        tt::UnwindUndo cur_u(nullptr, ServiceActivityObj::cleanup_async_item, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+            cur_u.held(cur);
+        }
+        ServiceActivityObj::drain_async_item_fields(cur);
+        {
+            tt::NoStop ns;
+            cur_u.end();
+            delete cur;
+        }
+    }
+    repush.end();
+}
 
 static HRESULT create_service_config(const GUID &iid, void **out)
 {

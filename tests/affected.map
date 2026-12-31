@@ -28018,3 +28018,14 @@ src/gdi_draw.cpp                       ^test_ph1_p3_syn_gfx_1440\b
 src/user32_msg.cpp                     ^test_ph1_p3_syn_gfx_1440\b
 src/imm.cpp                            ^test_ph1_p3_syn_gfx_1440\b
 tests/test_ph1_p3_syn_gfx_1440.c       ^test_ph1_p3_syn_gfx_1440\b
+src/ws2_32_afd.cpp                     ^test_h59_64_p3_dlk_1440\b
+src/winrt_audiostate.cpp               ^test_h59_64_p3_dlk_1440\b
+src/hbroker.cpp                        ^test_h59_64_p3_dlk_1440\b
+src/process.cpp                        ^test_h59_64_p3_dlk_1440\b
+src/comsvcs.cpp                        ^test_h59_64_p3_dlk_1440\b
+src/ieframe_webbrowser.cpp             ^test_h59_64_p3_dlk_1440\b
+src/user32_window.cpp                  ^test_h59_64_p3_dlk_1440\b
+src/xwindow.cpp                        ^test_h59_64_p3_dlk_1440\b
+src/directml.cpp                       ^test_h59_64_p3_dlk_1440\b
+src/hid.cpp                            ^test_h59_64_p3_dlk_1440\b
+tests/test_h59_64_p3_dlk_1440.c        ^test_h59_64_p3_dlk_1440\b

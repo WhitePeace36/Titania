@@ -581,25 +581,25 @@ static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child)
 }
 /* is there a hook (of any process) that an event `ev` of this thread would reach */
 extern WINAPI bool tt_wev_any_ms();
-static WINAPI __attribute__((noinline, cold)) BOOL is_wev_remote_installed(DWORD ev, DWORD tid)
+static WINAPI __attribute__((noinline, cold)) BOOL is_win_event_hook_installed_slow(DWORD ev)
 {
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    if (__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&wehook_lock);
+        for (tt_wehook *k = wehooks; k; k = k->next)
+            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == tt_self_pid())
+                && (!k->idthread || k->idthread == tid)) { pthread_mutex_unlock(&wehook_lock); return TRUE; }
+        pthread_mutex_unlock(&wehook_lock);
+    }
     std::vector<pid_t> pids;
     tt_wev_targets(ev, tid, &pids, true);   /* (a hooking process that just ended has no hook) */
     return !pids.empty();
 }
 static WINAPI TT_NOSP BOOL tt_IsWinEventHookInstalled(DWORD ev)
 {
-    DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    if (__builtin_expect(__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) != 0, 0)) {
-        tt_mutex_lock_ms(&wehook_lock);
-        for (tt_wehook *k = wehooks; k; k = k->next)
-            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == tt_self_pid())
-                && (!k->idthread || k->idthread == tid)) { tt_mutex_unlock_ms(&wehook_lock); return TRUE; }
-        tt_mutex_unlock_ms(&wehook_lock);
-    }
-    if (__builtin_expect(tt_wev_any_ms(), 0))
-        return is_wev_remote_installed(ev, tid);
-    return FALSE;
+    if (__builtin_expect(!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) && !tt_wev_any_ms(), 1))
+        return FALSE;
+    return is_win_event_hook_installed_slow(ev);
 }
 /* the styles a window really gets, as Windows corrects them: a top-level window clips its siblings,
  * an overlapped one has a caption; WS_EX_WINDOWEDGE follows the frame (Wine's fix_exstyle, Windows-
@@ -1070,6 +1070,7 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
         tt_window *cw = tt_window_get(ch);
         if (!cw) return;
         cw->in_create = false;
+        if (tt_unwind_ending) return;
         if (__atomic_load_n(&cw->destroyed, __ATOMIC_ACQUIRE)) return;
         bool linked = false;
         pthread_mutex_lock(&win_lock);
@@ -1077,7 +1078,7 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
         pthread_mutex_unlock(&win_lock);
         if (linked) destroy_window(cw, DESTROY_QUIET);
         else create_teardown::cancel(cw, hwnd_index(ch), NULL);
-    });
+    }, /*at_end=*/true);
     w->in_create = true;
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* clear stale state; DefWindowProc(WM_NCCREATE) initializes WS_*SCROLL */
     const void *cs_cls = cls_name;

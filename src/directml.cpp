@@ -2097,7 +2097,9 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
             st->tmp.offset = 0; st->tmp.size = 0;
             st->pers.offset = 0; st->pers.size = 0;
             if (st->ins.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->ins);
+            else st->ins.clear();
             if (st->outs.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->outs);
+            else st->outs.clear();
             {
                 tt::ScopedLock lk(mu);
                 if (!dead && cnt < CAP) { st->free_next = head; head = st; cnt++; return; }
@@ -2363,11 +2365,18 @@ public:
         {
             if (!st) return;
             if (st->ins.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->ins);
+            else st->ins.clear();
             if (st->outs.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->outs);
+            else st->outs.clear();
             if (st->m_ins.capacity() > VEC_CAP_LIMIT) std::vector<MappedBinding>().swap(st->m_ins);
+            else st->m_ins.clear();
             if (st->m_outs.capacity() > VEC_CAP_LIMIT) std::vector<MappedBinding>().swap(st->m_outs);
+            else st->m_outs.clear();
             if (st->staged_ins.capacity() > VEC_CAP_LIMIT) std::vector<size_t>().swap(st->staged_ins);
+            else st->staged_ins.clear();
             if (st->staged_outs.capacity() > VEC_CAP_LIMIT) std::vector<size_t>().swap(st->staged_outs);
+            else st->staged_outs.clear();
+            st->stg_dirty = false; st->executed = false;
             {
                 tt::ScopedLock lk(mu);
                 if (!dead && cnt < CAP) { st->free_next = head; head = st; cnt++; return; }
@@ -3244,6 +3253,11 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
     tt::UnwindUndo guard(st, dispatch_cleanup);
 
     st->bt->snapshot(st->ins, st->outs);
+    if (!tt::try_vec_grow(st->m_ins, st->ins.size()) || !tt::try_vec_grow(st->m_outs, st->outs.size())) {
+        guard.end();
+        dispatch_cleanup(st);
+        return;
+    }
     st->m_ins.resize(st->ins.size());
     st->m_outs.resize(st->outs.size());
     auto &staged_ins = st->staged_ins;

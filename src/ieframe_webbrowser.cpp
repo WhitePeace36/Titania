@@ -5840,6 +5840,12 @@ public:
         SharedGuest<IOleCommandTarget_ie> ct;
         HWND h = ensure_hwnd_off_lock(nullptr);
         uint32_t seq = 0;
+        tt::UnwindUndo nav_undo((void *)nullptr, [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            if (!self) return;
+            tt::PlainLock lk(self->mu_);
+            self->nav_pending_ = false;
+        }, /*at_end=*/true);
         {
             tt::ScopedLock lk(mu_);
             ct = container_olecmd_;
@@ -5848,13 +5854,9 @@ public:
             pending_url_ = current_url_;
             pending_flags_ = NAV_FL_REFRESH |
                              ((starts_with_ci(current_url_, "http://") || starts_with_ci(current_url_, "https://")) ? NAV_FL_HTTP : 0);
+            nav_undo.held(static_cast<void *>(this));
         }
         auto *ct_p = take_guest(refs, ct);
-        tt::UnwindUndo nav_undo(static_cast<void *>(this), [](void *p) {
-            auto *self = static_cast<WebBrowserImpl *>(p);
-            tt::ScopedLock lk(self->mu_);
-            self->nav_pending_ = false;
-        });
         if (ct_p && tt_probe_com_iface(ct_p, 5, true)) {
             tt::StackGuid g_cgid(CGID_DocHostCmdHandler_ie);
             if (g_cgid) {
