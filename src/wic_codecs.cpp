@@ -555,10 +555,14 @@ public:
     IStream_ *stream = nullptr;
     bool init = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b)
+    Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b) {}
+    bool register_live()
     {
         tt::ScopedLock l(g_wic_decoder_lock);
-        wic_live_decoders().insert(static_cast<const IWICBitmapDecoder_ *>(this));
+        auto &s = wic_live_decoders();
+        if (!tt::try_hash_insert_probe(s)) return false;
+        s.insert(static_cast<const IWICBitmapDecoder_ *>(this));
+        return true;
     }
     ~Decoder()
     {
@@ -2148,6 +2152,7 @@ public:
     FrameEncodeBlockWriter bw{ this };
     FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr);
     ~FrameEncode();
+    bool register_live();
     const EncKind *kind() const;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
@@ -2435,7 +2440,7 @@ public:
         if (!fr || !tt::try_vec_grow(frames, frames.size() + 1)) return E_OUTOFMEMORY;
         frames.push_back(fr);
         auto *fe = new (std::nothrow) FrameEncode(this, fr);
-        if (!fe) { frames.pop_back(); return E_OUTOFMEMORY; }
+        if (!fe || !fe->register_live()) { if (fe) fe->Release(); frames.pop_back(); return E_OUTOFMEMORY; }
         IWICBitmapFrameEncode_ *fe_out = fe;
         if ((out_a && !tt_poke_copy(out_a, &a, sizeof a)) ||
             (out_m && !tt_poke_copy(out_m, &m, sizeof m)) ||
@@ -2527,7 +2532,8 @@ public:
             if (FAILED(ohr)) { frames.pop_back(); return ohr; }
         }
         auto *fe = new (std::nothrow) FrameEncode(this, fr);
-        if (!fe) {
+        if (!fe || !fe->register_live()) {
+            if (fe) fe->Release();
             frames.pop_back();
             if (bag) bag->Release();
             return E_OUTOFMEMORY;
@@ -2672,8 +2678,14 @@ HRESULT WINAPI FrameEncode::SetThumbnail(IWICBitmapSource_ *s)
 FrameEncode::FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr) : enc(e), f(std::move(fr))
 {
     e->AddRef();
+}
+bool FrameEncode::register_live()
+{
     tt::ScopedLock l(g_wic_frame_encode_lock);
-    wic_live_frame_encodes().insert(static_cast<const IWICBitmapFrameEncode_ *>(this));
+    auto &s = wic_live_frame_encodes();
+    if (!tt::try_hash_insert_probe(s)) return false;
+    s.insert(static_cast<const IWICBitmapFrameEncode_ *>(this));
+    return true;
 }
 FrameEncode::~FrameEncode()
 {
@@ -3761,6 +3773,7 @@ template <class B> static HRESULT make_dec(const wic_codec *c, B *be, void **out
     if (!be) return E_OUTOFMEMORY;
     Decoder *d = new (std::nothrow) Decoder(c, be);
     if (!d) { delete be; return E_OUTOFMEMORY; }
+    if (!d->register_live()) { delete d; return E_OUTOFMEMORY; }
     *out = d;
     return S_OK;
 }

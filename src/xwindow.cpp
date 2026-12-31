@@ -578,8 +578,10 @@ void xm_pool_drain_idle(pid_t pid)
         if (xm_pool) {
             for (size_t i = 0; i < xm_pool->size(); ) {
                 if ((*xm_pool)[i].pid == pid && !(*xm_pool)[i].busy) {
-                    drop.push_back((*xm_pool)[i].fd);
+                    int fd = (*xm_pool)[i].fd;
                     xm_pool->erase(xm_pool->begin() + (long)i);
+                    if (tt::try_vec_grow(drop, drop.size() + 1)) drop.push_back(fd);
+                    else close(fd);
                 } else i++;
             }
         }
@@ -1024,7 +1026,7 @@ bool tt_xwin_serve_messages(int sock)   /* (admitted) */
     {
         tt::ScopedLock l(xm_peer_lock);
         if (!xm_srvs) xm_srvs = new (std::nothrow) std::vector<xm_srv *>();
-        if (!xm_srvs) {
+        if (!xm_srvs || !tt::try_vec_grow(*xm_srvs, xm_srvs->size() + 1)) {
             if (s->counted) { s->counted = false; peer_drop_locked(peer); }
             oom = true;
         } else xm_srvs->push_back(s);
@@ -1568,7 +1570,10 @@ void relayout_one(embed *e, int level = 0)
             e->parent_shown = shown; e->parent_told = true;
             embed_post(e, XE_PARENT, shown, 0, 0);
         }
-        if (level < XEMBED_DEPTH) for (embed *x : embeds) if (x->outer == e && !x->dead) inner.push_back(x);
+        if (level < XEMBED_DEPTH)
+            for (embed *x : embeds)
+                if (x->outer == e && !x->dead && tt::try_vec_grow(inner, inner.size() + 1))
+                    inner.push_back(x);
     }
     tt_wl_unlock();
     if (need_reapply) reapply_cursor();
@@ -2162,7 +2167,8 @@ int tt_xm_test_conns(pid_t pid, int count)
         if (fd < 0) continue;
         tt_xm_hdr q = {}, rep; q.op = XM_LIST; std::vector<uint8_t> out;
         if (tt_xm_write(fd, &q, NULL, 0) && poll_in_eintr(fd, 2000) > 0 && tt_xm_read(fd, &rep, &out)) ok++;
-        test_conns.push_back(fd);
+        if (tt::try_vec_grow(test_conns, test_conns.size() + 1)) test_conns.push_back(fd);
+        else close(fd);
     }
     return ok;
 }
@@ -2180,7 +2186,8 @@ int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count)
         break;
     }
     tt::ScopedLock l(test_conns_lock);
-    test_conns.push_back(fd);
+    if (tt::try_vec_grow(test_conns, test_conns.size() + 1)) test_conns.push_back(fd);
+    else close(fd);
     return k;
 }
 /* the broker's socket of this process ("" without) */

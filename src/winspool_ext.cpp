@@ -383,49 +383,119 @@ struct spooler_state {
     {
         if (initialized) return;
         initialized = true;
-        tt_wstr def_env = w_of(TT_64 ? u"Windows x64" : u"Windows NT x86");
-        monitors.push_back({ w_of(u"Local Port"), def_env, w_of(u"localspl.dll"), true });
-        monitors.push_back({ w_of(u"Standard TCP/IP Port"), def_env, w_of(u"tcpmon.dll"), true });
+        auto try_wstr = [](const char16_t *s, tt_wstr &out) noexcept -> bool {
+            size_t len = 0;
+            while (s[len]) len++;
+            if (!tt::try_str_reserve(out, len)) return false;
+            out.assign((const WCHAR *)s, len);
+            return true;
+        };
+        auto try_lower = [](const tt_wstr &s, tt_wstr &out) noexcept -> bool {
+            if (!tt::try_str_reserve(out, s.size())) return false;
+            out.assign(s);
+            for (WCHAR &c : out) c = (WCHAR)tt_downcase16_hot(c);
+            return true;
+        };
+        const char16_t *def_env_s = TT_64 ? u"Windows x64" : u"Windows NT x86";
+        auto add_mon = [&](const char16_t *n, const char16_t *dll) {
+            monitor_entry m{};
+            if (!try_wstr(n, m.name) || !try_wstr(def_env_s, m.env) || !try_wstr(dll, m.dll)) return;
+            m.builtin = true;
+            if (!tt::try_vec_grow(monitors, monitors.size() + 1)) return;
+            monitors.push_back(std::move(m));
+        };
+        add_mon(u"Local Port", u"localspl.dll");
+        add_mon(u"Standard TCP/IP Port", u"tcpmon.dll");
 
-        ports.push_back({ w_of(u"PORTPROMPT:"), w_of(u"Local Port"), w_of(u"Local Port"), 1, true });
-        ports.push_back({ w_of(u"FILE:"), w_of(u"Local Port"), w_of(u"Local Port"), 1, true });
-        ports.push_back({ w_of(u"LPT1:"), w_of(u"Local Port"), w_of(u"Local Port"), 3, true });
-        ports.push_back({ w_of(u"COM1:"), w_of(u"Local Port"), w_of(u"Local Port"), 3, true });
-        ports.push_back({ w_of(u"NUL:"), w_of(u"Local Port"), w_of(u"Local Port"), 1, true });
+        auto add_port = [&](const char16_t *n, DWORD type) {
+            port_entry p{};
+            if (!try_wstr(n, p.name) || !try_wstr(u"Local Port", p.monitor) || !try_wstr(u"Local Port", p.desc)) return;
+            p.type = type;
+            p.builtin = true;
+            if (!tt::try_vec_grow(ports, ports.size() + 1)) return;
+            ports.push_back(std::move(p));
+        };
+        add_port(u"PORTPROMPT:", 1);
+        add_port(u"FILE:", 1);
+        add_port(u"LPT1:", 3);
+        add_port(u"COM1:", 3);
+        add_port(u"NUL:", 1);
 
-        procs.push_back({ w_of(u"winprint"), def_env, w_of(u"winprint.dll"), true });
-        provs.push_back({ w_of(u"Local Print Provider"), def_env, w_of(u"localspl.dll"), true });
-
-        driver_entry pdf_drv;
-        pdf_drv.name = w_of(u"Microsoft Print To PDF");
-        pdf_drv.env = def_env;
-        pdf_drv.driver_path = w_of(u"C:\\Windows\\system32\\winspool.drv");
-        pdf_drv.data_file = pdf_drv.driver_path;
-        pdf_drv.config_file = pdf_drv.driver_path;
-        pdf_drv.default_datatype = w_of(u"RAW");
-        pdf_drv.mfg = w_of(u"Microsoft");
-        pdf_drv.provider = w_of(u"Microsoft");
-        pdf_drv.print_processor = w_of(u"winprint");
-        pdf_drv.builtin = true;
-        drivers.push_back(pdf_drv);
+        {
+            proc_entry pr{};
+            if (try_wstr(u"winprint", pr.name) && try_wstr(def_env_s, pr.env) && try_wstr(u"winprint.dll", pr.dll) &&
+                tt::try_vec_grow(procs, procs.size() + 1)) {
+                pr.builtin = true;
+                procs.push_back(std::move(pr));
+            }
+        }
+        {
+            prov_entry pv{};
+            if (try_wstr(u"Local Print Provider", pv.name) && try_wstr(def_env_s, pv.env) && try_wstr(u"localspl.dll", pv.dll) &&
+                tt::try_vec_grow(provs, provs.size() + 1)) {
+                pv.builtin = true;
+                provs.push_back(std::move(pv));
+            }
+        }
+        {
+            driver_entry pdf_drv;
+            if (try_wstr(u"Microsoft Print To PDF", pdf_drv.name) &&
+                try_wstr(def_env_s, pdf_drv.env) &&
+                try_wstr(u"C:\\Windows\\system32\\winspool.drv", pdf_drv.driver_path) &&
+                try_wstr(u"C:\\Windows\\system32\\winspool.drv", pdf_drv.data_file) &&
+                try_wstr(u"C:\\Windows\\system32\\winspool.drv", pdf_drv.config_file) &&
+                try_wstr(u"RAW", pdf_drv.default_datatype) &&
+                try_wstr(u"Microsoft", pdf_drv.mfg) &&
+                try_wstr(u"Microsoft", pdf_drv.provider) &&
+                try_wstr(u"winprint", pdf_drv.print_processor) &&
+                tt::try_vec_grow(drivers, drivers.size() + 1)) {
+                pdf_drv.builtin = true;
+                drivers.push_back(std::move(pdf_drv));
+            }
+        }
 
         /* Standard Windows server PrinterData defaults */
+        auto ensure_srv_bag = [&]() -> key_bag * {
+            tt_wstr empty_w;
+            auto rit = reg.find(empty_w);
+            if (rit == reg.end()) {
+                if (!try_tree_insert_probe(reg)) return nullptr;
+                rit = reg.emplace(tt_wstr(), std::map<tt_wstr, key_bag>{}).first;
+            }
+            auto kit = rit->second.find(empty_w);
+            if (kit == rit->second.end()) {
+                if (!try_tree_insert_probe(rit->second)) return nullptr;
+                kit = rit->second.emplace(tt_wstr(), key_bag{}).first;
+            }
+            return &kit->second;
+        };
+        auto set_srv_val = [&](const char16_t *vname, reg_value &&rv) {
+            key_bag *bag = ensure_srv_bag();
+            if (!bag) return;
+            tt_wstr vn, lvn;
+            if (!try_wstr(vname, vn) || !try_lower(vn, lvn)) return;
+            auto vit = bag->values.find(lvn);
+            if (vit != bag->values.end()) {
+                vit->second = { std::move(vn), std::move(rv) };
+                return;
+            }
+            if (!try_tree_insert_probe(bag->values)) return;
+            bag->values.emplace(std::move(lvn), std::make_pair(std::move(vn), std::move(rv)));
+        };
         auto set_srv_str = [&](const char16_t *vname, const char16_t *val) {
-            tt_wstr vn = w_of(vname), vv = w_of(val);
+            tt_wstr vv;
+            if (!try_wstr(val, vv)) return;
             reg_value rv; rv.type = 1 /* REG_SZ */;
-            rv.set_bytes(vv.c_str(), (vv.size() + 1) * 2);
-            auto &bag = reg[tt_wstr()][tt_wstr()];
-            bag.values[lower_w(vn)] = { vn, rv };
+            if (!rv.set_bytes(vv.c_str(), (vv.size() + 1) * 2)) return;
+            set_srv_val(vname, std::move(rv));
         };
         auto set_srv_dw = [&](const char16_t *vname, DWORD val) {
-            tt_wstr vn = w_of(vname);
             reg_value rv; rv.type = 4 /* REG_DWORD */;
-            rv.set_bytes(&val, 4);
-            auto &bag = reg[tt_wstr()][tt_wstr()];
-            bag.values[lower_w(vn)] = { vn, rv };
+            if (!rv.set_bytes(&val, 4)) return;
+            set_srv_val(vname, std::move(rv));
         };
         set_srv_str(u"DefaultSpoolDirectory", u"C:\\Windows\\system32\\spool\\PRINTERS");
-        set_srv_str(u"Architecture", TT_64 ? u"Windows x64" : u"Windows NT x86");
+        set_srv_str(u"Architecture", def_env_s);
         set_srv_dw(u"MajorVersion", 3);
         set_srv_dw(u"MinorVersion", 0);
         set_srv_dw(u"PortThreadPriority", 0);

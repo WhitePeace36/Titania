@@ -343,7 +343,13 @@ static WINAPI BOOL tt_RegisterForTooltipDismissNotification(HWND hwnd, UINT tdFl
     tt::ScopedLock l(g_u32_ext_lock);
     if (tdFlags == TDF_REGISTER_) {
         prune_dead_windows_locked();
-        g_tooltip_dismiss.insert(w);
+        if (g_tooltip_dismiss.find(w) == g_tooltip_dismiss.end()) {
+            if (!tt::try_hash_insert_probe(g_tooltip_dismiss)) {
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_tooltip_dismiss.insert(w);
+        }
         return TRUE;
     }
     if (g_tooltip_dismiss.erase(w) == 0) {
@@ -391,9 +397,26 @@ static WINAPI HWND tt_CreateWindowInBand(DWORD dwExStyle, const WCHAR *lpClassNa
         tt_window *w = tt_window_get(hwnd);
         if (w) {
             DWORD eff_band = (tt_is_child(w) || dwBand == ZBID_DEFAULT_) ? ZBID_DESKTOP_ : dwBand;
-            tt::ScopedLock l(g_u32_ext_lock);
-            prune_dead_windows_locked();
-            g_window_bands[w] = eff_band;
+            bool oom = false;
+            {
+                tt::ScopedLock l(g_u32_ext_lock);
+                prune_dead_windows_locked();
+                auto it = g_window_bands.find(w);
+                if (it != g_window_bands.end()) {
+                    it->second = eff_band;
+                } else if (!tt::try_hash_insert_probe(g_window_bands)) {
+                    oom = true;
+                } else {
+                    g_window_bands.emplace(w, eff_band);
+                }
+            }
+            if (oom) {
+                typedef BOOL (WINAPI *dw_t)(HWND);
+                static void *dw_slot = nullptr;
+                if (auto dw_fn = u32_fn<dw_t>(&dw_slot, "user32", "DestroyWindow")) dw_fn(hwnd);
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
         }
     }
     return hwnd;
@@ -413,9 +436,27 @@ static WINAPI HWND tt_CreateWindowInBandEx(DWORD dwExStyle, const WCHAR *lpClass
     if (hwnd && dwInternalFlag) {
         tt_window *w = tt_window_get(hwnd);
         if (w) {
-            tt::ScopedLock l(g_u32_ext_lock);
-            prune_dead_windows_locked();
-            g_window_band_flags[w] = dwInternalFlag;
+            bool oom = false;
+            {
+                tt::ScopedLock l(g_u32_ext_lock);
+                prune_dead_windows_locked();
+                auto it = g_window_band_flags.find(w);
+                if (it != g_window_band_flags.end()) {
+                    it->second = dwInternalFlag;
+                } else if (!tt::try_hash_insert_probe(g_window_band_flags)) {
+                    g_window_bands.erase(w);
+                    oom = true;
+                } else {
+                    g_window_band_flags.emplace(w, dwInternalFlag);
+                }
+            }
+            if (oom) {
+                typedef BOOL (WINAPI *dw_t)(HWND);
+                static void *dw_slot = nullptr;
+                if (auto dw_fn = u32_fn<dw_t>(&dw_slot, "user32", "DestroyWindow")) dw_fn(hwnd);
+                tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
         }
     }
     return hwnd;
@@ -806,8 +847,12 @@ static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HAN
             tt_set_last_error(U32_ERR_ALREADY_EXISTS);
             return FALSE;
         }
+        if (!tt::try_hash_insert_probe(g_dcomp_targets)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         h = (HANDLE)(g_next_dcomp_target++);
-        g_dcomp_targets[key] = h;
+        g_dcomp_targets.emplace(key, h);
     }
     if (!tt_poke_copy(phTarget, &h, sizeof(h))) {
         tt::ScopedLock l(g_u32_ext_lock);
@@ -1158,7 +1203,16 @@ static WINAPI BOOL tt_NotifyOverlayWindow(HWND hwnd, BOOL bShow)
     }
     tt::ScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
-    g_overlay_windows[w] = bShow ? TRUE : FALSE;
+    auto it = g_overlay_windows.find(w);
+    if (it != g_overlay_windows.end()) {
+        it->second = bShow ? TRUE : FALSE;
+    } else {
+        if (!tt::try_hash_insert_probe(g_overlay_windows)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_overlay_windows.emplace(w, bShow ? TRUE : FALSE);
+    }
     return TRUE;
 }
 

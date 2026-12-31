@@ -965,16 +965,22 @@ static __attribute__((noinline)) BOOL ux_allow_dark_slow(HWND hWnd, BOOL allow)
     if (!tt_window_get(hWnd)) return FALSE;
     pthread_mutex_lock(&g_dark_hwnd_mu);
     /* Win11 26100 (uxtheme ord #133): returns the previous per-window dark-mode-allowed state. */
-    BOOL prev = (g_dark_hwnds.find(hWnd) != g_dark_hwnds.end()) ? TRUE : FALSE;
+    auto it = g_dark_hwnds.find(hWnd);
+    BOOL prev = (it != g_dark_hwnds.end()) ? TRUE : FALSE;
     if (allow) {
-        if (g_dark_hwnds.size() > g_dark_hwnds_prune_at) {
-            for (auto it = g_dark_hwnds.begin(); it != g_dark_hwnds.end(); )
-                it = tt_window_get(it->first) ? std::next(it) : g_dark_hwnds.erase(it);
-            size_t sz = g_dark_hwnds.size();
-            size_t next_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : sz * 2;
-            g_dark_hwnds_prune_at = next_at > 256 ? next_at : 256;
+        if (it != g_dark_hwnds.end()) {
+            it->second = true;
+        } else {
+            if (g_dark_hwnds.size() > g_dark_hwnds_prune_at) {
+                for (auto pit = g_dark_hwnds.begin(); pit != g_dark_hwnds.end(); )
+                    pit = tt_window_get(pit->first) ? std::next(pit) : g_dark_hwnds.erase(pit);
+                size_t sz = g_dark_hwnds.size();
+                size_t next_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : sz * 2;
+                g_dark_hwnds_prune_at = next_at > 256 ? next_at : 256;
+            }
+            if (tt::try_hash_insert_probe(g_dark_hwnds))
+                g_dark_hwnds.emplace(hWnd, true);
         }
-        g_dark_hwnds[hWnd] = true;
     } else {
         g_dark_hwnds.erase(hWnd);
         if (g_dark_hwnds.empty()) g_dark_hwnds_prune_at = 256;
@@ -1188,14 +1194,24 @@ static __attribute__((noinline)) BOOL ux_begin_pan_slow(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) return FALSE;
     pthread_mutex_lock(&g_pan_mu);
-    if (g_pan_hwnds.size() > g_pan_hwnds_prune_at) {
-        for (auto it = g_pan_hwnds.begin(); it != g_pan_hwnds.end(); )
-            it = tt_window_get(it->first) ? std::next(it) : g_pan_hwnds.erase(it);
-        size_t sz = g_pan_hwnds.size();
-        size_t next_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : sz * 2;
-        g_pan_hwnds_prune_at = next_at > 256 ? next_at : 256;
+    auto it = g_pan_hwnds.find(hwnd);
+    if (it != g_pan_hwnds.end()) {
+        it->second = { 0, 0, FALSE };
+    } else {
+        if (g_pan_hwnds.size() > g_pan_hwnds_prune_at) {
+            for (auto pit = g_pan_hwnds.begin(); pit != g_pan_hwnds.end(); )
+                pit = tt_window_get(pit->first) ? std::next(pit) : g_pan_hwnds.erase(pit);
+            size_t sz = g_pan_hwnds.size();
+            size_t next_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : sz * 2;
+            g_pan_hwnds_prune_at = next_at > 256 ? next_at : 256;
+        }
+        if (!tt::try_hash_insert_probe(g_pan_hwnds)) {
+            pthread_mutex_unlock(&g_pan_mu);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_pan_hwnds.emplace(hwnd, decltype(g_pan_hwnds)::mapped_type{ 0, 0, FALSE });
     }
-    g_pan_hwnds[hwnd] = { 0, 0, FALSE };
     __atomic_store_n(&g_pan_hwnds_live, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pan_mu);
     return TRUE;

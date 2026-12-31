@@ -472,7 +472,12 @@ static int find_latest_frame_locked(UINT32 pointerId, DWORD query_type, size_t *
 static UINT32 record_contact_locked(HANDLE dev, UINT32 pid, DWORD ptype, UINT32 pflags, uint64_t seq, bool *restarted)
 {
     PtrHistKey key{ dev, pid, ptype };
-    PtrContactState &st = pointer_contacts[key];
+    auto it = pointer_contacts.find(key);
+    if (it == pointer_contacts.end()) {
+        if (!tt::try_hash_insert_probe(pointer_contacts)) return 1u;
+        it = pointer_contacts.emplace(key, PtrContactState{}).first;
+    }
+    PtrContactState &st = it->second;
     const bool was_ended = (st.end_seq != 0);
     if (was_ended) {
         st.count = 0;
@@ -485,7 +490,8 @@ static UINT32 record_contact_locked(HANDLE dev, UINT32 pid, DWORD ptype, UINT32 
     UINT32 hcnt = ++st.count;
     if (pflags & (POINTER_FLAG_UP_ | POINTER_FLAG_CANCELED_)) {
         st.end_seq = seq;
-        if (!was_ended) ended_contact_keys.push_back(key);
+        if (!was_ended && tt::try_vec_grow(ended_contact_keys, ended_contact_keys.size() + 1))
+            ended_contact_keys.push_back(key);
     }
     return hcnt;
 }
@@ -770,22 +776,28 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     struct PendingTouchMsg { HWND hwnd; UINT count; HANDLE hTouch; };
     std::vector<PendingPtrMsg> ptr_msgs;
     std::vector<PendingTouchMsg> touch_msgs;
-    ptr_msgs.reserve(count);
+    if (!tt::try_vec_grow(ptr_msgs, count)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
 
     pthread_mutex_lock(&pointer_lock);
+    PointerFrame frame;
+    if (!tt::try_vec_grow(frame.contacts, count) || !tt::try_deque_push_ok(frame_ring)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     UINT32 fid = next_frame_id++;
     if (!fid) fid = next_frame_id++;
     uint64_t fseq = next_frame_seq++;
     bool had_ended = !ended_contact_keys.empty();
     bool restarted = false;
 
-    PointerFrame frame;
     frame.frameId = fid;
     frame.seq = fseq;
     frame.sourceDevice = dev_snap.handle;
     frame.pointerType = dev_snap.pointerType;
     frame.owner_tid = 0;
-    frame.contacts.reserve(count);
+    frame_ring.push_back(std::move(frame));
+    PointerFrame &stored_frame = frame_ring.back();
 
     for (UINT32 i = 0; i < count; i++) {
         FrameContact fc = {};
@@ -829,10 +841,9 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
                                  (uint32_t)(uint16_t)pi.ptPixelLocation.x);
             ptr_msgs.push_back({ pi.hwndTarget, msg_for_pointer_flags(pi.pointerFlags), wp, lp });
         }
-        frame.contacts.push_back(fc);
+        stored_frame.contacts.push_back(fc);
     }
 
-    frame_ring.push_back(std::move(frame));
     if (had_ended || restarted) reclaim_completed_frames_locked(dev_snap.handle, fseq, restarted);
 
     /* For touch frames, group contacts by target HWND registered with RegisterTouchWindow and allocate HTOUCHINPUTs. */
@@ -845,6 +856,7 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
             bool already = false;
             for (HWND s : seen_hw) if (s == h) { already = true; break; }
             if (already) continue;
+            if (!tt::try_vec_grow(seen_hw, seen_hw.size() + 1)) break;
             seen_hw.push_back(h);
             tt_window *w = tt_window_get(h);
             if (!w || !(__atomic_load_n(&w->touch, __ATOMIC_ACQUIRE) & TOUCH_REGISTERED)) continue;
@@ -867,9 +879,10 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
                     ti.cxContact = clamp_u32_pos(cw > 0 ? cw * 100 : 0);
                     ti.cyContact = clamp_u32_pos(ch > 0 ? ch * 100 : 0);
                 }
+                if (!tt::try_vec_grow(tis, tis.size() + 1)) { tis.clear(); break; }
                 tis.push_back(ti);
             }
-            if (!tis.empty()) {
+            if (!tis.empty() && tt::try_vec_grow(touch_msgs, touch_msgs.size() + 1)) {
                 UINT nti = (UINT)tis.size();
                 HANDLE ht = alloc_touch_handle_locked(std::move(tis));
                 if (ht) touch_msgs.push_back({ h, nti, ht });
@@ -1033,8 +1046,12 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
      * set of pointers (including `id`) and columns stay aligned across rows. */
     std::vector<UINT32> ref_ids;
     std::vector<const FrameContact *> row0;
-    ref_ids.reserve(latest.contacts.size());
-    row0.reserve(latest.contacts.size());
+    if (!tt::try_vec_grow(ref_ids, latest.contacts.size()) ||
+        !tt::try_vec_grow(row0, latest.contacts.size())) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     uint64_t ref_min_seq = 0;
     for (const auto &c : latest.contacts) {
         const POINTER_INFO_ &pi = contact_pinfo(c);
@@ -1050,6 +1067,11 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
 
     DWORD cur_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0u;
     std::vector<std::vector<const FrameContact *>> rows;
+    if (!tt::try_vec_grow(rows, 1)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     rows.push_back(std::move(row0));
     for (int fi = latest_fi - 1; fi >= 0; fi--) {
         const auto &f = frame_ring[(size_t)fi];
@@ -1063,7 +1085,11 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
         }
         if (cnt != max_ptrs) break;
         std::vector<const FrameContact *> row;
-        row.reserve(max_ptrs);
+        if (!tt::try_vec_grow(row, max_ptrs)) {
+            pthread_mutex_unlock(&pointer_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         bool all_found = true;
         for (UINT32 want_id : ref_ids) {
             const FrameContact *found = nullptr;
@@ -1079,6 +1105,11 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
             row.push_back(found);
         }
         if (!all_found) break;
+        if (!tt::try_vec_grow(rows, rows.size() + 1)) {
+            pthread_mutex_unlock(&pointer_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         rows.push_back(std::move(row));
     }
     UINT32 avail_entries = (UINT32)rows.size();
@@ -1097,7 +1128,13 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
     }
     UINT32 nentries = ecap < avail_entries ? ecap : avail_entries;
     std::vector<FrameContact> flat;
-    flat.reserve((size_t)nentries * max_ptrs);
+    size_t flat_n = 0;
+    if (!tt::checked_mul((size_t)nentries, (size_t)max_ptrs, &flat_n) ||
+        !tt::try_vec_grow(flat, flat_n)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     for (UINT32 e = 0; e < nentries; e++) {
         for (UINT32 col = 0; col < max_ptrs; col++)
             flat.push_back(*rows[e][col]);
@@ -1267,11 +1304,19 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags, D
     pi.ButtonChangeType = bchg;
     fc.cursorId = 0;
     fc.transform = { { {1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1} } };
+    if (!tt::try_vec_grow(frame.contacts, 1)) {
+        pthread_mutex_unlock(&pointer_lock);
+        return;
+    }
     frame.contacts.push_back(fc);
     DWORD owner_tid = frame.owner_tid;
     if (!frame_ring.empty() && frame_ring.back().pointerType == PT_MOUSE_ && frame_ring.back().owner_tid == owner_tid) {
         frame_ring.back() = std::move(frame);
     } else {
+        if (!tt::try_deque_push_ok(frame_ring)) {
+            pthread_mutex_unlock(&pointer_lock);
+            return;
+        }
         for (size_t i = frame_ring.size(); i-- > 0; ) {
             if (frame_ring[i].pointerType == PT_MOUSE_ && frame_ring[i].owner_tid == owner_tid) {
                 frame_ring.erase(frame_ring.begin() + (ptrdiff_t)i);
@@ -1303,7 +1348,15 @@ static PointerDevice ensure_wl_pointer_device(DWORD ptype, bool *added_out)
         }
     }
     PointerDevice d = {};
+    if (!tt::try_vec_grow(pointer_devices, pointer_devices.size() + 1)) {
+        pthread_mutex_unlock(&pointer_lock);
+        return d;
+    }
     d.handle = alloc_device_handle_locked();
+    if (!d.handle) {
+        pthread_mutex_unlock(&pointer_lock);
+        return d;
+    }
     d.pointerType = ptype;
     d.deviceType = ptype == PT_PEN_ ? POINTER_DEVICE_TYPE_EXTERNAL_PEN_ : POINTER_DEVICE_TYPE_TOUCH_;
     d.maxContacts = ptype == PT_PEN_ ? 1u : 10u;
@@ -1314,11 +1367,9 @@ static PointerDevice ensure_wl_pointer_device(DWORD ptype, bool *added_out)
     next_cursor_id += d.cursorCount;
     d.synthetic = false;
     copy_wstr(d.product, 64, ptype == PT_PEN_ ? "Wayland Tablet Pen" : "Wayland Touch Screen");
-    if (d.handle) {
-        pointer_devices.push_back(d);
-        slot = d.handle;
-        *added_out = true;
-    }
+    pointer_devices.push_back(d);
+    slot = d.handle;
+    *added_out = true;
     pthread_mutex_unlock(&pointer_lock);
     return d;
 }
@@ -1328,6 +1379,7 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
     if (!contacts || !count) return;
     bool added = false;
     PointerDevice dev = ensure_wl_pointer_device(PT_TOUCH_, &added);
+    if (!dev.handle) return;
     if (added) notify_device_change(dev.handle, PDC_ARRIVAL_);
 
     note_input();
@@ -1354,19 +1406,28 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
         targets[i] = h ? h : contacts[i].win->hwnd;
     }
 
+    size_t valid_count = 0;
+    for (size_t i = 0; i < count; i++) if (targets[i]) valid_count++;
+    if (!valid_count) return;
+
     pthread_mutex_lock(&pointer_lock);
+    PointerFrame frame;
+    if (!tt::try_vec_grow(frame.contacts, valid_count) || !tt::try_deque_push_ok(frame_ring)) {
+        pthread_mutex_unlock(&pointer_lock);
+        return;
+    }
     UINT32 fid = next_frame_id++;
     if (!fid) fid = next_frame_id++;
     uint64_t fseq = next_frame_seq++;
     bool had_ended = !ended_contact_keys.empty();
     bool restarted = false;
-    PointerFrame frame;
     frame.frameId = fid;
     frame.seq = fseq;
     frame.sourceDevice = dev.handle;
     frame.pointerType = PT_TOUCH_;
     frame.owner_tid = 0;
-    frame.contacts.reserve(count);
+    frame_ring.push_back(std::move(frame));
+    PointerFrame &stored_frame = frame_ring.back();
 
     for (size_t i = 0; i < count; i++) {
         if (!targets[i]) continue;
@@ -1409,16 +1470,16 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
         }
         fc.cursorId = dev.startingCursorId;
         fc.transform = identity_transform();
-        frame.contacts.push_back(fc);
+        stored_frame.contacts.push_back(fc);
 
         WPARAM wp = (WPARAM)(((uint32_t)(pflags & 0xFFFFu) << 16) | (uint32_t)(pid & 0xFFFFu));
         LPARAM lp = (LPARAM)(((uint32_t)(uint16_t)pts[i].y << 16) | (uint32_t)(uint16_t)pts[i].x);
-        if (c.state == 1) ptr_msgs.push_back({ targets[i], WM_POINTERENTER_, wp, lp });
-        ptr_msgs.push_back({ targets[i], msg_for_pointer_flags(pflags), wp, lp });
-        if (c.state == 2 || c.state == 3) ptr_msgs.push_back({ targets[i], WM_POINTERLEAVE_, wp, lp });
+        if (tt::try_vec_grow(ptr_msgs, ptr_msgs.size() + 3)) {
+            if (c.state == 1) ptr_msgs.push_back({ targets[i], WM_POINTERENTER_, wp, lp });
+            ptr_msgs.push_back({ targets[i], msg_for_pointer_flags(pflags), wp, lp });
+            if (c.state == 2 || c.state == 3) ptr_msgs.push_back({ targets[i], WM_POINTERLEAVE_, wp, lp });
+        }
     }
-    if (frame.contacts.empty()) { pthread_mutex_unlock(&pointer_lock); return; }
-    frame_ring.push_back(std::move(frame));
     if (had_ended || restarted) reclaim_completed_frames_locked(dev.handle, fseq, restarted);
 
     const auto &stored = frame_ring.back().contacts;
@@ -1426,6 +1487,7 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
     for (const auto &c : stored) {
         HWND h = c.data.touchInfo.pointerInfo.hwndTarget;
         if (!h || std::find(seen_hw.begin(), seen_hw.end(), h) != seen_hw.end()) continue;
+        if (!tt::try_vec_grow(seen_hw, seen_hw.size() + 1)) break;
         seen_hw.push_back(h);
         tt_window *w = tt_window_get(h);
         if (!w || !(__atomic_load_n(&w->touch, __ATOMIC_ACQUIRE) & TOUCH_REGISTERED)) continue;
@@ -1446,9 +1508,10 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
                 ti.cxContact = clamp_u32_pos(((int64_t)pti.rcContact.right - pti.rcContact.left) * 100);
                 ti.cyContact = clamp_u32_pos(((int64_t)pti.rcContact.bottom - pti.rcContact.top) * 100);
             }
+            if (!tt::try_vec_grow(tis, tis.size() + 1)) { tis.clear(); break; }
             tis.push_back(ti);
         }
-        if (!tis.empty()) {
+        if (!tis.empty() && tt::try_vec_grow(touch_msgs, touch_msgs.size() + 1)) {
             UINT nti = (UINT)tis.size();
             HANDLE ht = alloc_touch_handle_locked(std::move(tis));
             if (ht) touch_msgs.push_back({ h, nti, ht });
@@ -1472,6 +1535,7 @@ void tt_user_on_pen_frame(const tt_wl_pen_event *ev)
     if (!ev || !ev->win) return;
     bool added = false;
     PointerDevice dev = ensure_wl_pointer_device(PT_PEN_, &added);
+    if (!dev.handle) return;
     if (added) notify_device_change(dev.handle, PDC_ARRIVAL_);
 
     note_input();
@@ -1497,17 +1561,22 @@ void tt_user_on_pen_frame(const tt_wl_pen_event *ev)
     else pflags |= POINTER_FLAG_UPDATE_;
 
     pthread_mutex_lock(&pointer_lock);
+    PointerFrame frame;
+    if (!tt::try_vec_grow(frame.contacts, 1) || !tt::try_deque_push_ok(frame_ring)) {
+        pthread_mutex_unlock(&pointer_lock);
+        return;
+    }
     UINT32 fid = next_frame_id++;
     if (!fid) fid = next_frame_id++;
     uint64_t fseq = next_frame_seq++;
     bool had_ended = !ended_contact_keys.empty();
     bool restarted = false;
-    PointerFrame frame;
     frame.frameId = fid;
     frame.seq = fseq;
     frame.sourceDevice = dev.handle;
     frame.pointerType = PT_PEN_;
     frame.owner_tid = 0;
+    frame_ring.push_back(std::move(frame));
 
     FrameContact fc = {};
     fc.data.type = PT_PEN_;
@@ -1537,8 +1606,7 @@ void tt_user_on_pen_frame(const tt_wl_pen_event *ev)
     ppi.tiltY = ev->tilt_y;
     fc.cursorId = (ppi.penFlags & PEN_FLAG_ERASER_) ? dev.startingCursorId + 1u : dev.startingCursorId;
     fc.transform = identity_transform();
-    frame.contacts.push_back(fc);
-    frame_ring.push_back(std::move(frame));
+    frame_ring.back().contacts.push_back(fc);
     if (had_ended || restarted) reclaim_completed_frames_locked(dev.handle, fseq, restarted);
     pthread_mutex_unlock(&pointer_lock);
 
@@ -1765,6 +1833,11 @@ static WINAPI __attribute__((noinline)) BOOL register_pointer_device_notificatio
     for (auto &e : dev_notify_windows) {
         if (e.hwnd == h) { e.notifyRange = notifyRange != 0; ptr_sync_win_live_locked(); pthread_mutex_unlock(&pointer_lock); return TRUE; }
     }
+    if (!tt::try_vec_grow(dev_notify_windows, dev_notify_windows.size() + 1)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     dev_notify_windows.push_back({ h, notifyRange != 0 });
     ptr_sync_win_live_locked();
     pthread_mutex_unlock(&pointer_lock);
@@ -1934,6 +2007,11 @@ static WINAPI __attribute__((noinline)) BOOL register_ptp_window_body(HWND hwnd,
     for (auto &e : ptp_windows) {
         if (e.hwnd == hwnd) { e.flags = flags; ptr_sync_win_live_locked(); pthread_mutex_unlock(&pointer_lock); return TRUE; }
     }
+    if (!tt::try_vec_grow(ptp_windows, ptp_windows.size() + 1)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     ptp_windows.push_back({ hwnd, flags });
     ptr_sync_win_live_locked();
     pthread_mutex_unlock(&pointer_lock);
@@ -1953,9 +2031,6 @@ static __attribute__((noinline)) BOOL rim_enable_monitor_map_body(HANDLE hRim, H
         if (mi < 0 || mi >= tt_wl_monitor_count()) return no_pointer();
     }
     pthread_mutex_lock(&pointer_lock);
-    if (PointerDevice *d = find_device_locked(hDevice)) {
-        d->monitor = hMonitor ? hMonitor : HMONITOR_OF(0);
-    }
     bool updated = false;
     for (auto &e : rim_monitor_maps) {
         if (e.hRim == hRim && e.hDevice == hDevice) {
@@ -1965,7 +2040,15 @@ static __attribute__((noinline)) BOOL rim_enable_monitor_map_body(HANDLE hRim, H
         }
     }
     if (!updated) {
+        if (!tt::try_vec_grow(rim_monitor_maps, rim_monitor_maps.size() + 1)) {
+            pthread_mutex_unlock(&pointer_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         rim_monitor_maps.push_back({ hRim, hDevice, hMonitor });
+    }
+    if (PointerDevice *d = find_device_locked(hDevice)) {
+        d->monitor = hMonitor ? hMonitor : HMONITOR_OF(0);
     }
     pthread_mutex_unlock(&pointer_lock);
     return TRUE;
@@ -2198,6 +2281,11 @@ static WINAPI __attribute__((noinline)) HANDLE create_synthetic_device_body(DWOR
     }
 
     pthread_mutex_lock(&pointer_lock);
+    if (!tt::try_vec_grow(pointer_devices, pointer_devices.size() + 1)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     PointerDevice d = {};
     d.handle = alloc_device_handle_locked();
     if (!d.handle) {

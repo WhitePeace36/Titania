@@ -1475,6 +1475,7 @@ public:
         ItemRef *nr = new (std::nothrow) ItemRef({ cs, ci, cv });
         if (!nr) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return E_OUTOFMEMORY; }
         ItemRef *old = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock l(mu);
             for (auto *&ref : items) {
@@ -1488,11 +1489,17 @@ public:
                 }
             }
             if (nr) {
-                items.push_back(nr);
-                items_gen++;
+                if (!tt::try_vec_grow(items, items.size() + 1)) {
+                    oom = true;
+                } else {
+                    items.push_back(nr);
+                    items_gen++;
+                    nr = nullptr;
+                }
             }
-            dirty = true;
+            if (!oom) dirty = true;
         }
+        if (oom) { nr->release(); return E_OUTOFMEMORY; }
         if (old) old->release();
         return S_OK;
     }
@@ -2024,10 +2031,12 @@ public:
     bool as_writer = false;
     std::u16string location = u"/";
     QueryReader() = default;
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(wic_qr_live_lock);
+        if (!tt::try_hash_insert_probe(live_wic_qrs)) return false;
         live_wic_qrs.insert(static_cast<IWICMetadataQueryReader_ *>(this));
+        return true;
     }
     void unreg()
     {
@@ -2096,7 +2105,7 @@ public:
         if (!q) { tt::com_release_safe(r); return nullptr; }
         q->container = fmt;
         q->blocks.push_back(r); q->nested = true; q->location = loc;
-        q->publish();
+        if (!q->publish()) { q->Release(); return nullptr; }
         return q;
     }
     static void com_release_cb(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
@@ -2602,10 +2611,12 @@ public:
     std::u16string location = u"/";
     std::vector<QwItem *> items;
     QueryWriter() = default;
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(wic_qw_live_lock);
+        if (!tt::try_hash_insert_probe(live_wic_qws)) return false;
         live_wic_qws.insert(static_cast<IWICMetadataQueryReader_ *>(this));
+        return true;
     }
     void unreg()
     {
@@ -2678,7 +2689,7 @@ public:
         q->container = fmt;
         q->nested_reader = r;
         q->location = loc;
-        q->publish();
+        if (!q->publish()) { q->Release(); return nullptr; }
         return q;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
@@ -2707,7 +2718,7 @@ public:
                 { tt::AppCall app; block_writer->AddRef(); }
                 qr_init_undo.end();
                 qr->block_reader = block_writer;
-                qr->publish();
+                if (!qr->publish()) { qr->Release(); return E_OUTOFMEMORY; }
             } else {
                 qr = QueryReader::make_nested(nested_reader, location);
                 if (!qr) return E_OUTOFMEMORY;
@@ -2775,11 +2786,21 @@ public:
         }
         EnumStrings *en = new (std::nothrow) EnumStrings();
         if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
+        bool oom = false;
         {
             tt::ScopedLock l(mu);
-            en->s.reserve(items.size());
-            for (auto *i : items) en->s.push_back(i->key);
+            if (!tt::try_vec_grow(en->s, items.size())) {
+                oom = true;
+            } else {
+                for (auto *i : items) {
+                    std::u16string kcopy;
+                    if (!tt::try_str_reserve(kcopy, i->key.size())) { oom = true; break; }
+                    kcopy.assign(i->key);
+                    en->s.push_back(std::move(kcopy));
+                }
+            }
         }
+        if (oom) { en->Release(); *e = nullptr; return E_OUTOFMEMORY; }
         *e = en;
         return S_OK;
     }
@@ -3155,7 +3176,7 @@ IWICMetadataQueryReader_ *wic_query_reader(const GUID &container, std::vector<IW
         return nullptr;
     }
     q->container = container; q->blocks = std::move(blocks);
-    q->publish();
+    if (!q->publish()) { q->Release(); return nullptr; }
     return q;
 }
 IWICMetadataBlockReader_ *wic_block_reader(tt::IUnknown *owner, const GUID &container, std::vector<IWICMetadataReader_ *> blocks)
@@ -3172,7 +3193,8 @@ IWICMetadataQueryWriter_ *wic_query_writer(const GUID &container)
 {
     QueryWriter *w = new (std::nothrow) QueryWriter();
     if (!w) return nullptr;
-    w->container = container; w->publish();
+    w->container = container;
+    if (!w->publish()) { w->Release(); return nullptr; }
     return w;
 }
 bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<std::u16string, PROPVARIANT>> &out)
@@ -4028,7 +4050,7 @@ HRESULT wic_query_reader_from_block_reader(IWICMetadataBlockReader_ *br, IWICMet
     if (!q) { tt::com_release_safe(br); return E_OUTOFMEMORY; }
     q->container = container;
     q->block_reader = br;
-    q->publish();
+    if (!q->publish()) { q->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IWICMetadataQueryReader_ *>(q))) { q->Release(); return E_INVALIDARG; }
     return S_OK;
 }
@@ -4046,7 +4068,7 @@ HRESULT wic_query_writer_from_block_writer(IWICMetadataBlockWriter_ *bw, IWICMet
     if (!q) { tt::com_release_safe(bw); return E_OUTOFMEMORY; }
     q->container = container;
     q->block_writer = bw;
-    q->publish();
+    if (!q->publish()) { q->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IWICMetadataQueryWriter_ *>(q))) { q->Release(); return E_INVALIDARG; }
     return S_OK;
 }

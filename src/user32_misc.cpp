@@ -1013,8 +1013,14 @@ void tt_user32::desktop_window_created(HWND h, tt_thread *t)
     if (obj == 1 && !__atomic_load_n(&has_extra_window_desktops, __ATOMIC_ACQUIRE)) return;
     tt::ScopedFastWrLock l(user_objects_lock);
     if (obj != 1) {
-        window_desktops[h] = obj;
-        __atomic_store_n(&has_extra_window_desktops, true, __ATOMIC_RELEASE);
+        auto it = window_desktops.find(h);
+        if (it != window_desktops.end()) {
+            it->second = obj;
+            __atomic_store_n(&has_extra_window_desktops, true, __ATOMIC_RELEASE);
+        } else if (tt::try_hash_insert_probe(window_desktops)) {
+            window_desktops.emplace(h, obj);
+            __atomic_store_n(&has_extra_window_desktops, true, __ATOMIC_RELEASE);
+        }
     } else {
         window_desktops.erase(h);
     }
@@ -2552,7 +2558,7 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
     }
     if (a > 2 || (a == 0 && m != 0) || (s && cb != 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD ext = 0;
-    bool dead = false;
+    bool dead = false, oom = false;
     __atomic_add_fetch(&wnd_msg_filter_writers, 1u, __ATOMIC_SEQ_CST);
     {
         tt::ScopedLock l(wnd_msg_filter_lock);
@@ -2562,16 +2568,35 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
             wnd_msg_filters.erase(w);
             __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
         } else {
-            auto &map = wnd_msg_filters[w];
-            uint8_t want = (uint8_t)a;
-            auto it = map.find(m);
-            if (it != map.end() && it->second == want) ext = want;   /* ALREADYALLOWED_FORWND (1) / ALREADYDISALLOWED_FORWND (2) */
-            else map[m] = want;
-            __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
+            auto wit = wnd_msg_filters.find(w);
+            if (wit == wnd_msg_filters.end()) {
+                if (!tt::try_hash_insert_probe(wnd_msg_filters)) {
+                    oom = true;
+                } else {
+                    wit = wnd_msg_filters.emplace(w, std::unordered_map<UINT, uint8_t>{}).first;
+                }
+            }
+            if (!oom) {
+                auto &map = wit->second;
+                uint8_t want = (uint8_t)a;
+                auto it = map.find(m);
+                if (it != map.end() && it->second == want) {
+                    ext = want;   /* ALREADYALLOWED_FORWND (1) / ALREADYDISALLOWED_FORWND (2) */
+                } else if (it != map.end()) {
+                    it->second = want;
+                } else if (!tt::try_hash_insert_probe(map)) {
+                    if (map.empty()) wnd_msg_filters.erase(wit);
+                    oom = true;
+                } else {
+                    map.emplace(m, want);
+                }
+                __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
+            }
         }
     }
     __atomic_sub_fetch(&wnd_msg_filter_writers, 1u, __ATOMIC_RELEASE);
     if (dead) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (s && !tt_poke_copy((char *)s + 4, &ext, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
@@ -2745,14 +2770,30 @@ static WINAPI __attribute__((noinline)) bool prop_insert_locked(
     if (auto it = st.indices.find(w); it != st.indices.end()) {
         it->second.tail = p;
         it->second.count = new_cnt;
-        if (p->atom) it->second.map[prop_key(p->atom)] = p;
+        if (p->atom) {
+            uint32_t pk = prop_key(p->atom);
+            auto mit = it->second.map.find(pk);
+            if (mit != it->second.map.end()) mit->second = p;
+            else if (tt::try_hash_insert_probe(it->second.map)) it->second.map.emplace(pk, p);
+            else st.indices.erase(it);
+        }
     } else if (new_cnt > 8) {
-        prop_index &idx = st.indices[w];
-        idx.count = new_cnt;
-        idx.tail = p;
-        idx.map.reserve(16);
-        for (tt_prop *q = w->props; q; q = q->next)
-            if (q->atom) idx.map[prop_key(q->atom)] = q;
+        if (tt::try_hash_insert_probe(st.indices)) {
+            auto iit = st.indices.emplace(w, prop_index{}).first;
+            prop_index &idx = iit->second;
+            idx.count = new_cnt;
+            idx.tail = p;
+            bool idx_ok = true;
+            for (tt_prop *q = w->props; q; q = q->next) {
+                if (!q->atom) continue;
+                uint32_t pk = prop_key(q->atom);
+                auto qit = idx.map.find(pk);
+                if (qit != idx.map.end()) qit->second = q;
+                else if (tt::try_hash_insert_probe(idx.map)) idx.map.emplace(pk, q);
+                else { idx_ok = false; break; }
+            }
+            if (!idx_ok) st.indices.erase(iit);
+        }
     }
     return true;
 }
@@ -3085,13 +3126,25 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
+    bool oom = false;
     {
         PropStripe &st = prop_stripe_for(w);
         tt::ScopedFastRdLock l(st.lock);
         for (tt_prop *p = w->props; p; p = p->next) {
-            prop_snap s = { p->name ? 0 : p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
-            out.push_back(std::move(s));
+            std::u16string nm;
+            if (p->name) {
+                size_t nlen = tt_wcslen(p->name);
+                if (!tt::try_str_reserve(nm, nlen)) { oom = true; break; }
+                nm.assign((const char16_t *)p->name, nlen);
+            }
+            if (!tt::try_vec_grow(out, out.size() + 1)) { oom = true; break; }
+            out.push_back({ p->name ? 0 : p->atom, std::move(nm), p->data });
         }
+    }
+    if (oom) {
+        out.clear();
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
     }
     /* Win11 26100 resolves global string atoms (>= 0xC000) to their string names in EnumProps* */
     auto ggan = (UINT (WINAPI *)(WORD, WCHAR *, int))U32M_CACHED_BUILTIN("kernel32", "GlobalGetAtomNameW");
@@ -3424,8 +3477,10 @@ static WINAPI HWND window_from_point_impl(POINT pt, bool send_hittest, bool call
             pthread_mutex_lock(&win_lock);
             FOR_WINDOWS(c) {
                 if (!c->destroyed && c->visible && tt_is_child(c) && c->parent && c->parent != HWND_MESSAGE && !tt_window_get(c->parent)) {
-                    if (std::find(fparents.v->begin(), fparents.v->end(), c->parent) == fparents.v->end())
+                    if (std::find(fparents.v->begin(), fparents.v->end(), c->parent) == fparents.v->end()) {
+                        if (!tt::try_vec_grow(*fparents.v, fparents.v->size() + 1)) break;
                         fparents.v->push_back(c->parent);
+                    }
                 }
             }
             pthread_mutex_unlock(&win_lock);
@@ -4351,10 +4406,13 @@ static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int 
                 size_t pos = s->v.size();
                 s->v.push_back({ h, after, x, y, cx, cy, flags });
                 if (!s->index.empty()) {
-                    s->index[h] = pos;
+                    if (tt::try_hash_insert_probe(s->index)) s->index.emplace(h, pos);
+                    else s->index.clear();
                 } else if (s->v.size() > 8u) {
-                    s->index.reserve(16u);
-                    for (size_t i = 0; i < s->v.size(); i++) s->index[s->v[i].h] = i;
+                    for (size_t i = 0; i < s->v.size(); i++) {
+                        if (!tt::try_hash_insert_probe(s->index)) { s->index.clear(); break; }
+                        s->index.emplace(s->v[i].h, i);
+                    }
                 }
             }
         }

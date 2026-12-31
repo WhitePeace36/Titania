@@ -536,6 +536,11 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
     ContextState *st = new (std::nothrow) ContextState();
     if (!st) return nullptr;
     pthread_mutex_lock(&g_wt_mu);
+    if (!tt::try_vec_grow(g_contexts, g_contexts.size() + 1)) {
+        pthread_mutex_unlock(&g_wt_mu);
+        delete st;
+        return nullptr;
+    }
     st->handle = (HCTX)(uintptr_t)(g_next_hctx++);
     st->owner = hWnd;
     st->ctx = *lc;
@@ -667,12 +672,11 @@ static WINAPI BOOL tt_WTOverlap(HCTX hCtx, BOOL fToTop)
     auto it = std::find_if(g_contexts.begin(), g_contexts.end(), [&](ContextState *c) { return c->handle == hCtx; });
     if (it == g_contexts.end()) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
     ContextState *st = *it;
-    g_contexts.erase(it);
     if (fToTop) {
-        g_contexts.insert(g_contexts.begin(), st);
+        std::rotate(g_contexts.begin(), it, it + 1);
         st->ctx.lcStatus |= CXS_ONTOP;
     } else {
-        g_contexts.push_back(st);
+        std::rotate(it, it + 1, g_contexts.end());
         st->ctx.lcStatus &= ~CXS_ONTOP;
     }
     pthread_mutex_unlock(&g_wt_mu);

@@ -571,7 +571,12 @@ void bind_video_surface(HWND hwnd, const VideoSurfacePtr &surf)
 {
     if (!hwnd || !surf) return;
     tt::ScopedLock l(g_vid_map_lock);
-    g_vid_surfaces[hwnd] = surf;
+    auto it = g_vid_surfaces.find(hwnd);
+    if (it != g_vid_surfaces.end()) {
+        it->second = surf;
+    } else if (tt::try_hash_insert_probe(g_vid_surfaces)) {
+        g_vid_surfaces.emplace(hwnd, surf);
+    }
 }
 
 void blit_video_hwnd(HWND hwnd, const VideoSurfacePtr &surf)

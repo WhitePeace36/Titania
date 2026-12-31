@@ -829,6 +829,7 @@ static WINAPI BOOL tt_ShellRegisterHotKey(HWND hWnd, int id, UINT fsModifiers, U
         return FALSE;
     }
     DWORD tid = current_tid();
+    bool oom = false;
     pthread_mutex_lock(&g_u32_sh_lock);
     prune_dead_windows_locked();
     if (!w || !window_dead(w)) {
@@ -844,10 +845,21 @@ static WINAPI BOOL tt_ShellRegisterHotKey(HWND hWnd, int id, UINT fsModifiers, U
             }
         }
         if (!updated) {
-            g_shell_hotkeys.push_back({ w, hWnd, tid, id, fsModifiers, vk, hWndTarget, 0u });
+            if (!tt::try_vec_grow(g_shell_hotkeys, g_shell_hotkeys.size() + 1)) {
+                oom = true;
+            } else {
+                g_shell_hotkeys.push_back({ w, hWnd, tid, id, fsModifiers, vk, hWndTarget, 0u });
+            }
         }
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
+    if (oom) {
+        typedef BOOL (WINAPI *uhk_t)(HWND, int);
+        static void *uhk_slot = nullptr;
+        if (auto pUhk = u32_fn<uhk_t>(&uhk_slot, "user32", "UnregisterHotKey")) pUhk(hWnd, id);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1132,12 +1144,35 @@ static WINAPI BOOL tt_FrostCrashedWindow(HWND hwndToFrost, HWND hwndOwner)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    g_frosted_windows[w] = hwndOwner;
-    if (wOwner && wOwner != w) {
+    auto fit = g_frosted_windows.find(w);
+    const bool need_frost = (fit == g_frosted_windows.end());
+    const bool do_bij = (wOwner && wOwner != w);
+    size_t need = 0, b = 0;
+    if (need_frost && (!tt::hash_insert_probe_bytes(g_frosted_windows, &b) || __builtin_add_overflow(need, b, &need))) {
+        pthread_mutex_unlock(&g_u32_sh_lock);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (do_bij) {
+        if (!tt::hash_insert_probe_bytes(g_crashed_to_frost, &b) || __builtin_add_overflow(need, b, &need) ||
+            !tt::hash_insert_probe_bytes(g_frost_to_crashed, &b) || __builtin_add_overflow(need, b, &need)) {
+            pthread_mutex_unlock(&g_u32_sh_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
+    if (need && !tt::try_alloc_probe(need)) {
+        pthread_mutex_unlock(&g_u32_sh_lock);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (fit != g_frosted_windows.end()) fit->second = hwndOwner;
+    else g_frosted_windows.emplace(w, hwndOwner);
+    if (do_bij) {
         evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, w);
         evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wOwner);
-        g_crashed_to_frost[w] = wOwner;
-        g_frost_to_crashed[wOwner] = w;
+        g_crashed_to_frost.emplace(w, wOwner);
+        g_frost_to_crashed.emplace(wOwner, w);
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;
@@ -1219,7 +1254,17 @@ static WINAPI BOOL tt_RegisterErrorReportingDialog(HWND hwnd, DWORD dwFlags)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    g_wer_dialogs[w] = dwFlags;
+    auto it = g_wer_dialogs.find(w);
+    if (it != g_wer_dialogs.end()) {
+        it->second = dwFlags;
+    } else {
+        if (!tt::try_hash_insert_probe(g_wer_dialogs)) {
+            pthread_mutex_unlock(&g_u32_sh_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_wer_dialogs.emplace(w, dwFlags);
+    }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;
 }
@@ -1306,7 +1351,17 @@ static WINAPI NTSTATUS tt_ConsoleControl(DWORD Command, void *ConsoleInformation
                 status = U32_STATUS_INVALID_HANDLE;
                 break;
             }
-            g_console_wnd_owners[w] = { cwo.dwProcessId, cwo.dwThreadId };
+            auto it = g_console_wnd_owners.find(w);
+            if (it != g_console_wnd_owners.end()) {
+                it->second = { cwo.dwProcessId, cwo.dwThreadId };
+            } else {
+                if (!tt::try_hash_insert_probe(g_console_wnd_owners)) {
+                    pthread_mutex_unlock(&g_u32_sh_lock);
+                    status = (NTSTATUS)0xC0000017u; /* STATUS_NO_MEMORY */
+                    break;
+                }
+                g_console_wnd_owners.emplace(w, decltype(g_console_wnd_owners)::mapped_type{ cwo.dwProcessId, cwo.dwThreadId });
+            }
             pthread_mutex_unlock(&g_u32_sh_lock);
         }
         __atomic_add_fetch(&g_console_control_seq, 1u, __ATOMIC_RELAXED);
@@ -1385,15 +1440,22 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
     tt_thread *target = nullptr;
     std::vector<tt_thread *> live_threads;
 
+    bool oom = false;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (!t->finished) {
+                if (!tt::try_vec_grow(live_threads, live_threads.size() + 1)) { oom = true; break; }
                 tt_thread_ref(t);
                 live_threads.push_back(t);
                 if (t->tid == tt_linux_id(tid)) target = t;
             }
         }
+    }
+    if (oom) {
+        for (tt_thread *t : live_threads) tt_thread_unref(t);
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
 
     HWND found = nullptr;

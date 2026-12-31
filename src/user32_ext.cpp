@@ -139,7 +139,11 @@ HANDLE new_accel(std::vector<ACCEL_> e)
         idx = accel_free.back();
         accel_free.pop_back();
     } else {
-        if (accel_slots.size() >= MAX_ACCEL_HANDLES) { delete a; return nullptr; }
+        if (accel_slots.size() >= MAX_ACCEL_HANDLES || !tt::try_vec_grow(accel_slots, accel_slots.size() + 1)) {
+            delete a;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         idx = accel_slots.size();
         accel_slots.push_back({});
     }
@@ -193,7 +197,8 @@ static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
     delete accel_slots[idx].a;
     accel_slots[idx].a = nullptr;
     accel_slots[idx].handle = nullptr;
-    accel_free.push_back((uint32_t)idx);
+    if (tt::try_vec_grow(accel_free, accel_free.size() + 1))
+        accel_free.push_back((uint32_t)idx);
     return TRUE;
 }
 static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
@@ -204,7 +209,11 @@ static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
         accel_table *a = get_accel_locked(h);
         if (!a) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return 0; }
         if (!out) return (int)a->e.size();
-        e.assign(a->e.begin(), a->e.begin() + (n < (int)a->e.size() ? (n > 0 ? n : 0) : (int)a->e.size()));
+        size_t take = n < (int)a->e.size() ? (size_t)(n > 0 ? n : 0) : a->e.size();
+        if (take) {
+            if (!tt::try_vec_grow(e, take)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            e.assign(a->e.begin(), a->e.begin() + (ptrdiff_t)take);
+        }
     }
     if (!e.empty()) {
         if (!tt_probe_write_array(out, e.size(), sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
@@ -479,6 +488,7 @@ void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4])
         auto it = glass_map.find(w->hwnd);
         if (it == glass_map.end()) {
             if (!any && !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_SHEET)) return;
+            if (!tt::try_hash_insert_probe(glass_map)) return;
             dwm_glass_state st; memcpy(st.m, mg, 16);
             glass_map.emplace(w->hwnd, st);
             __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELEASE);
@@ -517,6 +527,7 @@ void tt_window_set_glass_attr(tt_window *w, DWORD a, DWORD val)
         else if (a == 1029 /* DWMWA_MICA_EFFECT */) st.mica = val != 0;
         if (!(st == before)) {
             if (it == glass_map.end()) {
+                if (!tt::try_hash_insert_probe(glass_map)) return;
                 glass_map.emplace(w->hwnd, st);
                 __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELEASE);
             } else it->second = st;

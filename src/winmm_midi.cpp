@@ -859,11 +859,22 @@ bool alsa_discovery_allowed()
     return true;
 }
 
+static bool try_push_midi_port(std::vector<MidiPort> &v, PortKind kind, const char *name, int cid, int pid)
+{
+    size_t len = name ? strlen(name) : 0u;
+    std::string s;
+    if (!tt::try_str_reserve(s, len)) return false;
+    if (len) s.assign(name, len);
+    if (!tt::try_vec_grow(v, v.size() + 1)) return false;
+    v.push_back({ kind, std::move(s), cid, pid });
+    return true;
+}
+
 void ensure_ports_locked()
 {
     if (!ports_inited) {
         ports_inited = true;
-        out_ports.push_back({ PORT_SYNTH, "Microsoft GS Wavetable Synth", -1, -1 });
+        try_push_midi_port(out_ports, PORT_SYNTH, "Microsoft GS Wavetable Synth", -1, -1);
         if (alsa_discovery_allowed() && load_alsa()) {
             snd_seq_t *seq = nullptr;
             if (alsa.p_snd_seq_open(&seq, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK) == 0 && seq) {
@@ -884,13 +895,13 @@ void ensure_ports_locked()
                             if (cap & SND_SEQ_PORT_CAP_NO_EXPORT) continue;
                             int pid = alsa.p_snd_seq_port_info_get_port(pinfo);
                             const char *pname = alsa.p_snd_seq_port_info_get_name(pinfo);
-                            std::string label = pname && *pname ? pname : (cname && *cname ? cname : "PipeWire MIDI");
+                            const char *label = pname && *pname ? pname : (cname && *cname ? cname : "PipeWire MIDI");
                             if ((cap & (SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE)) ==
                                 (SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE))
-                                out_ports.push_back({ PORT_ALSA_SEQ, label, cid, pid });
+                                try_push_midi_port(out_ports, PORT_ALSA_SEQ, label, cid, pid);
                             if ((cap & (SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ)) ==
                                 (SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ))
-                                in_ports.push_back({ PORT_ALSA_SEQ, label, cid, pid });
+                                try_push_midi_port(in_ports, PORT_ALSA_SEQ, label, cid, pid);
                         }
                     }
                 }
@@ -902,8 +913,8 @@ void ensure_ports_locked()
     }
     if (!virtual_added && virtual_midi_enabled()) {
         virtual_added = true;
-        out_ports.push_back({ PORT_VIRTUAL, "Titania Virtual MIDI Out", -1, -1 });
-        in_ports.push_back({ PORT_VIRTUAL, "Titania Virtual MIDI In", -1, -1 });
+        try_push_midi_port(out_ports, PORT_VIRTUAL, "Titania Virtual MIDI Out", -1, -1);
+        try_push_midi_port(in_ports, PORT_VIRTUAL, "Titania Virtual MIDI In", -1, -1);
     }
 }
 
@@ -2708,6 +2719,11 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
         MidiIn *m = u.get();
         if (!m) { drained_undo.end(); delete drained; return MMSYSERR_INVALHANDLE; }
         tt::ScopedLock l(in_lock);
+        if (!tt::try_vec_grow(*drained, m->queued.size())) {
+            drained_undo.end();
+            delete drained;
+            return MMSYSERR_NOMEM;
+        }
         m->running = false;
         cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
         uint64_t now = tt_monotonic_100ns_ms();

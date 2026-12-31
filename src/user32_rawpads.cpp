@@ -13,6 +13,7 @@
 #include "user32_rawpads.h"
 #include "util/hid_pad_report.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 
 uint64_t tt_user32::raw_pad_rt[3] __attribute__((aligned(8)));
@@ -184,6 +185,7 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
         bool do_follow = false;
         {
             tt::ScopedLock l(pads_lock);
+            if (!tt::try_vec_grow(pads, pads.size() + 1)) { coming = true; continue; }
             pads.push_back(p);
             announce(*p, 1);
             if (wake_fd >= 0) {
@@ -254,7 +256,8 @@ static void *reader(void *arg)
                     if (on) follow(*p);
                     else { tt::ScopedLock l(pads_lock); p->live = p->synced = false; }
                 } else {
-                    hid_pads.push_back(p);
+                    if (tt::try_vec_grow(hid_pads, hid_pads.size() + 1))
+                        hid_pads.push_back(p);
                 }
             }
         }

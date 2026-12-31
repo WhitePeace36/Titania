@@ -1306,7 +1306,15 @@ public:
             pending_by_opset.clear();
             pending_count = 0;
         } else {
-            due.reserve(pending_count);
+            due.clear();
+            if (!tt::try_vec_grow(due, pending_count)) {
+                {
+                    tt::ScopedLock cl(commit_mx);
+                    if (!spare_commit) { spare_commit = scope; scope = nullptr; }
+                }
+                delete scope;
+                return E_OUTOFMEMORY;
+            }
             for (auto &kv : pending_by_opset)
                 for (Pending &p : kv.second) due.push_back(std::move(p));
             pending_by_opset.clear();

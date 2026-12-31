@@ -1183,7 +1183,8 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         if (cl) { cl->Stop(); cl->Reset(); }
         {
             tt::ScopedLock l(w->lock);
-            for (auto &q : w->queue) { hdr_done(q.hdr); done->push_back(q.hdr); }
+            bool done_ok = tt::try_vec_grow(*done, w->queue.size());
+            for (auto &q : w->queue) { hdr_done(q.hdr); if (done_ok) done->push_back(q.hdr); }
             w->queue.clear(); w->pending.clear();
             w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->held = 0; w->loop_start = (size_t)-1; w->break_loop = false;
             w->dec_pos = w->dec_frames = 0;

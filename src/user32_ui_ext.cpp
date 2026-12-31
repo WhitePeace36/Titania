@@ -576,7 +576,13 @@ static WINAPI BOOL tt_RegisterShellHookWindow(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
-    g_shell_hooks.insert(hwnd);
+    if (g_shell_hooks.find(hwnd) == g_shell_hooks.end()) {
+        if (!tt::try_hash_insert_probe(g_shell_hooks)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_shell_hooks.insert(hwnd);
+    }
     uext_sync_hwnd_live_locked();
     return TRUE;
 }
@@ -1378,10 +1384,23 @@ static WINAPI BOOL tt_SetSystemCursor(HCURSOR hcur, DWORD id)
         return FALSE;
     }
     HCURSOR prev = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(uext_lock);
-        prev = g_sys_cursors[id];
-        g_sys_cursors[id] = copy;
+        auto it = g_sys_cursors.find(id);
+        if (it != g_sys_cursors.end()) {
+            prev = it->second;
+            it->second = copy;
+        } else if (!tt::try_hash_insert_probe(g_sys_cursors)) {
+            oom = true;
+        } else {
+            g_sys_cursors.emplace(id, copy);
+        }
+    }
+    if (oom) {
+        if (copy != hcur && pDc) pDc(copy);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     if (prev && pDc) pDc(prev);
     if (copy != hcur && pDc) pDc(hcur);
@@ -1450,7 +1469,24 @@ static WINAPI BOOL tt_UserHandleGrantAccess(HANDLE hUserHandle, HANDLE hJob, BOO
     tt::ScopedLock l(uext_lock);
     if (is_hwnd) {
         if (bGrant) {
-            g_job_hwnd_grants[hJob].insert((HWND)hUserHandle);
+            auto it = g_job_hwnd_grants.find(hJob);
+            bool inserted_outer = false;
+            if (it == g_job_hwnd_grants.end()) {
+                if (!tt::try_hash_insert_probe(g_job_hwnd_grants)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                it = g_job_hwnd_grants.emplace(hJob, decltype(g_job_hwnd_grants)::mapped_type{}).first;
+                inserted_outer = true;
+            }
+            if (it->second.find((HWND)hUserHandle) == it->second.end()) {
+                if (!tt::try_hash_insert_probe(it->second)) {
+                    if (inserted_outer) g_job_hwnd_grants.erase(it);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                it->second.insert((HWND)hUserHandle);
+            }
         } else {
             auto it = g_job_hwnd_grants.find(hJob);
             if (it != g_job_hwnd_grants.end()) {
@@ -1461,7 +1497,24 @@ static WINAPI BOOL tt_UserHandleGrantAccess(HANDLE hUserHandle, HANDLE hJob, BOO
         uext_sync_hwnd_live_locked();
     } else {
         if (bGrant) {
-            g_job_other_grants[hJob].insert(hUserHandle);
+            auto it = g_job_other_grants.find(hJob);
+            bool inserted_outer = false;
+            if (it == g_job_other_grants.end()) {
+                if (!tt::try_hash_insert_probe(g_job_other_grants)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                it = g_job_other_grants.emplace(hJob, decltype(g_job_other_grants)::mapped_type{}).first;
+                inserted_outer = true;
+            }
+            if (it->second.find(hUserHandle) == it->second.end()) {
+                if (!tt::try_hash_insert_probe(it->second)) {
+                    if (inserted_outer) g_job_other_grants.erase(it);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                it->second.insert(hUserHandle);
+            }
         } else {
             auto it = g_job_other_grants.find(hJob);
             if (it != g_job_other_grants.end()) {
@@ -1501,8 +1554,16 @@ static WINAPI BOOL tt_WINNLSEnableIME(HWND hwnd, BOOL bFlag)
     tt::ScopedLock l(uext_lock);
     bool prev = true;
     auto it = g_winnls_enabled.find(hwnd);
-    if (it != g_winnls_enabled.end()) prev = it->second;
-    g_winnls_enabled[hwnd] = (bFlag != FALSE);
+    if (it != g_winnls_enabled.end()) {
+        prev = it->second;
+        it->second = (bFlag != FALSE);
+    } else {
+        if (!tt::try_hash_insert_probe(g_winnls_enabled)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_winnls_enabled.emplace(hwnd, bFlag != FALSE);
+    }
     uext_sync_hwnd_live_locked();
     return prev ? TRUE : FALSE;
 }
@@ -1689,6 +1750,10 @@ static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e,
         size_t sz = g_delegated_input.size();
         g_delegated_input_prune_at = std::max<size_t>(4096, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
+    if (!tt::try_hash_insert_probe(g_delegated_input)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     g_delegated_input.emplace(src, dst);
     uext_sync_hwnd_live_locked();
     return TRUE;
@@ -1829,7 +1894,15 @@ static BOOL set_shell_window_common(HWND hwnd, HWND hwndListView, bool set_lv)
         tt::ScopedLock l(uext_lock);
         auto it = g_shell_hwnds.find(desk);
         if (it != g_shell_hwnds.end() && it->second && tt_window_get(it->second)) return FALSE;
-        g_shell_hwnds[desk] = hwnd;
+        if (it != g_shell_hwnds.end()) {
+            it->second = hwnd;
+        } else {
+            if (!tt::try_hash_insert_probe(g_shell_hwnds)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_shell_hwnds.emplace(desk, hwnd);
+        }
         g_shell_hwnd = hwnd;
         if (set_lv) g_shell_lv_hwnd = hwndListView;
         uext_sync_hwnd_live_locked();
@@ -1897,7 +1970,9 @@ static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
     DWORD masked = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
-    g_sys_thread_flags[tid] = masked;
+    auto it = g_sys_thread_flags.find(tid);
+    if (it != g_sys_thread_flags.end()) it->second = masked;
+    else if (tt::try_hash_insert_probe(g_sys_thread_flags)) g_sys_thread_flags.emplace(tid, masked);
     uext_sync_tid_live_locked();
 }
 static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); return TRUE; }
@@ -1958,7 +2033,16 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
     int val = cMessagesMax ? cMessagesMax : 8;
-    g_msg_queue_size[tid] = val;
+    auto it = g_msg_queue_size.find(tid);
+    if (it != g_msg_queue_size.end()) {
+        it->second = val;
+    } else {
+        if (!tt::try_hash_insert_probe(g_msg_queue_size)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_msg_queue_size.emplace(tid, val);
+    }
     uext_sync_tid_live_locked();
     return TRUE;
 }
@@ -1980,14 +2064,22 @@ static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
         g_launch_fg_policy.erase(pid);
         return TRUE;
     }
-    if (g_launch_fg_policy.size() >= g_launch_fg_policy_prune_at &&
-        g_launch_fg_policy.find(pid) == g_launch_fg_policy.end()) {
+    auto fit = g_launch_fg_policy.find(pid);
+    if (fit != g_launch_fg_policy.end()) {
+        fit->second = policy;
+        return TRUE;
+    }
+    if (g_launch_fg_policy.size() >= g_launch_fg_policy_prune_at) {
         for (auto it = g_launch_fg_policy.begin(); it != g_launch_fg_policy.end(); )
             it = !tt_process_scope(tt_linux_id(it->first)) ? g_launch_fg_policy.erase(it) : std::next(it);
         size_t sz = g_launch_fg_policy.size();
         g_launch_fg_policy_prune_at = std::max<size_t>(4096, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
-    g_launch_fg_policy[pid] = policy;
+    if (!tt::try_hash_insert_probe(g_launch_fg_policy)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    g_launch_fg_policy.emplace(pid, policy);
     return TRUE;
 }
 
@@ -2042,9 +2134,19 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
         backup[i] = pGsc ? pGsc((int)i) : 0;
     }
     if (pSsc) pSsc((int)n, idx.data(), apply.data());
-    tt::ScopedLock l(uext_lock);
-    ULONG_PTR handle = ++g_next_syscolor_handle;
-    g_saved_sys_colors[handle] = std::move(backup);
+    ULONG_PTR handle = 0;
+    {
+        tt::ScopedLock l(uext_lock);
+        if (tt::try_alloc_probe(sizeof(decltype(g_saved_sys_colors)::value_type) + 64u)) {
+            handle = ++g_next_syscolor_handle;
+            g_saved_sys_colors.emplace(handle, std::move(backup));
+        }
+    }
+    if (!handle) {
+        if (pSsc) pSsc((int)n, idx.data(), backup.data());
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     return handle;
 }
 
@@ -2052,7 +2154,16 @@ static WINAPI BOOL tt_SetSystemMenu(HWND hwnd, HMENU hMenu)
 {
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
-    g_sys_menus[hwnd] = hMenu;
+    auto it = g_sys_menus.find(hwnd);
+    if (it != g_sys_menus.end()) {
+        it->second = hMenu;
+    } else {
+        if (!tt::try_hash_insert_probe(g_sys_menus)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_sys_menus.emplace(hwnd, hMenu);
+    }
     uext_sync_hwnd_live_locked();
     return TRUE;
 }
@@ -2071,7 +2182,8 @@ bool tt_user32_get_comp_attr(tt_window *w, DWORD attrib, std::vector<uint8_t> &o
     if (wit == g_comp_attrs.end()) return false;
     auto ait = wit->second.find(attrib);
     if (ait == wit->second.end()) return false;
-    out = ait->second;
+    if (!tt::try_vec_grow(out, ait->second.size())) return false;
+    out.assign(ait->second.begin(), ait->second.end());
     return true;
 }
 
@@ -2169,9 +2281,24 @@ static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid, void *psi
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::u16string key((const char16_t *)name_buf);
+    std::u16string key;
+    size_t klen = tt_wcslen(name_buf);
+    if (!tt::try_str_reserve(key, klen)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    key.assign((const char16_t *)name_buf, klen);
     tt::ScopedLock l(uext_lock);
-    g_winsta_users[key] = winsta_user_rec{ lv.lo, lv.hi, std::move(sid) };
+    auto it = g_winsta_users.find(key);
+    if (it != g_winsta_users.end()) {
+        it->second = winsta_user_rec{ lv.lo, lv.hi, std::move(sid) };
+    } else {
+        if (!tt::try_hash_insert_probe(g_winsta_users)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_winsta_users.emplace(std::move(key), winsta_user_rec{ lv.lo, lv.hi, std::move(sid) });
+    }
     return TRUE;
 }
 
@@ -2195,9 +2322,23 @@ WINAPI HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
     DWORD tid = pGtid();
     HANDLE hh = pSwh(idHook, lpfn, nullptr, tid);
     if (hh) {
-        tt::ScopedLock l(uext_lock);
-        g_legacy_hooks.push_back({ idHook, lpfn, hh, tid });
-        uext_sync_tid_live_locked();
+        bool oom = false;
+        {
+            tt::ScopedLock l(uext_lock);
+            if (!tt::try_vec_grow(g_legacy_hooks, g_legacy_hooks.size() + 1)) {
+                oom = true;
+            } else {
+                g_legacy_hooks.push_back({ idHook, lpfn, hh, tid });
+                uext_sync_tid_live_locked();
+            }
+        }
+        if (oom) {
+            typedef BOOL (WINAPI *uwh_t)(HANDLE);
+            static void *s_uwh;
+            if (auto pUwh = u_fn<uwh_t>(&s_uwh, "user32", "UnhookWindowsHookEx")) pUwh(hh);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     return hh;
 }
@@ -2316,8 +2457,15 @@ static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd)
         return FALSE;
     }
     tt::ScopedLock l(uext_lock);
-    if (fConvert) g_intercept_windows.insert(hwnd);
-    else g_intercept_windows.erase(hwnd);
+    if (fConvert) {
+        if (g_intercept_windows.find(hwnd) == g_intercept_windows.end()) {
+            if (!tt::try_hash_insert_probe(g_intercept_windows)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_intercept_windows.insert(hwnd);
+        }
+    } else g_intercept_windows.erase(hwnd);
     uext_sync_hwnd_live_locked();
     return TRUE;
 }
@@ -2381,8 +2529,15 @@ static WINAPI BOOL tt_RegisterTouchpadCapableThread(BOOL fCapable)
     auto pGtid = u_fn<DWORD (WINAPI *)(void)>(&s_gtid, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
-    if (fCapable) g_touchpad_threads.insert(tid);
-    else g_touchpad_threads.erase(tid);
+    if (fCapable) {
+        if (g_touchpad_threads.find(tid) == g_touchpad_threads.end()) {
+            if (!tt::try_hash_insert_probe(g_touchpad_threads)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_touchpad_threads.insert(tid);
+        }
+    } else g_touchpad_threads.erase(tid);
     uext_sync_tid_live_locked();
     return TRUE;
 }
@@ -2394,8 +2549,15 @@ static WINAPI BOOL tt_RegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapable)
         return FALSE;
     }
     tt::ScopedLock l(uext_lock);
-    if (fCapable) g_touchpad_windows.insert(hwnd);
-    else g_touchpad_windows.erase(hwnd);
+    if (fCapable) {
+        if (g_touchpad_windows.find(hwnd) == g_touchpad_windows.end()) {
+            if (!tt::try_hash_insert_probe(g_touchpad_windows)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_touchpad_windows.insert(hwnd);
+        }
+    } else g_touchpad_windows.erase(hwnd);
     uext_sync_hwnd_live_locked();
     return TRUE;
 }
