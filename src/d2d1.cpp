@@ -568,12 +568,12 @@ static void submit_batch_cleanup(void *p);
 static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_end, tt::UnwindUndo *outer_undo)
 {
     if (!b) return;
-    tt::UnwindUndo again_end(nullptr, submit_batch_retire_at_end, /*at_end=*/true);
     tt::UnwindUndo again(nullptr, submit_batch_cleanup);
+    tt::UnwindUndo again_end(nullptr, submit_batch_retire_at_end, /*at_end=*/true);
     {
         tt::NoStop ns;
-        again_end.held(b);
         again.held(b);
+        again_end.held(b);
         if (outer_end) outer_end->end();
         if (outer_undo) outer_undo->end();
     }
@@ -615,8 +615,8 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
     }
     {
         tt::NoStop ns;
-        again.end();
         again_end.end();
+        again.end();
     }
     delete b;
 }

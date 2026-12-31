@@ -1456,6 +1456,7 @@ public:
 
         /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
         FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false, false, nullptr };
+        tt::UnwindUndo fs_undo(nullptr, FinishState::drop);
         tt::UnwindUndo fs_end(nullptr, [](void *p) {
             if (!p || !tt_unwind_ending) return;
             auto *s = static_cast<FinishState *>(p);
@@ -1492,6 +1493,7 @@ public:
             for (auto *n : on_completed_) {
                 if (n) { n->addref(); fs->completed.push_back(n); }
             }
+            fs_undo.held(fs);
             fs_end.held(fs);
         }
         lk2.unlock();
@@ -1526,8 +1528,6 @@ public:
             return;
         }
 
-        /* Outer guarantee: even if a Completed action handler itself unwinds, state/WM_QUIT/refs finish cleanly. */
-        refs.hold(fs, FinishState::drop);
         /* Inner guarantee on SEH unwind during drain_work_items/ShutdownCompleted: still complete ShutdownQueueAsync actions. */
         tt::UnwindUndo complete_undo((void *)fs, [](void *p) {
             if (!p || tt_unwind_ending) return;
@@ -1564,7 +1564,12 @@ public:
             cur->mark_completed();
             refs.undo(cur);
         }
-        fs_end.end();
+        {
+            tt::NoStop ns;
+            fs_end.end();
+            fs_undo.end();
+        }
+        FinishState::drop(fs);
     }
 
     void consume_shutdown_msg_ref()

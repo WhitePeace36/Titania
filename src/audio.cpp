@@ -700,12 +700,12 @@ template <class T> struct AudioCbState : AudioRetireNode {
     {
         auto *st = static_cast<AudioCbState<T> *>(rn);
         if (!st || tt_unwind_ending) return;
-        tt::UnwindUndo end_u(nullptr, audio_retire_item_at_end, /*at_end=*/true);
         tt::UnwindUndo retry(nullptr, [](void *p) { run_cleanup(static_cast<AudioRetireNode *>(p)); }, false);
+        tt::UnwindUndo end_u(nullptr, audio_retire_item_at_end, /*at_end=*/true);
         {
             tt::NoStop ns;
-            end_u.held(st);
             retry.held(st);
+            end_u.held(st);
             if (outer_end) outer_end->end();
             if (outer_undo) outer_undo->end();
         }
@@ -724,8 +724,8 @@ template <class T> struct AudioCbState : AudioRetireNode {
         }
         {
             tt::NoStop ns;
-            retry.end();
             end_u.end();
+            retry.end();
         }
         delete st;
     }
