@@ -774,7 +774,7 @@ struct Device {
     pthread_cond_t cv;
     HANDLE thread = nullptr;
     HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut/waveIn handle, opened before the thread starts */
-    bool stop_req = false, running = false, recording = false, paused = false, repeat = false;
+    bool stop_req = false, stopping = false, running = false, recording = false, paused = false, repeat = false;
     std::vector<BYTE> rec_buf;
     double rec_limit_ms = 0;
     double pos_ms = 0, from_ms = 0, to_ms = 0;
@@ -1385,45 +1385,67 @@ void midi_play(MciIoState *st)
         ((UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT))wapi("midiOutUnprepareHeader"))(mo, &h, sizeof h);
     };
     auto notes_off = [&] { for (unsigned c = 0; c < 16; c++) mshort(mo, 0xB0 | c | 123 << 8); };
-    struct UnlockGuard {
-        pthread_mutex_t &m;
-        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
-        ~UnlockGuard() { pthread_mutex_lock(&m); }
-    };
-    {
-        tt::ScopedLock l(d->lock);
-        for (;;) {
-            double from = d->pos_ms, to = d->to_ms, sp = d->speed();
-            size_t i = 0;
-            /* chase: controller, program and pitch state and SysEx before the start, without notes */
-            for (; i < d->events.size() && d->events[i].ms < from && !d->stop_req; i++) {
-                const MidiEv &e = d->events[i];
-                UnlockGuard u(d->lock);
-                if (e.kind == 0 && (e.msg & 0xF0) != 0x90 && (e.msg & 0xF0) != 0x80 && (e.msg & 0xF0) != 0xA0) mshort(mo, e.msg);
+    for (;;) {
+        double from, to, sp;
+        size_t n_ev;
+        {
+            tt::ScopedLock l(d->lock);
+            from = d->pos_ms; to = d->to_ms; sp = d->speed();
+            n_ev = d->events.size();
+        }
+        size_t i = 0;
+        /* chase: controller, program and pitch state and SysEx before the start, without notes */
+        for (; i < n_ev && d->events[i].ms < from; i++) {
+            {
+                tt::ScopedLock l(d->lock);
+                if (d->stop_req) break;
+            }
+            const MidiEv &e = d->events[i];
+            if (e.kind == 0 && (e.msg & 0xF0) != 0x90 && (e.msg & 0xF0) != 0x80 && (e.msg & 0xF0) != 0xA0) mshort(mo, e.msg);
+            else if (e.kind == 1) mlong(e.sysex);
+        }
+        uint64_t t0 = tt_monotonic_100ns();
+        bool was_muted;
+        {
+            tt::ScopedLock l(d->lock);
+            d->started_at = t0;
+            was_muted = d->muted;
+        }
+        auto now_ms = [&] { return from + (double)(tt_monotonic_100ns() - t0) / 10000.0 * sp; };
+        for (; i < n_ev && d->events[i].ms <= to && !tt_process_only_exiter(); ) {
+            const MidiEv &e = d->events[i];
+            bool send_notes_off = false, send_ev = false;
+            uint64_t when = 0;
+            {
+                tt::ScopedLock l(d->lock);
+                if (d->stop_req) break;
+                if (d->muted != was_muted) {
+                    was_muted = d->muted;
+                    if (was_muted) send_notes_off = true;
+                }
+                if (!send_notes_off) {
+                    double now = now_ms();
+                    if (e.ms > now) {
+                        cond_wait_us(&d->cv, &d->lock, (int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1);
+                        continue;
+                    }
+                    if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
+                        when = t0 + (uint64_t)((e.ms - from) / sp * 10000.0);
+                        send_ev = true;
+                    }
+                }
+            }
+            if (send_notes_off) { notes_off(); continue; }   /* set audio all off: at once */
+            if (send_ev) {
+                /* stamped with its due time: the timer's wake-up jitter does not reach the output */
+                if (e.kind == 0) tt_midi_short_at(mo, e.msg, when);
                 else if (e.kind == 1) mlong(e.sysex);
             }
-            uint64_t t0 = tt_monotonic_100ns();
-            d->started_at = t0;
-            bool was_muted = d->muted;
-            auto now_ms = [&] { return from + (double)(tt_monotonic_100ns() - t0) / 10000.0 * sp; };
-            for (; i < d->events.size() && d->events[i].ms <= to && !d->stop_req && !tt_process_only_exiter(); ) {
-                if (d->muted != was_muted) { was_muted = d->muted; if (was_muted) { UnlockGuard u(d->lock); notes_off(); } }   /* set audio all off: at once */
-                const MidiEv &e = d->events[i];
-                double now = now_ms();
-                if (e.ms > now) {
-                    cond_wait_us(&d->cv, &d->lock, (int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1);
-                    continue;
-                }
-                if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
-                    uint64_t when = t0 + (uint64_t)((e.ms - from) / sp * 10000.0);
-                    UnlockGuard u(d->lock);
-                    /* stamped with its due time: the timer's wake-up jitter does not reach the output */
-                    if (e.kind == 0) tt_midi_short_at(mo, e.msg, when);
-                    else if (e.kind == 1) mlong(e.sysex);
-                }
-                i++;
-            }
-            /* wait out the end position (the last notes' time) */
+            i++;
+        }
+        /* wait out the end position (the last notes' time) */
+        {
+            tt::ScopedLock l(d->lock);
             while (!d->stop_req && !tt_process_only_exiter()) {
                 double now = now_ms();
                 if (now >= to) break;
@@ -1705,38 +1727,77 @@ MCIERROR save_wave_file(Device *d, const str &path)
 }
 
 /* ends playback (the position stays where it got to); a pending play notification is aborted.
- * Returns false if ExitProcess prevented joining the player thread (caller must not free d). */
-bool stop_player(Device *d, bool abort_notify = true)
+ * Drops cmd_lock (via lk) while joining the player/recorder thread so concurrent/re-entrant MCI calls
+ * never deadlock on cmd_lock. Caller must keep d alive (d->waiters > 0). Returns false if ExitProcess
+ * prevented joining the player thread (caller must not free d). */
+bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock *lk = nullptr, uint64_t only_gen = 0)
 {
-    HANDLE t;
-    {
-        tt::ScopedLock l(d->lock);
-        if (!d->thread) return true;
-        if (d->running && !d->paused) {
-            double p = d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed();
-            d->pos_ms = (d->recording && d->rec_limit_ms <= 0.0) ? p : std::min(d->to_ms, p);
+    for (;;) {
+        HANDLE t = nullptr;
+        {
+            tt::ScopedLock l(d->lock);
+            if (only_gen && d->play_gen != only_gen) return true;
+            if (d->stopping) {
+                if (tt_process_only_exiter()) return false;
+                l.unlock();
+                CmdUnlock u(lk);
+                tt::ScopedLock l2(d->lock);
+                while (d->stopping && (!only_gen || d->play_gen == only_gen) && !tt_process_only_exiter())
+                    tt_cond_wait_look(&d->cv, &d->lock);
+                continue;
+            }
+            if (!d->thread) return true;
+            if (d->running && !d->paused) {
+                double p = d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed();
+                d->pos_ms = (d->recording && d->rec_limit_ms <= 0.0) ? p : std::min(d->to_ms, p);
+            }
+            d->stop_req = true;
+            if (tt_process_only_exiter()) {
+                d->running = false;
+                d->recording = false;
+                d->stop_req = false;
+                HWND nh = (abort_notify && d->notify_pending) ? d->notify_hwnd : nullptr;
+                UINT nid = d->id;
+                if (nh) d->notify_pending = false;
+                l.unlock();
+                pthread_cond_broadcast(&d->cv);
+                if (nh) { CmdUnlock u(lk); post_notify(nh, MCI_NOTIFY_ABORTED, nid); }
+                return false;
+            }
+            t = d->thread;
+            d->thread = nullptr;
+            d->stopping = true;
         }
-        d->stop_req = true;
-        t = d->thread;
+        pthread_cond_broadcast(&d->cv);
+        tt::UnwindUndo stop_undo(d, [](void *p) {
+            auto *dev = static_cast<Device *>(p);
+            tt::PlainLock l(dev->lock);
+            dev->stopping = false;
+            dev->running = false;
+            dev->recording = false;
+            dev->stop_req = false;
+            pthread_cond_broadcast(&dev->cv);
+        }, /*at_end=*/true);
+        {
+            CmdUnlock u(lk);
+            K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);   /* joined: never freed under it */
+            K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
+        }
+        HWND nh = nullptr;
+        UINT nid = 0;
+        {
+            tt::ScopedLock l(d->lock);
+            stop_undo.end();
+            d->stopping = false;
+            d->running = false;
+            d->recording = false;
+            d->stop_req = false;
+            if (abort_notify && d->notify_pending) { nh = d->notify_hwnd; nid = d->id; d->notify_pending = false; }
+            pthread_cond_broadcast(&d->cv);
+        }
+        if (nh) { CmdUnlock u(lk); post_notify(nh, MCI_NOTIFY_ABORTED, nid); }
+        return true;
     }
-    pthread_cond_broadcast(&d->cv);
-    if (tt_process_only_exiter()) {
-        tt::ScopedLock l(d->lock);
-        d->running = false;
-        d->recording = false;
-        d->stop_req = false;
-        if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
-        return false;
-    }
-    K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);   /* joined: never freed under it */
-    K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
-    tt::ScopedLock l(d->lock);
-    d->thread = nullptr;
-    d->running = false;
-    d->recording = false;
-    d->stop_req = false;
-    if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
-    return true;
 }
 MCIERROR start_player(Device *d)
 {
@@ -1800,21 +1861,29 @@ void destroy_video_hwnds(HWND vh, HWND ch, tt::UnwindLock *lk)
     destroy_hwnd(ch);
     destroy_hwnd(vh);
 }
-/* closes a device; a thread waiting in "play ... wait" frees it when it wakes */
+void retire_mci_waiter_unwind(void *p);
+/* closes a device; a thread waiting in "play ... wait" or stop_player frees it when it wakes */
 void destroy(Device *d, tt::UnwindLock *lk = nullptr)
 {
-    bool joined = stop_player(d);
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
+    tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
+    {
+        tt::ScopedLock l(d->lock);
+        if (d->closed) return;
+        d->closed = true;
+        d->waiters++;
+        wait_undo.held(d);
+        pthread_cond_broadcast(&d->cv);
+    }
+    bool joined = stop_player(d, true, lk);
     HWND vh = d->video_hwnd, ch = d->child_hwnd;
     d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
     bool has_waiters = false;
     {
         tt::ScopedLock l(d->lock);
+        wait_undo.end();
+        d->waiters--;
         has_waiters = d->waiters != 0;
-        if (has_waiters) {
-            d->closed = true;
-            pthread_cond_broadcast(&d->cv);
-        }
     }
     if (has_waiters || !joined) {
         destroy_video_hwnds(vh, ch, lk);
@@ -1829,6 +1898,25 @@ struct PendingHwnd { HWND h; PendingHwnd *next; };
 PendingHwnd *pending_orphan_hwnds = nullptr;
 void drain_closed_orphans(void);
 TT_RETIRE_DRAIN_HOOK(g_mci_orphan_drain_hook, drain_closed_orphans)
+void retire_mci_waiter_unwind(void *p)
+{
+    Device *dev = (Device *)p;
+    if (!dev) return;
+    bool orphan = false;
+    {
+        tt::PlainLock l(dev->lock);
+        dev->waiters--;
+        orphan = dev->closed && dev->waiters == 0;
+    }
+    if (orphan) {
+        {
+            tt::PlainLock ol(orphan_lock);
+            dev->next_orphan = closed_orphans;
+            __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_mci_orphan_drain_hook);
+    }
+}
 void drain_closed_orphans(void)
 {
     if (__builtin_expect(!__atomic_load_n(&closed_orphans, __ATOMIC_ACQUIRE), 1)) return;
@@ -1883,18 +1971,55 @@ void drain_closed_orphans_lk(tt::UnwindLock *lk)
         destroy_video_hwnds(h, nullptr, lk);
     }
 }
+Device *by_id(UINT id) { for (auto *d : devices) if (d->id == id) return d; return nullptr; }
+Device *by_alias(const str &a) { for (auto *d : devices) if (ieq(d->alias, a)) return d; return nullptr; }
 /* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
 void reap(tt::UnwindLock *lk = nullptr)
 {
     drain_closed_orphans_lk(lk);
-    std::vector<Device *> z;
-    for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) z.push_back(d); }
-    for (auto *d : z) {
-        if (std::find(devices.begin(), devices.end(), d) != devices.end()) destroy(d, lk);
+    std::vector<UINT> z;
+    for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) z.push_back(d->id); }
+    for (UINT zid : z) {
+        Device *d = by_id(zid);
+        if (!d) continue;
+        bool ok;
+        { tt::ScopedLock l(d->lock); ok = d->zombie && !d->waiters; }
+        if (ok) destroy(d, lk);
     }
 }
-Device *by_id(UINT id) { for (auto *d : devices) if (d->id == id) return d; return nullptr; }
-Device *by_alias(const str &a) { for (auto *d : devices) if (ieq(d->alias, a)) return d; return nullptr; }
+/* Stops a device's player/recorder thread with cmd_lock released while pinning d via waiters,
+ * then re-validates d by id. Returns false if the device was closed concurrently. */
+bool stop_player_cmd(Device *&d, UINT id, bool abort_notify, tt::UnwindLock *lk, uint64_t only_gen = 0)
+{
+    tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
+    {
+        tt::ScopedLock l(d->lock);
+        if ((only_gen && d->play_gen != only_gen) || (!d->thread && !d->stopping)) return true;
+        d->waiters++;
+        wait_undo.held(d);
+    }
+    stop_player(d, abort_notify, lk, only_gen);
+    bool is_closed, last_waiter;
+    {
+        tt::ScopedLock l(d->lock);
+        wait_undo.end();
+        d->waiters--;
+        is_closed = d->closed;
+        last_waiter = (d->waiters == 0);
+    }
+    if (is_closed) {
+        if (last_waiter) {
+            HWND vh = d->video_hwnd, ch = d->child_hwnd;
+            d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
+            delete d;
+            destroy_video_hwnds(vh, ch, lk);
+        }
+        d = nullptr;
+        return false;
+    }
+    d = by_id(id);
+    return d != nullptr;
+}
 
 /* ------------------------------------------------------------------ time formats */
 bool valid_format(Device *d, DWORD f)
@@ -2222,7 +2347,9 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             tt_guest_read(&cb, &p->dwCallback, sizeof cb);   /* read without d->lock */
             notify = (HWND)cb;
         }
-        stop_player(d);
+        /* Bump play_gen before dropping cmd_lock so any MCI_WAIT waiter sees superseded immediately. */
+        { tt::ScopedLock l(d->lock); d->play_gen++; pthread_cond_broadcast(&d->cv); }
+        if (!stop_player_cmd(d, id, true, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         {
             tt::ScopedLock l(d->lock);
             d->pos_ms = d->from_ms = from; d->to_ms = to;
@@ -2251,24 +2378,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_WAIT) {
             /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
              * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
-            tt::UnwindUndo wait_undo(nullptr, [](void *p) {
-                Device *dev = (Device *)p;
-                if (!dev) return;
-                bool orphan = false;
-                {
-                    tt::PlainLock l(dev->lock);
-                    dev->waiters--;
-                    orphan = dev->closed && dev->waiters == 0;
-                }
-                if (orphan) {
-                    {
-                        tt::PlainLock ol(orphan_lock);
-                        dev->next_orphan = closed_orphans;
-                        __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
-                    }
-                    tt_retire_drain_mark(&g_mci_orphan_drain_hook);
-                }
-            }, /*at_end=*/true);
+            tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
             {
                 tt::ScopedLock l(d->lock);
                 if (d->play_gen != gen) return 0;   /* superseded while showing video window */
@@ -2302,7 +2412,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (superseded) return 0;   /* superseded by another play: that one keeps playing (bug: the waiter stopped it) */
             bool z, paused;
             { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
-            if (!paused) stop_player(d, false);
+            if (!paused) {
+                if (!stop_player_cmd(d, id, false, cx.lk, gen)) return 0;
+                { tt::ScopedLock l(d->lock); if (d->play_gen != gen) return 0; z = d->zombie; }
+            }
             if (z) destroy(d, cx.lk);
         }
         return 0;
@@ -2314,12 +2427,12 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             bool was = false;
             { tt::ScopedLock l(d->lock); was = d->running; }
             if (was) {
-                stop_player(d, false);
+                if (!stop_player_cmd(d, id, false, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
                 tt::ScopedLock l(d->lock);
                 d->paused = true;
             }
         } else {
-            stop_player(d);
+            if (!stop_player_cmd(d, id, true, cx.lk)) return 0;
             { tt::ScopedLock l(d->lock); d->paused = false; }
             if (d->auto_open) { destroy(d, cx.lk); return 0; }
         }
@@ -2339,7 +2452,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (!n) return MCIERR_MISSING_PARAMETER;
         double len = d->length(), to = flags & MCI_SEEK_TO_END ? len : 0;
         if (flags & MCI_TO) { DWORD dwTo = 0; tt_guest_read(&dwTo, &p->dwTo, sizeof dwTo); to = to_ms(d, dwTo); if (to > len + 0.5) return MCIERR_OUTOFRANGE; }
-        stop_player(d);
+        if (!stop_player_cmd(d, id, true, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         {
             tt::ScopedLock l(d->lock);
             d->pos_ms = to; d->paused = false;
@@ -2370,7 +2483,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_TO) { DWORD dwTo = 0; tt_guest_read(&dwTo, &p->dwTo, sizeof dwTo); limit_ms = to_ms(d, dwTo); }
         HWND rec_cb = nullptr;
         if ((flags & MCI_NOTIFY) && p) { DWORD_PTR cb = 0; tt_guest_read(&cb, &p->dwCallback, sizeof cb); rec_cb = (HWND)cb; }
-        stop_player(d);
+        { tt::ScopedLock l(d->lock); d->play_gen++; pthread_cond_broadcast(&d->cv); }
+        if (!stop_player_cmd(d, id, true, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         d->rec_buf.clear();
         d->data_len = 0;
         d->pos_ms = 0;
@@ -2381,24 +2495,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         }
         if (MCIERROR r2 = start_recorder(d, limit_ms)) return r2;
         if (flags & MCI_WAIT) {
-            tt::UnwindUndo wait_undo(nullptr, [](void *p) {
-                Device *dev = (Device *)p;
-                if (!dev) return;
-                bool orphan = false;
-                {
-                    tt::PlainLock l(dev->lock);
-                    dev->waiters--;
-                    orphan = dev->closed && dev->waiters == 0;
-                }
-                if (orphan) {
-                    {
-                        tt::PlainLock ol(orphan_lock);
-                        dev->next_orphan = closed_orphans;
-                        __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
-                    }
-                    tt_retire_drain_mark(&g_mci_orphan_drain_hook);
-                }
-            }, /*at_end=*/true);
+            tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
             uint64_t my_gen;
             {
                 tt::ScopedLock l(d->lock);
@@ -2433,7 +2530,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (superseded) return 0;
             bool z, paused;
             { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
-            if (!paused) stop_player(d, false);
+            if (!paused) {
+                if (!stop_player_cmd(d, id, false, cx.lk, my_gen)) return 0;
+                { tt::ScopedLock l(d->lock); if (d->play_gen != my_gen) return 0; z = d->zombie; }
+            }
             if (z) destroy(d, cx.lk);
         }
         return 0;
@@ -2459,7 +2559,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             path = d->element;
         }
         if (path.empty()) return MCIERR_UNNAMED_RESOURCE;
-        stop_player(d);
+        if (!stop_player_cmd(d, id, true, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         if (MCIERROR r2 = save_wave_file(d, path)) return r2;
         d->element = path;
         d->is_new = false;
@@ -2617,7 +2717,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (!tempo || tempo > 10000) return MCIERR_OUTOFRANGE;
             bool was;
             { tt::ScopedLock l(d->lock); was = d->running && !d->paused; }
-            if (was) stop_player(d, false);
+            if (was && !stop_player_cmd(d, id, false, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
             d->tempo_bpm = tempo;
             if (was) if (MCIERROR r2 = start_player(d)) return r2;
         }
@@ -2950,7 +3050,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         int64_t dst_fr = (flags & MCI_DGV_STEP_REVERSE) ? (cur_fr - (int64_t)n) : (cur_fr + (int64_t)n);
         if (dst_fr < 0 || dst_fr > max_fr) return MCIERR_OUTOFRANGE;
         if (!(flags & MCI_TEST)) {
-            stop_player(d);
+            if (!stop_player_cmd(d, id, true, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
             double dst_ms = dst_fr == max_fr ? d->length() : (double)dst_fr * 1000.0 / fps;
             {
                 tt::ScopedLock l(d->lock);

@@ -198,6 +198,7 @@ template <class F> HRESULT Listener3D::set(DWORD apply, F f)
     f(d->lis.pend);
     if (apply == DS3D_IMMEDIATE) {
         f(d->lis.cur);
+        d->lis.basis_dirty = true;
         for (Buffer *b : d->buffers) if (b->flags & DSBCAPS_CTRL3D) b->stale3d = true;
     } else d->lis.dirty = true;
     return DS_OK_;
@@ -323,7 +324,7 @@ HRESULT WINAPI Listener3D::CommitDeferredSettings()
     Device *d = o_->dev;
     DsGuard l(d->lock);
     bool all = d->lis.dirty;
-    if (all) { d->lis.cur = d->lis.pend; d->lis.dirty = false; }
+    if (all) { d->lis.cur = d->lis.pend; d->lis.dirty = false; d->lis.basis_dirty = true; }
     for (Buffer *b : d->buffers) {
         if (!(b->flags & DSBCAPS_CTRL3D)) continue;
         if (b->dirty3d) { b->cur3d = b->pend3d; b->dirty3d = false; b->stale3d = true; }

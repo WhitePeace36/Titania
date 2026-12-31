@@ -557,6 +557,8 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
     for (unsigned i = 1; i < nspk; i++)   /* sort by azimuth */
         for (unsigned j = i; j > 0 && spk_az[j - 1] > spk_az[j]; j--) { std::swap(spk_az[j - 1], spk_az[j]); std::swap(spk_ch[j - 1], spk_ch[j]); }
     buffers.reserve(64);
+    (void)tt::try_vec_grow(pend, pend.size() + 64);
+    (void)tt::try_vec_grow(recalc_jobs, recalc_jobs.size() + 64);
     client->Start();
     addref();   /* the mixer thread's reference, dropped in shutdown() */
     thread = start_thread([](void *p) WINAPI -> DWORD {
@@ -564,33 +566,69 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
         t_mixer_dev.set(d);
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
+        std::vector<HANDLE> ev_out;
+        (void)tt::try_vec_grow(ev_out, ev_out.size() + 64);
+        std::vector<Buffer *> recalc_pins;
+        (void)tt::try_vec_grow(recalc_pins, recalc_pins.size() + 64);
         tt::UnwindUndo fx_undo(d, fx_mixer_unwind, /*at_end=*/true);
         for (tt_own_thread own;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, d->keep.active() ? 10 : d->rests ? INFINITE : 100) == 0) break;
-            d->lock.lock();
+            /* Run WASAPI GetCurrentPadding off Device::lock (client/render are owned by this thread until shutdown joins it). */
             UINT32 pad = 0;
-            HRESULT hr = d->dead ? E_FAIL : d->client->GetCurrentPadding(&pad);
+            HRESULT hr = __atomic_load_n(&d->dead, __ATOMIC_ACQUIRE) ? E_FAIL : d->client->GetCurrentPadding(&pad);
+            d->lock.lock();
+            if (d->dead) hr = E_FAIL;
             if (hr == S_OK) d->held = pad;
             const bool sounds = d->sounds() || d->watched;
             d->watched = false;
             if (d->rests && sounds) { d->rests = false; d->lead_in = true; d->step_at = d->mixed; d->step_time = tt_qpc_fast_100ns(); }
+            UINT32 release_n = 0;
+            DWORD release_flags = 0;
             if (hr == S_OK && !d->rests && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
                 if (pad) d->lead_in = false;
-                for (Buffer *b : d->buffers) if (b->stale3d && b->playing) b->recalc();
-                if (!d->lead_in) d->run_app_fx(n);
+                d->recalc_stale_unlocked(recalc_pins);
+                if (!d->dead && !d->lead_in) d->run_app_fx(n);
+                bool can_render = !d->dead;
+                bool is_lead_in = d->lead_in;
+                d->lock.unlock();
+                /* Drop recalc buffer pins off-lock before mix_pass so Buffer::pins stays exact in mix_end. */
+                for (Buffer *rb : recalc_pins) rb->iface_down();
+                recalc_pins.clear();
                 BYTE *out = nullptr;
-                if (!d->dead && d->render->GetBuffer(n, &out) == S_OK) {
-                    if (d->lead_in) d->mixed += n; else d->mix_pass((float *)out, n);
-                    d->render->ReleaseBuffer(n, d->lead_in ? 2 /* AUDCLNT_BUFFERFLAGS_SILENT */ : 0);
+                HRESULT gb_hr = can_render ? d->render->GetBuffer(n, &out) : E_FAIL;
+                if (gb_hr == S_OK && is_lead_in) {
+                    d->render->ReleaseBuffer(n, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
+                    d->lock.lock();
+                    d->mixed += n;
                     d->held = pad + n;
+                } else {
+                    d->lock.lock();
+                    if (gb_hr == S_OK && !d->dead) {
+                        d->mix_pass((float *)out, n);
+                        d->held = pad + n;
+                        release_n = n;
+                        release_flags = 0;
+                    } else if (gb_hr == S_OK) {
+                        release_n = n;
+                        release_flags = 2 /* AUDCLNT_BUFFERFLAGS_SILENT */;
+                    }
                 }
                 d->silent = sounds ? 0 : d->silent + n;
                 d->rests = d->silent >= 2 * d->rate;
             }
-            if (d->npend) d->flush_events();
+            if (d->npend) d->take_events_locked(ev_out);
             const UINT32 left = d->held;
             d->lock.unlock();
+            if (release_n) d->render->ReleaseBuffer(release_n, release_flags);
+            if (!ev_out.empty()) {
+                for (HANDLE eh : ev_out) k32().SetEvent(eh);
+                ev_out.clear();
+            }
+            if (!recalc_pins.empty()) {
+                for (Buffer *rb : recalc_pins) rb->iface_down();
+                recalc_pins.clear();
+            }
             d->drop_jobs();
             if (hr == tt::AUDIO_DEVICE_LOST || d->keep.active()) d->renew(hr == tt::AUDIO_DEVICE_LOST, left);
         }
@@ -647,10 +685,12 @@ void Device::shutdown()
             /* final IDirectSound::Release() on this device's mixer thread: cannot join itself;
              * signal quit and let the mixer thread close its handle and drop its ref on exit */
             lock.lock();
-            dead = true;
+            __atomic_store_n(&dead, true, __ATOMIC_RELEASE);
             self_shutdown = true;
-            if (client) client->Stop();
+            IAudioClient_ *cl = client;
+            if (cl) cl->AddRef();
             lock.unlock();
+            if (cl) { cl->Stop(); cl->Release(); }
             k32().SetEvent(quit);
             return;
         }
@@ -666,10 +706,12 @@ void Device::shutdown()
         thread = nullptr;
         release();   /* the thread's reference */
     }
+    IAudioClient_ *cl = nullptr;
     lock.lock();
-    dead = true;
-    if (client) client->Stop();
+    __atomic_store_n(&dead, true, __ATOMIC_RELEASE);
+    cl = client;
     lock.unlock();
+    if (cl) cl->Stop();
 }
 
 /* ------------------------------------------------------------------ buffers */
@@ -727,15 +769,16 @@ WINAPI void Buffer::iface_down()
     destroy(this);
 }
 
-/* volume, pan, frequency and the 3D model -> step and channel matrix (device lock held) */
-void Buffer::recalc()
+/* Pure 3D/2D matrix + step calculation using the cached listener orthonormal basis (safe to run off-lock). */
+static void compute_recalc(const Device *dev, const Listener &lis, bool primary, bool is3d, const DS3DBUFFER &B,
+                           LONG vol, LONG pan, DWORD freq, DWORD flags, const Fmt &fmt,
+                           float (&mat)[MAX_CH][MAX_CH], uint64_t *out_step, float *out_doppler)
 {
-    stale3d = false;
     double f = (double)(primary ? fmt.rate : freq);
     float m3[MAX_CH];
-    if (!primary && is3d()) {
-        const DS3DLISTENER &L = dev->lis.cur;
-        const DS3DBUFFER &B = cur3d;
+    float doppler = 1.0f;
+    if (!primary && is3d) {
+        const DS3DLISTENER &L = lis.cur;
         bool headrel = B.dwMode == DS3DMODE_HEADRELATIVE;
         V3 rel = headrel ? v3(B.vPosition) : v3(B.vPosition) - v3(L.vPosition);
         float dist = len(rel);
@@ -755,18 +798,12 @@ void Buffer::recalc()
                 else if (ang > in && out > in) mb += B.lConeOutsideVolume * (ang - in) / (out - in);
             }
         }
-        /* direction in the listener's frame (left-handed: x right, y up, z ahead) */
+        /* direction in the listener's cached orthonormal frame (left-handed: x right, y up, z ahead) */
         float x, z;
         if (headrel) { x = rel.x; z = rel.z; }
-        else {
-            V3 front = norm(v3(L.vOrientFront)), top = v3(L.vOrientTop);
-            top = norm(top - front * dot(top, front));
-            V3 right = cross(top, front);
-            x = dot(rel, right); z = dot(rel, front);
-        }
+        else { x = dot(rel, lis.right); z = dot(rel, lis.front); }
         float az = (x == 0 && z == 0) ? 0.0f : atan2f(x, z);
         pan_direction(dev, az, mute ? 0.0f : mb_gain(mb), m3);
-        doppler = 1.0f;
         if (dist > 0 && L.flDopplerFactor > 0) {
             V3 u = rel * (1.0f / dist);
             float k = L.flDistanceFactor * L.flDopplerFactor, c = SPEED_OF_SOUND;
@@ -779,13 +816,64 @@ void Buffer::recalc()
         f *= doppler;
         for (unsigned o = 0; o < MAX_CH; o++) for (unsigned s = 0; s < MAX_CH; s++) mat[o][s] = s < fmt.ch ? m3[o] / fmt.ch : 0.0f;
     } else {
-        doppler = 1.0f;
         matrix_2d(dev, fmt, primary ? 0 : vol, primary ? 0 : pan, mat);
     }
     if (f < (double)DSBFREQUENCY_MIN) f = DSBFREQUENCY_MIN;
     if (f > (double)DSBFREQUENCY_MAX) f = DSBFREQUENCY_MAX;
-    step = (uint64_t)(f / dev->rate * (double)ONE + 0.5);
-    if (!step) step = 1;
+    uint64_t st = (uint64_t)(f / dev->rate * (double)ONE + 0.5);
+    if (!st) st = 1;
+    *out_step = st;
+    *out_doppler = doppler;
+}
+
+/* volume, pan, frequency and the 3D model -> step and channel matrix (device lock held) */
+void Buffer::recalc()
+{
+    stale3d = false;
+    if (dev->lis.basis_dirty) dev->lis.update_basis();
+    compute_recalc(dev, dev->lis, primary, is3d(), cur3d, vol, pan, freq, flags, fmt, mat, &step, &doppler);
+}
+
+/* Batch-recompute stale playing buffers off Device::lock so 64-256 3D voices never stall game setters. */
+void Device::recalc_stale_unlocked(std::vector<Buffer *> &drop_pins)
+{
+    recalc_jobs.clear();
+    if (lis.basis_dirty) lis.update_basis();
+    Listener lis_snap = lis;
+    for (Buffer *b : buffers) {
+        if (!b->stale3d || !b->playing) continue;
+        if (recalc_jobs.size() < recalc_jobs.capacity() || tt::try_vec_grow(recalc_jobs, recalc_jobs.size() + 1)) {
+            if (!b->iface_try_up()) continue;
+            b->stale3d = false;
+            RecalcJob j{};
+            j.b = b; j.cur3d = b->cur3d; j.vol = b->vol; j.pan = b->pan;
+            j.freq = b->freq; j.flags = b->flags; j.fmt = b->fmt;
+            j.primary = b->primary; j.is3d = b->is3d();
+            recalc_jobs.push_back(j);
+        } else {
+            b->recalc();
+        }
+    }
+    if (recalc_jobs.empty()) return;
+    lock.unlock();
+    for (RecalcJob &j : recalc_jobs)
+        compute_recalc(this, lis_snap, j.primary, j.is3d, j.cur3d, j.vol, j.pan, j.freq, j.flags, j.fmt, j.mat, &j.step, &j.doppler);
+    lock.lock();
+    for (const RecalcJob &j : recalc_jobs) {
+        if (!j.b->stale3d) {
+            memcpy(j.b->mat, j.mat, sizeof j.mat);
+            j.b->step = j.step;
+            j.b->doppler = j.doppler;
+        }
+        if (drop_pins.size() < drop_pins.capacity() || tt::try_vec_grow(drop_pins, drop_pins.size() + 1)) {
+            drop_pins.push_back(j.b);
+        } else {
+            lock.unlock();
+            j.b->iface_down();
+            lock.lock();
+        }
+    }
+    recalc_jobs.clear();
 }
 
 void Device::recalc_3d_all()

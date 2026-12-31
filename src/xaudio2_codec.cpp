@@ -10,10 +10,10 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include <limits.h>
 #include <new>
-#include <vector>
 
 struct tt_xa_codec;
 void tt_xa_codec_close(tt_xa_codec *c);
@@ -118,13 +118,20 @@ tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned blo
         tt_xa_codec_close(c);
         return nullptr;
     }
+    /* Pre-allocate packet staging buffer off-RT so normal xWMA/XMA2 decode does zero realloc on the audio thread. */
+    size_t pkt_sz = (tag == 0x166) ? 2048u : (block ? (size_t)block : 2048u);
+    size_t init_cap = pkt_sz + AV_INPUT_BUFFER_PADDING_SIZE;
+    c->padded = (uint8_t *)malloc(init_cap);
+    if (!c->padded) { tt_xa_codec_close(c); return nullptr; }
+    c->padded_cap = init_cap;
     return c;
 }
 
-/* decodes one packet and appends its samples (interleaved float, the voice's channels); frames added or -1 */
-int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vector<float> *out)
+/* decodes one packet and appends its samples (interleaved float, the voice's channels) into a fallible
+ * caller-owned FloatBuf (out_p/out_n/out_cap); returns frames added or -1. */
+int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, float **out_p, size_t *out_n, size_t *out_cap)
 {
-    if (!c || !out || !c->ctx || !c->pkt || !c->frm || !c->ch) return -1;
+    if (!c || !out_p || !out_n || !out_cap || !c->ctx || !c->pkt || !c->frm || !c->ch) return -1;
     if (data) {
         if (len > (unsigned)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) return -1;
         size_t need = (size_t)len + AV_INPUT_BUFFER_PADDING_SIZE;
@@ -134,7 +141,7 @@ int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vect
             c->padded = nb;
             c->padded_cap = need;
         }
-        if (len) memcpy(c->padded, data, len);
+        if (len && !tt_peek_copy(c->padded, data, len)) return -1;
         memset(c->padded + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
         c->pkt->data = c->padded;
         c->pkt->size = (int)len;
@@ -148,28 +155,32 @@ int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vect
         if (f->nb_samples < 0 || f->ch_layout.nb_channels <= 0 || !f->extended_data) return -1;
         if (f->nb_samples > INT_MAX - frames) return -1;
         unsigned fch = (unsigned)f->ch_layout.nb_channels, ns = (unsigned)f->nb_samples, ch = c->ch;
-        size_t base = out->size(), add_floats = 0, new_sz = 0, new_bytes = 0;
+        size_t base = *out_n, add_floats = 0, new_sz = 0, new_bytes = 0;
         if (!tt::checked_mul((size_t)ns, (size_t)ch, &add_floats) ||
             !tt::checked_add(base, add_floats, &new_sz) ||
             !tt::checked_mul(new_sz, sizeof(float), &new_bytes))
             return -1;
-        if (new_sz > out->capacity()) {
-            size_t cap = out->capacity();
-            size_t grow = (cap && cap <= SIZE_MAX / 2 && cap * 2 > new_sz) ? cap * 2 : new_sz;
+        if (new_sz > *out_cap) {
+            size_t cap = *out_cap;
+            size_t grow = (cap && cap <= SIZE_MAX / 2u && cap * 2u > new_sz) ? cap * 2u : new_sz;
             size_t grow_bytes = 0;
-            if (tt::checked_mul(grow, sizeof(float), &grow_bytes) && tt::try_alloc_probe(grow_bytes))
-                out->reserve(grow);
-            else if (tt::try_alloc_probe(new_bytes))
-                out->reserve(new_sz);
-            else
-                return -1;
+            float *nb = nullptr;
+            if (tt::checked_mul(grow, sizeof(float), &grow_bytes))
+                nb = (float *)realloc(*out_p, grow_bytes);
+            if (!nb && grow > new_sz) {
+                grow = new_sz;
+                nb = (float *)realloc(*out_p, new_bytes);
+            }
+            if (!nb) return -1;
+            *out_p = nb;
+            *out_cap = grow;
         }
-        out->resize(new_sz, 0.0f);
-        float *o = out->data() + base;
+        float *o = *out_p + base;
+        if (fch < ch) memset(o, 0, add_floats * sizeof(float));
         bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
         for (unsigned k = 0; k < ch && k < fch; k++) {
             const uint8_t *src = planar ? f->extended_data[k] : f->extended_data[0];
-            if (!src) { out->resize(base); return -1; }
+            if (!src) return -1;
             for (unsigned i = 0; i < ns; i++) {
                 size_t idx = planar ? i : (size_t)i * fch + k;
                 float v;
@@ -182,6 +193,7 @@ int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vect
                 o[(size_t)i * ch + k] = v;
             }
         }
+        *out_n = new_sz;
         frames += (int)ns;
     }
     return frames;
@@ -205,7 +217,7 @@ tt_xa_codec *tt_xa_codec_open(WORD, unsigned, unsigned, unsigned, unsigned, unsi
     TT_FIXME("xaudio2: built without FFmpeg: xWMA/XMA voices are unavailable\n");
     return nullptr;
 }
-int tt_xa_codec_decode(tt_xa_codec *, const BYTE *, unsigned, std::vector<float> *) { return -1; }
+int tt_xa_codec_decode(tt_xa_codec *, const BYTE *, unsigned, float **, size_t *, size_t *) { return -1; }
 void tt_xa_codec_flush(tt_xa_codec *) {}
 void tt_xa_codec_close(tt_xa_codec *) {}
 #endif

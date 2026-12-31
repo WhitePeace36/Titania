@@ -26850,3 +26850,15 @@ src/kernel32_vm.cpp                    ^test_ph1_vml_p0_1440\b
 src/ntdll_vm.cpp                       ^test_ph1_vml_p0_1440\b
 src/file_map.cpp                       ^test_ph1_vml_p0_1440\b
 tests/test_ph1_vml_p0_1440.c           ^test_ph1_vml_p0_1440\b
+src/winmm_mci.cpp                      ^test_ph1_aud_mci_midi_xa2_1440\b
+src/winmm_midi.cpp                     ^test_ph1_aud_mci_midi_xa2_1440\b
+src/xaudio2.cpp                        ^test_ph1_aud_mci_midi_xa2_1440\b
+src/xaudio2_codec.cpp                  ^test_ph1_aud_mci_midi_xa2_1440\b
+src/xaudio2_voice.cpp                  ^test_ph1_aud_mci_midi_xa2_1440\b
+src/xaudio2_internal.h                 ^test_ph1_aud_mci_midi_xa2_1440\b
+src/dsound.cpp                         ^test_ph1_aud_mci_midi_xa2_1440\b
+src/dsound_ds.cpp                      ^test_ph1_aud_mci_midi_xa2_1440\b
+src/dsound_capture.cpp                 ^test_ph1_aud_mci_midi_xa2_1440\b
+src/dsound_internal.h                  ^test_ph1_aud_mci_midi_xa2_1440\b
+src/audio.cpp                          ^test_ph1_aud_mci_midi_xa2_1440\b
+tests/test_ph1_aud_mci_midi_xa2_1440.c ^test_ph1_aud_mci_midi_xa2_1440\b

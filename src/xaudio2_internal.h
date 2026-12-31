@@ -28,7 +28,7 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 struct tt_xa_codec;
 tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
                               const BYTE *extra, unsigned extra_len);
-int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vector<float> *out);
+int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, float **out_p, size_t *out_n, size_t *out_cap);
 void tt_xa_codec_flush(tt_xa_codec *c);
 void tt_xa_codec_close(tt_xa_codec *c);
 
@@ -589,6 +589,13 @@ static WINAPI __attribute__((noinline, noipa, used, cold, section(".text"))) boo
         a = (a | 4095u) + 1;
     }
 }
+/* O(1) endpoint probe for SubmitSourceBuffer: validates first & last byte without faulting interior pages. */
+static WINAPI __attribute__((noinline, noipa, used, cold, section(".text"))) bool probe_r_ends(uintptr_t a, uintptr_t last)
+{
+    uint8_t b;
+    if (!tt_peek_u8((const void *)a, &b)) return false;
+    return (last == a) || tt_peek_u8((const void *)last, &b);
+}
 static WINAPI __attribute__((noinline, noipa, used)) bool probe_w_pages(uintptr_t a, uintptr_t last)
 {
     for (;;) {
@@ -604,6 +611,14 @@ static inline bool probe_r(const void *p, size_t n)
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
     if (last < a) return false;
     return probe_r_pages(a, last);
+}
+static inline bool probe_r_bounds(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    return probe_r_ends(a, last);
 }
 static inline bool probe_w(void *p, size_t n)
 {
@@ -774,7 +789,7 @@ struct Voice : Settings {
     FloatBuf blockbuf;
     /* compressed sources: the decoder, the decoded frames from cbase on, the next packet to decode */
     tt_xa_codec *codec = nullptr;
-    std::vector<float> cache;
+    FloatBuf cache;
     UINT64 cbase = 0;
     UINT32 next_pkt = 0;
     const BYTE *cdata = nullptr;
@@ -788,6 +803,7 @@ struct Voice : Settings {
      * no more callbacks or processing, freed at the end of the pass (Engine::doomed) */
     bool dead = false;
     uint32_t send_refcount = 0;        /* number of active sends targeting this voice */
+    uint32_t pending_refs = 0;         /* queued Pending ops referencing this voice as v or d */
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
     Voice() { for (float &v : chvol) v = 1.0f; }
     /* Pre-size DSP buffers off the real-time audio thread for normal 10 ms quantum/channel counts. */
@@ -798,18 +814,29 @@ struct Voice : Settings {
         UINT32 out_q = orate / 100u + 2u;
         UINT32 mch = out_ch > in_ch ? out_ch : in_ch;
         size_t sz = 0;
+        if (flags & XAUDIO2_VOICE_USEFILTER) {
+            if (tt::try_vec_grow(fstate, in_ch)) fstate.assign(in_ch, Svf{});
+        }
         if (kind == SOURCE) {
             if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) a.reserve(sz);
             if (has_fx && tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) b.reserve(sz);
             if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) rs.fifo.reserve(sz);
             if (fmt.tag == 2 && fmt.spb && tt::checked_mul((size_t)fmt.spb, (size_t)fmt.ch, &sz)) blockbuf.reserve(sz);
+            if (compressed(fmt)) {
+                size_t cframes = std::max<size_t>((size_t)in_rate / 10u, 8192u);
+                if (tt::checked_mul(cframes, (size_t)in_ch, &sz)) cache.reserve(sz);
+            }
             if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) tmp.reserve(sz);
         } else {
             if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) in.reserve(sz);
             if (has_fx && tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) { a.reserve(sz); b.reserve(sz); }
-            if (kind == SUBMIX && orate != in_rate) {
-                if (tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) rs.fifo.reserve(sz);
-                if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) mix_buf.reserve(sz);
+            if (kind == SUBMIX) {
+                UINT32 tq = out_q > in_q ? out_q : in_q;
+                if (tt::checked_mul((size_t)tq, (size_t)mch, &sz)) tmp.reserve(sz);
+                if (orate != in_rate) {
+                    if (tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) rs.fifo.reserve(sz);
+                    if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) mix_buf.reserve(sz);
+                }
             }
         }
     }
@@ -834,13 +861,20 @@ inline SendList::~SendList() { clear(); }
 struct VoiceList {
     std::vector<Voice *> v;
     std::unordered_map<const Voice *, size_t> idx;
-    void push_back(Voice *x) { idx[x] = v.size(); v.push_back(x); }
+    std::unordered_map<const IXAudio2Voice *, Voice *> by_iface;
+    void push_back(Voice *x)
+    {
+        idx[x] = v.size();
+        if (x->iface) by_iface[x->iface] = x;
+        v.push_back(x);
+    }
     void swap_pop(Voice *x)
     {
         auto it = idx.find(x);
         if (it == idx.end()) return;
         size_t pos = it->second;
         idx.erase(it);
+        if (x->iface) by_iface.erase(x->iface);
         Voice *last = v.back();
         v.pop_back();
         if (pos < v.size()) {
@@ -848,8 +882,13 @@ struct VoiceList {
             idx[last] = pos;
         }
     }
-    void clear() { v.clear(); idx.clear(); }
+    void clear() { v.clear(); idx.clear(); by_iface.clear(); }
     bool contains(const Voice *x) const { return idx.find(x) != idx.end(); }
+    Voice *find_iface(const IXAudio2Voice *i) const
+    {
+        auto it = by_iface.find(i);
+        return it == by_iface.end() ? nullptr : it->second;
+    }
     bool empty() const { return v.empty(); }
     size_t size() const { return v.size(); }
     Voice *back() const { return v.back(); }
@@ -866,6 +905,7 @@ enum PendingOp : uint8_t {
 };
 struct Pending {
     UINT32 opset = 0;
+    uint64_t seq = 0;
     Voice *v = nullptr, *d = nullptr;
     bool dropped = false;
     PendingOp op = OP_START;
@@ -959,7 +999,9 @@ public:
     VoiceList voices;   /* O(1) membership + swap-pop removal */
     Voice *master = nullptr;
     std::vector<IXAudio2EngineCallback *> cbs;
-    std::vector<Pending> pending;   /* operation sets */
+    std::unordered_map<UINT32, std::vector<Pending>> pending_by_opset;   /* operation sets indexed by opset ID */
+    size_t pending_count = 0;
+    uint64_t pending_seq = 0;
     /* CommitChanges running (innermost first): the operations it runs, so a voice destroyed meanwhile
      * drops its own. On the heap: an effect's SetParameters may leave the call by a jump. spare_commit: one to use again */
     struct CommitScope { Engine *e; std::vector<Pending> due; CommitScope *prev; } *committing = nullptr, *spare_commit = nullptr;
@@ -967,6 +1009,7 @@ public:
     static void retire_commit_scope(CommitScope *scope);     /* defined in xaudio2.cpp (non-COMDAT single TU) */
     /* the processing pass: the voices it walks, the submixes in stage order, voices destroyed during it
      * (reused buffers: no allocation per pass once they have grown) */
+    std::vector<Voice *> sorted_subs;   /* active submix voices kept in stage order on create/destroy */
     std::vector<Voice *> order, subs, doomed;
     std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
     std::vector<SendSnap> snap_sends;  /* reused by unlocked mix_to_sends */
@@ -1172,11 +1215,32 @@ public:
         case OP_RATIO: v->ratio = p.fval; break;
         }
     }
+    bool reserve_snap(size_t n_sends, size_t n_mat)
+    {
+        return (n_sends <= snap_sends.capacity() || tt::try_vec_grow(snap_sends, n_sends)) &&
+               (n_mat <= snap_mat.capacity() || tt::try_vec_grow(snap_mat, n_mat));
+    }
+    void add_submix_sorted(Voice *v)
+    {
+        auto it = std::upper_bound(sorted_subs.begin(), sorted_subs.end(), v->stage,
+            [](UINT32 st, const Voice *x) { return st < x->stage; });
+        sorted_subs.insert(it, v);
+        if (sorted_subs.size() > subs.capacity()) (void)tt::try_vec_grow(subs, sorted_subs.size());
+    }
+    void remove_submix_sorted(Voice *v)
+    {
+        auto it = std::find(sorted_subs.begin(), sorted_subs.end(), v);
+        if (it != sorted_subs.end()) sorted_subs.erase(it);
+    }
     Pending &push_pending(UINT32 opset, Voice *v, Voice *d, PendingOp op)
     {
-        pending.emplace_back();
-        Pending &p = pending.back();
-        p.opset = opset; p.v = v; p.d = d; p.op = op;
+        auto &vec = pending_by_opset[opset];
+        vec.emplace_back();
+        Pending &p = vec.back();
+        p.opset = opset; p.seq = ++pending_seq; p.v = v; p.d = d; p.op = op;
+        pending_count++;
+        if (v) v->pending_refs++;
+        if (d) d->pending_refs++;
         return p;
     }
     /* the pass that runs still sees this voice as it is now */
@@ -1206,7 +1270,9 @@ public:
     HRESULT commit(UINT32 opset)
     {
         EngineHold l(lock);
-        if (pending.empty()) return S_OK;
+        if (pending_count == 0) return S_OK;
+        if (opset != 0 /* XAUDIO2_COMMIT_ALL */ && pending_by_opset.find(opset) == pending_by_opset.end())
+            return S_OK;
         CommitScope *scope = nullptr;
         {
             tt::ScopedLock cl(commit_mx);
@@ -1216,12 +1282,29 @@ public:
         if (!scope) scope = new (std::nothrow) CommitScope;
         if (!scope) return E_OUTOFMEMORY;
         std::vector<Pending> &due = scope->due;
-        size_t keep = 0;
-        for (size_t i = 0; i < pending.size(); i++) {
-            if (opset == 0 /* XAUDIO2_COMMIT_ALL */ || pending[i].opset == opset) due.push_back(std::move(pending[i]));
-            else { if (keep != i) pending[keep] = std::move(pending[i]); keep++; }
+        if (opset != 0 /* XAUDIO2_COMMIT_ALL */) {
+            auto it = pending_by_opset.find(opset);
+            if (it != pending_by_opset.end()) {
+                due.swap(it->second);
+                pending_count -= due.size();
+                pending_by_opset.erase(it);
+            }
+        } else if (pending_by_opset.size() == 1) {
+            due.swap(pending_by_opset.begin()->second);
+            pending_by_opset.clear();
+            pending_count = 0;
+        } else {
+            due.reserve(pending_count);
+            for (auto &kv : pending_by_opset)
+                for (Pending &p : kv.second) due.push_back(std::move(p));
+            pending_by_opset.clear();
+            pending_count = 0;
+            std::sort(due.begin(), due.end(), [](const Pending &a, const Pending &b) { return a.seq < b.seq; });
         }
-        pending.resize(keep);
+        for (const Pending &p : due) {
+            if (p.v && p.v->pending_refs) p.v->pending_refs--;
+            if (p.d && p.d->pending_refs) p.d->pending_refs--;
+        }
         __atomic_store_n(&scope->e, this, __ATOMIC_RELEASE);
         {
             tt::ScopedLock cl(commit_mx);
@@ -1286,8 +1369,8 @@ public:
 
     Voice *find(IXAudio2Voice *i)
     {
-        for (Voice *v : voices) if (v->iface == i && !v->dead) return v;
-        return nullptr;
+        Voice *v = voices.find_iface(i);
+        return (v && !v->dead) ? v : nullptr;
     }
     bool alive(Voice *v)
     {

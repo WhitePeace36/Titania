@@ -35,9 +35,10 @@ public:
     std::vector<BYTE> wfx;
     bool capturing = false, looping = false, running = false;
     std::vector<DSBPOSITIONNOTIFY> notifies;
-    HANDLE pend[64];
-    unsigned npend = 0;
+    std::vector<HANDLE> pend;
     CaptureNotify notify_if{ this };
+
+    CaptureBuffer() { (void)tt::try_vec_grow(pend, pend.size() + 64); }
 
     ~CaptureBuffer()
     {
@@ -69,12 +70,16 @@ public:
         }
         delete this;
     }
-    void queue(HANDLE h) { if (!h) return; if (npend < 64) pend[npend++] = h; else k32().SetEvent(h); }
-    unsigned take_pend_locked(HANDLE hs[64])
+    void queue(HANDLE h)
     {
-        unsigned n = npend;
-        if (n) { memcpy(hs, pend, n * sizeof *hs); npend = 0; }
-        return n;
+        if (!h) return;
+        if (pend.size() < pend.capacity() || tt::try_vec_grow(pend, pend.size() + 1)) { pend.push_back(h); return; }
+        k32().SetEvent(h);
+    }
+    void take_pend_locked(std::vector<HANDLE> &out)
+    {
+        out.clear();
+        if (!pend.empty()) out.swap(pend);
     }
     void stop_locked()
     {
@@ -105,12 +110,13 @@ public:
     void run()
     {
         HANDLE hs[2] = { quit, event };
+        std::vector<HANDLE> hs_out;
+        (void)tt::try_vec_grow(hs_out, hs_out.size() + 64);
         bool rests = true;   /* until Start, the last Release or the end of the device */
         for (tt_own_thread own;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, keep.active() ? 10 : rests ? INFINITE : 100) == 0) break;
             bool lost = false;
-            HANDLE hs_out[64];
-            unsigned n_out = 0;
+            hs_out.clear();
             {
                 /* Serialize capture drain against Stop()'s Reset() in ctrl_lock -> lock order (H13A-5) */
                 tt::ScopedLock cl_guard(ctrl_lock);
@@ -130,7 +136,7 @@ public:
                         if (!capturing && running) { cl_stop = client; break; }
                     }
                     if (!cl_stop) {
-                        n_out = take_pend_locked(hs_out);
+                        take_pend_locked(hs_out);
                         rests = !running;
                     }
                 }
@@ -139,11 +145,11 @@ public:
                     cl_stop->Reset();
                     tt::ScopedLock l(lock);
                     running = false;
-                    n_out = take_pend_locked(hs_out);
+                    take_pend_locked(hs_out);
                     rests = !running;
                 }
             }
-            for (unsigned i = 0; i < n_out; i++) k32().SetEvent(hs_out[i]);
+            for (HANDLE h : hs_out) k32().SetEvent(h);
             if (lost || keep.active()) renew(lost);
         }
     }
@@ -254,8 +260,7 @@ public:
     }
     HRESULT WINAPI Stop() override
     {
-        HANDLE hs_out[64];
-        unsigned n_out = 0;
+        std::vector<HANDLE> hs_out;
         {
             tt::ScopedLock cl_guard(ctrl_lock);
             IAudioClient_ *cl = nullptr;
@@ -268,10 +273,10 @@ public:
             {
                 tt::ScopedLock l(lock);
                 if (cl) running = false;
-                n_out = take_pend_locked(hs_out);
+                take_pend_locked(hs_out);
             }
         }
-        for (unsigned i = 0; i < n_out; i++) k32().SetEvent(hs_out[i]);
+        for (HANDLE h : hs_out) k32().SetEvent(h);
         return DS_OK_;
     }
     HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) override

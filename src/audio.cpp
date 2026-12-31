@@ -2921,7 +2921,10 @@ private:
                     cap_full_ = true;
                 }
                 size_t need = (size_t)period_frames_ * fmt_.block;
-                if (staging2_.size() < need) staging2_.resize(need);
+                if (staging2_.size() < need) {
+                    if (!tt::try_vec_grow(staging2_, need)) return;
+                    staging2_.resize(need);
+                }
                 float pk[32] = {};
                 bool any = false, got_any = false;
                 while (budget) {
@@ -2945,7 +2948,10 @@ private:
             if (n > held_) n = held_;
             if (n) {
                 size_t need = (size_t)n * fmt_.block;
-                if (staging2_.size() < need) staging2_.resize(need);
+                if (staging2_.size() < need) {
+                    if (!tt::try_vec_grow(staging2_, need)) return;
+                    staging2_.resize(need);
+                }
                 BYTE *dst = staging2_.data();
                 UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
                 UINT32 first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
@@ -2966,7 +2972,10 @@ private:
                 float pk[32] = {};
                 if (n) {
                     size_t need = (size_t)n * fmt_.block;
-                    if (staging2_.size() < need) staging2_.resize(need);
+                    if (staging2_.size() < need) {
+                        if (!tt::try_vec_grow(staging2_, need)) return;
+                        staging2_.resize(need);
+                    }
                     UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
                     memcpy(staging2_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
                     if (n > first) memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
@@ -3015,6 +3024,8 @@ private:
     void tick_resampled(bool do_signal)
     {
         UINT32 want = stream_ ? stream_->writable() : period_frames_, n = 0;
+        UINT32 cap_frames = fmt_.block ? (UINT32)(staging2_.size() / fmt_.block) : 0;
+        if (want > cap_frames) want = cap_frames;   /* bounded to pre-sized staging2_: zero alloc on period thread */
         if (held_ >= 2) {   /* output frame i reads input frames floor(phase + i * ratio) and the next one */
             double fit = ((double)held_ - 2 - phase_) / ratio_;
             double fit_adv = ((double)held_ - phase_) / ratio_;
@@ -3024,8 +3035,6 @@ private:
         const bool meter = meter_active();
         float pk[32] = {};
         if (n) {
-            size_t need = (size_t)n * fmt_.block;
-            if (staging2_.size() < need) staging2_.resize(need);
             UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
             if (fmt_.fmt == tt_audio_be::FMT_F32) {
                 const float *ring = (const float *)ring_;
@@ -3085,6 +3094,15 @@ public:
         if (!rate_adjust_) return E_INVALIDARG;   /* only streams initialized with AUDCLNT_STREAMFLAGS_RATEADJUST */
         double r = (double)rate / fmt_.rate;
         if (!(r >= 0.25 && r <= 4.0)) return E_INVALIDARG;
+        if (r < 1.0) {
+            size_t want_frames = (size_t)ceil((double)bufsize_ / r);
+            size_t want_bytes = 0;
+            if (!tt::checked_mul(want_frames, (size_t)fmt_.block, &want_bytes)) return E_OUTOFMEMORY;
+            if (want_bytes > staging2_.size()) {
+                if (!tt::try_vec_grow(staging2_, want_bytes)) return E_OUTOFMEMORY;
+                staging2_.resize(want_bytes);
+            }
+        }
         if (UINT64 out = written_ - pos_base_; stream_) {
             if (!rates_) rate_at_[rates_++] = { 0, 0 };
             if (rate_at_[rates_ - 1].out != out) {
@@ -3361,21 +3379,23 @@ private:
                 continue;
             }
             if (!stream_) {
-                /* Null endpoint (headless/bwrap/TITANIA_AUDIO=null): monotonic period cadence */
+                /* Null endpoint (headless/bwrap/TITANIA_AUDIO=null): monotonic period cadence, woken immediately by cond_signal() */
                 tick(!resting());
                 count_empty();
                 advance_next(next);
                 struct timespec now;
                 clock_now(&now);
                 if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }   /* fell far behind */
-                lock_.unlock();
-                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
-                    lock_.lock();
-                    bool q = quit_;
+                for (;;) {
+                    if (quit_ || !started_ || __atomic_load_n(&invalidated_, __ATOMIC_SEQ_CST)) break;
+                    clock_now(&now);
+                    if (ts_diff_ns(now, next) >= 0) break;
+                    uint32_t seq = __atomic_load_n(&cond_seq_, __ATOMIC_SEQ_CST);
                     lock_.unlock();
-                    if (q) break;
+                    long fr = syscall(SYS_futex, &cond_seq_, FUTEX_WAIT_BITSET_PRIVATE, seq, &next, NULL, FUTEX_BITSET_MATCH_ANY);
+                    lock_.lock();
+                    if (fr < 0 && errno == ETIMEDOUT) break;
                 }
-                lock_.lock();
                 continue;
             }
 

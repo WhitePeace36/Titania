@@ -7,6 +7,7 @@
 #include "util/com_box.h"
 #include "util/known_wait.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <math.h>
@@ -492,13 +493,47 @@ struct FxSlot {
     FxCore *core() const { return box ? box->core : nullptr; }
     tt::IUnknown *inplace() const { return box ? box->inplace : nullptr; }
 };
-struct Listener { DS3DLISTENER cur, pend; bool dirty = false; };
+/* 3D vector helpers */
+struct V3 { float x, y, z; };
+inline V3 v3(const D3DVECTOR &v) { return { v.x, v.y, v.z }; }
+inline V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+inline V3 operator*(V3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline V3 cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+inline float len(V3 a) { return sqrtf(dot(a, a)); }
+inline V3 norm(V3 a) { float l = len(a); return l > 1e-12f ? a * (1.0f / l) : V3{ 0, 0, 0 }; }
+struct Listener {
+    DS3DLISTENER cur, pend;
+    bool dirty = false;
+    bool basis_dirty = true;
+    V3 front = { 0, 0, 1 }, right = { 1, 0, 0 };
+    void update_basis()
+    {
+        front = norm(v3(cur.vOrientFront));
+        V3 top = v3(cur.vOrientTop);
+        top = norm(top - front * dot(top, front));
+        right = cross(top, front);
+        basis_dirty = false;
+    }
+};
 class Buffer;
 class CaptureBuffer;
 
 const DS3DLISTENER default_listener = { sizeof(DS3DLISTENER), { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1.0f, 1.0f, 1.0f };
 /* an application effect run by the mixer with the device lock dropped: up to two pieces (a wrap) of b's fxdata */
 struct FxJob { Buffer *b; uint32_t gen; uint64_t frames; BYTE *p[2]; ULONG bytes[2]; };
+/* 3D/2D matrix + step recalc run off Device::lock by the mixer thread */
+struct RecalcJob {
+    Buffer *b;
+    DS3DBUFFER cur3d;
+    LONG vol, pan;
+    DWORD freq, flags;
+    Fmt fmt;
+    bool primary, is3d;
+    float mat[MAX_CH][MAX_CH];
+    uint64_t step;
+    float doppler;
+};
 
 const DS3DBUFFER default_3d = { sizeof(DS3DBUFFER), { 0, 0, 0 }, { 0, 0, 0 }, 360, 360, { 0, 0, 1 }, 0, 1.0f, DS3D_DEFAULTMAXDISTANCE, DS3DMODE_NORMAL };
 
@@ -531,8 +566,9 @@ struct Device {
     int spk_ch[MAX_CH], fl = -1, fr = -1;
     float spk_az[MAX_CH];
     std::vector<float> mix, tmp;     /* bufsize * channels, allocated at open */
-    HANDLE pend[64];                 /* notification events to signal after the lock is dropped */
+    std::vector<HANDLE> pend;        /* notification events to signal after the lock is dropped (pre-reserved >= 64) */
     unsigned npend = 0;
+    std::vector<RecalcJob> recalc_jobs;   /* pre-reserved scratch for off-lock 3D recalc on the mixer thread */
     UINT64 mixed = 0;                /* device frames mixed */
     UINT64 step_at = 0, step_time = 0, played = 0;   /* lag(): what the server had taken, since when (QPC), and what lag() said last */
     std::vector<FxJob> fx_jobs;      /* reserved by SetFX (one per buffer with application effects), never grown by the mixer */
@@ -541,7 +577,7 @@ struct Device {
     Buffer *fx_drop_head = nullptr;  /* intrusive list of fx_jobs buffers handed from at_end fx_host_unwind to fx_guest_unwind */
     pthread_mutex_t dsp_lock = PTHREAD_MUTEX_INITIALIZER;   /* the state and parameters of the standard effects (FxCore::lock); after lock */
 
-    Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
+    Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; lis.update_basis(); }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release();
     HRESULT open(IMMDevice_ *dev, int role);   /* role: default_role(), of the GUID it was found by */
@@ -556,24 +592,37 @@ struct Device {
     void renew(bool lost, UINT32 left);   /* the mixer thread, unlocked; left: held */
     void shutdown();
     void mix_pass(float *out, UINT32 frames);   /* lock held; dropped while it mixes */
+    void recalc_stale_unlocked(std::vector<Buffer *> &drop_pins);   /* lock held; computes 3D math off-lock */
     bool sounds() const;              /* lock held: does a buffer play? */
     void run_app_fx(UINT32 frames);   /* lock held; dropped while the DMOs run */
     void drop_jobs();                 /* unlocked: the pass is over */
     void queue_event(HANDLE h)
     {
         if (!h) return;
-        if (npend < sizeof pend / sizeof *pend) pend[npend++] = h;
-        else k32().SetEvent(h);
+        if (pend.size() < pend.capacity() || tt::try_vec_grow(pend, pend.size() + 1)) {
+            pend.push_back(h);
+            npend = (unsigned)pend.size();
+            return;
+        }
+        k32().SetEvent(h);
     }
-    void flush_events()   /* lock held by the caller: copies, then signals unlocked */
+    void take_events_locked(std::vector<HANDLE> &out)
     {
-        HANDLE hs[sizeof pend / sizeof *pend];
-        unsigned n = npend;
-        memcpy(hs, pend, n * sizeof *hs);
+        out.clear();
+        if (pend.empty()) return;
+        out.swap(pend);
+        npend = 0;
+    }
+    void flush_events()   /* lock held by the caller: swaps, then signals unlocked */
+    {
+        if (pend.empty()) return;
+        std::vector<HANDLE> hs;
+        hs.swap(pend);
         npend = 0;
         lock.unlock();
-        for (unsigned i = 0; i < n; i++) k32().SetEvent(hs[i]);
+        for (HANDLE h : hs) k32().SetEvent(h);
         lock.lock();
+        if (pend.empty()) { hs.clear(); pend.swap(hs); }
     }
     void recalc_master()
     {
@@ -596,15 +645,7 @@ struct Device {
         }
     }
 };
-/* 3D vector helpers */
-struct V3 { float x, y, z; };
-inline V3 v3(const D3DVECTOR &v) { return { v.x, v.y, v.z }; }
-inline V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
-inline V3 operator*(V3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
-inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-inline V3 cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
-inline float len(V3 a) { return sqrtf(dot(a, a)); }
-inline V3 norm(V3 a) { float l = len(a); return l > 1e-12f ? a * (1.0f / l) : V3{ 0, 0, 0 }; }
+/* 3D vector helpers live above struct Listener */
 inline ULONG dec_ref_cas(LONG &ref, bool *hit_zero)
 {
     LONG r = __atomic_load_n(&ref, __ATOMIC_ACQUIRE);

@@ -175,7 +175,10 @@ void adpcm_decode(const SrcFormat &f, const BYTE *in, float *out)
 /* the state-variable filter of the XAudio2 documentation (Frequency = 2 sin(pi f / rate)); one-pole types in 2.8+ */
 void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float *buf, UINT32 frames, UINT32 ch)
 {
-    if (st.size() < ch) st.resize(ch);
+    if (__builtin_expect(st.size() < ch, 0)) {
+        if (!tt::try_vec_grow(st, ch)) return;
+        st.resize(ch);
+    }
     if (p.Type == LowPassFilter && p.Frequency >= 1.0f) {   /* the default: no filtering. Closed later, the filter goes on from here */
         if (frames) for (UINT32 c = 0; c < ch; c++) {
             float v = buf[(size_t)(frames - 1) * ch + c];
@@ -398,6 +401,7 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
     if (!force && used_as_output(v)) { TT_TRACE("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
     if (!force && v->kind == MASTER && has_other_voices(v)) { TT_TRACE("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
     voices.swap_pop(v);
+    if (v->kind == SUBMIX) remove_submix_sorted(v);
     if (v != (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE)) v->sends.clear();
     if (v->send_refcount != 0) {   /* forced: nobody sends to it any more */
         auto scrub = [v](Voice *o) {
@@ -407,10 +411,24 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
         for (Voice *o : voices) scrub(o);
         for (Voice *o : doomed) scrub(o);
     }
-    size_t k = 0;   /* its operation sets: as a source and as a destination */
-    for (size_t i = 0; i < pending.size(); i++)
-        if (pending[i].v != v && pending[i].d != v) { if (k != i) pending[k] = std::move(pending[i]); k++; }
-    pending.resize(k);
+    if (v->pending_refs != 0 && pending_count != 0) {   /* its operation sets: as a source and as a destination */
+        for (auto it = pending_by_opset.begin(); it != pending_by_opset.end(); ) {
+            auto &vec = it->second;
+            size_t k = 0;
+            for (size_t i = 0; i < vec.size(); i++) {
+                if (vec[i].v != v && vec[i].d != v) {
+                    if (k != i) vec[k] = std::move(vec[i]);
+                    k++;
+                } else {
+                    if (vec[i].v && vec[i].v->pending_refs) vec[i].v->pending_refs--;
+                    if (vec[i].d && vec[i].d->pending_refs) vec[i].d->pending_refs--;
+                    pending_count--;
+                }
+            }
+            if (k == 0) it = pending_by_opset.erase(it);
+            else { vec.resize(k); ++it; }
+        }
+    }
     {
         tt::ScopedLock cl(commit_mx);
         for (CommitScope *c = committing; c; c = c->prev)
@@ -531,6 +549,14 @@ void Engine::snapshot_sends(Voice *v)
 {
     snap_sends.clear();
     snap_mat.clear();
+    size_t need_sends = v->sends.size(), need_mat = 0;
+    for (const Send &s : v->sends) {
+        const bool was = v->walk & Voice::HELD && s.was_m.size() == s.m.size();
+        need_mat += (was ? s.was_m : s.m).size();
+    }
+    if (__builtin_expect(need_sends > snap_sends.capacity() || need_mat > snap_mat.capacity(), 0)) {
+        if (!reserve_snap(need_sends, need_mat)) return;
+    }
     for (size_t i = 0; i < v->sends.size(); i++) {
         const Send &s = v->sends[i];
         size_t off = snap_mat.size();
@@ -654,7 +680,7 @@ static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_d
         }
         v->next_pkt = k;
         v->cbase = k && k <= dpds_n ? dpds[k - 1] / (2 * ch) : 0;
-        v->cache.clear();
+        v->cache.shrink_len(0);
         v->ceof = false;
         v->cdata = audio_data;
     }
@@ -662,18 +688,18 @@ static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_d
         if (s > v->cbase) {   /* amortized O(1) prefix drop: O(1) clear when fully consumed, compact only once >= half consumed */
             UINT64 cur = cached(), consumed = s - v->cbase;
             if (consumed >= cur) {
-                v->cache.clear();
+                v->cache.shrink_len(0);
                 v->cbase += cur;
             } else if (consumed >= 4096 && consumed >= cur / 2) {
                 size_t keep = (size_t)(cur - consumed) * ch;
                 memmove(v->cache.data(), v->cache.data() + (size_t)consumed * ch, keep * sizeof(float));
-                v->cache.resize(keep);
+                v->cache.shrink_len(keep);
                 v->cbase += consumed;
             }
         }
         int r;
-        if (v->next_pkt >= npkt) { tt_xa_codec_decode(v->codec, nullptr, 0, &v->cache); v->ceof = true; break; }   /* drain the decoder */
-        r = tt_xa_codec_decode(v->codec, audio_data + (size_t)v->next_pkt * pkt, pkt, &v->cache);
+        if (v->next_pkt >= npkt) { tt_xa_codec_decode(v->codec, nullptr, 0, &v->cache.p, &v->cache.n, &v->cache.cap); v->ceof = true; break; }   /* drain the decoder */
+        r = tt_xa_codec_decode(v->codec, audio_data + (size_t)v->next_pkt * pkt, pkt, &v->cache.p, &v->cache.n, &v->cache.cap);
         v->next_pkt++;
         if (r < 0) {
             TT_FIXME("xaudio2: undecodable packet in a compressed buffer\n");
@@ -684,13 +710,20 @@ static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_d
     if (s < v->cbase) return 0;
     UINT64 off = s - v->cbase, have = cached() > off ? cached() - off : 0;
     UINT32 got = (UINT32)(have < n ? have : n);
-    memcpy(dst, v->cache.data() + (size_t)off * ch, (size_t)got * ch * sizeof(float));
+    if (got) memcpy(dst, v->cache.data() + (size_t)off * ch, (size_t)got * ch * sizeof(float));
     return got;
 }
 
 static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UINT32 pos, UINT32 n, float *dst)
 {
     UINT32 ch = f.ch;
+    if (f.tag != 2) {
+        /* Incremental per-quantum read probe (PH1-AUD-05): guards interior pages not touched at SubmitSourceBuffer. */
+        if (!probe_r(data + (size_t)pos * f.block, (size_t)n * f.block)) {
+            memset(dst, 0, (size_t)n * ch * sizeof(float));
+            return;
+        }
+    }
     switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
     case 8: for (UINT32 i = 0; i < n * ch; i++) dst[i] = (data[(size_t)pos * ch + i] - 128) / 128.0f; break;
     case 16: {
@@ -717,7 +750,8 @@ static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UIN
             if (k > n - i) k = n - i;
             if (v->cached_block != (int)blk || v->cached_data != data) {
                 size_t bsz = 0;
-                if (!tt::checked_mul((size_t)f.spb, (size_t)ch, &bsz) || !v->blockbuf.resize(bsz)) {
+                if (!probe_r(data + (size_t)blk * f.block, f.block) ||
+                    !tt::checked_mul((size_t)f.spb, (size_t)ch, &bsz) || !v->blockbuf.resize(bsz)) {
                     memset(dst + (size_t)i * ch, 0, (size_t)(n - i) * ch * sizeof(float));
                     break;
                 }
@@ -1128,6 +1162,7 @@ void Engine::process_pass(float *out, UINT32 frames)
     };
     engine_cbs(true);
     order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
+    subs.assign(sorted_subs.begin(), sorted_subs.end());   /* submixes already kept in stage order */
     for (Voice *v : order) {
         v->walk = Voice::TO_COME;
         if (v->kind != SOURCE && !v->dead) {
@@ -1138,10 +1173,6 @@ void Engine::process_pass(float *out, UINT32 frames)
     }
     for (Voice *v : order) if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
     if (!quit) {   /* after the final Release no effect (XAPO) and no callback runs */
-        subs.clear();
-        for (Voice *v : order) if (v->kind == SUBMIX && !v->dead) subs.push_back(v);
-        for (size_t i = 1; i < subs.size(); i++)   /* stable sort by processing stage */
-            for (size_t j = i; j > 0 && subs[j - 1]->stage > subs[j]->stage; j--) std::swap(subs[j - 1], subs[j]);
         for (Voice *v : subs) if (!v->dead && !quit) process_mix(v, nullptr, 0);
         if (m && master == m && !m->dead && !quit) process_mix(m, out, frames);
         engine_cbs(false);

@@ -61,6 +61,9 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <unordered_set>
 #include <vector>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -115,7 +118,7 @@ constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRenderClien
  * of whichever callback drained them, 21-43 ms onset jitter on PipeWire for a 37 ms pattern). */
 enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4, EV_RELEASE = 5, EV_SYSEX_BIG = 6 };   /* EV_RELEASE: a handle's notes (bitmap) and sustain */
 constexpr uint32_t RING = 1u << 20, RING_SYSEX_MAX = (1u << 16), EV_HDR = 12;   /* inline ring events up to 64 KiB; larger SysEx passes via EV_SYSEX_BIG */
-struct BigSysex { uint8_t *data; uint32_t len; };
+struct BigSysexNode { BigSysexNode *next; uint32_t len; uint8_t data[]; };
 
 struct Synth {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* handle table and producers (never taken by the render thread) */
@@ -124,8 +127,10 @@ struct Synth {
     tt_midi::Engine *engine = nullptr;   /* created by the first render thread, kept for the process */
     unsigned rate = 0;
     alignas(64) std::atomic<uint32_t> w{0};
-    alignas(64) std::atomic<uint32_t> r{0};
+    alignas(64) uint32_t r = 0;   /* atomic + futex word (woken when producers wait on a full ring) */
+    alignas(64) uint32_t ring_waiters = 0;
     alignas(64) uint8_t ring[RING];
+    std::atomic<BigSysexNode *> big_retire{nullptr};   /* deferred free off RT render_thread */
     std::atomic<uint32_t> volume{0xFFFFFFFF};   /* midiOutSetVolume on the synth */
     uint32_t mapper_volume = 0xFFFFFFFF;        /* what midiOutGetVolume reports for the mapper */
     std::atomic<bool> idle{false};              /* the stream is stopped: producers wake the thread */
@@ -139,37 +144,93 @@ struct Synth {
 };
 Synth g;
 
-/* appends one event; false when the render thread has not made room within 200 ms. Called with g.lock held. */
-bool ring_push(uint8_t type, const void *data, uint32_t len, uint64_t when = 0)
+static inline uint32_t ring_load_r(int mo) { return __atomic_load_n(&g.r, mo); }
+static inline void ring_advance_r(uint32_t nr)
+{
+    __atomic_store_n(&g.r, nr, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&g.ring_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+        syscall(SYS_futex, &g.r, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+static inline void drain_big_retire()
+{
+    BigSysexNode *p = g.big_retire.exchange(nullptr, std::memory_order_acquire);
+    while (p) {
+        BigSysexNode *next = p->next;
+        free(p);
+        p = next;
+    }
+}
+static inline void retire_big_sysex_rt(BigSysexNode *node)
+{
+    BigSysexNode *head = g.big_retire.load(std::memory_order_relaxed);
+    do { node->next = head; } while (!g.big_retire.compare_exchange_weak(head, node, std::memory_order_release, std::memory_order_relaxed));
+}
+
+/* Non-blocking single-attempt append under g.lock; returns false if the ring is full. */
+bool ring_try_push_locked(uint8_t type, const void *data, uint32_t len, uint64_t when = 0)
 {
     uint32_t need = EV_HDR + ((len + 3) & ~3u);
-    uint64_t deadline = 0;
+    uint32_t w = g.w.load(std::memory_order_relaxed), r = ring_load_r(__ATOMIC_ACQUIRE);
+    if (RING - (w - r) < need) return false;
+    uint32_t head = ((uint32_t)type << 24) | len;
+    uint64_t stamp = tt_monotonic_100ns();
+    if (when && when < stamp) stamp = when;   /* a player's due time; never in the future */
+    auto put = [&](uint32_t at, const void *src, uint32_t n) {
+        uint32_t o = at & (RING - 1), first = n < RING - o ? n : RING - o;
+        memcpy(g.ring + o, src, first);
+        memcpy(g.ring, (const uint8_t *)src + first, n - first);
+    };
+    put(w, &head, 4);
+    put(w + 4, &stamp, 8);
+    if (len) put(w + EV_HDR, data, len);
+    g.w.store(w + need, std::memory_order_seq_cst);
+    if (g.idle.load(std::memory_order_seq_cst) && g.event) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
+    return true;
+}
+/* Waits unlocked (zero mutexes held, tt_nosuspend == 0) for room in the ring until deadline_ts. */
+bool ring_wait_room(uint32_t need, const struct timespec &deadline_ts)
+{
     for (;;) {
-        uint32_t w = g.w.load(std::memory_order_relaxed), r = g.r.load(std::memory_order_acquire);
-        if (RING - (w - r) >= need) {
-            uint32_t head = ((uint32_t)type << 24) | len;
-            uint64_t stamp = tt_monotonic_100ns();
-            if (when && when < stamp) stamp = when;   /* a player's due time; never in the future */
-            auto put = [&](uint32_t at, const void *src, uint32_t n) {
-                uint32_t o = at & (RING - 1), first = n < RING - o ? n : RING - o;
-                memcpy(g.ring + o, src, first);
-                memcpy(g.ring, (const uint8_t *)src + first, n - first);
-            };
-            put(w, &head, 4);
-            put(w + 4, &stamp, 8);
-            if (len) put(w + EV_HDR, data, len);
-            g.w.store(w + need, std::memory_order_seq_cst);
-            if (g.idle.load(std::memory_order_seq_cst) && g.event) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
-            return true;
-        }
-        /* full: a flood faster than real time (the render thread drains due events even when the
-         * server takes nothing). Windows never blocks here: give up after ~30 ms, holding the lock
-         * via host nanosleep (never guest-hookable Sleep under g.lock). */
-        uint64_t now = tt_monotonic_100ns();
-        if (!deadline) deadline = now + 300000ULL;
-        if (now >= deadline || tt_process_only_exiter()) return false;
-        struct timespec ts = { 0, 1000000L };
-        nanosleep(&ts, nullptr);
+        if (tt_process_only_exiter() || g.quit.load(std::memory_order_acquire)) return false;
+        struct timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline_ts.tv_sec || (now.tv_sec == deadline_ts.tv_sec && now.tv_nsec >= deadline_ts.tv_nsec))
+            return false;
+        __atomic_fetch_add(&g.ring_waiters, 1, __ATOMIC_SEQ_CST);
+        uint32_t cur_r = ring_load_r(__ATOMIC_SEQ_CST);
+        uint32_t cur_w = g.w.load(std::memory_order_acquire);
+        bool room = (RING - (cur_w - cur_r) >= need);
+        if (!room && !g.quit.load(std::memory_order_acquire) && !tt_process_only_exiter())
+            syscall(SYS_futex, &g.r, FUTEX_WAIT_BITSET_PRIVATE, cur_r, &deadline_ts, nullptr, FUTEX_BITSET_MATCH_ANY);
+        __atomic_fetch_sub(&g.ring_waiters, 1, __ATOMIC_SEQ_CST);
+        if (room) return true;
+        uint32_t r2 = ring_load_r(__ATOMIC_ACQUIRE), w2 = g.w.load(std::memory_order_acquire);
+        if (RING - (w2 - r2) >= need) return true;
+    }
+}
+static inline struct timespec ring_deadline_30ms()
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += 30000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+    return ts;
+}
+/* Appends one event without holding g.lock across any wait; false when full for 30 ms. */
+bool ring_push_unlocked(uint8_t type, const void *data, uint32_t len, uint64_t when = 0, bool need_active = false)
+{
+    {
+        tt::ScopedLock l(g.lock);
+        if (need_active && (!g.users || !g.event)) return true;
+        if (ring_try_push_locked(type, data, len, when)) return true;
+    }
+    uint32_t need = EV_HDR + ((len + 3) & ~3u);
+    struct timespec dl = ring_deadline_30ms();
+    for (;;) {
+        if (!ring_wait_room(need, dl)) return false;
+        tt::ScopedLock l(g.lock);
+        if (need_active && (!g.users || !g.event)) return true;
+        if (ring_try_push_locked(type, data, len, when)) return true;
     }
 }
 
@@ -202,17 +263,18 @@ void ring_get(uint32_t at, void *dst, uint32_t n)
 }
 void drain_ring_big_sysex()
 {
-    uint32_t dr = g.r.load(std::memory_order_relaxed), dw = g.w.load(std::memory_order_acquire);
+    uint32_t dr = ring_load_r(__ATOMIC_RELAXED), dw = g.w.load(std::memory_order_acquire);
     while (dr != dw) {
         uint32_t head; ring_get(dr, &head, 4);
         uint8_t etype = (uint8_t)(head >> 24);
         uint32_t elen = head & 0xFFFFFFu;
-        if (etype == EV_SYSEX_BIG && elen == sizeof(BigSysex)) {
-            BigSysex big{}; ring_get(dr + EV_HDR, &big, sizeof big); free(big.data);
+        if (etype == EV_SYSEX_BIG && elen == sizeof(BigSysexNode *)) {
+            BigSysexNode *node = nullptr; ring_get(dr + EV_HDR, &node, sizeof node); free(node);
         }
         dr += EV_HDR + ((elen + 3) & ~3u);
     }
-    g.r.store(dw, std::memory_order_release);
+    ring_advance_r(dw);
+    drain_big_retire();
 }
 
 /* the session's clock: frame f of the stream belongs to the 100 ns time t0 + f / rate. The server
@@ -363,7 +425,7 @@ DWORD WINAPI render_thread(void *)
     };
     const bool stats_on = tt_debug || getenv("TITANIA_MIDI_STATS");   /* else no clock is read and nothing counted for the line at the end */
     Stats st;
-    std::vector<uint8_t> scratch;
+    std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[RING_SYSEX_MAX]);
     float master = 1.0f;
     tt_midi::Engine *e = g.engine;
     const unsigned rate = g.rate;
@@ -407,23 +469,24 @@ DWORD WINAPI render_thread(void *)
         switch (type) {
         case EV_SHORT: { uint32_t m; ring_get(r + EV_HDR, &m, 4); e->short_msg(m); break; }
         case EV_SYSEX: {
-            if (scratch.size() < len) scratch.resize(len);
-            ring_get(r + EV_HDR, scratch.data(), len);
-            float before = master;
-            apply_sysex(e, scratch.data(), len, &master);
-            if (master != before) {
-                if (in_block) { gain(seg, pos); seg = pos; }
-                set_gain(false);
+            if (scratch && len <= RING_SYSEX_MAX) {
+                ring_get(r + EV_HDR, scratch.get(), len);
+                float before = master;
+                apply_sysex(e, scratch.get(), len, &master);
+                if (master != before) {
+                    if (in_block) { gain(seg, pos); seg = pos; }
+                    set_gain(false);
+                }
             }
             break;
         }
         case EV_SYSEX_BIG: {
-            BigSysex big{};
-            ring_get(r + EV_HDR, &big, sizeof big);
-            if (big.data) {
+            BigSysexNode *node = nullptr;
+            ring_get(r + EV_HDR, &node, sizeof node);
+            if (node) {
                 float before = master;
-                apply_sysex(e, big.data, big.len, &master);
-                free(big.data);
+                apply_sysex(e, node->data, node->len, &master);
+                retire_big_sysex_rt(node);
                 if (master != before) {
                     if (in_block) { gain(seg, pos); seg = pos; }
                     set_gain(false);
@@ -455,7 +518,7 @@ DWORD WINAPI render_thread(void *)
      * (bug: the ring filled and every midiOutShortMsg then waited a second) */
     static float discard[2 * 512];
     auto discard_due = [&](uint64_t now) {
-        uint32_t r = g.r.load(std::memory_order_relaxed), w = g.w.load(std::memory_order_acquire);
+        uint32_t r = ring_load_r(__ATOMIC_RELAXED), w = g.w.load(std::memory_order_acquire);
         uint64_t lat100 = (uint64_t)lat * 10000000 / rate;
         while (r != w) {
             uint32_t head; uint64_t stamp;
@@ -466,7 +529,7 @@ DWORD WINAPI render_thread(void *)
             apply_event(head >> 24, r, len);
             r += EV_HDR + ((len + 3) & ~3u);
         }
-        g.r.store(r, std::memory_order_release);
+        ring_advance_r(r);
         uint64_t frames = last_discard ? (now - last_discard) * rate / 10000000 : 0;
         if (frames > rate) frames = rate;
         for (uint64_t done = 0; done < frames; done += 512) e->render(discard, 512);
@@ -480,7 +543,7 @@ DWORD WINAPI render_thread(void *)
         if (g.idle.load(std::memory_order_acquire)) {   /* stopped: wait for an event, then start again on a fresh clock */
             wait(g.event, 0xFFFFFFFF);
             if (g.quit.load()) break;
-            if (g.r.load(std::memory_order_relaxed) == g.w.load(std::memory_order_seq_cst)) continue;
+            if (ring_load_r(__ATOMIC_RELAXED) == g.w.load(std::memory_order_seq_cst)) continue;
             g.idle.store(false, std::memory_order_release);
             clk.valid = false;
             ss.client->Start();
@@ -523,7 +586,7 @@ DWORD WINAPI render_thread(void *)
         pos = 0; seg = 0; in_block = true;
         bool any = false;
         uint64_t s0 = stats_on ? tt_monotonic_100ns() : 0;
-        uint32_t r = g.r.load(std::memory_order_relaxed), w = g.w.load(std::memory_order_acquire);
+        uint32_t r = ring_load_r(__ATOMIC_RELAXED), w = g.w.load(std::memory_order_acquire);
         while (r != w) {
             uint32_t head; uint64_t stamp;
             ring_get(r, &head, 4);
@@ -548,7 +611,7 @@ DWORD WINAPI render_thread(void *)
             any = true;
             r += EV_HDR + ((len + 3) & ~3u);
         }
-        g.r.store(r, std::memory_order_release);
+        ring_advance_r(r);
         in_block = false;
         /* nothing sounding: skip synthesis, but only after 2 s, so reverb and chorus tails ring out */
         bool quiet = !any && !e->active_voices();
@@ -575,7 +638,7 @@ DWORD WINAPI render_thread(void *)
             if (!idle_since) idle_since = t0;
             else if (t0 - idle_since > 20000000) {
                 g.idle.store(true, std::memory_order_seq_cst);
-                if (g.r.load(std::memory_order_relaxed) != g.w.load(std::memory_order_seq_cst)) g.idle.store(false, std::memory_order_relaxed);   /* an event raced in */
+                if (ring_load_r(__ATOMIC_RELAXED) != g.w.load(std::memory_order_seq_cst)) g.idle.store(false, std::memory_order_relaxed);   /* an event raced in */
                 else { ss.client->Stop(); idle_since = t0 + (uint64_t)pad * 10000000 / rate; }   /* silent from here (dump_gap) */
             }
         } else idle_since = 0;
@@ -596,6 +659,8 @@ void synth_stop()
 {
     g.stopper = tt_current()->tid;
     g.quit = true;
+    if (__atomic_load_n(&g.ring_waiters, __ATOMIC_SEQ_CST) != 0)
+        syscall(SYS_futex, &g.r, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     HANDLE th = g.thread, ev = g.event;
     pthread_mutex_unlock(&g.life);
     if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
@@ -918,8 +983,22 @@ void deliver_virtual_long(const uint8_t *data, DWORD len);
 WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg);
 struct MidiIn;
 
-/* a short message with running status resolved; system common/realtime messages do nothing on a synth. Called with g.lock held. */
-MMRESULT send_short(MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
+/* Updates a handle's tracked notes/sustain after a short message was queued. Called with g.lock held. */
+void record_short_state_locked(MidiOut *o, DWORD msg)
+{
+    unsigned c = msg & 0xF, d1 = (msg >> 8) & 0x7F, d2 = (msg >> 16) & 0x7F;
+    switch (msg & 0xF0) {
+    case 0x90: if (d2) { o->on[c][d1 >> 3] |= (uint8_t)(1 << (d1 & 7)); break; } [[fallthrough]];
+    case 0x80: o->on[c][d1 >> 3] &= (uint8_t)~(1 << (d1 & 7)); break;
+    case 0xB0:
+        if (d1 == 64) { if (d2 >= 64) o->sustain |= (uint16_t)(1 << c); else o->sustain &= (uint16_t)~(1 << c); }
+        else if (d1 == 120 || (d1 >= 123 && d1 <= 127)) memset(o->on[c], 0, 16);
+        else if (d1 == 121) o->sustain &= (uint16_t)~(1 << c);
+        break;
+    }
+}
+/* Non-blocking fast path under g.lock; returns MIDIERR_NOTREADY if the ring is full without sleeping. */
+MMRESULT send_short_try_locked(MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
 {
     BYTE st = msg & 0xFF;
     if (st < 0x80) {
@@ -931,59 +1010,114 @@ MMRESULT send_short(MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
         return MMSYSERR_NOERROR;
     }
     msg &= 0x7F7FFF;
-    /* the handle's notes change only once the message is queued (bug: a dropped note-off left the
-     * note unreleasable by close/reset) */
-    if (!ring_push(EV_SHORT, &msg, 4, when)) return MIDIERR_NOTREADY;
-    unsigned c = msg & 0xF, d1 = (msg >> 8) & 0x7F, d2 = (msg >> 16) & 0x7F;
-    switch (msg & 0xF0) {
-    case 0x90: if (d2) { o->on[c][d1 >> 3] |= (uint8_t)(1 << (d1 & 7)); break; } [[fallthrough]];
-    case 0x80: o->on[c][d1 >> 3] &= (uint8_t)~(1 << (d1 & 7)); break;
-    case 0xB0:
-        if (d1 == 64) { if (d2 >= 64) o->sustain |= (uint16_t)(1 << c); else o->sustain &= (uint16_t)~(1 << c); }
-        else if (d1 == 120 || (d1 >= 123 && d1 <= 127)) memset(o->on[c], 0, 16);
-        else if (d1 == 121) o->sustain &= (uint16_t)~(1 << c);
-        break;
-    }
+    if (!ring_try_push_locked(EV_SHORT, &msg, 4, when)) return MIDIERR_NOTREADY;
+    record_short_state_locked(o, msg);
     return MMSYSERR_NOERROR;
 }
-/* note-offs for what this handle has sounding, sustain off where it held the pedal. Called with g.lock held. */
-void release_owned(MidiOut *o)
+/* Short message for a pinned handle (o alive without g.lock); drops g.lock if the ring is full. */
+MMRESULT send_short_unlocked(MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
 {
-    /* one event however many notes (bug: one blocking push per note on close/reset) */
+    DWORD resolved;
+    {
+        tt::ScopedLock l(g.lock);
+        BYTE st = msg & 0xFF;
+        if (st < 0x80) {
+            if (!*running) return MMSYSERR_NOERROR;
+            msg = (msg << 8) | *running;
+        } else if (st < 0xF0) *running = st;
+        else {
+            if (st < 0xF8) *running = 0;
+            return MMSYSERR_NOERROR;
+        }
+        resolved = msg & 0x7F7FFF;
+        if (ring_try_push_locked(EV_SHORT, &resolved, 4, when)) {
+            record_short_state_locked(o, resolved);
+            return MMSYSERR_NOERROR;
+        }
+    }
+    uint32_t need = EV_HDR + 4;
+    struct timespec dl = ring_deadline_30ms();
+    for (;;) {
+        if (!ring_wait_room(need, dl)) return MIDIERR_NOTREADY;
+        tt::ScopedLock l(g.lock);
+        if (ring_try_push_locked(EV_SHORT, &resolved, 4, when)) {
+            record_short_state_locked(o, resolved);
+            return MMSYSERR_NOERROR;
+        }
+    }
+}
+/* note-offs for what this handle has sounding, sustain off where it held the pedal. Caller pins o; no lock held. */
+void release_owned_unlocked(MidiOut *o)
+{
     uint8_t bits[16 * 16 + 2];
-    memcpy(bits, o->on, 256);
-    bits[256] = (uint8_t)o->sustain; bits[257] = (uint8_t)(o->sustain >> 8);
-    bool any = o->sustain;
-    for (unsigned i = 0; i < 256 && !any; i++) any = bits[i];
-    if (!any || ring_push(EV_RELEASE, bits, sizeof bits)) { memset(o->on, 0, sizeof o->on); o->sustain = 0; }
-    o->running = 0;
+    bool any;
+    {
+        tt::ScopedLock l(g.lock);
+        memcpy(bits, o->on, 256);
+        bits[256] = (uint8_t)o->sustain; bits[257] = (uint8_t)(o->sustain >> 8);
+        any = o->sustain;
+        for (unsigned i = 0; i < 256 && !any; i++) any = bits[i];
+        o->running = 0;
+        if (!any) { memset(o->on, 0, sizeof o->on); o->sustain = 0; return; }
+        if (ring_try_push_locked(EV_RELEASE, bits, sizeof bits)) { memset(o->on, 0, sizeof o->on); o->sustain = 0; return; }
+    }
+    if (ring_push_unlocked(EV_RELEASE, bits, sizeof bits)) {
+        tt::ScopedLock l(g.lock);
+        memset(o->on, 0, sizeof o->on);
+        o->sustain = 0;
+    }
 }
 /* raw MIDI bytes of a long message: complete SysEx messages of any size go to the synthesiser, a message cut at
- * the end of the buffer is kept for the next one. Called with g.lock held. */
-MMRESULT send_long(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 0)
+ * the end of the buffer is kept for the next one. Caller pins o; no lock held. */
+MMRESULT send_long_unlocked(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 0)
 {
-    for (DWORD i = 0; i < n; i++) {
-        BYTE b = p[i];
-        if (b == 0xF0) { o->sysex.clear(); o->sysex.push_back(b); continue; }
-        if (b >= 0xF8) continue;   /* realtime bytes may sit anywhere */
-        if (o->sysex.empty()) continue;
-        if (b & 0x80 && b != 0xF7) { o->sysex.clear(); continue; }   /* another status byte cuts the message */
-        if (!tt::try_vec_grow(o->sysex, o->sysex.size() + 1)) { o->sysex.clear(); return MMSYSERR_NOMEM; }
-        o->sysex.push_back(b);
-        if (b == 0xF7) {
-            bool ok = true;
-            if (o->sysex.size() <= RING_SYSEX_MAX) {
-                ok = ring_push(EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when);
-            } else if (o->sysex.size() <= UINT32_MAX) {
-                uint8_t *copy = (uint8_t *)malloc(o->sysex.size());
-                if (!copy) { o->sysex.clear(); return MMSYSERR_NOMEM; }
-                memcpy(copy, o->sysex.data(), o->sysex.size());
-                BigSysex big{ copy, (uint32_t)o->sysex.size() };
-                ok = ring_push(EV_SYSEX_BIG, &big, sizeof big, when);
-                if (!ok) free(copy);
+    drain_big_retire();
+    for (DWORD i = 0; i < n; ) {
+        std::vector<uint8_t> pending_small;
+        BigSysexNode *pending_big = nullptr;
+        {
+            tt::ScopedLock l(g.lock);
+            for (; i < n; i++) {
+                BYTE b = p[i];
+                if (b == 0xF0) { o->sysex.clear(); o->sysex.push_back(b); continue; }
+                if (b >= 0xF8) continue;   /* realtime bytes may sit anywhere */
+                if (o->sysex.empty()) continue;
+                if (b & 0x80 && b != 0xF7) { o->sysex.clear(); continue; }   /* another status byte cuts the message */
+                if (!tt::try_vec_grow(o->sysex, o->sysex.size() + 1)) { o->sysex.clear(); return MMSYSERR_NOMEM; }
+                o->sysex.push_back(b);
+                if (b == 0xF7) {
+                    if (o->sysex.size() <= RING_SYSEX_MAX) {
+                        if (!ring_try_push_locked(EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when)) {
+                            pending_small.swap(o->sysex);
+                            i++;
+                            break;
+                        }
+                    } else if (o->sysex.size() <= UINT32_MAX - sizeof(BigSysexNode)) {
+                        uint32_t slen = (uint32_t)o->sysex.size();
+                        BigSysexNode *node = (BigSysexNode *)malloc(sizeof(BigSysexNode) + slen);
+                        if (!node) { o->sysex.clear(); return MMSYSERR_NOMEM; }
+                        node->next = nullptr;
+                        node->len = slen;
+                        memcpy(node->data, o->sysex.data(), slen);
+                        if (!ring_try_push_locked(EV_SYSEX_BIG, &node, sizeof node, when)) {
+                            o->sysex.clear();
+                            pending_big = node;
+                            i++;
+                            break;
+                        }
+                    }
+                    o->sysex.clear();
+                }
             }
-            o->sysex.clear();
-            if (!ok) return MIDIERR_NOTREADY;
+        }
+        if (!pending_small.empty()) {
+            if (!ring_push_unlocked(EV_SYSEX, pending_small.data(), (uint32_t)pending_small.size(), when))
+                return MIDIERR_NOTREADY;
+        } else if (pending_big) {
+            if (!ring_push_unlocked(EV_SYSEX_BIG, &pending_big, sizeof pending_big, when)) {
+                free(pending_big);
+                return MIDIERR_NOTREADY;
+            }
         }
     }
     return MMSYSERR_NOERROR;
@@ -1081,93 +1215,89 @@ DWORD WINAPI player(void *arg)
     }, /*at_end=*/true);
     __atomic_store_n(&s->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
     tt_mmcss_scope mmcss("Audio");
-    struct UnlockGuard {
-        pthread_mutex_t &m;
-        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
-        ~UnlockGuard() { pthread_mutex_lock(&m); }
-    };
     bool self = false;
     MidiOut *o = nullptr;
-    {
+    while (!tt_process_only_exiter()) {
         tt::ScopedLock sl(s->lock);
-        while (!s->quit && !tt_process_only_exiter()) {
-            if (!s->playing || s->q.empty()) {
-                if (s->q.empty()) s->idle = true;
-                tt_cond_wait_look(&s->cv, &s->lock);
-                continue;
+        if (s->quit) break;
+        if (!s->playing || s->q.empty()) {
+            if (s->q.empty()) s->idle = true;
+            tt_cond_wait_look(&s->cv, &s->lock);
+            continue;
+        }
+        if (MIDIHDR_ c; tt_peek_copy(&c, s->q.front().hdr, HDR_MIN)) s->q.front() = { s->q.front().hdr, c.lpData, c.dwBytesRecorded };
+        const StreamBuf sb = s->q.front();
+        MIDIHDR_ *h = sb.hdr;
+        MidiOut *out = s->out;
+        BYTE e[12];
+        if (sb.len < s->off || sb.len - s->off < 12 || !tt_peek_copy(e, sb.data + s->off, 12)) {   /* the header is played */
+            s->q.pop_front();
+            s->off = 0;
+            hdr_done(h);
+            sl.unlock();
+            callback(out, MOM_DONE, (DWORD_PTR)h);
+            continue;
+        }
+        DWORD delta = rd32(e), ev = rd32(e + 8);
+        uint64_t now = tt_monotonic_100ns();
+        double el = s->ticks(now);
+        if (s->idle) { if (s->last_tick < el) s->last_tick = el; s->idle = false; }   /* deltas count from when the queue refilled */
+        double due = s->last_tick + delta;
+        if (el < due) {
+            double us = (due - el) * s->us_per_tick();
+            cond_wait_us(&s->cv, &s->lock, (int64_t)(us < 1e6 ? us : 1e6) + 1);
+            continue;
+        }
+        s->last_tick = due;
+        uint64_t when = s->wall_of(due);   /* the event's own time, not the wake-up's: no player jitter */
+        DWORD size = 12 + (ev & MEVT_F_LONG ? ((ev & 0xFFFFFF) + 3) & ~3u : 0), at = s->off;
+        bool whole = size <= sb.len - s->off;
+        s->off = whole ? s->off + size : sb.len;
+        BYTE type = (BYTE)(ev >> 24) & ~0x40;
+        if (type == MEVT_SHORTMSG) {
+            sl.unlock();
+            if (out->kind == PORT_SYNTH) {
+                send_short_unlocked(out, &s->running, ev & 0xFFFFFF, when);
+            } else if (out->kind == PORT_VIRTUAL) {
+                deliver_virtual_short(ev & 0xFFFFFF);
+            } else {
+                DWORD m = ev & 0xFFFFFF;
+                uint8_t b[3] = { (uint8_t)(m & 0xFF), (uint8_t)((m >> 8) & 0x7F), (uint8_t)((m >> 16) & 0x7F) };
+                BYTE hi = b[0] & 0xF0;
+                size_t nb = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
+                alsa_send_bytes(out, b, nb);
             }
-            if (MIDIHDR_ c; tt_peek_copy(&c, s->q.front().hdr, HDR_MIN)) s->q.front() = { s->q.front().hdr, c.lpData, c.dwBytesRecorded };
-            const StreamBuf sb = s->q.front();
-            MIDIHDR_ *h = sb.hdr;
-            BYTE e[12];
-            if (sb.len < s->off || sb.len - s->off < 12 || !tt_peek_copy(e, sb.data + s->off, 12)) {   /* the header is played */
-                s->q.pop_front();
-                s->off = 0;
-                hdr_done(h);
-                UnlockGuard u(s->lock);
-                callback(s->out, MOM_DONE, (DWORD_PTR)h);
-                continue;
-            }
-            DWORD delta = rd32(e), ev = rd32(e + 8);
-            uint64_t now = tt_monotonic_100ns();
-            double el = s->ticks(now);
-            if (s->idle) { if (s->last_tick < el) s->last_tick = el; s->idle = false; }   /* deltas count from when the queue refilled */
-            double due = s->last_tick + delta;
-            if (el < due) {
-                double us = (due - el) * s->us_per_tick();
-                cond_wait_us(&s->cv, &s->lock, (int64_t)(us < 1e6 ? us : 1e6) + 1);
-                continue;
-            }
-            s->last_tick = due;
-            uint64_t when = s->wall_of(due);   /* the event's own time, not the wake-up's: no player jitter */
-            DWORD size = 12 + (ev & MEVT_F_LONG ? ((ev & 0xFFFFFF) + 3) & ~3u : 0), at = s->off;
-            bool whole = size <= sb.len - s->off;
-            s->off = whole ? s->off + size : sb.len;
-            BYTE type = (BYTE)(ev >> 24) & ~0x40;
-            if (type == MEVT_SHORTMSG) {
-                if (s->out->kind == PORT_SYNTH) {
-                    tt::ScopedLock gl(g.lock);
-                    send_short(s->out, &s->running, ev & 0xFFFFFF, when);
-                } else if (s->out->kind == PORT_VIRTUAL) {
-                    UnlockGuard u(s->lock);
-                    deliver_virtual_short(ev & 0xFFFFFF);
-                } else {
-                    DWORD m = ev & 0xFFFFFF;
-                    uint8_t b[3] = { (uint8_t)(m & 0xFF), (uint8_t)((m >> 8) & 0x7F), (uint8_t)((m >> 16) & 0x7F) };
-                    BYTE hi = b[0] & 0xF0;
-                    size_t nb = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
-                    UnlockGuard u(s->lock);
-                    alsa_send_bytes(s->out, b, nb);
-                }
-            } else if (type == MEVT_TEMPO) {
-                /* a tempo of 0 is ignored (bug: it made the clock inf/NaN for the rest of the stream) */
-                if (ev & 0xFFFFFF) { s->rebase(when > now ? now : when); s->tempo = ev & 0xFFFFFF; }
-            } else if (type == MEVT_LONGMSG && whole) {
-                DWORD len = ev & 0xFFFFFF;
-                std::unique_ptr<uint8_t[]> tmp(len ? new (std::nothrow) uint8_t[len] : nullptr);
-                if ((len && !tmp) || !tt_peek_copy(tmp.get(), sb.data + at + 12, len)) {
-                    s->off = sb.len;
-                } else if (s->out->kind == PORT_SYNTH) {
-                    tt::ScopedLock gl(g.lock);
-                    send_long(s->out, tmp.get(), len, when);
-                } else if (s->out->kind == PORT_VIRTUAL) {
-                    UnlockGuard u(s->lock);
+        } else if (type == MEVT_TEMPO) {
+            /* a tempo of 0 is ignored (bug: it made the clock inf/NaN for the rest of the stream) */
+            if (ev & 0xFFFFFF) { s->rebase(when > now ? now : when); s->tempo = ev & 0xFFFFFF; }
+        } else if (type == MEVT_LONGMSG && whole) {
+            DWORD len = ev & 0xFFFFFF;
+            std::unique_ptr<uint8_t[]> tmp(len ? new (std::nothrow) uint8_t[len] : nullptr);
+            if ((len && !tmp) || !tt_peek_copy(tmp.get(), sb.data + at + 12, len)) {
+                s->off = sb.len;
+            } else {
+                sl.unlock();
+                if (out->kind == PORT_SYNTH) {
+                    send_long_unlocked(out, tmp.get(), len, when);
+                } else if (out->kind == PORT_VIRTUAL) {
                     uint8_t *raw = tmp.release();
                     tt::UnwindUndo tmp_undo(raw, [](void *p) { delete[] (uint8_t *)p; });
                     deliver_virtual_long(raw, len);
                     tmp_undo.end();
                     delete[] raw;
                 } else {
-                    UnlockGuard u(s->lock);
-                    alsa_send_bytes(s->out, tmp.get(), len);
+                    alsa_send_bytes(out, tmp.get(), len);
                 }
             }
-            if (ev & MEVT_F_CALLBACK) {
-                tt_poke(&h->dwOffset, at);
-                UnlockGuard u(s->lock);
-                callback(s->out, MOM_POSITIONCB, (DWORD_PTR)h);
-            }
         }
+        if (ev & MEVT_F_CALLBACK) {
+            sl.unlock();
+            tt_poke(&h->dwOffset, at);
+            callback(out, MOM_POSITIONCB, (DWORD_PTR)h);
+        }
+    }
+    {
+        tt::ScopedLock sl(s->lock);
         self = s->self_close;
         o = s->out;
         done_undo.end();
@@ -1179,10 +1309,7 @@ DWORD WINAPI player(void *arg)
     if (self) {
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
         delete s;
-        if (o->kind == PORT_SYNTH) {
-            tt::ScopedLock gl(g.lock);
-            release_owned(o);
-        }
+        if (o->kind == PORT_SYNTH) release_owned_unlocked(o);
         if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
         if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
         bool was_synth = o->kind == PORT_SYNTH;
@@ -1210,10 +1337,7 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
         s->idle = true;
     }
     pthread_cond_broadcast(&s->cv);
-    if (s->out->kind == PORT_SYNTH) {
-        tt::ScopedLock l(g.lock);
-        release_owned(s->out);
-    }
+    if (s->out->kind == PORT_SYNTH) release_owned_unlocked(s->out);
     if (!done_out) for (auto *h : done) callback(s->out, MOM_DONE, (DWORD_PTR)h);
 }
 
@@ -1421,10 +1545,7 @@ WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream 
             delete s;
         }
     }
-    if (o->kind == PORT_SYNTH) {
-        tt::ScopedLock l(g.lock);
-        release_owned(o);
-    }
+    if (o->kind == PORT_SYNTH) release_owned_unlocked(o);
     bool was_synth = o->kind == PORT_SYNTH;
     CbInfo cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
     if (!exiting) {
@@ -1573,20 +1694,24 @@ MMRESULT midi_out_short_single(HANDLE h, DWORD msg, DWORD *out_resolved, bool *o
         if (o->kind == PORT_SYNTH) {
             BYTE st = (BYTE)(msg & 0xFF);
             if (st < 0x80) resolved = o->running ? ((msg << 8) | o->running) : 0;
-            MMRESULT r = send_short(o, &o->running, msg);
-            if (out_resolved) *out_resolved = resolved;
-            if (out_is_virtual) *out_is_virtual = false;
-            return r;
+            MMRESULT r = send_short_try_locked(o, &o->running, msg);
+            if (r == MMSYSERR_NOERROR) {
+                if (out_resolved) *out_resolved = resolved;
+                if (out_is_virtual) *out_is_virtual = false;
+                return r;
+            }
         }
     }
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o) return MMSYSERR_INVALHANDLE;
     if (o->kind == PORT_SYNTH) {
-        tt::ScopedLock l(g.lock);
-        BYTE st = (BYTE)(msg & 0xFF);
-        if (st < 0x80) resolved = o->running ? ((msg << 8) | o->running) : 0;
-        MMRESULT r = send_short(o, &o->running, msg);
+        {
+            tt::ScopedLock l(g.lock);
+            BYTE st = (BYTE)(msg & 0xFF);
+            if (st < 0x80) resolved = o->running ? ((msg << 8) | o->running) : 0;
+        }
+        MMRESULT r = send_short_unlocked(o, &o->running, msg);
         if (out_resolved) *out_resolved = resolved;
         if (out_is_virtual) *out_is_virtual = false;
         return r;
@@ -1998,8 +2123,7 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
             !tt_poke<true>(&hdr->dwFlags, (DWORD)((cur_f & ~MHDR_DONE) | MHDR_INQUEUE)))
             return MMSYSERR_INVALPARAM;
         if (o->kind == PORT_SYNTH) {
-            tt::ScopedLock l(g.lock);
-            r = send_long(o, copy.get(), buflen);
+            r = send_long_unlocked(o, copy.get(), buflen);
         } else if (o->kind == PORT_VIRTUAL) {
             is_virtual = true;
         } else {
@@ -2036,10 +2160,14 @@ static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
             cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
             stream_stop(o->strm, done);
         } else {
-            tt::ScopedLock l(g.lock);
-            o->sysex.clear();
-            if (o->kind == PORT_SYNTH) release_owned(o);   /* this handle's notes: other handles keep theirs */
-            else o->running = 0;
+            bool is_synth = false;
+            {
+                tt::ScopedLock l(g.lock);
+                o->sysex.clear();
+                is_synth = (o->kind == PORT_SYNTH);
+                if (!is_synth) o->running = 0;
+            }
+            if (is_synth) release_owned_unlocked(o);   /* this handle's notes: other handles keep theirs */
             done_undo.end();
             delete done;
             return MMSYSERR_NOERROR;
@@ -2068,12 +2196,19 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
     MidiPort p;
     if (dev != MIDI_MAPPER && (!get_out_port(dev, &p) || p.kind != PORT_SYNTH)) return MMSYSERR_NOTSUPPORTED;
-    tt::ScopedLock ul(g.lock);
-    if (dev == MIDI_MAPPER) g.mapper_volume = v;   /* the mapper forwards to the synth */
-    g.volume.store(v);
-    /* in step with the notes around it (it takes effect at the same latency) */
-    bool ok = (g.users && g.event) ? ring_push(EV_VOLUME, &v, 4) : true;
-    return ok ? MMSYSERR_NOERROR : MIDIERR_NOTREADY;
+    bool push = false;
+    {
+        tt::ScopedLock ul(g.lock);
+        if (dev == MIDI_MAPPER) g.mapper_volume = v;   /* the mapper forwards to the synth */
+        g.volume.store(v);
+        /* in step with the notes around it (it takes effect at the same latency) */
+        if (g.users && g.event) {
+            if (ring_try_push_locked(EV_VOLUME, &v, 4)) return MMSYSERR_NOERROR;
+            push = true;
+        }
+    }
+    if (!push) return MMSYSERR_NOERROR;
+    return ring_push_unlocked(EV_VOLUME, &v, 4, 0, true) ? MMSYSERR_NOERROR : MIDIERR_NOTREADY;
 }
 static WINAPI TT_NOSP MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
 {
@@ -2522,15 +2657,17 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamPause(HANDLE h)
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
-    tt::ScopedLock l(o->strm->lock);
-    if (o->strm->playing) {
-        o->strm->rebase(tt_monotonic_100ns_ms());
-        o->strm->playing = false;
-        /* the stream's sounding notes end, as Wine's winmm (which follows Windows' stream player)
-         * does: a paused stream must not leave a chord hanging (lock order: stream, then synth) */
-        tt::ScopedLock gl(g.lock);
-        release_owned(o);
+    bool was_playing = false;
+    {
+        tt::ScopedLock l(o->strm->lock);
+        if (o->strm->playing) {
+            o->strm->rebase(tt_monotonic_100ns_ms());
+            o->strm->playing = false;
+            was_playing = true;
+        }
     }
+    if (was_playing && o->kind == PORT_SYNTH)
+        release_owned_unlocked(o);   /* a paused stream must not leave a chord hanging */
     return MMSYSERR_NOERROR;
 }
 static WINAPI TT_NOSP MMRESULT tt_midiStreamRestart(HANDLE h)
@@ -2648,8 +2785,15 @@ TT_EXPORTS("winmm", winmm_midi,
 /* for the MCI sequencer: a short message played at its due time (100 ns, not in the future) */
 UINT tt_midi_short_at(HANDLE h, DWORD msg, uint64_t when)
 {
-    tt::ScopedLock l(g.lock);
-    MidiOut *o = find_locked(h);
+    {
+        tt::ScopedLock l(g.lock);
+        MidiOut *o = find_locked(h);
+        if (!o) return MMSYSERR_INVALHANDLE;
+        MMRESULT r = send_short_try_locked(o, &o->running, msg, when);
+        if (r == MMSYSERR_NOERROR) return r;
+    }
+    MidiOutUse u(h);
+    MidiOut *o = u.get();
     if (!o) return MMSYSERR_INVALHANDLE;
-    return send_short(o, &o->running, msg, when);
+    return send_short_unlocked(o, &o->running, msg, when);
 }
