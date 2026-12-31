@@ -2663,11 +2663,24 @@ static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
+        if (!tt::try_alloc_probe(sizeof(decltype(s->groups)::value_type) + sizeof(void *) * 4u + 64u))
+            return E_OUTOFMEMORY;
         id = s->next_id++;
         g.id = id;
-        s->groups[id] = std::move(g);
+        s->groups.emplace(id, std::move(g));
     }
-    *pid = id;
+    if (!tt_poke_copy(pid, &id, sizeof(id))) {
+        DPPlayer dropped;
+        {
+            tt::ScopedLock l(s->mtx);
+            auto it = s->groups.find(id);
+            if (it != s->groups.end()) {
+                dropped = std::move(it->second);
+                s->groups.erase(it);
+            }
+        }
+        return DPERR_INVALIDPARAMS_;
+    }
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_CreateGroup(DP4Obj *s, DWORD *pid, void *n, void *data, DWORD sz, DWORD f)
@@ -2700,16 +2713,28 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
     }
 
     std::vector<HANDLE> evs;
+    std::vector<DP4Obj::Msg> staged;
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
+        size_t n_notify = 0;
+        for (const auto &kv : s->players) {
+            if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+            n_notify++;
+        }
+        if ((n_notify && (!tt::try_vec_grow(staged, n_notify) ||
+                          !tt::try_vec_grow(evs, n_notify) ||
+                          !tt::try_deque_push_n_ok(s->inbox, n_notify))) ||
+            !tt::try_alloc_probe(sizeof(decltype(s->players)::value_type) + sizeof(void *) * 4u + 64u))
+            return E_OUTOFMEMORY;
         if (!has_host) new_id = s->next_id++;
         p.id = new_id;
         p.tcp_port_be = s->listen_port_be;
         p.udp_port_be = s->udp_port_be;
         /* Win11: notify existing local players with current player count BEFORE incrementing cur_players. */
         DWORD msg_cur_players = s->cur_players;
+        bool oom = false;
         for (const auto &kv : s->players) {
             if (!kv.second.is_local || kv.second.is_sysplayer) continue;
             DP4Obj::Msg m{};
@@ -2720,19 +2745,44 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
             m.target_id = new_id;
             m.cur_players = msg_cur_players;
             m.flags = p.flags;
+            if (!tt::try_vec_grow(m.body, p.data.size()) ||
+                !tt::try_str_reserve(m.short_a, p.short_name.size()) ||
+                !tt::try_str_reserve(m.long_a, p.long_name.size()) ||
+                !tt::try_vec_grow(m.short_w, p.short_name_w.size()) ||
+                !tt::try_vec_grow(m.long_w, p.long_name_w.size())) {
+                oom = true;
+                break;
+            }
             m.body = p.data;
             m.short_a = p.short_name;
             m.long_a = p.long_name;
             m.short_w = p.short_name_w;
             m.long_w = p.long_name_w;
-            s->inbox.push_back(std::move(m));
+            staged.push_back(std::move(m));
             if (kv.second.event) evs.push_back(kv.second.event);
         }
-        s->players[new_id] = std::move(p);
+        if (oom) {
+            l.unlock();
+            return E_OUTOFMEMORY;
+        }
+        for (auto &m : staged) s->inbox.push_back(std::move(m));
+        s->players.emplace(new_id, std::move(p));
         s->cur_players++;
     }
+    if (!tt_poke_copy(pid, &new_id, sizeof(new_id))) {
+        DPPlayer dropped;
+        {
+            tt::ScopedLock l(s->mtx);
+            auto it = s->players.find(new_id);
+            if (it != s->players.end()) {
+                dropped = std::move(it->second);
+                s->players.erase(it);
+                if (s->cur_players > 0) s->cur_players--;
+            }
+        }
+        return DPERR_INVALIDPARAMS_;
+    }
     dp4_signal_events(evs);
-    *pid = new_id;
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_CreatePlayer(DP4Obj *s, DWORD *pid, void *n, HANDLE e, void *data, DWORD sz, DWORD f)

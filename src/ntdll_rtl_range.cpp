@@ -1980,10 +1980,14 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
     MemRefPtr<MemLookasideObj> o(new (std::nothrow) MemLookasideObj());
     if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->block_size = max_block ? (SIZE_T)max_block : 64u;
+    uintptr_t id = 0;
     pthread_mutex_lock(&g_mla_mu);
-    uintptr_t id = (g_mla_next += 4u) | 2u;
-    g_mla_map[id] = std::move(o);
+    if (tt::try_hash_insert_probe(g_mla_map)) {
+        id = (g_mla_next += 4u) | 2u;
+        g_mla_map.emplace(id, std::move(o));
+    }
     pthread_mutex_unlock(&g_mla_mu);
+    if (!id) return ST_INSUFFICIENT_RESOURCES;
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
         MemRefPtr<MemLookasideObj> gone;

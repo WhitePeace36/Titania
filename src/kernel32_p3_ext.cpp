@@ -3994,10 +3994,19 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
         DWORD mapped = acc ? (tt_file_access(acc) | (acc & 0x01000000u)) : 0x00120116u;
         o->u.file.access = mapped;
+        bool tracked = false;
         {
             tt::ScopedLock lk(g_mailslot_lock);
-            g_mailslot_objs[o] = mh;
-            __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+            if (tt::try_hash_insert_probe(g_mailslot_objs)) {
+                g_mailslot_objs.emplace(o, mh);
+                __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            delete mh; delete c; tt_object_release(o);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_HANDLE_VALUE;
         }
         HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
         if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
@@ -4092,10 +4101,21 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     o->u.file.fd = -1;
     o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.access = mapped;
+    bool tracked = false;
     {
         tt::ScopedLock lk(g_mailslot_lock);
-        g_mailslot_objs[o] = mh;
-        __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+        if (tt::try_hash_insert_probe(g_mailslot_objs)) {
+            g_mailslot_objs.emplace(o, mh);
+            __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        delete mh;
+        tt_object_release(o);
+        mailslot_core_release(c);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
     if (!h) {

@@ -232,18 +232,20 @@ uint64_t wer_next_id = 1;
 HANDLE alloc_wer_string(const std::u16string &s)
 {
     std::unique_ptr<WerStringObj> obj(new (std::nothrow) WerStringObj());
-    if (!obj) return nullptr;
+    if (!obj || !tt::try_str_reserve(obj->data, s.size())) return nullptr;
     obj->data = s;
-    pthread_mutex_lock(&wer_table_lock);
     uintptr_t hval = 0;
-    for (;;) {
-        uint64_t id = wer_next_id++;
-        if (id == 0) id = wer_next_id++;
-        uintptr_t cand = (uintptr_t)((id << 4) | 0xBu);
-        if (cand != 0 && wer_string_table.find(cand) == wer_string_table.end()) {
-            hval = cand;
-            wer_string_table.emplace(hval, std::move(obj));
-            break;
+    pthread_mutex_lock(&wer_table_lock);
+    if (tt::try_hash_insert_probe(wer_string_table)) {
+        for (;;) {
+            uint64_t id = wer_next_id++;
+            if (id == 0) id = wer_next_id++;
+            uintptr_t cand = (uintptr_t)((id << 4) | 0xBu);
+            if (cand != 0 && wer_string_table.find(cand) == wer_string_table.end()) {
+                hval = cand;
+                wer_string_table.emplace(hval, std::move(obj));
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&wer_table_lock);

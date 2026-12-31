@@ -740,8 +740,8 @@ static void deliver_mshtml_post_msg(MshtmlPostedMsg *m)
 HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec, bool is_interval, LONG *out_id)
 {
     if (out_id) {
-        if (!tt_mem_writable(out_id, sizeof(LONG))) return E_POINTER;
-        *out_id = 0;
+        LONG zero = 0;
+        if (!tt_mem_writable(out_id, sizeof(LONG)) || !tt_poke_copy(out_id, &zero, sizeof(zero))) return E_POINTER;
     }
     if (!doc_token || !cb || !tt_probe_com_slots(cb, {6})) return E_INVALIDARG;
     HWND w = mshtml_thread_window();
@@ -754,11 +754,16 @@ HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec
     auto box = tt::ComBox<IDispatch>::retain(cb);
     if (!box) return E_OUTOFMEMORY;
     LONG id = 0;
+    bool pushed = false;
     pthread_mutex_lock(&g_mshtml_timer_mu);
-    id = ++g_next_mshtml_timer_id;
-    if (id <= 0) id = g_next_mshtml_timer_id = 1;
-    g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, std::move(box), {}, {} });
+    if (tt::try_vec_grow(g_mshtml_timers, g_mshtml_timers.size() + 1u)) {
+        id = ++g_next_mshtml_timer_id;
+        if (id <= 0) id = g_next_mshtml_timer_id = 1;
+        g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, std::move(box), {}, {} });
+        pushed = true;
+    }
     pthread_mutex_unlock(&g_mshtml_timer_mu);
+    if (!pushed) return E_OUTOFMEMORY;
 
     UINT delay = (msec < 1) ? 1u : (UINT)msec;
     if (!set_timer(w, (UINT_PTR)id, delay, nullptr)) {
@@ -776,8 +781,8 @@ HRESULT tt_mshtml_window_set_code_timer(uintptr_t doc_token, const std::u16strin
                                         LONG msec, bool is_interval, LONG *out_id)
 {
     if (out_id) {
-        if (!tt_mem_writable(out_id, sizeof(LONG))) return E_POINTER;
-        *out_id = 0;
+        LONG zero = 0;
+        if (!tt_mem_writable(out_id, sizeof(LONG)) || !tt_poke_copy(out_id, &zero, sizeof(zero))) return E_POINTER;
     }
     if (!doc_token) return E_INVALIDARG;
     HWND w = mshtml_thread_window();
@@ -787,19 +792,32 @@ HRESULT tt_mshtml_window_set_code_timer(uintptr_t doc_token, const std::u16strin
     set_timer_fn const set_timer = (set_timer_fn)tt_cached_builtin(&set_timer_slot_, "user32", "SetTimer");
     if (!set_timer) return E_FAIL;
 
+    std::u16string code_copy, lang_copy;
+    if (!tt::try_str_reserve(code_copy, code.size()) || !tt::try_str_reserve(lang_copy, lang.size()))
+        return E_OUTOFMEMORY;
+    code_copy = code;
+    lang_copy = lang;
     LONG id = 0;
+    bool pushed = false;
     pthread_mutex_lock(&g_mshtml_timer_mu);
-    id = ++g_next_mshtml_timer_id;
-    if (id <= 0) id = g_next_mshtml_timer_id = 1;
-    g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, {}, code, lang });
+    if (tt::try_vec_grow(g_mshtml_timers, g_mshtml_timers.size() + 1u)) {
+        id = ++g_next_mshtml_timer_id;
+        if (id <= 0) id = g_next_mshtml_timer_id = 1;
+        g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, {}, std::move(code_copy), std::move(lang_copy) });
+        pushed = true;
+    }
     pthread_mutex_unlock(&g_mshtml_timer_mu);
+    if (!pushed) return E_OUTOFMEMORY;
 
     UINT delay = (msec < 1) ? 1u : (UINT)msec;
     if (!set_timer(w, (UINT_PTR)id, delay, nullptr)) {
         tt_mshtml_window_clear_timer(id);
         return E_FAIL;
     }
-    if (out_id) *out_id = id;
+    if (out_id && !tt_poke_copy(out_id, &id, sizeof(id))) {
+        tt_mshtml_window_clear_timer(id);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -807,12 +825,12 @@ HRESULT tt_mshtml_window_clear_timer(LONG timer_id)
 {
     if (timer_id == 0) return S_OK;
     HWND hwnd = nullptr;
-    tt::ComBox<IDispatch> dropped;
+    MshtmlTimerEntry dropped{};
     pthread_mutex_lock(&g_mshtml_timer_mu);
     for (size_t i = 0; i < g_mshtml_timers.size(); i++) {
         if (g_mshtml_timers[i].id == timer_id) {
             hwnd = g_mshtml_timers[i].hwnd;
-            dropped = std::move(g_mshtml_timers[i].cb);
+            dropped = std::move(g_mshtml_timers[i]);
             g_mshtml_timers.erase(g_mshtml_timers.begin() + (ptrdiff_t)i);
             break;
         }

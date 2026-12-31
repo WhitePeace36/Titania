@@ -1006,7 +1006,7 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     auto *psi = (ACMDRVSTREAMINSTANCE_ *)lp1;
     if (!psi || !tt_mem_writable(psi, sizeof(ACMDRVSTREAMINSTANCE_))) return MMSYSERR_INVALPARAM_;
     ACMDRVSTREAMINSTANCE_ si = {};
-    memcpy(&si, psi, sizeof(si));
+    if (!tt_peek_copy(&si, psi, sizeof(si))) return MMSYSERR_INVALPARAM_;
     if (si.cbStruct < sizeof(si)) return MMSYSERR_INVALPARAM_;
     if (si.fdwOpen & ACM_STREAMOPENF_ASYNC_) return ACMERR_NOTPOSSIBLE_;
     ExtFormat s, d;
@@ -1028,17 +1028,30 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     }
 
     DWORD_PTR id = (DWORD_PTR)g_acm_next_id.fetch_add(1, std::memory_order_relaxed);
+    std::shared_ptr<AcmDrvStream> pinned = st;
     bool tracked = false;
     {
         tt::ScopedLock l(g_acm_drv_mtx);
-        if (tt::try_alloc_probe(sizeof(decltype(g_acm_streams)::value_type) + 64u)) {
+        if (g_acm_streams.find(id) == g_acm_streams.end() &&
+            tt::try_alloc_probe(sizeof(decltype(g_acm_streams)::value_type) + sizeof(void *) * 4u + 64u)) {
             g_acm_streams.emplace(id, std::move(st));
             tracked = true;
         }
     }
     if (!tracked) return MMSYSERR_NOMEM_;
     si.dwDriver = id;
-    memcpy(psi, &si, sizeof(si));
+    if (!tt_poke_copy(psi, &si, sizeof(si))) {
+        std::shared_ptr<AcmDrvStream> drop;
+        {
+            tt::ScopedLock l(g_acm_drv_mtx);
+            auto it = g_acm_streams.find(id);
+            if (it != g_acm_streams.end() && it->second == pinned) {
+                drop = std::move(it->second);
+                g_acm_streams.erase(it);
+            }
+        }
+        return MMSYSERR_INVALPARAM_;
+    }
     return MMSYSERR_NOERROR_;
 }
 
@@ -1047,7 +1060,7 @@ static MMRESULT_ acm_stream_close(LPARAM lp1)
     auto *psi = (const ACMDRVSTREAMINSTANCE_ *)lp1;
     if (!psi || !tt_mem_readable(psi, sizeof(ACMDRVSTREAMINSTANCE_))) return MMSYSERR_INVALPARAM_;
     ACMDRVSTREAMINSTANCE_ si = {};
-    memcpy(&si, psi, sizeof(si));
+    if (!tt_peek_copy(&si, psi, sizeof(si))) return MMSYSERR_INVALPARAM_;
     std::shared_ptr<AcmDrvStream> st;   /* freed after the lock, or by the conversion that still runs */
     tt::ScopedLock l(g_acm_drv_mtx);
     auto it = g_acm_streams.find(si.dwDriver);
@@ -1062,7 +1075,7 @@ static MMRESULT_ acm_stream_reset(LPARAM lp1)
     auto *psi = (const ACMDRVSTREAMINSTANCE_ *)lp1;
     if (!psi || !tt_mem_readable(psi, sizeof(ACMDRVSTREAMINSTANCE_))) return MMSYSERR_INVALPARAM_;
     ACMDRVSTREAMINSTANCE_ si = {};
-    memcpy(&si, psi, sizeof(si));
+    if (!tt_peek_copy(&si, psi, sizeof(si))) return MMSYSERR_INVALPARAM_;
     std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver);
     if (!st) return MMSYSERR_INVALHANDLE_;
     tt::ScopedLock l(st->lock);
@@ -1485,7 +1498,8 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         bool tracked = false;
         {
             tt::ScopedLock l(g_midimap_mtx);
-            if (tt::try_alloc_probe(sizeof(decltype(g_midimap_handles)::value_type) + 64u)) {
+            if (g_midimap_handles.find(id) == g_midimap_handles.end() &&
+                tt::try_alloc_probe(sizeof(decltype(g_midimap_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
                 g_midimap_handles.emplace(id, MidimapStream{ hmo, desc.hMidi, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2 });
                 tracked = true;
             }
@@ -1495,7 +1509,22 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             if (close_fn) close_fn(hmo);
             return MMSYSERR_NOMEM_;
         }
-        memcpy((void *)dwUser, &id, sizeof(id));
+        if (!tt_poke_copy((void *)dwUser, &id, sizeof(id))) {
+            bool owned = false;
+            {
+                tt::ScopedLock l(g_midimap_mtx);
+                auto it = g_midimap_handles.find(id);
+                if (it != g_midimap_handles.end() && it->second.hmo == hmo) {
+                    g_midimap_handles.erase(it);
+                    owned = true;
+                }
+            }
+            if (owned) {
+                auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+                if (close_fn) close_fn(hmo);
+            }
+            return MMSYSERR_INVALPARAM_;
+        }
         return MMSYSERR_NOERROR_;
     }
     case MODM_CLOSE_: {
@@ -1693,7 +1722,8 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         bool tracked = false;
         {
             tt::ScopedLock l(g_wavemap_mtx);
-            if (tt::try_alloc_probe(sizeof(decltype(g_wavemap_out)::value_type) + 64u)) {
+            if (g_wavemap_out.find(id) == g_wavemap_out.end() &&
+                tt::try_alloc_probe(sizeof(decltype(g_wavemap_out)::value_type) + sizeof(void *) * 4u + 64u)) {
                 g_wavemap_out.emplace(id, hwo);
                 tracked = true;
             }
@@ -1703,7 +1733,22 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             if (close_fn) close_fn(hwo);
             return MMSYSERR_NOMEM_;
         }
-        memcpy((void *)dwUser, &id, sizeof(id));
+        if (!tt_poke_copy((void *)dwUser, &id, sizeof(id))) {
+            bool owned = false;
+            {
+                tt::ScopedLock l(g_wavemap_mtx);
+                auto it = g_wavemap_out.find(id);
+                if (it != g_wavemap_out.end() && it->second == hwo) {
+                    g_wavemap_out.erase(it);
+                    owned = true;
+                }
+            }
+            if (owned) {
+                auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutClose");
+                if (close_fn) close_fn(hwo);
+            }
+            return MMSYSERR_INVALPARAM_;
+        }
         return MMSYSERR_NOERROR_;
     }
     case WODM_CLOSE_: {
@@ -1829,7 +1874,8 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         bool tracked = false;
         {
             tt::ScopedLock l(g_wavemap_mtx);
-            if (tt::try_alloc_probe(sizeof(decltype(g_wavemap_in)::value_type) + 64u)) {
+            if (g_wavemap_in.find(id) == g_wavemap_in.end() &&
+                tt::try_alloc_probe(sizeof(decltype(g_wavemap_in)::value_type) + sizeof(void *) * 4u + 64u)) {
                 g_wavemap_in.emplace(id, hwi);
                 tracked = true;
             }
@@ -1839,7 +1885,22 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             if (close_fn) close_fn(hwi);
             return MMSYSERR_NOMEM_;
         }
-        memcpy((void *)dwUser, &id, sizeof(id));
+        if (!tt_poke_copy((void *)dwUser, &id, sizeof(id))) {
+            bool owned = false;
+            {
+                tt::ScopedLock l(g_wavemap_mtx);
+                auto it = g_wavemap_in.find(id);
+                if (it != g_wavemap_in.end() && it->second == hwi) {
+                    g_wavemap_in.erase(it);
+                    owned = true;
+                }
+            }
+            if (owned) {
+                auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInClose");
+                if (close_fn) close_fn(hwi);
+            }
+            return MMSYSERR_INVALPARAM_;
+        }
         return MMSYSERR_NOERROR_;
     }
     case WIDM_CLOSE_: {

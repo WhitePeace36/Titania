@@ -2172,23 +2172,32 @@ static WINAPI LONG tt_JetBeginSessionW(ULONG_PTR instance, ULONG_PTR *psesid, co
     std::string user = "admin";
     if (szUserName && !read_jet_wstr(szUserName, user))
         return JET_errInvalidParameter;
+    std::unique_ptr<EseSession> ses(new (std::nothrow) EseSession());
+    if (!ses) return JET_errOutOfMemory;
     ULONG_PTR h = 0;
     {
         tt::ScopedWrLock lk(g_ese_lock);
         EseInstance *inst = find_instance(instance);
         if (!inst) return instance == 0 ? JET_errInvalidParameter : JET_errInvalidInstance;
         if (!inst->initialized) return JET_errNotInitialized;
-        std::unique_ptr<EseSession> ses(new (std::nothrow) EseSession());
-        if (!ses) return JET_errOutOfMemory;
+        if (!tt::try_alloc_probe(sizeof(decltype(g_sessions)::value_type) + sizeof(void *) * 4u + 64u))
+            return JET_errOutOfMemory;
         ses->handle = g_next_ses++;
         ses->inst_handle = instance;
         ses->user = std::move(user);
         h = ses->handle;
-        g_sessions[h] = std::move(ses);
+        g_sessions.emplace(h, std::move(ses));
     }
     if (!tt_poke(psesid, h)) {
-        tt::ScopedWrLock lk(g_ese_lock);
-        g_sessions.erase(h);
+        std::unique_ptr<EseSession> drop;
+        {
+            tt::ScopedWrLock lk(g_ese_lock);
+            auto it = g_sessions.find(h);
+            if (it != g_sessions.end()) {
+                drop = std::move(it->second);
+                g_sessions.erase(it);
+            }
+        }
         return JET_errInvalidParameter;
     }
     return JET_errSuccess;
@@ -3861,25 +3870,43 @@ static WINAPI LONG tt_JetBeginSessionA(ULONG_PTR instance, ULONG_PTR *psesid, co
 static WINAPI LONG tt_JetDupSession(ULONG_PTR sesid, ULONG_PTR *psesid)
 {
     if (!psesid || !tt_mem_writable(psesid, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
-    *psesid = 0;
+    ULONG_PTR zero = 0;
+    if (!tt_poke(psesid, zero)) return JET_errInvalidParameter;
+    std::unique_ptr<EseSession> ns(new (std::nothrow) EseSession());
+    if (!ns) return JET_errOutOfMemory;
     ULONG_PTR h = 0;
     {
         tt::ScopedWrLock lk(g_ese_lock);
         EseSession *src = find_session(sesid);
         if (!src) return JET_errInvalidSesid;
-        std::unique_ptr<EseSession> ns(new (std::nothrow) EseSession());
-        if (!ns) return JET_errOutOfMemory;
+        if (!tt::try_str_reserve(ns->user, src->user.size()) ||
+            !tt::try_alloc_probe(sizeof(decltype(g_sessions)::value_type) + sizeof(void *) * 4u + 64u))
+            return JET_errOutOfMemory;
+        ns->user = src->user;
+        for (const auto &kv : src->open_dbs) {
+            std::string kcopy;
+            if (!tt::try_str_reserve(kcopy, kv.second.size()) ||
+                !tt::try_alloc_probe(sizeof(decltype(ns->open_dbs)::value_type) + sizeof(void *) * 4u + 64u))
+                return JET_errOutOfMemory;
+            kcopy = kv.second;
+            ns->open_dbs.emplace(kv.first, std::move(kcopy));
+        }
         ns->handle = g_next_ses++;
         ns->inst_handle = src->inst_handle;
-        ns->user = src->user;
-        ns->open_dbs = src->open_dbs;
         ns->next_dbid = src->next_dbid;
         h = ns->handle;
-        g_sessions[h] = std::move(ns);
+        g_sessions.emplace(h, std::move(ns));
     }
     if (!tt_poke(psesid, h)) {
-        tt::ScopedWrLock lk(g_ese_lock);
-        g_sessions.erase(h);
+        std::unique_ptr<EseSession> drop;
+        {
+            tt::ScopedWrLock lk(g_ese_lock);
+            auto it = g_sessions.find(h);
+            if (it != g_sessions.end()) {
+                drop = std::move(it->second);
+                g_sessions.erase(it);
+            }
+        }
         return JET_errInvalidParameter;
     }
     return JET_errSuccess;

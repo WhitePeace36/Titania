@@ -2271,11 +2271,12 @@ static void record_overlapped_result(ACTRL_OVERLAPPED_S_ *ov, DWORD result)
         auto it = g_ov_map.find(ov);
         if (it != g_ov_map.end()) {
             it->second = { result, 1u, false };
-        } else if (tt::try_alloc_probe(64u)) {
+        } else if (tt::try_alloc_probe(sizeof(decltype(g_ov_map)::value_type) + sizeof(void *) * 4u + 64u)) {
             g_ov_map[ov] = { result, 1u, false };
         }
     }
-    HANDLE ev = ov->hEvent;
+    HANDLE ev = nullptr;
+    if (!tt_peek_copy(&ev, &ov->hEvent, sizeof(ev))) return;
     if (ev) {
         auto set_ev = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent");
         if (set_ev) set_ev(ev);

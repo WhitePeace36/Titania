@@ -518,8 +518,15 @@ void *tracked_alloc(size_t n)
     size_t sz = n ? n : 1u;
     void *p = calloc(1, sz);
     if (!p) return nullptr;
-    tt::ScopedLock l(g_asn1_lock);
-    g_allocs.insert(p);
+    bool ok = false;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (tt::try_hash_insert_probe(g_allocs)) {
+            g_allocs.insert(p);
+            ok = true;
+        }
+    }
+    if (!ok) { free(p); return nullptr; }
     return p;
 }
 
@@ -1419,8 +1426,15 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
             return nullptr;
         }
     }
-    tt::ScopedLock l(g_asn1_lock);
-    g_modules.insert(mod);
+    bool ok = false;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (tt::try_hash_insert_probe(g_modules)) {
+            g_modules.insert(mod);
+            ok = true;
+        }
+    }
+    if (!ok) { free(impl); return nullptr; }
     return mod;
 }
 
@@ -1470,10 +1484,15 @@ static WINAPI ASN1error_e tt_ASN1_CreateEncoder(
         impl->fixed_buf = true;
     }
 
+    bool ok = false;
     {
         tt::ScopedLock l(g_asn1_lock);
-        g_encoders.insert(impl);
+        if (tt::try_hash_insert_probe(g_encoders)) {
+            g_encoders.insert(impl);
+            ok = true;
+        }
     }
+    if (!ok) { free(impl); return ASN1_ERR_MEMORY_; }
     ASN1encoding_t enc_out = &impl->pub;
     if (!tt_poke_copy(ppEncoderInfo, &enc_out, sizeof enc_out)) {
         tt_ASN1_CloseEncoder(enc_out);

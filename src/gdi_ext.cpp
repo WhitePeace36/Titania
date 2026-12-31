@@ -210,9 +210,18 @@ static WINAPI HANDLE tt_CreateColorSpaceW(const LOGCOLORSPACEW_ *lplcs)
     color_space_obj *cs = new (std::nothrow) color_space_obj();
     if (!cs) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     cs->lcs = lcs;
+    bool tracked = false;
     {
         tt::ScopedLock l(gdi_ext_lock);
-        cs_table[(HANDLE)cs] = cs;
+        if (tt::try_hash_insert_probe(cs_table)) {
+            cs_table.emplace((HANDLE)cs, cs);
+            tracked = true;
+        }
+    }
+    if (!tracked) {
+        delete cs;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     tt_set_last_error(0);
     return (HANDLE)cs;
@@ -270,8 +279,17 @@ static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
         return nullptr;
     }
     HDC key = norm_dc(hdc);
-    HANDLE prev = dc_cs_map.count(key) ? dc_cs_map[key] : (HANDLE)&stock_srgb_cs;
-    dc_cs_map[key] = hcs;
+    auto it = dc_cs_map.find(key);
+    HANDLE prev = (it != dc_cs_map.end()) ? it->second : (HANDLE)&stock_srgb_cs;
+    if (it != dc_cs_map.end()) {
+        it->second = hcs;
+    } else {
+        if (!tt::try_hash_insert_probe(dc_cs_map)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        dc_cs_map.emplace(key, hcs);
+    }
     __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
     return prev;
 }
@@ -290,8 +308,14 @@ extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs)
     tt::ScopedLock l(gdi_ext_lock);
     if (hcs != (HANDLE)&stock_srgb_cs && !cs_table.count(hcs)) return nullptr;
     HDC key = norm_dc(hdc);
-    HANDLE prev = dc_cs_map.count(key) ? dc_cs_map[key] : (HANDLE)&stock_srgb_cs;
-    dc_cs_map[key] = hcs;
+    auto it = dc_cs_map.find(key);
+    HANDLE prev = (it != dc_cs_map.end()) ? it->second : (HANDLE)&stock_srgb_cs;
+    if (it != dc_cs_map.end()) {
+        it->second = hcs;
+    } else {
+        if (!tt::try_hash_insert_probe(dc_cs_map)) return nullptr;
+        dc_cs_map.emplace(key, hcs);
+    }
     __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
     return prev;
 }

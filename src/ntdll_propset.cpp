@@ -954,9 +954,17 @@ static WINAPI NTSTATUS tt_RtlCreatePropertySet(void *ms, USHORT Flags, const GUI
     obj->codepage = ulCodePage ? ulCodePage : 1200u;
     obj->locale_id = ulLocaleId;
 
+    bool inserted = false;
     {
         tt::ScopedLock l(g_propset_lock);
-        g_propsets.insert(obj);
+        if (tt::try_hash_insert_probe(g_propsets)) {
+            g_propsets.insert(obj);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete obj;
+        return ST_NO_MEMORY;
     }
     void *out = obj;
     if (!tt_poke_copy(pnp, &out, sizeof(out))) {
@@ -1660,13 +1668,28 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     {
         tt::ScopedLock l(g_rxact_lock);
         if (g_rxacts.count(Context)) st = ST_RXACT_INVALID_STATE;
+        else if (!tt::try_hash_insert_probe(g_rxacts)) st = ST_NO_MEMORY;
         else g_rxacts.emplace(Context, RxactState{ Context, true, log, {} });
     }
     if (st != ST_SUCCESS) {
         tt_heap_free(log);
         return st;
     }
-    Context->RXactLog = log;
+    if (!tt_poke_copy(&Context->RXactLog, &log, sizeof(log))) {
+        RxactState dropped;
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_rxact_lock);
+            auto it = g_rxacts.find(Context);
+            if (it != g_rxacts.end() && it->second.owned_log == log) {
+                dropped = std::move(it->second);
+                g_rxacts.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) tt_heap_free(log);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 

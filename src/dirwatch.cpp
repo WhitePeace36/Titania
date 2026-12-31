@@ -2000,8 +2000,10 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     pthread_mutex_lock(&dw_lock);
     watch_register_locked(w);
     __atomic_add_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
-    HANDLE h = tt_handle_alloc(ev);
-    if (h) notify_handles[ev] = w;
+    HANDLE h = nullptr;
+    if (tt::try_alloc_probe(sizeof(decltype(notify_handles)::value_type) + sizeof(void *) * 4u + 64u))
+        h = tt_handle_alloc(ev);
+    if (h) notify_handles.emplace(ev, w);
     else {
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
         fd = watch_free_locked(w, &comps, &ev_rel);

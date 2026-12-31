@@ -1603,10 +1603,14 @@ static WINAPI NTSTATUS tt_TpAllocAlpcCompletionEx(void **out, HANDLE port, void 
     o->handle = port;
     o->callback = cb;
     o->context = ctx;
+    uintptr_t id = 0;
     pthread_mutex_lock(&g_tp_ext_mu);
-    uintptr_t id = (g_tp_ext_next_id += 4u) | 2u;
-    g_tp_ext_map[id] = std::move(o);
+    if (tt::try_hash_insert_probe(g_tp_ext_map)) {
+        id = (g_tp_ext_next_id += 4u) | 2u;
+        g_tp_ext_map.emplace(id, std::move(o));
+    }
     pthread_mutex_unlock(&g_tp_ext_mu);
+    if (!id) return ST_NO_MEMORY;
     if (!tt_poke(out, (void *)id)) {
         std::unique_ptr<TpExtObj> dropped;
         pthread_mutex_lock(&g_tp_ext_mu);
@@ -1667,10 +1671,14 @@ static WINAPI NTSTATUS tt_TpAllocJobNotification(void **out, HANDLE job, void *c
     o->handle = job;
     o->callback = cb;
     o->context = ctx;
+    uintptr_t id = 0;
     pthread_mutex_lock(&g_tp_ext_mu);
-    uintptr_t id = (g_tp_ext_next_id += 4u) | 2u;
-    g_tp_ext_map[id] = std::move(o);
+    if (tt::try_hash_insert_probe(g_tp_ext_map)) {
+        id = (g_tp_ext_next_id += 4u) | 2u;
+        g_tp_ext_map.emplace(id, std::move(o));
+    }
     pthread_mutex_unlock(&g_tp_ext_mu);
+    if (!id) return ST_NO_MEMORY;
     if (!tt_poke(out, (void *)id)) {
         std::unique_ptr<TpExtObj> dropped;
         pthread_mutex_lock(&g_tp_ext_mu);

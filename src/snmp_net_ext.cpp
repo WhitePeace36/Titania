@@ -3646,9 +3646,20 @@ static WINAPI void *tt_SnmpUtilMemAlloc(UINT nBytes)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
-    st.allocs[p] = sz;
+    bool ok = false;
+    {
+        auto &st = snmp_state();
+        tt::ScopedLock lk(st.mu);
+        if (tt::try_hash_insert_probe(st.allocs)) {
+            st.allocs[p] = sz;
+            ok = true;
+        }
+    }
+    if (!ok) {
+        free(p);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return p;
 }
 
@@ -5242,11 +5253,15 @@ static WINAPI HANDLE tt_SnmpOpen(HANDLE hWnd, DWORD wMsg)
 {
     auto &st = wsnmp_state();
     tt::ScopedLock lk(st.mu);
+    if (!tt::try_hash_insert_probe(st.sessions)) {
+        st.last_error = SNMPAPI_ALLOC_ERROR_;
+        return nullptr;
+    }
     HANDLE h = (HANDLE)(st.next_handle++);
     WinSnmpSession s;
     s.hwnd = hWnd;
     s.wmsg = wMsg;
-    st.sessions[h] = std::move(s);
+    st.sessions.emplace(h, std::move(s));
     return h;
 }
 
@@ -5254,13 +5269,17 @@ static WINAPI HANDLE tt_SnmpCreateSession(HANDLE hWnd, DWORD wMsg, void *cb, voi
 {
     auto &st = wsnmp_state();
     tt::ScopedLock lk(st.mu);
+    if (!tt::try_hash_insert_probe(st.sessions)) {
+        st.last_error = SNMPAPI_ALLOC_ERROR_;
+        return nullptr;
+    }
     HANDLE h = (HANDLE)(st.next_handle++);
     WinSnmpSession s;
     s.hwnd = hWnd;
     s.wmsg = wMsg;
     s.cb = cb;
     s.cb_data = cbData;
-    st.sessions[h] = std::move(s);
+    st.sessions.emplace(h, std::move(s));
     return h;
 }
 
@@ -11760,8 +11779,9 @@ static WINAPI LONG tt_ComDBReleasePort(HANDLE hComDB, DWORD ComNumber)
 
 static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
 {
-    if (!ComNumber || !tt_mem_writable(ComNumber, sizeof(*ComNumber))) return (LONG)ERROR_INVALID_PARAMETER;
-    *ComNumber = 0;
+    DWORD zero = 0;
+    if (!ComNumber || !tt_mem_writable(ComNumber, sizeof(*ComNumber)) || !tt_poke_copy(ComNumber, &zero, sizeof(zero)))
+        return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = comdb_state();
     DWORD claimed = 0;
     {
@@ -11777,7 +11797,13 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
         }
     }
     if (!claimed) return (LONG)ERR_NO_MORE_ITEMS_;
-    *ComNumber = claimed;
+    if (!tt_poke_copy(ComNumber, &claimed, sizeof(claimed))) {
+        tt::ScopedLock lk(st.mu);
+        DWORD idx = claimed - 1u;
+        if (idx < st.db_size)
+            st.bits[idx / 8u] &= (uint8_t)~(1u << (idx % 8u));
+        return (LONG)ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 

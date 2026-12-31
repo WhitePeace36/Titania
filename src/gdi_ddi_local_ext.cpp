@@ -3129,9 +3129,14 @@ static WINAPI void *tt_EngCreateSemaphore(void)
 {
     auto sp = tt::try_make_shared<EngSemObj>();
     if (!sp) return nullptr;
-    tt::ScopedLock l(g_eng_lock);
-    void *h = (void *)((++g_eng_sem_seq << 2) | 2u);
-    g_eng_sems.emplace(h, std::move(sp));
+    void *h = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        if (tt::try_hash_insert_probe(g_eng_sems)) {
+            h = (void *)((++g_eng_sem_seq << 2) | 2u);
+            g_eng_sems.emplace(h, std::move(sp));
+        }
+    }
     return h;
 }
 static WINAPI void tt_EngAcquireSemaphore(void *hsem)

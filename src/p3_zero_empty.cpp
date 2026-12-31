@@ -1595,10 +1595,17 @@ static std::unordered_set<void *> g_delta_allocs;
 static void *delta_alloc(size_t sz)
 {
     void *p = tt_heap_alloc(sz ? sz : 1, false);
-    if (p) {
-        pthread_mutex_lock(&g_delta_alloc_mu);
+    if (!p) return nullptr;
+    bool ok = false;
+    pthread_mutex_lock(&g_delta_alloc_mu);
+    if (tt::try_hash_insert_probe(g_delta_allocs)) {
         g_delta_allocs.insert(p);
-        pthread_mutex_unlock(&g_delta_alloc_mu);
+        ok = true;
+    }
+    pthread_mutex_unlock(&g_delta_alloc_mu);
+    if (!ok) {
+        tt_heap_free(p);
+        return nullptr;
     }
     return p;
 }

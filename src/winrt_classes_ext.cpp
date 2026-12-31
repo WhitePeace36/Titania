@@ -24245,10 +24245,24 @@ static WINAPI HRESULT tt_RadioDeviceCreate(const WCHAR *deviceId, void *callback
         auto *st = tt_winrt_ext::ensure_radio_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(tt_winrt_ext::g_radio_dev_seq, 0x52u, st->devices);
-        if (!h) return E_OUTOFMEMORY;
+        if (!h || !tt::try_hash_insert_probe(st->devices)) return E_OUTOFMEMORY;
         st->devices.emplace(h, tt_winrt_ext::RadioDeviceEntry{ 0u, std::move(id), callback, context });
     }
-    *radioHandle = (HANDLE)h;
+    HANDLE out_h = (HANDLE)h;
+    if (!tt_poke_copy(radioHandle, &out_h, sizeof(out_h))) {
+        tt_winrt_ext::RadioDeviceEntry dropped;
+        {
+            tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+            if (tt_winrt_ext::g_radio_state) {
+                auto it = tt_winrt_ext::g_radio_state->devices.find(h);
+                if (it != tt_winrt_ext::g_radio_state->devices.end()) {
+                    dropped = std::move(it->second);
+                    tt_winrt_ext::g_radio_state->devices.erase(it);
+                }
+            }
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -24293,10 +24307,15 @@ static WINAPI HRESULT tt_StartRadioMonitor(void *callback, void *context, HANDLE
         auto *st = tt_winrt_ext::ensure_radio_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(tt_winrt_ext::g_radio_mon_seq, 0x53u, st->monitors);
-        if (!h) return E_OUTOFMEMORY;
+        if (!h || !tt::try_hash_insert_probe(st->monitors)) return E_OUTOFMEMORY;
         st->monitors.emplace(h, tt_winrt_ext::RadioMonitorEntry{ true, callback, context });
     }
-    *monitorHandle = (HANDLE)h;
+    HANDLE out_h = (HANDLE)h;
+    if (!tt_poke_copy(monitorHandle, &out_h, sizeof(out_h))) {
+        tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+        if (tt_winrt_ext::g_radio_state) tt_winrt_ext::g_radio_state->monitors.erase(h);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -25081,24 +25100,33 @@ static WINAPI HRESULT tt_appx_GetPackageApplicabilityForUserLogon(const WCHAR *u
 static WINAPI HRESULT tt_appx_RegisterNotificationForUser(
     const WCHAR *userSid, const WCHAR *notificationType, void *callback, void *context, uint64_t *cookie)
 {
-    uint64_t z = 0u;
-    if (!cookie || !tt_probe_poke_copy(cookie, &z, sizeof z)) return E_POINTER;
+    uint64_t zero_c = 0u;
+    if (!cookie || !tt_probe_poke_copy(cookie, &zero_c, sizeof(zero_c))) return E_POINTER;
     std::u16string sid, type;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
-    std::u16string sid_lo = tt_u16_ascii_lower(sid);
-    std::u16string type_lo = tt_u16_ascii_lower(type);
+    std::u16string lsid = tt_u16_ascii_lower(sid);
+    std::u16string ltype = tt_u16_ascii_lower(type);
     uint64_t c = 0;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st || !tt::try_hash_insert_probe(st->notifications)) return E_OUTOFMEMORY;
         c = ++st->next_notif_cookie;
-        st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, std::move(sid_lo), std::move(type_lo), callback, context });
+        st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, std::move(lsid), std::move(ltype), callback, context });
     }
-    if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-        if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->notifications.erase(c);
+    if (!tt_probe_poke_copy(cookie, &c, sizeof(c))) {
+        tt_winrt_ext::AppxNotificationEntry dropped;
+        {
+            tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+            if (tt_winrt_ext::g_appx_state) {
+                auto it = tt_winrt_ext::g_appx_state->notifications.find(c);
+                if (it != tt_winrt_ext::g_appx_state->notifications.end()) {
+                    dropped = std::move(it->second);
+                    tt_winrt_ext::g_appx_state->notifications.erase(it);
+                }
+            }
+        }
         return E_POINTER;
     }
     return S_OK;
@@ -25135,6 +25163,7 @@ static WINAPI HRESULT tt_appx_GetNotificationPayloadForUser(const WCHAR *userSid
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
     std::u16string found;
+    bool oom = false;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
@@ -25143,13 +25172,20 @@ static WINAPI HRESULT tt_appx_GetNotificationPayloadForUser(const WCHAR *userSid
             auto it = tt_winrt_ext::g_appx_state->notif_payloads.find(k1);
             if (it == tt_winrt_ext::g_appx_state->notif_payloads.end())
                 it = tt_winrt_ext::g_appx_state->notif_payloads.find(k2);
-            if (it != tt_winrt_ext::g_appx_state->notif_payloads.end()) found = it->second;
+            if (it != tt_winrt_ext::g_appx_state->notif_payloads.end()) {
+                if (!tt::try_str_reserve(found, it->second.size())) oom = true;
+                else found = it->second;
+            }
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     if (found.empty()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)found.c_str());
     if (!dup) return E_OUTOFMEMORY;
-    *payload = dup;
+    if (!tt_poke_copy(payload, &dup, sizeof(dup))) {
+        tt_CoTaskMemFree(dup);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -25166,12 +25202,27 @@ static WINAPI HRESULT tt_appx_NotifyPackageStatusChanged(const WCHAR *packageFul
     snprintf(num, sizeof(num), ":status=%u", statusChange);
     std::u16string payload = full;
     for (const char *p = num; *p; p++) payload.push_back((char16_t)*p);
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    auto it = st->packages.find(tt_u16_ascii_lower(full));
-    if (it != st->packages.end()) it->second.status_flags = statusChange;
-    st->notif_payloads[u"|packagestatuschanged"] = payload;
+    std::u16string key;
+    static constexpr char16_t kStatusKey[] = u"|packagestatuschanged";
+    if (!tt::try_str_reserve(key, sizeof(kStatusKey) / sizeof(char16_t) - 1u)) return E_OUTOFMEMORY;
+    key.assign(kStatusKey);
+    std::u16string lfull = tt_u16_ascii_lower(full);
+    std::u16string old_payload;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        auto *st = tt_winrt_ext::ensure_appx_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        auto it = st->packages.find(lfull);
+        if (it != st->packages.end()) it->second.status_flags = statusChange;
+        auto pit = st->notif_payloads.find(key);
+        if (pit != st->notif_payloads.end()) {
+            old_payload = std::move(pit->second);
+            pit->second = std::move(payload);
+        } else {
+            if (!tt::try_hash_insert_probe(st->notif_payloads)) return E_OUTOFMEMORY;
+            st->notif_payloads.emplace(std::move(key), std::move(payload));
+        }
+    }
     return S_OK;
 }
 
@@ -25187,10 +25238,24 @@ static WINAPI HRESULT tt_appx_UpdateAgentCreateDownload(const WCHAR *packageFull
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(st->next_dl_seq, 0x41u, st->downloads);
-        if (!h) return E_OUTOFMEMORY;
+        if (!h || !tt::try_hash_insert_probe(st->downloads)) return E_OUTOFMEMORY;
         st->downloads.emplace(h, tt_winrt_ext::AppxDownloadEntry{ std::move(full), std::move(uri), true, {} });
     }
-    *downloadHandle = (HANDLE)h;
+    HANDLE out_h = (HANDLE)h;
+    if (!tt_poke_copy(downloadHandle, &out_h, sizeof(out_h))) {
+        tt_winrt_ext::AppxDownloadEntry dropped;
+        {
+            tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+            if (tt_winrt_ext::g_appx_state) {
+                auto it = tt_winrt_ext::g_appx_state->downloads.find(h);
+                if (it != tt_winrt_ext::g_appx_state->downloads.end()) {
+                    dropped = std::move(it->second);
+                    tt_winrt_ext::g_appx_state->downloads.erase(it);
+                }
+            }
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -25213,7 +25278,8 @@ static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadingPackageCount(uint32_t *co
 static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadRanges(HANDLE downloadHandle, uint32_t *rangeCount, void **ranges)
 {
     if (!tt_probe_write_obj(rangeCount) || !tt_probe_out_ptr(ranges)) return E_POINTER;
-    *rangeCount = 0u;
+    uint32_t zero_cnt = 0u;
+    if (!tt_poke_copy(rangeCount, &zero_cnt, sizeof(zero_cnt))) return E_POINTER;
     if (!downloadHandle) return tt_winrt_ext::E_HANDLE_;
     std::vector<tt_winrt_ext::AppxRange> copy;
     {
@@ -25221,6 +25287,7 @@ static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadRanges(HANDLE downloadHandle
         if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
         auto it = tt_winrt_ext::g_appx_state->downloads.find((uintptr_t)downloadHandle);
         if (it == tt_winrt_ext::g_appx_state->downloads.end()) return tt_winrt_ext::E_HANDLE_;
+        if (!tt::try_vec_grow(copy, it->second.ranges.size())) return E_OUTOFMEMORY;
         copy = it->second.ranges;
     }
     if (copy.empty()) return S_OK;
@@ -25229,8 +25296,12 @@ static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadRanges(HANDLE downloadHandle
     void *mem = tt_CoTaskMemAlloc(bytes);
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, copy.data(), bytes);
-    *rangeCount = (uint32_t)copy.size();
-    *ranges = mem;
+    uint32_t cnt = (uint32_t)copy.size();
+    if (!tt_poke_copy(rangeCount, &cnt, sizeof(cnt)) || !tt_poke_copy(ranges, &mem, sizeof(mem))) {
+        tt_CoTaskMemFree(mem);
+        tt_poke_copy(rangeCount, &zero_cnt, sizeof(zero_cnt));
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -25258,10 +25329,24 @@ static WINAPI HRESULT tt_appx_UpdateDataSourceRegister(const WCHAR *sourceName, 
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(st->next_ds_seq, 0x44u, st->datasources);
-        if (!h) return E_OUTOFMEMORY;
+        if (!h || !tt::try_hash_insert_probe(st->datasources)) return E_OUTOFMEMORY;
         st->datasources.emplace(h, tt_winrt_ext::AppxDataSourceEntry{ std::move(name), callback, context, false, {} });
     }
-    *dataSourceHandle = (HANDLE)h;
+    HANDLE out_h = (HANDLE)h;
+    if (!tt_poke_copy(dataSourceHandle, &out_h, sizeof(out_h))) {
+        tt_winrt_ext::AppxDataSourceEntry dropped;
+        {
+            tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+            if (tt_winrt_ext::g_appx_state) {
+                auto it = tt_winrt_ext::g_appx_state->datasources.find(h);
+                if (it != tt_winrt_ext::g_appx_state->datasources.end()) {
+                    dropped = std::move(it->second);
+                    tt_winrt_ext::g_appx_state->datasources.erase(it);
+                }
+            }
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 

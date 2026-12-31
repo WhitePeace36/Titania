@@ -34,8 +34,8 @@ bool read_guid(const void *p, GUID *out)
     return true;
 }
 
-void store_u32(void *p, DWORD v) { memcpy(p, &v, sizeof(DWORD)); }
-void store_ptr(void *p, void *v) { memcpy(p, &v, sizeof(void *)); }
+bool store_u32(void *p, DWORD v) { return tt_poke_copy(p, &v, sizeof(DWORD)); }
+bool store_ptr(void *p, void *v) { return tt_poke_copy(p, &v, sizeof(void *)); }
 
 bool is_valid_file_handle(HANDLE h)
 {
@@ -332,6 +332,22 @@ bool sl_copy_vec_oom(const std::vector<BYTE> &src, std::vector<BYTE> &dst)
     return true;
 }
 
+void sl_close_handle_unlocked(HANDLE h)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    /* Brief lock/unlock barrier ensures no concurrent SLFireEvent (holding sl_ev_lock)
+     * is still using this duplicated handle before CloseHandle. */
+    pthread_mutex_lock(&sl_ev_lock);
+    pthread_mutex_unlock(&sl_ev_lock);
+    typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
+    static const CloseHandle_t close_handle = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (close_handle) {
+        DWORD saved = tt_get_last_error();
+        close_handle(h);
+        tt_set_last_error(saved);
+    }
+}
+
 void sl_close_handles_unlocked(const std::vector<HANDLE> &handles)
 {
     if (handles.empty()) return;
@@ -426,9 +442,12 @@ WINAPI HRESULT sl_return_blob(SLDATATYPE type, const void *data, UINT size, SLDA
     BYTE *buf = (BYTE *)tt_local_alloc(size ? size : 1, false);
     if (!buf) return E_OUTOFMEMORY;
     if (size) memcpy(buf, data, size);
-    if (peDataType) store_u32(peDataType, (DWORD)type);
-    store_u32(pcbValue, size);
-    store_ptr(ppbValue, buf);
+    if ((peDataType && !store_u32(peDataType, (DWORD)type)) ||
+        !store_u32(pcbValue, size) ||
+        !store_ptr(ppbValue, buf)) {
+        tt_heap_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -536,20 +555,27 @@ static WINAPI HRESULT tt_SLOpen(HSLC *phSLC)
     if (!tt_mem_writable(phSLC, sizeof(HSLC))) return E_POINTER;
     pthread_mutex_lock(&sl_lock);
     uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = sl_next_id++;
-        if (id == 0) id = sl_next_id++;
-        uintptr_t cand = (uintptr_t)(0x534C0000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x53000000u | (id & 0x00FFFFFFu));
-        if (cand && sl_handles.find(cand) == sl_handles.end()) {
-            sl_handles.insert(cand);
-            token = cand;
-            break;
+    if (tt::try_hash_insert_probe(sl_handles)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = sl_next_id++;
+            if (id == 0) id = sl_next_id++;
+            uintptr_t cand = (uintptr_t)(0x534C0000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x53000000u | (id & 0x00FFFFFFu));
+            if (cand && sl_handles.find(cand) == sl_handles.end()) {
+                sl_handles.insert(cand);
+                token = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&sl_lock);
     if (!token) return E_OUTOFMEMORY;
-    store_ptr(phSLC, (HSLC)token);
+    if (!store_ptr(phSLC, (HSLC)token)) {
+        pthread_mutex_lock(&sl_lock);
+        sl_handles.erase(token);
+        pthread_mutex_unlock(&sl_lock);
+        return E_POINTER;
+    }
     TT_TRACE("slc: SLOpen -> %p\n", (void *)token);
     return S_OK;
 }
@@ -559,18 +585,36 @@ static WINAPI HRESULT tt_SLClose(HSLC hSLC)
     /* Win11 26100: SLClose(NULL) is a no-op returning S_OK on both slc.dll and sppc.dll. */
     if (!hSLC) return S_OK;
     std::vector<HANDLE> to_close;
+    size_t erased = 0;
     pthread_mutex_lock(&sl_lock);
-    size_t erased = sl_handles.erase((uintptr_t)hSLC);
+    erased = sl_handles.erase((uintptr_t)hSLC);
     if (erased) {
         sl_consumed_handles.erase((uintptr_t)hSLC);
         sl_auth_data.erase((uintptr_t)hSLC);
-        for (auto it = sl_events.begin(); it != sl_events.end(); ) {
-            if (it->hSLC == hSLC) {
-                if (it->dup_handle) to_close.push_back(it->dup_handle);
-                it = sl_events.erase(it);
-            } else {
-                ++it;
+        for (;;) {
+            HANDLE single = nullptr;
+            bool more = false;
+            for (auto it = sl_events.begin(); it != sl_events.end(); ) {
+                if (it->hSLC == hSLC) {
+                    HANDLE dup = it->dup_handle;
+                    it = sl_events.erase(it);
+                    if (dup) {
+                        if (tt::try_vec_grow(to_close, to_close.size() + 1u)) {
+                            to_close.push_back(dup);
+                        } else {
+                            single = dup;
+                            more = true;
+                            break;
+                        }
+                    }
+                } else {
+                    ++it;
+                }
             }
+            if (!more) break;
+            pthread_mutex_unlock(&sl_lock);
+            sl_close_handle_unlocked(single);
+            pthread_mutex_lock(&sl_lock);
         }
     }
     pthread_mutex_unlock(&sl_lock);
@@ -677,8 +721,10 @@ static WINAPI HRESULT tt_SLGetLicensingStatusInformation(HSLC hSLC, const SLID *
     st->hrReason             = S_OK;
     st->qwValidityExpiration = 0;
 
-    store_u32(pnStatusCount, 1);
-    store_ptr(ppLicensingStatus, st);
+    if (!store_u32(pnStatusCount, 1) || !store_ptr(ppLicensingStatus, st)) {
+        tt_heap_free(st);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -794,8 +840,10 @@ static WINAPI HRESULT tt_SLGetSLIDList(HSLC hSLC, SLIDTYPE eQueryIdType, const S
     SLID *out = (SLID *)tt_local_alloc(bytes, false);
     if (!out) return E_OUTOFMEMORY;
     memcpy(out, results.data(), bytes);
-    store_u32(pnReturnIds, (UINT)results.size());
-    store_ptr(ppReturnIds, out);
+    if (!store_u32(pnReturnIds, (UINT)results.size()) || !store_ptr(ppReturnIds, out)) {
+        tt_heap_free(out);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1218,8 +1266,10 @@ static WINAPI HRESULT tt_SLGetInstalledProductKeyIds(HSLC hSLC, const SLID *pPro
     SLID *out = (SLID *)tt_local_alloc(bytes, false);
     if (!out) return E_OUTOFMEMORY;
     memcpy(out, ids.data(), bytes);
-    store_u32(pnProductKeyIds, (UINT)ids.size());
-    store_ptr(ppProductKeyIds, out);
+    if (!store_u32(pnProductKeyIds, (UINT)ids.size()) || !store_ptr(ppProductKeyIds, out)) {
+        tt_heap_free(out);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1261,11 +1311,20 @@ static WINAPI HRESULT tt_SLConsumeRight(HSLC hSLC, const SLID *pAppId, const SLI
 
     if ((has_app && !(app_id == WINDOWS_APP_ID)) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
         return SL_E_PRODUCT_SKU_NOT_INSTALLED;
+    HRESULT hr = E_INVALIDARG;
     pthread_mutex_lock(&sl_lock);
-    bool alive = sl_handles.find((uintptr_t)hSLC) != sl_handles.end();
-    if (alive) sl_consumed_handles.insert((uintptr_t)hSLC);
+    if (sl_handles.find((uintptr_t)hSLC) != sl_handles.end()) {
+        if (sl_consumed_handles.find((uintptr_t)hSLC) != sl_consumed_handles.end()) {
+            hr = S_OK;
+        } else if (!tt::try_hash_insert_probe(sl_consumed_handles)) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            sl_consumed_handles.insert((uintptr_t)hSLC);
+            hr = S_OK;
+        }
+    }
     pthread_mutex_unlock(&sl_lock);
-    return alive ? S_OK : E_INVALIDARG;
+    return hr;
 }
 
 static WINAPI HRESULT tt_SLConsumeWindowsRight(DWORD dwFlags)
@@ -1314,20 +1373,27 @@ static WINAPI HRESULT tt_SLLoadApplicationPolicies(const SLID *pApplicationId, c
 
     pthread_mutex_lock(&sl_lock);
     uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = sl_next_policy_id++;
-        if (id == 0) id = sl_next_policy_id++;
-        uintptr_t cand = (uintptr_t)(0x53500000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x54000000u | (id & 0x00FFFFFFu));
-        if (cand && sl_policy_handles.find(cand) == sl_policy_handles.end()) {
-            sl_policy_handles.emplace(cand, SLPolicyCtxEntry{ app_id, sku_id, dwFlags });
-            token = cand;
-            break;
+    if (tt::try_hash_insert_probe(sl_policy_handles)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = sl_next_policy_id++;
+            if (id == 0) id = sl_next_policy_id++;
+            uintptr_t cand = (uintptr_t)(0x53500000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x54000000u | (id & 0x00FFFFFFu));
+            if (cand && sl_policy_handles.find(cand) == sl_policy_handles.end()) {
+                sl_policy_handles.emplace(cand, SLPolicyCtxEntry{ app_id, sku_id, dwFlags });
+                token = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&sl_lock);
     if (!token) return E_OUTOFMEMORY;
-    store_ptr(phPolicyContext, (HSLP)token);
+    if (!store_ptr(phPolicyContext, (HSLP)token)) {
+        pthread_mutex_lock(&sl_lock);
+        sl_policy_handles.erase(token);
+        pthread_mutex_unlock(&sl_lock);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

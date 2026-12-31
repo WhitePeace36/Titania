@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
 #include "security_internal.h"
@@ -239,18 +240,32 @@ static void *wb_alloc(size_t bytes)
     if (bytes == 0) bytes = 1;
     void *p = tt_heap_alloc(bytes, true);
     if (!p) return nullptr;
-    auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
-    st.allocs.insert(p);
+    bool ok = false;
+    {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        if (tt::try_hash_insert_probe(st.allocs)) {
+            st.allocs.insert(p);
+            ok = true;
+        }
+    }
+    if (!ok) { tt_heap_free(p); return nullptr; }
     return p;
 }
 
-static void wb_link_child(void *parent, void *child)
+static bool wb_link_child(void *parent, void *child)
 {
-    if (!parent || !child) return;
+    if (!parent || !child) return true;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
-    st.child_allocs[parent] = child;
+    auto it = st.child_allocs.find(parent);
+    if (it != st.child_allocs.end()) {
+        it->second = child;
+        return true;
+    }
+    if (!tt::try_hash_insert_probe(st.child_allocs)) return false;
+    st.child_allocs.emplace(parent, child);
+    return true;
 }
 
 static bool wb_free(void *p)
@@ -524,7 +539,11 @@ static WINAPI HRESULT tt_WinBioAsyncEnumServiceProviders(ULONG FrameworkHandle, 
             wb_free(res);
             return E_OUTOFMEMORY;
         }
-        if (arr) wb_link_child(res, arr);
+        if (arr && !wb_link_child(res, arr)) {
+            wb_free(arr);
+            wb_free(res);
+            return E_OUTOFMEMORY;
+        }
         res->SessionHandle = FrameworkHandle;
         res->Operation = WB_OP_ENUM_SERVICE_PROVIDERS;
         res->SequenceNumber = seq;
@@ -1097,17 +1116,24 @@ static WINAPI HRESULT tt_WinBioSetCredential(ULONG Type, BYTE *Credential, SIZE_
         return E_INVALIDARG;
     std::vector<BYTE> data;
     if (!tt::try_vec_grow(data, CredentialSize)) return E_OUTOFMEMORY;
-    data.assign(Credential, Credential + CredentialSize);
+    data.resize(CredentialSize);
+    if (!tt_peek_copy(data.data(), Credential, CredentialSize)) return E_INVALIDARG;
     WbCredKey key{ current_user_sid_bytes(), Type };
-    auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.creds.find(key);
-    if (it != st.creds.end()) {
-        tt_wipe(it->second);
-        it->second = std::move(data);
-    } else {
-        st.creds.emplace(std::move(key), std::move(data));
+    std::vector<BYTE> old_data;
+    {
+        auto &st = wb_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.creds.find(key);
+        if (it != st.creds.end()) {
+            old_data = std::move(it->second);
+            it->second = std::move(data);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(st.creds)::value_type) + sizeof(void *) * 4u + 64u))
+                return E_OUTOFMEMORY;
+            st.creds.emplace(std::move(key), std::move(data));
+        }
     }
+    if (!old_data.empty()) tt_wipe(old_data);
     return S_OK;
 }
 

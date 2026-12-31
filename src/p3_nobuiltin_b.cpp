@@ -3638,9 +3638,17 @@ static WINAPI HRESULT tt_WLInvokeProfileUIFromXMLFile(HWND hwndParent, const WCH
                              file + u"</name></WLANProfile>";
         WCHAR *buf = alloc_co_u16(xml);
         if (!buf) return E_OUTOFMEMORY;
+        bool tracked = false;
         {
             tt::ScopedLock lk(g_wlanui_lock);
-            g_wlanui_allocs[buf] = (xml.size() + 1u) * sizeof(WCHAR);
+            if (tt::try_hash_insert_probe(g_wlanui_allocs)) {
+                g_wlanui_allocs.emplace(buf, (xml.size() + 1u) * sizeof(WCHAR));
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            tt_CoTaskMemFree(buf);
+            return E_OUTOFMEMORY;
         }
         if (!tt_probe_poke_copy(ppwszOutXml, &buf, sizeof(buf))) {
             bool owned = false;

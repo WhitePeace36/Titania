@@ -884,6 +884,7 @@ static void prune_dead_proc_tokens_locked(std::vector<token *> &evict)
     for (auto it = proc_tok_map.begin(); it != proc_tok_map.end(); ) {
         pid_t ep = (pid_t)it->first;
         if (it->first != self_pid && ep > 0 && kill(ep, 0) < 0 && errno == ESRCH) {
+            if (!tt::try_vec_grow(evict, evict.size() + 1u)) break;
             evict.push_back(it->second);
             it = proc_tok_map.erase(it);
         } else {
@@ -975,19 +976,29 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
     if (!can_assign && !primary_token_is_subset(caller.t, tk))
         return (NTSTATUS)0xC0000061u;            /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<token *> evict;
+    token *replaced = nullptr;
     NTSTATUS st = 0;
     {
         tt::ScopedLock l(proc_tok_map_lock);
         prune_dead_proc_tokens_locked(evict);
         if (tk->primary_in_use) { st = (NTSTATUS)0xC000012Bu; }             /* STATUS_TOKEN_ALREADY_IN_USE */
         else {
-            token_ref(tk);
-            tk->primary_in_use = true;
             auto it = proc_tok_map.find(pid);
-            if (it != proc_tok_map.end()) { evict.push_back(it->second); it->second = tk; }
-            else proc_tok_map.emplace(pid, tk);
+            if (it != proc_tok_map.end()) {
+                token_ref(tk);
+                tk->primary_in_use = true;
+                replaced = it->second;
+                it->second = tk;
+            } else if (!tt::try_hash_insert_probe(proc_tok_map)) {
+                st = (NTSTATUS)0xC0000017u;                                /* STATUS_NO_MEMORY */
+            } else {
+                token_ref(tk);
+                tk->primary_in_use = true;
+                proc_tok_map.emplace(pid, tk);
+            }
         }
     }
+    if (replaced) token_unref(replaced);
     for (token *e : evict) token_unref(e);
     return st;
 }

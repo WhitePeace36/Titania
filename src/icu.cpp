@@ -129,10 +129,16 @@ template <> struct icu_thunk<&ucnv_setFromUCallBack> {
     static CDECL void call(UConverter *converter, UConverterFromUCallback newAction, const void *newContext,
                            UConverterFromUCallback *oldAction, const void **oldContext, UErrorCode *err)
     {
-        if (!err || !tt_mem_writable(err, sizeof(*err))) return;
-        if (U_FAILURE(*err)) return;
-        if (oldAction && !tt_mem_writable(oldAction, sizeof(*oldAction))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return; }
-        if (oldContext && !tt_mem_writable(oldContext, sizeof(*oldContext))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        UErrorCode local_err = U_ZERO_ERROR;
+        if (!err || !tt_peek_copy(&local_err, err, sizeof(local_err))) return;
+        if (U_FAILURE(local_err)) return;
+        if (!tt_mem_writable(err, sizeof(*err))) return;
+        if ((oldAction && !tt_mem_writable(oldAction, sizeof(*oldAction))) ||
+            (oldContext && !tt_mem_writable(oldContext, sizeof(*oldContext)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
         UConverterFromUCallback host_action = newAction;
         const void *host_ctx = newContext;
         std::unique_ptr<UcnvCbBridge> next_bridge;
@@ -142,7 +148,11 @@ template <> struct icu_thunk<&ucnv_setFromUCallBack> {
                 host_action = builtin;
             } else {
                 next_bridge.reset(new (std::nothrow) UcnvCbBridge());
-                if (!next_bridge) { *err = U_MEMORY_ALLOCATION_ERROR; return; }
+                if (!next_bridge) {
+                    local_err = U_MEMORY_ALLOCATION_ERROR;
+                    tt_poke_copy(err, &local_err, sizeof(local_err));
+                    return;
+                }
                 next_bridge->win_fn = (void *)newAction;
                 next_bridge->win_ctx = newContext;
                 host_action = &sysv_from_u_cb_trampoline;
@@ -151,8 +161,11 @@ template <> struct icu_thunk<&ucnv_setFromUCallBack> {
         }
         UConverterFromUCallback prev_host_action = nullptr;
         const void *prev_host_ctx = nullptr;
-        ucnv_setFromUCallBack(converter, host_action, host_ctx, &prev_host_action, &prev_host_ctx, err);
-        if (U_FAILURE(*err)) return;
+        ucnv_setFromUCallBack(converter, host_action, host_ctx, &prev_host_action, &prev_host_ctx, &local_err);
+        if (U_FAILURE(local_err)) {
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
 
         UConverterFromUCallback out_old_act = map_sysv_to_win_from_cb(prev_host_action);
         const void *out_old_ctx = prev_host_ctx;
@@ -161,13 +174,37 @@ template <> struct icu_thunk<&ucnv_setFromUCallBack> {
             out_old_act = (UConverterFromUCallback)ob->win_fn;
             out_old_ctx = ob->win_ctx;
         }
+        std::unique_ptr<UcnvCbBridge> old_bridge;
+        bool map_oom = false;
         {
             tt::ScopedLock lk(g_ucnv_cb_lock);
-            if (next_bridge) g_from_cb_map[converter] = std::move(next_bridge);
-            else g_from_cb_map.erase(converter);
+            auto it = g_from_cb_map.find(converter);
+            if (next_bridge) {
+                if (it != g_from_cb_map.end()) {
+                    old_bridge = std::move(it->second);
+                    it->second = std::move(next_bridge);
+                } else if (tt::try_alloc_probe(sizeof(decltype(g_from_cb_map)::value_type) + sizeof(void *) * 4u + 64u)) {
+                    g_from_cb_map.emplace(converter, std::move(next_bridge));
+                } else {
+                    map_oom = true;
+                }
+            } else if (it != g_from_cb_map.end()) {
+                old_bridge = std::move(it->second);
+                g_from_cb_map.erase(it);
+            }
         }
-        if (oldAction) *oldAction = out_old_act;
-        if (oldContext) *oldContext = out_old_ctx;
+        if (map_oom) {
+            UErrorCode restore_err = U_ZERO_ERROR;
+            ucnv_setFromUCallBack(converter, prev_host_action, prev_host_ctx, nullptr, nullptr, &restore_err);
+            local_err = U_MEMORY_ALLOCATION_ERROR;
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
+        if ((oldAction && !tt_poke_copy(oldAction, &out_old_act, sizeof(out_old_act))) ||
+            (oldContext && !tt_poke_copy(oldContext, &out_old_ctx, sizeof(out_old_ctx)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+        }
+        tt_poke_copy(err, &local_err, sizeof(local_err));
     }
 };
 
@@ -175,10 +212,16 @@ template <> struct icu_thunk<&ucnv_setToUCallBack> {
     static CDECL void call(UConverter *converter, UConverterToUCallback newAction, const void *newContext,
                            UConverterToUCallback *oldAction, const void **oldContext, UErrorCode *err)
     {
-        if (!err || !tt_mem_writable(err, sizeof(*err))) return;
-        if (U_FAILURE(*err)) return;
-        if (oldAction && !tt_mem_writable(oldAction, sizeof(*oldAction))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return; }
-        if (oldContext && !tt_mem_writable(oldContext, sizeof(*oldContext))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return; }
+        UErrorCode local_err = U_ZERO_ERROR;
+        if (!err || !tt_peek_copy(&local_err, err, sizeof(local_err))) return;
+        if (U_FAILURE(local_err)) return;
+        if (!tt_mem_writable(err, sizeof(*err))) return;
+        if ((oldAction && !tt_mem_writable(oldAction, sizeof(*oldAction))) ||
+            (oldContext && !tt_mem_writable(oldContext, sizeof(*oldContext)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
         UConverterToUCallback host_action = newAction;
         const void *host_ctx = newContext;
         std::unique_ptr<UcnvCbBridge> next_bridge;
@@ -188,7 +231,11 @@ template <> struct icu_thunk<&ucnv_setToUCallBack> {
                 host_action = builtin;
             } else {
                 next_bridge.reset(new (std::nothrow) UcnvCbBridge());
-                if (!next_bridge) { *err = U_MEMORY_ALLOCATION_ERROR; return; }
+                if (!next_bridge) {
+                    local_err = U_MEMORY_ALLOCATION_ERROR;
+                    tt_poke_copy(err, &local_err, sizeof(local_err));
+                    return;
+                }
                 next_bridge->win_fn = (void *)newAction;
                 next_bridge->win_ctx = newContext;
                 host_action = &sysv_to_u_cb_trampoline;
@@ -197,8 +244,11 @@ template <> struct icu_thunk<&ucnv_setToUCallBack> {
         }
         UConverterToUCallback prev_host_action = nullptr;
         const void *prev_host_ctx = nullptr;
-        ucnv_setToUCallBack(converter, host_action, host_ctx, &prev_host_action, &prev_host_ctx, err);
-        if (U_FAILURE(*err)) return;
+        ucnv_setToUCallBack(converter, host_action, host_ctx, &prev_host_action, &prev_host_ctx, &local_err);
+        if (U_FAILURE(local_err)) {
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
 
         UConverterToUCallback out_old_act = map_sysv_to_win_to_cb(prev_host_action);
         const void *out_old_ctx = prev_host_ctx;
@@ -207,13 +257,37 @@ template <> struct icu_thunk<&ucnv_setToUCallBack> {
             out_old_act = (UConverterToUCallback)ob->win_fn;
             out_old_ctx = ob->win_ctx;
         }
+        std::unique_ptr<UcnvCbBridge> old_bridge;
+        bool map_oom = false;
         {
             tt::ScopedLock lk(g_ucnv_cb_lock);
-            if (next_bridge) g_to_cb_map[converter] = std::move(next_bridge);
-            else g_to_cb_map.erase(converter);
+            auto it = g_to_cb_map.find(converter);
+            if (next_bridge) {
+                if (it != g_to_cb_map.end()) {
+                    old_bridge = std::move(it->second);
+                    it->second = std::move(next_bridge);
+                } else if (tt::try_alloc_probe(sizeof(decltype(g_to_cb_map)::value_type) + sizeof(void *) * 4u + 64u)) {
+                    g_to_cb_map.emplace(converter, std::move(next_bridge));
+                } else {
+                    map_oom = true;
+                }
+            } else if (it != g_to_cb_map.end()) {
+                old_bridge = std::move(it->second);
+                g_to_cb_map.erase(it);
+            }
         }
-        if (oldAction) *oldAction = out_old_act;
-        if (oldContext) *oldContext = out_old_ctx;
+        if (map_oom) {
+            UErrorCode restore_err = U_ZERO_ERROR;
+            ucnv_setToUCallBack(converter, prev_host_action, prev_host_ctx, nullptr, nullptr, &restore_err);
+            local_err = U_MEMORY_ALLOCATION_ERROR;
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
+        if ((oldAction && !tt_poke_copy(oldAction, &out_old_act, sizeof(out_old_act))) ||
+            (oldContext && !tt_poke_copy(oldContext, &out_old_ctx, sizeof(out_old_ctx)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+        }
+        tt_poke_copy(err, &local_err, sizeof(local_err));
     }
 };
 
@@ -547,6 +621,64 @@ size_t count_utrace_args(const char *fmt)
     }
     return n;
 }
+#else
+template <> struct icu_thunk<&ucnv_setFromUCallBack> {
+    static CDECL void call(UConverter *converter, UConverterFromUCallback newAction, const void *newContext,
+                           UConverterFromUCallback *oldAction, const void **oldContext, UErrorCode *err)
+    {
+        UErrorCode local_err = U_ZERO_ERROR;
+        if (!err || !tt_peek_copy(&local_err, err, sizeof(local_err))) return;
+        if (U_FAILURE(local_err)) return;
+        if (!tt_mem_writable(err, sizeof(*err))) return;
+        if ((oldAction && !tt_mem_writable(oldAction, sizeof(*oldAction))) ||
+            (oldContext && !tt_mem_writable(oldContext, sizeof(*oldContext)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
+        UConverterFromUCallback prev_act = nullptr;
+        const void *prev_ctx = nullptr;
+        ucnv_setFromUCallBack(converter, newAction, newContext, &prev_act, &prev_ctx, &local_err);
+        if (U_FAILURE(local_err)) {
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
+        if ((oldAction && !tt_poke_copy(oldAction, &prev_act, sizeof(prev_act))) ||
+            (oldContext && !tt_poke_copy(oldContext, &prev_ctx, sizeof(prev_ctx)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+        }
+        tt_poke_copy(err, &local_err, sizeof(local_err));
+    }
+};
+
+template <> struct icu_thunk<&ucnv_setToUCallBack> {
+    static CDECL void call(UConverter *converter, UConverterToUCallback newAction, const void *newContext,
+                           UConverterToUCallback *oldAction, const void **oldContext, UErrorCode *err)
+    {
+        UErrorCode local_err = U_ZERO_ERROR;
+        if (!err || !tt_peek_copy(&local_err, err, sizeof(local_err))) return;
+        if (U_FAILURE(local_err)) return;
+        if (!tt_mem_writable(err, sizeof(*err))) return;
+        if ((oldAction && !tt_mem_writable(oldAction, sizeof(*oldAction))) ||
+            (oldContext && !tt_mem_writable(oldContext, sizeof(*oldContext)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
+        UConverterToUCallback prev_act = nullptr;
+        const void *prev_ctx = nullptr;
+        ucnv_setToUCallBack(converter, newAction, newContext, &prev_act, &prev_ctx, &local_err);
+        if (U_FAILURE(local_err)) {
+            tt_poke_copy(err, &local_err, sizeof(local_err));
+            return;
+        }
+        if ((oldAction && !tt_poke_copy(oldAction, &prev_act, sizeof(prev_act))) ||
+            (oldContext && !tt_poke_copy(oldContext, &prev_ctx, sizeof(prev_ctx)))) {
+            local_err = U_ILLEGAL_ARGUMENT_ERROR;
+        }
+        tt_poke_copy(err, &local_err, sizeof(local_err));
+    }
+};
 #endif
 
 /* Bounded guest string probers for ICU variadic/v* functions */
