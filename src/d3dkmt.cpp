@@ -10163,11 +10163,20 @@ extern "C" int32_t tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *me
             if (!st) return (int32_t)0xC0000017u;
             UINT h_global = kmt_alloc_global_published(st);
             if (!h_global) return (int32_t)0xC0000017u;
+            bool inserted = false;
             {
                 tt::ScopedWrLock l(st->lock);
-                res->global_handle = h_global;
-                st->global_resources[h_global] = res;
-                st->vk_kmt_resources[h_global] = std::move(res);
+                if (tt::try_hash_insert_probe(st->global_resources) &&
+                    tt::try_hash_insert_probe(st->vk_kmt_resources)) {
+                    res->global_handle = h_global;
+                    st->global_resources[h_global] = res;
+                    st->vk_kmt_resources[h_global] = std::move(res);
+                    inserted = true;
+                }
+            }
+            if (!inserted) {
+                kmt_reg_unpublish_global(h_global);
+                return (int32_t)0xC0000017u;
             }
             h = (HANDLE)(uintptr_t)h_global;
         }

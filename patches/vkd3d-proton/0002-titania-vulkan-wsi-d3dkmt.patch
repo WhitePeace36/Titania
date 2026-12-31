@@ -495,7 +495,7 @@ diff --git a/libs/vkd3d/d3dkmt.c b/libs/vkd3d/d3dkmt.c
 index 8fabb24..5cc5379 100644
 --- a/libs/vkd3d/d3dkmt.c
 +++ b/libs/vkd3d/d3dkmt.c
-@@ -416,6 +416,420 @@ HRESULT d3d12_device_open_resource_descriptor(struct d3d12_device *device, HANDL
+@@ -416,6 +416,440 @@ HRESULT d3d12_device_open_resource_descriptor(struct d3d12_device *device, HANDL
      return E_INVALIDARG;
  }
  
@@ -734,6 +734,8 @@ index 8fabb24..5cc5379 100644
 +    (void)access;
 +    (void)name;
 +
++    if (handle)
++        *handle = NULL;
 +    if (!object || !handle)
 +        return E_INVALIDARG;
 +
@@ -821,34 +823,56 @@ index 8fabb24..5cc5379 100644
 +        HANDLE handle, REFIID riid, void **object)
 +{
 +    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    bool want_resource, want_fence, want_base;
++    union d3dkmt_desc meta_buf;
++    size_t meta_sz = sizeof(meta_buf);
++    int probe_fd;
 +    HRESULT hr;
 +
-+    if (!handle || !object)
++    if (object)
++        *object = NULL;
++    if (!handle || !riid || !object)
 +        return E_INVALIDARG;
 +
-+    if (IsEqualGUID(riid, &IID_ID3D12Resource))
++    want_resource = IsEqualGUID(riid, &IID_ID3D12Resource)
++            || IsEqualGUID(riid, &IID_ID3D12Resource1)
++            || IsEqualGUID(riid, &IID_ID3D12Resource2);
++    want_fence = IsEqualGUID(riid, &IID_ID3D12Fence)
++            || IsEqualGUID(riid, &IID_ID3D12Fence1);
++    want_base = !want_resource && !want_fence
++            && (IsEqualGUID(riid, &IID_IUnknown)
++                || IsEqualGUID(riid, &IID_ID3D12Object)
++                || IsEqualGUID(riid, &IID_ID3D12DeviceChild)
++                || IsEqualGUID(riid, &IID_ID3D12Pageable));
++
++    if (!want_resource && !want_fence && !want_base)
++        return E_NOTIMPL;
++    if (want_fence && !vk_procs->vkImportSemaphoreFdKHR)
++        return E_NOTIMPL;
++
++    memset(&meta_buf, 0, sizeof(meta_buf));
++    probe_fd = vkd3d_titania_d3dkmt_open_fd(handle, &meta_buf, &meta_sz);
++    if (probe_fd < 0)
++        return E_INVALIDARG;
++
++    if (want_base)
++    {
++        if (meta_sz > 0)
++            want_resource = true;
++        else
++            want_fence = true;
++    }
++
++    if (want_resource)
 +    {
 +        D3D12_HEAP_PROPERTIES heap_props;
 +        struct d3d12_resource *resource;
 +        D3D12_RESOURCE_DESC1 desc;
-+        union d3dkmt_desc meta_buf;
-+        size_t meta_sz = sizeof(meta_buf);
-+        int probe_fd;
 +
-+        memset(&meta_buf, 0, sizeof(meta_buf));
-+        probe_fd = vkd3d_titania_d3dkmt_open_fd(handle, &meta_buf, &meta_sz);
-+        if (probe_fd < 0)
-+        {
-+            *object = NULL;
-+            return E_INVALIDARG;
-+        }
 +        close(probe_fd);
 +
 +        if (FAILED(hr = d3d12_decode_shared_meta(&meta_buf, meta_sz, &desc)))
-+        {
-+            *object = NULL;
 +            return hr;
-+        }
 +
 +        memset(&heap_props, 0, sizeof(heap_props));
 +        heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -858,36 +882,32 @@ index 8fabb24..5cc5379 100644
 +        hr = d3d12_resource_create_committed(device, &desc, &heap_props,
 +                D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
 +        if (FAILED(hr))
-+        {
-+            *object = NULL;
 +            return hr;
-+        }
 +
 +        return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
 +    }
 +
-+    if (IsEqualGUID(riid, &IID_ID3D12Fence))
++    if (want_fence)
 +    {
 +        VkImportSemaphoreFdInfoKHR import_info;
 +        struct d3d12_shared_fence *fence;
 +        VkResult vr;
-+        int fd;
 +
 +        if (!vk_procs->vkImportSemaphoreFdKHR)
-+            return E_NOTIMPL;
-+
-+        fd = vkd3d_titania_d3dkmt_open_fd(handle, NULL, NULL);
-+        if (fd < 0)
 +        {
-+            *object = NULL;
-+            return E_INVALIDARG;
++            close(probe_fd);
++            return E_NOTIMPL;
++        }
++        if (meta_sz != 0)
++        {
++            close(probe_fd);
++            return E_NOINTERFACE;
 +        }
 +
 +        hr = d3d12_shared_fence_create(device, 0, D3D12_FENCE_FLAG_SHARED, &fence);
 +        if (FAILED(hr))
 +        {
-+            close(fd);
-+            *object = NULL;
++            close(probe_fd);
 +            return hr;
 +        }
 +
@@ -896,20 +916,20 @@ index 8fabb24..5cc5379 100644
 +        import_info.semaphore = fence->timeline_semaphore;
 +        import_info.flags = 0;
 +        import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-+        import_info.fd = fd;
++        import_info.fd = probe_fd;
 +
 +        vr = VK_CALL(vkImportSemaphoreFdKHR(device->vk_device, &import_info));
 +        if (vr != VK_SUCCESS)
 +        {
-+            close(fd);
++            close(probe_fd);
 +            ID3D12Fence1_Release(&fence->ID3D12Fence_iface);
-+            *object = NULL;
 +            return E_FAIL;
 +        }
 +
 +        return return_interface(&fence->ID3D12Fence_iface, &IID_ID3D12Fence, riid, object);
 +    }
 +
++    close(probe_fd);
 +    return E_NOTIMPL;
 +}
 +

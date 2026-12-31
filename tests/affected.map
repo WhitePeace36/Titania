@@ -26136,3 +26136,8 @@ src/ntdll_ldr.cpp                      ^test_h59_p0_dlk_1440\b
 src/file.cpp                           ^test_h59_p0_dlk_1440\b
 src/kernel32_vm.cpp                    ^test_h59_p0_dlk_1440\b
 tests/test_h59_p0_dlk_1440.c           ^test_h59_p0_dlk_1440\b
+src/d3dkmt.cpp                         ^test_h59_d3d_native_1440\b
+src/d3d_native.cpp                     ^test_h59_d3d_native_1440\b
+src/vulkan.cpp                         ^test_h59_d3d_native_1440\b
+tests/d3d_native_mock.c                ^test_h59_d3d_native_1440\b
+tests/test_h59_d3d_native_1440.c       ^test_h59_d3d_native_1440\b

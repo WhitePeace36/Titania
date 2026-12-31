@@ -18,6 +18,7 @@
 #include "user.h"
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -292,7 +293,12 @@ static bool host_get_monitor_info(void *hmon, uint16_t name32[32], int32_t rect[
                 if (ce) {
                     ce->len = dm.edid_len;
                     memcpy(ce->bytes, dm.edid, (size_t)dm.edid_len);
-                    (*cache)[m->id] = ce;
+                    if (tt::try_hash_insert_probe(*cache)) {
+                        (*cache)[m->id] = ce;
+                    } else {
+                        delete ce;
+                        ce = nullptr;
+                    }
                 }
             }
             if (ce) {
@@ -641,11 +647,18 @@ static bool load_stack_if_enabled(int s)
         if (!names) names = default_dll_exports(dll);
         if (!names) continue;
         std::vector<tt_export> exs;
+        bool oom = false;
         for (size_t i = 0; names[i]; i++) {
             void *fn = resolve_fn ? resolve_fn(dll, names[i]) : dlsym(so, names[i]);
-            if (fn) exs.push_back({ names[i], fn });
+            if (fn) {
+                if (!tt::try_vec_grow(exs, exs.size() + 1)) {
+                    oom = true;
+                    break;
+                }
+                exs.push_back({ names[i], fn });
+            }
         }
-        if (exs.empty()) continue;
+        if (oom || exs.empty()) continue;
         auto *arr = (tt_export *)malloc(exs.size() * sizeof(tt_export));
         auto *tab = (tt_export_table *)calloc(1, sizeof(tt_export_table));
         if (!arr || !tab) {

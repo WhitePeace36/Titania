@@ -10,3 +10,5 @@
 0002-titania-vulkan-wsi-d3dkmt.patch
 0010-opt-queue-direct-submit-fastpath.patch
 0011-opt-cmdlist-hot-cold-layout.patch
+0012-opt-titania-native-hot-abi.patch
+0013-opt-fence-lockless-completed-value.patch

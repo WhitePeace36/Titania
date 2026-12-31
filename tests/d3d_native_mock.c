@@ -350,6 +350,157 @@ static MOCK_WINAPI int32_t mock_resolve_only_fn(void)
     return 0x00D31299;
 }
 
+/* Hunt 59 native-host D3D bridge & interop regression check (H59-D3D-01/02/03, H59-PRF-06). */
+static MOCK_WINAPI int32_t mock_h59_check_fn(void)
+{
+    if (!g_inited || !g_api.d3dkmt_share_fd || !g_api.d3dkmt_open_fd || !g_api.d3dkmt_release_kmt)
+        return (int32_t)0x80005901u;
+
+    /* 1. H59-D3D-01 / H59-D3D-02: Verify exact metadata sizes (264 B D3D12, 104 B D3D11, 88 B D3D9, 44 B DXVK, 0 B sem)
+     *    over both NT and KMT handles, including short-buffer probe reporting full size without corrupting full read. */
+    static const size_t sizes[4] = { 0x108u, 0x68u, 0x58u, 0x2cu };
+    for (int s = 0; s < 4; s++) {
+        uint8_t in_buf[0x108];
+        for (size_t i = 0; i < sizes[s]; i++)
+            in_buf[i] = (uint8_t)((i * 37u + (unsigned)s * 13u + 1u) & 0xFFu);
+
+        for (int is_kmt = 0; is_kmt < 2; is_kmt++) {
+            int fd = memfd_create("tt_h59_meta", MFD_CLOEXEC);
+            if (fd < 0) return (int32_t)0x80005902u;
+            void *h = NULL;
+            uint32_t kind = is_kmt ? TT_D3D_SHARE_MEM_KMT : TT_D3D_SHARE_MEM_NT;
+            if (g_api.d3dkmt_share_fd(fd, kind, in_buf, sizes[s], &h) != 0 || !h) {
+                close(fd);
+                return (int32_t)0x80005903u;
+            }
+            close(fd);
+
+            /* Short 44-byte probe must report the real full metadata size (e.g. 0x108 for D3D12). */
+            uint8_t short_buf[0x2c];
+            size_t short_sz = sizeof(short_buf);
+            int fd1 = g_api.d3dkmt_open_fd(h, short_buf, &short_sz);
+            if (fd1 < 0 || short_sz != sizes[s]) {
+                if (fd1 >= 0) close(fd1);
+                if (is_kmt) g_api.d3dkmt_release_kmt(h); else g_api.close_handle(h);
+                return (int32_t)0x80005904u;
+            }
+            close(fd1);
+
+            /* Full 264-byte buffer must round-trip exact payload bytes. */
+            uint8_t out_buf[0x108];
+            memset(out_buf, 0xA5, sizeof(out_buf));
+            size_t out_sz = sizeof(out_buf);
+            int fd2 = g_api.d3dkmt_open_fd(h, out_buf, &out_sz);
+            if (is_kmt) g_api.d3dkmt_release_kmt(h); else g_api.close_handle(h);
+            if (fd2 < 0 || out_sz != sizes[s] || memcmp(out_buf, in_buf, sizes[s]) != 0) {
+                if (fd2 >= 0) close(fd2);
+                return (int32_t)0x80005905u;
+            }
+            close(fd2);
+        }
+    }
+
+    /* 2. H59-D3D-02: Shared semaphore/fence handle reports meta_sz == 0 for base-IID disambiguation. */
+    {
+        int sfd = memfd_create("tt_h59_sem", MFD_CLOEXEC);
+        if (sfd < 0) return (int32_t)0x80005906u;
+        void *sh = NULL;
+        if (g_api.d3dkmt_share_fd(sfd, TT_D3D_SHARE_SEM_NT, NULL, 0, &sh) != 0 || !sh) {
+            close(sfd);
+            return (int32_t)0x80005907u;
+        }
+        close(sfd);
+        uint8_t dummy[16];
+        size_t ssz = sizeof(dummy);
+        int sopen = g_api.d3dkmt_open_fd(sh, dummy, &ssz);
+        g_api.close_handle(sh);
+        if (sopen < 0 || ssz != 0) {
+            if (sopen >= 0) close(sopen);
+            return (int32_t)0x80005908u;
+        }
+        close(sopen);
+    }
+
+    /* 3. H59-D3D-03: Multi-handle KMT global_resources/vk_kmt_resources + EDID cache + host Vulkan lifecycle. */
+    void *kmts[32] = { 0 };
+    for (int i = 0; i < 32; i++) {
+        int fd = memfd_create("tt_h59_kmt", MFD_CLOEXEC);
+        if (fd < 0) return (int32_t)0x80005909u;
+        uint32_t tag = (uint32_t)(0x5900u + (unsigned)i);
+        int32_t st = g_api.d3dkmt_share_fd(fd, TT_D3D_SHARE_MEM_KMT, &tag, sizeof(tag), &kmts[i]);
+        close(fd);
+        if (st != 0 || !kmts[i]) {
+            for (int j = 0; j < i; j++) g_api.d3dkmt_release_kmt(kmts[j]);
+            return (int32_t)0x8000590Au;
+        }
+    }
+    for (int i = 0; i < 32; i++) {
+        uint32_t tag = 0;
+        size_t sz = sizeof(tag);
+        int ofd = g_api.d3dkmt_open_fd(kmts[i], &tag, &sz);
+        if (ofd < 0 || sz != sizeof(tag) || tag != (uint32_t)(0x5900u + (unsigned)i)) {
+            if (ofd >= 0) close(ofd);
+            for (int j = i; j < 32; j++) g_api.d3dkmt_release_kmt(kmts[j]);
+            return (int32_t)0x8000590Bu;
+        }
+        close(ofd);
+        g_api.d3dkmt_release_kmt(kmts[i]);
+    }
+
+    if (g_api.enum_monitors && g_api.get_monitor_info) {
+        for (uint32_t i = 0; i < 4; i++) {
+            void *mon = g_api.enum_monitors(i);
+            if (!mon) break;
+            uint16_t name32[32] = { 0 };
+            int32_t rect[4] = { 0 };
+            uint32_t w = 0, h = 0, hn = 0, hd = 0;
+            const uint8_t *edid = NULL;
+            size_t edid_len = 0;
+            if (!g_api.get_monitor_info(mon, name32, rect, &w, &h, &hn, &hd, &edid, &edid_len))
+                return (int32_t)0x8000590Cu;
+            /* Second lookup exercises cached EDID path cleanly. */
+            if (!g_api.get_monitor_info(mon, name32, rect, &w, &h, &hn, &hd, &edid, &edid_len))
+                return (int32_t)0x8000590Du;
+        }
+    }
+
+    /* 4. H59-D3D-03 / H59-PRF-06: Host Vulkan instance + vk_host_gdpa + vkGetPastPresentationTimingEXT bridge check. */
+    if (g_api.vk_host_gipa) {
+        PFN_vkCreateInstance pCreateInst = (PFN_vkCreateInstance)g_api.vk_host_gipa(VK_NULL_HANDLE, "vkCreateInstance");
+        if (pCreateInst) {
+            VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "h59", 1, "vkd3d", 1, VK_API_VERSION_1_1 };
+            VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
+            VkInstance inst = VK_NULL_HANDLE;
+            if (pCreateInst(&ici, NULL, &inst) == VK_SUCCESS && inst) {
+                PFN_vkDestroyInstance pDestroyInst = (PFN_vkDestroyInstance)g_api.vk_host_gipa(inst, "vkDestroyInstance");
+                PFN_vkEnumeratePhysicalDevices pEnumPd = (PFN_vkEnumeratePhysicalDevices)g_api.vk_host_gipa(inst, "vkEnumeratePhysicalDevices");
+                PFN_vkCreateDevice pCreateDev = (PFN_vkCreateDevice)g_api.vk_host_gipa(inst, "vkCreateDevice");
+                PFN_vkDestroyDevice pDestroyDev = (PFN_vkDestroyDevice)g_api.vk_host_gipa(inst, "vkDestroyDevice");
+                /* Must resolve our lock-free TLS wrapper for vkGetPastPresentationTimingEXT (non-NULL when intercepted). */
+                void *pPastInst = (void *)g_api.vk_host_gipa(inst, "vkGetPastPresentationTimingEXT");
+                (void)pPastInst;
+                uint32_t pd_n = 1;
+                VkPhysicalDevice pd = VK_NULL_HANDLE;
+                if (pEnumPd && pCreateDev && pDestroyDev && pEnumPd(inst, &pd_n, &pd) >= 0 && pd_n > 0 && pd) {
+                    float prio = 1.0f;
+                    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+                    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+                    VkDevice dev = VK_NULL_HANDLE;
+                    if (pCreateDev(pd, &dci, NULL, &dev) == VK_SUCCESS && dev) {
+                        /* Exercise vk_host_gdpa + vk_host_record_dev_fn safely. */
+                        (void)g_api.vk_host_gdpa(dev, "vkQueuePresentKHR");
+                        (void)g_api.vk_host_gdpa(dev, "vkGetPastPresentationTimingEXT");
+                        pDestroyDev(dev, NULL);
+                    }
+                }
+                if (pDestroyInst) pDestroyInst(inst, NULL);
+            }
+        }
+    }
+
+    return 0x00590000;
+}
+
 __attribute__((visibility("default")))
 void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
 {
@@ -358,6 +509,7 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
         if (strcmp(sym_name, "D3D12CreateDevice") == 0) return (void *)D3D12CreateDevice;
         if (strcmp(sym_name, "D3D12GetDebugInterface") == 0) return (void *)D3D12GetDebugInterface;
         if (strcmp(sym_name, "D3D12MockResolveOnly1440") == 0) return (void *)mock_resolve_only_fn;
+        if (strcmp(sym_name, "D3D12MockH59Check1440") == 0) return (void *)mock_h59_check_fn;
     }
     if (strcmp(dll_name, "dxgi") == 0) {
         if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;

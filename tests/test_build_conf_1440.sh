@@ -389,14 +389,14 @@ run_nmf() {
 
 # 7a. GCC x86_64 + i386: none, auto, full (all exit 0 under set -eu, no -Db_lto_mode, LTO ldargs include OPT_LEVEL + 2 KiB stack-clash)
 assert_eq "$(run_nmf "$mbin_nolld" fake-gcc none x86_64)" \
-    "-O3 -march=x86-64-v3 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG|-Db_lto=false|" \
+    "-O3 -march=x86-64-v3 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG|-Db_lto=false|" \
     "gcc x86_64 LTO=none"
 for m in auto full; do
     assert_eq "$(run_nmf "$mbin_nolld" fake-gcc "$m" x86_64)" \
-        "-O3 -march=x86-64-v3 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
+        "-O3 -march=x86-64-v3 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
         "gcc x86_64 LTO=$m"
     assert_eq "$(run_nmf "$mbin_nolld" fake-gcc "$m" i386)" \
-        "-O3 -m32 -march=pentium4 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
+        "-O3 -m32 -march=pentium4 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
         "gcc i386 LTO=$m"
 done
 if run_nmf "$mbin_nolld" fake-gcc thin x86_64 >/dev/null 2>&1; then
@@ -408,24 +408,24 @@ fi
 
 # 7b. Clang x86_64 + i386 (with and without ld.lld under set -eu)
 assert_eq "$(run_nmf "$mbin_lld" fake-clang auto x86_64)" \
-    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048 -fuse-ld=lld" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -mstackrealign -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048 -fuse-ld=lld" \
     "clang+lld x86_64 LTO=auto"
 assert_eq "$(run_nmf "$mbin_nolld" fake-clang auto x86_64)" \
-    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -mstackrealign -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
     "clang no-lld x86_64 LTO=auto"
 assert_eq "$(run_nmf "$mbin_nolld" fake-clang thin x86_64)" \
-    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -mstackrealign -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=thin|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
     "clang no-lld x86_64 LTO=thin"
 assert_eq "$(run_nmf "$mbin_lld" fake-clang full x86_64)" \
-    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=default|-O3 -fstack-clash-protection -mstack-probe-size=2048 -fuse-ld=lld" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -mstackrealign -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=default|-O3 -fstack-clash-protection -mstack-probe-size=2048 -fuse-ld=lld" \
     "clang+lld x86_64 LTO=full"
 assert_eq "$(run_nmf "$mbin_nolld" fake-clang full x86_64)" \
-    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=default|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
+    "-O3 -march=x86-64-v3 -mcx16 -mstack-alignment=8 -mstackrealign -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection -mstack-probe-size=2048 -DNDEBUG|-Db_lto=true -Db_lto_mode=default|-O3 -fstack-clash-protection -mstack-probe-size=2048" \
     "clang no-lld x86_64 LTO=full"
 # Host CC=clang still builds i386 via gcc -m32 in meson-linux-i386.ini (uses GCC LTO + GCC stack-clash, never -fuse-ld=lld)
 for m in auto thin full; do
     assert_eq "$(run_nmf "$mbin_lld" fake-clang "$m" i386)" \
-        "-O3 -m32 -march=pentium4 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
+        "-O3 -m32 -march=pentium4 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fno-stack-protector -U_GLIBCXX_ASSERTIONS -fstack-clash-protection --param=stack-clash-protection-probe-interval=11 -D_FILE_OFFSET_BITS=64 -DNDEBUG|-Db_lto=true|-O3 -fstack-clash-protection --param=stack-clash-protection-probe-interval=11" \
         "clang host i386 LTO=$m"
 done
 

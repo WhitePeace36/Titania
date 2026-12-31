@@ -411,7 +411,7 @@ index 89c5d23..fabf1a5 100644
  
  if enable_trace == 'auto'
    enable_trace = vkd3d_debug
-@@ -34,6 +36,16 @@ if vkd3d_platform == 'windows'
+@@ -34,6 +36,33 @@ if vkd3d_platform == 'windows'
    add_project_arguments('-D_WIN32_WINNT=0x600', language : 'c')
  endif
  
@@ -419,7 +419,24 @@ index 89c5d23..fabf1a5 100644
 +  if vkd3d_platform != 'linux'
 +    error('titania_native requires Linux target')
 +  endif
-+  add_project_arguments('-DVKD3D_TITANIA_NATIVE', language : ['c', 'cpp'])
++  add_project_arguments('-DVKD3D_TITANIA_NATIVE', '-fno-stack-protector', '-U_GLIBCXX_ASSERTIONS', language : ['c', 'cpp'])
++  if not vkd3d_debug
++    add_project_arguments('-DNDEBUG', language : ['c', 'cpp'])
++  endif
++  if cpu_family == 'x86_64'
++    add_project_arguments('-mtls-dialect=gnu2', language : ['c', 'cpp'])
++    if vkd3d_compiler.get_id() == 'gcc'
++      add_project_arguments('-mincoming-stack-boundary=3', '-maccumulate-outgoing-args', language : ['c', 'cpp'])
++    elif vkd3d_compiler.get_id() == 'clang'
++      add_project_arguments('-mstackrealign', language : ['c', 'cpp'])
++    endif
++  elif cpu_family == 'x86'
++    if vkd3d_compiler.get_id() == 'gcc'
++      add_project_arguments('-mincoming-stack-boundary=2', language : ['c', 'cpp'])
++    elif vkd3d_compiler.get_id() == 'clang'
++      add_project_arguments('-mstackrealign', language : ['c', 'cpp'])
++    endif
++  endif
 +  if titania_host_inc != ''
 +    add_project_arguments('-I' + titania_host_inc, language : ['c', 'cpp'])
 +  endif
@@ -428,7 +445,7 @@ index 89c5d23..fabf1a5 100644
  if enable_profiling
    add_project_arguments('-DVKD3D_ENABLE_PROFILING', language : 'c')
  endif
-@@ -199,7 +211,7 @@ else
+@@ -199,7 +229,7 @@ else
    lib_d3d12 = d3d12_dep
  endif
  

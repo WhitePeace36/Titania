@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 05:30:33 +0100
+Subject: [PATCH] opt: lockless d3d12_fence_GetCompletedValue and
+ already-signaled SetEventOnCompletion fast path
+
+---
+ libs/vkd3d/command.c | 35 +++++++++++++++++------------------
+ 1 file changed, 17 insertions(+), 18 deletions(-)
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 63b4d5b..a892da8 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -534,7 +534,7 @@ struct vkd3d_waiting_fence_signal_info
+     uint64_t update_count;
+ };
+ 
+-static bool d3d12_device_removed_unblocks_fences(struct d3d12_device *device)
++static inline bool d3d12_device_removed_unblocks_fences(struct d3d12_device *device)
+ {
+     /* With breadcrumbs or fault reporting enabled, deliberately keep the application
+      * blocked on its fences so it cannot tear down or exit while debug dumping is in progress. */
+@@ -1201,7 +1201,7 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
+         return hresult_from_errno(rc);
+     }
+ 
+-    fence->virtual_value = value;
++    vkd3d_atomic_uint64_store_explicit(&fence->virtual_value, value, vkd3d_memory_order_release);
+     d3d12_fence_signal_external_events_locked(fence, NULL);
+     d3d12_fence_update_wait_tickets_locked(fence);
+     d3d12_fence_update_pending_value_locked_and_broadcast(fence);
+@@ -1281,7 +1281,8 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
+     {
+         if (update_count == fence->pending_updates[i].update_count)
+         {
+-            fence->virtual_value = fence->pending_updates[i].virtual_value;
++            vkd3d_atomic_uint64_store_explicit(&fence->virtual_value,
++                    fence->pending_updates[i].virtual_value, vkd3d_memory_order_release);
+             d3d12_fence_signal_external_events_locked(fence, worker);
+             d3d12_fence_update_wait_tickets_locked(fence);
+             fence->pending_updates[i] = fence->pending_updates[--fence->pending_updates_count];
+@@ -1422,17 +1423,10 @@ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(d3d12_fence_iface
+ {
+     struct d3d12_fence *fence = impl_from_ID3D12Fence1(iface);
+     uint64_t completed_value;
+-    int rc;
+ 
+     TRACE("iface %p.\n", iface);
+ 
+-    if ((rc = pthread_mutex_lock(&fence->mutex)))
+-    {
+-        ERR("Failed to lock mutex, error %d.\n", rc);
+-        return 0;
+-    }
+-    completed_value = fence->virtual_value;
+-    pthread_mutex_unlock(&fence->mutex);
++    completed_value = vkd3d_atomic_uint64_load_explicit(&fence->virtual_value, vkd3d_memory_order_acquire);
+ 
+     /* A removed device reports UINT64_MAX, even for fences without a signal in flight. */
+     if (d3d12_device_removed_unblocks_fences(fence->device))
+@@ -1449,12 +1443,6 @@ static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct
+     bool latch;
+     int rc;
+ 
+-    if ((rc = pthread_mutex_lock(&fence->mutex)))
+-    {
+-        ERR("Failed to lock mutex, error %d.\n", rc);
+-        return hresult_from_errno(rc);
+-    }
+-
+     memset(&event, 0, sizeof(event));
+     event.wait_type = wait_type;
+     event.value = value;
+@@ -1462,6 +1450,17 @@ static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct
+     event.latch = &latch;
+     event.payload = payload;
+ 
++    /* Lock-free fast path when the fence has already completed or the device is removed. */
++    if (value <= vkd3d_atomic_uint64_load_explicit(&fence->virtual_value, vkd3d_memory_order_acquire)
++            || d3d12_device_removed_unblocks_fences(fence->device))
++        return vkd3d_waiting_event_signal(fence->device, NULL, &event);
++
++    if ((rc = pthread_mutex_lock(&fence->mutex)))
++    {
++        ERR("Failed to lock mutex, error %d.\n", rc);
++        return hresult_from_errno(rc);
++    }
++
+     /* A removed device completes every fence to UINT64_MAX, so any value is reached. */
+     if (value <= fence->virtual_value || d3d12_device_removed_unblocks_fences(fence->device))
+     {
+@@ -1577,7 +1576,7 @@ static HRESULT d3d12_fence_init(struct d3d12_fence *fence, struct d3d12_device *
+     fence->refcount = 1;
+     fence->d3d12_flags = flags;
+     fence->max_pending_virtual_timeline_value = initial_value;
+-    fence->virtual_value = initial_value;
++    vkd3d_atomic_uint64_store_explicit(&fence->virtual_value, initial_value, vkd3d_memory_order_relaxed);
+ 
+     if ((rc = pthread_mutex_init(&fence->mutex, NULL)))
+     {
+-- 
+2.56.1
+

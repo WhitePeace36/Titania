@@ -67,7 +67,7 @@ index 141dc725..88d49a6f 100644
          limits = m_dxvkDevice->getFormatLimits(formatQuery);
  
          if (limits && (limits->externalFeatures & featureMask))
-@@ -2579,7 +2591,18 @@ namespace dxvk {
+@@ -2579,7 +2591,116 @@ namespace dxvk {
            HANDLE      hResource,
            REFIID      ReturnedInterface,
            void**      ppResource) {
@@ -75,19 +75,117 @@ index 141dc725..88d49a6f 100644
 +#if defined(_WIN32) || defined(DXVK_TITANIA_NATIVE)
 +    DxvkSharedTextureMetadata metadata = { };
 +#ifdef DXVK_TITANIA_NATIVE
-+    size_t metaSize = sizeof(metadata);
-+    int probeFd = titania::d3dkmtOpenFd(hResource, &metadata, &metaSize);
++    struct D3dkmtDxgiDesc {
++      uint32_t size, version, width, height;
++      DXGI_FORMAT format;
++      uint32_t unknown0, unknown1, keyedMutex, mutexHandle, syncHandle, ntShared;
++      uint32_t unknown2, unknown3, unknown4;
++    };
++    struct D3dkmtD3d9Desc {
++      D3dkmtDxgiDesc dxgi;
++      uint32_t d3d9Format, type, usage;
++      uint32_t u0, u1, u2, u3, u4;
++    };
++    struct D3dkmtD3d11Desc {
++      D3dkmtDxgiDesc dxgi;
++      D3D11_RESOURCE_DIMENSION dimension;
++      D3D11_TEXTURE2D_DESC d3d11_2d;
++    };
++    struct D3d12Desc1 {
++      uint32_t Dimension, Pad0;
++      uint64_t Alignment, Width;
++      uint32_t Height;
++      uint16_t DepthOrArraySize, MipLevels;
++      DXGI_FORMAT Format;
++      DXGI_SAMPLE_DESC SampleDesc;
++      uint32_t Layout, Flags;
++      uint32_t SfWidth, SfHeight, SfDepth;
++    };
++    struct D3dkmtD3d12Desc {
++      D3dkmtD3d11Desc d3d11;
++      uint32_t reserved[22];
++      D3d12Desc1 desc1;
++      uint64_t tail;
++    };
++    static_assert(sizeof(D3dkmtD3d9Desc) == 0x58 && sizeof(D3dkmtD3d11Desc) == 0x68 && sizeof(D3dkmtD3d12Desc) == 0x108);
++    uint8_t rawMeta[sizeof(D3dkmtD3d12Desc) > sizeof(metadata) ? sizeof(D3dkmtD3d12Desc) : sizeof(metadata)] = { };
++    size_t metaSize = sizeof(rawMeta);
++    int probeFd = titania::d3dkmtOpenFd(hResource, rawMeta, &metaSize);
 +    if (probeFd < 0) {
 +      Logger::warn(str::format("D3D11Device::OpenSharedResourceGeneric: Handle not found: ", hResource));
 +      return E_INVALIDARG;
 +    }
 +    ::close(probeFd);
-+    bool ret = (metaSize >= sizeof(metadata));
++    auto copyD3d11 = [&](const D3D11_TEXTURE2D_DESC& d) {
++      metadata.Width = d.Width; metadata.Height = d.Height;
++      metadata.MipLevels = d.MipLevels; metadata.ArraySize = d.ArraySize;
++      metadata.Format = d.Format; metadata.SampleDesc = d.SampleDesc;
++      metadata.Usage = d.Usage; metadata.BindFlags = d.BindFlags;
++      metadata.CPUAccessFlags = d.CPUAccessFlags; metadata.MiscFlags = d.MiscFlags;
++      metadata.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
++    };
++    bool ret = false;
++    if (metaSize == sizeof(metadata)) {
++      std::memcpy(&metadata, rawMeta, sizeof(metadata));
++      ret = true;
++    } else if (metaSize == sizeof(D3dkmtD3d12Desc)) {
++      D3dkmtD3d12Desc d12;
++      std::memcpy(&d12, rawMeta, sizeof(d12));
++      if (d12.d3d11.dxgi.size == sizeof(D3dkmtD3d11Desc) &&
++          d12.d3d11.dxgi.version == 4u && d12.d3d11.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
++        copyD3d11(d12.d3d11.d3d11_2d);
++        ret = true;
++      } else if (d12.d3d11.dxgi.size == sizeof(D3dkmtD3d11Desc) &&
++                 (d12.d3d11.dxgi.version == 0u || d12.d3d11.dxgi.version == 4u) &&
++                 d12.desc1.Dimension == 3u && d12.desc1.Width > 0 && d12.desc1.Width <= UINT32_MAX) {
++        metadata.Width = uint32_t(d12.desc1.Width);
++        metadata.Height = d12.desc1.Height;
++        metadata.MipLevels = d12.desc1.MipLevels;
++        metadata.ArraySize = d12.desc1.DepthOrArraySize;
++        metadata.Format = d12.desc1.Format;
++        metadata.SampleDesc = d12.desc1.SampleDesc;
++        metadata.Usage = D3D11_USAGE_DEFAULT;
++        if (d12.desc1.Flags & 0x1u) metadata.BindFlags |= D3D11_BIND_RENDER_TARGET;
++        if (d12.desc1.Flags & 0x2u) metadata.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
++        if (d12.desc1.Flags & 0x4u) metadata.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
++        if (!(d12.desc1.Flags & 0x8u)) metadata.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
++        metadata.MiscFlags = uint32_t(D3D11_RESOURCE_MISC_SHARED) |
++          (d12.d3d11.dxgi.ntShared ? uint32_t(D3D11_RESOURCE_MISC_SHARED_NTHANDLE) : 0u) |
++          (d12.d3d11.dxgi.keyedMutex ? uint32_t(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) : 0u);
++        metadata.TextureLayout = d12.desc1.Layout == 1u ? D3D11_TEXTURE_LAYOUT_ROW_MAJOR :
++          d12.desc1.Layout == 3u ? D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE : D3D11_TEXTURE_LAYOUT_UNDEFINED;
++        ret = true;
++      }
++    } else if (metaSize == sizeof(D3dkmtD3d11Desc)) {
++      D3dkmtD3d11Desc d11;
++      std::memcpy(&d11, rawMeta, sizeof(d11));
++      if (d11.dxgi.size == sizeof(D3dkmtD3d11Desc) && d11.dxgi.version == 4u &&
++          d11.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
++        copyD3d11(d11.d3d11_2d);
++        ret = true;
++      }
++    } else if (metaSize == sizeof(D3dkmtD3d9Desc)) {
++      D3dkmtD3d9Desc d9;
++      std::memcpy(&d9, rawMeta, sizeof(d9));
++      if (d9.dxgi.size == sizeof(D3dkmtD3d9Desc) && d9.dxgi.version == 1u && (d9.type == 1u || d9.type == 3u)) {
++        metadata.Width = d9.type == 3u ? d9.u1 : d9.u3;
++        metadata.Height = d9.type == 3u ? d9.u2 : d9.u4;
++        metadata.MipLevels = d9.type == 3u ? d9.u3 : 1u;
++        metadata.ArraySize = (d9.type == 3u && d9.u4) ? d9.u4 : 1u;
++        metadata.Format = d9.dxgi.format;
++        metadata.SampleDesc = { 1u, 0u };
++        metadata.Usage = D3D11_USAGE_DEFAULT;
++        metadata.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++        metadata.MiscFlags = uint32_t(D3D11_RESOURCE_MISC_SHARED) | (d9.dxgi.ntShared ? uint32_t(D3D11_RESOURCE_MISC_SHARED_NTHANDLE) : 0u);
++        metadata.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
++        ret = true;
++      }
++    }
 +#else
      HANDLE ntHandle = IsKmtHandle ? openKmtHandle(hResource) : hResource;
  
      if (ntHandle == INVALID_HANDLE_VALUE) {
-@@ -2587,11 +2610,11 @@ namespace dxvk {
+@@ -2587,11 +2708,11 @@ namespace dxvk {
        return E_INVALIDARG;
      }
  

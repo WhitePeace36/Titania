@@ -1,0 +1,1102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 05:30:03 +0100
+Subject: [PATCH] opt: titania native-host hot-ABI annotations to eliminate BB0
+ XMM6-15 spills
+
+---
+ include/private/vkd3d_common.h |  14 ++-
+ include/private/vkd3d_debug.h  |  22 +++-
+ include/private/vkd3d_memory.h |   2 +-
+ libs/vkd3d-common/debug.c      | 207 ++++++++++++++++++++++++++++++++-
+ libs/vkd3d-common/memory.c     |   2 +-
+ libs/vkd3d/bundle.c            |  29 +++--
+ libs/vkd3d/command.c           |  41 ++++---
+ libs/vkd3d/device.c            |   6 +-
+ libs/vkd3d/resource.c          |  36 +++---
+ libs/vkd3d/state.c             |   2 +-
+ libs/vkd3d/utils.c             |  56 ++++++++-
+ libs/vkd3d/va_map.c            |   2 +-
+ libs/vkd3d/vkd3d_private.h     | 108 ++++++-----------
+ 13 files changed, 392 insertions(+), 135 deletions(-)
+
+diff --git a/include/private/vkd3d_common.h b/include/private/vkd3d_common.h
+index d6035b9..18e2a24 100644
+--- a/include/private/vkd3d_common.h
++++ b/include/private/vkd3d_common.h
+@@ -68,6 +68,18 @@ static inline size_t align(size_t addr, size_t alignment)
+ # define VKD3D_UNUSED
+ #endif  /* __GNUC__ */
+ 
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++# define VKD3D_TITANIA_HOT_ABI __attribute__((ms_abi))
++# if defined(__GNUC__) && !defined(__clang__)
++#  define VKD3D_TITANIA_NO_LOOP_DIST __attribute__((optimize("-fno-tree-loop-distribute-patterns")))
++# else
++#  define VKD3D_TITANIA_NO_LOOP_DIST
++# endif
++#else
++# define VKD3D_TITANIA_HOT_ABI
++# define VKD3D_TITANIA_NO_LOOP_DIST
++#endif
++
+ #if __has_attribute(__counted_by__)
+ # define vkd3d_counted_by(member) __attribute__((__counted_by__(member)))
+ #else
+@@ -78,7 +90,7 @@ static inline unsigned int vkd3d_popcount(unsigned int v)
+ {
+ #ifdef _MSC_VER
+     return __popcnt(v);
+-#elif defined(__GNUC__) || defined(__clang__)
++#elif (defined(__GNUC__) || defined(__clang__)) && (!defined(VKD3D_TITANIA_NATIVE) || defined(__POPCNT__))
+     return __builtin_popcount(v);
+ #else
+     v -= (v >> 1) & 0x55555555;
+diff --git a/include/private/vkd3d_debug.h b/include/private/vkd3d_debug.h
+index 90e7a36..c9feba6 100644
+--- a/include/private/vkd3d_debug.h
++++ b/include/private/vkd3d_debug.h
+@@ -70,6 +70,11 @@ enum vkd3d_dbg_level vkd3d_dbg_get_level(enum vkd3d_dbg_channel channel);
+ 
+ void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level, const char *function,
+         const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++void VKD3D_TITANIA_HOT_ABI vkd3d_dbg_printf_ms(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level,
++        const char *function, const char *fmt, ...) VKD3D_PRINTF_FUNC(4, 5);
++const char *VKD3D_TITANIA_HOT_ABI vkd3d_dbg_sprintf_ms(const char *fmt, ...) VKD3D_PRINTF_FUNC(1, 2);
++#endif
+ void vkd3d_dbg_flush(void);
+ 
+ #define VKD3D_DEBUG_BUFFER_SIZE 512
+@@ -77,8 +82,8 @@ char *vkd3d_dbg_get_buffer(void);
+ 
+ const char *vkd3d_dbg_sprintf(const char *fmt, ...) VKD3D_PRINTF_FUNC(1, 2);
+ const char *vkd3d_dbg_vsprintf(const char *fmt, va_list args);
+-const char *debugstr_a(const char *str);
+-const char *debugstr_w(const WCHAR *wstr);
++const char *VKD3D_TITANIA_HOT_ABI debugstr_a(const char *str);
++const char *VKD3D_TITANIA_HOT_ABI debugstr_w(const WCHAR *wstr);
+ 
+ #define VKD3D_DBG_LOG(level) \
+         do { \
+@@ -95,9 +100,15 @@ const char *debugstr_w(const WCHAR *wstr);
+         vkd3d_dbg_next_time = true; \
+         VKD3D_DBG_PRINTF
+ 
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++#define VKD3D_DBG_PRINTF(...) \
++        VKD3D_DBG_DISABLE_DEBUG_FILE(); \
++        vkd3d_dbg_printf_ms(vkd3d_dbg_channel, vkd3d_dbg_level, __FUNCTION__, __VA_ARGS__); } while (0)
++#else
+ #define VKD3D_DBG_PRINTF(...) \
+         VKD3D_DBG_DISABLE_DEBUG_FILE(); \
+         vkd3d_dbg_printf(vkd3d_dbg_channel, vkd3d_dbg_level, __FUNCTION__, __VA_ARGS__); } while (0)
++#endif
+ 
+ #ifndef TRACE
+ #define TRACE VKD3D_DBG_LOG(TRACE)
+@@ -125,10 +136,17 @@ static inline const char *debugstr_guid(const GUID *guid)
+     if (!guid)
+         return "(null)";
+ 
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++    return vkd3d_dbg_sprintf_ms("{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
++            (unsigned long)guid->Data1, guid->Data2, guid->Data3, guid->Data4[0],
++            guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4],
++            guid->Data4[5], guid->Data4[6], guid->Data4[7]);
++#else
+     return vkd3d_dbg_sprintf("{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             (unsigned long)guid->Data1, guid->Data2, guid->Data3, guid->Data4[0],
+             guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4],
+             guid->Data4[5], guid->Data4[6], guid->Data4[7]);
++#endif
+ }
+ 
+ unsigned int vkd3d_env_var_as_uint(const char *name, unsigned int default_value);
+diff --git a/include/private/vkd3d_memory.h b/include/private/vkd3d_memory.h
+index f802078..7f9ff2a 100644
+--- a/include/private/vkd3d_memory.h
++++ b/include/private/vkd3d_memory.h
+@@ -55,7 +55,7 @@ static inline void vkd3d_free(void *ptr)
+     free(ptr);
+ }
+ 
+-bool vkd3d_array_reserve(void **elements, size_t *capacity,
++bool VKD3D_TITANIA_HOT_ABI vkd3d_array_reserve(void **elements, size_t *capacity,
+         size_t element_count, size_t element_size);
+ 
+ static inline void *vkd3d_malloc_aligned(size_t size, size_t alignment)
+diff --git a/libs/vkd3d-common/debug.c b/libs/vkd3d-common/debug.c
+index 32503a8..f2ce952 100644
+--- a/libs/vkd3d-common/debug.c
++++ b/libs/vkd3d-common/debug.c
+@@ -263,6 +263,195 @@ void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level
+     va_end(args);
+ }
+ 
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wformat-nonliteral"
++static void vkd3d_ms_vsnprintf(char *out, size_t cap, const char *fmt, __builtin_ms_va_list ap)
++{
++    size_t pos = 0;
++    const char *p = fmt;
++
++    if (!cap)
++        return;
++
++    while (*p && pos + 1 < cap)
++    {
++        char spec[48];
++        size_t slen = 0;
++        int len_kind = 0;
++        int n = 0;
++        char c;
++
++        if (*p != '%')
++        {
++            out[pos++] = *p++;
++            continue;
++        }
++        spec[slen++] = *p++;
++        if (*p == '%')
++        {
++            out[pos++] = *p++;
++            continue;
++        }
++        while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0'))
++        {
++            if (slen + 1 < sizeof(spec))
++                spec[slen++] = *p;
++            p++;
++        }
++        if (*p == '*')
++        {
++            int w = __builtin_va_arg(ap, int);
++            int wn = snprintf(spec + slen, sizeof(spec) - slen, "%d", w);
++            if (wn > 0 && slen + (size_t)wn < sizeof(spec))
++                slen += (size_t)wn;
++            p++;
++        }
++        else
++        {
++            while (*p >= '0' && *p <= '9')
++            {
++                if (slen + 1 < sizeof(spec))
++                    spec[slen++] = *p;
++                p++;
++            }
++        }
++        if (*p == '.')
++        {
++            if (slen + 1 < sizeof(spec))
++                spec[slen++] = *p;
++            p++;
++            if (*p == '*')
++            {
++                int pr = __builtin_va_arg(ap, int);
++                int pn = snprintf(spec + slen, sizeof(spec) - slen, "%d", pr);
++                if (pn > 0 && slen + (size_t)pn < sizeof(spec))
++                    slen += (size_t)pn;
++                p++;
++            }
++            else
++            {
++                while (*p >= '0' && *p <= '9')
++                {
++                    if (slen + 1 < sizeof(spec))
++                        spec[slen++] = *p;
++                    p++;
++                }
++            }
++        }
++        if (*p == 'h')
++        {
++            if (slen + 1 < sizeof(spec))
++                spec[slen++] = *p;
++            p++;
++            if (*p == 'h')
++            {
++                if (slen + 1 < sizeof(spec))
++                    spec[slen++] = *p;
++                p++;
++            }
++        }
++        else if (*p == 'l')
++        {
++            len_kind = 1;
++            if (slen + 1 < sizeof(spec))
++                spec[slen++] = *p;
++            p++;
++            if (*p == 'l')
++            {
++                len_kind = 2;
++                if (slen + 1 < sizeof(spec))
++                    spec[slen++] = *p;
++                p++;
++            }
++        }
++        else if (*p == 'z' || *p == 't' || *p == 'j')
++        {
++            len_kind = 2;
++            if (slen + 1 < sizeof(spec))
++                spec[slen++] = *p;
++            p++;
++        }
++        if (!*p)
++            break;
++        c = *p++;
++        if (slen + 2 < sizeof(spec))
++        {
++            spec[slen++] = c;
++            spec[slen] = '\0';
++        }
++        else
++            continue;
++
++        switch (c)
++        {
++            case 'd':
++            case 'i':
++                if (len_kind == 2)
++                    n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, long long));
++                else if (len_kind == 1)
++                    n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, long));
++                else
++                    n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, int));
++                break;
++            case 'u':
++            case 'x':
++            case 'X':
++            case 'o':
++                if (len_kind == 2)
++                    n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, unsigned long long));
++                else if (len_kind == 1)
++                    n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, unsigned long));
++                else
++                    n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, unsigned int));
++                break;
++            case 'f':
++            case 'F':
++            case 'e':
++            case 'E':
++            case 'g':
++            case 'G':
++            case 'a':
++            case 'A':
++                n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, double));
++                break;
++            case 'c':
++                n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, int));
++                break;
++            case 's':
++                n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, const char *));
++                break;
++            case 'p':
++                n = snprintf(out + pos, cap - pos, spec, __builtin_va_arg(ap, void *));
++                break;
++            default:
++                n = snprintf(out + pos, cap - pos, "%s", spec);
++                break;
++        }
++        if (n > 0)
++            pos += (size_t)n < cap - pos ? (size_t)n : cap - pos - 1;
++    }
++    out[pos] = '\0';
++}
++#pragma GCC diagnostic pop
++
++void VKD3D_TITANIA_HOT_ABI __attribute__((cold)) vkd3d_dbg_printf_ms(enum vkd3d_dbg_channel channel,
++        enum vkd3d_dbg_level level, const char *function, const char *fmt, ...)
++{
++    char local_buffer[4096];
++    __builtin_ms_va_list args;
++
++    if (vkd3d_dbg_get_level(channel) < level)
++        return;
++
++    __builtin_ms_va_start(args, fmt);
++    vkd3d_ms_vsnprintf(local_buffer, sizeof(local_buffer), fmt, args);
++    __builtin_ms_va_end(args);
++
++    vkd3d_dbg_printf(channel, level, function, "%s", local_buffer);
++}
++#endif
++
+ static char *get_buffer(void)
+ {
+     static VKD3D_THREAD_LOCAL char buffers[VKD3D_DEBUG_BUFFER_COUNT][VKD3D_DEBUG_BUFFER_SIZE];
+@@ -299,7 +488,21 @@ const char *vkd3d_dbg_sprintf(const char *fmt, ...)
+     return buffer;
+ }
+ 
+-const char *debugstr_a(const char *str)
++#if defined(VKD3D_TITANIA_NATIVE) && defined(__x86_64__)
++const char *VKD3D_TITANIA_HOT_ABI __attribute__((cold)) vkd3d_dbg_sprintf_ms(const char *fmt, ...)
++{
++    char *buffer;
++    __builtin_ms_va_list args;
++
++    buffer = get_buffer();
++    __builtin_ms_va_start(args, fmt);
++    vkd3d_ms_vsnprintf(buffer, VKD3D_DEBUG_BUFFER_SIZE, fmt, args);
++    __builtin_ms_va_end(args);
++    return buffer;
++}
++#endif
++
++const char *VKD3D_TITANIA_HOT_ABI debugstr_a(const char *str)
+ {
+     char *buffer, *ptr;
+     char c;
+@@ -359,7 +562,7 @@ const char *debugstr_a(const char *str)
+     return buffer;
+ }
+ 
+-const char *debugstr_w(const WCHAR *wstr)
++const char *VKD3D_TITANIA_HOT_ABI debugstr_w(const WCHAR *wstr)
+ {
+     char *buffer, *ptr;
+     WCHAR c;
+diff --git a/libs/vkd3d-common/memory.c b/libs/vkd3d-common/memory.c
+index 47b16b8..af70409 100644
+--- a/libs/vkd3d-common/memory.c
++++ b/libs/vkd3d-common/memory.c
+@@ -21,7 +21,7 @@
+ 
+ #include "vkd3d_memory.h"
+ 
+-bool vkd3d_array_reserve(void **elements, size_t *capacity, size_t element_count, size_t element_size)
++bool VKD3D_TITANIA_HOT_ABI vkd3d_array_reserve(void **elements, size_t *capacity, size_t element_count, size_t element_size)
+ {
+     size_t new_capacity, max_capacity;
+     void *new_elements;
+diff --git a/libs/vkd3d/bundle.c b/libs/vkd3d/bundle.c
+index b667148..031ad77 100644
+--- a/libs/vkd3d/bundle.c
++++ b/libs/vkd3d/bundle.c
+@@ -26,6 +26,23 @@ static inline struct d3d12_bundle_allocator *impl_from_ID3D12CommandAllocator(ID
+     return CONTAINING_RECORD(iface, struct d3d12_bundle_allocator, ID3D12CommandAllocator_iface);
+ }
+ 
++static VKD3D_TITANIA_HOT_ABI __attribute__((noinline, cold)) void *
++d3d12_bundle_allocator_alloc_new_chunk(struct d3d12_bundle_allocator *allocator, size_t size)
++{
++    void *chunk;
++
++    if (!vkd3d_array_reserve((void **)&allocator->chunks, &allocator->chunks_size,
++            allocator->chunks_count + 1, sizeof(*allocator->chunks)))
++        return NULL;
++
++    if (!(chunk = vkd3d_malloc(VKD3D_BUNDLE_CHUNK_SIZE)))
++        return NULL;
++
++    allocator->chunks[allocator->chunks_count++] = chunk;
++    allocator->chunk_offset = size;
++    return chunk;
++}
++
+ static void *d3d12_bundle_allocator_alloc_chunk_data(struct d3d12_bundle_allocator *allocator, size_t size)
+ {
+     size_t chunk_offset = 0;
+@@ -40,17 +57,7 @@ static void *d3d12_bundle_allocator_alloc_chunk_data(struct d3d12_bundle_allocat
+     }
+ 
+     if (!chunk || chunk_offset + size > VKD3D_BUNDLE_CHUNK_SIZE)
+-    {
+-        if (!vkd3d_array_reserve((void **)&allocator->chunks, &allocator->chunks_size,
+-                allocator->chunks_count + 1, sizeof(*allocator->chunks)))
+-            return NULL;
+-
+-        if (!(chunk = vkd3d_malloc(VKD3D_BUNDLE_CHUNK_SIZE)))
+-            return NULL;
+-
+-        allocator->chunks[allocator->chunks_count++] = chunk;
+-        allocator->chunk_offset = chunk_offset = 0;
+-    }
++        return d3d12_bundle_allocator_alloc_new_chunk(allocator, size);
+ 
+     allocator->chunk_offset = chunk_offset + size;
+     return void_ptr_offset(chunk, chunk_offset);
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 8d94721..63b4d5b 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -83,7 +83,7 @@ static VkImageLayout d3d12_command_list_get_depth_stencil_resource_layout(const
+ static void d3d12_command_list_decay_optimal_dsv_resource(struct d3d12_command_list *list,
+         const struct d3d12_resource *resource, uint32_t plane_optimal_mask,
+         struct d3d12_command_list_barrier_batch *batch);
+-static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *list, bool resolve_shader_resource_barrier);
++static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_end_transfer_batch(struct d3d12_command_list *list, bool resolve_shader_resource_barrier);
+ static void d3d12_command_list_end_transfer_batch_if_trivial(struct d3d12_command_list *list);
+ static void d3d12_command_list_end_wbi_batch(struct d3d12_command_list *list);
+ static inline void d3d12_command_list_ensure_transfer_batch(struct d3d12_command_list *list, enum vkd3d_batch_type type);
+@@ -2132,7 +2132,7 @@ HRESULT d3d12_fence_iface_set_native_sync_handle_on_completion_explicit(ID3D12Fe
+ }
+ 
+ /* Command buffers */
+-static void d3d12_command_list_mark_as_invalid(struct d3d12_command_list *list,
++static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_mark_as_invalid(struct d3d12_command_list *list,
+         const char *message, ...)
+ {
+     va_list args;
+@@ -6168,7 +6168,7 @@ static void d3d12_command_list_end_rendering(struct d3d12_command_list *list)
+     list->rendering_info.state_flags &= ~VKD3D_RENDERING_NEW_INSTANCE_ON_END_RENDERING;
+ }
+ 
+-void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list, bool suspend)
++void VKD3D_TITANIA_HOT_ABI d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list, bool suspend)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     VkMemoryBarrier2 vk_barrier;
+@@ -6475,7 +6475,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+         FIXME("Unhandled resource state %#x.\n", unhandled_state);
+ }
+ 
+-static void d3d12_command_list_add_transition(struct d3d12_command_list *list, struct vkd3d_initial_transition *transition)
++static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_add_transition(struct d3d12_command_list *list, struct vkd3d_initial_transition *transition)
+ {
+     bool skip;
+     size_t i;
+@@ -7875,7 +7875,7 @@ static void vk_write_descriptor_set_from_scratch_push_ubo(VkWriteDescriptorSet *
+ }
+ 
+ /* This is a big stall on some GPUs so need to track this separately. */
+-void d3d12_command_list_update_global_descriptor_heap(struct d3d12_command_list *list)
++void VKD3D_TITANIA_HOT_ABI d3d12_command_list_update_global_descriptor_heap(struct d3d12_command_list *list)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     VkDescriptorBufferBindingPushDescriptorBufferHandleEXT buffer_handle;
+@@ -11572,7 +11572,7 @@ static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
+     }
+ }
+ 
+-static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *list, bool resolve_shader_resource_barrier)
++static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_end_transfer_batch(struct d3d12_command_list *list, bool resolve_shader_resource_barrier)
+ {
+     struct d3d12_command_list_barrier_batch barriers;
+     bool has_waw_skip = false;
+@@ -12990,7 +12990,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetViewports(d3d12_command_li
+     dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR;
+ }
+ 
+-static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command_list_iface *iface,
++static void STDMETHODCALLTYPE VKD3D_TITANIA_NO_LOOP_DIST d3d12_command_list_RSSetScissorRects(d3d12_command_list_iface *iface,
+         UINT rect_count, const D3D12_RECT *rects)
+ {
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+@@ -13016,8 +13016,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command
+ 
+     if (dyn_state->scissor_count != rect_count)
+     {
+-        if (rect_count < dyn_state->scissor_count)
+-            memset(&dyn_state->scissors[rect_count], 0, sizeof(VkRect2D) * (dyn_state->scissor_count - rect_count));
++        for (i = rect_count; i < dyn_state->scissor_count; ++i)
++        {
++            dyn_state->scissors[i].offset.x = 0;
++            dyn_state->scissors[i].offset.y = 0;
++            dyn_state->scissors[i].extent.width = 0;
++            dyn_state->scissors[i].extent.height = 0;
++        }
+         dyn_state->scissor_count = rect_count;
+     }
+ 
+@@ -14863,16 +14868,20 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootDescriptorTable_
+             root_parameter_index, base_descriptor);
+ }
+ 
+-static void d3d12_command_list_set_root_constants(struct d3d12_command_list *list,
++static void VKD3D_TITANIA_HOT_ABI VKD3D_TITANIA_NO_LOOP_DIST d3d12_command_list_set_root_constants(struct d3d12_command_list *list,
+         struct vkd3d_pipeline_bindings *bindings, unsigned int index, unsigned int offset,
+         unsigned int count, const void *data)
+ {
+     const struct d3d12_root_signature *root_signature = bindings->root_signature;
+     const struct vkd3d_shader_root_constant *c;
+-    VKD3D_UNUSED unsigned int i;
++    const uint32_t *src = data;
++    uint32_t *dst;
++    unsigned int i;
+ 
+     c = root_signature_get_32bit_constants(root_signature, index);
+-    memcpy(&bindings->root_constants[c->constant_index + offset], data, count * sizeof(uint32_t));
++    dst = &bindings->root_constants[c->constant_index + offset];
++    for (i = 0; i < count; ++i)
++        dst[i] = src[i];
+ 
+     bindings->root_constant_dirty_mask |= 1ull << index;
+ 
+@@ -14935,7 +14944,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRoot32BitConstants(d
+             root_parameter_index, dst_offset, constant_count, data);
+ }
+ 
+-static void d3d12_command_list_set_push_descriptor_info(struct d3d12_command_list *list,
++static void VKD3D_TITANIA_HOT_ABI __attribute__((noinline)) d3d12_command_list_set_push_descriptor_info(struct d3d12_command_list *list,
+         struct vkd3d_pipeline_bindings *bindings, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS gpu_address)
+ {
+     const struct d3d12_root_signature *root_signature = bindings->root_signature;
+@@ -15318,7 +15327,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
+     }
+ }
+ 
+-static void d3d12_command_list_recompute_fb_size(struct d3d12_command_list *list)
++static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_recompute_fb_size(struct d3d12_command_list *list)
+ {
+     const VkPhysicalDeviceLimits *limits = &list->device->vk_info.device_limits;
+     const struct d3d12_rtv_desc *rtv_desc;
+@@ -15367,7 +15376,7 @@ static void d3d12_command_list_recompute_fb_size(struct d3d12_command_list *list
+     }
+ }
+ 
+-static void d3d12_command_list_invalidate_ds_state(struct d3d12_command_list *list, VkFormat prev_dsv_format)
++static void VKD3D_TITANIA_HOT_ABI d3d12_command_list_invalidate_ds_state(struct d3d12_command_list *list, VkFormat prev_dsv_format)
+ {
+     const struct d3d12_graphics_pipeline_state *graphics;
+     unsigned int next_dsv_plane_write_enable;
+@@ -18745,7 +18754,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
+     }
+ }
+ 
+-void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
++void VKD3D_TITANIA_HOT_ABI d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
+ {
+     struct vkd3d_pipeline_bindings graphics_bindings;
+     const struct vkd3d_vk_device_procs *vk_procs;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 0d1720a..c96dd4f 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3896,12 +3896,12 @@ static void d3d12_device_destroy(struct d3d12_device *device);
+ 
+ /* Split up the refcounting from logging so we can more easily deduce if ref-counting bugs
+  * are caused by internal issues or external ones. */
+-ULONG d3d12_device_add_ref_common(struct d3d12_device *device)
++ULONG VKD3D_TITANIA_HOT_ABI d3d12_device_add_ref_common(struct d3d12_device *device)
+ {
+     return InterlockedIncrement(&device->refcount);
+ }
+ 
+-ULONG d3d12_device_release_common(struct d3d12_device *device)
++ULONG VKD3D_TITANIA_HOT_ABI d3d12_device_release_common(struct d3d12_device *device)
+ {
+     ULONG cur_refcount, cas_refcount;
+     bool is_locked = false;
+@@ -11139,7 +11139,7 @@ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
+     return S_OK;
+ }
+ 
+-HRESULT d3d12_device_removed_reason(struct d3d12_device *device)
++HRESULT VKD3D_TITANIA_HOT_ABI d3d12_device_removed_reason(struct d3d12_device *device)
+ {
+     return vkd3d_atomic_uint32_load_explicit(&device->removed_reason, vkd3d_memory_order_acquire);
+ }
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 6c6dfa1..3e7d6ea 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4979,7 +4979,7 @@ void vkd3d_view_decref(struct vkd3d_view *view, struct d3d12_device *device)
+         vkd3d_view_destroy(view, device);
+ }
+ 
+-void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+         struct d3d12_device *device)
+ {
+     VkCopyDescriptorSet vk_copies[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
+@@ -5150,7 +5150,7 @@ void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descripto
+         VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+ }
+ 
+-void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+         unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device)
+ {
+ #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
+@@ -5995,7 +5995,7 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
+                     VKD3D_DESCRIPTOR_QA_TYPE_RT_ACCELERATION_STRUCTURE_BIT, vkd3d_null_cookie());
+ }
+ 
+-void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
+ {
+     DECLSPEC_ALIGN(8) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
+@@ -6038,7 +6038,7 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+ }
+ 
+-void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -6093,7 +6093,7 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+             d.payload + device->bindless_state.packed_raw_buffer_offset));
+ }
+ 
+-void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -7314,7 +7314,7 @@ static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
+             VKD3D_DESCRIPTOR_QA_TYPE_SAMPLED_IMAGE_BIT, d.view->qa_cookie);
+ }
+ 
+-void d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+ {
+@@ -7342,7 +7342,7 @@ void d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+         vkd3d_create_texture_srv_heap(desc_va, device, resource, desc);
+ }
+ 
+-void d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+ {
+@@ -7370,7 +7370,7 @@ void d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+         vkd3d_create_texture_srv_embedded(desc_va, device, resource, desc);
+ }
+ 
+-void d3d12_desc_create_srv(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_srv(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+ {
+@@ -8244,7 +8244,7 @@ static void vkd3d_create_texture_uav(vkd3d_cpu_descriptor_va_t desc_va,
+             VKD3D_DESCRIPTOR_QA_TYPE_STORAGE_IMAGE_BIT, d.view->qa_cookie);
+ }
+ 
+-void d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
+ {
+@@ -8274,7 +8274,7 @@ void d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_
+         vkd3d_create_texture_uav_heap(desc_va, device, resource, desc);
+ }
+ 
+-void d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
+ {
+@@ -8304,7 +8304,7 @@ void d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va, struct d3
+         vkd3d_create_texture_uav_embedded(desc_va, device, resource, desc);
+ }
+ 
+-void d3d12_desc_create_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
+ {
+@@ -8695,7 +8695,7 @@ static HRESULT d3d12_create_sampler(struct d3d12_device *device,
+     return hresult_from_vk_result(vr);
+ }
+ 
+-void d3d12_desc_create_sampler_heap(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_sampler_heap(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_SAMPLER_DESC2 *desc)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -8708,7 +8708,7 @@ void d3d12_desc_create_sampler_heap(vkd3d_cpu_descriptor_va_t desc_va,
+     VK_CALL(vkWriteSamplerDescriptorsEXT(device->vk_device, 1, &info.sampler_desc, &desc_range));
+ }
+ 
+-void d3d12_desc_create_sampler_embedded(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_sampler_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_SAMPLER_DESC2 *desc)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -8737,7 +8737,7 @@ void d3d12_desc_create_sampler_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+             (void *)desc_va));
+ }
+ 
+-void d3d12_desc_create_sampler(vkd3d_cpu_descriptor_va_t desc_va,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_sampler(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_SAMPLER_DESC2 *desc)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -8805,12 +8805,12 @@ void d3d12_desc_create_sampler(vkd3d_cpu_descriptor_va_t desc_va,
+ }
+ 
+ /* RTVs */
+-void d3d12_rtv_desc_copy(struct d3d12_rtv_desc *dst, struct d3d12_rtv_desc *src, unsigned int count)
++void VKD3D_TITANIA_HOT_ABI d3d12_rtv_desc_copy(struct d3d12_rtv_desc *dst, struct d3d12_rtv_desc *src, unsigned int count)
+ {
+     memcpy(dst, src, sizeof(*dst) * count);
+ }
+ 
+-void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_device *device,
+         struct d3d12_resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc)
+ {
+     struct vkd3d_view_key key;
+@@ -8920,7 +8920,7 @@ void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_dev
+     rtv_desc->plane_write_enable = 1u << 0;
+ }
+ 
+-void d3d12_rtv_desc_create_dsv(struct d3d12_rtv_desc *dsv_desc, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_rtv_desc_create_dsv(struct d3d12_rtv_desc *dsv_desc, struct d3d12_device *device,
+         struct d3d12_resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc)
+ {
+     struct vkd3d_view_key key;
+@@ -9061,7 +9061,7 @@ static ULONG STDMETHODCALLTYPE d3d12_descriptor_heap_AddRef(ID3D12DescriptorHeap
+     return refcount;
+ }
+ 
+-void d3d12_descriptor_heap_inc_ref(struct d3d12_descriptor_heap *heap)
++void VKD3D_TITANIA_HOT_ABI d3d12_descriptor_heap_inc_ref(struct d3d12_descriptor_heap *heap)
+ {
+     InterlockedIncrement(&heap->internal_refcount);
+ }
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..d8ccb2c 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -4309,7 +4309,7 @@ static enum VkPrimitiveTopology vk_topology_from_d3d12_topology_type(D3D12_PRIMI
+     }
+ }
+ 
+-enum VkPrimitiveTopology vk_topology_from_d3d12_topology(D3D12_PRIMITIVE_TOPOLOGY topology)
++enum VkPrimitiveTopology VKD3D_TITANIA_HOT_ABI vk_topology_from_d3d12_topology(D3D12_PRIMITIVE_TOPOLOGY topology)
+ {
+     switch (topology)
+     {
+diff --git a/libs/vkd3d/utils.c b/libs/vkd3d/utils.c
+index 3cf3b73..55089b3 100644
+--- a/libs/vkd3d/utils.c
++++ b/libs/vkd3d/utils.c
+@@ -1171,7 +1171,7 @@ bool is_valid_format(DXGI_FORMAT dxgi_format)
+     return false;
+ }
+ 
+-HRESULT return_interface(void *iface, REFIID iface_iid,
++HRESULT VKD3D_TITANIA_HOT_ABI return_interface(void *iface, REFIID iface_iid,
+         REFIID requested_iid, void **object)
+ {
+     IUnknown *unknown = iface;
+@@ -1605,7 +1605,7 @@ static struct vkd3d_private_data *vkd3d_private_store_get_private_data(
+     return NULL;
+ }
+ 
+-HRESULT vkd3d_private_store_set_private_data(struct vkd3d_private_store *store,
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_private_store_set_private_data(struct vkd3d_private_store *store,
+         const GUID *tag, const void *data, unsigned int data_size, bool is_object)
+ {
+     struct vkd3d_private_data *d, *old_data;
+@@ -1646,7 +1646,7 @@ HRESULT vkd3d_private_store_set_private_data(struct vkd3d_private_store *store,
+     return S_OK;
+ }
+ 
+-HRESULT vkd3d_get_private_data(struct vkd3d_private_store *store,
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_get_private_data(struct vkd3d_private_store *store,
+         const GUID *tag, unsigned int *out_size, void *out)
+ {
+     const struct vkd3d_private_data *data;
+@@ -1686,6 +1686,56 @@ done:
+     return hr;
+ }
+ 
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_set_private_data(struct vkd3d_private_store *store,
++        const GUID *tag, unsigned int data_size, const void *data,
++        vkd3d_set_name_callback set_name_callback, void *calling_object)
++{
++    const char *name;
++    HRESULT hr;
++
++    if (FAILED(hr = vkd3d_private_data_lock(store)))
++        return hr;
++
++    if (FAILED(hr = vkd3d_private_store_set_private_data(store, tag, data, data_size, false)))
++    {
++        vkd3d_private_data_unlock(store);
++        return hr;
++    }
++
++    if (set_name_callback && vkd3d_private_data_object_name_ptr(tag, data_size, data, &name))
++    {
++        set_name_callback(calling_object, name);
++        if (name && name != data)
++            vkd3d_free((void *)name);
++    }
++
++    vkd3d_private_data_unlock(store);
++    return hr;
++}
++
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_set_private_data_interface(struct vkd3d_private_store *store,
++        const GUID *tag, const IUnknown *object,
++        vkd3d_set_name_callback set_name_callback, void *calling_object)
++{
++    const void *data = object ? object : (void *)&object;
++    HRESULT hr;
++
++    if (FAILED(hr = vkd3d_private_data_lock(store)))
++        return hr;
++
++    if (FAILED(hr = vkd3d_private_store_set_private_data(store, tag, data, sizeof(object), !!object)))
++    {
++        vkd3d_private_data_unlock(store);
++        return hr;
++    }
++
++    if (set_name_callback && vkd3d_private_data_object_name_ptr(tag, 0, NULL, NULL))
++        set_name_callback(calling_object, NULL);
++
++    vkd3d_private_data_unlock(store);
++    return hr;
++}
++
+ HRESULT STDMETHODCALLTYPE d3d12_object_SetName(ID3D12Object *iface, const WCHAR *name)
+ {
+     size_t size = 0;
+diff --git a/libs/vkd3d/va_map.c b/libs/vkd3d/va_map.c
+index 0edd6e7..a0e6c9e 100644
+--- a/libs/vkd3d/va_map.c
++++ b/libs/vkd3d/va_map.c
+@@ -242,7 +242,7 @@ static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_
+     return resource;
+ }
+ 
+-const struct vkd3d_unique_resource *vkd3d_va_map_deref(struct vkd3d_va_map *va_map, VkDeviceAddress va)
++const struct vkd3d_unique_resource *VKD3D_TITANIA_HOT_ABI vkd3d_va_map_deref(struct vkd3d_va_map *va_map, VkDeviceAddress va)
+ {
+     return vkd3d_va_map_deref_mutable(va_map, va);
+ }
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 708f276..4737bbd 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -417,7 +417,7 @@ struct vkd3d_va_map
+ const char *vkd3d_get_rtas_kind_string(enum vkd3d_rtas_kind rtas_kind);
+ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resource *resource);
+ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_resource *resource);
+-const struct vkd3d_unique_resource *vkd3d_va_map_deref(struct vkd3d_va_map *va_map, VkDeviceAddress va);
++const struct vkd3d_unique_resource *VKD3D_TITANIA_HOT_ABI vkd3d_va_map_deref(struct vkd3d_va_map *va_map, VkDeviceAddress va);
+ void vkd3d_va_map_try_read_rtas(struct vkd3d_va_map *va_map,
+         struct d3d12_device *device, VkDeviceAddress va,
+         VkAccelerationStructureKHR *acceleration_structure,
+@@ -505,10 +505,10 @@ static inline void vkd3d_private_data_unlock(struct vkd3d_private_store *store)
+     pthread_mutex_unlock(&store->mutex);
+ }
+ 
+-HRESULT vkd3d_get_private_data(struct vkd3d_private_store *store,
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_get_private_data(struct vkd3d_private_store *store,
+         const GUID *tag, unsigned int *out_size, void *out);
+ 
+-HRESULT vkd3d_private_store_set_private_data(struct vkd3d_private_store *store,
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_private_store_set_private_data(struct vkd3d_private_store *store,
+         const GUID *tag, const void *data, unsigned int data_size, bool is_object);
+ 
+ typedef void(*vkd3d_set_name_callback)(void *, const char *);
+@@ -555,55 +555,13 @@ static inline bool vkd3d_private_data_object_name_ptr(REFGUID guid,
+     return false;
+ }
+ 
+-static inline HRESULT vkd3d_set_private_data(struct vkd3d_private_store *store,
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_set_private_data(struct vkd3d_private_store *store,
+         const GUID *tag, unsigned int data_size, const void *data,
+-        vkd3d_set_name_callback set_name_callback, void *calling_object)
+-{
+-    const char *name;
+-    HRESULT hr;
+-
+-    if (FAILED(hr = vkd3d_private_data_lock(store)))
+-        return hr;
+-
+-    if (FAILED(hr = vkd3d_private_store_set_private_data(store, tag, data, data_size, false)))
+-    {
+-        vkd3d_private_data_unlock(store);
+-        return hr;
+-    }
+-
+-    if (set_name_callback && vkd3d_private_data_object_name_ptr(tag, data_size, data, &name))
+-    {
+-        set_name_callback(calling_object, name);
+-        if (name && name != data)
+-            vkd3d_free((void *)name);
+-    }
+-
+-    vkd3d_private_data_unlock(store);
+-    return hr;
+-}
++        vkd3d_set_name_callback set_name_callback, void *calling_object);
+ 
+-static inline HRESULT vkd3d_set_private_data_interface(struct vkd3d_private_store *store,
++HRESULT VKD3D_TITANIA_HOT_ABI vkd3d_set_private_data_interface(struct vkd3d_private_store *store,
+         const GUID *tag, const IUnknown *object,
+-        vkd3d_set_name_callback set_name_callback, void *calling_object)
+-{
+-    const void *data = object ? object : (void *)&object;
+-    HRESULT hr;
+-
+-    if (FAILED(hr = vkd3d_private_data_lock(store)))
+-        return hr;
+-
+-    if (FAILED(hr = vkd3d_private_store_set_private_data(store, tag, data, sizeof(object), !!object)))
+-    {
+-        vkd3d_private_data_unlock(store);
+-        return hr;
+-    }
+-
+-    if (set_name_callback && vkd3d_private_data_object_name_ptr(tag, 0, NULL, NULL))
+-        set_name_callback(calling_object, NULL);
+-
+-    vkd3d_private_data_unlock(store);
+-    return hr;
+-}
++        vkd3d_set_name_callback set_name_callback, void *calling_object);
+ 
+ HRESULT STDMETHODCALLTYPE d3d12_object_SetName(ID3D12Object *iface, const WCHAR *name);
+ 
+@@ -1506,42 +1464,42 @@ STATIC_ASSERT(sizeof(struct vkd3d_descriptor_metadata_view) == 16);
+ 
+ typedef uintptr_t vkd3d_cpu_descriptor_va_t;
+ 
+-void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
+         unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device);
+-void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst,
+         vkd3d_cpu_descriptor_va_t src, struct d3d12_device *device);
+ 
+-void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t descriptor,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t descriptor,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
+-void d3d12_desc_create_srv(vkd3d_cpu_descriptor_va_t descriptor,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_srv(vkd3d_cpu_descriptor_va_t descriptor,
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc);
+-void d3d12_desc_create_uav(vkd3d_cpu_descriptor_va_t descriptor, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_uav(vkd3d_cpu_descriptor_va_t descriptor, struct d3d12_device *device,
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc);
+-void d3d12_desc_create_sampler(vkd3d_cpu_descriptor_va_t sampler,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_sampler(vkd3d_cpu_descriptor_va_t sampler,
+         struct d3d12_device *device, const D3D12_SAMPLER_DESC2 *desc);
+ 
+-void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t descriptor,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t descriptor,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
+-void d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t descriptor,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t descriptor,
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc);
+-void d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t descriptor, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t descriptor, struct d3d12_device *device,
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc);
+-void d3d12_desc_create_sampler_embedded(vkd3d_cpu_descriptor_va_t sampler,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_sampler_embedded(vkd3d_cpu_descriptor_va_t sampler,
+         struct d3d12_device *device, const D3D12_SAMPLER_DESC2 *desc);
+ 
+-void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t descriptor,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t descriptor,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
+-void d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t descriptor,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t descriptor,
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc);
+-void d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t descriptor, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t descriptor, struct d3d12_device *device,
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc);
+-void d3d12_desc_create_sampler_heap(vkd3d_cpu_descriptor_va_t sampler,
++void VKD3D_TITANIA_HOT_ABI d3d12_desc_create_sampler_heap(vkd3d_cpu_descriptor_va_t sampler,
+         struct d3d12_device *device, const D3D12_SAMPLER_DESC2 *desc);
+ 
+ bool vkd3d_create_vk_buffer_view(struct d3d12_device *device,
+@@ -1576,17 +1534,17 @@ struct d3d12_rtv_desc
+ };
+ STATIC_ASSERT(sizeof(struct d3d12_rtv_desc) == D3D12_DESC_ALIGNMENT);
+ 
+-void d3d12_rtv_desc_copy(struct d3d12_rtv_desc *dst, struct d3d12_rtv_desc *src, unsigned int count);
++void VKD3D_TITANIA_HOT_ABI d3d12_rtv_desc_copy(struct d3d12_rtv_desc *dst, struct d3d12_rtv_desc *src, unsigned int count);
+ 
+ static inline struct d3d12_rtv_desc *d3d12_rtv_desc_from_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle)
+ {
+     return (struct d3d12_rtv_desc *)cpu_handle.ptr;
+ }
+ 
+-void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_device *device,
+         struct d3d12_resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc);
+ 
+-void d3d12_rtv_desc_create_dsv(struct d3d12_rtv_desc *dsv_desc, struct d3d12_device *device,
++void VKD3D_TITANIA_HOT_ABI d3d12_rtv_desc_create_dsv(struct d3d12_rtv_desc *dsv_desc, struct d3d12_device *device,
+         struct d3d12_resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc);
+ 
+ struct vkd3d_bound_buffer_range
+@@ -1715,7 +1673,7 @@ HRESULT d3d12_descriptor_heap_create(struct d3d12_device *device,
+         const D3D12_DESCRIPTOR_HEAP_DESC *desc, struct d3d12_descriptor_heap **descriptor_heap);
+ void d3d12_descriptor_heap_cleanup(struct d3d12_descriptor_heap *descriptor_heap);
+ bool d3d12_descriptor_heap_require_padding_descriptors(struct d3d12_device *device);
+-void d3d12_descriptor_heap_inc_ref(struct d3d12_descriptor_heap *heap);
++void VKD3D_TITANIA_HOT_ABI d3d12_descriptor_heap_inc_ref(struct d3d12_descriptor_heap *heap);
+ void d3d12_descriptor_heap_dec_ref(struct d3d12_descriptor_heap *heap);
+ 
+ uint32_t d3d12_descriptor_heap_allocate_meta_index(struct d3d12_descriptor_heap *heap);
+@@ -3604,7 +3562,7 @@ HRESULT d3d12_command_list_create(struct d3d12_device *device,
+         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, struct d3d12_command_list **list);
+ bool d3d12_command_list_reset_query(struct d3d12_command_list *list,
+         VkQueryPool vk_pool, uint32_t index);
+-void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list, bool suspend);
++void VKD3D_TITANIA_HOT_ABI d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list, bool suspend);
+ void d3d12_command_list_invalidate_all_state(struct d3d12_command_list *list);
+ 
+ void d3d12_command_list_debug_mark_label(struct d3d12_command_list *list, const char *tag,
+@@ -3618,8 +3576,8 @@ void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *li
+         struct vkd3d_pipeline_bindings *bindings, bool invalidate_legacy_descriptor_sets,
+         struct vkd3d_pipeline_bindings *sibling_push_domain);
+ void d3d12_command_list_invalidate_descriptor_heap(struct d3d12_command_list *list);
+-void d3d12_command_list_update_global_descriptor_heap(struct d3d12_command_list *list);
+-void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list);
++void VKD3D_TITANIA_HOT_ABI d3d12_command_list_update_global_descriptor_heap(struct d3d12_command_list *list);
++void VKD3D_TITANIA_HOT_ABI d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list);
+ void d3d12_command_list_meta_push_data(struct d3d12_command_list *list,
+         VkCommandBuffer vk_command_buffer,
+         VkPipelineLayout vk_pipeline_layout, VkShaderStageFlags stages,
+@@ -6030,7 +5988,7 @@ void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
+         const char *message, ...) VKD3D_PRINTF_FUNC(3, 4);
+ void d3d12_device_report_fault(struct d3d12_device *device, VkResult vr);
+ VkResult d3d12_device_poll_device_faults(struct d3d12_device *device, uint64_t timeout);
+-HRESULT d3d12_device_removed_reason(struct d3d12_device *device);
++HRESULT VKD3D_TITANIA_HOT_ABI d3d12_device_removed_reason(struct d3d12_device *device);
+ 
+ VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device *device,
+         const struct vkd3d_vertex_input_pipeline_desc *desc);
+@@ -6174,8 +6132,8 @@ static inline bool d3d12_device_allow_image_heap_suballocation(const struct d3d1
+             VKD3D_CONFIG_FLAG_IS_SET(ALLOW_IMAGE_HEAP_SUBALLOCATION);
+ }
+ 
+-ULONG d3d12_device_add_ref_common(struct d3d12_device *device);
+-ULONG d3d12_device_release_common(struct d3d12_device *device);
++ULONG VKD3D_TITANIA_HOT_ABI d3d12_device_add_ref_common(struct d3d12_device *device);
++ULONG VKD3D_TITANIA_HOT_ABI d3d12_device_release_common(struct d3d12_device *device);
+ 
+ static inline ULONG d3d12_device_add_ref(struct d3d12_device *device)
+ {
+@@ -7001,7 +6959,7 @@ bool is_write_resource_state(D3D12_RESOURCE_STATES state);
+ 
+ bool is_valid_format(DXGI_FORMAT format);
+ 
+-HRESULT return_interface(void *iface, REFIID iface_iid,
++HRESULT VKD3D_TITANIA_HOT_ABI return_interface(void *iface, REFIID iface_iid,
+         REFIID requested_iid, void **object);
+ 
+ const char *debug_dxgi_format(DXGI_FORMAT format);
+@@ -7030,7 +6988,7 @@ HRESULT vkd3d_load_vk_device_procs(struct vkd3d_vk_device_procs *procs,
+ HRESULT vkd3d_set_vk_object_name(struct d3d12_device *device, uint64_t vk_object,
+         VkObjectType vk_object_type, const char *name);
+ 
+-enum VkPrimitiveTopology vk_topology_from_d3d12_topology(D3D12_PRIMITIVE_TOPOLOGY topology);
++enum VkPrimitiveTopology VKD3D_TITANIA_HOT_ABI vk_topology_from_d3d12_topology(D3D12_PRIMITIVE_TOPOLOGY topology);
+ 
+ static inline void vk_prepend_struct(void *header, void *structure)
+ {
+-- 
+2.56.1
+

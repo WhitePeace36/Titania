@@ -97,16 +97,16 @@ tt_native_meson_flags() {
         _tt_clang=$_tt_host_clang
         if [ "$_tt_clang" = 1 ]; then
             _tt_sc="-fstack-clash-protection -mstack-probe-size=2048"
-            TT_NATIVE_CARGS="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mstack-alignment=8 $_tt_sc -DNDEBUG"
+            TT_NATIVE_CARGS="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mstack-alignment=8 -mstackrealign -fno-stack-protector -U_GLIBCXX_ASSERTIONS $_tt_sc -DNDEBUG"
         else
             _tt_sc="-fstack-clash-protection --param=stack-clash-protection-probe-interval=11"
-            TT_NATIVE_CARGS="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args $_tt_sc -DNDEBUG"
+            TT_NATIVE_CARGS="$OPT_LEVEL -march=$MARCH_X64 -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args -fno-stack-protector -U_GLIBCXX_ASSERTIONS $_tt_sc -DNDEBUG"
         fi
     elif [ "$_tt_arch" = i386 ]; then
         # packaging/meson-linux-i386.ini pins gcc -m32 / g++ -m32.
         _tt_clang=0
         _tt_sc="-fstack-clash-protection --param=stack-clash-protection-probe-interval=11"
-        TT_NATIVE_CARGS="$OPT_LEVEL -m32 -march=$MARCH_I386 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 $_tt_sc -D_FILE_OFFSET_BITS=64 -DNDEBUG"
+        TT_NATIVE_CARGS="$OPT_LEVEL -m32 -march=$MARCH_I386 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -fno-stack-protector -U_GLIBCXX_ASSERTIONS $_tt_sc -D_FILE_OFFSET_BITS=64 -DNDEBUG"
     else
         echo "build-conf.sh: invalid native arch '$_tt_arch' (expected x86_64 or i386)" >&2
         return 1

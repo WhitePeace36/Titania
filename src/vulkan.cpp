@@ -8785,7 +8785,14 @@ static __attribute__((noinline, cold)) VkResult wsi_unseen_present(VkQueue q, co
         if (tinfos.p[i].flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) {
             if (!wsi_ext_cache.saw_rel) {   /* the first one only */
                 tt::ScopedLock l(wsi_lock);
-                for (auto &c : wsi_chains) if (c.sc == scs.p[i]) { c.saw_rel_target = true; break; }
+                bool changed = false;
+                for (auto &c : wsi_chains) {
+                    if (c.sc == scs.p[i]) {
+                        if (!c.saw_rel_target) { c.saw_rel_target = true; changed = true; }
+                        break;
+                    }
+                }
+                if (changed) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
                 wsi_ext_cache.saw_rel = true;
             }
             continue;
@@ -9956,6 +9963,14 @@ static inline HWND wsi_swapchain_hwnd(VkSwapchainKHR sc, VkDevice dev = VK_NULL_
         wsi_extent_cache_fill(sc, dev);
     return wsi_ext_cache.hwnd;
 }
+static inline bool wsi_swapchain_saw_rel(VkSwapchainKHR sc, VkDevice dev)
+{
+    if (!sc || !dev) return false;
+    unsigned gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(wsi_ext_cache.sc != sc || wsi_ext_cache.dev != dev || wsi_ext_cache.gen != gen, 0))
+        wsi_extent_cache_fill(sc, dev);
+    return wsi_ext_cache.slot >= 0 && wsi_ext_cache.saw_rel;
+}
 /* Bounded-slice acquire for local Wayland swapchains: Mesa WSI can block indefinitely in
  * vkAcquireNextImage(2)KHR when a window is destroyed mid-wait while all images are in flight. */
 static VkResult wsi_local_acquire(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence,
@@ -11020,11 +11035,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
             if (!tt_peek_copy(&props_out, props, sizeof props_out))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (props_out.pPresentationTimings && props_out.presentationTimingCount > 0) {
-                bool saw_rel = false;
-                if (info) {
-                    tt::ScopedLock l(wsi_lock);
-                    for (auto &c : wsi_chains) if (c.sc == info_copy.swapchain && c.dev == dev) { saw_rel = c.saw_rel_target; break; }
-                }
+                bool saw_rel = info ? wsi_swapchain_saw_rel(info_copy.swapchain, dev) : false;
                 bool have_mono_bias = false, have_raw_bias = false;
                 int64_t mono_bias = 0, raw_bias = 0;
                 for (uint32_t i = 0; i < props_out.presentationTimingCount; i++) {
@@ -12702,7 +12713,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
             for (auto &e : *df) {
                 if (e.key == key && e.idx == idx) { e.fn = host; updated = true; break; }
             }
-            if (!updated) df->push_back({ key, idx, host });
+            if (!updated && tt::try_vec_grow(*df, df->size() + 1)) df->push_back({ key, idx, host });
             dev_cache_set(idx, key, host);
             if (f->has_dev_dispatch || special_direct_ok(name)) {
                 if (dev_state[idx] == DEV_INIT) {
@@ -12872,12 +12883,26 @@ static VkResult vk_host_create_instance(const VkInstanceCreateInfo *ci, const Vk
     }
     if (r == VK_SUCCESS) {
         const uint8_t d3d = !strncmp(eng, "vkd3d", 5) ? 2 : !strcmp(eng, "DXVK") ? 1 : 0;
+        bool tracked = false;
         {
             tt::ScopedLock l(vk_lock);
-            PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
-                (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(inst, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
-            live_instances()->push_back({ inst, wl_sup, d3d, ++vk_reg_gen });
-            resolve_instance_functions(inst);
+            auto *v = live_instances();
+            if (tt::try_vec_grow(*v, v->size() + 1)) {
+                PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
+                    (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(inst, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
+                v->push_back({ inst, wl_sup, d3d, ++vk_reg_gen });
+                resolve_instance_functions(inst);
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) {
+                vk_nosuspend ns;
+                real_di(inst, a);
+            }
+            r = VK_ERROR_OUT_OF_HOST_MEMORY;
+            tt_vk_failed(r);
+            return r;
         }
         *out = inst;
         tt_nostop_refresh();
@@ -13123,11 +13148,7 @@ static VkResult vk_host_get_past_presentation_timing(VkDevice dev, const VkPastP
     VkResult res;
     { vk_nosuspend ns; res = fn(dev, info, props); }
     if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && props && props->pPresentationTimings && props->presentationTimingCount > 0) {
-        bool saw_rel = false;
-        if (info) {
-            tt::ScopedLock l(wsi_lock);
-            for (auto &c : wsi_chains) if (c.sc == info->swapchain && c.dev == dev) { saw_rel = c.saw_rel_target; break; }
-        }
+        bool saw_rel = info ? wsi_swapchain_saw_rel(info->swapchain, dev) : false;
         bool have_mono_bias = false, have_raw_bias = false;
         int64_t mono_bias = 0, raw_bias = 0;
         for (uint32_t i = 0; i < props->presentationTimingCount; i++) {
@@ -13322,7 +13343,7 @@ static void vk_host_record_dev_fn(VkDevice dev, const char *name, void *host)
         for (auto &e : *df) {
             if (e.key == key && e.idx == idx) { e.fn = host; updated = true; break; }
         }
-        if (!updated) df->push_back({ key, idx, host });
+        if (!updated && tt::try_vec_grow(*df, df->size() + 1)) df->push_back({ key, idx, host });
         dev_cache_set(idx, key, host);
         void *tramp = find_loader_trampoline(name);
         if (tramp) {
