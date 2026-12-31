@@ -2025,6 +2025,7 @@ extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);            
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
 extern "C" {
 __attribute__((visibility("hidden"))) extern __thread int tt_unix_call_depth;        /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;  /* unixlib.cpp */
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;  /* unixlib.cpp */
 }
 extern "C" __attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;         /* unixlib.cpp */
@@ -2055,7 +2056,7 @@ static void unwind_calls_left(uintptr_t sp)
 {
     if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
     if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
-    if (__builtin_expect(tt_unix_call_n != 0, 0)) tt_unix_call_unwind(sp, frame_left);
+    if (__builtin_expect(tt_unix_call_n != 0 || (tt_wine_frame_root && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_root), 0)) tt_unix_call_unwind(sp, frame_left);
     tt_thread *t = tt_current();
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);   /* Winsock calls */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -2116,7 +2117,7 @@ static __attribute__((noinline, cold)) void tt_seh_frames_left_slow(uintptr_t sp
     if (__builtin_expect(__asan_unpoison_memory_region != nullptr, 0)) asan_unpoison_left_stack(sp);
     if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
     if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
-    if (__builtin_expect(tt_unix_call_n != 0, 0)) tt_unix_call_unwind(sp, frame_left);
+    if (__builtin_expect(tt_unix_call_n != 0 || (tt_wine_frame_root && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_root), 0)) tt_unix_call_unwind(sp, frame_left);
     if (__builtin_expect(tt_crt_o.frame != 0, 0)) tt_crt_o_unwind(sp, frame_left);
     if (__builtin_expect(tt_heap_noser != 0, 0) && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     uintptr_t f = top_filter_frame;
@@ -2144,6 +2145,7 @@ static inline void seh_frames_left_fast(uintptr_t sp)
         (uintptr_t)tt_unwind_locks.n |
         ((uintptr_t)tt_undos.top ^ (uintptr_t)tt_undos.e) |
         (uintptr_t)tt_unix_call_n |
+        (tt_wine_frame_root && tt_thread_has_teb() ? (*(const uintptr_t *)(tt_teb() + 0x378) ^ tt_wine_frame_root) : 0u) |
         tt_crt_o.frame |
         tt_heap_noser |
         top_filter_frame |
@@ -4876,9 +4878,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (insn_has_prefix(pc, 0x65)) return;
     }
     if (sig == SIGSEGV) {
-        extern uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, uintptr_t rsp, int si_code, bool is_exec, bool *fix_rcx);
+        extern uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, uintptr_t rsp, uintptr_t r10, uint32_t rdx, int si_code, bool is_exec, bool *fix_rcx);
         bool fix_rcx = false;
-        if (uintptr_t fb = tt_unixlib_dispatcher_fallback((uintptr_t)pc, (uintptr_t)si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], si->si_code, (uc->uc_mcontext.gregs[REG_ERR] & 0x10) != 0, &fix_rcx)) {
+        if (uintptr_t fb = tt_unixlib_dispatcher_fallback((uintptr_t)pc, (uintptr_t)si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], (uintptr_t)uc->uc_mcontext.gregs[REG_R10], (uint32_t)uc->uc_mcontext.gregs[REG_RDX], si->si_code, (uc->uc_mcontext.gregs[REG_ERR] & 0x10) != 0, &fix_rcx)) {
             if (fix_rcx) uc->uc_mcontext.gregs[REG_RCX] = uc->uc_mcontext.gregs[REG_R10];
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)fb;
             return;

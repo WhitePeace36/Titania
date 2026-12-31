@@ -26,6 +26,10 @@
 
 #ifdef __x86_64__
 #define TEB_FiberData    0x020
+extern "C" {
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;
+}
 #else
 #define TEB_FiberData    0x010
 #endif
@@ -77,6 +81,8 @@ struct tt_fiber {
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
     tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
     uint64_t parked_ntb_owner;    /* x64: non-0 while suspended holding parked NTB host frame(s) on owner's serial */
+    uintptr_t wine_active_delta;  /* x64: suspended active (tt_wine_frame_base - teb378) depth delta */
+    uint8_t wine_sud_sel;         /* x64: suspended TEB+0x340 SUD selector (1=Windows, 0=Unix) */
 #else
     uintptr_t wow64_last_ebp;     /* x86: its tt_wow64_last_ebp while not running */
 #endif
@@ -879,6 +885,9 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
         }
     }
     f->param = param; f->flags = flags; f->magic = FIBER_MAGIC;
+#ifdef __x86_64__
+    f->wine_sud_sel = *(const uint8_t *)(tt_teb() + 0x340);
+#endif
     fiber_init_fx(f->fx);
     f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
@@ -1031,6 +1040,9 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     tt_fiber *f = fiber_alloc();
     if (!f || !(f->actctx = tt_actctx_fiber_new())) { fiber_free(f); tt_vm_stack_free(mem); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->flags = flags; f->magic = FIBER_MAGIC;
+#ifdef __x86_64__
+    f->wine_sud_sel = 1u;
+#endif
     fiber_init_fx(f->fx);
     f->dealloc = f->mem = mem; f->alloc_size = size;
     f->room = room ? mem : NULL;
@@ -1171,7 +1183,19 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     tt_ntb_host_rec = to->ntb_host_rec;
     to->ntb_host_rec = NULL;
     uintptr_t sys_lo = tt_sys_stack_lo, sys_top = tt_sys_stack_top;
-    bool parked_sys = (sys_lo && sys_top > sys_lo && cur_sp >= sys_lo && cur_sp <= sys_top);
+    uint8_t *teb = tt_teb();
+    uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
+    bool has_wine_ucall = (tt_wine_frame_root && teb378 < tt_wine_frame_root);
+    from->wine_active_delta = (tt_wine_frame_base > teb378) ? (tt_wine_frame_base - teb378) : 0u;
+    from->wine_sud_sel = *(const uint8_t *)(teb + 0x340);
+    if (tt_wine_frame_root) {
+        uintptr_t td = to->wine_active_delta;
+        tt_wine_frame_base = (td && teb378 <= tt_wine_frame_root - td) ? (teb378 + td)
+                           : (td ? tt_wine_frame_root : teb378);
+        to->wine_active_delta = 0;
+    }
+    *(uint8_t *)(teb + 0x340) = to->wine_sud_sel;
+    bool parked_sys = (sys_lo && sys_top > sys_lo && cur_sp >= sys_lo && cur_sp <= sys_top) || has_wine_ucall;
     bool parked_ntb = tt_ntb_on_stack(cur_sp);
     bool has_ntb_frames = parked_ntb || (from->ntb_host_rec != NULL);
     p->parked_sys = 0;

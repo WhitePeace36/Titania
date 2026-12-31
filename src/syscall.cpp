@@ -585,7 +585,7 @@ static constexpr auto make_wine_arg_table(const T (&list)[N])
 {
     struct { uint8_t b[N]; } r{};
     for (size_t i = 0; i < N; i++)
-        r.b[i] = list[i].nargs > 0 ? (uint8_t)(list[i].nargs * 8) : 0u;
+        r.b[i] = list[i].nargs > 4 ? (uint8_t)((list[i].nargs - 4) * 8) : 0u;
     return r;
 }
 static constexpr auto nt_wine_args_init = make_wine_arg_table(sc_list);

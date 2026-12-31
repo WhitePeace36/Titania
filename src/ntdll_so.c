@@ -297,12 +297,18 @@ __asm__(
     "    movq %rcx, 0x378(%r13)\n"
     "    andq $-16, %rsp\n"
     "    movl %edx, %edx\n"
-    "    movq %r8, %rdi\n"
+    "    cmpq $14, %rdx\n"
+    "    jae 8f\n"
+    "2:  movq %r8, %rdi\n"
     "__tt_ucall_call_site:\n"
     "    callq *(%r10,%rdx,8)\n"
     "__tt_ucall_call_ret:\n"
+    "    movq %gs:0x30, %r13\n"
+    "    leaq -0x300(%r14), %rcx\n"
+    "    cmpq %rcx, 0x378(%r13)\n"
+    "    jne 7f\n"
     "    movq %r14, 0x378(%r13)\n"
-    "    cmpb $0, __tt_diag_enabled(%rip)\n"
+    "7:  cmpb $0, __tt_diag_enabled(%rip)\n"
     "    je 1f\n"
     "    lock addq $1, __tt_unix_call_disp_hits(%rip)\n"
     "1:  ldmxcsr 0xd8(%r14)\n"
@@ -329,8 +335,12 @@ __asm__(
     "    movq 0x60(%rcx), %r14\n"
     "    jmpq *0x70(%rcx)\n"
     "__tt_ucall_fallback:\n"
+    "    movq %gs:0x30, %r13\n"
+    "    leaq -0x300(%r14), %rcx\n"
+    "    cmpq %rcx, 0x378(%r13)\n"
+    "    jne 6f\n"
     "    movq %r14, 0x378(%r13)\n"
-    "    movb $1, 0x340(%r13)\n"
+    "6:  movb $1, 0x340(%r13)\n"
     "    ldmxcsr 0xd8(%r14)\n"
     "    movq 0x28(%r14), %rdi\n"
     "    movq 0x88(%r14), %rsp\n"
@@ -341,6 +351,10 @@ __asm__(
     "    movq %r10, %rcx\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
+    "8:  leaq __wine_unix_call_funcs(%rip), %rax\n"
+    "    cmpq %rax, %r10\n"
+    "    je __tt_ucall_fallback\n"
+    "    jmp 2b\n"
     "    .cfi_endproc\n"
     ".size __wine_unix_call_dispatcher, . - __wine_unix_call_dispatcher\n"
     ".popsection\n"
@@ -470,36 +484,6 @@ static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
     return invoke_host_ucall(0xdu, args);
 }
 /* Proton 11 unix ntdll.so 14-slot non-aliased __wine_unix_call_funcs table (slots 0x2,0x7,0x8,0x9,0xa,0xd wired to host). */
-#ifdef __x86_64__
-static const struct {
-    const void *funcs[14];
-    const void *guard[4];
-} __tt_unix_call_funcs_blk __attribute__((used)) = {
-    {
-        (const void *)unixcall_load_so_dll,
-        (const void *)unixcall_unwind_builtin_dll,
-        (const void *)unixcall_wine_dbg_write,
-        (const void *)unixcall_wine_server_call,
-        (const void *)unixcall_fd_to_handle,
-        (const void *)unixcall_handle_to_fd,
-        (const void *)unixcall_spawnvp,
-        (const void *)unixcall_system_time_precise,
-        (const void *)unixcall_wine_get_unix_env,
-        (const void *)unixcall_wine_set_unix_env,
-        (const void *)unixcall_wine_dbg_ftrace,
-        (const void *)unixcall_steamclient_setup_trampolines,
-        (const void *)unixcall_debugstr_pc,
-        (const void *)unixcall_compat_wine_nt_to_unix_file_name,
-    },
-    { NULL, NULL, NULL, NULL }
-};
-__asm__(
-    ".globl __wine_unix_call_funcs\n"
-    ".set __wine_unix_call_funcs, __tt_unix_call_funcs_blk\n"
-    ".type __wine_unix_call_funcs,@object\n"
-    ".size __wine_unix_call_funcs, 112\n"
-);
-#else
 const void *const __wine_unix_call_funcs[14] = {
     (const void *)unixcall_load_so_dll,
     (const void *)unixcall_unwind_builtin_dll,
@@ -516,7 +500,6 @@ const void *const __wine_unix_call_funcs[14] = {
     (const void *)unixcall_debugstr_pc,
     (const void *)unixcall_compat_wine_nt_to_unix_file_name,
 };
-#endif
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {
     static void *slot_;

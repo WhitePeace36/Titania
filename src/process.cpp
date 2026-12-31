@@ -2070,6 +2070,7 @@ static constexpr size_t TRAMPOLINE_STACK = 256u << 10, OWN_CODE_STACK = TT_64 ? 
 #ifdef __x86_64__
 extern "C" {
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sig_teb_base __attribute__((tls_model("local-exec"))) = 0;
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;
 }
 #endif
@@ -2099,7 +2100,8 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack; top 16 KiB holds nested
      * Wine syscall_frame slots starting at hblk + SYSSTACK_TOTAL - 0x400). */
     tt_syscall_stack_init(hblk + SYSSTACK_GUARD, hblk + SYSSTACK_TOTAL - 0x4000);
-    tt_wine_frame_base = (uintptr_t)(hblk + SYSSTACK_TOTAL - 0x400);
+    tt_wine_frame_root = (uintptr_t)(hblk + SYSSTACK_TOTAL - 0x400);
+    tt_wine_frame_base = tt_wine_frame_root;
 #endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
@@ -2271,6 +2273,7 @@ static void ensure_thread_dtor(void *p)
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     tt_syscall_stack_init(NULL, NULL);
+    tt_wine_frame_root = 0;
     tt_wine_frame_base = 0;
     syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0);
 #else

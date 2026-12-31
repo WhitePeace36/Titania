@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -49,6 +50,17 @@ static int check_teb370_sdt(void)
     /* Entry 0: ntdll service table; Entry 1: win32u service table */
     if (!sdt[0].service_table || sdt[0].service_limit < 0x1D0u || !sdt[0].arg_table) return 0;
     if (!sdt[1].service_table || sdt[1].service_limit == 0 || !sdt[1].arg_table) return 0;
+    /* Verify Wine x64 ArgumentTable encoding: stack-arg bytes (nargs > 4 ? (nargs - 4) * 8 : 0) */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    const uint8_t *pClose = nt ? (const uint8_t *)(void *)GetProcAddress(nt, "NtClose") : NULL;
+    const uint8_t *pMap   = nt ? (const uint8_t *)(void *)GetProcAddress(nt, "NtMapViewOfSection") : NULL;
+    if (pClose && pMap && pClose[3] == 0xB8 && pMap[3] == 0xB8) {
+        uint32_t ssn_c = 0, ssn_m = 0;
+        memcpy(&ssn_c, pClose + 4, 4);
+        memcpy(&ssn_m, pMap + 4, 4);
+        if (ssn_c >= sdt[0].service_limit || sdt[0].arg_table[ssn_c] != 0u) return 0;
+        if (ssn_m >= sdt[0].service_limit || sdt[0].arg_table[ssn_m] != 48u) return 0; /* (10 - 4) * 8 */
+    }
     /* TEB+0x378 syscall_frame must be non-null & 64B-aligned */
     uint8_t *wf = *(uint8_t **)(teb + 0x378);
     if (!wf || ((uintptr_t)wf & 63u) != 0) return 0;
@@ -143,6 +155,119 @@ static uint64_t g_p27_nth = 0;
 static volatile int g_p27_nested_ok = 0;
 static volatile int g_p27_unix_mxcsr_ok = 0;
 
+/* Review fix #1: exec fault at RIP=0 with PAGE_NOACCESS at [RSP] (writable stack below RSP for KUED fault_frame)
+ * must reach VEH cleanly (proves tt_unixlib_dispatcher_fallback uses tt_seh_safe_read, never raw *(uintptr_t*)rsp). */
+static volatile int g_badrsp_veh_hits = 0;
+__attribute__((used)) uintptr_t g_badrsp_target_rsp = 0;
+__attribute__((used)) uintptr_t g_badrsp_saved_rsp = 0;
+__attribute__((used)) uintptr_t g_badrsp_resume_rip = 0;
+static LONG CALLBACK p27_badrsp_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        ep->ContextRecord->Rip == 0 && ep->ContextRecord->Rsp == g_badrsp_target_rsp) {
+        g_badrsp_veh_hits++;
+        ep->ContextRecord->Rsp = g_badrsp_saved_rsp;
+        ep->ContextRecord->Rip = g_badrsp_resume_rip;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+extern void p27_trigger_badrsp_exec_fault(void);
+__asm__(
+    ".globl p27_trigger_badrsp_exec_fault\n"
+    "p27_trigger_badrsp_exec_fault:\n"
+    "    pushq %rbx\n"
+    "    movq %rsp, g_badrsp_saved_rsp(%rip)\n"
+    "    leaq 1f(%rip), %rax\n"
+    "    movq %rax, g_badrsp_resume_rip(%rip)\n"
+    "    movq g_badrsp_target_rsp(%rip), %rsp\n"
+    "    xorl %eax, %eax\n"
+    "    jmpq *%rax\n"
+    "1:  popq %rbx\n"
+    "    ret\n"
+);
+
+/* Review fix #2a: callee tail-call to NULL (leaving [rsp]==__tt_ucall_call_ret) must NOT be hijacked to fallback. */
+static volatile int g_tailnull_veh_hits = 0;
+static jmp_buf g_tailnull_jb;
+static LONG CALLBACK p27_tailnull_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        ep->ContextRecord->Rip == 0) {
+        g_tailnull_veh_hits++;
+        longjmp(g_tailnull_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+extern LONG __attribute__((sysv_abi)) p27_callee_tailcall_null(void *arg);
+__asm__(
+    ".globl p27_callee_tailcall_null\n"
+    "p27_callee_tailcall_null:\n"
+    "    xorl %eax, %eax\n"
+    "    jmpq *%rax\n"
+);
+
+/* Review fix #3: SEH/longjmp unwind out of unixcall must restore TEB+0x378, TEB+0x340=1, and SUD. */
+static jmp_buf g_unwind_jb;
+__attribute__((sysv_abi, noinline))
+static LONG p27_ucall_longjmp_out(void *arg)
+{
+    (void)arg;
+    longjmp(g_unwind_jb, 1);
+    return 0;
+}
+
+/* Direct NT syscall (NtYieldExecution) inside PE .text so eos_sud_passthrough treats it as guest code
+ * and verifies SUD is NOT stuck in unixcall passthrough mode (TEB+0x340 == 1 & tt_wine_frame_base clean). */
+extern LONG p27_raw_syscall0(uint32_t ssn);
+__asm__(
+    ".globl p27_raw_syscall0\n"
+    "p27_raw_syscall0:\n"
+    "    movl %ecx, %eax\n"
+    "    syscall\n"
+    "    ret\n"
+);
+static LONG run_direct_nt_yield(HMODULE nt)
+{
+    const uint8_t *pYield = (const uint8_t *)(void *)GetProcAddress(nt, "NtYieldExecution");
+    if (!pYield || pYield[3] != 0xB8) return -1;
+    uint32_t ssn = 0;
+    memcpy(&ssn, pYield + 4, 4);
+    return p27_raw_syscall0(ssn);
+}
+
+/* Review fix #4: SwitchToFiber inside a guest SysV unixcall must isolate Fiber B's SUD & unixcalls. */
+static void *g_fib_main = NULL;
+static void *g_fib_b = NULL;
+static HMODULE g_fib_nt = NULL;
+static volatile int g_fib_b_ran = 0;
+static volatile int g_fib_b_ucall_ok = 0;
+static volatile int g_fib_b_yield_ok = 0;
+
+static void WINAPI p27_fiber_b_proc(void *arg)
+{
+    (void)arg;
+    g_fib_b_ran = 1;
+    /* Fiber B runs direct Windows syscall FIRST (before any unixcall) to prove SwitchToFiber restored SUD & TEB+0x340=1 */
+    uint8_t *teb = NULL;
+    __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+    LONG yst = run_direct_nt_yield(g_fib_nt);
+    if (teb && *(uint8_t *)(teb + 0x340) == 1u && (yst == 0 || yst == 0x40000024)) g_fib_b_yield_ok = 1;
+    /* Fiber B runs its own unixcall (must not clobber Fiber A's wframe) */
+    int64_t now = 0;
+    if (g_p27_udisp && g_p27_nth && g_p27_udisp(g_p27_nth, 0x7u, &now) == 0 && now > 0x01D0000000000000LL)
+        g_fib_b_ucall_ok = 1;
+    SwitchToFiber(g_fib_main);
+}
+
+__attribute__((sysv_abi, noinline))
+static LONG p27_ucall_switch_fiber(void *arg)
+{
+    (void)arg;
+    SwitchToFiber(g_fib_b);
+    return 0x27F1B000;
+}
+
 __attribute__((sysv_abi, noinline))
 static LONG p27_nested_ucall(void *arg)
 {
@@ -227,7 +352,7 @@ static void check_x64_p27(HMODULE nt, int is_eos)
     for (int off = 171 + 16; off < 171 + 64; off++) {
         if (memcmp(ud + off, want_ud_call, sizeof want_ud_call) == 0) { call_pos = off; break; }
     }
-    CHECK(call_pos >= 171 + 16 && call_pos <= 171 + 48,
+    CHECK(call_pos >= 171 + 16 && call_pos <= 171 + 56,
           "__wine_unix_call_dispatcher callq *(%s) too far/missing: off=%d", "r10,rdx,8", call_pos);
 
     /* 3. Live syscall & unixcall preserving non-default MXCSR, r13, XMM6..15 + OOB/NULL + nesting */
@@ -257,10 +382,104 @@ static void check_x64_p27(HMODULE nt, int is_eos)
           "nested unixcall nst=%#lx regs=%d mxcsr=%d nested=%d unix_mxcsr=%d",
           (unsigned long)nst, regs_ok, mxcsr_ok, g_p27_nested_ok, g_p27_unix_mxcsr_ok);
 
-    /* NULL handle & OOB slot 14 must cleanly fault into fallback and return exact NTSTATUS */
+    /* NULL handle, bad ptr, & OOB slots 14/18/76/120/0x10000 must cleanly fault/branch into fallback */
     CHECK((*p_ud)(0, 0, NULL) == (LONG)0xC0000135u, "udisp(0,0,NULL) != STATUS_DLL_NOT_FOUND");
     CHECK((*p_ud)(*p_uh, 14u, NULL) == (LONG)0xC0000002u, "udisp(nt_h,14,NULL) != STATUS_NOT_IMPLEMENTED");
+    CHECK((*p_ud)(*p_uh, 18u, NULL) == (LONG)0xC0000002u, "udisp(nt_h,18,NULL) != STATUS_NOT_IMPLEMENTED");
+    CHECK((*p_ud)(*p_uh, 76u, NULL) == (LONG)0xC0000002u, "udisp(nt_h,76,NULL) != STATUS_NOT_IMPLEMENTED");
+    CHECK((*p_ud)(*p_uh, 120u, NULL) == (LONG)0xC0000002u, "udisp(nt_h,120,NULL) != STATUS_NOT_IMPLEMENTED");
+    CHECK((*p_ud)(*p_uh, 0x10000u, NULL) == (LONG)0xC0000002u, "udisp(nt_h,0x10000,NULL) != STATUS_NOT_IMPLEMENTED");
     CHECK((*p_ud)(0x1000u, 0u, NULL) == (LONG)0xC000000Du, "udisp(0x1000,0,NULL) != STATUS_INVALID_PARAMETER");
+
+    /* 4. Review fix #1: exec fault with PAGE_NOACCESS at [RSP] must reach VEH cleanly (never crash fault_handler) */
+    {
+        uint8_t *pg = (uint8_t *)VirtualAlloc(NULL, 16384, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pg != NULL, "VirtualAlloc(16384) for badrsp test");
+        if (pg) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pg + 12288, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect(PAGE_NOACCESS)");
+            g_badrsp_target_rsp = (uintptr_t)(pg + 12288);
+            g_badrsp_veh_hits = 0;
+            void *vh = AddVectoredExceptionHandler(1, p27_badrsp_veh);
+            CHECK(vh != NULL, "AddVectoredExceptionHandler(badrsp) failed");
+            if (vh) {
+                p27_trigger_badrsp_exec_fault();
+                RemoveVectoredExceptionHandler(vh);
+            }
+            CHECK(g_badrsp_veh_hits == 1, "PAGE_NOACCESS-RSP exec fault did not reach VEH (hits=%d)", g_badrsp_veh_hits);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+    }
+
+    /* 5. Review fix #2a: callee tail-call crash to NULL must reach VEH (NOT hijacked to __tt_ucall_fallback) */
+    {
+        uint8_t *teb = NULL;
+        __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+        uintptr_t wf_before = teb ? *(uintptr_t *)(teb + 0x378) : 0;
+        sysv_ucall_t tntbl[1] = { p27_callee_tailcall_null };
+        g_tailnull_veh_hits = 0;
+        void *vh = AddVectoredExceptionHandler(1, p27_tailnull_veh);
+        CHECK(vh != NULL, "AddVectoredExceptionHandler(tailnull) failed");
+        LONG ret_if_hijacked = 0;
+        if (vh) {
+            if (setjmp(g_tailnull_jb) == 0) {
+                ret_if_hijacked = (*p_ud)((uint64_t)(uintptr_t)tntbl, 0u, NULL);
+            }
+            RemoveVectoredExceptionHandler(vh);
+        }
+        uintptr_t wf_after = teb ? *(uintptr_t *)(teb + 0x378) : 0;
+        uint8_t sel_after = teb ? *(uint8_t *)(teb + 0x340) : 0;
+        CHECK(g_tailnull_veh_hits == 1 && wf_after == wf_before && sel_after == 1u,
+              "callee tail-call NULL crash hits=%d hijacked_ret=%#lx wf=%p/%p sel=%u",
+              g_tailnull_veh_hits, (unsigned long)ret_if_hijacked, (void *)wf_before, (void *)wf_after, (unsigned)sel_after);
+    }
+
+    /* 6. Review fix #3: 25x longjmp/SEH unwind out of guest SysV unixcall must restore TEB+0x378, TEB+0x340=1, and SUD */
+    {
+        uint8_t *volatile teb = NULL;
+        __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+        volatile uintptr_t wf_root = teb ? *(uintptr_t *)(teb + 0x378) : 0;
+        sysv_ucall_t ltbl[1] = { p27_ucall_longjmp_out };
+        volatile int unwound = 0;
+        for (volatile int i = 0; i < 25; i++) {
+            if (setjmp(g_unwind_jb) == 0) {
+                (void)(*p_ud)((uint64_t)(uintptr_t)ltbl, 0u, NULL);
+            } else {
+                unwound++;
+            }
+        }
+        uintptr_t wf_after = teb ? *(uintptr_t *)(teb + 0x378) : 0;
+        uint8_t sel_after = teb ? *(uint8_t *)(teb + 0x340) : 0;
+        LONG yst = run_direct_nt_yield(nt);
+        CHECK(unwound == 25 && wf_after == wf_root && sel_after == 1u && (yst == 0 || yst == 0x40000024),
+              "25x unixcall unwind unwound=%d wf=%p/%p sel=%u yield=%#lx",
+              (int)unwound, (void *)wf_root, (void *)wf_after, (unsigned)sel_after, (unsigned long)yst);
+    }
+
+    /* 7. Review fix #4: SwitchToFiber across guest SysV unixcall isolates Fiber B & restores Fiber A cleanly */
+    {
+        uint8_t *teb = NULL;
+        __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+        uintptr_t wf_before = teb ? *(uintptr_t *)(teb + 0x378) : 0;
+        g_fib_nt = nt;
+        g_fib_b_ran = 0; g_fib_b_ucall_ok = 0; g_fib_b_yield_ok = 0;
+        g_fib_main = ConvertThreadToFiber(NULL);
+        g_fib_b = CreateFiber(0, p27_fiber_b_proc, NULL);
+        CHECK(g_fib_main != NULL && g_fib_b != NULL, "ConvertThreadToFiber / CreateFiber failed");
+        if (g_fib_main && g_fib_b) {
+            sysv_ucall_t ftbl[1] = { p27_ucall_switch_fiber };
+            LONG fst = (*p_ud)((uint64_t)(uintptr_t)ftbl, 0u, NULL);
+            uintptr_t wf_after = teb ? *(uintptr_t *)(teb + 0x378) : 0;
+            uint8_t sel_after = teb ? *(uint8_t *)(teb + 0x340) : 0;
+            CHECK(fst == 0x27F1B000 && g_fib_b_ran == 1 && g_fib_b_ucall_ok == 1 && g_fib_b_yield_ok == 1 &&
+                  wf_after == wf_before && sel_after == 1u,
+                  "fiber switch across unixcall fst=%#lx ran=%d ucall=%d yield=%d wf=%p/%p sel=%u",
+                  (unsigned long)fst, g_fib_b_ran, g_fib_b_ucall_ok, g_fib_b_yield_ok,
+                  (void *)wf_before, (void *)wf_after, (unsigned)sel_after);
+            DeleteFiber(g_fib_b);
+            ConvertFiberToThread();
+        }
+    }
 }
 #endif
 

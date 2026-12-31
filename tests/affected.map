@@ -27915,6 +27915,7 @@ src/ntdll_so.c                         ^test_bodycam_p27_1440\b
 src/unixlib.cpp                        ^test_bodycam_p27_1440\b
 src/syscall.cpp                        ^test_bodycam_p27_1440\b
 src/process.cpp                        ^test_bodycam_p27_1440\b
+src/fiber.cpp                          ^test_bodycam_p27_1440\b
 src/seh.cpp                            ^test_bodycam_p27_1440\b
 src/anticheat.cpp                      ^test_bodycam_p27_1440\b
 src/proton_ntdll.cpp                   ^test_bodycam_p27_1440\b
