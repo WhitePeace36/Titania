@@ -6933,29 +6933,86 @@ uintptr_t tt_ntdll_eat_addr(const char *sym)
 {
     uint8_t *nt_base = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
     if (!nt_base || !sym) return 0;
-    const IMAGE_DATA_DIRECTORY &dd = builtin_nt(nt_base)->OptionalHeader.DataDirectory[DIR_EXPORT];
-    IMAGE_EXPORT_DIRECTORY ed{};
-    if (!dd.VirtualAddress || dd.Size < sizeof ed ||
-        !tt_peek_copy(&ed, nt_base + dd.VirtualAddress, sizeof ed) || !ed.NumberOfNames || !ed.NumberOfFunctions)
+    /* Zero-fault fast path before ntdll's lazy EAT is built (preserves file_back_one_dll fast path). */
+    if (!relay_enabled() && (!dir_race[0] || strcmp(dir_race, "ntdll"))) {
+        for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++) {
+            lazy_dir &d = lazy_dir_at(i);
+            if (d.base != nt_base || strcmp(d.lname, "ntdll")) continue;
+            if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) {
+                if (const base_eat_dll *pre = base_eat_find("ntdll")) {
+                    const int sidx = (d.layout.stubs && is_stub_base(d.base + d.layout.stubs_rva)) ? 1 : 0;
+                    if (d.layout.dir_rva == pre->dir_rva[sidx] &&
+                        d.layout.data_rva == pre->data_rva[sidx] &&
+                        d.layout.table_rva == pre->table_rva[sidx]) {
+                        const base_eat_named *e = base_eat_find_named(pre, sym);
+                        return (e && !e->fwd_off && !(e->flags & BASE_EAT_F_TABLE_DATA) && e->rva[sidx])
+                               ? (uintptr_t)(nt_base + e->rva[sidx]) : 0;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    uint32_t lfa = 0;
+    if (!tt_peek_copy(&lfa, nt_base + 0x3C, sizeof lfa) || lfa < sizeof(IMAGE_DOS_HEADER) || lfa > 0x100000u)
         return 0;
-    uint32_t lo = 0, hi = ed.NumberOfNames;
+    IMAGE_NT_HEADERS_N nth{};
+    if (!tt_peek_copy(&nth, nt_base + (size_t)lfa, sizeof nth) || nth.Signature != 0x00004550u)
+        return 0;
+    const size_t soi = nth.OptionalHeader.SizeOfImage;
+    if (soi < (size_t)lfa + sizeof nth) return 0;
+    const IMAGE_DATA_DIRECTORY &dd = nth.OptionalHeader.DataDirectory[DIR_EXPORT];
+    const size_t dd_va = dd.VirtualAddress, dd_sz = dd.Size;
+    if (!dd_va || dd_sz < sizeof(IMAGE_EXPORT_DIRECTORY) || dd_va > soi || dd_sz > soi - dd_va)
+        return 0;
+    IMAGE_EXPORT_DIRECTORY ed{};
+    if (!tt_peek_copy(&ed, nt_base + dd_va, sizeof ed) || !ed.NumberOfNames || !ed.NumberOfFunctions)
+        return 0;
+    const size_t n_names = ed.NumberOfNames, n_funcs = ed.NumberOfFunctions;
+    const size_t names_va = ed.AddressOfNames, ords_va = ed.AddressOfNameOrdinals, funcs_va = ed.AddressOfFunctions;
+    if (names_va > soi || n_names > (soi - names_va) / 4u ||
+        ords_va  > soi || n_names > (soi - ords_va)  / 2u ||
+        funcs_va > soi || n_funcs > (soi - funcs_va) / 4u)
+        return 0;
+    auto cmp_guest_name = [&](size_t nrva, int *out_cmp) -> bool {
+        if (nrva >= soi) return false;
+        size_t rem = soi - nrva, off = 0;
+        const uint8_t *p = nt_base + nrva;
+        while (rem) {
+            uint8_t chunk[64];
+            size_t want = rem < sizeof chunk ? rem : sizeof chunk;
+            size_t to_pg = 0x1000u - ((uintptr_t)(p + off) & 0xFFFu);
+            if (want > to_pg) want = to_pg;
+            if (!tt_peek_copy(chunk, p + off, want)) return false;
+            for (size_t i = 0; i < want; i++) {
+                unsigned char a = chunk[i], b = (unsigned char)sym[off + i];
+                if (a != b) { *out_cmp = (int)a - (int)b; return true; }
+                if (!a) { *out_cmp = 0; return true; }
+            }
+            off += want;
+            rem -= want;
+        }
+        return false;
+    };
+    size_t lo = 0, hi = n_names;
     while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
+        size_t mid = lo + (hi - lo) / 2u;
         uint32_t nrva = 0;
-        if (!tt_peek_copy(&nrva, nt_base + ed.AddressOfNames + 4u * mid, 4)) break;
-        char nm[48] = {};
-        if (!tt_peek_copy(nm, nt_base + nrva, sizeof nm - 1)) break;
-        int c = strcmp(nm, sym);
+        int c = 0;
+        if (!tt_peek_copy(&nrva, nt_base + names_va + mid * 4u, 4) || !cmp_guest_name((size_t)nrva, &c))
+            break;
         if (!c) {
             uint16_t ord = 0;
             uint32_t frva = 0;
-            if (tt_peek_copy(&ord, nt_base + ed.AddressOfNameOrdinals + 2u * mid, 2) &&
-                ord < ed.NumberOfFunctions &&
-                tt_peek_copy(&frva, nt_base + ed.AddressOfFunctions + 4u * ord, 4) && frva)
-                return (uintptr_t)(nt_base + frva);
+            if (tt_peek_copy(&ord, nt_base + ords_va + mid * 2u, 2) &&
+                (size_t)ord < n_funcs &&
+                tt_peek_copy(&frva, nt_base + funcs_va + (size_t)ord * 4u, 4) &&
+                frva && (size_t)frva < soi &&
+                !((size_t)frva >= dd_va && (size_t)frva < dd_va + dd_sz))
+                return (uintptr_t)(nt_base + (size_t)frva);
             break;
         }
-        if (c < 0) lo = mid + 1; else hi = mid;
+        if (c < 0) lo = mid + 1u; else hi = mid;
     }
     return 0;
 }

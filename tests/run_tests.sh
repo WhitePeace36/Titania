@@ -10730,8 +10730,13 @@ try:
         want = "V19_P26 %s frame=1 rip_ok=1 ins=0x050f rsp_ok=1 ret_ok=1 regs_ok=1 scid=0x28 efl=0x202" % dll
         if want not in ltxt:
             fail("missing %r in P26 v19 log: %r" % (want, ltxt))
-    if not re.search(r"eos-diag\(pre-k32\):.*f_rip=0x[0-9a-f]+ f_ins=0x050f f_rsp=0x[0-9a-f]+ f_ret=0x[0-9a-f]+", dtxt):
-        fail("missing f_rip/f_ins=0x050f/f_rsp/f_ret in eos-diag(pre-k32): %r" % dtxt[-1000:])
+    pre_mp = [ln for ln in ltxt.splitlines() if ln.startswith("V19_P26_PRE_NTDLL_MPROTECT ")]
+    if len(pre_mp) > 1 or any(" prot=5 " in ln or " prot=1 " in ln for ln in pre_mp):
+        fail("premature ntdll lazy-EAT mprotect before file-back: %r" % pre_mp)
+    if not re.search(r"eos-diag\(pre-k32\):.*f_rip=0x[0-9a-f]+ f_ins=0x050f f_rsp=0x[0-9a-f]+ f_ret=0x[0-9a-f]+.*ldrload16=[0-9a-f]{32}", dtxt):
+        fail("missing f_rip/f_ins=0x050f/f_rsp/f_ret/ldrload16 in eos-diag(pre-k32): %r" % dtxt[-1000:])
+    if not re.search(r"eos-diag\(pre-k32-2\):.*addveh16=[0-9a-f]{32}.*ntmap32=[0-9a-f]{64}", dtxt):
+        fail("missing addveh16/ntmap32 in eos-diag(pre-k32-2): %r" % dtxt[-1000:])
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P26_1440 OK")

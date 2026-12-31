@@ -983,6 +983,13 @@ int mprotect(void *addr, size_t len, int prot)
                          v19_last_dll, (unsigned long)((uintptr_t)addr - res_addr), (unsigned long)len, prot, caller_ntso);
                 v19_log_line(logp, line);
                 v19_in_hook = 0;
+            } else if (!v19_last_dll[0] && getenv("TT_V19_LOG_P26")) {
+                v19_in_hook = 1;
+                char line[192];
+                snprintf(line, sizeof line, "V19_P26_PRE_NTDLL_MPROTECT addr=0x%lx len=0x%lx prot=%d caller_ntso=%d\n",
+                         (unsigned long)(uintptr_t)addr, (unsigned long)len, prot, caller_ntso);
+                v19_log_line(logp, line);
+                v19_in_hook = 0;
             }
         }
     }
