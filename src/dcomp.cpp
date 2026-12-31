@@ -936,7 +936,8 @@ void rel_chain(void *chain) { rel(chain); tt_vk_blend_next(NULL); }
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags);
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags);
 bool shown_busy(SwapChain *sc);
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define DCOMP_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define DCOMP_K32(name, ...) DCOMP_API("kernel32", name, __VA_ARGS__)
 DWORD k32_wait(HANDLE h, DWORD ms) { static void *p; return ((DWORD (WINAPI *)(HANDLE, DWORD))tt_cached_builtin(&p, "kernel32", "WaitForSingleObject"))(h, ms); }
 BOOL k32_release_sem(HANDLE h, LONG n, LONG *prev) { static void *p; return ((BOOL (WINAPI *)(HANDLE, LONG, LONG *))tt_cached_builtin(&p, "kernel32", "ReleaseSemaphore"))(h, n, prev); }
 BOOL k32_close(HANDLE h) { static void *p; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&p, "kernel32", "CloseHandle"))(h); }
@@ -1724,7 +1725,7 @@ bool d12_init(SwapChain *sc)
         else d->rtv_heap = gs->out;
         gs_u.end();
     }
-    d->ev = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("CreateEventW")(NULL, FALSE, FALSE, NULL);
+    d->ev = DCOMP_K32("CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(NULL, FALSE, FALSE, NULL);
     return d->ev && d12_buffers(sc);
 }
 /* the queue is done with our copies up to value v */
@@ -1970,7 +1971,7 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
         if (fr) sc->front = com_adopt(fr);
         if (!sc->back || !sc->front) { sc_undo.end(); sc->Release(); return E_OUTOFMEMORY; }
     }
-    if (desc.flags & 0x40) sc->waitable = k32<HANDLE (WINAPI *)(void *, LONG, LONG, const WCHAR *)>("CreateSemaphoreW")(NULL, 1, 16, NULL);
+    if (desc.flags & 0x40) sc->waitable = DCOMP_K32("CreateSemaphoreW", HANDLE (WINAPI *)(void *, LONG, LONG, const WCHAR *))(NULL, 1, 16, NULL);
     if ((desc.flags & 0x40) && !sc->waitable) { sc_undo.end(); sc->Release(); return E_OUTOFMEMORY; }
     sc->publish();
     if (!tt_poke(out, static_cast<void *>(static_cast<IDXGISwapChain4_ *>(sc)))) {
@@ -1997,9 +1998,9 @@ static void safe_rel(void *o)
 }
 void install_factory_hook(void)
 {
-    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)u"dxgi.dll");
+    HMODULE m = DCOMP_K32("LoadLibraryW", HMODULE (WINAPI *)(const WCHAR *))((const WCHAR *)u"dxgi.dll");
     if (!m) return;
-    void *create = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, "CreateDXGIFactory1");
+    void *create = DCOMP_K32("GetProcAddress", void *(WINAPI *)(HMODULE, const char *))(m, "CreateDXGIFactory1");
     if (!create || !tt_code_callable(create)) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
     void *f = NULL;
     HRESULT hr = E_FAIL;
@@ -6744,7 +6745,7 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
 
     typedef HRESULT (WINAPI *d3dc_t)(const void *, SIZE_T, const char *, const void *, void *,
                                      const char *, const char *, UINT, UINT, void **, void **);
-    auto pCompile = (d3dc_t)tt_builtin_lookup("d3dcompiler_47", "D3DCompile");
+    auto pCompile = DCOMP_API("d3dcompiler_47", "D3DCompile", d3dc_t);
     if (!pCompile) return E_FAIL;
     void *code_blob = nullptr, *err_blob = nullptr;
     HRESULT hr = pCompile(hlsl->data(), hlsl->size(), "dcomp_effect.hlsl", nullptr, nullptr,

@@ -25,6 +25,7 @@
  * and PipeWire-ready DirectSound / audio stack.
  */
 #include "titania.h"
+#define DM_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/ascii.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -5987,11 +5988,11 @@ private:
         using ShortFn = UINT (WINAPI *)(HANDLE, DWORD);
         using VolFn = UINT (WINAPI *)(HANDLE, DWORD);
         using CloseFn = UINT (WINAPI *)(HANDLE);
-        auto mopen  = (OpenFn)tt_builtin_lookup("winmm", "midiOutOpen");
-        auto mshort = (ShortFn)tt_builtin_lookup("winmm", "midiOutShortMsg");
-        auto mvol   = (VolFn)tt_builtin_lookup("winmm", "midiOutSetVolume");
-        auto mreset = (CloseFn)tt_builtin_lookup("winmm", "midiOutReset");
-        auto mclose = (CloseFn)tt_builtin_lookup("winmm", "midiOutClose");
+        auto mopen  = DM_API("winmm", "midiOutOpen", OpenFn);
+        auto mshort = DM_API("winmm", "midiOutShortMsg", ShortFn);
+        auto mvol   = DM_API("winmm", "midiOutSetVolume", VolFn);
+        auto mreset = DM_API("winmm", "midiOutReset", CloseFn);
+        auto mclose = DM_API("winmm", "midiOutClose", CloseFn);
         HANDLE hmo = nullptr;
         DWORD applied_vol = 0xFFFFFFFFu;
         bool vol_set = false;
@@ -6302,7 +6303,7 @@ private:
             if (stale) {
                 if (join_stale) {
                     using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
-                    if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
+                    if (auto wf = DM_API("kernel32", "WaitForSingleObject", WaitFn))
                         wf(stale, 0xFFFFFFFFu /* INFINITE */);
                 }
                 tt_object *stale_obj = nullptr;
@@ -6345,11 +6346,11 @@ private:
         if (thr) {
             if (!tt_process_in_exit_process()) {
                 using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
-                if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
+                if (auto wf = DM_API("kernel32", "WaitForSingleObject", WaitFn))
                     wf(thr, 0xFFFFFFFFu /* INFINITE */);
             }
             using CloseFn = BOOL (WINAPI *)(HANDLE);
-            if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(thr);
+            if (auto ch = DM_API("kernel32", "CloseHandle", CloseFn)) ch(thr);
         }
     }
 

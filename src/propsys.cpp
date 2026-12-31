@@ -523,6 +523,8 @@ struct DEC {
 };
 static_assert(sizeof(DEC) == 16, "DECIMAL size");
 
+#define PS_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
 void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 
@@ -7358,14 +7360,14 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadGUID(IPropertyBag_ps *bag, const WCHA
     WCHAR buf[64] = {};
     HRESULT hr = tt_PSPropertyBag_ReadStr(bag, name, buf, 64);
     if (hr < 0) return hr;
-    auto fn = (HRESULT (WINAPI *)(const WCHAR *, GUID *))tt_builtin_lookup("ole32", "CLSIDFromString");
+    auto fn = PS_API("ole32", "CLSIDFromString", HRESULT (WINAPI *)(const WCHAR *, GUID *));
     return fn ? fn(buf, val) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_PSPropertyBag_WriteGUID(IPropertyBag_ps *bag, const WCHAR *name, const GUID *val)
 {
     if (!val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
     WCHAR buf[64] = {};
-    auto fn = (int (WINAPI *)(const GUID *, WCHAR *, int))tt_builtin_lookup("ole32", "StringFromGUID2");
+    auto fn = PS_API("ole32", "StringFromGUID2", int (WINAPI *)(const GUID *, WCHAR *, int));
     if (!fn || !fn(val, buf, 64)) return E_FAIL;
     return tt_PSPropertyBag_WriteStr(bag, name, buf);
 }
@@ -7542,9 +7544,9 @@ static WINAPI HRESULT tt_PropVariantToWinRTPropertyValue(const PROPVARIANT *pv_i
         return with_sg(want_iid, [&](const GUID &g) { tt::AppCall app; return static_cast<tt::IUnknown *>(pv.punkVal)->QueryInterface(g, ppv); });
     }
 
-    auto pWinCreateStr = (HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING_ps *))tt_builtin_lookup("combase", "WindowsCreateString");
-    auto pWinDelStr    = (HRESULT (WINAPI *)(HSTRING_ps))tt_builtin_lookup("combase", "WindowsDeleteString");
-    auto pRoGetFactory = (HRESULT (WINAPI *)(HSTRING_ps, const GUID *, void **))tt_builtin_lookup("combase", "RoGetActivationFactory");
+    auto pWinCreateStr = PS_API("combase", "WindowsCreateString", HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING_ps *));
+    auto pWinDelStr    = PS_API("combase", "WindowsDeleteString", HRESULT (WINAPI *)(HSTRING_ps));
+    auto pRoGetFactory = PS_API("combase", "RoGetActivationFactory", HRESULT (WINAPI *)(HSTRING_ps, const GUID *, void **));
     if (!pWinCreateStr || !pWinDelStr || !pRoGetFactory) return E_NOTIMPL;
 
     static const char16_t kCls[] = u"Windows.Foundation.PropertyValue";
@@ -7735,8 +7737,8 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
                 : ptype >= 1025 && ptype <= 1036 ? (size_t)ptype - 999 : ptype == 1038 ? 40 : ptype == 1040 ? 39 : 0;
     if (slot && !tt_probe_com_slots(ipv, { slot }, false)) return E_INVALIDARG;
 
-    auto pWinGetRaw = (const WCHAR *(WINAPI *)(HSTRING_ps, uint32_t *))tt_builtin_lookup("combase", "WindowsGetStringRawBuffer");
-    auto pWinDelStr = (HRESULT (WINAPI *)(HSTRING_ps))tt_builtin_lookup("combase", "WindowsDeleteString");
+    auto pWinGetRaw = PS_API("combase", "WindowsGetStringRawBuffer", const WCHAR *(WINAPI *)(HSTRING_ps, uint32_t *));
+    auto pWinDelStr = PS_API("combase", "WindowsDeleteString", HRESULT (WINAPI *)(HSTRING_ps));
 
     PV out{};
     switch (ptype) {
@@ -7948,7 +7950,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND hwnd, const GUID *riid
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    auto fn = (HRESULT (WINAPI *)(HWND, const GUID *, void **))tt_builtin_lookup("shell32", "SHGetPropertyStoreForWindow");
+    auto fn = PS_API("shell32", "SHGetPropertyStoreForWindow", HRESULT (WINAPI *)(HWND, const GUID *, void **));
     return fn ? fn(hwnd, riid, ppv) : E_NOTIMPL;
 }
 

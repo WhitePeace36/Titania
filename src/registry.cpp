@@ -23,6 +23,7 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
+#define REG_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include <new>
 #include "util/handle_rights.h"
 #include "util/named_object.h"
@@ -8668,7 +8669,7 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
     const WCHAR *s = (const WCHAR *)raw.data();
     if (*s != '@') return ERROR_INVALID_DATA;
     typedef DWORD (WINAPI *exp_t)(LPCWSTR, LPWSTR, DWORD);
-    exp_t exp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+    exp_t exp = REG_API("kernel32", "ExpandEnvironmentStringsW", exp_t);
     DWORD n = exp(s, nullptr, 0);
     std::vector<WCHAR> e(n + 1);
     exp(s, e.data(), n + 1);
@@ -8680,15 +8681,15 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
     u16 file = x.substr(1, comma - 1);
     if (dir && *dir) { u16 d(dir); if (d.back() != u'\\') d += u'\\'; file = d + file; }
     typedef DWORD (WINAPI *attr_t)(LPCWSTR);
-    if (((attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))((LPCWSTR)file.c_str()) == 0xFFFFFFFF) return ERROR_FILE_NOT_FOUND;
+    if (REG_API("kernel32", "GetFileAttributesW", attr_t)((LPCWSTR)file.c_str()) == 0xFFFFFFFF) return ERROR_FILE_NOT_FOUND;
     typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
     typedef BOOL (WINAPI *fl_t)(HMODULE);
     typedef int (WINAPI *ls_t)(HMODULE, UINT, LPWSTR, int);
     typedef DWORD (WINAPI *gle_t)(void);
-    HMODULE m = ((lle_t)tt_builtin_lookup("kernel32", "LoadLibraryExW"))((LPCWSTR)file.c_str(), nullptr, 0x2 | 0x20 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
-    if (!m) { DWORD e2 = ((gle_t)tt_builtin_lookup("kernel32", "GetLastError"))(); return e2 ? (LONG)e2 : ERROR_FILE_NOT_FOUND; }
+    HMODULE m = REG_API("kernel32", "LoadLibraryExW", lle_t)((LPCWSTR)file.c_str(), nullptr, 0x2 | 0x20 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
+    if (!m) { DWORD e2 = REG_API("kernel32", "GetLastError", gle_t)(); return e2 ? (LONG)e2 : ERROR_FILE_NOT_FOUND; }
     const WCHAR *str = nullptr;
-    int len = ((ls_t)tt_builtin_lookup("user32", "LoadStringW"))(m, id, (LPWSTR)&str, 0);
+    int len = REG_API("user32", "LoadStringW", ls_t)(m, id, (LPWSTR)&str, 0);
     LONG r;
     if (len <= 0) r = str ? 1168 /* ERROR_NOT_FOUND: an empty string */ : 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */;
     else {
@@ -8708,7 +8709,7 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
             }
         }
     }
-    ((fl_t)tt_builtin_lookup("kernel32", "FreeLibrary"))(m);
+    REG_API("kernel32", "FreeLibrary", fl_t)(m);
     return r;
 }
 
@@ -10498,7 +10499,7 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         if (event && !sync_ev) return win32 | ERROR_INVALID_HANDLE;
         if (sync_ev) tt_event_reset(sync_ev.get());
         typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, LPCWSTR);
-        HANDLE own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
+        HANDLE own = REG_API("kernel32", "CreateEventW", ce_t)(nullptr, TRUE, FALSE, nullptr);
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         tt::Ref ev = tt::handle(own, TT_OBJ_EVENT);
         if (!ev) return win32 | ERROR_NOT_ENOUGH_MEMORY;
@@ -10529,7 +10530,7 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
     }
     NTSTATUS sync_res = NOTIFY_ENUM_DIR;
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-    ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(sst->own, 0xFFFFFFFF);
+    REG_API("kernel32", "WaitForSingleObject", wfso_t)(sst->own, 0xFFFFFFFF);
     sync_res = __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE);
     if (sst->sync_ev) tt_event_set(sst->sync_ev);
     {
@@ -10713,7 +10714,7 @@ static WINAPI __attribute__((noinline)) LONG reg_connect_registry_w_ms(LPCWSTR m
         if (m[0] == '\\' && m[1] == '\\') m += 2;
         typedef BOOL (WINAPI *gcn_t)(LPWSTR, DWORD *);
         WCHAR me[64]; DWORD n = 64;
-        if (!((gcn_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(me, &n)) return ERROR_BAD_NETPATH;
+        if (!REG_API("kernel32", "GetComputerNameW", gcn_t)(me, &n)) return ERROR_BAD_NETPATH;
         size_t i = 0;
         for (; m[i] && me[i] && tt_upcase16(m[i]) == tt_upcase16(me[i]); i++) {}
         if (m[i] || me[i]) return ERROR_BAD_NETPATH;

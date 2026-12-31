@@ -145,6 +145,8 @@ typedef LONG HRESULT;
 #define S_OK ((HRESULT)0)
 #endif
 
+#define K32P3_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 template <class Fn>
 static Fn k32_fn(void **slot, const char *name)
 {
@@ -6835,7 +6837,7 @@ static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector,
     struct { ULONG Selector; LDT_ENTRY_K32 Entry; } tdi = { selector, {} };
     static_assert(sizeof tdi == 12, "THREAD_DESCRIPTOR_INFORMATION");
     typedef LONG (WINAPI *get_t)(HANDLE, void *, ULONG, ULONG *);
-    LONG st = ((get_t)tt_builtin_lookup("ntdll", "RtlWow64GetThreadSelectorEntry"))(thread, &tdi, sizeof tdi, nullptr);
+    LONG st = K32P3_API("ntdll", "RtlWow64GetThreadSelectorEntry", get_t)(thread, &tdi, sizeof tdi, nullptr);
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     if (!tt_poke_copy(entry, &tdi.Entry, sizeof tdi.Entry)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
@@ -6844,7 +6846,7 @@ static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector,
 static WINAPI BOOL tt_SetSearchPathMode(DWORD flags)
 {
     typedef LONG (WINAPI *set_t)(ULONG);
-    auto fn = (set_t)tt_builtin_lookup("ntdll", "RtlSetSearchPathMode");
+    auto fn = K32P3_API("ntdll", "RtlSetSearchPathMode", set_t);
     if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     LONG st = fn(flags);
     if (st) { tt_set_last_nt_error(st); return FALSE; }
@@ -7665,9 +7667,8 @@ static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, cons
         }
         return u"C:\\users\\user";
     };
-    auto call_userenv_dir = [](const char *fn_name, const char16_t *fallback) -> std::u16string {
-        typedef BOOL (WINAPI *udir_t)(WCHAR *, DWORD *);
-        udir_t fn = (udir_t)tt_builtin_lookup("userenv", fn_name);
+    typedef BOOL (WINAPI *udir_t)(WCHAR *, DWORD *);
+    auto call_userenv_dir = [](udir_t fn, const char16_t *fallback) -> std::u16string {
         if (fn) {
             DWORD saved = tt_get_last_error();
             WCHAR buf[MAX_PATH];
@@ -7686,14 +7687,14 @@ static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, cons
     };
     std::u16string res;
     switch (folder_id) {
-    case 1: res = call_userenv_dir("GetProfilesDirectoryW", u"C:\\Users"); break;
-    case 2: res = call_userenv_dir("GetDefaultUserProfileDirectoryW", u"C:\\Users\\Default"); break;
+    case 1: res = call_userenv_dir(K32P3_API("userenv", "GetProfilesDirectoryW", udir_t), u"C:\\Users"); break;
+    case 2: res = call_userenv_dir(K32P3_API("userenv", "GetDefaultUserProfileDirectoryW", udir_t), u"C:\\Users\\Default"); break;
     case 3: {
         static const WCHAR v_pub[] = { 'P','U','B','L','I','C',0 };
         if (!get_env_u16(v_pub, res) || res.empty()) res = u"C:\\Users\\Public";
         break;
     }
-    case 4: res = call_userenv_dir("GetAllUsersProfileDirectoryW", u"C:\\ProgramData"); break;
+    case 4: res = call_userenv_dir(K32P3_API("userenv", "GetAllUsersProfileDirectoryW", udir_t), u"C:\\ProgramData"); break;
     case 5: res = user_root(); break;
     case 6: res = user_root() + u"\\AppData\\Roaming"; break;
     case 7: res = user_root() + u"\\AppData\\Local"; break;

@@ -21,6 +21,7 @@
  * implemented and fails with DIERR_UNSUPPORTED.
  */
 #include "titania.h"
+#define DI_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com.h"
 #include "com_server.h"
 #include "joystick.h"
@@ -428,9 +429,9 @@ HWND ensure_di_emwin()
     if (h && valid_hwnd(h)) return h;
     typedef WORD (WINAPI *reg_t)(const void *);
     typedef HWND (WINAPI *cwe_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *);
-    void *defwp = tt_builtin_lookup("user32", "DefWindowProcW");
-    auto reg = (reg_t)tt_builtin_lookup("user32", "RegisterClassW");
-    auto cwe = (cwe_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    void *defwp = DI_API("user32", "DefWindowProcW", void *);
+    auto reg = DI_API("user32", "RegisterClassW", reg_t);
+    auto cwe = DI_API("user32", "CreateWindowExW", cwe_t);
     if (!defwp || !reg || !cwe) return nullptr;
     static const WCHAR cls[] = { 'D','I','E','m','W','i','n',0 };
     struct { UINT style; void *wndproc; int cbCls, cbWnd; HINSTANCE inst; HICON ico; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *cls; } wc{};
@@ -441,7 +442,7 @@ HWND ensure_di_emwin()
     HWND exp = h;
     if (__atomic_compare_exchange_n(&g_di_emwin, &exp, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return created;
     typedef BOOL (WINAPI *dw_t)(HWND);
-    auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+    auto dw = DI_API("user32", "DestroyWindow", dw_t);
     if (dw) dw(created);
     return exp;
 }
@@ -4564,7 +4565,7 @@ public:
         while (path[n]) n++;
         memcpy(path + n, type, tl * sizeof(WCHAR));
         path[n + tl] = 0;
-        LONG r = ((RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HKEY)(ULONG_PTR)0x80000002, path, 0, access, key);
+        LONG r = DI_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t)((HKEY)(ULONG_PTR)0x80000002, path, 0, access, key);
         return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
     }
     HRESULT WINAPI TT_NOSP OpenAppStatusKey(HKEY *key) override
@@ -4576,7 +4577,7 @@ public:
         size_t n = 0;
         while (path[n]) n++;
         copy_name(path + n, "DirectInput", 256 - n);
-        LONG r = ((RegCreateKeyExW_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))((HKEY)(ULONG_PTR)0x80000001, path, 0, nullptr,
+        LONG r = DI_API("advapi32", "RegCreateKeyExW", RegCreateKeyExW_t)((HKEY)(ULONG_PTR)0x80000001, path, 0, nullptr,
                                                                                          0, 0xF003F /* KEY_ALL_ACCESS */, nullptr, key, nullptr);
         return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
     }

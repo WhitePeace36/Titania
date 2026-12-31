@@ -3,6 +3,7 @@
  * inputs to its output, then the part of each that is needed from the output back, then each once into a
  * texture of that part. The device context draws the last texture like a bitmap. */
 #include "d2d1_effect.h"
+#define D2DFX_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "d2d1_effect_shaders.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -256,11 +257,11 @@ static bool mscms_transform_rgb(const BYTE *src_prof, UINT32 src_sz, const BYTE 
     typedef HANDLE (WINAPI *xform_fn)(HANDLE *, DWORD, DWORD *, DWORD, DWORD, DWORD);
     typedef BOOL (WINAPI *del_fn)(HANDLE);
     typedef BOOL (WINAPI *xlate_fn)(HANDLE, void *, DWORD, DWORD, DWORD, DWORD, void *, DWORD, DWORD, void *, LPARAM);
-    auto fn_open = (open_fn)tt_builtin_lookup("mscms", "OpenColorProfileW");
-    auto fn_close = (close_fn)tt_builtin_lookup("mscms", "CloseColorProfile");
-    auto fn_xform = (xform_fn)tt_builtin_lookup("mscms", "CreateMultiProfileTransform");
-    auto fn_del = (del_fn)tt_builtin_lookup("mscms", "DeleteColorTransform");
-    auto fn_xlate = (xlate_fn)tt_builtin_lookup("mscms", "TranslateBitmapBits");
+    auto fn_open = D2DFX_API("mscms", "OpenColorProfileW", open_fn);
+    auto fn_close = D2DFX_API("mscms", "CloseColorProfile", close_fn);
+    auto fn_xform = D2DFX_API("mscms", "CreateMultiProfileTransform", xform_fn);
+    auto fn_del = D2DFX_API("mscms", "DeleteColorTransform", del_fn);
+    auto fn_xlate = D2DFX_API("mscms", "TranslateBitmapBits", xlate_fn);
     if (!fn_open || !fn_close || !fn_xform || !fn_del || !fn_xlate) return false;
     ProfDesc sp = { 2 /* PROFILE_MEMBUFFER */, (void *)src_prof, src_sz };
     ProfDesc dp = { 2 /* PROFILE_MEMBUFFER */, (void *)dst_prof, dst_sz };

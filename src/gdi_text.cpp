@@ -13,6 +13,7 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi_internal.h"
+#define GDI_TEXT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/ascii.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
@@ -708,8 +709,8 @@ typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 template <class F> void enum_hklm_values(const char16_t *path, F fn)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    auto open = (RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto open = GDI_TEXT_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto close = GDI_TEXT_API("advapi32", "RegCloseKey", RegCloseKey_t);
     HANDLE k;
     if (!open || !close || open((HANDLE)(LONG_PTR)(LONG)0x80000002, (const WCHAR *)path, 0, 0x20019 /* KEY_READ */, &k)) return;
     std::vector<tt_reg_item> items;

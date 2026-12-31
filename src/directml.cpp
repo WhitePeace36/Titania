@@ -15,6 +15,7 @@
  * All guest COM invocations happen off-lock under tt::AppCall; all guest pointers are probed.
  */
 #include "titania.h"
+#define DML_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -1415,7 +1416,7 @@ struct DmlStaging {
         }
         fence = static_cast<tt::IUnknown *>(tmp);
 
-        auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+        auto fn_ce = DML_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *));
         if (!fn_ce) return false;
         HANDLE h = nullptr;
         { tt::AppCall app; h = fn_ce(nullptr, FALSE, FALSE, nullptr); }
@@ -1472,7 +1473,7 @@ struct DmlStaging {
         auto fn_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(queue, D12Q_Signal, false);
         auto fn_val   = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence, D12F_GetCompletedValue);
         auto fn_ev    = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence, D12F_SetEventOnCompletion, false);
-        auto fn_wait  = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        auto fn_wait  = DML_API("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD));
         if (!fn_close || !fn_exec || !fn_sig || !fn_val || !fn_ev || !fn_wait || !ev) return false;
 
         HRESULT hr = E_FAIL;

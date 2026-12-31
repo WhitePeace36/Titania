@@ -453,7 +453,7 @@ void start_animator()
 {
     if (void *vt = __atomic_exchange_n(&pin_wanted, (void *)NULL, __ATOMIC_RELAXED)) {
         HMODULE m = NULL;
-        k32<BOOL (WINAPI *)(DWORD, const void *, HMODULE *)>("GetModuleHandleExW")(1 /* PIN */ | 4 /* FROM_ADDRESS */, vt, &m);
+        DCOMP_K32("GetModuleHandleExW", BOOL (WINAPI *)(DWORD, const void *, HMODULE *))(1 /* PIN */ | 4 /* FROM_ADDRESS */, vt, &m);
     }
     tt::UnwindUndo runs_u((void *)nullptr, [](void *p) {
         if (!p) return;
@@ -469,7 +469,7 @@ void start_animator()
     }
     AnimatorWaitHandle *th = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL, NULL };
     tt_nosuspend_enter();
-    HANDLE h = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(NULL, 0, animator_main, NULL, 0, NULL);
+    HANDLE h = DCOMP_K32("CreateThread", HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))(NULL, 0, animator_main, NULL, 0, NULL);
     if (h) {
         runs_u.end();
         tt_object *hobj = tt_handle_get(h, TT_OBJ_THREAD);

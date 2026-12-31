@@ -13,6 +13,7 @@
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "msvcrt_internal.h"
+#define MSVCRT_STR_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include <limits.h>
 #include <sys/syscall.h>
 #ifndef TT_NOSP
@@ -414,15 +415,16 @@ static CDECL unsigned short tt_wctrans(const char *prop)
 template <bool U> static CDECL WCHAR towctrans_(WCHAR c, unsigned short cat)
 {
     typedef WCHAR (CDECL *wmap_t)(WCHAR);
-    const char *dll = U ? "ucrtbase" : "msvcrt";
     if (cat == 1) {
-        static void *slot;
-        auto f = (wmap_t)tt_cached_builtin(&slot, dll, "towupper");
+        wmap_t f;
+        if constexpr (U) f = MSVCRT_STR_API("ucrtbase", "towupper", wmap_t);
+        else f = MSVCRT_STR_API("msvcrt", "towupper", wmap_t);
         return f ? f(c) : (WCHAR)towupper(c);
     }
     if (cat == 2) {
-        static void *slot;
-        auto f = (wmap_t)tt_cached_builtin(&slot, dll, "towlower");
+        wmap_t f;
+        if constexpr (U) f = MSVCRT_STR_API("ucrtbase", "towlower", wmap_t);
+        else f = MSVCRT_STR_API("msvcrt", "towlower", wmap_t);
         return f ? f(c) : (WCHAR)towlower(c);
     }
     return c;
@@ -1302,8 +1304,7 @@ static CDECL TT_SCAN_FN WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n)
 static WORD wide_cache[65536];
 [[gnu::noinline, gnu::cold]] static CDECL WORD wide_mask_slow(WCHAR c) {   /* ms_abi: no xmm6-15 spill in the callers */
     typedef BOOL (WINAPI *gst_t)(DWORD, const WCHAR *, int, WORD *);
-    static gst_t gst;
-    if (!gst) gst = (gst_t)tt_builtin_lookup("kernel32", "GetStringTypeW");
+    auto gst = MSVCRT_STR_API("kernel32", "GetStringTypeW", gst_t);
     WORD t = 0;
     int saved = errno;   /* the first lookup loads ICU: errno stays the caller's (bug: wcstol(L"\xa0 42") left errno 2) */
     gst(1 /* CT_CTYPE1 */, &c, 1, &t);

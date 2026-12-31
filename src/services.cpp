@@ -103,8 +103,9 @@ bool tt_hb_peer_ok(int sock);   /* hbroker.cpp */
 const char *tt_rt_dir(void);
 DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted); /* security_access.cpp */
 
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
+#define SVC_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define SVC_K32(name, ...) SVC_API("kernel32", name, __VA_ARGS__)
+#define SVC_ADV(name, ...) SVC_API("advapi32", name, __VA_ARGS__)
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
 uint64_t tt_pidns_id(void);          /* hbroker.cpp */
@@ -619,7 +620,7 @@ DWORD write_atomic(const std::string &path, const std::string &data, bool do_fsy
 bool test_env(const char *name, char (&v)[8])
 {
     const DWORD err = tt_get_last_error();   /* (bug: 203 after every successful CreateService and ChangeServiceConfig) */
-    DWORD n = k32<DWORD (WINAPI *)(const char *, char *, DWORD)>("GetEnvironmentVariableA")(name, v, sizeof v);
+    DWORD n = SVC_K32("GetEnvironmentVariableA", DWORD (WINAPI *)(const char *, char *, DWORD))(name, v, sizeof v);
     tt_set_last_error(err);
     return n && n < sizeof v;
 }
@@ -630,7 +631,7 @@ int pipe_timeout_ms(void)
     char v[8];
     if (test_env("TITANIA_TEST_SCM_TIMEOUT", v)) return std::max(1, atoi(v));
     tt_reg_system reg_sys_;
-    auto get = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("RegGetValueW");
+    auto get = SVC_ADV("RegGetValueW", LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     DWORD val = 0, cb = sizeof val, type = 0;
     if (get && !get((HANDLE)(ULONG_PTR)0x80000002u /* HKLM */, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control",
                     (const WCHAR *)u"ServicesPipeTimeout", 0x10 /* RRF_RT_REG_DWORD */, &type, &val, &cb) && val > 0)
@@ -968,10 +969,10 @@ const HANDLE HKLM = (HANDLE)(ULONG_PTR)0x80000002;
 DWORD registry_write(const config &c, DWORD level, bool *made = nullptr, bool write_start = true)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    RegCreateKeyExW_t create = adv<RegCreateKeyExW_t>("RegCreateKeyExW");
-    RegSetValueExW_t set = adv<RegSetValueExW_t>("RegSetValueExW");
-    RegCloseKey_t close = adv<RegCloseKey_t>("RegCloseKey");
-    auto delval = adv<LONG (WINAPI *)(HANDLE, const WCHAR *)>("RegDeleteValueW");
+    RegCreateKeyExW_t create = SVC_ADV("RegCreateKeyExW", RegCreateKeyExW_t);
+    RegSetValueExW_t set = SVC_ADV("RegSetValueExW", RegSetValueExW_t);
+    RegCloseKey_t close = SVC_ADV("RegCloseKey", RegCloseKey_t);
+    auto delval = SVC_ADV("RegDeleteValueW", LONG (WINAPI *)(HANDLE, const WCHAR *));
     if (!create || !set || !close || !delval) return ERROR_NOT_ENOUGH_MEMORY;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + c.name).c_str());
     HANDLE k = nullptr;
@@ -1038,7 +1039,7 @@ DWORD registry_write(const config &c, DWORD level, bool *made = nullptr, bool wr
 void registry_delete(const std::string &name)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    RegDeleteTreeW_t del = adv<RegDeleteTreeW_t>("RegDeleteTreeW");
+    RegDeleteTreeW_t del = SVC_ADV("RegDeleteTreeW", RegDeleteTreeW_t);
     if (!del) return;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + name).c_str());
     del(HKLM, path.c_str());
@@ -1050,9 +1051,9 @@ bool registry_overlay(const std::string &name, config &c, DWORD *reg_start, bool
 {
     if (key_missing) *key_missing = false;
     tt_reg_system reg_sys_;
-    auto ropen = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("RegOpenKeyExW");
-    auto rqv = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");
-    auto rclose = adv<RegCloseKey_t>("RegCloseKey");
+    auto ropen = SVC_ADV("RegOpenKeyExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *));
+    auto rqv = SVC_ADV("RegQueryValueExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
+    auto rclose = SVC_ADV("RegCloseKey", RegCloseKey_t);
     if (!ropen || !rqv || !rclose) return false;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + name).c_str());
     HANDLE k = nullptr;
@@ -1111,7 +1112,7 @@ std::string system_expand(const std::string &in, bool nested = false)
             tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
             v.resize(32768);   /* (the longest there is) */
             DWORD cb = (DWORD)(v.size() * sizeof(WCHAR));
-            auto get = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("RegGetValueW");
+            auto get = SVC_ADV("RegGetValueW", LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
             if (!get || get(HKLM, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", tt::U16(n.c_str()).c_str(),
                             nested ? 0x10000002 : 0x10000006 /* RRF_NOEXPAND, REG_SZ, REG_EXPAND_SZ */, &type, v.data(), &cb)) type = 0;
         }
@@ -1339,7 +1340,7 @@ std::vector<BYTE> sddl_bytes(const char *sddl)
 {
     std::vector<BYTE> sd;
     void *p = nullptr; ULONG n = 0;
-    if (adv<BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *)>("ConvertStringSecurityDescriptorToSecurityDescriptorA")(sddl, 1, &p, &n) && p) {
+    if (SVC_ADV("ConvertStringSecurityDescriptorToSecurityDescriptorA", BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *))(sddl, 1, &p, &n) && p) {
         sd.assign((BYTE *)p, (BYTE *)p + n);
         tt_LocalFree(p);
     }
@@ -2081,7 +2082,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     case 8: if (DWORD err = pack_triggers(info, &in.triggers)) { tt_set_last_error(err); return FALSE; } break;
     case 9: {   /* SERVICE_PREFERRED_NODE_INFO: the node, fDelete */
         ULONG highest = 0;
-        auto numa = k32<BOOL (WINAPI *)(ULONG *)>("GetNumaHighestNodeNumber");
+        auto numa = SVC_K32("GetNumaHighestNodeNumber", BOOL (WINAPI *)(ULONG *));
         if (!((const BYTE *)&num)[2]) in.node = (int)(num & 0xFFFF);
         if (in.node >= 0 && (!numa || !numa(&highest) || (ULONG)in.node > highest)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         break;
@@ -2968,7 +2969,7 @@ struct failure_watch {
             typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
             tt_spawn_no_job = true;
             tt_spawn_elevate = true;   /* as the service itself: LocalSystem's token on Windows */
-            BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, line.data(), nullptr, nullptr, FALSE, 0x08000000 /* CREATE_NO_WINDOW */, nullptr,
+            BOOL ok = SVC_K32("CreateProcessW", cp_t)(nullptr, line.data(), nullptr, nullptr, FALSE, 0x08000000 /* CREATE_NO_WINDOW */, nullptr,
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
             tt_spawn_no_job = false;
@@ -2979,7 +2980,7 @@ struct failure_watch {
                 std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
                 g_fail_commands.push_back(c);
             }
-            for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+            for (HANDLE h : { pi.p, pi.t }) if (h) SVC_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
         } else if (j->type == JOB_TRIGGER_STOP) {
             tt_scm_system = true;
             HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */), h = scm ? open_service(scm, j->name, 0x24 /* SERVICE_STOP | SERVICE_QUERY_STATUS */) : nullptr;
@@ -3007,8 +3008,8 @@ struct failure_watch {
         job *j = new (std::nothrow) job{ name, cmd, type };
         if (!j) { busy--; return; }
         typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, act, j, 0, nullptr);   /* (a start takes up to 30 s) */
-        if (t) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
+        HANDLE t = SVC_K32("CreateThread", ct_t)(nullptr, 0, act, j, 0, nullptr);   /* (a start takes up to 30 s) */
+        if (t) SVC_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(t);
         else { delete j; busy--; }
     }
     void failed(service &s)
@@ -3521,14 +3522,14 @@ static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     tt_spawn_no_job = true;
     tt_spawn_elevate = true;   /* a service runs with the service's token (LocalSystem's on Windows), whoever may start it */
-    BOOL ok = !nt && k32<cp_t>("CreateProcessW")(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */ | 4 /* CREATE_SUSPENDED */,
+    BOOL ok = !nt && SVC_K32("CreateProcessW", cp_t)(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */ | 4 /* CREATE_SUSPENDED */,
                                           block.data(), (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
     tt_spawn_elevate = false;
     tt_spawn_no_job = false;
     st.connected = 0;
     if (!ok) {
         DWORD err = nt ? 123 /* ERROR_INVALID_NAME */ : tt_get_last_error();
-        const DWORD attr = err == 2 ? k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(cmd.c_str()) : ~0u;
+        const DWORD attr = err == 2 ? SVC_K32("GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *))(cmd.c_str()) : ~0u;
         if (attr != ~0u && (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) err = ERROR_ACCESS_DENIED;
         tt_log("StartService(%s): cannot run %s (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
         st.state = SVC_STOPPED; st.wait = 0; st.exit = err; st.pid = 0; (void)write_status(v.name, st);
@@ -3539,34 +3540,34 @@ static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
     /* the host PID: the state file's liveness check. Written before the process runs: from its first step on the file is
      * the service's (bug: written while it ran, so a quick service's "running" could be replaced by this "start pending") */
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    DWORD pid = tt_linux_id(k32<gpid_t>("GetProcessId")(pi.p));
+    DWORD pid = tt_linux_id(SVC_K32("GetProcessId", gpid_t)(pi.p));
     uint64_t proc_start = pid ? tt_proc_start((pid_t)pid) : 0;
     st.pid = pid; (void)write_status(v.name, st);
     record_started_service(pid, proc_start);   /* SCM-3: track process for session-end reaping even if it stays after STOPPED */
-    k32<DWORD (WINAPI *)(HANDLE)>("ResumeThread")(pi.t);
-    k32<ch_t>("CloseHandle")(pi.t);
+    SVC_K32("ResumeThread", DWORD (WINAPI *)(HANDLE))(pi.t);
+    SVC_K32("CloseHandle", ch_t)(pi.t);
     TT_TRACE("StartService(%s): pid %u\n", v.name.c_str(), pid);
     /* Windows returns once the dispatcher has connected and ServiceMain runs */
     status now = wait_status(w, v.name, timeout_ms, [](const status &x) { return x.connected || x.state != SVC_START_PENDING; });
     if (now.connected || (now.state != SVC_START_PENDING && now.state != SVC_STOPPED)) {
-        k32<ch_t>("CloseHandle")(pi.p);
+        SVC_K32("CloseHandle", ch_t)(pi.p);
         return TRUE;
     }
     if (now.state == SVC_STOPPED) {
-        k32<ch_t>("CloseHandle")(pi.p);
+        SVC_K32("CloseHandle", ch_t)(pi.p);
         tt_set_last_error(now.exit == ERROR_SERVICE_NOT_IN_EXE ? ERROR_SERVICE_NOT_IN_EXE : ERROR_SERVICE_REQUEST_TIMEOUT);
         return FALSE;
     }
     /* SCM-8 (Win11 RUN25 HT 5): check once more if it connected right at deadline; otherwise terminate and set STOPPED. */
     status cur = raw_status(v.name);
     if (cur.connected > 0) {
-        k32<ch_t>("CloseHandle")(pi.p);
+        SVC_K32("CloseHandle", ch_t)(pi.p);
         return TRUE;
     }
     tt_log("StartService(%s): the process did not call StartServiceCtrlDispatcher\n", v.name.c_str());
-    k32<BOOL (WINAPI *)(HANDLE, UINT)>("TerminateProcess")(pi.p, 0);
-    k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.p, 2000);
-    k32<ch_t>("CloseHandle")(pi.p);
+    SVC_K32("TerminateProcess", BOOL (WINAPI *)(HANDLE, UINT))(pi.p, 0);
+    SVC_K32("WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(pi.p, 2000);
+    SVC_K32("CloseHandle", ch_t)(pi.p);
     {
         db_lock lk;
         if (lk.ok) {
@@ -4193,7 +4194,7 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
     if (DWORD err = write_status(svc_name, r->st)) tt_log("service %s: cannot write its state (error %u)\n", svc_name.c_str(), err);
     TT_TRACE("service %s: dispatcher connected, starting ServiceMain\n", svc_name.c_str());
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, service_thread, r, 0, nullptr);
+    HANDLE t = SVC_K32("CreateThread", ct_t)(nullptr, 0, service_thread, r, 0, nullptr);
     if (!t) {
         DWORD err = tt_get_last_error();
         if (!err) err = ERROR_NOT_ENOUGH_MEMORY;
@@ -4207,7 +4208,7 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
         delete r;
         return err;
     }
-    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
+    SVC_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(t);
     return 0;
 }
 }
@@ -4547,7 +4548,7 @@ static WINAPI BOOL tt_QueryServiceObjectSecurity(HANDLE h, DWORD what, BYTE *sd,
     if (!sd_rights(scm ? granted : s.access, what, false)) return FALSE;
     std::vector<BYTE> cur = scm ? scm_sd() : service_sd(s);
     if (cur.empty()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    return adv<BOOL (WINAPI *)(void *, DWORD, BYTE *, DWORD, DWORD *)>("GetPrivateObjectSecurity")(cur.data(), what, sd, len, need);
+    return SVC_ADV("GetPrivateObjectSecurity", BOOL (WINAPI *)(void *, DWORD, BYTE *, DWORD, DWORD *))(cur.data(), what, sd, len, need);
 }
 /* the parts `what` names replace the SCM's or the service's (WRITE_DAC for the DACL, WRITE_OWNER for owner and group,
  * an owner the caller's token may set), stored self-relative (a standard service's in <name>.sd, review 162 re-check) */
@@ -4571,9 +4572,9 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     void *obj = cur.empty() ? nullptr : tt_heap_alloc(cur.size(), false);
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(obj, cur.data(), cur.size());
-    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.data(), &obj, scm ? scm_mapping : svc_mapping, nullptr);
+    BOOL ok = SVC_ADV("SetPrivateObjectSecurity", BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE))(what, mine.data(), &obj, scm ? scm_mapping : svc_mapping, nullptr);
     if (!ok) { tt_heap_free(obj); return FALSE; }
-    std::string hex = to_hex((BYTE *)obj, adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(obj));
+    std::string hex = to_hex((BYTE *)obj, SVC_ADV("GetSecurityDescriptorLength", DWORD (WINAPI *)(void *))(obj));
     tt_heap_free(obj);
     c.sd = hex;
     DWORD err = write_atomic(scm ? scm_sd_path() : s.builtin >= 0 ? sd_path(builtins[s.builtin].name) : conf_path(c.name), scm || s.builtin >= 0 ? hex : config_text(c));
@@ -4627,7 +4628,7 @@ static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
     if (granted && !(granted & 0x8 /* SC_MANAGER_LOCK */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return nullptr; }
     WCHAR user[256] = {};
     DWORD ulen = 256;
-    auto gun = adv<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetUserNameW");
+    auto gun = SVC_ADV("GetUserNameW", BOOL (WINAPI *)(WCHAR *, DWORD *));
     std::string owner = (gun && gun(user, &ulen)) ? w8(user) : "Administrator";
     tt::ScopedLock l(scm_db_lock);
     if (active_db_lock) { tt_set_last_error(1055 /* ERROR_SERVICE_DATABASE_LOCKED */); return nullptr; }
@@ -5014,9 +5015,9 @@ static bool boot_verification_program_configured()
     typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rclose_t)(HANDLE);
-    auto ropen = adv<ropen_t>("RegOpenKeyExW");
-    auto rqv = adv<rqv_t>("RegQueryValueExW");
-    auto rclose = adv<rclose_t>("RegCloseKey");
+    auto ropen = SVC_ADV("RegOpenKeyExW", ropen_t);
+    auto rqv = SVC_ADV("RegQueryValueExW", rqv_t);
+    auto rclose = SVC_ADV("RegCloseKey", rclose_t);
     if (!ropen || !rqv || !rclose) return false;
     HANDLE hk = nullptr;
     static const char16_t sub[] = u"SYSTEM\\CurrentControlSet\\Control\\BootVerificationProgram";
