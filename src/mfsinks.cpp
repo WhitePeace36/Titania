@@ -437,44 +437,82 @@ public:
         bool removed = false;
         RenderToken *next_retired = nullptr;
         static inline RenderToken *retired_head = nullptr;
+        static void mark_drain_hook();
+        static void repush_list(void *p);
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            RenderToken *list = __atomic_exchange_n(&retired_head, (RenderToken *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) {
-                RenderToken *n = list->next_retired;
-                Sink *s = list->sink;
-                delete list;
-                if (s) s->unref();
-                list = n;
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                mark_drain_hook();
+                return;
             }
+            tt::UnwindUndo repush(nullptr, repush_list, /*at_end=*/true);
+            RenderToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (RenderToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                RenderToken *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    repush.held(list);
+                }
+                Sink *s = cur->sink;
+                delete cur;
+                if (s) s->unref();
+            }
+            repush.end();
         }
         static void drain_retired_host_only()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            RenderToken *list = __atomic_exchange_n(&retired_head, (RenderToken *)nullptr, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                mark_drain_hook();
+                return;
+            }
+            tt::UnwindUndo repush_req(nullptr, repush_list, /*at_end=*/true);
+            tt::UnwindUndo repush_cur(nullptr, repush_list, /*at_end=*/true);
+            RenderToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (RenderToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush_cur.held(list);
+            }
             RenderToken *requeue = nullptr;
             while (list) {
-                RenderToken *n = list->next_retired;
-                Sink *s = list->sink;
-                if (s) {
-                    LONG cur = __atomic_load_n(&s->int_refs_, __ATOMIC_ACQUIRE);
-                    while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-                    if (cur == 1) {
-                        /* Defer final ~Sink() (may invoke guest COM Release) off TT_RETIRE_DRAIN_HOOK to normal MF entry. */
-                        list->next_retired = requeue;
-                        requeue = list;
-                        list = n;
-                        continue;
+                RenderToken *cur = nullptr;
+                {
+                    tt::NoStop ns;
+                    cur = list;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    repush_cur.held(list);
+                    Sink *s = cur->sink;
+                    if (s) {
+                        LONG refs = __atomic_load_n(&s->int_refs_, __ATOMIC_ACQUIRE);
+                        while (refs > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &refs, refs - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                        if (refs == 1) {
+                            /* Defer final ~Sink() (may invoke guest COM Release) off TT_RETIRE_DRAIN_HOOK to normal MF entry. */
+                            cur->next_retired = requeue;
+                            requeue = cur;
+                            repush_req.held(requeue);
+                            cur = nullptr;
+                        }
                     }
                 }
-                delete list;
-                list = n;
+                if (cur) delete cur;
             }
-            while (requeue) {
-                RenderToken *t = requeue;
-                requeue = t->next_retired;
-                t->retire();
+            repush_cur.end();
+            {
+                tt::NoStop ns;
+                RenderToken *rq = requeue;
+                requeue = nullptr;
+                repush_req.end();
+                if (rq) repush_list(rq);
             }
         }
         void retire();
@@ -3957,17 +3995,35 @@ public:
         ArchiveFfmpegRetire *next = nullptr;
     };
     static inline ArchiveFfmpegRetire *g_archive_ffmpeg_retired = nullptr;
+    static void mark_drain_hook();
+    static void repush_archive_ffmpeg_list(void *p);
     static void drain_retired_archive_ffmpeg()
     {
         if (__builtin_expect(!__atomic_load_n(&g_archive_ffmpeg_retired, __ATOMIC_ACQUIRE), 1)) return;
-        ArchiveFfmpegRetire *list = __atomic_exchange_n(&g_archive_ffmpeg_retired, (ArchiveFfmpegRetire *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) {
-            ArchiveFfmpegRetire *nx = list->next;
-            if (list->pkt) av.av_packet_free(&list->pkt);
-            archive_free_ffmpeg(list->fmt, list->io);
-            delete list;
-            list = nx;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            mark_drain_hook();
+            return;
         }
+        tt::UnwindUndo repush(nullptr, repush_archive_ffmpeg_list, /*at_end=*/true);
+        ArchiveFfmpegRetire *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&g_archive_ffmpeg_retired, (ArchiveFfmpegRetire *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            ArchiveFfmpegRetire *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next;
+                cur->next = nullptr;
+                repush.held(list);
+            }
+            if (cur->pkt) av.av_packet_free(&cur->pkt);
+            archive_free_ffmpeg(cur->fmt, cur->io);
+            delete cur;
+        }
+        repush.end();
     }
     static void retire_archive_ffmpeg(ArchiveFfmpegRetire *n);
     AVFormatContext *fmt_ = nullptr;
@@ -5384,6 +5440,21 @@ static void mfsinks_drain_retired(void)
 #endif
 }
 TT_RETIRE_DRAIN_HOOK(g_mfsinks_drain_hook, mfsinks_drain_retired)
+void tt_mfsinks::Sink::RenderToken::mark_drain_hook()
+{
+    tt_retire_drain_mark(&g_mfsinks_drain_hook);
+}
+void tt_mfsinks::Sink::RenderToken::repush_list(void *p)
+{
+    auto *list = static_cast<RenderToken *>(p);
+    if (!list) return;
+    RenderToken *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mfsinks_drain_hook);
+}
 void tt_mfsinks::Sink::RenderToken::retire()
 {
     RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
@@ -5392,6 +5463,21 @@ void tt_mfsinks::Sink::RenderToken::retire()
     tt_retire_drain_mark(&g_mfsinks_drain_hook);
 }
 #ifdef TT_HAVE_FFMPEG
+void ArchiveMediaSink::mark_drain_hook()
+{
+    tt_retire_drain_mark(&g_mfsinks_drain_hook);
+}
+void ArchiveMediaSink::repush_archive_ffmpeg_list(void *p)
+{
+    auto *list = static_cast<ArchiveFfmpegRetire *>(p);
+    if (!list) return;
+    ArchiveFfmpegRetire *tail = list;
+    while (tail->next) tail = tail->next;
+    ArchiveFfmpegRetire *h = __atomic_load_n(&g_archive_ffmpeg_retired, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_archive_ffmpeg_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mfsinks_drain_hook);
+}
 void ArchiveMediaSink::retire_archive_ffmpeg(ArchiveFfmpegRetire *n)
 {
     if (!n) return;

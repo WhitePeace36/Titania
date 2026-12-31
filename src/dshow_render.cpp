@@ -542,19 +542,46 @@ static void quartz_ui_init_retire(void *p)
         tt_retire_drain_mark(&g_dshow_render_drain_hook);
     }
 }
+static void quartz_ui_repush_list(void *p)
+{
+    auto *list = static_cast<QuartzUiInit *>(p);
+    if (!list) return;
+    QuartzUiInit *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    QuartzUiInit *h = __atomic_load_n(&g_retired_ui_inits, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_ui_inits, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dshow_render_drain_hook);
+}
 static void quartz_ui_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_ui_inits, __ATOMIC_ACQUIRE), 1)) return;
-    QuartzUiInit *list = __atomic_exchange_n(&g_retired_ui_inits, (QuartzUiInit *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        QuartzUiInit *next = list->next_retired;
-        if (list->th) tt_handle_close_if(list->th, list->th_obj);
-        if (list->th_obj) tt_object_release(list->th_obj);
-        if (list->ready) tt_handle_close_if(list->ready, list->ready_obj);
-        if (list->ready_obj) tt_object_release(list->ready_obj);
-        delete list;
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_dshow_render_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, quartz_ui_repush_list, /*at_end=*/true);
+    QuartzUiInit *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_ui_inits, (QuartzUiInit *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        QuartzUiInit *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        if (cur->th) tt_handle_close_if(cur->th, cur->th_obj);
+        if (cur->th_obj) tt_object_release(cur->th_obj);
+        if (cur->ready) tt_handle_close_if(cur->ready, cur->ready_obj);
+        if (cur->ready_obj) tt_object_release(cur->ready_obj);
+        delete cur;
+    }
+    repush.end();
 }
 static void quartz_ui_drain_retired_undo(void *) { quartz_ui_drain_retired(); }
 static void ui_starting_undo(void *p)

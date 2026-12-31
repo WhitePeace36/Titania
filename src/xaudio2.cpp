@@ -409,7 +409,7 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
                 if (o->sends[i].dst == v) { o->sends.erase_at(i); i--; }
         };
         for (Voice *o : voices) scrub(o);
-        for (Voice *o : doomed) scrub(o);
+        for (Voice *o = doomed; o; o = o->next_doomed) scrub(o);
     }
     if (v->pending_refs != 0 && pending_count != 0) {   /* its operation sets: as a source and as a destination */
         for (auto it = pending_by_opset.begin(); it != pending_by_opset.end(); ) {
@@ -439,7 +439,8 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
         v->dead = true;
         v->cb = nullptr;
         v->started = false;
-        doomed.push_back(v);
+        v->next_doomed = doomed;
+        doomed = v;
         return;
     }
     detach_voice_resources(v, fx_out, clients_out);
@@ -470,20 +471,24 @@ void Engine::free_voice_mem(Voice *v)
 void Engine::drain_doomed()
 {
     if (lock.depth != 1) return;
-    while (!doomed.empty()) {
-        std::vector<Voice *> d;
-        d.swap(doomed);
+    while (doomed) {
+        Voice *v = doomed;
+        doomed = v->next_doomed;
+        v->next_doomed = nullptr;
         std::vector<Fx> fx;
-        std::vector<MasterClient> clients;
-        for (Voice *v : d) {
-            detach_voice_resources(v, fx, clients);
-            free_voice_mem(v);
+        MasterClient mc = {};
+        if (!v->fx.empty()) fx.swap(v->fx);
+        if (v->kind == MASTER && v->client) {
+            mc = { v->client, v->render };
+            v->client = nullptr;
+            v->render = nullptr;
         }
-        if (!clients.empty() || !fx.empty()) {
+        free_voice_mem(v);
+        if (mc.client || !fx.empty()) {
             callout([&]() {
                 FxHold fx_hold;
                 if (fx_hold) fx_hold.vec().swap(fx);
-                for (MasterClient &mc : clients) release_master_client(mc);
+                if (mc.client) release_master_client(mc);
                 if (!fx_hold) release_fx_list(fx);
             });
         }

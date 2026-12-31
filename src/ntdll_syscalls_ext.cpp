@@ -545,20 +545,14 @@ void PortChannel::queue(PortMsg &&m)
 void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
 {
     std::shared_ptr<PortChannel> peer;
-    std::vector<std::shared_ptr<PortChannel>> pending_cli;
-    std::vector<std::pair<ULONG, std::shared_ptr<PortChannel>>> pending_waiters;
+    std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_connects;
+    std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_replies;
     pthread_mutex_lock(&ch->mu);
     ch->disconnected = true;
     peer = ch->peer.lock();
     ch->peer.reset();
-    for (auto &kv : ch->pending_connects) {
-        if (auto c = kv.second.lock()) pending_cli.push_back(std::move(c));
-    }
-    for (auto &kv : ch->pending_replies) {
-        if (auto w = kv.second.lock()) pending_waiters.emplace_back(kv.first, std::move(w));
-    }
-    ch->pending_connects.clear();
-    ch->pending_replies.clear();
+    pending_connects.swap(ch->pending_connects);
+    pending_replies.swap(ch->pending_replies);
     ch->inbox.clear();
     pthread_cond_broadcast(&ch->cv);
     pthread_mutex_unlock(&ch->mu);
@@ -570,7 +564,9 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
         pthread_cond_broadcast(&peer->cv);
         pthread_mutex_unlock(&peer->mu);
     }
-    for (auto &c : pending_cli) {
+    for (auto &kv : pending_connects) {
+        auto c = kv.second.lock();
+        if (!c) continue;
         pthread_mutex_lock(&c->mu);
         c->rejected = true;
         c->completed = true;
@@ -578,17 +574,18 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
         pthread_cond_broadcast(&c->cv);
         pthread_mutex_unlock(&c->mu);
     }
-    for (auto &pw : pending_waiters) {
-        if (pw.second.get() == ch.get()) continue;
-        pthread_mutex_lock(&pw.second->mu);
-        if (pw.second->waiting_replies.count(pw.first)) {
-            if (pw.second->aborted_replies.count(pw.first) || tt::try_hash_insert_probe(pw.second->aborted_replies))
-                pw.second->aborted_replies.insert(pw.first);   /* (nobody waits: it would stay) */
+    for (auto &kv : pending_replies) {
+        auto w = kv.second.lock();
+        if (!w || w.get() == ch.get()) continue;
+        pthread_mutex_lock(&w->mu);
+        if (w->waiting_replies.count(kv.first)) {
+            if (w->aborted_replies.count(kv.first) || tt::try_hash_insert_probe(w->aborted_replies))
+                w->aborted_replies.insert(kv.first);   /* (nobody waits: it would stay) */
             else
-                pw.second->waiting_replies.erase(pw.first);   /* (no memory: the waiter sees it waits for nothing) */
+                w->waiting_replies.erase(kv.first);   /* (no memory: the waiter sees it waits for nothing) */
         }
-        pthread_cond_broadcast(&pw.second->cv);
-        pthread_mutex_unlock(&pw.second->mu);
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->mu);
     }
 }
 

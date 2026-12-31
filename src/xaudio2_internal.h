@@ -802,6 +802,7 @@ struct Voice : Settings {
     /* destroyed during a processing pass (from a callback on the engine thread): out of Engine::voices,
      * no more callbacks or processing, freed at the end of the pass (Engine::doomed) */
     bool dead = false;
+    Voice *next_doomed = nullptr;
     uint32_t send_refcount = 0;        /* number of active sends targeting this voice */
     uint32_t pending_refs = 0;         /* queued Pending ops referencing this voice as v or d */
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
@@ -862,6 +863,16 @@ struct VoiceList {
     std::vector<Voice *> v;
     std::unordered_map<const Voice *, size_t> idx;
     std::unordered_map<const IXAudio2Voice *, Voice *> by_iface;
+    bool try_push_back(Voice *x)
+    {
+        if (!tt::try_vec_grow(v, v.size() + 1)) return false;
+        if (idx.find(x) == idx.end() && !tt::try_hash_insert_probe(idx)) return false;
+        if (x->iface && by_iface.find(x->iface) == by_iface.end() && !tt::try_hash_insert_probe(by_iface)) return false;
+        idx[x] = v.size();
+        if (x->iface) by_iface[x->iface] = x;
+        v.push_back(x);
+        return true;
+    }
     void push_back(Voice *x)
     {
         idx[x] = v.size();
@@ -1010,7 +1021,8 @@ public:
     /* the processing pass: the voices it walks, the submixes in stage order, voices destroyed during it
      * (reused buffers: no allocation per pass once they have grown) */
     std::vector<Voice *> sorted_subs;   /* active submix voices kept in stage order on create/destroy */
-    std::vector<Voice *> order, subs, doomed;
+    std::vector<Voice *> order, subs;
+    Voice *doomed = nullptr;   /* intrusive list: zero allocs when DestroyVoice runs during a pass */
     std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
     std::vector<SendSnap> snap_sends;  /* reused by unlocked mix_to_sends */
     std::vector<float> snap_mat;       /* reused flattened send matrices */
@@ -1384,7 +1396,7 @@ public:
     {
         if (voices.size() > (voices.contains(v) ? 1u : 0u)) return true;
         if (Voice *dv = (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE))
-            for (Voice *o : doomed) if (o == dv && o != v) return true;
+            for (Voice *o = doomed; o; o = o->next_doomed) if (o == dv && o != v) return true;
         return false;
     }
     bool on_engine_thread()

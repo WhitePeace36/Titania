@@ -1964,6 +1964,11 @@ static WINAPI TT_NOSP DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD 
                     int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
                     WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
                     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+                    if (!tt::try_vec_grow(list, list.size() + 1)) {
+                        rlk.unlock();
+                        pss_snapshot_destroy(s);
+                        return ERROR_NOT_ENOUGH_MEMORY;
+                    }
                     list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, (int)tt_thread_get_nt_priority(t), total_susp });
                 }
             }
@@ -7949,11 +7954,16 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
     tt::U8 u(name);
     std::string key = u.c_str();
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    std::string stored;
+    if (!tt::try_str_reserve(stored, key.size())) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+    stored = key;
     {
         tt::ScopedLock lk(g_appcontainer_lock);
         for (const auto &ex : g_appcontainers)
             if (ex == key) return (LONG)0x800700B7u; /* HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) */
-        g_appcontainers.push_back(key);
+        if (!tt::try_vec_grow(g_appcontainers, g_appcontainers.size() + 1))
+            return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+        g_appcontainers.push_back(std::move(stored));
     }
     LONG hr = tt_DeriveAppContainerSidFromAppContainerName(name, pp_sid);
     if (hr < 0) {

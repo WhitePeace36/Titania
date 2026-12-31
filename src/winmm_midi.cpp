@@ -56,6 +56,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <dlfcn.h>
 #include <memory>
 #include <new>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <unordered_set>
@@ -1338,23 +1339,57 @@ DWORD WINAPI player(void *arg)
     return 0;
 }
 
-/* returns every queued header (DONE, MOM_DONE), the clock to zero, paused; notes off */
-void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
+static inline bool try_deque_init_probe() noexcept
 {
-    std::vector<MIDIHDR_ *> local_done;
-    std::vector<MIDIHDR_ *> &done = done_out ? *done_out : local_done;
-    {
-        tt::ScopedLock l(s->lock);
-        for (auto &b : s->q) { hdr_done(b.hdr); done.push_back(b.hdr); }
-        s->q.clear();
-        s->off = 0;
-        s->playing = false;
-        s->base_ticks = s->base_ms = s->last_tick = 0;
-        s->idle = true;
+    constexpr size_t need = sizeof(std::deque<StreamBuf>) + 512u + 8u * sizeof(void *) + 64u;
+    return tt::try_alloc_probe(need);
+}
+
+/* returns every queued header (DONE, MOM_DONE), the clock to zero, paused; notes off */
+void stream_stop(Stream *s, std::deque<StreamBuf> *done_out = nullptr)
+{
+    std::optional<std::deque<StreamBuf>> local_done;
+    if (!done_out && try_deque_init_probe()) local_done.emplace();
+    std::deque<StreamBuf> *done = done_out ? done_out : (local_done ? &*local_done : nullptr);
+    if (done) {
+        {
+            tt::ScopedLock l(s->lock);
+            done->swap(s->q);
+            for (auto &b : *done) hdr_done(b.hdr);
+            s->off = 0;
+            s->playing = false;
+            s->base_ticks = s->base_ms = s->last_tick = 0;
+            s->idle = true;
+        }
+        pthread_cond_broadcast(&s->cv);
+        if (s->out->kind == PORT_SYNTH) release_owned_unlocked(s->out);
+        if (!done_out) for (auto &b : *done) callback(s->out, MOM_DONE, (DWORD_PTR)b.hdr);
+        return;
+    }
+    /* OOM fallback when !done_out: zero-alloc pop one-by-one under s->lock, firing MOM_DONE unlocked. */
+    for (;;) {
+        MIDIHDR_ *hdr = nullptr;
+        {
+            tt::ScopedLock l(s->lock);
+            if (s->q.empty()) {
+                s->off = 0;
+                s->playing = false;
+                s->base_ticks = s->base_ms = s->last_tick = 0;
+                s->idle = true;
+                break;
+            }
+            hdr = s->q.front().hdr;
+            s->q.pop_front();
+            hdr_done(hdr);
+            s->off = 0;
+            s->playing = false;
+            s->base_ticks = s->base_ms = s->last_tick = 0;
+            s->idle = true;
+        }
+        callback(s->out, MOM_DONE, (DWORD_PTR)hdr);
     }
     pthread_cond_broadcast(&s->cv);
     if (s->out->kind == PORT_SYNTH) release_owned_unlocked(s->out);
-    if (!done_out) for (auto *h : done) callback(s->out, MOM_DONE, (DWORD_PTR)h);
 }
 
 MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags, bool stream)
@@ -2164,9 +2199,9 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
 }
 static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
 {
-    auto *done = new (std::nothrow) std::vector<MIDIHDR_ *>();
+    auto *done = try_deque_init_probe() ? new (std::nothrow) std::deque<StreamBuf>() : nullptr;
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); });
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::deque<StreamBuf> *>(p); });
     CbInfo cb;
     {
         MidiOutUse u(h);
@@ -2189,7 +2224,7 @@ static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
             return MMSYSERR_NOERROR;
         }
     }
-    for (auto *hd : *done) fire_cb(cb, MOM_DONE, (DWORD_PTR)hd);
+    for (auto &b : *done) fire_cb(cb, MOM_DONE, (DWORD_PTR)b.hdr);
     done_undo.end();
     delete done;
     return MMSYSERR_NOERROR;
@@ -2700,9 +2735,9 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamRestart(HANDLE h)
 }
 static WINAPI MMRESULT tt_midiStreamStop(HANDLE h)
 {
-    auto *done = new (std::nothrow) std::vector<MIDIHDR_ *>();
+    auto *done = try_deque_init_probe() ? new (std::nothrow) std::deque<StreamBuf>() : nullptr;
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); });
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::deque<StreamBuf> *>(p); });
     CbInfo cb;
     {
         MidiOutUse u(h);
@@ -2711,7 +2746,7 @@ static WINAPI MMRESULT tt_midiStreamStop(HANDLE h)
         cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
         stream_stop(o->strm, done);
     }
-    for (auto *hd : *done) fire_cb(cb, MOM_DONE, (DWORD_PTR)hd);
+    for (auto &b : *done) fire_cb(cb, MOM_DONE, (DWORD_PTR)b.hdr);
     done_undo.end();
     delete done;
     return MMSYSERR_NOERROR;

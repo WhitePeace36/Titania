@@ -35,6 +35,7 @@
 #include "util/retire_obj.h"
 #include "util/retire_drain.h"
 #include "util/readlink_str.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "proclist.h"
 #include "thread_times.h"
@@ -1417,10 +1418,15 @@ void tt_thread_enum_tids(std::vector<DWORD> &out)
 {
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
-        if (t->tid) out.push_back((DWORD)t->tid);
-    for (tt_thread *t = ended_threads; t; t = t->next)
-        if (t->tid && t->handle_obj && __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE) > 0)
+        if (t->tid) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) return;
             out.push_back((DWORD)t->tid);
+        }
+    for (tt_thread *t = ended_threads; t; t = t->next)
+        if (t->tid && t->handle_obj && __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE) > 0) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) return;
+            out.push_back((DWORD)t->tid);
+        }
 }
 
 /* A thread's memory is one mapping, [guard][host syscall stack (x64)][signal alt stack][TEB]

@@ -286,6 +286,15 @@ struct proc_times_rec {
 };
 pthread_mutex_t proc_times_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const tt_object *, proc_times_rec> proc_times_map;
+static proc_times_rec *proc_times_get_or_add_locked(const tt_object *o)
+{
+    auto it = proc_times_map.find(o);
+    if (it == proc_times_map.end()) {
+        if (!tt::try_hash_insert_probe(proc_times_map)) return nullptr;
+        it = proc_times_map.emplace(o, proc_times_rec{}).first;
+    }
+    return &it->second;
+}
 
 bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint64_t *create_ft, DWORD tid = 0 /* one thread */, uint64_t *start = nullptr)
 {
@@ -376,8 +385,8 @@ tt_object *process_object(pid_t pid)
         uint64_t cft = 0, ut = 0, kt = 0, start = 0;
         if (!read_pid_stat_times(pid, &ut, &kt, &cft, 0, &start)) cft = tt_now_ft100();
         tt::ScopedLock lk(proc_times_lock);
-        if (proc_times_map.find(o) != proc_times_map.end() || tt::try_hash_insert_probe(proc_times_map))
-            proc_times_map[o] = { cft, 0, kt, ut, tt_proc_ours() ? start : 0, nullptr };
+        if (proc_times_rec *rec = proc_times_get_or_add_locked(o))
+            *rec = { cft, 0, kt, ut, tt_proc_ours() ? start : 0, nullptr };
     }
     return o;
 }
@@ -1783,8 +1792,8 @@ static void rthread_signal(tt_object *t, DWORD code)
     tt_obj_lock(t);
     if (!t->u.thread.ended && t->u.thread.byid) {   /* (a primary thread's end is in the page) */
         tt::ScopedLock lk(proc_times_lock);
-        uint64_t &e = proc_times_map[t].exit_ft;
-        if (!e) e = tt_now_ft100();
+        if (proc_times_rec *rec = proc_times_get_or_add_locked(t); rec && !rec->exit_ft)
+            rec->exit_ft = tt_now_ft100();
     }
     if (!t->u.thread.ended) { t->u.thread.exit_code = code; __atomic_store_n(&t->u.thread.ended, true, __ATOMIC_RELEASE); tt_obj_wake_locked(t); }
     tt_obj_unlock(t);
@@ -1976,15 +1985,16 @@ static void process_finish(tt_object *o, bool from_monitor)
         uint64_t ru_ut = (uint64_t)ru.ru_utime.tv_sec * 10000000ull + (uint64_t)ru.ru_utime.tv_usec * 10ull;
         uint64_t ru_kt = (uint64_t)ru.ru_stime.tv_sec * 10000000ull + (uint64_t)ru.ru_stime.tv_usec * 10ull;
         tt::ScopedLock lk(proc_times_lock);
-        proc_times_rec &rec = proc_times_map[o];
-        if (!rec.create_ft) rec.create_ft = exit_ft;   /* (process_object has it) */
-        rec.exit_ft = exit_ft >= rec.create_ft ? exit_ft : rec.create_ft;
-        if (have) {
-            rec.user_100ns = ru_ut >= stat_ut ? ru_ut : stat_ut;
-            rec.kernel_100ns = ru_kt >= stat_kt ? ru_kt : stat_kt;
-        } else if (have_stat) {
-            if (stat_ut > rec.user_100ns) rec.user_100ns = stat_ut;
-            if (stat_kt > rec.kernel_100ns) rec.kernel_100ns = stat_kt;
+        if (proc_times_rec *rec = proc_times_get_or_add_locked(o)) {
+            if (!rec->create_ft) rec->create_ft = exit_ft;   /* (process_object has it) */
+            rec->exit_ft = exit_ft >= rec->create_ft ? exit_ft : rec->create_ft;
+            if (have) {
+                rec->user_100ns = ru_ut >= stat_ut ? ru_ut : stat_ut;
+                rec->kernel_100ns = ru_kt >= stat_kt ? ru_kt : stat_kt;
+            } else if (have_stat) {
+                if (stat_ut > rec->user_100ns) rec->user_100ns = stat_ut;
+                if (stat_kt > rec->kernel_100ns) rec->kernel_100ns = stat_kt;
+            }
         }
     }
     /* Post job exit completions BEFORE signaling process waiters (Win11: WaitForSingleObject(hProcess)
@@ -2083,15 +2093,11 @@ void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel
 {
     if (!o) return;
     tt::ScopedLock lk(proc_times_lock);
-    auto it = proc_times_map.find(o);
-    if (it == proc_times_map.end()) {
-        if (!tt::try_hash_insert_probe(proc_times_map)) return;
-        it = proc_times_map.emplace(o, proc_times_rec{}).first;
-    }
-    proc_times_rec &rec = it->second;
-    if (create_ft && !rec.create_ft) rec.create_ft = create_ft;
-    if (kernel_100ns > rec.kernel_100ns) rec.kernel_100ns = kernel_100ns;
-    if (user_100ns > rec.user_100ns) rec.user_100ns = user_100ns;
+    proc_times_rec *rec = proc_times_get_or_add_locked(o);
+    if (!rec) return;
+    if (create_ft && !rec->create_ft) rec->create_ft = create_ft;
+    if (kernel_100ns > rec->kernel_100ns) rec->kernel_100ns = kernel_100ns;
+    if (user_100ns > rec->user_100ns) rec->user_100ns = user_100ns;
 }
 
 bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns)
@@ -2101,23 +2107,25 @@ bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, ui
     bool exited = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE);
     tt::ScopedLock lk(proc_times_lock);
     auto it = proc_times_map.find(o);
-    if (it == proc_times_map.end()) {
+    proc_times_rec *rec = (it != proc_times_map.end()) ? &it->second : nullptr;
+    if (!rec) {
         if (!exited) return false;
         uint64_t now = tt_now_ft100();
-        if (!tt::try_hash_insert_probe(proc_times_map)) {
+        rec = proc_times_get_or_add_locked(o);
+        if (!rec) {
             if (create_ft) *create_ft = now;
             if (exit_ft) *exit_ft = now;
             if (kernel_100ns) *kernel_100ns = 0;
             if (user_100ns) *user_100ns = 0;
             return true;
         }
-        it = proc_times_map.emplace(o, proc_times_rec{ now, 0, 0, 0 }).first;
+        rec->create_ft = now;
     }
-    if (exited && !it->second.exit_ft) it->second.exit_ft = tt_now_ft100();   /* (nobody saw it end; the same at every query) */
-    if (create_ft) *create_ft = it->second.create_ft;
-    if (exit_ft) *exit_ft = it->second.exit_ft;
-    if (kernel_100ns) *kernel_100ns = it->second.kernel_100ns;
-    if (user_100ns) *user_100ns = it->second.user_100ns;
+    if (exited && !rec->exit_ft) rec->exit_ft = tt_now_ft100();   /* (nobody saw it end; the same at every query) */
+    if (create_ft) *create_ft = rec->create_ft;
+    if (exit_ft) *exit_ft = rec->exit_ft;
+    if (kernel_100ns) *kernel_100ns = rec->kernel_100ns;
+    if (user_100ns) *user_100ns = rec->user_100ns;
     return exited;
 }
 
@@ -3535,7 +3543,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         extern void tt_pseudoconsole_attach_child(void *hpcon, pid_t child_pid, int child_pidfd);
         tt_pseudoconsole_attach_child(opt.pcon_handle, pid, pfd);
     }
-    { tt::ScopedLock lk(proc_times_lock); proc_times_map[o].create_ft = created; }
+    { tt::ScopedLock lk(proc_times_lock); if (proc_times_rec *rec = proc_times_get_or_add_locked(o)) rec->create_ft = created; }
     /* the primary thread: its own object (bug: the thread handle was the process object, so ResumeThread was the only
      * thread call that worked on it, a wait on it waited for the process, and dwThreadId was the process id) */
     t->u.thread.proc = o; t->u.thread.end_fd = end_pipe[0]; end_pipe[0] = -1;
@@ -3556,12 +3564,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         uint8_t w = probe_pe_wow64(opt.exe);
         if (w) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
     }
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the children list */
     {
         tt::ScopedLock l(children_lock);
         for (size_t i = 0; i < children.size(); )   /* drop children that have ended */
             if (__atomic_load_n(&children[i]->u.process.exited, __ATOMIC_ACQUIRE)) { tt_object_release(children[i]); children[i] = children.back(); children.pop_back(); } else i++;
-        children.push_back(o);
+        if (tt::try_vec_grow(children, children.size() + 1)) {
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the children list */
+            children.push_back(o);
+        }
     }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
@@ -5242,6 +5252,14 @@ static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life)
     }
     {
         tt::ScopedLock l(job_lock);
+        if (!tt::try_vec_grow(all_jobs, all_jobs.size() + 1)) {
+            l.unlock();
+            if (j->hold_fd >= 0) close(j->hold_fd);
+            if (j->life >= 0) close(j->life);
+            delete j;
+            tt_object_release(o);
+            return NULL;
+        }
         j->id = ++job_serial;
         j->obj = o;
         all_jobs.push_back(j);
@@ -5664,10 +5682,21 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
         free(cn);
         return J_NO_MEMORY;
     }
-    j->shm_fd = sfd; j->shm = shm; j->life = life; j->opened = cross_existed;
-    o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     {
         tt::ScopedLock l(job_lock);
+        if (!tt::try_vec_grow(all_jobs, all_jobs.size() + 1)) {
+            l.unlock();
+            if (shm) munmap(shm, sizeof(job_shm));
+            if (sfd >= 0) close(sfd);
+            if (life >= 0) close(life);
+            delete j;
+            making.unlock();
+            tt_object_release(o);
+            free(cn);
+            return J_NO_MEMORY;
+        }
+        j->shm_fd = sfd; j->shm = shm; j->life = life; j->opened = cross_existed;
+        o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
         j->id = id;
         j->obj = o;
         if (cross_existed) { job_opened_locked(j); job_sync_from_shm_locked(j); }
@@ -5733,10 +5762,20 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
             free(cn);
             return J_NO_MEMORY;
         }
-        nj->shm_fd = sfd; nj->shm = shm; nj->life = life; nj->opened = true;
-        no->u.custom.kind = 'J'; no->u.custom.data = nj; no->u.custom.destroy = job_destroy;
         {
             tt::ScopedLock l(job_lock);
+            if (!tt::try_vec_grow(all_jobs, all_jobs.size() + 1)) {
+                l.unlock();
+                if (shm) munmap(shm, sizeof(job_shm));
+                if (sfd >= 0) close(sfd);
+                if (life >= 0) close(life);
+                delete nj;
+                tt_object_release(no);
+                free(cn);
+                return J_NO_MEMORY;
+            }
+            nj->shm_fd = sfd; nj->shm = shm; nj->life = life; nj->opened = true;
+            no->u.custom.kind = 'J'; no->u.custom.data = nj; no->u.custom.destroy = job_destroy;
             nj->id = ++job_serial;
             nj->obj = no;
             job_opened_locked(nj);

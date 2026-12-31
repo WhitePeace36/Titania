@@ -1161,12 +1161,16 @@ public:
                     relock_rate = cur_rate;
                 } else {
                     impl = new (std::nothrow) SourceVoice(v);
-                    if (!impl) { v->sends.clear(); hr = E_OUTOFMEMORY; break; }
+                    if (!impl || !e->voices.try_push_back(v)) {
+                        delete static_cast<SourceVoice *>(impl);
+                        v->sends.clear();
+                        hr = E_OUTOFMEMORY;
+                        break;
+                    }
                     v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
                     v->fx.swap(nfx.vec());
                     v->fx_rate = fx_rate;
                     v->presize_dsp(cur_rate, !v->fx.empty());
-                    e->voices.push_back(v);
                     if (e->voices.size() > e->order.capacity()) (void)tt::try_vec_grow(e->order, e->voices.size());
                     v_undo.end();
                     break;
@@ -1218,7 +1222,8 @@ public:
                 hr = set_sends(e, v, ssnap);
                 if (hr == S_OK) {
                     impl = new (std::nothrow) SubmixVoice(v);
-                    if (!impl) {
+                    if (!impl || !tt::try_vec_grow(e->sorted_subs, e->sorted_subs.size() + 1) || !e->voices.try_push_back(v)) {
+                        delete static_cast<SubmixVoice *>(impl);
                         delete v;
                         hr = E_OUTOFMEMORY;
                     } else {
@@ -1226,7 +1231,6 @@ public:
                         v->fx.swap(nfx.vec());
                         v->fx_rate = rate;
                         v->presize_dsp(e->out_rate(v), !v->fx.empty());
-                        e->voices.push_back(v);
                         e->add_submix_sorted(v);
                         if (e->voices.size() > e->order.capacity()) (void)tt::try_vec_grow(e->order, e->voices.size());
                     }
@@ -1294,7 +1298,8 @@ public:
             } else {
                 v->out_ch = out_ch;
                 impl = new (std::nothrow) MasteringVoice(v);
-                if (!impl) {
+                if (!impl || !e->voices.try_push_back(v)) {
+                    delete static_cast<MasteringVoice *>(impl);
                     hr = E_OUTOFMEMORY;
                 } else {
                     v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
@@ -1303,7 +1308,6 @@ public:
                         v->fx_rate = v->in_rate;
                     }
                     v->presize_dsp(v->in_rate, !v->fx.empty());
-                    e->voices.push_back(v);
                     if (e->voices.size() > e->order.capacity()) (void)tt::try_vec_grow(e->order, e->voices.size());
                     e->master = v;
                     need_sync = e->running;

@@ -1561,7 +1561,10 @@ static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
     if (!h) { tt_ctrl_c_set_ignored(add != FALSE); return TRUE; }
     tt::ScopedLock l(ctrl_lock);
     if (add) {
-        if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!ctrl_start_locked() || !tt::try_vec_grow(ctrl_handlers, ctrl_handlers.size() + 1)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         ctrl_handlers.push_back(h);
         __atomic_store_n(&ctrl_any, 1, __ATOMIC_RELEASE);
         return TRUE;

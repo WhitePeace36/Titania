@@ -2753,7 +2753,10 @@ static BOOL flash(HWND h, DWORD flags, UINT count, DWORD ms, bool tick = false)
         else if (tick) return 0;   /* another thread stopped it meanwhile */
         else if (start) {
             std::erase_if(flashings, [](const flashing &e) { return !tt_window_get(e.h); });   /* destroyed while they flashed */
-            flashings.push_back({ h, flags, count });
+            if (tt::try_vec_grow(flashings, flashings.size() + 1))
+                flashings.push_back({ h, flags, count });
+            else
+                start = false;
         }
         w->flash_state = next;
     }

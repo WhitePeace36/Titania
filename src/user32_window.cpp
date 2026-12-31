@@ -3879,21 +3879,38 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
         x->zorder = ++zorder_bottom;
         if (x->zlist_kind) zlist_insert_back_locked(x);
     };
-    auto collect_nontopmost_owners = [&](tt_window *x, std::vector<tt_window *> &owners) {
-        tt_window *cur = x;
-        for (int d = 0; d < 32 && cur->owner; d++) {
-            tt_window *ow = tt_window_get(cur->owner);
-            for (int k = 0; ow && ow->parent && k < 64; k++) ow = tt_window_get(ow->parent);
+    struct OwnerChain {
+        tt_window *inline_buf[32];
+        size_t inline_n = 0;
+        std::vector<tt_window *> extra;
+        bool push(tt_window *ow) {
+            if (inline_n < 32) { inline_buf[inline_n++] = ow; return true; }
+            if (!tt::try_vec_grow(extra, extra.size() + 1)) return false;
+            extra.push_back(ow);
+            return true;
+        }
+        size_t size() const { return inline_n + extra.size(); }
+        tt_window *operator[](size_t i) const { return i < inline_n ? inline_buf[i] : extra[i - inline_n]; }
+    };
+    auto collect_nontopmost_owners = [&](tt_window *x, OwnerChain &owners) {
+        tt_window *cur = x, *hare = x;
+        while (cur && cur->owner) {
+            tt_window *ow = tt_window_get(owner_root_locked(cur));
             if (!ow || ow == cur || ow->destroyed || (ow->exstyle & 0x8u)) break;
-            owners.push_back(ow);
+            if (!owners.push(ow)) break;
             cur = ow;
+            for (int step = 0; step < 2 && hare && hare->owner; step++) {
+                tt_window *hw = tt_window_get(owner_root_locked(hare));
+                hare = (hw && hw != hare && !hw->destroyed && !(hw->exstyle & 0x8u)) ? hw : nullptr;
+            }
+            if (hare && cur == hare) break;
         }
     };
     auto raise_nontopmost_owners = [&](tt_window *x) {
         if (no_owner_zorder || !x->owner) return;
-        std::vector<tt_window *> owners;
+        OwnerChain owners;
         collect_nontopmost_owners(x, owners);
-        for (int i = (int)owners.size() - 1; i >= 0; i--) {
+        for (size_t i = owners.size(); i-- > 0; ) {
             if (tt_window *lt = lowest_topmost_locked(owners[i])) insert_below_locked(owners[i], lt);
             else place_top(owners[i]);
             place_owned_above_locked(owners[i], nullptr);
@@ -3976,13 +3993,14 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             unpromote_owners_locked(w);
         }
         if (toplevel && !no_owner_zorder && w->owner) {
-            std::vector<tt_window *> owners;
+            OwnerChain owners;
             collect_nontopmost_owners(w, owners);
-            if (!owners.empty()) {
-                for (tt_window *ow : owners) promoted_owners.erase(ow->hwnd);
-                tt_window *base = owners.back();
+            size_t n = owners.size();
+            if (n > 0) {
+                for (size_t i = 0; i < n; i++) promoted_owners.erase(owners[i]->hwnd);
+                tt_window *base = owners[n - 1];
                 place_bottom(base);
-                for (int i = (int)owners.size() - 2; i >= 0; i--) {
+                for (size_t i = n - 1; i-- > 0; ) {
                     insert_above_locked(owners[i], base);
                     base = owners[i];
                 }

@@ -182,8 +182,10 @@ static void broadcast_local_targets(std::vector<HWND> &list)
     pthread_mutex_lock(&win_lock);
     sorted_children(NULL, list);
     FOR_WINDOWS(c) {
-        if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->message_only && c->parent && (c->style & WS_POPUP))
+        if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->message_only && c->parent && (c->style & WS_POPUP)) {
+            if (!tt::try_vec_grow(list, list.size() + 1)) break;
             list.push_back(c->hwnd);
+        }
     }
     pthread_mutex_unlock(&win_lock);
 }

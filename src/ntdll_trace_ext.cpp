@@ -302,6 +302,7 @@ static WINAPI NTSTATUS tt_RtlInitializeStackTraceDataBase(void *commit_base, SIZ
         }
     }
     if (g_stdb.records.size() >= 0xFFFFu) return 0;
+    if (!tt::try_vec_grow(g_stdb.records, g_stdb.records.size() + 1)) return 0;
     StackTraceRecord rec = {};
     rec.trace_count = 1;
     rec.index = (USHORT)(g_stdb.records.size() + 1);
@@ -325,7 +326,8 @@ static WINAPI NTSTATUS tt_RtlQueryProcessBackTraceInformation(RTL_DEBUG_INFO_ *b
         committed = g_stdb.committed;
         reserved = g_stdb.reserved;
         lookups = g_stdb.lookups;
-        snap = g_stdb.records;
+        if (!tt::try_vec_grow(snap, g_stdb.records.size())) return ST_NO_MEMORY;
+        snap.assign(g_stdb.records.begin(), g_stdb.records.end());
     }
 
     SIZE_T need = offsetof(RTL_PROCESS_BACKTRACES_, BackTraces);
@@ -594,7 +596,18 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
     db->Refs = 1;
     db->Destroying = false;
     __atomic_store_n(&db->Magic, kTraceDbMagic, __ATOMIC_RELEASE);
-    { tt::ScopedLock l(g_trace_db_lock); g_trace_dbs.insert(db); }
+    {
+        tt::ScopedLock l(g_trace_db_lock);
+        if (!tt::try_hash_insert_probe(g_trace_dbs)) {
+            l.unlock();
+            __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
+            pthread_mutex_destroy(&db->Lock);
+            tt_heap_free(db->Buckets);
+            tt_heap_free(db);
+            return nullptr;
+        }
+        g_trace_dbs.insert(db);
+    }
     return db;
 }
 
@@ -1356,6 +1369,7 @@ bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *
         if (off > cl->size || slen > cl->size - off || alpc_cl_range_overlaps(cl.p, off, slen))
             return false;
     }
+    if (!tt::try_deque_push_ok(cl->queued)) return false;
     BYTE *base = (BYTE *)cl->buffer + off;
     ALPC_MSG_ATTR_HDR_ attr{ cl->attr_flags, 0 };
     if (!tt_poke_copy(base, &attr, sizeof(attr))) return false;

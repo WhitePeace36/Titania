@@ -1826,16 +1826,16 @@ extern "C" void tt_alt_res_unload(HMODULE h)
 {
     if (!h) return;
     tt_cursoricon_module_gone(h);
-    std::vector<HMODULE> to_free;
+    std::unordered_map<USHORT, AltResEntry> loaded;
     {
         tt::ScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
         if (it != g_alt_res_map.end()) {
-            for (const auto &kv : it->second.loaded) to_free.push_back(kv.second.alt_mod);
+            loaded.swap(it->second.loaded);
             g_alt_res_map.erase(it);
         }
     }
-    for (HMODULE alt : to_free) free_alt_mod(alt);
+    for (const auto &kv : loaded) free_alt_mod(kv.second.alt_mod);
 }
 
 /* NLS2-2 (Win11 26100 RUN23 GI 4): resolve MUI satellite for resource lookup on a module with a MUI config.
@@ -2040,15 +2040,15 @@ static WINAPI BOOLEAN tt_LdrUnloadAlternateResourceModuleEx(HMODULE h, ULONG fla
 {
     (void)flags;
     if (!h) return FALSE;
-    std::vector<HMODULE> to_free;
+    std::unordered_map<USHORT, AltResEntry> loaded;
     {
         tt::ScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
         if (it == g_alt_res_map.end() || it->second.loaded.empty()) return FALSE;
-        for (const auto &kv : it->second.loaded) to_free.push_back(kv.second.alt_mod);
+        loaded.swap(it->second.loaded);
         g_alt_res_map.erase(it);
     }
-    for (HMODULE m : to_free) free_alt_mod(m);
+    for (const auto &kv : loaded) free_alt_mod(kv.second.alt_mod);
     return TRUE;
 }
 
@@ -2059,14 +2059,13 @@ static WINAPI BOOLEAN tt_LdrUnloadAlternateResourceModule(HMODULE h)
 
 static WINAPI BOOLEAN tt_LdrFlushAlternateResourceModules(void)
 {
-    std::vector<HMODULE> mods;
+    std::unordered_map<HMODULE, AltResModState> flushed;
     {
         tt::ScopedLock l(g_alt_res_lock);
-        for (const auto &kv : g_alt_res_map)
-            for (const auto &skv : kv.second.loaded) mods.push_back(skv.second.alt_mod);
-        g_alt_res_map.clear();
+        flushed.swap(g_alt_res_map);
     }
-    for (HMODULE m : mods) free_alt_mod(m);
+    for (const auto &kv : flushed)
+        for (const auto &skv : kv.second.loaded) free_alt_mod(skv.second.alt_mod);
     return TRUE;
 }
 
@@ -2527,6 +2526,10 @@ static WINAPI NTSTATUS tt_LdrAddLoadAsDataTable(void *module, const WCHAR *file_
             pthread_mutex_unlock(&g_ladt_mu);
             return ST_SUCCESS;
         }
+    }
+    if (!tt::try_vec_grow(g_ladt, g_ladt.size() + 1)) {
+        pthread_mutex_unlock(&g_ladt_mu);
+        return ST_NO_MEMORY;
     }
     g_ladt.push_back({ module, std::move(path), size, handle, flags });
     pthread_mutex_unlock(&g_ladt_mu);

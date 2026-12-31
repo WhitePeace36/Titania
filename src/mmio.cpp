@@ -326,13 +326,45 @@ static mmio *open_files;
 static mmio *retired_mmios;
 static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
 static void mmio_free(mmio *m);
+static void mmio_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(mmio_retire_hook, mmio_drain_retired)
+static void mmio_repush_list(void *p)
+{
+    auto *list = static_cast<mmio *>(p);
+    if (!list) return;
+    mmio *tail = list;
+    while (tail->next_open) tail = tail->next_open;
+    mmio *h = __atomic_load_n(&retired_mmios, __ATOMIC_RELAXED);
+    do { tail->next_open = h; }
+    while (!__atomic_compare_exchange_n(&retired_mmios, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&mmio_retire_hook);
+}
 static void mmio_drain_retired(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_mmios, __ATOMIC_RELAXED), 1)) return;
-    mmio *list = __atomic_exchange_n(&retired_mmios, (mmio *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { mmio *n = list->next_open; mmio_free(list); list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_mmios, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&mmio_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, mmio_repush_list, /*at_end=*/true);
+    mmio *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_mmios, (mmio *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        mmio *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_open;
+            cur->next_open = nullptr;
+            repush.held(list);
+        }
+        mmio_free(cur);
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(mmio_retire_hook, mmio_drain_retired)
 static HANDLE publish(mmio *m, tt::UnwindUndo *u = nullptr)
 {
     mmio_drain_retired();

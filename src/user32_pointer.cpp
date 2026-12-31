@@ -590,9 +590,11 @@ static void collect_pointer_history_locked(UINT32 pointerId, DWORD query_type, s
                         min_seq = st_it->second.start_seq;
                         max_count = st_it->second.count;
                     }
+                    if (!tt::try_vec_grow(out, out.size() + 1)) return;
                     out.push_back(&c);
                 } else if (pi.pointerType == matched_type && f.sourceDevice == matched_dev) {
                     if (pi.pointerFlags & (POINTER_FLAG_UP_ | POINTER_FLAG_CANCELED_)) return;
+                    if (!tt::try_vec_grow(out, out.size() + 1)) return;
                     out.push_back(&c);
                 }
                 if (max_count && out.size() >= max_count) return;
@@ -630,7 +632,8 @@ static void notify_device_change(HANDLE dev, DWORD flag)
             dev_notify_windows[i] = dev_notify_windows.back();
             dev_notify_windows.pop_back();
         } else {
-            targets.push_back(dev_notify_windows[i].hwnd);
+            if (tt::try_vec_grow(targets, targets.size() + 1))
+                targets.push_back(dev_notify_windows[i].hwnd);
             i++;
         }
     }
@@ -937,7 +940,11 @@ static WINAPI BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *en
     avail = (UINT32)hist.size();
     if (out && cap) {
         UINT32 n = cap < avail ? cap : avail;
-        snap.reserve(n);
+        if (!tt::try_vec_grow(snap, n)) {
+            pthread_mutex_unlock(&pointer_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         for (UINT32 i = 0; i < n; i++) snap.push_back(*hist[i]);
     }
     pthread_mutex_unlock(&pointer_lock);
@@ -968,12 +975,10 @@ static WINAPI BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *poin
     int fi = find_latest_frame_locked(id, query_type, &ci);
     if (fi < 0) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
     const auto &f = frame_ring[(size_t)fi];
-    std::vector<const FrameContact *> matched;
-    matched.reserve(f.contacts.size());
+    needed = 0;
     for (const auto &c : f.contacts) {
-        if (type_matches(query_type, contact_pinfo(c).pointerType)) matched.push_back(&c);
+        if (type_matches(query_type, contact_pinfo(c).pointerType)) needed++;
     }
-    needed = (UINT32)matched.size();
     if (!out) {
         pthread_mutex_unlock(&pointer_lock);
         memcpy(pointerCount, &needed, sizeof needed);
@@ -985,8 +990,14 @@ static WINAPI BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *poin
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
-    snap.reserve(needed);
-    for (UINT32 i = 0; i < needed; i++) snap.push_back(*matched[i]);
+    if (!tt::try_vec_grow(snap, needed)) {
+        pthread_mutex_unlock(&pointer_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    for (const auto &c : f.contacts) {
+        if (type_matches(query_type, contact_pinfo(c).pointerType)) snap.push_back(c);
+    }
     pthread_mutex_unlock(&pointer_lock);
     for (UINT32 i = 0; i < needed; i++)
         copy_contact_to_buf(snap[i], query_type, (uint8_t *)out + i * esz);
