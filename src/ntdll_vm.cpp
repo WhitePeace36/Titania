@@ -31,6 +31,7 @@
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/counting_bloom.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -464,50 +465,11 @@ NTSTATUS view_access(ULONG prot, ULONG sec, DWORD *access)
 }
 struct known_sec_meta { dev_t dev; ino_t ino; std::u16string win_path; };
 struct image_view_meta { void *base; size_t size; std::u16string win_path; dev_t dev; ino_t ino; bool has_file; };
-struct vm_meta_bloom {
-    uint64_t bits = 0;
-    size_t count = 0;
-    size_t bit_cnt[64] = {};
-    static inline uint64_t hash_key(uintptr_t k)
-    {
-        uint64_t x = (uint64_t)k * 0x9e3779b97f4a7c15ull;
-        return x ^ (x >> 33);
-    }
-    bool has_any() const { return __atomic_load_n(&count, __ATOMIC_ACQUIRE) != 0; }
-    bool may_match(uintptr_t k) const
-    {
-        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
-        uint64_t b = __atomic_load_n(&bits, __ATOMIC_ACQUIRE);
-        uint64_t x = hash_key(k);
-        uint64_t m = (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
-        return (b & m) == m;
-    }
-    void add_locked(uintptr_t k)
-    {
-        uint64_t x = hash_key(k);
-        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
-        uint64_t nb = bits;
-        if (++bit_cnt[b0] == 1) nb |= (1ull << b0);
-        if (b1 != b0 && ++bit_cnt[b1] == 1) nb |= (1ull << b1);
-        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
-        __atomic_store_n(&count, count + 1, __ATOMIC_RELEASE);
-    }
-    void remove_locked(uintptr_t k)
-    {
-        uint64_t x = hash_key(k);
-        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
-        uint64_t nb = bits;
-        if (bit_cnt[b0] && --bit_cnt[b0] == 0) nb &= ~(1ull << b0);
-        if (b1 != b0 && bit_cnt[b1] && --bit_cnt[b1] == 0) nb &= ~(1ull << b1);
-        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
-        if (count) __atomic_store_n(&count, count - 1, __ATOMIC_RELEASE);
-    }
-};
 pthread_rwlock_t image_view_meta_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<tt_object *, known_sec_meta> *known_secs_map;
 std::map<uintptr_t, image_view_meta> *image_views_meta;
-vm_meta_bloom known_secs_bloom;
-vm_meta_bloom image_views_meta_bloom;
+tt::CountingBloom<4096> known_secs_bloom;
+tt::CountingBloom<4096> image_views_meta_bloom;
 
 std::u16string known_dll_win_path(const std::string &dll, bool wow64)
 {
@@ -1203,8 +1165,16 @@ static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
 {
     return tt_wow64_out(open_section(out, access, oa, __builtin_return_address(0)), out, oa);
 }
-static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
-                                             const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)
+static WINAPI __attribute__((noinline, cold)) void trace_map_view_fail_ms(HANDLE sec, void *want, int64_t off_val, SIZE_T wsz, ULONG alloc_type, ULONG prot, NTSTATUS st)
+{
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned map_fail_n[64];
+    if (tt_trace_budget(&map_fail_n[(unsigned)st % 64u], "NtMapViewOfSection failures"))
+        TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
+                 sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+}
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_map_view_of_section_ms(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
+                                                                                   const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot, const void *ra)
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
@@ -1220,21 +1190,21 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
     uintptr_t hi = 0;
     NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER :
                   !zero_bits_limit(zero_bits, &hi) ? ST_INVALID_PARAMETER :
-                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit, __builtin_return_address(0));
+                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit, ra);
     if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
         if (!tt_poke_copy(base, &local_base, sizeof local_base) || !tt_poke_copy(size, &local_size, sizeof local_size)) {
             (alloc_type & 0x4000u /* MEM_REPLACE_PLACEHOLDER */) ? (void)tt_vm_unmap_view_preserve(local_base) : (void)unmap_view(process, local_base);
             st = ST_ACCESS_VIOLATION;
         }
     }
-    if (__builtin_expect(tt_debug, 0) && st < 0) {
-        extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned map_fail_n[64];
-        if (tt_trace_budget(&map_fail_n[(unsigned)st % 64u], "NtMapViewOfSection failures"))
-            TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
-                     sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
-    }
+    if (__builtin_expect(tt_debug, 0) && st < 0)
+        trace_map_view_fail_ms(sec, want, off_val, wsz, alloc_type, prot, st);
     return st;
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
+                                                     const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)
+{
+    return nt_map_view_of_section_ms(sec, process, base, zero_bits, commit, offset, size, inherit, alloc_type, prot, __builtin_return_address(0));
 }
 /* the COFF machine of a SEC_IMAGE section's file (0: not an image section, or unreadable) */
 static USHORT section_image_machine(HANDLE sec)
@@ -1341,21 +1311,30 @@ static WINAPI NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process
     }
     return trace(st);
 }
-static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
-                                               ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)
+static WINAPI TT_NOSP NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
+                                                       ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
     return nt_map_view_of_section_ex_impl(sec, process, base, offset, size, alloc_type, prot, params, count, true);
 }
-static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
+static WINAPI __attribute__((noinline, cold)) void trace_unmap_view_fail_ms(HANDLE process, void *addr, NTSTATUS st)
 {
-    NTSTATUS st = unmap_view(process, addr);
-    if (__builtin_expect(tt_debug, 0) && st < 0) {
-        extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned unmap_fail_n[64];
-        if (tt_trace_budget(&unmap_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSection failures"))
-            TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
-    }
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned unmap_fail_n[64];
+    if (tt_trace_budget(&unmap_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSection failures"))
+        TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
+}
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_unmap_view_of_section_ms(HANDLE process, void *addr)
+{
+    NTSTATUS st = (process == (HANDLE)(LONG_PTR)-1)
+        ? (tt_unmap_view_local(addr, false) ? ST_SUCCESS : tt_memory_unmap_refused(addr))
+        : unmap_view(process, addr);
+    if (__builtin_expect(tt_debug, 0) && st < 0)
+        trace_unmap_view_fail_ms(process, addr, st);
     return st;
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
+{
+    return nt_unmap_view_of_section_ms(process, addr);
 }
 /* flags: MEM_UNMAP_WITH_TRANSIENT_BOOST (1) changes nothing here; MEM_PRESERVE_PLACEHOLDER (2): a view mapped into a
  * placeholder becomes the placeholder again (this process only) */
@@ -1365,16 +1344,28 @@ static NTSTATUS unmap_view_preserve(HANDLE process, void *addr)
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     return pid ? ST_NOT_SUPPORTED : tt_vm_unmap_view_preserve(addr);
 }
-static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULONG flags)
+static WINAPI __attribute__((noinline, cold)) void trace_unmap_view_ex_fail_ms(HANDLE process, void *addr, ULONG flags, NTSTATUS st)
 {
-    NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER : (flags & 2) ? unmap_view_preserve(process, addr) : unmap_view(process, addr);
-    if (__builtin_expect(tt_debug, 0) && st < 0) {
-        extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned unmapex_fail_n[64];
-        if (tt_trace_budget(&unmapex_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSectionEx failures"))
-            TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
-    }
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned unmapex_fail_n[64];
+    if (tt_trace_budget(&unmapex_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSectionEx failures"))
+        TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
+}
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_unmap_view_of_section_ex_ms(HANDLE process, void *addr, ULONG flags)
+{
+    NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER
+                : (flags & 2u) ? unmap_view_preserve(process, addr)
+                : (process == (HANDLE)(LONG_PTR)-1)
+                  ? (tt_unmap_view_local(addr, false) ? ST_SUCCESS : tt_memory_unmap_refused(addr))
+                  : unmap_view(process, addr);
+    if (__builtin_expect(tt_debug, 0) && st < 0)
+        trace_unmap_view_ex_fail_ms(process, addr, flags, st);
     return st;
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULONG flags)
+{
+    if (__builtin_expect((flags & ~3u) != 0 && !tt_debug, 0)) return ST_INVALID_PARAMETER;
+    return nt_unmap_view_of_section_ex_ms(process, addr, flags);
 }
 void tt_known_sec_forget(tt_object *obj) { forget_known_sec(obj); }
 void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size) { record_image_view_meta(sec_obj, base, size); }
@@ -1384,7 +1375,7 @@ void tt_image_view_meta_forget(const void *base) { forget_image_view_meta(base);
  * verifying the region is still a live MEM_IMAGE view at the recorded AllocationBase. */
 bool tt_image_view_win_path(const void *addr, std::u16string *out)
 {
-    if (!image_views_meta_bloom.has_any()) return false;
+    if (image_views_meta_bloom.empty()) return false;
     void *ebase = nullptr;
     std::u16string wp;
     {
