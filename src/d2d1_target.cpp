@@ -2244,6 +2244,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
         if (angle > 3) return E_INVALIDARG;
         FLock l(rt->factory);
         Mat m = rot[(angle + (sideways ? 1 : 0)) & 3], saved = rt->xf;
+        if (!tt::try_vec_grow(saved_xfs, saved_xfs.size() + 1u)) return E_OUTOFMEMORY;
         saved_xfs.push_back(saved);
         m._31 = x - (m._11 * x + m._21 * y); m._32 = y - (m._12 * x + m._22 * y);
         rt->xf = mul(m, saved);

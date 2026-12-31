@@ -1426,13 +1426,23 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     }
     Figure &fig() { return path->figs.data()[path->figs.size() - 1]; }
     uint8_t flag() const { return seg_flags & D2D1_PATH_SEGMENT_FORCE_UNSTROKED ? SEG_UNSTROKED : 0; }
-    void add_bezier_locked(const D2D1_BEZIER_SEGMENT &b)
+    bool add_bezier_locked(const D2D1_BEZIER_SEGMENT &b)
     {
-        fig().pts.push_back({ b.point1.x, b.point1.y });
-        fig().pts.push_back({ b.point2.x, b.point2.y });
-        fig().pts.push_back({ b.point3.x, b.point3.y });
-        fig().segs.push_back(SEG_BEZIER | flag());
+        Figure &fg = fig();
+        size_t need_pts = 0, need_segs = 0;
+        if (__builtin_add_overflow(fg.pts.size(), (size_t)3u, &need_pts) ||
+            __builtin_add_overflow(fg.segs.size(), (size_t)1u, &need_segs) ||
+            !tt::try_vec_grow(fg.pts, need_pts) ||
+            !tt::try_vec_grow(fg.segs, need_segs)) {
+            if (error == S_OK) error = E_OUTOFMEMORY;
+            return false;
+        }
+        fg.pts.push_back({ b.point1.x, b.point1.y });
+        fg.pts.push_back({ b.point2.x, b.point2.y });
+        fg.pts.push_back({ b.point3.x, b.point3.y });
+        fg.segs.push_back(SEG_BEZIER | flag());
         segments++;
+        return true;
     }
     void WINAPI SetFillMode(UINT32 mode) override
     {
@@ -1457,6 +1467,10 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
         if (closed) return;
         if (in_figure) { if (error == S_OK) error = D2DERR_WRONG_STATE; return; }
         Figure f;
+        if (!tt::try_vec_grow(f.pts, 1u) || !tt::try_vec_grow(path->figs, path->figs.size() + 1u)) {
+            if (error == S_OK) error = E_OUTOFMEMORY;
+            return;
+        }
         f.pts.push_back({ p.x, p.y });
         f.filled = begin != D2D1_FIGURE_BEGIN_HOLLOW;
         path->figs.push_back(std::move(f));
@@ -1492,7 +1506,16 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             }
             FLock l(factory);
             if (!check_open()) return;
-            for (UINT32 i = 0; i < k; i++) { fig().pts.push_back({ tmp.p[i].x, tmp.p[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
+            Figure &fg = fig();
+            size_t need_pts = 0, need_segs = 0;
+            if (__builtin_add_overflow(fg.pts.size(), (size_t)k, &need_pts) ||
+                __builtin_add_overflow(fg.segs.size(), (size_t)k, &need_segs) ||
+                !tt::try_vec_grow(fg.pts, need_pts) ||
+                !tt::try_vec_grow(fg.segs, need_segs)) {
+                if (error == S_OK) error = E_OUTOFMEMORY;
+                return;
+            }
+            for (UINT32 i = 0; i < k; i++) { fg.pts.push_back({ tmp.p[i].x, tmp.p[i].y }); fg.segs.push_back(SEG_LINE | flag()); segments++; }
             off += k;
         }
     }

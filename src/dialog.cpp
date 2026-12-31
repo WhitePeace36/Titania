@@ -113,17 +113,22 @@ inline __attribute__((always_inline)) dlg_ref ensure_info(HWND h)
             if (w && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
                 d = new (std::nothrow) dialog();
                 if (d) {
-                    __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
-                    dialogs[h] = d;
-                    dlg_bloom.add_seq_cst_locked((uintptr_t)h);
-                    /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
-                    if (__atomic_load_n(&w->destroyed, __ATOMIC_SEQ_CST)) {
-                        dialogs.erase(h);
-                        dlg_bloom.remove_locked((uintptr_t)h);
-                        d->dead = true;
-                        __atomic_sub_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
+                    if (!tt::try_hash_insert_probe(dialogs)) {
                         drop = d;
                         d = nullptr;
+                    } else {
+                        __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
+                        dialogs[h] = d;
+                        dlg_bloom.add_seq_cst_locked((uintptr_t)h);
+                        /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
+                        if (__atomic_load_n(&w->destroyed, __ATOMIC_SEQ_CST)) {
+                            dialogs.erase(h);
+                            dlg_bloom.remove_locked((uintptr_t)h);
+                            d->dead = true;
+                            __atomic_sub_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
+                            drop = d;
+                            d = nullptr;
+                        }
                     }
                 }
             }

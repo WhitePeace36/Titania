@@ -3309,9 +3309,11 @@ HRESULT Factory::GetRegisteredEffects(GUID *out, UINT32 n, UINT32 *returned, UIN
         UINT32 custom_n = reg ? (UINT32)reg->list.size() : 0;
         total = EFFECTS + custom_n;
         UINT32 k = out ? std::min(n, total) : 0;
-        list.reserve(k);
-        for (UINT32 i = 0; i < k; i++)
-            list.push_back(i < EFFECTS ? effects[i].clsid : reg->list[i - EFFECTS]->clsid);
+        if (k) {
+            if (!tt::try_vec_grow(list, k)) return E_OUTOFMEMORY;
+            for (UINT32 i = 0; i < k; i++)
+                list.push_back(i < EFFECTS ? effects[i].clsid : reg->list[i - EFFECTS]->clsid);
+        }
     }
     if (!list.empty()) {
         if (!tt_mem_writable(out, list.size() * sizeof(GUID))) return E_INVALIDARG;

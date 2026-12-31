@@ -37,35 +37,70 @@ static inline bool ascii_isxdigit(unsigned char c) { return ascii_isdigit(c) || 
 /* ------------------------------------------------------------------ interned strings */
 
 static pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::deque<std::u16string> *intern_tab;
+static std::vector<std::u16string *> *intern_tab;
 static std::unordered_map<std::u16string_view, uint32_t> *intern_idx;
 
 uint32_t intern(const std::u16string &s)
 {
     if (s.empty()) return 0;
-    tt::ScopedLock l(intern_lock);
-    if (!intern_tab) {
-        intern_tab = new (std::nothrow) std::deque<std::u16string>();
-        intern_idx = new (std::nothrow) std::unordered_map<std::u16string_view, uint32_t>();
-        if (!intern_tab || !intern_idx) {
-            delete intern_tab; intern_tab = nullptr;
-            delete intern_idx; intern_idx = nullptr;
-            return 0;
+    {
+        tt::ScopedLock l(intern_lock);
+        if (intern_idx) {
+            auto it = intern_idx->find(std::u16string_view(s));
+            if (it != intern_idx->end()) return it->second;
         }
-        intern_tab->push_back(u"");
     }
-    auto it = intern_idx->find(std::u16string_view(s));
-    if (it != intern_idx->end()) return it->second;
-    if (intern_tab->size() >= (size_t)UINT32_MAX) return 0;
-    uint32_t id = (uint32_t)intern_tab->size();
-    intern_tab->push_back(s);
-    intern_idx->emplace(std::u16string_view(intern_tab->back()), id);
-    return id;
+    std::u16string *copy = new (std::nothrow) std::u16string();
+    if (!copy || !tt::try_str_reserve(*copy, s.size())) {
+        delete copy;
+        return 0;
+    }
+    copy->assign(s);
+    uint32_t ret = 0;
+    {
+        tt::ScopedLock l(intern_lock);
+        if (!intern_tab) {
+            auto *tab = new (std::nothrow) std::vector<std::u16string *>();
+            auto *idx = new (std::nothrow) std::unordered_map<std::u16string_view, uint32_t>();
+            auto *empty_s = new (std::nothrow) std::u16string();
+            if (!tab || !idx || !empty_s || !tt::try_vec_grow(*tab, 1u)) {
+                delete empty_s;
+                delete tab;
+                delete idx;
+                tab = nullptr;
+            } else {
+                tab->push_back(empty_s);
+                intern_tab = tab;
+                intern_idx = idx;
+            }
+        }
+        if (intern_tab && intern_idx) {
+            auto it = intern_idx->find(std::u16string_view(*copy));
+            if (it != intern_idx->end()) {
+                ret = it->second;
+            } else if (intern_tab->size() < (size_t)UINT32_MAX &&
+                       tt::try_vec_grow(*intern_tab, intern_tab->size() + 1u) &&
+                       tt::try_hash_insert_probe(*intern_idx)) {
+                uint32_t id = (uint32_t)intern_tab->size();
+                intern_tab->push_back(copy);
+                intern_idx->emplace(std::u16string_view(*copy), id);
+                copy = nullptr;
+                ret = id;
+            }
+        }
+    }
+    delete copy;
+    return ret;
 }
 std::u16string interned(uint32_t i)
 {
+    std::u16string out;
     tt::ScopedLock l(intern_lock);
-    return intern_tab && i < intern_tab->size() ? (*intern_tab)[i] : std::u16string();
+    if (intern_tab && i < intern_tab->size() && (*intern_tab)[i]) {
+        const std::u16string &src = *(*intern_tab)[i];
+        if (tt::try_str_reserve(out, src.size())) out.assign(src);
+    }
+    return out;
 }
 
 /* ------------------------------------------------------------------ code pages */

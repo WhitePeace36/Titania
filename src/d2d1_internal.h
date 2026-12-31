@@ -1099,9 +1099,12 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         {
             tt::ScopedLock ql(q_mu);
             if (has_cmds || active_submits > 0) {
-                if (srv) mask_retire.push_back(srv);
-                if (tex) mask_retire.push_back(tex);
-                defer = true;
+                size_t need = mask_retire.size() + (srv ? 1u : 0u) + (tex ? 1u : 0u);
+                if (tt::try_vec_grow(mask_retire, need)) {
+                    if (srv) mask_retire.push_back(srv);
+                    if (tex) mask_retire.push_back(tex);
+                    defer = true;
+                }
             }
         }
         if (!defer) {

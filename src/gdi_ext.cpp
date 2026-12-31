@@ -394,9 +394,18 @@ static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
     size_t len = 0;
     if (!lpFileName || !tt_safe_cwcsnlen(lpFileName, 0x10000, &len) || len == 0 || len == 0x10000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    std::u16string name((const char16_t *)lpFileName, len);
+    std::u16string name;
+    if (!tt::try_str_reserve(name, len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    name.assign((const char16_t *)lpFileName, len);
     tt::ScopedLock l(gdi_ext_lock);
-    dc_icm_profile[norm_dc(hdc)] = name;
+    HDC key = norm_dc(hdc);
+    auto it = dc_icm_profile.find(key);
+    if (it != dc_icm_profile.end()) {
+        it->second = std::move(name);
+    } else {
+        if (!tt::try_hash_insert_probe(dc_icm_profile)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        dc_icm_profile.emplace(key, std::move(name));
+    }
     __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
@@ -1166,7 +1175,11 @@ static WINAPI void tt_vSetPldc(HDC hdc, void *pldc)
 {
     if (!hdc) return;
     tt::ScopedLock l(gdi_ext_lock);
-    if (pldc) { g_dc_pldc[hdc] = pldc; __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE); }
+    if (pldc) {
+        if (!g_dc_pldc.count(hdc) && !tt::try_hash_insert_probe(g_dc_pldc)) return;
+        g_dc_pldc[hdc] = pldc;
+        __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
+    }
     else g_dc_pldc.erase(hdc);
 }
 

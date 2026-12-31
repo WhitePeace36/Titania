@@ -255,11 +255,17 @@ static inline void imm_sync_hwnd_state_locked()
                      !g_console_ime_active.empty() || ti_wanted_top != nullptr) ? 1u : 0u;
     __atomic_store_n(&g_imm_hwnd_state_live, live, __ATOMIC_RELEASE);
 }
-static inline void active_ime_layout_put_locked(DWORD tid, void *hkl)
+static inline bool active_ime_layout_put_locked(DWORD tid, void *hkl)
 {
-    auto [it, ins] = active_ime_layouts.emplace(tid, hkl);
-    if (ins) g_imm_thr_bloom.add_locked(tid);
-    else it->second = hkl;
+    auto it = active_ime_layouts.find(tid);
+    if (it != active_ime_layouts.end()) {
+        it->second = hkl;
+        return true;
+    }
+    if (!tt::try_hash_insert_probe(active_ime_layouts)) return false;
+    active_ime_layouts.emplace(tid, hkl);
+    g_imm_thr_bloom.add_locked(tid);
+    return true;
 }
 static inline void active_ime_layout_erase_locked(DWORD tid)
 {
@@ -288,9 +294,12 @@ static inline bool locked_imcs_has_locked(imc *p)
     for (imc *x : locked_imcs) if (x == p) return true;
     return false;
 }
-static inline void locked_imcs_insert_locked(imc *p)
+static inline bool locked_imcs_insert_locked(imc *p)
 {
-    if (!locked_imcs_has_locked(p)) locked_imcs.push_back(p);
+    if (locked_imcs_has_locked(p)) return true;
+    if (!tt::try_vec_grow(locked_imcs, locked_imcs.size() + 1u)) return false;
+    locked_imcs.push_back(p);
+    return true;
 }
 static inline bool locked_imcs_erase_locked(imc *p)
 {
@@ -1469,7 +1478,8 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
             for (auto &kv : ime_windows) {
                 if (kv.second.ui_himc == c) {
                     kv.second.ui_himc = (kv.first == cur_tid) ? def : default_imc_for_locked(kv.first);
-                    sync_ui_tids.push_back(kv.first);
+                    if (tt::try_vec_grow(sync_ui_tids, sync_ui_tids.size() + 1u))
+                        sync_ui_tids.push_back(kv.first);
                 }
             }
             if (c->used) reassoc = true;
@@ -1542,6 +1552,10 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
             } else if ((flags & IACE_IGNORENOCONTEXT) && it != assoc.end() && !it->second) {
                 continue;
             } else {
+                if (it == assoc.end() && !tt::try_hash_insert_probe(assoc)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 2;
+                }
                 assoc[t] = target_c;
                 new_c = target_c;
             }
@@ -1589,6 +1603,10 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
         imc *def = default_imc_for_locked(wtid);
         auto it = assoc.find(h);
         old = (it != assoc.end()) ? it->second : def;
+        if (it == assoc.end() && !tt::try_hash_insert_probe(assoc)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         assoc[h] = c;
         imm_sync_hwnd_state_locked();
     }
@@ -3148,19 +3166,34 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
         snap_box = new (std::nothrow) ImcSnap();
         if (!snap_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         std::vector<imc *> *snap = &snap_box->v;
+        bool oom = false;
+        auto add_snap = [&](imc *p) -> bool {
+            if (!tt::try_vec_grow(*snap, snap->size() + 1u)) { oom = true; return false; }
+            p->refs++;
+            snap->push_back(p);
+            return true;
+        };
         if (target_tid == (DWORD)-1) {
-            if (imc *d = default_imc_for_locked(current_tid())) { d->refs++; snap->push_back(d); }
+            if (imc *d = default_imc_for_locked(current_tid())) add_snap(d);
             for (auto &kv : thread_default_imcs) {
-                if (kv.first != current_tid() && kv.second) { kv.second->refs++; snap->push_back(kv.second); }
+                if (oom) break;
+                if (kv.first != current_tid() && kv.second) add_snap(kv.second);
             }
         } else {
-            if (imc *d = default_imc_for_locked(target_tid)) { d->refs++; snap->push_back(d); }
+            if (imc *d = default_imc_for_locked(target_tid)) add_snap(d);
         }
-        for (imc *c : live_imcs) {
-            if (target_tid == (DWORD)-1 || c->tid == 0 || c->tid == target_tid) {
-                c->refs++;
-                snap->push_back(c);
+        if (!oom) {
+            for (imc *c : live_imcs) {
+                if (target_tid == (DWORD)-1 || c->tid == 0 || c->tid == target_tid) {
+                    if (!add_snap(c)) break;
+                }
             }
+        }
+        if (oom) {
+            for (imc *c : *snap) c->refs--;
+            delete snap_box;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
         }
         snap_undo.held(snap_box);
     }
@@ -3242,6 +3275,10 @@ static WINAPI BOOL tt_ImmRegisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwS
     tt::ScopedLock l(imm_lock);
     for (const auto &rw : registered_words)
         if (rw.hkl == kl && rw.style == dwStyle && rw.reading == rd && rw.word == wd) return TRUE;
+    if (!tt::try_vec_grow(registered_words, registered_words.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     registered_words.push_back({ kl, dwStyle, std::move(rd), std::move(wd) });
     return TRUE;
 }
@@ -3405,7 +3442,18 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
                 if (dwStyle && rw.style != dwStyle) continue;
                 if (lpszReading && rw.reading != rd) continue;
                 if (lpszRegister && rw.word != wd) continue;
-                matches.push_back(rw);
+                reg_word copy;
+                copy.hkl = rw.hkl;
+                copy.style = rw.style;
+                if (!tt::try_str_reserve(copy.reading, rw.reading.size()) ||
+                    !tt::try_str_reserve(copy.word, rw.word.size()) ||
+                    !tt::try_vec_grow(matches, matches.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+                copy.reading.assign(rw.reading);
+                copy.word.assign(rw.word);
+                matches.push_back(std::move(copy));
             }
         }
         count = matches.size();
@@ -3473,14 +3521,25 @@ static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc
                 if (dwStyle && rw.style != dwStyle) continue;
                 if (lpszReading && rw.reading != rd) continue;
                 if (lpszRegister && rw.word != wd) continue;
-                raw.push_back(rw);
+                reg_word copy;
+                copy.hkl = rw.hkl;
+                copy.style = rw.style;
+                if (!tt::try_str_reserve(copy.reading, rw.reading.size()) ||
+                    !tt::try_str_reserve(copy.word, rw.word.size()) ||
+                    !tt::try_vec_grow(raw, raw.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+                copy.reading.assign(rw.reading);
+                copy.word.assign(rw.word);
+                raw.push_back(std::move(copy));
             }
         }
         count = raw.size();
         if (!count) return 0;
         struct MatchA { std::string r, w; DWORD style; };
         std::vector<MatchA> matches;
-        matches.reserve(count);
+        if (!tt::try_vec_grow(matches, count)) return 0;
         for (const auto &rw : raw) matches.push_back({ to_acp(rw.reading), to_acp(rw.word), rw.style });
         size_t hdr = 0;
         if (!tt::checked_mul(count, sizeof(FlatA), &hdr) || !tt::checked_add(hdr, (size_t)7u, &hdr)) return 0;
@@ -4068,11 +4127,28 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
-        registered_ime_hkls.insert(kl);
+        std::u16string base_copy, text_copy;
+        if (!tt::try_str_reserve(base_copy, base.size()) ||
+            !tt::try_str_reserve(text_copy, text.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        base_copy.assign(base);
+        text_copy.assign(text);
+        bool need_reg = !registered_ime_hkls.count(kl);
+        size_t b1 = 0, b2 = 0, total = 0;
+        if ((need_reg && !tt::hash_insert_probe_bytes(registered_ime_hkls, &b1)) ||
+            !tt::hash_insert_probe_bytes(installed_imes, &b2) ||
+            __builtin_add_overflow(b1, b2, &total) ||
+            !tt::try_alloc_probe(total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        if (need_reg) registered_ime_hkls.insert(kl);
         installed_ime &e = installed_imes[kl];
         e.path = std::move(path);
-        e.filename = base;
-        e.desc = text;
+        e.filename = std::move(base_copy);
+        e.desc = std::move(text_copy);
         __atomic_add_fetch(&tt_imm_has_installed, 1, __ATOMIC_RELEASE);
     }
 
@@ -4223,9 +4299,24 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
         snap_ptr = new (std::nothrow) ImcSnap();
         if (!snap_ptr) { tt_user_set_thread_hkl(new_hkl); return; }
         std::vector<imc *> &snap = snap_ptr->v;
-        if (imc *def = default_imc_for_locked(tid)) { def->refs++; snap.push_back(def); }
-        for (imc *c : live_imcs) {
-            if (c->tid == tid) { c->refs++; snap.push_back(c); }
+        bool oom = false;
+        auto add_snap = [&](imc *p) -> bool {
+            if (!tt::try_vec_grow(snap, snap.size() + 1u)) { oom = true; return false; }
+            p->refs++;
+            snap.push_back(p);
+            return true;
+        };
+        if (imc *def = default_imc_for_locked(tid)) add_snap(def);
+        if (!oom) {
+            for (imc *c : live_imcs) {
+                if (c->tid == tid && !add_snap(c)) break;
+            }
+        }
+        if (oom) {
+            for (imc *c : snap) c->refs--;
+            delete snap_ptr;
+            tt_user_set_thread_hkl(new_hkl);
+            return;
         }
         snap_undo.held(snap_ptr);
     }
@@ -4431,7 +4522,10 @@ static WINAPI BOOL tt_ImmActivateLayout(void *hkl)
     if (prev == hkl) return TRUE;
     {
         tt::ScopedLock l(imm_lock);
-        active_ime_layout_put_locked(tid, hkl);
+        if (!active_ime_layout_put_locked(tid, hkl)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
     }
     bool has_wnd = false;
     {
@@ -4596,8 +4690,11 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
             need_select = true;
         if (p->lock_count < 0xFFu /* GMEM_LOCKCOUNT */) {
             if (p->lock_count == 0) {
+                if (!locked_imcs_insert_locked(p)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
                 p->refs++;
-                locked_imcs_insert_locked(p);
             }
             p->lock_count++;
             if (need_select) lock_undo.held(p);
@@ -4966,6 +5063,10 @@ static WINAPI BOOL tt_ImmSetHotKey(DWORD dwHotKeyID, UINT uModifiers, UINT uVKey
     if (uModifiers == 0 && uVKey == 0) {
         g_hotkeys.erase(dwHotKeyID);
     } else {
+        if (!g_hotkeys.count(dwHotKeyID) && !tt::try_hash_insert_probe(g_hotkeys)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         g_hotkeys[dwHotKeyID] = { uModifiers, uVKey, hKL };
     }
     return TRUE;
@@ -4995,8 +5096,16 @@ static WINAPI BOOL tt_ImmWINNLSEnableIME(HWND hWnd, BOOL bEnable)
     tt::ScopedLock l(imm_lock);
     BOOL prev = TRUE;
     auto it = g_winnls_enabled.find(hWnd);
-    if (it != g_winnls_enabled.end()) prev = it->second;
-    g_winnls_enabled[hWnd] = bEnable ? TRUE : FALSE;
+    if (it != g_winnls_enabled.end()) {
+        prev = it->second;
+        it->second = bEnable ? TRUE : FALSE;
+    } else {
+        if (!tt::try_hash_insert_probe(g_winnls_enabled)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return prev;
+        }
+        g_winnls_enabled.emplace(hWnd, bEnable ? TRUE : FALSE);
+    }
     imm_sync_hwnd_state_locked();
     return prev;
 }
@@ -5079,16 +5188,35 @@ void tt_imm_thread_exit(DWORD tid)
     tid = tt_win_id(tid);   /* (all of this file keeps the ids programs see) */
     if (!g_imm_thr_bloom.may_match(tid)) return;
     std::vector<imc *> to_del;
+    bool retired = false;
     {
         tt::ScopedLock l(imm_lock);
         imc *first_dying = nullptr;
         std::unordered_set<imc *> dying_set;
+        auto erase_assoc_one = [&](imc *c) {
+            for (auto ait = assoc.begin(); ait != assoc.end(); ) {
+                if (ait->second == c) ait = assoc.erase(ait);
+                else ++ait;
+            }
+        };
         auto note_dying = [&](imc *c) {
             if (!c) return;
             if (!first_dying) { first_dying = c; return; }
             if (first_dying == c) return;
-            if (dying_set.empty()) dying_set.insert(first_dying);
-            dying_set.insert(c);
+            if (dying_set.empty()) {
+                if (!tt::try_hash_insert_probe(dying_set)) {
+                    erase_assoc_one(c);
+                    return;
+                }
+                dying_set.insert(first_dying);
+            }
+            if (!dying_set.count(c)) {
+                if (!tt::try_hash_insert_probe(dying_set)) {
+                    erase_assoc_one(c);
+                    return;
+                }
+                dying_set.insert(c);
+            }
         };
         auto it = thread_default_imcs.find(tid);
         if (it != thread_default_imcs.end()) {
@@ -5096,7 +5224,10 @@ void tt_imm_thread_exit(DWORD tid)
             thread_default_imcs.erase(it);
             g_imm_thr_bloom.remove_locked(tid);
             note_dying(c);
-            if (c && --c->refs == 0) to_del.push_back(c);
+            if (c && --c->refs == 0) {
+                if (tt::try_vec_grow(to_del, to_del.size() + 1u)) to_del.push_back(c);
+                else { retire_imc_locked(c); retired = true; }
+            }
         }
         for (auto lit = live_imcs.begin(); lit != live_imcs.end(); ) {
             imc *c = *lit;
@@ -5104,7 +5235,10 @@ void tt_imm_thread_exit(DWORD tid)
                 lit = live_imcs.erase(lit);
                 g_imm_thr_bloom.remove_locked(tid);
                 note_dying(c);
-                if (--c->refs == 0) to_del.push_back(c);
+                if (--c->refs == 0) {
+                    if (tt::try_vec_grow(to_del, to_del.size() + 1u)) to_del.push_back(c);
+                    else { retire_imc_locked(c); retired = true; }
+                }
             } else {
                 ++lit;
             }
@@ -5133,6 +5267,7 @@ void tt_imm_thread_exit(DWORD tid)
         }
     }
     for (imc *d : to_del) delete_imc(d);
+    if (retired) drain_retired_imm_host();
 }
 }
 
@@ -5343,6 +5478,11 @@ static WINAPI void *tt_ImmLockImeDpi(void *hkl)
     }
     IMEDPI_ *dpi = new (std::nothrow) IMEDPI_{};
     if (!dpi) return nullptr;
+    if (!tt::try_hash_insert_probe(g_ime_dpis)) {
+        delete dpi;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     dpi->hKL = hkl;
     dpi->dwCodePage = 65001u;
     dpi->cLockObj = 1;
@@ -5620,7 +5760,7 @@ static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
     if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
     tt::ScopedLock l(imm_lock);
     if (tsf_disabled_process || tsf_disabled_threads.count(current_tid())) return (LONG)0x80004005u; /* E_FAIL */
-    if (hkl) active_ime_layout_put_locked(current_tid(), hkl);
+    if (hkl && !active_ime_layout_put_locked(current_tid(), hkl)) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     g_ctf_cicero_started = TRUE;
     return 0;
 }

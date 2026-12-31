@@ -465,9 +465,14 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
                 uint32_t old_sz = (uint32_t)m->size();
                 for (uint32_t i = 0; i < got; i++) {
                     if (batch[i].shard != s) continue;
-                    auto [it, ins] = m->emplace(vk32_gpl_key{ dev, batch[i].pipe }, batch[i].flags);
-                    if (ins) sh.bloom.add_hash_locked(batch[i].h >> 4);
-                    else it->second = batch[i].flags;
+                    vk32_gpl_key k{ dev, batch[i].pipe };
+                    auto it = m->find(k);
+                    if (it != m->end()) {
+                        it->second = batch[i].flags;
+                    } else if (tt::try_hash_insert_probe(*m)) {
+                        m->emplace(k, batch[i].flags);
+                        sh.bloom.add_hash_locked(batch[i].h >> 4);
+                    }
                 }
                 uint32_t new_sz = (uint32_t)m->size();
                 if (new_sz > old_sz) __atomic_fetch_add(&vk32_gpl_count, new_sz - old_sz, __ATOMIC_RELEASE);
@@ -567,9 +572,13 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
                 uint32_t old_sz = (uint32_t)m->size();
                 for (uint32_t i = 0; i < got; i++) {
                     if (buf[i].shard != s) continue;
-                    auto [it, ins] = m->emplace(buf[i].cb, vk32_sec_cb_val{ dev, ai->commandPool });
-                    if (ins) sh.bloom.add_hash_locked(buf[i].h >> 4);
-                    else it->second = { dev, ai->commandPool };
+                    auto it = m->find(buf[i].cb);
+                    if (it != m->end()) {
+                        it->second = { dev, ai->commandPool };
+                    } else if (tt::try_hash_insert_probe(*m)) {
+                        m->emplace(buf[i].cb, vk32_sec_cb_val{ dev, ai->commandPool });
+                        sh.bloom.add_hash_locked(buf[i].h >> 4);
+                    }
                 }
                 uint32_t new_sz = (uint32_t)m->size();
                 if (new_sz > old_sz) __atomic_fetch_add(&vk32_sec_cb_count, new_sz - old_sz, __ATOMIC_RELEASE);

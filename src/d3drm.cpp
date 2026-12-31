@@ -6251,7 +6251,12 @@ public:
             if (!h || !tt_mem_writable(h, sizeof(*h))) return E_INVALIDARG;
             DWORD id = p->next_mat_.fetch_add(1, std::memory_order_relaxed);
             if (!id) id = p->next_mat_.fetch_add(1, std::memory_order_relaxed);
-            { tt::ScopedLock l(p->mu_); p->matrices_[id] = identity_mat4(); }
+            {
+                tt::ScopedLock l(p->mu_);
+                if (!p->matrices_.count(id) && !tt::try_hash_insert_probe(p->matrices_))
+                    return E_OUTOFMEMORY;
+                p->matrices_[id] = identity_mat4();
+            }
             *h = id;
             return S_OK;
         }
@@ -6323,6 +6328,8 @@ public:
             Mat4_ m{};
             memcpy(&m, mat, sizeof(m));
             tt::ScopedLock l(p->mu_);
+            if (!p->transforms_.count(state) && !tt::try_hash_insert_probe(p->transforms_))
+                return E_OUTOFMEMORY;
             p->transforms_[state] = m;
             return S_OK;
         }
@@ -6346,7 +6353,12 @@ public:
             tt::ScopedLock l(p->mu_);
             auto it = p->transforms_.find(state);
             Mat4_ cur = (it != p->transforms_.end()) ? it->second : identity_mat4();
-            p->transforms_[state] = mul_mat4(rhs, cur);
+            if (it == p->transforms_.end()) {
+                if (!tt::try_hash_insert_probe(p->transforms_)) return E_OUTOFMEMORY;
+                p->transforms_.emplace(state, mul_mat4(rhs, cur));
+            } else {
+                it->second = mul_mat4(rhs, cur);
+            }
             return S_OK;
         }
         HRESULT WINAPI DrawPrimitive(DWORD, DWORD, void *, DWORD, DWORD) override { return S_OK; }

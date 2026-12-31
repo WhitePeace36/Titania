@@ -6396,11 +6396,20 @@ void sync_endpoint_registry(bool only_if_dirty)
                 if (er == 234 /* ERROR_MORE_DATA: not an endpoint GUID */) continue;
                 if (er) break;
                 std::string s;
+                if (!tt::try_str_reserve(s, n)) break;
                 for (DWORD c = 0; c < n && name[c] < 0x80; c++) s += (char)name[c];
                 if (s.size() != n) continue;
                 bool live = false;
                 for (const Ep &e : eps) live |= e.flow == f && !strcasecmp(e.guid.c_str(), s.c_str());
-                if (!live) gone.push_back(root + "\\" + s);
+                if (!live) {
+                    std::string full;
+                    if (!tt::try_str_reserve(full, root.size() + 1u + s.size()) || !tt::try_vec_grow(gone, gone.size() + 1u))
+                        break;
+                    full = root;
+                    full.push_back('\\');
+                    full += s;
+                    gone.push_back(std::move(full));
+                }
             }
             close(h);
             for (const std::string &g : gone) put(g, { { "DeviceState", dword(DEVICE_STATE_NOTPRESENT) } });

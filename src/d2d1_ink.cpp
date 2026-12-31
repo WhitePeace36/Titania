@@ -242,16 +242,22 @@ struct Ink final : Com<Ink, ID2D1Ink> {
 /* ---- the ink's outline ---- */
 /* the nib for radius 1 around the origin: the square, or a polygon in the circle that keeps within tol of it at radius r
  * (k corners: r (1 - cos(pi / k)) <= tol; a multiple of 4, so the box of a dot is exact) */
-void nib_shape(UINT32 shape, float r, float tol, std::vector<Pt> &out)
+bool nib_shape(UINT32 shape, float r, float tol, std::vector<Pt> &out)
 {
-    if (shape == NIB_SQUARE) { out = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } }; return; }
+    if (shape == NIB_SQUARE) {
+        if (!tt::try_vec_grow(out, 4u)) return false;
+        out.assign({ { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } });
+        return true;
+    }
     const float pi = 3.14159265f;
     float a = r > tol ? acosf(1 - tol / r) : pi / 8;
     float k = a > 0 ? ceilf(pi / a / 4) * 4 : 128;
     if (!(k >= 8)) k = 8;
     if (k > 128) k = 128;
+    if (!tt::try_vec_grow(out, (size_t)k)) return false;
     out.resize((size_t)k);
     for (size_t i = 0; i < out.size(); i++) out[i] = { cosf(2 * pi * i / k), sinf(2 * pi * i / k) };
+    return true;
 }
 D2D1_INK_POINT bezier(const D2D1_INK_POINT c[4], float t)
 {
@@ -305,33 +311,42 @@ HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat 
     float rs = max_scale(nib) * max_scale(m), most = fabsf(k->start.radius);
     for (const auto &s : k->segs) most = fmaxf(most, fmaxf(fabsf(s.point1.radius), fmaxf(fabsf(s.point2.radius), fabsf(s.point3.radius))));
     std::vector<Pt> unit, pts;
-    nib_shape(shape, most * rs, tol, unit);
+    if (!nib_shape(shape, most * rs, tol, unit)) return E_OUTOFMEMORY;
+    size_t want_pts = 0, want_hull = 0;
+    if (__builtin_mul_overflow(unit.size(), (size_t)2u, &want_pts) ||
+        __builtin_mul_overflow(want_pts, (size_t)2u, &want_hull) ||
+        !tt::try_vec_grow(pts, want_pts))
+        return E_OUTOFMEMORY;
     Poly piece;
+    bool oom = false;
     /* the nib moving from a to b */
-    auto sweep = [&](const D2D1_INK_POINT &a, const D2D1_INK_POINT &b) {
+    auto sweep = [&](const D2D1_INK_POINT &a, const D2D1_INK_POINT &b) -> bool {
         pts.clear();
         for (const D2D1_INK_POINT *p : { &a, &b })
             for (Pt u : unit) {
                 Pt q = apply(nib, u * p->radius);
                 pts.push_back(apply(m, { p->x + q.x, p->y + q.y }));
             }
-        if (!hull(pts, piece) && (!flat || piece.p.empty())) return;
-        out->push_back(piece);
+        if (!tt::try_vec_grow(piece.p, want_hull)) { oom = true; return false; }
+        if (!hull(pts, piece) && (!flat || piece.p.empty())) return true;
+        if (!tt::try_vec_grow(*out, out->size() + 1u)) { oom = true; return false; }
+        out->push_back(std::move(piece));
+        return true;
     };
     D2D1_INK_POINT from = k->start;
-    if (k->segs.empty()) sweep(from, from);   /* a dot */
+    if (k->segs.empty()) { if (!sweep(from, from)) return E_OUTOFMEMORY; }   /* a dot */
     for (const auto &s : k->segs) {
         const D2D1_INK_POINT c[4] = { from, s.point1, s.point2, s.point3 };
         int n = pieces(c, m, rs, tol);
         D2D1_INK_POINT a = from;
         for (int j = 1; j <= n; j++) {
             D2D1_INK_POINT b = j == n ? s.point3 : bezier(c, (float)j / n);
-            sweep(a, b);
+            if (!sweep(a, b)) return E_OUTOFMEMORY;
             a = b;
         }
         from = s.point3;
     }
-    return S_OK;
+    return oom ? E_OUTOFMEMORY : S_OK;
 }
 
 HRESULT ink_create(Factory *f, const D2D1_INK_POINT *start, tt::IUnknown **out)

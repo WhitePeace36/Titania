@@ -1015,7 +1015,15 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
         st->mp3 = mp3_dec_open(s);
         if (!st->mp3) { delete st; return ACMERR_NOTPOSSIBLE; }
     }
-    { tt::ScopedLock l(lock); streams.insert(st); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock l(lock);
+        if (tt::try_alloc_probe(sizeof(Stream *) + 64u)) {
+            streams.insert(st);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete st; return MMSYSERR_NOMEM; }
     HANDLE h = (HANDLE)st;
     if (tt_poke_copy(phas, &h, sizeof h)) return MMSYSERR_NOERROR;
     tt_acmStreamClose(h, 0);
@@ -1633,12 +1641,17 @@ static MMRESULT func_open(HANDLE *phad, HANDLE hadid, DWORD flags)
     OpenDrv *o = new (std::nothrow) OpenDrv;
     if (!o) { call_drv(fd->proc, id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0); return MMSYSERR_NOMEM; }
     o->fd = fd; o->id = id;
+    bool ins_ok = false;
     {
         tt::ScopedLock l(lock);
-        open_drvs.insert(o); fd->opens++;
-        /* a waiting acmDriverRemove gives up at once, not when the last call is over: the driver is open from here (bug: it answered nobody until then) */
-        if (fd->remover) { fd->remover = nullptr; pthread_cond_broadcast(&idle); }
+        if (tt::try_alloc_probe(sizeof(OpenDrv *) + 64u)) {
+            open_drvs.insert(o); fd->opens++;
+            /* a waiting acmDriverRemove gives up at once, not when the last call is over: the driver is open from here (bug: it answered nobody until then) */
+            if (fd->remover) { fd->remover = nullptr; pthread_cond_broadcast(&idle); }
+            ins_ok = true;
+        }
     }
+    if (!ins_ok) { delete o; call_drv(fd->proc, id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0); return MMSYSERR_NOMEM; }
     if (tt_poke_copy(phad, &o, sizeof o)) return MMSYSERR_NOERROR;
     tt_acmDriverClose((HANDLE)o, 0);
     return MMSYSERR_INVALPARAM;
@@ -1653,7 +1666,15 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
     OpenDrv *o = new (std::nothrow) OpenDrv;
     if (!o) return MMSYSERR_NOMEM;
     o->drv = d;
-    { tt::ScopedLock l(lock); open_drvs.insert(o); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock l(lock);
+        if (tt::try_alloc_probe(sizeof(OpenDrv *) + 64u)) {
+            open_drvs.insert(o);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete o; return MMSYSERR_NOMEM; }
     HANDLE h = (HANDLE)o;
     if (tt_poke_copy(phad, &h, sizeof h)) return MMSYSERR_NOERROR;
     tt_acmDriverClose(h, 0);

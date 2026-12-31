@@ -2158,7 +2158,16 @@ static WINAPI BOOL tt_SetStandardColorSpaceProfileW(LPCWSTR machine, DWORD scs, 
     if (val.find('\\') == std::string::npos && val.find('/') == std::string::npos)
         val = std::string(COLOR_DIR "\\") + val;
     tt::ScopedLock lk(g_cms_lock);
-    g_standard_profiles[scs] = val;
+    auto it = g_standard_profiles.find(scs);
+    if (it != g_standard_profiles.end()) {
+        it->second = std::move(val);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(std::pair<const DWORD, std::string>) + 64u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_standard_profiles.emplace(scs, std::move(val));
+    }
     return TRUE;
 }
 
@@ -2251,11 +2260,28 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR 
     std::string up = tt_u16_to_utf8(pname), ud = tt_u16_to_utf8(dname);
     std::string bn = basename_win(up.c_str());
     std::string dkey = lower_ascii(ud.c_str());
+    std::string lbn = lower_ascii(bn);
     tt::ScopedLock lk(g_cms_lock);
-    auto &vec = g_device_profiles[dkey];
+    auto it = g_device_profiles.find(dkey);
+    if (it == g_device_profiles.end()) {
+        std::vector<std::string> v;
+        if (!tt::try_vec_grow(v, 1u) ||
+            !tt::try_alloc_probe(sizeof(std::pair<const std::string, std::vector<std::string>>) + 64u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        v.push_back(std::move(bn));
+        g_device_profiles.emplace(std::move(dkey), std::move(v));
+        return TRUE;
+    }
+    auto &vec = it->second;
     for (const auto &s : vec)
-        if (lower_ascii(s) == lower_ascii(bn)) return TRUE;
-    vec.push_back(bn);
+        if (lower_ascii(s) == lbn) return TRUE;
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    vec.push_back(std::move(bn));
     return TRUE;
 }
 
@@ -3273,7 +3299,16 @@ static WINAPI BOOL tt_RegisterCMMW(LPCWSTR machine, DWORD cmm_id, LPCWSTR dll_na
     if (!cmm_id || !cms_copy_wstr(dll_name, dn, &oom) || dn.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::string u = tt_u16_to_utf8(dn);
     tt::ScopedLock lk(g_cms_lock);
-    g_registered_cmms[cmm_id] = std::move(u);
+    auto it = g_registered_cmms.find(cmm_id);
+    if (it != g_registered_cmms.end()) {
+        it->second = std::move(u);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(std::pair<const DWORD, std::string>) + 64u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_registered_cmms.emplace(cmm_id, std::move(u));
+    }
     return TRUE;
 }
 

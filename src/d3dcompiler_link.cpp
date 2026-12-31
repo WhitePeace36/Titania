@@ -2304,6 +2304,8 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         if (src_slot >= 14 || dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
         {
             tt::ScopedLock lk(bind_lock);
+            if (!binds.cb_map.count(src_slot) && !tt::try_hash_insert_probe(binds.cb_map))
+                return E_OUTOFMEMORY;
             binds.cb_map[src_slot] = { dst_slot, dst_offset };
         }
         return has_slot(src_slot, 0) ? S_OK : S_FALSE;
@@ -2317,6 +2319,8 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         if (!find_slot_by_name(ncopy.c_str(), 0, src)) return S_FALSE;
         {
             tt::ScopedLock lk(bind_lock);
+            if (!binds.cb_map.count(src) && !tt::try_hash_insert_probe(binds.cb_map))
+                return E_OUTOFMEMORY;
             binds.cb_map[src] = { dst_slot, dst_offset };
         }
         return S_OK;
@@ -2330,9 +2334,22 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         bool any = false;
         {
             tt::ScopedLock lk(bind_lock);
+            bool inserted[128] = {};
             for (UINT i = 0; i < count; i++) {
-                map[src_slot + i] = { dst_slot + i };
-                if (has_slot(src_slot + i, kind)) any = true;
+                UINT k = src_slot + i;
+                auto it = map.find(k);
+                if (it == map.end()) {
+                    if (!tt::try_hash_insert_probe(map)) {
+                        for (UINT j = 0; j < i; j++)
+                            if (j < 128u && inserted[j]) map.erase(src_slot + j);
+                        return E_OUTOFMEMORY;
+                    }
+                    map.emplace(k, slot_rebind{ dst_slot + i });
+                    if (i < 128u) inserted[i] = true;
+                } else {
+                    it->second = { dst_slot + i };
+                }
+                if (has_slot(k, kind)) any = true;
             }
         }
         return any ? S_OK : S_FALSE;
@@ -2348,7 +2365,22 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         if (src >= max_src_slots || count > max_src_slots - src) return E_FAIL;
         {
             tt::ScopedLock lk(bind_lock);
-            for (UINT i = 0; i < count; i++) map[src + i] = { dst_slot + i };
+            bool inserted[128] = {};
+            for (UINT i = 0; i < count; i++) {
+                UINT k = src + i;
+                auto it = map.find(k);
+                if (it == map.end()) {
+                    if (!tt::try_hash_insert_probe(map)) {
+                        for (UINT j = 0; j < i; j++)
+                            if (j < 128u && inserted[j]) map.erase(src + j);
+                        return E_OUTOFMEMORY;
+                    }
+                    map.emplace(k, slot_rebind{ dst_slot + i });
+                    if (i < 128u) inserted[i] = true;
+                } else {
+                    it->second = { dst_slot + i };
+                }
+            }
         }
         return S_OK;
     }
@@ -3358,6 +3390,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         auto mi = ModuleInstance::acquire(instance);
         if (!mi) return E_INVALIDARG;
         tt::ScopedLock lk(lock);
+        if (!tt::try_vec_grow(libs, libs.size() + 1u)) return E_OUTOFMEMORY;
         libs.push_back(std::move(mi));
         return S_OK;
     }
@@ -3366,6 +3399,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         if (slot >= 14 || entry >= 4096) return E_INVALIDARG;
         tt::ScopedLock lk(lock);
         if (clip_planes.size() >= 6) return E_INVALIDARG;
+        if (!tt::try_vec_grow(clip_planes, clip_planes.size() + 1u)) return E_OUTOFMEMORY;
         clip_planes.push_back({ slot, entry });
         return S_OK;
     }
@@ -3910,11 +3944,19 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         auto *node = new (std::nothrow) LinkingNode();
         if (!node) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         node->data = nd;
+        bool pushed = false;
         {
             tt::ScopedLock lk(lock);
-            nd->node_id = next_node_id++;
-            call_nodes.push_back(nd);
-            last_error.clear();
+            if (tt::try_vec_grow(call_nodes, call_nodes.size() + 1u)) {
+                nd->node_id = next_node_id++;
+                call_nodes.push_back(nd);
+                last_error.clear();
+                pushed = true;
+            }
+        }
+        if (!pushed) {
+            delete node;
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
         }
         node->publish();
         ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
@@ -3975,11 +4017,28 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if ((src_sw && !valid_swizzle(src_sw_s.c_str(), false)) || (dst_sw && !valid_swizzle(dst_sw_s.c_str(), true)))
             return fail(E_INVALIDARG, "error: invalid swizzle specification\n");
 
-        tt::ScopedLock lk(lock);
-        edges.push_back({ sdata, ddata, src_idx, dst_idx,
-                          src_sw ? std::string(src_sw_s.c_str()) : std::string(),
-                          dst_sw ? std::string(dst_sw_s.c_str()) : std::string() });
-        last_error.clear();
+        std::string src_sw_str, dst_sw_str;
+        if (src_sw) {
+            size_t sl = strlen(src_sw_s.c_str());
+            if (!tt::try_str_reserve(src_sw_str, sl)) return fail(E_OUTOFMEMORY, "error: out of memory\n");
+            src_sw_str.assign(src_sw_s.c_str(), sl);
+        }
+        if (dst_sw) {
+            size_t dl = strlen(dst_sw_s.c_str());
+            if (!tt::try_str_reserve(dst_sw_str, dl)) return fail(E_OUTOFMEMORY, "error: out of memory\n");
+            dst_sw_str.assign(dst_sw_s.c_str(), dl);
+        }
+        bool pushed = false;
+        {
+            tt::ScopedLock lk(lock);
+            if (tt::try_vec_grow(edges, edges.size() + 1u)) {
+                edges.push_back({ std::move(sdata), std::move(ddata), src_idx, dst_idx,
+                                  std::move(src_sw_str), std::move(dst_sw_str) });
+                last_error.clear();
+                pushed = true;
+            }
+        }
+        if (!pushed) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         return S_OK;
     }
 
@@ -3990,6 +4049,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         std::string err_copy;
         {
             tt::ScopedLock lk(lock);
+            if (!tt::try_str_reserve(err_copy, last_error.size())) return E_OUTOFMEMORY;
             err_copy = last_error;
         }
         if (err_copy.empty()) return S_OK;
@@ -4164,42 +4224,67 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
         std::string hlsl, err_copy, pos_field;
         std::vector<FlgCallRef> calls_snap;
-        bool built = false, has_calls = false, has_out = false;
+        bool built = false, has_calls = false, has_out = false, oom = false;
         {
             tt::ScopedLock lk(lock);
             built = build_hlsl("%ENTRY%", true, hlsl);
             if (!built) {
-                err_copy = last_error;
+                if (tt::try_str_reserve(err_copy, last_error.size())) err_copy = last_error;
             } else {
                 has_calls = !call_nodes.empty();
                 has_out = !output_node->params.empty();
                 for (const auto &p : output_node->params) {
-                    if (to_lower_ascii(p.semantic) == "sv_position") { pos_field = p.name; break; }
+                    if (to_lower_ascii(p.semantic) == "sv_position") {
+                        if (!tt::try_str_reserve(pos_field, p.name.size())) { oom = true; break; }
+                        pos_field = p.name;
+                        break;
+                    }
                 }
+                if (!oom && !tt::try_vec_grow(calls_snap, call_nodes.size())) oom = true;
                 for (const auto &cn : call_nodes) {
+                    if (oom) break;
                     FlgCallRef cr;
+                    std::string ret_s = !cn->has_return ? std::string("void") : (cn->has_sig ? hlsl_type_name(cn->ret_param) : std::string("float4"));
+                    if (!tt::try_str_reserve(cr.ns, cn->ns.size()) ||
+                        !tt::try_str_reserve(cr.func_name, cn->func_name.size())) { oom = true; break; }
                     cr.ns = cn->ns;
                     cr.func_name = cn->func_name;
                     cr.has_return = cn->has_return;
-                    cr.ret_type = !cn->has_return ? "void" : (cn->has_sig ? hlsl_type_name(cn->ret_param) : "float4");
+                    cr.ret_type = std::move(ret_s);
                     size_t nparams = cn->params.size();
                     if (!cn->has_sig) {
                         for (const auto &e : edges)
                             if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
                     }
+                    if (!tt::try_vec_grow(cr.params, nparams)) { oom = true; break; }
                     for (size_t i = 0; i < nparams; i++) {
+                        char pbuf[32];
+                        std::string tname, pn;
                         if (i < cn->params.size()) {
-                            std::string pn = cn->params[i].name.empty() ? ("p" + std::to_string(i)) : cn->params[i].name;
-                            cr.params.push_back({ hlsl_type_name(cn->params[i]), std::move(pn) });
+                            tname = hlsl_type_name(cn->params[i]);
+                            if (cn->params[i].name.empty()) {
+                                int plen = snprintf(pbuf, sizeof pbuf, "p%zu", i);
+                                if (plen < 0 || !tt::try_str_reserve(pn, (size_t)plen)) { oom = true; break; }
+                                pn.assign(pbuf, (size_t)plen);
+                            } else {
+                                if (!tt::try_str_reserve(pn, cn->params[i].name.size())) { oom = true; break; }
+                                pn.assign(cn->params[i].name);
+                            }
                         } else {
-                            cr.params.push_back({ "float4", "p" + std::to_string(i) });
+                            tname = "float4";
+                            int plen = snprintf(pbuf, sizeof pbuf, "p%zu", i);
+                            if (plen < 0 || !tt::try_str_reserve(pn, (size_t)plen)) { oom = true; break; }
+                            pn.assign(pbuf, (size_t)plen);
                         }
+                        cr.params.push_back({ std::move(tname), std::move(pn) });
                     }
+                    if (oom) break;
                     calls_snap.push_back(std::move(cr));
                 }
-                last_error.clear();
+                if (!oom) last_error.clear();
             }
         }
+        if (oom) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         if (!built) {
             if (messages && !err_copy.empty()) new_blob(err_copy.c_str(), err_copy.size() + 1, messages);
             return E_FAIL;

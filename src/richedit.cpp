@@ -3789,10 +3789,13 @@ void set_scroll_dirty(re *e, bool dirty)
         if (e->scroll_dirty_win) return;
         tt_window *w = tt_window_get(e->hwnd);
         if (!w) return;
-        e->scroll_dirty_win = w;
         tt::ScopedLock lk(g_dirty_scroll_mu);
-        if (g_dirty_scroll_wins.insert(w).second)
+        if (!g_dirty_scroll_wins.count(w)) {
+            if (!tt::try_hash_insert_probe(g_dirty_scroll_wins)) return;
+            g_dirty_scroll_wins.insert(w);
             __atomic_add_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
+        }
+        e->scroll_dirty_win = w;
     } else if (tt_window *w = e->scroll_dirty_win) {
         e->scroll_dirty_win = nullptr;
         tt::ScopedLock lk(g_dirty_scroll_mu);
@@ -4495,10 +4498,12 @@ struct ReLiveUnk {
 pthread_mutex_t g_re_unk_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const re_IUnknown *, ReLiveUnk> g_re_live_unks;
 
-void re_unk_register(const re_IUnknown *u, const re_IUnknownVtbl *vt, LONG *ref, void (*destroy)(re_IUnknown *))
+bool re_unk_register(const re_IUnknown *u, const re_IUnknownVtbl *vt, LONG *ref, void (*destroy)(re_IUnknown *))
 {
     tt::ScopedLock lk(g_re_unk_mu);
+    if (!g_re_live_unks.count(u) && !tt::try_hash_insert_probe(g_re_live_unks)) return false;
     g_re_live_unks[u] = { vt, ref, destroy };
+    return true;
 }
 void re_unk_unregister(const re_IUnknown *u)
 {
@@ -8977,7 +8982,7 @@ LRESULT re_get_ole_interface(re *e, void **out)
         h->doc_iface = new (std::nothrow) TomDocAdapter(e, &h->unk);
         if (!h->doc_iface) { delete h; return 0; }
         h->ref = 1; /* control holds 1 reference; caller gets +1 below -> ref == 2 */
-        re_unk_register(&h->unk, &host_unk_vtbl, &h->ref, host_destroy);
+        if (!re_unk_register(&h->unk, &host_unk_vtbl, &h->ref, host_destroy)) { delete h->doc_iface; delete h; return 0; }
         e->ole_host = h;
     }
     auto *h = (re_ole_host *)e->ole_host;
@@ -9090,7 +9095,7 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     if (!s->doc_iface) { delete s; return (LONG)0x8007000E; }
     s->host = th;
     s->ref = 1;
-    re_unk_register(&s->inner_unk, &ts_inner_vtbl, &s->ref, ts_inner_destroy);
+    if (!re_unk_register(&s->inner_unk, &ts_inner_vtbl, &s->ref, ts_inner_destroy)) { tom_doc_destroy(s->doc_iface); delete s; return (LONG)0x8007000E; }
     tt::UnwindUndo ts_undo(s, [](void *p) { ts_inner_release(&static_cast<text_services *>(p)->inner_unk); });
     s->in_place_active = false;
     s->ui_active = false;

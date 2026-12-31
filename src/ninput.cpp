@@ -432,6 +432,14 @@ void compute_centroid_span_angle(const InteractionContext *ctx, float *cx, float
     }
 }
 
+static inline bool push_output_locked(std::vector<INTERACTION_CONTEXT_OUTPUT_> &out,
+                                      const INTERACTION_CONTEXT_OUTPUT_ &ev)
+{
+    if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+    out.push_back(ev);
+    return true;
+}
+
 void emit_cancel_locked(InteractionContext *ctx, std::vector<INTERACTION_CONTEXT_OUTPUT_> &out)
 {
     if (ctx->active_interaction == INTERACTION_ID_NONE_ && !ctx->inertia_active) return;
@@ -448,7 +456,7 @@ void emit_cancel_locked(InteractionContext *ctx, std::vector<INTERACTION_CONTEXT
         ev.arguments.manipulation.velocity = { 0.0f, 0.0f, 0.0f, 0.0f };
         ev.arguments.manipulation.railsState = ctx->rails_state;
     }
-    out.push_back(ev);
+    push_output_locked(out, ev);
 }
 
 void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &pi,
@@ -483,7 +491,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
         ev.arguments.manipulation.delta = { dx, dy, 1.0f, 0.0f, 0.0f };
         ev.arguments.manipulation.cumulative = { dx, dy, 1.0f, 0.0f, 0.0f };
         ev.arguments.manipulation.railsState = RAILS_FREE_;
-        out.push_back(ev);
+        push_output_locked(out, ev);
         return;
     }
 
@@ -602,7 +610,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
             ev.inputType = input_type;
             ev.x = cx;
             ev.y = cy;
-            out.push_back(ev);
+            push_output_locked(out, ev);
             return;
         }
 
@@ -666,7 +674,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
             ev.arguments.manipulation.cumulative = ctx->cumulative;
             ev.arguments.manipulation.velocity = ctx->velocity;
             ev.arguments.manipulation.railsState = ctx->rails_state;
-            out.push_back(ev);
+            push_output_locked(out, ev);
         } else if (drag_cfg & CFG_DRAG_) {
             bool first_ev = (ctx->active_interaction != INTERACTION_ID_DRAG_);
             ctx->active_interaction = INTERACTION_ID_DRAG_;
@@ -676,7 +684,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
             ev.inputType = input_type;
             ev.x = cx;
             ev.y = cy;
-            out.push_back(ev);
+            push_output_locked(out, ev);
         } else if (cs_cfg & CFG_CROSS_SLIDE_) {
             bool first_ev = (ctx->active_interaction != INTERACTION_ID_CROSS_SLIDE_);
             ctx->active_interaction = INTERACTION_ID_CROSS_SLIDE_;
@@ -704,7 +712,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
             ev.x = cx;
             ev.y = cy;
             ev.arguments.crossSlide.flags = cs_flags;
-            out.push_back(ev);
+            push_output_locked(out, ev);
         }
         return;
     }
@@ -745,7 +753,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
                 ev.arguments.manipulation.cumulative = ctx->cumulative;
                 ev.arguments.manipulation.velocity = { 0.0f, 0.0f, 0.0f, 0.0f };
                 ev.arguments.manipulation.railsState = ctx->rails_state;
-                out.push_back(ev);
+                push_output_locked(out, ev);
                 ctx->active_interaction = INTERACTION_ID_NONE_;
                 ctx->manipulation_started = false;
                 ctx->state = INTERACTION_STATE_IDLE_;
@@ -761,7 +769,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
             ev.inputType = input_type;
             ev.x = x;
             ev.y = y;
-            out.push_back(ev);
+            push_output_locked(out, ev);
             ctx->active_interaction = INTERACTION_ID_NONE_;
             ctx->hold_started = false;
             ctx->state = INTERACTION_STATE_IDLE_;
@@ -774,7 +782,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
                 ev.x = x;
                 ev.y = y;
                 ev.arguments.tap.count = 1;
-                out.push_back(ev);
+                push_output_locked(out, ev);
                 ctx->state = INTERACTION_STATE_IDLE_;
             } else if (tap_cfg & CFG_TAP_) {
                 UINT32 tap_count = 1;
@@ -793,7 +801,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
                 ev.x = x;
                 ev.y = y;
                 ev.arguments.tap.count = tap_count;
-                out.push_back(ev);
+                push_output_locked(out, ev);
                 if (tap_count == 1 && (tap_cfg & CFG_TAP_DOUBLE_)) {
                     ctx->has_prev_tap = true;
                     ctx->prev_tap_x = x;
@@ -1484,6 +1492,11 @@ static WINAPI HRESULT tt_ProcessInertiaInteractionContext(HANDLE interactionCont
 
     pthread_mutex_lock(&ctx->lock);
     if (ctx->inertia_active) {
+        if (!tt::try_vec_grow(outputs, 1u)) {
+            pthread_mutex_unlock(&ctx->lock);
+            ctx->release();
+            return E_OUTOFMEMORY_;
+        }
         const float dt = 16.0f; /* 16ms inertia tick */
         float vx = ctx->velocity.velocityX;
         float vy = ctx->velocity.velocityY;

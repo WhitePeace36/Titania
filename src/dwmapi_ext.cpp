@@ -25,6 +25,7 @@ namespace {
 constexpr LONG DWM_S_OK = 0;
 constexpr LONG DWM_E_INVALIDARG = (LONG)0x80070057;
 constexpr LONG DWM_E_HANDLE = (LONG)0x80070006;
+constexpr LONG DWM_E_OUTOFMEMORY = (LONG)0x8007000E;
 constexpr LONG DWM_E_COMPOSITIONDISABLED = (LONG)0x80263001;
 
 #pragma pack(push, 1)
@@ -88,7 +89,10 @@ static WINAPI LONG tt_DwmAttachMilContent(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) return DWM_E_COMPOSITIONDISABLED;
     tt::ScopedLock l(dwm_lock);
-    mil_attached.insert(hwnd);
+    if (!mil_attached.count(hwnd)) {
+        if (!tt::try_hash_insert_probe(mil_attached)) return DWM_E_OUTOFMEMORY;
+        mil_attached.insert(hwnd);
+    }
     dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
@@ -160,6 +164,7 @@ static WINAPI LONG tt_DwmRegisterThumbnail(HWND hwndDest, HWND hwndSrc, HANDLE *
     HANDLE id = nullptr;
     {
         tt::ScopedLock l(dwm_lock);
+        if (!tt::try_hash_insert_probe(thumbs)) return DWM_E_OUTOFMEMORY;
         id = (HANDLE)(next_thumb_id++);
         thumb_entry te = {};
         te.dest = hwndDest;
@@ -223,6 +228,7 @@ static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, cons
         pt = *pptClient;
     }
     tt::ScopedLock l(dwm_lock);
+    if (!iconics.count(hwnd) && !tt::try_hash_insert_probe(iconics)) return DWM_E_OUTOFMEMORY;
     iconic_entry &ie = iconics[hwnd];
     ie.preview_bmp = hbmp;
     ie.preview_pt = pt;
@@ -241,6 +247,7 @@ static WINAPI LONG tt_DwmSetIconicThumbnail(HWND hwnd, HANDLE hbmp, DWORD dwSITF
     }
     if (!is_valid_bitmap(hbmp) || (dwSITFlags & ~1u)) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
+    if (!iconics.count(hwnd) && !tt::try_hash_insert_probe(iconics)) return DWM_E_OUTOFMEMORY;
     iconic_entry &ie = iconics[hwnd];
     ie.thumb_bmp = hbmp;
     ie.thumb_flags = dwSITFlags;
@@ -251,6 +258,7 @@ static WINAPI LONG tt_DwmSetIconicThumbnail(HWND hwnd, HANDLE hbmp, DWORD dwSITF
 static WINAPI LONG tt_DwmShowContact(DWORD dwPointerID, DWORD eShowContact)
 {
     tt::ScopedLock l(dwm_lock);
+    if (!contact_modes.count(dwPointerID) && !tt::try_hash_insert_probe(contact_modes)) return DWM_E_OUTOFMEMORY;
     contact_modes[dwPointerID] = eShowContact;
     return DWM_S_OK;
 }
@@ -387,28 +395,30 @@ bool dwm_is_window(HWND h)
     return fn ? fn(h) != FALSE : true;
 }
 
-static void dwm_tether_set_locked(DWORD dwPointerID, BOOL fEnable, POINT ptTether, int state)
+static bool dwm_tether_set_locked(DWORD dwPointerID, BOOL fEnable, POINT ptTether, int state)
 {
-    if (fEnable)
+    if (fEnable) {
+        if (!g_dwm_tethers.count(dwPointerID) && !tt::try_hash_insert_probe(g_dwm_tethers))
+            return false;
         g_dwm_tethers[dwPointerID] = { ptTether, state };
-    else
+    } else {
         g_dwm_tethers.erase(dwPointerID);
+    }
+    return true;
 }
 
 static WINAPI LONG tt_DwmTetherContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether)
 {
     if (dwPointerID == 0) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
-    dwm_tether_set_locked(dwPointerID, fEnable, ptTether, 0);
-    return DWM_S_OK;
+    return dwm_tether_set_locked(dwPointerID, fEnable, ptTether, 0) ? DWM_S_OK : DWM_E_OUTOFMEMORY;
 }
 
 static WINAPI LONG tt_DwmTetherTextContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether, int state)
 {
     if (dwPointerID == 0) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
-    dwm_tether_set_locked(dwPointerID, fEnable, ptTether, state);
-    return DWM_S_OK;
+    return dwm_tether_set_locked(dwPointerID, fEnable, ptTether, state) ? DWM_S_OK : DWM_E_OUTOFMEMORY;
 }
 
 namespace {
@@ -714,25 +724,40 @@ static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterL
         }
         HANDLE discard_bmp = nullptr;
         std::shared_ptr<dwm_tex_ref> discard_tex;
+        bool oom = false;
         {
             tt::ScopedLock l(dwm_lock);
             if (!dwm_is_window(hwnd)) {
                 discard_bmp = fresh_bmp;
                 discard_tex = std::move(fresh_tex);
             } else {
-                auto &slot = g_dwm_shared_surfaces[hwnd];
-                if (slot.hshared || slot.hbmp) {
+                auto sit = g_dwm_shared_surfaces.find(hwnd);
+                if (sit != g_dwm_shared_surfaces.end() && (sit->second.hshared || sit->second.hbmp)) {
                     discard_bmp = fresh_bmp;
                     discard_tex = std::move(fresh_tex);
-                    hsurf = slot.hshared ? slot.hshared : slot.hbmp;
+                    hsurf = sit->second.hshared ? sit->second.hshared : sit->second.hbmp;
                     auto uit2 = g_dwm_surface_updates.find(hwnd);
                     upd = (uit2 != g_dwm_surface_updates.end()) ? uit2->second : 1u;
                 } else {
-                    slot = { fresh_bmp, std::move(fresh_tex), fresh_shared, w, h };
-                    hsurf = fresh_shared ? fresh_shared : fresh_bmp;
-                    if (!g_dwm_surface_updates.count(hwnd)) g_dwm_surface_updates[hwnd] = 1u;
-                    upd = g_dwm_surface_updates[hwnd];
-                    dwm_sync_hwnd_live_locked();
+                    bool need_surf = (sit == g_dwm_shared_surfaces.end());
+                    bool need_upd = !g_dwm_surface_updates.count(hwnd);
+                    size_t b1 = 0, b2 = 0, total = 0;
+                    bool ok = true;
+                    if (need_surf) ok = ok && tt::hash_insert_probe_bytes(g_dwm_shared_surfaces, &b1);
+                    if (need_upd) ok = ok && tt::hash_insert_probe_bytes(g_dwm_surface_updates, &b2);
+                    if (ok && (b1 || b2))
+                        ok = !__builtin_add_overflow(b1, b2, &total) && tt::try_alloc_probe(total);
+                    if (!ok) {
+                        discard_bmp = fresh_bmp;
+                        discard_tex = std::move(fresh_tex);
+                        oom = true;
+                    } else {
+                        g_dwm_shared_surfaces[hwnd] = { fresh_bmp, std::move(fresh_tex), fresh_shared, w, h };
+                        hsurf = fresh_shared ? fresh_shared : fresh_bmp;
+                        if (need_upd) g_dwm_surface_updates[hwnd] = 1u;
+                        upd = g_dwm_surface_updates[hwnd];
+                        dwm_sync_hwnd_live_locked();
+                    }
                 }
             }
         }
@@ -741,6 +766,7 @@ static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterL
             auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
             if (pDel) pDel(discard_bmp);
         }
+        if (oom) return DWM_E_OUTOFMEMORY;
         if (!hsurf) return DWM_E_INVALIDARG;
     }
     DWORD fmt_val = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
@@ -760,6 +786,8 @@ static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updat
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
     if (pDirtyRect && !tt_mem_readable(pDirtyRect, sizeof(RECT))) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
+    if (!g_dwm_surface_updates.count(hwnd) && !tt::try_hash_insert_probe(g_dwm_surface_updates))
+        return DWM_E_OUTOFMEMORY;
     g_dwm_surface_updates[hwnd] = updateId;
     dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
@@ -770,6 +798,8 @@ static WINAPI LONG tt_DwmpDxBindSwapChain(HWND hwnd, void *swapChain, void *pUnk
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
     if (!swapChain || !tt_mem_readable(swapChain, sizeof(void *))) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
+    if (!g_dwm_swapchains.count(hwnd) && !tt::try_hash_insert_probe(g_dwm_swapchains))
+        return DWM_E_OUTOFMEMORY;
     g_dwm_swapchains[hwnd] = swapChain;
     dwm_sync_hwnd_live_locked();
     return DWM_S_OK;

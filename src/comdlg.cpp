@@ -618,6 +618,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         {
             tt::ScopedLock l(mu);
             if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
+            if (!tt::try_str_reserve(path, entries[(size_t)idx].size())) return E_OUTOFMEMORY;
             path = entries[(size_t)idx];
         }
         auto ilc = (void *(WINAPI *)(const WCHAR *))CDLG_API("shell32", "ILCreateFromPathW");
@@ -648,9 +649,24 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         {
             tt::ScopedLock l(mu);
             if ((flags & 0xF) == 1 /* SVGIO_SELECTION */) {
-                for (int idx : selected) if (idx >= 0 && (size_t)idx < entries.size()) paths.push_back(entries[(size_t)idx]);
+                for (int idx : selected) {
+                    if (idx >= 0 && (size_t)idx < entries.size()) {
+                        const wstr &src = entries[(size_t)idx];
+                        wstr copy;
+                        if (!tt::try_str_reserve(copy, src.size()) || !tt::try_vec_grow(paths, paths.size() + 1u))
+                            return E_OUTOFMEMORY;
+                        copy.assign(src);
+                        paths.push_back(std::move(copy));
+                    }
+                }
             } else {
-                paths = entries;
+                if (!tt::try_vec_grow(paths, entries.size())) return E_OUTOFMEMORY;
+                for (const wstr &src : entries) {
+                    wstr copy;
+                    if (!tt::try_str_reserve(copy, src.size())) return E_OUTOFMEMORY;
+                    copy.assign(src);
+                    paths.push_back(std::move(copy));
+                }
             }
         }
         auto *arr = (tt::IUnknown *)::tt_shell32_array_for_paths(paths);
@@ -690,7 +706,10 @@ struct MinFolderView2_cd final : public tt::IUnknown {
             if (flags & 0x00000001 /* SVSI_SELECT */) {
                 bool dup = false;
                 for (int s : selected) if (s == idx) { dup = true; break; }
-                if (!dup) selected.push_back(idx);
+                if (!dup) {
+                    if (!tt::try_vec_grow(selected, selected.size() + 1u)) return E_OUTOFMEMORY;
+                    selected.push_back(idx);
+                }
                 marked = idx;
             }
             if (flags & 0x00000010 /* SVSI_FOCUSED */) focused = idx;
@@ -743,11 +762,20 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         wstr tmp;
         if (text && tt_mem_readable(text, sizeof(WCHAR))) {
             size_t n = 0; while (n < 1024 && tt_mem_readable(text + n, sizeof(WCHAR)) && text[n]) n++;
+            if (!tt::try_str_reserve(tmp, n)) return E_OUTOFMEMORY;
             tmp.assign(text, n);
             has = true;
         }
         tt::ScopedLock l(mu);
-        if (has) texts[type] = std::move(tmp);
+        if (has) {
+            auto it = texts.find(type);
+            if (it != texts.end()) {
+                it->second = std::move(tmp);
+            } else {
+                if (!tt::try_alloc_probe(sizeof(std::pair<const int, wstr>) + 64u)) return E_OUTOFMEMORY;
+                texts.emplace(type, std::move(tmp));
+            }
+        }
         else texts.erase(type);
         return S_OK;
     }
@@ -794,6 +822,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         {
             tt::ScopedLock l(mu);
             if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
+            if (!tt::try_str_reserve(path, entries[(size_t)idx].size())) return E_OUTOFMEMORY;
             path = entries[(size_t)idx];
         }
         return ::tt_shell32_create_item_for_path(path.c_str(), *g, ppv);
@@ -824,9 +853,22 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         {
             tt::ScopedLock l(mu);
             if (!selected.empty()) {
-                for (int idx : selected) if (idx >= 0 && (size_t)idx < entries.size()) paths.push_back(entries[(size_t)idx]);
+                for (int idx : selected) {
+                    if (idx >= 0 && (size_t)idx < entries.size()) {
+                        const wstr &src = entries[(size_t)idx];
+                        wstr copy;
+                        if (!tt::try_str_reserve(copy, src.size()) || !tt::try_vec_grow(paths, paths.size() + 1u))
+                            return E_OUTOFMEMORY;
+                        copy.assign(src);
+                        paths.push_back(std::move(copy));
+                    }
+                }
             } else if (none_implies_folder && !folder.empty()) {
-                paths.push_back(folder);
+                wstr copy;
+                if (!tt::try_str_reserve(copy, folder.size()) || !tt::try_vec_grow(paths, paths.size() + 1u))
+                    return E_OUTOFMEMORY;
+                copy.assign(folder);
+                paths.push_back(std::move(copy));
             } else {
                 return E_FAIL;
             }

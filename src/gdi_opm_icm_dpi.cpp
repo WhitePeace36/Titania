@@ -511,7 +511,7 @@ void prune_stale_gdi_map(MapT &m, size_t &prune_at, int gdi_type)
     {
         tt::ScopedLock l(g_opm_icm_lock);
         if (m.size() < prune_at) return;
-        snap.reserve(m.size());
+        if (!tt::try_vec_grow(snap, m.size())) return;
         for (const auto &kv : m) snap.push_back({ kv.first, kv.second.obj });
         size_t sz = m.size();
         prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
@@ -521,7 +521,10 @@ void prune_stale_gdi_map(MapT &m, size_t &prune_at, int gdi_type)
         gdi_guard g;
         for (const auto &kv : snap) {
             gdi_obj *cur = gdi_get(kv.first, gdi_type);
-            if (!cur || cur != kv.second) dead.push_back(kv);
+            if (!cur || cur != kv.second) {
+                if (!tt::try_vec_grow(dead, dead.size() + 1u)) break;
+                dead.push_back(kv);
+            }
         }
     }
     if (!dead.empty()) {
@@ -880,6 +883,10 @@ static WINAPI BOOL tt_ColorMatchToTarget(HDC hdc, HDC hdcTarget, DWORD action)
     prune_stale_gdi_map(g_dc_color_match, g_dc_color_match_prune_at, G_DC);
     tt::ScopedLock l(g_opm_icm_lock);
     if (action == 1u) {
+        if (!g_dc_color_match.count(hdc) && !tt::try_hash_insert_probe(g_dc_color_match)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         g_dc_color_match[hdc] = { dc_obj, hdcTarget, true };
         __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
     } else if (action == 2u) {
@@ -1733,10 +1740,25 @@ static WINAPI HGDIOBJ tt_CreateScaledCompatibleBitmap(HDC hdc, int cx, int cy, U
             bm_obj = gdi_get(hbm, G_BITMAP);
         }
         prune_stale_gdi_map(g_bitmap_dpi_scale, g_bitmap_dpi_scale_prune_at, G_BITMAP);
-        tt::ScopedLock l(g_opm_icm_lock);
-        g_dx_surface_bitmaps.erase(hbm);
-        g_bitmap_dpi_scale[hbm] = { bm_obj, eff_scale };
-        __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+        bool oom = false;
+        {
+            tt::ScopedLock l(g_opm_icm_lock);
+            if (!g_bitmap_dpi_scale.count(hbm) && !tt::try_hash_insert_probe(g_bitmap_dpi_scale)) {
+                oom = true;
+            } else {
+                g_dx_surface_bitmaps.erase(hbm);
+                g_bitmap_dpi_scale[hbm] = { bm_obj, eff_scale };
+                __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        if (oom) {
+            typedef BOOL (WINAPI *del_t)(HGDIOBJ);
+            static void *del_slot;
+            if (auto pDel = cached_fn<del_t>(&del_slot, "gdi32", "DeleteObject"))
+                pDel(hbm);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     return hbm;
 }
@@ -1824,11 +1846,28 @@ static WINAPI HGDIOBJ tt_CreateDPIScaledDIBSection(HDC hdc, const BIH *pbmi, UIN
         bm_obj = gdi_get(hbm, G_BITMAP);
     }
     prune_stale_gdi_map(g_bitmap_dpi_scale, g_bitmap_dpi_scale_prune_at, G_BITMAP);
+    bool oom = false;
     {
         tt::ScopedLock l(g_opm_icm_lock);
-        g_dx_surface_bitmaps.erase(hbm);
-        g_bitmap_dpi_scale[hbm] = { bm_obj, eff_scale };
-        __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+        if (!g_bitmap_dpi_scale.count(hbm) && !tt::try_hash_insert_probe(g_bitmap_dpi_scale)) {
+            oom = true;
+        } else {
+            g_dx_surface_bitmaps.erase(hbm);
+            g_bitmap_dpi_scale[hbm] = { bm_obj, eff_scale };
+            __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    if (oom) {
+        typedef BOOL (WINAPI *del_t)(HGDIOBJ);
+        static void *del_slot;
+        if (auto pDel = cached_fn<del_t>(&del_slot, "gdi32", "DeleteObject"))
+            pDel(hbm);
+        if (ppvBits) {
+            void *nil = nullptr;
+            tt_poke_copy(ppvBits, &nil, sizeof nil);
+        }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     return hbm;
 }
@@ -2034,10 +2073,24 @@ static WINAPI DWORD tt_SetLayoutWidth(HDC hdc, LONG wox, DWORD dwLayout)
         dc_obj = dc;
     }
     prune_stale_gdi_map(g_dc_layout_width, g_dc_layout_width_prune_at, G_DC);
+    bool oom = false;
     {
         tt::ScopedLock l(g_opm_icm_lock);
-        g_dc_layout_width[hdc] = { dc_obj, wox };
-        __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
+        if (!g_dc_layout_width.count(hdc) && !tt::try_hash_insert_probe(g_dc_layout_width)) {
+            oom = true;
+        } else {
+            g_dc_layout_width[hdc] = { dc_obj, wox };
+            __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    if (oom) {
+        gdi_guard g;
+        if (gdi_dc *dc = gdi_get_dc(hdc); dc == dc_obj) {
+            dc->s.layout = old_layout;
+            dc_fast_publish(dc);
+        }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0xFFFFFFFFu; /* GDI_ERROR */
     }
     return old_layout;
 }
@@ -2185,17 +2238,35 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
     HDC hdc = pCcd(nullptr);
     if (!hdc) return nullptr;
     HDC existing = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(g_opm_icm_lock);
         auto it = g_spool_dc_map.find(SpoolFileHandle);
         if (it != g_spool_dc_map.end()) {
             existing = it->second;
         } else {
-            g_spool_dc_map[SpoolFileHandle] = hdc;
-            g_gdi_dc_owned.insert(hdc);
-            __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
-            return hdc;
+            size_t b1 = 0, b2 = 0, total = 0;
+            bool need_own = !g_gdi_dc_owned.count(hdc);
+            bool ok = tt::hash_insert_probe_bytes(g_spool_dc_map, &b1) &&
+                      (!need_own || tt::hash_insert_probe_bytes(g_gdi_dc_owned, &b2)) &&
+                      !__builtin_add_overflow(b1, b2, &total) &&
+                      tt::try_alloc_probe(total);
+            if (!ok) {
+                oom = true;
+            } else {
+                g_spool_dc_map[SpoolFileHandle] = hdc;
+                if (need_own) g_gdi_dc_owned.insert(hdc);
+                __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
+                return hdc;
+            }
         }
+    }
+    if (oom) {
+        typedef BOOL (WINAPI *ddc_t)(HDC);
+        static void *s_ddc;
+        if (auto pDdc = cached_fn<ddc_t>(&s_ddc, "gdi32", "DeleteDC")) pDdc(hdc);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     /* Check if the raced cached DC is alive; if dead, replace it with ours. */
     bool existing_alive = false;
@@ -2207,13 +2278,31 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
         tt::ScopedLock l(g_opm_icm_lock);
         auto it = g_spool_dc_map.find(SpoolFileHandle);
         if (it == g_spool_dc_map.end() || it->second == existing) {
-            g_gdi_dc_owned.erase(existing);
-            g_spool_dc_map[SpoolFileHandle] = hdc;
-            g_gdi_dc_owned.insert(hdc);
-            __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
-            return hdc;
+            bool need_map = (it == g_spool_dc_map.end());
+            bool need_own = !g_gdi_dc_owned.count(hdc);
+            size_t b1 = 0, b2 = 0, total = 0;
+            bool ok = (!need_map || tt::hash_insert_probe_bytes(g_spool_dc_map, &b1)) &&
+                      (!need_own || tt::hash_insert_probe_bytes(g_gdi_dc_owned, &b2)) &&
+                      (!(b1 || b2) || (!__builtin_add_overflow(b1, b2, &total) && tt::try_alloc_probe(total)));
+            if (!ok) {
+                oom = true;
+            } else {
+                g_gdi_dc_owned.erase(existing);
+                g_spool_dc_map[SpoolFileHandle] = hdc;
+                if (need_own) g_gdi_dc_owned.insert(hdc);
+                __atomic_store_n(&g_opm_has_dc, 1u, __ATOMIC_RELEASE);
+                return hdc;
+            }
+        } else {
+            existing = it->second;
         }
-        existing = it->second;
+    }
+    if (oom) {
+        typedef BOOL (WINAPI *ddc_t)(HDC);
+        static void *s_ddc;
+        if (auto pDdc = cached_fn<ddc_t>(&s_ddc, "gdi32", "DeleteDC")) pDdc(hdc);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     typedef BOOL (WINAPI *ddc_t)(HDC);
     static void *s_ddc;
@@ -2385,6 +2474,8 @@ static WINAPI NTSTATUS tt_DDCCISetVCPFeature(HANDLE hMonitor, DWORD dwVCPCode, D
     phys_mon_data *pm = resolve_phys_mon(hMonitor, ref);
     if (!pm) return ST_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE_;
     tt::ScopedLock l(g_opm_icm_lock);
+    if (!pm->vcp_values.count(dwVCPCode) && !tt::try_hash_insert_probe(pm->vcp_values))
+        return ST_NO_MEMORY_;
     pm->vcp_values[dwVCPCode] = dwNewValue;
     return ST_SUCCESS_;
 }

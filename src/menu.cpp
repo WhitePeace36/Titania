@@ -1972,11 +1972,13 @@ void cleanup_aborted(tracker *t)
     while (!t->pops.empty()) {
         menu *mp;
         HWND wnd;
+        MenuRef fallback_keep;
         {
             tt::ScopedLock lk(menu_lock);
             level &bk = t->pops.back();
             mp = bk.m.get(); wnd = bk.wnd;
-            t->held.push_back(std::move(bk.m));
+            if (tt::try_vec_grow(t->held, t->held.size() + 1u)) t->held.push_back(std::move(bk.m));
+            else fallback_keep = std::move(bk.m);
             t->pops.pop_back();
             if (mp) mp->wnd = nullptr;
         }
@@ -2207,12 +2209,19 @@ void close_from(tracker *t, size_t lv)
         menu *mp;
         HWND wnd;
         int sel;
+        MenuRef fallback_keep;
+        bool pushed_uninit = false;
         {
             tt::ScopedLock lk(menu_lock);
             level &bk = t->pops.back();
             mp = bk.m.get(); wnd = bk.wnd; sel = bk.sel;
             /* Windows keeps hwndMenu visible to GetMenuBarInfo during WM_UNINITMENUPOPUP (Wine user32:menu) */
-            t->uninit_stack.push_back({ std::move(bk.m), wnd });
+            if (tt::try_vec_grow(t->uninit_stack, t->uninit_stack.size() + 1u)) {
+                t->uninit_stack.push_back({ std::move(bk.m), wnd });
+                pushed_uninit = true;
+            } else {
+                fallback_keep = std::move(bk.m);
+            }
             t->pops.pop_back();
             if (sel >= 0 && (size_t)sel < mp->items.size()) mp->items[(size_t)sel].state &= ~MFS_HILITE_;
             mp->wnd = nullptr;
@@ -2220,7 +2229,7 @@ void close_from(tracker *t, size_t lv)
         HMENU hm = menu_handle(mp);
         if (wnd) { guarded_destroy_window(wnd); any = true; }
         if (!menu_aborted() && notify_ok(t)) guarded_send(t->owner, 0x0125 /* WM_UNINITMENUPOPUP */, (WPARAM)hm, 0);
-        {
+        if (pushed_uninit) {
             MenuRef drop;
             {
                 tt::ScopedLock lk(menu_lock);
@@ -2293,15 +2302,20 @@ bool open_popup(tracker *t, menu *m, int x, int y, const RECT *anchor, int paren
     if (y < b.top) y = b.top;
     HWND wnd = pre_wnd ? (tt_window_get(pre_wnd) ? pre_wnd : nullptr) : guarded_create_popup(0, 0, 0, 0, t->owner);   /* (a callback may have destroyed it) */
     if (!wnd || menu_aborted()) { if (wnd && !pre_wnd) guarded_destroy_window(wnd); return false; }
+    bool pushed = false;
     {
         tt::ScopedLock l(menu_lock);
-        m->wnd = wnd;
-        m->last_rect = { x, y, x + w, y + h };
-        m->laid_out = true;
-        m->lock_refs++;
-        t->pops.push_back({ MenuRef(m), wnd, -1 });
-        if (wnd == t->pre_wnd) t->pre_wnd = nullptr;
+        if (tt::try_vec_grow(t->pops, t->pops.size() + 1u)) {
+            m->wnd = wnd;
+            m->last_rect = { x, y, x + w, y + h };
+            m->laid_out = true;
+            m->lock_refs++;
+            t->pops.push_back({ MenuRef(m), wnd, -1 });
+            if (wnd == t->pre_wnd) t->pre_wnd = nullptr;
+            pushed = true;
+        }
     }
+    if (!pushed) { if (!pre_wnd) guarded_destroy_window(wnd); return false; }
     guarded_show_popup(wnd, x, y, w, h);
     if (!menu_aborted() && !t->pops.empty() && t->pops.back().wnd == wnd) redraw_popup(t, m, wnd, t->pops.back().sel);
     return !menu_aborted();

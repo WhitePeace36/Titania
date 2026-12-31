@@ -1648,9 +1648,10 @@ static uint64_t mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONI
 static void collect_surface_locked(gdi_surface_entry &e, std::vector<pending_present> &out)
 {
     if (!e.has_pending) return;
-    e.has_pending = false;
     tt_window *top = tt_window_get(e.top);
-    if (!top) return;
+    if (!top) { e.has_pending = false; return; }
+    if (!tt::try_vec_grow(out, out.size() + 1u)) return;
+    e.has_pending = false;
     gdi_bitmap *b = e.bmp;
     gdi_surface_wait_idle(b);
     e.seq++;
