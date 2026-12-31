@@ -27557,3 +27557,10 @@ src/mfsession.cpp                      ^test_h68_propsys_mf_1440\b
 src/mfsinks.cpp                        ^test_h68_propsys_mf_1440\b
 src/mftransform.cpp                    ^test_h68_propsys_mf_1440\b
 tests/test_h68_propsys_mf_1440.c       ^test_h68_propsys_mf_1440\b
+src/user32_input.cpp                   ^test_ph1_abi_p3_ole_1440\b
+src/user32_window.cpp                  ^test_ph1_abi_p3_ole_1440\b
+src/xwindow.cpp                        ^test_ph1_abi_p3_ole_1440\b
+src/ole32_ole.cpp                      ^test_ph1_abi_p3_ole_1440\b
+src/rpcrt4.cpp                         ^test_ph1_abi_p3_ole_1440\b
+src/dcomp.cpp                          ^test_ph1_abi_p3_ole_1440\b
+tests/test_ph1_abi_p3_ole_1440.c       ^test_ph1_abi_p3_ole_1440\b

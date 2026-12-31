@@ -580,19 +580,26 @@ static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child)
     win_event(ev, h, obj, child, w ? w->thread : NULL);
 }
 /* is there a hook (of any process) that an event `ev` of this thread would reach */
-static WINAPI BOOL tt_IsWinEventHookInstalled(DWORD ev)
+extern WINAPI bool tt_wev_any_ms();
+static WINAPI __attribute__((noinline, cold)) BOOL is_wev_remote_installed(DWORD ev, DWORD tid)
 {
-    DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    if (__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_lock(&wehook_lock);
-        for (tt_wehook *k = wehooks; k; k = k->next)
-            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == tt_self_pid())
-                && (!k->idthread || k->idthread == tid)) { pthread_mutex_unlock(&wehook_lock); return TRUE; }
-        pthread_mutex_unlock(&wehook_lock);
-    }
     std::vector<pid_t> pids;
     tt_wev_targets(ev, tid, &pids, true);   /* (a hooking process that just ended has no hook) */
     return !pids.empty();
+}
+static WINAPI TT_NOSP BOOL tt_IsWinEventHookInstalled(DWORD ev)
+{
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    if (__builtin_expect(__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) != 0, 0)) {
+        tt_mutex_lock_ms(&wehook_lock);
+        for (tt_wehook *k = wehooks; k; k = k->next)
+            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == tt_self_pid())
+                && (!k->idthread || k->idthread == tid)) { tt_mutex_unlock_ms(&wehook_lock); return TRUE; }
+        tt_mutex_unlock_ms(&wehook_lock);
+    }
+    if (__builtin_expect(tt_wev_any_ms(), 0))
+        return is_wev_remote_installed(ev, tid);
+    return FALSE;
 }
 /* the styles a window really gets, as Windows corrects them: a top-level window clips its siblings,
  * an overlapped one has a caption; WS_EX_WINDOWEDGE follows the frame (Wine's fix_exstyle, Windows-
@@ -3261,38 +3268,46 @@ static WINAPI TT_NOSP BOOL tt_IsWindowEnabled(HWND h)
 }
 /* EnableWindow: a window being disabled gets WM_CANCELMODE, and WM_ENABLE follows when the state
  * changes (controls repaint in their disabled look on it: check boxes kept their enabled glyph) */
-WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
+static WINAPI __attribute__((noinline, cold)) BOOL enable_window_missing(HWND h, BOOL e)
+{
+    if (tt_xwin_owner(h, NULL)) { LRESULT r = 0; xcall(h, XC_ENABLE, (uint64_t)(e != FALSE), 0, 0, 0, &r, false); return (BOOL)r; }
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline)) BOOL enable_window_change(HWND h, tt_window *w, bool was, bool now)
+{
+    w->enabled = now;
+    if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
+    if (!now) {
+        HWND cur_focus = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (cur_focus == h) {
+            tt_window *fw = tt_window_get(cur_focus);
+            if (fw && fw->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)fw->thread->tid))
+                tt_SetFocus(nullptr);
+        } else if (queue_bg_focus_window(w) == h) {
+            queue_set_focus(w, nullptr);
+        }
+        if (!(w = tt_window_get(h)) || w->destroyed) return !was;
+    }
+    window_event(0x800Au /* EVENT_OBJECT_STATECHANGE */, w);
+    if (!(w = tt_window_get(h)) || w->destroyed) return !was;
+    tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
+    tt_window *w2 = tt_window_get(h);
+    tt_wlhints_enabled_changed(w2);
+    embed_sync(w2);
+    tt_xembed_relayout();
+    return !was;
+}
+WINAPI TT_NOSP BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
 {
     tt_window *w = tt_window_get(h);
-    if (!w && tt_xwin_owner(h, NULL)) { LRESULT r = 0; xcall(h, XC_ENABLE, (uint64_t)(e != FALSE), 0, 0, 0, &r, false); return (BOOL)r; }
-    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    if (__builtin_expect(!w, 0)) return enable_window_missing(h, e);
     bool was = w->enabled, now = e != FALSE;
     if (!now) {
         tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
         if (!(w = tt_window_get(h)) || w->destroyed) return !was;
     }
-    if (was != now) {
-        w->enabled = now;
-        if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
-        if (!now) {
-            HWND cur_focus = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-            if (cur_focus == h) {
-                tt_window *fw = tt_window_get(cur_focus);
-                if (fw && fw->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)fw->thread->tid))
-                    tt_SetFocus(nullptr);
-            } else if (queue_bg_focus_window(w) == h) {
-                queue_set_focus(w, nullptr);
-            }
-            if (!(w = tt_window_get(h)) || w->destroyed) return !was;
-        }
-        window_event(0x800Au /* EVENT_OBJECT_STATECHANGE */, w);
-        if (!(w = tt_window_get(h)) || w->destroyed) return !was;
-        tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
-        tt_window *w2 = tt_window_get(h);
-        tt_wlhints_enabled_changed(w2);
-        embed_sync(w2);
-        tt_xembed_relayout();
-    }   /* input over embedded children */
+    if (was != now) return enable_window_change(h, w, was, now);   /* input over embedded children */
     return !was;
 }
 static WINAPI TT_NOSP BOOL tt_IsIconic(HWND h)
@@ -4180,27 +4195,31 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
     return new_above != prev_above || new_below != prev_below || new_tm != prev_tm;
 }
 /* the topmost visible, enabled window h owns (Windows: the last active one; activation raises it) */
-static WINAPI HWND tt_GetLastActivePopup(HWND h)
+static WINAPI __attribute__((noinline, cold)) HWND get_last_active_popup_missing(HWND h)
 {
-    if (!tt_window_get(h)) {
-        if (tt_xwin_owner(h, NULL)) return h;
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return NULL;
-    }
-    std::vector<HWND> tops;
-    pthread_mutex_lock(&win_lock);
-    sorted_children(NULL, tops);
-    pthread_mutex_unlock(&win_lock);
+    if (tt_xwin_owner(h, NULL)) return h;
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return NULL;
+}
+static WINAPI TT_NOSP HWND tt_GetLastActivePopup(HWND h)
+{
+    if (__builtin_expect(!tt_window_get(h), 0))
+        return get_last_active_popup_missing(h);
+    tt_mutex_lock_ms(&win_lock);
     HWND cur = h;
     for (int d = 0; d < 64; d++) {
         HWND found = NULL;
-        for (HWND t : tops) {
-            tt_window *w = tt_window_get(t);
-            if (w && w->owner == cur && w->visible) { found = t; break; }
+        for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+            if (!c->destroyed && !c->parent && !tt_is_child(c) && !c->message_only &&
+                c->owner == cur && c->visible) {
+                found = c->hwnd;
+                break;
+            }
         }
         if (!found || found == cur) break;
         cur = found;
     }
+    tt_mutex_unlock_ms(&win_lock);
     return cur;
 }
 static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id_cold(HWND h, DWORD *pid)

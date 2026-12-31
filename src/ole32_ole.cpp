@@ -1579,11 +1579,27 @@ static WINAPI HRESULT tt_OleNoteObjectVisible(tt::IUnknown *unk, BOOL visible)
     if (!unk || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG_;
     return api<HRESULT (WINAPI *)(tt::IUnknown *, BOOL, BOOL)>("ole32", "CoLockObjectExternal")(unk, visible, TRUE);
 }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 namespace {
-/* the formats a data object offers, by registered name or standard id */
-template <class F> HRESULT each_format(IDataObject_ *d, F f)
+using get_cf_name_fn_t = int (WINAPI *)(UINT, WCHAR *, int);
+static get_cf_name_fn_t g_get_cf_name_w = nullptr;
+static WINAPI __attribute__((noinline, cold)) get_cf_name_fn_t resolve_get_cf_name_w()
 {
-    if (!d || !tt_probe_com_iface(d, 9, true)) return E_INVALIDARG_;
+    get_cf_name_fn_t fn = api<get_cf_name_fn_t>("user32", "GetClipboardFormatNameW");
+    __atomic_store_n(&g_get_cf_name_w, fn, __ATOMIC_RELEASE);
+    return fn;
+}
+static inline __attribute__((always_inline)) bool name_is(const WCHAR *n, const char *s)
+{
+    for (; *s; s++, n++) if (*n != (WCHAR)*s) return false;
+    return !*n;
+}
+/* the formats a data object offers, by registered name or standard id */
+static WINAPI __attribute__((noinline)) HRESULT query_from_data_ms(IDataObject_ *d, bool link)
+{
+    if (!tt_probe_com_iface(d, 9, true)) return E_INVALIDARG_;
     IEnumFORMATETC_ *e = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = d->EnumFormatEtc(1, &e); }
@@ -1591,6 +1607,7 @@ template <class F> HRESULT each_format(IDataObject_ *d, F f)
     tt::CallRefs refs;
     refs.hold(e, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IEnumFORMATETC_ *>(p)->Release(); } });
     if (!tt_probe_com_iface(e, 4, true)) return E_INVALIDARG_;
+    int found = 0;   /* 2: embeddable / link, 1: static picture */
     FORMATETC_ fe; ULONG got = 0;
     for (;;) {
         got = 0;
@@ -1599,34 +1616,33 @@ template <class F> HRESULT each_format(IDataObject_ *d, F f)
         if (nhr != S_OK || got != 1) break;
         if (fe.ptd) tt_CoTaskMemFree(fe.ptd);
         WCHAR name[128] = {};
-        if (fe.cfFormat >= 0xC000) api<int (WINAPI *)(UINT, WCHAR *, int)>("user32", "GetClipboardFormatNameW")(fe.cfFormat, name, 128);
-        if (f(fe.cfFormat, name)) break;
+        if (fe.cfFormat >= 0xC000) {
+            get_cf_name_fn_t fn = __atomic_load_n(&g_get_cf_name_w, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(!fn, 0)) fn = resolve_get_cf_name_w();
+            if (fn) fn(fe.cfFormat, name, 128);
+        }
+        if (link) {
+            if (name_is(name, "Link Source")) { found = 2; break; }
+        } else {
+            if (name_is(name, "Embedded Object") || name_is(name, "Embed Source") ||
+                name_is(name, "FileName") || name_is(name, "FileNameW")) { found = 2; break; }
+            if (fe.cfFormat == 3 || fe.cfFormat == 2 || fe.cfFormat == 8 || fe.cfFormat == 14)
+                found = found ? found : 1;    /* METAFILEPICT, BITMAP, DIB, ENHMETAFILE */
+        }
     }
-    return S_OK;
-}
-bool name_is(const WCHAR *n, const char *s) { for (; *s; s++, n++) if (*n != (WCHAR)*s) return false; return !*n; }
-}
-static WINAPI HRESULT tt_OleQueryCreateFromData(IDataObject_ *d)
-{
-    int found = 0;   /* 2: embeddable, 1: static picture */
-    HRESULT hr = each_format(d, [&](UINT cf, const WCHAR *n) {
-        if (name_is(n, "Embedded Object") || name_is(n, "Embed Source") || name_is(n, "FileName") || name_is(n, "FileNameW")) { found = 2; return true; }
-        if (cf == 3 || cf == 2 || cf == 8 || cf == 14) found = found ? found : 1;    /* METAFILEPICT, BITMAP, DIB, ENHMETAFILE */
-        return false;
-    });
-    if (hr < 0) return hr;
     return found == 2 ? S_OK : found == 1 ? OLE_S_STATIC : S_FALSE;
 }
-static WINAPI HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
-{
-    bool link = false;
-    HRESULT hr = each_format(d, [&](UINT, const WCHAR *n) { if (name_is(n, "Link Source")) { link = true; return true; } return false; });
-    if (hr < 0) return hr;
-    return link ? S_OK : S_FALSE;
 }
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
+static WINAPI TT_NOSP HRESULT tt_OleQueryCreateFromData(IDataObject_ *d)
+{
+    if (__builtin_expect(!d, 0)) return E_INVALIDARG_;
+    return query_from_data_ms(d, false);
+}
+static WINAPI TT_NOSP HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
+{
+    if (__builtin_expect(!d, 0)) return E_INVALIDARG_;
+    return query_from_data_ms(d, true);
+}
 static WINAPI TT_NOSP BOOL tt_IsEqualGUID(const GUID *a, const GUID *b)
 {
     if (!a || !b) return FALSE;

@@ -15,9 +15,9 @@
 
 namespace {
 constexpr LONG RPC_S_OK = 0, RPC_S_INVALID_STRING_UUID = 1705, RPC_S_UUID_LOCAL_ONLY = 1824, RPC_S_OUT_OF_MEMORY = 14;
-int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static inline __attribute__((always_inline)) int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 /* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (36 characters, no braces) */
-template <class C> LONG parse(const C *s, GUID *g)
+template <class C> static inline __attribute__((always_inline)) LONG parse(const C *s, GUID *g)
 {
     if (!s) { memset(g, 0, sizeof *g); return RPC_S_OK; }   /* NULL is the nil UUID ("" is invalid, Win11) */
     uint8_t v[16]; int k = 0;
@@ -34,11 +34,6 @@ template <class C> LONG parse(const C *s, GUID *g)
     memcpy(g->d4, v + 8, 8);
     return RPC_S_OK;
 }
-void format(const GUID *g, char out[37])
-{
-    tt_guid_format_a(*g, out, 37, false, false);
-}
-const GUID nil = {};
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -212,63 +207,79 @@ static WINAPI TT_NOSP WORD tt_UuidHash(const GUID *u, LONG *st)
 }
 /* Win11 26100 formats the UUID unchecked: a NULL one faults (UuidHash and friends take NULL as nil) */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-static LONG uuid_fault()
+static WINAPI __attribute__((noinline, cold)) LONG uuid_fault()
 {
     ULONG_PTR info[2] = { 0, 0 };
     tt_RaiseException(0xC0000005u, 0, 2, info);
     return 87;   /* a handler continued */
 }
-static WINAPI LONG tt_UuidToStringA(const GUID *u, char **out)
+static WINAPI TT_NOSP LONG tt_UuidToStringA(const GUID *u, char **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return 87;
     if (!u) return uuid_fault();
-    if (!tt_mem_readable(u, sizeof(*u))) return 87;
-    char s[37]; format(u, s);
+    uint64_t lo = 0, hi = 0;
+    if (!peek_guid_words(u, &lo, &hi)) return 87;
     char *b = (char *)tt_heap_alloc(37, false);
     if (!b) return RPC_S_OUT_OF_MEMORY;
-    memcpy(b, s, 37);
-    if (!tt_poke(out, b)) { tt_heap_free(b); return 87; }
+    GUID g;
+    memcpy(&g, &lo, 8);
+    memcpy((char *)&g + 8, &hi, 8);
+    tt_guid_format_a(g, b, 37, false, false);
+    if (!tt_poke(out, b)) { tt_heap_free_ms(b); return 87; }
     return RPC_S_OK;
 }
-static WINAPI LONG tt_UuidToStringW(const GUID *u, WCHAR **out)
+static WINAPI TT_NOSP LONG tt_UuidToStringW(const GUID *u, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return 87;
     if (!u) return uuid_fault();
-    if (!tt_mem_readable(u, sizeof(*u))) return 87;
-    char s[37]; format(u, s);
-    WCHAR *b = (WCHAR *)tt_heap_alloc(37 * 2, false);
+    uint64_t lo = 0, hi = 0;
+    if (!peek_guid_words(u, &lo, &hi)) return 87;
+    WCHAR *b = (WCHAR *)tt_heap_alloc(37 * sizeof(WCHAR), false);
     if (!b) return RPC_S_OUT_OF_MEMORY;
-    for (int i = 0; i < 37; i++) b[i] = (WCHAR)s[i];
-    if (!tt_poke(out, b)) { tt_heap_free(b); return 87; }
+    GUID g;
+    memcpy(&g, &lo, 8);
+    memcpy((char *)&g + 8, &hi, 8);
+    tt_guid_format_w(g, b, 37, false, false);
+    if (!tt_poke(out, b)) { tt_heap_free_ms(b); return 87; }
     return RPC_S_OK;
 }
-static WINAPI LONG tt_UuidFromStringA(const char *s, GUID *u)
+template <class C>
+static inline __attribute__((always_inline)) LONG uuid_from_string_ms(const C *s, GUID *u)
 {
     if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
-    if (!s) return tt_poke_copy(u, &nil, sizeof nil) ? RPC_S_OK : 87;
-    size_t slen = 0;
-    if (!tt_safe_strnlen(s, 1, 37, &slen)) return 87;
-    if (slen != 36) return RPC_S_INVALID_STRING_UUID;
-    char buf[37] = {};
-    if (!tt_peek_copy(buf, s, 36)) return 87;
+    if (!s) return poke_guid_words(u, 0, 0) ? RPC_S_OK : 87;
+    C buf[37];
+    for (int i = 0; i < 37; i++) {
+        if constexpr (sizeof(C) == 1) {
+            uint8_t ch = 0;
+            if (!tt_peek_u8(s + i, &ch)) return 87;
+            buf[i] = (C)ch;
+        } else {
+            uint16_t ch = 0;
+            if (!tt_peek_u16(s + i, &ch)) return 87;
+            buf[i] = (C)ch;
+        }
+        if (!buf[i]) {
+            if (i != 36) return RPC_S_INVALID_STRING_UUID;
+            break;
+        }
+        if (i == 36) return RPC_S_INVALID_STRING_UUID;
+    }
     GUID out;
     LONG r = parse(buf, &out);
     if (r != RPC_S_OK) return r;
-    return tt_poke_copy(u, &out, sizeof out) ? RPC_S_OK : 87;
+    uint64_t lo, hi;
+    memcpy(&lo, &out, 8);
+    memcpy(&hi, (const char *)&out + 8, 8);
+    return poke_guid_words(u, lo, hi) ? RPC_S_OK : 87;
 }
-static WINAPI LONG tt_UuidFromStringW(const WCHAR *s, GUID *u)
+static WINAPI TT_NOSP LONG tt_UuidFromStringA(const char *s, GUID *u)
 {
-    if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
-    if (!s) return tt_poke_copy(u, &nil, sizeof nil) ? RPC_S_OK : 87;
-    size_t slen = 0;
-    if (!tt_safe_strnlen(s, sizeof(WCHAR), 37, &slen)) return 87;
-    if (slen != 36) return RPC_S_INVALID_STRING_UUID;
-    WCHAR buf[37] = {};
-    if (!tt_peek_copy(buf, s, 36 * sizeof(WCHAR))) return 87;
-    GUID out;
-    LONG r = parse(buf, &out);
-    if (r != RPC_S_OK) return r;
-    return tt_poke_copy(u, &out, sizeof out) ? RPC_S_OK : 87;
+    return uuid_from_string_ms(s, u);
+}
+static WINAPI TT_NOSP LONG tt_UuidFromStringW(const WCHAR *s, GUID *u)
+{
+    return uuid_from_string_ms(s, u);
 }
 static WINAPI TT_NOSP LONG tt_RpcStringFreeA(char **s)
 {

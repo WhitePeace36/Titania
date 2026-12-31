@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_map>
 #define TT_NOSP __attribute__((no_stack_protector))
 
 /* ------------------------------------------------------------------ input state APIs */
@@ -2172,7 +2173,7 @@ struct tid_list_sbo {
 };
 static const HCURSOR DEFAULT_THREAD_CURSOR = (HCURSOR)(uintptr_t)32514 /* IDC_WAIT */;
 static pthread_mutex_t cursor_state_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<thread_cursor_state> thread_cursors;
+static std::unordered_map<DWORD, thread_cursor_state> thread_cursors;
 static uint32_t g_cursor_shared_epoch = 1;
 static uint32_t g_cursor_apply_epoch = 1;
 static bool xembed_cursor_dirty = false;
@@ -2216,10 +2217,12 @@ static inline bool cursor_noop_fast(HCURSOR c, tt_thread *me, bool need_msgq)
 
 static thread_cursor_state *find_tcs_locked(DWORD tid, bool create)
 {
-    for (auto &s : thread_cursors) if (s.tid == tid) return &s;
+    auto it = thread_cursors.find(tid);
+    if (it != thread_cursors.end()) return &it->second;
     if (!create) return nullptr;
-    thread_cursors.push_back({ tid, DEFAULT_THREAD_CURSOR, 0, 0, false });
-    return &thread_cursors.back();
+    if (!tt::try_hash_insert_probe(thread_cursors)) return nullptr;
+    auto [ins, _] = thread_cursors.emplace(tid, thread_cursor_state{ tid, DEFAULT_THREAD_CURSOR, 0, 0, false });
+    return &ins->second;
 }
 static bool queue_owns_cursor(DWORD tid)
 {
@@ -2245,10 +2248,11 @@ void tt_user32::cursor_on_attach(DWORD from, DWORD to)
     bool fset = false;
     if (thread_cursor_state *fs = find_tcs_locked(from, false)) { fc = fs->cursor; fg = fs->gen; fset = fs->cursor_set; }
     auto apply = [&](DWORD x) {
-        thread_cursor_state *s = find_tcs_locked(x, true);
-        s->cursor = fc;
-        s->gen = fg;
-        s->cursor_set = fset;
+        if (thread_cursor_state *s = find_tcs_locked(x, true)) {
+            s->cursor = fc;
+            s->gen = fg;
+            s->cursor_set = fset;
+        }
     };
     for (DWORD x : tids) apply(x);
     if (!has_from) apply(from);
@@ -2266,13 +2270,7 @@ void tt_user32::cursor_thread_exit(DWORD tid)
     if (!tid) return;
     if (tls_cursor_tid == tid) { tls_cursor_tid = 0; tls_cursor_apply_epoch = 0; }
     pthread_mutex_lock(&cursor_state_lock);
-    for (size_t i = 0; i < thread_cursors.size(); i++) {
-        if (thread_cursors[i].tid == tid) {
-            thread_cursors[i] = thread_cursors.back();
-            thread_cursors.pop_back();
-            break;
-        }
-    }
+    thread_cursors.erase(tid);
     pthread_mutex_unlock(&cursor_state_lock);
 }
 HCURSOR tt_current_cursor(uint64_t *gen)
@@ -2425,11 +2423,12 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
         int total = 0;
         pthread_mutex_lock(&cursor_state_lock);
         for (DWORD x : tids) {
-            thread_cursor_state *s = find_tcs_locked(x, true);
-            s->cursor = c;
-            s->gen = cg;
-            s->cursor_set = true;
-            total += s->show_delta;
+            if (thread_cursor_state *s = find_tcs_locked(x, true)) {
+                s->cursor = c;
+                s->gen = cg;
+                s->cursor_set = true;
+                total += s->show_delta;
+            }
         }
         uint32_t ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
                                      : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
@@ -2473,10 +2472,11 @@ static WINAPI __attribute__((noinline)) HCURSOR set_cursor_slow(HCURSOR c)
     }
     uint64_t new_gen = is_sys ? 0 : (live_gen ? live_gen : prev_gen);
     for (DWORD x : tids) {
-        thread_cursor_state *s = find_tcs_locked(x, true);
-        s->cursor = c;
-        s->gen = new_gen;
-        s->cursor_set = true;
+        if (thread_cursor_state *s = find_tcs_locked(x, true)) {
+            s->cursor = c;
+            s->gen = new_gen;
+            s->cursor_set = true;
+        }
     }
     uint32_t ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
                                  : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
@@ -2537,8 +2537,8 @@ static WINAPI int tt_ShowCursor(BOOL show)
     int delta = show ? 1 : -1;
     int total = 0;
     pthread_mutex_lock(&cursor_state_lock);
-    thread_cursor_state *me = find_tcs_locked(tid, true);
-    me->show_delta += delta;
+    if (thread_cursor_state *me = find_tcs_locked(tid, true))
+        me->show_delta += delta;
     for (DWORD x : tids) {
         if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
     }

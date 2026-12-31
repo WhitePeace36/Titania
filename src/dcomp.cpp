@@ -3392,6 +3392,7 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
     std::vector<Visual *> kids;   /* bottom to top; each holds a reference */
     Visual *transform_parent = NULL;          /* non-owning; cleared on destroy */
     std::vector<Visual *> transform_kids;     /* non-owning backlinks for destroy cleanup */
+    int snap_idx = -1, snap_end = -1;         /* transient DFS preorder range during resolve_transform_parents (under Lock) */
     Target *target = NULL;        /* the root of this target */
     bool visible = true;
     using Obj::Obj;
@@ -4073,13 +4074,36 @@ bool snapshot(Scene &s, Visual *root, uint64_t id, Begin &begin, std::vector<Vis
 }
 void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
 {
-    for (size_t i = 0; i < vis_order.size(); i++) {
+    const size_t N = vis_order.size();
+    bool any_tp = false;
+    for (size_t i = 0; i < N; i++) {
+        Visual *tp = vis_order[i]->transform_parent;
+        if (tp && tp != vis_order[i]) { any_tp = true; break; }
+    }
+    if (!any_tp) return;
+    /* vis_order is DFS preorder (parent < child): each visual's subtree is [snap_idx, snap_end]. */
+    for (size_t i = 0; i < N; i++) {
+        vis_order[i]->snap_idx = (int)i;
+        vis_order[i]->snap_end = (int)i;
+    }
+    for (size_t i = N; i-- > 1;) {
+        int p = s.nodes[i].parent;
+        if (p >= 0 && (size_t)p < i) {
+            int e = vis_order[i]->snap_end;
+            if (vis_order[(size_t)p]->snap_end < e) vis_order[(size_t)p]->snap_end = e;
+        }
+    }
+    for (size_t i = 0; i < N; i++) {
         Visual *tp = vis_order[i]->transform_parent;
         /* Per DComp spec, a non-ancestor TransformParent falls back to the immediate parent. */
         if (!tp || tp == vis_order[i]) continue;
-        for (int p = s.nodes[i].parent; p >= 0; p = s.nodes[p].parent) {
-            if (vis_order[(size_t)p] == tp) { s.nodes[i].transform_parent = p; break; }
-        }
+        int p = tp->snap_idx;
+        if (p >= 0 && (size_t)p < i && i <= (size_t)tp->snap_end)
+            s.nodes[i].transform_parent = p;
+    }
+    for (size_t i = 0; i < N; i++) {
+        vis_order[i]->snap_idx = -1;
+        vis_order[i]->snap_end = -1;
     }
 }
 /* n's clip: its bounds in the target, and as a Cut if it is not just that (round corners, a rotated visual); false on OOM */

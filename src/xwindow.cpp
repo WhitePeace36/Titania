@@ -2759,6 +2759,20 @@ bool tt_wev_any()
     if (!wev_ready()) return false;
     return (int64_t)__atomic_load_n(&wev_page[0].word, __ATOMIC_ACQUIRE) > 0;
 }
+static WINAPI __attribute__((noinline, cold)) bool wev_ready_slow_ms()
+{
+    return wev_ready();
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_wev_any_ms()
+{
+    int s = __atomic_load_n(&wev_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!s, 0)) {
+        if (!wev_ready_slow_ms()) return false;
+    } else if (s < 0) {
+        return false;
+    }
+    return (int64_t)__atomic_load_n(&wev_page[0].word, __ATOMIC_ACQUIRE) > 0;
+}
 int tt_wev_register(uint32_t min, uint32_t max, uint32_t idproc, uint32_t idthread, uint32_t flags)
 {
     if (!wev_ready()) return -1;
