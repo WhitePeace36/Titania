@@ -497,8 +497,11 @@ static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* i
             }
             if (wd < 0) {
                 if (errno == ENOSPC || errno == ENOMEM) return root_wd;
-                if (errno == EACCES && (w->unwatched.find({ cur_wd, name }) != w->unwatched.end() || dw_rb_insert_probe(w->unwatched, name.size() + 1u)))
-                    w->unwatched[{ cur_wd, name }] = false;
+                if (errno == EACCES && dw_rb_insert_probe(w->unwatched, name.size() + 1u)) {
+                    dw_name key{ cur_wd, name };
+                    auto [uit, ins] = w->unwatched.emplace(std::move(key), false);
+                    if (!ins) uit->second = false;
+                }
                 continue;
             }
             if (w->wds.find(wd) == w->wds.end() && !tt::try_hash_insert_probe(w->wds, crel.size() + 1u)) { w->blind = true; return root_wd; }
@@ -525,10 +528,18 @@ static std::vector<dw_dir> watch_new_dirs_unlocked(uint64_t id, char *buf, size_
         tt_dirwatch *w = it == live.end() ? nullptr : it->second;
         if (!w) { pthread_mutex_unlock(&dw_lock); break; }
         if (auto dir = w->wds.find(name.first); dir != w->wds.end() && w->unwatched.count(name)) {
-            const std::string rel = join(dir->second, name.second);
-            const int wd = watch_add_locked(w, (w->at + "/" + rel).c_str());
-            if (wd >= 0 && tt::try_vec_grow(got, got.size() + 1u) && tt::try_alloc_probe(name.second.size() + rel.size() + 2u))
-                got.push_back({ name, rel, wd });   /* (else an event will say where it is) */
+            const size_t rel_len = dir->second.empty() ? name.second.size() : dir->second.size() + 1u + name.second.size();
+            size_t probe_bytes = 0;
+            if (tt::try_vec_grow(got, got.size() + 1u) &&
+                !__builtin_add_overflow(name.second.size(), rel_len, &probe_bytes) &&
+                !__builtin_add_overflow(probe_bytes, rel_len, &probe_bytes) &&
+                !__builtin_add_overflow(probe_bytes, w->at.size(), &probe_bytes) &&
+                !__builtin_add_overflow(probe_bytes, (size_t)64u, &probe_bytes) &&
+                tt::try_alloc_probe(probe_bytes)) {
+                const std::string rel = join(dir->second, name.second);
+                const int wd = watch_add_locked(w, (w->at + "/" + rel).c_str());
+                if (wd >= 0) got.push_back({ name, rel, wd });   /* (else an event will say where it is) */
+            }
         }
         pthread_mutex_unlock(&dw_lock);
     }
@@ -619,8 +630,11 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, std::vect
                 whole = false;
                 int err = errno;
                 if (err == ENOSPC || err == ENOMEM) { pthread_mutex_unlock(&dw_lock); return; }
-                if (err == EACCES && (w->unwatched.find({ dir_wd, name }) != w->unwatched.end() || dw_rb_insert_probe(w->unwatched, name.size() + 1u)))
-                    w->unwatched[{ dir_wd, name }] = false;
+                if (err == EACCES && dw_rb_insert_probe(w->unwatched, name.size() + 1u)) {
+                    dw_name key{ dir_wd, name };
+                    auto [uit, ins] = w->unwatched.emplace(std::move(key), false);
+                    if (!ins) uit->second = false;
+                }
             }
             bool enter = wd >= 0 && w->unlisted.count(wd) && !w->fresh.count(wd);
             pthread_mutex_unlock(&dw_lock);
@@ -917,9 +931,9 @@ static void push_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, DWORD
         else { p.assign(rel); p.push_back('/'); p.append(name, nlen); }
         tt::U16 u(p.c_str());
         const char16_t *uc = (const char16_t *)u.c_str();
-        size_t ulen = std::char_traits<char16_t>::length(uc);
+        size_t ulen = uc ? std::char_traits<char16_t>::length(uc) : 0u;
         std::u16string s;
-        if (!tt::try_str_reserve(s, ulen)) {
+        if (!uc || !tt::try_str_reserve(s, ulen)) {
             w->overflow = true; w->queue.clear(); w->queued_bytes = 0;
         } else {
             s.assign(uc, ulen);
@@ -1147,6 +1161,7 @@ static size_t add_missed(uint64_t id, char *buf, size_t bufsz)   /* so many dire
         names += l.names.size();
     }
     if (!done_dirs) return 0;
+    std::vector<dw_completion> comps;
     pthread_mutex_lock(&dw_lock);
     if (auto it = live.find(id); it != live.end()) {
         tt_dirwatch *w = it->second;
@@ -1213,10 +1228,12 @@ static size_t add_missed(uint64_t id, char *buf, size_t bufsz)   /* so many dire
             w->found += add.size();
             w->held_pos -= add.size();   /* the others keep their place in the stream (wraps around at its start: only compared after adding) */
         } else if (!add.empty()) {
-            w->overflow = true;
+            changes_lost_locked(w, &comps);
         }
     }
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
+    complete_all_unlocked(comps);
     return done_dirs;
 }
 
