@@ -339,25 +339,25 @@ struct RT {
         return false;
     }
     static constexpr size_t TILE_CACHE_MAX = 64;
-    static constexpr size_t TILE_CACHE_BYTES = 64u << 20;
+    static constexpr uint64_t TILE_CACHE_BYTES = 64ull << 20;
     struct TileEntry { Bitmap *b; UINT32 frame; };
     std::vector<TileEntry> tiles;           /* LRU-ordered image-brush tiles (MRU at back) */
-    size_t tiles_bytes = 0;
+    uint64_t tiles_bytes = 0;
     UINT32 tile_frame = 0;
     std::vector<TextRenderer *> tr_pool;    /* reusable TextRenderer instances (up to 4) */
     std::vector<Mat> sprite_saved_xfs;      /* unwind-safe transform stack for DrawSpriteBatch */
     std::vector<Sprite> sprite_scratch;     /* reusable scratch for MT/rotated DrawSpriteBatch */
     bool sprite_scratch_busy = false;
-    static size_t tile_bytes(const Bitmap *b)
+    static uint64_t tile_bytes(const Bitmap *b)
     {
-        return (size_t)b->w * (size_t)b->h * (b->pf.format == (UINT32)FMT_RGBA16F ? 8u : 4u);
+        return (uint64_t)b->w * (uint64_t)b->h * (b->pf.format == (UINT32)FMT_RGBA16F ? 8ull : 4ull);
     }
     Bitmap *tile_pop(UINT32 w, UINT32 h, UINT32 fmt)
     {
         for (size_t i = tiles.size(); i-- > 0;) {
             if (tiles[i].b->w == w && tiles[i].b->h == h && tiles[i].b->pf.format == fmt) {
                 Bitmap *t = tiles[i].b;
-                size_t tb = tile_bytes(t);
+                uint64_t tb = tile_bytes(t);
                 tiles_bytes = tiles_bytes >= tb ? tiles_bytes - tb : 0;
                 tiles.erase(tiles.begin() + i);
                 return t;
@@ -365,11 +365,11 @@ struct RT {
         }
         return nullptr;
     }
-    void tile_trim(size_t add_bytes, size_t max_entries)
+    void tile_trim(uint64_t add_bytes, size_t max_entries)
     {
-        while (!tiles.empty() && (tiles.size() >= max_entries || tiles_bytes + add_bytes > TILE_CACHE_BYTES)) {
+        while (!tiles.empty() && (tiles.size() >= max_entries || add_bytes > TILE_CACHE_BYTES || tiles_bytes > TILE_CACHE_BYTES - add_bytes)) {
             Bitmap *old = tiles.front().b;
-            size_t ob = tile_bytes(old);
+            uint64_t ob = tile_bytes(old);
             tiles_bytes = tiles_bytes >= ob ? tiles_bytes - ob : 0;
             tiles.erase(tiles.begin());
             pin_release(static_cast<ID2D1Bitmap1 *>(old));
@@ -380,7 +380,7 @@ struct RT {
         tile_frame++;
         while (!tiles.empty() && tile_frame - tiles.front().frame > 1u) {
             Bitmap *old = tiles.front().b;
-            size_t ob = tile_bytes(old);
+            uint64_t ob = tile_bytes(old);
             tiles_bytes = tiles_bytes >= ob ? tiles_bytes - ob : 0;
             tiles.erase(tiles.begin());
             pin_release(static_cast<ID2D1Bitmap1 *>(old));
@@ -4425,6 +4425,7 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
 {
     ComPin self_pin(r->self);
     ComPin bm_pin;
+    ComPin sb_pin_u;
     Bitmap *bm = nullptr;
     {
         auto b = bitmap_of(bmp);
@@ -4438,56 +4439,59 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
     RECORD(sprites(batch, start, n, bmp, interp, options));
     if (!r->can_draw()) return;
     if (r->aa != D2D1_ANTIALIAS_MODE_ALIASED) { r->set_error(D2DERR_WRONG_STATE); return; }   /* as documented, like FillMesh */
-    if (!n) {
-        const Sprite *s = nullptr;
-        HRESULT hr = sprites_of(batch, r->dev, start, 0, &s);
-        if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
-        if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
-        if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
-        if (FAILED(hr)) r->set_error(hr);
-        return;
-    }
-    r->dev->sampler(interp != 0, 0, 0);   /* pre-warm sampler so direct slice never drops FLock */
-    ComPin sb_pin_u;
-    const Sprite *sprites = nullptr;
-    tt::BoxVec<Sprite> fallback_copy;
-    bool using_rt_scratch = false;
+    const Sprite *s = nullptr;
     {
         tt::ComPtr<tt::IUnknown> sb_pin;
-        const Sprite *s = nullptr;
         HRESULT hr = sprites_of(batch, r->dev, start, n, &s, &sb_pin);
+        if (sb_pin) sb_pin_u.pin(sb_pin.get());   /* sb_pin_u outlives RTL so final Release() always runs off FLock */
         if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
         if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
         if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
         if (FAILED(hr)) { r->set_error(hr); return; }
-        /* Direct slice when FLock is never dropped during the loop (ST factory, or axis-aligned batch that fits
-         * without hitting dev->full()); otherwise copy into RT's reusable scratch to stay safe across submit(). */
-        bool direct = !r->factory->mt;
-        if (!direct && r->xf._12 == 0 && r->xf._21 == 0 &&
-            r->dev->cmds.size() + (size_t)n + 2u < 16384u &&
-            r->dev->data.size() + (size_t)n * sizeof(Params) + 256u < (32u << 20)) {
-            direct = true;
-            for (UINT32 i = 0; i < n; i++) {
-                if (s[i].xf._12 != 0 || s[i].xf._21 != 0) { direct = false; break; }
-            }
-        }
-        if (direct) {
-            sb_pin_u.pin(sb_pin.get());
-            sprites = s;
-        } else if (!r->sprite_scratch_busy) {
-            if (!tt::try_vec_grow(r->sprite_scratch, n)) { r->set_error(E_OUTOFMEMORY); return; }
-            r->sprite_scratch.assign(s, s + n);
-            r->sprite_scratch_busy = true;
-            using_rt_scratch = true;
-            sprites = r->sprite_scratch.data();
-        } else {
-            if (!fallback_copy.v || !tt::try_vec_grow(*fallback_copy.v, n)) { r->set_error(E_OUTOFMEMORY); return; }
-            fallback_copy.v->assign(s, s + n);
-            sprites = fallback_copy.v->data();
+    }
+    if (!n) return;
+    void *samp = r->dev->samplers[interp != 0][0][0];
+    if (!samp) {
+        samp = r->dev->sampler(interp != 0, 0, 0);   /* pre-warm drops FLock; re-validate state and slice */
+        if (!r->can_draw()) return;
+        if (r->aa != D2D1_ANTIALIAS_MODE_ALIASED) { r->set_error(D2DERR_WRONG_STATE); return; }
+        HRESULT hr = sprites_of(batch, r->dev, start, n, &s);
+        if (FAILED(hr)) { r->set_error(hr); return; }
+    }
+    const Sprite *sprites = nullptr;
+    tt::BoxVec<Sprite> fallback_copy;
+    bool using_rt_scratch = false;
+    /* Direct slice when FLock is never dropped during the loop (sampler cached + ST factory, or axis-aligned batch
+     * that fits without hitting dev->full()); otherwise copy into RT's reusable scratch to stay safe across submit(). */
+    bool have_samp = (samp != nullptr);
+    bool direct = have_samp && !r->factory->mt;
+    if (!direct && have_samp && r->xf._12 == 0 && r->xf._21 == 0 &&
+        r->dev->cmds.size() + (size_t)n + 2u < 16384u &&
+        r->dev->data.size() + (size_t)n * sizeof(Params) + 256u < (32u << 20)) {
+        direct = true;
+        for (UINT32 i = 0; i < n; i++) {
+            if (s[i].xf._12 != 0 || s[i].xf._21 != 0) { direct = false; break; }
         }
     }
+    if (direct) {
+        sprites = s;
+    } else if (!r->sprite_scratch_busy) {
+        if (!tt::try_vec_grow(r->sprite_scratch, n)) { r->set_error(E_OUTOFMEMORY); return; }
+        r->sprite_scratch.assign(s, s + n);
+        r->sprite_scratch_busy = true;
+        using_rt_scratch = true;
+        sprites = r->sprite_scratch.data();
+    } else {
+        if (!fallback_copy.v || !tt::try_vec_grow(*fallback_copy.v, n)) { r->set_error(E_OUTOFMEMORY); return; }
+        fallback_copy.v->assign(s, s + n);
+        sprites = fallback_copy.v->data();
+    }
     if (!tt::try_vec_grow(r->sprite_saved_xfs, r->sprite_saved_xfs.size() + 1u)) {
-        if (using_rt_scratch) { r->sprite_scratch.clear(); r->sprite_scratch_busy = false; }
+        if (using_rt_scratch) {
+            r->sprite_scratch.clear();
+            if (r->sprite_scratch.capacity() > 4096) std::vector<Sprite>().swap(r->sprite_scratch);
+            r->sprite_scratch_busy = false;
+        }
         r->set_error(E_OUTOFMEMORY);
         return;
     }
@@ -4498,6 +4502,7 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
         if (!tt_unwind_ending && rt) {
             FLock l(rt->factory);
             rt->sprite_scratch.clear();
+            if (rt->sprite_scratch.capacity() > 4096) std::vector<Sprite>().swap(rt->sprite_scratch);
             rt->sprite_scratch_busy = false;
         }
     });
@@ -4525,6 +4530,7 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
     xf_u.end();
     if (using_rt_scratch) {
         r->sprite_scratch.clear();
+        if (r->sprite_scratch.capacity() > 4096) std::vector<Sprite>().swap(r->sprite_scratch);
         r->sprite_scratch_busy = false;
     }
     scratch_u.end();
@@ -5488,15 +5494,9 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
         HRESULT hr = bitmap_create(dev, { x.n, y.n }, nullptr, 0, f, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &t);
         if (FAILED(hr)) { set_error(hr); return nullptr; }
     }
-    size_t tb = tile_bytes(t);
-    tile_trim(tb, TILE_CACHE_MAX);
-    if (!tt::try_vec_grow(tiles, tiles.size() + 1u)) {
-        pin_release(static_cast<ID2D1Bitmap1 *>(t));
-        set_error(E_OUTOFMEMORY);
-        return nullptr;
-    }
-    tiles.push_back({ t, tile_frame });
-    tiles_bytes += tb;
+    /* Hold t off tiles across on_texture() (which drops FLock in set_target(nullptr)) so no concurrent MT thread
+     * can evict, destroy, or steal t before we publish it back to tiles and return it to setup_brush. */
+    tt::UnwindUndo t_u(static_cast<ID2D1Bitmap1 *>(t), pin_release_v);
     UINT32 u = space ? space->unit : unit;
     float dx = space ? space->dpix : dpix, dy = space ? space->dpiy : dpiy;
     HRESULT hr = on_texture(t, [&](ContextObj &s) {
@@ -5505,7 +5505,17 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
         s.core.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-c.src.left * x.k - x.first) * ux), (float)((-c.src.top * y.k - y.first) * uy) };
         s.DrawImage(c.img, nullptr, nullptr, c.interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     }, space);
-    if (FAILED(hr)) { set_error(hr); return nullptr; }
+    t_u.end();
+    if (FAILED(hr)) { pin_release(static_cast<ID2D1Bitmap1 *>(t)); set_error(hr); return nullptr; }
+    uint64_t tb = tile_bytes(t);
+    tile_trim(tb, TILE_CACHE_MAX);
+    if (!tt::try_vec_grow(tiles, tiles.size() + 1u)) {
+        pin_release(static_cast<ID2D1Bitmap1 *>(t));
+        set_error(E_OUTOFMEMORY);
+        return nullptr;
+    }
+    tiles.push_back({ t, tile_frame });
+    tiles_bytes += tb;
     *to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
     return t;
 }
@@ -5567,7 +5577,7 @@ static void play_release_prebaked(PlayFrame &fr, RT *pool_rt, bool recycle)
         fr.prebaked[i].tile = nullptr;
         if (!t) continue;
         if (recycle && pool_rt) {
-            size_t tb = RT::tile_bytes(t);
+            uint64_t tb = RT::tile_bytes(t);
             if (tb <= RT::TILE_CACHE_BYTES) {
                 pool_rt->tile_trim(tb, RT::TILE_CACHE_MAX);
                 if (tt::try_vec_grow(pool_rt->tiles, pool_rt->tiles.size() + 1u)) {

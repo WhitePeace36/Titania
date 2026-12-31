@@ -28,6 +28,8 @@
 #include <limits.h>
 #include <windows.h>
 #include <initguid.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <d2d1.h>
 #include <d2d1_1.h>
 #include <d2d1effects.h>
@@ -614,6 +616,208 @@ static void test_effects_repeated(ID2D1RenderTarget *rt, ID2D1DeviceContext *dc,
     if (flood) flood->v->Release(flood);
 }
 
+/* 8. Review regression pins:
+ *    (a) MT concurrent/reused ImageBrush tiles across on_texture() FUnlock (finding 1).
+ *    (b) MT DrawSpriteBatch with SpriteBatch from a 2nd ID2D1Device on same Factory+D3D11Device
+ *        + concurrent SpriteBatch/device release (off-lock sb_pin_u) & cold sampler pre-warm (finding 3).
+ *    (c) >4096-sprite rotated batch exercising RT::sprite_scratch capacity trim (finding 4). */
+typedef struct {
+    ID2D1RenderTarget *rt;
+    ID2D1ImageBrush *brushes[6];
+    volatile LONG *stop;
+} MtTileArg;
+
+static DWORD WINAPI mt_tile_worker(LPVOID p)
+{
+    MtTileArg *a = (MtTileArg *)p;
+    for (int iter = 0; iter < 40 && !InterlockedCompareExchange(a->stop, 0, 0); iter++) {
+        D2D1_RECT_F dst = { 0, 0, 16, 16 };
+        ID2D1RenderTarget_FillRectangle(a->rt, &dst, (ID2D1Brush *)a->brushes[iter % 6]);
+    }
+    return 0;
+}
+
+typedef struct {
+    void *volatile sb;
+    HANDLE go_ev;
+} MtSbDropArg;
+
+static DWORD WINAPI mt_sb_drop_worker(LPVOID p)
+{
+    MtSbDropArg *a = (MtSbDropArg *)p;
+    WaitForSingleObject(a->go_ev, 5000);
+    void *sb = InterlockedExchangePointer(&a->sb, NULL);
+    if (sb) REL(sb);
+    return 0;
+}
+
+static void test_mt_review_pins(void)
+{
+    /* (a) MT concurrent ImageBrush tiles on shared MT factory & target */
+    ID2D1Factory1 *fac1 = NULL;
+    ID3D11Device *d3d = NULL;
+    ID3D11DeviceContext *d3dc = NULL;
+    IDXGIDevice *dxgi = NULL;
+    ID2D1Device *dev1 = NULL, *dev2 = NULL;
+    ID2D1DeviceContext *dc1 = NULL, *dc2 = NULL;
+    void *dc3_1 = NULL, *dc3_2 = NULL;
+
+    ok(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory1, NULL, (void **)&fac1) == S_OK && fac1,
+       "MT CreateFactory1");
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   &fl, 1, D3D11_SDK_VERSION, &d3d, NULL, &d3dc);
+    ok(hr == S_OK && d3d, "MT D3D11CreateDevice: %#lx", hr);
+    if (d3d) ok(QI(d3d, &IID_IDXGIDevice, &dxgi) == S_OK && dxgi, "MT QI IDXGIDevice");
+    if (fac1 && dxgi) {
+        ok(ID2D1Factory1_CreateDevice(fac1, dxgi, &dev1) == S_OK && dev1, "MT CreateDevice dev1");
+        ok(ID2D1Factory1_CreateDevice(fac1, dxgi, &dev2) == S_OK && dev2, "MT CreateDevice dev2");
+    }
+    if (dev1 && dev2) {
+        ok(ID2D1Device_CreateDeviceContext(dev1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc1) == S_OK && dc1, "MT CreateDC dc1");
+        ok(ID2D1Device_CreateDeviceContext(dev2, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc2) == S_OK && dc2, "MT CreateDC dc2");
+    }
+    if (dc1 && dc2) {
+        ok(QI(dc1, &IID_DC3_T, &dc3_1) == S_OK && dc3_1, "MT QI dc3_1");
+        ok(QI(dc2, &IID_DC3_T, &dc3_2) == S_OK && dc3_2, "MT QI dc3_2");
+    }
+
+    if (dc1 && dc2 && dc3_1 && dc3_2) {
+        ID2D1RenderTarget *rt1 = (ID2D1RenderTarget *)dc1;
+        D2D1_BITMAP_PROPERTIES1 tp = {
+            { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
+            96, 96, D2D1_BITMAP_OPTIONS_TARGET, NULL
+        };
+        D2D1_SIZE_U tsz = { TW, TW };
+        ID2D1Bitmap1 *tgt1 = NULL;
+        ok(dc1->lpVtbl->CreateBitmap(dc1, tsz, NULL, 0, &tp, &tgt1) == S_OK && tgt1, "MT target bitmap");
+        if (tgt1) {
+            ID2D1DeviceContext_SetTarget(dc1, (ID2D1Image *)tgt1);
+
+            /* 6 distinct sub-rect image brushes driven concurrently across BeginDraw/EndDraw */
+            ID2D1Bitmap *src_bmps[6] = { 0 };
+            MtTileArg targ;
+            memset(&targ, 0, sizeof(targ));
+            targ.rt = rt1;
+            volatile LONG stop_flag = 0;
+            targ.stop = &stop_flag;
+            D2D1_BITMAP_PROPERTIES bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96 };
+            for (int i = 0; i < 6; i++) {
+                UINT32 dim = (UINT32)(16 + i * 4);
+                DWORD col = 0xff000000u | ((DWORD)(40 + i * 35) << 16) | 0x00008040u;
+                DWORD *pix = (DWORD *)malloc(dim * dim * sizeof(DWORD));
+                for (UINT32 k = 0; k < dim * dim; k++) pix[k] = col;
+                D2D1_SIZE_U s = { dim, dim };
+                ID2D1RenderTarget_CreateBitmap(rt1, s, pix, dim * 4, &bp, &src_bmps[i]);
+                free(pix);
+                D2D1_IMAGE_BRUSH_PROPERTIES ip = {
+                    { 2.0f, 2.0f, (float)(dim - 2), (float)(dim - 2) },
+                    D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                };
+                ID2D1DeviceContext_CreateImageBrush(dc1, (ID2D1Image *)src_bmps[i], &ip, NULL, &targ.brushes[i]);
+            }
+
+            /* Interleave worker thread image_tile calls with main thread BeginDraw/FillRectangle/EndDraw */
+            ID2D1RenderTarget_BeginDraw(rt1);
+            HANDLE th = CreateThread(NULL, 0, mt_tile_worker, &targ, 0, NULL);
+            ok(th != NULL, "MT tile worker CreateThread");
+            for (int iter = 0; iter < 40; iter++) {
+                D2D1_RECT_F dst = { 16, 16, 48, 48 };
+                ID2D1RenderTarget_FillRectangle(rt1, &dst, (ID2D1Brush *)targ.brushes[iter % 6]);
+                if ((iter & 7) == 7) {
+                    ok(ID2D1RenderTarget_EndDraw(rt1, NULL, NULL) == S_OK, "MT tile EndDraw iter %d", iter);
+                    ID2D1RenderTarget_BeginDraw(rt1);
+                }
+            }
+            InterlockedExchange(&stop_flag, 1);
+            if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+            ok(ID2D1RenderTarget_EndDraw(rt1, NULL, NULL) == S_OK, "MT tile final EndDraw");
+
+            for (int i = 0; i < 6; i++) {
+                if (targ.brushes[i]) REL(targ.brushes[i]);
+                if (src_bmps[i]) REL(src_bmps[i]);
+            }
+
+            /* (b) SpriteBatch created on dev2 (same Factory + same D3D11Device), drawn on dev1/dc1 while
+             * dev2/dc2 are released and a worker concurrently drops the last external SpriteBatch ref
+             * (exercises off-lock sb_pin_u release -> ~SpriteBatch -> Device::destroy(dev2) + cold sampler). */
+            DWORD atlas[16];
+            for (int k = 0; k < 16; k++) atlas[k] = 0xff00ff00u;
+            D2D1_SIZE_U asz = { 4, 4 };
+            ID2D1Bitmap *abmp = NULL;
+            ok(ID2D1RenderTarget_CreateBitmap(rt1, asz, atlas, 16, &bp, &abmp) == S_OK && abmp, "MT sb atlas");
+            draw_batch_t draw = (draw_batch_t)SLOT(dc3_1, DRAW_SPRITE_BATCH);
+
+            void *sb_cross = NULL;
+            ok(((create_batch_t)SLOT(dc3_2, CREATE_SPRITE_BATCH))(dc3_2, &sb_cross) == S_OK && sb_cross,
+               "MT CreateSpriteBatch on dev2");
+            if (sb_cross && abmp) {
+                D2D1_RECT_F d = { 0, 0, 16, 16 };
+                D2D1_RECT_U s = { 1, 1, 3, 3 };
+                ok(ADD_SPRITES(sb_cross, 1, &d, &s, NULL, NULL, sizeof(d), sizeof(s), 0, 0) == S_OK, "MT cross AddSprites");
+                /* Release dc3_2, dc2, dev2 so sb_cross is the sole remaining holder of dev2 */
+                REL(dc3_2); dc3_2 = NULL;
+                REL(dc2);   dc2 = NULL;
+                REL(dev2);  dev2 = NULL;
+
+                /* Deterministic cross-device DrawSpriteBatch with cold linear sampler pre-warm */
+                ID2D1RenderTarget_BeginDraw(rt1);
+                ID2D1RenderTarget_SetAntialiasMode(rt1, D2D1_ANTIALIAS_MODE_ALIASED);
+                draw(dc3_1, sb_cross, 0, 1, abmp, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, 1);
+                ok(ID2D1RenderTarget_EndDraw(rt1, NULL, NULL) == S_OK, "MT cross-device DrawSpriteBatch EndDraw");
+
+                /* Concurrent last-ref drop of sb_cross (and sole-held dev2) during DrawSpriteBatch */
+                MtSbDropArg darg = { sb_cross, CreateEventW(NULL, TRUE, FALSE, NULL) };
+                HANDLE dth = CreateThread(NULL, 0, mt_sb_drop_worker, &darg, 0, NULL);
+                ok(dth != NULL, "MT sb drop worker CreateThread");
+                ID2D1RenderTarget_BeginDraw(rt1);
+                ID2D1RenderTarget_SetAntialiasMode(rt1, D2D1_ANTIALIAS_MODE_ALIASED);
+                if (darg.go_ev) SetEvent(darg.go_ev);
+                draw(dc3_1, sb_cross, 0, 1, abmp, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, 1);
+                HRESULT rhr = ID2D1RenderTarget_EndDraw(rt1, NULL, NULL);
+                ok(rhr == S_OK || rhr == E_INVALIDARG, "MT concurrent-drop DrawSpriteBatch EndDraw: %#lx", rhr);
+                if (dth) { WaitForSingleObject(dth, 10000); CloseHandle(dth); }
+                if (darg.go_ev) CloseHandle(darg.go_ev);
+                void *rem = InterlockedExchangePointer(&darg.sb, NULL);
+                if (rem) REL(rem);
+            }
+
+            /* (c) >4096 rotated sprites exercising RT::sprite_scratch capacity trim (>4096) */
+            void *sb_big = NULL;
+            ok(((create_batch_t)SLOT(dc3_1, CREATE_SPRITE_BATCH))(dc3_1, &sb_big) == S_OK && sb_big, "MT big SpriteBatch");
+            if (sb_big && abmp) {
+                const UINT32 N_BIG = 4100;
+                D2D1_RECT_F *bd = (D2D1_RECT_F *)malloc(N_BIG * sizeof(D2D1_RECT_F));
+                D2D1_MATRIX_3X2_F rot = { { { 0.7071f, 0.7071f, -0.7071f, 0.7071f, 16.0f, 16.0f } } };
+                for (UINT32 k = 0; k < N_BIG; k++) { bd[k].left = 0; bd[k].top = 0; bd[k].right = 2; bd[k].bottom = 2; }
+                ok(ADD_SPRITES(sb_big, N_BIG, bd, NULL, NULL, &rot, sizeof(*bd), 0, 0, 0) == S_OK, "MT big AddSprites 4100");
+                free(bd);
+                ID2D1RenderTarget_BeginDraw(rt1);
+                ID2D1RenderTarget_SetAntialiasMode(rt1, D2D1_ANTIALIAS_MODE_ALIASED);
+                draw(dc3_1, sb_big, 0, N_BIG, abmp, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, 0);
+                ok(ID2D1RenderTarget_EndDraw(rt1, NULL, NULL) == S_OK, "MT big rotated DrawSpriteBatch EndDraw");
+                REL(sb_big);
+            }
+
+            if (abmp) REL(abmp);
+            ID2D1DeviceContext_SetTarget(dc1, NULL);
+            REL(tgt1);
+        }
+    }
+
+    if (dc3_2) REL(dc3_2);
+    if (dc3_1) REL(dc3_1);
+    if (dc2) REL(dc2);
+    if (dc1) REL(dc1);
+    if (dev2) REL(dev2);
+    if (dev1) REL(dev1);
+    if (dxgi) REL(dxgi);
+    if (d3dc) REL(d3dc);
+    if (d3d) REL(d3d);
+    if (fac1) ok(REL(fac1) == 0, "MT fac1 refcount drained to 0");
+}
+
 int main(int argc, char **argv)
 {
     int nogpu = (argc > 1 && strcmp(argv[1], "nogpu") == 0);
@@ -656,6 +860,7 @@ int main(int argc, char **argv)
             test_sprite_batch_clamp(fac, rt, dc3, wb);
             test_text_layout_repeated(rt, wb);
             test_effects_repeated(rt, dc, wb);
+            test_mt_review_pins();
         }
     }
 
