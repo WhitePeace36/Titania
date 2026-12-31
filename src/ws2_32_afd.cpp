@@ -480,15 +480,15 @@ void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
     int f = afd_flags(s, &status, &rev);
     afd_ready_flags(s, f, status, rev, ev, out);
 }
-/* the reactor: polls whose time is over; milliseconds until next, -1 none */
-int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
+/* the reactor: polls whose time is over; nanoseconds until next, -1 none */
+int64_t tt_ws2::afd_timeouts_ns(std::vector<afd_poll *> &out)
 {
     uint64_t next = __atomic_load_n(&afd_next, __ATOMIC_ACQUIRE);
     if (!next) return -1;
     uint64_t now = mono_ns();
     if (next > now) {
-        uint64_t d = (next - now + 999999) / 1000000;
-        return d > 0x7FFFFFFF ? 0x7FFFFFFF : (int)d;
+        uint64_t d = next - now;
+        return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
     }
     tt::ScopedLock l(timer_lock);
     while (!timed_heap.empty() && timed_heap[0]->deadline <= now) {
@@ -503,8 +503,9 @@ int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
     }
     uint64_t t = timed_heap.empty() ? 0 : timed_heap[0]->deadline;
     if (!t) return -1;
-    uint64_t d = t <= now ? 0 : (t - now + 999999) / 1000000;
-    return d > 0x7FFFFFFF ? 0x7FFFFFFF : (int)d;
+    if (t <= now) return 0;
+    uint64_t d = t - now;
+    return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
 }
 /* synchronous thread-exit hook (called from tt_thread_finished / tt_thread_terminated_at_exit before waking joiners) */
 void tt_afd_thread_exit(uint64_t issuer_serial)

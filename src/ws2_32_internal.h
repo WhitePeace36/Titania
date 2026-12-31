@@ -379,7 +379,7 @@ void arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vect
 void arm_unlock(tt_sock *s);
 int queued_unlock(tt_sock *s);
 void afd_finish(std::vector<afd_poll *> &v);
-int afd_timeouts(std::vector<afd_poll *> &out);
+int64_t afd_timeouts_ns(std::vector<afd_poll *> &out);
 bool afd_cancel(tt_object *o, void *ov, tt_thread *only);
 void abort_waiters_locked(tt_sock *s);
 bool addr_buf_ok(void *wa, int *wlen, int family);

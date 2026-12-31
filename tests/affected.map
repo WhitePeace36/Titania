@@ -26506,3 +26506,14 @@ src/kernel32_ext.cpp                   ^test_bdo_vm_reaper_1440\b
 src/ntdll.cpp                          ^test_bdo_vm_reaper_1440\b
 src/process_thread.cpp                 ^test_bdo_vm_reaper_1440\b
 tests/test_bdo_vm_reaper_1440.c        ^test_bdo_vm_reaper_1440\b
+src/kuser.cpp                          ^test_sj_p1_time_kuser_1440\b
+src/misc.cpp                           ^test_sj_p1_time_kuser_1440\b
+src/process.cpp                        ^test_sj_p1_time_kuser_1440\b
+src/kernel32.cpp                       ^test_sj_p1_time_kuser_1440\b
+src/iocp.cpp                           ^test_sj_p1_time_kuser_1440\b
+src/ntdll_workerfactory.cpp            ^test_sj_p1_time_kuser_1440\b
+src/ws2_32_afd.cpp                     ^test_sj_p1_time_kuser_1440\b
+src/ws2_32.cpp                         ^test_sj_p1_time_kuser_1440\b
+src/ws2_32_internal.h                  ^test_sj_p1_time_kuser_1440\b
+src/threadpool.cpp                     ^test_sj_p1_time_kuser_1440\b
+tests/test_sj_p1_time_kuser_1440.c     ^test_sj_p1_time_kuser_1440\b

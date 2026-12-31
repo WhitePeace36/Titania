@@ -28,7 +28,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 
-extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag);
+extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, const int64_t *nt_timeout, bool alertable, const uint32_t *cancel_flag);
 extern void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag);
 
 namespace {
@@ -597,7 +597,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
         return ref_err;
     }
 
-    DWORD wait_ms = INFINITE;
+    bool has_timeout = false;
+    int64_t raw_timeout = 0;
     bool is_shutdown = false;
     {
         tt::ScopedLock lk(wf->lock);
@@ -606,8 +607,10 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
             wait_undo.end();
             wf_wait_undo(guard);
         } else {
-            if (wf->has_timeout)
-                wait_ms = tt_nt_timeout_val_ms(wf->timeout);
+            if (wf->has_timeout) {
+                has_timeout = true;
+                raw_timeout = wf->timeout;
+            }
             tt_thread_ref(me);
             guard->th = me;
             wf->waiting.enter();
@@ -622,7 +625,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
     }
 
     size_t got = 0;
-    LONG st = tt_iocp_dequeue_fioci(wf->iocp, mini_packets, count, &got, wait_ms, false, &wf->shutdown_flag);
+    LONG st = tt_iocp_dequeue_fioci(wf->iocp, mini_packets, count, &got, has_timeout ? &raw_timeout : nullptr, false, &wf->shutdown_flag);
 
     {
         tt::ScopedLock lk(wf->lock);

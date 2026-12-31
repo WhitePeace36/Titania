@@ -305,6 +305,9 @@ template <bool awake> static TT_K32_AI uint64_t clock_slow_ns(void)
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
                 uint64_t dtsc = tsc - tsc0;
+                /* Tiny inter-core TSC skew right after an update: clamp to t0_ns instead of falling
+                 * back to CLOCK_BOOTTIME (which steps by err_ns and latches clock_thread_floor_ns). */
+                if (__builtin_expect((int64_t)dtsc < 0 && (tsc0 - tsc) <= 4096u, 0)) dtsc = 0;
                 if (__builtin_expect(dtsc <= max_dtsc, 1)) {   /* (max_dtsc: 0.1 s, less than 2^32) */
                     uint32_t frac = 0;
                     return clock_clamp_ns<awake>(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac));

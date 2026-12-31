@@ -113,7 +113,8 @@ static bool tsc_enabled;                        /* invariant TSC + Linux clockso
 static bool tsc_cal_anchored;                   /* bracketed startup baseline acquired */
 static uint64_t tsc_cal0, boot_ns_cal0;         /* rolling calibration baseline (CLOCK_BOOTTIME) */
 static uint64_t tsc_base_mul_ns, tsc_max_dtsc;  /* calibrated (1e9 << 32) / tsc_hz and validity window */
-static uint64_t tsc_max_bracket = 50000;        /* max (t1 - t0) cycles for an un-preempted clock bracket (~10 us) */
+static uint64_t tsc_max_bracket = 15000;        /* max (t1 - t0) cycles for an un-preempted clock bracket (~4 us) */
+static uint32_t tsc_cal_bracket_misses;         /* consecutive startup bracket rejects before relaxing for slow clocksources */
 static constexpr uint64_t &tsc_prev_tsc0 = ticking.prev_tsc0, &tsc_prev_boot0_ns = ticking.prev_boot0_ns, &tsc_prev_mul_ns = ticking.prev_mul_ns;
 static constexpr uint32_t &tsc_prev_frac = ticking.prev_frac;
 static int tsc_refine_stage;                    /* 0: uncalibrated, 1..4: 5ms/50ms/250ms/1s, 4+: rolling 4s NTP tracking */
@@ -188,9 +189,10 @@ static __attribute__((noinline, cold)) void qpc_tsc_calibrate_locked(uint64_t ts
     for (; dns >> 32; dns >>= 1) dtsc >>= 1;   /* (1 in 2^31 at worst; no 128-bit division on i386) */
     uint64_t new_mul = dtsc ? (dns << 32) / dtsc : 0, hz = new_mul ? (1000000000ull << 32) / new_mul : 0;
     if (hz >= 100000000ull && hz <= 20000000000ull) {
-        /* After stage 1, ignore windows spanning a host suspend (rate jump > 0.2%). */
+        /* Stage 1 allows 0.5% to absorb any stage-0 bracket error without accepting a 1% rate jump;
+         * stages 2+ enforce 0.2% to ignore windows spanning a host suspend. */
         uint32_t rem;
-        uint64_t tol = tt_div64_32(tsc_base_mul_ns, 500u, &rem);
+        uint64_t tol = tt_div64_32(tsc_base_mul_ns, tsc_refine_stage == 1 ? 200u : 500u, &rem);
         bool sane = !tsc_base_mul_ns || !tsc_refine_stage ||   /* (stage 0 again: the rate was wrong) */
             (new_mul <= tsc_base_mul_ns + tol &&
              tsc_base_mul_ns <= new_mul + tol);
@@ -203,10 +205,15 @@ static __attribute__((noinline, cold)) void qpc_tsc_calibrate_locked(uint64_t ts
             if (tsc_max_dtsc > UINT32_MAX) tsc_max_dtsc = UINT32_MAX;   /* the readers multiply 32 bits */
             uint64_t br = tt_div64_32(hz, 100000u, &rem);   /* ~10 us bracket budget */
             tsc_max_bracket = br < 4000 ? 4000 : br;
+            if (tsc_refine_stage < 4) tsc_refine_stage++;
+            else { tsc_cal0 = tsc_now; boot_ns_cal0 = boot_ns; }
+            return;
         }
     }
-    if (tsc_refine_stage < 4) tsc_refine_stage++;
-    else { tsc_cal0 = tsc_now; boot_ns_cal0 = boot_ns; }
+    /* Rejected window (suspend or transient spike): re-anchor without advancing tsc_refine_stage
+     * so stages 1..4 are never permanently locked out by a noisy initial measurement. */
+    tsc_cal0 = tsc_now;
+    boot_ns_cal0 = boot_ns;
 }
 static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32_t ep0)
 {
@@ -359,11 +366,19 @@ static uint64_t tick_100ns(void)   /* the kernel's tick, 0: the exact clock is u
     }();
     return tick;
 }
-static uint64_t filetime_now(void)
+static uint64_t coarse_filetime_now(void)
 {
     struct timespec ts = {};
     clock_gettime(tick_100ns() ? CLOCK_REALTIME_COARSE : CLOCK_REALTIME, &ts);
     return tt_unix_timespec_to_ft100(ts);
+}
+/* Smooth 1 ns CLOCK_REALTIME shifted back by 2 * tick (2 ms on HZ=1000) so it stays <= Linux's
+ * CLOCK_REALTIME_COARSE jiffy floor (preserving the file-stamp invariant without 0 ms / 2 ms beat jitter). */
+static uint64_t filetime_now(void)
+{
+    uint64_t now = tt_now_ft100();
+    uint64_t lag = tick_100ns() * 2u;
+    return now > lag ? now - lag : 0;
 }
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
@@ -391,10 +406,13 @@ static void update_clocks_locked(bool by_program)
         uint32_t ep0 = __atomic_load_n(&tt_suspend_bias_epoch, __ATOMIC_ACQUIRE);
         uint64_t tsc_sample = 0, boot_ns = 0;
         if (sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_sample, &boot_ns, tsc_max_bracket)) {
+            tsc_cal_bracket_misses = 0;
             uint64_t pub_ns = qpc_tsc_update_locked(tsc_sample, boot_ns, ep0);
             uint32_t rem;
             it = tt_div64_32(pub_ns, 100u, &rem) + tt_tick_offset_100ns;
         } else {
+            if (!tsc_base_mul_ns && ++tsc_cal_bracket_misses >= 8 && tsc_max_bracket < 50000)
+                tsc_max_bracket = 50000;
             it = tt_interrupt_time_precise_100ns();   /* (QPC's clock, too: CLOCK_BOOTTIME itself can be a little ahead of it) */
         }
     } else {
@@ -535,7 +553,7 @@ static bool files_reach(uint64_t ft)
  * wait took until the kernel's next tick was shown, 1.3 ms, now only where files would be older. */
 WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft)
 {
-    uint64_t now = tt_now_ft100(), t = filetime_now(), tick = tick_100ns();
+    uint64_t now = tt_now_ft100(), t = coarse_filetime_now(), tick = tick_100ns();
     if (now < ft) return ft - now;
     if (tt_kuser_system_time() >= ft) return 0;
     raise_system_time(t < ft && files_reach(ft) ? ft : t);
@@ -567,14 +585,14 @@ WINAPI __attribute__((noinline, cold)) void tt_kuser_reach(int64_t ft)
  * It asks for the shortest EEVDF slice (sched_setattr's sched_runtime, Linux 6.12+) without privilege so
  * waking ticks get an early virtual deadline; host nice values are left untouched. */
 struct sched_attr_ { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period; };
-static void updater_set_slice(void)
+void tt_set_short_slice(void)
 {
     pid_t tid = (pid_t)syscall(SYS_gettid);
     sched_attr_ a = {};
     if (syscall(SYS_sched_getattr, tid, &a, sizeof a, 0)) return;
     if (a.policy != 0 /* SCHED_OTHER */ && a.policy != 3 /* SCHED_BATCH */ && a.policy != 5 /* SCHED_IDLE */) return;   /* inherited realtime: nothing to gain */
     a.size = sizeof a; a.runtime = 100000;   /* 0.1 ms, the shortest slice; policy and nice stay untouched */
-    a.flags |= 1 /* SCHED_FLAG_RESET_ON_FORK */;   /* not for the threads tt_tp_tick starts */
+    a.flags |= 1 /* SCHED_FLAG_RESET_ON_FORK */;   /* not for child threads */
     syscall(SYS_sched_setattr, tid, &a, 0);
 }
 
@@ -632,7 +650,7 @@ static void *updater(void *)
         pthread_setname_np(pthread_self(), "tt-kuser");
         prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
     }
-    updater_set_slice();
+    tt_set_short_slice();
     syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);   /* (refused: the clock never slows down) */
     const uint64_t LOOK = (uint64_t)TICK_US * 1000;
     uint64_t look = tt_monotonic_100ns() * 100 + LOOK;   /* when to ask next whether the program pauses */
@@ -642,7 +660,8 @@ static void *updater(void *)
         clock_state st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
         if (st == CLOCK_NONE) return nullptr;
         /* the next point on the period grid of CLOCK_MONOTONIC: late wake-ups do not accumulate */
-        uint32_t per = (st == CLOCK_SLOW ? slow_us : period_us) * 1000u;
+        uint32_t cur_us = __atomic_load_n(st == CLOCK_SLOW ? &slow_us : &period_us, __ATOMIC_ACQUIRE);
+        uint32_t per = cur_us * 1000u;
         uint64_t now = tt_monotonic_100ns() * 100;
         uint32_t prem, nsec;
         uint64_t next = (tt_div64_32(now, per, &prem) + 1) * (uint64_t)per;
@@ -665,20 +684,30 @@ static void *updater(void *)
     }
 }
 
-/* winmm timeBeginPeriod/timeEndPeriod: the clocks in the page tick at the finest period asked for
- * (0: none), never coarser than the default */
-void tt_kuser_set_period(UINT ms)
+/* winmm timeBeginPeriod/timeEndPeriod and NtSetTimerResolution: the clocks in the page tick at
+ * the finest period asked for (0: none), down to 500 us (0.5 ms), never coarser than the default */
+void tt_kuser_set_period_us(uint32_t req_us)
 {
-    uint32_t slow = ms && ms < 15 ? ms * 1000 : TICK_US, us = slow > default_us ? default_us : slow;
+    uint32_t slow = req_us && req_us < TICK_US ? (req_us < 500u ? 500u : req_us) : TICK_US;
+    uint32_t us = slow > default_us ? default_us : slow;
     bool changed;
     {
         tt::ScopedLock l(update_lock);
         changed = us != period_us;
-        period_us = us; slow_us = slow;
+        __atomic_store_n(&period_us, us, __ATOMIC_RELEASE);
+        __atomic_store_n(&slow_us, slow, __ATOMIC_RELEASE);
         if (changed && rw) update_clocks_locked(true);   /* a finer period starts now, not at the next coarse tick */
     }
     if (changed) kick();
     if (!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE)) resume_clock();
+}
+void tt_kuser_set_period(UINT ms)
+{
+    tt_kuser_set_period_us(ms && ms < 15 ? ms * 1000u : 0u);
+}
+uint32_t tt_kuser_period_100ns(void)
+{
+    return __atomic_load_n(&period_us, __ATOMIC_ACQUIRE) * 10u;
 }
 
 extern BOOL tt_processor_feature(DWORD f);
@@ -797,11 +826,11 @@ void tt_kuser_init(void)
         rw = nullptr;
         return;
     }
-    if (const char *e = getenv("TITANIA_TICK_MS")) {   /* the default period in ms, 1..15.625 */
+    if (const char *e = getenv("TITANIA_TICK_MS")) {   /* the default period in ms, 0.5..15.625 */
         char *end; double v = strtod(e, &end);
-        if (end != e && v >= 1 && v <= 1000) default_us = v >= 15 ? TICK_US : (uint32_t)(v * 1000 + 0.5);
+        if (end != e && v >= 0.5 && v <= 1000) default_us = v >= 15 ? TICK_US : (uint32_t)(v * 1000 + 0.5);
     }
-    period_us = default_us;   /* no timeBeginPeriod can have run yet */
+    __atomic_store_n(&period_us, default_us, __ATOMIC_RELEASE);   /* no timeBeginPeriod can have run yet */
     { int64_t bias = tt_suspend_bias_ns(); bias_100ns = bias > 0 ? (uint64_t)bias / 100 : 0; }   /* a suspend before the start */
     __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias */
     put<uint32_t>(0x004, 1u << 24);                 /* TickCountMultiplier: TickCountQuad is in ms */

@@ -5313,32 +5313,31 @@ TT_EXPORTS("kernel32", process, TT_X(CreateThread), TT_X(TitaniaStackCallTest))
 /* ntdll bits DXVK & CRTs look up with GetProcAddress */
 /* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */
 static WINAPI BOOLEAN tt_RtlDllShutdownInProgress(void) { return shutdown_in_progress != 0; }
-/* timer resolution in 100ns units; Linux hrtimers give us ~0.5ms effective sleeps already. The value
- * reported is what waits deliver, not the period of the clocks in KUSER_SHARED_DATA (kuser.cpp: 1 ms
- * by default, never finer) */
+/* timer resolution in 100ns units; kuser.cpp honors requests down to 5000 (0.5 ms). */
 static WINAPI NTSTATUS tt_NtQueryTimerResolution(ULONG *min, ULONG *max, ULONG *cur)
 {
+    extern uint32_t tt_kuser_period_100ns(void);
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (!tt_probe_write_range(min, sizeof(ULONG), &pst) ||
         !tt_probe_write_range(max, sizeof(ULONG), &pst) ||
         !tt_probe_write_range(cur, sizeof(ULONG), &pst))
         return pst;
-    ULONG v_min = 156250, v_max = 5000, v_cur = 5000;
+    ULONG v_min = 156250, v_max = 5000, v_cur = tt_kuser_period_100ns();
     if (!tt_poke_copy(min, &v_min, sizeof v_min) ||
         !tt_poke_copy(max, &v_max, sizeof v_max) ||
         !tt_poke_copy(cur, &v_cur, sizeof v_cur))
         return STATUS_ACCESS_VIOLATION;
     return 0;
 }
-/* a request drives the KUSER clock period like timeBeginPeriod (misc.cpp); the reported resolution
- * stays 0.5 ms, which is what our waits deliver whatever was requested */
+/* a request drives the KUSER clock period like timeBeginPeriod (misc.cpp), down to 0.5 ms (5000) */
 static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *cur)
 {
     extern LONG tt_timer_resolution_request(ULONG want, bool set);
+    extern uint32_t tt_kuser_period_100ns(void);
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (!tt_probe_write_range(cur, sizeof(ULONG), &pst)) return pst;
     NTSTATUS st = (NTSTATUS)tt_timer_resolution_request(want, set != 0);
-    ULONG v_cur = 5000;
+    ULONG v_cur = tt_kuser_period_100ns();
     if (!tt_poke_copy(cur, &v_cur, sizeof v_cur)) return STATUS_ACCESS_VIOLATION;
     return st;
 }

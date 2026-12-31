@@ -1259,6 +1259,7 @@ static void extra_reactors_start(int from, int to)
     }
     pthread_attr_destroy(&a);
 }
+static bool reactor_no_pwait2;
 static void *reactor(void *arg)
 {
     int id = (int)(intptr_t)arg;
@@ -1276,7 +1277,7 @@ static void *reactor(void *arg)
     uint32_t my_rel_epoch = 0;
     int extras_stage = (id == 0) ? 0 : 2;   /* 0: 1 reactor, 1: 2 reactors (>=2 sockets), 2: 4 reactors (>=6 sockets) */
     for (;;) {
-        int wait = afd_timeouts(pdone);
+        int64_t wait_ns = afd_timeouts_ns(pdone);
         afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
         __atomic_store_n(&reactors[id].sleeping, 1u, __ATOMIC_SEQ_CST);
         if (__builtin_expect(__atomic_load_n(&rel_ro.rel_pending, __ATOMIC_SEQ_CST) &&
@@ -1285,7 +1286,25 @@ static void *reactor(void *arg)
             rel_quiescent(id, &my_rel_epoch);
             continue;
         }
-        int n = epoll_pwait(ep_fd, evs, 16, wait, open_mask);
+        int n;
+        if (__builtin_expect(!__atomic_load_n(&reactor_no_pwait2, __ATOMIC_RELAXED), 1)) {
+            struct timespec ts, *pts = nullptr;
+            if (wait_ns >= 0) {
+                uint64_t cap = (uint64_t)wait_ns > 86400000000000ull ? 86400000000000ull : (uint64_t)wait_ns;
+                ts.tv_sec = (time_t)(cap / 1000000000ull);
+                ts.tv_nsec = (long)(cap % 1000000000ull);
+                pts = &ts;
+            }
+            n = epoll_pwait2(ep_fd, evs, 16, pts, open_mask);
+            if (n < 0 && errno == ENOSYS) {
+                __atomic_store_n(&reactor_no_pwait2, true, __ATOMIC_RELAXED);
+                int wait_ms = wait_ns < 0 ? -1 : (((uint64_t)wait_ns + 999999ull) / 1000000ull > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)(((uint64_t)wait_ns + 999999ull) / 1000000ull));
+                n = epoll_pwait(ep_fd, evs, 16, wait_ms, open_mask);
+            }
+        } else {
+            int wait_ms = wait_ns < 0 ? -1 : (((uint64_t)wait_ns + 999999ull) / 1000000ull > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)(((uint64_t)wait_ns + 999999ull) / 1000000ull));
+            n = epoll_pwait(ep_fd, evs, 16, wait_ms, open_mask);
+        }
         __atomic_store_n(&reactors[id].sleeping, 0u, __ATOMIC_RELEASE);
         if (n < 0) {   /* keep serving: a dead reactor left every queued OVERLAPPED pending for good */
             if (errno != EINTR) {

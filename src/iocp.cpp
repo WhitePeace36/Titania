@@ -51,6 +51,7 @@
 #include "util/guest_copy.h"
 #include "util/poll_eintr.h"
 #include "util/keep_errno.h"
+#include "util/muldiv64.h"
 #include "util/io_threads.h"
 #include "stack_room.h"
 #include <errno.h>
@@ -333,19 +334,55 @@ WINAPI __attribute__((noinline, cold)) void ms_set_last_nt_error(DWORD st)
 {
     tt_set_last_nt_error((NTSTATUS)st);
 }
-WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { tt::KeepErrno ke; return tt_futex_wait(a, v, t); }
+static constexpr uint64_t IOCP_INF = UINT64_MAX;
+WINAPI __attribute__((noinline, cold)) int ms_futex_wait_abs(uint32_t *a, uint32_t v, const struct timespec *abs)
+{
+    tt::KeepErrno ke;
+    long r = tt_wait_syscall(SYS_futex, a, FUTEX_WAIT_BITSET_PRIVATE, v, abs, NULL, FUTEX_BITSET_MATCH_ANY);
+    return r < 0 ? -errno : 0;
+}
 WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { tt::KeepErrno ke; return tt_futex_wake(a, n); }
 WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 WINAPI __attribute__((noinline, cold)) void ms_clock_mono(struct timespec *ts) { tt::KeepErrno ke; clock_gettime(CLOCK_MONOTONIC, ts); }
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC QPC (0 XMM spills) */
-WINAPI __attribute__((noinline, cold)) void ms_iocp_rearm_qpc(struct timespec *deadline, struct timespec *rel, uint64_t rem_100ns)
+WINAPI __attribute__((noinline, cold)) void ms_iocp_deadline_init(struct timespec *deadline, uint64_t *qpc_target, bool *have_qpc, uint64_t timeout_100ns)
 {
-    rel->tv_sec = (time_t)(rem_100ns / 10000000ull);
-    rel->tv_nsec = (long)((rem_100ns % 10000000ull) * 100ull);
+    uint64_t q0 = tt_qpc_fast_100ns();
+    *qpc_target = q0 + timeout_100ns;
+    *have_qpc = *qpc_target >= q0;
+    uint32_t rem;
+    uint64_t sec = tt_div64_32(timeout_100ns, 10000000u, &rem);
+    if (sec > 86400ull) { sec = 86400ull; rem = 0; }   /* 1 day cap: safe on 32-bit time_t */
     ms_clock_mono(deadline);
-    deadline->tv_sec += rel->tv_sec;
-    deadline->tv_nsec += rel->tv_nsec;
+    deadline->tv_sec += (time_t)sec;
+    deadline->tv_nsec += (long)rem * 100L;
     if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000L; }
+}
+/* Absorb tiny (<= 25 us) CLOCK_MONOTONIC vs disciplined-TSC negative-slew shortfalls via a brief pause
+ * spin instead of paying a second kernel futex sleep; re-arm the absolute deadline for larger remainders. */
+WINAPI __attribute__((noinline, cold)) bool ms_iocp_rearm_qpc(struct timespec *deadline, uint64_t qpc_target, const uint32_t *watch_word, uint32_t watch_val, const uint32_t *cancel_flag)
+{
+    uint64_t qnow = tt_qpc_fast_100ns();
+    if (qnow >= qpc_target) return true;
+    if (qpc_target - qnow <= 250u) {
+        for (;;) {
+            if ((watch_word && __atomic_load_n(watch_word, __ATOMIC_ACQUIRE) != watch_val) ||
+                (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)))
+                return false;
+            qnow = tt_qpc_fast_100ns();
+            if (qnow >= qpc_target) return true;
+            __builtin_ia32_pause();
+        }
+    }
+    uint64_t rem_100ns = qpc_target - qnow;
+    uint32_t rem;
+    uint64_t sec = tt_div64_32(rem_100ns, 10000000u, &rem);
+    if (sec > 86400ull) { sec = 86400ull; rem = 0; }
+    ms_clock_mono(deadline);
+    deadline->tv_sec += (time_t)sec;
+    deadline->tv_nsec += (long)rem * 100L;
+    if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000L; }
+    return false;
 }
 WINAPI __attribute__((noinline, cold)) int ms_wait_spin_budget(void) { return tt_wait_spin_budget(); }
 WINAPI __attribute__((noinline, cold)) void ms_obj_wake_port(tt_object *o) { tt_obj_lock(o); tt_obj_wake_locked(o); tt_obj_unlock(o); }
@@ -896,7 +933,7 @@ WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const wai
     return false;
 }
 /* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */
-WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
+WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
 {
     waiter w;   /* (pk: written by the post that hands it over) */
     w.t = me; w.state = W_WAITING; w.next = p->waiters; w.cancel_flag = cancel_flag; w.outer = me->wait_q; w.p = p; w.looking = 0;
@@ -908,6 +945,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
 
     struct timespec deadline = {};
     bool have_deadline = false;
+    bool last_timed_out = false;
     uint64_t qpc_target = 0;
     bool have_qpc = false;
     bool spun = false;
@@ -984,38 +1022,32 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
                 if (spin_misses < 3) spin_misses++;
             }
         }
-        struct timespec rel, *prel = NULL;
+        const struct timespec *pabs = NULL;
         bool expired = false;
-        if (!cancelled && !alerted && ms != INFINITE) {
+        if (!cancelled && !alerted && timeout_100ns != IOCP_INF) {
             if (!have_deadline) {
-                uint64_t q0 = tt_qpc_fast_100ns();
-                qpc_target = q0 + (uint64_t)ms * 10000ull;
-                have_qpc = qpc_target >= q0;
-                rel.tv_sec = ms / 1000;
-                rel.tv_nsec = (long)(ms % 1000) * 1000000L;
-                ms_clock_mono(&deadline);
-                deadline.tv_sec += rel.tv_sec;
-                deadline.tv_nsec += rel.tv_nsec;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+                ms_iocp_deadline_init(&deadline, &qpc_target, &have_qpc, timeout_100ns);
                 have_deadline = true;
-                prel = &rel;
             } else {
-                struct timespec now; ms_clock_mono(&now);
-                rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
-                if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
-                if (rel.tv_sec < 0) {
+                bool mono_expired = last_timed_out;
+                last_timed_out = false;
+                if (!mono_expired) {
+                    struct timespec now; ms_clock_mono(&now);
+                    mono_expired = now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
+                }
+                if (mono_expired) {
                     if (have_qpc) {
                         uint64_t qnow = tt_qpc_fast_100ns();
                         if (__builtin_expect(qnow < qpc_target, 0))
-                            ms_iocp_rearm_qpc(&deadline, &rel, qpc_target - qnow);
+                            expired = ms_iocp_rearm_qpc(&deadline, qpc_target, &w.state, W_WAITING, cancel_flag);
                         else
                             expired = true;
                     } else {
                         expired = true;
                     }
                 }
-                prel = &rel;
             }
+            pabs = &deadline;
         }
         if (cancelled || alerted || expired) {
             port_lock(p);
@@ -1035,7 +1067,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == W_WAITING &&
             __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE) == stops &&
             !(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)))
-            ms_futex_wait(&me->wake_seq, seq, prel);
+            last_timed_out = ms_futex_wait_abs(&me->wake_seq, seq, pabs) == -ETIMEDOUT;
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
     uint32_t st = __atomic_load_n(&w.state, __ATOMIC_ACQUIRE);
@@ -1060,7 +1092,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
     return PR_OK;
 }
 /* SCALE-5: dequeue from a limited port (entered with p->lock held, me attached via ms_lim_enter) */
-WINAPI __attribute__((noinline, cold)) int port_remove_limited(port *p, tt_thread *me, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
+WINAPI __attribute__((noinline, cold)) int port_remove_limited(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
 {
     iocp_member *m = tls_lim_member;
     bool was_running = false;
@@ -1122,7 +1154,7 @@ again_lim:
     if (p->closed & PORT_ENDED) { port_unlock(p); return PR_ABANDONED; }
     if (alertable && tt_apc_due(me)) { restore_running_locked(); port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
-    if (ms == 0) {
+    if (timeout_100ns == 0) {
         bool coming = p->count == 0 && !p->waiters && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);
         if (!coming) restore_running_locked();
         port_unlock(p);
@@ -1143,6 +1175,7 @@ again_lim:
 
     struct timespec deadline = {};
     bool have_deadline = false;
+    bool last_timed_out = false;
     uint64_t qpc_target = 0;
     bool have_qpc = false;
     uint64_t look_start = w.looking ? mono_ns() : 0;
@@ -1152,34 +1185,30 @@ again_lim:
         if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) != W_WAITING) break;
         bool cancelled = cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE);
         bool alerted = !cancelled && alertable && tt_apc_due(me);
-        struct timespec rel = {}, *prel = NULL;
+        const struct timespec *pabs = NULL;
         bool expired = false;
-        if (!cancelled && !alerted && ms != INFINITE) {
+        if (!cancelled && !alerted && timeout_100ns != IOCP_INF) {
             if (!have_deadline) {
-                uint64_t q0 = tt_qpc_fast_100ns();
-                qpc_target = q0 + (uint64_t)ms * 10000ull;
-                have_qpc = qpc_target >= q0;
-                rel.tv_sec = ms / 1000;
-                rel.tv_nsec = (long)(ms % 1000) * 1000000L;
-                ms_clock_mono(&deadline);
-                deadline.tv_sec += rel.tv_sec;
-                deadline.tv_nsec += rel.tv_nsec;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+                ms_iocp_deadline_init(&deadline, &qpc_target, &have_qpc, timeout_100ns);
                 have_deadline = true;
-                prel = &rel;
             } else {
-                struct timespec now; ms_clock_mono(&now);
-                rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
-                if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
-                if (rel.tv_sec < 0) {
+                bool mono_expired = last_timed_out;
+                last_timed_out = false;
+                if (!mono_expired) {
+                    struct timespec now; ms_clock_mono(&now);
+                    mono_expired = now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
+                }
+                if (mono_expired) {
                     if (have_qpc) {
                         uint64_t qnow = tt_qpc_fast_100ns();
-                        if (__builtin_expect(qnow < qpc_target, 0)) ms_iocp_rearm_qpc(&deadline, &rel, qpc_target - qnow);
-                        else expired = true;
+                        if (__builtin_expect(qnow < qpc_target, 0))
+                            expired = ms_iocp_rearm_qpc(&deadline, qpc_target, &w.state, W_WAITING, cancel_flag);
+                        else
+                            expired = true;
                     } else expired = true;
                 }
-                prel = &rel;
             }
+            pabs = &deadline;
         }
         if (cancelled || alerted || expired) {
             port_lock(p);
@@ -1210,27 +1239,31 @@ again_lim:
         bool stop_changed = __builtin_expect(now_stops != stops, 0);
         if (stop_changed) stops = now_stops;
         bool is_looking = __atomic_load_n(&w.looking, __ATOMIC_ACQUIRE) != 0;
-        struct timespec step_ts;
+        struct timespec step_abs;
         if (is_looking) {
             uint64_t now_n = mono_ns();
             if (!look_start) look_start = now_n;
             uint64_t elapsed = now_n - look_start;
-            long step_ns = elapsed < 500000ull ? 50000L
-                         : elapsed < 2000000ull ? 200000L
-                         : elapsed < 8000000ull ? 500000L
-                         : elapsed < 25000000ull ? 1000000L : 2000000L;
-            if (!prel || rel.tv_sec > 0 || rel.tv_nsec > step_ns) {
-                step_ts.tv_sec = 0; step_ts.tv_nsec = step_ns;
-                prel = &step_ts;
-            }
+            uint64_t step_ns = elapsed < 500000ull ? 50000ull
+                             : elapsed < 2000000ull ? 200000ull
+                             : elapsed < 8000000ull ? 500000ull
+                             : elapsed < 25000000ull ? 1000000ull : 2000000ull;
+            uint64_t tgt = now_n + step_ns;
+            uint32_t snsec;
+            step_abs.tv_sec = (time_t)tt_div64_32(tgt, 1000000000u, &snsec);
+            step_abs.tv_nsec = (long)snsec;
+            if (!pabs || step_abs.tv_sec < pabs->tv_sec || (step_abs.tv_sec == pabs->tv_sec && step_abs.tv_nsec < pabs->tv_nsec))
+                pabs = &step_abs;
         }
         if (!stop_changed || (__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) == 0 &&
                               (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) & PORT_SHARED) == 0)) {
             __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == W_WAITING &&
                 __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE) == stops &&
-                !(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)))
-                ms_futex_wait(&me->wake_seq, seq, prel);
+                !(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE))) {
+                int fr = ms_futex_wait_abs(&me->wake_seq, seq, pabs);
+                last_timed_out = (pabs == &deadline && fr == -ETIMEDOUT);
+            }
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         }
         port_lock(p);
@@ -1302,15 +1335,15 @@ again_lim:
     restore_running();
     return r;
 }
-/* GetQueuedCompletionStatus(Ex), NtRemoveIoCompletion(Ex): up to max packets, waiting up to ms */
-WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag = nullptr)
+/* GetQueuedCompletionStatus(Ex), NtRemoveIoCompletion(Ex): up to max packets, waiting up to timeout_100ns (IOCP_INF: infinite) */
+WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag = nullptr)
 {
     *got = 0;
     tt_thread *me = tt_current();
     /* lockless empty poll (H46-RMW-04): the object's announced units first (their decrement follows the whole post,
      * p->announced drops before the push under the lock), then count/closed; po is NULL once shared */
     tt_object *po = __atomic_load_n(&p->obj, __ATOMIC_RELAXED);
-    if (ms == 0 && __builtin_expect(po && !tls_lim_member &&
+    if (timeout_100ns == 0 && __builtin_expect(po && !tls_lim_member &&
                                     (p->fast_flags & PF_LIMITED) == 0 &&
                                     __atomic_load_n(&po->u.iocp.slow_flags, __ATOMIC_ACQUIRE) == 0 &&
                                     __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) == 0 &&
@@ -1325,7 +1358,7 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DW
 again:
     port_lock(p);
     if (__builtin_expect((p->fast_flags & PF_LIMITED) != 0 && !(p->closed & PORT_SHARED), 0))
-        return port_remove_limited(p, me, out, max, got, ms, alertable, cancel_flag);
+        return port_remove_limited(p, me, out, max, got, timeout_100ns, alertable, cancel_flag);
     if (__builtin_expect(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_TIMEOUT; }
     if (__builtin_expect(alertable && tls_iocp_id != p->id && tt_apc_due(me), 0)) { port_unlock(p); return PR_ALERTED; }
     if (__builtin_expect(p->count != 0, 1)) {
@@ -1339,19 +1372,19 @@ again:
         return PR_OK;
     }
     if (__builtin_expect(p->closed, 0)) {
-        *got = ms_shared_take(p, out, max, ms != 0);
+        *got = ms_shared_take(p, out, max, timeout_100ns != 0);
         const bool ended = p->closed & PORT_ENDED;
         if (*got || ended) { port_unlock(p); return *got ? PR_OK : PR_ABANDONED; }
     }
     if (__builtin_expect(alertable && tt_apc_due(me), 0)) { port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
-    if (ms == 0) {
+    if (timeout_100ns == 0) {
         bool coming = !p->waiters && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);   /* (a waiting thread gets it, not this one) */
         port_unlock(p);
         if (__builtin_expect(coming, 0) && ms_announced_wait(p, nullptr)) goto again;
         return PR_TIMEOUT;
     }
-    return port_remove_wait(p, me, out, max, got, ms, alertable, cancel_flag);
+    return port_remove_wait(p, me, out, max, got, timeout_100ns, alertable, cancel_flag);
 }
 /* an APC ended an alertable wait: run the queued APCs without touching user_alerted */
 WINAPI __attribute__((noinline, cold)) void run_apcs_now(void) { tt_run_apcs(); }
@@ -2035,7 +2068,8 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
     if (__builtin_expect(p && __atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk; size_t n;
-    int r = port_remove(p, &pk, 1, &n, ms, false);
+    uint64_t t100 = ms == INFINITE ? IOCP_INF : (uint64_t)ms * 10000ull;
+    int r = port_remove(p, &pk, 1, &n, t100, false);
     if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, &pk, n);
     iocp_oref_drop_unguard(o, o_undo);
@@ -2137,7 +2171,8 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         }
     }
     size_t n = 0;
-    int r = port_remove(p, pk, count, &n, ms, alertable);
+    uint64_t t100 = ms == INFINITE ? IOCP_INF : (uint64_t)ms * 10000ull;
+    int r = port_remove(p, pk, count, &n, t100, alertable);
     if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop_unguard(o, o_undo);
@@ -4948,38 +4983,33 @@ static __attribute__((noinline, cold)) BOOL ov_wait_futex(OVERLAPPED_ *ov, DWORD
     tt_nosuspend_leave();
     struct timespec end = {};
     bool have_end = false;
+    bool last_timed_out = false;
     uint64_t qpc_target = 0;
     bool have_qpc = false;
     while (!timed_out && __atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING) {
-        struct timespec ts = { 0, 0 }, *tp = NULL;
+        const struct timespec *tp = NULL;
         if (ms != 0xFFFFFFFF) {
             if (!have_end) {
-                uint64_t q0 = tt_qpc_fast_100ns();
-                qpc_target = q0 + (uint64_t)ms * 10000ull;
-                have_qpc = qpc_target >= q0;
-                ts.tv_sec = ms / 1000;
-                ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-                clock_gettime(CLOCK_MONOTONIC, &end);
-                end.tv_sec += ts.tv_sec;
-                end.tv_nsec += ts.tv_nsec;
-                if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
+                ms_iocp_deadline_init(&end, &qpc_target, &have_qpc, (uint64_t)ms * 10000ull);
                 have_end = true;
-                tp = &ts;
             } else {
-                struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t left = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
-                if (left <= 0) {
-                    uint64_t qnow = have_qpc ? tt_qpc_fast_100ns() : 0;
-                    if (!have_qpc || qnow >= qpc_target) { timed_out = true; break; }
-                    ms_iocp_rearm_qpc(&end, &ts, qpc_target - qnow);
-                } else {
-                    ts.tv_sec = (time_t)(left / 1000000000LL);
-                    ts.tv_nsec = (long)(left % 1000000000LL);
+                bool mono_expired = last_timed_out;
+                last_timed_out = false;
+                if (!mono_expired) {
+                    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+                    mono_expired = now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec);
                 }
-                tp = &ts;
+                if (mono_expired) {
+                    if (!have_qpc || ms_iocp_rearm_qpc(&end, qpc_target, (const uint32_t *)&ov->Internal, (uint32_t)ST_PENDING, NULL)) {
+                        timed_out = true;
+                        break;
+                    }
+                }
             }
+            tp = &end;
         }
-        tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, tp, NULL, 0);
+        long fr = tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_BITSET_PRIVATE, ST_PENDING, tp, NULL, FUTEX_BITSET_MATCH_ANY);
+        last_timed_out = (tp != NULL && fr < 0 && errno == ETIMEDOUT);
     }
     tt_nosuspend_enter();
     slot_undo.end();
@@ -5481,7 +5511,11 @@ static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
     if (need_right && rights && !(rights & need_right)) return (LONG)0xC0000022;        /* STATUS_ACCESS_DENIED */
     return 0;
 }
-static WINAPI __attribute__((noinline, cold)) DWORD ms_nt_timeout_val_ms(int64_t tv) { return tt_nt_timeout_val_ms(tv); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_nt_timeout_val_100ns(int64_t tv)
+{
+    uint64_t d = tv > 0 ? tt_kuser_until_100ns((uint64_t)tv) : tt_due_100ns(tv, 0);
+    return d >= (1ull << 62) ? IOCP_INF : d;
+}
 static WINAPI __attribute__((noinline, cold)) void ms_kuser_reach(int64_t tv) { tt_kuser_reach(tv); }
 static TT_AI LONG iocp_ref_ms(HANDLE h, DWORD need_right, tt_object **out)
 {
@@ -5596,9 +5630,9 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
     if (!ref_err) iocp_undo_held(o_undo, o);
     port_region_leave();
     if (ref_err) return ref_err;
-    DWORD ms = INFINITE;
+    uint64_t t100 = IOCP_INF;
     if (already_probed) {
-        ms = ms_nt_timeout_val_ms(tv);
+        t100 = ms_nt_timeout_val_100ns(tv);
     } else {
         NTSTATUS st = 0;
         if (__builtin_expect(!tt_probe_write_aligned(key, sizeof *key, 4, &st) ||
@@ -5609,14 +5643,14 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         }
         if (timeout) {
             if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop_unguard(o, o_undo); return (LONG)st; }
-            ms = ms_nt_timeout_val_ms(tv);
+            t100 = ms_nt_timeout_val_100ns(tv);
         }
     }
     port *p = port_of(o);
     if (__builtin_expect(p && __atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk; size_t n;
-    int r = port_remove(p, &pk, 1, &n, ms, false);
+    int r = port_remove(p, &pk, 1, &n, t100, false);
     if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, &pk, n);
     iocp_oref_drop_unguard(o, o_undo);
@@ -5670,9 +5704,9 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
     if (!ref_err) iocp_undo_held(o_undo, o);
     port_region_leave();
     if (ref_err) return ref_err;
-    DWORD ms = INFINITE;
+    uint64_t t100 = IOCP_INF;
     if (already_probed) {
-        ms = ms_nt_timeout_val_ms(tv);
+        t100 = ms_nt_timeout_val_100ns(tv);
     } else {
         NTSTATUS st = 0;
         if (__builtin_expect((size_t)count > (~(size_t)0) / sizeof(FIOCI_), 0)) { iocp_oref_drop_unguard(o, o_undo); return (LONG)0xC0000005; }
@@ -5683,7 +5717,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         }
         if (timeout) {
             if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop_unguard(o, o_undo); return (LONG)st; }
-            ms = ms_nt_timeout_val_ms(tv);
+            t100 = ms_nt_timeout_val_100ns(tv);
         }
     }
     port *p = port_of(o);
@@ -5703,7 +5737,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         }
     }
     size_t n = 0;
-    int r = port_remove(p, pk, count, &n, ms, alertable);
+    int r = port_remove(p, pk, count, &n, t100, alertable);
     if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop_unguard(o, o_undo);
@@ -5743,12 +5777,14 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
 
 /* WorkerFactory (ntdll_workerfactory.cpp): dequeue completion mini-packets directly from a referenced
  * TT_OBJ_IOCP object into a caller-validated buffer of FILE_IO_COMPLETION_INFORMATION entries. */
-LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
+LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, const int64_t *nt_timeout, bool alertable, const uint32_t *cancel_flag)
 {
     iocp_maybe_drain();
     if (got) *got = 0;
     port *p = port_of(o);
     if (!p || !max) return (LONG)0xC000000D;
+    int64_t tv = nt_timeout ? *nt_timeout : 0;
+    uint64_t t100 = nt_timeout ? ms_nt_timeout_val_100ns(tv) : IOCP_INF;
     if (__builtin_expect(__atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
@@ -5762,12 +5798,17 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
         if (!pk) return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
     }
     size_t n = 0;
-    int r = port_remove(p, pk, max, &n, ms, alertable, cancel_flag);
+    int r = port_remove(p, pk, max, &n, t100, alertable, cancel_flag);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     if (got) *got = n;
     if (r == PR_ALERTED) { iocp_free_packets_unguard(pk, pk_buf, pk_undo); run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
-    if (r != PR_OK) { iocp_free_packets_unguard(pk, pk_buf, pk_undo); return r == PR_ABANDONED ? 0x80 : 0x102; }
+    if (r != PR_OK) {
+        iocp_free_packets_unguard(pk, pk_buf, pk_undo);
+        if (r == PR_ABANDONED) return 0x80;
+        if (nt_timeout && tv > 0) ms_kuser_reach(tv);
+        return 0x102;
+    }
     FIOCI_ *out = (FIOCI_ *)fioci_buf;
     for (size_t i = 0; i < n; i++) {
         FIOCI_ fi = {};
