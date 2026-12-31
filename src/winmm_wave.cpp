@@ -3102,14 +3102,14 @@ void fill_control(DWORD line, int which, MIXERCONTROLW_ *c)
 }
 }   // namespace
 
-static WINAPI __attribute__((noinline, cold)) void guest_touch_ms(void *p, size_t n) { tt_guest_touch(p, n); }
+static WINAPI __attribute__((noinline)) void guest_touch_ms(void *p, size_t n) { tt_guest_touch(p, n); }
 static WINAPI TT_NOSP MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD flags)
 {
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     DWORD query = flags & 0xF;
     if (query > 4) return MMSYSERR_INVALFLAG;
     if (!l) return MMSYSERR_INVALPARAM;
-    if (__builtin_expect(!tt_mem_writable(l, sizeof *l), 0)) guest_touch_ms(l, sizeof *l);
+    guest_touch_ms(l, sizeof *l);
     if (l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
     UINT m, nout;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;

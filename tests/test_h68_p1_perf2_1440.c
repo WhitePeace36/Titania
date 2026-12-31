@@ -532,6 +532,17 @@ static void call_winmm_xmm(void *arg)
     (void)mixerSetControlDetails((HMIXEROBJ)(uintptr_t)0, &mcd, MIXER_SETCONTROLDETAILSF_VALUE);
 }
 
+static volatile int g_mixer_guard_hits;
+static LONG CALLBACK mixer_guard_veh(PEXCEPTION_POINTERS ep)
+{
+    if (ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
+        g_mixer_guard_hits++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_winmm_wave(void)
 {
     /* Invalid handle / flag / param checks */
@@ -545,6 +556,22 @@ static void test_winmm_wave(void)
     CHECK(mixerGetLineInfoW((HMIXEROBJ)0, NULL, 0) == MMSYSERR_INVALPARAM, "mixerGetLineInfoW NULL");
     CHECK(mixerGetLineInfoW((HMIXEROBJ)0, &ml, 0) == MMSYSERR_INVALPARAM, "mixerGetLineInfoW cbStruct=0");
     CHECK(mixerGetLineInfoW((HMIXEROBJ)0, &ml, 0x100) == MMSYSERR_INVALFLAG, "mixerGetLineInfoW bad flag");
+
+    /* Review regression: PAGE_GUARD on mixerGetLineInfoW buffer must raise STATUS_GUARD_PAGE_VIOLATION */
+    MIXERLINEW *gml = (MIXERLINEW *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(gml != NULL, "VirtualAlloc for mixerGetLineInfoW PAGE_GUARD");
+    if (gml) {
+        memset(gml, 0, sizeof(*gml));
+        gml->cbStruct = sizeof(*gml);
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(gml, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect PAGE_GUARD");
+        g_mixer_guard_hits = 0;
+        PVOID veh = AddVectoredExceptionHandler(1, mixer_guard_veh);
+        (void)mixerGetLineInfoW((HMIXEROBJ)0, gml, MIXER_GETLINEINFOF_DESTINATION);
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        CHECK(g_mixer_guard_hits == 1, "mixerGetLineInfoW PAGE_GUARD hits=%d (want 1)", g_mixer_guard_hits);
+        VirtualFree(gml, 0, MEM_RELEASE);
+    }
 
     MIXERCONTROLDETAILS mcd;
     memset(&mcd, 0, sizeof(mcd));
@@ -640,6 +667,38 @@ static void test_gdi(void)
         SetLastError(0);
         CHECK(!pGetXform(hdc, 0x999, &r203) && GetLastError() == ERROR_INVALID_PARAMETER, "GetTransform invalid code");
         CHECK(!pGetXform(hdc, 0x203, NULL), "GetTransform NULL");
+    }
+
+    /* Review regression: chained CreateCompatibleDC off a printer DC forces dc_ref_print_metrics
+     * vector reallocations while copying inherited page metrics (must not UAF & must preserve caps). */
+    HDC pdc = CreateICW(L"WINSPOOL", L"Microsoft Print to PDF", NULL, NULL);
+    CHECK(pdc != NULL, "CreateICW Microsoft Print to PDF");
+    if (pdc) {
+        int want_dpi = GetDeviceCaps(pdc, LOGPIXELSX);
+        int want_hres = GetDeviceCaps(pdc, HORZRES);
+        CHECK(want_dpi > 0 && want_hres > 0, "printer caps dpi=%d hres=%d", want_dpi, want_hres);
+        HDC chain[16];
+        HDC prev = pdc;
+        for (int i = 0; i < 16; i++) {
+            chain[i] = CreateCompatibleDC(prev);
+            CHECK(chain[i] != NULL, "chained CreateCompatibleDC[%d]", i);
+            if (chain[i]) {
+                CHECK(GetDeviceCaps(chain[i], LOGPIXELSX) == want_dpi &&
+                      GetDeviceCaps(chain[i], HORZRES) == want_hres,
+                      "chained DC[%d] preserved printer caps", i);
+                prev = chain[i];
+            }
+        }
+        /* Re-verify early entries after multiple reallocs and selective deletes */
+        for (int i = 0; i < 16; i++) {
+            if (chain[i]) {
+                CHECK(GetDeviceCaps(chain[i], LOGPIXELSX) == want_dpi &&
+                      GetDeviceCaps(chain[i], HORZRES) == want_hres,
+                      "chained DC[%d] caps after growth", i);
+                DeleteDC(chain[i]);
+            }
+        }
+        DeleteDC(pdc);
     }
 
     struct gdi_xmm_ctx xctx = { hdc, pReal, pGetXform };

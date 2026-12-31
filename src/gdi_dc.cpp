@@ -17,7 +17,7 @@ static const tt_page_metrics *dc_ref_print_find(HDC h)
         if (p[i].first == h) return &p[i].second;
     return nullptr;
 }
-static void dc_ref_print_set(HDC h, const tt_page_metrics &m)
+static void dc_ref_print_set(HDC h, tt_page_metrics m)
 {
     for (auto &kv : dc_ref_print_metrics)
         if (kv.first == h) { kv.second = m; return; }
