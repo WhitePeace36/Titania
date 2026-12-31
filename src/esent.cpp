@@ -889,14 +889,8 @@ struct DbIoPruneGuard {
 void wait_db_io_idle(const EseRef<DbIoState> &io)
 {
     if (!io) return;
-    tt_nosuspend_enter();
-    pthread_mutex_lock(&io->state_mu);
-    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt::ScopedLock sl(io->state_mu);
     io->saving.wait(&io->cv, &io->state_mu);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&io->state_mu);
-    tt_nosuspend_leave();
 }
 ULONG_PTR g_next_inst = 0x45530001u;
 ULONG_PTR g_next_ses  = 0x45531001u;

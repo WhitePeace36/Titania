@@ -31,6 +31,8 @@ using namespace tt_mfattr;
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
+
 namespace {
 /* 0-spill futex lock for hot WINAPI methods (mirrors DsLock / AudioClient::ClientLock) */
 struct MfLock {
@@ -45,15 +47,22 @@ struct MfLock {
         }
         for (;;) {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)lk;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
                 tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_nosuspend_leave(); tt_nosuspend_enter();
-                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                continue;
             }
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }

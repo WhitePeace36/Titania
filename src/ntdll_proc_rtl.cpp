@@ -1543,6 +1543,8 @@ static inline RcuDomain *rcu_domain_get(void *domain, bool create, tt::UnwindUnd
     return rcu_domain_get_slow(domain, create, ref_undo);
 }
 
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
+
 static void rcu_sync_unlock(void *p)
 {
     RcuDomain *d = (RcuDomain *)p;
@@ -1661,8 +1663,16 @@ static WINAPI void tt_RtlRcuSynchronize(void *domain)
                 if (u) u->held(d);
             }
             tt_nosuspend_leave();
-            if (!locked)
-                tt_wait_syscall(SYS_futex, &d->sync_lock, FUTEX_WAIT_PRIVATE, 2u, nullptr, nullptr, 0);
+            if (!locked) {
+                uintptr_t prev_futex = tt_blocked_futex;
+                tt_blocked_futex = (uintptr_t)&d->sync_lock;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&d->sync_lock, __ATOMIC_RELAXED) == 2u)
+                    tt_wait_syscall(SYS_futex, &d->sync_lock, FUTEX_WAIT_PRIVATE, 2u, nullptr, nullptr, 0);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
         }
         auto sum_readers = [&](uint32_t i) -> uint32_t {
             uint32_t total = 0;

@@ -27441,3 +27441,9 @@ src/mfsource.cpp                       ^test_sib_ph1_lck_rem_1440\b
 src/wmvcore.cpp                        ^test_sib_ph1_lck_rem_1440\b
 src/xwindow.cpp                        ^test_sib_ph1_lck_rem_1440\b
 tests/test_sib_ph1_lck_rem_1440.c      ^test_sib_ph1_lck_rem_1440\b
+src/mf_ext_asf.cpp                     ^test_h68_p0_dlk1_1440\b
+src/mfformat.cpp                       ^test_h68_p0_dlk1_1440\b
+src/ntdll_proc_rtl.cpp                 ^test_h68_p0_dlk1_1440\b
+src/esent.cpp                          ^test_h68_p0_dlk1_1440\b
+src/webservices_channel.cpp            ^test_h68_p0_dlk1_1440\b
+tests/test_h68_p0_dlk1_1440.c          ^test_h68_p0_dlk1_1440\b

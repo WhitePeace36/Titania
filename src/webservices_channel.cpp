@@ -9,6 +9,7 @@
 #include "util/base64.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
 #include "util/unwind_undo.h"
@@ -134,10 +135,10 @@ struct WS_MESSAGE {
     WS_CHANNEL *linked = nullptr;          /* WS_CHANNEL::msg has it, in linkDir (g_links) */
     int linkDir = 0;
     bool freed = false;                    /* WsFreeMessage came while a call used it: that call deletes it (g_links) */
-    bool retired = false;                  /* owned by retired ChannelCall drain (g_links) */
+    bool retired = false;                  /* owned by retired ChannelCall/MessageUse drain (g_links) */
     pid_t resetting = 0;                   /* the thread inside WsResetMessage (g_links) */
-    pid_t busyTid = 0;                     /* the thread inside a WS_MESSAGE API call (g_links) */
-    uint32_t busyDepth = 0;                /* reentrant nesting depth on busyTid (g_links) */
+    uint64_t busyFid = 0;                  /* the fiber inside a WS_MESSAGE API call (g_links) */
+    uint32_t busyDepth = 0;                /* reentrant nesting depth on busyFid (g_links) */
 
     ~WS_MESSAGE() {
         if (ownedReader) WsFreeReader(ownedReader);
@@ -151,88 +152,155 @@ static bool valid_message(const WS_MESSAGE *m) {
 }
 
 /* Which message a channel or message API call is busy with, and the way back: WS_CHANNEL::msg and owner,
- * WS_MESSAGE::linked, linkDir, freed, startedOn, resetting, busyTid, and busyDepth. After WS_CHANNEL::lock, before nothing. */
+ * WS_MESSAGE::linked, linkDir, freed, startedOn, resetting, busyFid, and busyDepth. After WS_CHANNEL::lock, before nothing. */
 static pthread_mutex_t g_links = PTHREAD_MUTEX_INITIALIZER;
 static bool message_in_call_locked(const WS_MESSAGE *m);
 static void message_unlink_locked(WS_MESSAGE *m);
 static bool message_left_to_call_locked(WS_MESSAGE *m);
 static pid_t message_channel_owner_locked(const WS_MESSAGE *m);
-static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m);
+static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m, bool defer_unregister = false);
 static void message_gone_locked(WS_MESSAGE *m) {   /* nobody finds it any more: to be deleted */
     ws_obj_unregister(m, MAGIC_MSG);
     m->magic = 0;
 }
 
-/* Guards a WS_MESSAGE against concurrent multi-thread access while permitting same-thread reentrancy
+struct MessageUseToken {
+    WS_MESSAGE *msg = nullptr;
+    uint64_t fid = 0;
+    WS_MESSAGE *retired_gone = nullptr;
+    MessageUseToken *next_retired = nullptr;
+};
+static MessageUseToken *g_retired_msg_uses = nullptr;
+static void ws_drain_retired_msg_uses();
+TT_RETIRE_DRAIN_HOOK(g_ws_msg_use_drain_hook, ws_drain_retired_msg_uses)
+
+static void ws_repush_retired_msg_uses(void *p) {
+    auto *rem = static_cast<MessageUseToken *>(p);
+    if (!rem) return;
+    MessageUseToken *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    MessageUseToken *head = __atomic_load_n(&g_retired_msg_uses, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_msg_uses, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_msg_use_drain_hook);
+}
+static void ws_retire_msg_use(MessageUseToken *tok) {
+    if (!tok) return;
+    MessageUseToken *head = __atomic_load_n(&g_retired_msg_uses, __ATOMIC_RELAXED);
+    do { tok->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_msg_uses, &head, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_msg_use_drain_hook);
+}
+static void ws_drain_retired_msg_uses() {
+    if (__builtin_expect(!__atomic_load_n(&g_retired_msg_uses, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ws_msg_use_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rest_u(nullptr, ws_repush_retired_msg_uses, /*at_end=*/true);
+    MessageUseToken *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_msg_uses, (MessageUseToken *)nullptr, __ATOMIC_ACQ_REL);
+        rest_u.held(list);
+    }
+    while (list) {
+        MessageUseToken *tok = list;
+        {
+            tt::NoStop ns;
+            list = tok->next_retired;
+            tok->next_retired = nullptr;
+            rest_u.held(list);
+        }
+        WS_MESSAGE *gone = tok->retired_gone;
+        delete tok;
+        if (gone) {
+            {
+                tt::ScopedLock l(g_links);
+                message_gone_locked(gone);
+            }
+            delete gone;
+        }
+    }
+    rest_u.end();
+}
+
+/* Guards a WS_MESSAGE against concurrent multi-thread/multi-fiber access while permitting same-fiber reentrancy
  * (e.g. WsAddressMessage -> WsSetHeader, or guest callbacks inside WsSendMessage/WsReceiveMessage). */
 struct MessageUse {
-    WS_MESSAGE *m = nullptr;
-    pid_t tid = 0;
+    MessageUseToken *tok = nullptr;
     tt::UnwindUndo undo;
 
     static void unwind_release(void *p) {
-        if (!p) return;
-        WS_MESSAGE *msg = (WS_MESSAGE *)p;
-        WS_MESSAGE *gone = nullptr;
-        {
-            tt::ScopedLock l(g_links);
-            const pid_t me = tt_current()->tid;
-            if (msg->busyTid == me && msg->busyDepth > 0 && --msg->busyDepth == 0) {
-                msg->busyTid = 0;
-                gone = message_reclaim_if_freed_locked(msg);
+        auto *t = static_cast<MessageUseToken *>(p);
+        if (!t) return;
+        if (WS_MESSAGE *msg = t->msg) {
+            tt::PlainLock l(g_links);
+            if (msg->busyFid == t->fid && msg->busyDepth > 0 && --msg->busyDepth == 0) {
+                msg->busyFid = 0;
+                t->retired_gone = message_reclaim_if_freed_locked(msg, /*defer_unregister=*/true);
             }
         }
-        delete gone;
+        ws_retire_msg_use(t);
     }
 
     HRESULT enter(WS_MESSAGE *msg) {
+        ws_drain_retired_msg_uses();
+        if (!msg) return E_INVALIDARG;
+        const uint64_t meFid = tt_fiber_id();
+        const pid_t meTid = tt_current()->tid;
+        MessageUseToken *cand = new (std::nothrow) MessageUseToken{ msg, meFid, nullptr, nullptr };
+        if (!cand) return E_OUTOFMEMORY;
         WS_MESSAGE *gone = nullptr;
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(g_links);
-            if (!valid_message(msg)) return E_INVALIDARG;
-            const pid_t me = tt_current()->tid;
-            if (msg->busyTid && tt_thread_tid_stopped(msg->busyTid, false)) {
-                msg->busyTid = 0;
-                msg->busyDepth = 0;
-            }
-            const pid_t chOwner = message_channel_owner_locked(msg);
-            if (msg->freed && chOwner != me && msg->busyTid != me) {
-                gone = message_reclaim_if_freed_locked(msg);
+            if (!valid_message(msg) || msg->retired) {
                 hr = E_INVALIDARG;
-            } else if ((chOwner && chOwner != me && !tt_thread_tid_stopped(chOwner, false)) ||
-                       (msg->resetting && msg->resetting != me && !tt_thread_tid_stopped(msg->resetting, false)) ||
-                       (msg->busyTid && msg->busyTid != me)) {
-                hr = WS_E_INVALID_OPERATION;
             } else {
-                msg->busyTid = me;
-                msg->busyDepth++;
-                undo.held(msg);
-                m = msg;
-                tid = me;
+                const pid_t chOwner = message_channel_owner_locked(msg);
+                if (msg->freed && chOwner != meTid && msg->busyFid != meFid) {
+                    gone = message_reclaim_if_freed_locked(msg);
+                    hr = E_INVALIDARG;
+                } else if ((chOwner && chOwner != meTid && !tt_thread_tid_stopped(chOwner, false)) ||
+                           (msg->resetting && msg->resetting != meTid && !tt_thread_tid_stopped(msg->resetting, false)) ||
+                           (msg->busyFid && msg->busyFid != meFid)) {
+                    hr = WS_E_INVALID_OPERATION;
+                } else {
+                    msg->busyFid = meFid;
+                    msg->busyDepth++;
+                    undo.held(cand);
+                    tok = cand;
+                    cand = nullptr;
+                }
             }
         }
+        delete cand;
         delete gone;
         return hr;
     }
 
     void release() {
-        if (!m) return;
+        if (!tok) return;
+        undo.back();
+        MessageUseToken *t = tok;
+        tok = nullptr;
         WS_MESSAGE *gone = nullptr;
         {
             tt::ScopedLock l(g_links);
             undo.end();
-            if (m->busyTid == tid && m->busyDepth > 0 && --m->busyDepth == 0) {
-                m->busyTid = 0;
-                gone = message_reclaim_if_freed_locked(m);
+            if (WS_MESSAGE *msg = t->msg; msg && msg->busyFid == t->fid && msg->busyDepth > 0 && --msg->busyDepth == 0) {
+                msg->busyFid = 0;
+                gone = message_reclaim_if_freed_locked(msg);
             }
-            m = nullptr;
         }
+        delete t;
         delete gone;
+        ws_drain_retired_msg_uses();
     }
 
     ~MessageUse() { release(); }
-    __attribute__((always_inline)) MessageUse() : undo((void *)nullptr, unwind_release, false) {}
+    __attribute__((always_inline)) MessageUse() : undo((void *)nullptr, unwind_release, /*at_end=*/true) {}
     MessageUse(const MessageUse &) = delete;
     MessageUse &operator=(const MessageUse &) = delete;
 };
@@ -395,9 +463,10 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
 }
 
 void WINAPI WsFreeMessage(WS_MESSAGE *message) {
+    ws_drain_retired_msg_uses();
     {
         tt::ScopedLock l(g_links);
-        if (!valid_message(message) || message->freed || message_left_to_call_locked(message)) return;
+        if (!valid_message(message) || message->freed || message->retired || message_left_to_call_locked(message)) return;
         message_unlink_locked(message);
         message_gone_locked(message);
     }
@@ -405,6 +474,7 @@ void WINAPI WsFreeMessage(WS_MESSAGE *message) {
 }
 
 HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
+    ws_drain_retired_msg_uses();
     WS_MESSAGE *gone = nullptr;
     {
         tt::ScopedLock l(g_links);
@@ -2775,13 +2845,13 @@ static bool message_in_call_locked(const WS_MESSAGE *m) {
     const pid_t tid = message_channel_owner_locked(m);
     return (tid && !tt_thread_tid_stopped(tid, false)) ||
            (m->resetting && !tt_thread_tid_stopped(m->resetting, false)) ||
-           (m->busyTid && !tt_thread_tid_stopped(m->busyTid, false));
+           m->busyFid != 0;
 }
 /* freed while a call uses it: the end of the call (or whoever clears up behind its thread) deletes it */
 static bool message_left_to_call_locked(WS_MESSAGE *m) {
     if (!message_channel_owner_locked(m) &&
         !(m->resetting && !tt_thread_tid_stopped(m->resetting, false)) &&
-        !(m->busyTid && !tt_thread_tid_stopped(m->busyTid, false)))
+        !m->busyFid)
         return false;
     return m->freed = true;
 }
@@ -2789,8 +2859,15 @@ static void message_unlink_locked(WS_MESSAGE *m) {
     if (m->linked) m->linked->msg[m->linkDir] = nullptr;
     m->linked = nullptr;
 }
-static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m) {
-    if (!m->freed || m->retired || message_in_call_locked(m)) return nullptr;
+static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m, bool defer_unregister) {
+    if (!m->freed || m->retired) return nullptr;
+    if (defer_unregister) {
+        if (message_channel_owner_locked(m) || m->resetting || m->busyFid) return nullptr;
+        message_unlink_locked(m);
+        m->retired = true;
+        return m;
+    }
+    if (message_in_call_locked(m)) return nullptr;
     message_unlink_locked(m);
     message_gone_locked(m);
     return m;
@@ -2801,12 +2878,11 @@ static WS_MESSAGE *channel_unlink_locked(WS_CHANNEL *ch, int dir, bool defer_unr
     if (m) message_unlink_locked(m);
     if (!m || !m->freed || m->retired) return nullptr;
     if (defer_unregister) {
-        if (m->resetting || m->busyTid) return nullptr;
+        if (m->resetting || m->busyFid) return nullptr;
         m->retired = true;
         return m;
     }
-    if ((m->resetting && !tt_thread_tid_stopped(m->resetting, false)) ||
-        (m->busyTid && !tt_thread_tid_stopped(m->busyTid, false)))
+    if ((m->resetting && !tt_thread_tid_stopped(m->resetting, false)) || m->busyFid)
         return nullptr;
     message_gone_locked(m);
     return m;
