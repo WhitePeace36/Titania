@@ -7401,11 +7401,12 @@ NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
     uintptr_t base = (uintptr_t)env;
     SIZE_T limit = env_size ? env_size : (SIZE_T)(UINTPTR_MAX - base);
     limit &= ~(SIZE_T)1;
+    if (limit < 2) return UP_ACCESS_VIOLATION;
     SIZE_T off = 0;
     bool prev_nul = true;   /* true at start of each entry: an immediate NUL terminates the block */
     char16_t page_buf[2048];
     while (limit - off >= 2) {
-        if (off > UINTPTR_MAX - base) return UP_ACCESS_VIOLATION;
+        if (off > UINTPTR_MAX - base) { out.clear(); return UP_ACCESS_VIOLATION; }
         uintptr_t cur = base + off;
         SIZE_T to_page = 4096 - (cur & 4095);
         SIZE_T chunk = limit - off;
@@ -7413,9 +7414,9 @@ NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
         if (chunk < 2) chunk = 2;   /* straddles page boundary */
         SIZE_T nchars = chunk / 2;
         SIZE_T bytes = nchars * 2;
-        if (bytes - 1 > UINTPTR_MAX - cur) return UP_ACCESS_VIOLATION;
-        if (!tt_probe_read_range((const void *)cur, bytes, &pst)) return pst;
-        if (!tt_peek_copy(page_buf, (const void *)cur, bytes)) return UP_ACCESS_VIOLATION;
+        if (bytes - 1 > UINTPTR_MAX - cur) { out.clear(); return UP_ACCESS_VIOLATION; }
+        if (!tt_probe_read_range((const void *)cur, bytes, &pst)) { out.clear(); return pst; }
+        if (!tt_peek_copy(page_buf, (const void *)cur, bytes)) { out.clear(); return UP_ACCESS_VIOLATION; }
         bool done = false;
         SIZE_T take = 0;
         for (; take < nchars; take++) {

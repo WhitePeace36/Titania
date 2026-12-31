@@ -25761,6 +25761,7 @@ src/ntdll.cpp                          ^test_h57_p0_av_par_1440\b
 src/ntdll_nls_ext.cpp                  ^test_h57_p0_av_par_1440\b
 src/ntdll_thread.cpp                   ^test_h57_p0_av_par_1440\b
 src/ntdll_alpc_ext.cpp                 ^test_h57_p0_av_par_1440\b
+src/ntdll_trace_ext.cpp                ^test_h57_p0_av_par_1440\b
 src/ntdll_sysadmin_syscalls.cpp        ^test_h57_p0_av_par_1440\b
 src/ntdll_syscalls_ext.cpp             ^test_h57_p0_av_par_1440\b
 src/security_objects.cpp               ^test_h57_p0_av_par_1440\b

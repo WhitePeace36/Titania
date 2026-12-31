@@ -581,7 +581,9 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
                                               DD_CREATESURFACEDATA_ *puCreateSurfaceData, HANDLE *puhSurface)
 {
     (void)puSurfaceGlobalData; (void)puSurfaceLocalData; (void)puSurfaceMoreData;
-    if (!puCreateSurfaceData || !tt_mem_writable(puCreateSurfaceData, sizeof(DD_CREATESURFACEDATA_)))
+    if (!puCreateSurfaceData || !tt_mem_writable(puCreateSurfaceData, sizeof(DD_CREATESURFACEDATA_)) ||
+        (hSurface && !tt_mem_writable(hSurface, sizeof(HANDLE))) ||
+        (puhSurface && !tt_mem_writable(puhSurface, sizeof(HANDLE))))
         return DDHAL_DRIVER_NOTHANDLED_;
     DWORD w = 64, h = 64;
     if (puSurfaceDescription) {

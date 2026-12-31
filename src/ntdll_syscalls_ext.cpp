@@ -3475,6 +3475,8 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
     std::u16string s;
     if (!read_us(name, s, &st)) return st;
     if (!vendor_guid || !probe_rd(vendor_guid, 16, &st)) return vendor_guid ? st : ST_ACCESS_VIOLATION;
+    BYTE guid_snap[16];
+    if (!tt_peek_copy(guid_snap, vendor_guid, sizeof guid_snap)) return ST_ACCESS_VIOLATION;
     if (!len || !probe_rd(len, sizeof *len, &st) || !probe_wr(len, sizeof *len, &st)) return len ? st : ST_ACCESS_VIOLATION;
     ULONG blen = 0;
     if (!tt_peek_copy(&blen, len, sizeof blen)) return ST_ACCESS_VIOLATION;
@@ -3496,7 +3498,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
     std::vector<uint8_t> data;
     uint32_t attr_v = 0;
     int rd_err = 0;
-    bool ok = tt_efi_read_var(u8, vendor_guid, data, &attr_v, 1024 * 1024, &rd_err);
+    bool ok = tt_efi_read_var(u8, guid_snap, data, &attr_v, 1024 * 1024, &rd_err);
     free(u8);
     if (!ok) {
         if (rd_err == EACCES) return ST_PRIVILEGE_NOT_HELD;

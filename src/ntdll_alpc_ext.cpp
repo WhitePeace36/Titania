@@ -870,12 +870,22 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (!tt_peek_copy(&cli, info, sizeof cli)) return ST_ACCESS_VIOLATION;
         if (!cli.Buffer || cli.Size < 64u) return ST_INVALID_PARAMETER;
         if (!probe_wr(cli.Buffer, cli.Size, &st)) return st;
-        tt::ScopedLock l(ch->mu);
-        if (ch->has_completion_list) return ST_INVALID_PARAMETER;
+        {
+            tt::ScopedLock l(ch->mu);
+            if (ch->has_completion_list) return ST_INVALID_PARAMETER;
+        }
         st = tt_alpc_cl_register_channel(ch.get(), cli.Buffer, cli.Size, cli.ConcurrencyCount, cli.AttributeFlags);
         if (st != ST_OK) return st;
-        ch->has_completion_list = true;
-        ch->concurrency_count = cli.ConcurrencyCount;
+        {
+            tt::ScopedLock l(ch->mu);
+            if (ch->has_completion_list) {
+                l.unlock();
+                tt_alpc_cl_unregister_channel(ch.get());
+                return ST_INVALID_PARAMETER;
+            }
+            ch->has_completion_list = true;
+            ch->concurrency_count = cli.ConcurrencyCount;
+        }
         return ST_OK;
     }
     case ALPC_PORT_UNREGISTER_COMPLETION_LIST: {
@@ -905,9 +915,14 @@ NTSTATUS tt_alpc_cl_register_port(HANDLE port_h, void *buf, ULONG size, ULONG co
     std::shared_ptr<PortChannel> ch;
     NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
-    tt::ScopedLock l(ch->mu);
     st = tt_alpc_cl_register_channel(ch.get(), buf, size, concurrency, attr_flags);
     if (st == ST_OK) {
+        tt::ScopedLock l(ch->mu);
+        if (ch->has_completion_list) {
+            l.unlock();
+            tt_alpc_cl_unregister_channel(ch.get());
+            return ST_INVALID_PARAMETER;
+        }
         ch->has_completion_list = true;
         ch->concurrency_count = concurrency;
     }

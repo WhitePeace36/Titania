@@ -1388,9 +1388,14 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULO
     if (!tt_probe_write_range(buf, size, &pst)) return pst;
     std::shared_ptr<tt_alpc::PortChannel> ch;
     if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
-    tt::ScopedLock l(ch->mu);
     NTSTATUS st = tt_alpc_cl_register_channel(ch.get(), buf, size, concurrency, attr_flags);
     if (st == ST_SUCCESS) {
+        tt::ScopedLock l(ch->mu);
+        if (ch->has_completion_list) {
+            l.unlock();
+            tt_alpc_cl_unregister_channel(ch.get());
+            return ST_INVALID_PARAMETER;
+        }
         ch->has_completion_list = true;
         ch->concurrency_count = concurrency;
     }

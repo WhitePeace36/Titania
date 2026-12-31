@@ -520,6 +520,36 @@ static void test_lim01_env(HMODULE nt)
         pDestroyParams(params);
     }
 
+    /* High invalid Environment pointer ((void*)-1 / (void*)-2) with env_size==0 must return STATUS_ACCESS_VIOLATION */
+    {
+        RUPP_ bad_pp;
+        memset(&bad_pp, 0, sizeof bad_pp);
+        bad_pp.MaximumLength = sizeof(bad_pp);
+        bad_pp.Length = sizeof(bad_pp);
+        bad_pp.Flags = 1; /* RTL_USER_PROC_PARAMS_NORMALIZED */
+        bad_pp.ImagePathName = u_self;
+        bad_pp.CommandLine = u_cmd;
+        bad_pp.Environment = (PVOID)(intptr_t)-1;
+
+        PS_CI_ ci;
+        memset(&ci, 0, sizeof ci);
+        ci.Size = sizeof(void *) == 8 ? 88 : 72;
+        PS_AL_ al;
+        memset(&al, 0, sizeof al);
+        al.TotalLength = sizeof(SIZE_T) + sizeof(PS_ATTR_);
+        al.Attributes[0].Attribute = 0x20005u; /* PS_ATTRIBUTE_IMAGE_NAME */
+        al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+        al.Attributes[0].ValuePtr = nt_self;
+
+        HANDLE hp = NULL, ht = NULL;
+        st = pCup(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, &bad_pp, &ci, &al);
+        CHECK(st == ST_ACCESS_VIOLATION && !hp && !ht, "NtCreateUserProcess(env=(void*)-1) -> %#x", (unsigned)st);
+
+        bad_pp.Environment = (PVOID)(intptr_t)-2;
+        st = pCup(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, &bad_pp, &ci, &al);
+        CHECK(st == ST_ACCESS_VIOLATION && !hp && !ht, "NtCreateUserProcess(env=(void*)-2) -> %#x", (unsigned)st);
+    }
+
     VirtualFree(env, 0, MEM_RELEASE);
 }
 
@@ -612,6 +642,21 @@ static void test_lim01_ddsurf(void)
             memset(&ud, 0, sizeof ud);
             pUnlock(sh, &ud);
             pDestroySurf(sh, TRUE);
+        }
+    }
+
+    /* Unwritable puhSurface must fail upfront without clobbering *hSurface */
+    {
+        void *ro = alloc_ro_page();
+        if (ro) {
+            DWORD desc[4] = { 108, 6, 16u, 16u };
+            DD_CS_ csd;
+            memset(&csd, 0, sizeof csd);
+            HANDLE sh = (HANDLE)(ULONG_PTR)0x1234u;
+            DWORD r = pCreateSurf(hDD, &sh, desc, NULL, NULL, NULL, &csd, (HANDLE *)ro);
+            CHECK(r == 0 && sh == (HANDLE)(ULONG_PTR)0x1234u,
+                  "DdCreateSurface(RO puhSurface) -> r=%lu sh=%p", (unsigned long)r, sh);
+            VirtualFree(ro, 0, MEM_RELEASE);
         }
     }
 
