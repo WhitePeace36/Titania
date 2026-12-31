@@ -34,13 +34,12 @@
  *      10 75 03                      jne 0x15
  *      12 0F 05                      syscall
  *      14 C3                         ret
- *      15 EB 01                      jmp 0x18                          (Windows: int 0x2e)
- *      17 C3                         ret
- *      18 FF 24 25 <0x7FFE1000+8n>   jmp qword ptr [0x7FFE1000 + 8 * number]
- *      1F C3                         ret
- *    SystemCall is 1, as under Wine (whose stubs these follow), so a call takes the jne and jumps through the
- *    table page at 0x7FFE1000 (in KUSER_SHARED_DATA's 64 KiB) straight into the builtin: two extra jumps, no
- *    signal. The bytes up to 0x15 are Windows', where anti-tamper code reads the number and looks for the
+ *      15 FF 14 25 00 10 FE 7F       call qword ptr [0x7FFE1000]       (Windows: int 0x2e)
+ *      1C C3                         ret
+ *      1D CC CC CC                   int3; int3; int3
+ *    SystemCall is 1, as under Wine 11 (whose exact 32-byte stubs these match), so a call takes the jne and calls
+ *    the dispatcher pointer at 0x7FFE1000 (in KUSER_SHARED_DATA's 64 KiB) straight into the builtin: no signal.
+ *    The bytes up to 0x15 are Windows', where anti-tamper code reads the number and looks for the
  *    "syscall; ret"; every jump is absolute, so a copied stub runs the same way, and an indirect system call
  *    (a jump to stub + 0x12) takes the SIGSYS path. "int 0x2e" in the program's code is a system call too
  *    (seh.cpp's fault handler sends it to tt_sud_nt_entry).
@@ -552,7 +551,7 @@ __asm__(".pushsection .text\n"
         "tt_syscall_fast_dispatch:\n"
         "    .cfi_startproc\n"                  /* entered via `call [0x7FFE1000]` (+8 return addr on stack) */
         "    .cfi_def_cfa_offset 16\n"
-        "    leaq 8(%rsp), %rsp\n"              /* pop stub+0x1F return addr without touching RFLAGS */
+        "    leaq 8(%rsp), %rsp\n"              /* pop stub+0x1C return addr without touching RFLAGS */
         "    .cfi_def_cfa_offset 8\n"
         "    andl $0x1FFF, %eax\n"              /* as tt_sud_nt_entry: the kernel looks at bits 0-12 */
         "    cmpl tt_nt_syscall_count(%rip), %eax\n"
@@ -597,10 +596,10 @@ void tt_syscall_write_stubs(int set, uint8_t *at)
             if (w32 || sc_list[i].stub) { memcpy(s, head_win, 32); memcpy(s + 4, &n, 4); }
             else { memcpy(s, plain_win, sizeof plain_win); memcpy(s + 4, &n, 4); }
         } else {
-            /* Wine 11 exact 32-byte stub: `call qword ptr [0x7FFE1000]; ret` (dispatcher inside ntdll.so on EOS). */
+            /* Wine 11 exact 32-byte stub: `call qword ptr [0x7FFE1000]; ret` at +0x15..+0x1C, CC pad at +0x1D..+0x1F. */
             static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3 };
-            memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &DISPATCH_SLOT, 4);
+                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC };
+            memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 24, &DISPATCH_SLOT, 4);
         }
     }
 }
@@ -624,8 +623,8 @@ bool tt_syscall_stub_unchanged(const void *fn, const char *name)
         else { memcpy(exp, plain_win, sizeof plain_win); memcpy(exp + 4, &n, 4); }
     } else {
         static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3 };
-        memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &DISPATCH_SLOT, 4);
+                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC };
+        memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 24, &DISPATCH_SLOT, 4);
     }
     return memcmp(fn, exp, 32) == 0;
 }
@@ -1719,7 +1718,7 @@ bool tt_syscall_step_stub(void *ucv)
                            : __atomic_load_n(&tt_w32_dispatch_table[idx], __ATOMIC_ACQUIRE);
     bool via_call = ((void *)g[REG_RIP] == (void *)tt_syscall_fast_dispatch || (disp && (void *)g[REG_RIP] == disp));
     if (!base || (!via_call && entry != (void *)g[REG_RIP])) return false;
-    if (via_call) g[REG_RSP] += 8;   /* pop stub+0x1F return addr pushed by `call [0x7FFE1000]` */
+    if (via_call) g[REG_RSP] += 8;   /* pop stub+0x1C return addr pushed by `call [0x7FFE1000]` */
     tt_syscall_redirect(ucv, (uintptr_t)base + 32u * idx + 0x14, false);
     return true;
 }

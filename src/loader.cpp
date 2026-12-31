@@ -3638,11 +3638,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                           uint8_t *pdata, uint32_t *pdata_used, uint8_t *table, bool relay = false, uint32_t image_base = 0,
                           uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, bool sentinel_table = false,
                           uint32_t *disk_sum = nullptr, const builtin_eat_plan *kept = nullptr, bool skip_pre = false,
-                          bool wine_lower_name = false)
+                          bool wine_lower_name = false, uint32_t *eat_used = nullptr)
 {
     if (pdata_used) *pdata_used = 0;
     if (reloc_used) *reloc_used = 0;
     if (disk_sum) *disk_sum = 0;
+    if (eat_used) *eat_used = 0;
     const base_eat_dll *pre = (!kept && !skip_pre && (!dir_race[0] || strcmp(dir_race, lname))) ? base_eat_find(lname) : nullptr;
     builtin_eat_plan plan = {};
     if (kept) {
@@ -4403,6 +4404,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (reloc_used) *reloc_used = ok ? roff : 0;
 #endif
         if (disk_sum) *disk_sum = ok ? sum : 0;
+        if (eat_used) *eat_used = ok ? (uint32_t)so : 0;
     }
 #ifndef __x86_64__
     if (ssn_ex_idx) scratch_unmap(ssn_ex_idx, ssn_map_sz);
@@ -5814,11 +5816,6 @@ static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout 
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 2u * (uint32_t)sizeof(IMAGE_IMPORT_DESCRIPTOR);
         nt->OptionalHeader.DataDirectory[DIR_IAT].VirtualAddress = L.k32_imp_rva + K32_IMP_IAT_OFF;
         nt->OptionalHeader.DataDirectory[DIR_IAT].Size = 2u * (uint32_t)sizeof(uintptr_t);
-    } else if (wine_sig && L.nt_body) {
-        uint32_t nt_imp = L.dir_end - RDATA_TAIL - EMPTY_IMP_RESERVE;
-        nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = nt_imp - L.dir_rva;
-        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = nt_imp;
-        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = (uint32_t)sizeof(IMAGE_IMPORT_DESCRIPTOR);
     }
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
@@ -5896,12 +5893,12 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
     builtin_headers(out.data(), lname, L, image_base, wine_sig);
     uint8_t *b = out.data();
     if (L.dir) {
-        uint32_t pdata_bytes = 0, reloc_bytes = 0;
+        uint32_t pdata_bytes = 0, reloc_bytes = 0, eat_bytes = 0;
         if (!lazy_dir_fill(lname, L, L.stubs, b + L.dir_rva, b + L.thunk_rva,
                            L.pdata_span ? b + L.pdata_rva : nullptr, &pdata_bytes,
                            TT_64 ? b + L.table_rva : nullptr, false, (uint32_t)image_base,
                            L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, /*sentinel_table=*/true, nullptr,
-                           kept.mem ? &kept : nullptr, /*skip_pre=*/false, /*wine_lower_name=*/wine_sig)) {
+                           kept.mem ? &kept : nullptr, /*skip_pre=*/false, /*wine_lower_name=*/wine_sig, &eat_bytes)) {
             memset(b + L.thunk_rva, 0, L.thunk_end - L.thunk_rva);
             memset(b + L.dir_rva, 0, L.dir_end - L.dir_rva);
             if (L.pdata_span) memset(b + L.pdata_rva, 0, L.pdata_span);
@@ -5909,8 +5906,10 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
             if (TT_64) memset(b + L.table_rva, 0, L.table_span);
             pdata_bytes = 0;
             reloc_bytes = 0;
+            eat_bytes = 0;
         }
         if (kept.mem) scratch_unmap(kept.mem, kept.scratch);
+        if (eat_bytes) builtin_nt(b)->OptionalHeader.DataDirectory[DIR_EXPORT].Size = eat_bytes;
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) patch_pdata_header(b, pdata_bytes);
@@ -6697,30 +6696,47 @@ void tt_eos_log_pre_k32(void *teb)
         memcpy(&nt_udisp, data_pg + NT_DATA_UNIXCALL_OFF, sizeof nt_udisp);
         memcpy(&nt_uh, data_pg + NT_DATA_UNIXHANDLE_OFF, sizeof nt_uh);
     }
-    if (ldr_data) {
-        const LIST_ENTRY *h = &ldr_data->InLoadOrderModuleList;
-        for (const LIST_ENTRY *c = h->Flink; c && c != h && ldr_n < 64; c = c->Flink) ldr_n++;
+    uintptr_t peb_addr = 0, peb_imgbase = 0, peb_ldr_addr = 0;
+    if (teb) {
+        __asm__ volatile("movq %%gs:0x60, %0" : "=r"(peb_addr));
+        if (peb_addr) {
+            (void)tt_peek_copy(&peb_imgbase, (const uint8_t *)peb_addr + 0x10, sizeof peb_imgbase);
+            (void)tt_peek_copy(&peb_ldr_addr, (const uint8_t *)peb_addr + 0x18, sizeof peb_ldr_addr);
+        }
+    }
+    const PEB_LDR_DATA *live_ldr = peb_ldr_addr ? (const PEB_LDR_DATA *)peb_ldr_addr : ldr_data;
+    if (live_ldr) {
+        const LIST_ENTRY *h = &live_ldr->InLoadOrderModuleList;
+        LIST_ENTRY head{};
+        if (tt_peek_copy(&head, h, sizeof head)) {
+            for (const LIST_ENTRY *c = head.Flink; c && c != h && ldr_n < 64; ) {
+                LIST_ENTRY link{};
+                if (!tt_peek_copy(&link, c, sizeof link)) break;
+                ldr_n++;
+                c = link.Flink;
+            }
+        }
     }
     if (teb) {
         memcpy(&teb378, (const uint8_t *)teb + 0x378, sizeof teb378);
         memcpy(&teb33c, (const uint8_t *)teb + 0x33c, sizeof teb33c);
     }
-    auto hex16 = [](uintptr_t addr, char out[33]) {
-        uint8_t b[16];
-        if (!addr || !tt_peek_copy(b, (const void *)addr, sizeof b)) {
+    auto hex_n = [](uintptr_t addr, size_t len, char *out) {
+        uint8_t b[32];
+        if (!addr || len > sizeof b || !tt_peek_copy(b, (const void *)addr, len)) {
             out[0] = '-'; out[1] = '\0';
             return;
         }
         static const char hx[] = "0123456789abcdef";
-        for (int i = 0; i < 16; i++) {
+        for (size_t i = 0; i < len; i++) {
             out[2 * i]     = hx[b[i] >> 4];
             out[2 * i + 1] = hx[b[i] & 0xf];
         }
-        out[32] = '\0';
+        out[2 * len] = '\0';
     };
     uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE);
     uint8_t *kb = __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
-    uint32_t nt_soi = 0, nt_exp_va = 0, nt_exp_sz = 0, nt_rel_va = 0, nt_rel_sz = 0, kuser_sc = 0;
+    uint32_t nt_soi = 0, nt_exp_va = 0, nt_exp_sz = 0, nt_imp_va = 0, nt_imp_sz = 0, nt_rel_va = 0, nt_rel_sz = 0, kuser_sc = 0;
     uint16_t nt_nsec = 0;
     uint8_t teb340 = 0;
     (void)tt_peek_copy(&kuser_sc, (const void *)(uintptr_t)0x7FFE0308ull, sizeof kuser_sc);
@@ -6732,8 +6748,10 @@ void tt_eos_log_pre_k32(void *teb)
         nt_soi = nt->OptionalHeader.SizeOfImage;
         nt_nsec = nt->FileHeader.NumberOfSections;
         const IMAGE_DATA_DIRECTORY &dd = nt->OptionalHeader.DataDirectory[DIR_EXPORT];
+        const IMAGE_DATA_DIRECTORY &id = nt->OptionalHeader.DataDirectory[DIR_IMPORT];
         const IMAGE_DATA_DIRECTORY &rd = nt->OptionalHeader.DataDirectory[DIR_BASERELOC];
         nt_exp_va = dd.VirtualAddress; nt_exp_sz = dd.Size;
+        nt_imp_va = id.VirtualAddress; nt_imp_sz = id.Size;
         nt_rel_va = rd.VirtualAddress; nt_rel_sz = rd.Size;
         if (dd.VirtualAddress && dd.Size >= sizeof(IMAGE_EXPORT_DIRECTORY) &&
             tt_peek_copy(&nt_ed, nt_base + dd.VirtualAddress, sizeof nt_ed) && nt_ed.NumberOfNames && nt_ed.NumberOfFunctions)
@@ -6765,16 +6783,17 @@ void tt_eos_log_pre_k32(void *teb)
     uintptr_t ldrload_addr = eat_addr("LdrLoadDll");
     uintptr_t addveh_addr  = eat_addr("RtlAddVectoredExceptionHandler");
     uintptr_t ntmap_addr   = eat_addr("NtMapViewOfSection");
-    char sys16[33], udisp16[33], ldr16[33], gpa16[33], ldrload16[33], ruts16[33], rtldisp16[33], addveh16[33], ntmap16[33];
-    hex16((uintptr_t)nt_sys, sys16);
-    hex16((uintptr_t)nt_udisp, udisp16);
-    hex16(nb ? (uintptr_t)(nb + NT_BODY_LDR_OFF) : 0, ldr16);
-    hex16((uintptr_t)kb, gpa16);
-    hex16(ldrload_addr, ldrload16);
-    hex16(nb ? (uintptr_t)(nb + NT_BODY_UTS_OFF) : 0, ruts16);
-    hex16(nb ? (uintptr_t)(nb + NT_BODY_RTLDISP_OFF) : 0, rtldisp16);
-    hex16(addveh_addr, addveh16);
-    hex16(ntmap_addr, ntmap16);
+    char sys16[33], udisp16[33], ldr16[33], gpa16[33], ldrload16[33], ruts16[33], rtldisp16[33], addveh16[33], kued16[33], ntmap32[65];
+    hex_n((uintptr_t)nt_sys, 16, sys16);
+    hex_n((uintptr_t)nt_udisp, 16, udisp16);
+    hex_n(nb ? (uintptr_t)(nb + NT_BODY_LDR_OFF) : 0, 16, ldr16);
+    hex_n((uintptr_t)kb, 16, gpa16);
+    hex_n(ldrload_addr, 16, ldrload16);
+    hex_n(nb ? (uintptr_t)(nb + NT_BODY_UTS_OFF) : 0, 16, ruts16);
+    hex_n(nb ? (uintptr_t)(nb + NT_BODY_RTLDISP_OFF) : 0, 16, rtldisp16);
+    hex_n(addveh_addr, 16, addveh16);
+    hex_n(nb ? (uintptr_t)(nb + NT_BODY_KUED_OFF) : 0, 16, kued16);
+    hex_n(ntmap_addr, 32, ntmap32);
     char line[640];
     int n = snprintf(line, sizeof line,
         "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
@@ -6784,8 +6803,8 @@ void tt_eos_log_pre_k32(void *teb)
         tt_process::tt_log_write_raw(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
     unsigned long ldr_base[2] = { 0, 0 };
     char ldr_name[2][48] = { "-", "-" };
-    if (ldr_data) {
-        const LIST_ENTRY *h = &ldr_data->InLoadOrderModuleList;
+    if (live_ldr) {
+        const LIST_ENTRY *h = &live_ldr->InLoadOrderModuleList;
         LIST_ENTRY head{};
         if (tt_peek_copy(&head, h, sizeof head)) {
             const LIST_ENTRY *c = head.Flink;
@@ -6834,11 +6853,12 @@ void tt_eos_log_pre_k32(void *teb)
         if (!found && tt_prefix && *tt_prefix && *tt_prefix_path(cand, sizeof cand, NULL, "drive_c/windows/system32/kernel32.dll"))
             (void)probe_k32(cand);
     }
-    char line2[768];
+    char line2[1024];
     int n2 = snprintf(line2, sizeof line2,
-        "eos-diag(pre-k32-2): nt_soi=0x%x nt_nsec=%u nt_exp=0x%x/0x%x nt_reloc=0x%x/0x%x kuser_sc=0x%x teb340=0x%x rtldisp16=%s addveh16=%s ntmap16=%s ldr0=0x%lx(%s) ldr1=0x%lx(%s) k32_path=%s\n",
-        nt_soi, (unsigned)nt_nsec, nt_exp_va, nt_exp_sz, nt_rel_va, nt_rel_sz, kuser_sc, (unsigned)teb340,
-        rtldisp16, addveh16, ntmap16, ldr_base[0], ldr_name[0], ldr_base[1], ldr_name[1], k32_path);
+        "eos-diag(pre-k32-2): nt_soi=0x%x nt_nsec=%u nt_exp=0x%x/0x%x nt_imp=0x%x/0x%x nt_reloc=0x%x/0x%x kuser_sc=0x%x teb340=0x%x peb=0x%lx peb_img=0x%lx peb_ldr=0x%lx rtldisp16=%s addveh16=%s kued16=%s ntmap32=%s ldr0=0x%lx(%s) ldr1=0x%lx(%s) k32_path=%s\n",
+        nt_soi, (unsigned)nt_nsec, nt_exp_va, nt_exp_sz, nt_imp_va, nt_imp_sz, nt_rel_va, nt_rel_sz, kuser_sc, (unsigned)teb340,
+        (unsigned long)peb_addr, (unsigned long)peb_imgbase, (unsigned long)peb_ldr_addr,
+        rtldisp16, addveh16, kued16, ntmap32, ldr_base[0], ldr_name[0], ldr_base[1], ldr_name[1], k32_path);
     if (n2 > 0) {
         size_t len2 = (size_t)n2 < sizeof line2 ? (size_t)n2 : sizeof line2 - 1;
         if ((size_t)n2 >= sizeof line2) line2[sizeof line2 - 2] = '\n';
@@ -7739,7 +7759,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         d.lname = ld_lname;
         /* Measure exact .pdata (x64) / .reloc (i386) size and fold the on-disk bytes of the lazy sections into
          * disk_sum so page 0 carries exact DataDirectory sizes and exact Windows PE CheckSum matching disk. */
-        uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
+        uint32_t pdata_bytes = 0, reloc_bytes = 0, eat_bytes = 0, lazy_sum = 0;
         extern bool tt_anticheat_eos_game(void);
         const bool wine_lower = tt_anticheat_eos_game() && (!strcmp(d.lname, "kernel32") || !strcmp(d.lname, "kernelbase"));
         const base_eat_dll *pre = (!wine_lower && (!dir_race[0] || strcmp(dir_race, d.lname))) ? base_eat_find(d.lname) : nullptr;
@@ -7747,6 +7767,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         if (pre && L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx]) {
             if (TT_64) pdata_bytes = pre->pdata_or_reloc[sidx];
             else reloc_bytes = pre->pdata_or_reloc[sidx];
+            eat_bytes = (uint32_t)(sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * pre->num_funcs + 6u * pre->n_names + pre->strings);
             lazy_sum = pre->lazy_sum[sidx];
         } else {
             const bool keep = lazy_dir_plans_on && is_base_dll(d.lname);
@@ -7754,8 +7775,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             if (__builtin_expect(dir_race[0], 0) && !strcmp(d.lname, dir_race)) dir_race_tid = (int)gettid();
             if (!lazy_dir_fill(d.lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
                                (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum,
-                               kept.mem ? &kept : nullptr, /*skip_pre=*/false, wine_lower)) {
-                pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
+                               kept.mem ? &kept : nullptr, /*skip_pre=*/false, wine_lower, &eat_bytes)) {
+                pdata_bytes = 0; reloc_bytes = 0; eat_bytes = 0; lazy_sum = 0;
             }
             if (keep && kept.mem) {
                 builtin_eat_plan *p = new (std::nothrow) builtin_eat_plan(kept);
@@ -7763,6 +7784,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                 else scratch_unmap(kept.mem, kept.scratch);
             } else if (kept.mem) scratch_unmap(kept.mem, kept.scratch);
         }
+        if (eat_bytes) builtin_nt(m->base)->OptionalHeader.DataDirectory[DIR_EXPORT].Size = eat_bytes;
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {

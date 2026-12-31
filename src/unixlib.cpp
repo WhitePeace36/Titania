@@ -726,10 +726,22 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     if (!handle) return ST_DLL_NOT_FOUND;
 #ifdef __x86_64__
     void *shim_funcs = __atomic_load_n(&shim_unix_call_funcs, __ATOMIC_ACQUIRE);
-    if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel ||
-        (shim_funcs && handle == (UINT64)(uintptr_t)shim_funcs)) {
+    if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel) {
         if (code == 0xd) __atomic_fetch_add(&g_ucall_disp_0xd_hits, 1, __ATOMIC_RELAXED);
         return ntdll_unix_call_dispatch(code, args);
+    }
+    if (shim_funcs && handle == (UINT64)(uintptr_t)shim_funcs) {
+        if (code == 0xd) __atomic_fetch_add(&g_ucall_disp_0xd_hits, 1, __ATOMIC_RELAXED);
+        if (code >= 14u) return ST_NOT_IMPLEMENTED;
+        const unixlib_entry_t *table = (const unixlib_entry_t *)shim_funcs;
+        unixlib_entry_t fn = nullptr;
+        if (!tt_peek_copy(&fn, &table[code], sizeof fn)) return ST_ACCESS_VIOLATION;
+        if (!fn) return ST_NOT_IMPLEMENTED;
+        uintptr_t sp = (uintptr_t)&handle;
+        ucall_push(sp, tt_unix_call_depth + 1);
+        NTSTATUS st = fn(args);
+        ucall_pop(sp);
+        return st;
     }
 #else
     if (UnixlibLowData *d = unixlib_low_data(); d && handle == d->unixlib_handle_val) {

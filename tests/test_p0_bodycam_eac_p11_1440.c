@@ -90,7 +90,13 @@ static int addr_in_maps_substr(uintptr_t addr, const char *substr, const char *p
 
 static void check_x64_syscall_stubs(HMODULE nt, int expect_ntdll_so)
 {
-    static const uint8_t want_tail[8] = { 0xFF, 0x14, 0x25, 0x00, 0x10, 0xFE, 0x7F, 0xC3 };
+    static const uint8_t want_mid[13] = {
+        0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+        0x75, 0x03, 0x0F, 0x05, 0xC3
+    };
+    static const uint8_t want_tail[11] = {
+        0xFF, 0x14, 0x25, 0x00, 0x10, 0xFE, 0x7F, 0xC3, 0xCC, 0xCC, 0xCC
+    };
     const char *names[3] = { "NtClose", "NtQuerySystemTime", "NtAllocateVirtualMemory" };
     for (int i = 0; i < 3; i++) {
         const uint8_t *fn = (const uint8_t *)(void *)GetProcAddress(nt, names[i]);
@@ -98,9 +104,11 @@ static void check_x64_syscall_stubs(HMODULE nt, int expect_ntdll_so)
         if (!fn) continue;
         CHECK(fn[0] == 0x4C && fn[1] == 0x8B && fn[2] == 0xD1 && fn[3] == 0xB8,
               "%s prologue mismatch: %02x %02x %02x %02x", names[i], fn[0], fn[1], fn[2], fn[3]);
-        CHECK(memcmp(fn + 24, want_tail, 8) == 0,
-              "%s tail mismatch (want call [0x7FFE1000]; ret): %02x %02x %02x %02x %02x %02x %02x %02x",
-              names[i], fn[24], fn[25], fn[26], fn[27], fn[28], fn[29], fn[30], fn[31]);
+        CHECK(memcmp(fn + 8, want_mid, sizeof want_mid) == 0,
+              "%s +0x08..+0x14 mismatch", names[i]);
+        CHECK(memcmp(fn + 21, want_tail, sizeof want_tail) == 0,
+              "%s +0x15..+0x1F mismatch (want call [0x7FFE1000]; ret; CC CC CC): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+              names[i], fn[21], fn[22], fn[23], fn[24], fn[25], fn[26], fn[27], fn[28], fn[29], fn[30], fn[31]);
     }
 
     void *disp = *(void *const *)(uintptr_t)0x7FFE1000ull;

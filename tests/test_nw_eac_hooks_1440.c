@@ -735,9 +735,14 @@ static void test_eos_p20_pe_teb_prologues(HMODULE nt, HMODULE k32, HMODULE kb, i
               "p20 %s FileAlignment=%#lx != 0x1000", names[i], (unsigned long)nh->OptionalHeader.FileAlignment);
         IMAGE_DATA_DIRECTORY imp = nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
         IMAGE_DATA_DIRECTORY rel = nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-        CHECK(imp.VirtualAddress >= 0x1000u && imp.Size >= sizeof(IMAGE_IMPORT_DESCRIPTOR) &&
-              imp.VirtualAddress + imp.Size <= sz,
-              "p20 %s DIR_IMPORT invalid (%#lx, %#lx)", names[i], (unsigned long)imp.VirtualAddress, (unsigned long)imp.Size);
+        if (i == 0) {
+            CHECK(imp.VirtualAddress == 0 && imp.Size == 0,
+                  "p24 ntdll DIR_IMPORT expected {0,0}, got (%#lx, %#lx)", (unsigned long)imp.VirtualAddress, (unsigned long)imp.Size);
+        } else {
+            CHECK(imp.VirtualAddress >= 0x1000u && imp.Size >= sizeof(IMAGE_IMPORT_DESCRIPTOR) &&
+                  imp.VirtualAddress + imp.Size <= sz,
+                  "p20 %s DIR_IMPORT invalid (%#lx, %#lx)", names[i], (unsigned long)imp.VirtualAddress, (unsigned long)imp.Size);
+        }
         CHECK(rel.VirtualAddress >= 0x1000u && rel.Size >= 12u && rel.VirtualAddress + rel.Size <= sz,
               "p20 %s DIR_BASERELOC invalid (%#lx, %#lx)", names[i], (unsigned long)rel.VirtualAddress, (unsigned long)rel.Size);
         if (i == 1 && imp.VirtualAddress >= 0x1000u && imp.VirtualAddress + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= sz) {
