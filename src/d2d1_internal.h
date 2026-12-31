@@ -1244,12 +1244,34 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
      * D3D11 Release() never runs while holding factory->lock. */
     LONG own_refs_ = 1;
     [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    static WINAPI __attribute__((noinline, cold)) void release_nonown_zero(Device *self)
+    {
+        destroy(self);
+    }
+    static WINAPI __attribute__((noinline, cold)) ULONG release_own_slow(Device *self)
+    {
+        Factory *f = self->factory;
+        f->AddRef();
+        LONG r;
+        {
+            FLock l(f);
+            r = __atomic_sub_fetch(&self->own_refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r && f->idev == self) f->idev = nullptr;
+        }
+        if (!r) {
+            tt::UnwindUndo f_u(f, [](void *q) { if (q && !tt_unwind_ending) static_cast<Factory *>(q)->Release(); });
+            destroy(self);
+            f_u.end();
+        }
+        f->Release();
+        return (ULONG)r;
+    }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         if (!own) {
             LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-            if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+            if (__builtin_expect(!r, 0)) release_nonown_zero(this);
             return (ULONG)r;
         }
         LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
@@ -1257,21 +1279,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
             if (__atomic_compare_exchange_n(&own_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 return (ULONG)(cur - 1);
         }
-        Factory *f = factory;
-        f->AddRef();
-        LONG r;
-        {
-            FLock l(f);
-            r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-            if (!r && f->idev == this) f->idev = nullptr;
-        }
-        if (!r) {
-            tt::UnwindUndo f_u(f, [](void *q) { if (q && !tt_unwind_ending) static_cast<Factory *>(q)->Release(); });
-            destroy(this);
-            f_u.end();
-        }
-        f->Release();
-        return (ULONG)r;
+        return release_own_slow(this);
     }
     ~Device()
     {

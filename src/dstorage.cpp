@@ -43,6 +43,7 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);   /* sync.cpp */
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_is_shutting_down(void);
@@ -431,7 +432,7 @@ static inline bool ds_in_user_range(const void *p, size_t n)
     return a && a <= max && last >= a && last <= max;
 }
 
-static inline void safe_guest_addref(tt::IUnknown *p)
+static inline WINAPI TT_NOSP void safe_guest_addref(tt::IUnknown *p)
 {
     auto fn = (ULONG (WINAPI *)(tt::IUnknown *))com_vslot(p, 1);
     if (!fn) return;
@@ -439,7 +440,7 @@ static inline void safe_guest_addref(tt::IUnknown *p)
     fn(p);
 }
 
-static inline void safe_guest_release(tt::IUnknown *p)
+static inline WINAPI TT_NOSP void safe_guest_release(tt::IUnknown *p)
 {
     auto fn = (ULONG (WINAPI *)(tt::IUnknown *))com_vslot(p, 2);
     if (!fn) return;
@@ -1783,6 +1784,52 @@ class DsQueue final : public IDStorageQueue2 {
         /* SetEvent */
         tt_object *ev_obj = nullptr;
     };
+    static_assert(std::is_trivially_copyable_v<Cmd>, "Cmd must be trivially copyable for CmdVec");
+
+    struct CmdVec {
+        Cmd *p = nullptr;
+        size_t len = 0, cap = 0;
+        CmdVec() = default;
+        ~CmdVec() { free(p); }
+        CmdVec(const CmdVec &) = delete;
+        CmdVec &operator=(const CmdVec &) = delete;
+        size_t size() const { return len; }
+        bool empty() const { return len == 0; }
+        Cmd *begin() { return p; }
+        Cmd *end() { return p + len; }
+        Cmd &back() { return p[len - 1]; }
+        Cmd &operator[](size_t i) { return p[i]; }
+        void pop_back() { len--; }
+        void clear() { len = 0; }
+        void swap(CmdVec &o) { std::swap(p, o.p); std::swap(len, o.len); std::swap(cap, o.cap); }
+        [[gnu::noinline, gnu::cold]] bool WINAPI reserve_cold(size_t need)
+        {
+            if (need <= cap) return true;
+            size_t nc = cap ? cap : 16u;
+            while (nc < need) {
+                if (nc > SIZE_MAX / 2u) { nc = need; break; }
+                nc *= 2u;
+            }
+            size_t bytes = 0;
+            if (!tt::checked_mul(nc, sizeof(Cmd), &bytes) || !tt::try_alloc_probe(bytes)) return false;
+            Cmd *np = (Cmd *)realloc(p, bytes);
+            if (!np) return false;
+            p = np;
+            cap = nc;
+            return true;
+        }
+        [[gnu::noinline, gnu::cold]] bool WINAPI push_cold(const Cmd &c)
+        {
+            if (!reserve_cold(len + 1u)) return false;
+            p[len++] = c;
+            return true;
+        }
+        inline bool push_fast(const Cmd &c)
+        {
+            if (__builtin_expect(len < cap, 1)) { p[len++] = c; return true; }
+            return push_cold(c);
+        }
+    };
 
     DSTORAGE_QUEUE_DESC desc_ = {};
     std::string name_copy_;
@@ -1791,8 +1838,8 @@ class DsQueue final : public IDStorageQueue2 {
 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_;
-    std::vector<Cmd> staged_;
-    std::vector<Cmd> submitted_;
+    CmdVec staged_;
+    CmdVec submitted_;
     uint32_t staged_count_ = 0;
     uint32_t queued_reqs_ = 0; /* staged + submitted request slots in use */
     bool closed_ = false;
@@ -1812,7 +1859,7 @@ class DsQueue final : public IDStorageQueue2 {
     tt_object *worker_thread_obj_ = nullptr;
     DsD3D12Uploader uploader_;
 
-    static void release_cmd_refs(Cmd &c)
+    static WINAPI __attribute__((noinline)) void release_cmd_refs(Cmd &c)
     {
         if (c.file)       { DsFile *f = c.file; c.file = nullptr; f->Release(); }
         if (c.status_arr) { DsStatusArray *s = c.status_arr; c.status_arr = nullptr; s->Release(); }
@@ -1960,7 +2007,7 @@ class DsQueue final : public IDStorageQueue2 {
     struct WorkerState {
         DsQueue *q = nullptr;
         DsUring ring;
-        std::vector<Cmd> work;
+        CmdVec work;
         std::vector<DsReadJob> jobs;
         std::vector<DsBuf> bufs;
         DsBuf src_scratch;
@@ -2496,42 +2543,42 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
-    void WINAPI EnqueueRequest(const DSTORAGE_REQUEST *request) override
+    static WINAPI __attribute__((noinline, cold)) void copy_req_name_cold(const char *src, char dst[64])
     {
-        if (!tt_probe_read_obj(request)) return;
-        DSTORAGE_REQUEST snap = {};
-        if (!tt_probe_peek_copy(&snap, request, sizeof snap)) return;
+        std::string nm;
+        if (tt_probe_copy_astr(src, nm, 63)) {
+            size_t l = nm.size() < 63 ? nm.size() : 63;
+            memcpy(dst, nm.data(), l);
+            dst[l] = '\0';
+        }
+    }
+
+    void WINAPI TT_NOSP EnqueueRequest(const DSTORAGE_REQUEST *request) override
+    {
+        Cmd c;
+        c.type = DS_CMD_REQUEST;
+        if (__builtin_expect(!request || !tt_probe_peek_copy(&c.req, request, sizeof c.req), 0)) return;
 
         tt::CallRefs self;
         AddRef();
         self.hold(this);
 
-        Cmd c;
-        c.type = DS_CMD_REQUEST;
-        c.req = snap;
-        if (snap.Name) {
-            std::string nm;
-            if (tt_probe_copy_astr(snap.Name, nm, 63)) {
-                size_t l = nm.size() < 63 ? nm.size() : 63;
-                memcpy(c.req_name, nm.data(), l);
-                c.req_name[l] = '\0';
-            }
-        }
-        UINT8 src_type = (UINT8)(snap.Options.Types & 1u);
-        UINT8 dst_type = (UINT8)((snap.Options.Types >> 1) & 0x7Fu);
+        if (__builtin_expect(c.req.Name != nullptr, 0)) copy_req_name_cold(c.req.Name, c.req_name);
+        UINT8 src_type = (UINT8)(c.req.Options.Types & 1u);
+        UINT8 dst_type = (UINT8)((c.req.Options.Types >> 1) & 0x7Fu);
         if (dst_type == DS_DST_BUFFER || dst_type == DS_DST_TEXTURE_REGION ||
             dst_type == DS_DST_MULTIPLE_SUBRESOURCES || dst_type == DS_DST_TILES) {
-            tt::IUnknown *res = (dst_type == DS_DST_BUFFER) ? snap.Destination.Buffer.Resource
-                              : (dst_type == DS_DST_TEXTURE_REGION) ? snap.Destination.Texture.Resource
-                              : (dst_type == DS_DST_MULTIPLE_SUBRESOURCES) ? snap.Destination.MultipleSubresources.Resource
-                              : snap.Destination.Tiles.Resource;
+            tt::IUnknown *res = (dst_type == DS_DST_BUFFER) ? c.req.Destination.Buffer.Resource
+                              : (dst_type == DS_DST_TEXTURE_REGION) ? c.req.Destination.Texture.Resource
+                              : (dst_type == DS_DST_MULTIPLE_SUBRESOURCES) ? c.req.Destination.MultipleSubresources.Resource
+                              : c.req.Destination.Tiles.Resource;
             if (res && tt_probe_com_iface(res, 11, true)) {
                 safe_guest_addref(res);
                 c.d3d_res = res;
             }
         }
         if (src_type == DS_SOURCE_FILE) {
-            tt::ComPtr<DsFile> f = DsFile::acquire(snap.Source.File.Source);
+            tt::ComPtr<DsFile> f = DsFile::acquire(c.req.Source.File.Source);
             if (f) { f->AddRef(); c.file = f.get(); }
         }
 
@@ -2539,23 +2586,22 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) {
+            if (__builtin_expect(closed_ || !staged_.push_fast(c), 0)) {
                 dropped = true;
             } else {
-                staged_.push_back(std::move(c));
                 __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
                 __atomic_store_n(&queued_reqs_, queued_reqs_ + 1u, __ATOMIC_RELEASE);
                 if (staged_.size() >= desc_.Capacity) auto_submit = true;
             }
         }
-        if (dropped) { release_cmd_refs(c); return; }
-        if (auto_submit) Submit();
+        if (__builtin_expect(dropped, 0)) { release_cmd_refs(c); return; }
+        if (__builtin_expect(auto_submit, 0)) Submit();
     }
 
-    void WINAPI EnqueueStatus(IDStorageStatusArray *statusArray, UINT32 index) override
+    void WINAPI TT_NOSP EnqueueStatus(IDStorageStatusArray *statusArray, UINT32 index) override
     {
         tt::ComPtr<DsStatusArray> sa = DsStatusArray::acquire(statusArray);
-        if (!sa || index >= sa->capacity()) return;
+        if (__builtin_expect(!sa || index >= sa->capacity(), 0)) return;
 
         Cmd c;
         c.type = DS_CMD_STATUS;
@@ -2566,20 +2612,19 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) {
+            if (__builtin_expect(closed_ || !staged_.push_fast(c), 0)) {
                 dropped = true;
             } else {
                 c.status_arr->mark_pending(index);
-                staged_.push_back(std::move(c));
                 __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
             }
         }
-        if (dropped) release_cmd_refs(c);
+        if (__builtin_expect(dropped, 0)) release_cmd_refs(c);
     }
 
-    void WINAPI EnqueueSignal(tt::IUnknown *fence, UINT64 value) override
+    void WINAPI TT_NOSP EnqueueSignal(tt::IUnknown *fence, UINT64 value) override
     {
-        if (!fence || !tt_probe_com_iface(fence, 11, true)) return;
+        if (__builtin_expect(!fence || !tt_probe_com_iface(fence, 11, true), 0)) return;
         tt::CallRefs self;
         AddRef();
         self.hold(this);
@@ -2593,19 +2638,16 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) dropped = true;
-            else {
-                staged_.push_back(std::move(c));
-                __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
-            }
+            if (__builtin_expect(closed_ || !staged_.push_fast(c), 0)) dropped = true;
+            else __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
         }
-        if (dropped) release_cmd_refs(c);
+        if (__builtin_expect(dropped, 0)) release_cmd_refs(c);
     }
 
-    void WINAPI EnqueueSetEvent(HANDLE handle) override
+    void WINAPI TT_NOSP EnqueueSetEvent(HANDLE handle) override
     {
-        tt_object *ev = tt_handle_get(handle, TT_OBJ_EVENT);
-        if (!ev) return;
+        tt_object *ev = tt_handle_get_ms(handle, TT_OBJ_EVENT, nullptr);
+        if (__builtin_expect(!ev, 0)) return;
 
         Cmd c;
         c.type = DS_CMD_EVENT;
@@ -2614,13 +2656,10 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) dropped = true;
-            else {
-                staged_.push_back(std::move(c));
-                __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
-            }
+            if (__builtin_expect(closed_ || !staged_.push_fast(c), 0)) dropped = true;
+            else __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
         }
-        if (dropped) release_cmd_refs(c);
+        if (__builtin_expect(dropped, 0)) release_cmd_refs(c);
     }
 
     [[gnu::noinline]] void WINAPI submit_slow()
@@ -2630,8 +2669,9 @@ public:
         if (submitted_.empty()) {
             submitted_.swap(staged_);
         } else {
-            if (!tt::try_vec_grow(submitted_, submitted_.size() + staged_.size())) return;
-            for (auto &c : staged_) submitted_.push_back(std::move(c));
+            size_t total = 0;
+            if (!tt::checked_add(submitted_.size(), staged_.size(), &total) || !submitted_.reserve_cold(total)) return;
+            for (auto &c : staged_) submitted_.p[submitted_.len++] = c;
             staged_.clear();
         }
         __atomic_store_n(&staged_count_, 0u, __ATOMIC_RELEASE);
@@ -2669,7 +2709,7 @@ public:
 private:
     struct CloseState {
         DsQueue *q;
-        std::vector<Cmd> leftover;
+        CmdVec leftover;
         size_t idx = 0;
         bool cleanup_here = false;
         bool retire_ref = false;

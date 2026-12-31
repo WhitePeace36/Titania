@@ -26537,3 +26537,9 @@ src/opengl.cpp                         ^test_sj_p1_wsi_gl_vk_1440\b
 src/vulkan.cpp                         ^test_sj_p1_wsi_gl_vk_1440\b
 src/wlhints.cpp                        ^test_sj_p1_wsi_gl_vk_1440\b
 tests/test_sj_p1_wsi_gl_vk_1440.c      ^test_sj_p1_wsi_gl_vk_1440\b
+src/user32_misc.cpp                    ^test_h67_p1_perf1_1440\b
+src/loader.cpp                         ^test_h67_p1_perf1_1440\b
+src/util/live_com.h                    ^test_h67_p1_perf1_1440\b
+src/dstorage.cpp                       ^test_h67_p1_perf1_1440\b
+src/d2d1_internal.h                    ^test_h67_p1_perf1_1440\b
+tests/test_h67_p1_perf1_1440.c         ^test_h67_p1_perf1_1440\b

@@ -2062,9 +2062,14 @@ static void *builtin_export_in_image(void **slot, const char *dll, const char *n
     }
     return fn;
 }
-__attribute__((noinline)) WINAPI void *tt_ntdll_export_in_image(void **slot, const char *name)
+static __attribute__((noinline, cold)) WINAPI void *ntdll_export_in_image_slow(void **slot, const char *name)
 {
     return builtin_export_in_image(slot, "ntdll", name);
+}
+__attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_export_in_image(void **slot, const char *name)
+{
+    void *fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);   /* (no SysV call here: no XMM6-15 spills) */
+    return fn ? fn : ntdll_export_in_image_slow(slot, name);
 }
 /* dll's export as the program sees it (kernel32's: inline hooks on it and on kernelbase's / ntdll's export behind it
  * fire, as for a Windows DLL importing it), or the function itself while dll is not loaded. For calls off hot paths. */
@@ -2118,6 +2123,18 @@ static WINAPI __attribute__((noinline, cold)) int check_ntdll_stub_ms(const void
         return 0;
     return tt_syscall_stub_unchanged(fn, name) ? 1 : 2;
 }
+static inline bool eq24_inline(const uint8_t *a, const uint8_t *b)
+{
+    uint64_t a0, a1, a2, b0, b1, b2;
+    memcpy(&a0, a, 8); memcpy(&b0, b, 8);
+    memcpy(&a1, a + 8, 8); memcpy(&b1, b + 8, 8);
+    memcpy(&a2, a + 16, 8); memcpy(&b2, b + 16, 8);
+    return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
+}
+static WINAPI __attribute__((noinline, cold)) bool ntdll_thunk_is_titania_slow(const void *fn)
+{
+    return tt_code_is_titania(tt_builtin_thunk_target(fn));
+}
 #endif
 #ifndef __x86_64__
 extern "C" {
@@ -2143,7 +2160,18 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
         }
     }
     const uint8_t *b = (const uint8_t *)fn;
-    if (tt_code_is_titania(tt_builtin_thunk_target(fn))) return nullptr;
+    bool head_ok = eq24_inline(b, tt_builtin_thunk_head) || eq24_inline(b, tt_nt_win64_thunk_head);
+    if (__builtin_expect(head_ok && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25, 1)) {
+        int32_t disp;
+        memcpy(&disp, b + NT_BODY_JMP + 2, 4);
+        int64_t target = 0;
+        if (tt_peek_i64(b + NT_BODY_JMP + 6 + (intptr_t)disp, &target) &&
+            tt_code_is_titania((const void *)(uintptr_t)target))
+            return nullptr;
+    }
+    if (ntdll_thunk_is_titania_slow(fn)) return nullptr;
+    if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, head_ok ? b + NT_BODY_JMP : b);   /* the body's jmp, or the head */
+    return fn;
 #else
     const uint8_t *b = (const uint8_t *)fn;
     if (is_wow64_qip_stub(b)) return nullptr;
@@ -2156,9 +2184,9 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
     } else if (tt_code_is_titania(tt_builtin_thunk_target(fn))) {
         return nullptr;
     }
-#endif
     if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, is_builtin_thunk_head(b) ? b + NT_BODY_JMP : b);   /* the body's jmp, or the head */
     return fn;
+#endif
 }
 __attribute__((noinline, cold, no_stack_protector)) WINAPI void *tt_kb_hooked_slow(void **slot, const char *name)
 {

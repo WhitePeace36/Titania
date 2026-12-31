@@ -2225,6 +2225,7 @@ static bool idle_dir_path(std::string &out)
 
 static pthread_mutex_t idle_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_idle_shm *idle_shm_ptr = nullptr;
+static uint32_t *idle_watchers_ptr = nullptr;
 static int idle_shm_fd = -1;
 static char idle_shm_path[PATH_MAX];
 static uint32_t idle_tmp_seq = 0;
@@ -2236,14 +2237,43 @@ static void idle_shm_cleanup(void)
     if (idle_shm_path[0]) unlink(idle_shm_path);
 }
 
-static tt_idle_shm *idle_shm_ensure(void)
+static uint32_t *idle_watchers_open_locked(const std::string &dir)
 {
-    tt_idle_shm *p = __atomic_load_n(&idle_shm_ptr, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(p != nullptr, 1)) return p;
+    if (idle_watchers_ptr) return idle_watchers_ptr;
+    std::string path = dir + "/.watchers";
+    int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return nullptr;
+    struct stat st = {};
+    void *m = MAP_FAILED;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, 4096))
+        m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return nullptr;
+    auto *w = (uint32_t *)m;
+    __atomic_store_n(&idle_watchers_ptr, w, __ATOMIC_RELEASE);
+    return w;
+}
+
+static uint32_t *idle_watchers_ensure(const std::string &dir)
+{
+    uint32_t *w = __atomic_load_n(&idle_watchers_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(w != nullptr, 1)) return w;
+    tt::ScopedLock lk(idle_init_lock);
+    return idle_watchers_open_locked(dir);
+}
+
+static void idle_watcher_leave(void *p)
+{
+    if (p) __atomic_sub_fetch((uint32_t *)p, 1, __ATOMIC_SEQ_CST);
+}
+
+static WINAPI __attribute__((noinline, cold)) tt_idle_shm *idle_shm_ensure_slow(void)
+{
     tt::ScopedLock lk(idle_init_lock);
     if (idle_shm_ptr) return idle_shm_ptr;
     std::string dir;
     if (!idle_dir_path(dir)) return nullptr;
+    (void)idle_watchers_open_locked(dir);
     pid_t me = (pid_t)tt_self_pid();
     std::string path = dir + "/" + std::to_string((int)me);
     std::string tmp = dir + "/.tmp." + std::to_string((int)me) + "." + std::to_string(++idle_tmp_seq);
@@ -2267,7 +2297,13 @@ static tt_idle_shm *idle_shm_ensure(void)
     return s;
 }
 
-static inline void idle_poke(void)
+static inline tt_idle_shm *idle_shm_ensure(void)
+{
+    tt_idle_shm *p = __atomic_load_n(&idle_shm_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? p : idle_shm_ensure_slow();
+}
+
+static WINAPI __attribute__((noinline, cold)) void idle_poke_slow(void)
 {
     int fd = __atomic_load_n(&idle_shm_fd, __ATOMIC_ACQUIRE);
     if (fd >= 0) {
@@ -2276,14 +2312,21 @@ static inline void idle_poke(void)
     }
 }
 
+static inline void idle_poke_if_watched(void)
+{
+    uint32_t *w = __atomic_load_n(&idle_watchers_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!w || __atomic_load_n(w, __ATOMIC_SEQ_CST) > 0, 0))
+        idle_poke_slow();
+}
+
 void *tt_user32::idle_enter(void)
 {
     tt_idle_shm *s = idle_shm_ensure();
     if (!s) return nullptr;
-    uint32_t prev = __atomic_fetch_add(&s->waiters, 1, __ATOMIC_ACQ_REL);
+    uint32_t prev = __atomic_fetch_add(&s->waiters, 1, __ATOMIC_SEQ_CST);
     if (prev == 0) {
         __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
-        idle_poke();
+        idle_poke_if_watched();
     }
     return s;
 }
@@ -2299,20 +2342,20 @@ void tt_user32::idle_leave(void *shm)
     }
 }
 
-WINAPI __attribute__((noinline)) void tt_user32::idle_peek_empty(uint64_t awake100)
+WINAPI TT_NOSP __attribute__((noinline)) void tt_user32::idle_peek_empty(uint64_t awake100)
 {
     tt_idle_shm *s = idle_shm_ensure();
-    if (!s) return;
-    __atomic_store_n(&idle_peek_fast_100ns, awake100 ? awake100 : 1ull, __ATOMIC_RELAXED);
+    if (__builtin_expect(!s, 0)) return;
+    uint64_t now = awake100 ? awake100 : 1ull;
+    __atomic_store_n(&idle_peek_fast_100ns, now, __ATOMIC_RELAXED);
     if (__atomic_load_n(&s->waiters, __ATOMIC_RELAXED) > 0) return;
-    uint64_t now = tt_host_monotonic_100ns();
-    uint64_t prev = __atomic_exchange_n(&s->last_peek_100ns, now, __ATOMIC_ACQ_REL);
+    uint64_t prev = __atomic_exchange_n(&s->last_peek_100ns, now, __ATOMIC_SEQ_CST);
     if (!__atomic_exchange_n(&idle_peek_notified, 1, __ATOMIC_ACQ_REL) ||
         !prev || (now > prev && (now - prev) >= TT_IDLE_PEEK_WINDOW_100NS / 2))
-        idle_poke();
+        idle_poke_if_watched();
 }
 
-WINAPI __attribute__((noinline)) void tt_user32::idle_peek_got_msg(void)
+WINAPI TT_NOSP __attribute__((noinline)) void tt_user32::idle_peek_got_msg(void)
 {
     __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&idle_peek_fast_100ns, 0, __ATOMIC_RELAXED);
@@ -2379,11 +2422,26 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
         pfd = (int)syscall(SYS_pidfd_open, pid, 0);
         if (pfd >= 0) own_pfd = true;
         else if (errno == ESRCH) {
+            if (wd >= 0 && ifd >= 0) inotify_rm_watch(ifd, wd);
             if (ifd >= 0) close(ifd);
             return 0; /* child exited while waited for */
         }
     }
+    uint32_t *watchers = idle_watchers_ensure(dir);
+    tt::UnwindUndo on_watch((void *)nullptr, idle_watcher_leave, true);
+    if (watchers) {
+        tt_nosuspend_enter();
+        __atomic_add_fetch(watchers, 1, __ATOMIC_SEQ_CST);
+        on_watch.held(watchers);
+        tt_nosuspend_leave();
+    }
     auto cleanup = [&] {
+        if (watchers) {
+            tt_nosuspend_enter();
+            on_watch.end();
+            idle_watcher_leave(watchers);
+            tt_nosuspend_leave();
+        }
         if (wd >= 0 && ifd >= 0) inotify_rm_watch(ifd, wd);
         if (ifd >= 0) close(ifd);
         if (own_pfd && pfd >= 0) close(pfd);
@@ -2528,11 +2586,49 @@ static inline PropStripe &prop_stripe_for(tt_window *w)
     return prop_stripes[h & (PROP_STRIPES - 1)];
 }
 static inline uint32_t prop_key(uintptr_t atom) { return (uint32_t)(atom & 0xFFFFu); }
-static void prop_delete_atom(ATOM a)
+static void *s_prop_del_atom_fn = nullptr;
+static WINAPI __attribute__((noinline, cold)) void *prop_del_atom_init()
+{
+    void *p = tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
+    void *val = p ? p : (void *)(uintptr_t)1;
+    __atomic_store_n(&s_prop_del_atom_fn, val, __ATOMIC_RELEASE);
+    return p;
+}
+static inline ATOM (WINAPI *prop_del_atom_fn())(ATOM)
+{
+    void *p = __atomic_load_n(&s_prop_del_atom_fn, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = prop_del_atom_init();
+    return __builtin_expect(p != (void *)(uintptr_t)1, 1) ? (ATOM (WINAPI *)(ATOM))p : nullptr;
+}
+static WINAPI TT_NOSP __attribute__((noinline)) void prop_delete_atom(ATOM a)
 {
     if (!a) return;
-    static auto del = (ATOM (WINAPI *)(ATOM))tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
+    auto del = prop_del_atom_fn();
     if (del) { DWORD e = tt_get_last_error(); del(a); tt_set_last_error(e); }
+}
+static void *s_prop_add_atom_fn = nullptr;
+static WINAPI __attribute__((noinline, cold)) void *prop_add_atom_init()
+{
+    void *p = tt_builtin_lookup("kernel32", "GlobalAddAtomW");
+    void *val = p ? p : (void *)(uintptr_t)1;
+    __atomic_store_n(&s_prop_add_atom_fn, val, __ATOMIC_RELEASE);
+    return p;
+}
+static inline ATOM (WINAPI *prop_add_atom_fn())(LPCWSTR)
+{
+    void *p = __atomic_load_n(&s_prop_add_atom_fn, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = prop_add_atom_init();
+    return __builtin_expect(p != (void *)(uintptr_t)1, 1) ? (ATOM (WINAPI *)(LPCWSTR))p : nullptr;
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ATOM prop_add_global_atom(LPCWSTR n, bool *failed)
+{
+    auto add = prop_add_atom_fn();
+    if (!add) return 0;
+    DWORD e = tt_get_last_error();
+    ATOM a = add(n);
+    if (!a) { *failed = true; return 0; }
+    tt_set_last_error(e);
+    return a;
 }
 static bool prop_is_atom(LPCWSTR n) { return (uintptr_t)n < 0x10000; }
 static void *s_prop_find_atom_fn = nullptr;
@@ -2635,12 +2731,53 @@ static WINAPI TT_NOSP tt_prop *prop_find_locked(PropStripe &st, tt_window *w, LP
     if (cnt_out) *cnt_out = cnt;
     return found;
 }
-static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDLE d, bool already_copied, WCHAR **steal_heap, size_t copied_len)
+static WINAPI __attribute__((noinline)) bool prop_insert_locked(
+    PropStripe &st, tt_window *w, tt_prop *tail, uint32_t cnt,
+    LPCWSTR kp, size_t klen, WCHAR **kheap, bool is_str, ATOM str_atom, HANDLE d)
+{
+    bool store_name = is_str && (!str_atom || str_atom >= 0xC000u);
+    tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
+    WCHAR *copy = nullptr;
+    if (p && store_name) {
+        if (kheap && *kheap) {
+            copy = *kheap;
+            *kheap = nullptr;
+        } else {
+            copy = (WCHAR *)malloc((klen + 1) * sizeof(WCHAR));
+            if (copy) memcpy(copy, kp, (klen + 1) * sizeof(WCHAR));
+        }
+    }
+    if (!p || (store_name && !copy)) {
+        free(copy); free(p);
+        return false;
+    }
+    p->atom = is_str ? (uintptr_t)str_atom : (uintptr_t)kp;
+    p->name = copy;
+    p->atom_refs = str_atom >= 0xC000u ? 1u : 0u;
+    p->prev = tail;
+    if (tail) tail->next = p; else w->props = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
+    p->data = d;
+    uint32_t new_cnt = cnt + 1;
+    if (auto it = st.indices.find(w); it != st.indices.end()) {
+        it->second.tail = p;
+        it->second.count = new_cnt;
+        if (p->atom) it->second.map[prop_key(p->atom)] = p;
+    } else if (new_cnt > 8) {
+        prop_index &idx = st.indices[w];
+        idx.count = new_cnt;
+        idx.tail = p;
+        idx.map.reserve(16);
+        for (tt_prop *q = w->props; q; q = q->next)
+            if (q->atom) idx.map[prop_key(q->atom)] = q;
+    }
+    return true;
+}
+static WINAPI TT_NOSP __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDLE d, bool already_copied, WCHAR **steal_heap, size_t copied_len)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !n) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect(!w || !n, 0)) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     prop_wcopy key(already_copied ? nullptr : n);
-    if (!already_copied && key.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (__builtin_expect(!already_copied && key.oom, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     LPCWSTR kp = already_copied ? n : key.p;
     size_t klen = already_copied ? copied_len : key.len;
     WCHAR **kheap = already_copied ? steal_heap : &key.heap;
@@ -2648,81 +2785,45 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
     ATOM str_atom = 0;
     if (is_str) {
         /* Windows registers string property names in the global atom table (outside prop_lock) */
-        static auto add = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-        if (add) {
-            DWORD e = tt_get_last_error();
-            str_atom = add(kp);
-            if (!str_atom) return FALSE;
-            tt_set_last_error(e);
-        }
+        bool failed = false;
+        str_atom = prop_add_global_atom(kp, &failed);
+        if (__builtin_expect(failed, 0)) return FALSE;
     }
     bool oom = false, dead = false;
     ATOM extra_del = 0;
     {
         PropStripe &st = prop_stripe_for(w);
         tt::ScopedWrLock l(st.lock);
-        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
+        if (__builtin_expect(__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE), 0)) {
             dead = true;
         } else {
             tt_prop *tail = nullptr;
             uint32_t cnt = 0;
             tt_prop *existing = prop_find_locked(st, w, kp, str_atom, &tail, &cnt);
             if (!existing) {
-                bool store_name = is_str && (!str_atom || str_atom >= 0xC000u);
-                tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
-                WCHAR *copy = nullptr;
-                if (p && store_name) {
-                    if (kheap && *kheap) {
-                        copy = *kheap;
-                        *kheap = nullptr;
-                    } else {
-                        copy = (WCHAR *)malloc((klen + 1) * sizeof(WCHAR));
-                        if (copy) memcpy(copy, kp, (klen + 1) * sizeof(WCHAR));
-                    }
-                }
-                if (!p || (store_name && !copy)) {
-                    free(copy); free(p);
+                if (!prop_insert_locked(st, w, tail, cnt, kp, klen, kheap, is_str, str_atom, d))
                     oom = true;
-                } else {
-                    p->atom = is_str ? (uintptr_t)str_atom : (uintptr_t)kp;
-                    p->name = copy;
-                    p->atom_refs = str_atom >= 0xC000u ? 1u : 0u;
-                    p->prev = tail;
-                    if (tail) tail->next = p; else w->props = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
-                    existing = p;
-                    uint32_t new_cnt = cnt + 1;
-                    if (auto it = st.indices.find(w); it != st.indices.end()) {
-                        it->second.tail = p;
-                        it->second.count = new_cnt;
-                        if (p->atom) it->second.map[prop_key(p->atom)] = p;
-                    } else if (new_cnt > 8) {
-                        prop_index &idx = st.indices[w];
-                        idx.count = new_cnt;
-                        idx.tail = p;
-                        idx.map.reserve(16);
-                        for (tt_prop *q = w->props; q; q = q->next)
-                            if (q->atom) idx.map[prop_key(q->atom)] = q;
-                    }
+            } else {
+                if (str_atom >= 0xC000u) {
+                    existing->atom = (uintptr_t)str_atom;
+                    if (existing->atom_refs < 2) existing->atom_refs++;
+                    else extra_del = str_atom;
                 }
-            } else if (str_atom >= 0xC000u) {
-                existing->atom = (uintptr_t)str_atom;
-                if (existing->atom_refs < 2) existing->atom_refs++;
-                else extra_del = str_atom;
+                existing->data = d;
             }
-            if (!oom) existing->data = d;
         }
     }
-    if (dead) {
+    if (__builtin_expect(dead, 0)) {
         if (str_atom >= 0xC000u) prop_delete_atom(str_atom);
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (oom) {
+    if (__builtin_expect(oom, 0)) {
         if (str_atom >= 0xC000u) prop_delete_atom(str_atom);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    if (extra_del) prop_delete_atom(extra_del);
+    if (__builtin_expect(extra_del != 0, 0)) prop_delete_atom(extra_del);
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d) { return prop_set_w(h, n, d, false, nullptr, 0); }
@@ -2776,17 +2877,46 @@ static WINAPI TT_NOSP __attribute__((noinline)) HANDLE prop_get_w(HWND h, LPCWST
     return d;
 }
 static WINAPI TT_NOSP HANDLE tt_GetPropW(HWND h, LPCWSTR n) { return prop_get_w(h, n, false); }
-static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, bool already_copied)
+static WINAPI __attribute__((noinline, cold)) void prop_remove_no_window(LPCWSTR n, bool already_copied)
+{
+    if (n && !already_copied) prop_name_touch(n);
+    if (!n || prop_missing(n)) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+}
+static WINAPI __attribute__((noinline)) void prop_unlink_locked(
+    PropStripe &st, tt_window *w, tt_prop *p, ATOM *del_atom, uint32_t *del_count)
+{
+    if (p->atom >= 0xC000u && p->atom_refs) {
+        *del_atom = (ATOM)p->atom;
+        *del_count = 1;
+        /* keep at most 1 deferred overwrite ref per atom until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
+        if (p->atom_refs > 1) {
+            auto &def = st.deferred_atoms[w];
+            if (std::find(def.begin(), def.end(), *del_atom) == def.end()) def.push_back(*del_atom);
+            else *del_count = p->atom_refs;
+        }
+    }
+    if (p->prev) p->prev->next = p->next; else w->props = p->next;
+    if (p->next) p->next->prev = p->prev;
+    if (!st.indices.empty()) {
+        if (auto it = st.indices.find(w); it != st.indices.end()) {
+            if (p->atom) it->second.map.erase(prop_key(p->atom));
+            if (it->second.tail == p) it->second.tail = p->prev;
+            if (it->second.count > 0) it->second.count--;
+            if (it->second.count == 0) st.indices.erase(it);
+        }
+    }
+    free(p->name); free(p);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, bool already_copied)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {   /* Win11 26100: the name's atom lookup comes first, then the window */
-        if (n && !already_copied) prop_name_touch(n);
-        if (!n || prop_missing(n)) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    if (__builtin_expect(!w, 0)) {   /* Win11 26100: the name's atom lookup comes first, then the window */
+        prop_remove_no_window(n, already_copied);
         return NULL;
     }
     if (!n) return NULL;
     prop_wcopy key(already_copied ? nullptr : n);
-    if (!already_copied && key.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (__builtin_expect(!already_copied && key.oom, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     LPCWSTR kp = already_copied ? n : key.p;
     ATOM str_atom = 0;
     bool have_find = false;
@@ -2805,27 +2935,7 @@ static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, 
         if (p) {
             d = p->data;
             found = true;
-            if (p->atom >= 0xC000u && p->atom_refs) {
-                del_atom = (ATOM)p->atom;
-                del_count = 1;
-                /* keep at most 1 deferred overwrite ref per atom until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
-                if (p->atom_refs > 1) {
-                    auto &def = st.deferred_atoms[w];
-                    if (std::find(def.begin(), def.end(), del_atom) == def.end()) def.push_back(del_atom);
-                    else del_count = p->atom_refs;
-                }
-            }
-            if (p->prev) p->prev->next = p->next; else w->props = p->next;
-            if (p->next) p->next->prev = p->prev;
-            if (!st.indices.empty()) {
-                if (auto it = st.indices.find(w); it != st.indices.end()) {
-                    if (p->atom) it->second.map.erase(prop_key(p->atom));
-                    if (it->second.tail == p) it->second.tail = p->prev;
-                    if (it->second.count > 0) it->second.count--;
-                    if (it->second.count == 0) st.indices.erase(it);
-                }
-            }
-            free(p->name); free(p);
+            prop_unlink_locked(st, w, p, &del_atom, &del_count);
         }
     }
     if (found) { while (del_count--) prop_delete_atom(del_atom); return d; }

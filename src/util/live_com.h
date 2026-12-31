@@ -65,12 +65,19 @@ template <class T, class I> struct LiveSet {
 
 template <class Derived, class I> class LiveCom : public I {
     LONG refs_ = 1;
-public:
-    static LiveSet<Derived, I> &live()
+    static inline LiveSet<Derived, I> *s_live_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) LiveSet<Derived, I> *live_init_slow()
     {
         alignas(LiveSet<Derived, I>) static unsigned char storage[sizeof(LiveSet<Derived, I>)];
         static auto *s = new (storage) LiveSet<Derived, I>();
-        return *s;
+        __atomic_store_n(&s_live_, s, __ATOMIC_RELEASE);
+        return s;
+    }
+public:
+    static LiveSet<Derived, I> &live()
+    {
+        LiveSet<Derived, I> *p = __atomic_load_n(&s_live_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_init_slow();
     }
     bool publish() { return live().add(static_cast<Derived *>(this)); }
     void unreg() { live().remove(static_cast<Derived *>(this)); }
