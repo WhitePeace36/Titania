@@ -28476,3 +28476,7 @@ src/snmp_net_ext.cpp                   ^test_h67_p3_hash_probe_1440\b
 src/dcomp_effects.inc                  ^test_h67_p3_hash_probe_1440\b
 src/p123_com_classes.cpp               ^test_h67_p3_hash_probe_1440\b
 tests/test_h67_p3_hash_probe_1440.c    ^test_h67_p3_hash_probe_1440\b
+src/dshow_render.cpp                   ^test_h65_66_p3_dshow_gdi_1440\b
+src/gdi_dc.cpp                         ^test_h65_66_p3_dshow_gdi_1440\b
+src/gdi_region.cpp                     ^test_h65_66_p3_dshow_gdi_1440\b
+tests/test_h65_66_p3_dshow_gdi_1440.c  ^test_h65_66_p3_dshow_gdi_1440\b

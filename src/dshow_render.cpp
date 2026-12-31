@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
@@ -496,10 +497,10 @@ constexpr UINT WM_DSHOW_DESTROY_ = 0x8000 + 0x47; /* WM_APP + 0x47: cross-thread
 constexpr UINT WM_DSHOW_CREATE_  = 0x8000 + 0x48; /* WM_APP + 0x48: create renderer window on quartz UI thread */
 
 class VideoRenderer;
-static thread_local bool tls_in_threaded_graph = false;
+static tt::FiberVal<bool> tls_in_threaded_graph;
 } // namespace
-void dshow_set_threaded_graph(bool on) { tls_in_threaded_graph = on; }
-bool dshow_in_threaded_graph() { return tls_in_threaded_graph; }
+void dshow_set_threaded_graph(bool on) { tls_in_threaded_graph.set(on); }
+bool dshow_in_threaded_graph() { return tls_in_threaded_graph.get(); }
 namespace {
 
 pthread_once_t class_once = PTHREAD_ONCE_INIT;

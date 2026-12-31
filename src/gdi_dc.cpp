@@ -1983,23 +1983,19 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL combine_transform_scale(XFO
     double bm22 = (double)sb->eM22;
     r.eM22 = (float)((double)sa->eM22 * bm22);
     r.eDy = (float)(off_term(sa->eDy, bm22) + (double)sb->eDy);
-    memcpy(out, &r, sizeof r);
-    return TRUE;
+    return tt_poke_copy(out, &r, sizeof r) ? TRUE : FALSE;
 }
 static WINAPI __attribute__((noinline)) BOOL combine_transform_slow(XFORM_ *out, const XFORM_ *sa, const XFORM_ *sb)
 {
     gdi_xform r = mul({ sa->eM11, sa->eM12, sa->eM21, sa->eM22, sa->eDx, sa->eDy },
                       { sb->eM11, sb->eM12, sb->eM21, sb->eM22, sb->eDx, sb->eDy });
     XFORM_ res = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
-    memcpy(out, &res, sizeof res);
-    return TRUE;
+    return tt_poke_copy(out, &res, sizeof res) ? TRUE : FALSE;
 }
 static WINAPI TT_NOSP BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
 {
-    if (!out || !a || !b || !tt_mem_writable(out, sizeof *out) || !tt_mem_readable(a, sizeof *a) || !tt_mem_readable(b, sizeof *b)) return FALSE;
     uint32_t sa[6], sb[6];
-    memcpy(sa, a, sizeof sa);
-    memcpy(sb, b, sizeof sb);
+    if (!out || !a || !b || !tt_peek_copy(sa, a, sizeof sa) || !tt_peek_copy(sb, b, sizeof sb)) return FALSE;
     /* Win11 (x64 and WOW64) fails a first offset of 2^32 or more (including +/-Inf, excluding NaN). */
     uint32_t dx_abs = sa[4] & 0x7FFFFFFFu, dy_abs = sa[5] & 0x7FFFFFFFu;
     if ((dx_abs >= 0x4F800000u && dx_abs <= 0x7F800000u) ||
