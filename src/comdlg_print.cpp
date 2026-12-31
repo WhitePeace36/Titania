@@ -439,7 +439,11 @@ INT_PTR WINAPI props_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x110 /* WM_INITDIALOG */) {
         if (has_user(d)) return FALSE;
         props_state *s = (props_state *)lp;
-        if (!s || !attach_user(d, s)) return FALSE;
+        if (!s || !attach_user(d, s)) {
+            tt_comdlg_set_error(CDERR_MEMALLOCFAILURE);
+            end_dialog(d, -1);
+            return FALSE;
+        }
         __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
         tt::UnwindUndo s_undo(s, ctl_drop_user<props_state>);
         UserPin<props_state> pin{ s, &s_undo };
@@ -600,7 +604,11 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x110) {
         if (has_user(d)) return FALSE;
         print_state *s = (print_state *)lp;
-        if (!s || !attach_user(d, s)) return FALSE;
+        if (!s || !attach_user(d, s)) {
+            tt_comdlg_set_error(CDERR_MEMALLOCFAILURE);
+            end_dialog(d, -1);
+            return FALSE;
+        }
         __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
         tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
         UserPin<print_state> pin{ s, &s_undo };
@@ -773,7 +781,11 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x110) {
         if (has_user(d)) return FALSE;
         setup_state *s = (setup_state *)lp;
-        if (!s || !attach_user(d, s)) return FALSE;
+        if (!s || !attach_user(d, s)) {
+            tt_comdlg_set_error(CDERR_MEMALLOCFAILURE);
+            end_dialog(d, -1);
+            return FALSE;
+        }
         __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
         tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
         UserPin<setup_state> pin{ s, &s_undo };

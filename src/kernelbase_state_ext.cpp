@@ -2039,13 +2039,13 @@ static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR 
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
+    std::u16string key = fold_ascii_lower(nname);
     tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    std::u16string key = fold_ascii_lower(nname);
     if (sslot->repo->notifications.find(key) == sslot->repo->notifications.end()) {
         if (!tt::try_hash_insert_probe(sslot->repo->notifications, (key.size() + 1u) * sizeof(char16_t))) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

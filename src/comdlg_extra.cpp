@@ -596,9 +596,15 @@ HWND find_replace_common(FINDREPLACE_ *fr, bool replace, bool wide)
 
     fr_init_arg init_arg = { s, false };
     HWND hdlg = CreateDialogIndirectParamW_(nullptr, t.t.data(), fr->hwndOwner, (void *)fr_dlg_proc, (LPARAM)&init_arg);
-    if (!hdlg) {
+    if (!hdlg || !init_arg.attached) {
+        bool had_dlg = hdlg != nullptr;
+        if (hdlg) {
+            UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+            if (DestroyWindow_) DestroyWindow_(hdlg);
+            hdlg = nullptr;
+        }
         if (!init_arg.attached) tt::ctl_release(s);
-        tt_comdlg_set_error(CDERR_DIALOGFAILURE_);
+        tt_comdlg_set_error(had_dlg ? CDERR_MEMALLOCFAILURE_ : CDERR_DIALOGFAILURE_);
     }
     return hdlg;
 }
@@ -630,7 +636,11 @@ INT_PTR WINAPI cc_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0110 /* WM_INITDIALOG */) {
         if (has_dlg_state(d)) return FALSE;
         cc_state *s = (cc_state *)lp;
-        if (!s || !attach_dlg_state(d, s)) return FALSE;
+        if (!s || !attach_dlg_state(d, s)) {
+            tt_comdlg_set_error(CDERR_MEMALLOCFAILURE_);
+            end_dlg(d, -1);
+            return FALSE;
+        }
         __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
         tt::UnwindUndo s_undo(s, dlg_ctl_drop<cc_state>);
         DlgPin<cc_state> pin{ s, &s_undo };
@@ -804,7 +814,11 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0110 /* WM_INITDIALOG */) {
         if (has_dlg_state(d)) return FALSE;
         cf_state *s = (cf_state *)lp;
-        if (!s || !attach_dlg_state(d, s)) return FALSE;
+        if (!s || !attach_dlg_state(d, s)) {
+            tt_comdlg_set_error(CDERR_MEMALLOCFAILURE_);
+            end_dlg(d, -1);
+            return FALSE;
+        }
         __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
         tt::UnwindUndo s_undo(s, dlg_ctl_drop<cf_state>);
         DlgPin<cf_state> pin{ s, &s_undo };

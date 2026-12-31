@@ -483,10 +483,10 @@ static void class_bucket_erase(Map &m, const Key &k, tt_class *c)
     }
     if (v.empty()) m.erase(it);
 }
-static void class_index_add_locked(tt_class *c, const WCHAR *ver_name)
+static void class_index_add_locked(tt_class *c, const std::u16string &base_key, const std::u16string &ver_key)
 {
-    classes_by_name[fold_class_key(c->name)].push_back(c);
-    classes_by_ver[fold_class_key(ver_name)].push_back(c);
+    classes_by_name[base_key].push_back(c);
+    classes_by_ver[ver_key].push_back(c);
     classes_by_atom[c->atom].push_back(c);
     class_proc_add_locked(c->proc, c->unicode);
 }
@@ -896,9 +896,8 @@ static void class_pool_take_locked(tt_class *c)
 }
 /* a struct for a class of that name, its atom set; NULL: no memory or no atom left. A name keeps its atom while
  * anything remembers it (next_atom++ wrapped to 0, "failed", after 16384 registrations). win_lock held */
-static tt_class *class_alloc(const WCHAR *name)
+static tt_class *class_alloc(const WCHAR *name, const std::u16string &nkey)
 {
-    std::u16string nkey = fold_class_key(name);
     tt_class *reuse = nullptr;
     auto pit = class_pool_by_name.find(nkey);
     if (pit != class_pool_by_name.end() && !pit->second.empty()) reuse = pit->second.back();
@@ -916,6 +915,12 @@ static tt_class *class_alloc(const WCHAR *name)
             atom = class_atom_last;
     }
     if (!atom) return nullptr;
+    auto ait = classes_by_atom.find(atom);
+    if (ait != classes_by_atom.end()) {
+        if (!tt::try_vec_grow(ait->second, ait->second.size() + 1)) return nullptr;
+    } else if (!tt::try_hash_insert_probe(classes_by_atom, sizeof(tt_class *))) {
+        return nullptr;
+    }
     tt_class *c = reuse;
     if (!c && !class_pool_all.empty()) c = *class_pool_all.begin();
     if (c) { class_pool_take_locked(c); memset((void *)c, 0, sizeof *c); }
@@ -1073,16 +1078,37 @@ static WINAPI ATOM register_class_ms(const WNDCLASSEXW *wc, bool unicode, bool d
     }
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)wc->cbClsExtra + 8);
     HICON sm_intern = wc->hIconSm ? nullptr : small_icon_of(wc->hIcon);   /* (outside win_lock: CopyImage) */
+    const bool has_ver = !wc_eq_ci(ver, base);
+    const bool c_unicode = fixed >= 0 ? fixed != 0 : kind;
+    const size_t base_len = tt_wcslen(base), ver_len = tt_wcslen(ver);
+    std::u16string base_key, ver_key;
+    if (!tt::try_str_reserve(base_key, base_len) || !tt::try_str_reserve(ver_key, ver_len)) {
+        menu_name_free(mn); free(extra); destroy_small_icon(sm_intern);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    base_key.resize(base_len);
+    for (size_t i = 0; i < base_len; i++) base_key[i] = (char16_t)tt_upcase16_hot(base[i]);
+    ver_key.resize(ver_len);
+    for (size_t i = 0; i < ver_len; i++) ver_key[i] = (char16_t)tt_upcase16_hot(ver[i]);
     pthread_mutex_lock(&win_lock);
     tt_class *c = nullptr;
     DWORD err = 0;
-    const bool has_ver = !wc_eq_ci(ver, base);
+    auto index_bucket_ok = [](auto &m, const std::u16string &bk) -> bool {
+        auto it = m.find(bk);
+        if (it != m.end()) return tt::try_vec_grow(it->second, it->second.size() + 1);
+        return tt::try_hash_insert_probe(m, (bk.size() + 1u) * sizeof(char16_t) + sizeof(tt_class *));
+    };
     if (class_taken_ver(ver, k.inst, global, system)) err = ERROR_CLASS_ALREADY_EXISTS;
     else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
-    else if (has_ver && (!tt::try_hash_insert_probe(class_ver_names, (tt_wcslen(ver) + 1u) * sizeof(char16_t)) ||
-                         !tt::try_hash_insert_probe(leaked_class_atoms, (tt_wcslen(base) + 1u) * sizeof(char16_t))))
+    else if ((has_ver && (!tt::try_hash_insert_probe(class_ver_names, (ver_len + 1u) * sizeof(char16_t)) ||
+                          !tt::try_hash_insert_probe(leaked_class_atoms, (base_len + 1u) * sizeof(char16_t)))) ||
+             !index_bucket_ok(classes_by_name, base_key) ||
+             !index_bucket_ok(classes_by_ver, ver_key) ||
+             (class_proc_counts.find({ proc, c_unicode }) == class_proc_counts.end() &&
+              !tt::try_hash_insert_probe(class_proc_counts)))
         err = ERROR_NOT_ENOUGH_MEMORY;
-    else if (!(c = class_alloc(base))) err = ERROR_NOT_ENOUGH_MEMORY;
+    else if (!(c = class_alloc(base, base_key))) err = ERROR_NOT_ENOUGH_MEMORY;
     if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); destroy_small_icon(sm_intern); tt_set_last_error(err); return 0; }
     if (has_ver) {
         class_ver_names[c] = (const char16_t *)ver;
@@ -1099,9 +1125,9 @@ static WINAPI ATOM register_class_ms(const WNDCLASSEXW *wc, bool unicode, bool d
     } else class_ver_names.erase(c);
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm; c->icon_sm_intern = sm_intern;
-    c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
+    c->unicode = c_unicode; c->dual = dual; c->system = system; c->global = global;
     c->extra = extra; c->menu_w = mn.w; c->menu_a = (ULONG_PTR)mn.w >> 16 ? mn.a : nullptr;   /* a resource ID: see class_menu_long */
-    class_index_add_locked(c, ver);
+    class_index_add_locked(c, base_key, ver_key);
     pthread_mutex_unlock(&win_lock);
     return c->atom;
 }

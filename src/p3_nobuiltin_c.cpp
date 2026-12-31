@@ -668,6 +668,19 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
     p->id_type = JsPropertyIdTypeString;
     p->name = name;
     p->guest_name = gname;
+    bool reg_ok = false;
+    {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        if (tt::try_hash_insert_probe(st.prop_ids)) {
+            st.prop_ids.insert(p);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) {
+        delete p;
+        return nullptr;
+    }
     JsPropIdObj *existing = nullptr;
     bool oom = false;
     {
@@ -680,32 +693,17 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
             oom = true;
         } else {
             rt->prop_ids.push_back(p);
-            rt->str_prop_map.emplace(name, p);
+            rt->str_prop_map.emplace(std::move(name), p);
         }
     }
     if (existing || oom) {
+        {
+            JsState &st = js_state();
+            tt::ScopedLock lk(st.mu);
+            st.prop_ids.erase(p);
+        }
         delete p;
         return existing;
-    }
-    bool reg_ok = false;
-    {
-        JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
-        if (tt::try_hash_insert_probe(st.prop_ids)) {
-            st.prop_ids.insert(p);
-            reg_ok = true;
-        }
-    }
-    if (!reg_ok) {
-        {
-            tt::ScopedLock lk(rt->mu);
-            rt->str_prop_map.erase(name);
-            for (auto vit = rt->prop_ids.begin(); vit != rt->prop_ids.end(); ++vit) {
-                if (*vit == p) { rt->prop_ids.erase(vit); break; }
-            }
-        }
-        delete p;
-        return nullptr;
     }
     return p;
 }
@@ -723,6 +721,19 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
     p->rt = rt;
     p->id_type = JsPropertyIdTypeSymbol;
     p->symbol = sym;
+    bool reg_ok = false;
+    {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        if (tt::try_hash_insert_probe(st.prop_ids)) {
+            st.prop_ids.insert(p);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) {
+        delete p;
+        return nullptr;
+    }
     JsPropIdObj *existing = nullptr;
     bool oom = false;
     {
@@ -739,28 +750,13 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
         }
     }
     if (existing || oom) {
+        {
+            JsState &st = js_state();
+            tt::ScopedLock lk(st.mu);
+            st.prop_ids.erase(p);
+        }
         delete p;
         return existing;
-    }
-    bool reg_ok = false;
-    {
-        JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
-        if (tt::try_hash_insert_probe(st.prop_ids)) {
-            st.prop_ids.insert(p);
-            reg_ok = true;
-        }
-    }
-    if (!reg_ok) {
-        {
-            tt::ScopedLock lk(rt->mu);
-            rt->sym_prop_map.erase(sym);
-            for (auto vit = rt->prop_ids.begin(); vit != rt->prop_ids.end(); ++vit) {
-                if (*vit == p) { rt->prop_ids.erase(vit); break; }
-            }
-        }
-        delete p;
-        return nullptr;
     }
     return p;
 }
