@@ -1817,8 +1817,7 @@ HRESULT WINAPI Doc::Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree)
     if (SUCCEEDED(hr)) hr = parse_xml(life, xml->data(), xml->size(), &e);
     xml_undo.end();
     delete xml;
-    if (SUCCEEDED(hr)) *subtree = e;
-    return hr;
+    return d2d_poke_published(subtree, e, hr);
 }
 
 HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt::IUnknown **out)

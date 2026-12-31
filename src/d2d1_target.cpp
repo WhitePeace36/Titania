@@ -2662,8 +2662,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_bitmap_pub(RT *r, D2D1
     Bitmap *bm = nullptr;
     HRESULT hr;
     { RTL; hr = rt_create_bitmap(r, size, data, pitch, pf, dx, dy, 0, &bm); }
-    *out = bm;
-    return hr;
+    return d2d_poke_published(out, bm, hr);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out)
@@ -2679,8 +2678,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_bitmap_from_wic(RT *r,
     if (props && !dpi_pair(p.dpiX, p.dpiY, &dx, &dy, 96)) return E_INVALIDARG;
     Bitmap *bm = nullptr;
     HRESULT hr = rt_bitmap_from_wic(r, src, props ? &p.pixelFormat : nullptr, dx, dy, 0, &bm);
-    *out = bm;
-    return hr;
+    return d2d_poke_published(out, bm, hr);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_shared_bitmap(RT *r, const GUID &iid, void *data, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out)
@@ -2712,8 +2710,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_shared_bitmap(RT *r, c
             if (!props) { pf = b->pf; dx = b->dpix; dy = b->dpiy; }
             hr = b->tex ? bitmap_wrap(r->dev, b->tex, pf, dx, dy, &bm) : E_INVALIDARG;
         }
-        *out = bm;
-        return hr;
+        return d2d_poke_published(out, bm, hr);
     }
     if (g == IID_IDXGISurface_ || g == IID_IDXGISurface1_ || g == IID_IDXGISurface2_) {
         if (props && p.pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
@@ -2872,8 +2869,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_compatible_rt(RT *r, c
     tt::IUnknown *o = nullptr;
     HRESULT hr;
     { RTL; hr = make_compatible_rt(r, sp, pp, fp, options, &o); }
-    *out = o;
-    return hr;
+    return d2d_poke_published(out, o, hr);
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_layer(RT *r, const D2D1_SIZE_F *size, ID2D1Layer **out)
@@ -3332,8 +3328,7 @@ HRESULT WINAPI DCFront::CreateBitmap1(D2D1_SIZE_U size, const void *data, UINT32
     HRESULT hr;
     { RTL; hr = rt_create_bitmap(r, size, data, pitch, pf, dx, dy, p.bitmapOptions, (Bitmap **)&bm); }
     hr = bitmap_color(hr, &p, &bm);
-    *out = bm;
-    return hr;
+    return d2d_poke_published(out, bm, hr);
 }
 HRESULT WINAPI DCFront::CreateBitmapFromWicBitmap1(IWICBitmapSource_ *src, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out)
 {
@@ -3350,8 +3345,7 @@ HRESULT WINAPI DCFront::CreateBitmapFromWicBitmap1(IWICBitmapSource_ *src, const
     ID2D1Bitmap1 *bm = nullptr;
     HRESULT hr = rt_bitmap_from_wic(r, src, props ? &p.pixelFormat : nullptr, dx, dy, props ? p.bitmapOptions : 0, (Bitmap **)&bm);
     hr = bitmap_color(hr, props ? &p : nullptr, &bm);
-    *out = bm;
-    return hr;
+    return d2d_poke_published(out, bm, hr);
 }
 HRESULT WINAPI DCFront::CreateColorContext(UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out) { return color_context_create(r->factory, space, profile, n, out); }
 HRESULT WINAPI DCFront::CreateColorContextFromFilename(const WCHAR *name, ID2D1ColorContext **out) { return color_context_from_file(r->factory, name, out); }
@@ -3429,8 +3423,7 @@ HRESULT WINAPI DCFront::CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *
     HRESULT hr = create_stops(r->factory, s, n, pre == 2 /* SCRGB: linear */ ? D2D1_GAMMA_1_0 : D2D1_GAMMA_2_2, extend, &g);
     if (FAILED(hr)) return hr;
     g->pre = pre; g->post = post; g->precision = precision; g->interp = interp;
-    *out = g;
-    return S_OK;
+    return d2d_poke_published(out, g);
 }
 HRESULT WINAPI DCFront::CreateImageBrush(ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES *ip, const D2D1_BRUSH_PROPERTIES *p, ID2D1ImageBrush **out)
 {
@@ -3916,8 +3909,7 @@ HRESULT WINAPI DCFront::CreateFilledGeometryRealization(ID2D1Geometry *g, FLOAT,
     ID2D1GeometryRealization *res = nullptr;
     HRESULT hr;
     { RTL; hr = create_realization(g, false, 0, nullptr, &res); }
-    *out = res;
-    return hr;
+    return d2d_poke_published(out, res, hr);
 }
 HRESULT WINAPI DCFront::CreateStrokedGeometryRealization(ID2D1Geometry *g, FLOAT, FLOAT w, ID2D1StrokeStyle *s, ID2D1GeometryRealization **out)
 {
@@ -3926,8 +3918,7 @@ HRESULT WINAPI DCFront::CreateStrokedGeometryRealization(ID2D1Geometry *g, FLOAT
     ID2D1GeometryRealization *res = nullptr;
     HRESULT hr;
     { RTL; hr = create_realization(g, true, w, s, &res); }
-    *out = res;
-    return hr;
+    return d2d_poke_published(out, res, hr);
 }
 void WINAPI DCFront::DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b)
 {

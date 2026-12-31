@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <vector>
 #include <new>
@@ -290,7 +291,7 @@ UINT g_active_legacy_id = 0;
 bool g_admin_policy_set = false;
 GLOBAL_POWER_POLICY_ g_global_policy = {};
 std::map<UINT, LegacyScheme> g_legacy_schemes;
-std::set<PwrNotifyEntry *> g_live_pwr_notify;
+std::unordered_set<PwrNotifyEntry *> g_live_pwr_notify;
 uint64_t g_pwr_notify_gen = 0;
 
 void init_power_state_locked()
@@ -1313,28 +1314,27 @@ static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, co
 
 /* ------------------------------------------------------------------ Power Notification APIs */
 
-static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDLE recipient, HANDLE *reg_handle)
+/* 0 = ok, 1 = OOM, 2 = poke fault (always deletes e on failure). Caller reads e->listener BEFORE calling. */
+static int pwr_register_and_publish(PwrNotifyEntry *e, void *reg_handle_slot, int *out_mode = nullptr)
 {
-    if ((flags != 0 && flags != 2) || !recipient || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
-        return ERROR_INVALID_PARAMETER;
-    if (!tt::try_alloc_probe(sizeof(PwrNotifyEntry) + sizeof(PwrNotifyEntry *) + 4u * sizeof(void *) + 128u))
-        return ERROR_NOT_ENOUGH_MEMORY;
-    tt_power_subscribe sub = {};
-    if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
-        if (!tt_probe_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
-        if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
-    }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id(), 0 };
-    if (!e) return ERROR_NOT_ENOUGH_MEMORY;
-    const uint32_t id = e->listener;
     uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
+        if (!tt::try_hash_insert_probe(g_live_pwr_notify)) {
+            lk.unlock();
+            delete e;
+            return 1;
+        }
         my_gen = ++g_pwr_notify_gen;
         e->gen = my_gen;
         g_live_pwr_notify.insert(e);
+        if (out_mode) {
+            if (guid_eq(g_active_scheme_guid, GUID_HIGH_PERF)) *out_mode = 3; /* HighPerformance */
+            else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) *out_mode = 0; /* BatterySaver */
+        }
     }
-    if (!tt_poke(reg_handle, (HANDLE)e)) {
+    void *val = (void *)e;
+    if (!tt_probe_poke_copy(reg_handle_slot, &val, sizeof val)) {
         bool owned = false;
         {
             tt::ScopedLock lk(g_pwr_lock);
@@ -1346,8 +1346,26 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
             }
         }
         if (owned) delete e;
-        return ERROR_INVALID_PARAMETER;
+        return 2;
     }
+    return 0;
+}
+
+static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDLE recipient, HANDLE *reg_handle)
+{
+    if ((flags != 0 && flags != 2) || !recipient || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
+        return ERROR_INVALID_PARAMETER;
+    tt_power_subscribe sub = {};
+    if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
+        if (!tt_probe_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
+        if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
+    }
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id(), 0 };
+    if (!e) return ERROR_NOT_ENOUGH_MEMORY;
+    const uint32_t id = e->listener;
+    int rc = pwr_register_and_publish(e, reg_handle);
+    if (rc == 1) return ERROR_NOT_ENOUGH_MEMORY;
+    if (rc == 2) return ERROR_INVALID_PARAMETER;
     tt_power_listen(id, nullptr, flags == 0 ? (HWND)recipient : nullptr, nullptr, flags == 2 ? &sub : nullptr);
     return ERROR_SUCCESS;
 }
@@ -1377,8 +1395,6 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         return ERROR_INVALID_PARAMETER;
     if (flags == 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */)
         return 1083u /* ERROR_SERVICE_NOT_IN_EXE */;
-    if (!tt::try_alloc_probe(sizeof(PwrNotifyEntry) + sizeof(PwrNotifyEntry *) + 4u * sizeof(void *) + 128u))
-        return ERROR_NOT_ENOUGH_MEMORY;
     tt_power_subscribe sub = {};
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
         if (!tt_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
@@ -1387,27 +1403,9 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id(), 0 };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     const uint32_t id = e->listener;
-    uint64_t my_gen = 0;
-    {
-        tt::ScopedLock lk(g_pwr_lock);
-        my_gen = ++g_pwr_notify_gen;
-        e->gen = my_gen;
-        g_live_pwr_notify.insert(e);
-    }
-    if (!tt_poke(reg_handle, (HANDLE)e)) {
-        bool owned = false;
-        {
-            tt::ScopedLock lk(g_pwr_lock);
-            auto it = g_live_pwr_notify.find(e);
-            if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
-                g_live_pwr_notify.erase(it);
-                tt::kill_magic(e->magic);
-                owned = true;
-            }
-        }
-        if (owned) delete e;
-        return ERROR_INVALID_PARAMETER;
-    }
+    int rc = pwr_register_and_publish(e, reg_handle);
+    if (rc == 1) return ERROR_NOT_ENOUGH_MEMORY;
+    if (rc == 2) return ERROR_INVALID_PARAMETER;
     if (flags == 2) tt_power_listen(id, &g, nullptr, nullptr, &sub);
     return ERROR_SUCCESS;
 }
@@ -1433,38 +1431,21 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
 {
     if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return E_INVALIDARG;
-    if (!tt::try_alloc_probe(sizeof(PwrNotifyEntry) + sizeof(PwrNotifyEntry *) + 4u * sizeof(void *) + 128u)) {
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0, 0 };
+    if (!e) {
         void *z = nullptr;
         (void)tt_probe_poke_copy(reg_handle, &z, sizeof z);
         return E_OUTOFMEMORY;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0, 0 };
-    if (!e) { (void)tt_poke(reg_handle, (void *)nullptr); return E_OUTOFMEMORY; }
     /* Windows synchronously invokes the callback once on registration with the current mode */
     int mode = 2; /* EffectivePowerModeBalanced */
-    uint64_t my_gen = 0;
-    {
-        tt::ScopedLock lk(g_pwr_lock);
-        my_gen = ++g_pwr_notify_gen;
-        e->gen = my_gen;
-        g_live_pwr_notify.insert(e);
-        if (guid_eq(g_active_scheme_guid, GUID_HIGH_PERF)) mode = 3; /* HighPerformance */
-        else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) mode = 0; /* BatterySaver */
+    int rc = pwr_register_and_publish(e, reg_handle, &mode);
+    if (rc == 1) {
+        void *z = nullptr;
+        (void)tt_probe_poke_copy(reg_handle, &z, sizeof z);
+        return E_OUTOFMEMORY;
     }
-    if (!tt_poke(reg_handle, (void *)e)) {
-        bool owned = false;
-        {
-            tt::ScopedLock lk(g_pwr_lock);
-            auto it = g_live_pwr_notify.find(e);
-            if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
-                g_live_pwr_notify.erase(it);
-                tt::kill_magic(e->magic);
-                owned = true;
-            }
-        }
-        if (owned) delete e;
-        return E_POINTER;
-    }
+    if (rc == 2) return E_POINTER;
     if (tt_code_callable((const void *)cb)) {
         tt::AppCall app;
         cb(mode, ctx);

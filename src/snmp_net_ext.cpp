@@ -5893,7 +5893,19 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         auto &st = wsnmp_state();
         tt::ScopedLock lk(st.mu);
         if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
-        size_t ent_extra = (pSrc && pDst) ? (sizeof(decltype(st.entities)::value_type) + 64u) : 0u;
+        size_t ent_extra = 0;
+        if (pSrc && pDst) {
+            ent_extra = sizeof(decltype(st.entities)::value_type) + 64u;
+            if (st.entities.size() + 2u >= st.entities.bucket_count()) {
+                size_t bc = st.entities.bucket_count() < 16u ? 16u : st.entities.bucket_count();
+                size_t rb = 0;
+                if (!tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+                    !tt::checked_add(ent_extra, rb, &ent_extra)) {
+                    wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                    return SNMPAPI_FAILURE_;
+                }
+            }
+        }
         if (((pSrc || pDst) && !tt::try_hash_insert_probe(st.entities, ent_extra)) ||
             (pCtx && !tt::try_hash_insert_probe(st.contexts)) ||
             (pPdu && !tt::try_hash_insert_probe(st.pdus))) {
@@ -5975,7 +5987,19 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
             wsnmp_set_err_locked(st, sess, SNMPAPI_NOOP_);
             return SNMPAPI_FAILURE_;
         }
-        size_t ent_extra = (pSrc && pDst) ? (sizeof(decltype(st.entities)::value_type) + 64u) : 0u;
+        size_t ent_extra = 0;
+        if (pSrc && pDst) {
+            ent_extra = sizeof(decltype(st.entities)::value_type) + 64u;
+            if (st.entities.size() + 2u >= st.entities.bucket_count()) {
+                size_t bc = st.entities.bucket_count() < 16u ? 16u : st.entities.bucket_count();
+                size_t rb = 0;
+                if (!tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+                    !tt::checked_add(ent_extra, rb, &ent_extra)) {
+                    wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                    return SNMPAPI_FAILURE_;
+                }
+            }
+        }
         if (((pSrc || pDst) && !tt::try_hash_insert_probe(st.entities, ent_extra)) ||
             (pCtx && !tt::try_hash_insert_probe(st.contexts)) ||
             (pPdu && !tt::try_hash_insert_probe(st.pdus))) {

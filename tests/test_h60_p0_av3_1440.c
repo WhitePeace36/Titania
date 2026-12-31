@@ -628,7 +628,7 @@ static void test_d2d1_and_dwrite(void *ro_page, FlipCtx *fc)
             pfn_CreateNumSub pNumSub = (pfn_CreateNumSub)vt[22];
             pfn_CreateFSB pCreateFSB = (pfn_CreateFSB)vt[36];
 
-            CHECK(FAILED(pNumSub(dwf, 2 /* NONE */, L"en-US", FALSE, (void **)ro_page)), "CreateNumberSubstitution(RO)");
+            CHECK(pNumSub(dwf, 2 /* NONE */, L"en-US", FALSE, (void **)ro_page) == E_INVALIDARG, "CreateNumberSubstitution(RO) == E_INVALIDARG");
             void *ns = NULL;
             CHECK(SUCCEEDED(pNumSub(dwf, 2, L"en-US", FALSE, &ns)) && ns != NULL, "CreateNumberSubstitution(valid)");
             if (ns) ((IUnkObj *)ns)->lpVtbl->Release(ns);
@@ -666,6 +666,51 @@ static void test_d2d1_and_dwrite(void *ro_page, FlipCtx *fc)
     }
 }
 
+/* ---- 9. powrprof.dll ---- */
+typedef ULONG (WINAPI *pfn_PwrRegSusp)(DWORD, HANDLE, HANDLE *);
+typedef ULONG (WINAPI *pfn_PwrUnregSusp)(HANDLE);
+typedef void (WINAPI *pfn_EffModeCb)(int, void *);
+typedef HRESULT (WINAPI *pfn_PwrRegEff)(ULONG, pfn_EffModeCb, void *, void **);
+typedef HRESULT (WINAPI *pfn_PwrUnregEff)(void *);
+static void WINAPI dummy_eff_cb(int mode, void *ctx) { (void)mode; (void)ctx; }
+
+static void test_powrprof(void *ro_page, FlipCtx *fc)
+{
+    HMODULE m = LoadLibraryA("powrprof.dll");
+    CHECK(m != NULL, "LoadLibrary(powrprof.dll)");
+    if (!m) return;
+    pfn_PwrRegSusp pReg = (pfn_PwrRegSusp)(void *)GetProcAddress(m, "PowerRegisterSuspendResumeNotification");
+    pfn_PwrUnregSusp pUnreg = (pfn_PwrUnregSusp)(void *)GetProcAddress(m, "PowerUnregisterSuspendResumeNotification");
+    pfn_PwrRegEff pRegE = (pfn_PwrRegEff)(void *)GetProcAddress(m, "PowerRegisterForEffectivePowerModeNotifications");
+    pfn_PwrUnregEff pUnregE = (pfn_PwrUnregEff)(void *)GetProcAddress(m, "PowerUnregisterFromEffectivePowerModeNotifications");
+    if (pReg && pUnreg) {
+        CHECK(pReg(0, (HANDLE)(uintptr_t)1, (HANDLE *)ro_page) != 0, "PowerRegisterSuspendResumeNotification(RO)");
+        HANDLE h = NULL;
+        CHECK(pReg(0, (HANDLE)(uintptr_t)1, &h) == 0 && h != NULL, "PowerRegisterSuspendResumeNotification(valid)");
+        if (h) CHECK(pUnreg(h) == 0, "PowerUnregisterSuspendResumeNotification");
+        HANDLE *slot = (HANDLE *)fc->page;
+        for (int i = 0; i < 40; i++) {
+            if (pReg(0, (HANDLE)(uintptr_t)1, slot) == 0) {
+                HANDLE c = *slot;
+                if (c) pUnreg(c);
+            }
+        }
+    }
+    if (pRegE && pUnregE) {
+        CHECK(FAILED(pRegE(1, dummy_eff_cb, NULL, (void **)ro_page)), "PowerRegisterForEffectivePowerModeNotifications(RO)");
+        void *h = NULL;
+        CHECK(SUCCEEDED(pRegE(1, dummy_eff_cb, NULL, &h)) && h != NULL, "PowerRegisterForEffectivePowerModeNotifications(valid)");
+        if (h) CHECK(SUCCEEDED(pUnregE(h)), "PowerUnregisterFromEffectivePowerModeNotifications");
+        void **slot = (void **)fc->page;
+        for (int i = 0; i < 40; i++) {
+            if (SUCCEEDED(pRegE(1, dummy_eff_cb, NULL, slot))) {
+                void *c = *slot;
+                if (c) pUnregE(c);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     void *ro_page = alloc_ro_page();
@@ -685,6 +730,7 @@ int main(void)
     test_imagehlp(ro_page, &fc);
     test_misc_tables(ro_page, &fc);
     test_d2d1_and_dwrite(ro_page, &fc);
+    test_powrprof(ro_page, &fc);
 
     InterlockedExchange(&fc.stop, 1);
     if (th) {

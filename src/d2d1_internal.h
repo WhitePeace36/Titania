@@ -1955,6 +1955,21 @@ static inline HRESULT d2d_publish_out(Out **out, Obj *obj)
 {
     return d2d_publish_out(out, obj, static_cast<Out *>(obj));
 }
+/* Safely poke an already-published COM object to guest *out (releasing outside FLock on failure). */
+template <class Out, class Obj>
+static inline HRESULT d2d_poke_published(Out **out, Obj *obj, HRESULT hr = S_OK)
+{
+    if (FAILED(hr)) {
+        if (obj) obj->Release();
+        return hr;
+    }
+    Out *p = static_cast<Out *>(obj);
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
+        if (obj) obj->Release();
+        return E_POINTER;
+    }
+    return hr;
+}
 /* defined in one of d2d1.cpp and d2d1_target.cpp and used by the other */
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out);
