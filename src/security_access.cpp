@@ -1,5 +1,9 @@
 /* security_access.cpp: access checks, restricted tokens, LSA, the ntdll token calls, ETW, the exports (split from security.cpp) */
 #include "security_internal.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "util/sa_copy.h"
 #include "util/handle_rights.h"
 #include "nls.h"
@@ -1029,7 +1033,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         std::string comp = tt_fp::host_computer_name();
         dom_ok = dname.empty() || dname == u"." || ascii_ieq_u16(dname, comp.c_str()) || ascii_ieq_u16(dname, "localhost");
         if (!dom_ok) {
-            auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameW");
+            auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))TT_CACHED_FN("kernel32", "GetComputerNameW");
             WCHAR *cbuf = (WCHAR *)tt_heap_alloc(64 * sizeof(WCHAR) + sizeof(DWORD), true);
             if (cbuf) {
                 DWORD *clen = (DWORD *)(cbuf + 64);
@@ -1538,7 +1542,7 @@ tt_object *tt_token_import_fd(int fd, uint32_t size)
 typedef BOOL (WINAPI *create_process_w_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
 static BOOL create_process_w(const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 {
-    create_process_w_t cp = (create_process_w_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    create_process_w_t cp = (create_process_w_t)TT_CACHED_FN("kernel32", "CreateProcessW");
     if (!cp) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
     return cp(app, cmd, pa, ta, inh, flags, env, dir, si, pi);
 }
@@ -1766,9 +1770,9 @@ static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u
     typedef LONG (WINAPI *open_t)(HANDLE, const char16_t *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const char16_t *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto reg_open  = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto reg_open  = (open_t)TT_CACHED_FN("advapi32", "RegOpenKeyExW");
+    auto reg_query = (query_t)TT_CACHED_FN("advapi32", "RegQueryValueExW");
+    auto reg_close = (close_t)TT_CACHED_FN("advapi32", "RegCloseKey");
     if (!reg_open || !reg_query || !reg_close) return false;
 
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
@@ -1823,9 +1827,9 @@ static bool lsa_reg_write_rights(const std::u16string &subkey, const std::vector
     typedef LONG (WINAPI *create_t)(HANDLE, const char16_t *, DWORD, char16_t *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const char16_t *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto reg_create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto reg_set    = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto reg_close  = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto reg_create = (create_t)TT_CACHED_FN("advapi32", "RegCreateKeyExW");
+    auto reg_set    = (set_t)TT_CACHED_FN("advapi32", "RegSetValueExW");
+    auto reg_close  = (close_t)TT_CACHED_FN("advapi32", "RegCloseKey");
     if (!reg_create || !reg_set || !reg_close) return false;
 
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
@@ -1860,10 +1864,10 @@ static void lsa_reg_delete_rights(const std::u16string &subkey)
     typedef LONG (WINAPI *delval_t)(HANDLE, const char16_t *);
     typedef LONG (WINAPI *delkey_t)(HANDLE, const char16_t *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto reg_open   = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto reg_delval = (delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-    auto reg_delkey = (delkey_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
-    auto reg_close  = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto reg_open   = (open_t)TT_CACHED_FN("advapi32", "RegOpenKeyExW");
+    auto reg_delval = (delval_t)TT_CACHED_FN("advapi32", "RegDeleteValueW");
+    auto reg_delkey = (delkey_t)TT_CACHED_FN("advapi32", "RegDeleteKeyW");
+    auto reg_close  = (close_t)TT_CACHED_FN("advapi32", "RegCloseKey");
 
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
     if (reg_open && reg_delval && reg_close) {
@@ -2404,7 +2408,7 @@ static WINAPI NTSTATUS_S tt_NtSetInformationToken(HANDLE token_h, int cls, void 
     if (!k) return token_err_to_nt(token_h, err);
     token_unref(k);
     typedef BOOL (WINAPI *sti_t)(HANDLE, int, void *, DWORD);
-    auto fn = (sti_t)tt_builtin_lookup("advapi32", "SetTokenInformation");
+    auto fn = (sti_t)TT_CACHED_FN("advapi32", "SetTokenInformation");
     if (!fn) return (NTSTATUS_S)0xC0000002;
     DWORD saved_err = tt_get_last_error();
     BOOL ok = fn(token_h, cls, info, len);
@@ -2796,7 +2800,7 @@ static void hw_profile(HW_PROFILE_INFOW_ *info)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const char16_t *, const char16_t *, DWORD, DWORD *, void *, DWORD *);
-    get_t get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    get_t get = (get_t)TT_CACHED_FN("advapi32", "RegGetValueW");
     static const char16_t key[] = u"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001";
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
     memset(info, 0, sizeof *info);

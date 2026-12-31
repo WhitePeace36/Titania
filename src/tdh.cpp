@@ -2,6 +2,10 @@
  * Enumerates Titania's live ETW providers (src/etw.cpp), decodes string-only events, formats ETW event
  * properties (TdhFormatProperty), manages manifest paths, and creates/aggregates/cleans up payload filters. */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "util/filetime.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -290,14 +294,14 @@ static std::u16string wevt_format_msg(HMODULE hmod, DWORD msg_id)
 {
     if (!hmod || msg_id == 0xFFFFFFFFu) return {};
     using fmt_msg_t = DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
-    auto pFmt = (fmt_msg_t)tt_builtin_lookup("kernel32", "FormatMessageW");
+    auto pFmt = (fmt_msg_t)TT_CACHED_FN("kernel32", "FormatMessageW");
     if (!pFmt) return {};
     WCHAR *alloc = nullptr;
     /* FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS */
     DWORD n = pFmt(0x00000100u | 0x00000800u | 0x00000200u, hmod, msg_id, 0, (WCHAR *)&alloc, 0, nullptr);
     if (!n || !alloc) return {};
     std::u16string s((const char16_t *)alloc, n);
-    if (auto pFree = (HANDLE (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "LocalFree")) pFree(alloc);
+    if (auto pFree = (HANDLE (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "LocalFree")) pFree(alloc);
     while (!s.empty() && (s.back() == u'\r' || s.back() == u'\n' || s.back() == 0)) s.pop_back();
     return s;
 }
@@ -392,7 +396,7 @@ static bool wevt_read_reg_path(HANDLE hkey, const char16_t *val_name, std::u16st
 {
     out.clear();
     using reg_q_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    auto pQuery = (reg_q_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto pQuery = (reg_q_t)TT_CACHED_FN("advapi32", "RegQueryValueExW");
     if (!pQuery) return false;
     DWORD type = 0, cb = 0;
     if (pQuery(hkey, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb) != 0 ||
@@ -416,7 +420,7 @@ static bool wevt_read_reg_path(HANDLE hkey, const char16_t *val_name, std::u16st
     if (raw.empty()) return false;
     if (type == 2u /* REG_EXPAND_SZ */) {
         using exp_t = DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD);
-        if (auto pExp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW")) {
+        if (auto pExp = (exp_t)TT_CACHED_FN("kernel32", "ExpandEnvironmentStringsW")) {
             DWORD need = pExp((const WCHAR *)raw.c_str(), nullptr, 0);
             if (need > 0) {
                 std::u16string exp;
@@ -442,8 +446,8 @@ static bool wevt_publisher_reg_paths(const GUID &guid, std::u16string &res_path,
     msg_path.clear();
     using reg_open_t  = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     using reg_close_t = LONG (WINAPI *)(HANDLE);
-    auto pOpen  = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto pClose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto pOpen  = (reg_open_t)TT_CACHED_FN("advapi32", "RegOpenKeyExW");
+    auto pClose = (reg_close_t)TT_CACHED_FN("advapi32", "RegCloseKey");
     if (!pOpen || !pClose) return false;
     std::u16string key_path = u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers\\" +
                               tt_utf8_to_u16(tt_guid_format_a(guid, true, true));
@@ -490,12 +494,12 @@ static bool tdh_collect_provider_fields(const GUID &guid, ULONG field_type, std:
     using load_res_t = HANDLE (WINAPI *)(HMODULE, HANDLE);
     using lock_res_t = void *(WINAPI *)(HANDLE);
     using size_res_t = DWORD (WINAPI *)(HMODULE, HANDLE);
-    auto pLoadEx  = (load_ex_t)tt_builtin_lookup("kernel32", "LoadLibraryExW");
-    auto pFreeLib = (free_lib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
-    auto pFindRes = (find_res_t)tt_builtin_lookup("kernel32", "FindResourceW");
-    auto pLoadRes = (load_res_t)tt_builtin_lookup("kernel32", "LoadResource");
-    auto pLockRes = (lock_res_t)tt_builtin_lookup("kernel32", "LockResource");
-    auto pSizeRes = (size_res_t)tt_builtin_lookup("kernel32", "SizeofResource");
+    auto pLoadEx  = (load_ex_t)TT_CACHED_FN("kernel32", "LoadLibraryExW");
+    auto pFreeLib = (free_lib_t)TT_CACHED_FN("kernel32", "FreeLibrary");
+    auto pFindRes = (find_res_t)TT_CACHED_FN("kernel32", "FindResourceW");
+    auto pLoadRes = (load_res_t)TT_CACHED_FN("kernel32", "LoadResource");
+    auto pLockRes = (lock_res_t)TT_CACHED_FN("kernel32", "LockResource");
+    auto pSizeRes = (size_res_t)TT_CACHED_FN("kernel32", "SizeofResource");
     if (!pLoadEx || !pFreeLib || !pFindRes || !pLoadRes || !pLockRes || !pSizeRes) return true;
 
     HMODULE hres = pLoadEx((const WCHAR *)res_path.c_str(), nullptr, 0x00000022u /* LOAD_LIBRARY_AS_DATAFILE | IMAGE_RESOURCE */);

@@ -6,6 +6,10 @@
  * CryptFlushTimeValidObject), and CRL revocation checking (CertDllVerifyRevocation).
  */
 #include "crypt_int.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "http.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
@@ -707,7 +711,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
         if (multi) {
             void *st = store_new_memory();
             if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
-            auto padd = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
+            auto padd = (add_cert_t)TT_CACHED_FN("crypt32", "CertAddEncodedCertificateToStore");
             if (padd(st, 1, der_ptr, (DWORD)der_len, 4 /* REPLACE */, nullptr)) {
                 *ppvObject = st;
                 return true;
@@ -715,17 +719,17 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
             store_close(st);
             /* Try PKCS#7 certificate bag */
             BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
-            void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5 /* PKCS7 */, 0x10001, 0, 0, &b);
+            void *p7st = ((open_st_t)TT_CACHED_FN("crypt32", "CertOpenStore"))((const char *)5 /* PKCS7 */, 0x10001, 0, 0, &b);
             if (p7st) { *ppvObject = p7st; return true; }
             err_out = E_NO_MATCH;
             return false;
         }
-        auto pmk = (mk_cert_t)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
+        auto pmk = (mk_cert_t)TT_CACHED_FN("crypt32", "CertCreateCertificateContext");
         const CERT_CONTEXT *cc = pmk(1, der_ptr, (DWORD)der_len);
         if (cc) { *ppvObject = (void *)cc; return true; }
         /* Fallback: PKCS#7 cert bag -> return first cert */
         BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
-        void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
+        void *p7st = ((open_st_t)TT_CACHED_FN("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
         if (p7st) {
             auto certs = store_certs(p7st);
             store_close(p7st);
@@ -743,13 +747,13 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
         if (multi) {
             void *st = store_new_memory();
             if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
-            auto padd = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
+            auto padd = (add_crl_t)TT_CACHED_FN("crypt32", "CertAddEncodedCRLToStore");
             if (padd(st, 1, der_ptr, (DWORD)der_len, 4, nullptr)) { *ppvObject = st; return true; }
             store_close(st);
             err_out = E_NO_MATCH;
             return false;
         }
-        auto pmk = (mk_crl_t)tt_builtin_lookup("crypt32", "CertCreateCRLContext");
+        auto pmk = (mk_crl_t)TT_CACHED_FN("crypt32", "CertCreateCRLContext");
         const CRL_CONTEXT *crl = pmk(1, der_ptr, (DWORD)der_len);
         if (!crl) { err_out = E_NO_MATCH; return false; }
         *ppvObject = (void *)crl;
@@ -760,13 +764,13 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
         if (multi) {
             void *st = store_new_memory();
             if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
-            auto padd = (add_ctl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCTLToStore");
+            auto padd = (add_ctl_t)TT_CACHED_FN("crypt32", "CertAddEncodedCTLToStore");
             if (padd(st, 0x10001, der_ptr, (DWORD)der_len, 4, nullptr)) { *ppvObject = st; return true; }
             store_close(st);
             err_out = E_NO_MATCH;
             return false;
         }
-        auto pmk = (mk_ctl_t)tt_builtin_lookup("crypt32", "CertCreateCTLContext");
+        auto pmk = (mk_ctl_t)TT_CACHED_FN("crypt32", "CertCreateCTLContext");
         const CTL_CONTEXT *ctl = pmk(0x10001, der_ptr, (DWORD)der_len);
         if (!ctl) { err_out = E_NO_MATCH; return false; }
         *ppvObject = (void *)ctl;
@@ -775,7 +779,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
 
     if (id == 4 /* CONTEXT_OID_PKCS7 */) {
         BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
-        void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &b);
+        void *p7st = ((open_st_t)TT_CACHED_FN("crypt32", "CertOpenStore"))((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &b);
         if (!p7st) { err_out = E_NO_MATCH; return false; }
         *ppvObject = p7st;
         return true;
@@ -784,9 +788,9 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
     if (id == 5 /* CONTEXT_OID_CAPI2_ANY */) {
         void *st = store_new_memory();
         if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
-        auto padd_c = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-        auto padd_r = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
-        auto padd_t = (add_ctl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCTLToStore");
+        auto padd_c = (add_cert_t)TT_CACHED_FN("crypt32", "CertAddEncodedCertificateToStore");
+        auto padd_r = (add_crl_t)TT_CACHED_FN("crypt32", "CertAddEncodedCRLToStore");
+        auto padd_t = (add_ctl_t)TT_CACHED_FN("crypt32", "CertAddEncodedCTLToStore");
         if (padd_c(st, 1, der_ptr, (DWORD)der_len, 4, nullptr) ||
             padd_r(st, 1, der_ptr, (DWORD)der_len, 4, nullptr) ||
             padd_t(st, 0x10001, der_ptr, (DWORD)der_len, 4, nullptr)) {
@@ -795,7 +799,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw
         }
         store_close(st);
         BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
-        void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
+        void *p7st = ((open_st_t)TT_CACHED_FN("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
         if (p7st) { *ppvObject = p7st; return true; }
         err_out = E_NO_MATCH;
         return false;
@@ -892,7 +896,7 @@ int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, con
         !issuer || !tt_peek_copy(&is, issuer, sizeof is) || !is.pCertInfo || !tt_peek_copy(&ii, is.pCertInfo, sizeof ii))
         return -1;
     typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
-    auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
+    auto pcmp = (cmp_t)TT_CACHED_FN("crypt32", "CertCompareCertificateName");
     if (!pcmp || !pcmp(1, &ci.Issuer, &crli.Issuer)) return -1;
     DWORD verr = 0;
     if (!verify_signed_blob(crls.pbCrlEncoded, crls.cbCrlEncoded, &ii.SubjectPublicKeyInfo, &verr))
@@ -960,7 +964,7 @@ bool cert_is_self_signed_verified(const CERT_CONTEXT *cert)
 {
     if (!cert || !cert->pCertInfo || !cert->pbCertEncoded || !cert->cbCertEncoded) return false;
     typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
-    auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
+    auto pcmp = (cmp_t)TT_CACHED_FN("crypt32", "CertCompareCertificateName");
     if (!pcmp || !pcmp(1, &cert->pCertInfo->Issuer, &cert->pCertInfo->Subject)) return false;
     DWORD verr = 0;
     return verify_signed_blob(cert->pbCertEncoded, cert->cbCertEncoded, &cert->pCertInfo->SubjectPublicKeyInfo, &verr);
@@ -970,7 +974,7 @@ const CERT_CONTEXT *find_issuer_in_store(const CERT_CONTEXT *cert, void *store)
 {
     if (!cert || !cert->pCertInfo || !safe_store_is(store)) return nullptr;
     typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
-    auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
+    auto pcmp = (cmp_t)TT_CACHED_FN("crypt32", "CertCompareCertificateName");
     if (!pcmp) return nullptr;
     const CERT_CONTEXT *found = nullptr;
     int sig_budget = 16;   /* signature checks: a store may hold thousands of certificates of one subject name */
@@ -990,7 +994,7 @@ const CERT_CONTEXT *resolve_issuer_cert(const CERT_CONTEXT *cert, DWORD idx, DWO
                                         DWORD cCertStore, void **rgCertStore, void *crl_store)
 {
     typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
-    auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+    auto pdup = (dup_t)TT_CACHED_FN("crypt32", "CertDuplicateCertificateContext");
     if (explicit_issuer && tt_mem_readable(explicit_issuer, sizeof *explicit_issuer) && explicit_issuer->pCertInfo)
         return pdup(explicit_issuer);
     if ((dwFlags & CERT_VERIFY_REV_CHAIN_FLAG_) && idx + 1 < cContext) {
@@ -1554,7 +1558,7 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
         if (!tt_mem_readable(crl, sizeof *crl)) return fail(ERROR_INVALID_PARAMETER);
         if ((dwFlags & CRYPT_DONT_CHECK_TIME_VALIDITY_) || crl_valid_at(crl, when)) {
             typedef const CRL_CONTEXT *(WINAPI *dup_t)(const CRL_CONTEXT *);
-            *ppvObject = (void *)((dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCRLContext"))(crl);
+            *ppvObject = (void *)((dup_t)TT_CACHED_FN("crypt32", "CertDuplicateCRLContext"))(crl);
             return *ppvObject != nullptr;
         }
         url_oid = (const char *)7; /* URL_OID_CRL_FRESHEST_CRL */
@@ -1827,7 +1831,7 @@ static WINAPI BOOL tt_CertDllVerifyCTLUsage(DWORD dwEncodingType, DWORD dwSubjec
                                             void *pVerifyUsagePara, void *pVerifyUsageStatus)
 {
     typedef BOOL (WINAPI *verify_ctl_t)(DWORD, DWORD, void *, const void *, DWORD, void *, void *);
-    auto fn = (verify_ctl_t)tt_builtin_lookup("crypt32", "CertVerifyCTLUsage");
+    auto fn = (verify_ctl_t)TT_CACHED_FN("crypt32", "CertVerifyCTLUsage");
     if (fn) return fn(dwEncodingType, dwSubjectType, pvSubject, pSubjectUsage, dwFlags, pVerifyUsagePara, pVerifyUsageStatus);
     if (!pvSubject || !pVerifyUsageStatus || !tt_mem_writable(pVerifyUsageStatus, sizeof(DWORD) * 4))
         return fail(E_INVALIDARG_);

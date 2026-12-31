@@ -22,6 +22,10 @@
  *    queries (GSUB/GPOS script, language and feature lists), ScriptLayout (UAX #9 rule L2).
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "com.h"
 #include "ui.h"
 #include "util/guest_array.h"
@@ -824,11 +828,11 @@ typedef int (WINAPI *GetLocaleInfoW_t)(DWORD, DWORD, WCHAR *, int);
 static WINAPI __attribute__((noinline)) HRESULT script_record_digit_sub_ms(DWORD lcid, SCRIPT_DIGITSUBSTITUTE_ *sds)
 {
     if (!tt_mem_writable(sds, sizeof(*sds))) return E_INVALIDARG;
-    static GetLocaleInfoW_t gli;
-    if (!gli) gli = (GetLocaleInfoW_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    auto gli = (GetLocaleInfoW_t)TT_CACHED_FN("kernel32", "GetLocaleInfoW");
     typedef DWORD (WINAPI *lcid_t)(void);
     if (lcid == 0x400 /* LOCALE_USER_DEFAULT */ || lcid == 0x800 /* LOCALE_SYSTEM_DEFAULT */ || !lcid) {
-        lcid_t f = (lcid_t)tt_builtin_lookup("kernel32", lcid == 0x800 ? "GetSystemDefaultLCID" : "GetUserDefaultLCID");
+        lcid_t f = (lcid_t)(lcid == 0x800 ? TT_CACHED_FN("kernel32", "GetSystemDefaultLCID")
+                                          : TT_CACHED_FN("kernel32", "GetUserDefaultLCID"));
         lcid = f ? f() : 0x409;
     }
     WCHAR buf[8] = {};
@@ -1141,15 +1145,15 @@ gdi_api gdi;
 pthread_once_t gdi_once = PTHREAD_ONCE_INIT;
 void gdi_load()
 {
-    gdi.GetCurrentObject = (GetCurrentObject_t)tt_builtin_lookup("gdi32", "GetCurrentObject");
-    gdi.GetObjectW = (GetObjectW_t)tt_builtin_lookup("gdi32", "GetObjectW");
-    gdi.GetTextMetricsW = (GetTextMetricsW_t)tt_builtin_lookup("gdi32", "GetTextMetricsW");
-    gdi.GetFontData = (GetFontData_t)tt_builtin_lookup("gdi32", "GetFontData");
-    gdi.GetGlyphIndicesW = (GetGlyphIndicesW_t)tt_builtin_lookup("gdi32", "GetGlyphIndicesW");
-    gdi.GetCharABCWidthsI = (GetCharABCWidthsI_t)tt_builtin_lookup("gdi32", "GetCharABCWidthsI");
-    gdi.GetCharWidthI = (GetCharWidthI_t)tt_builtin_lookup("gdi32", "GetCharWidthI");
-    gdi.GetCharABCWidthsW = (GetCharABCWidthsW_t)tt_builtin_lookup("gdi32", "GetCharABCWidthsW");
-    gdi.ExtTextOutW = (ExtTextOutW_t)tt_builtin_lookup("gdi32", "ExtTextOutW");
+    gdi.GetCurrentObject = (GetCurrentObject_t)TT_CACHED_FN("gdi32", "GetCurrentObject");
+    gdi.GetObjectW = (GetObjectW_t)TT_CACHED_FN("gdi32", "GetObjectW");
+    gdi.GetTextMetricsW = (GetTextMetricsW_t)TT_CACHED_FN("gdi32", "GetTextMetricsW");
+    gdi.GetFontData = (GetFontData_t)TT_CACHED_FN("gdi32", "GetFontData");
+    gdi.GetGlyphIndicesW = (GetGlyphIndicesW_t)TT_CACHED_FN("gdi32", "GetGlyphIndicesW");
+    gdi.GetCharABCWidthsI = (GetCharABCWidthsI_t)TT_CACHED_FN("gdi32", "GetCharABCWidthsI");
+    gdi.GetCharWidthI = (GetCharWidthI_t)TT_CACHED_FN("gdi32", "GetCharWidthI");
+    gdi.GetCharABCWidthsW = (GetCharABCWidthsW_t)TT_CACHED_FN("gdi32", "GetCharABCWidthsW");
+    gdi.ExtTextOutW = (ExtTextOutW_t)TT_CACHED_FN("gdi32", "ExtTextOutW");
 }
 
 /* bounds checks that cannot wrap with a 32-bit size_t (offsets from the font reach 2^32) */
@@ -3223,10 +3227,10 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_out_ms(void *ssa, 
     int n = (int)d->text.size();
     min_sel = std::max(min_sel, 0); max_sel = std::min(max_sel, n);
     if (min_sel >= max_sel || disabled) return S_OK;
-    UI("gdi32", SetTextColor, DWORD (WINAPI *)(HDC, DWORD));
-    UI("gdi32", SetBkColor, DWORD (WINAPI *)(HDC, DWORD));
-    UI("gdi32", SetBkMode, int (WINAPI *)(HDC, int));
-    UI("user32", GetSysColor, DWORD (WINAPI *)(int));
+    auto SetTextColor_ = (DWORD (WINAPI *)(HDC, DWORD))TT_CACHED_FN("gdi32", "SetTextColor");
+    auto SetBkColor_ = (DWORD (WINAPI *)(HDC, DWORD))TT_CACHED_FN("gdi32", "SetBkColor");
+    auto SetBkMode_ = (int (WINAPI *)(HDC, int))TT_CACHED_FN("gdi32", "SetBkMode");
+    auto GetSysColor_ = (DWORD (WINAPI *)(int))TT_CACHED_FN("user32", "GetSysColor");
     DWORD old_text = SetTextColor_(hdc, GetSysColor_(14 /* COLOR_HIGHLIGHTTEXT */));
     DWORD old_bk = SetBkColor_(hdc, GetSysColor_(13 /* COLOR_HIGHLIGHT */));
     int old_mode = SetBkMode_(hdc, 2 /* OPAQUE */);

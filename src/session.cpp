@@ -4,6 +4,10 @@
  * combase), handle comparison and the precise interrupt-time queries.
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/guest_copy.h"
@@ -958,9 +962,9 @@ static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, 
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
     typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
     typedef BOOL (WINAPI *close_t)(HANDLE);
-    auto pOpt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
-    auto pDup = (dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx");
-    auto pClose = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto pOpt = (opt_t)TT_CACHED_FN("advapi32", "OpenProcessToken");
+    auto pDup = (dup_t)TT_CACHED_FN("advapi32", "DuplicateTokenEx");
+    auto pClose = (close_t)TT_CACHED_FN("kernel32", "CloseHandle");
     if (!pOpt || !pDup || !pClose) return ST_NOT_SUPPORTED_;
 
     HANDLE ptok = nullptr, new_tok = nullptr;
@@ -2030,7 +2034,7 @@ typedef int (WINAPI *mbt_t)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
 int wts_show(const wts_msg &m)
 {
     static const WCHAR empty[1] = { 0 };
-    mbt_t box = (mbt_t)tt_builtin_lookup("user32", "MessageBoxTimeoutW");
+    mbt_t box = (mbt_t)TT_CACHED_FN("user32", "MessageBoxTimeoutW");
     return box(nullptr, m.text ? m.text : empty, m.title ? m.title : empty, m.style | 0x40000 /* MB_TOPMOST */, 0, m.ms);
 }
 WINAPI DWORD wts_box_thread(void *p)
@@ -2051,7 +2055,7 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     if (session == 0) {
         typedef void (WINAPI *sleep_t)(DWORD);
-        if (wait && timeout) ((sleep_t)tt_builtin_lookup("kernel32", "Sleep"))(timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000);
+        if (wait && timeout) ((sleep_t)TT_CACHED_FN("kernel32", "Sleep"))(timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000);
         DWORD resp = wait ? 32000 /* IDTIMEOUT */ : 32001 /* IDASYNC */;
         if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
@@ -2085,10 +2089,10 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
         return TRUE;
     }
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 0, wts_box_thread, m, 0, nullptr);
+    HANDLE t = ((ct_t)TT_CACHED_FN("kernel32", "CreateThread"))(nullptr, 0, wts_box_thread, m, 0, nullptr);
     if (!t) { m_undo.end(); delete m; return FALSE; }
     m_undo.end();
-    ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(t);
+    ((BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "CloseHandle"))(t);
     DWORD resp = 32001;   /* IDASYNC */
     if (!tt_poke_copy(response, &resp, sizeof resp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
@@ -2106,7 +2110,7 @@ static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DW
     }
     /* the ANSI code page, as Windows converts */
     typedef int (WINAPI *mb_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
-    mb_t mb = (mb_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+    mb_t mb = (mb_t)TT_CACHED_FN("kernel32", "MultiByteToWideChar");
     WCHAR *wt = title_len ? (WCHAR *)calloc(title_len, sizeof(WCHAR)) : nullptr;
     if (title_len && !wt) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo wt_undo(wt, free);
@@ -2252,10 +2256,10 @@ static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code
     if (pid > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     typedef BOOL (WINAPI *termp_t)(HANDLE, UINT);
     typedef BOOL (WINAPI *close_t)(HANDLE);
-    termp_t termp = (termp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
+    termp_t termp = (termp_t)TT_CACHED_FN("kernel32", "TerminateProcess");
     const DWORD lpid = tt_linux_id(pid);
     if (lpid == (DWORD)getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
-    close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    close_t closeh = (close_t)TT_CACHED_FN("kernel32", "CloseHandle");
     if (!termp || !closeh) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     /* TKS-4: keep main's answer (integrity check + tt_spawn_open without cross-process DACL refusal until recorded) */
     extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
@@ -2890,12 +2894,12 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
     typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
     typedef BOOL (WINAPI *info_t)(HANDLE, int, void *, DWORD, DWORD *);
     typedef BOOL (WINAPI *close_t)(HANDLE);
-    close_t close = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    info_t info = (info_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
+    close_t close = (close_t)TT_CACHED_FN("kernel32", "CloseHandle");
+    info_t info = (info_t)TT_CACHED_FN("advapi32", "GetTokenInformation");
     HANDLE tok = nullptr;
-    if (!((opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken"))((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &tok)) return FALSE;
+    if (!((opt_t)TT_CACHED_FN("advapi32", "OpenProcessToken"))((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &tok)) return FALSE;
     HANDLE dup = nullptr;
-    BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &dup);
+    BOOL ok = ((dup_t)TT_CACHED_FN("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &dup);
     close(tok);
     if (!ok) return FALSE;
     extern void tt_token_of_user(HANDLE h);
@@ -2906,7 +2910,7 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
         HANDLE linked = nullptr;
         if (info(dup, 19 /* TokenLinkedToken */, &linked, sizeof linked, &got) && linked) {
             HANDLE ldup = nullptr;
-            if (((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(linked, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &ldup)) {
+            if (((dup_t)TT_CACHED_FN("advapi32", "DuplicateTokenEx"))(linked, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &ldup)) {
                 close(dup);
                 dup = ldup;
             }
@@ -2914,7 +2918,7 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
         }
     }
     DWORD console = 1;   /* the token is the console session's: CreateProcessAsUser with it starts a session-1 program */
-    if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(dup, 12 /* TokenSessionId */, &console, sizeof console)) {
+    if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))TT_CACHED_FN("advapi32", "SetTokenInformation"))(dup, 12 /* TokenSessionId */, &console, sizeof console)) {
         DWORD e = tt_get_last_error(); close(dup); tt_set_last_error(e); return FALSE;
     }
     if (!tt_poke_copy(out, &dup, sizeof dup)) {

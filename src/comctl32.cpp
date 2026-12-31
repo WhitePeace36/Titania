@@ -10,6 +10,13 @@
  * drawing them goes through DrawIconEx/BitBlt. Task dialogs are shown as message boxes.
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
+#define U32_FN(name) TT_CACHED_FN("user32", name)
+#define G32_FN(name) TT_CACHED_FN("gdi32", name)
+#define A32_FN(name) TT_CACHED_FN("advapi32", name)
 #include "fingerprint.h"
 #include "user.h"
 #include "com.h"
@@ -52,10 +59,6 @@ typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
 typedef LRESULT (WINAPI *SUBCLASSPROC_)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
-namespace {
-template <class F> F u32(const char *name) { return (F)tt_builtin_lookup("user32", name); }
-template <class F> F g32(const char *name) { return (F)tt_builtin_lookup("gdi32", name); }
-}
 
 /* ================================================================== registration */
 
@@ -274,7 +277,7 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
 {
     (void)self;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-    auto pSm = u32<sm_t>("SendMessageW");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
     if (!pSm) return 0;
     auto alive = [&]() -> bool { return !ps->dead; };
     const bool is64 = sizeof(void *) == 8;
@@ -568,8 +571,8 @@ void pager_recalc(HWND h, pager_state *ps)
 {
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
-    auto pSwp = u32<swp_t>("SetWindowPos");
-    auto pGcr = u32<gcr_t>("GetClientRect");
+    auto pSwp = (swp_t)U32_FN("SetWindowPos");
+    auto pGcr = (gcr_t)U32_FN("GetClientRect");
     if (!pSwp) return;
     pSwp(h, nullptr, 0, 0, 0, 0, 0x0037 /* SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED */);
     if (ps->dead) return;
@@ -598,10 +601,10 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     pager_state *ps = ref.get();
     switch (m) {
     case 0x007D /* WM_STYLECHANGED */:
-        if (auto pRw = u32<BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT)>("RedrawWindow")) pRw(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
+        if (auto pRw = (BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT))U32_FN("RedrawWindow")) pRw(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
         return 0;
     case 0x031A /* WM_THEMECHANGED */:
-        if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
+        if (auto pIr = (BOOL (WINAPI *)(HWND, const RECT *, BOOL))U32_FN("InvalidateRect")) pIr(h, nullptr, TRUE);
         return 0;
     case 0x0014 /* WM_ERASEBKGND */: {
         if (HWND par = pGp ? pGp(h) : nullptr; par && pSm) return pSm(par, 0x0014, wp, lp);
@@ -814,11 +817,11 @@ static UINT rebar_measure_text(HWND h, rebar_state *rs, const std::u16string &s)
     typedef HANDLE (WINAPI *gso_t)(int);
     struct SIZE_RB_ { LONG cx, cy; };
     typedef BOOL (WINAPI *gtep_t)(HANDLE, const WCHAR *, int, SIZE_RB_ *);
-    auto pCcdc = (ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC");
-    auto pDdc = (ddc_t)tt_builtin_lookup("gdi32", "DeleteDC");
-    auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
-    auto pGso = (gso_t)tt_builtin_lookup("gdi32", "GetStockObject");
-    auto pGtep = (gtep_t)tt_builtin_lookup("gdi32", "GetTextExtentPoint32W");
+    auto pCcdc = (ccdc_t)TT_CACHED_FN("gdi32", "CreateCompatibleDC");
+    auto pDdc = (ddc_t)TT_CACHED_FN("gdi32", "DeleteDC");
+    auto pSo = (so_t)TT_CACHED_FN("gdi32", "SelectObject");
+    auto pGso = (gso_t)TT_CACHED_FN("gdi32", "GetStockObject");
+    auto pGtep = (gtep_t)TT_CACHED_FN("gdi32", "GetTextExtentPoint32W");
     if (!pCcdc || !pDdc || !pGtep) return (UINT)(s.size() * 8);
     HANDLE dc = pCcdc(nullptr);
     if (!dc) return (UINT)(s.size() * 8);
@@ -849,11 +852,11 @@ static int rebar_font_height(HWND h, rebar_state *rs)
     typedef HANDLE (WINAPI *gso_t)(int);
     struct TM_RB_ { LONG tmHeight; BYTE pad[56]; };
     typedef BOOL (WINAPI *gtm_t)(HANDLE, TM_RB_ *);
-    auto pGdc = u32<gdc_t>("GetDC");
-    auto pRdc = u32<rdc_t>("ReleaseDC");
-    auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
-    auto pGso = (gso_t)tt_builtin_lookup("gdi32", "GetStockObject");
-    auto pGtm = (gtm_t)tt_builtin_lookup("gdi32", "GetTextMetricsW");
+    auto pGdc = (gdc_t)U32_FN("GetDC");
+    auto pRdc = (rdc_t)U32_FN("ReleaseDC");
+    auto pSo = (so_t)TT_CACHED_FN("gdi32", "SelectObject");
+    auto pGso = (gso_t)TT_CACHED_FN("gdi32", "GetStockObject");
+    auto pGtm = (gtm_t)TT_CACHED_FN("gdi32", "GetTextMetricsW");
     if (!pGdc || !pRdc || !pGtm) return 16;
     HANDLE dc = pGdc(h);
     if (!dc) return 16;
@@ -916,13 +919,13 @@ static void rebar_sync_window_size(HWND h, rebar_state *rs, DWORD style, int tot
     typedef BOOL (WINAPI *mwp_t)(HWND, HWND, POINT *, UINT);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
-    auto pGp = u32<gp_t>("GetParent");
-    auto pGcr = u32<gcr_t>("GetClientRect");
-    auto pGwr = u32<gwr_t>("GetWindowRect");
-    auto pSwp = u32<swp_t>("SetWindowPos");
-    auto pMwp = u32<mwp_t>("MapWindowPoints");
-    auto pSm = u32<sm_t>("SendMessageW");
-    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
+    auto pGp = (gp_t)U32_FN("GetParent");
+    auto pGcr = (gcr_t)U32_FN("GetClientRect");
+    auto pGwr = (gwr_t)U32_FN("GetWindowRect");
+    auto pSwp = (swp_t)U32_FN("SetWindowPos");
+    auto pMwp = (mwp_t)U32_FN("MapWindowPoints");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
+    auto pGwlp = (gwlp_t)U32_FN("GetWindowLongPtrW");
     if (!pGp || !pGcr || !pGwr || !pSwp) return;
 
     bool vert = (style & 0x0080u /* CCS_VERT */) != 0;
@@ -989,9 +992,9 @@ static void rebar_layout(HWND h, rebar_state *rs, bool update_size, bool notify_
     typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef HWND (WINAPI *gp_t)(HWND);
-    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
-    auto pGcr = u32<gcr_t>("GetClientRect");
-    auto pGp = u32<gp_t>("GetParent");
+    auto pGwlp = (gwlp_t)U32_FN("GetWindowLongPtrW");
+    auto pGcr = (gcr_t)U32_FN("GetClientRect");
+    auto pGp = (gp_t)U32_FN("GetParent");
     DWORD style = pGwlp ? (DWORD)pGwlp(h, -16 /* GWL_STYLE */) : 0;
     bool vert = (style & 0x0080u /* CCS_VERT */) != 0;
     bool noresize = (style & 0x0004u /* CCS_NORESIZE */) != 0;
@@ -1108,7 +1111,7 @@ static void rebar_max_min_band(HWND h, rebar_state *rs, size_t idx, bool maximiz
     for (size_t j = 0; j < row_bands.size(); j++) if (row_bands[j] == idx) { pos = j; break; }
 
     typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
-    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
+    auto pGwlp = (gwlp_t)U32_FN("GetWindowLongPtrW");
     DWORD style = pGwlp ? (DWORD)pGwlp(h, -16) : 0;
     int sep = (style & 0x0400u) ? 2 : 0;
     int avail = rs->bar_extent - (int)(row_bands.size() - 1) * sep;
@@ -1270,7 +1273,7 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (!noresize) {
                 RECT pr = {};
                 if (HWND par = pGp ? pGp(h) : nullptr) {
-                    if (auto pGcr = u32<BOOL (WINAPI *)(HWND, RECT *)>("GetClientRect")) pGcr(par, &pr);
+                    if (auto pGcr = (BOOL (WINAPI *)(HWND, RECT *))U32_FN("GetClientRect")) pGcr(par, &pr);
                 }
                 if (!(wp_s->flags & 1u /* SWP_NOSIZE */)) {
                     if (!vert) {
@@ -1353,7 +1356,7 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             rs->img_w = rs->img_h = 0;
             if (rs->himl) {
                 typedef BOOL (WINAPI *gis_t)(HANDLE, int *, int *);
-                if (auto pGis = (gis_t)tt_builtin_lookup("comctl32", "ImageList_GetIconSize"))
+                if (auto pGis = (gis_t)TT_CACHED_FN("comctl32", "ImageList_GetIconSize"))
                     pGis(rs->himl, &rs->img_w, &rs->img_h);
             }
             rebar_layout(h, rs, true, true);
@@ -1575,7 +1578,7 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     typedef HWND (WINAPI *sf_t)(HWND);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef BOOL (WINAPI *mw_t)(HWND, int, int, int, int, BOOL);
-    auto pDwp = u32<dwp_t>("DefWindowProcW");
+    auto pDwp = (dwp_t)U32_FN("DefWindowProcW");
     tt::CtlRef<ipaddr_state> ref = tt::ctl_pin<ipaddr_state>(h);
     ipaddr_state *st = ref.get();
     if (m == 0x0081 /* WM_NCCREATE */) {
@@ -1585,8 +1588,8 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
     if (m == 0x0001 /* WM_CREATE */ && st) {
-        auto pCw = u32<cw_t>("CreateWindowExW");
-        auto pSm = u32<sm_t>("SendMessageW");
+        auto pCw = (cw_t)U32_FN("CreateWindowExW");
+        auto pSm = (sm_t)U32_FN("SendMessageW");
         static const WCHAR kEdit[] = { 'E', 'd', 'i', 't', 0 };
         if (pCw) {
             for (int i = 0; i < 4; i++) {
@@ -1604,8 +1607,8 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (m == 0x0005 /* WM_SIZE */ && st) {
-        auto pGcr = u32<gcr_t>("GetClientRect");
-        auto pMw = u32<mw_t>("MoveWindow");
+        auto pGcr = (gcr_t)U32_FN("GetClientRect");
+        auto pMw = (mw_t)U32_FN("MoveWindow");
         RECT rc = {};
         if (pGcr && pMw && pGcr(h, &rc)) {
             int w = std::max(0, (int)(rc.right - rc.left));
@@ -1625,7 +1628,7 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (m == 0x0082 /* WM_NCDESTROY */) {
         if (st && st->font) {
             typedef BOOL (WINAPI *do_t)(HANDLE);
-            if (auto pDo = (do_t)tt_builtin_lookup("gdi32", "DeleteObject")) pDo(st->font);
+            if (auto pDo = (do_t)TT_CACHED_FN("gdi32", "DeleteObject")) pDo(st->font);
             st->font = nullptr;
         }
         tt::ctl_detach<ipaddr_state>(h);
@@ -1656,8 +1659,8 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return fmt_ip(tmp, sizeof(tmp));
     }
     case 0x0007: /* WM_SETFOCUS */ {
-        auto pSf = u32<sf_t>("SetFocus");
-        auto pSm = u32<sm_t>("SendMessageW");
+        auto pSf = (sf_t)U32_FN("SetFocus");
+        auto pSm = (sm_t)U32_FN("SendMessageW");
         HWND ed = st->edits[0];
         if (ed) {
             if (pSf) pSf(ed);
@@ -1667,7 +1670,7 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0030: /* WM_SETFONT */ {
         st->font = (HANDLE)wp;
-        auto pSm = u32<sm_t>("SendMessageW");
+        auto pSm = (sm_t)U32_FN("SendMessageW");
         if (pSm) {
             for (int i = 0; i < 4; i++) {
                 if (st->dead) break;
@@ -1683,10 +1686,10 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0031: /* WM_GETFONT */
         return 0;
     case 0x031A: /* WM_THEMECHANGED */
-        if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
+        if (auto pIr = (BOOL (WINAPI *)(HWND, const RECT *, BOOL))U32_FN("InvalidateRect")) pIr(h, nullptr, TRUE);
         return 0;
     case 0x0464: /* IPM_CLEARADDRESS */ {
-        auto pSwt = u32<swt_t>("SetWindowTextW");
+        auto pSwt = (swt_t)U32_FN("SetWindowTextW");
         static const WCHAR kEmpty[] = { 0 };
         for (int i = 0; i < 4; i++) {
             if (st->dead) break;
@@ -1702,7 +1705,7 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0465: /* IPM_SETADDRESS */ {
         DWORD addr = (DWORD)lp;
-        auto pSwt = u32<swt_t>("SetWindowTextW");
+        auto pSwt = (swt_t)U32_FN("SetWindowTextW");
         for (int i = 0; i < 4; i++) {
             if (st->dead) break;
             BYTE v = (BYTE)((addr >> ((3 - i) * 8)) & 0xFFu);
@@ -1745,8 +1748,8 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0468: /* IPM_SETFOCUS */ {
         int idx = (wp < 4) ? (int)wp : 0;
-        auto pSf = u32<sf_t>("SetFocus");
-        auto pSm = u32<sm_t>("SendMessageW");
+        auto pSf = (sf_t)U32_FN("SetFocus");
+        auto pSm = (sm_t)U32_FN("SendMessageW");
         HWND ed = st->edits[idx];
         if (ed) {
             if (pSf) pSf(ed);
@@ -1799,8 +1802,8 @@ static bool dt_to_ft(const SYSTEMTIME_DT_ &st, uint64_t &ft_out, WORD *dow_out =
 {
     typedef BOOL (WINAPI *st2ft_t)(const SYSTEMTIME_DT_ *, FILETIME_DT_ *);
     typedef BOOL (WINAPI *ft2st_t)(const FILETIME_DT_ *, SYSTEMTIME_DT_ *);
-    auto pS2F = (st2ft_t)tt_builtin_lookup("kernel32", "SystemTimeToFileTime");
-    auto pF2S = (ft2st_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime");
+    auto pS2F = (st2ft_t)TT_CACHED_FN("kernel32", "SystemTimeToFileTime");
+    auto pF2S = (ft2st_t)TT_CACHED_FN("kernel32", "FileTimeToSystemTime");
     if (!pS2F || st.wYear < 1601 || st.wYear > 30827) return false;
     FILETIME_DT_ ft = {};
     if (!pS2F(&st, &ft)) return false;
@@ -1815,18 +1818,18 @@ static bool dt_to_ft(const SYSTEMTIME_DT_ &st, uint64_t &ft_out, WORD *dow_out =
 static std::u16string dt_format_text(HWND h, const datetime_state *st)
 {
     typedef LONG (WINAPI *gwl_t)(HWND, int);
-    auto pGwl = u32<gwl_t>("GetWindowLongW");
+    auto pGwl = (gwl_t)U32_FN("GetWindowLongW");
     DWORD style = pGwl ? (DWORD)pGwl(h, -16 /* GWL_STYLE */) : 0;
     if (st->fmt.empty()) {
         WCHAR buf[128] = {};
         if ((style & 0x0Cu) == 0x08u /* DTS_TIMEFORMAT */) {
             typedef int (WINAPI *gtf_t)(DWORD, DWORD, const SYSTEMTIME_DT_ *, const WCHAR *, WCHAR *, int);
-            auto pGtf = (gtf_t)tt_builtin_lookup("kernel32", "GetTimeFormatW");
+            auto pGtf = (gtf_t)TT_CACHED_FN("kernel32", "GetTimeFormatW");
             int n = pGtf ? pGtf(0x0400 /* LOCALE_USER_DEFAULT */, 0, &st->cur, nullptr, buf, 128) : 0;
             if (n > 1) return std::u16string((const char16_t *)buf, (size_t)(n - 1));
         } else {
             typedef int (WINAPI *gdf_t)(DWORD, DWORD, const SYSTEMTIME_DT_ *, const WCHAR *, WCHAR *, int);
-            auto pGdf = (gdf_t)tt_builtin_lookup("kernel32", "GetDateFormatW");
+            auto pGdf = (gdf_t)TT_CACHED_FN("kernel32", "GetDateFormatW");
             DWORD df = (style & 0x04u /* DTS_LONGDATEFORMAT */) ? 2u : 0u;
             int n = pGdf ? pGdf(0x0400 /* LOCALE_USER_DEFAULT */, df, &st->cur, nullptr, buf, 128) : 0;
             if (n > 1) return std::u16string((const char16_t *)buf, (size_t)(n - 1));
@@ -1909,7 +1912,7 @@ static std::u16string dt_format_text(HWND h, const datetime_state *st)
 static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
-    auto pDwp = u32<dwp_t>("DefWindowProcW");
+    auto pDwp = (dwp_t)U32_FN("DefWindowProcW");
     tt::CtlRef<datetime_state> ref = tt::ctl_pin<datetime_state>(h);
     datetime_state *st = ref.get();
     if (m == 0x0081 /* WM_NCCREATE */) {
@@ -1917,7 +1920,7 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!st) return FALSE;
         ref = tt::CtlRef<datetime_state>(st);
         typedef void (WINAPI *glt_t)(SYSTEMTIME_DT_ *);
-        auto pGlt = (glt_t)tt_builtin_lookup("kernel32", "GetLocalTime");
+        auto pGlt = (glt_t)TT_CACHED_FN("kernel32", "GetLocalTime");
         if (pGlt) pGlt(&st->cur);
         struct CSW_ { void *lpCreateParams; HINSTANCE hInstance; HANDLE hMenu; HWND hwndParent; int cy, cx, y, x; LONG style; const WCHAR *lpszName; const WCHAR *lpszClass; DWORD dwExStyle; };
         CSW_ copy = {};
@@ -1970,7 +1973,7 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0031: /* WM_GETFONT */
         return (LRESULT)st->font;
     case 0x031A: /* WM_THEMECHANGED */
-        if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
+        if (auto pIr = (BOOL (WINAPI *)(HWND, const RECT *, BOOL))U32_FN("InvalidateRect")) pIr(h, nullptr, TRUE);
         return 0;
     case 0x1001: /* DTM_GETSYSTEMTIME */ {
         if (st->is_none) return 1 /* GDT_NONE */;
@@ -2100,10 +2103,10 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         typedef int (WINAPI *rdc_t)(HWND, HANDLE);
         typedef HANDLE (WINAPI *so_t)(HANDLE, HANDLE);
         typedef BOOL (WINAPI *gtep_t)(HANDLE, const WCHAR *, int, SIZE_DT_ *);
-        auto pGdc = u32<gdc_t>("GetDC");
-        auto pRdc = u32<rdc_t>("ReleaseDC");
-        auto pSo = g32<so_t>("SelectObject");
-        auto pGtep = g32<gtep_t>("GetTextExtentPoint32W");
+        auto pGdc = (gdc_t)U32_FN("GetDC");
+        auto pRdc = (rdc_t)U32_FN("ReleaseDC");
+        auto pSo = (so_t)G32_FN("SelectObject");
+        auto pGtep = (gtep_t)G32_FN("GetTextExtentPoint32W");
         if (pGdc && pRdc && pGtep) {
             HANDLE dc = pGdc(h);
             if (dc) {
@@ -2176,7 +2179,7 @@ static HWND comboex_notify_target(comboex_state *s)
     if (!s) return nullptr;
     if (s->notify_hwnd) return s->notify_hwnd;
     typedef HWND (WINAPI *gp_t)(HWND);
-    auto pGp = u32<gp_t>("GetParent");
+    auto pGp = (gp_t)U32_FN("GetParent");
     HWND gp = pGp ? pGp(s->hwnd) : nullptr;
     return gp ? gp : s->parent;
 }
@@ -2186,8 +2189,8 @@ static void comboex_send_endedit(comboex_state *s, int sel, int why)
     if (!par) return;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef int (WINAPI *gci_t)(HWND);
-    auto pSm = u32<sm_t>("SendMessageW");
-    auto pId = u32<gci_t>("GetDlgCtrlID");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
+    auto pId = (gci_t)U32_FN("GetDlgCtrlID");
     if (!pSm) return;
     UINT_PTR id = pId ? (UINT_PTR)pId(s->hwnd) : 0;
     WCHAR wbuf[260] = {};
@@ -2265,15 +2268,15 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *);
     typedef BOOL (WINAPI *ss_t)(HWND, void *, UINT_PTR, DWORD_PTR);
     typedef int (WINAPI *gci_t)(HWND);
-    auto pSm = u32<sm_t>("SendMessageW");
-    auto pSmA = u32<sm_t>("SendMessageA");
-    auto pDwp = u32<dwp_t>("DefWindowProcW");
-    auto pSwp = u32<swp_t>("SetWindowPos");
-    auto pGwr = u32<gr_t>("GetWindowRect");
-    auto pGcr = u32<gr_t>("GetClientRect");
-    auto pSf = u32<sf_t>("SetFocus");
-    auto pCw = u32<cw_t>("CreateWindowExW");
-    auto pId = u32<gci_t>("GetDlgCtrlID");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
+    auto pSmA = (sm_t)U32_FN("SendMessageA");
+    auto pDwp = (dwp_t)U32_FN("DefWindowProcW");
+    auto pSwp = (swp_t)U32_FN("SetWindowPos");
+    auto pGwr = (gr_t)U32_FN("GetWindowRect");
+    auto pGcr = (gr_t)U32_FN("GetClientRect");
+    auto pSf = (sf_t)U32_FN("SetFocus");
+    auto pCw = (cw_t)U32_FN("CreateWindowExW");
+    auto pId = (gci_t)U32_FN("GetDlgCtrlID");
     if (m == 0x0081 /* WM_NCCREATE */) {
         struct CS_ { void *p; HINSTANCE i; HMENU m; HWND par; int cy, cx, y, x; LONG st; const void *n, *c; DWORD ex; };
         CS_ cs = {};
@@ -2596,7 +2599,7 @@ static bool register_one_class(size_t i, bool v6)
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef WORD (WINAPI *rc_t)(const WNDCLASSW_ *);
     static void *rc_slot_; rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "user32", "RegisterClassW");
-    dwp_t dwp = u32<dwp_t>("DefWindowProcW");
+    dwp_t dwp = (dwp_t)U32_FN("DefWindowProcW");
     if (!rc || !dwp || i >= sizeof(class_names) / sizeof(*class_names)) return false;
     const char *n = class_names[i];
     if (!strcmp(n, "SysLink") && !v6) return false;
@@ -2617,7 +2620,7 @@ static bool register_one_class(size_t i, bool v6)
     WNDCLASSW_ wc = {};
     wc.style = 0x4000 /* CS_GLOBALCLASS */ | st; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
     for (const auto &p : procs) if (!strcmp(n, p.name)) wc.proc = p.proc();
-    if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
+    if (wc.proc != (WNDPROC_)dwp) wc.cursor = ((HANDLE (WINAPI *)(HINSTANCE, const WCHAR *))U32_FN("LoadCursorW"))(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
     DWORD saved_gle = tt_get_last_error();
     WORD atom = rc(&wc);
     bool ok = atom != 0 || tt_get_last_error() == 1410 /* ERROR_CLASS_ALREADY_EXISTS */;
@@ -2671,7 +2674,7 @@ bool tt_comctl32_register(const WCHAR *name)
 bool comctl_v6_active()
 {
     typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
-    if (auto pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW")) {
+    if (auto pFind = (facss_t)TT_CACHED_FN("kernel32", "FindActCtxSectionStringW")) {
         struct { ULONG cbSize; DWORD pad[31]; } kd = {};
         kd.cbSize = sizeof kd;
         DWORD saved = tt_get_last_error();
@@ -3637,9 +3640,9 @@ struct il_draw_cache {
         typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
         typedef BOOL (WINAPI *dd_t)(HDC);
         typedef BOOL (WINAPI *do_t)(HANDLE);
-        auto pSo = g32<so_t>("SelectObject");
-        auto pDd = g32<dd_t>("DeleteDC");
-        auto pDo = g32<do_t>("DeleteObject");
+        auto pSo = (so_t)G32_FN("SelectObject");
+        auto pDd = (dd_t)G32_FN("DeleteDC");
+        auto pDo = (do_t)G32_FN("DeleteObject");
         if (tmp_dc) {
             if (pSo && tmp_old) pSo(tmp_dc, tmp_old);
             if (pDd) pDd(tmp_dc);
@@ -3662,7 +3665,7 @@ static void il_free_atlas(imagelist *p)
 {
     if (!p) return;
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto del = g32<do_t>("DeleteObject");
+    auto del = (do_t)G32_FN("DeleteObject");
     if (p->atlas_bmp && del) del(p->atlas_bmp);
     if (p->atlas_mask && del) del(p->atlas_mask);
     p->atlas_bmp = nullptr; p->atlas_mask = nullptr; p->atlas_dirty = true;
@@ -3717,17 +3720,17 @@ void il_init_default_palette(imagelist *p)
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
+    auto pDo = (do_t)G32_FN("DeleteObject");
     if (!pCcdc || !pDd || !pDo) return;
     HDC dc = pCcdc(NULL);
     if (!dc) return;
     if (bpp == 4) {
         typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
         typedef int (WINAPI *gdib_t)(HDC, HANDLE, UINT, UINT, void *, void *, UINT);
-        auto pCb = g32<cb_t>("CreateBitmap");
-        auto pGdib = g32<gdib_t>("GetDIBits");
+        auto pCb = (cb_t)G32_FN("CreateBitmap");
+        auto pGdib = (gdib_t)G32_FN("GetDIBits");
         if (pCb && pGdib) {
             HANDLE tmp = pCb(1, 1, 1, 1, NULL);
             if (tmp) {
@@ -3742,8 +3745,8 @@ void il_init_default_palette(imagelist *p)
     } else {
         typedef HANDLE (WINAPI *chp_t)(HDC);
         typedef UINT (WINAPI *gpe_t)(HANDLE, UINT, UINT, void *);
-        auto pChp = g32<chp_t>("CreateHalftonePalette");
-        auto pGpe = g32<gpe_t>("GetPaletteEntries");
+        auto pChp = (chp_t)G32_FN("CreateHalftonePalette");
+        auto pGpe = (gpe_t)G32_FN("GetPaletteEntries");
         if (pChp && pGpe) {
             HANDLE pal = pChp(dc);
             if (pal) {
@@ -3762,16 +3765,16 @@ HANDLE il_create_bitmap(const imagelist *p, int w, int h)
     if (w <= 0 || h <= 0) return nullptr;
     if ((p->flags & 0xFEu) == 0xFEu /* ILC_COLORDDB */) {
         typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
-        auto pCb = g32<cb_t>("CreateBitmap");
+        auto pCb = (cb_t)G32_FN("CreateBitmap");
         return pCb ? pCb(w, h, 1, 32, NULL) : nullptr;
     }
     int bpp = il_effective_bpp(p->flags);
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     typedef BOOL (WINAPI *dd_t)(HDC);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCdib = g32<cdib_t>("CreateDIBSection");
-    auto pDd = g32<dd_t>("DeleteDC");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pCdib = (cdib_t)G32_FN("CreateDIBSection");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
     if (!pCcdc || !pCdib || !pDd) return nullptr;
     struct { DWORD sz; LONG w, h; WORD pl, bc; DWORD comp, img; LONG xp, yp; DWORD cu, ci; DWORD pal[256]; } bmi = {};
     bmi.sz = 40; bmi.w = w; bmi.h = h; bmi.pl = 1; bmi.bc = (WORD)bpp;
@@ -3827,7 +3830,7 @@ COLORREF corner_pixel(HANDLE bmp)
 void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
 {
     typedef int (WINAPI *fr_t)(HDC, const RECT *, HANDLE); typedef HANDLE (WINAPI *csb_t)(DWORD); typedef BOOL (WINAPI *do_t)(HANDLE);
-    HANDLE br = g32<csb_t>("CreateSolidBrush")(bk); RECT r = { x, y, x + cx, y + cy }; u32<fr_t>("FillRect")(dc, &r, br); g32<do_t>("DeleteObject")(br);
+    HANDLE br = ((csb_t)G32_FN("CreateSolidBrush"))(bk); RECT r = { x, y, x + cx, y + cy }; ((fr_t)U32_FN("FillRect"))(dc, &r, br); ((do_t)G32_FN("DeleteObject"))(br);
 }
 }
 static bool il_dims_ok(int cx, int cy, bool allow_zero)
@@ -3904,9 +3907,9 @@ static HANDLE il_create_topdown_dib32(int w, int h, uint32_t **out_bits)
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     typedef BOOL (WINAPI *dd_t)(HDC);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCdib = g32<cdib_t>("CreateDIBSection");
-    auto pDd = g32<dd_t>("DeleteDC");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pCdib = (cdib_t)G32_FN("CreateDIBSection");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
     if (!pCcdc || !pCdib || !pDd) return nullptr;
     struct { DWORD sz; LONG w, h; WORD pl, bc; DWORD comp, img; LONG xp, yp; DWORD cu, ci; } bmi = {};
     bmi.sz = 40; bmi.w = w; bmi.h = -h; bmi.pl = 1; bmi.bc = 32;
@@ -3928,9 +3931,9 @@ static bool il_read_topdown_bits32(HANDLE bmp, int w, int h, il_buf &out)
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef int (WINAPI *gdib_t)(HDC, HANDLE, UINT, UINT, void *, void *, UINT);
     typedef BOOL (WINAPI *dd_t)(HDC);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pGdib = g32<gdib_t>("GetDIBits");
-    auto pDd = g32<dd_t>("DeleteDC");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pGdib = (gdib_t)G32_FN("GetDIBits");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
     if (!pCcdc || !pGdib || !pDd || w <= 0 || h <= 0) return false;
     size_t npix = 0, nbytes = 0;
     if (!tt::checked_mul((size_t)w, (size_t)h, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &nbytes)) return false;
@@ -4054,7 +4057,7 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
         }
         if (need_gen_mask && gen_mask && !st->mask) {
             typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
-            if (auto pCb = g32<cb_t>("CreateBitmap")) st->mask = pCb(b.width, b.height, 1, 1, gen_mask);
+            if (auto pCb = (cb_t)G32_FN("CreateBitmap")) st->mask = pCb(b.width, b.height, 1, 1, gen_mask);
         }
         free(gen_mask);
         il_grow_max(p, p->images.size(), (size_t)added);
@@ -4099,7 +4102,7 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
     st->bmp = copy_bitmap(src_bmp, p);
     if (tmp_bmp) {
         typedef BOOL (WINAPI *do_t)(HANDLE);
-        if (auto pDo = g32<do_t>("DeleteObject")) pDo(tmp_bmp);
+        if (auto pDo = (do_t)G32_FN("DeleteObject")) pDo(tmp_bmp);
     }
     if (!st->bmp) return -1;
     if (has_mask_flag && mask) st->mask = copy_bitmap(mask);
@@ -4199,12 +4202,12 @@ static void il_rebuild_atlas(imagelist *p)
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
     typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pSo = g32<so_t>("SelectObject");
-    auto pBb = g32<bb_t>("BitBlt");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDie = u32<die_t>("DrawIconEx");
-    auto pCb = g32<cb_t>("CreateBitmap");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pSo = (so_t)G32_FN("SelectObject");
+    auto pBb = (bb_t)G32_FN("BitBlt");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
+    auto pDie = (die_t)U32_FN("DrawIconEx");
+    auto pCb = (cb_t)G32_FN("CreateBitmap");
     uint32_t *atlas_px = nullptr;
     if (is_c32) p->atlas_bmp = il_create_topdown_dib32(p->cx, total_h, &atlas_px);
     else p->atlas_bmp = il_create_bitmap(p, p->cx, total_h);
@@ -4323,10 +4326,10 @@ static WINAPI int tt_ImageList_SetColorTable(void *h, int start, int len, const 
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
     typedef UINT (WINAPI *sdct_t)(HDC, UINT, UINT, const void *);
     typedef BOOL (WINAPI *dd_t)(HDC);
-    auto ccdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto so = g32<so_t>("SelectObject");
-    auto sdct = g32<sdct_t>("SetDIBColorTable");
-    auto dd = g32<dd_t>("DeleteDC");
+    auto ccdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto so = (so_t)G32_FN("SelectObject");
+    auto sdct = (sdct_t)G32_FN("SetDIBColorTable");
+    auto dd = (dd_t)G32_FN("DeleteDC");
     if (ccdc && so && sdct && dd && !p->images.empty()) {
         HDC dc = ccdc(NULL);
         if (dc) {
@@ -4411,11 +4414,11 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
     typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pSo = g32<so_t>("SelectObject");
-    auto pBb = g32<bb_t>("BitBlt");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pSo = (so_t)G32_FN("SelectObject");
+    auto pBb = (bb_t)G32_FN("BitBlt");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
+    auto pDo = (do_t)G32_FN("DeleteObject");
     if (!pCcdc || !pSo || !pBb || !pDd || !pDo) return false;
     HDC tmp_dc = nullptr;
     HANDLE tmp_dib = nullptr, tmp_old = nullptr;
@@ -4662,7 +4665,7 @@ static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, i
     if (!img) {
         if (type == 0 && inst && (ULONG_PTR)name >= 120u && (ULONG_PTR)name <= 135u) {
             typedef HMODULE (WINAPI *gmh_t)(const WCHAR *);
-            auto pGmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+            auto pGmh = (gmh_t)TT_CACHED_FN("kernel32", "GetModuleHandleW");
             if (pGmh && inst == pGmh((const WCHAR *)u"comctl32.dll")) {
                 ULONG_PTR id = (ULONG_PTR)name;
                 int sz = (id == 121u || id == 125u || id == 131u) ? 24 : 16;
@@ -4687,12 +4690,12 @@ static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, i
             list = tt_ImageList_Create(cx, b.height, (mask != CLR_NONE_ ? ILC_MASK : 0) | col, n, grow);
             if (list) { if (mask != CLR_NONE_) tt_ImageList_AddMasked(list, img, mask); else tt_ImageList_Add(list, img, NULL); }
         }
-        typedef BOOL (WINAPI *do_t)(HANDLE); g32<do_t>("DeleteObject")(img);
+        typedef BOOL (WINAPI *do_t)(HANDLE); ((do_t)G32_FN("DeleteObject"))(img);
     } else {
         int sz = cx > 0 ? cx : 32;
         list = tt_ImageList_Create(sz, sz, ILC_MASK | 0x20, 1, grow);
         if (list) tt_ImageList_ReplaceIcon(list, -1, img);
-        typedef BOOL (WINAPI *di_t)(HANDLE); u32<di_t>("DestroyIcon")(img);
+        typedef BOOL (WINAPI *di_t)(HANDLE); ((di_t)U32_FN("DestroyIcon"))(img);
     }
     return list;
 }
@@ -4871,7 +4874,7 @@ static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, i
     HANDLE h = li ? li(inst, load_name, 1 /* IMAGE_ICON */, cx, cy, flags) : nullptr;
     if (!h) return (LONG)0x80070715;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
     if (!tt_poke(icon, h)) {
-        if (auto di = u32<BOOL (WINAPI *)(HANDLE)>("DestroyIcon")) di(h);
+        if (auto di = (BOOL (WINAPI *)(HANDLE))U32_FN("DestroyIcon")) di(h);
         return (LONG)0x80004003;   /* E_POINTER */
     }
     return 0;
@@ -4881,7 +4884,7 @@ static WINAPI LONG tt_LoadIconMetric(HINSTANCE inst, const WCHAR *name, int metr
     if (!icon || !tt_mem_writable(icon, sizeof *icon)) return (LONG)0x80070057;
     *icon = nullptr;
     if (metric != 0 && metric != 1) return (LONG)0x80070057;
-    auto pGsm = u32<int (WINAPI *)(int)>("GetSystemMetrics");
+    auto pGsm = (int (WINAPI *)(int))U32_FN("GetSystemMetrics");
     int cx = pGsm ? pGsm(metric == 0 ? 49 /* SM_CXSMICON */ : 11 /* SM_CXICON */) : (metric == 0 ? 16 : 32);
     int cy = pGsm ? pGsm(metric == 0 ? 50 /* SM_CYSMICON */ : 12 /* SM_CYICON */) : (metric == 0 ? 16 : 32);
     return tt_LoadIconWithScaleDown(inst, name, cx, cy, icon);
@@ -5093,14 +5096,14 @@ static void td_layout(HWND dlg, td_state *st)
     typedef BOOL (WINAPI *awr_t)(RECT *, DWORD, BOOL, DWORD);
     typedef int (WINAPI *gsm_t)(int);
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
-    auto pGdc = u32<gdc_t>("GetDC");
-    auto pRdc = u32<rdc_t>("ReleaseDC");
-    auto pDt = u32<dt_t>("DrawTextW");
-    auto pSwp = u32<swp_t>("SetWindowPos");
-    auto pSw = u32<sw_t>("ShowWindow");
-    auto pAwr = u32<awr_t>("AdjustWindowRectEx");
-    auto pGsm = u32<gsm_t>("GetSystemMetrics");
-    auto pSo = g32<so_t>("SelectObject");
+    auto pGdc = (gdc_t)U32_FN("GetDC");
+    auto pRdc = (rdc_t)U32_FN("ReleaseDC");
+    auto pDt = (dt_t)U32_FN("DrawTextW");
+    auto pSwp = (swp_t)U32_FN("SetWindowPos");
+    auto pSw = (sw_t)U32_FN("ShowWindow");
+    auto pAwr = (awr_t)U32_FN("AdjustWindowRectEx");
+    auto pGsm = (gsm_t)U32_FN("GetSystemMetrics");
+    auto pSo = (so_t)G32_FN("SelectObject");
     if (!pGdc || !pRdc || !pDt || !pSwp || !pSw || !pAwr) return;
 
     int scrw = pGsm ? pGsm(0) : 1024;
@@ -5120,8 +5123,8 @@ static void td_layout(HWND dlg, td_state *st)
         {
             auto *g = static_cast<TdDcUndo *>(x);
             if (!g) return;
-            if (g->oldf) { if (auto so = g32<HANDLE (WINAPI *)(HDC, HANDLE)>("SelectObject")) so(g->dc, g->oldf); }
-            if (auto rdc = u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")) rdc(g->dlg, g->dc);
+            if (g->oldf) { if (auto so = (HANDLE (WINAPI *)(HDC, HANDLE))G32_FN("SelectObject")) so(g->dc, g->oldf); }
+            if (auto rdc = (int (WINAPI *)(HWND, HDC))U32_FN("ReleaseDC")) rdc(g->dlg, g->dc);
             delete g;
         }
     };
@@ -5884,11 +5887,11 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCb = g32<cb_t>("CreateBitmap");
-    auto pSo = g32<so_t>("SelectObject");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pCb = (cb_t)G32_FN("CreateBitmap");
+    auto pSo = (so_t)G32_FN("SelectObject");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
+    auto pDo = (do_t)G32_FN("DeleteObject");
     if (!pCcdc || !pCb || !pSo || !pDd || !pDo) return NULL;
 
     HDC dc = pCcdc(NULL);
@@ -6790,10 +6793,10 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCdib = g32<cdib_t>("CreateDIBSection");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pCdib = (cdib_t)G32_FN("CreateDIBSection");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
+    auto pDo = (do_t)G32_FN("DeleteObject");
     if (!pCcdc || !pCdib || !pDd || !pDo) return E_FAIL;
 
     HDC dc = pCcdc(NULL);
@@ -6812,7 +6815,7 @@ void il_unwind_del_obj(void *h)
 {
     if (!h) return;
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    if (auto pDo = g32<do_t>("DeleteObject")) pDo((HANDLE)h);
+    if (auto pDo = (do_t)G32_FN("DeleteObject")) pDo((HANDLE)h);
 }
 
 void il_unwind_release_iml(void *p)
@@ -6846,13 +6849,13 @@ HRESULT il_write_stream_body(void *h, DWORD dwFlags, com_IStream *stm)
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *do_t)(HANDLE);
     typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCdib = g32<cdib_t>("CreateDIBSection");
-    auto pSo = g32<so_t>("SelectObject");
-    auto pBb = g32<bb_t>("BitBlt");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
-    auto pDie = u32<die_t>("DrawIconEx");
+    auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+    auto pCdib = (cdib_t)G32_FN("CreateDIBSection");
+    auto pSo = (so_t)G32_FN("SelectObject");
+    auto pBb = (bb_t)G32_FN("BitBlt");
+    auto pDd = (dd_t)G32_FN("DeleteDC");
+    auto pDo = (do_t)G32_FN("DeleteObject");
+    auto pDie = (die_t)U32_FN("DrawIconEx");
     if (!pCcdc || !pCdib || !pSo || !pBb || !pDd || !pDo) return E_FAIL;
 
     int total_w = (int)total_w64, total_h = (int)total_h64;
@@ -6984,7 +6987,7 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     if (hdr.cx == 0 || hdr.cy == 0) return E_FAIL;
 
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pDo = g32<do_t>("DeleteObject");
+    auto pDo = (do_t)G32_FN("DeleteObject");
     if (!pDo) return E_FAIL;
 
     HANDLE color_dib = nullptr, mask_dib = nullptr;
@@ -7054,11 +7057,11 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
             typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
             typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
             typedef BOOL (WINAPI *dd_t)(HDC);
-            auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-            auto pCb = g32<cb_t>("CreateBitmap");
-            auto pSo = g32<so_t>("SelectObject");
-            auto pBb = g32<bb_t>("BitBlt");
-            auto pDd = g32<dd_t>("DeleteDC");
+            auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+            auto pCb = (cb_t)G32_FN("CreateBitmap");
+            auto pSo = (so_t)G32_FN("SelectObject");
+            auto pBb = (bb_t)G32_FN("BitBlt");
+            auto pDd = (dd_t)G32_FN("DeleteDC");
             if (!pCcdc || !pCb || !pSo || !pBb || !pDd) {
                 tt_ImageList_Destroy(h);
                 if (mask_dib) pDo(mask_dib);
@@ -7188,9 +7191,9 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
     static_assert(sizeof(BLENDFUNCTION_) == 4, "BLENDFUNCTION size");
     typedef BOOL (WINAPI *ab_t)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION_);
 
-    auto pDtw = u32<dtw_t>("DrawTextW");
-    auto pSbm = g32<sbm_t>("SetBkMode");
-    auto pStc = g32<stc_t>("SetTextColor");
+    auto pDtw = (dtw_t)U32_FN("DrawTextW");
+    auto pSbm = (sbm_t)G32_FN("SetBkMode");
+    auto pStc = (stc_t)G32_FN("SetTextColor");
     if (!pDtw || !pSbm || !pStc) return 0;
 
     dwFlags &= ~DT_MODIFYSTRING_;
@@ -7236,13 +7239,13 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
         int64_t dx64 = ox64 + (int64_t)ixOffset, dy64 = oy64 + (int64_t)iyOffset;
         uint64_t pixels64 = 0;
 
-        auto pGco = g32<gco_t>("GetCurrentObject");
-        auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-        auto pCdib = g32<cdib_t>("CreateDIBSection");
-        auto pSo = g32<so_t>("SelectObject");
-        auto pDd = g32<dd_t>("DeleteDC");
-        auto pDo = g32<do_t>("DeleteObject");
-        auto pAb = g32<ab_t>("GdiAlphaBlend");
+        auto pGco = (gco_t)G32_FN("GetCurrentObject");
+        auto pCcdc = (ccdc_t)G32_FN("CreateCompatibleDC");
+        auto pCdib = (cdib_t)G32_FN("CreateDIBSection");
+        auto pSo = (so_t)G32_FN("SelectObject");
+        auto pDd = (dd_t)G32_FN("DeleteDC");
+        auto pDo = (do_t)G32_FN("DeleteObject");
+        auto pAb = (ab_t)G32_FN("GdiAlphaBlend");
 
         bool drew_shadow = false;
         if (pGco && pCcdc && pCdib && pSo && pDd && pDo && pAb &&
@@ -7363,11 +7366,11 @@ static WINAPI void tt_GetEffectiveClientRect(HWND hWnd, RECT *lprc, const int *l
     typedef BOOL (WINAPI *isv_t)(HWND);
     typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
     typedef int (WINAPI *mwp_t)(HWND, HWND, POINT *, UINT);
-    auto pGcr = u32<gcr_t>("GetClientRect");
-    auto pGdi = u32<gdi_t>("GetDlgItem");
-    auto pIsv = u32<isv_t>("IsWindowVisible");
-    auto pGwr = u32<gwr_t>("GetWindowRect");
-    auto pMwp = u32<mwp_t>("MapWindowPoints");
+    auto pGcr = (gcr_t)U32_FN("GetClientRect");
+    auto pGdi = (gdi_t)U32_FN("GetDlgItem");
+    auto pIsv = (isv_t)U32_FN("IsWindowVisible");
+    auto pGwr = (gwr_t)U32_FN("GetWindowRect");
+    auto pMwp = (mwp_t)U32_FN("MapWindowPoints");
     if (!pGcr || !pGcr(hWnd, lprc)) return;
     if (!lpInfo) return;
     /* lpInfo is pairs of (show_flag, ctrl_id), terminated by (0, 0); skip first 2 ints (menu/main) per Windows */
@@ -7396,10 +7399,10 @@ static WINAPI BOOL tt_ShowHideMenuCtl(HWND hWnd, UINT_PTR uFlags, int *lpInfo)
     typedef DWORD (WINAPI *cmi_t)(HANDLE, UINT, UINT);
     typedef HWND (WINAPI *gdi_t)(HWND, int);
     typedef BOOL (WINAPI *sw_t)(HWND, int);
-    auto pGm = u32<gm_t>("GetMenu");
-    auto pCmi = u32<cmi_t>("CheckMenuItem");
-    auto pGdi = u32<gdi_t>("GetDlgItem");
-    auto pSw = u32<sw_t>("ShowWindow");
+    auto pGm = (gm_t)U32_FN("GetMenu");
+    auto pCmi = (cmi_t)U32_FN("CheckMenuItem");
+    auto pGdi = (gdi_t)U32_FN("GetDlgItem");
+    auto pSw = (sw_t)U32_FN("ShowWindow");
     HANDLE hmenu = pGm ? pGm(hWnd) : NULL;
     if (!hmenu) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
     size_t n_info = 0;
@@ -7425,8 +7428,8 @@ static WINAPI void tt_MenuHelp(UINT uMsg, WPARAM wParam, LPARAM lParam, HANDLE h
     if (uMsg != 0x011F /* WM_MENUSELECT */ || !hwndStatus || !lpwIDs) return;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef int (WINAPI *ls_t)(HINSTANCE, UINT, WCHAR *, int);
-    auto pSm = u32<sm_t>("SendMessageW");
-    auto pLs = u32<ls_t>("LoadStringW");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
+    auto pLs = (ls_t)U32_FN("LoadStringW");
     if (!pSm) return;
     UINT flags = (UINT)((wParam >> 16) & 0xFFFFu);
     UINT item = (UINT)(wParam & 0xFFFFu);
@@ -7462,7 +7465,7 @@ static WINAPI BOOL tt_MakeDragList(HWND hLB)
 {
     if (!tt_window_get(hLB)) return FALSE;
     typedef UINT (WINAPI *rwm_t)(LPCWSTR);
-    auto pRwm = u32<rwm_t>("RegisterWindowMessageW");
+    auto pRwm = (rwm_t)U32_FN("RegisterWindowMessageW");
     if (pRwm) {
         static const WCHAR msg[] = { 'c','o','m','m','c','t','r','l','_','D','r','a','g','L','i','s','t','M','s','g',0 };
         pRwm(msg);
@@ -7479,9 +7482,9 @@ static WINAPI int tt_LBItemFromPt(HWND hLB, POINT pt, BOOL bAutoScroll)
     typedef BOOL (WINAPI *stc_t)(HWND, POINT *);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-    auto pStc = u32<stc_t>("ScreenToClient");
-    auto pGcr = u32<gcr_t>("GetClientRect");
-    auto pSm = u32<sm_t>("SendMessageW");
+    auto pStc = (stc_t)U32_FN("ScreenToClient");
+    auto pGcr = (gcr_t)U32_FN("GetClientRect");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
     if (!pStc || !pGcr || !pSm) return -1;
     POINT client = pt;
     pStc(hLB, &client);
@@ -7512,12 +7515,12 @@ static WINAPI void tt_DrawInsert(HWND handParent, HWND hLB, int nItem)
     typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
     typedef BOOL (WINAPI *ir_t)(HWND, const RECT *, BOOL);
-    auto pSm = u32<sm_t>("SendMessageW");
-    auto pGwr = u32<gwr_t>("GetWindowRect");
-    auto pMwp = u32<mwp_t>("MapWindowPoints");
-    auto pGdc = u32<gdc_t>("GetDC");
-    auto pRdc = u32<rdc_t>("ReleaseDC");
-    auto pIr = u32<ir_t>("InvalidateRect");
+    auto pSm = (sm_t)U32_FN("SendMessageW");
+    auto pGwr = (gwr_t)U32_FN("GetWindowRect");
+    auto pMwp = (mwp_t)U32_FN("MapWindowPoints");
+    auto pGdc = (gdc_t)U32_FN("GetDC");
+    auto pRdc = (rdc_t)U32_FN("ReleaseDC");
+    auto pIr = (ir_t)U32_FN("InvalidateRect");
     RECT lbrc = {};
     if (!pGwr || !pGwr(hLB, &lbrc)) return;
     if (pMwp) pMwp(NULL, handParent, (POINT *)&lbrc, 2);
@@ -7572,13 +7575,12 @@ struct mru_list {
 pthread_mutex_t g_mru_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HANDLE, mru_list *> g_mrus;
 
-template <class F> F a32(const char *name) { return (F)tt_builtin_lookup("advapi32", name); }
 
 void mru_write_order(mru_list *m)
 {
     if (!m->reg_key) return;
     typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
-    auto pSet = a32<rsv_t>("RegSetValueExW");
+    auto pSet = (rsv_t)A32_FN("RegSetValueExW");
     if (!pSet) return;
     std::u16string worder;
     worder.reserve(m->order.size() + 1);
@@ -7591,7 +7593,7 @@ void mru_write_slot(mru_list *m, int slot)
 {
     if (!m->reg_key || slot < 0 || slot >= 29) return;
     typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
-    auto pSet = a32<rsv_t>("RegSetValueExW");
+    auto pSet = (rsv_t)A32_FN("RegSetValueExW");
     if (!pSet) return;
     WCHAR name[2] = { (WCHAR)(u'a' + slot), 0 };
     const auto &d = m->slots[slot].data;
@@ -7603,7 +7605,7 @@ void mru_load_from_reg(mru_list *m)
 {
     if (!m->reg_key) return;
     typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
-    auto pQry = a32<rqv_t>("RegQueryValueExW");
+    auto pQry = (rqv_t)A32_FN("RegQueryValueExW");
     if (!pQry) return;
     WCHAR obuf[64] = {};
     DWORD otype = 0, osz = sizeof(obuf);
@@ -7663,7 +7665,7 @@ HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
     }
 
     typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
-    auto pCreateKey = a32<rck_t>("RegCreateKeyExW");
+    auto pCreateKey = (rck_t)A32_FN("RegCreateKeyExW");
     HANDLE reg_key = nullptr;
     if (pCreateKey) {
         DWORD disp = 0;
@@ -7675,7 +7677,7 @@ HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
 
     mru_list *m = new (std::nothrow) mru_list();
     if (!m) {
-        if (reg_key) { typedef LONG (WINAPI *rclk_t)(HANDLE); if (auto pClose = a32<rclk_t>("RegCloseKey")) pClose(reg_key); }
+        if (reg_key) { typedef LONG (WINAPI *rclk_t)(HANDLE); if (auto pClose = (rclk_t)A32_FN("RegCloseKey")) pClose(reg_key); }
         tt_set_last_error(saved_err);
         return NULL;
     }
@@ -7694,7 +7696,7 @@ HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
         }
     }
     if (!inserted) {
-        if (m->reg_key) { typedef LONG (WINAPI *rclk_t)(HANDLE); if (auto pClose = a32<rclk_t>("RegCloseKey")) pClose(m->reg_key); }
+        if (m->reg_key) { typedef LONG (WINAPI *rclk_t)(HANDLE); if (auto pClose = (rclk_t)A32_FN("RegCloseKey")) pClose(m->reg_key); }
         delete m;
         tt_set_last_error(saved_err);
         return NULL;
@@ -8061,7 +8063,7 @@ static WINAPI void tt_FreeMRUList(HANDLE hMRU)
     if (m->dirty) mru_write_order(m);
     if (m->reg_key) {
         typedef LONG (WINAPI *rclk_t)(HANDLE);
-        if (auto pClose = a32<rclk_t>("RegCloseKey")) pClose(m->reg_key);
+        if (auto pClose = (rclk_t)A32_FN("RegCloseKey")) pClose(m->reg_key);
     }
     tt::kill_magic(m->magic);
     delete m;
@@ -8204,7 +8206,7 @@ static WINAPI BOOL tt_DelMRUString(HANDLE hMRU, int nItem)
         m->slots[slot].data.clear();
         if (m->reg_key) {
             typedef LONG (WINAPI *rdv_t)(HANDLE, LPCWSTR);
-            if (auto pDel = a32<rdv_t>("RegDeleteValueW")) {
+            if (auto pDel = (rdv_t)A32_FN("RegDeleteValueW")) {
                 WCHAR name[2] = { (WCHAR)(u'a' + slot), 0 };
                 pDel(m->reg_key, name);
             }
@@ -8252,7 +8254,7 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
     tt_comctl32_register(name);
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef BOOL (WINAPI *gci_t)(HINSTANCE, LPCWSTR, WNDCLASSW_ *);
-    auto pGci = u32<gci_t>("GetClassInfoW");
+    auto pGci = (gci_t)U32_FN("GetClassInfoW");
     DWORD saved = tt_get_last_error();
     WNDCLASSW_ wc = {};
     if (pGci && pGci(NULL, name, &wc)) return TRUE;
@@ -8265,8 +8267,7 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
     static void *s_wrap_##name;                                                                     \
     static WINAPI __attribute__((noinline, cold)) ret name##_cold params                            \
     {                                                                                               \
-        auto fn = (ret (WINAPI *) params)tt_builtin_lookup(mod, target);                            \
-        if (fn) __atomic_store_n(&s_wrap_##name, (void *)fn, __ATOMIC_RELEASE);                     \
+        auto fn = (ret (WINAPI *) params)tt_builtin_lookup_slot(&s_wrap_##name, "" mod, "" target); \
         return fn ? fn args : (ret)0;                                                               \
     }                                                                                               \
     static WINAPI TT_NOSP ret tt_##name params                                                      \
@@ -8426,7 +8427,7 @@ static HANDLE mirror_bitmap(HANDLE bmp, bool mono)
         for (LONG y = 0; y < bm.h; y++) std::reverse(rows + (size_t)y * bm.w, rows + (size_t)(y + 1) * bm.w);
         if (mono) {
             out = cb(bm.w, bm.h, 1, 1, nullptr);
-            if (out && sdib(dc, out, 0, (UINT)bm.h, rows, &bi, 0) != bm.h) { g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(out); out = nullptr; }
+            if (out && sdib(dc, out, 0, (UINT)bm.h, rows, &bi, 0) != bm.h) { ((BOOL (WINAPI *)(HANDLE))G32_FN("DeleteObject"))(out); out = nullptr; }
         } else {
             void *bits = nullptr;
             out = cdib(dc, &bi, 0, &bits, nullptr, 0);
@@ -8455,7 +8456,7 @@ static HICON mirror_icon(HICON icon)
     if (m.hbmMask && (!ii.hbmColor || m.hbmColor)) {
         LONG w = 0;   /* the hot spot moves with the mirror */
         struct { LONG type, w, h, wb; WORD planes, bits; void *bits_ptr; } bm = {};
-        if (g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(ii.hbmMask, sizeof bm, &bm)) w = bm.w;
+        if (((int (WINAPI *)(HANDLE, int, void *))G32_FN("GetObjectW"))(ii.hbmMask, sizeof bm, &bm)) w = bm.w;
         if (!ii.fIcon && w > 0 && ii.xHotspot < (DWORD)w) m.xHotspot = (DWORD)w - 1 - ii.xHotspot;
         out = cii(&m);
     }

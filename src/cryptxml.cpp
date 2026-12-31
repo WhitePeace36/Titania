@@ -16,6 +16,10 @@
  * and CryptoAPI HCRYPTPROV keys.
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "com.h"
 #include "util/base64.h"
 #include "util/guest_copy.h"
@@ -814,12 +818,12 @@ struct BcryptFns {
 BcryptFns get_bcrypt()
 {
     return {
-        (pfn_BCryptOpenAlg_t)tt_builtin_lookup("bcrypt", "BCryptOpenAlgorithmProvider"),
-        (pfn_BCryptCloseAlg_t)tt_builtin_lookup("bcrypt", "BCryptCloseAlgorithmProvider"),
-        (pfn_BCryptImportKey_t)tt_builtin_lookup("bcrypt", "BCryptImportKeyPair"),
-        (pfn_BCryptExportKey_t)tt_builtin_lookup("bcrypt", "BCryptExportKey"),
-        (pfn_BCryptDestroyKey_t)tt_builtin_lookup("bcrypt", "BCryptDestroyKey"),
-        (pfn_BCryptGetProp_t)tt_builtin_lookup("bcrypt", "BCryptGetProperty"),
+        (pfn_BCryptOpenAlg_t)TT_CACHED_FN("bcrypt", "BCryptOpenAlgorithmProvider"),
+        (pfn_BCryptCloseAlg_t)TT_CACHED_FN("bcrypt", "BCryptCloseAlgorithmProvider"),
+        (pfn_BCryptImportKey_t)TT_CACHED_FN("bcrypt", "BCryptImportKeyPair"),
+        (pfn_BCryptExportKey_t)TT_CACHED_FN("bcrypt", "BCryptExportKey"),
+        (pfn_BCryptDestroyKey_t)TT_CACHED_FN("bcrypt", "BCryptDestroyKey"),
+        (pfn_BCryptGetProp_t)TT_CACHED_FN("bcrypt", "BCryptGetProperty"),
     };
 }
 
@@ -2126,8 +2130,8 @@ bool sign_with_ncrypt_or_capi(ULONG_PTR hKey, DWORD dwKeySpec, const SigAlgSpec 
     if (dwKeySpec == CERT_NCRYPT_KEY_SPEC_ || dwKeySpec == 0) {
         typedef LONG (WINAPI *ncrypt_sign_t)(ULONG_PTR, void *, BYTE *, DWORD, BYTE *, DWORD, DWORD *, DWORD);
         typedef LONG (WINAPI *ncrypt_export_t)(ULONG_PTR, ULONG_PTR, const WCHAR *, void *, BYTE *, DWORD, DWORD *, DWORD);
-        auto fn_sign = (ncrypt_sign_t)tt_builtin_lookup("ncrypt", "NCryptSignHash");
-        auto fn_exp  = (ncrypt_export_t)tt_builtin_lookup("ncrypt", "NCryptExportKey");
+        auto fn_sign = (ncrypt_sign_t)TT_CACHED_FN("ncrypt", "NCryptSignHash");
+        auto fn_exp  = (ncrypt_export_t)TT_CACHED_FN("ncrypt", "NCryptExportKey");
         if (fn_sign) {
             struct { const WCHAR *pszAlgId; } pkcs1{ cng_hash_alg };
             void *pad = (alg.family == SigFamily::RSA) ? (void *)&pkcs1 : nullptr;
@@ -2170,13 +2174,13 @@ bool sign_with_ncrypt_or_capi(ULONG_PTR hKey, DWORD dwKeySpec, const SigAlgSpec 
         typedef BOOL (WINAPI *get_ukey_t)(ULONG_PTR, DWORD, ULONG_PTR *);
         typedef BOOL (WINAPI *export_key_t)(ULONG_PTR, ULONG_PTR, DWORD, DWORD, BYTE *, DWORD *);
         typedef BOOL (WINAPI *destroy_key_t)(ULONG_PTR);
-        auto fn_ch = (create_hash_t)tt_builtin_lookup("advapi32", "CryptCreateHash");
-        auto fn_hd = (hash_data_t)tt_builtin_lookup("advapi32", "CryptHashData");
-        auto fn_sh = (sign_hash_t)tt_builtin_lookup("advapi32", "CryptSignHashW");
-        auto fn_dh = (destroy_hash_t)tt_builtin_lookup("advapi32", "CryptDestroyHash");
-        auto fn_uk = (get_ukey_t)tt_builtin_lookup("advapi32", "CryptGetUserKey");
-        auto fn_ek = (export_key_t)tt_builtin_lookup("advapi32", "CryptExportKey");
-        auto fn_dk = (destroy_key_t)tt_builtin_lookup("advapi32", "CryptDestroyKey");
+        auto fn_ch = (create_hash_t)TT_CACHED_FN("advapi32", "CryptCreateHash");
+        auto fn_hd = (hash_data_t)TT_CACHED_FN("advapi32", "CryptHashData");
+        auto fn_sh = (sign_hash_t)TT_CACHED_FN("advapi32", "CryptSignHashW");
+        auto fn_dh = (destroy_hash_t)TT_CACHED_FN("advapi32", "CryptDestroyHash");
+        auto fn_uk = (get_ukey_t)TT_CACHED_FN("advapi32", "CryptGetUserKey");
+        auto fn_ek = (export_key_t)TT_CACHED_FN("advapi32", "CryptExportKey");
+        auto fn_dk = (destroy_key_t)TT_CACHED_FN("advapi32", "CryptDestroyKey");
         if (fn_ch && fn_hd && fn_sh && fn_dh) {
             ULONG_PTR hh = 0;
             if (fn_ch(hKey, capi_hash_alg, 0, 0, &hh)) {

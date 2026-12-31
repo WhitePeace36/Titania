@@ -14,6 +14,10 @@
  *    to activeds.dll so allocations and last-error state interoperate)
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -308,7 +312,7 @@ static bool u16_istarts(const std::u16string &s, const char16_t *prefix)
 static WINAPI void *tt_AllocADsMem(DWORD cb)
 {
     using fn_t = void *(WINAPI *)(DWORD);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "AllocADsMem");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "AllocADsMem");
     if (fn) return fn(cb);
     return tt_local_alloc(cb ? cb : 1, true);
 }
@@ -316,7 +320,7 @@ static WINAPI void *tt_AllocADsMem(DWORD cb)
 static WINAPI BOOL tt_FreeADsMem(void *pMem)
 {
     using fn_t = BOOL (WINAPI *)(void *);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "FreeADsMem");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "FreeADsMem");
     if (fn) return fn(pMem);
     if (!pMem) return TRUE;
     return !tt_LocalFree(pMem);
@@ -325,7 +329,7 @@ static WINAPI BOOL tt_FreeADsMem(void *pMem)
 static WINAPI void *tt_ReallocADsMem(void *pOldMem, DWORD cbOld, DWORD cbNew)
 {
     using fn_t = void *(WINAPI *)(void *, DWORD, DWORD);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "ReallocADsMem");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "ReallocADsMem");
     if (fn) return fn(pOldMem, cbOld, cbNew);
     void *n = tt_AllocADsMem(cbNew);
     if (!n) return nullptr;
@@ -337,7 +341,7 @@ static WINAPI void *tt_ReallocADsMem(void *pOldMem, DWORD cbOld, DWORD cbNew)
 static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *pStr)
 {
     using fn_t = WCHAR *(WINAPI *)(const WCHAR *);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "AllocADsStr");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "AllocADsStr");
     if (fn) return fn(pStr);
     if (!pStr) return nullptr;
     std::u16string s;
@@ -359,7 +363,7 @@ static WINAPI BOOL tt_FreeADsStr(WCHAR *pStr)
 {
     if (!pStr) return FALSE;
     using fn_t = BOOL (WINAPI *)(WCHAR *);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "FreeADsStr");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "FreeADsStr");
     if (fn) return fn(pStr);
     return tt_FreeADsMem(pStr);
 }
@@ -367,7 +371,7 @@ static WINAPI BOOL tt_FreeADsStr(WCHAR *pStr)
 static WINAPI BOOL tt_ReallocADsStr(WCHAR **ppStr, const WCHAR *pStr)
 {
     using fn_t = BOOL (WINAPI *)(WCHAR **, const WCHAR *);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "ReallocADsStr");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "ReallocADsStr");
     if (fn) return fn(ppStr, pStr);
     if (!ppStr || !tt_mem_writable(ppStr, sizeof(*ppStr))) return FALSE;
     WCHAR *n = pStr ? tt_AllocADsStr(pStr) : nullptr;
@@ -394,7 +398,7 @@ static WCHAR *alloc_ads_u16(const std::u16string &s)
 static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *pbSrcData, DWORD dwSrcLen, WCHAR **ppszDestData)
 {
     using fn_t = HRESULT (WINAPI *)(const BYTE *, DWORD, WCHAR **);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsEncodeBinaryData");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "ADsEncodeBinaryData");
     if (fn) return fn(pbSrcData, dwSrcLen, ppszDestData);
     return E_FAIL_;
 }
@@ -402,7 +406,7 @@ static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *pbSrcData, DWORD dwSrcL
 static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *szSrcData, BYTE **ppbDestData, ULONG *pdwDestLen)
 {
     using fn_t = HRESULT (WINAPI *)(const WCHAR *, BYTE **, ULONG *);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsDecodeBinaryData");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "ADsDecodeBinaryData");
     if (fn) return fn(szSrcData, ppbDestData, pdwDestLen);
     return E_FAIL_;
 }
@@ -410,7 +414,7 @@ static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *szSrcData, BYTE **ppbD
 static WINAPI void tt_ADsSetLastError(DWORD dwErr, const WCHAR *pszError, const WCHAR *pszProvider)
 {
     using fn_t = void (WINAPI *)(DWORD, const WCHAR *, const WCHAR *);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsSetLastError");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "ADsSetLastError");
     if (fn) fn(dwErr, pszError, pszProvider);
 }
 
@@ -418,7 +422,7 @@ static WINAPI HRESULT tt_ADsGetLastError(DWORD *lpError, WCHAR *lpErrorBuf, DWOR
                                          WCHAR *lpNameBuf, DWORD dwNameBufLen)
 {
     using fn_t = HRESULT (WINAPI *)(DWORD *, WCHAR *, DWORD, WCHAR *, DWORD);
-    auto fn = (fn_t)tt_builtin_lookup("activeds", "ADsGetLastError");
+    auto fn = (fn_t)TT_CACHED_FN("activeds", "ADsGetLastError");
     if (fn) return fn(lpError, lpErrorBuf, dwErrorBufLen, lpNameBuf, dwNameBufLen);
     return E_FAIL_;
 }
@@ -1956,7 +1960,7 @@ static WINAPI HRESULT tt_ConvertSidToU2Trustee(const WCHAR *szServer, void *pCre
     if (!tt_sec::sid_copy(sb, pSid)) return E_INVALIDARG_;
     /* Try advapi32!LookupAccountSidW first; fall back to canonical S-1-... string */
     using lookup_t = BOOL (WINAPI *)(const WCHAR *, const void *, WCHAR *, DWORD *, WCHAR *, DWORD *, DWORD *);
-    auto lookup = (lookup_t)tt_builtin_lookup("advapi32", "LookupAccountSidW");
+    auto lookup = (lookup_t)TT_CACHED_FN("advapi32", "LookupAccountSidW");
     std::u16string result;
     if (lookup) {
         WCHAR name[128] = {}, dom[128] = {};
@@ -2001,7 +2005,7 @@ static WINAPI HRESULT tt_ConvertU2TrusteeToSid(const WCHAR *szServer, void *pCre
     std::vector<BYTE> sid;
     if (!parse_sid_string_u16(t, sid)) {
         using lookup_t = BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, DWORD *);
-        auto lookup = (lookup_t)tt_builtin_lookup("advapi32", "LookupAccountNameW");
+        auto lookup = (lookup_t)TT_CACHED_FN("advapi32", "LookupAccountNameW");
         if (lookup) {
             BYTE buf[128] = {};
             WCHAR dom[128] = {};
@@ -2161,7 +2165,7 @@ static CDECL int tt_ADSIPrint(DWORD dwLevel, DWORD dwFlags, const char *pszForma
 static std::u16string local_computer_dns()
 {
     using fn_t = BOOL (WINAPI *)(DWORD, WCHAR *, DWORD *);
-    auto fn = (fn_t)tt_builtin_lookup("kernel32", "GetComputerNameExW");
+    auto fn = (fn_t)TT_CACHED_FN("kernel32", "GetComputerNameExW");
     if (fn) {
         WCHAR buf[256] = {};
         DWORD sz = 256;

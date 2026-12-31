@@ -14,6 +14,10 @@
  *    functions go through ms_abi wrappers (the compiler saves/restores those registers).
  */
 #include "msvcrt_internal.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -808,9 +812,10 @@ static WINAPI void crt_assert_write(const char *m, const char *f, unsigned l, bo
         typedef void *(CDECL *iob_fn_t)(unsigned);
         typedef size_t (CDECL *fwrite_fn_t)(const void *, size_t, size_t, void *);
         typedef int (CDECL *fflush_fn_t)(void *);
-        auto iob_fn = (iob_fn_t)tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "__acrt_iob_func");
-        auto fw = (fwrite_fn_t)tt_builtin_lookup("msvcrt", "fwrite");
-        auto fl = (fflush_fn_t)tt_builtin_lookup("msvcrt", "fflush");
+        auto iob_fn = (iob_fn_t)(ucrt ? TT_CACHED_FN("ucrtbase", "__acrt_iob_func")
+                                      : TT_CACHED_FN("msvcrt", "__acrt_iob_func"));
+        auto fw = (fwrite_fn_t)TT_CACHED_FN("msvcrt", "fwrite");
+        auto fl = (fflush_fn_t)TT_CACHED_FN("msvcrt", "fflush");
         void *errfp = iob_fn ? iob_fn(2) : nullptr;
         if (errfp && fw) {
             fw(buf, 1, (size_t)n, errfp);
@@ -1098,7 +1103,7 @@ int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled)
         if (!fallback_unhandled) { sig = 8; break; }
         [[fallthrough]];
     default:
-        return fallback_unhandled ? (int)((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ep) : 0;
+        return fallback_unhandled ? (int)((LONG (WINAPI *)(void *))TT_CACHED_FN("kernel32", "UnhandledExceptionFilter"))(ep) : 0;
     }
     void *h = claim_sig_handler(sig);
     if (!h) return 0; /* SIG_DFL -> EXCEPTION_CONTINUE_SEARCH */
@@ -1343,12 +1348,9 @@ static CDECL void tt___crtTerminateProcess(UINT code)
 }
 /* msvcr100/msvcr120's kernel32 wrappers (the CRT's own downlevel layer; programs built against those
  * runtimes import them): the kernel32 functions themselves */
-template <class F> static F k32f(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 static TT_COLD_FN uintptr_t k32f_resolve_cold(uintptr_t slot_p, uintptr_t name_p)
 {
-    void *fn = tt_builtin_lookup("kernel32", (const char *)name_p);
-    if (fn) __atomic_store_n((void **)slot_p, fn, __ATOMIC_RELEASE);
-    return (uintptr_t)fn;
+    return (uintptr_t)tt_builtin_lookup_slot((void **)slot_p, "kernel32", (const char *)name_p);
 }
 template <class F> static inline __attribute__((always_inline)) F k32f_cached(void **slot, const char *n)
 {
@@ -1362,7 +1364,7 @@ static CDECL TT_NOSP WORD tt___crtGetShowWindowMode(void)
 {
     struct { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
-    k32f<void (WINAPI *)(void *)>("GetStartupInfoW")(&si);
+    ((void (WINAPI *)(void *))TT_CACHED_FN("kernel32", "GetStartupInfoW"))(&si);
     return (si.flags & 1 /* STARTF_USESHOWWINDOW */) ? si.show : 10 /* SW_SHOWDEFAULT */;
 }
 static CDECL __attribute__((no_stack_protector)) void tt___crtSleep(DWORD ms) { static void *p; k32f_cached<void (WINAPI *)(DWORD)>(&p, "Sleep")(ms); }
@@ -1393,12 +1395,12 @@ static CDECL __attribute__((no_stack_protector)) BOOL tt___crtGetStringTypeW(DWO
     static void *p;
     return k32f_cached<BOOL (WINAPI *)(DWORD, const WCHAR *, int, WORD *)>(&p, "GetStringTypeW")(type, src, len, out);
 }
-static CDECL void tt__seterrormode(int mode) { k32f<UINT (WINAPI *)(UINT)>("SetErrorMode")((UINT)mode); }
-static CDECL void tt__beep(unsigned freq, unsigned duration) { k32f<BOOL (WINAPI *)(DWORD, DWORD)>("Beep")(freq, duration); }
+static CDECL void tt__seterrormode(int mode) { ((UINT (WINAPI *)(UINT))TT_CACHED_FN("kernel32", "SetErrorMode"))((UINT)mode); }
+static CDECL void tt__beep(unsigned freq, unsigned duration) { ((BOOL (WINAPI *)(DWORD, DWORD))TT_CACHED_FN("kernel32", "Beep"))(freq, duration); }
 /* a packaged (Store) app: GetCurrentPackageId knows its package */
 static CDECL TT_NOSP BOOL tt___crtIsPackagedApp(void)
 {
-    auto f = k32f<LONG (WINAPI *)(UINT32 *, BYTE *)>("GetCurrentPackageId");
+    auto f = (LONG (WINAPI *)(UINT32 *, BYTE *))TT_CACHED_FN("kernel32", "GetCurrentPackageId");
     UINT32 n = 0;
     return f && f(&n, nullptr) != 15700 /* APPMODEL_ERROR_NO_PACKAGE */;
 }
@@ -1425,11 +1427,11 @@ template <crt_dll D> static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n
     if (!b && n < 0) { if (D != CRT_MSVCRT) { crt_refuse<D>(); return NULL; } n = 0; }   /* (sweep396 misc.*: msvcrt.dll gives the folder) */
     if (b && n <= 0) { crt_refuse<CRT_SHARED>(); return NULL; }   /* no recording */
     if (drive == 0) return tt__wgetcwd<CRT_SHARED>(b, n);
-    DWORD drives = k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")();
+    DWORD drives = ((DWORD (WINAPI *)(void))TT_CACHED_FN("kernel32", "GetLogicalDrives"))();
     if (!(drives & (1u << (drive - 1)))) { errno = EACCES; return NULL; }
     WCHAR spec[4] = { (WCHAR)('A' + drive - 1), ':', '.', 0 };
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    gfpn_t gfpn = k32f<gfpn_t>("GetFullPathNameW");
+    gfpn_t gfpn = (gfpn_t)TT_CACHED_FN("kernel32", "GetFullPathNameW");
     DWORD need = gfpn ? gfpn(spec, 0, NULL, NULL) : 0;
     if (!need) { errno = EACCES; return NULL; }
     if (!b) {
@@ -2080,9 +2082,9 @@ CDECL unsigned tt_crt::tt__getdrive(void)
     }
     return d;
 }
-static CDECL uintptr_t tt___threadhandle(void) { return (uintptr_t)k32f<HANDLE (WINAPI *)(void)>("GetCurrentThread")(); }
-static CDECL ULONG tt___threadid(void) { return k32f<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
-static CDECL ULONG tt__getdrives(void) { return k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")(); }
+static CDECL uintptr_t tt___threadhandle(void) { return (uintptr_t)((HANDLE (WINAPI *)(void))TT_CACHED_FN("kernel32", "GetCurrentThread"))(); }
+static CDECL ULONG tt___threadid(void) { return ((DWORD (WINAPI *)(void))TT_CACHED_FN("kernel32", "GetCurrentThreadId"))(); }
+static CDECL ULONG tt__getdrives(void) { return ((DWORD (WINAPI *)(void))TT_CACHED_FN("kernel32", "GetLogicalDrives"))(); }
 static CDECL void tt__sleep(ULONG ms) { tt___crtSleep(ms); }
 template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
 /* bug: a buffer too small for the full path was filled anyway and returned (GetFullPathNameA's

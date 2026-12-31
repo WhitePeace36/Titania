@@ -28152,3 +28152,16 @@ src/dhcpcsvc.cpp                       ^test_sib_cxa_api_direct6_1440\b
 src/util/tls_certs.h                   ^test_sib_cxa_api_direct6_1440\b
 src/user32_misc.cpp                    ^test_sib_cxa_api_direct6_1440\b
 tests/test_sib_cxa_api_direct6_1440.c  ^test_sib_cxa_api_direct6_1440\b
+src/comctl32.cpp                       ^test_sib_cxa_api_direct3_1440\b
+src/cryptnet.cpp                       ^test_sib_cxa_api_direct3_1440\b
+src/rpcproxy.cpp                       ^test_sib_cxa_api_direct3_1440\b
+src/wldap32.cpp                        ^test_sib_cxa_api_direct3_1440\b
+src/session.cpp                        ^test_sib_cxa_api_direct3_1440\b
+src/cryptxml.cpp                       ^test_sib_cxa_api_direct3_1440\b
+src/security_access.cpp                ^test_sib_cxa_api_direct3_1440\b
+src/msvcrt.cpp                         ^test_sib_cxa_api_direct3_1440\b
+src/p3_adsldpc.cpp                     ^test_sib_cxa_api_direct3_1440\b
+src/opcservices.cpp                    ^test_sib_cxa_api_direct3_1440\b
+src/tdh.cpp                            ^test_sib_cxa_api_direct3_1440\b
+src/usp10.cpp                          ^test_sib_cxa_api_direct3_1440\b
+tests/test_sib_cxa_api_direct3_1440.c  ^test_sib_cxa_api_direct3_1440\b

@@ -17,6 +17,10 @@
  *    src/ordinals.inc (all using CDECL calling convention, matching Windows LDAPAPI).
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/nosuspend.h"
@@ -1159,13 +1163,13 @@ static void session_free_sasl_locked(LdapSession *s)
     typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
     typedef LONG (WINAPI *free_cred_t)(LdapSecHandle *);
     if (s->has_sspi_ctx) {
-        if (auto pDC = (del_ctx_t)tt_builtin_lookup("secur32", "DeleteSecurityContext"))
+        if (auto pDC = (del_ctx_t)TT_CACHED_FN("secur32", "DeleteSecurityContext"))
             pDC(&s->sspi_ctx);
         s->sspi_ctx = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
         s->has_sspi_ctx = false;
     }
     if (s->has_sspi_cred) {
-        if (auto pFC = (free_cred_t)tt_builtin_lookup("secur32", "FreeCredentialsHandle"))
+        if (auto pFC = (free_cred_t)TT_CACHED_FN("secur32", "FreeCredentialsHandle"))
             pFC(&s->sspi_cred);
         s->sspi_cred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
         s->has_sspi_cred = false;
@@ -1195,12 +1199,12 @@ static bool sasl_wrap_pdu_locked(LdapSession *s, const uint8_t *buf, size_t len,
     LONG st = -1;
     if (s->sasl_wrap_encrypt) {
         typedef LONG (WINAPI *enc_t)(LdapSecHandle *, ULONG, LdapSecBufferDesc *, ULONG);
-        auto pEnc = (enc_t)tt_builtin_lookup("secur32", "EncryptMessage");
+        auto pEnc = (enc_t)TT_CACHED_FN("secur32", "EncryptMessage");
         if (!pEnc) return false;
         st = pEnc(&s->sspi_ctx, 0u, &desc, 0u);
     } else {
         typedef LONG (WINAPI *sig_t)(LdapSecHandle *, ULONG, LdapSecBufferDesc *, ULONG);
-        auto pSig = (sig_t)tt_builtin_lookup("secur32", "MakeSignature");
+        auto pSig = (sig_t)TT_CACHED_FN("secur32", "MakeSignature");
         if (!pSig) return false;
         st = pSig(&s->sspi_ctx, 0u, &desc, 0u);
     }
@@ -1241,12 +1245,12 @@ static bool sasl_unwrap_in_locked(LdapSession *s)
         LONG st = -1;
         if (s->sasl_wrap_encrypt) {
             typedef LONG (WINAPI *dec_t)(LdapSecHandle *, LdapSecBufferDesc *, ULONG, ULONG *);
-            auto pDec = (dec_t)tt_builtin_lookup("secur32", "DecryptMessage");
+            auto pDec = (dec_t)TT_CACHED_FN("secur32", "DecryptMessage");
             if (!pDec) return false;
             st = pDec(&s->sspi_ctx, &desc, 0u, &qop);
         } else {
             typedef LONG (WINAPI *vsig_t)(LdapSecHandle *, LdapSecBufferDesc *, ULONG, ULONG *);
-            auto pVSig = (vsig_t)tt_builtin_lookup("secur32", "VerifySignature");
+            auto pVSig = (vsig_t)TT_CACHED_FN("secur32", "VerifySignature");
             if (!pVSig) return false;
             st = pVSig(&s->sspi_ctx, &desc, 0u, &qop);
         }
@@ -1751,10 +1755,10 @@ static int ldap_tls_client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey)
     typedef BOOL (WINAPI *acpk_t)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
     typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
     typedef LONG (WINAPI *nfo_t)(ULONG_PTR);
-    auto pFreeCert = (free_cert_t)tt_builtin_lookup("crypt32", "CertFreeCertificateContext");
-    auto pAcpk = (acpk_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
-    auto pCrc = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
-    auto pNfo = (nfo_t)tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+    auto pFreeCert = (free_cert_t)TT_CACHED_FN("crypt32", "CertFreeCertificateContext");
+    auto pAcpk = (acpk_t)TT_CACHED_FN("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto pCrc = (crc_t)TT_CACHED_FN("advapi32", "CryptReleaseContext");
+    auto pNfo = (nfo_t)TT_CACHED_FN("ncrypt", "NCryptFreeObject");
 
     struct CertCtxPrefix { DWORD enc; const BYTE *der; DWORD der_len; };
     CertCtxPrefix cp{};
@@ -5043,12 +5047,12 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
     typedef LONG (WINAPI *free_buf_t)(void *);
 
-    auto pAcq  = (acq_t)tt_builtin_lookup("secur32", "AcquireCredentialsHandleW");
-    auto pIsc  = (isc_t)tt_builtin_lookup("secur32", "InitializeSecurityContextW");
-    auto pQca  = (qca_t)tt_builtin_lookup("secur32", "QueryContextAttributesW");
-    auto pFC   = (free_cred_t)tt_builtin_lookup("secur32", "FreeCredentialsHandle");
-    auto pDC   = (del_ctx_t)tt_builtin_lookup("secur32", "DeleteSecurityContext");
-    auto pFB   = (free_buf_t)tt_builtin_lookup("secur32", "FreeContextBuffer");
+    auto pAcq  = (acq_t)TT_CACHED_FN("secur32", "AcquireCredentialsHandleW");
+    auto pIsc  = (isc_t)TT_CACHED_FN("secur32", "InitializeSecurityContextW");
+    auto pQca  = (qca_t)TT_CACHED_FN("secur32", "QueryContextAttributesW");
+    auto pFC   = (free_cred_t)TT_CACHED_FN("secur32", "FreeCredentialsHandle");
+    auto pDC   = (del_ctx_t)TT_CACHED_FN("secur32", "DeleteSecurityContext");
+    auto pFB   = (free_buf_t)TT_CACHED_FN("secur32", "FreeContextBuffer");
     if (!pAcq || !pIsc || !pFC || !pDC) {
         set_ldap_err(&s->pub, LDAP_LOCAL_ERROR);
         return sync ? LDAP_LOCAL_ERROR : ~0u;

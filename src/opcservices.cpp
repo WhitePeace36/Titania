@@ -7,6 +7,10 @@
  * zlib-backed ZIP32 package serialization/deserialization ([Content_Types].xml + *.rels).
  */
 #include "titania.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "com.h"
 #include "istream.h"
 #include "util/ascii.h"
@@ -286,7 +290,7 @@ struct IOpcFactory : tt::IUnknown {
 
 static HRESULT urlmon_create_uri(const WCHAR *s, DWORD flags, IUri **out)
 {
-    auto fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri **))tt_builtin_lookup("urlmon", "CreateUri");
+    auto fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri **))TT_CACHED_FN("urlmon", "CreateUri");
     if (!fn) return E_FAIL;
     return fn(s, flags, 0, out);
 }
@@ -926,7 +930,7 @@ class OpcFileStream final : public tt::Com<OpcFileStream, IStream_> {
         ~HandleBox()
         {
             if (h && h != (HANDLE)(LONG_PTR)-1)
-                ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+                ((BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "CloseHandle"))(h);
             pthread_mutex_destroy(&lock);
         }
         void add() { refs.fetch_add(1, std::memory_order_relaxed); }
@@ -936,7 +940,7 @@ class OpcFileStream final : public tt::Com<OpcFileStream, IStream_> {
     DWORD mode_; /* OPC_STREAM_IO_READ_ or OPC_STREAM_IO_WRITE_ */
     uint64_t pos_ = 0;
 
-    static DWORD last_err() { return ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))(); }
+    static DWORD last_err() { return ((DWORD (WINAPI *)(void))TT_CACHED_FN("kernel32", "GetLastError"))(); }
 
     OpcFileStream(HandleBox *box, DWORD mode, uint64_t pos) : box_(box), mode_(mode), pos_(pos) {}
 
@@ -944,7 +948,7 @@ public:
     OpcFileStream(HANDLE h, DWORD mode) : box_(new (std::nothrow) HandleBox(h)), mode_(mode)
     {
         if (!box_ && h && h != (HANDLE)(LONG_PTR)-1)
-            ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+            ((BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "CloseHandle"))(h);
     }
     ~OpcFileStream()
     {
@@ -962,7 +966,7 @@ public:
         if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
         if (!box_) return E_FAIL;
         if (!cb) return S_OK;
-        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx");
+        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))TT_CACHED_FN("kernel32", "SetFilePointerEx");
         std::vector<uint8_t> chunk(cb < 65536u ? (size_t)cb : 65536u);
         ULONG total = 0;
         while (total < cb) {
@@ -998,7 +1002,7 @@ public:
         if (mode_ != OPC_STREAM_IO_WRITE_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
         if (!box_) return E_FAIL;
         if (!cb) return S_OK;
-        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx");
+        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))TT_CACHED_FN("kernel32", "SetFilePointerEx");
         std::vector<uint8_t> chunk(cb < 65536u ? (size_t)cb : 65536u);
         ULONG total = 0;
         while (total < cb) {
@@ -1038,7 +1042,7 @@ public:
                 base = (int64_t)pos_;
             } else if (origin == 2) {
                 int64_t sz = 0;
-                if (!((BOOL (WINAPI *)(HANDLE, int64_t *))tt_builtin_lookup("kernel32", "GetFileSizeEx"))(box_->h, &sz))
+                if (!((BOOL (WINAPI *)(HANDLE, int64_t *))TT_CACHED_FN("kernel32", "GetFileSizeEx"))(box_->h, &sz))
                     return hr_from_win32(last_err());
                 base = sz;
             }
@@ -1056,8 +1060,8 @@ public:
     {
         if (mode_ != OPC_STREAM_IO_WRITE_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
         if (!box_) return E_FAIL;
-        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx");
-        auto seof = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEndOfFile");
+        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))TT_CACHED_FN("kernel32", "SetFilePointerEx");
+        auto seof = (BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "SetEndOfFile");
         tt::ScopedLock l(box_->lock);
         if (!sfpe(box_->h, (int64_t)sz, nullptr, 0)) return hr_from_win32(last_err());
         BOOL ok = seof(box_->h);
@@ -1116,7 +1120,7 @@ public:
         int64_t sz = 0;
         {
             tt::ScopedLock l(box_->lock);
-            if (!((BOOL (WINAPI *)(HANDLE, int64_t *))tt_builtin_lookup("kernel32", "GetFileSizeEx"))(box_->h, &sz))
+            if (!((BOOL (WINAPI *)(HANDLE, int64_t *))TT_CACHED_FN("kernel32", "GetFileSizeEx"))(box_->h, &sz))
                 return hr_from_win32(last_err());
         }
         st->cbSize = (uint64_t)sz;
@@ -2528,16 +2532,16 @@ public:
         DWORD access = (io_mode == OPC_STREAM_IO_READ_) ? 0x80000000u /* GENERIC_READ */ : 0x40000000u /* GENERIC_WRITE */;
         DWORD share  = 0x00000001u /* FILE_SHARE_READ */;
         DWORD disp   = (io_mode == OPC_STREAM_IO_READ_) ? 3u /* OPEN_EXISTING */ : 2u /* CREATE_ALWAYS */;
-        auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
+        auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))TT_CACHED_FN("kernel32", "CreateFileW");
         HANDLE h = cf((const WCHAR *)path.c_str(), access, share, sa, disp, flags, nullptr);
         if (h == (HANDLE)(LONG_PTR)-1) {
-            DWORD err = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
+            DWORD err = ((DWORD (WINAPI *)(void))TT_CACHED_FN("kernel32", "GetLastError"))();
             return hr_from_win32(err);
         }
         auto *st = new (std::nothrow) OpcFileStream(h, io_mode);
         if (!st || !st->ok()) {
             if (st) st->Release();
-            else ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+            else ((BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "CloseHandle"))(h);
             return E_OUTOFMEMORY;
         }
         *stream = st;

@@ -10,6 +10,10 @@
  * stubs (no dispatch table, or NdrStubCall2 in it) run through it too.
  */
 #include "ndr.h"
+#define TT_CACHED_FN(dll, name) ({ \
+    static void *slot_ = nullptr; \
+    tt_cached_builtin(&slot_, "" dll, "" name); \
+})
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -406,7 +410,7 @@ WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel
         tt::AppCall app;
         hr = ((HRESULT (WINAPI *)(IRpcStubBuffer_ *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *))inv_fn)(base, (RPCOLEMESSAGE_ *)msg, channel);
     }
-    if (hr < 0) ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))((DWORD)hr, 0, 0, nullptr);
+    if (hr < 0) ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))TT_CACHED_FN("kernel32", "RaiseException"))((DWORD)hr, 0, 0, nullptr);
 }
 }   /* extern "C" */
 
@@ -457,10 +461,10 @@ static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRp
     typedef HRESULT (WINAPI *psclsid_t)(const GUID &, GUID *);
     typedef HRESULT (WINAPI *gco_t)(const GUID &, DWORD, void *, const GUID &, void **);
     GUID clsid;
-    HRESULT hr = ((psclsid_t)tt_builtin_lookup("ole32", "CoGetPSClsid"))(iid, &clsid);
+    HRESULT hr = ((psclsid_t)TT_CACHED_FN("ole32", "CoGetPSClsid"))(iid, &clsid);
     if (hr < 0) return hr;
     IPSFactoryBuffer_ *f = nullptr;
-    hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, IID_IPSFactoryBuffer_, (void **)&f);
+    hr = ((gco_t)TT_CACHED_FN("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, IID_IPSFactoryBuffer_, (void **)&f);
     if (hr < 0) return hr;
     if (!f) return E_FAIL;
     void *cs_fn = nullptr;
@@ -481,7 +485,7 @@ static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRp
  * and Wine's delegating thunks; no base proxy: RPC_S_CANNOT_SUPPORT is raised */
 extern "C" WINAPI void tt_ndr_fwd_none(void)
 {
-    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
+    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))TT_CACHED_FN("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
 }
 extern "C" char tt_ndr_fwd_thunks[];
 #if TT_64
@@ -503,7 +507,7 @@ namespace {
 /* last-resort fallback only when a proxy vtable has neither MIDL_STUBLESS_PROXY_INFO nor MIDL_SERVER_INFO (or slot >= 1024) */
 WINAPI void stubless_unsupported(void)
 {
-    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
+    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))TT_CACHED_FN("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
 }
 
 /* Synthesize a stubless proxy vtable [MIDL_STUBLESS_PROXY_INFO*, piid, methods[0..count-1]] backed by
@@ -1058,8 +1062,8 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     if (needs_patch || needs_synth) {
         typedef HMODULE (WINAPI *gmha_t)(const char *);
         typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
-        HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
-        gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+        HMODULE hm = ((gmha_t)TT_CACHED_FN("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
+        gpa_t gpa = (gpa_t)TT_CACHED_FN("kernel32", "GetProcAddress");
         auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
         qi_exp  = exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy);
         ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
@@ -1094,8 +1098,8 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         GUID clsid;
         IPSFactoryBuffer_ *bf = nullptr;
         const GUID &base = *info->pDelegatedIIDs[index];
-        HRESULT hr = ((psclsid_t)tt_builtin_lookup("ole32", "CoGetPSClsid"))(base, &clsid);
-        if (hr >= 0) hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&bf);
+        HRESULT hr = ((psclsid_t)TT_CACHED_FN("ole32", "CoGetPSClsid"))(base, &clsid);
+        if (hr >= 0) hr = ((gco_t)TT_CACHED_FN("ole32", "CoGetClassObject"))(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&bf);
         if (hr >= 0 && bf) {
             tt::UnwindUndo bf_undo(bf, rpc_release_factory);
             void *cp_fn = nullptr;
@@ -1167,9 +1171,9 @@ static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
     typedef HMODULE (WINAPI *gmha_t)(const char *);
     typedef HMODULE (WINAPI *lla_t)(const char *);
     typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
-    HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
-    if (!hm) hm = ((lla_t)tt_builtin_lookup("kernel32", "LoadLibraryA"))("rpcrt4.dll");
-    gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+    HMODULE hm = ((gmha_t)TT_CACHED_FN("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
+    if (!hm) hm = ((lla_t)TT_CACHED_FN("kernel32", "LoadLibraryA"))("rpcrt4.dll");
+    gpa_t gpa = (gpa_t)TT_CACHED_FN("kernel32", "GetProcAddress");
     auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
 
     void *std_exp[10] = {
@@ -1262,12 +1266,12 @@ static LONG set_sz(HANDLE k, const char *name, const WCHAR *value)
 {
     WCHAR wn[32];
     if (name) tt_utf8_to_utf16(name, -1, wn, 32);
-    return ((regset_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(k, name ? wn : nullptr, 0, 1 /* REG_SZ */, (const BYTE *)value, (DWORD)(tt_wcslen(value) + 1) * 2);
+    return ((regset_t)TT_CACHED_FN("advapi32", "RegSetValueExW"))(k, name ? wn : nullptr, 0, 1 /* REG_SZ */, (const BYTE *)value, (DWORD)(tt_wcslen(value) + 1) * 2);
 }
 static HANDLE create_key(HANDLE root, const WCHAR *path)
 {
     HANDLE k = nullptr;
-    if (((regcreate_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))(root, path, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr)) return nullptr;
+    if (((regcreate_t)TT_CACHED_FN("advapi32", "RegCreateKeyExW"))(root, path, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr)) return nullptr;
     return k;
 }
 static bool probe_stub_hdr(const ProxyFileInfo_ &f, int i, CInterfaceStubHeader_ *hdr_out, GUID *iid_out)
@@ -1294,7 +1298,7 @@ static bool dll_clsid_of(const ProxyFileInfo_ **list, const GUID *clsid, GUID *o
 }
 static bool get_module_path_w(HMODULE dll, std::vector<WCHAR> &out)
 {
-    auto gmfn = (DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    auto gmfn = (DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))TT_CACHED_FN("kernel32", "GetModuleFileNameW");
     if (!gmfn) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return false; }
     for (size_t cap = 1024; ; ) {
         if (cap > (size_t)UINT32_MAX || !tt::try_vec_grow(out, cap)) {
@@ -1323,7 +1327,7 @@ static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ *
     if (!dll_clsid_of(list, clsid, &dc)) return clsid ? E_POINTER : E_NOINTERFACE;
     WCHAR cs[40], path[64];
     guid_text(dc, cs);
-    regclose_t closek = (regclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    regclose_t closek = (regclose_t)TT_CACHED_FN("advapi32", "RegCloseKey");
     for (const ProxyFileInfo_ **l = list; ; l++) {
         const ProxyFileInfo_ *fptr = nullptr;
         if (!tt_mem_readable(l, sizeof(*l)) || !tt_probe_peek_copy(&fptr, l, sizeof fptr)) return E_POINTER;
@@ -1408,7 +1412,7 @@ static WINAPI HRESULT tt_NdrDllUnregisterProxy(HMODULE dll, const ProxyFileInfo_
 /* not marked continuable-only: Windows raises it with no flags */
 static WINAPI void tt_RpcRaiseException(DWORD status)
 {
-    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(status, 0, 0, nullptr);
+    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))TT_CACHED_FN("kernel32", "RaiseException"))(status, 0, 0, nullptr);
 }
 static WINAPI void *tt_NdrOleAllocate(SIZE_T n) { return tt_CoTaskMemAlloc(n); }
 static WINAPI void tt_NdrOleFree(void *p) { if (p) tt_CoTaskMemFree(p); }
