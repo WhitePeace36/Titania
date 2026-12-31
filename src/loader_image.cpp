@@ -15,6 +15,8 @@
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 bool tt_loader_lock_held(void);   /* loader.cpp */
+extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
+extern "C" volatile int tt_process_exiting;      /* process_thread.cpp */
 #ifdef __x86_64__
 extern bool tt_anticheat_eos_game(void);     /* anticheat.cpp */
 extern bool tt_anticheat_game_named(void);   /* anticheat.cpp */
@@ -431,29 +433,163 @@ static int image_cache_open(const char *name, size_t size)
     return fd;
 }
 
-struct img_job { const char *dir; uint64_t fresh, kept, trim_cap; bool do_trim; };
-/* a thread of its own: the sync and cache trim may take seconds, and neither program start nor tt_loader_lock waits */
-static void *image_cache_keep(void *arg)
+struct img_job {
+    img_job *next;
+    const char *dir;
+    uint64_t fresh, kept;
+    struct timespec due;
+};
+static pthread_mutex_t g_img_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_img_cv = PTHREAD_COND_INITIALIZER;
+static img_job *g_img_head = nullptr, *g_img_tail = nullptr;
+static const char *g_img_trim_dir = nullptr;
+static uint64_t g_img_trim_cap = 0;
+static bool g_img_trim_pending = false;
+static bool g_img_worker_running = false;
+static pthread_once_t g_img_atfork_once = PTHREAD_ONCE_INIT;
+
+static void image_cache_atfork_child(void)
 {
-    const img_job j = *(img_job *)arg;
-    free(arg);
-    if (j.do_trim) image_cache_trim(j.dir, j.trim_cap);
-    char suf_f[32], suf_k[32];
-    snprintf(suf_f, sizeof suf_f, "/%016llx.new", (unsigned long long)j.fresh);
-    snprintf(suf_k, sizeof suf_k, "/%016llx.img", (unsigned long long)j.kept);
-    std::string fresh = std::string(j.dir) + suf_f;
-    std::string kept = std::string(j.dir) + suf_k;
-    sleep(1);   /* not beside the program's own start; a program that ends sooner leaves it to the next one */
-    int fd = tt_open_regular_ro(fresh.c_str());
-    if (fd < 0) return NULL;   /* another process was first */
-    if (tt_fd_sync(fd, true)) unlink(fresh.c_str());
-    else rename(fresh.c_str(), kept.c_str());
-    close(fd);
-    return NULL;
+    g_img_mu = PTHREAD_MUTEX_INITIALIZER;
+    g_img_cv = PTHREAD_COND_INITIALIZER;
+    g_img_head = g_img_tail = nullptr;
+    g_img_trim_dir = nullptr;
+    g_img_trim_cap = 0;
+    g_img_trim_pending = false;
+    g_img_worker_running = false;
+}
+
+static bool img_ts_reached(const struct timespec &now, const struct timespec &due)
+{
+    return now.tv_sec > due.tv_sec || (now.tv_sec == due.tv_sec && now.tv_nsec >= due.tv_nsec);
+}
+
+/* Single reusable background worker for .new -> .img fsync/rename and coalesced cache trim (never blocks startup or loader lock). */
+static void *image_cache_worker(void *)
+{
+    pthread_mutex_lock(&g_img_mu);
+    for (;;) {
+        if (g_img_trim_pending) {
+            const char *tdir = g_img_trim_dir;
+            uint64_t tcap = g_img_trim_cap;
+            g_img_trim_pending = false;
+            pthread_mutex_unlock(&g_img_mu);
+            image_cache_trim(tdir, tcap);
+            pthread_mutex_lock(&g_img_mu);
+            continue;
+        }
+        if (!g_img_head) {
+            if (tt_process_is_shutting_down() || __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
+                g_img_worker_running = false;
+                pthread_mutex_unlock(&g_img_mu);
+                return NULL;
+            }
+            struct timespec idle_ts = {};
+            clock_gettime(CLOCK_MONOTONIC, &idle_ts);
+            idle_ts.tv_sec += 2;
+            int rc = pthread_cond_clockwait(&g_img_cv, &g_img_mu, CLOCK_MONOTONIC, &idle_ts);
+            if (rc == ETIMEDOUT && !g_img_head && !g_img_trim_pending) {
+                g_img_worker_running = false;
+                pthread_mutex_unlock(&g_img_mu);
+                return NULL;
+            }
+            continue;
+        }
+        struct timespec now = {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!img_ts_reached(now, g_img_head->due)) {
+            struct timespec due = g_img_head->due;
+            pthread_cond_clockwait(&g_img_cv, &g_img_mu, CLOCK_MONOTONIC, &due);
+            continue;
+        }
+        img_job *j = g_img_head;
+        g_img_head = j->next;
+        if (!g_img_head) g_img_tail = nullptr;
+        pthread_mutex_unlock(&g_img_mu);
+
+        char suf_f[32], suf_k[32];
+        snprintf(suf_f, sizeof suf_f, "/%016llx.new", (unsigned long long)j->fresh);
+        snprintf(suf_k, sizeof suf_k, "/%016llx.img", (unsigned long long)j->kept);
+        std::string fresh = std::string(j->dir) + suf_f;
+        std::string kept = std::string(j->dir) + suf_k;
+        free(j);
+        int fd = tt_open_regular_ro(fresh.c_str());
+        if (fd >= 0) {
+            if (tt_fd_sync(fd, true)) unlink(fresh.c_str());
+            else rename(fresh.c_str(), kept.c_str());
+            close(fd);
+        }
+        pthread_mutex_lock(&g_img_mu);
+    }
+}
+
+static void image_cache_enqueue(const char *dir, uint64_t fresh, uint64_t kept, uint64_t trim_cap, bool do_trim)
+{
+    pthread_once(&g_img_atfork_once, [] { pthread_atfork(nullptr, nullptr, image_cache_atfork_child); });
+    img_job *job = (img_job *)malloc(sizeof *job);
+    if (!job) {
+        if (do_trim && !tt_loader_lock_held()) image_cache_trim(dir, trim_cap);
+        return;
+    }
+    job->next = nullptr;
+    job->dir = dir;
+    job->fresh = fresh;
+    job->kept = kept;
+    clock_gettime(CLOCK_MONOTONIC, &job->due);
+    job->due.tv_sec += 1;   /* not beside the program's own start; a program that ends sooner leaves it to the next one */
+
+    bool need_spawn = false;
+    {
+        tt::ScopedLock l(g_img_mu);
+        if (g_img_tail) g_img_tail->next = job;
+        else g_img_head = job;
+        g_img_tail = job;
+        if (do_trim) {
+            g_img_trim_dir = dir;
+            g_img_trim_cap = trim_cap;
+            g_img_trim_pending = true;
+        }
+        if (!g_img_worker_running) {
+            g_img_worker_running = true;
+            need_spawn = true;
+        } else {
+            pthread_cond_signal(&g_img_cv);
+        }
+    }
+    if (need_spawn) {
+        pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
+        int rc = pthread_create(&t, &a, image_cache_worker, NULL);
+        pthread_attr_destroy(&a);
+        if (rc) {
+            img_job *orphan = nullptr;
+            bool run_trim = false;
+            const char *tdir = nullptr;
+            uint64_t tcap = 0;
+            {
+                tt::ScopedLock l(g_img_mu);
+                g_img_worker_running = false;
+                orphan = g_img_head;
+                g_img_head = g_img_tail = nullptr;
+                if (g_img_trim_pending && !tt_loader_lock_held()) {
+                    tdir = g_img_trim_dir;
+                    tcap = g_img_trim_cap;
+                    g_img_trim_pending = false;
+                    run_trim = true;
+                }
+            }
+            while (orphan) {
+                img_job *next = orphan->next;
+                free(orphan);
+                orphan = next;
+            }
+            if (run_trim) image_cache_trim(tdir, tcap);
+        }
+    }
 }
 
 /* map the image at base from its cache entry (creating it); 1: mapped, 0: copy as before, -1: base lost */
-static int image_cache_map(const char *path, int src, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
+static int image_cache_map(const char *path, const char *real_path, int src, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
                            size_t hdr, const img_sec *secs, int nsec)
 {
     const char *e = getenv("TITANIA_IMAGE_CACHE");
@@ -463,13 +599,11 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
     if (size < min) return 0;
     const char *dir = image_cache_dir();
     if (!dir) return 0;
-    char *rp = realpath(path, nullptr);
-    std::string real = rp ? rp : path;
-    free(rp);
+    const char *real = real_path ? real_path : path;
     uint64_t h = TT_FNV1A_64_OFFSET;
     auto mix = [&h](const void *p, size_t n) { h = tt_fnv1a_64_update(h, p, n); };
     static const char layout[] = "titania-image-v3";
-    mix(layout, sizeof layout); mix(real.data(), real.size());
+    mix(layout, sizeof layout); mix(real, strlen(real));
     mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);
     mix(&st->st_mtim, sizeof st->st_mtim); mix(&st->st_ctim, sizeof st->st_ctim); mix(&size, sizeof size);
     char suf[32];
@@ -530,19 +664,7 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
     }
     struct statvfs vs;
     if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) { close(fd); return 0; }
-    if (!kept) {
-        bool spawned = false;
-        if (img_job *job = (img_job *)malloc(sizeof *job)) {
-            *job = { dir, h, kept_hash, trim_cap, created };
-            pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
-            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
-            if (pthread_create(&t, &a, image_cache_keep, job)) free(job);
-            else spawned = true;
-            pthread_attr_destroy(&a);
-        }
-        if (created && !spawned && !tt_loader_lock_held())
-            image_cache_trim(dir, trim_cap);
-    }
+    if (!kept) image_cache_enqueue(dir, h, kept_hash, trim_cap, created);
     static const bool test_mapfail = [] {
         const char *th = getenv("TITANIA_TEST_HOOKS"), *tf = getenv("TITANIA_TEST_IMGCACHE_MAPFAIL");
         return th && !strcmp(th, "1") && tf && !strcmp(tf, "1");
@@ -899,7 +1021,8 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 #else
     const bool skip_imgcache = false;
 #endif
-    int cached = skip_imgcache ? 0 : image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size());
+    struct FreePath { char *p; ~FreePath() { free(p); } } rp_guard{ realpath(path, NULL) };
+    int cached = skip_imgcache ? 0 : image_cache_map(path, rp_guard.p, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size());
     if (cached < 0) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (!cached) {
         memcpy(base, file, hdr_len);
@@ -932,7 +1055,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     m->base = base; m->size = size;
     m->original_base = (uintptr_t)oh->ImageBase;
     m->relocated = (delta != 0);
-    m->unix_path = realpath(path, NULL);
+    m->unix_path = rp_guard.p; rp_guard.p = NULL;
     tt_share_image_add(base, m->unix_path);   /* a running image: no writing, no deleting (share.cpp) */
     char *wp = module_win_path(path, m->unix_path);
     m->win_path = tt_ldr_dup_win_path(wp); free(wp);

@@ -471,65 +471,128 @@ NTSTATUS_ kdf_parse(const bc_buffer_desc *d, kdf_params *k)
     for (auto &v : ids) if (!k->other.append_mem(v.data(), v.size())) return ST_NO_MEMORY;
     return ST_OK;
 }
+std::atomic<EVP_KDF *> tls1_prf_kdf{ nullptr };
+EVP_KDF *kdf_tls1_prf(void)
+{
+    EVP_KDF *k = tls1_prf_kdf.load(std::memory_order_acquire);
+    if (k) return k;
+    k = EVP_KDF_fetch(NULL, "TLS1-PRF", NULL);
+    if (!k) { ERR_clear_error(); return nullptr; }
+    EVP_KDF *exp = nullptr;
+    if (!tls1_prf_kdf.compare_exchange_strong(exp, k, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        EVP_KDF_free(k);
+        k = exp;
+    }
+    return k;
+}
 bool kdf_run(const char *name, const OSSL_PARAM *prm, unsigned char *out, size_t n)
 {
-    EVP_KDF *kdf = EVP_KDF_fetch(NULL, name, NULL);
+    bool cached = !strcmp(name, "TLS1-PRF");
+    EVP_KDF *kdf = cached ? kdf_tls1_prf() : EVP_KDF_fetch(NULL, name, NULL);
     EVP_KDF_CTX *c = kdf ? EVP_KDF_CTX_new(kdf) : NULL;
     bool ok = c && EVP_KDF_derive(c, out, n, prm) > 0;
-    EVP_KDF_CTX_free(c); EVP_KDF_free(kdf);
+    EVP_KDF_CTX_free(c);
+    if (!cached) EVP_KDF_free(kdf);
     ERR_clear_error();
     return ok;
 }
 const char *ossl_md_name(int h) { const EVP_MD *m = md_of(h); return m ? EVP_MD_get0_name(m) : nullptr; }
+/* Reusable HMAC runner: prepares ipad/opad once and reuses a single digest (EVP_MD_CTX) across blocks/iterations. */
+struct hmac_runner {
+    int h = H_NONE;
+    unsigned bl = 0, hl = 0;
+    unsigned char ipad[256], opad[256];
+    digest dg;
+    ~hmac_runner() { OPENSSL_cleanse(ipad, sizeof ipad); OPENSSL_cleanse(opad, sizeof opad); }
+    bool init(int hash, const void *key, size_t klen)
+    {
+        h = hash;
+        bl = hash_block(h);
+        hl = hash_size(h);
+        if (!bl || !hl || bl > sizeof ipad) return false;
+        unsigned char k0[256] = {};
+        if (klen > bl) {
+            if (!dg.init(h) || !dg.update(key, klen) || !dg.final(k0)) { OPENSSL_cleanse(k0, sizeof k0); return false; }
+        } else if (klen) {
+            memcpy(k0, key, klen);
+        }
+        for (unsigned i = 0; i < bl; i++) { ipad[i] = k0[i] ^ 0x36; opad[i] = k0[i] ^ 0x5c; }
+        OPENSSL_cleanse(k0, sizeof k0);
+        return true;
+    }
+    bool run(const std::initializer_list<std::pair<const void *, size_t>> &parts, unsigned char *out)
+    {
+        unsigned char inner[64];
+        bool ok = dg.init(h) && dg.update(ipad, bl);
+        for (auto &p : parts) if (ok && p.second && !dg.update(p.first, p.second)) ok = false;
+        ok = ok && dg.final(inner) && dg.init(h) && dg.update(opad, bl) && dg.update(inner, hl) && dg.final(out);
+        OPENSSL_cleanse(inner, sizeof inner);
+        return ok;
+    }
+};
 /* PBKDF2 on our HMAC (MD2/MD4 included) */
 bool pbkdf2(int h, const BYTE *pw, size_t cpw, const BYTE *salt, size_t csalt, ULONGLONG iter, BYTE *out, size_t n)
 {
     if (h != H_MD2 && h != H_MD4 && iter <= 0x7fffffff && cpw <= 0x7fffffff && csalt <= 0x7fffffff && n <= 0x7fffffff)
         return PKCS5_PBKDF2_HMAC((const char *)pw, (int)cpw, salt, (int)csalt, (int)iter, md_of(h), (int)n, out);
-    unsigned hl = hash_size(h);
+    if (!n) return true;
+    hmac_runner hr;
+    if (!hr.init(h, pw, cpw)) return false;
+    unsigned hl = hr.hl;
     unsigned char u[64], t[64];
+    bool ok = true;
     for (uint32_t blk = 1; n; blk++) {
         unsigned char be[4] = { (unsigned char)(blk >> 24), (unsigned char)(blk >> 16), (unsigned char)(blk >> 8), (unsigned char)blk };
-        if (!hmac_once(h, pw, cpw, { { salt, csalt }, { be, 4 } }, u)) return false;
+        if (!hr.run({ { salt, csalt }, { be, 4 } }, u)) { ok = false; break; }
         memcpy(t, u, hl);
         for (ULONGLONG i = 1; i < iter; i++) {
-            if (!hmac_once(h, pw, cpw, { { u, hl } }, u)) return false;
+            if (!hr.run({ { u, hl } }, u)) { ok = false; break; }
             for (unsigned j = 0; j < hl; j++) t[j] ^= u[j];
         }
+        if (!ok) break;
         size_t m = std::min((size_t)hl, n);
         memcpy(out, t, m); out += m; n -= m;
     }
     OPENSSL_cleanse(u, sizeof u); OPENSSL_cleanse(t, sizeof t);
-    return true;
+    return ok;
 }
 /* SP 800-108 counter mode with HMAC: K(i) = HMAC(Ki, [i]32 || Label || 0x00 || Context || [L]32) */
 bool sp800108(int h, const BYTE *key, size_t ck, const kdf_bytes &label, const kdf_bytes &ctx, BYTE *out, size_t n)
 {
-    unsigned hl = hash_size(h);
+    if (!n) return true;
+    hmac_runner hr;
+    if (!hr.init(h, key, ck)) return false;
+    unsigned hl = hr.hl;
     uint32_t L = (uint32_t)(n * 8);
     unsigned char lb[4] = { (unsigned char)(L >> 24), (unsigned char)(L >> 16), (unsigned char)(L >> 8), (unsigned char)L }, zero = 0, k[64];
+    bool ok = true;
     for (uint32_t i = 1; n; i++) {
         unsigned char ib[4] = { (unsigned char)(i >> 24), (unsigned char)(i >> 16), (unsigned char)(i >> 8), (unsigned char)i };
-        if (!hmac_once(h, key, ck, { { ib, 4 }, { label.data(), label.size() }, { &zero, 1 }, { ctx.data(), ctx.size() }, { lb, 4 } }, k)) return false;
+        if (!hr.run({ { ib, 4 }, { label.data(), label.size() }, { &zero, 1 }, { ctx.data(), ctx.size() }, { lb, 4 } }, k)) { ok = false; break; }
         size_t m = std::min((size_t)hl, n);
         memcpy(out, k, m); out += m; n -= m;
     }
     OPENSSL_cleanse(k, sizeof k);
-    return true;
+    return ok;
 }
 /* SP 800-56A concatenation KDF: H([i]32 || Z || OtherInfo) */
 bool sp80056a(int h, const BYTE *z, size_t cz, const kdf_bytes &other, BYTE *out, size_t n)
 {
+    if (!n) return true;
     unsigned hl = hash_size(h);
+    if (!hl) return false;
+    digest dg;
     unsigned char k[64];
+    bool ok = true;
     for (uint32_t i = 1; n; i++) {
         unsigned char ib[4] = { (unsigned char)(i >> 24), (unsigned char)(i >> 16), (unsigned char)(i >> 8), (unsigned char)i };
-        if (!digest_once(h, { { ib, 4 }, { z, cz }, { other.data(), other.size() } }, k)) return false;
+        if (!dg.init(h) || !dg.update(ib, 4) || (cz && !dg.update(z, cz)) ||
+            (other.size() && !dg.update(other.data(), other.size())) || !dg.final(k)) { ok = false; break; }
         size_t m = std::min((size_t)hl, n);
         memcpy(out, k, m); out += m; n -= m;
     }
     OPENSSL_cleanse(k, sizeof k);
-    return true;
+    return ok;
 }
 /* HKDF (RFC 5869) */
 template <class B>
@@ -544,16 +607,20 @@ bool hkdf_extract(int h, const B &salt, const BYTE *ikm, size_t n, std::vector<u
 bool hkdf_expand(int h, const std::vector<unsigned char> &prk, const kdf_bytes &info, BYTE *out, size_t n)
 {
     unsigned hl = hash_size(h);
-    if (n > 255 * (size_t)hl) return false;
+    if (!hl || n > 255 * (size_t)hl) return false;
+    if (!n) return true;
+    hmac_runner hr;
+    if (!hr.init(h, prk.data(), prk.size())) return false;
     unsigned char t[64]; size_t tl = 0;
+    bool ok = true;
     for (unsigned char i = 1; n; i++) {
-        if (!hmac_once(h, prk.data(), prk.size(), { { t, tl }, { info.data(), info.size() }, { &i, 1 } }, t)) return false;
+        if (!hr.run({ { t, tl }, { info.data(), info.size() }, { &i, 1 } }, t)) { ok = false; break; }
         tl = hl;
         size_t m = std::min((size_t)hl, n);
         memcpy(out, t, m); out += m; n -= m;
     }
     OPENSSL_cleanse(t, sizeof t);
-    return true;
+    return ok;
 }
 /* the TLS PRF: TLS 1.0/1.1 (MD5 + SHA-1) or TLS 1.2 with a hash */
 bool tls_prf(const char *dig, const BYTE *secret, size_t cs, const kdf_bytes &label, const kdf_bytes &seed, BYTE *out, size_t n)
@@ -569,15 +636,21 @@ bool tls_prf(const char *dig, const BYTE *secret, size_t cs, const kdf_bytes &la
 bool capi_kdf(int h, const BYTE *hv, size_t hl, BYTE *out, size_t n)
 {
     if (n <= hl) { memcpy(out, hv, n); return true; }
+    unsigned dl = hash_size(h);
+    if (!dl || n > 2 * (size_t)dl) return false;
     unsigned char b1[64], b2[64], d1[64], d2[64];
     memset(b1, 0x36, 64); memset(b2, 0x5c, 64);
     for (size_t i = 0; i < hl && i < 64; i++) { b1[i] ^= hv[i]; b2[i] ^= hv[i]; }
-    if (!digest_once(h, { { b1, 64 } }, d1) || !digest_once(h, { { b2, 64 } }, d2)) return false;
-    if (n > 2 * hash_size(h)) return false;
-    unsigned dl = hash_size(h);
-    memcpy(out, d1, std::min((size_t)dl, n));
-    if (n > dl) memcpy(out + dl, d2, n - dl);
-    return true;
+    digest dg;
+    bool ok = dg.init(h) && dg.update(b1, 64) && dg.final(d1) &&
+              dg.init(h) && dg.update(b2, 64) && dg.final(d2);
+    if (ok) {
+        memcpy(out, d1, std::min((size_t)dl, n));
+        if (n > dl) memcpy(out + dl, d2, n - dl);
+    }
+    OPENSSL_cleanse(b1, sizeof b1); OPENSSL_cleanse(b2, sizeof b2);
+    OPENSSL_cleanse(d1, sizeof d1); OPENSSL_cleanse(d2, sizeof d2);
+    return ok;
 }
 } // namespace
 

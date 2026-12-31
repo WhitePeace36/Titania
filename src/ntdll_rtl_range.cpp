@@ -12,6 +12,7 @@
 #include "util/guid.h"
 #include "util/base64.h"
 #include "util/popcount.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -985,9 +986,22 @@ inline LIST_ENTRY_ *ht_advance_hare(LIST_ENTRY_ *hare, const LIST_ENTRY_ *head)
     return h2.Flink;
 }
 
-pthread_mutex_t g_ht_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<void *> g_ht_tables;
-std::unordered_map<void *, ULONG> g_ht_dirs;
+constexpr size_t kHtShards = 64;
+struct HtOwned {
+    void *dir;
+    ULONG sz;
+    bool own_ht;
+};
+struct alignas(64) HtShard {
+    tt::FastRwLock rw;
+    std::unordered_map<void *, HtOwned> map;
+};
+HtShard g_ht_shards[kHtShards];
+inline size_t ht_shard_idx(const void *ht)
+{
+    uintptr_t v = (uintptr_t)ht;
+    return ((v >> 4) ^ (v >> 12)) & (kHtShards - 1u);
+}
 
 } // namespace
 
@@ -1023,18 +1037,16 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     tmp.DivisorMask = sz - 1u;
     tmp.Directory = buckets;
     bool tracked = true;
+    HtShard &sh = g_ht_shards[ht_shard_idx(ht)];
     {
-        tt::ScopedLock l(g_ht_lock);
-        size_t need = 0;
-        bool ok_dir = g_ht_dirs.find(buckets) != g_ht_dirs.end() ||
-                      tt::hash_insert_probe_bytes(g_ht_dirs, &need);
-        bool ok_tbl = ok_dir && (!owned || g_ht_tables.find(ht) != g_ht_tables.end() ||
-                      tt::hash_insert_probe_bytes(g_ht_tables, &need, need));
-        if (!ok_tbl || (need && !tt::try_alloc_probe(need))) {
+        tt::ScopedFastWrLock l(sh.rw);
+        auto it = sh.map.find(ht);
+        if (it != sh.map.end()) {
+            it->second = { buckets, sz, owned };
+        } else if (!tt::try_hash_insert_probe(sh.map)) {
             tracked = false;
         } else {
-            g_ht_dirs[buckets] = sz;
-            if (owned) g_ht_tables.insert(ht);
+            sh.map.emplace(ht, HtOwned{ buckets, sz, owned });
         }
     }
     if (!tracked) {
@@ -1046,9 +1058,13 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     if (!ok) {
         bool own_dir = false, own_ht = false;
         {
-            tt::ScopedLock l(g_ht_lock);
-            own_dir = (g_ht_dirs.erase(buckets) != 0);
-            if (owned) own_ht = (g_ht_tables.erase(ht) != 0);
+            tt::ScopedFastWrLock l(sh.rw);
+            auto it = sh.map.find(ht);
+            if (it != sh.map.end() && it->second.dir == buckets) {
+                own_dir = true;
+                own_ht = it->second.own_ht;
+                sh.map.erase(it);
+            }
         }
         if (!owned && own_dir) (void)tt_poke_zero(ht, sizeof(HT_TABLE_));
         if (own_dir) tt_heap_free(buckets);
@@ -1068,17 +1084,29 @@ static WINAPI void tt_RtlDeleteHashTable(HT_TABLE_ *ht)
     if (!ht) return;
     HT_TABLE_ t = {};
     if (!tt_peek_copy(&t, ht, sizeof t)) return;
-    bool own_dir = false, own_ht = false;
+    void *free_dir = nullptr;
+    bool clear_dir = false, own_ht = false;
+    HtShard &sh = g_ht_shards[ht_shard_idx(ht)];
     {
-        tt::ScopedLock l(g_ht_lock);
-        if (t.Directory) own_dir = (g_ht_dirs.erase(t.Directory) != 0);
-        if (t.Flags & 1u) own_ht = (g_ht_tables.erase(ht) != 0);
+        tt::ScopedFastWrLock l(sh.rw);
+        auto it = sh.map.find(ht);
+        if (it != sh.map.end()) {
+            if (t.Directory == it->second.dir) {
+                free_dir = it->second.dir;
+                clear_dir = true;
+            }
+            own_ht = it->second.own_ht && (t.Flags & 1u);
+            if (clear_dir || own_ht) {
+                if (!free_dir) free_dir = it->second.dir;
+                sh.map.erase(it);
+            }
+        }
     }
-    if (own_dir) {
+    if (clear_dir) {
         void *nil = nullptr;
         (void)tt_poke(&ht->Directory, nil);
-        tt_heap_free(t.Directory);
     }
+    if (free_dir) tt_heap_free(free_dir);
     if (own_ht) tt_heap_free(ht);
 }
 
@@ -1202,14 +1230,14 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
     if (__builtin_mul_overflow((size_t)new_sz, sizeof(LIST_ENTRY_), &new_bytes) ||
         !tt::can_alloc_hw(new_bytes))
         return FALSE;
+    HtShard &sh = g_ht_shards[ht_shard_idx(ht)];
     {
-        tt::ScopedLock l(g_ht_lock);
-        auto it = g_ht_dirs.find(ob);
-        if (it == g_ht_dirs.end() || it->second != old_sz) return FALSE;
+        tt::ScopedFastRdLock l(sh.rw);
+        auto it = sh.map.find(ht);
+        if (it == sh.map.end() || it->second.dir != ob || it->second.sz != old_sz) return FALSE;
     }
-    /* Snapshot and validate all chains before allocating or mutating any links. */
-    struct NodeSnap { LIST_ENTRY_ *node; ULONG_PTR sig; ULONG old_bucket; };
-    std::vector<NodeSnap> nodes;
+    /* Validate all chains in-place (zero node snapshot allocation) before allocating or mutating links. */
+    size_t total_nodes = 0;
     for (ULONG i = 0; i < old_sz; i++) {
         LIST_ENTRY_ *head = &ob[i];
         LIST_ENTRY_ b_le = {};
@@ -1222,8 +1250,7 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
             HT_ENTRY_ e = {};
             if (!tt_peek_copy(&e, p, sizeof e)) return FALSE;
             if (e.Linkage.Blink != prev || !tt_mem_writable(p, sizeof(LIST_ENTRY_))) return FALSE;
-            if (!tt::try_vec_grow(nodes, nodes.size() + 1u)) return FALSE;
-            nodes.push_back({ p, e.Signature, i });
+            total_nodes++;
             prev = p;
             p = e.Linkage.Flink;
             hare = ht_advance_hare(hare, head);
@@ -1234,63 +1261,106 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
     LIST_ENTRY_ *nb = (LIST_ENTRY_ *)tt_heap_alloc(new_bytes, true);
     if (!nb) return FALSE;
     for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
-    bool tracked = false;
-    {
-        tt::ScopedLock l(g_ht_lock);
-        auto it = g_ht_dirs.find(ob);
-        if (it != g_ht_dirs.end() && it->second == old_sz &&
-            (g_ht_dirs.find(nb) != g_ht_dirs.end() || tt::try_hash_insert_probe(g_ht_dirs))) {
-            g_ht_dirs[nb] = new_sz;
-            tracked = true;
-        }
-    }
-    if (!tracked) {
-        tt_heap_free(nb);
-        return FALSE;
-    }
+    auto in_nb = [nb, new_bytes](const void *ptr) -> bool {
+        uintptr_t a = (uintptr_t)ptr, lo = (uintptr_t)nb;
+        return a >= lo && a - lo < new_bytes;
+    };
     HT_TABLE_ nt = t;
     nt.Directory = nb;
     nt.TableSize = new_sz;
     nt.DivisorMask = new_sz - 1u;
     nt.NonEmptyBuckets = 0;
     bool relink_ok = true;
-    for (const NodeSnap &ns : nodes) {
-        LIST_ENTRY_ *head = ht_bucket(nt, ht_idx(nt, ns.sig));
-        LIST_ENTRY_ hle = {};
-        if (!ht_peek_le(head, &hle)) {
-            relink_ok = false;
-            break;
-        }
-        if (hle.Flink == head) nt.NonEmptyBuckets++;
-        if (!ht_list_insert_before(head, ns.node)) {
-            relink_ok = false;
-            break;
+    ULONG fail_bucket = old_sz;
+    LIST_ENTRY_ *fail_cur = nullptr;
+    LIST_ENTRY_ *fail_next = nullptr;
+    bool fail_cur_needs_insert = false;
+    size_t moved = 0;
+    for (ULONG i = 0; i < old_sz && relink_ok; i++) {
+        LIST_ENTRY_ *ohead = &ob[i];
+        LIST_ENTRY_ b_le = {};
+        if (!ht_peek_le(ohead, &b_le)) { relink_ok = false; fail_bucket = i; break; }
+        LIST_ENTRY_ *prev = ohead;
+        LIST_ENTRY_ *p = b_le.Flink;
+        while (p != ohead) {
+            if (!p || in_nb(p) || moved >= total_nodes) {
+                relink_ok = false; fail_bucket = i; break;
+            }
+            HT_ENTRY_ e = {};
+            if (!tt_peek_copy(&e, p, sizeof e) || e.Linkage.Blink != prev) {
+                relink_ok = false; fail_bucket = i; break;
+            }
+            LIST_ENTRY_ *next = e.Linkage.Flink;
+            LIST_ENTRY_ *head = ht_bucket(nt, ht_idx(nt, e.Signature));
+            LIST_ENTRY_ hle = {};
+            if (!ht_peek_le(head, &hle)) {
+                relink_ok = false; fail_bucket = i; fail_cur = p; fail_next = next; fail_cur_needs_insert = true; break;
+            }
+            if (hle.Flink == head) nt.NonEmptyBuckets++;
+            if (!ht_list_insert_before(head, p)) {
+                relink_ok = false; fail_bucket = i; fail_cur = p; fail_next = next; fail_cur_needs_insert = true; break;
+            }
+            moved++;
+            prev = p;
+            p = next;
         }
     }
     if (!relink_ok || !tt_poke_copy(ht, &nt, sizeof nt)) {
-        /* Best-effort fault-safe restore of old bucket chains if relink or ht poke failed. */
-        for (ULONG i = 0; i < old_sz; i++) {
+        /* Fault-safe bounded restore of old bucket chains from nb (+ any unmoved suffix of fail_bucket). */
+        ULONG reset_lim = relink_ok ? old_sz : fail_bucket + 1u;
+        for (ULONG i = 0; i < reset_lim; i++) {
             LIST_ENTRY_ self = { &ob[i], &ob[i] };
             (void)tt_poke_copy(&ob[i], &self, sizeof self);
         }
-        for (const NodeSnap &ns : nodes) {
-            LIST_ENTRY_ *ohead = &ob[ns.old_bucket];
-            (void)ht_list_insert_before(ohead, ns.node);
+        size_t restored_nb = 0;
+        for (ULONG i = 0; i < new_sz && restored_nb < moved; i++) {
+            LIST_ENTRY_ *nhead = &nb[i];
+            LIST_ENTRY_ *q = nhead->Flink;
+            while (q && q != nhead && restored_nb < moved) {
+                if (in_nb(q)) break;
+                if (q == fail_cur) fail_cur_needs_insert = false;
+                HT_ENTRY_ e = {};
+                if (!tt_peek_copy(&e, q, sizeof e)) break;
+                LIST_ENTRY_ *qnext = e.Linkage.Flink;
+                (void)ht_list_insert_before(&ob[ht_idx(t, e.Signature)], q);
+                restored_nb++;
+                q = qnext;
+            }
         }
-        bool own_nb = false;
-        {
-            tt::ScopedLock l(g_ht_lock);
-            own_nb = (g_ht_dirs.erase(nb) != 0);
+        if (!relink_ok && fail_bucket < old_sz) {
+            LIST_ENTRY_ *ohead = &ob[fail_bucket];
+            LIST_ENTRY_ *prev = fail_cur;
+            if (fail_cur_needs_insert && fail_cur && !in_nb(fail_cur))
+                (void)ht_list_insert_before(ohead, fail_cur);
+            LIST_ENTRY_ *q = fail_next;
+            for (size_t steps = 0; q && q != ohead && steps < total_nodes; steps++) {
+                if (in_nb(q)) break;
+                HT_ENTRY_ e = {};
+                if (!tt_peek_copy(&e, q, sizeof e) || e.Linkage.Blink != prev) break;
+                LIST_ENTRY_ *qnext = e.Linkage.Flink;
+                (void)ht_list_insert_before(ohead, q);
+                prev = q;
+                q = qnext;
+            }
         }
-        if (own_nb) tt_heap_free(nb);
+        tt_heap_free(nb);
         return FALSE;
     }
-    bool own_ob = false;
+    bool swapped = false;
     {
-        tt::ScopedLock l(g_ht_lock);
-        own_ob = (g_ht_dirs.erase(ob) != 0);
+        tt::ScopedFastWrLock l(sh.rw);
+        auto it = sh.map.find(ht);
+        if (it != sh.map.end() && it->second.dir == ob && it->second.sz == old_sz) {
+            it->second.dir = nb;
+            it->second.sz = new_sz;
+            swapped = true;
+        }
     }
-    if (own_ob) tt_heap_free(ob);
+    if (!swapped) {
+        tt_heap_free(nb);
+        return FALSE;
+    }
+    tt_heap_free(ob);
     return TRUE;
 }
 
@@ -1937,20 +2007,17 @@ template <class T> struct MemRefPtr {
     explicit operator bool() const { return p != nullptr; }
 };
 struct MemLookasideObj {
+    using BlockMap = std::unordered_map<void *, bool>;
     MemRefCount refs;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     SIZE_T block_size = 64;
-    std::vector<void *> free_list;
-    std::unordered_map<void *, bool> all_blocks; /* ptr -> currently free */
+    std::vector<BlockMap::value_type *> free_list; /* direct pointers into all_blocks nodes (0-lookup freelist pop) */
+    BlockMap all_blocks; /* ptr -> currently free */
     ~MemLookasideObj() {
         for (auto &kv : all_blocks) tt_heap_free(kv.first);
         pthread_mutex_destroy(&mu);
     }
 };
-pthread_mutex_t g_mla_mu = PTHREAD_MUTEX_INITIALIZER;
-uintptr_t g_mla_next = 0x5A000002u;
-std::unordered_map<uintptr_t, MemRefPtr<MemLookasideObj>> g_mla_map;
-
 struct MemZoneObj {
     MemRefCount refs;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1962,9 +2029,57 @@ struct MemZoneObj {
         pthread_mutex_destroy(&mu);
     }
 };
-pthread_mutex_t g_mzone_mu = PTHREAD_MUTEX_INITIALIZER;
-uintptr_t g_mzone_next = 0x5B000002u;
-std::unordered_map<uintptr_t, MemRefPtr<MemZoneObj>> g_mzone_map;
+constexpr size_t kMemShards = 64;
+template <typename Obj>
+struct alignas(64) MemHandleShard {
+    tt::FastRwLock rw;
+    std::unordered_map<uintptr_t, MemRefPtr<Obj>> map;
+};
+std::atomic<uintptr_t> g_mla_next{ 0x5A000002u };
+MemHandleShard<MemLookasideObj> g_mla_shards[kMemShards];
+std::atomic<uintptr_t> g_mzone_next{ 0x5B000002u };
+MemHandleShard<MemZoneObj> g_mzone_shards[kMemShards];
+
+inline size_t mem_shard_idx(uintptr_t id) { return (id >> 2) & (kMemShards - 1u); }
+
+template <typename Obj>
+inline MemRefPtr<Obj> mem_handle_get(MemHandleShard<Obj> (&shards)[kMemShards], void *h)
+{
+    uintptr_t id = (uintptr_t)h;
+    if ((id & 3u) != 2u) return {};
+    auto &sh = shards[mem_shard_idx(id)];
+    tt::ScopedFastRdLock l(sh.rw);
+    auto it = sh.map.find(id);
+    return it != sh.map.end() ? it->second : MemRefPtr<Obj>{};
+}
+
+template <typename Obj>
+inline uintptr_t mem_handle_insert(MemHandleShard<Obj> (&shards)[kMemShards], std::atomic<uintptr_t> &next, MemRefPtr<Obj> &&o)
+{
+    for (;;) {
+        uintptr_t id = (next.fetch_add(4u, std::memory_order_relaxed) + 4u) | 2u;
+        auto &sh = shards[mem_shard_idx(id)];
+        tt::ScopedFastWrLock l(sh.rw);
+        if (sh.map.find(id) != sh.map.end()) continue;
+        if (!tt::try_hash_insert_probe(sh.map)) return 0;
+        sh.map.emplace(id, std::move(o));
+        return id;
+    }
+}
+
+template <typename Obj>
+inline MemRefPtr<Obj> mem_handle_take(MemHandleShard<Obj> (&shards)[kMemShards], void *h)
+{
+    MemRefPtr<Obj> o;
+    uintptr_t id = (uintptr_t)h;
+    if ((id & 3u) == 2u) {
+        auto &sh = shards[mem_shard_idx(id)];
+        tt::ScopedFastWrLock l(sh.rw);
+        auto it = sh.map.find(id);
+        if (it != sh.map.end()) { o = std::move(it->second); sh.map.erase(it); }
+    }
+    return o;
+}
 
 } // namespace
 
@@ -1980,21 +2095,11 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
     MemRefPtr<MemLookasideObj> o(new (std::nothrow) MemLookasideObj());
     if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->block_size = max_block ? (SIZE_T)max_block : 64u;
-    uintptr_t id = 0;
-    pthread_mutex_lock(&g_mla_mu);
-    if (tt::try_hash_insert_probe(g_mla_map)) {
-        id = (g_mla_next += 4u) | 2u;
-        g_mla_map.emplace(id, std::move(o));
-    }
-    pthread_mutex_unlock(&g_mla_mu);
+    uintptr_t id = mem_handle_insert(g_mla_shards, g_mla_next, std::move(o));
     if (!id) return ST_INSUFFICIENT_RESOURCES;
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
-        MemRefPtr<MemLookasideObj> gone;
-        pthread_mutex_lock(&g_mla_mu);
-        auto it = g_mla_map.find(id);
-        if (it != g_mla_map.end()) { gone = std::move(it->second); g_mla_map.erase(it); }
-        pthread_mutex_unlock(&g_mla_mu);
+        (void)mem_handle_take(g_mla_shards, val);
         return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
@@ -2002,12 +2107,7 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags,
 
 static WINAPI NTSTATUS tt_RtlDestroyMemoryBlockLookaside(void *h)
 {
-    MemRefPtr<MemLookasideObj> o;
-    pthread_mutex_lock(&g_mla_mu);
-    auto it = g_mla_map.find((uintptr_t)h);
-    if (it != g_mla_map.end()) { o = std::move(it->second); g_mla_map.erase(it); }
-    pthread_mutex_unlock(&g_mla_mu);
-    return o ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    return mem_handle_take(g_mla_shards, h) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
 
 static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, void **block)
@@ -2017,48 +2117,52 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
     void *nil = nullptr;
     if (!tt_poke_copy(block, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
-    MemRefPtr<MemLookasideObj> o;
-    pthread_mutex_lock(&g_mla_mu);
-    auto it = g_mla_map.find((uintptr_t)h);
-    if (it != g_mla_map.end()) o = it->second;
-    pthread_mutex_unlock(&g_mla_mu);
+    MemRefPtr<MemLookasideObj> o = mem_handle_get(g_mla_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
-    pthread_mutex_lock(&o->mu);
     SIZE_T sz = std::max<SIZE_T>(size ? size : 1u, o->block_size);
     void *p = nullptr;
     bool from_free = false;
-    if (sz <= o->block_size && !o->free_list.empty()) {
-        p = o->free_list.back();
-        o->free_list.pop_back();
-        o->all_blocks[p] = false;
-        from_free = true;
-    } else {
-        p = tt_heap_alloc(sz, true);
-        if (p) {
-            if (!tt::try_hash_insert_probe(o->all_blocks)) {
-                pthread_mutex_unlock(&o->mu);
-                tt_heap_free(p);
-                return ST_INSUFFICIENT_RESOURCES;
-            }
-            o->all_blocks.emplace(p, false);
+    if (sz <= o->block_size) {
+        tt::ScopedLock l(o->mu);
+        if (!o->free_list.empty()) {
+            auto *ent = o->free_list.back();
+            o->free_list.pop_back();
+            p = ent->first;
+            ent->second = false;
+            from_free = true;
         }
     }
-    pthread_mutex_unlock(&o->mu);
-    if (!p) return ST_INSUFFICIENT_RESOURCES;
-    if (!tt_poke_copy(block, &p, sizeof p)) {
-        bool do_free = false;
-        pthread_mutex_lock(&o->mu);
-        auto bit = o->all_blocks.find(p);
-        if (bit != o->all_blocks.end() && !bit->second) {
-            if (from_free && tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
-                bit->second = true;
-                o->free_list.push_back(p);
-            } else {
-                o->all_blocks.erase(bit);
-                do_free = true;
+    if (!p) {
+        p = tt_heap_alloc(sz, true);
+        if (!p) return ST_INSUFFICIENT_RESOURCES;
+        bool tracked = false;
+        {
+            tt::ScopedLock l(o->mu);
+            if (tt::try_hash_insert_probe(o->all_blocks)) {
+                o->all_blocks.emplace(p, false);
+                tracked = true;
             }
         }
-        pthread_mutex_unlock(&o->mu);
+        if (!tracked) {
+            tt_heap_free(p);
+            return ST_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (!tt_poke_copy(block, &p, sizeof p)) {
+        bool do_free = false;
+        {
+            tt::ScopedLock l(o->mu);
+            auto bit = o->all_blocks.find(p);
+            if (bit != o->all_blocks.end() && !bit->second) {
+                if (from_free && tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
+                    bit->second = true;
+                    o->free_list.push_back(&*bit);
+                } else {
+                    o->all_blocks.erase(bit);
+                    do_free = true;
+                }
+            }
+        }
         if (do_free) tt_heap_free(p);
         return ST_ACCESS_VIOLATION;
     }
@@ -2068,27 +2172,21 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
 static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
 {
     if (!block) return ST_INVALID_PARAMETER;
-    MemRefPtr<MemLookasideObj> o;
-    pthread_mutex_lock(&g_mla_mu);
-    auto it = g_mla_map.find((uintptr_t)h);
-    if (it != g_mla_map.end()) o = it->second;
-    pthread_mutex_unlock(&g_mla_mu);
+    MemRefPtr<MemLookasideObj> o = mem_handle_get(g_mla_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
     bool free_now = false;
-    pthread_mutex_lock(&o->mu);
-    auto bit = o->all_blocks.find(block);
-    if (bit == o->all_blocks.end() || bit->second) {
-        pthread_mutex_unlock(&o->mu);
-        return ST_INVALID_PARAMETER;
+    {
+        tt::ScopedLock l(o->mu);
+        auto bit = o->all_blocks.find(block);
+        if (bit == o->all_blocks.end() || bit->second) return ST_INVALID_PARAMETER;
+        if (tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
+            bit->second = true;
+            o->free_list.push_back(&*bit);
+        } else {
+            o->all_blocks.erase(bit);
+            free_now = true;
+        }
     }
-    if (tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
-        bit->second = true;
-        o->free_list.push_back(block);
-    } else {
-        o->all_blocks.erase(bit);
-        free_now = true;
-    }
-    pthread_mutex_unlock(&o->mu);
     if (free_now) tt_heap_free(block);
     return ST_SUCCESS;
 }
@@ -2096,23 +2194,15 @@ static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
 static WINAPI NTSTATUS tt_RtlExtendMemoryBlockLookaside(void *h, ULONG inc) { (void)inc; return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS tt_RtlResetMemoryBlockLookaside(void *h)
 {
-    MemRefPtr<MemLookasideObj> o;
-    pthread_mutex_lock(&g_mla_mu);
-    auto it = g_mla_map.find((uintptr_t)h);
-    if (it != g_mla_map.end()) o = it->second;
-    pthread_mutex_unlock(&g_mla_mu);
+    MemRefPtr<MemLookasideObj> o = mem_handle_get(g_mla_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
-    pthread_mutex_lock(&o->mu);
-    if (!tt::try_vec_grow(o->free_list, o->all_blocks.size())) {
-        pthread_mutex_unlock(&o->mu);
-        return ST_INSUFFICIENT_RESOURCES;
-    }
+    tt::ScopedLock l(o->mu);
+    if (!tt::try_vec_grow(o->free_list, o->all_blocks.size())) return ST_INSUFFICIENT_RESOURCES;
     o->free_list.clear();
     for (auto &kv : o->all_blocks) {
         kv.second = true;
-        o->free_list.push_back(kv.first);
+        o->free_list.push_back(&kv);
     }
-    pthread_mutex_unlock(&o->mu);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlLockMemoryBlockLookaside(void *h) { return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
@@ -2129,21 +2219,11 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
     MemRefPtr<MemZoneObj> o(new (std::nothrow) MemZoneObj());
     if (!o) return ST_INSUFFICIENT_RESOURCES;
     o->seg_size = std::max<SIZE_T>(init_size, 4096u);
-    pthread_mutex_lock(&g_mzone_mu);
-    if (!tt::try_hash_insert_probe(g_mzone_map)) {
-        pthread_mutex_unlock(&g_mzone_mu);
-        return ST_INSUFFICIENT_RESOURCES;
-    }
-    uintptr_t id = (g_mzone_next += 4u) | 2u;
-    g_mzone_map.emplace(id, std::move(o));
-    pthread_mutex_unlock(&g_mzone_mu);
+    uintptr_t id = mem_handle_insert(g_mzone_shards, g_mzone_next, std::move(o));
+    if (!id) return ST_INSUFFICIENT_RESOURCES;
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
-        MemRefPtr<MemZoneObj> gone;
-        pthread_mutex_lock(&g_mzone_mu);
-        auto it = g_mzone_map.find(id);
-        if (it != g_mzone_map.end()) { gone = std::move(it->second); g_mzone_map.erase(it); }
-        pthread_mutex_unlock(&g_mzone_mu);
+        (void)mem_handle_take(g_mzone_shards, val);
         return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
@@ -2151,12 +2231,7 @@ static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULON
 
 static WINAPI NTSTATUS tt_RtlDestroyMemoryZone(void *h)
 {
-    MemRefPtr<MemZoneObj> o;
-    pthread_mutex_lock(&g_mzone_mu);
-    auto it = g_mzone_map.find((uintptr_t)h);
-    if (it != g_mzone_map.end()) { o = std::move(it->second); g_mzone_map.erase(it); }
-    pthread_mutex_unlock(&g_mzone_mu);
-    return o ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    return mem_handle_take(g_mzone_shards, h) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
 
 static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **block)
@@ -2166,46 +2241,43 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
     void *nil = nullptr;
     if (!tt_poke_copy(block, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
-    MemRefPtr<MemZoneObj> o;
-    pthread_mutex_lock(&g_mzone_mu);
-    auto it = g_mzone_map.find((uintptr_t)h);
-    if (it != g_mzone_map.end()) o = it->second;
-    pthread_mutex_unlock(&g_mzone_mu);
+    MemRefPtr<MemZoneObj> o = mem_handle_get(g_mzone_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
     if (size > (SIZE_T)-1 - 15u) return ST_INSUFFICIENT_RESOURCES;
     SIZE_T need = (size + 15u) & ~(SIZE_T)15u;
     if (!need) need = 16u;
-    pthread_mutex_lock(&o->mu);
+    void *p = nullptr;
+    SIZE_T prev_used = 0;
     bool pushed_seg = false;
-    if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
-        if (!tt::try_vec_grow(o->segs, o->segs.size() + 1u)) {
-            pthread_mutex_unlock(&o->mu);
-            return ST_INSUFFICIENT_RESOURCES;
+    {
+        tt::ScopedLock l(o->mu);
+        if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
+            if (!tt::try_vec_grow(o->segs, o->segs.size() + 1u)) return ST_INSUFFICIENT_RESOURCES;
+            SIZE_T cap = std::max(o->seg_size, need);
+            uint8_t *base = (uint8_t *)tt_heap_alloc(cap, true);
+            if (!base) return ST_INSUFFICIENT_RESOURCES;
+            o->segs.push_back({ base, cap, 0 });
+            pushed_seg = true;
         }
-        SIZE_T cap = std::max(o->seg_size, need);
-        uint8_t *base = (uint8_t *)tt_heap_alloc(cap, true);
-        if (!base) { pthread_mutex_unlock(&o->mu); return ST_INSUFFICIENT_RESOURCES; }
-        o->segs.push_back({ base, cap, 0 });
-        pushed_seg = true;
+        auto &seg = o->segs.back();
+        prev_used = seg.used;
+        p = seg.base + prev_used;
+        seg.used += need;
     }
-    auto &seg = o->segs.back();
-    SIZE_T prev_used = seg.used;
-    void *p = seg.base + prev_used;
-    seg.used += need;
-    pthread_mutex_unlock(&o->mu);
     if (!tt_poke_copy(block, &p, sizeof p)) {
         uint8_t *free_base = nullptr;
-        pthread_mutex_lock(&o->mu);
-        if (!o->segs.empty()) {
-            auto &last = o->segs.back();
-            if (pushed_seg && last.base == p && last.used == need) {
-                free_base = last.base;
-                o->segs.pop_back();
-            } else if (!pushed_seg && last.base + prev_used == p && last.used == prev_used + need) {
-                last.used = prev_used;
+        {
+            tt::ScopedLock l(o->mu);
+            if (!o->segs.empty()) {
+                auto &last = o->segs.back();
+                if (pushed_seg && last.base == p && last.used == need) {
+                    free_base = last.base;
+                    o->segs.pop_back();
+                } else if (!pushed_seg && last.base + prev_used == p && last.used == prev_used + need) {
+                    last.used = prev_used;
+                }
             }
         }
-        pthread_mutex_unlock(&o->mu);
         if (free_base) tt_heap_free(free_base);
         return ST_ACCESS_VIOLATION;
     }
@@ -2215,15 +2287,10 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
 static WINAPI NTSTATUS tt_RtlExtendMemoryZone(void *h, SIZE_T inc) { (void)inc; return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS tt_RtlResetMemoryZone(void *h)
 {
-    MemRefPtr<MemZoneObj> o;
-    pthread_mutex_lock(&g_mzone_mu);
-    auto it = g_mzone_map.find((uintptr_t)h);
-    if (it != g_mzone_map.end()) o = it->second;
-    pthread_mutex_unlock(&g_mzone_mu);
+    MemRefPtr<MemZoneObj> o = mem_handle_get(g_mzone_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
-    pthread_mutex_lock(&o->mu);
+    tt::ScopedLock l(o->mu);
     for (auto &s : o->segs) s.used = 0;
-    pthread_mutex_unlock(&o->mu);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlLockMemoryZone(void *h) { return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
