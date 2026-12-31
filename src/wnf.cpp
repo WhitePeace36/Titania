@@ -100,16 +100,25 @@ uint64_t wnf_next_seq = 1;
 uint64_t wnf_next_sub_id = 1;
 tt_object *wnf_notify_event = nullptr;
 
-std::unordered_map<uint64_t, wnf_state_entry> &wnf_states()
+struct WnfTables {
+    std::unordered_map<uint64_t, wnf_state_entry> states;
+    std::vector<wnf_ksub> ksubs;
+};
+WnfTables *g_wnf_tables = nullptr;
+WINAPI __attribute__((noinline, cold)) WnfTables *wnf_tables_init()
 {
-    static std::unordered_map<uint64_t, wnf_state_entry> m;
-    return m;
+    alignas(WnfTables) static unsigned char storage[sizeof(WnfTables)];
+    static WnfTables *t = new (storage) WnfTables();
+    __atomic_store_n(&g_wnf_tables, t, __ATOMIC_RELEASE);
+    return t;
 }
-std::vector<wnf_ksub> &wnf_ksubs()
+inline WnfTables &wnf_tables()
 {
-    static std::vector<wnf_ksub> v;
-    return v;
+    WnfTables *t = __atomic_load_n(&g_wnf_tables, __ATOMIC_ACQUIRE);
+    return __builtin_expect(t != nullptr, 1) ? *t : *wnf_tables_init();
 }
+inline std::unordered_map<uint64_t, wnf_state_entry> &wnf_states() { return wnf_tables().states; }
+inline std::vector<wnf_ksub> &wnf_ksubs() { return wnf_tables().ksubs; }
 bool wnf_is_pseudo_handle(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;

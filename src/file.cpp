@@ -4644,7 +4644,8 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 static bool full_path_name_w(const WCHAR *p, std::u16string &out)
 {
     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    static void *s_gfp;
+    gfp_t gfp = (gfp_t)tt_cached_builtin(&s_gfp, "kernel32", "GetFullPathNameW");
     if (!gfp || !p) return false;
     WCHAR stk[MAX_PATH];
     DWORD n = gfp(p, MAX_PATH, stk, NULL);

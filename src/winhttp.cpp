@@ -182,8 +182,9 @@ struct whandle {
         if (worker) delete worker;
         if (kind == K_SESSION && share) tt_http_share_free(share);
         if (kind == K_SESSION && unload_event) {
-            static BOOL (WINAPI *set_ev)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
-            static BOOL (WINAPI *close_h)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            static void *s_set_ev, *s_close_h;
+            auto set_ev = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_set_ev, "kernel32", "SetEvent");
+            auto close_h = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close_h, "kernel32", "CloseHandle");
             if (set_ev) set_ev(unload_event);
             if (close_h) close_h(unload_event);
         }
@@ -520,23 +521,26 @@ typedef void *HKEY_;
 #define HKLM_ ((HKEY_)(ULONG_PTR)(LONG)0x80000002)
 const char16_t CONN_KEY[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections";
 const char16_t SETTINGS_VALUE[] = u"WinHttpSettings";
-template <class F> F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 typedef LONG (WINAPI *reg_create_t)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *);
 typedef LONG (WINAPI *reg_open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
 typedef LONG (WINAPI *reg_close_t)(HKEY_);
 typedef LONG (WINAPI *reg_set_t)(HKEY_, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *reg_get_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+void *s_reg_create, *s_reg_open, *s_reg_close, *s_reg_set, *s_reg_get;
 struct stored_proxy { bool found = false, direct = true; std::string proxy, bypass; };
 stored_proxy read_default_proxy(void)
 {
     stored_proxy r;
+    auto ropen = (reg_open_t)tt_cached_builtin(&s_reg_open, "advapi32", "RegOpenKeyExW");
+    auto rget = (reg_get_t)tt_cached_builtin(&s_reg_get, "advapi32", "RegQueryValueExW");
+    auto rclose = (reg_close_t)tt_cached_builtin(&s_reg_close, "advapi32", "RegCloseKey");
     HKEY_ k = nullptr;
-    if (adv<reg_open_t>("RegOpenKeyExW")(HKLM_, (const WCHAR *)CONN_KEY, 0, 0x20019 /* KEY_READ */, &k)) return r;
+    if (!ropen || !rget || !rclose || ropen(HKLM_, (const WCHAR *)CONN_KEY, 0, 0x20019 /* KEY_READ */, &k)) return r;
     std::vector<BYTE> b(4096);
     DWORD type = 0, n = (DWORD)b.size();
-    LONG e = adv<reg_get_t>("RegQueryValueExW")(k, (const WCHAR *)SETTINGS_VALUE, nullptr, &type, b.data(), &n);
-    if (e == 234 /* ERROR_MORE_DATA: a long bypass list */) { b.resize(n); e = adv<reg_get_t>("RegQueryValueExW")(k, (const WCHAR *)SETTINGS_VALUE, nullptr, &type, b.data(), &n); }
-    adv<reg_close_t>("RegCloseKey")(k);
+    LONG e = rget(k, (const WCHAR *)SETTINGS_VALUE, nullptr, &type, b.data(), &n);
+    if (e == 234 /* ERROR_MORE_DATA: a long bypass list */) { b.resize(n); e = rget(k, (const WCHAR *)SETTINGS_VALUE, nullptr, &type, b.data(), &n); }
+    rclose(k);
     if (e || type != 3 /* REG_BINARY */ || n < 12) return r;
     DWORD hdr[3]; memcpy(hdr, b.data(), 12);
     if (hdr[0] != 0x18) return r;
@@ -556,8 +560,12 @@ stored_proxy read_default_proxy(void)
 }
 bool write_default_proxy(DWORD flags, const std::string &proxy, const std::string &bypass, LONG *err)
 {
+    auto rcreate = (reg_create_t)tt_cached_builtin(&s_reg_create, "advapi32", "RegCreateKeyExW");
+    auto rset = (reg_set_t)tt_cached_builtin(&s_reg_set, "advapi32", "RegSetValueExW");
+    auto rclose = (reg_close_t)tt_cached_builtin(&s_reg_close, "advapi32", "RegCloseKey");
+    if (!rcreate || !rset || !rclose) { *err = 120 /* ERROR_CALL_NOT_IMPLEMENTED */; return false; }
     HKEY_ k = nullptr;
-    *err = adv<reg_create_t>("RegCreateKeyExW")(HKLM_, (const WCHAR *)CONN_KEY, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
+    *err = rcreate(HKLM_, (const WCHAR *)CONN_KEY, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
     if (*err) return false;
     std::vector<BYTE> b(12 + 4 + proxy.size() + 4 + bypass.size());
     DWORD hdr[3] = { 0x18, 0, flags };
@@ -565,8 +573,8 @@ bool write_default_proxy(DWORD flags, const std::string &proxy, const std::strin
     memcpy(b.data(), hdr, 12);
     memcpy(b.data() + 12, &pl, 4); if (pl) memcpy(b.data() + 16, proxy.data(), pl);
     memcpy(b.data() + 16 + pl, &bl, 4); if (bl) memcpy(b.data() + 20 + pl, bypass.data(), bl);
-    *err = adv<reg_set_t>("RegSetValueExW")(k, (const WCHAR *)SETTINGS_VALUE, 0, 3 /* REG_BINARY */, b.data(), (DWORD)b.size());
-    adv<reg_close_t>("RegCloseKey")(k);
+    *err = rset(k, (const WCHAR *)SETTINGS_VALUE, 0, 3 /* REG_BINARY */, b.data(), (DWORD)b.size());
+    rclose(k);
     return !*err;
 }
 /* a proxy or bypass list: printable ASCII (WinHTTP rejects control and non-ASCII characters) */
@@ -2555,13 +2563,15 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len, DWORD in_len
     struct { DWORD cbSize, dwType, cUsage; void *rgpszUsage; } para = { sizeof para, 0, 0, nullptr };   /* CERT_CHAIN_PARA: any usage */
     typedef BOOL (WINAPI *chain_t)(void *, const cr::CERT_CONTEXT *, const cr::FT *, void *, const void *, DWORD, void *, const void **);
     const void *chain = nullptr;
-    static const chain_t get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    static void *s_get_chain;
+    auto get_chain = (chain_t)tt_cached_builtin(&s_get_chain, "crypt32", "CertGetCertificateChain");
     BOOL ok = get_chain && get_chain(nullptr, leaf, nullptr, extra, &para, 0, nullptr, &chain) && chain;
     DWORD err = ok ? 0 : tt_get_last_error();
     cr::cert_free(leaf); cr::store_close(extra);
     if (!ok) { (void)tt_poke_zero(buf, sizeof(void *)); tt_set_last_error(err ? err : ERROR_WINHTTP(175)); return FALSE; }
     if (!poke_out(&chain, sizeof chain)) {
-        static void (WINAPI *free_chain)(const void *) = (void (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+        static void *s_free_chain;
+        auto free_chain = (void (WINAPI *)(const void *))tt_cached_builtin(&s_free_chain, "crypt32", "CertFreeCertificateChain");
         if (free_chain) free_chain(chain);
         return FALSE;
     }
@@ -3088,7 +3098,8 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             h->unload_event = dup;
             pthread_mutex_unlock(&h->mu);
             if (old) {
-                static BOOL (WINAPI *close_h)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+                static void *s_close_h;
+                auto close_h = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close_h, "kernel32", "CloseHandle");
                 if (close_h) close_h(old);
             }
         } break;

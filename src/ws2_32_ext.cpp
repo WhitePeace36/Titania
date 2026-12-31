@@ -791,7 +791,9 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
         }
         if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
-        ((DWORD (WINAPI *)(HANDLE *, void *))tt_builtin_lookup("iphlpapi", "NotifyAddrChange"))(nullptr, nullptr);   /* blocks until a change */
+        static void *s_notify;
+        auto notify = (DWORD (WINAPI *)(HANDLE *, void *))tt_cached_builtin(&s_notify, "iphlpapi", "NotifyAddrChange");
+        if (notify) notify(nullptr, nullptr);   /* blocks until a change */
         return done(0);
     }
     case 0x48000016: {   /* SIO_ADDRESS_LIST_QUERY: SOCKET_ADDRESS_LIST of this family's local addresses */

@@ -38,7 +38,8 @@ std::string user_container()
 {
     char name[256]; DWORD n = sizeof name;
     typedef BOOL (WINAPI *gun_t)(char *, DWORD *);
-    gun_t f = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameA");
+    static void *s_gun;
+    gun_t f = (gun_t)tt_cached_builtin(&s_gun, "advapi32", "GetUserNameA");
     if (f && f(name, &n)) return name;
     return "user";
 }
@@ -142,16 +143,16 @@ DWORD spec_of_alg(DWORD a) { return a == CALG_RSA_SIGN_ || a == CALG_DSS_SIGN_ |
 
 /* ---- DSS / DH keygen, blobs and DER <-> raw LE signature conversion ---- */
 pthread_mutex_t dss_param_lock = PTHREAD_MUTEX_INITIALIZER;
+struct dsa_dom { std::vector<BYTE> p, q, g; };
 std::unordered_map<DWORD, EVP_PKEY *> dsa_param_cache;
 std::unordered_map<DWORD, std::vector<BYTE>> dh_prime_cache;
+std::unordered_map<DWORD, dsa_dom> dsa_small_cache;
 
 EVP_PKEY *gen_dsa_key(DWORD bitlen)
 {
     if (bitlen < 1024) {
         /* OpenSSL 4.1.1 ossl_ffc_params_FIPS186_2_generate rejects L < 1024 even with ffc_type="fips186_2";
          * construct cached FIPS 186-2 (p, q, g) directly via BIGNUM for 512..960-bit keys (dssenh.c). */
-        struct dsa_dom { std::vector<BYTE> p, q, g; };
-        static std::unordered_map<DWORD, dsa_dom> dsa_small_cache;
         dsa_dom dom;
         {
             tt::ScopedLock l(dss_param_lock);
@@ -882,9 +883,10 @@ static WINAPI __attribute__((noinline)) BOOL crypt_get_prov_param_ms(ULONG_PTR h
         typedef LONG (WINAPI *ro_t)(HANDLE, const char *, DWORD, DWORD, HANDLE *);
         typedef LONG (WINAPI *rq_t)(HANDLE, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
         typedef LONG (WINAPI *rc_t)(HANDLE);
-        auto ropen = (ro_t)tt_builtin_lookup("advapi32", "RegOpenKeyExA");
-        auto rquery = (rq_t)tt_builtin_lookup("advapi32", "RegQueryValueExA");
-        auto rclose = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        static void *s_ropen, *s_rquery, *s_rclose;
+        auto ropen = (ro_t)tt_cached_builtin(&s_ropen, "advapi32", "RegOpenKeyExA");
+        auto rquery = (rq_t)tt_cached_builtin(&s_rquery, "advapi32", "RegQueryValueExA");
+        auto rclose = (rc_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
         HANDLE hk = nullptr;
         char guid[128] = {}; DWORD gsz = sizeof guid;
         if (ropen && rquery && rclose &&

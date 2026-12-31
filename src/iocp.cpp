@@ -1774,7 +1774,19 @@ tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind)
 /* ports a file was bound to before FileReplaceCompletionInformation (file, port; bind_lock): a completion that read
  * file->port before the change may still post to the old one, so its reference goes with the file */
 static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<std::pair<tt_object *, tt_object *>> &retired_ports() { static std::vector<std::pair<tt_object *, tt_object *>> v; return v; }
+static std::vector<std::pair<tt_object *, tt_object *>> *g_retired_ports_vec = nullptr;
+static WINAPI __attribute__((noinline, cold)) std::vector<std::pair<tt_object *, tt_object *>> *retired_ports_init()
+{
+    alignas(std::vector<std::pair<tt_object *, tt_object *>>) static unsigned char buf[sizeof(std::vector<std::pair<tt_object *, tt_object *>>)];
+    static auto *v = new (buf) std::vector<std::pair<tt_object *, tt_object *>>();
+    __atomic_store_n(&g_retired_ports_vec, v, __ATOMIC_RELEASE);
+    return v;
+}
+static inline std::vector<std::pair<tt_object *, tt_object *>> &retired_ports()
+{
+    auto *v = __atomic_load_n(&g_retired_ports_vec, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *retired_ports_init();
+}
 /* sync.cpp object_destroy: a file/socket bound to a port (or bound before) is gone (no completion of it can come any more) */
 void tt_iocp_file_gone(tt_object *file)
 {
@@ -5433,10 +5445,18 @@ void reserve_destroy(void *p) { delete (reserve_obj *)p; }
 
 pthread_mutex_t iocp_name_lock = PTHREAD_MUTEX_INITIALIZER;
 struct named_iocp_entry { std::u16string name; tt_object *obj; };
-std::vector<named_iocp_entry> &named_iocps()
+std::vector<named_iocp_entry> *g_named_iocps = nullptr;
+WINAPI __attribute__((noinline, cold)) std::vector<named_iocp_entry> *named_iocps_init()
 {
-    static std::vector<named_iocp_entry> v;
+    alignas(std::vector<named_iocp_entry>) static unsigned char buf[sizeof(std::vector<named_iocp_entry>)];
+    static auto *v = new (buf) std::vector<named_iocp_entry>();
+    __atomic_store_n(&g_named_iocps, v, __ATOMIC_RELEASE);
     return v;
+}
+inline std::vector<named_iocp_entry> &named_iocps()
+{
+    auto *v = __atomic_load_n(&g_named_iocps, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *named_iocps_init();
 }
 } // namespace
 /* Returns false if a concurrent open/create re-acquired a handle before we could unregister. */
@@ -6100,10 +6120,18 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
 namespace {
 pthread_mutex_t wcp_name_lock = PTHREAD_MUTEX_INITIALIZER;
 struct named_wcp_entry { std::u16string name; tt_object *obj; };
-std::vector<named_wcp_entry> &named_wcps()
+std::vector<named_wcp_entry> *g_named_wcps = nullptr;
+WINAPI __attribute__((noinline, cold)) std::vector<named_wcp_entry> *named_wcps_init()
 {
-    static std::vector<named_wcp_entry> v;
+    alignas(std::vector<named_wcp_entry>) static unsigned char buf[sizeof(std::vector<named_wcp_entry>)];
+    static auto *v = new (buf) std::vector<named_wcp_entry>();
+    __atomic_store_n(&g_named_wcps, v, __ATOMIC_RELEASE);
     return v;
+}
+inline std::vector<named_wcp_entry> &named_wcps()
+{
+    auto *v = __atomic_load_n(&g_named_wcps, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *named_wcps_init();
 }
 bool wcp_unregister_named_if_last(tt_object *o)
 {

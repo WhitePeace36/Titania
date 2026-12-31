@@ -27590,3 +27590,15 @@ src/user32_display.cpp                 ^test_sib_cxa_gfx_ui_1440\b
 src/user32_rawinput.cpp                ^test_sib_cxa_gfx_ui_1440\b
 src/dinput.cpp                         ^test_sib_cxa_gfx_ui_1440\b
 tests/test_sib_cxa_gfx_ui_1440.c       ^test_sib_cxa_gfx_ui_1440\b
+src/wnf.cpp                            ^test_sib_cxa_core_nt_1440\b
+src/crypto.cpp                         ^test_sib_cxa_core_nt_1440\b
+src/crypto_capi_rsa.inc                ^test_sib_cxa_core_nt_1440\b
+src/crypto_ncrypt.inc                  ^test_sib_cxa_core_nt_1440\b
+src/ntdll_vm.cpp                       ^test_sib_cxa_core_nt_1440\b
+src/iocp.cpp                           ^test_sib_cxa_core_nt_1440\b
+src/winhttp.cpp                        ^test_sib_cxa_core_nt_1440\b
+src/ws2_32_ws1.cpp                     ^test_sib_cxa_core_nt_1440\b
+src/ws2_32_ext.cpp                     ^test_sib_cxa_core_nt_1440\b
+src/file.cpp                           ^test_sib_cxa_core_nt_1440\b
+src/util/sent_messages.h               ^test_sib_cxa_core_nt_1440\b
+tests/test_sib_cxa_core_nt_1440.c      ^test_sib_cxa_core_nt_1440\b

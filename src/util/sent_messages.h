@@ -14,7 +14,8 @@ static inline bool can_get_sent_messages()
 static inline void answer_sent_messages()
 {
     if (tt_nosuspend || !can_get_sent_messages()) return;
-    static const auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageW");
+    static void *s_peek;
+    auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_cached_builtin(&s_peek, "user32", "PeekMessageW");
     uint64_t msg[8];
     if (peek) peek(msg, nullptr, 0, 0, 0x0040u << 16 /* PM_NOREMOVE | PM_QS_SENDMESSAGE */);
 }

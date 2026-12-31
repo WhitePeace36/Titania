@@ -2170,10 +2170,18 @@ struct mem_partition_obj {
 pthread_mutex_t g_part_lock = PTHREAD_MUTEX_INITIALIZER;
 ULONG g_next_part_id = 1;
 struct named_part_entry { std::u16string name; tt_object *obj; };
-std::vector<named_part_entry> &named_parts()
+std::vector<named_part_entry> *g_named_parts = nullptr;
+WINAPI __attribute__((noinline, cold)) std::vector<named_part_entry> *named_parts_init()
 {
-    static std::vector<named_part_entry> v;
+    alignas(std::vector<named_part_entry>) static unsigned char buf[sizeof(std::vector<named_part_entry>)];
+    static auto *v = new (buf) std::vector<named_part_entry>();
+    __atomic_store_n(&g_named_parts, v, __ATOMIC_RELEASE);
     return v;
+}
+inline std::vector<named_part_entry> &named_parts()
+{
+    auto *v = __atomic_load_n(&g_named_parts, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *named_parts_init();
 }
 std::u16string part_norm_name(const std::u16string &s, bool ci)
 {
@@ -2220,7 +2228,8 @@ NTSTATUS part_sd_allows(tt_object *o, DWORD access, DWORD *rights)
     }
     return ST_SUCCESS;
 }
-tt_object *get_system_partition()
+tt_object *g_sys_part = nullptr;
+WINAPI __attribute__((noinline, cold)) tt_object *get_system_partition_init()
 {
     static tt_object *sys_part = []() -> tt_object * {
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2234,7 +2243,13 @@ tt_object *get_system_partition()
         o->u.custom.destroy = part_destroy;
         return o;
     }();
+    if (sys_part) __atomic_store_n(&g_sys_part, sys_part, __ATOMIC_RELEASE);
     return sys_part;
+}
+inline tt_object *get_system_partition()
+{
+    tt_object *p = __atomic_load_n(&g_sys_part, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? p : get_system_partition_init();
 }
 NTSTATUS part_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, mem_partition_obj **mp_out)
 {
@@ -2290,34 +2305,34 @@ pthread_cond_t g_awe_cv = PTHREAD_COND_INITIALIZER;
 uint32_t g_awe_waiters = 0;
 int g_awe_fd = -1;
 uint64_t g_awe_reserved_pages = 0;
-std::vector<uint64_t> &awe_free_slots()
-{
-    static std::vector<uint64_t> v;
-    return v;
-}
 struct awe_pfn_info { uint64_t slot; uint32_t busy; };
-std::unordered_map<ULONG_PTR, awe_pfn_info> &awe_pfn_to_slot()
-{
-    static std::unordered_map<ULONG_PTR, awe_pfn_info> m;
-    return m;
-}
 struct awe_va_entry { ULONG_PTR pfn; uint64_t gen; };
-std::map<uintptr_t, awe_va_entry> &awe_va_to_pfn()
-{
-    static std::map<uintptr_t, awe_va_entry> m;
-    return m;
-}
-std::unordered_map<ULONG_PTR, std::vector<uintptr_t>> &awe_pfn_to_vas()
-{
-    static std::unordered_map<ULONG_PTR, std::vector<uintptr_t>> m;
-    return m;
-}
 struct awe_busy_range { uintptr_t lo, hi; uint64_t owner; };
-std::vector<awe_busy_range> &awe_busy_ranges()
+struct AweTables {
+    std::vector<uint64_t> free_slots;
+    std::unordered_map<ULONG_PTR, awe_pfn_info> pfn_to_slot;
+    std::map<uintptr_t, awe_va_entry> va_to_pfn;
+    std::unordered_map<ULONG_PTR, std::vector<uintptr_t>> pfn_to_vas;
+    std::vector<awe_busy_range> busy_ranges;
+};
+AweTables *g_awe_tables = nullptr;
+WINAPI __attribute__((noinline, cold)) AweTables *awe_tables_init()
 {
-    static std::vector<awe_busy_range> v;
-    return v;
+    alignas(AweTables) static unsigned char buf[sizeof(AweTables)];
+    static AweTables *t = new (buf) AweTables();
+    __atomic_store_n(&g_awe_tables, t, __ATOMIC_RELEASE);
+    return t;
 }
+inline AweTables &awe_tables()
+{
+    AweTables *t = __atomic_load_n(&g_awe_tables, __ATOMIC_ACQUIRE);
+    return __builtin_expect(t != nullptr, 1) ? *t : *awe_tables_init();
+}
+inline std::vector<uint64_t> &awe_free_slots() { return awe_tables().free_slots; }
+inline std::unordered_map<ULONG_PTR, awe_pfn_info> &awe_pfn_to_slot() { return awe_tables().pfn_to_slot; }
+inline std::map<uintptr_t, awe_va_entry> &awe_va_to_pfn() { return awe_tables().va_to_pfn; }
+inline std::unordered_map<ULONG_PTR, std::vector<uintptr_t>> &awe_pfn_to_vas() { return awe_tables().pfn_to_vas; }
+inline std::vector<awe_busy_range> &awe_busy_ranges() { return awe_tables().busy_ranges; }
 size_t g_awe_active = 0;   /* atomic: awe_va_to_pfn().size() + awe_busy_ranges().size() */
 inline void awe_sync_active_locked()
 {

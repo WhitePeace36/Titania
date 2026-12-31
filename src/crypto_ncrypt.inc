@@ -283,12 +283,10 @@ cng_akey *akey_unfinalized(const std::string &alg)
 /* a key name folded for comparing and hashing: Windows' case-insensitive match is the Unicode
  * uppercase mapping (RtlUpcaseUnicodeChar), stored with ASCII lower case so ASCII names hash as before
  * (bug: host towlower in the "C" locale folded ASCII only, so "ÄKEY" and "äkey" were two keys) */
-std::atomic<void *> nc_upcase;
+void *nc_upcase_slot = nullptr;
 std::string fold_name(const std::string &n)
 {
-    void *f = nc_upcase.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("ntdll", "RtlUpcaseUnicodeChar"); nc_upcase.store(f, std::memory_order_release); }
-    auto upcase = (WCHAR (WINAPI *)(WCHAR))f;
+    auto upcase = (WCHAR (WINAPI *)(WCHAR))tt_cached_builtin(&nc_upcase_slot, "ntdll", "RtlUpcaseUnicodeChar");
     std::vector<WCHAR> w = cr::u2w(n);
     for (WCHAR &c : w) {
         if (c >= 0x80 && upcase) c = upcase(c);
@@ -919,7 +917,8 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
         if (!(flags & NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
         if (k->name.empty()) return NTE_NOT_SUPPORTED__;
         static const char sddl[] = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
-        auto conv = (BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *))tt_builtin_lookup("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+        static void *s_conv;
+        auto conv = (BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *))tt_cached_builtin(&s_conv, "advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
         void *sd = nullptr; ULONG n = 0;
         if (!conv || !conv(sddl, 1, &sd, &n) || !sd) return NTE_FAIL__;
         LONG r = put_prop(sd, n, out, cb, res);
@@ -3481,7 +3480,19 @@ struct DpapiNgState {
     std::set<void *> handles;
     std::unordered_map<std::string, std::string> named_descs; /* key: "u:<UPPER>" or "m:<UPPER>" */
 };
-DpapiNgState &dpapi_ng() { static DpapiNgState s; return s; }
+DpapiNgState *g_dpapi_ng = nullptr;
+WINAPI __attribute__((noinline, cold)) DpapiNgState *dpapi_ng_init()
+{
+    alignas(DpapiNgState) static unsigned char buf[sizeof(DpapiNgState)];
+    static DpapiNgState *s = new (buf) DpapiNgState();
+    __atomic_store_n(&g_dpapi_ng, s, __ATOMIC_RELEASE);
+    return s;
+}
+inline DpapiNgState &dpapi_ng()
+{
+    DpapiNgState *s = __atomic_load_n(&g_dpapi_ng, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *dpapi_ng_init();
+}
 
 template <class T> T *dng_get(void *h, DWORD magic)
 {
