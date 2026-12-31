@@ -225,11 +225,7 @@ static_assert(sizeof(HWPROFILEINFO_W_) == 168, "HWPROFILEINFO_W size");
 
 /* ------------------------------------------------------------------ helpers */
 
-template <class F>
-F lookup_fn(const char *dll, const char *name)
-{
-    return (F)tt_builtin_lookup(dll, name);
-}
+#define CFGMGR_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 bool probe_read_astr(const char *s, std::string &out)
 {
@@ -303,7 +299,7 @@ bool validate_devinst(DEVINST dn)
 {
     if (!dn) return false;
     typedef CONFIGRET (WINAPI *fn_t)(ULONG *, DEVINST, ULONG);
-    auto fn = lookup_fn<fn_t>("cfgmgr32", "CM_Get_Device_ID_Size");
+    auto fn = CFGMGR_API("cfgmgr32", "CM_Get_Device_ID_Size", fn_t);
     if (!fn) return false;
     ULONG sz = 0;
     return fn(&sz, dn, 0) == CR_SUCCESS;
@@ -313,8 +309,8 @@ bool get_devinst_id_w(DEVINST dn, std::u16string &id_out)
 {
     typedef CONFIGRET (WINAPI *sz_t)(ULONG *, DEVINST, ULONG);
     typedef CONFIGRET (WINAPI *get_t)(DEVINST, WCHAR *, ULONG, ULONG);
-    auto fn_sz = lookup_fn<sz_t>("cfgmgr32", "CM_Get_Device_ID_Size");
-    auto fn_get = lookup_fn<get_t>("cfgmgr32", "CM_Get_Device_IDW");
+    auto fn_sz = CFGMGR_API("cfgmgr32", "CM_Get_Device_ID_Size", sz_t);
+    auto fn_get = CFGMGR_API("cfgmgr32", "CM_Get_Device_IDW", get_t);
     if (!fn_sz || !fn_get) return false;
     ULONG sz = 0;
     if (fn_sz(&sz, dn, 0) != CR_SUCCESS) return false;
@@ -1532,9 +1528,9 @@ void ensure_hwprofile_reg_key()
         typedef LONG (WINAPI *create_t)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *);
         typedef LONG (WINAPI *setv_t)(HKEY_, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
         typedef LONG (WINAPI *close_t)(HKEY_);
-        auto rcreate = lookup_fn<create_t>("advapi32", "RegCreateKeyExW");
-        auto rset = lookup_fn<setv_t>("advapi32", "RegSetValueExW");
-        auto rclose = lookup_fn<close_t>("advapi32", "RegCloseKey");
+        auto rcreate = CFGMGR_API("advapi32", "RegCreateKeyExW", create_t);
+        auto rset = CFGMGR_API("advapi32", "RegSetValueExW", setv_t);
+        auto rclose = CFGMGR_API("advapi32", "RegCloseKey", close_t);
         if (!rcreate || !rset || !rclose) return;
         HKEY_ k = NULL;
         const char16_t *path = u"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001";
@@ -1689,8 +1685,8 @@ CONFIGRET add_id_impl(DEVINST dn, const std::u16string &id, ULONG ulFlags, HMACH
 
     typedef CONFIGRET (WINAPI *getp_t)(DEVINST, ULONG, ULONG *, void *, ULONG *, ULONG);
     typedef CONFIGRET (WINAPI *setp_t)(DEVINST, ULONG, const void *, ULONG, ULONG);
-    auto getp = lookup_fn<getp_t>("cfgmgr32", "CM_Get_DevNode_Registry_PropertyW");
-    auto setp = lookup_fn<setp_t>("cfgmgr32", "CM_Set_DevNode_Registry_PropertyW");
+    auto getp = CFGMGR_API("cfgmgr32", "CM_Get_DevNode_Registry_PropertyW", getp_t);
+    auto setp = CFGMGR_API("cfgmgr32", "CM_Set_DevNode_Registry_PropertyW", setp_t);
     if (!getp || !setp) return CR_FAILURE;
 
     ULONG prop = (ulFlags & CM_ADD_ID_COMPATIBLE) ? CM_DRP_COMPATIBLEIDS : CM_DRP_HARDWAREID;
@@ -1881,7 +1877,7 @@ static WINAPI CONFIGRET tt_CM_Delete_DevNode_Key_Ex(DEVNODE dnDevNode, ULONG ulH
     if (ulFlags & 1u /* CM_REGISTRY_SOFTWARE */) {
         /* Read CM_DRP_DRIVER (0x0A) to get class driver key, if any */
         typedef CONFIGRET (WINAPI *getp_t)(DEVINST, ULONG, ULONG *, void *, ULONG *, ULONG);
-        auto getp = lookup_fn<getp_t>("cfgmgr32", "CM_Get_DevNode_Registry_PropertyW");
+        auto getp = CFGMGR_API("cfgmgr32", "CM_Get_DevNode_Registry_PropertyW", getp_t);
         WCHAR drv[260] = {};
         ULONG len = sizeof(drv) - sizeof(WCHAR), type = 0;
         if (getp && getp(dnDevNode, 0x0A /* CM_DRP_DRIVER */, &type, drv, &len, 0) == CR_SUCCESS && drv[0]) {
@@ -1898,8 +1894,8 @@ static WINAPI CONFIGRET tt_CM_Delete_DevNode_Key_Ex(DEVNODE dnDevNode, ULONG ulH
 
     typedef LONG (WINAPI *deltree_t)(HKEY_, const WCHAR *);
     typedef LONG (WINAPI *delkey_t)(HKEY_, const WCHAR *);
-    auto deltree = lookup_fn<deltree_t>("advapi32", "RegDeleteTreeW");
-    auto delkey = lookup_fn<delkey_t>("advapi32", "RegDeleteKeyW");
+    auto deltree = CFGMGR_API("advapi32", "RegDeleteTreeW", deltree_t);
+    auto delkey = CFGMGR_API("advapi32", "RegDeleteKeyW", delkey_t);
     if (!deltree && !delkey) return CR_REGISTRY_ERROR;
     LONG r = deltree ? deltree(root, (const WCHAR *)sub.c_str())
                      : delkey(root, (const WCHAR *)sub.c_str());
@@ -1922,8 +1918,8 @@ static WINAPI CONFIGRET tt_CM_Delete_Class_Key_Ex(GUID_ *ClassGuid, ULONG ulFlag
 
     typedef LONG (WINAPI *deltree_t)(HKEY_, const WCHAR *);
     typedef LONG (WINAPI *delkey_t)(HKEY_, const WCHAR *);
-    auto deltree = lookup_fn<deltree_t>("advapi32", "RegDeleteTreeW");
-    auto delkey = lookup_fn<delkey_t>("advapi32", "RegDeleteKeyW");
+    auto deltree = CFGMGR_API("advapi32", "RegDeleteTreeW", deltree_t);
+    auto delkey = CFGMGR_API("advapi32", "RegDeleteKeyW", delkey_t);
     if (!delkey) return CR_REGISTRY_ERROR;
     LONG r = ((ulFlags & CM_DELETE_CLASS_SUBKEYS) && deltree)
         ? deltree(HKEY_LOCAL_MACHINE_, (const WCHAR *)pw.c_str())
@@ -1944,8 +1940,8 @@ static WINAPI CONFIGRET tt_CM_Delete_Device_Interface_Key_ExW(const WCHAR *pszDe
     /* Validate interface & check if its registry key exists via CM_Open_Device_Interface_Key_ExW */
     typedef CONFIGRET (WINAPI *open_t)(const WCHAR *, DWORD, DWORD, HKEY_ *, ULONG, HMACHINE);
     typedef LONG (WINAPI *close_t)(HKEY_);
-    auto open_fn = lookup_fn<open_t>("cfgmgr32", "CM_Open_Device_Interface_Key_ExW");
-    auto close_fn = lookup_fn<close_t>("advapi32", "RegCloseKey");
+    auto open_fn = CFGMGR_API("cfgmgr32", "CM_Open_Device_Interface_Key_ExW", open_t);
+    auto close_fn = CFGMGR_API("advapi32", "RegCloseKey", close_t);
     if (!open_fn) return CR_FAILURE;
     HKEY_ k = NULL;
     CONFIGRET cr = open_fn((const WCHAR *)iface.c_str(), 0x20019 /* KEY_READ */, 1 /* OpenExisting */, &k, 0, NULL);
@@ -1978,8 +1974,8 @@ static WINAPI CONFIGRET tt_CM_Delete_Device_Interface_Key_ExW(const WCHAR *pszDe
     std::u16string subw = utf8_to_u16(sub);
     typedef LONG (WINAPI *deltree_t)(HKEY_, const WCHAR *);
     typedef LONG (WINAPI *delkey_t)(HKEY_, const WCHAR *);
-    auto deltree = lookup_fn<deltree_t>("advapi32", "RegDeleteTreeW");
-    auto delkey = lookup_fn<delkey_t>("advapi32", "RegDeleteKeyW");
+    auto deltree = CFGMGR_API("advapi32", "RegDeleteTreeW", deltree_t);
+    auto delkey = CFGMGR_API("advapi32", "RegDeleteKeyW", delkey_t);
     if (!deltree && !delkey) return CR_REGISTRY_ERROR;
     LONG r = deltree ? deltree(HKEY_LOCAL_MACHINE_, (const WCHAR *)subw.c_str())
                      : delkey(HKEY_LOCAL_MACHINE_, (const WCHAR *)subw.c_str());
@@ -2016,7 +2012,7 @@ static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Alias_ExW(const WCHAR *pszDev
             return CR_INVALID_POINTER;
     }
     typedef CONFIGRET (WINAPI *fn_t)(const WCHAR *, GUID_ *, WCHAR *, ULONG *, ULONG);
-    auto fn = lookup_fn<fn_t>("cfgmgr32", "CM_Get_Device_Interface_AliasW");
+    auto fn = CFGMGR_API("cfgmgr32", "CM_Get_Device_Interface_AliasW", fn_t);
     return fn ? fn(pszDeviceInterface, AliasInterfaceGuid, pszAliasDeviceInterface, pulLength, ulFlags) : CR_FAILURE;
 }
 
@@ -2032,7 +2028,7 @@ static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Alias_ExA(const char *pszDevi
     if (*pulLength > 0 && (!pszAliasDeviceInterface || !tt_mem_writable(pszAliasDeviceInterface, *pulLength)))
         return CR_INVALID_POINTER;
     typedef CONFIGRET (WINAPI *fn_t)(const char *, GUID_ *, char *, ULONG *, ULONG);
-    auto fn = lookup_fn<fn_t>("cfgmgr32", "CM_Get_Device_Interface_AliasA");
+    auto fn = CFGMGR_API("cfgmgr32", "CM_Get_Device_Interface_AliasA", fn_t);
     return fn ? fn(pszDeviceInterface, AliasInterfaceGuid, pszAliasDeviceInterface, pulLength, ulFlags) : CR_FAILURE;
 }
 
@@ -2941,7 +2937,7 @@ static WINAPI CONFIGRET tt_CMP_Register_Notification(void *filter, void *ctx, vo
 {
     (void)flags;
     typedef CONFIGRET (WINAPI *reg_t)(void *, void *, void *, HANDLE *);
-    auto pReg = lookup_fn<reg_t>("cfgmgr32", "CM_Register_Notification");
+    auto pReg = CFGMGR_API("cfgmgr32", "CM_Register_Notification", reg_t);
     return pReg ? pReg(filter, ctx, cb, out_notify) : CR_CALL_NOT_IMPLEMENTED_;
 }
 static WINAPI CONFIGRET tt_CMP_Report_LogOn(ULONG private_id, DWORD pid)
@@ -3420,8 +3416,8 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
         if (obj_type == 3 /* DevObjectTypeDevice */) {
             typedef CONFIGRET (WINAPI *loc_t)(DEVINST *, WCHAR *, ULONG);
             typedef CONFIGRET (WINAPI *gp_t)(DEVINST, const DEVPROPKEY_ *, DWORD *, BYTE *, ULONG *, ULONG);
-            auto pLoc = lookup_fn<loc_t>("cfgmgr32", "CM_Locate_DevNodeW");
-            auto pGp = lookup_fn<gp_t>("cfgmgr32", "CM_Get_DevNode_PropertyW");
+            auto pLoc = CFGMGR_API("cfgmgr32", "CM_Locate_DevNodeW", loc_t);
+            auto pGp = CFGMGR_API("cfgmgr32", "CM_Get_DevNode_PropertyW", gp_t);
             if (!pLoc || !pGp) return false;
             DEVINST dn = 0;
             if (pLoc(&dn, (WCHAR *)id.c_str(), 0) != CR_SUCCESS) return false;
@@ -3435,7 +3431,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
         }
         if (obj_type == 1 /* DevObjectTypeDeviceInterface */ || obj_type == 8 /* DeviceInterfaceDisplay */) {
             typedef CONFIGRET (WINAPI *gip_t)(const WCHAR *, const DEVPROPKEY_ *, DWORD *, BYTE *, ULONG *, ULONG);
-            auto pGip = lookup_fn<gip_t>("cfgmgr32", "CM_Get_Device_Interface_PropertyW");
+            auto pGip = CFGMGR_API("cfgmgr32", "CM_Get_Device_Interface_PropertyW", gip_t);
             if (!pGip) return false;
             DWORD pt = 0; ULONG sz = 0;
             CONFIGRET cr = pGip((const WCHAR *)id.c_str(), &key, &pt, nullptr, &sz, 0);
@@ -3453,8 +3449,8 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
         if (obj_type == 3) {
             typedef CONFIGRET (WINAPI *loc_t)(DEVINST *, WCHAR *, ULONG);
             typedef CONFIGRET (WINAPI *gk_t)(DEVINST, DEVPROPKEY_ *, ULONG *, ULONG);
-            auto pLoc = lookup_fn<loc_t>("cfgmgr32", "CM_Locate_DevNodeW");
-            auto pGk = lookup_fn<gk_t>("cfgmgr32", "CM_Get_DevNode_Property_Keys");
+            auto pLoc = CFGMGR_API("cfgmgr32", "CM_Locate_DevNodeW", loc_t);
+            auto pGk = CFGMGR_API("cfgmgr32", "CM_Get_DevNode_Property_Keys", gk_t);
             DEVINST dn = 0;
             if (pLoc && pGk && pLoc(&dn, (WCHAR *)id.c_str(), 0) == CR_SUCCESS) {
                 ULONG n = 0;
@@ -3469,7 +3465,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             }
         } else if (obj_type == 1 || obj_type == 8) {
             typedef CONFIGRET (WINAPI *gik_t)(const WCHAR *, DEVPROPKEY_ *, ULONG *, ULONG);
-            auto pGik = lookup_fn<gik_t>("cfgmgr32", "CM_Get_Device_Interface_Property_KeysW");
+            auto pGik = CFGMGR_API("cfgmgr32", "CM_Get_Device_Interface_Property_KeysW", gik_t);
             if (pGik) {
                 ULONG n = 0;
                 if (pGik((const WCHAR *)id.c_str(), nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0) {
@@ -3540,8 +3536,8 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
     if (obj_type == 3 /* DevObjectTypeDevice */) {
         typedef CONFIGRET (WINAPI *sz_t)(ULONG *, const WCHAR *, ULONG);
         typedef CONFIGRET (WINAPI *ls_t)(const WCHAR *, WCHAR *, ULONG, ULONG);
-        auto pSz = lookup_fn<sz_t>("cfgmgr32", "CM_Get_Device_ID_List_SizeW");
-        auto pLs = lookup_fn<ls_t>("cfgmgr32", "CM_Get_Device_ID_ListW");
+        auto pSz = CFGMGR_API("cfgmgr32", "CM_Get_Device_ID_List_SizeW", sz_t);
+        auto pLs = CFGMGR_API("cfgmgr32", "CM_Get_Device_ID_ListW", ls_t);
         ULONG len = 0;
         if (pSz && pLs && pSz(&len, nullptr, 0) == CR_SUCCESS && len > 1) {
             std::vector<WCHAR> buf;
@@ -3562,9 +3558,9 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         typedef CONFIGRET (WINAPI *ec_t)(ULONG, GUID_ *, ULONG);
         typedef CONFIGRET (WINAPI *isz_t)(ULONG *, const GUID_ *, const WCHAR *, ULONG);
         typedef CONFIGRET (WINAPI *ils_t)(const GUID_ *, const WCHAR *, WCHAR *, ULONG, ULONG);
-        auto pEc = lookup_fn<ec_t>("cfgmgr32", "CM_Enumerate_Classes");
-        auto pIsz = lookup_fn<isz_t>("cfgmgr32", "CM_Get_Device_Interface_List_SizeW");
-        auto pIls = lookup_fn<ils_t>("cfgmgr32", "CM_Get_Device_Interface_ListW");
+        auto pEc = CFGMGR_API("cfgmgr32", "CM_Enumerate_Classes", ec_t);
+        auto pIsz = CFGMGR_API("cfgmgr32", "CM_Get_Device_Interface_List_SizeW", isz_t);
+        auto pIls = CFGMGR_API("cfgmgr32", "CM_Get_Device_Interface_ListW", ils_t);
         if (pEc && pIsz && pIls) {
             for (ULONG idx = 0; ; idx++) {
                 GUID_ cg{};
@@ -3594,7 +3590,7 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         }
     } else if (obj_type == 4 /* DeviceInterfaceClass */ || obj_type == 7 /* DeviceInstallerClass */) {
         typedef CONFIGRET (WINAPI *ec_t)(ULONG, GUID_ *, ULONG);
-        auto pEc = lookup_fn<ec_t>("cfgmgr32", "CM_Enumerate_Classes");
+        auto pEc = CFGMGR_API("cfgmgr32", "CM_Enumerate_Classes", ec_t);
         ULONG fl = (obj_type == 4) ? 1u : 0u;
         if (pEc) {
             for (ULONG idx = 0; ; idx++) {
@@ -4285,7 +4281,7 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
     }
 
     typedef BOOL (WINAPI *submit_t)(void (WINAPI *)(void *, void *), void *, const void *);
-    auto pSubmit = lookup_fn<submit_t>("kernel32", "TrySubmitThreadpoolCallback");
+    auto pSubmit = CFGMGR_API("kernel32", "TrySubmitThreadpoolCallback", submit_t);
     ctx->refcount.fetch_add(1, std::memory_order_relaxed);
     if (pSubmit && pSubmit(dq_worker_cb, ctx, nullptr)) {
         return S_OK;
@@ -4406,7 +4402,7 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
     }
     if (need_close_cb) {
         typedef BOOL (WINAPI *submit_t)(void (WINAPI *)(void *, void *), void *, const void *);
-        auto pSubmit = lookup_fn<submit_t>("kernel32", "TrySubmitThreadpoolCallback");
+        auto pSubmit = CFGMGR_API("kernel32", "TrySubmitThreadpoolCallback", submit_t);
         if (pSubmit && pSubmit(dq_close_notify_cb, ctx, nullptr)) return;
         dq_close_notify_cb(nullptr, ctx);
         return;

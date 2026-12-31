@@ -1439,7 +1439,7 @@ static WINAPI BOOL tt_SetCommConfig(HANDLE h, const COMMCONFIG_ *cc, DWORD size)
 /* The default configuration of a port (serialui): 9600 baud, 8 data bits, no parity, one stop bit
  * until SetDefaultCommConfig stores another, in HKLM\System\CurrentControlSet\Services\Serial\Defaults. */
 namespace {
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define COMM_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 typedef LONG (WINAPI *create_key_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
 typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
@@ -1491,10 +1491,10 @@ static WINAPI BOOL tt_GetDefaultCommConfigW(const WCHAR *name, COMMCONFIG_ *cc, 
     d.DCBlength = sizeof d; d.BaudRate = 9600; d.fBinary = 1; d.fDtrControl = 1; d.fRtsControl = 1; d.fTXContinueOnXoff = 1;
     d.ByteSize = 8; d.XonChar = 0x11; d.XoffChar = 0x13; d.XonLim = 2048; d.XoffLim = 512;
     HANDLE k;
-    if (!api<create_key_t>("advapi32", "RegCreateKeyExW")(HKLM_, (const WCHAR *)defaults_key, 0, nullptr, 0, 0x20019 /* KEY_READ */, nullptr, &k, nullptr)) {
+    if (!COMM_API("advapi32", "RegCreateKeyExW", create_key_t)(HKLM_, (const WCHAR *)defaults_key, 0, nullptr, 0, 0x20019 /* KEY_READ */, nullptr, &k, nullptr)) {
         DCB_ stored; DWORD type, len = sizeof stored;
-        if (!api<query_t>("advapi32", "RegQueryValueExW")(k, val, nullptr, &type, (BYTE *)&stored, &len) && type == 3 /* REG_BINARY */ && len == sizeof stored) d = stored;
-        api<close_t>("advapi32", "RegCloseKey")(k);
+        if (!COMM_API("advapi32", "RegQueryValueExW", query_t)(k, val, nullptr, &type, (BYTE *)&stored, &len) && type == 3 /* REG_BINARY */ && len == sizeof stored) d = stored;
+        COMM_API("advapi32", "RegCloseKey", close_t)(k);
     }
     *size = sizeof *cc;
     return TRUE;
@@ -1511,8 +1511,8 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
     const DCB_ &d = cc->dcb;
     if (!d.BaudRate || d.ByteSize < 5 || d.ByteSize > 8 || d.Parity > 4 || d.StopBits > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     HANDLE k;
-    LONG e = api<create_key_t>("advapi32", "RegCreateKeyExW")(HKLM_, (const WCHAR *)defaults_key, 0, nullptr, 0, 0xF003F /* KEY_ALL_ACCESS */, nullptr, &k, nullptr);
-    if (!e) { e = api<set_t>("advapi32", "RegSetValueExW")(k, val, 0, 3, (const BYTE *)&d, sizeof d); api<close_t>("advapi32", "RegCloseKey")(k); }
+    LONG e = COMM_API("advapi32", "RegCreateKeyExW", create_key_t)(HKLM_, (const WCHAR *)defaults_key, 0, nullptr, 0, 0xF003F /* KEY_ALL_ACCESS */, nullptr, &k, nullptr);
+    if (!e) { e = COMM_API("advapi32", "RegSetValueExW", set_t)(k, val, 0, 3, (const BYTE *)&d, sizeof d); COMM_API("advapi32", "RegCloseKey", close_t)(k); }
     if (e) { tt_set_last_error((DWORD)e); return FALSE; }
     return TRUE;
 }

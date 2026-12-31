@@ -33,8 +33,8 @@
 #define HIWORD(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
 #define MAKELONG(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
 #define MAKEWPARAM(a, b) ((WPARAM)(DWORD)MAKELONG(a, b))
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define U32(T, n) using n##_t = T; static n##_t n##_ = nullptr; if (!n##_) n##_ = api<n##_t>("user32", #n)
+#define CTRL_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define U32(T, n) using n##_t = T; static void *n##_slot_ = nullptr; n##_t n##_ = (n##_t)tt_cached_builtin(&n##_slot_, "user32", "" #n)
 
 typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
 static LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l); }   /* untranslated: the strings are in the windows' own kind (c->unicode / w->unicode) */
@@ -217,8 +217,7 @@ static int lb_compare(const listbox *b, const std::u16string &a, const std::u16s
         if (ra != rc) return ra < rc ? -1 : 1;
     }
     typedef int (WINAPI *csw_t)(DWORD, DWORD, const WCHAR *, int, const WCHAR *, int);
-    static csw_t csw = nullptr;
-    if (!csw) csw = api<csw_t>("kernel32", "CompareStringW");
+    csw_t csw = CTRL_API("kernel32", "CompareStringW", csw_t);
     if (csw) {
         int r = csw((DWORD)b->locale, 1 /* NORM_IGNORECASE */, (const WCHAR *)a.c_str(), (int)a.size(), (const WCHAR *)c.c_str(), (int)c.size());
         if (r) return r - 2;
@@ -240,8 +239,7 @@ static bool prefix_match(const listbox *b, const std::u16string &item, const std
     }
     if (p.size() > slen) return false;
     typedef int (WINAPI *csw_t)(DWORD, DWORD, const WCHAR *, int, const WCHAR *, int);
-    static csw_t csw = nullptr;
-    if (!csw) csw = api<csw_t>("kernel32", "CompareStringW");
+    csw_t csw = CTRL_API("kernel32", "CompareStringW", csw_t);
     if (csw) {
         int r = csw((DWORD)b->locale, 1 /* NORM_IGNORECASE */, (const WCHAR *)s, (int)p.size(), (const WCHAR *)p.c_str(), (int)p.size());
         if (r) return r == 2;
@@ -573,11 +571,10 @@ static int lb_dir(listbox *b, UINT attrs, LPARAM lp)
     typedef BOOL (WINAPI *fnf_t)(HANDLE, LB_FIND_DATAW_ *);
     typedef BOOL (WINAPI *fc_t)(HANDLE);
     typedef DWORD (WINAPI *gld_t)(void);
-    static fff_t pFff = nullptr; static fnf_t pFnf = nullptr; static fc_t pFc = nullptr; static gld_t pGld = nullptr;
-    if (!pFff) pFff = api<fff_t>("kernel32", "FindFirstFileW");
-    if (!pFnf) pFnf = api<fnf_t>("kernel32", "FindNextFileW");
-    if (!pFc)  pFc  = api<fc_t>("kernel32", "FindClose");
-    if (!pGld) pGld = api<gld_t>("kernel32", "GetLogicalDrives");
+    fff_t pFff = CTRL_API("kernel32", "FindFirstFileW", fff_t);
+    fnf_t pFnf = CTRL_API("kernel32", "FindNextFileW", fnf_t);
+    fc_t  pFc  = CTRL_API("kernel32", "FindClose", fc_t);
+    gld_t pGld = CTRL_API("kernel32", "GetLogicalDrives", gld_t);
     if (!pFff || !pFnf || !pFc) return LB_ERR;
 
     bool excl = (attrs & 0x8000u /* DDL_EXCLUSIVE */) != 0;
@@ -686,7 +683,7 @@ static void draw_focus_item(listbox *b, int idx, bool foc)
         tt::UnwindUndo dc_undo(dc, lb_release_dc_unwind);
         RECT c; client_rect(b->hwnd, &c);
         typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
-        if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
+        if (icr_t IntersectClipRect_ = CTRL_API("gdi32", "IntersectClipRect", icr_t)) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
         tt_window *w = tt_window_get(b->hwnd);
         bool disabled = w && !w->enabled;
         bool sel = multi(b) ? sel_get(b, idx) : idx == b->cur;
@@ -713,7 +710,7 @@ static int set_cur(listbox *b, int i, bool by_user, bool defer_notify = false)
                 if (owner_draw(b) && b->parent) {
                     RECT c; client_rect(b->hwnd, &c);
                     typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
-                    if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
+                    if (icr_t IntersectClipRect_ = CTRL_API("gdi32", "IntersectClipRect", icr_t)) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
                     tt_window *w = tt_window_get(b->hwnd);
                     bool disabled = w && !w->enabled;
                     if (b->focused && prev >= 0 && prev != i) draw_od_item(b, dc, c, disabled, prev, 4 /* ODA_FOCUS */, true, false, false);
@@ -752,11 +749,11 @@ static void paint(listbox *b)
     U32(int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT), DrawTextW);
     U32(BOOL (WINAPI *)(HDC, const RECT *), DrawFocusRect);
     typedef DWORD (WINAPI *col_t)(HDC, DWORD);
-    col_t SetTextColor_ = api<col_t>("gdi32", "SetTextColor"), SetBkColor_ = api<col_t>("gdi32", "SetBkColor");
+    col_t SetTextColor_ = CTRL_API("gdi32", "SetTextColor", col_t), SetBkColor_ = CTRL_API("gdi32", "SetBkColor", col_t);
     typedef int (WINAPI *mode_t)(HDC, int);
-    mode_t SetBkMode_ = api<mode_t>("gdi32", "SetBkMode");
+    mode_t SetBkMode_ = CTRL_API("gdi32", "SetBkMode", mode_t);
     typedef HANDLE (WINAPI *sel_t)(HDC, HANDLE);
-    sel_t SelectObject_ = api<sel_t>("gdi32", "SelectObject");
+    sel_t SelectObject_ = CTRL_API("gdi32", "SelectObject", sel_t);
     if (!BeginPaint_ || !EndPaint_) return;
     PAINTSTRUCT_ ps;
     HDC dc = BeginPaint_(b->hwnd, &ps);
@@ -765,7 +762,7 @@ static void paint(listbox *b)
     if (!b->redraw) { paint_undo.end(); EndPaint_(b->hwnd, &ps); return; }
     RECT c; client_rect(b->hwnd, &c);
     typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
-    if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
+    if (icr_t IntersectClipRect_ = CTRL_API("gdi32", "IntersectClipRect", icr_t)) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
     HANDLE old_font = b->font && SelectObject_ ? SelectObject_(dc, b->font) : nullptr;
     /* background: the parent (or self if parentless, as on Windows) may supply a brush via WM_CTLCOLORLISTBOX */
     HANDLE bg = (HANDLE)send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
@@ -807,8 +804,8 @@ static void font_height(listbox *b)
     U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
     typedef BOOL (WINAPI *tm_t)(HDC, TEXTMETRICW_ *);
     typedef HANDLE (WINAPI *sel_t)(HDC, HANDLE);
-    tm_t tm = api<tm_t>("gdi32", "GetTextMetricsW");
-    sel_t so = api<sel_t>("gdi32", "SelectObject");
+    tm_t tm = CTRL_API("gdi32", "GetTextMetricsW", tm_t);
+    sel_t so = CTRL_API("gdi32", "SelectObject", sel_t);
     if (!GetDC_ || !tm) return;
     HDC dc = GetDC_(b->hwnd);
     if (!dc) return;
@@ -1269,8 +1266,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int start = multi(b) ? b->caret : b->cur;
         if (b->style & LBS_SORT) {
             typedef DWORD (WINAPI *gtc_t)(void);
-            static gtc_t pGtc = nullptr;
-            if (!pGtc) pGtc = api<gtc_t>("kernel32", "GetTickCount");
+            gtc_t pGtc = CTRL_API("kernel32", "GetTickCount", gtc_t);
             DWORD now = pGtc ? pGtc() : 0;
             if (now - b->search_tick >= 2000 || b->search_len >= 62) b->search_len = 0;
             b->search_tick = now;
@@ -1464,59 +1460,61 @@ struct mdi_info : mdi_pod {
 struct mdi_create { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM lp; };   /* MDICREATESTRUCTA/W */
 struct mdi_nextmenu { HMENU in, next; HWND wnd; };                                                       /* MDINEXTMENU */
 struct mdi_mii { UINT cbSize, fMask, fType, fState, wID; HMENU sub; HANDLE checked, unchecked; ULONG_PTR data; WCHAR *text; UINT cch; HANDLE bmp; };   /* MENUITEMINFOW */
-#define MDI_FN(r, n, ...) r (WINAPI *const n)(__VA_ARGS__) = api<r (WINAPI *)(__VA_ARGS__)>("user32", #n)
+#define MDI_USER32_FUNCS(X) \
+    X(LRESULT, SendMessageW, HWND, UINT, WPARAM, LPARAM) \
+    X(BOOL, PostMessageW, HWND, UINT, WPARAM, LPARAM) \
+    X(LRESULT, DefWindowProcW, HWND, UINT, WPARAM, LPARAM) \
+    X(LRESULT, DefWindowProcA, HWND, UINT, WPARAM, LPARAM) \
+    X(LONG, GetWindowLongW, HWND, int) \
+    X(LONG_PTR, GetWindowLongPtrW, HWND, int) \
+    X(LONG_PTR, SetWindowLongPtrW, HWND, int, LONG_PTR) \
+    X(ULONG_PTR, GetClassLongPtrW, HWND, int) \
+    X(HWND, GetParent, HWND) \
+    X(HWND, GetWindow, HWND, UINT) \
+    X(BOOL, SetWindowPos, HWND, HWND, int, int, int, int, UINT) \
+    X(HANDLE, BeginDeferWindowPos, int) \
+    X(HANDLE, DeferWindowPos, HANDLE, HWND, HWND, int, int, int, int, UINT) \
+    X(BOOL, EndDeferWindowPos, HANDLE) \
+    X(BOOL, ShowWindow, HWND, int) \
+    X(BOOL, MoveWindow, HWND, int, int, int, int, BOOL) \
+    X(BOOL, IsWindowEnabled, HWND) \
+    X(BOOL, IsZoomed, HWND) \
+    X(BOOL, IsIconic, HWND) \
+    X(BOOL, GetClientRect, HWND, RECT *) \
+    X(BOOL, AdjustWindowRectEx, RECT *, DWORD, BOOL, DWORD) \
+    X(HWND, SetFocus, HWND) \
+    X(HWND, GetActiveWindow, void) \
+    X(SHORT, GetKeyState, int) \
+    X(HWND, ChildWindowFromPoint, HWND, POINT) \
+    X(int, InternalGetWindowText, HWND, WCHAR *, int) \
+    X(HWND, CreateWindowExA, DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HANDLE, void *) \
+    X(HWND, CreateWindowExW, DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HANDLE, void *) \
+    X(BOOL, DestroyWindow, HWND) \
+    X(HMENU, GetMenu, HWND) \
+    X(BOOL, SetMenu, HWND, HMENU) \
+    X(BOOL, IsMenu, HMENU) \
+    X(int, GetMenuItemCount, HMENU) \
+    X(UINT, GetMenuItemID, HMENU, int) \
+    X(BOOL, GetMenuItemInfoW, HMENU, UINT, BOOL, mdi_mii *) \
+    X(BOOL, InsertMenuItemW, HMENU, UINT, BOOL, const mdi_mii *) \
+    X(BOOL, AppendMenuW, HMENU, UINT, UINT_PTR, const WCHAR *) \
+    X(BOOL, RemoveMenu, HMENU, UINT, UINT) \
+    X(UINT, GetMenuState, HMENU, UINT, UINT) \
+    X(HMENU, GetSystemMenu, HWND, BOOL) \
+    X(BOOL, EnableMenuItem, HMENU, UINT, UINT) \
+    X(BOOL, SetMenuDefaultItem, HMENU, UINT, UINT) \
+    X(BOOL, DrawMenuBar, HWND) \
+    X(HBRUSH, GetSysColorBrush, int) \
+    X(int, FillRect, HDC, const RECT *, HBRUSH) \
+    X(WORD, CascadeChildWindows, HWND, UINT) \
+    X(WORD, TileChildWindows, HWND, UINT) \
+    X(UINT, ArrangeIconicWindows, HWND) \
+    X(INT_PTR, DialogBoxIndirectParamW, HANDLE, const void *, HWND, void *, LPARAM) \
+    X(BOOL, EndDialog, HWND, INT_PTR) \
+    X(HWND, GetDlgItem, HWND, int)
+#define MDI_FN(r, n, ...) r (WINAPI *n)(__VA_ARGS__);
 struct mdi_user32 {   /* only function pointers: mdi_api checks them all */
-    MDI_FN(LRESULT, SendMessageW, HWND, UINT, WPARAM, LPARAM);
-    MDI_FN(BOOL, PostMessageW, HWND, UINT, WPARAM, LPARAM);
-    MDI_FN(LRESULT, DefWindowProcW, HWND, UINT, WPARAM, LPARAM);
-    MDI_FN(LRESULT, DefWindowProcA, HWND, UINT, WPARAM, LPARAM);
-    MDI_FN(LONG, GetWindowLongW, HWND, int);
-    MDI_FN(LONG_PTR, GetWindowLongPtrW, HWND, int);
-    MDI_FN(LONG_PTR, SetWindowLongPtrW, HWND, int, LONG_PTR);
-    MDI_FN(ULONG_PTR, GetClassLongPtrW, HWND, int);
-    MDI_FN(HWND, GetParent, HWND);
-    MDI_FN(HWND, GetWindow, HWND, UINT);
-    MDI_FN(BOOL, SetWindowPos, HWND, HWND, int, int, int, int, UINT);
-    MDI_FN(HANDLE, BeginDeferWindowPos, int);
-    MDI_FN(HANDLE, DeferWindowPos, HANDLE, HWND, HWND, int, int, int, int, UINT);
-    MDI_FN(BOOL, EndDeferWindowPos, HANDLE);
-    MDI_FN(BOOL, ShowWindow, HWND, int);
-    MDI_FN(BOOL, MoveWindow, HWND, int, int, int, int, BOOL);
-    MDI_FN(BOOL, IsWindowEnabled, HWND);
-    MDI_FN(BOOL, IsZoomed, HWND);
-    MDI_FN(BOOL, IsIconic, HWND);
-    MDI_FN(BOOL, GetClientRect, HWND, RECT *);
-    MDI_FN(BOOL, AdjustWindowRectEx, RECT *, DWORD, BOOL, DWORD);
-    MDI_FN(HWND, SetFocus, HWND);
-    MDI_FN(HWND, GetActiveWindow, void);
-    MDI_FN(SHORT, GetKeyState, int);
-    MDI_FN(HWND, ChildWindowFromPoint, HWND, POINT);
-    MDI_FN(int, InternalGetWindowText, HWND, WCHAR *, int);
-    MDI_FN(HWND, CreateWindowExA, DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HANDLE, void *);
-    MDI_FN(HWND, CreateWindowExW, DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HANDLE, void *);
-    MDI_FN(BOOL, DestroyWindow, HWND);
-    MDI_FN(HMENU, GetMenu, HWND);
-    MDI_FN(BOOL, SetMenu, HWND, HMENU);
-    MDI_FN(BOOL, IsMenu, HMENU);
-    MDI_FN(int, GetMenuItemCount, HMENU);
-    MDI_FN(UINT, GetMenuItemID, HMENU, int);
-    MDI_FN(BOOL, GetMenuItemInfoW, HMENU, UINT, BOOL, mdi_mii *);
-    MDI_FN(BOOL, InsertMenuItemW, HMENU, UINT, BOOL, const mdi_mii *);
-    MDI_FN(BOOL, AppendMenuW, HMENU, UINT, UINT_PTR, const WCHAR *);
-    MDI_FN(BOOL, RemoveMenu, HMENU, UINT, UINT);
-    MDI_FN(UINT, GetMenuState, HMENU, UINT, UINT);
-    MDI_FN(HMENU, GetSystemMenu, HWND, BOOL);
-    MDI_FN(BOOL, EnableMenuItem, HMENU, UINT, UINT);
-    MDI_FN(BOOL, SetMenuDefaultItem, HMENU, UINT, UINT);
-    MDI_FN(BOOL, DrawMenuBar, HWND);
-    MDI_FN(HBRUSH, GetSysColorBrush, int);
-    MDI_FN(int, FillRect, HDC, const RECT *, HBRUSH);
-    MDI_FN(WORD, CascadeChildWindows, HWND, UINT);
-    MDI_FN(WORD, TileChildWindows, HWND, UINT);
-    MDI_FN(UINT, ArrangeIconicWindows, HWND);
-    MDI_FN(INT_PTR, DialogBoxIndirectParamW, HANDLE, const void *, HWND, void *, LPARAM);
-    MDI_FN(BOOL, EndDialog, HWND, INT_PTR);
-    MDI_FN(HWND, GetDlgItem, HWND, int);
+    MDI_USER32_FUNCS(MDI_FN)
 };
 #undef MDI_FN
 pthread_mutex_t mdi_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1531,18 +1529,24 @@ static void mdi_forget(HWND h)
 }   /* NCDESTROY, or no NCDESTROY (thread end) */
 
 /* the user32 functions MDI calls, NULL if one is missing (then MDI does nothing rather than crash) */
+static mdi_user32 g_mdi_u;
+static int g_mdi_ready = 0;
+static bool g_mdi_ok = false;
+static pthread_once_t g_mdi_once = PTHREAD_ONCE_INIT;
+static void mdi_api_init_once()
+{
+    bool ok = true;
+#define MDI_LOAD(r, n, ...) do { static void *slot_##n = nullptr; g_mdi_u.n = (r (WINAPI *)(__VA_ARGS__))tt_cached_builtin(&slot_##n, "user32", "" #n); if (!g_mdi_u.n) ok = false; } while (0);
+    MDI_USER32_FUNCS(MDI_LOAD)
+#undef MDI_LOAD
+    g_mdi_ok = ok;
+    __atomic_store_n(&g_mdi_ready, 1, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) void mdi_api_init_slow() { pthread_once(&g_mdi_once, mdi_api_init_once); }
 static const mdi_user32 *mdi_api()
 {
-    static const mdi_user32 u;
-    static const bool ok = [] {
-        for (size_t i = 0; i < sizeof u / sizeof(void *); i++) {
-            void *p;
-            memcpy(&p, (const char *)&u + i * sizeof p, sizeof p);
-            if (!p) return false;
-        }
-        return true;
-    }();
-    return ok ? &u : nullptr;
+    if (__builtin_expect(!__atomic_load_n(&g_mdi_ready, __ATOMIC_ACQUIRE), 0)) mdi_api_init_slow();
+    return g_mdi_ok ? &g_mdi_u : nullptr;
 }
 static bool mdi_child_of(const mdi_user32 *u, HWND client, HWND h)
 {

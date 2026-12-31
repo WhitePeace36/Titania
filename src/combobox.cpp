@@ -40,8 +40,7 @@ extern "C" void tt_set_real_class(HWND, const char *);
 WNDPROC tt_stdctrl_class_proc(const WCHAR *, int *, UINT *);
 namespace {
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define FN(dll, n, ...) using n##_t = __VA_ARGS__; static n##_t n##_; if (!n##_) n##_ = api<n##_t>(dll, #n)
+#define FN(dll, n, ...) using n##_t = __VA_ARGS__; static void *n##_slot_ = nullptr; n##_t n##_ = (n##_t)tt_cached_builtin(&n##_slot_, "" dll, "" #n)
 
 typedef LRESULT (WINAPI *wndproc_t)(HWND, UINT, WPARAM, LPARAM);
 struct CREATESTRUCT_ { void *params; HINSTANCE inst; HMENU menu; HWND parent; int cy, cx, y, x; LONG style; const void *name, *cls; DWORD exstyle; };

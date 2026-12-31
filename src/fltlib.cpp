@@ -234,7 +234,8 @@ bool u16_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_i
 std::string logical_drives()
 {
     typedef DWORD (WINAPI *gld_t)(void);
-    auto gld = (gld_t)tt_builtin_lookup("kernel32", "GetLogicalDrives");
+    static void *gld_slot_ = nullptr;
+    auto gld = (gld_t)tt_cached_builtin(&gld_slot_, "kernel32", "GetLogicalDrives");
     DWORD mask = gld ? gld() : 0;
     std::string r;
     for (int i = 0; i < 26; i++) if ((mask >> i) & 1u) r.push_back((char)('A' + i));

@@ -391,7 +391,8 @@ bool dwm_is_window(HWND h)
 {
     if (!h) return false;
     typedef BOOL (WINAPI *iw_t)(HWND);
-    auto fn = (iw_t)tt_builtin_lookup("user32", "IsWindow");
+    static void *iw_slot_ = nullptr;
+    auto fn = (iw_t)tt_cached_builtin(&iw_slot_, "user32", "IsWindow");
     return fn ? fn(h) != FALSE : true;
 }
 

@@ -941,7 +941,8 @@ static std::string dss_acp_to_u8(const char *s, size_t len)
 {
     if (!len) return "";
     typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    auto mb2wc = (mb2wc_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+    static void *mb2wc_slot_ = nullptr;
+    auto mb2wc = (mb2wc_t)tt_cached_builtin(&mb2wc_slot_, "kernel32", "MultiByteToWideChar");
     if (mb2wc && len <= (size_t)INT_MAX) {
         int n = mb2wc(0 /* CP_ACP */, 0, s, (int)len, nullptr, 0);
         if (n > 0) {

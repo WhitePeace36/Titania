@@ -41,8 +41,7 @@ namespace {
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
 #define HIWORD_(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
 #define MAKELONG_(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define FN(dll, T, n) using n##_t = T; static n##_t n##_ = nullptr; if (!n##_) n##_ = api<n##_t>(dll, #n)
+#define FN(dll, T, n) using n##_t = T; static void *n##_slot_ = nullptr; n##_t n##_ = (n##_t)tt_cached_builtin(&n##_slot_, "" dll, "" #n)
 
 typedef INT_PTR (WINAPI *DLGPROC)(HWND, UINT, WPARAM, LPARAM);
 constexpr int DWLP_MSGRESULT = 0, DWLP_DLGPROC = (int)sizeof(LRESULT), DWLP_USER = DWLP_DLGPROC + (int)sizeof(DLGPROC);

@@ -194,11 +194,7 @@ struct WNDCLASSW_ {
     LPCWSTR   lpszClassName;
 };
 
-template <class F>
-static F u32(const char *name)
-{
-    return (F)tt_builtin_lookup("user32", name);
-}
+#define U32_API(name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "user32", "" name); })
 
 static int xioctl(int fd, unsigned long req, void *arg)
 {
@@ -499,12 +495,12 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         pthread_mutex_unlock(&g_cap_lock);
         delete st;
-        auto defw = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("DefWindowProcW");
+        auto defw = U32_API("DefWindowProcW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
         return defw ? defw(hwnd, msg, wp, lp) : 0;
     }
 
     if (msg < WM_CAP_START_ || msg > WM_CAP_UNICODE_START_ + 100) {
-        auto defw = u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("DefWindowProcW");
+        auto defw = U32_API("DefWindowProcW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
         return defw ? defw(hwnd, msg, wp, lp) : 0;
     }
 
@@ -963,8 +959,8 @@ static bool ensure_cap_class(void)
     pthread_mutex_unlock(&g_cap_lock);
     if (done) return true;
 
-    auto reg = u32<WORD (WINAPI *)(const WNDCLASSW_ *)>("RegisterClassW");
-    auto load_cur = u32<HANDLE (WINAPI *)(HINSTANCE, LPCWSTR)>("LoadCursorW");
+    auto reg = U32_API("RegisterClassW", WORD (WINAPI *)(const WNDCLASSW_ *));
+    auto load_cur = U32_API("LoadCursorW", HANDLE (WINAPI *)(HINSTANCE, LPCWSTR));
     if (!reg) return false;
 
     WNDCLASSW_ wc {};
@@ -1003,8 +999,8 @@ static HWND WINAPI tt_capCreateCaptureWindowW(LPCWSTR lpszWindowName, DWORD dwSt
 
     if (!ensure_cap_class()) return nullptr;
 
-    auto create_w = u32<HWND (WINAPI *)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int,
-                                        HWND, HMENU, HINSTANCE, void *)>("CreateWindowExW");
+    auto create_w = U32_API("CreateWindowExW", HWND (WINAPI *)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int,
+                                        HWND, HMENU, HINSTANCE, void *));
     if (!create_w) return nullptr;
 
     HMENU menu = (dwStyle & WS_CHILD_) ? (HMENU)(INT_PTR)nID : nullptr;

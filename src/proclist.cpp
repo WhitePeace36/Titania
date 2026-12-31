@@ -690,7 +690,8 @@ void tt_proclist_register(void)
     tt_proclist_handles_ready();
     tt_procinfo p = own_info();
     typedef WCHAR *(WINAPI *gcl_t)(void);
-    gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
+    static void *gcl_slot_ = nullptr;
+    gcl_t gcl = (gcl_t)tt_cached_builtin(&gcl_slot_, "kernel32", "GetCommandLineW");
     p.cmd = one_line(gcl ? tt_w2u(gcl(), -1) : nullptr);
     if (write_entry(f, ".tmp", p, true))
         __atomic_store_n(&own_registered, 1, __ATOMIC_RELEASE);

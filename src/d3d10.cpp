@@ -4269,7 +4269,7 @@ static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory1(void *data, SIZE_T len
 /* The shader helpers are d3dcompiler's functions under D3D10 names (D3D10_SHADER_* flags are D3DCOMPILE_*,
  * ID3D10Blob is ID3DBlob): Titania's builtin d3dcompiler (src/d3dcompiler.cpp) serves them, whatever
  * d3dcompiler_47.dll the program ships, as Windows' d3d10.dll carries its own compiler. */
-template <class F> static F d3dc(const char *name) { return (F)tt_builtin_lookup("d3dcompiler_47", name); }
+#define D3DC_API(name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "d3dcompiler_47", "" name); })
 static bool d3d10_compile_inputs_ok(const void *src, SIZE_T n, const char *file, const void *defs, void *inc,
                                     const char *entry, const char *prof)
 {
@@ -4301,8 +4301,8 @@ static WINAPI HRESULT tt_D3D10CompileShader(const char *src, SIZE_T n, const cha
     if (shader && !tt_poke_copy(shader, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (errors && !tt_poke_copy(errors, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (!profile || !d3d10_compile_inputs_ok(src, n, file, defs, inc, entry, profile)) return (HRESULT)0x8876086cu;
-    return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>(
-        "D3DCompile")(src, n, file, defs, inc, entry, profile, flags, 0, shader, errors);
+    return D3DC_API("D3DCompile", HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **))(
+        src, n, file, defs, inc, entry, profile, flags, 0, shader, errors);
 }
 /* vkd3d-shader omits empty $Globals and empty user cbuffers/tbuffers when compiling fx_4_0, whereas
  * fxc / Windows d3d10.dll emits $Globals at index 0 (for non-child effects) and preserves empty buffers. */
@@ -4535,7 +4535,7 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
     if (effect && !tt_poke_copy(effect, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (errors && !tt_poke_copy(errors, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (!d3d10_compile_inputs_ok(src, n, file, defs, inc, nullptr, nullptr)) return (HRESULT)0x8876086cu;
-    auto fn = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>("D3DCompile");
+    auto fn = D3DC_API("D3DCompile", HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **));
     if (!fn) return E_FAIL;
     tt_d3dc::DxbcBuf src_snap;
     const void *compile_src = src;
@@ -4562,17 +4562,17 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
 }
 static WINAPI HRESULT tt_D3D10PreprocessShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, void **text, void **errors)
 {
-    return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, void **, void **)>("D3DPreprocess")(
+    return D3DC_API("D3DPreprocess", HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, void **, void **))(
         src, n, file, defs, inc, text, errors);
 }
 static WINAPI HRESULT tt_D3D10DisassembleShader(const void *code, SIZE_T n, BOOL colour, const char *comments, void **out)
 {
-    return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, UINT, const char *, void **)>("D3DDisassemble")(
+    return D3DC_API("D3DDisassemble", HRESULT (WINAPI *)(const void *, SIZE_T, UINT, const char *, void **))(
         code, n, colour ? 1 /* D3D_DISASM_ENABLE_COLOR_CODE */ : 0, comments, out);
 }
 static WINAPI HRESULT tt_D3D10DisassembleEffect(void *effect, BOOL colour, void **out)
 {
-    return d3dc<HRESULT (WINAPI *)(void *, UINT, void **)>("D3DDisassemble10Effect")(
+    return D3DC_API("D3DDisassemble10Effect", HRESULT (WINAPI *)(void *, UINT, void **))(
         effect, colour ? 1 /* D3D_DISASM_ENABLE_COLOR_CODE */ : 0, out);
 }
 /* ID3D10ShaderReflection over d3dcompiler's ID3D11ShaderReflection. The D3D10 vtables are prefixes of the
@@ -4886,7 +4886,7 @@ static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **o
     if (!rs) return E_OUTOFMEMORY;
     rs->iid = IID_ID3D11ShaderReflection_;
     rs->out = nullptr;
-    HRESULT hr = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const GUID &, void **)>("D3DReflect")(low_snap.data(), low_snap.size(), rs->iid, &rs->out);
+    HRESULT hr = D3DC_API("D3DReflect", HRESULT (WINAPI *)(const void *, SIZE_T, const GUID &, void **))(low_snap.data(), low_snap.size(), rs->iid, &rs->out);
     Refl11 *r = static_cast<Refl11 *>(rs->out);
     if (FAILED(hr) || !r) return FAILED(hr) ? hr : E_FAIL;
     memset(rs->full, 0, sizeof(rs->full));
@@ -4906,19 +4906,21 @@ static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **o
     return S_OK;
 }
 typedef HRESULT (WINAPI *blob_part_t)(const void *, SIZE_T, void **);
-static WINAPI TT_NOSP HRESULT d3d10_sig_blob(const char *fn, const void *d, SIZE_T n, void **out)
+static WINAPI TT_NOSP HRESULT d3d10_sig_blob(void **slot, const char *fn, const void *d, SIZE_T n, void **out)
 {
     if (!out) return E_INVALIDARG;
     void *nullp = nullptr;
     if (!tt_poke_copy(out, &nullp, sizeof(nullp))) return E_FAIL;
     if (!d || !n || !user_readable(d, n)) return E_FAIL;
-    return d3dc<blob_part_t>(fn)(d, n, out);
+    return ((blob_part_t)tt_cached_builtin(slot, "d3dcompiler_47", fn))(d, n, out);
 }
-static WINAPI HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetInputSignatureBlob", d, n, out); }
-static WINAPI HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetOutputSignatureBlob", d, n, out); }
+#define D3DC_SIG_BLOB(name, d, n, out) ({ static void *tt_slot_ = nullptr; d3d10_sig_blob(&tt_slot_, "" name, d, n, out); })
+static WINAPI HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetInputSignatureBlob", d, n, out); }
+static WINAPI HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetOutputSignatureBlob", d, n, out); }
 static WINAPI HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE_T n, void **out)
-{ return d3d10_sig_blob("D3DGetInputAndOutputSignatureBlob", d, n, out); }
-static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetDebugInfo", d, n, out); }
+{ return D3DC_SIG_BLOB("D3DGetInputAndOutputSignatureBlob", d, n, out); }
+static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetDebugInfo", d, n, out); }
+#undef D3DC_SIG_BLOB
 
 static WINAPI DWORD tt_D3D10GetVersion(void)
 {

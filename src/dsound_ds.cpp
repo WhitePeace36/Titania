@@ -356,7 +356,8 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
     /* an initialized DirectSound object keeps the multithreaded apartment alive, so uninitialized
      * threads are in the implicit MTA meanwhile (Windows; Wine's dsound.c apartment checks) */
     typedef HRESULT (WINAPI *inc_t)(void **);
-    if (auto inc = (inc_t)tt_builtin_lookup("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie);
+    static void *inc_slot_ = nullptr;
+    if (auto inc = (inc_t)tt_cached_builtin(&inc_slot_, "ole32", "CoIncrementMTAUsage")) inc(&mta_cookie);
     return DS_OK_;
 }
 

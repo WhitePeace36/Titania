@@ -54,7 +54,7 @@ extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_
 extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
 using namespace cr;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define CR_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 namespace {
 
@@ -240,14 +240,14 @@ void data_release(cdata *d)
     if (d->info) tt_heap_free(d->info);
     if (d->x) X509_free(d->x);
     if (d->crl) X509_CRL_free(d->crl);
-    if (d->ctl_msg) api<BOOL (WINAPI *)(void *)>("crypt32", "CryptMsgClose")(d->ctl_msg);
+    if (d->ctl_msg) CR_API("crypt32", "CryptMsgClose", BOOL (WINAPI *)(void *))(d->ctl_msg);
     delete d;
 }
 void key_ctx_release(cprops *p)
 {
     if (p->has_key_ctx && p->key_handle && p->key_release) {
-        if (p->key_ncrypt) api<LONG (WINAPI *)(ULONG_PTR)>("ncrypt", "NCryptFreeObject")(p->key_handle);
-        else api<BOOL (WINAPI *)(ULONG_PTR, DWORD)>("advapi32", "CryptReleaseContext")(p->key_handle, 0);
+        if (p->key_ncrypt) CR_API("ncrypt", "NCryptFreeObject", LONG (WINAPI *)(ULONG_PTR))(p->key_handle);
+        else CR_API("advapi32", "CryptReleaseContext", BOOL (WINAPI *)(ULONG_PTR, DWORD))(p->key_handle, 0);
     }
     p->has_key_ctx = false; p->key_handle = 0;
 }
@@ -330,26 +330,26 @@ bool ctl_parse(cdata *d, DWORD *err)
     typedef BOOL (WINAPI *update_t)(void *, const BYTE *, DWORD, BOOL);
     typedef BOOL (WINAPI *param_t)(void *, DWORD, DWORD, void *, DWORD *);
     typedef BOOL (WINAPI *close_t)(void *);
-    void *m = api<open_t>("crypt32", "CryptMsgOpenToDecode")(0x10001, 0, 0, 0, nullptr, nullptr);
+    void *m = CR_API("crypt32", "CryptMsgOpenToDecode", open_t)(0x10001, 0, 0, 0, nullptr, nullptr);
     if (!m) { *err = tt_get_last_error(); return false; }
     char oid[64] = ""; DWORD ol = sizeof oid, len = 0;
-    if (!api<update_t>("crypt32", "CryptMsgUpdate")(m, d->der.data(), (DWORD)d->der.size(), TRUE)) {
-        *err = tt_get_last_error(); api<close_t>("crypt32", "CryptMsgClose")(m); return false;
+    if (!CR_API("crypt32", "CryptMsgUpdate", update_t)(m, d->der.data(), (DWORD)d->der.size(), TRUE)) {
+        *err = tt_get_last_error(); CR_API("crypt32", "CryptMsgClose", close_t)(m); return false;
     }
-    if (!api<param_t>("crypt32", "CryptMsgGetParam")(m, 4 /* CMSG_INNER_CONTENT_TYPE_PARAM */, 0, oid, &ol) || strcmp(oid, "1.3.6.1.4.1.311.10.1") ||
-        !api<param_t>("crypt32", "CryptMsgGetParam")(m, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &len)) {
-        *err = E_UNEXPECTED_ENCODING; api<close_t>("crypt32", "CryptMsgClose")(m); return false;
+    if (!CR_API("crypt32", "CryptMsgGetParam", param_t)(m, 4 /* CMSG_INNER_CONTENT_TYPE_PARAM */, 0, oid, &ol) || strcmp(oid, "1.3.6.1.4.1.311.10.1") ||
+        !CR_API("crypt32", "CryptMsgGetParam", param_t)(m, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &len)) {
+        *err = E_UNEXPECTED_ENCODING; CR_API("crypt32", "CryptMsgClose", close_t)(m); return false;
     }
     if (len && !tt::try_alloc_probe(len)) {
-        *err = ERROR_NOT_ENOUGH_MEMORY; api<close_t>("crypt32", "CryptMsgClose")(m); return false;
+        *err = ERROR_NOT_ENOUGH_MEMORY; CR_API("crypt32", "CryptMsgClose", close_t)(m); return false;
     }
     d->ctl_content.resize(len);
-    if (len && !api<param_t>("crypt32", "CryptMsgGetParam")(m, 2, 0, d->ctl_content.data(), &len)) {
-        *err = tt_get_last_error(); api<close_t>("crypt32", "CryptMsgClose")(m); return false;
+    if (len && !CR_API("crypt32", "CryptMsgGetParam", param_t)(m, 2, 0, d->ctl_content.data(), &len)) {
+        *err = tt_get_last_error(); CR_API("crypt32", "CryptMsgClose", close_t)(m); return false;
     }
     d->ctl_content.resize(len);
     d->info = decode_alloc(x509_type(37), d->ctl_content.data(), d->ctl_content.size(), err);
-    if (!d->info) { api<close_t>("crypt32", "CryptMsgClose")(m); return false; }
+    if (!d->info) { CR_API("crypt32", "CryptMsgClose", close_t)(m); return false; }
     d->ctl_msg = m;
     return true;
 }
@@ -1032,8 +1032,8 @@ DWORD store_free(store *s)
     { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s, to_free); }
     for (context *c : to_free) ctx_free(c);
     for (auto &sb : s->sibs) { DWORD e = store_release(sb.s); if (!err) err = e; }
-    if (s->hkey) api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(s->hkey);
-    if (s->hfile) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->hfile);
+    if (s->hkey) CR_API("advapi32", "RegCloseKey", LONG (WINAPI *)(HANDLE))(s->hkey);
+    if (s->hfile) CR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(s->hfile);
     tt::kill_magic(s->magic);
     pthread_mutex_destroy(&s->lock);
     pthread_mutex_destroy(&s->io_lock);
@@ -1054,10 +1054,10 @@ HANDLE reg_child(HANDLE k, const char *name, bool create, DWORD *err = nullptr, 
 {
     std::vector<WCHAR> w = u2w(name);
     HANDLE h = nullptr;
-    LONG r = create ? api<reg_create_t>("advapi32", "RegCreateKeyExW")(k, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &h, disp)
-                    : api<reg_open_t>("advapi32", "RegOpenKeyExW")(k, w.data(), 0, 0xF003F, &h);
+    LONG r = create ? CR_API("advapi32", "RegCreateKeyExW", reg_create_t)(k, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &h, disp)
+                    : CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(k, w.data(), 0, 0xF003F, &h);
     /* a store the caller may only read (the machine's, unelevated): read it, as Windows does */
-    if (r == 5 /* ERROR_ACCESS_DENIED */ && !create) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(k, w.data(), 0, 0x20019 /* KEY_READ */, &h);
+    if (r == 5 /* ERROR_ACCESS_DENIED */ && !create) r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(k, w.data(), 0, 0x20019 /* KEY_READ */, &h);
     if (err) *err = (DWORD)r;
     return r ? nullptr : h;
 }
@@ -1107,7 +1107,7 @@ bool is_sha1_name(const char *n)
 /* a key with all below it; a missing one is no error */
 [[nodiscard]] DWORD reg_delete_tree(HANDLE k, const WCHAR *name)
 {
-    LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(k, name);
+    LONG r = CR_API("advapi32", "RegDeleteTreeW", reg_delete_tree_t)(k, name);
     return r == ERROR_FILE_NOT_FOUND ? 0 : (DWORD)r;
 }
 [[nodiscard]] DWORD reg_delete_key(store *s, cdata *d)
@@ -1116,7 +1116,7 @@ bool is_sha1_name(const char *n)
     HANDLE sub = reg_child(s->hkey, reg_sub(d->type), false, &err);
     if (!sub) return err == ERROR_FILE_NOT_FOUND || err == 1018 /* ERROR_KEY_DELETED */ ? 0 : err;
     err = reg_delete_tree(sub, u2w(hex_upper(data_sha1(d), 20)).data());
-    api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+    CR_API("advapi32", "RegCloseKey", reg_close_t)(sub);
     return err;
 }
 DWORD reg_write(store *s, cdata *d, std::vector<prop> &list)
@@ -1134,11 +1134,11 @@ DWORD reg_write(store *s, cdata *d, std::vector<prop> &list)
     if (!sub) return err;
     HANDLE k = reg_child(sub, name.c_str(), true, &err, &disp);
     if (k) {
-        err = (DWORD)api<reg_set_t>("advapi32", "RegSetValueExW")(k, u2w("Blob").data(), 0, 3 /* REG_BINARY */, blob.data(), (DWORD)blob.size());
-        api<reg_close_t>("advapi32", "RegCloseKey")(k);
+        err = (DWORD)CR_API("advapi32", "RegSetValueExW", reg_set_t)(k, u2w("Blob").data(), 0, 3 /* REG_BINARY */, blob.data(), (DWORD)blob.size());
+        CR_API("advapi32", "RegCloseKey", reg_close_t)(k);
         if (err && disp == 1 /* REG_CREATED_NEW_KEY */) (void)!reg_delete_tree(sub, u2w(name).data());
     }
-    api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+    CR_API("advapi32", "RegCloseKey", reg_close_t)(sub);
     return err;
 }
 DWORD reg_delete(store *s, cdata *d)
@@ -1211,7 +1211,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
                 if (from_files.count(u)) continue;
             }
             HANDLE k = nullptr;
-            if (failed((DWORD)api<reg_open_t>("advapi32", "RegOpenKeyExW")(sub, name, 0, 0x20019, &k))) continue;
+            if (failed((DWORD)CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(sub, name, 0, 0x20019, &k))) continue;
             std::vector<WCHAR> vn = u2w("Blob");
             DWORD type = 0, size = 0;
             std::vector<BYTE> blob;
@@ -1223,12 +1223,12 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
                 } else {
                     blob.resize(size);
                 }
-                e = (DWORD)api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.empty() ? nullptr : blob.data(), &size);
+                e = (DWORD)CR_API("advapi32", "RegQueryValueExW", reg_query_t)(k, vn.data(), nullptr, &type, blob.empty() ? nullptr : blob.data(), &size);
             } while (e == 234 /* ERROR_MORE_DATA */ || (!e && size > blob.size()));
             if (!failed(e) && (!size || !load_element(s, t, blob.data(), size, w2u(name)))) failed(ERROR_INVALID_DATA);
-            api<reg_close_t>("advapi32", "RegCloseKey")(k);
+            CR_API("advapi32", "RegCloseKey", reg_close_t)(k);
         }
-        api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+        CR_API("advapi32", "RegCloseKey", reg_close_t)(sub);
     }
     s->load_err = bad;
 }
@@ -1314,9 +1314,9 @@ store *reg_store(HANDLE key, DWORD flags, DWORD *err, const std::string &cert_di
     /* our own handle: the caller may close theirs */
     HANDLE dup = nullptr;
     WCHAR empty = 0;
-    LONG r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, s->readonly ? 0x20019 : 0xF003F, &dup);
+    LONG r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(key, &empty, 0, s->readonly ? 0x20019 : 0xF003F, &dup);
     bool ro = s->readonly;
-    if (r == 5 /* ERROR_ACCESS_DENIED: a store the caller may only read */ && !ro) { ro = true; r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, 0x20019, &dup); }
+    if (r == 5 /* ERROR_ACCESS_DENIED: a store the caller may only read */ && !ro) { ro = true; r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(key, &empty, 0, 0x20019, &dup); }
     if (r) { store_release(s); *err = (DWORD)r; return nullptr; }   /* (bug: delete left its address among the live stores) */
     s->hkey = dup;
     s->access = ro ? 0 : 1;   /* CERT_ACCESS_STATE_WRITE_PERSIST_FLAG */
@@ -1347,8 +1347,8 @@ bool load_pkcs7(store *s, const BYTE *d, size_t n, DWORD *err)
         /* Try bare SignedData (without outer ContentInfo wrapper), as Windows CERT_STORE_PROV_PKCS7 accepts */
         typedef void *(WINAPI *open_t)(DWORD, DWORD, DWORD, ULONG_PTR, void *, void *);
         typedef BOOL (WINAPI *upd_t)(void *, const BYTE *, DWORD, BOOL);
-        auto open_fn = api<open_t>("crypt32", "CryptMsgOpenToDecode");
-        auto upd_fn = api<upd_t>("crypt32", "CryptMsgUpdate");
+        auto open_fn = CR_API("crypt32", "CryptMsgOpenToDecode", open_t);
+        auto upd_fn = CR_API("crypt32", "CryptMsgUpdate", upd_t);
         if (open_fn && upd_fn) {
             void *h = open_fn(0x10001, 0, 2 /* CMSG_SIGNED */, 0, nullptr, nullptr);
             if (h) {
@@ -1464,8 +1464,8 @@ bool load_any(store *s, const BYTE *data, size_t len, int *fmt, DWORD *err)
     };
     typedef BOOL (WINAPI *s2ba_t)(const char *, DWORD, DWORD, BYTE *, DWORD *, DWORD *, DWORD *);
     typedef BOOL (WINAPI *s2bw_t)(const WCHAR *, DWORD, DWORD, BYTE *, DWORD *, DWORD *, DWORD *);
-    auto s2ba = api<s2ba_t>("crypt32", "CryptStringToBinaryA");
-    auto s2bw = api<s2bw_t>("crypt32", "CryptStringToBinaryW");
+    auto s2ba = CR_API("crypt32", "CryptStringToBinaryA", s2ba_t);
+    auto s2bw = CR_API("crypt32", "CryptStringToBinaryW", s2bw_t);
     if (s2ba) {
         size_t slen = len;
         while (slen > 0 && data[slen - 1] == 0) slen--;
@@ -1576,7 +1576,7 @@ struct RwScratch { DWORD done; BYTE buf[4096]; };
     tt::GuestScratch<RwScratch> sc;
     if (!sc) return ERROR_NOT_ENOUGH_MEMORY;
     tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    auto rf = api<rw_t>("kernel32", "ReadFile");
+    auto rf = CR_API("kernel32", "ReadFile", rw_t);
     DWORD err = 0;
     for (;;) {
         sc->done = 0;
@@ -1598,7 +1598,7 @@ struct RwScratch { DWORD done; BYTE buf[4096]; };
 /* rewrite: in place of the whole old content, which is put back when the new does not fit (its room is still there) */
 [[nodiscard]] DWORD write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)
 {
-    auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    auto wf = CR_API("kernel32", "WriteFile", BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));
     tt::GuestScratch<RwScratch> sc;
     if (!sc) return ERROR_NOT_ENOUGH_MEMORY;
     tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
@@ -1634,8 +1634,8 @@ struct RwScratch { DWORD done; BYTE buf[4096]; };
         err = put(d.data(), d.size());
         if (!err) err = tt_handle_close_error(h);
     } else {
-        auto start = [h] { api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0); };
-        auto cut = [h]() -> DWORD { return api<handle_t>("kernel32", "SetEndOfFile")(h) ? 0 : tt_get_last_error(); };
+        auto start = [h] { CR_API("kernel32", "SetFilePointer", seek_t)(h, 0, nullptr, 0); };
+        auto cut = [h]() -> DWORD { return CR_API("kernel32", "SetEndOfFile", handle_t)(h) ? 0 : tt_get_last_error(); };
         tt::TryBuf old;
         start();
         err = read_handle(h, old);
@@ -1661,11 +1661,11 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
     if (had && access(path.c_str(), W_OK)) return save_err(errno);   /* a read-only file is not replaced */
     if (had && (st.st_uid != geteuid() || st.st_gid != getegid() || access(path.substr(0, path.rfind('/') + 1).c_str(), W_OK | X_OK))) {
         char *win = tt_unix_to_win(path.c_str());
-        HANDLE h = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW")(
+        HANDLE h = CR_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))(
             u2w(win ? win : "").data(), 0xC0000000 /* GENERIC_READ | GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         free(win);
         DWORD err = h == INVALID_HANDLE_VALUE ? tt_get_last_error() : write_handle(h, d, true);
-        if (h != INVALID_HANDLE_VALUE) api<handle_t>("kernel32", "CloseHandle")(h);
+        if (h != INVALID_HANDLE_VALUE) CR_API("kernel32", "CloseHandle", handle_t)(h);
         return err;
     }
     if (!tt_write_file_atomic(path.c_str(), d.data(), d.size(), had ? st.st_mode & 0777 : 0644, true)) return save_err(errno);
@@ -1681,8 +1681,8 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     typedef BOOL (WINAPI *sfa_t)(const WCHAR *, DWORD);
     typedef BOOL (WINAPI *dfw_t)(const WCHAR *);
-    auto cfw = api<cfw_t>("kernel32", "CreateFileW");
-    auto closeh = api<handle_t>("kernel32", "CloseHandle");
+    auto cfw = CR_API("kernel32", "CreateFileW", cfw_t);
+    auto closeh = CR_API("kernel32", "CloseHandle", handle_t);
     constexpr DWORD kShare = 7u; /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */
     bool can_read = true;
     bool cleared_ro = false;
@@ -1703,7 +1703,7 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
     if (h == INVALID_HANDLE_VALUE && readonly_too && tt_get_last_error() == ERROR_ACCESS_DENIED) {
         /* A COMMIT_ENABLE store whose file became FILE_ATTRIBUTE_READONLY after open may still commit
          * only when Windows DACL and Mandatory Integrity Label allow write. */
-        DWORD a = api<gfa_t>("kernel32", "GetFileAttributesW")(win_path);
+        DWORD a = CR_API("kernel32", "GetFileAttributesW", gfa_t)(win_path);
         if (a != 0xFFFFFFFFu && (a & 1u /* FILE_ATTRIBUTE_READONLY */) &&
             !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) {
             char *up = nullptr;
@@ -1714,7 +1714,7 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
                 if (se == 0) {
                     DWORD cleared = a & ~1u;
                     if (!cleared) cleared = 0x80u /* FILE_ATTRIBUTE_NORMAL */;
-                    if (api<sfa_t>("kernel32", "SetFileAttributesW")(win_path, cleared)) {
+                    if (CR_API("kernel32", "SetFileAttributesW", sfa_t)(win_path, cleared)) {
                         cleared_ro = true;
                         orig_attrs = a;
                         h = open_rw();
@@ -1726,7 +1726,7 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
         }
         if (h == INVALID_HANDLE_VALUE) {
             DWORD open_err = cleared_ro ? tt_get_last_error() : ERROR_ACCESS_DENIED;
-            if (cleared_ro) (void)api<sfa_t>("kernel32", "SetFileAttributesW")(win_path, orig_attrs);
+            if (cleared_ro) (void)CR_API("kernel32", "SetFileAttributesW", sfa_t)(win_path, orig_attrs);
             return open_err ? open_err : ERROR_ACCESS_DENIED;
         }
     }
@@ -1738,13 +1738,13 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
     } else if (can_read) {
         err = write_handle(h, d, true);
     } else {
-        api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0);
+        CR_API("kernel32", "SetFilePointer", seek_t)(h, 0, nullptr, 0);
         err = write_handle(h, d, false);
-        if (!err && !api<handle_t>("kernel32", "SetEndOfFile")(h)) err = tt_get_last_error();
+        if (!err && !CR_API("kernel32", "SetEndOfFile", handle_t)(h)) err = tt_get_last_error();
     }
     closeh(h);
-    if (cleared_ro) (void)api<sfa_t>("kernel32", "SetFileAttributesW")(win_path, orig_attrs);
-    if (err && created) (void)api<dfw_t>("kernel32", "DeleteFileW")(win_path);
+    if (cleared_ro) (void)CR_API("kernel32", "SetFileAttributesW", sfa_t)(win_path, orig_attrs);
+    if (err && created) (void)CR_API("kernel32", "DeleteFileW", dfw_t)(win_path);
     return err;
 }
 /* saves run one at a time (the handle's file pointer); the generation is taken before the snapshot, so a change made
@@ -1834,13 +1834,13 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     LONG r;
     /* (bug: a hive whose file could not be read has no Disallowed key, so nothing was distrusted) */
     const LONG unread = tt_reg_load_error(loc_root(loc));
-    if (flags & (OPEN_READONLY | OPEN_EXISTING)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, flags & OPEN_READONLY ? 0x20019 : 0xF003F, &k);
-    else r = api<reg_create_t>("advapi32", "RegCreateKeyExW")(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+    if (flags & (OPEN_READONLY | OPEN_EXISTING)) r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(loc_root(loc), w.data(), 0, flags & OPEN_READONLY ? 0x20019 : 0xF003F, &k);
+    else r = CR_API("advapi32", "RegCreateKeyExW", reg_create_t)(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
     /* the machine's store, unelevated: opened for reading (Windows; adding to it then fails with ERROR_ACCESS_DENIED) */
-    if (r == 5 /* ERROR_ACCESS_DENIED */ && !(flags & OPEN_READONLY)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k);
+    if (r == 5 /* ERROR_ACCESS_DENIED */ && !(flags & OPEN_READONLY)) r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(loc_root(loc), w.data(), 0, 0x20019, &k);
     if (r) { *err = (DWORD)(unread && r == ERROR_FILE_NOT_FOUND ? unread : r); return nullptr; }
     store *s = reg_store(k, flags, err, loc == LOC_CU && cn == "MY" ? my_cert_dir(!(flags & OPEN_READONLY)) : std::string());
-    api<reg_close_t>("advapi32", "RegCloseKey")(k);
+    CR_API("advapi32", "RegCloseKey", reg_close_t)(k);
     if (s) {
         s->access |= loc == LOC_LM ? 6 : 2;   /* CERT_ACCESS_STATE_SYSTEM_STORE_FLAG (+ LM_SYSTEM_STORE_FLAG) */
         s->tls_trust = is_tls_trust_name(cn);
@@ -1953,9 +1953,9 @@ void system_store_delete(DWORD loc, const std::string &name, bool contents, DWOR
     std::vector<WCHAR> w = u2w(system_store_key(loc, name));
     if (contents) {
         HANDLE k = nullptr;
-        *err = (DWORD)api<reg_create_t>("advapi32", "RegCreateKeyExW")(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
-        if (!*err) { *err = reg_delete_contents(k); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
-    } else *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
+        *err = (DWORD)CR_API("advapi32", "RegCreateKeyExW", reg_create_t)(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+        if (!*err) { *err = reg_delete_contents(k); CR_API("advapi32", "RegCloseKey", reg_close_t)(k); }
+    } else *err = (DWORD)CR_API("advapi32", "RegDeleteTreeW", reg_delete_tree_t)(loc_root(loc), w.data());
     if (loc == LOC_CU && name == "MY") { DWORD e = my_cert_files_delete(); if (!*err) *err = e; }
     physical_forget(loc, name);
     trust_changed();
@@ -2073,8 +2073,8 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             std::vector<WCHAR> w = u2w(sub);
             if (flags & OPEN_CREATE_NEW) {
                 HANDLE k = nullptr;
-                if (!api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, 0x20019, &k)) {
-                    api<reg_close_t>("advapi32", "RegCloseKey")(k);
+                if (!CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(rp.hKeyBase, w.data(), 0, 0x20019, &k)) {
+                    CR_API("advapi32", "RegCloseKey", reg_close_t)(k);
                     *err = ERROR_FILE_EXISTS;
                     return nullptr;
                 }
@@ -2082,10 +2082,10 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             if (flags & OPEN_DELETE) {
                 if (is_sys_reg) {
                     HANDLE k = nullptr;
-                    *err = (DWORD)api<reg_create_t>("advapi32", "RegCreateKeyExW")(rp.hKeyBase, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
-                    if (!*err) { *err = reg_delete_contents(k); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+                    *err = (DWORD)CR_API("advapi32", "RegCreateKeyExW", reg_create_t)(rp.hKeyBase, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+                    if (!*err) { *err = reg_delete_contents(k); CR_API("advapi32", "RegCloseKey", reg_close_t)(k); }
                 } else {
-                    *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(rp.hKeyBase, w.data());
+                    *err = (DWORD)CR_API("advapi32", "RegDeleteTreeW", reg_delete_tree_t)(rp.hKeyBase, w.data());
                 }
                 trust_changed();
                 if (is_tls_trust_name(sub)) tls_trust_changed();
@@ -2095,11 +2095,11 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             LONG r;
             DWORD sflags = flags & ~0x80FF0000u;
             if (sflags & (OPEN_READONLY | OPEN_EXISTING))
-                r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, (sflags & OPEN_READONLY) ? 0x20019 : 0xF003F, &k);
+                r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(rp.hKeyBase, w.data(), 0, (sflags & OPEN_READONLY) ? 0x20019 : 0xF003F, &k);
             else
-                r = api<reg_create_t>("advapi32", "RegCreateKeyExW")(rp.hKeyBase, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+                r = CR_API("advapi32", "RegCreateKeyExW", reg_create_t)(rp.hKeyBase, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
             if (r == 5 /* ERROR_ACCESS_DENIED */ && !(sflags & OPEN_READONLY))
-                r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, 0x20019, &k);
+                r = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(rp.hKeyBase, w.data(), 0, 0x20019, &k);
             if (r) {
                 if (!is_sys_reg && r == ERROR_FILE_NOT_FOUND && (sflags & OPEN_READONLY) && !(sflags & OPEN_EXISTING)) {
                     store *s = store_new();
@@ -2115,7 +2115,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 return nullptr;
             }
             store *s = reg_store(k, sflags, err);
-            api<reg_close_t>("advapi32", "RegCloseKey")(k);
+            CR_API("advapi32", "RegCloseKey", reg_close_t)(k);
             if (s) {
                 s->access |= (loc == LOC_LM || loc == LOC_LM_GP) ? 6 : 2;
                 s->tls_trust = is_tls_trust_name(sub);
@@ -2136,8 +2136,8 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         if (flags & OPEN_CREATE_NEW) {
             HANDLE k = nullptr;
             std::vector<WCHAR> w = u2w(system_store_key(loc, canon_name(name)));
-            if (!api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k)) {
-                api<reg_close_t>("advapi32", "RegCloseKey")(k);
+            if (!CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(loc_root(loc), w.data(), 0, 0x20019, &k)) {
+                CR_API("advapi32", "RegCloseKey", reg_close_t)(k);
                 *err = ERROR_FILE_EXISTS;
                 return nullptr;
             }
@@ -2157,7 +2157,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             size_t at = full.rfind('\\');
             if (!loc || loc > LOC_LM_ENT || loc == 3 || at == full.npos || at + 1 == full.size()) *err = E_INVALIDARG_;
             else if (!(*err = system_store_name_error(loc, full.substr(0, at))))
-                *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), u2w(system_store_key(loc, full.substr(0, at)) + "\\PhysicalStores" + full.substr(at)).data());
+                *err = (DWORD)CR_API("advapi32", "RegDeleteTreeW", reg_delete_tree_t)(loc_root(loc), u2w(system_store_key(loc, full.substr(0, at)) + "\\PhysicalStores" + full.substr(at)).data());
             return nullptr;
         }
         size_t bs = full.find('\\');
@@ -2189,22 +2189,22 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
         s->flags = flags;
         DWORD n = 0, sz = 4;
-        if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 11 /* CMSG_CERT_COUNT_PARAM */, 0, &n, &sz)) { *err = tt_get_last_error(); store_release(s); return nullptr; }
+        if (!CR_API("crypt32", "CryptMsgGetParam", param_t)((void *)para, 11 /* CMSG_CERT_COUNT_PARAM */, 0, &n, &sz)) { *err = tt_get_last_error(); store_release(s); return nullptr; }
         for (DWORD i = n; i-- > 0;) {
             DWORD l = 0;
-            if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 12, i, nullptr, &l)) continue;
+            if (!CR_API("crypt32", "CryptMsgGetParam", param_t)((void *)para, 12, i, nullptr, &l)) continue;
             std::vector<BYTE> c(l);
-            if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 12, i, c.data(), &l)) continue;   /* another thread deleted it: l is not c's size */
+            if (!CR_API("crypt32", "CryptMsgGetParam", param_t)((void *)para, 12, i, c.data(), &l)) continue;   /* another thread deleted it: l is not c's size */
             DWORD e; std::vector<prop> none;
             if (cdata *cd = data_from_der(CT_CERT, c.data(), l, &e)) add_loaded(s, cd, none);
         }
         n = 0; sz = 4;
-        if (api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 13 /* CMSG_CRL_COUNT_PARAM */, 0, &n, &sz))
+        if (CR_API("crypt32", "CryptMsgGetParam", param_t)((void *)para, 13 /* CMSG_CRL_COUNT_PARAM */, 0, &n, &sz))
             for (DWORD i = n; i-- > 0;) {
                 DWORD l = 0;
-                if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 14, i, nullptr, &l)) continue;
+                if (!CR_API("crypt32", "CryptMsgGetParam", param_t)((void *)para, 14, i, nullptr, &l)) continue;
                 std::vector<BYTE> c(l);
-                if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 14, i, c.data(), &l)) continue;
+                if (!CR_API("crypt32", "CryptMsgGetParam", param_t)((void *)para, 14, i, c.data(), &l)) continue;
                 DWORD e; std::vector<prop> none;
                 if (cdata *cd = data_from_der(CT_CRL, c.data(), l, &e)) add_loaded(s, cd, none);
             }
@@ -2239,7 +2239,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             std::vector<WCHAR> wwin = u2w(win);
             if (flags & OPEN_DELETE) {
                 typedef BOOL (WINAPI *dfw_t)(const WCHAR *);
-                *err = api<dfw_t>("kernel32", "DeleteFileW")(wwin.data()) ? 0 : tt_get_last_error();
+                *err = CR_API("kernel32", "DeleteFileW", dfw_t)(wwin.data()) ? 0 : tt_get_last_error();
                 store_release(s);
                 return nullptr;
             }
@@ -2247,7 +2247,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 bool verbatim = wwin.size() >= 5 && wwin[0] == '\\' && wwin[1] == '\\' && wwin[2] == '?' && wwin[3] == '\\';
                 if (!verbatim && !win.empty()) {
                     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-                    auto gfp = api<gfp_t>("kernel32", "GetFullPathNameW");
+                    auto gfp = CR_API("kernel32", "GetFullPathNameW", gfp_t);
                     DWORD need = gfp(wwin.data(), 0, nullptr, nullptr);
                     if (need > 1) {
                         std::vector<WCHAR> full(need);
@@ -2262,8 +2262,8 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             };
             typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
             typedef BOOL (WINAPI *dfw_t)(const WCHAR *);
-            auto cfw = api<cfw_t>("kernel32", "CreateFileW");
-            auto closeh = api<handle_t>("kernel32", "CloseHandle");
+            auto cfw = CR_API("kernel32", "CreateFileW", cfw_t);
+            auto closeh = CR_API("kernel32", "CloseHandle", handle_t);
             if (s->commit) {
                 /* Open through CreateFileW so Windows share modes (32), DACLs (5), read-only attribute (5),
                  * CREATE_NEW (80) and OPEN_EXISTING (2/3) match Win11 26100 (run16/sweep163 q1440.rostore.*). */
@@ -2279,7 +2279,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 if (!re && created) {
                     std::vector<BYTE> empty = store_serialized(s);
                     re = write_handle(hf, empty, false);
-                    if (re) { closeh(hf); (void)api<dfw_t>("kernel32", "DeleteFileW")(wwin.data()); *err = re; store_release(s); return nullptr; }
+                    if (re) { closeh(hf); (void)CR_API("kernel32", "DeleteFileW", dfw_t)(wwin.data()); *err = re; store_release(s); return nullptr; }
                 }
                 closeh(hf);
                 if (re) { *err = re; store_release(s); return nullptr; }
@@ -2287,7 +2287,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             } else {
                 typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
                 if (flags & OPEN_CREATE_NEW) {
-                    if (api<gfa_t>("kernel32", "GetFileAttributesW")(wwin.data()) != 0xFFFFFFFFu) {
+                    if (CR_API("kernel32", "GetFileAttributesW", gfa_t)(wwin.data()) != 0xFFFFFFFFu) {
                         store_release(s); *err = ERROR_FILE_EXISTS; return nullptr;
                     }
                 } else {
@@ -3373,8 +3373,8 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
         HANDLE k = nullptr;
         std::vector<WCHAR> base = u2w(std::string(loc_path(loc)).substr(0, strlen(loc_path(loc)) - 1));
         std::vector<std::u16string> keys;
-        LONG e = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), base.data(), 0, 0x20019, &k);
-        if (!e) { e = tt_reg_list_keys(k, keys); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+        LONG e = CR_API("advapi32", "RegOpenKeyExW", reg_open_t)(loc_root(loc), base.data(), 0, 0x20019, &k);
+        if (!e) { e = tt_reg_list_keys(k, keys); CR_API("advapi32", "RegCloseKey", reg_close_t)(k); }
         if (e && !tt_reg_gone(e)) { delete st; return fail(5 /* ERROR_ACCESS_DENIED, also at identification level (Win11 26100) */); }
         for (auto &n : keys) {
             std::string s = w2u((const WCHAR *)n.c_str()), c = canon_name(s);

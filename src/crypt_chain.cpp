@@ -41,7 +41,7 @@
 
 using namespace cr;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define CHAIN_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 namespace {
 
@@ -221,8 +221,8 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
 {
     std::vector<const CERT_CONTEXT *> key, name;
     typedef const CERT_CONTEXT *(WINAPI *find_t)(void *, DWORD, DWORD, DWORD, const void *, const CERT_CONTEXT *);
-    find_t find = api<find_t>("crypt32", "CertFindCertificateInStore");
-    auto dup = api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext");
+    find_t find = CHAIN_API("crypt32", "CertFindCertificateInStore", find_t);
+    auto dup = CHAIN_API("crypt32", "CertDuplicateCertificateContext", const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *));
     for (void *s : stores) {
         if (!s) continue;
         const CERT_CONTEXT *c = nullptr;
@@ -512,11 +512,11 @@ void auto_install(const BYTE *der, size_t n, const authroot_entry *a)
     typedef void *(WINAPI *open_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     typedef BOOL (WINAPI *add_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
     typedef BOOL (WINAPI *setp_t)(const CERT_CONTEXT *, DWORD, DWORD, const void *);
-    void *s = api<open_t>("crypt32", "CertOpenStore")((const char *)10 /* SYSTEM_W */, 0, 0, 2u << 16 /* LOCAL_MACHINE */, u"AuthRoot");
+    void *s = CHAIN_API("crypt32", "CertOpenStore", open_t)((const char *)10 /* SYSTEM_W */, 0, 0, 2u << 16 /* LOCAL_MACHINE */, u"AuthRoot");
     if (!s) return;
     const CERT_CONTEXT *c = nullptr;
-    if (api<add_t>("crypt32", "CertAddEncodedCertificateToStore")(s, 1, der, (DWORD)n, 2 /* USE_EXISTING */, &c) && c) {
-        if (a->eku_len >= 0) { BLOB b = { (DWORD)a->eku_len, (BYTE *)authroot_blob + a->eku_off }; api<setp_t>("crypt32", "CertSetCertificateContextProperty")(c, 9, 0, &b); }
+    if (CHAIN_API("crypt32", "CertAddEncodedCertificateToStore", add_t)(s, 1, der, (DWORD)n, 2 /* USE_EXISTING */, &c) && c) {
+        if (a->eku_len >= 0) { BLOB b = { (DWORD)a->eku_len, (BYTE *)authroot_blob + a->eku_off }; CHAIN_API("crypt32", "CertSetCertificateContextProperty", setp_t)(c, 9, 0, &b); }
         cert_free(c);
     }
     store_close(s);
@@ -769,8 +769,8 @@ bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
     if (AIA *aia = decode_ext<AIA>(find_ext(top->pCertInfo, "1.3.6.1.5.5.7.1.1"), 32)) {
         typedef const CERT_CONTEXT *(WINAPI *ccc_t)(DWORD, const BYTE *, DWORD);
         typedef BOOL (WINAPI *add_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
-        auto pCCC = api<ccc_t>("crypt32", "CertCreateCertificateContext");
-        auto pAdd = api<add_t>("crypt32", "CertAddEncodedCertificateToStore");
+        auto pCCC = CHAIN_API("crypt32", "CertCreateCertificateContext", ccc_t);
+        auto pAdd = CHAIN_API("crypt32", "CertAddEncodedCertificateToStore", add_t);
         int tries = 0;
         for (DWORD i = 0; i < aia->cAccDescr && tries < 3 && mono_ms() < deadline; i++) {
             const ACCESS_DESC &ad = aia->rgAccDescr[i];
@@ -806,7 +806,7 @@ bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
                             added = true;
                         cert_free(cand);
                         if (added) break;
-                    } else if (auto pOpen = api<void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *)>("crypt32", "CertOpenStore")) {
+                    } else if (auto pOpen = CHAIN_API("crypt32", "CertOpenStore", void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *))) {
                         /* RFC 5280 §4.2.2.1: AIA caIssuers may serve a certs-only PKCS#7 (.p7c/.p7b) bag */
                         BLOB pb = { (DWORD)der.size(), (BYTE *)dp };
                         if (void *p7st = pOpen((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &pb)) {
@@ -927,7 +927,7 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
         struct REV_PARA_ { DWORD cbSize; const CERT_CONTEXT *pIssuerCert; DWORD cCertStore; void **rgCertStore; void *hCrlStore; FT *pftTimeToUse; DWORD dwUrlRetrievalTimeout; BOOL fCheckFreshnessTime; DWORD dwFreshnessTime; FT *pftCurrentTime; };
         struct REV_STATUS_ { DWORD cbSize, dwIndex, dwError, dwReason; BOOL fHasFreshnessTime; DWORD dwFreshnessTime; };
         typedef BOOL (WINAPI *verify_rev_t)(DWORD, DWORD, DWORD, void **, DWORD, REV_PARA_ *, REV_STATUS_ *);
-        if (auto pRev = api<verify_rev_t>("cryptnet", "CertDllVerifyRevocation")) {
+        if (auto pRev = CHAIN_API("cryptnet", "CertDllVerifyRevocation", verify_rev_t)) {
             FT ft_when = ft_of(when);
             REV_PARA_ rp{}; rp.cbSize = sizeof rp; rp.pIssuerCert = issuer; rp.pftTimeToUse = &ft_when; rp.dwUrlRetrievalTimeout = fetch_ms;
             REV_STATUS_ rs{}; rs.cbSize = sizeof rs;
@@ -968,7 +968,7 @@ chain_holder *holder_of_safe(const CHAIN *c) {
     return h;
 }
 
-const CERT_CONTEXT *dupc(const CERT_CONTEXT *c) { return api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext")(c); }
+const CERT_CONTEXT *dupc(const CERT_CONTEXT *c) { return CHAIN_API("crypt32", "CertDuplicateCertificateContext", const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *))(c); }
 
 /* build: the path from the leaf up, then the status bits */
 chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, void *additional, const CHAIN_PARA *para, DWORD flags)
@@ -1527,7 +1527,7 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
     if (snap.hRestrictedRoot && store_is(snap.hRestrictedRoot)) {
         void *sys_root = system_store_open_loc("Root", snap.dwFlags & 8);
         typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
-        auto en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
+        auto en = CHAIN_API("crypt32", "CertEnumCertificatesInStore", enum_t);
         bool missing = false;
         if (sys_root && en) {
             const CERT_CONTEXT *c = nullptr;
@@ -2308,7 +2308,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     }
     if (!store_is(s)) { free_snap(); if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
-    enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
+    enum_t en = CHAIN_API("crypt32", "CertEnumCertificatesInStore", enum_t);
     /* the prev chain's end certificate is not necessarily a context of s: find its position */
     const CERT_CONTEXT *c = nullptr;
     if (start) {

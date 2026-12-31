@@ -49,7 +49,6 @@ struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; 
 struct TIME_FIELDS { SHORT Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday; };
 struct RTL_BITMAP { ULONG SizeOfBitMap; TT_PAD64(pad) ULONG *Buffer; };
 
-template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
 
 /* ---- civil dates (proleptic Gregorian, days since 1601-01-01; 134774 days before 1970-01-01) ---- */
 constexpr int64_t DAYS_1601_TO_1970 = 134774LL;
@@ -1548,7 +1547,10 @@ static WINAPI BOOL tt_GetComputerNameExA(int type, char *buf, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR w[256]; DWORD wn = 256;
-    if (!k32<BOOL (WINAPI *)(int, WCHAR *, DWORD *)>("GetComputerNameExW")(type, w, &wn)) return FALSE;
+    typedef BOOL (WINAPI *gcne_t)(int, WCHAR *, DWORD *);
+    static void *gcne_slot_ = nullptr;
+    auto gcne = (gcne_t)tt_cached_builtin(&gcne_slot_, "kernel32", "GetComputerNameExW");
+    if (!gcne || !gcne(type, w, &wn)) return FALSE;
     char u[1024];
     int l = tt_utf16_to_acp(w, (int)wn, u, sizeof u);
     if (l < 0) l = 0;

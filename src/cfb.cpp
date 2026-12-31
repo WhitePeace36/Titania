@@ -91,7 +91,7 @@ HRESULT VecBacking::set_size(uint64_t len) { return v.resize(len) ? S_OK : STG_E
 /* ------------------------------------------------------------------ names */
 
 typedef WCHAR (WINAPI *upcase_t)(WCHAR);
-static upcase_t upcase_fn() { static const upcase_t f = (upcase_t)tt_builtin_lookup("ntdll", "RtlUpcaseUnicodeChar"); return f; }
+static upcase_t upcase_fn() { static void *slot_ = nullptr; return (upcase_t)tt_cached_builtin(&slot_, "ntdll", "RtlUpcaseUnicodeChar"); }
 static char16_t up(char16_t c)
 {
     if (c < 0x80) return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c;

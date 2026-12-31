@@ -1074,7 +1074,7 @@ GUID gen_guid(uint64_t seq)
     return g;
 }
 
-template <class F> F kapi(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define FWP_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 /* ---- Flat arena allocator tracked for safe FwpmFreeMemory0 ---- */
 struct AllocTracker {
@@ -2438,7 +2438,7 @@ bool is_local_server_name(std::u16string_view sv)
     if (sv.empty()) return true;
     if (tt_u16_ascii_ieq(sv, ".") || tt_u16_ascii_ieq(sv, "localhost") || tt_u16_ascii_ieq(sv, "127.0.0.1")) return true;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
-    auto gcn = kapi<gcn_t>("kernel32", "GetComputerNameW");
+    auto gcn = FWP_API("kernel32", "GetComputerNameW", gcn_t);
     if (gcn) {
         WCHAR me[128]; DWORD n = 128;
         if (gcn(me, &n) && n < 128 &&
@@ -3340,7 +3340,7 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
         }
     }
     typedef DWORD (WINAPI *gcpid_t)(void);
-    auto gcpid = kapi<gcpid_t>("kernel32", "GetCurrentProcessId");
+    auto gcpid = FWP_API("kernel32", "GetCurrentProcessId", gcpid_t);
     sr.pid = gcpid ? gcpid() : 0;
 
     HANDLE h = nullptr;
@@ -4359,10 +4359,10 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     typedef DWORD (WINAPI *qdd_t)(const WCHAR *, WCHAR *, DWORD);
 
-    auto gfa  = kapi<gfa_t>("kernel32", "GetFileAttributesW");
-    auto gle  = kapi<gle_t>("kernel32", "GetLastError");
-    auto gfpn = kapi<gfpn_t>("kernel32", "GetFullPathNameW");
-    auto qdd  = kapi<qdd_t>("kernel32", "QueryDosDeviceW");
+    auto gfa  = FWP_API("kernel32", "GetFileAttributesW", gfa_t);
+    auto gle  = FWP_API("kernel32", "GetLastError", gle_t);
+    auto gfpn = FWP_API("kernel32", "GetFullPathNameW", gfpn_t);
+    auto qdd  = FWP_API("kernel32", "QueryDosDeviceW", qdd_t);
 
     if (gfa) {
         DWORD attr = gfa(fileName);
@@ -5296,11 +5296,11 @@ static WINAPI DWORD tt_FwpsOpenToken0(HANDLE engineHandle, LUID_W modifiedId, DW
     typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     typedef DWORD (WINAPI *gle_t)(void);
-    auto pOpenThreadToken  = kapi<ott_t>("advapi32", "OpenThreadToken");
-    auto pOpenProcessToken = kapi<opt_t>("advapi32", "OpenProcessToken");
-    auto pGetTokenInfo     = kapi<gti_t>("advapi32", "GetTokenInformation");
-    auto pCloseHandle      = kapi<ch_t>("kernel32", "CloseHandle");
-    auto pGetLastError     = kapi<gle_t>("kernel32", "GetLastError");
+    auto pOpenThreadToken  = FWP_API("advapi32", "OpenThreadToken", ott_t);
+    auto pOpenProcessToken = FWP_API("advapi32", "OpenProcessToken", opt_t);
+    auto pGetTokenInfo     = FWP_API("advapi32", "GetTokenInformation", gti_t);
+    auto pCloseHandle      = FWP_API("kernel32", "CloseHandle", ch_t);
+    auto pGetLastError     = FWP_API("kernel32", "GetLastError", gle_t);
     if (!pOpenProcessToken || !pGetTokenInfo || !pCloseHandle) return FWP_E_NOT_FOUND_;
 
     auto check_and_open = [&](bool thread_tok) -> DWORD {

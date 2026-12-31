@@ -111,7 +111,8 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
          * programs use it as a hardware id). Run GetAdaptersInfo off-lock. */
         struct ai_head { void *next; DWORD combo; char name[260]; char desc[132]; UINT addrlen; BYTE addr[8]; };
         typedef ULONG (WINAPI *gai_t)(void *, ULONG *);
-        gai_t gai = (gai_t)tt_builtin_lookup("iphlpapi", "GetAdaptersInfo");
+        static void *gai_slot_ = nullptr;
+        gai_t gai = (gai_t)tt_cached_builtin(&gai_slot_, "iphlpapi", "GetAdaptersInfo");
         ULONG len = 0;
         bool ok = false;
         if (gai && gai(nullptr, &len) == 111 /* ERROR_BUFFER_OVERFLOW */ && len >= sizeof(ai_head)) {

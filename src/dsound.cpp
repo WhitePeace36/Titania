@@ -169,19 +169,23 @@ inline void release_fx_slots(std::vector<FxSlot> &v)
 
 /* ------------------------------------------------------------------ kernel32 */
 
+static K32 g_k32;
+static int g_k32_ready = 0;
+static pthread_once_t g_k32_once = PTHREAD_ONCE_INIT;
+static void k32_init_once()
+{
+#define K(dll, n) do { static void *slot_##n = nullptr; g_k32.n = (decltype(g_k32.n))tt_cached_builtin(&slot_##n, "" dll, "" #n); } while (0)
+    K("kernel32", CreateEventW); K("kernel32", SetEvent); K("kernel32", CloseHandle); K("kernel32", CreateThread);
+    K("kernel32", WaitForMultipleObjects); K("kernel32", WaitForSingleObject); K("kernel32", SetThreadPriority);
+    K("kernel32", WideCharToMultiByte); K("kernel32", MultiByteToWideChar); K("ole32", PropVariantClear);
+#undef K
+    __atomic_store_n(&g_k32_ready, 1, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) void k32_init_slow() { pthread_once(&g_k32_once, k32_init_once); }
 const K32 &k32()
 {
-    static K32 k;            /* filled once; concurrent first calls store the same values */
-    static int ready;
-    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
-#define K(dll, n) k.n = (decltype(k.n))tt_builtin_lookup(dll, #n)
-        K("kernel32", CreateEventW); K("kernel32", SetEvent); K("kernel32", CloseHandle); K("kernel32", CreateThread);
-        K("kernel32", WaitForMultipleObjects); K("kernel32", WaitForSingleObject); K("kernel32", SetThreadPriority);
-        K("kernel32", WideCharToMultiByte); K("kernel32", MultiByteToWideChar); K("ole32", PropVariantClear);
-#undef K
-        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
-    }
-    return k;
+    if (__builtin_expect(!__atomic_load_n(&g_k32_ready, __ATOMIC_ACQUIRE), 0)) k32_init_slow();
+    return g_k32;
 }
 HANDLE new_event() { return k32().CreateEventW(nullptr, FALSE, FALSE, nullptr); }
 HANDLE start_thread(DWORD (WINAPI *fn)(void *), void *arg)

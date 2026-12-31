@@ -301,11 +301,7 @@ static void *g_svc_status = nullptr;
 static HANDLE g_stop_event = nullptr;
 static DWORD g_svc_state = 1; /* SERVICE_STOPPED */
 
-template <class F>
-static inline F api(const char *dll, const char *name)
-{
-    return (F)tt_builtin_lookup(dll, name);
-}
+#define QMGR_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 static bool probe_u16(LPCWSTR s, std::u16string &out)
 {
@@ -403,7 +399,7 @@ struct NotifyRef {
     IContextCallback_ *home = nullptr;   /* the apartment SetNotifyInterface was called in; null: none */
     explicit NotifyRef(IUnknown *x) : p(x)
     {
-        api<LONG (WINAPI *)(const GUID *, void **)>("ole32", "CoGetObjectContext")(&IID_IContextCallback_, (void **)&home);
+        QMGR_API("ole32", "CoGetObjectContext", LONG (WINAPI *)(const GUID *, void **))(&IID_IContextCallback_, (void **)&home);
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *arg)
     {
@@ -1068,12 +1064,12 @@ static void *stop_transfer(JobData &j)
 }
 static void transfer_stopped(JobData &j, void *request)
 {
-    api<void (WINAPI *)(void *)>("kernel32", "WakeByAddressAll")(&j.run);
-    if (request) api<BOOL (WINAPI *)(void *)>("winhttp", "WinHttpCloseHandle")(request);
+    QMGR_API("kernel32", "WakeByAddressAll", void (WINAPI *)(void *))(&j.run);
+    if (request) QMGR_API("winhttp", "WinHttpCloseHandle", BOOL (WINAPI *)(void *))(request);
 }
 static void delete_file(const std::u16string &name)
 {
-    if (!name.empty()) api<BOOL (WINAPI *)(LPCWSTR)>("kernel32", "DeleteFileW")((LPCWSTR)name.c_str());
+    if (!name.empty()) QMGR_API("kernel32", "DeleteFileW", BOOL (WINAPI *)(LPCWSTR))((LPCWSTR)name.c_str());
 }
 static HRESULT last_error_hr() { return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu)); }
 static bool is_http(const std::u16string &url)
@@ -1411,8 +1407,8 @@ public:
         for (const auto &f : files) {
             if (state == BG_JOB_STATE_ACKNOWLEDGED_ && f->completed) {
                 if (f->tmp.empty()) continue;
-                api<BOOL (WINAPI *)(LPCWSTR, DWORD)>("kernel32", "SetFileAttributesW")((LPCWSTR)f->tmp.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
-                if (!api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD)>("kernel32", "MoveFileExW")(
+                QMGR_API("kernel32", "SetFileAttributesW", BOOL (WINAPI *)(LPCWSTR, DWORD))((LPCWSTR)f->tmp.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+                if (!QMGR_API("kernel32", "MoveFileExW", BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD))(
                         (LPCWSTR)f->tmp.c_str(), (LPCWSTR)f->local_name.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
                     failed = last_error_hr();
                     continue;
@@ -1426,9 +1422,9 @@ public:
         if (type == 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) {
             if (state == BG_JOB_STATE_ACKNOWLEDGED_ && reply_ready) {
                 if (!reply_tmp.empty()) {
-                    api<BOOL (WINAPI *)(LPCWSTR, DWORD)>("kernel32", "SetFileAttributesW")((LPCWSTR)reply_tmp.c_str(), 0x80);
+                    QMGR_API("kernel32", "SetFileAttributesW", BOOL (WINAPI *)(LPCWSTR, DWORD))((LPCWSTR)reply_tmp.c_str(), 0x80);
                     if (!reply_file.empty() && reply_tmp != reply_file) {
-                        if (!api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD)>("kernel32", "MoveFileExW")(
+                        if (!QMGR_API("kernel32", "MoveFileExW", BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD))(
                                 (LPCWSTR)reply_tmp.c_str(), (LPCWSTR)reply_file.c_str(), 1 | 2 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED */)) {
                             failed = last_error_hr();
                         } else {
@@ -1800,26 +1796,26 @@ public:
         }
         if (rlen == 0 || path.empty()) return S_OK;
         if (rlen > 1024u * 1024u) return BG_E_TOO_LARGE_;
-        HANDLE h = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW")(
+        HANDLE h = QMGR_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))(
             (LPCWSTR)path.c_str(), 0x80000000u /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return last_error_hr();
         LONGLONG sz = 0;
-        if (!api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx")(h, &sz) || sz < 0) {
+        if (!QMGR_API("kernel32", "GetFileSizeEx", BOOL (WINAPI *)(HANDLE, LONGLONG *))(h, &sz) || sz < 0) {
             HRESULT hr = last_error_hr();
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
             return hr;
         }
         if ((uint64_t)sz > 1024u * 1024u) {
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
             return BG_E_TOO_LARGE_;
         }
         if (sz == 0) {
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
             return S_OK;
         }
         BYTE *buf = (BYTE *)tt_CoTaskMemAlloc((size_t)sz);
         if (!buf) {
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
             return E_OUTOFMEMORY;
         }
         uint64_t got_tot = 0;
@@ -1827,18 +1823,18 @@ public:
             DWORD chunk = 0;
             if (!tt_file_read_host(h, buf + got_tot, (DWORD)((uint64_t)sz - got_tot), &chunk, nullptr)) {
                 HRESULT hr = last_error_hr();
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+                QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
                 tt_CoTaskMemFree(buf);
                 return hr;
             }
             if (!chunk) {
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+                QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
                 tt_CoTaskMemFree(buf);
                 return (HRESULT)0x80070026u; /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */
             }
             got_tot += chunk;
         }
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
         *pBuffer = buf;
         *pLength = got_tot;
         return S_OK;
@@ -2044,24 +2040,41 @@ public:
 };
 
 /* ---- the transfer. Web files come through WinHTTP, as BITS gets them on Windows, on a thread of the job ---- */
+#define QMGR_WINHTTP_FUNCS(X) \
+    X(void *, Open, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) \
+    X(BOOL, SetTimeouts, void *, int, int, int, int) \
+    X(BOOL, CrackUrl, LPCWSTR, DWORD, DWORD, tt_url_components<WCHAR> *) \
+    X(void *, Connect, void *, LPCWSTR, WORD, DWORD) \
+    X(void *, OpenRequest, void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD) \
+    X(BOOL, SetCredentials, void *, DWORD, DWORD, LPCWSTR, LPCWSTR, void *) \
+    X(BOOL, SendRequest, void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR) \
+    X(BOOL, ReceiveResponse, void *, void *) \
+    X(BOOL, QueryHeaders, void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *) \
+    X(BOOL, QueryOption, void *, DWORD, void *, DWORD *) \
+    X(BOOL, QueryAuthSchemes, void *, DWORD *, DWORD *, DWORD *) \
+    X(BOOL, ReadData, void *, void *, DWORD, DWORD *) \
+    X(BOOL, CloseHandle, void *)
 struct WinHttp {
-#define WH(ret, name, ...) ret (WINAPI *name)(__VA_ARGS__) = api<ret (WINAPI *)(__VA_ARGS__)>("winhttp", "WinHttp" #name)
-    WH(void *, Open, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
-    WH(BOOL, SetTimeouts, void *, int, int, int, int);
-    WH(BOOL, CrackUrl, LPCWSTR, DWORD, DWORD, tt_url_components<WCHAR> *);
-    WH(void *, Connect, void *, LPCWSTR, WORD, DWORD);
-    WH(void *, OpenRequest, void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
-    WH(BOOL, SetCredentials, void *, DWORD, DWORD, LPCWSTR, LPCWSTR, void *);
-    WH(BOOL, SendRequest, void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
-    WH(BOOL, ReceiveResponse, void *, void *);
-    WH(BOOL, QueryHeaders, void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
-    WH(BOOL, QueryOption, void *, DWORD, void *, DWORD *);
-    WH(BOOL, QueryAuthSchemes, void *, DWORD *, DWORD *, DWORD *);
-    WH(BOOL, ReadData, void *, void *, DWORD, DWORD *);
-    WH(BOOL, CloseHandle, void *);
+#define WH(ret, name, ...) ret (WINAPI *name)(__VA_ARGS__);
+    QMGR_WINHTTP_FUNCS(WH)
 #undef WH
 };
-static const WinHttp &winhttp() { static const WinHttp w; return w; }
+static WinHttp g_winhttp;
+static int g_winhttp_ready = 0;
+static pthread_once_t g_winhttp_once = PTHREAD_ONCE_INIT;
+static void winhttp_init_once()
+{
+#define WH(ret, name, ...) do { static void *slot_##name = nullptr; g_winhttp.name = (ret (WINAPI *)(__VA_ARGS__))tt_cached_builtin(&slot_##name, "winhttp", "" "WinHttp" #name); } while (0);
+    QMGR_WINHTTP_FUNCS(WH)
+#undef WH
+    __atomic_store_n(&g_winhttp_ready, 1, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) void winhttp_init_slow() { pthread_once(&g_winhttp_once, winhttp_init_once); }
+static const WinHttp &winhttp()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_winhttp_ready, __ATOMIC_ACQUIRE), 0)) winhttp_init_slow();
+    return g_winhttp;
+}
 static bool crack_url(const WCHAR *url, tt_url_components<WCHAR> *u)
 {
     *u = {};
@@ -2222,7 +2235,7 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
 
 static HANDLE create_hidden_temp_beside(const std::u16string &target, std::u16string *out_path)
 {
-    auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto create = QMGR_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     size_t slash = target.find_last_of(u"\\/");
     std::u16string dir = slash == std::u16string::npos ? std::u16string() : target.substr(0, slash + 1);
     for (int i = 0;; i++) {
@@ -2244,7 +2257,7 @@ static HANDLE create_hidden_temp_beside(const std::u16string &target, std::u16st
 static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, bool *resume, uint64_t expected,
                         std::u16string *tmp_out = nullptr)
 {
-    auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto create = QMGR_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     std::u16string old_tmp;
     {
         tt::ScopedLock l(job.mu);
@@ -2254,11 +2267,11 @@ static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, 
         HANDLE h = create((LPCWSTR)old_tmp.c_str(), 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             LONGLONG sz = 0;
-            if (api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx")(h, &sz) && sz >= 0 && (uint64_t)sz >= expected) {
+            if (QMGR_API("kernel32", "GetFileSizeEx", BOOL (WINAPI *)(HANDLE, LONGLONG *))(h, &sz) && sz >= 0 && (uint64_t)sz >= expected) {
                 if (tmp_out) *tmp_out = std::move(old_tmp);
                 return h;
             }
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+            QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
         }
         *resume = false;
     }
@@ -2311,7 +2324,7 @@ static uint64_t job_max_file_bytes_locked(const JobData &job, const FileData &cu
 
 static TransferError transfer_http(Transfer &t, FileData &f, const std::u16string &url, const std::u16string &local, bool dynamic)
 {
-    auto seek = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
+    auto seek = QMGR_API("kernel32", "SetFilePointerEx", BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD));
     std::vector<BG_FILE_RANGE_> ranges;
     std::u16string cur_etag, cur_date;
     uint64_t done = 0, cur_total = BG_SIZE_UNKNOWN_, max_file_bytes = UINT64_MAX;
@@ -2348,7 +2361,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
     HANDLE file = open_temp(t.job, f, local, &resume, done);
     if (file == INVALID_HANDLE_VALUE) return local_error();
     if (!resume) { i = 0; range_off = 0; }
-    struct Closer { HANDLE h; ~Closer() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); } } closer{ file };
+    struct Closer { HANDLE h; ~Closer() { QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h); } } closer{ file };
     auto set_done = [&](uint64_t n) {
         done = n;
         { tt::ScopedLock l(t.job.mu); f.bytes_transferred = n; }
@@ -2459,7 +2472,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
         range_off = 0;
         i++;
     }
-    if (!api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(file)) return local_error();   /* (a longer part of an older version) */
+    if (!QMGR_API("kernel32", "SetEndOfFile", BOOL (WINAPI *)(HANDLE))(file)) return local_error();   /* (a longer part of an older version) */
     if (DWORD e = tt_handle_close_error(file)) { tt_set_last_error(e); return local_error(); }
     return {};
 }
@@ -2511,7 +2524,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
         HANDLE h;
         void close_now() {
             if (h != INVALID_HANDLE_VALUE) {
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+                QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
                 h = INVALID_HANDLE_VALUE;
             }
         }
@@ -2597,14 +2610,14 @@ static bool bits_sid_valid(const std::u16string &s)
 
 static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16string &url, const std::u16string &local)
 {
-    auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto seek = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
+    auto create = QMGR_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto seek = QMGR_API("kernel32", "SetFilePointerEx", BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD));
     HANDLE src = create((LPCWSTR)local.c_str(), 0x80000000u /* GENERIC_READ */, 5 /* FILE_SHARE_READ | DELETE */,
                         nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (src == INVALID_HANDLE_VALUE) return local_error();
-    struct Closer { HANDLE h; ~Closer() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); } } closer{ src };
+    struct Closer { HANDLE h; ~Closer() { QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h); } } closer{ src };
     LONGLONG fsz = 0;
-    if (!api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx")(src, &fsz) || fsz < 0) return local_error();
+    if (!QMGR_API("kernel32", "GetFileSizeEx", BOOL (WINAPI *)(HANDLE, LONGLONG *))(src, &fsz) || fsz < 0) return local_error();
     const uint64_t total = (uint64_t)fsz;
 
     std::u16string sid;
@@ -2766,7 +2779,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
     std::u16string tmp;
     HANDLE file = open_temp(t.job, f, local, &resume, 0, &tmp);
     if (file == INVALID_HANDLE_VALUE) return local_error();
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(file);
+    QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(file);
     if (!tt_copy_file_over((LPCWSTR)src.c_str(), (LPCWSTR)tmp.c_str(), FALSE))
         return remote_error(last_error_hr());
     if (char *up = tt_win_to_unix(tt_u16_to_utf8(tmp).c_str())) {
@@ -3059,11 +3072,11 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     finish_cb_call();
     if (prog.empty()) return;
 
-    auto create_proc = api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW");
-    auto wait_single = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-    auto get_exit    = api<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess");
-    auto wait_addr   = api<BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD)>("kernel32", "WaitOnAddress");
-    auto close       = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto create_proc = QMGR_API("kernel32", "CreateProcessW", BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *));
+    auto wait_single = QMGR_API("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD));
+    auto get_exit    = QMGR_API("kernel32", "GetExitCodeProcess", BOOL (WINAPI *)(HANDLE, DWORD *));
+    auto wait_addr   = QMGR_API("kernel32", "WaitOnAddress", BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD));
+    auto close       = QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
 
     const DWORD need_flag = (expected_state == BG_JOB_STATE_TRANSFERRED_) ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_;
     for (;;) {
@@ -3194,7 +3207,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
         }
         bits_persist_job_data(*job);
         if (!e.transient) { notify_end(job, run); return; }
-        api<BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD)>("kernel32", "WaitOnAddress")(&job->run, &run, sizeof run, (DWORD)wait_ms);
+        QMGR_API("kernel32", "WaitOnAddress", BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD))(&job->run, &run, sizeof run, (DWORD)wait_ms);
         tt::ScopedLock l(job->mu);
         if (job->run == run && job->state == BG_JOB_STATE_TRANSIENT_ERROR_) job->state = BG_JOB_STATE_QUEUED_;
     }
@@ -3240,7 +3253,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
     if (!fresh) return S_OK;   /* the job's thread goes on with it */
     if (now) { run_job(job); return S_OK; }
     auto *arg = new (std::nothrow) std::shared_ptr<JobData>(job);
-    HANDLE h = arg ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
+    HANDLE h = arg ? QMGR_API("kernel32", "CreateThread", HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))(
                          nullptr, 0, job_thread, arg, 0, nullptr) : nullptr;
     if (!h) {
         delete arg;
@@ -3249,7 +3262,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
         if (!is_terminal(job->state)) job->state = BG_JOB_STATE_SUSPENDED_;
         return E_OUTOFMEMORY;
     }
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+    QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
     return S_OK;
 }
 
@@ -3607,7 +3620,7 @@ static HRESULT create_bits_manager(const GUID &iid, void **out)
 
 static void report_status(DWORD state, DWORD exit_code, DWORD wait_hint)
 {
-    auto set_stat = api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus");
+    auto set_stat = QMGR_API("advapi32", "SetServiceStatus", BOOL (WINAPI *)(void *, const DWORD *));
     void *h = __atomic_load_n(&g_svc_status, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_svc_state, state, __ATOMIC_RELEASE);
     DWORD accepted = (state == 4 /* SERVICE_RUNNING */)
@@ -3622,7 +3635,7 @@ static WINAPI DWORD svc_ctrl(DWORD ctrl, DWORD, void *, void *)
     if (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
         report_status(3 /* SERVICE_STOP_PENDING */, 0, 0);
         HANDLE ev = __atomic_load_n(&g_stop_event, __ATOMIC_ACQUIRE);
-        auto set_ev = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent");
+        auto set_ev = QMGR_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE));
         if (set_ev && ev) set_ev(ev);
         return 0; /* NO_ERROR */
     }
@@ -3644,16 +3657,15 @@ static WINAPI void tt_qmgr_ServiceMain(DWORD argc, LPWSTR *argv)
             return;
         name = argv[0];
     }
-    auto reg_ctrl = tt_qmgr::api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
-        "advapi32", "RegisterServiceCtrlHandlerExW");
+    auto reg_ctrl = QMGR_API("advapi32", "RegisterServiceCtrlHandlerExW", void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *));
     void *h = reg_ctrl ? reg_ctrl(name, tt_qmgr::svc_ctrl, nullptr) : nullptr;
     if (!h) return; /* Not started by the SCM */
     __atomic_store_n(&tt_qmgr::g_svc_status, h, __ATOMIC_RELEASE);
     tt_qmgr::report_status(2 /* SERVICE_START_PENDING */, 0, 3000);
 
-    auto create_ev = tt_qmgr::api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
-    auto wait_one = tt_qmgr::api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-    auto close_h = tt_qmgr::api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto create_ev = QMGR_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *));
+    auto wait_one = QMGR_API("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD));
+    auto close_h = QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     HANDLE ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) {
         tt_qmgr::report_status(1 /* SERVICE_STOPPED */, tt_get_last_error(), 0);

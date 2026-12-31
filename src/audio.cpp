@@ -301,7 +301,7 @@ bool parse_guid_str(const char *s, GUID *g)
 /* internal deadlines (CLOCK_MONOTONIC); QPC values for the application come from tt_qpc_100ns */
 UINT64 now_100ns() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 10000000 + (UINT64)t.tv_nsec / 100; }
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define AUD_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 /* ------------------------------------------------------------------ notification thread */
 /* Jobs posted from any thread (also a backend's native thread: such jobs carry no application
@@ -4278,7 +4278,7 @@ private:
         tt_guid_format_a(s->guid, g, sizeof g, true, true);
         /* the program's NT image path (\Device\HarddiskVolumeN\...), and for the instance "|1%b<pid>" */
         typedef DWORD (WINAPI *gpifn_t)(HANDLE, WCHAR *, DWORD);
-        auto gpifn = api<gpifn_t>("kernel32", "K32GetProcessImageFileNameW");
+        auto gpifn = AUD_API("kernel32", "K32GetProcessImageFileNameW", gpifn_t);
         char *exe = nullptr;
         if (gpifn) {
             size_t cap = 1024;
@@ -6211,23 +6211,25 @@ public:
             else if (riid == IID_IDeviceTopology) o = new (std::nothrow) EndpointTopology(target);
             else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
                 if (target->flow != eRender) return E_NOINTERFACE;
-                if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
+                if (auto ll = AUD_API("kernel32", "LoadLibraryA", void *(WINAPI *)(const char *))) ll("dsound.dll");
                 GUID dg = {};
                 const GUID *pg = parse_guid_str(target->guid.c_str(), &dg) ? &dg : nullptr;
                 typedef HRESULT (WINAPI *dsc_fn)(const GUID *, void **, void *);
-                auto fn = api<dsc_fn>("dsound", riid == IID_IDirectSound8_ ? "DirectSoundCreate8" : "DirectSoundCreate");
+                auto fn = riid == IID_IDirectSound8_
+                    ? AUD_API("dsound", "DirectSoundCreate8", dsc_fn)
+                    : AUD_API("dsound", "DirectSoundCreate", dsc_fn);
                 return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
             } else if (riid == IID_IDirectSoundCapture_) {
                 if (target->flow != eCapture) return E_NOINTERFACE;
-                if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
+                if (auto ll = AUD_API("kernel32", "LoadLibraryA", void *(WINAPI *)(const char *))) ll("dsound.dll");
                 GUID dg = {};
                 const GUID *pg = parse_guid_str(target->guid.c_str(), &dg) ? &dg : nullptr;
                 typedef HRESULT (WINAPI *dscc_fn)(const GUID *, void **, void *);
-                auto fn = api<dscc_fn>("dsound", "DirectSoundCaptureCreate");
+                auto fn = AUD_API("dsound", "DirectSoundCaptureCreate", dscc_fn);
                 return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
             } else if (riid == IID_IBaseFilter_) {
                 if (target->flow != eRender) return E_NOINTERFACE;
-                if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("quartz.dll");
+                if (auto ll = AUD_API("kernel32", "LoadLibraryA", void *(WINAPI *)(const char *))) ll("quartz.dll");
                 tt::IUnknown *flt = nullptr;
                 HRESULT hr = tt_com_create(CLSID_DSoundRender_, riid, (void **)&flt);
                 if (hr < 0 || !flt) return hr;
@@ -6323,12 +6325,12 @@ void sync_endpoint_registry(bool only_if_dirty)
     typedef LONG (WINAPI *close_t)(HANDLE);
     typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    auto openk = api<open_t>("advapi32", "RegOpenKeyExW");
-    auto enumk = api<enum_t>("advapi32", "RegEnumKeyExW");
-    auto create = api<create_t>("advapi32", "RegCreateKeyExW");
-    auto query = api<query_t>("advapi32", "RegQueryValueExW");
-    auto set = api<set_t>("advapi32", "RegSetValueExW");
-    auto close = api<close_t>("advapi32", "RegCloseKey");
+    auto openk = AUD_API("advapi32", "RegOpenKeyExW", open_t);
+    auto enumk = AUD_API("advapi32", "RegEnumKeyExW", enum_t);
+    auto create = AUD_API("advapi32", "RegCreateKeyExW", create_t);
+    auto query = AUD_API("advapi32", "RegQueryValueExW", query_t);
+    auto set = AUD_API("advapi32", "RegSetValueExW", set_t);
+    auto close = AUD_API("advapi32", "RegCloseKey", close_t);
     if (!create || !query || !set || !close) return;
     struct Ep { int flow; std::string guid, desc; DWORD state; };
     std::vector<Ep> eps;

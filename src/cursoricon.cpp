@@ -816,8 +816,8 @@ HICON add_icon(icon_obj *o)
 }
 bool is_stock(HICON h) { uintptr_t v = (uintptr_t)h; return v >= 32512 && v < 32700; }
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-int metric(int i) { return api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(i); }
+#define CI_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+int metric(int i) { return CI_API("user32", "GetSystemMetrics", int (WINAPI *)(int))(i); }
 
 /* ---- decoding ---- */
 #pragma pack(push, 1)
@@ -1158,10 +1158,10 @@ HICON find_shared(HMODULE m, LPCWSTR name, bool icon, int cx, int cy)
 const BYTE *resource(HMODULE m, LPCWSTR name, LPCWSTR type, DWORD *size)
 {
     typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
-    HANDLE r = api<find_t>("kernel32", "FindResourceW")(m, name, type);
+    HANDLE r = CI_API("kernel32", "FindResourceW", find_t)(m, name, type);
     if (!r) return nullptr;
-    *size = api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource")(m, r);
-    return (const BYTE *)api<void *(WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource")(m, r);
+    *size = CI_API("kernel32", "SizeofResource", DWORD (WINAPI *)(HMODULE, HANDLE))(m, r);
+    return (const BYTE *)CI_API("kernel32", "LoadResource", void *(WINAPI *)(HMODULE, HANDLE))(m, r);
 }
 /* a whole RIFF ACON: the frames (embedded .ico/.cur), the step sequence and the step times
  * (jiffies of 1/60 s: the "rate" chunk, else the header's display rate) */
@@ -1505,15 +1505,15 @@ bool bitmap_pixels(HBITMAP b, int w, int h, px_buf<uint32_t> &out)
     size_t px = 0;
     if (w <= 0 || h <= 0 || !tt::checked_mul((size_t)w, (size_t)h, &px) || !out.assign_zero(px)) return false;
     BMI_ bi = {}; bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32;
-    HDC dc = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(nullptr);
-    int r = api<gdib_t>("gdi32", "GetDIBits")(dc, b, 0, (UINT)h, out.data(), &bi, 0);
-    api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(dc);
+    HDC dc = CI_API("gdi32", "CreateCompatibleDC", HDC (WINAPI *)(HDC))(nullptr);
+    int r = CI_API("gdi32", "GetDIBits", gdib_t)(dc, b, 0, (UINT)h, out.data(), &bi, 0);
+    CI_API("gdi32", "DeleteDC", BOOL (WINAPI *)(HDC))(dc);
     return r == h;
 }
 bool bitmap_size(HBITMAP b, int *w, int *h, int *bpp)
 {
     BITMAP_ bm = {};
-    if (!api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(b, sizeof bm, &bm)) return false;
+    if (!CI_API("gdi32", "GetObjectW", int (WINAPI *)(HANDLE, int, void *))(b, sizeof bm, &bm)) return false;
     *w = bm.bmWidth; *h = bm.bmHeight; *bpp = bm.bmBitsPixel;
     return true;
 }
@@ -1776,7 +1776,7 @@ HBITMAP make_dib(int w, int h, const uint32_t *px, void **bits_out)
     typedef HBITMAP (WINAPI *cds_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     BMI_ bi = {}; bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32;
     void *bits = nullptr;
-    HBITMAP b = api<cds_t>("gdi32", "CreateDIBSection")(nullptr, &bi, 0, &bits, nullptr, 0);
+    HBITMAP b = CI_API("gdi32", "CreateDIBSection", cds_t)(nullptr, &bi, 0, &bits, nullptr, 0);
     if (b && bits && px) memcpy(bits, px, (size_t)w * (size_t)h * 4);
     if (bits_out) *bits_out = bits;
     return b;
@@ -1799,7 +1799,7 @@ HBITMAP make_mono(int w, int h, const uint8_t *a, const uint8_t *b /* second hal
         const uint8_t *src = y < h ? a + (size_t)y * (size_t)w : (b && y < 2 * h) ? b + (size_t)(y - h) * (size_t)w : extra;
         for (int x = 0; x < w; x++) if (src[x]) bits[stride * (size_t)y + (size_t)x / 8] |= (BYTE)(0x80 >> (x % 8));
     }
-    return api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(w, rows, 1, 1, bits.data());
+    return CI_API("gdi32", "CreateBitmap", HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *))(w, rows, 1, 1, bits.data());
 }
 }
 static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
@@ -1825,9 +1825,9 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
                 if (!snap.alpha) for (uint32_t &p : snap.argb) p &= 0xFFFFFF;
                 out.hbmMask = make_mono(snap.w, snap.h, snap.and_mask.data(), nullptr);
                 if (!out.hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-                out.hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(snap.w, snap.h, 1, 32, snap.argb.data());
+                out.hbmColor = CI_API("gdi32", "CreateBitmap", HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *))(snap.w, snap.h, 1, 32, snap.argb.data());
                 if (!out.hbmColor) {
-                    api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject")(out.hbmMask);
+                    CI_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HGDIOBJ))(out.hbmMask);
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return FALSE;
                 }
@@ -1866,16 +1866,16 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
             if (!out.hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             if (!o->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
             /* Windows GetIconInfo always returns a 32-bpp DDB for hbmColor, never a DIB section. */
-            out.hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(o->w, o->h, 1, 32, c.data());
+            out.hbmColor = CI_API("gdi32", "CreateBitmap", HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *))(o->w, o->h, 1, 32, c.data());
             if (!out.hbmColor) {
-                api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject")(out.hbmMask);
+                CI_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HGDIOBJ))(out.hbmMask);
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
         }
     }
     if (!tt_poke_copy(ii, &out, sizeof out)) {
-        auto pDo = api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject");
+        auto pDo = CI_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HGDIOBJ));
         if (out.hbmMask) pDo(out.hbmMask);
         if (out.hbmColor) pDo(out.hbmColor);
         tt_set_last_error(998 /* ERROR_NOACCESS */);
@@ -1910,10 +1910,10 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
     } else if (is_stock(h)) out.wResID = (WORD)(uintptr_t)h;
     /* a system icon or cursor (no module, an IDI_ / IDC_ id) is user32's, as on Windows (bug: no module name) */
     bool sys = !mod && out.wResID;
-    if (sys) mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")((LPCWSTR)u"user32.dll");
+    if (sys) mod = CI_API("kernel32", "GetModuleHandleW", HMODULE (WINAPI *)(LPCWSTR))((LPCWSTR)u"user32.dll");
     if (mod && !orphan) {
         WCHAR m[260] = {};
-        api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW")(mod, m, 260);
+        CI_API("kernel32", "GetModuleFileNameW", DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))(mod, m, 260);
         if (sys) {   /* Win11 names user32 without its extension for the system icons and cursors */
             WCHAR *dot = nullptr;
             for (WCHAR *q = m; *q; q++) if (*q == '.') dot = q; else if (*q == '\\') dot = nullptr;
@@ -1928,7 +1928,7 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
         }
     }
     if (!tt_poke_copy(ii, &out, sizeof out)) {
-        auto pDo = api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject");
+        auto pDo = CI_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HGDIOBJ));
         if (out.hbmMask) pDo(out.hbmMask);
         if (out.hbmColor) pDo(out.hbmColor);
         tt_set_last_error(998 /* ERROR_NOACCESS */);
@@ -1978,21 +1978,21 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     HDC target = dc; int tx = x, ty = y;
     HDC off = nullptr; HBITMAP offbm = nullptr; HGDIOBJ offold = nullptr;
     if (brush) {                                               /* flicker-free: compose on the brush first */
-        off = api<ccdc_t>("gdi32", "CreateCompatibleDC")(dc);
+        off = CI_API("gdi32", "CreateCompatibleDC", ccdc_t)(dc);
         offbm = off ? make_dib(cx, cy, nullptr, nullptr) : nullptr;
         if (!off || !offbm) {
-            if (offbm) api<del_t>("gdi32", "DeleteObject")(offbm);
-            if (off) api<ddc_t>("gdi32", "DeleteDC")(off);
+            if (offbm) CI_API("gdi32", "DeleteObject", del_t)(offbm);
+            if (off) CI_API("gdi32", "DeleteDC", ddc_t)(off);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
         }
-        offold = api<sel_t>("gdi32", "SelectObject")(off, offbm);
+        offold = CI_API("gdi32", "SelectObject", sel_t)(off, offbm);
         RECT r = { 0, 0, cx, cy };
-        api<int (WINAPI *)(HDC, const RECT *, HBRUSH)>("user32", "FillRect")(off, &r, brush);
+        CI_API("user32", "FillRect", int (WINAPI *)(HDC, const RECT *, HBRUSH))(off, &r, brush);
         target = off; tx = ty = 0;
     }
-    HDC mem = api<ccdc_t>("gdi32", "CreateCompatibleDC")(dc);
+    HDC mem = CI_API("gdi32", "CreateCompatibleDC", ccdc_t)(dc);
     if (!mem) {
-        if (off) { api<sel_t>("gdi32", "SelectObject")(off, offold); api<del_t>("gdi32", "DeleteObject")(offbm); api<ddc_t>("gdi32", "DeleteDC")(off); }
+        if (off) { CI_API("gdi32", "SelectObject", sel_t)(off, offold); CI_API("gdi32", "DeleteObject", del_t)(offbm); CI_API("gdi32", "DeleteDC", ddc_t)(off); }
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
     }
     bool ok = true;
@@ -2009,11 +2009,11 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
             if (!b) {
                 ok = false;
             } else {
-                HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, b);
+                HGDIOBJ old = CI_API("gdi32", "SelectObject", sel_t)(mem, b);
                 typedef BOOL (WINAPI *ab_t)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
-                api<ab_t>("gdi32", "GdiAlphaBlend")(target, tx, ty, cx, cy, mem, 0, 0, cx, cy, 0x01FF0000 /* AC_SRC_OVER, 255, AC_SRC_ALPHA */);
-                api<sel_t>("gdi32", "SelectObject")(mem, old);
-                api<del_t>("gdi32", "DeleteObject")(b);
+                CI_API("gdi32", "GdiAlphaBlend", ab_t)(target, tx, ty, cx, cy, mem, 0, 0, cx, cy, 0x01FF0000 /* AC_SRC_OVER, 255, AC_SRC_ALPHA */);
+                CI_API("gdi32", "SelectObject", sel_t)(mem, old);
+                CI_API("gdi32", "DeleteObject", del_t)(b);
             }
         }
     } else {
@@ -2029,26 +2029,26 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
             }
             HBITMAP mb = make_dib(cx, cy, mask.data(), nullptr), ib = mb ? make_dib(cx, cy, img.data(), nullptr) : nullptr;
             if (!mb || !ib) {
-                if (mb) api<del_t>("gdi32", "DeleteObject")(mb);
-                if (ib) api<del_t>("gdi32", "DeleteObject")(ib);
+                if (mb) CI_API("gdi32", "DeleteObject", del_t)(mb);
+                if (ib) CI_API("gdi32", "DeleteObject", del_t)(ib);
                 ok = false;
             } else {
-                HGDIOBJ old = api<sel_t>("gdi32", "SelectObject")(mem, mb);
-                if (flags & DI_MASK) api<blt_t>("gdi32", "BitBlt")(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_IMAGE) ? 0x008800C6 /* SRCAND */ : 0x00CC0020 /* SRCCOPY */);
-                api<sel_t>("gdi32", "SelectObject")(mem, ib);
-                if (flags & DI_IMAGE) api<blt_t>("gdi32", "BitBlt")(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_MASK) ? 0x00660046 /* SRCINVERT */ : 0x00CC0020);
-                api<sel_t>("gdi32", "SelectObject")(mem, old);
-                api<del_t>("gdi32", "DeleteObject")(mb);
-                api<del_t>("gdi32", "DeleteObject")(ib);
+                HGDIOBJ old = CI_API("gdi32", "SelectObject", sel_t)(mem, mb);
+                if (flags & DI_MASK) CI_API("gdi32", "BitBlt", blt_t)(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_IMAGE) ? 0x008800C6 /* SRCAND */ : 0x00CC0020 /* SRCCOPY */);
+                CI_API("gdi32", "SelectObject", sel_t)(mem, ib);
+                if (flags & DI_IMAGE) CI_API("gdi32", "BitBlt", blt_t)(target, tx, ty, cx, cy, mem, 0, 0, (flags & DI_MASK) ? 0x00660046 /* SRCINVERT */ : 0x00CC0020);
+                CI_API("gdi32", "SelectObject", sel_t)(mem, old);
+                CI_API("gdi32", "DeleteObject", del_t)(mb);
+                CI_API("gdi32", "DeleteObject", del_t)(ib);
             }
         }
     }
-    api<ddc_t>("gdi32", "DeleteDC")(mem);
+    CI_API("gdi32", "DeleteDC", ddc_t)(mem);
     if (off) {
-        if (ok) api<blt_t>("gdi32", "BitBlt")(dc, x, y, cx, cy, off, 0, 0, 0x00CC0020);
-        api<sel_t>("gdi32", "SelectObject")(off, offold);
-        api<del_t>("gdi32", "DeleteObject")(offbm);
-        api<ddc_t>("gdi32", "DeleteDC")(off);
+        if (ok) CI_API("gdi32", "BitBlt", blt_t)(dc, x, y, cx, cy, off, 0, 0, 0x00CC0020);
+        CI_API("gdi32", "SelectObject", sel_t)(off, offold);
+        CI_API("gdi32", "DeleteObject", del_t)(offbm);
+        CI_API("gdi32", "DeleteDC", ddc_t)(off);
     }
     if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
@@ -2187,11 +2187,11 @@ void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *
 {
     if (!cb) return;
     DWORD saved_err = tt_get_last_error();
-    HMODULE mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")(nullptr);
+    HMODULE mod = CI_API("kernel32", "GetModuleHandleW", HMODULE (WINAPI *)(LPCWSTR))(nullptr);
     if (!mod) { tt_set_last_error(saved_err); return; }
     exe_grp_ctx gc = { false, 0, {} };
     typedef BOOL (WINAPI *enum_fn_t)(HMODULE, LPCWSTR, BOOL (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, LONG_PTR), LONG_PTR);
-    api<enum_fn_t>("kernel32", "EnumResourceNamesW")(mod, (LPCWSTR)(uintptr_t)14 /* RT_GROUP_ICON */, exe_grp_enum_cb, (LONG_PTR)&gc);
+    CI_API("kernel32", "EnumResourceNamesW", enum_fn_t)(mod, (LPCWSTR)(uintptr_t)14 /* RT_GROUP_ICON */, exe_grp_enum_cb, (LONG_PTR)&gc);
     if (gc.found) {
         LPCWSTR gname = gc.name.empty() ? (LPCWSTR)(uintptr_t)gc.id : gc.name.c_str();
         DWORD gsize = 0;

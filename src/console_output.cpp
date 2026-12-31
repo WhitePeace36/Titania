@@ -2411,7 +2411,8 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
     }
     if (!from_peb) {
         typedef DWORD (WINAPI *gmfn_t)(HANDLE, WCHAR *, DWORD);
-        if (auto fn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW")) {
+        static void *gmfn_slot_ = nullptr;
+        if (auto fn = (gmfn_t)tt_cached_builtin(&gmfn_slot_, "kernel32", "GetModuleFileNameW")) {
             size_t cap = 512;
             for (;;) {
                 if (!tt::try_str_reset_resize(tmp, cap)) { tmp.clear(); break; }

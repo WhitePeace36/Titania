@@ -406,7 +406,8 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     }
     if (ct) {
         typedef BOOL (WINAPI *gst_t)(DWORD, const WCHAR *, int, WORD *);
-        static const gst_t gst = (gst_t)tt_builtin_lookup("kernel32", "GetStringTypeW");
+        static void *gst_slot_ = nullptr;
+        const gst_t gst = (gst_t)tt_cached_builtin(&gst_slot_, "kernel32", "GetStringTypeW");
 #ifdef __x86_64__
         unsigned short *tab = (unsigned short *)malloc((128 + 256) * sizeof(unsigned short));
 #else

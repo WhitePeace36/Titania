@@ -2237,7 +2237,8 @@ static ID2D1Bitmap *decode_svg_image(Draw &d, std::string_view href)
 {
     if (href.empty()) return nullptr;
     typedef HRESULT (WINAPI *wic_fac_fn)(UINT, SvgWicFactory **);
-    auto create_wic = (wic_fac_fn)tt_builtin_lookup("windowscodecs", "WICCreateImagingFactory_Proxy");
+    static void *wic_slot_ = nullptr;
+    auto create_wic = (wic_fac_fn)tt_cached_builtin(&wic_slot_, "windowscodecs", "WICCreateImagingFactory_Proxy");
     if (!create_wic) return nullptr;
     SvgWicFactory *wf = nullptr;
     if (FAILED(create_wic(0x236u, &wf)) || !wf) return nullptr;
