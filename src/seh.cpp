@@ -3234,12 +3234,21 @@ extern "C" __attribute__((visibility("hidden"))) bool tt_seh_apc_enter(tt_apc_ds
 }
 /* util/apc_due.h. A jump nobody reports (__builtin_longjmp) leaves the mark behind: it is over when sp is above it or its place was used again.
  * (Also from the stop handler) */
-extern "C" WINAPI bool tt_special_apc_busy(uintptr_t sp)
+static WINAPI __attribute__((noinline, cold)) bool special_apc_busy_slow(uintptr_t sp, uintptr_t run)
 {
     size_t held = 0;
     if (!sp) sp = (uintptr_t)__builtin_frame_address(0);
-    if (tt_special_run && (frame_left(tt_special_run, sp) || !tt_peek_word((const size_t *)tt_special_run, &held) || held != tt_special_run)) tt_special_run = 0;
-    return tt_special_run != 0;
+    if (frame_left(run, sp) || !tt_peek_word((const size_t *)run, &held) || held != run) {
+        tt_special_run = 0;
+        return false;
+    }
+    return true;
+}
+extern "C" WINAPI TT_NOSP bool tt_special_apc_busy(uintptr_t sp)
+{
+    uintptr_t run = tt_special_run;
+    if (__builtin_expect(!run, 1)) return false;
+    return special_apc_busy_slow(sp, run);
 }
 /* the calling thread's special APCs, which interrupted the program at c: walks and exceptions that leave a routine go on there */
 void tt_special_apcs_at(CONTEXT *c)

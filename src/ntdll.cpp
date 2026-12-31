@@ -864,7 +864,7 @@ static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, 
     }
     return st;
 }
-static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io_out, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io_out, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
 {
     struct GleGuard {
         DWORD saved = tt_get_last_error();
@@ -1272,11 +1272,11 @@ static __attribute__((noinline, cold)) void trace_file_open(NTSTATUS_ st, const 
         tt_log("NtCreateFile(path=%s, access=0x%x, opts=0x%x, disp=%u) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)opts, (unsigned)disp, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
-static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
 {
     return TT_TRACED(nt_create_file_impl, trace_file_open, out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false, true);
 }
-static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
 {
     return TT_TRACED(nt_create_file_impl, trace_file_open, out, access, oa, io, nullptr, 0, share, 1 /* FILE_OPEN */, opts, nullptr, 0, true, true);
 }
@@ -3376,7 +3376,7 @@ static NTSTATUS_ empty_kernel_list_impl(int cls, void *buf, ULONG len, ULONG *re
     memset(buf, 0, n);
     return ST_SUCCESS;
 }
-static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
     auto empty_kernel_list = [&](int c) { return empty_kernel_list_impl(c, buf, len, ret); };
     if (probe_guest && ret) {
@@ -4228,7 +4228,7 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
     }
     TT_TRACE("NtQuerySystemInformation(cls=%d, len=%u) -> %#x from %s\n", cls, (unsigned)len, (unsigned)st, c);
 }
-static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
 {
     return TT_TRACED(nt_query_sysinfo, trace_query_sysinfo, cls, buf, len, ret, true);
 }
@@ -4485,7 +4485,7 @@ uint64_t tt_thread_cycles(tt_thread *t)
     const uint64_t v = end->kernel + end->user + 20u;
     return ts_cycles({ (time_t)(v / 10000000u), (long)(v % 10000000u) * 100 });
 }
-static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
     tt::Ref proc;   /* once h is checked: what the rights belong to (empty: the pseudo handle) */
     /* Win11 10.0.26100 PsProcessInfoClass query table (cls 0..120).
@@ -5434,14 +5434,14 @@ static __attribute__((noinline, cold)) void trace_query_info_process(NTSTATUS_ s
     }
     TT_TRACE("NtQueryInformationProcess(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
 }
-static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     return TT_TRACED(nt_query_info_process, trace_query_info_process, h, cls, buf, len, ret, true);
 }
 /* NtSetInformationProcess: what Titania can do for real, an NT status for the rest (bug: every class reported success).
  * Process settings kept here (break on termination, memory priority, power throttling, leap seconds) read back through
  * NtQueryInformationProcess and GetProcessInformation. */
-static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest = true)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest = true)
 {
     tt::Ref proc;   /* once h is checked: what the rights belong to (empty: the pseudo handle) */
     /* Win11 10.0.26100 PsProcessInfoClass set table (cls 0..120).
@@ -5745,7 +5745,7 @@ static __attribute__((noinline, cold)) void trace_set_info_process(NTSTATUS_ st,
     }
     TT_TRACE("NtSetInformationProcess(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
 }
-static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf, ULONG len)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf, ULONG len)
 {
     return TT_TRACED(nt_set_info_process, trace_set_info_process, h, cls, buf, len, true);
 }
@@ -5851,7 +5851,7 @@ void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32_hint)
     (void)process_vm_writev(p->u.process.pid, wl, 4, wr, 4, 0);
 }
 #endif
-static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     if (probe_guest && ret) {
         NTSTATUS pst = 0;
@@ -6394,7 +6394,7 @@ static __attribute__((noinline, cold)) void trace_query_info_thread(NTSTATUS_ st
     }
     TT_TRACE("NtQueryInformationThread(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
 }
-static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     return TT_TRACED(nt_query_info_thread_impl, trace_query_info_thread, h, cls, buf, len, ret, true);
 }

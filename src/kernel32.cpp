@@ -2325,8 +2325,47 @@ static WINAPI TT_NOSP BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *
 static WINAPI int tt_GetSystemDEPPolicy(void) { TT_LEAF(); return 1; }       /* AlwaysOn */
 
 /* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds. A bad buffer: FALSE */
-static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return tt_getrandom_full(buf, n) ? TRUE : FALSE; }
-static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return tt_getrandom_full(buf, n) ? TRUE : FALSE; }
+#ifdef __x86_64__
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+static WINAPI __attribute__((noinline, cold)) void k32_getrandom_cow_materialize(void *addr, size_t len)
+{
+    int saved = errno;
+    (void)tt_vm_cow_materialize(addr, len);
+    errno = saved;
+}
+static WINAPI TT_NOSP bool k32_getrandom_ms(void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    bool cow_retried = false;
+    while (off < len) {
+        long r = tt_host_syscall3_ms(SYS_getrandom, (long)(uintptr_t)(p + off), (long)(len - off), 0L);
+        if (__builtin_expect(r < 0, 0)) {
+            if (r == -(long)EINTR) continue;
+            if (r == -(long)EFAULT && !cow_retried) {
+                cow_retried = true;
+                k32_getrandom_cow_materialize(p + off, len - off);   /* PRACE-2: retry once even if another thread materialized first */
+                continue;
+            }
+            return false;
+        }
+        if (__builtin_expect(r == 0, 0)) return false;
+        off += (size_t)r;
+        cow_retried = false;
+    }
+    return true;
+}
+#else
+static WINAPI TT_NOSP bool k32_getrandom_ms(void *buf, size_t len)
+{
+    int saved = errno;
+    bool ok = tt_getrandom_full(buf, len);
+    errno = saved;
+    return ok;
+}
+#endif
+static WINAPI TT_NOSP BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return k32_getrandom_ms(buf, n) ? TRUE : FALSE; }
+static WINAPI TT_NOSP BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return k32_getrandom_ms(buf, n) ? TRUE : FALSE; }
 
 TT_NT_BRIDGE(SetErrorMode)
 TT_NT_BRIDGE(GetErrorMode)

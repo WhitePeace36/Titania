@@ -981,10 +981,18 @@ thread_local void *g_thr_subproc_tag = nullptr;
 struct LIST_ENTRY_FT_ { LIST_ENTRY_FT_ *Flink, *Blink; };
 static LIST_ENTRY_FT_ *g_func_table_list = nullptr;
 
-ULONG online_cpu_count()
+static ULONG g_online_cpu_count = 0;
+static WINAPI __attribute__((noinline, cold)) ULONG online_cpu_count_init(void)
 {
-    static const ULONG n = [] { long v = sysconf(_SC_NPROCESSORS_ONLN); return (v > 0 && v <= 1024) ? (ULONG)v : 1u; }();
+    long v = sysconf(_SC_NPROCESSORS_ONLN);
+    ULONG n = (v > 0 && v <= 1024) ? (ULONG)v : 1u;
+    __atomic_store_n(&g_online_cpu_count, n, __ATOMIC_RELEASE);
     return n;
+}
+static inline __attribute__((always_inline)) ULONG online_cpu_count(void)
+{
+    ULONG n = __atomic_load_n(&g_online_cpu_count, __ATOMIC_ACQUIRE);
+    return __builtin_expect(n != 0, 1) ? n : online_cpu_count_init();
 }
 
 } // namespace
@@ -2243,9 +2251,8 @@ static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
     return prev;
 }
 
-static NTSTATUS validate_query_cpus_proc(HANDLE proc)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS validate_query_cpus_proc_other(HANDLE proc)
 {
-    if (proc == (HANDLE)(LONG_PTR)-1) return ST_SUCCESS;
     tt::Ref r;
     DWORD rights = 0;
     if (NTSTATUS st = tt_nt_ref_rights(proc, TT_OBJ_PROCESS, r, &rights)) return st;
@@ -2253,8 +2260,13 @@ static NTSTATUS validate_query_cpus_proc(HANDLE proc)
         return ST_ACCESS_DENIED;
     return ST_SUCCESS;
 }
+static inline __attribute__((always_inline)) NTSTATUS validate_query_cpus_proc(HANDLE proc)
+{
+    if (__builtin_expect(proc == (HANDLE)(LONG_PTR)-1, 1)) return ST_SUCCESS;
+    return validate_query_cpus_proc_other(proc);
+}
 
-static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc, ULONG *count, ULONG64 *seq)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc, ULONG *count, ULONG64 *seq)
 {
     NTSTATUS pst = 0;
     if (!count) return ST_INVALID_PARAMETER;
@@ -2269,7 +2281,7 @@ static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc, ULONG *
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX_ *aff, ULONG64 obs_seq, ULONG64 *seq)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX_ *aff, ULONG64 obs_seq, ULONG64 *seq)
 {
     (void)obs_seq;
     NTSTATUS pst = 0;
@@ -2281,7 +2293,7 @@ static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX
         ULONG64 s = 1;
         if (!tt_poke_copy(seq, &s, sizeof s)) return ST_ACCESS_VIOLATION;
     }
-    KAFFINITY_EX_ out = {};
+    KAFFINITY_EX_ out;
     if (!tt_peek_copy(&out, aff, sizeof out)) return ST_ACCESS_VIOLATION;
     ULONG n = online_cpu_count();
     ULONG_PTR mask = (n >= sizeof(ULONG_PTR) * 8) ? ~(ULONG_PTR)0 : (((ULONG_PTR)1 << n) - 1u);
