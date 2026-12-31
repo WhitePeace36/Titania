@@ -1582,7 +1582,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
     bool in_dos_ns = (s != tmp);
     /* "\\?\GLOBALROOT\..." / "\??\GLOBALROOT\..." (NT object namespace root): strip GLOBALROOT and
      * optional "\??\" / "\GLOBAL??\" / "\DosDevices\" prefix so drive letters, Volume{G}, SystemRoot, and Device\HarddiskVolumeN resolve */
-    for (int depth = 0; depth < 8 && s != tmp && !strncasecmp(s, "GLOBALROOT/", 11); depth++) {
+    for (int depth = 0; depth < 32 && s != tmp && !strncasecmp(s, "GLOBALROOT/", 11); depth++) {
         s += 11;
         if (!strncasecmp(s, "?\?/", 3)) s += 3;
         else if (!strncasecmp(s, "GLOBAL?\?/", 9)) s += 9;
@@ -1725,7 +1725,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         char *rest = s + 2;
         while (*rest == '/') rest++;
         static __thread int dosdev_depth = 0;
-        if (dosdev_depth < 8) {
+        if (dosdev_depth < 32) {
             char *dos_tgt = dos_tls_scratch();
             if (dos_tgt && tt_dos_device_lookup_drive(drive, dos_tgt, PATH_MAX)) {
                 std::string mapped = dos_tgt;

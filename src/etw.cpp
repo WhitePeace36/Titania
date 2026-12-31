@@ -3009,13 +3009,43 @@ struct ProcessTraceUndo {
     ProcessTraceUndo *next_retired = nullptr;
 };
 static ProcessTraceUndo *retired_ptus = nullptr;
+static void drain_retired_ptus(void);
+TT_RETIRE_DRAIN_HOOK(g_etw_ptu_drain_hook, drain_retired_ptus)
 static void drain_retired_ptus(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_ptus, __ATOMIC_RELAXED), 1)) return;
-    ProcessTraceUndo *list = __atomic_exchange_n(&retired_ptus, (ProcessTraceUndo *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { ProcessTraceUndo *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_ptus, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_etw_ptu_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<ProcessTraceUndo *>(p);
+        if (!rem) return;
+        ProcessTraceUndo *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        ProcessTraceUndo *h = __atomic_load_n(&retired_ptus, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_ptus, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_etw_ptu_drain_hook);
+    }, /*at_end=*/true);
+    ProcessTraceUndo *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_ptus, (ProcessTraceUndo *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ProcessTraceUndo *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_etw_ptu_drain_hook, drain_retired_ptus)
 
 static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_filetime *start, const etw_filetime *end)
 {

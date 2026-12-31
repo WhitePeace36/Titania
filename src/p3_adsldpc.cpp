@@ -2130,14 +2130,32 @@ static CDECL int tt_ADSIPrint(DWORD dwLevel, DWORD dwFlags, const char *pszForma
 {
     (void)dwLevel; (void)dwFlags;
     if (!pszFormat) return 0;
-    size_t flen = 0;
-    if (!tt_safe_cstrnlen(pszFormat, 2048, &flen)) return 0;
-    char buf[512];
-    tt_va_list ap;
-    tt_va_start(ap, pszFormat);
-    int n = tt_dbg_vsnprintf(buf, sizeof(buf), pszFormat, (const void *)ap);
-    tt_va_end(ap);
-    return n > 0 ? n : 0;
+    std::string fmt;
+    if (!tt_peek_guest_astr(pszFormat, fmt)) return 0;
+    int n = -1;
+    if (fmt.size() < 512u) {
+        char buf[512];
+        tt_va_list ap;
+        tt_va_start(ap, pszFormat);
+        n = tt_dbg_vsnprintf(buf, sizeof(buf), fmt.c_str(), (const void *)ap);
+        tt_va_end(ap);
+        if (n != -1) return n > 0 ? n : 0;
+    }
+    size_t cap = fmt.size() + 256u;
+    if (cap < 1024u) cap = 1024u;
+    if (cap > (size_t)0x7FFFFFFFu) cap = (size_t)0x7FFFFFFFu;
+    std::vector<char> dyn;
+    for (;;) {
+        if (!tt::try_vec_grow(dyn, cap)) return 0;
+        dyn.resize(cap);
+        tt_va_list ap;
+        tt_va_start(ap, pszFormat);
+        n = tt_dbg_vsnprintf(dyn.data(), dyn.size(), fmt.c_str(), (const void *)ap);
+        tt_va_end(ap);
+        if (n != -1) return n > 0 ? n : 0;
+        if (cap >= (size_t)0x7FFFFFFFu) return 0;
+        cap = (cap > (size_t)0x7FFFFFFFu / 2u) ? (size_t)0x7FFFFFFFu : cap * 2u;
+    }
 }
 
 static std::u16string local_computer_dns()

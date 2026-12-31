@@ -323,7 +323,7 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
     else if (!strncmp(p.c_str(), "\\??\\", 4)) { p = p.substr(4); explicit_nt = true; }
     else if (!strncasecmp(p.c_str(), "\\DosDevices\\", 12)) { p = p.substr(12); explicit_nt = true; }
     else if (!strncasecmp(p.c_str(), "\\GLOBAL??\\", 10)) { p = p.substr(10); explicit_nt = true; }
-    for (int depth = 0; depth < 8 && explicit_nt && !strncasecmp(p.c_str(), "GLOBALROOT\\", 11); depth++) {
+    for (int depth = 0; depth < 32 && explicit_nt && !strncasecmp(p.c_str(), "GLOBALROOT\\", 11); depth++) {
         p = p.substr(11);
         if (!strncmp(p.c_str(), "??\\", 3)) p = p.substr(3);
         else if (!strncasecmp(p.c_str(), "GLOBAL??\\", 9)) p = p.substr(9);

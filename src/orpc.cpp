@@ -4176,14 +4176,16 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         tt::UnwindUndo clean_undo(nullptr, mta_call_clean_unwind, false);
         tt::UnwindUndo end_undo(nullptr, mta_call_end_unwind, true);
         tt::UnwindUndo wait_undo(nullptr, mta_call_wait_unwind, false);
-        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, nullptr, false, false, 2, nullptr };
-        if (!c) return E_OUTOFMEMORY;
-        DWORD err = 0;
-        HANDLE t = tt_thread_create_native((void *)mta_call_thread, c, &err);
-        if (!t) { delete c; return E_OUTOFMEMORY; }
-        tt_object *t_obj = tt_handle_get(t, TT_OBJ_THREAD);
+        MtaCall *c = nullptr;
+        HANDLE t = nullptr;
         {
-            tt::NoSuspend ns;
+            tt::NoStop ns;
+            c = new (std::nothrow) MtaCall{ f, arg, nullptr, nullptr, false, false, 2, nullptr };
+            if (!c) return E_OUTOFMEMORY;
+            DWORD err = 0;
+            t = tt_thread_create_native((void *)mta_call_thread, c, &err);
+            if (!t) { delete c; return E_OUTOFMEMORY; }
+            tt_object *t_obj = tt_handle_get(t, TT_OBJ_THREAD);
             c->t_obj = t_obj;
             __atomic_store_n(&c->t, t, __ATOMIC_RELEASE);
             clean_undo.held(c);

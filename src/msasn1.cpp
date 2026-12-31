@@ -15,6 +15,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
@@ -390,6 +391,7 @@ struct EncoderImpl {
     uint32_t pins;
     bool closing;
     bool close_free_buf;
+    bool buf_reap_claimed;
     EncoderImpl *next_retired;
 };
 static_assert(offsetof(EncoderImpl, pub) == 0, "EncoderImpl::pub must be at offset 0");
@@ -400,6 +402,7 @@ struct DecoderImpl {
     bool owns_buf;
     uint32_t pins;
     bool closing;
+    bool buf_reap_claimed;
     DecoderImpl *next_retired;
     ASN1octet_t *decoded_buf;
     ASN1uint32_t decoded_cap;
@@ -430,6 +433,7 @@ struct EncPinGuard {
     bool allocated_here;
     ASN1octet_t *buf_to_free;
     EncPinGuard *next_retired;
+    bool buf_reap_claimed = false;
 };
 
 /* ---- Tracked allocation & object registries ---- */
@@ -444,31 +448,80 @@ EncPinGuard *g_retired_enc_guards = nullptr;
 EncoderImpl *g_retired_encoders = nullptr;
 DecoderImpl *g_retired_decoders = nullptr;
 
+void reap_retired_asn1();
+TT_RETIRE_DRAIN_HOOK(g_msasn1_drain_hook, reap_retired_asn1)
+
 void reap_retired_asn1()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_enc_guards, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_encoders, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_decoders, __ATOMIC_ACQUIRE), 1))
         return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_msasn1_drain_hook);
+        return;
+    }
+    tt::UnwindUndo guards_u(nullptr, [](void *p) {
+        auto *rem = static_cast<EncPinGuard *>(p);
+        if (!rem) return;
+        EncPinGuard *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        {
+            tt::PlainLock l(g_asn1_lock);
+            tail->next_retired = g_retired_enc_guards;
+            __atomic_store_n(&g_retired_enc_guards, rem, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_msasn1_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo encs_u(nullptr, [](void *p) {
+        auto *rem = static_cast<EncoderImpl *>(p);
+        if (!rem) return;
+        EncoderImpl *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        {
+            tt::PlainLock l(g_asn1_lock);
+            tail->next_retired = g_retired_encoders;
+            __atomic_store_n(&g_retired_encoders, rem, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_msasn1_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo decs_u(nullptr, [](void *p) {
+        auto *rem = static_cast<DecoderImpl *>(p);
+        if (!rem) return;
+        DecoderImpl *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        {
+            tt::PlainLock l(g_asn1_lock);
+            tail->next_retired = g_retired_decoders;
+            __atomic_store_n(&g_retired_decoders, rem, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_msasn1_drain_hook);
+    }, /*at_end=*/true);
     EncPinGuard *guards = nullptr;
     EncoderImpl *encs = nullptr;
     DecoderImpl *decs = nullptr;
     {
         tt::ScopedLock l(g_asn1_lock);
         guards = g_retired_enc_guards;
-        __atomic_store_n(&g_retired_enc_guards, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_retired_enc_guards, nullptr, __ATOMIC_RELEASE);
         encs = g_retired_encoders;
-        __atomic_store_n(&g_retired_encoders, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_retired_encoders, nullptr, __ATOMIC_RELEASE);
         decs = g_retired_decoders;
-        __atomic_store_n(&g_retired_decoders, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_retired_decoders, nullptr, __ATOMIC_RELEASE);
+        guards_u.held(guards);
+        encs_u.held(encs);
+        decs_u.held(decs);
         for (EncPinGuard *g = guards; g; g = g->next_retired) {
+            if (g->buf_reap_claimed) continue;
             if (g->buf_to_free) {
                 auto it = g_allocs.find(g->buf_to_free);
                 if (it != g_allocs.end()) g_allocs.erase(it);
                 else g->buf_to_free = nullptr;
             }
+            g->buf_reap_claimed = true;
         }
         for (EncoderImpl *e = encs; e; e = e->next_retired) {
+            if (e->buf_reap_claimed) continue;
             if (e->close_free_buf && e->owns_buf && e->pub.buf) {
                 auto it = g_allocs.find(e->pub.buf);
                 if (it != g_allocs.end()) g_allocs.erase(it);
@@ -477,8 +530,10 @@ void reap_retired_asn1()
             } else {
                 e->pub.buf = nullptr;
             }
+            e->buf_reap_claimed = true;
         }
         for (DecoderImpl *d = decs; d; d = d->next_retired) {
+            if (d->buf_reap_claimed) continue;
             if ((d->pub.dwFlags & ASN1DECODE_AUTOFREEBUFFER_) && d->pub.buf) {
                 auto it = g_allocs.find(d->pub.buf);
                 if (it != g_allocs.end()) g_allocs.erase(it);
@@ -486,31 +541,49 @@ void reap_retired_asn1()
             } else {
                 d->pub.buf = nullptr;
             }
+            d->buf_reap_claimed = true;
         }
     }
     while (guards) {
-        EncPinGuard *next = guards->next_retired;
-        if (guards->buf_to_free) free(guards->buf_to_free);
-        delete guards;
-        guards = next;
+        EncPinGuard *cur = guards;
+        {
+            tt::NoStop ns;
+            guards = cur->next_retired;
+            guards_u.held(guards);
+            cur->next_retired = nullptr;
+        }
+        if (cur->buf_to_free) free(cur->buf_to_free);
+        delete cur;
     }
     while (encs) {
-        EncoderImpl *next = encs->next_retired;
-        if (encs->pub.buf) free(encs->pub.buf);
-        encs->pub.magic = 0;
-        free(encs);
-        encs = next;
+        EncoderImpl *cur = encs;
+        {
+            tt::NoStop ns;
+            encs = cur->next_retired;
+            encs_u.held(encs);
+            cur->next_retired = nullptr;
+        }
+        if (cur->pub.buf) free(cur->pub.buf);
+        cur->pub.magic = 0;
+        free(cur);
     }
     while (decs) {
-        DecoderImpl *next = decs->next_retired;
-        if (decs->pub.buf) free(decs->pub.buf);
-        free(decs->limit_stack);
-        decs->pub.magic = 0;
-        free(decs);
-        decs = next;
+        DecoderImpl *cur = decs;
+        {
+            tt::NoStop ns;
+            decs = cur->next_retired;
+            decs_u.held(decs);
+            cur->next_retired = nullptr;
+        }
+        if (cur->pub.buf) free(cur->pub.buf);
+        free(cur->limit_stack);
+        cur->pub.magic = 0;
+        free(cur);
     }
+    decs_u.end();
+    encs_u.end();
+    guards_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_msasn1_drain_hook, reap_retired_asn1)
 
 void *tracked_alloc(size_t n)
 {

@@ -328,13 +328,43 @@ __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM
  * come there): while such a hook is installed it hands input to a thread of its own (ll_defer), which keeps the order. */
 enum { LL_TIMEOUT_MS = 300 /* Windows' LowLevelHooksTimeout default */ };
 struct ll_sent { tt_sent s; union { KBDLLHOOKSTRUCT_ kb; MSLLHOOKSTRUCT_ ms; } d; ll_sent *next_retired; };   /* s first: freed as a tt_sent */
+static void ll_sent_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_ll_sent_drain_hook, ll_sent_drain_retired)
 static void ll_sent_drain_retired(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED), 1)) return;
-    ll_sent *list = __atomic_exchange_n(&retired_ll_sent, (ll_sent *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { ll_sent *n = list->next_retired; free(list); list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_ll_sent, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ll_sent_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<ll_sent *>(p);
+        if (!rem) return;
+        ll_sent *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        ll_sent *h = __atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_ll_sent, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ll_sent_drain_hook);
+    }, /*at_end=*/true);
+    ll_sent *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_ll_sent, (ll_sent *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ll_sent *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        free(cur);
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_ll_sent_drain_hook, ll_sent_drain_retired)
 
 /* on the installing thread (process_sent). The hook is looked up again: it may be gone since */
 static LRESULT ll_run(tt_sent *s)

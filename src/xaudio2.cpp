@@ -32,18 +32,44 @@
 #include "util/retire_drain.h"
 namespace tt_xa2 {
 static Engine::CommitScope *g_retired_commit_scopes = nullptr;
+static void drain_retired_commit_scopes(void);
+TT_RETIRE_DRAIN_HOOK(g_xa2_commit_drain_hook, drain_retired_commit_scopes)
 
 static void drain_retired_commit_scopes(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_commit_scopes, __ATOMIC_ACQUIRE), 1)) return;
-    Engine::CommitScope *list = __atomic_exchange_n(&g_retired_commit_scopes, (Engine::CommitScope *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        Engine::CommitScope *next = list->prev;
-        delete list;
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_xa2_commit_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<Engine::CommitScope *>(p);
+        if (!rem) return;
+        Engine::CommitScope *tail = rem;
+        while (tail->prev) tail = tail->prev;
+        Engine::CommitScope *h = __atomic_load_n(&g_retired_commit_scopes, __ATOMIC_RELAXED);
+        do { tail->prev = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_commit_scopes, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_xa2_commit_drain_hook);
+    }, /*at_end=*/true);
+    Engine::CommitScope *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_commit_scopes, (Engine::CommitScope *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        Engine::CommitScope *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->prev;
+            repush.held(list);
+            cur->prev = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_xa2_commit_drain_hook, drain_retired_commit_scopes)
 
 void Engine::retire_commit_scope(CommitScope *scope)
 {

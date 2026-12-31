@@ -2190,23 +2190,49 @@ FwpEngine &engine()
     return *e;
 }
 
+void drain_retired_cbs();
+TT_RETIRE_DRAIN_HOOK(g_fwpuclnt_drain_hook, drain_retired_cbs)
+
 void drain_retired_cbs()
 {
     FwpEngine *eng = __atomic_load_n(&g_fwp_engine, __ATOMIC_ACQUIRE);
     if (!eng || __builtin_expect(!__atomic_load_n(&eng->retired_cbs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_fwpuclnt_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<ActiveSubCb *>(p);
+        FwpEngine *e = __atomic_load_n(&g_fwp_engine, __ATOMIC_ACQUIRE);
+        if (!rem || !e) return;
+        ActiveSubCb *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        {
+            tt::PlainLock g(e->lock);
+            tail->next_retired = e->retired_cbs;
+            __atomic_store_n(&e->retired_cbs, rem, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_fwpuclnt_drain_hook);
+    }, /*at_end=*/true);
     ActiveSubCb *retired = nullptr;
     {
         tt::ScopedLock g(eng->lock);
         retired = eng->retired_cbs;
         __atomic_store_n(&eng->retired_cbs, (ActiveSubCb *)nullptr, __ATOMIC_RELEASE);
+        repush.held(retired);
     }
     while (retired) {
-        ActiveSubCb *nx = retired->next_retired;
-        delete retired;
-        retired = nx;
+        ActiveSubCb *cur = retired;
+        {
+            tt::NoStop ns;
+            retired = cur->next_retired;
+            repush.held(retired);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_fwpuclnt_drain_hook, drain_retired_cbs)
 
 /* ---- Struct writers into ArenaWriter ---- */
 void write_provider(ArenaWriter &aw, const ProviderRec &r, FWPM_PROVIDER0_W *out)
@@ -2996,6 +3022,7 @@ void sub_cb_done_locked(FwpEngine &eng, ActiveSubCb *rec)
 void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
 {
     if (notifs.empty()) return;
+    drain_retired_cbs();
     auto *q = new (std::nothrow) std::vector<DispatchedNotif>(std::move(notifs));
     if (!q) { notifs.clear(); return; }
     tt::UnwindUndo q_unwind(q, [](void *p) { delete static_cast<std::vector<DispatchedNotif> *>(p); });
@@ -3014,11 +3041,8 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
             __atomic_store_n(&engine().retired_cbs, r, __ATOMIC_RELEASE);
             tt_retire_drain_mark(&g_fwpuclnt_drain_hook);
         }, true);
-        ActiveSubCb *retired = nullptr;
         {
             tt::ScopedLock g(eng.lock);
-            retired = eng.retired_cbs;
-            __atomic_store_n(&eng.retired_cbs, (ActiveSubCb *)nullptr, __ATOMIC_RELEASE);
             if (!n.sub->unsubscribed && n.sub->callback) {
                 rec = new (std::nothrow) ActiveSubCb{ n.sub, self };
                 if (rec) {
@@ -3029,7 +3053,6 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
                 }
             }
         }
-        while (retired) { ActiveSubCb *nx = retired->next_retired; delete retired; retired = nx; }
         if (!rec) continue;
         if (tt_code_callable(cb)) {
             tt::AppCall app;

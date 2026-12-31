@@ -2257,19 +2257,34 @@ static uint64_t close_send_100ns()
     }();
     return t;
 }
+/* Nested NoStop + tt_ns_blocked so blocking teardown joins/drains cannot be unwound by TerminateThread
+ * while SuspendThread/ExitProcess get immediate susp_in=4 acks without deadlocking. */
+struct HidNsBlocked {
+    tt::NoStop ns;
+    HidNsBlocked() { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+    ~HidNsBlocked() { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+};
+
 /* the last CloseHandle: the reports written before still go out (they had, before the writer), as far as the time allows.
  * What is left in h->writes is the caller's to end */
 static void hid_stop_writer(tt_hidh *h)
 {
+    tt::NoStop ns;
+    pthread_t wth{};
+    bool runs = false;
     pthread_mutex_lock(&h->m);
-    bool runs = h->wth_started;
+    if (h->wth_started) {
+        runs = true;
+        wth = h->wth;
+        h->wth_started = false;
+    }
     h->wstop = true;
     h->wend = tt_monotonic_100ns() + close_send_100ns();
     pthread_cond_signal(&h->wc);
     pthread_mutex_unlock(&h->m);
     if (!runs) return;
-    pthread_join(h->wth, NULL);
-    h->wth_started = false;
+    HidNsBlocked b;
+    pthread_join(wth, NULL);
 }
 
 static int open_node(const char *node, int mode)
@@ -2571,6 +2586,7 @@ void tt_hid_release(tt_object *o)
 {
     tt_hidh *h = o->u.file.hid;
     if (!h) return;
+    tt::NoStop ns;
     {
         tt::ScopedLock l(hid_list.lock);
         bool erased = false;
@@ -2581,18 +2597,26 @@ void tt_hid_release(tt_object *o)
             if (h->ev) __atomic_sub_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
         }
     }
-    if (h->ev) hid_drain_in_flight(h);
+    if (h->ev) {
+        HidNsBlocked b;
+        hid_drain_in_flight(h);
+    }
     if (h->th_started) {
         pthread_mutex_lock(&h->m); h->stop = true; pthread_mutex_unlock(&h->m);
         uint64_t one = 1;
         ssize_t w;
         do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
-        pthread_join(h->th, NULL);
+        {
+            HidNsBlocked b;
+            pthread_join(h->th, NULL);
+        }
+        h->th_started = false;
     }
     hid_stop_writer(h);
     for (auto *q : { &h->pending, &h->writes })
         for (auto &p : *q) hid_finish_pend(o, p, ST_CANCELLED, 0);
     if (h->stop_fd >= 0) close(h->stop_fd);
+    if (o->u.file.fd > 2) { close(o->u.file.fd); o->u.file.fd = -1; }
     free(h->ring);
     pthread_mutex_destroy(&h->m);
     pthread_cond_destroy(&h->c);
@@ -2914,7 +2938,7 @@ static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t 
     if (!data.alloc(wlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return WR_FAILED; }
     memcpy(data.data(), b, wlen);
     tt::ScopedLock l(h->m);
-    if (tt_io_closed(o)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
+    if (tt_io_closed(o) || h->wstop) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
     if (h->dead) return WR_NOW;                /* unplugged: fails at once */
     if (h->sock && h->writes.empty()) {
         if (send(h->fd, data.data(), wlen, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return WR_SENT;

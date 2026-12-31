@@ -170,7 +170,7 @@ NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out
 {
     std::string p = nt_in;
     bool had_nt = false;
-    for (int depth = 0; depth < 8; depth++) {
+    for (int depth = 0; depth < 32; depth++) {
         bool stripped = false;
         for (const char *pre : { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" })
             if (!strncasecmp(p.c_str(), pre, strlen(pre))) { p = p.substr(strlen(pre)); stripped = true; break; }

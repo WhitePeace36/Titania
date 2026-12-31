@@ -27765,3 +27765,15 @@ src/amd_adl.cpp                        ^test_h66_p3_av_retire_1440\b
 src/cfgmgr32_ext.cpp                   ^test_h66_p3_av_retire_1440\b
 src/hlink.cpp                          ^test_h66_p3_av_retire_1440\b
 tests/test_h66_p3_av_retire_1440.c     ^test_h66_p3_av_retire_1440\b
+src/services.cpp                       ^test_h65_p3_av_dlk_1440\b
+src/process_env.cpp                    ^test_h65_p3_av_dlk_1440\b
+src/proton_ntdll.cpp                   ^test_h65_p3_av_dlk_1440\b
+src/p3_adsldpc.cpp                     ^test_h65_p3_av_dlk_1440\b
+src/orpc.cpp                           ^test_h65_p3_av_dlk_1440\b
+src/msasn1.cpp                         ^test_h65_p3_av_dlk_1440\b
+src/fwpuclnt.cpp                       ^test_h65_p3_av_dlk_1440\b
+src/etw.cpp                            ^test_h65_p3_av_dlk_1440\b
+src/user32_hooks.cpp                   ^test_h65_p3_av_dlk_1440\b
+src/xaudio2.cpp                        ^test_h65_p3_av_dlk_1440\b
+src/hid.cpp                            ^test_h65_p3_av_dlk_1440\b
+tests/test_h65_p3_av_dlk_1440.c        ^test_h65_p3_av_dlk_1440\b
