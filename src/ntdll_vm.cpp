@@ -1522,23 +1522,41 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_allocate_virtual_memory_slow
 {
     return nt_allocate_virtual_memory_impl(process, base, zero_bits, size, type, prot, true);
 }
+#ifdef __x86_64__
+extern WINAPI void *tt_virtual_alloc_small_fast_ms(SIZE_T size, DWORD prot, SIZE_T *out_size);   /* kernel32_vm.cpp */
+#endif
 static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
-    if (__builtin_expect(process == (HANDLE)(LONG_PTR)-1 && zero_bits == 0 && type == MEM_COMMIT_ &&
-                         (prot == 0x04u || prot == 0x40u), 1)) {
-        NTSTATUS pst = ST_ACCESS_VIOLATION;
-        if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst), 0)) return pst;
-        if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) return pst;
-        void *lb = NULL, *ls_raw = NULL;
-        if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
-            SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
-            if (lb != NULL && ls != 0 && ls <= 0x10000u) {
-                SIZE_T out_sz = 0;
-                void *r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
-                if (__builtin_expect(r != NULL, 1)) {
-                    if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
-                        return ST_SUCCESS;
-                    return ST_ACCESS_VIOLATION;
+    if (__builtin_expect(process == (HANDLE)(LONG_PTR)-1 && zero_bits == 0, 1)) {
+        const bool fast_commit = (type == MEM_COMMIT_ && (prot == 0x04u || prot == 0x40u));
+#ifdef __x86_64__
+        const bool fast_alloc = (type == (MEM_COMMIT_ | MEM_RESERVE_) && (prot == 0x04u || prot == 0x02u));
+        if (__builtin_expect(fast_commit || fast_alloc, 1)) {
+#else
+        if (__builtin_expect(fast_commit, 1)) {
+#endif
+            NTSTATUS pst = ST_ACCESS_VIOLATION;
+            if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst), 0)) return pst;
+            if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) return pst;
+            void *lb = NULL, *ls_raw = NULL;
+            if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
+                SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
+                if (ls != 0 && ls <= 0x10000u) {
+                    SIZE_T out_sz = 0;
+                    void *r = NULL;
+                    if (fast_commit) {
+                        if (lb != NULL) r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
+                    }
+#ifdef __x86_64__
+                    else if (lb == NULL) {
+                        r = tt_virtual_alloc_small_fast_ms(ls, prot, &out_sz);
+                    }
+#endif
+                    if (__builtin_expect(r != NULL, 1)) {
+                        if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
+                            return ST_SUCCESS;
+                        return ST_ACCESS_VIOLATION;
+                    }
                 }
             }
         }
@@ -1594,21 +1612,36 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_allocate_virtual_memory_ex_s
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
-    if (__builtin_expect(count == 0 && process == (HANDLE)(LONG_PTR)-1 && type == MEM_COMMIT_ &&
-                         (prot == 0x04u || prot == 0x40u), 1)) {
-        NTSTATUS pst = ST_ACCESS_VIOLATION;
-        if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst), 0)) return pst;
-        if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) return pst;
-        void *lb = NULL, *ls_raw = NULL;
-        if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
-            SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
-            if (lb != NULL && ls != 0 && ls <= 0x10000u) {
-                SIZE_T out_sz = 0;
-                void *r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
-                if (__builtin_expect(r != NULL, 1)) {
-                    if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
-                        return ST_SUCCESS;
-                    return ST_ACCESS_VIOLATION;
+    if (__builtin_expect(count == 0 && process == (HANDLE)(LONG_PTR)-1, 1)) {
+        const bool fast_commit = (type == MEM_COMMIT_ && (prot == 0x04u || prot == 0x40u));
+#ifdef __x86_64__
+        const bool fast_alloc = (type == (MEM_COMMIT_ | MEM_RESERVE_) && (prot == 0x04u || prot == 0x02u));
+        if (__builtin_expect(fast_commit || fast_alloc, 1)) {
+#else
+        if (__builtin_expect(fast_commit, 1)) {
+#endif
+            NTSTATUS pst = ST_ACCESS_VIOLATION;
+            if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst), 0)) return pst;
+            if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) return pst;
+            void *lb = NULL, *ls_raw = NULL;
+            if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
+                SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
+                if (ls != 0 && ls <= 0x10000u) {
+                    SIZE_T out_sz = 0;
+                    void *r = NULL;
+                    if (fast_commit) {
+                        if (lb != NULL) r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
+                    }
+#ifdef __x86_64__
+                    else if (lb == NULL) {
+                        r = tt_virtual_alloc_small_fast_ms(ls, prot, &out_sz);
+                    }
+#endif
+                    if (__builtin_expect(r != NULL, 1)) {
+                        if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
+                            return ST_SUCCESS;
+                        return ST_ACCESS_VIOLATION;
+                    }
                 }
             }
         }

@@ -33,6 +33,7 @@
 #include <new>
 #include <string>
 #include <vector>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 bool tt_wlan_is_wireless(const char *ifname); /* src/wlanapi.cpp */
@@ -430,7 +431,7 @@ template <class T> class ReferenceVal final : public tt::Com<ReferenceVal<T>, IR
     const char16_t *name_;
 public:
     ReferenceVal(T v, const GUID *iid, const char16_t *name) : val_(v), iid_(iid), name_(name) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return this->qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, iid_ });
     }
@@ -528,7 +529,7 @@ public:
         if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -659,8 +660,8 @@ public:
         if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override;
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Foundation.Collections.IIterator`1", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_Current(IInspectable **v) override;
@@ -721,7 +722,7 @@ public:
         if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -827,7 +828,7 @@ void ObjIterator::destroy(void *p)
     delete self;
     if (v && !tt_unwind_ending) v->Release();
 }
-HRESULT WINAPI ObjIterator::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP ObjIterator::QueryInterface(const GUID &iid, void **out)
 {
     GUID g{};
     HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -925,7 +926,7 @@ class StrIterator final : public tt::Com<StrIterator, IIterator_Str> {
 public:
     explicit StrIterator(StrView *v);
     ~StrIterator();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IR_HSTRING });
     }
@@ -945,7 +946,7 @@ public:
         using Part::Part;
         HRESULT WINAPI First(IIterator_Str **v) override { if (!out_ok(v)) return E_POINTER; return publish_com(v, static_cast<IIterator_Str *>(new (std::nothrow) StrIterator(o_))); }
     } iterable{ this };
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -1352,7 +1353,7 @@ public:
     {
         net_id_ = derived_net_id((const uint8_t *)&adapter_guid);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_INetworkItem_ });
     }
@@ -1374,7 +1375,7 @@ class NetworkAdapterObj final : public tt::Com<NetworkAdapterObj, INetworkAdapte
     adapter_snap snap_;
 public:
     explicit NetworkAdapterObj(const adapter_snap &s) : snap_(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_INetworkAdapter_ });
     }
@@ -1399,7 +1400,7 @@ class IPInformationObj final : public tt::Com<IPInformationObj, IIPInformation> 
 public:
     IPInformationObj(NetworkAdapterObj *ad, BYTE prefix) : adapter_(ad), prefix_(prefix) { adapter_->AddRef(); }
     ~IPInformationObj() { adapter_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IIPInformation_ });
     }
@@ -1421,7 +1422,7 @@ public:
 
 class ConnectionCostObj final : public tt::Com<ConnectionCostObj, IConnectionCost> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IConnectionCost_ });
     }
@@ -1470,7 +1471,7 @@ public:
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IDataPlanStatus_ });
     }
@@ -1528,7 +1529,7 @@ class DataUsageObj final : public tt::Com<DataUsageObj, IDataUsage> {
     uint64_t sent_, recv_;
 public:
     DataUsageObj(uint64_t s, uint64_t r) : sent_(s), recv_(r) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IDataUsage_ });
     }
@@ -1543,7 +1544,7 @@ class SecuritySettingsObj final : public tt::Com<SecuritySettingsObj, INetworkSe
     int32_t auth_, enc_;
 public:
     SecuritySettingsObj(int32_t a, int32_t e) : auth_(a), enc_(e) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_INetworkSecuritySettings_ });
     }
@@ -1558,7 +1559,7 @@ class WlanDetailsObj final : public tt::Com<WlanDetailsObj, IWlanConnectionProfi
     std::string ifname_;
 public:
     explicit WlanDetailsObj(std::string ifname) : ifname_(std::move(ifname)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IWlanConnProfileDetails_ });
     }
@@ -1577,7 +1578,7 @@ public:
 
 class ProxyConfigObj final : public tt::Com<ProxyConfigObj, IProxyConfiguration> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IProxyConfiguration_ });
     }
@@ -1658,7 +1659,7 @@ public:
         }
         profile_name_ = utf8_to_u16(pname);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -1666,7 +1667,7 @@ public:
         if (g == IID_IConnectionProfile2_) { AddRef(); *out = static_cast<IConnectionProfile2 *>(&p2_); return S_OK; }
         return qi(g, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IConnectionProfile_ });
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         return tt_winrt_iids(c, g, { &IID_IConnectionProfile_, &IID_IConnectionProfile2_ });
     }
@@ -1767,7 +1768,7 @@ public:
         if (ip_info_) ip_info_->AddRef();
     }
     ~HostNameObj() { if (ip_info_) ip_info_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -1837,7 +1838,7 @@ class HostNameFactory final : public tt::IActivationFactory {
     } statics_{ this };
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -1856,7 +1857,7 @@ public:
         while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         return (ULONG)(r > 1 ? r - 1 : 1);
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IHostNameFactory_, &IID_IHostNameStatics_ });
     }
@@ -1902,7 +1903,7 @@ public:
         if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -2010,7 +2011,7 @@ class EndpointPairFactory final : public tt::IActivationFactory {
         }
     } factory_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -2353,7 +2354,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
     } statics_{ this };
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -2371,7 +2372,7 @@ public:
         while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         return (ULONG)(r > 1 ? r - 1 : 1);
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_INetworkInformationStatics_ });
     }

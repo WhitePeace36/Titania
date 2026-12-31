@@ -3141,7 +3141,7 @@ void tt_fs_watch_end(tt_sig_top *top)
 #endif
 /* util/tls_pointer.h: what a signal handler does first, without a signal. The register itself stays: the functions on the stack have read
  * their stack check value through it (bug: with a base of the program's the process ended, "stack smashing detected") */
-__attribute__((noinline, cold)) void tt_tls_pointer_back(void)
+WINAPI __attribute__((noinline, cold)) void tt_tls_pointer_back(void)
 {
     ucontext_t uc = {};
 #ifdef __x86_64__

@@ -434,6 +434,7 @@ WINAPI __attribute__((no_stack_protector)) int tt_futex_wait(uint32_t *addr, uin
 }
 WINAPI __attribute__((no_stack_protector)) int tt_futex_wake(uint32_t *addr, int n) { return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
+WINAPI __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns_ms(void) { return tt_host_monotonic_100ns(); }
 __attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns(void) { return tt_host_monotonic_100ns(); }
 int32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
 __attribute__((no_stack_protector)) uint64_t tt_boottime_100ns(void) { return tt_host_boottime_100ns(); }

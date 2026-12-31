@@ -70,6 +70,7 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 #include <new>
 #include <stdio.h>
 #include <unordered_set>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 
 namespace tt_dshow_ext {
@@ -2087,7 +2088,7 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override;
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -2125,7 +2126,7 @@ class DeviceMonikerParse final : public ttcom::IParseDisplayName {
 public:
     DeviceMonikerImpl *owner_;
     explicit DeviceMonikerParse(DeviceMonikerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI ParseDisplayName(ttcom::IBindCtx *bc, WCHAR *name, ULONG *eaten, ttcom::IMoniker **out) override;
@@ -2875,7 +2876,7 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -3901,7 +3902,7 @@ public:
     GenericOutPin *pin_;
     StreamCtrlState sc_;
     explicit GenericOutStreamCtrl(GenericOutPin *p) : pin_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI StartAt(const REFERENCE_TIME *st, DWORD cookie) override;
@@ -3912,7 +3913,7 @@ class GenericOutBufNeg final : public IAMBufferNegotiation_ {
 public:
     GenericOutPin *pin_;
     explicit GenericOutBufNeg(GenericOutPin *p) : pin_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SuggestAllocatorProperties(const ALLOCATOR_PROPERTIES *pprop) override;
@@ -3922,7 +3923,7 @@ class GenericOutKsProp final : public IKsPropertySet_ {
 public:
     GenericOutPin *pin_;
     explicit GenericOutKsProp(GenericOutPin *p) : pin_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Set(const GUID &set, DWORD, void *, DWORD, void *, DWORD) override
@@ -3937,7 +3938,7 @@ class GenericOutStreamCfg final : public IAMStreamConfig_ {
 public:
     GenericOutPin *pin_;
     explicit GenericOutStreamCfg(GenericOutPin *p) : pin_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetFormat(AM_MEDIA_TYPE *pmt) override;
@@ -6701,7 +6702,7 @@ class PullSplitSeeking final : public IMediaSeeking_ {
 public:
     PullSplitterOutPin *pin_;
     explicit PullSplitSeeking(PullSplitterOutPin *p) : pin_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetCapabilities(DWORD *c) override;
@@ -7943,7 +7944,7 @@ class AllocPresenterImage final : public IVMRImagePresenter_ {
 public:
     AllocPresenterImpl *owner_;
     explicit AllocPresenterImage(AllocPresenterImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI StartPresenting(DWORD_PTR) override { return S_OK; }
@@ -7954,7 +7955,7 @@ class AllocPresenterWindowless final : public IVMRWindowlessControl_ap {
 public:
     AllocPresenterImpl *owner_;
     explicit AllocPresenterWindowless(AllocPresenterImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh) override;
@@ -8291,7 +8292,7 @@ public:
         : items_(std::move(items)), pos_(pos) {}
     ~EnumRegFiltersImpl() { pthread_mutex_destroy(&lock_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -8409,7 +8410,7 @@ class FilterMapper1TearOff final : public IFilterMapper_ {
 public:
     FilterMapper2Impl *owner_;
     explicit FilterMapper1TearOff(FilterMapper2Impl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI RegisterFilter(GUID clsid, const WCHAR *Name, DWORD dwMerit) override;
@@ -8426,7 +8427,7 @@ class FilterDataTearOff final : public IAMFilterData_ {
 public:
     FilterMapper2Impl *owner_;
     explicit FilterDataTearOff(FilterMapper2Impl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI ParseFilterData(BYTE *rgbFilterData, ULONG cb, BYTE **ppRegFilter2) override
@@ -8946,7 +8947,7 @@ class SeekingPassThruSeeking final : public IMediaSeeking_ {
 public:
     SeekingPassThruImpl *owner_;
     explicit SeekingPassThruSeeking(SeekingPassThruImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     WINAPI IMediaSeeking_ *upstream();
@@ -8973,7 +8974,7 @@ class SeekingPassThruPosition final : public IMediaPosition_ {
 public:
     SeekingPassThruImpl *owner_;
     explicit SeekingPassThruPosition(SeekingPassThruImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     DS_DISPATCH_STUBS
@@ -9416,7 +9417,7 @@ public:
         if (audio_data_) audio_data_->AddRef();
     }
     ~AudioStreamSampleImpl();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -9458,7 +9459,7 @@ class AMAudioStreamAMS final : public IAMMediaStream_ {
 public:
     AMAudioStreamImpl *owner_;
     explicit AMAudioStreamAMS(AMAudioStreamImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetMultiMediaStream(IMultiMediaStream_ **pp) override;
@@ -9482,7 +9483,7 @@ public:
     ULONG idx_;
     AMStreamEnumMT(AMStreamPin *p, ULONG i = 0);
     ~AMStreamEnumMT();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -9512,7 +9513,7 @@ class AMStreamMemInput final : public IMemInputPin_ {
 public:
     AMStreamPin *pin_;
     explicit AMStreamMemInput(AMStreamPin *p) : pin_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetAllocator(IMemAllocator_ **out) override;
@@ -10976,7 +10977,7 @@ class DDMediaSampleTearOff final : public IDirectDrawMediaSample_ {
 public:
     DDStreamSampleImpl *owner_;
     explicit DDMediaSampleTearOff(DDStreamSampleImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetSurfaceAndReleaseLock(tt::IUnknown **ppSurf, RECT *pRect) override;
@@ -11019,7 +11020,7 @@ public:
         if (stream_) stream_->Release();
     }
     void ref_internal() { tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_>::AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -11226,7 +11227,7 @@ public:
         }
         return false;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -11355,7 +11356,7 @@ class AMDDStreamAMS final : public IAMMediaStream_ {
 public:
     AMDirectDrawStreamImpl *owner_;
     explicit AMDDStreamAMS(AMDirectDrawStreamImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetMultiMediaStream(IMultiMediaStream_ **pp) override;
@@ -12131,7 +12132,7 @@ class MediaStreamFilterSeeking final : public IMediaSeeking_ {
 public:
     MediaStreamFilterImpl *owner_;
     explicit MediaStreamFilterSeeking(MediaStreamFilterImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     WINAPI IMediaSeeking_ *upstream();
@@ -12417,7 +12418,7 @@ public:
         size_t pos_ = 0;
         AMStreamEnumPins(std::vector<std::shared_ptr<IPin_>> p, size_t pos = 0) : pins_(std::move(p)), pos_(pos) {}
         ~AMStreamEnumPins() { pthread_mutex_destroy(&lock_); }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
             GUID g{};
             if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -12964,7 +12965,7 @@ class AMMultiMediaStreamDSS final : public IDirectShowStream_ {
 public:
     AMMultiMediaStreamImpl *owner_;
     explicit AMMultiMediaStreamDSS(AMMultiMediaStreamImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     DS_DISPATCH_STUBS
@@ -13758,7 +13759,7 @@ class FileWriterSink final : public IFileSinkFilter2_ {
 public:
     FileWriterFilter *owner_;
     explicit FileWriterSink(FileWriterFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetFileName(const WCHAR *pszFileName, const AM_MEDIA_TYPE *pmt) override;
@@ -13791,7 +13792,7 @@ public:
     FileWriterFilter *owner_;
     bool dirty_ = false;
     explicit FileWriterPersistStream(FileWriterFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetClassID(GUID *clsid) override;
@@ -14135,7 +14136,7 @@ class AviMuxPersistBagTearOff final : public IPersistMediaPropertyBag_ {
 public:
     AviDestFilter *owner_;
     explicit AviMuxPersistBagTearOff(AviDestFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetClassID(GUID *clsid) override;
@@ -14147,7 +14148,7 @@ class AviMuxPagesTearOff final : public ISpecifyPropertyPages_ {
 public:
     AviDestFilter *owner_;
     explicit AviMuxPagesTearOff(AviDestFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetPages(void *pPages) override
@@ -14274,7 +14275,7 @@ class AviMuxConfigTearOff final : public IConfigAviMux_ {
 public:
     AviDestFilter *owner_;
     explicit AviMuxConfigTearOff(AviDestFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetMasterStream(LONG iStream) override;
@@ -14287,7 +14288,7 @@ class AviMuxInterleavingTearOff final : public IConfigInterleaving_ {
 public:
     AviDestFilter *owner_;
     explicit AviMuxInterleavingTearOff(AviDestFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI put_Mode(int mode) override;
@@ -14300,7 +14301,7 @@ class AviMuxSeekingTearOff final : public IMediaSeeking_ {
 public:
     AviDestFilter *owner_;
     explicit AviMuxSeekingTearOff(AviDestFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetCapabilities(DWORD *caps) override;
@@ -14669,7 +14670,7 @@ class CaptureGraphBuilder1TearOff final : public ICaptureGraphBuilder_ {
 public:
     CaptureGraphBuilder2Impl *owner_;
     explicit CaptureGraphBuilder1TearOff(CaptureGraphBuilder2Impl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetFiltergraph(IGraphBuilder_ *pfg) override;
@@ -15504,7 +15505,7 @@ class DmoWrapperInitTearOff final : public IDMOWrapperFilter_ {
 public:
     DmoWrapperFilter *owner_;
     explicit DmoWrapperInitTearOff(DmoWrapperFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Init(const GUID &clsid, const GUID &category) override;
@@ -15514,7 +15515,7 @@ class DmoWrapperMediaObjectTearOff final : public IMediaObject_ {
 public:
     DmoWrapperFilter *owner_;
     explicit DmoWrapperMediaObjectTearOff(DmoWrapperFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     std::shared_ptr<IMediaObject_> snap();
@@ -15545,7 +15546,7 @@ class DmoWrapperResizerPropsTearOff final : public IWMResizerProps_ {
 public:
     DmoWrapperFilter *owner_;
     explicit DmoWrapperResizerPropsTearOff(DmoWrapperFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     std::shared_ptr<IWMResizerProps_> snap();
@@ -15580,7 +15581,7 @@ public:
         }
         delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -15648,7 +15649,7 @@ class DmoWrapperPersistStreamTearOff final : public IPersistStream_ {
 public:
     DmoWrapperFilter *owner_;
     explicit DmoWrapperPersistStreamTearOff(DmoWrapperFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetClassID(GUID *id) override
@@ -16931,7 +16932,7 @@ class WMAsfFileSource final : public IFileSourceFilter_ {
 public:
     WMAsfReaderFilter *owner_;
     explicit WMAsfFileSource(WMAsfReaderFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Load(const WCHAR *file, const AM_MEDIA_TYPE *mt) override;
@@ -16942,7 +16943,7 @@ class WMAsfServiceProvider final : public IServiceProvider_ds {
 public:
     WMAsfReaderFilter *owner_;
     explicit WMAsfServiceProvider(WMAsfReaderFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI QueryService(const GUID &, const GUID &, void **out) override
@@ -17216,7 +17217,7 @@ public:
         *cmd = nullptr;
         return S_OK;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI PlayTitle(ULONG, DWORD, tt::IUnknown **cmd) override { HRESULT r = clear_cmd_opt(cmd); return r < 0 ? r : VFW_E_DVD_INVALIDDOMAIN_; }
@@ -17265,7 +17266,7 @@ class DvdInfo2TearOff final : public IDvdInfo2_ {
 public:
     DVDNavigatorFilter *owner_;
     explicit DvdInfo2TearOff(DVDNavigatorFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetCurrentDomain(DWORD *domain) override
@@ -17382,7 +17383,7 @@ class DvdControlTearOff final : public IDvdControl_ {
 public:
     DVDNavigatorFilter *owner_;
     explicit DvdControlTearOff(DVDNavigatorFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI TitlePlay(ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
@@ -17426,7 +17427,7 @@ class DvdInfoTearOff final : public IDvdInfo_ {
 public:
     DVDNavigatorFilter *owner_;
     explicit DvdInfoTearOff(DVDNavigatorFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetCurrentDomain(DWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = 1; return S_OK; }
@@ -17458,7 +17459,7 @@ class DvdPagesTearOff final : public ISpecifyPropertyPages_ {
 public:
     DVDNavigatorFilter *owner_;
     explicit DvdPagesTearOff(DVDNavigatorFilter *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetPages(void *pPages) override
@@ -17569,7 +17570,7 @@ class DvdStateImpl final : public tt::Com<DvdStateImpl, IDvdState_ds> {
     ULONG parental_;
 public:
     DvdStateImpl(ULONGLONG id, ULONG parental) : disc_id_(id), parental_(parental) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -17771,7 +17772,7 @@ class AMTimelineGroupTearOff final : public IAMTimelineGroup_ {
 public:
     AMTimelineObjImpl *owner_;
     explicit AMTimelineGroupTearOff(AMTimelineObjImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetTimeline(IAMTimeline_ *timeline) override;
@@ -17841,7 +17842,7 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -18921,7 +18922,7 @@ class ResizerPropsTearOff final : public IWMResizerProps_ {
 public:
     CResizerDMOImpl *owner_;
     explicit ResizerPropsTearOff(CResizerDMOImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetResizerQuality(LONG lquality) override;
@@ -19519,7 +19520,7 @@ public:
         : url_(std::move(url)), name_(wmp_default_media_name(url_)) {}
     ~WmpMediaImpl() { pthread_mutex_destroy(&lock_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -19664,7 +19665,7 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -19838,7 +19839,7 @@ public:
 
 class WmpTypeComp final : public tt::Com<WmpTypeComp, ITypeComp> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -19874,7 +19875,7 @@ class WmpTypeInfoImpl final : public tt::Com<WmpTypeInfoImpl, ITypeInfo> {
     GUID clsid_;
 public:
     explicit WmpTypeInfoImpl(const GUID &c) : clsid_(c) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -19982,7 +19983,7 @@ public:
     WmpEnumConnectionsImpl(std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
     ~WmpEnumConnectionsImpl() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -20091,7 +20092,7 @@ public:
         for (auto *cp : cps_) if (cp) cp->Release();
         pthread_mutex_destroy(&lock_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -20200,7 +20201,7 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -20287,7 +20288,7 @@ public:
     explicit WmpControlsImpl(WindowsMediaPlayerImpl *o);
     ~WmpControlsImpl();
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -20324,7 +20325,7 @@ public:
     explicit WmpNetworkImpl(WindowsMediaPlayerImpl *o);
     ~WmpNetworkImpl();
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -20369,7 +20370,7 @@ class WmpSettingsTearOff final : public IWMPSettings_ {
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpSettingsTearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     WMP_DISPATCH_BY_NAME(IWMPSettings_, kWmpSettingsTable)
@@ -20402,7 +20403,7 @@ class WmpProvideClassInfoTearOff final : public IProvideClassInfo2_wmp {
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpProvideClassInfoTearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) override
@@ -20426,7 +20427,7 @@ class WmpConnPointContainerTearOff final : public IConnectionPointContainer_wmp 
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpConnPointContainerTearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI EnumConnectionPoints(void **pp) override;
@@ -20437,7 +20438,7 @@ class WmpInPlaceTearOff final : public IOleInPlaceObjectWindowless_wmp {
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpInPlaceTearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetWindow(HWND *phwnd) override;
@@ -20454,7 +20455,7 @@ class WmpPlayer1TearOff final : public IWMPPlayer_ {
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpPlayer1TearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     WMP_DISPATCH_BY_NAME(IWMPPlayer_, kWmpPlayer1Table)
@@ -20493,7 +20494,7 @@ class WmpOleObjectTearOff final : public IOleObject_ {
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpOleObjectTearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetClientSite(tt::IUnknown *site) override;
@@ -20540,7 +20541,7 @@ class WmpPersistTearOff final : public IPersistStreamInit_wmp {
 public:
     WindowsMediaPlayerImpl *owner_;
     explicit WmpPersistTearOff(WindowsMediaPlayerImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetClassID(GUID *g) override
@@ -21331,7 +21332,7 @@ static constexpr tt::DispTable kWmpPlayerAppTable = { kWmpPlayerAppDisp, std::si
 
 class WmpErrorImpl final : public tt::Com<WmpErrorImpl, IWMPError_wmp> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21350,7 +21351,7 @@ class WmpClosedCaptionImpl final : public tt::Com<WmpClosedCaptionImpl, IWMPClos
     std::u16string style_, lang_, file_, cap_id_;
 public:
     ~WmpClosedCaptionImpl() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21387,7 +21388,7 @@ public:
 
 class WmpCdromCollectionImpl final : public tt::Com<WmpCdromCollectionImpl, IWMPCdromCollection_wmp> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21410,7 +21411,7 @@ class WmpStringCollectionImpl final : public tt::Com<WmpStringCollectionImpl, IW
     std::vector<std::u16string> items_;
 public:
     explicit WmpStringCollectionImpl(std::vector<std::u16string> items) : items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21432,7 +21433,7 @@ class WmpPlaylistArrayImpl final : public tt::Com<WmpPlaylistArrayImpl, IWMPPlay
     std::vector<std::shared_ptr<IWMPPlaylist_>> items_;
 public:
     explicit WmpPlaylistArrayImpl(std::vector<std::shared_ptr<IWMPPlaylist_>> items) : items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21461,7 +21462,7 @@ class WmpMediaCollectionImpl final : public tt::Com<WmpMediaCollectionImpl, IWMP
     std::vector<std::shared_ptr<IWMPMedia_>> items_;
 public:
     ~WmpMediaCollectionImpl() { items_.clear(); pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21608,7 +21609,7 @@ class WmpPlaylistCollectionImpl final : public IWMPPlaylistCollection_wmp {
     }
 public:
     ~WmpPlaylistCollectionImpl() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21727,7 +21728,7 @@ public:
 
 class WmpDvdImpl final : public tt::Com<WmpDvdImpl, IWMPDVD_wmp> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -21746,7 +21747,7 @@ public:
 class WmpPlayerAppImpl final : public tt::Com<WmpPlayerAppImpl, IWMPPlayerApplication_wmp> {
     VARIANT_BOOL docked_ = VARIANT_TRUE;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -22108,7 +22109,7 @@ class WmpEnumOleVerb final : public tt::Com<WmpEnumOleVerb, IEnumOLEVERB_wmp> {
     size_t idx_;
 public:
     explicit WmpEnumOleVerb(size_t start = 0) : idx_(start) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -22193,7 +22194,7 @@ class WmpEnumStatData final : public tt::Com<WmpEnumStatData, IEnumSTATDATA_wmp>
 public:
     WmpEnumStatData(std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> items, size_t start = 0) : items_(std::move(items)), idx_(start) {}
     ~WmpEnumStatData() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
@@ -22811,7 +22812,7 @@ public:
     tt_com_agg_factory create_;
     explicit DirectShowClassFactory(tt_com_agg_factory fn) : create_(fn) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;

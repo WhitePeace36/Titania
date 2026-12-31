@@ -65,6 +65,8 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 using namespace tt_wmm;
 
+extern WINAPI uint64_t tt_monotonic_100ns_ms(void);
+
 namespace {
 
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -1879,7 +1881,7 @@ static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, U
     memcpy(caps, &c, copy_sz);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ *caps, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
     UINT copy_sz = size < sizeof(MIDIOUTCAPSA_) ? size : sizeof(MIDIOUTCAPSA_);
@@ -1910,7 +1912,7 @@ static WINAPI TT_NOSP MMRESULT tt_midiOutShortMsg(HANDLE h, DWORD msg)
     if (__builtin_expect(!h, 0)) return MMSYSERR_INVALHANDLE;
     return midi_out_short_impl(h, msg);
 }
-static WINAPI MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
@@ -1925,7 +1927,7 @@ static WINAPI MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT siz
     }
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiOutUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_midiOutUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
@@ -2044,7 +2046,7 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
     bool ok = (g.users && g.event) ? ring_push(EV_VOLUME, &v, 4) : true;
     return ok ? MMSYSERR_NOERROR : MIDIERR_NOTREADY;
 }
-static WINAPI MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
+static WINAPI TT_NOSP MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
 {
     if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
     MidiOutUse u(h);
@@ -2094,7 +2096,7 @@ static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
     g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
+static WINAPI TT_NOSP MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
 {
     if (!in || !out) return MMSYSERR_INVALHANDLE;
     MidiOutUse u_out(out);
@@ -2318,19 +2320,19 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
     fire_cb(cb, MIM_CLOSE, 0, 0);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiInStart(HANDLE h)
+static WINAPI TT_NOSP MMRESULT tt_midiInStart(HANDLE h)
 {
     MidiInUse u(h);
     MidiIn *m = u.get();
     if (!m) return MMSYSERR_INVALHANDLE;
     tt::ScopedLock l(in_lock);
     if (!m->running) {
-        m->start_time = tt_monotonic_100ns();
+        m->start_time = tt_monotonic_100ns_ms();
         m->running = true;
     }
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiInStop(HANDLE h)
+static WINAPI TT_NOSP MMRESULT tt_midiInStop(HANDLE h)
 {
     MidiInUse u(h);
     MidiIn *m = u.get();
@@ -2353,7 +2355,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
         tt::ScopedLock l(in_lock);
         m->running = false;
         cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
-        uint64_t now = tt_monotonic_100ns();
+        uint64_t now = tt_monotonic_100ns_ms();
         ts = m->start_time && now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
         while (!m->queued.empty()) {
             drained->push_back(m->queued.front());
@@ -2370,7 +2372,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
     delete drained;
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_midiInPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     MIDIHDR_ c;
     if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN) || !tt_peek_copy(&c, hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
@@ -2386,7 +2388,7 @@ static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size
     }
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_midiInUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
     MidiInUse u(h);
@@ -2425,7 +2427,7 @@ static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
     }
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
+static WINAPI TT_NOSP MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
 {
     if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
     MidiInUse u(h);
@@ -2483,14 +2485,14 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
     pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiStreamPause(HANDLE h)
+static WINAPI TT_NOSP MMRESULT tt_midiStreamPause(HANDLE h)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     tt::ScopedLock l(o->strm->lock);
     if (o->strm->playing) {
-        o->strm->rebase(tt_monotonic_100ns());
+        o->strm->rebase(tt_monotonic_100ns_ms());
         o->strm->playing = false;
         /* the stream's sounding notes end, as Wine's winmm (which follows Windows' stream player)
          * does: a paused stream must not leave a chord hanging (lock order: stream, then synth) */
@@ -2499,14 +2501,14 @@ static WINAPI MMRESULT tt_midiStreamPause(HANDLE h)
     }
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiStreamRestart(HANDLE h)
+static WINAPI TT_NOSP MMRESULT tt_midiStreamRestart(HANDLE h)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     {
         tt::ScopedLock l(o->strm->lock);
-        if (!o->strm->playing) { o->strm->base_time = tt_monotonic_100ns(); o->strm->playing = true; }
+        if (!o->strm->playing) { o->strm->base_time = tt_monotonic_100ns_ms(); o->strm->playing = true; }
     }
     pthread_cond_broadcast(&o->strm->cv);
     return MMSYSERR_NOERROR;
@@ -2529,7 +2531,7 @@ static WINAPI MMRESULT tt_midiStreamStop(HANDLE h)
     delete done;
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
@@ -2539,7 +2541,7 @@ static WINAPI MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT size)
     Stream *s = o->strm;
     {
         tt::ScopedLock l(s->lock);
-        uint64_t now = tt_monotonic_100ns();
+        uint64_t now = tt_monotonic_100ns_ms();
         double ticks = s->ticks(now), ms = s->ms(now);
         switch (local.wType) {
         case TIME_TICKS: local.u.ticks = (DWORD)ticks; break;
@@ -2566,7 +2568,7 @@ static WINAPI MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT size)
     *t = local;
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
+static WINAPI TT_NOSP MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
@@ -2585,7 +2587,7 @@ static WINAPI MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
             if (get) local.value = s->tempo;
             else {
                 if (!local.value) return MMSYSERR_INVALPARAM;   /* bug: a tempo of 0 made the clock inf/NaN */
-                s->rebase(tt_monotonic_100ns()); s->tempo = local.value;
+                s->rebase(tt_monotonic_100ns_ms()); s->tempo = local.value;
             }
         } else {
             if (get) local.value = s->timediv;

@@ -1739,7 +1739,7 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
     for (size_t k = 0; k < devs.size(); k++)
         if (devs[k]->evdev) __atomic_store_n(&devs[k]->present, std::find(dev, dev + n, (int)k) != dev + n, __ATOMIC_RELEASE);
 }
-tt_hid_dev *tt_hid_get(int i) { tt::ScopedLock l(devs_lock); return i >= 0 && i < (int)devs.size() ? devs[i] : nullptr; }
+tt_hid_dev *tt_hid_get(int i) { tt::ScopedLock l(devs_lock); return i >= 0 && (size_t)i < devs.size() ? devs.data()[i] : nullptr; }
 int tt_hid_count(void) { tt::ScopedLock l(devs_lock); return (int)devs.size(); }
 bool tt_hid_copy_node(int i, char *out, size_t out_sz, bool *present)
 {
@@ -2131,7 +2131,7 @@ int tt_hid_read_node(int fd, int dev, const tt_hid_coll &c, uint8_t *buf)
 
 /* CONF-14: synthetic mouse/keyboard HID descriptors backing virtual K_HID nodes (di < 0) so CreateFile
  * with access 0 / 0x80 / GENERIC_WRITE + HidD_GetAttributes / HidD_GetPreparsedData work like Win11 26100. */
-static tt_hid_dev *virtual_hid_dev(int coll)
+static WINAPI tt_hid_dev *virtual_hid_dev(int coll)
 {
     if (coll != 1 && coll != 2) return nullptr;
     static pthread_mutex_t vmu = PTHREAD_MUTEX_INITIALIZER;
@@ -3088,7 +3088,7 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
 /* ================================================================== HidD_* */
 
 /* the HID state of a handle; sets the error a non-HID handle gets */
-static WINAPI tt_object *hid_handle_raw(HANDLE h)
+static WINAPI TT_NOSP tt_object *hid_handle_raw(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -3113,7 +3113,7 @@ static WINAPI void tt_HidD_GetHidGuid(GUID *g)
     if (g) tt_poke_copy(g, &hid, sizeof hid);
 }
 struct HIDD_ATTRIBUTES { ULONG Size; USHORT VendorID, ProductID, VersionNumber; };
-static WINAPI BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
+static WINAPI TT_NOSP BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
 {
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;

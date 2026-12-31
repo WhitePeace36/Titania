@@ -42,6 +42,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
+#include "util/tid_fast.h"
 #include "user.h"
 #include "gdi.h"
 #include <GL/gl.h>
@@ -3070,7 +3071,7 @@ static void drop_current(void)
         else if (!rw) { auto it = dc_format.find(read_dc); r_dc_fmt = it != dc_format.end() ? it->second : 0; }
         pthread_mutex_unlock(&dc_fmt_lock);
     }
-    pid_t me = (pid_t)syscall(SYS_gettid);
+    pid_t me = tt_tid_fast();
     pthread_mutex_lock(&gl_lock);
     int dfmt = 0, rfmt = 0;
     if (dw) { auto it = win_format.find(dw); dfmt = it != win_format.end() ? it->second : 0; }
@@ -4313,7 +4314,7 @@ static WINAPI void *tt_wglCreateLayerContext(HDC dc, int layer)
 }
 static WINAPI BOOL tt_wglDeleteContext(void *h)
 {
-    pid_t me = (pid_t)syscall(SYS_gettid);
+    pid_t me = tt_tid_fast();
     pthread_mutex_lock(&gl_lock);
     auto it = contexts.find(h);
     if (it == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -4439,7 +4440,7 @@ static inline bool wgl_share_retry_once()
  * preserving `b`'s GL state if it has already been used or is currently bound on this thread. */
 static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
 {
-    pid_t me = (pid_t)syscall(SYS_gettid);
+    pid_t me = tt_tid_fast();
     pthread_mutex_lock(&gl_lock);
     auto ita = contexts.find(ha), itb = contexts.find(hb);
     if (ita == contexts.end() || itb == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -4560,7 +4561,7 @@ static WINAPI BOOL tt_wglCopyContext(void *ha, void *hb, UINT mask)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    pid_t me = (pid_t)syscall(SYS_gettid);
+    pid_t me = tt_tid_fast();
     pthread_mutex_lock(&gl_lock);
     auto ita = contexts.find(ha), itb = contexts.find(hb);
     if (ita == contexts.end() || itb == contexts.end()) {

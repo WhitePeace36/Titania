@@ -6094,11 +6094,11 @@ WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD pr
 #ifdef __x86_64__
 /* Pure ms_abi fast path for small (<=64 KiB) MEM_COMMIT|MEM_RESERVE pool allocations with plain RW/RO prot:
  * pops one 64 KiB unit from vm_free, drops mem_lock under vm_busy when contended, and inserts the region node. */
-static WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fast_ms(SIZE_T size, DWORD prot)
+WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fast_ms(SIZE_T size, DWORD prot, SIZE_T *out_size)
 {
     constexpr size_t span = 0x10000u;
     const size_t len = (size + 0xFFFul) & ~0xFFFul;
-    if (__builtin_expect(!len || len > span, 0)) return NULL;
+    if (__builtin_expect(!vm_npool || !len || len > span, 0)) return NULL;
     mem_lock_enter();
     if (__builtin_expect(region_free_count >= REGION_FAULT_SLACK + 4 && vm_free_slab_head != NULL, 1)) {
         const uintptr_t hi = vm_place_max;
@@ -6126,6 +6126,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fas
                 if (__builtin_expect(ins != NULL, 1)) {
                     if (pinned) vm_busy_remove_locked(a, a + span);
                     mem_lock_leave(true);
+                    if (out_size) *out_size = len;
                     if (__builtin_expect(tt_frame_trace != 0, 0)) tt_frame_count(TT_CALL_ALLOC);
                     return (void *)a;
                 }
@@ -6166,7 +6167,7 @@ WINAPI TT_NOSP __attribute__((noipa)) void *tt_k32::tt_VirtualAlloc(void *addr, 
     if (__builtin_expect(addr == NULL && type == (MEM_COMMIT | MEM_RESERVE) &&
                          size != 0 && size <= VM_OFFLOCK_MIN &&
                          (prot == 0x04u || prot == 0x02u) && vm_npool != 0, 1)) {
-        void *r = tt_virtual_alloc_small_fast_ms(size, prot);
+        void *r = tt_virtual_alloc_small_fast_ms(size, prot, nullptr);
         if (__builtin_expect(r != NULL, 1)) return r;
     }
 #endif

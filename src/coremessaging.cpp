@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
@@ -258,7 +259,7 @@ class ShutdownDeferralObj final : public IDeferral_CM {
     void complete_once();
 public:
     explicit ShutdownDeferralObj(DispatcherQueueImpl *q);
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -305,7 +306,7 @@ class ShutdownStartingArgs final : public tt::Com<ShutdownStartingArgs, IDispatc
 public:
     explicit ShutdownStartingArgs(DispatcherQueueImpl *q);
     ~ShutdownStartingArgs();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IDispatcherQueueShutdownStartingEventArgs_CM });
     }
@@ -332,7 +333,7 @@ class ShutdownAsyncAction;
 struct AsyncInfoTearOff final : IAsyncInfo_CM {
     ShutdownAsyncAction *owner;
     explicit AsyncInfoTearOff(ShutdownAsyncAction *o) : owner(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override;
@@ -433,7 +434,7 @@ public:
         : id_(__atomic_fetch_add(&g_next_async_id, 1, __ATOMIC_RELAXED)),
           status_(already_completed ? ASYNC_COMPLETED_ : ASYNC_STARTED_) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -664,7 +665,7 @@ std::vector<std::pair<DWORD, DispatcherQueueImpl *>> g_tid_queues;
 struct DispatcherQueue2TearOff final : IDispatcherQueue2_CM {
     DispatcherQueueImpl *owner;
     explicit DispatcherQueue2TearOff(DispatcherQueueImpl *o) : owner(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override;
@@ -711,7 +712,7 @@ public:
     void fire_on_dispatcher_thread();
     void stop_on_shutdown();
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1525,7 +1526,7 @@ public:
     }
 
     /* IUnknown / IInspectable */
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2093,7 +2094,7 @@ public:
         if (queue_) queue_->AddRef();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2285,7 +2286,7 @@ class DispatcherQueueFactory;
 struct DqStaticsTearOff final : IDispatcherQueueStatics_CM {
     DispatcherQueueFactory *owner;
     explicit DqStaticsTearOff(DispatcherQueueFactory *o) : owner(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override;
@@ -2310,7 +2311,7 @@ class DispatcherQueueFactory final : public tt::IActivationFactory {
 public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2376,7 +2377,7 @@ class DispatcherQueueControllerFactory;
 struct DqcStaticsTearOff final : IDispatcherQueueControllerStatics_CM {
     DispatcherQueueControllerFactory *owner;
     explicit DqcStaticsTearOff(DispatcherQueueControllerFactory *o) : owner(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override;
@@ -2391,7 +2392,7 @@ class DispatcherQueueControllerFactory final : public tt::IActivationFactory {
 public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2649,7 +2650,7 @@ public:
         if (hw) cm_post_message(hw, WM_DQ_WAKE_, 0, 0);
     }
     DWORD flags() const { return flags_; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2754,7 +2755,7 @@ public:
         if (bytes_out && !tt_probe_poke_copy(bytes_out, &n, sizeof n)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3422,7 +3423,7 @@ static WINAPI void tt_BiPlmFreeMemory(void *p)
 }
 static WINAPI void tt_BiPtFreeMemory(void *p) { tt_BiPlmFreeMemory(p); }
 
-static WINAPI DWORD tt_BiGetCancellationTimeoutInMs(DWORD *out_ms)
+static WINAPI TT_NOSP DWORD tt_BiGetCancellationTimeoutInMs(DWORD *out_ms)
 {
     if (!out_ms || !tt_mem_writable(out_ms, sizeof(*out_ms))) {
         cm_raise_av(1, out_ms);
@@ -3474,12 +3475,12 @@ static WINAPI NTSTATUS tt_BiActivateWorkItemForUser(void *sid, const GUID *id)
     if (!bi_sid_ok(sid)) return BI_INVALID_PARAMETER;
     return bi_work_item(id);
 }
-static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags)
+static WINAPI TT_NOSP NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags)
 {
     (void)state; (void)flags;
     return bi_package_call(nullptr, false, pkg);
 }
-static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags)
+static WINAPI TT_NOSP NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags)
 {
     (void)state; (void)flags;
     return bi_package_call(sid, true, pkg);
@@ -3501,7 +3502,7 @@ static WINAPI NTSTATUS tt_BiChangeUserState(void *sid, DWORD state) { (void)stat
 static WINAPI NTSTATUS tt_BiNotifyNewSession(DWORD session_id) { return bi_session_call(session_id); }
 static WINAPI NTSTATUS tt_BiNotifyNewSessionComplete(DWORD session_id) { return bi_session_call(session_id); }
 static WINAPI NTSTATUS tt_BiNotifyNewUser(void *sid) { return bi_user_call(sid); }
-static WINAPI NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *id, void **out)
+static WINAPI TT_NOSP NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *id, void **out)
 {
     (void)id;
     if (!sid || !tt_mem_readable(sid, 8)) {
@@ -3511,13 +3512,13 @@ static WINAPI NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *id, void
     if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
     return (NTSTATUS)0xC0000225 /* STATUS_NOT_FOUND */;
 }
-static WINAPI NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { return bi_package_call(nullptr, false, pkg); }
-static WINAPI NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
-static WINAPI NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)session_id; return bi_package_call(nullptr, false, pkg); }
-static WINAPI NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
-static WINAPI NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(nullptr, false, pkg); }
-static WINAPI NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)flags; (void)reserved; return bi_package_call(nullptr, false, pkg); }
-static WINAPI NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(sid, true, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { return bi_package_call(nullptr, false, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)session_id; return bi_package_call(nullptr, false, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(nullptr, false, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)flags; (void)reserved; return bi_package_call(nullptr, false, pkg); }
+static WINAPI TT_NOSP NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(sid, true, pkg); }
 /* the background-access and lock-screen application lists are system policy: accepted from a system caller */
 static WINAPI NTSTATUS tt_BiUpdateBackgroundAccessApplicationsForUser(void *sid, DWORD count, void *apps)
 {

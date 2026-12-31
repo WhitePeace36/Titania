@@ -1742,9 +1742,10 @@ static WINAPI NTSTATUS tt__UserTestTokenForInteractive(HANDLE hToken, LUID_U32_ 
  * 4. IME, LPK, TSF, DBCS, MBCS & Remote Fonts (18 exports)
  * ============================================================================ */
 
+extern WINAPI bool tt_acp_dbcs_ms(void);
 static WINAPI BOOL tt_CheckDBCSEnabledExt(void)
 {
-    return tt_acp_dbcs() ? TRUE : FALSE;
+    return tt_acp_dbcs_ms() ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_CliImmSetHotKey(DWORD dwID, UINT uModifiers, UINT uVirtualKey, HANDLE hKL)

@@ -84,6 +84,7 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <string>
 #include <utility>
 #include <vector>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 #define TT_COM_DELETE_THIS() do { \
     using tt_self_t_ = decltype(this); \
@@ -527,7 +528,7 @@ public:
         Release();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -749,7 +750,7 @@ public:
     static BufferImpl *make(const std::vector<uint8_t> &v) { return make((uint32_t)v.size(), v.data(), (uint32_t)v.size()); }
     uint8_t *bytes() { return data_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -832,7 +833,7 @@ class BufferFactory final : public tt::IActivationFactory {
     ~BufferFactory() = default;
 public:
     BufferFactory() { bf_.outer = this; bs_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -944,7 +945,7 @@ public:
         }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1120,7 +1121,7 @@ public:
         }
         info_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1193,7 +1194,7 @@ class StringIterator final : public IIterator_<HSTRING> {
     ~StringIterator() = default;
 public:
     explicit StringIterator(std::vector<std::u16string> items) : items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1273,7 +1274,7 @@ class StringVectorView final : public IVectorView_<HSTRING> {
     ~StringVectorView() = default;
 public:
     explicit StringVectorView(std::vector<std::u16string> items) : items_(std::move(items)) { iter_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1365,7 +1366,7 @@ class StringVectorImpl final : public IVector_<HSTRING> {
     ~StringVectorImpl() { pthread_mutex_destroy(&mu_); }
 public:
     StringVectorImpl() { iter_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1525,7 +1526,7 @@ class EmptyIterator final : public IIterator_<T> {
     ~EmptyIterator() = default;
 public:
     explicit EmptyIterator(const GUID &iid) : iid_(iid) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1570,7 +1571,7 @@ class InspectableSnapshotIterator final : public IIterator_<tt::IInspectable *> 
     }
 public:
     InspectableSnapshotIterator(const GUID &iid, std::vector<tt::IInspectable *> items) : iid_(iid), items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1657,7 +1658,7 @@ class EmptyIterable final : public IIterable_<T> {
     ~EmptyIterable() = default;
 public:
     EmptyIterable(const GUID &iter_iid, const GUID &itor_iid) : iter_iid_(iter_iid), itor_iid_(itor_iid) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -1710,7 +1711,7 @@ class EmptyVectorView final : public IVectorView_<T> {
 public:
     EmptyVectorView(const GUID &vec_iid, const GUID &iter_iid, const GUID &itor_iid)
         : vec_iid_(vec_iid), iter_iid_(iter_iid), itor_iid_(itor_iid) { iter_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -2031,7 +2032,7 @@ class ApiInformationFactory final : public tt::IActivationFactory {
     ~ApiInformationFactory() = default;
 public:
     ApiInformationFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -2209,7 +2210,7 @@ public:
         if (stream) stream_.adopt(stream);
         closable_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -2635,7 +2636,7 @@ class DataWriterFactory final : public tt::IActivationFactory {
 public:
     DataWriterFactory() { factory_.outer = this; }
     ~DataWriterFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -2976,7 +2977,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -3036,7 +3037,7 @@ public:
         }
     }
 
-    bool read_numeric_as_double(double *out) const
+    WINAPI __attribute__((no_stack_protector)) bool read_numeric_as_double(double *out) const
     {
         switch (type_) {
         case PT_UInt8:  *out = (double)scalar_.u8;  return true;
@@ -3277,7 +3278,7 @@ class PropertyValueFactory final : public tt::IActivationFactory {
     ~PropertyValueFactory() = default;
 public:
     PropertyValueFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -3558,7 +3559,7 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
 public:
     ~CryptographicBufferFactory() = default;
     CryptographicBufferFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -3601,7 +3602,7 @@ class KeyCredentialRetrievalResultImpl final : public IKeyCredentialRetrievalRes
     ~KeyCredentialRetrievalResultImpl() = default;
 public:
     explicit KeyCredentialRetrievalResultImpl(int32_t status) : status_(status) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -3676,7 +3677,7 @@ class KeyCredentialManagerFactory final : public tt::IActivationFactory {
     ~KeyCredentialManagerFactory() = default;
 public:
     KeyCredentialManagerFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -3827,7 +3828,7 @@ public:
             script_ = u"Latn";
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -3920,7 +3921,7 @@ class LanguageFactory final : public tt::IActivationFactory {
 public:
     ~LanguageFactory() = default;
     LanguageFactory() { factory_.outer = this; statics_.outer = this; statics2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4005,7 +4006,7 @@ public:
         native_ = r->native;
         currency_ = r->currency;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4078,7 +4079,7 @@ class GeographicRegionFactory final : public tt::IActivationFactory {
 public:
     ~GeographicRegionFactory() = default;
     GeographicRegionFactory() { factory_.outer = this; statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4176,7 +4177,7 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
 public:
     ~ApplicationLanguagesFactory() = default;
     ApplicationLanguagesFactory() { statics_.outer = this; statics2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4239,7 +4240,7 @@ class GlobalizationPreferencesFactory final : public tt::IActivationFactory {
 public:
     ~GlobalizationPreferencesFactory() = default;
     GlobalizationPreferencesFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4290,7 +4291,7 @@ class AdvancedColorInfoImpl final : public IAdvancedColorInfo_ {
     LONG refs_ = 1;
     ~AdvancedColorInfoImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4341,7 +4342,7 @@ class AdvancedColorInfoFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     ~AdvancedColorInfoFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4478,7 +4479,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
     ~DisplayInformationImpl() = default;
 public:
     DisplayInformationImpl() { d2_.outer = this; d3_.outer = this; d4_.outer = this; d5_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4552,7 +4553,7 @@ class DisplayInformationFactory final : public tt::IActivationFactory {
 public:
     ~DisplayInformationFactory() = default;
     DisplayInformationFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4599,7 +4600,7 @@ class CoreWindowFactory final : public tt::IActivationFactory {
 public:
     ~CoreWindowFactory() = default;
     CoreWindowFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4704,7 +4705,7 @@ public:
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreComponentInputSourceImpl *p) { destroy(p); }
     ~CoreComponentInputSourceImpl() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4842,7 +4843,7 @@ class DesignModeFactory final : public tt::IActivationFactory {
 public:
     ~DesignModeFactory() = default;
     DesignModeFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4887,7 +4888,7 @@ class PackageFactory final : public tt::IActivationFactory {
 public:
     ~PackageFactory() = default;
     PackageFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4999,7 +5000,7 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
     ~ThreadPoolFactory() = default;
 public:
     ThreadPoolFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5086,7 +5087,7 @@ class ToastNotificationImpl final : public IToastNotification_ {
 public:
     /* Takes pre-retained ownership of content (no guest AddRef inside new ctor). */
     explicit ToastNotificationImpl(tt::IInspectable *content) : content_(content) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5163,7 +5164,7 @@ class ToastNotificationFactory final : public tt::IActivationFactory {
     ~ToastNotificationFactory() = default;
 public:
     ToastNotificationFactory() { factory_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5186,7 +5187,7 @@ class ToastNotifierImpl final : public IToastNotifier_ {
     LONG refs_ = 1;
     ~ToastNotifierImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5244,7 +5245,7 @@ class ToastNotificationManagerFactory final : public tt::IActivationFactory {
     ~ToastNotificationManagerFactory() = default;
 public:
     ToastNotificationManagerFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5319,7 +5320,7 @@ class ColorHelperFactory final : public tt::IActivationFactory {
 public:
     ~ColorHelperFactory() = default;
     ColorHelperFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5431,7 +5432,7 @@ public:
     static JsonValueImpl *make_str(std::u16string s) { auto *o = new (std::nothrow) JsonValueImpl(); if (o) { o->type_ = 3; o->str_ = std::move(s); } return o; }
     static JsonValueImpl *make_null() { return new (std::nothrow) JsonValueImpl(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5673,7 +5674,7 @@ public:
         sb->out.push_back(u'}');
         return make_hstring_u16_out(sb->out, v);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -5959,7 +5960,7 @@ public:
         sb->out.push_back(u']');
         return make_hstring_u16_out(sb->out, v);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -6280,7 +6281,7 @@ class JsonValueFactory final : public tt::IActivationFactory {
 public:
     ~JsonValueFactory() = default;
     JsonValueFactory() { statics_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -6303,7 +6304,7 @@ class JsonObjectFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~JsonObjectFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -6329,7 +6330,7 @@ class JsonArrayFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~JsonArrayFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -6382,7 +6383,7 @@ class AccessibilitySettingsImpl final : public IAccessibilitySettings_ {
     ~AccessibilitySettingsImpl() { weak_.destroy(); }
 public:
     AccessibilitySettingsImpl() { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6407,7 +6408,7 @@ class AccessibilitySettingsFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~AccessibilitySettingsFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6446,7 +6447,7 @@ class InputPaneImpl final : public IInputPane_ {
     LONG refs_ = 1;
     ~InputPaneImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6493,7 +6494,7 @@ class InputPaneFactory final : public tt::IActivationFactory {
 public:
     ~InputPaneFactory() = default;
     InputPaneFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6639,7 +6640,7 @@ class UISettingsImpl final : public IUISettings_ {
     ~UISettingsImpl() { weak_.destroy(); }
 public:
     UISettingsImpl() { s2_.outer = this; s3_.outer = this; weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6696,7 +6697,7 @@ class UISettingsFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~UISettingsFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6728,7 +6729,7 @@ class UIViewSettingsImpl final : public IUIViewSettings_ {
     LONG refs_ = 1;
     ~UIViewSettingsImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6761,7 +6762,7 @@ class UIViewSettingsFactory final : public tt::IActivationFactory {
 public:
     ~UIViewSettingsFactory() = default;
     UIViewSettingsFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6873,7 +6874,7 @@ class CoreInputViewImpl final : public ICoreInputView_ {
     ~CoreInputViewImpl() { weak_.destroy(); }
 public:
     CoreInputViewImpl() { v2_.outer = this; v3_.outer = this; v4_.outer = this; weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -6928,7 +6929,7 @@ class CoreInputViewFactory final : public tt::IActivationFactory {
 public:
     ~CoreInputViewFactory() = default;
     CoreInputViewFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7077,7 +7078,7 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreTextEditContextImpl *p) { drop_self(p); }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7143,7 +7144,7 @@ class CoreTextServicesManagerImpl final : public ICoreTextServicesManager_ {
     LONG refs_ = 1;
     ~CoreTextServicesManagerImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7183,7 +7184,7 @@ class CoreTextServicesManagerFactory final : public tt::IActivationFactory {
 public:
     ~CoreTextServicesManagerFactory() = default;
     CoreTextServicesManagerFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7233,7 +7234,7 @@ class CoreDragDropManagerImpl final : public ICoreDragDropManager_ {
     ~CoreDragDropManagerImpl() { weak_.destroy(); }
 public:
     CoreDragDropManagerImpl() { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7295,7 +7296,7 @@ class CoreDragDropManagerFactory final : public tt::IActivationFactory {
     ~CoreDragDropManagerFactory() = default;
 public:
     CoreDragDropManagerFactory() { s1_.outer = this; interop_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7340,7 +7341,7 @@ class IsolatedWindowsEnvironmentHostFactory final : public tt::IActivationFactor
 public:
     ~IsolatedWindowsEnvironmentHostFactory() = default;
     IsolatedWindowsEnvironmentHostFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7392,7 +7393,7 @@ class DeviceAccessInformationImpl final : public IDeviceAccessInformation_ {
     LONG refs_ = 1;
     ~DeviceAccessInformationImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7429,7 +7430,7 @@ class DeviceAccessInformationFactory final : public tt::IActivationFactory {
 public:
     ~DeviceAccessInformationFactory() = default;
     DeviceAccessInformationFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7541,7 +7542,7 @@ class DevKvpImpl final : public IDevKVP_ {
     ~DevKvpImpl() = default;
 public:
     explicit DevKvpImpl(const DevPropItem &it) : item_(it) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7576,7 +7577,7 @@ class DevIterKvpImpl final : public IDevIterKVP_ {
     ~DevIterKvpImpl() = default;
 public:
     explicit DevIterKvpImpl(std::vector<DevPropItem> items) : items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7662,7 +7663,7 @@ class DevPropMapView final : public IDevMapView_ {
     ~DevPropMapView() = default;
 public:
     explicit DevPropMapView(std::vector<DevPropItem> items) : items_(std::move(items)) { iter_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7723,7 +7724,7 @@ class DeviceInformationImpl final : public IDeviceInformation_ {
 public:
     DeviceInformationImpl(std::u16string id, std::u16string name, bool enabled, std::vector<DevPropItem> props)
         : id_(std::move(id)), name_(std::move(name)), enabled_(enabled), props_(std::move(props)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7771,7 +7772,7 @@ public:
     explicit DeviceVectorIterator(const std::vector<DeviceInformationImpl *> &items) : items_(items) {
         for (auto *p : items_) if (p) p->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -7834,7 +7835,7 @@ class DeviceVectorView final : public IVectorView_<tt::IInspectable *> {
 public:
     DeviceVectorView() { iter_.outer = this; }
     void adopt(std::vector<DeviceInformationImpl *> &&items) { items_ = std::move(items); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -8986,7 +8987,7 @@ public:
         if (!w) { c->release(); return nullptr; }
         return w;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9304,7 +9305,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
 public:
     ~DeviceInformationFactory() = default;
     DeviceInformationFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9374,7 +9375,7 @@ class RadioFactory final : public tt::IActivationFactory {
     ~RadioFactory() = default;
 public:
     RadioFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9425,7 +9426,7 @@ class BluetoothAdapterImpl final : public IBluetoothAdapter_ {
     ~BluetoothAdapterImpl() { weak_.destroy(); }
 public:
     explicit BluetoothAdapterImpl(const tt_bt_adapter &a) : ad_(a) { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9478,7 +9479,7 @@ class BluetoothDeviceImpl final : public IBluetoothDevice_ {
     ~BluetoothDeviceImpl() { weak_.destroy(); }
 public:
     explicit BluetoothDeviceImpl(const tt_bt_device &d) : dev_(d) { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9531,7 +9532,7 @@ class BluetoothLEDeviceImpl final : public IBluetoothLEDevice_ {
     ~BluetoothLEDeviceImpl() { weak_.destroy(); }
 public:
     explicit BluetoothLEDeviceImpl(const tt_bt_device &d) : dev_(d) { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9631,7 +9632,7 @@ class BluetoothAdapterFactory final : public tt::IActivationFactory {
 public:
     ~BluetoothAdapterFactory() = default;
     BluetoothAdapterFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9707,7 +9708,7 @@ class BluetoothDeviceFactory final : public tt::IActivationFactory {
     ~BluetoothDeviceFactory() = default;
 public:
     BluetoothDeviceFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9781,7 +9782,7 @@ class BluetoothLEDeviceFactory final : public tt::IActivationFactory {
     ~BluetoothLEDeviceFactory() = default;
 public:
     BluetoothLEDeviceFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9842,7 +9843,7 @@ class BluetoothSignalStrengthFilterImpl final : public IBluetoothSignalStrengthF
     ~BluetoothSignalStrengthFilterImpl() { weak_.destroy(); }
 public:
     BluetoothSignalStrengthFilterImpl() { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9883,7 +9884,7 @@ class BluetoothLEAdvWatcherStoppedArgsImpl final : public IBluetoothLEAdvWatcher
     ~BluetoothLEAdvWatcherStoppedArgsImpl() = default;
 public:
     explicit BluetoothLEAdvWatcherStoppedArgsImpl(int32_t err) : error_(err) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -9940,7 +9941,7 @@ public:
         auto *sf = new (std::nothrow) BluetoothSignalStrengthFilterImpl();
         if (sf) sig_filter_.adopt(sf);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10049,7 +10050,7 @@ class BluetoothLEAdvWatcherFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     ~BluetoothLEAdvWatcherFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10123,7 +10124,7 @@ class UsbDeviceFactory final : public tt::IActivationFactory {
 public:
     ~UsbDeviceFactory() = default;
     UsbDeviceFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10194,7 +10195,7 @@ class GeolocatorImpl final : public IGeolocator_ {
     ~GeolocatorImpl() { weak_.destroy(); }
 public:
     GeolocatorImpl() { weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10232,7 +10233,7 @@ class GeolocatorFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     ~GeolocatorFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10384,7 +10385,7 @@ public:
     WgcSurfaceImpl(int32_t w, int32_t h, int32_t fmt, std::vector<uint8_t> px = {})
         : desc_{ w, h, fmt, 1, 0 }, pixels_(std::move(px)) {}
     void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10454,7 +10455,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 RectInt32_ rect_;
                 uint8_t valid_ = 1;
                 explicit SingleRectIterator(RectInt32_ r) : rect_(r) {}
-                HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+                HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
                 {
                     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
                     GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10504,7 +10505,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                     }
                 } iter_{ this };
                 explicit SingleRectView(RectInt32_ r) : rect_(r) {}
-                HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+                HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
                 {
                     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
                     GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10579,7 +10580,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
 public:
     Direct3D11CaptureFrameImpl(WgcSurfaceImpl *surf, int64_t ts, WgcSizeInt32_ sz)
         : surf_(surf), rel_time_{ ts }, size_(sz) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10665,7 +10666,7 @@ public:
         : name_(std::move(name)), size_{ w > 0 ? w : 1920, h > 0 ? h : 1080 }
     { weak_.init(this, &refs_); }
     WgcSizeInt32_ size() const { return size_; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -10832,7 +10833,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     static void *portal_worker(void *arg);
 public:
     GraphicsCaptureSessionImpl(Direct3D11CaptureFramePoolImpl *pool, IGraphicsCaptureItem_ *item);
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -11436,7 +11437,7 @@ public:
             refs.undo(b);
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -11867,7 +11868,7 @@ class GraphicsCaptureSessionFactory final : public tt::IActivationFactory {
     ~GraphicsCaptureSessionFactory() = default;
 public:
     GraphicsCaptureSessionFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -11925,7 +11926,7 @@ class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
     } s2_{ this };
     ~Direct3D11CaptureFramePoolFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12035,7 +12036,7 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
     } interop_{ this };
     ~GraphicsCaptureItemFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12068,7 +12069,7 @@ class GraphicsCapturePickerImpl final : public IGraphicsCapturePicker_ {
     } init_{ this };
     ~GraphicsCapturePickerImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12095,7 +12096,7 @@ class GraphicsCapturePickerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     ~GraphicsCapturePickerFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12181,7 +12182,7 @@ class DeploymentResultImpl final : public IDeploymentResult_pm_ {
     ~DeploymentResultImpl() = default;
 public:
     explicit DeploymentResultImpl(HRESULT hr) : ext_hr_(hr) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -12241,7 +12242,7 @@ public:
         id_ = __atomic_add_fetch(&g_deploy_op_id, 1, __ATOMIC_RELAXED);
         info_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -12439,7 +12440,7 @@ class BasicPropertiesExtImpl final : public IBasicProperties_pm_ {
     ~BasicPropertiesExtImpl() = default;
 public:
     BasicPropertiesExtImpl(uint64_t sz, int64_t dm) : size_(sz), modified_(dm) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12504,7 +12505,7 @@ public:
         for (auto *p : obj->items_) if (p) refs.give(p);
         return obj;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12605,7 +12606,7 @@ public:
     {
         iter_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12747,7 +12748,7 @@ class StorageStreamTransactionImpl final : public IStorageStreamTransaction_pm_ 
     ~StorageStreamTransactionImpl() = default;
 public:
     explicit StorageStreamTransactionImpl(tt::IInspectable *s) : tx_(s) { closable_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -12907,7 +12908,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
 public:
     StorageFileItemImpl(std::u16string path, std::u16string name) : path_(std::move(path)), name_(std::move(name)) { item_.outer = this; }
     IStorageItem_pm_ *as_item() { return &item_; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13173,7 +13174,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
 public:
     StorageFolderItemImpl(std::u16string path, std::u16string name) : path_(std::move(path)), name_(std::move(name)) { item_.outer = this; }
     IStorageItem_pm_ *as_item() { return &item_; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13415,7 +13416,7 @@ class PackageIdImpl final : public IPackageId_pm_ {
     ~PackageIdImpl() = default;
 public:
     explicit PackageIdImpl(RegisteredPkgInfo info) : info_(std::move(info)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13471,7 +13472,7 @@ class AppDisplayInfoImpl final : public IAppDisplayInfo_pm_ {
     ~AppDisplayInfoImpl() = default;
 public:
     explicit AppDisplayInfoImpl(std::u16string name) : name_(std::move(name)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13495,7 +13496,7 @@ class PackageStatusImpl final : public IPackageStatus_pm_ {
     ~PackageStatusImpl() = default;
     static HRESULT ret_bool(uint8_t *v, uint8_t b) { if (!tt_probe_write_obj(v)) return E_POINTER; *v = b; return S_OK; }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13529,7 +13530,7 @@ class AppListEntryImpl final : public IAppListEntry_pm_ {
     ~AppListEntryImpl() = default;
 public:
     explicit AppListEntryImpl(std::u16string name = u"TitaniaDefault") : display_name_(std::move(name)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13562,7 +13563,7 @@ class SingleAppListEntryView final : public IVectorView_<tt::IInspectable *> {
     ~SingleAppListEntryView() { if (item_) item_->Release(); }
 public:
     explicit SingleAppListEntryView(tt::IInspectable *item) : item_(item) { if (item_) item_->AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13648,7 +13649,7 @@ public:
         pkg3_.outer = this;
     }
     explicit PackageObjImpl(RegisteredPkgInfo info) : info_(std::move(info)) { pkg3_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13690,7 +13691,7 @@ class SinglePackageIterator final : public IIterator_<tt::IInspectable *> {
     ~SinglePackageIterator() { if (item_) item_->Release(); }
 public:
     explicit SinglePackageIterator(tt::IInspectable *item) : item_(item) { if (item_) item_->AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13747,7 +13748,7 @@ class SinglePackageIterable final : public IIterable_<tt::IInspectable *> {
     ~SinglePackageIterable() { if (item_) item_->Release(); }
 public:
     explicit SinglePackageIterable(tt::IInspectable *item) : item_(item) { if (item_) item_->AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -13850,7 +13851,7 @@ class PackageManagerImpl final : public IPackageManager_ {
     ~PackageManagerImpl() { weak_.destroy(); }
 public:
     PackageManagerImpl() { pm2_.outer = this; weak_.init(this, &refs_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14060,7 +14061,7 @@ class PackageManagerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~PackageManagerFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14098,7 +14099,7 @@ class AppCapabilityImpl final : public IAppCapability_ {
     ~AppCapabilityImpl() = default;
 public:
     explicit AppCapabilityImpl(std::u16string name) : name_(std::move(name)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14140,7 +14141,7 @@ class AppCapMapViewImpl final : public IMapView_AppCap_ {
     ~AppCapMapViewImpl() = default;
 public:
     explicit AppCapMapViewImpl(std::map<std::u16string, int32_t> m) : map_(std::move(m)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14286,7 +14287,7 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
     ~AppCapabilityFactory() = default;
 public:
     AppCapabilityFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14361,7 +14362,7 @@ class ClosedCaptionPropertiesFactory final : public tt::IActivationFactory {
 public:
     ~ClosedCaptionPropertiesFactory() = default;
     ClosedCaptionPropertiesFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14410,7 +14411,7 @@ class PrepareTranscodeResultImpl final : public IPrepareTranscodeResult_ {
     LONG refs_ = 1;
     ~PrepareTranscodeResultImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14465,7 +14466,7 @@ class MediaTranscoderImpl final : public IMediaTranscoder_ {
         pthread_mutex_destroy(&mu_);
     }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14548,7 +14549,7 @@ class MediaTranscoderFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~MediaTranscoderFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14672,7 +14673,7 @@ class MusicDisplayPropertiesImpl final : public IMusicDisplayProperties_ {
 public:
     MusicDisplayPropertiesImpl() { p2_.outer = this; genres_ = new (std::nothrow) StringVectorImpl(); }
     void clear() { { tt::ScopedLock l(mu_); title_.clear(); album_artist_.clear(); artist_.clear(); album_title_.clear(); track_ = 0; } if (genres_) genres_->Clear(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14718,7 +14719,7 @@ class VideoDisplayPropertiesImpl final : public IVideoDisplayProperties_ {
     ~VideoDisplayPropertiesImpl() { pthread_mutex_destroy(&mu_); }
 public:
     void clear() { tt::ScopedLock l(mu_); title_.clear(); subtitle_.clear(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14745,7 +14746,7 @@ class ImageDisplayPropertiesImpl final : public IImageDisplayProperties_ {
     ~ImageDisplayPropertiesImpl() { pthread_mutex_destroy(&mu_); }
 public:
     void clear() { tt::ScopedLock l(mu_); title_.clear(); subtitle_.clear(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14782,7 +14783,7 @@ public:
         video_ = new (std::nothrow) VideoDisplayPropertiesImpl();
         image_ = new (std::nothrow) ImageDisplayPropertiesImpl();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14853,7 +14854,7 @@ class SystemMediaTransportControlsImpl final : public ISystemMediaTransportContr
     ~SystemMediaTransportControlsImpl() { weak_.destroy(); if (updater_) updater_->Release(); }
 public:
     SystemMediaTransportControlsImpl() { weak_.init(this, &refs_); updater_ = new (std::nothrow) DisplayUpdaterImpl(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -14944,7 +14945,7 @@ class SystemMediaTransportControlsFactory final : public tt::IActivationFactory 
 public:
     ~SystemMediaTransportControlsFactory() = default;
     SystemMediaTransportControlsFactory() { s1_.outer = this; interop_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15180,7 +15181,7 @@ public:
         smtc_ = new (std::nothrow) SystemMediaTransportControlsImpl();
         if (smtc_) smtc_->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15301,7 +15302,7 @@ class MediaPlayerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~MediaPlayerFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15369,7 +15370,7 @@ class BackgroundMediaPlayerFactory final : public tt::IActivationFactory {
 public:
     ~BackgroundMediaPlayerFactory() { if (current_) current_->Release(); }
     BackgroundMediaPlayerFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15463,7 +15464,7 @@ public:
         commands_ = new (std::nothrow) StringVectorImpl();
         base_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15515,7 +15516,7 @@ class SpeechRecListConstraintFactory final : public tt::IActivationFactory {
     ~SpeechRecListConstraintFactory() = default;
 public:
     SpeechRecListConstraintFactory() { f1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15596,7 +15597,7 @@ class SpeechRecCompilationResultImpl final : public ISpeechRecognitionCompilatio
     LONG refs_ = 1;
     ~SpeechRecCompilationResultImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15619,7 +15620,7 @@ class SpeechContinuousRecSessionImpl final : public ISpeechContinuousRecognition
     int32_t active_ = 0;
     ~SpeechContinuousRecSessionImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -15802,7 +15803,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     }
 public:
     ConstraintVectorImpl() { iter_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16066,7 +16067,7 @@ class SpeechRecognizerTimeoutsImpl final : public ISpeechRecognizerTimeouts_ {
     WinRtTimeSpan babble_{ 0 };
     ~SpeechRecognizerTimeoutsImpl() { pthread_mutex_destroy(&mu_); }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16096,7 +16097,7 @@ class SpeechRecognizerUIOptionsImpl final : public ISpeechRecognizerUIOptions_ {
     uint8_t confirm_ = 1;
     ~SpeechRecognizerUIOptionsImpl() { pthread_mutex_destroy(&mu_); }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16124,7 +16125,7 @@ class SpeechRecognitionResultImpl final : public ISpeechRecognitionResult_ {
     LONG refs_ = 1;
     ~SpeechRecognitionResultImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16235,7 +16236,7 @@ public:
         closable_.outer = this;
         weak_.init(this, &refs_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16365,7 +16366,7 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
 public:
     SpeechRecognizerFactory() { f1_.outer = this; s1_.outer = this; s2_.outer = this; }
     ~SpeechRecognizerFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16408,7 +16409,7 @@ class VoiceInformationImpl final : public IVoiceInformation_ {
     LONG refs_ = 1;
     ~VoiceInformationImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16452,7 +16453,7 @@ class VoiceVectorViewImpl final : public IVectorView_<tt::IInspectable *> {
     ~VoiceVectorViewImpl() { if (voice_) voice_->Release(); }
 public:
     VoiceVectorViewImpl() { iter_.outer = this; voice_ = new (std::nothrow) VoiceInformationImpl(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16647,7 +16648,7 @@ public:
         if (!obj) { ras->Release(); return nullptr; }
         return obj;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16664,7 +16665,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         return winrt_iids_out(c, g, { &IID_ISpeechSynthesisStream_, &IID_IRandomAccessStreamWithCT_wr_,
                                       &IID_IRandomAccessStream_wr_, &IID_IContentTypeProvider_wr_,
@@ -16703,7 +16704,7 @@ public:
         auto *v = new (std::nothrow) VoiceInformationImpl();
         if (v) voice_.adopt(v);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16758,7 +16759,7 @@ class SpeechSynthesizerFactory final : public tt::IActivationFactory {
 public:
     SpeechSynthesizerFactory() { s1_.outer = this; }
     ~SpeechSynthesizerFactory() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16839,7 +16840,7 @@ class PerceptionTimestampImpl final : public IPerceptionTimestamp_ {
     ~PerceptionTimestampImpl() = default;
 public:
     explicit PerceptionTimestampImpl(int64_t t) : target_time_(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16863,7 +16864,7 @@ class HolographicFramePredictionImpl final : public IHolographicFramePrediction_
     ~HolographicFramePredictionImpl() = default;
 public:
     explicit HolographicFramePredictionImpl(int64_t t) : target_time_(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16898,7 +16899,7 @@ public:
     {
         static_assert(alignof(HolographicFrameImpl) >= 8, "HolographicFrameImpl must be 8-byte aligned for 64-bit atomics");
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -16972,7 +16973,7 @@ class HolographicSpaceImpl final : public IHolographicSpace_ {
     ~HolographicSpaceImpl() = default;
 public:
     static bool has(const GUID &id) { return id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicSpace_; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17117,7 +17118,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
 public:
     ~HolographicSpaceFactory() { pthread_mutex_destroy(&used_mu_); }
     HolographicSpaceFactory() { interop_.outer = this; s2_.outer = this; s3_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17163,7 +17164,7 @@ class SpatialAnchorExporterFactory final : public tt::IActivationFactory {
 public:
     ~SpatialAnchorExporterFactory() = default;
     SpatialAnchorExporterFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17218,7 +17219,7 @@ class SpatialSurfaceObserverFactory final : public tt::IActivationFactory {
 public:
     ~SpatialSurfaceObserverFactory() = default;
     SpatialSurfaceObserverFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17262,7 +17263,7 @@ class OnlineIdTicketReqImpl final : public IOnlineIdServiceTicketRequest_ {
     ~OnlineIdTicketReqImpl() = default;
 public:
     OnlineIdTicketReqImpl(std::u16string svc, std::u16string pol) : svc_(std::move(svc)), pol_(std::move(pol)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17306,7 +17307,7 @@ class OnlineIdTicketReqFactory final : public tt::IActivationFactory {
 public:
     ~OnlineIdTicketReqFactory() = default;
     OnlineIdTicketReqFactory() { f1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17346,7 +17347,7 @@ class OnlineIdTicketResultImpl final : public IOnlineIdSystemTicketResult_ {
     LONG refs_ = 1;
     ~OnlineIdTicketResultImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17370,7 +17371,7 @@ class OnlineIdSystemAuthenticatorForUserImpl final : public IOnlineIdSystemAuthe
     GUID app_id_ = {};
     ~OnlineIdSystemAuthenticatorForUserImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17421,7 +17422,7 @@ class OnlineIdSystemAuthenticatorFactory final : public tt::IActivationFactory {
 public:
     ~OnlineIdSystemAuthenticatorFactory() = default;
     OnlineIdSystemAuthenticatorFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17473,7 +17474,7 @@ class UserConsentVerifierFactory final : public tt::IActivationFactory {
 public:
     ~UserConsentVerifierFactory() = default;
     UserConsentVerifierFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17538,7 +17539,7 @@ class ApplicationDataFactory final : public tt::IActivationFactory {
 public:
     ~ApplicationDataFactory() = default;
     ApplicationDataFactory() { s1_.outer = this; s2_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17583,7 +17584,7 @@ public:
         id_buf_ = BufferImpl::make(sizeof(kId), kId, sizeof(kId));
         if (id_buf_) id_buf_->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17625,7 +17626,7 @@ class SystemIdentificationFactory final : public tt::IActivationFactory {
 public:
     ~SystemIdentificationFactory() = default;
     SystemIdentificationFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17663,7 +17664,7 @@ class SmbiosInformationFactory final : public tt::IActivationFactory {
 public:
     ~SmbiosInformationFactory() = default;
     SmbiosInformationFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -17751,7 +17752,7 @@ class WeakRefImpl final : public IWeakReference_ {
     ~WeakRefImpl() { if (ctrl_) ctrl_->release_weak(); }
 public:
     explicit WeakRefImpl(WeakControl *c) : ctrl_(c) { if (ctrl_) ctrl_->add_weak(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -17817,7 +17818,7 @@ public:
     WwwFormUrlDecoderEntryImpl(std::u16string n, std::u16string v) : name_(std::move(n)), value_(std::move(v)) {}
     const std::u16string &name() const { return name_; }
     const std::u16string &value() const { return value_; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -17846,7 +17847,7 @@ public:
     {
         for (auto *e : items_) e->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -17999,7 +18000,7 @@ public:
             pos = amp + 1;
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -18052,7 +18053,7 @@ class WwwFormUrlDecoderFactoryImpl final : public tt::IActivationFactory {
     ~WwwFormUrlDecoderFactoryImpl() = default;
 public:
     WwwFormUrlDecoderFactoryImpl() { factory_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -18492,7 +18493,7 @@ public:
         *out = u;
         return S_OK;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -18671,7 +18672,7 @@ class UriFactoryImpl final : public tt::IActivationFactory {
     ~UriFactoryImpl() = default;
 public:
     UriFactoryImpl() { factory_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -18877,7 +18878,7 @@ public:
         ba_.outer = this;
         closable_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -19000,7 +19001,7 @@ class MemoryBufferImpl final : public IMemoryBuffer_ {
     ~MemoryBufferImpl() = default;
 public:
     explicit MemoryBufferImpl(MemoryBufferShared *s) : shared_(s) { closable_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -19147,7 +19148,7 @@ class MemoryBufferFactoryImpl final : public tt::IActivationFactory {
     ~MemoryBufferFactoryImpl() = default;
 public:
     MemoryBufferFactoryImpl() { factory_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -19240,7 +19241,7 @@ class MapChangedEventArgsImpl final : public IMapChangedEventArgs_HSTRING_ {
     ~MapChangedEventArgsImpl() = default;
 public:
     MapChangedEventArgsImpl(int32_t c, std::u16string k) : change_(c), key_(std::move(k)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -19359,7 +19360,7 @@ class KeyValuePairSImpl final : public IKeyValuePair_S_<typename Traits::Val> {
     ~KeyValuePairSImpl() = default;
 public:
     KeyValuePairSImpl(std::u16string k, Stored v) : key_(std::move(k)), val_(std::move(v)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -19404,7 +19405,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
     public:
         MapIterator(ObservableStringMapImpl *p, uint64_t ver, std::vector<std::pair<std::u16string, Stored>> &&s)
             : parent_(p), snap_ver_(ver), snap_(std::move(s)) { parent_->AddRef(); }
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id;
@@ -19496,7 +19497,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         bool changed() const { return __atomic_load_n(&parent_->version_, __ATOMIC_ACQUIRE) != snap_ver_; }
     public:
         MapView(ObservableStringMapImpl *p, uint64_t ver) : parent_(p), snap_ver_(ver) { parent_->AddRef(); iter_.outer = this; }
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id;
@@ -19681,7 +19682,7 @@ public:
         static_assert(alignof(ObservableStringMapImpl) >= 8, "ObservableStringMapImpl must be 8-byte aligned for 64-bit atomics");
         ps_.outer = this; obs_.outer = this; iter_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -19698,7 +19699,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         if (Traits::is_property_set)
             return winrt_iids_out(c, g, { &IID_IPropertySet_, &Traits::iid_obs(), &Traits::iid_map(), &Traits::iid_iter_able() });
@@ -19857,7 +19858,7 @@ class ObservableStringMapFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     ~ObservableStringMapFactory() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20016,7 +20017,7 @@ public:
         closable_.outer = this;
     }
     explicit DataReaderImpl(tt::TryBuf init_bytes) : buf_(std::move(init_bytes)) { closable_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20316,7 +20317,7 @@ class DataReaderFactoryImpl final : public tt::IActivationFactory {
 public:
     DataReaderFactoryImpl() { factory_.outer = this; statics_.outer = this; }
     ~DataReaderFactoryImpl() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20397,7 +20398,7 @@ public:
         if (clock_.empty()) clock_ = u"12HourClock";
         dt_.UniversalTime = (int64_t)tt_now_ft100();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20544,7 +20545,7 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
 public:
     CalendarFactoryImpl() { factory_.outer = this; }
     ~CalendarFactoryImpl() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20593,7 +20594,7 @@ class CalendarIdentifiersFactoryImpl final : public tt::IActivationFactory {
 public:
     CalendarIdentifiersFactoryImpl() { statics_.outer = this; }
     ~CalendarIdentifiersFactoryImpl() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20628,7 +20629,7 @@ class ClockIdentifiersFactoryImpl final : public tt::IActivationFactory {
 public:
     ClockIdentifiersFactoryImpl() { statics_.outer = this; }
     ~ClockIdentifiersFactoryImpl() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -20921,7 +20922,7 @@ public:
         vv_.outer = this;
         iter_.outer = this;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -20952,7 +20953,7 @@ class XmlDomImplementationImpl final : public IXmlDomImplementation_dom_ {
     LONG refs_ = 1;
     ~XmlDomImplementationImpl() = default;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -21815,7 +21816,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -21853,7 +21854,7 @@ public:
         if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         if (type_ == XMLNT_Element) return winrt_iids_out(c, g, { &IID_IXmlElement_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ });
         if (type_ == XMLNT_Attribute) return winrt_iids_out(c, g, { &IID_IXmlAttribute_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ });
@@ -22058,7 +22059,7 @@ class XmlNamedNodeMapImpl final : public IXmlNamedNodeMap_dom_ {
     ~XmlNamedNodeMapImpl() { if (owner_) owner_->Release(); }
 public:
     explicit XmlNamedNodeMapImpl(XmlDomNodeImpl *owner) : owner_(owner) { if (owner_) owner_->AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -22566,7 +22567,7 @@ public:
         if (old) old->Release();
         return S_OK;
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -22776,7 +22777,7 @@ class XmlDocumentFactoryImpl final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
     ~XmlDocumentFactoryImpl() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -22847,7 +22848,7 @@ class WebErrorFactory final : public tt::IActivationFactory {
     } s1_;
 public:
     WebErrorFactory() { s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -22887,7 +22888,7 @@ class HttpMethodImpl final : public IHttpMethod_ {
     ~HttpMethodImpl() = default;
 public:
     explicit HttpMethodImpl(std::u16string m) : method_(std::move(m)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -22946,7 +22947,7 @@ class HttpMethodFactory final : public tt::IActivationFactory {
     } s1_;
 public:
     HttpMethodFactory() { f1_.outer = this; s1_.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -22959,7 +22960,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { return singleton_release(&refs_); }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IHttpMethodFactory_, &IID_IHttpMethodStatics_ });
     }
@@ -22975,7 +22976,7 @@ class SimpleClosableObj final : public IClosable_ {
     ~SimpleClosableObj() = default;
 public:
     explicit SimpleClosableObj(const char16_t *cls) : class_name_(cls) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -22996,7 +22997,7 @@ template <const char16_t *(*ClassNameFn)()>
 class SimpleClosableFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -23029,7 +23030,7 @@ template <int Tag>
 class StaticOnlyFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
@@ -23479,7 +23480,7 @@ class XamlUIPresenterImpl final : public IXamlUIPresenter_ {
 public:
     /* Takes pre-retained ownership of site (no guest AddRef inside new ctor). */
     explicit XamlUIPresenterImpl(tt::IUnknown *site) { site_.adopt(site); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;

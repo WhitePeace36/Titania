@@ -37,6 +37,7 @@
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
 extern void tt_dr_ran(tt_thread *t);   /* debugapi.cpp */
+extern WINAPI uint64_t tt_monotonic_100ns_ms(void);
 #ifdef __x86_64__
 extern "C" void tt_ucontext_force_cs64(void *ucv);
 #endif
@@ -2576,7 +2577,7 @@ WINAPI bool tt::CallMutex::wait()
             if (state.compare_exchange_strong(c, 2, std::memory_order_acquire, std::memory_order_relaxed)) break;
             continue;
         }
-        const uint64_t now = tt_monotonic_100ns();
+        const uint64_t now = tt_monotonic_100ns_ms();
         if (c == 1) {
             if (!state.compare_exchange_strong(c, 2, std::memory_order_relaxed)) continue;
             c = 2;
@@ -2865,7 +2866,7 @@ void tt_asleep_to_handler_locked(tt_thread *t, bool broadcast)
             for (unsigned i = 0; i < nasleep; i++)
                 if (!asleep[i].signalled && asleep[i].t != t) asleep[i].signalled = suspend_signal(asleep[i].t);
     }
-    suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+    suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
     if (a) asleep_drop(a);
 }
 static void asleep_to_handler(tt_thread *t)
@@ -3085,7 +3086,7 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
     uint64_t last_kick = start;
     for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
         uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
-        uint64_t now = tt_monotonic_100ns();
+        uint64_t now = tt_monotonic_100ns_ms();
         if (st == 3) {
             /* (woken at once when it stops at the return from the libc call it was in) A thread holding a
              * dynamic-linker lock is in a library load (tens of ms): asked every 30 us, its walk to the dlopen
@@ -3141,7 +3142,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
         if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t, true, true); return prev; }   /* sleeps here until resumed */
         const bool sleeps = !locked && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
         bool signalled = sleeps || suspend_signal(t);
-        if (signalled && !sleeps) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+        if (signalled && !sleeps) suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
         if (!signalled || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
                            (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
             if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
@@ -3249,15 +3250,15 @@ static size_t susp_test_len;
 static void *(*volatile susp_test_fn)(void *, int, size_t) = memset;   /* libc's, not the compiler's inline one */
 static void susp_test_memset(void *buf)
 {
-    while (tt_monotonic_100ns() < susp_test_until) susp_test_fn(buf, 0x5A, susp_test_len);
+    while (tt_monotonic_100ns_ms() < susp_test_until) susp_test_fn(buf, 0x5A, susp_test_len);
 }
 static LONG susp_test_spin(int op, DWORD ms)
 {
-    uint64_t until = tt_monotonic_100ns() + (uint64_t)ms * 10000;
+    uint64_t until = tt_monotonic_100ns_ms() + (uint64_t)ms * 10000;
     LONG r = 0;
     if (op == 11) {
         static const char num[] = "1234.5";
-        while (tt_monotonic_100ns() < until)
+        while (tt_monotonic_100ns_ms() < until)
             for (int i = 0; i < 64; i++) if (strtod(num, NULL) != 1234.5) r++;
         return r;
     }
@@ -3281,7 +3282,7 @@ static LONG susp_test_spin(int op, DWORD ms)
             susp_ret_addr = 0; susp_ret_slot = NULL;
         }
     } else {
-        while (tt_monotonic_100ns() < until)
+        while (tt_monotonic_100ns_ms() < until)
             if (tt_susp_test_jmp(buf, 0x5A, susp_test_len, susp_test_fn) != buf) r++;
     }
     return r;
@@ -3399,7 +3400,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         if (op == 58) return __atomic_exchange_n(&gap, 0, __ATOMIC_ACQUIRE) && !tt_kuser_mapped;
         __atomic_store_n(&gap, 1, __ATOMIC_RELEASE);
         futex_op(&gap, FUTEX_WAKE_PRIVATE, 1, NULL);
-        for (uint64_t end = tt_monotonic_100ns() + 50000000; tt_monotonic_100ns() < end; ) __builtin_ia32_pause();
+        for (uint64_t end = tt_monotonic_100ns_ms() + 50000000; tt_monotonic_100ns_ms() < end; ) __builtin_ia32_pause();
         return 0;
     }
     if (op == 65) { extern int tt_ds_result_pause_ms; __atomic_store_n(&tt_ds_result_pause_ms, (int)arg, __ATOMIC_RELAXED); return 0; }
@@ -3450,7 +3451,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     }
     if (op == 41) {
         LONG n = 0;
-        for (uint64_t end = tt_monotonic_100ns() + (uint64_t)arg * 10000; tt_monotonic_100ns() < end; n++)
+        for (uint64_t end = tt_monotonic_100ns_ms() + (uint64_t)arg * 10000; tt_monotonic_100ns_ms() < end; n++)
             for (int k = 0; k < 64; k++) { long r; __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getppid) : "rcx", "r11", "memory"); }
         return n;
     }
@@ -3853,8 +3854,8 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
      * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
      * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
      * stops. Bug: SetThreadContext failed with ERROR_NOT_SUPPORTED for such a thread. */
-    for (uint64_t start = tt_monotonic_100ns(); !t->susp_slow && (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
-        if (tt_monotonic_100ns() - start > 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
+    for (uint64_t start = tt_monotonic_100ns_ms(); !t->susp_slow && (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
+        if (tt_monotonic_100ns_ms() - start > 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
         struct timespec nap = { 0, 50000 };
         nanosleep(&nap, NULL);
     }

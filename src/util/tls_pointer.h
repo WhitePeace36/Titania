@@ -9,6 +9,11 @@
  * errno needs none, __errno_location has it (process.cpp). Two loads and a compare. */
 #pragma once
 
+#ifdef __x86_64__
+__attribute__((ms_abi))
+#else
+__attribute__((stdcall))
+#endif
 void tt_tls_pointer_back(void);   /* debugapi.cpp */
 /* the pointer, from libc's other copy of it. false: the two are not the same */
 [[gnu::always_inline]] static inline bool tt_tls_pointer_same(void **p)

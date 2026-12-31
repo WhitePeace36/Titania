@@ -8525,9 +8525,13 @@ struct scan_file { std::string path, manifest; };                    /* path: it
 static __thread scan_hit_map *scan_hits;
 static void scan_clear(void) { delete scan_hits; scan_hits = nullptr; }
 /* how often this thread holds the loader lock (glibc's recursive mutex: the owner's TID and the count) */
+namespace tt_process { extern __thread tt_thread *bound_thread; }
 static int loader_lock_depth(void)
 {
-    return tt_loader_lock.__data.__owner == (int)gettid() ? (int)tt_loader_lock.__data.__count : 0;
+    tt_thread *t = tt_process::bound_thread;
+    pid_t tid = __builtin_expect(t != nullptr, 1) ? t->tid : 0;
+    if (__builtin_expect(tid <= 0, 0)) tid = (pid_t)syscall(SYS_gettid);
+    return tt_loader_lock.__data.__owner == (int)tid ? (int)tt_loader_lock.__data.__count : 0;
 }
 bool tt_loader_lock_held(void) { return loader_lock_depth() > 0; }   /* src/redist.cpp: an install must not wait under it */
 

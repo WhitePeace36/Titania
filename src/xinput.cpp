@@ -44,6 +44,7 @@
 #include "util/readlink_str.h"
 #include "util/io_threads.h"
 extern bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
+#define TT_NOSP __attribute__((no_stack_protector))
 #include "util/keep_errno.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
@@ -1655,7 +1656,7 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetCapabilities
     return 0;
 }
 
-static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, XINPUT_CAPABILITIES_EX *c)
+static WINAPI TT_NOSP DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, XINPUT_CAPABILITIES_EX *c)
 {
     (void)unk;
     if (i >= 4 || !c || (flags & ~1u) || !tt_mem_writable(c, sizeof(*c))) return ERROR_BAD_ARGUMENTS;
@@ -2021,7 +2022,7 @@ static WINAPI void tt_XInputEnable(BOOL e)
 }
 
 struct GUID_ { DWORD a; WORD b, c; BYTE d[8]; };
-static WINAPI DWORD tt_XInputGetDSoundAudioDeviceGuids(DWORD i, GUID_ *render, GUID_ *capture)
+static WINAPI TT_NOSP DWORD tt_XInputGetDSoundAudioDeviceGuids(DWORD i, GUID_ *render, GUID_ *capture)
 {
     if (i >= 4 || !render || !capture || !tt_mem_writable(render, sizeof(*render)) || !tt_mem_writable(capture, sizeof(*capture)))
         return ERROR_BAD_ARGUMENTS;
@@ -2036,7 +2037,7 @@ static WINAPI DWORD tt_XInputGetDSoundAudioDeviceGuids(DWORD i, GUID_ *render, G
     if (!tt_poke_copy(render, &zero, sizeof zero) || !tt_poke_copy(capture, &zero, sizeof zero)) return ERROR_BAD_ARGUMENTS;   /* no headset */
     return 0;
 }
-static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn, LPWSTR capture, UINT *cn)
+static WINAPI TT_NOSP DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn, LPWSTR capture, UINT *cn)
 {
     (void)render; (void)capture;
     if (i >= 4) return ERROR_BAD_ARGUMENTS;
@@ -2093,7 +2094,7 @@ static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
     tt::ScopedLock lk(xi.lock);
     return slot_locked(i) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
-static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
+static WINAPI TT_NOSP DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
 {
     if (!info || !tt_mem_writable(info, 16)) return ERROR_BAD_ARGUMENTS;
     if (i >= 4) return ERROR_DEVICE_NOT_CONNECTED;

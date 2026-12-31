@@ -78,6 +78,7 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 
 #define ERROR_WINHTTP(n) (12000 + (n))
@@ -638,7 +639,7 @@ static WINAPI BOOL tt_WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **url)
     return FALSE;
 }
 static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info);
-static WINAPI DWORD tt_WinHttpCreateProxyResolver(void *session, void **out)
+static WINAPI TT_NOSP DWORD tt_WinHttpCreateProxyResolver(void *session, void **out)
 {
     if (!session) return ERROR_INVALID_HANDLE;
     bool inited = false;
@@ -996,7 +997,7 @@ static void free_proxy_entries_arr(DWORD count, PROXY_RESULT_ENTRY *entries)
     for (DWORD i = 0; i < count; i++) tt_LocalFree(entries[i].pwszProxy);
     tt_LocalFree(entries);
 }
-static WINAPI DWORD tt_WinHttpGetProxyResult(void *resolver, PROXY_RESULT *result)
+static WINAPI TT_NOSP DWORD tt_WinHttpGetProxyResult(void *resolver, PROXY_RESULT *result)
 {
     DWORD err = 0;
     href w = get_quiet(resolver, K_RESOLVER, &err);
@@ -2317,7 +2318,7 @@ static WINAPI BOOL tt_WinHttpSetCredentials(void *r, DWORD target, DWORD scheme,
 }
 
 /* ---- options ---- */
-static WINAPI BOOL tt_WinHttpSetTimeouts(void *hh, int resolve, int connect, int send, int receive)
+static WINAPI TT_NOSP BOOL tt_WinHttpSetTimeouts(void *hh, int resolve, int connect, int send, int receive)
 {
     if (resolve < -1 || connect < -1 || send < -1 || receive < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!hh) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -4277,7 +4278,7 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
 
 /* ---- URL and time helpers ---- */
 static bool winhttp_escape_u16(const std::u16string &in, std::u16string &out);
-static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt_url_components<WCHAR> *uc)
+static WINAPI TT_NOSP BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt_url_components<WCHAR> *uc)
 {
     tt_url_components<WCHAR> ucv{};
     if (!url || !uc || !tt_peek_copy(&ucv, uc, sizeof ucv) || !tt_mem_writable(uc, sizeof *uc) || ucv.dwStructSize != sizeof ucv) {
@@ -4558,7 +4559,7 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI BOOL tt_WinHttpTimeFromSystemTime(const tt_systemtime *st, WCHAR *out)
+static WINAPI TT_NOSP BOOL tt_WinHttpTimeFromSystemTime(const tt_systemtime *st, WCHAR *out)
 {
     tt_systemtime stv{};
     if (!st || !out || !tt_peek_copy(&stv, st, sizeof stv) || !tt_mem_writable(out, 62) ||
@@ -4897,7 +4898,7 @@ static WINAPI DWORD tt_WinHttpProtocolReceive(void *s, uint64_t flags, void *buf
 static WINAPI void *tt_WinHttpConnectionOnlyConvert(void *req, DWORD_PTR ctx) { return tt_WinHttpProtocolCompleteUpgrade(req, ctx); }
 static WINAPI DWORD tt_WinHttpConnectionOnlySend(void *s, void *buf, DWORD len) { return tt_WinHttpProtocolSend(s, 0, buf, len); }
 static WINAPI DWORD tt_WinHttpConnectionOnlyReceive(void *s, void *buf, DWORD len, DWORD *got) { return tt_WinHttpProtocolReceive(s, 0, buf, len, got); }
-static WINAPI DWORD tt_WinHttpGetTunnelSocket(void *req, uintptr_t *out_sock, BYTE **out_buf, DWORD *out_len)
+static WINAPI TT_NOSP DWORD tt_WinHttpGetTunnelSocket(void *req, uintptr_t *out_sock, BYTE **out_buf, DWORD *out_len)
 {
     if ((out_sock && !tt_mem_writable(out_sock, sizeof *out_sock)) ||
         (out_buf && !tt_mem_writable(out_buf, sizeof *out_buf)) ||
@@ -5071,7 +5072,7 @@ static WINAPI DWORD tt_WinHttpConnectionGetNameList(WinHttpConnNameList_ *list)
     }
     return 0;
 }
-static WINAPI void tt_WinHttpConnectionFreeNameList(WinHttpConnNameList_ *list)
+static WINAPI TT_NOSP void tt_WinHttpConnectionFreeNameList(WinHttpConnNameList_ *list)
 {
     WinHttpConnNameList_ snap{};
     if (!list || !tt_peek_copy(&snap, list, sizeof snap) || !tt_poke_zero(list, sizeof *list)) return;
@@ -5180,7 +5181,7 @@ static WINAPI DWORD tt_WinHttpGetProxySettingsResultEx(void *resolver, WinHttpPr
     }
     return 0;
 }
-static WINAPI DWORD tt_WinHttpFreeProxySettingsEx(DWORD type, WinHttpProxySettingsEx_ *out)
+static WINAPI TT_NOSP DWORD tt_WinHttpFreeProxySettingsEx(DWORD type, WinHttpProxySettingsEx_ *out)
 {
     (void)type;
     WinHttpProxySettingsEx_ tmp{};
@@ -5319,7 +5320,7 @@ static WINAPI DWORD tt_WinHttpSaveProxyCredentials(DWORD target_type, const WCHA
     pthread_mutex_unlock(&g_wh_ext_mu);   /* old password wiped outside lock by wipe_p */
     return 0;
 }
-static WINAPI DWORD tt_WinHttpQueryConnectionGroup(void *req, const void *guid, uint64_t flags, WinHttpQueryConnGroupResult_ **out)
+static WINAPI TT_NOSP DWORD tt_WinHttpQueryConnectionGroup(void *req, const void *guid, uint64_t flags, WinHttpQueryConnGroupResult_ **out)
 {
     (void)guid; (void)flags;
     WinHttpQueryConnGroupResult_ *nil = nullptr;

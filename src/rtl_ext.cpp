@@ -12,6 +12,7 @@
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
+#define TT_NOSP __attribute__((no_stack_protector))
 
 namespace {
 
@@ -211,7 +212,7 @@ static WINAPI NTSTATUS tt_RtlAppendAsciizToString(STRING_ *dst, const char *src)
     dst->Length = (USHORT)(dst->Length + n);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlInitAnsiStringEx(STRING_ *s, const char *src)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitAnsiStringEx(STRING_ *s, const char *src)
 {
     if (!s) return ST_INVALID_PARAMETER;
     s->Length = s->MaximumLength = 0; s->Buffer = (char *)src;   /* Windows: an empty string on NAME_TOO_LONG */
@@ -227,12 +228,12 @@ static WINAPI void tt_RtlFreeOemString(STRING_ *s) { if (s && s->Buffer) { tt_he
 
 /* ================================================================== integers and text */
 
-static WINAPI NTSTATUS tt_RtlCharToInteger(const char *s, ULONG base, ULONG *value)
+static WINAPI TT_NOSP NTSTATUS tt_RtlCharToInteger(const char *s, ULONG base, ULONG *value)
 {
     if (!s) return ST_ACCESS_VIOLATION;
     return text_to_ulong(s, (size_t)-1, base, value);
 }
-static WINAPI NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULONG base, ULONG *value)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULONG base, ULONG *value)
 {
     if (!s) return ST_ACCESS_VIOLATION;
     NTSTATUS pst = 0;
@@ -250,7 +251,7 @@ static WINAPI NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULO
     return st;
 }
 static WINAPI NTSTATUS tt_RtlIntegerToChar(ULONG v, ULONG base, ULONG length, char *out) { return int_to_char(v, base, length, out); }
-static WINAPI NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, ULONG length, char *out)
+static WINAPI TT_NOSP NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, ULONG length, char *out)
 {
     ULONGLONG val = 0;
     NTSTATUS pst = 0;
@@ -258,14 +259,14 @@ static WINAPI NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, 
     if (!tt_probe_read_val(v, &val, &pst)) return pst;
     return int_to_char(val, base, length, out);
 }
-static WINAPI NTSTATUS tt_RtlIntegerToUnicodeString(ULONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
-static WINAPI NTSTATUS tt_RtlInt64ToUnicodeString(ULONGLONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlIntegerToUnicodeString(ULONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlInt64ToUnicodeString(ULONGLONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
 
 /* ================================================================== counted Unicode strings */
 
 static WINAPI WCHAR tt_RtlUpcaseUnicodeChar(WCHAR c) { return wup(c); }
 static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return wdown(c); }
-static WINAPI NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     if (!dst || !src) return ST_INVALID_PARAMETER;
     USHORT len = src->Length;
@@ -320,7 +321,7 @@ static WINAPI BOOLEAN tt_RtlPrefixUnicodeString(const UNICODE_STRING *a, const U
     }
     return TRUE;
 }
-static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR *src)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR *src)
 {
     if (!s) return ST_INVALID_PARAMETER;
     s->Length = s->MaximumLength = 0; s->Buffer = (WCHAR *)src;   /* Windows: an empty string on NAME_TOO_LONG */
@@ -333,7 +334,7 @@ static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR 
     return ST_SUCCESS;
 }
 /* flags: 1 RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, 2 ..._ALLOCATE_NULL_STRING (only with 1) */
-static WINAPI NTSTATUS tt_RtlDuplicateUnicodeString(ULONG flags, const UNICODE_STRING *src, UNICODE_STRING *dst)
+static WINAPI TT_NOSP NTSTATUS tt_RtlDuplicateUnicodeString(ULONG flags, const UNICODE_STRING *src, UNICODE_STRING *dst)
 {
     if (!dst) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -495,12 +496,12 @@ ULONG bm_longest(const RTL_BITMAP_ *b, ULONG *start, bool on)
 
 static WINAPI ULONG tt_RtlFindSetRuns(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, BOOLEAN longest) { return bm_runs(b, runs, count, longest, true); }
 static WINAPI ULONG tt_RtlFindClearRuns(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, BOOLEAN longest) { return bm_runs(b, runs, count, longest, false); }
-static WINAPI ULONG tt_RtlFindNextForwardRunSet(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_next_forward(b, from, start, true); }
-static WINAPI ULONG tt_RtlFindNextForwardRunClear(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_next_forward(b, from, start, false); }
+static WINAPI TT_NOSP ULONG tt_RtlFindNextForwardRunSet(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_next_forward(b, from, start, true); }
+static WINAPI TT_NOSP ULONG tt_RtlFindNextForwardRunClear(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_next_forward(b, from, start, false); }
 static WINAPI ULONG tt_RtlFindLastBackwardRunSet(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_last_backward(b, from, start, true); }
 static WINAPI ULONG tt_RtlFindLastBackwardRunClear(const RTL_BITMAP_ *b, ULONG from, ULONG *start) { return bm_last_backward(b, from, start, false); }
-static WINAPI ULONG tt_RtlFindLongestRunSet(const RTL_BITMAP_ *b, ULONG *start) { return bm_longest(b, start, true); }
-static WINAPI ULONG tt_RtlFindLongestRunClear(const RTL_BITMAP_ *b, ULONG *start) { return bm_longest(b, start, false); }
+static WINAPI TT_NOSP ULONG tt_RtlFindLongestRunSet(const RTL_BITMAP_ *b, ULONG *start) { return bm_longest(b, start, true); }
+static WINAPI TT_NOSP ULONG tt_RtlFindLongestRunClear(const RTL_BITMAP_ *b, ULONG *start) { return bm_longest(b, start, false); }
 
 TT_EXPORTS("ntdll", rtl_bitmap_runs,
     TT_X(RtlFindSetRuns), TT_X(RtlFindClearRuns), TT_X(RtlFindNextForwardRunSet), TT_X(RtlFindNextForwardRunClear),

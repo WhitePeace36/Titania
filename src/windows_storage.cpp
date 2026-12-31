@@ -41,6 +41,7 @@
 #include <unordered_set>
 #include <vector>
 #include <new>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
@@ -467,7 +468,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(RasWithContentTypeObj *p) { destroy_cb(p); }
     ~RasWithContentTypeObj() = default;
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -595,7 +596,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
         if (inner) inner->Release();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -744,7 +745,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         if (drop_r) drop_r->release();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -915,7 +916,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         }
         if (drop_h) drop_h->release();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -999,7 +1000,7 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
     int64_t date_modified = 0;
 
     BasicPropertiesObj(uint64_t sz, int64_t dm) : size(sz), date_modified(dm) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1296,7 +1297,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     }
     ~RandomAccessStreamRefObj() = default;
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1405,7 +1406,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
 
 /* Activation factory for Windows.Storage.Streams.InMemoryRandomAccessStream */
 struct InMemoryRasFactory final : tt::IActivationFactory {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1567,7 +1568,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     std::atomic<ULONG> ref{1};
     StaticsTearOff statics{this};
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1914,7 +1915,7 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     ClosableTearOff close_iface{this};
 
     explicit StorageStreamTransactionWsObj(IRandomAccessStream_ *s) : tx(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1992,7 +1993,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
         delete self;
     }
     ~WsInspectableIterObj() { pthread_mutex_destroy(&mu); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2092,7 +2093,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         delete self;
     }
     ~WsInspectableVecViewObj() = default;
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2177,7 +2178,7 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
         tt::com_release_safe(os);
     }
     ~StreamedFileDataRequestObj() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2657,7 +2658,7 @@ struct StorageItemObj final : IStorageItem_ws {
         tt::com_release_safe(h);
     }
     ~StorageItemObj() { pthread_mutex_destroy(&mu); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2676,7 +2677,7 @@ struct StorageItemObj final : IStorageItem_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
+    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **iids) override
     {
         if (is_folder) return tt_winrt_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
         return tt_winrt_iids(c, iids, { &IID_IStorageFile_ws, &IID_IStorageItem_ });
@@ -2810,7 +2811,7 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
 
     explicit AccessListEntryIterObj(std::vector<std::pair<std::u16string, std::u16string>> v) : items(std::move(v)) {}
     ~AccessListEntryIterObj() { pthread_mutex_destroy(&mu); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -2911,7 +2912,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     IterTearOff iter{this};
 
     explicit AccessListEntryViewObj(std::vector<std::pair<std::u16string, std::u16string>> v) : items(std::move(v)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3008,7 +3009,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     std::atomic<uint32_t> next_tok{1};
 
     ~StorageItemAccessListObj() { pthread_mutex_destroy(&mu); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3243,7 +3244,7 @@ struct SortColumnArrayObj final : ISortColumnArray_ws {
     std::vector<SORTCOLUMN_ws> cols;
 
     explicit SortColumnArrayObj(int st) : sort_type(st) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3293,7 +3294,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         tt::com_release_safe(e);
     }
     ~EnumShellItemsObj() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3389,7 +3390,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
 /* Real IEnumIDList (empty/enumerable file enumerator for STORAGE_CEnumFiles_CreateInstance) */
 struct EmptyEnumIDListObj final : IEnumIDList_ws {
     std::atomic<ULONG> ref{1};
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3451,7 +3452,7 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
     std::atomic<ULONG> ref{1};
     ObjectArrayTearOff oa{this};
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3524,7 +3525,7 @@ struct TaskAddDocObj final : IRunnableTask_ws {
     std::atomic<ULONG> state{0}; /* IRTIR_TASK_NOT_RUNNING */
     std::u16string path;
     explicit TaskAddDocObj(std::u16string p) : path(std::move(p)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -3822,7 +3823,7 @@ class StorageFolderFactory final : public tt::IActivationFactory {
     std::atomic<ULONG> ref{1};
     StaticsTearOff statics{this};
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -4008,7 +4009,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
     std::atomic<ULONG> ref{1};
     StaticsTearOff statics{this};
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;

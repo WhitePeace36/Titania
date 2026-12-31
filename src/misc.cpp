@@ -43,6 +43,7 @@
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
 #include "util/win_id.h"
+#include "util/tid_fast.h"
 #include <initializer_list>
 #include <algorithm>
 #include <unordered_map>
@@ -842,7 +843,7 @@ OleTls *ole_tls(bool make)
 {
     OleTls *o = TEB_FIELD(OleTls *, TEB_ReservedForOle);
     if (!o && make && (o = (OleTls *)tt_heap_alloc(sizeof *o, true))) {
-        o->apartment_id = tt_win_id((uint32_t)syscall(SYS_gettid));
+        o->apartment_id = tt_win_id((uint32_t)tt_tid_fast());
         TEB_FIELD(OleTls *, TEB_ReservedForOle) = o;
     }
     return o;
@@ -959,7 +960,7 @@ static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *co
     for (init_spy *e = init_spies; e;) if (e->id == id) { id++; e = init_spies; } else e = e->next;
     init_spy *node = new (std::nothrow) init_spy{ init_spies, id, s };
     if (!node) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
-    uint64_t out_cookie = (uint64_t)tt_win_id((uint32_t)syscall(SYS_gettid)) << 32 | id;
+    uint64_t out_cookie = (uint64_t)tt_win_id((uint32_t)tt_tid_fast()) << 32 | id;
     if (!tt_poke_copy(cookie, &out_cookie, sizeof out_cookie)) {
         delete node;
         tt::com_release_safe(s);
@@ -970,7 +971,7 @@ static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *co
 }
 static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
 {
-    if ((DWORD)(cookie >> 32) != tt_win_id((uint32_t)syscall(SYS_gettid))) return E_INVALIDARG;   /* only its own thread's */
+    if ((DWORD)(cookie >> 32) != tt_win_id((uint32_t)tt_tid_fast())) return E_INVALIDARG;   /* only its own thread's */
     for (init_spy **p = &init_spies; *p; p = &(*p)->next) if ((*p)->id == (DWORD)cookie) {
         init_spy *e = *p;
         *p = e->next;
@@ -1022,9 +1023,9 @@ void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
 static __thread bool orpc_dispatcher_mta;
 void tt_com_set_dispatcher_mta(bool on) { orpc_dispatcher_mta = on; }
 bool tt_com_mta_alive(void) { return __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0; }
-WINAPI long tt_com_apartment(void)
+WINAPI __attribute__((no_stack_protector)) long tt_com_apartment(void)
 {
-    if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
+    if (com_init && com_apt != APT_MTA) return (long)tt_tid_fast();
     return com_init || orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0 ? 0 : -1;
 }
 static __thread bool ro_mta_ref;
@@ -1092,7 +1093,7 @@ static void leave_apartment(void)
         tt_com_revoke_apartment(0);
     } else if (prev_apt != APT_MTA) {
         reset_sta_context();
-        tt_com_revoke_apartment((long)syscall(SYS_gettid));
+        tt_com_revoke_apartment((long)tt_tid_fast());
     }
     if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
 }
@@ -1973,7 +1974,7 @@ static WINAPI void tt_OleUninitialize(void)
     if (!--o->ole_inits) {
         ole_dd_init = false;
         extern void tt_oleclip_apartment_teardown(long apt);
-        tt_oleclip_apartment_teardown((long)syscall(SYS_gettid));
+        tt_oleclip_apartment_teardown((long)tt_tid_fast());
     }
     tt_CoUninitialize();
 }

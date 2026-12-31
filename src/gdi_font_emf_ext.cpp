@@ -1805,10 +1805,11 @@ static WINAPI ULONG tt_GetEUDCTimeStampExW(LPCWSTR lpBaseFaceName)
 }
 
 /* _QueryFontAssocStatus@0 */
+extern WINAPI bool tt_acp_dbcs_ms(void);
 static WINAPI DWORD tt_QueryFontAssocStatus(void)
 {
     /* DBCS code pages enable ANSI+OEM font association; SBCS/UTF-8 locales report 0. */
-    return tt_acp_dbcs() ? 0x3u /* ANSI_ASSOC | OEM_ASSOC */ : 0u;
+    return tt_acp_dbcs_ms() ? 0x3u /* ANSI_ASSOC | OEM_ASSOC */ : 0u;
 }
 
 /* _GetFontAssocStatus@4 */

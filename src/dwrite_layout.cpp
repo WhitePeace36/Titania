@@ -591,7 +591,7 @@ template <class I> struct FormatImpl : I {
         return S_OK;
     }
     /* IDWriteTextFormat2, IDWriteTextLayout3 (the three-value form above keeps leadingBefore and the gap usage) */
-    HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) override
+    HRESULT WINAPI TT_NOSP SetLineSpacing(const DWRITE_LINE_SPACING_ *s) override
     {
         DWRITE_LINE_SPACING_ sv{};
         if (!s || !dw_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
@@ -1641,9 +1641,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* ---------------- IDWriteTextLayout: formatting */
     HRESULT WINAPI TT_NOSP SetMaxWidth(FLOAT w) override { LockGuard g(mu); if (!(w >= 0)) return E_INVALIDARG; maxw = w; relayout = true; return S_OK; }
     HRESULT WINAPI TT_NOSP SetMaxHeight(FLOAT h) override { LockGuard g(mu); if (!(h >= 0)) return E_INVALIDARG; maxh = h; relayout = true; return S_OK; }
-    static __attribute__((noinline)) bool WINAPI probe_slots_coll(void *c) { return tt_probe_com_slots(c, { 4, 5 }); }
-    static __attribute__((noinline)) bool WINAPI probe_slots_unk(void *e) { return tt_probe_com_slots(e, {}); }
-    static __attribute__((noinline)) bool WINAPI probe_slots_inl(void *o) { return tt_probe_com_slots(o, { 4, 5, 6 }); }
+    static __attribute__((noinline)) bool WINAPI TT_NOSP probe_slots_coll(void *c) { return tt_probe_com_slots(c, { 4, 5 }); }
+    static __attribute__((noinline)) bool WINAPI TT_NOSP probe_slots_unk(void *e) { return tt_probe_com_slots(e, {}); }
+    static __attribute__((noinline)) bool WINAPI TT_NOSP probe_slots_inl(void *o) { return tt_probe_com_slots(o, { 4, 5, 6 }); }
     HRESULT WINAPI TT_NOSP SetFontCollection(IDWriteFontCollection *c, DWRITE_TEXT_RANGE_ r) override
     {
         if (c && !probe_slots_coll(c)) return E_INVALIDARG;

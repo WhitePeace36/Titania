@@ -43,6 +43,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include <string>
 #include "util/memory_fault.h"
 #include "util/random.h"
+#define TT_NOSP __attribute__((no_stack_protector))
 #include "util/io_threads.h"
 #include "util/win_id.h"
 #include <unistd.h>
@@ -2156,7 +2157,7 @@ public:
         release_cpp_disarm(sm, sm_u);
         return S_OK;
     }
-    HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
     {
         if (!st || !out) return E_INVALIDARG;
         *out = nullptr;
@@ -2170,7 +2171,7 @@ public:
             return RPC_E_INVALID_OBJREF;
         return unmarshal_std_tail(st, hdr, local_iid, out);
     }
-    HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
+    HRESULT WINAPI TT_NOSP ReleaseMarshalData(IStream_ *st) override
     {
         if (!st) return E_INVALIDARG;
         ObjrefHeader hdr{};
@@ -2362,12 +2363,12 @@ struct InprocProxyManager {
             if (id) safe_release(id);
             return hr;
         }
-        HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
         {
             StdMarshal sm(nullptr);
             return sm.UnmarshalInterface(st, iid, out);
         }
-        HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
+        HRESULT WINAPI TT_NOSP ReleaseMarshalData(IStream_ *st) override
         {
             StdMarshal sm(nullptr);
             return sm.ReleaseMarshalData(st);
@@ -4632,7 +4633,7 @@ static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID *iid, 
     s_undo.end();
     return S_OK;
 }
-static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID *iid, void **out)
 {
     if (!st || (!is_memstream(st) && !valid_com_iface_ptr(st))) {
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;

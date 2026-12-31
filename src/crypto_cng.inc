@@ -683,7 +683,7 @@ static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n
     }
     return bcrypt_gen_random_ms(alg, buf, n, flags);
 }
-static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { BYTE z = FALSE; if (!on || !tt_mem_writable(on, sizeof *on) || !tt_poke_copy(on, &z, sizeof z)) return ST_INVALID_PARAMETER; return ST_OK; }
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { BYTE z = FALSE; if (!on || !tt_mem_writable(on, sizeof *on) || !tt_poke_copy(on, &z, sizeof z)) return ST_INVALID_PARAMETER; return ST_OK; }
 
 static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {

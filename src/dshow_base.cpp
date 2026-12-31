@@ -297,7 +297,7 @@ bool weq(const WCHAR *a, const WCHAR *b)
 /* ================================================================== media types */
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-__attribute__((noinline)) HRESULT null_arg_fault(ULONG_PTR write)
+WINAPI __attribute__((noinline, cold, no_stack_protector)) HRESULT null_arg_fault(ULONG_PTR write)
 {
     ULONG_PTR info[2] = { write, 0 };
     tt_RaiseException(0xC0000005u, 0, 2, info);

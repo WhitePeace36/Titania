@@ -1719,7 +1719,7 @@ namespace {
 /* the RSA padding flags of a call: one at most; NTE_BAD_FLAGS for anything else */
 bool pad_flags_ok(DWORD flags, DWORD allowed) { return !(flags & ~(allowed | NCRYPT_SILENT)); }
 }
-static WINAPI LONG tt_NCryptSignHash(ULONG_PTR h, void *pad, BYTE *hash, DWORD cbhash, BYTE *sig, DWORD cbsig, DWORD *res, DWORD flags)
+static WINAPI TT_NOSP LONG tt_NCryptSignHash(ULONG_PTR h, void *pad, BYTE *hash, DWORD cbhash, BYTE *sig, DWORD cbsig, DWORD *res, DWORD flags)
 {
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
@@ -1754,7 +1754,7 @@ static WINAPI LONG tt_NCryptVerifySignature(ULONG_PTR h, void *pad, BYTE *hash, 
     if (k->k->kind == AK_ECDSA && cbsig != sig_len(k->k)) return NTE_INVALID_PARAMETER__;
     return nt2nte(tt_BCryptVerifySignature(k->k, pad, hash, cbhash, sig, cbsig, flags & ~NCRYPT_SILENT));
 }
-static WINAPI LONG tt_NCryptEncrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags)
+static WINAPI TT_NOSP LONG tt_NCryptEncrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags)
 {
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
@@ -1772,7 +1772,7 @@ static WINAPI LONG tt_NCryptEncrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad
     *res = r;
     return nt2nte(st);
 }
-static WINAPI LONG tt_NCryptDecrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags)
+static WINAPI TT_NOSP LONG tt_NCryptDecrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags)
 {
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
@@ -3279,7 +3279,7 @@ static WINAPI NTSTATUS_ tt_GetHashInterface(const WCHAR *, const WCHAR *alg, voi
 static WINAPI NTSTATUS_ tt_GetAsymmetricEncryptionInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(3, alg, tbl); }
 static WINAPI NTSTATUS_ tt_GetSecretAgreementInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(4, alg, tbl); }
 static WINAPI NTSTATUS_ tt_GetSignatureInterface(const WCHAR *, const WCHAR *alg, void **tbl, ULONG) { return tt_bcp_get_interface(5, alg, tbl); }
-static WINAPI NTSTATUS_ tt_GetRngInterface(const WCHAR *, void **tbl, ULONG) { return tt_bcp_get_interface(6, nullptr, tbl); }
+static WINAPI TT_NOSP NTSTATUS_ tt_GetRngInterface(const WCHAR *, void **tbl, ULONG) { return tt_bcp_get_interface(6, nullptr, tbl); }
 
 /* ---- NCrypt Provider Interface Getters & Auditing ---- */
 namespace {
