@@ -573,12 +573,15 @@ static bool has_streams(const char *u, bool copying)
     DIR *d = opendir(dir.c_str());
     if (!d) return errno != EACCES;
     std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
+    bool grow_oom = false;
     while (struct dirent *e = tt_readdir(d)) {
         const char *c = strrchr(e->d_name, ':');
-        if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str()) && tt::try_vec_grow(with, with.size() + 1u))
+        if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str())) {
+            if (!tt::try_vec_grow(with, with.size() + 1u)) { grow_oom = true; continue; }
             with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
+        }
     }
-    const bool read = !errno;
+    const bool read = !errno && !grow_oom;
     bool all = read;
     if (!with.empty()) {
         std::sort(with.begin(), with.end());

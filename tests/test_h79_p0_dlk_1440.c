@@ -387,7 +387,31 @@ static void test_h79_file_ads_sf(void)
         CHECK(WaitForSingleObject(t1, 3000) == WAIT_OBJECT_0, "ads t1 join");
         CloseHandle(t1);
     }
-    /* Post-termination lookup in all dirs must not hang */
+    /* Post-termination lookup in all dirs must not hang; also exercise ADS sidecar + builtin loader */
+    {
+        WCHAR ads_file[MAX_PATH], ads_stream[MAX_PATH];
+        swprintf(ads_file, MAX_PATH, L"%ls\\d0\\ads.txt", base);
+        swprintf(ads_stream, MAX_PATH, L"%ls\\d0\\ads.txt:h79", base);
+        HANDLE hf = CreateFileW(ads_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hf, "main", 4, &wr, NULL);
+            CloseHandle(hf);
+            HANDLE hs = CreateFileW(ads_stream, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (hs != INVALID_HANDLE_VALUE) {
+                WriteFile(hs, "side", 4, &wr, NULL);
+                CloseHandle(hs);
+                HANDLE hr = CreateFileW(ads_stream, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                CHECK(hr != INVALID_HANDLE_VALUE, "H79-DLK-01 ADS stream open");
+                if (hr != INVALID_HANDLE_VALUE) CloseHandle(hr);
+                DeleteFileW(ads_stream);
+            }
+            DeleteFileW(ads_file);
+        }
+        HMODULE hSh = LoadLibraryW(L"shell32.dll");
+        CHECK(hSh != NULL, "H79-AV-05 builtin LoadLibraryW shell32.dll");
+        if (hSh) FreeLibrary(hSh);
+    }
     for (int i = 0; i < 8; i++) {
         swprintf(sub, MAX_PATH, L"%ls\\d%d\\probe.txt", base, i);
         GetFileAttributesW(sub);
@@ -430,6 +454,13 @@ static void test_h79_ws2_dns_sf(void)
     if (!pWsa || !g_pgetaddrinfo || !g_pfreeaddrinfo) return;
     WSADATA wd;
     pWsa(MAKEWORD(2, 2), &wd);
+    /* Warm up glibc NSS one-time pthread_once before suspending worker threads;
+     * use a distinct name so "localhost" still misses Titania's dns_cache and exercises dns_sf_map. */
+    {
+        struct addrinfo *warm = NULL;
+        if (g_pgetaddrinfo("h79-nss-warmup.invalid", "80", NULL, &warm) == 0 && warm)
+            g_pfreeaddrinfo(warm);
+    }
 
     InterlockedExchange(&g_stop_dns, 0);
     HANDLE t1 = CreateThread(NULL, 0, dns_sf_worker, NULL, 0, NULL);

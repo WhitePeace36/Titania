@@ -8335,10 +8335,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     else if (!strcmp(lname_noext, "comctl32")) __atomic_store_n(&comctl32_v5_mod, m, __ATOMIC_RELEASE);
     /* initialised as it is loaded: on the initialisation order list now, KERNELBASE before kernel32 as on Windows
      * (ntdll, KERNELBASE, KERNEL32, ...; walkers of the list index it). Bug: builtins were never on it. */
-    LIST_ENTRY *at = &ldr_data->InInitializationOrderModuleList;
-    if (!strcmp(m->name, "kernelbase.dll"))
-        TT_FOR_EACH_MODULE(k) if (k->builtin && k->ldr && !strcmp(k->name, "kernel32.dll")) { at = &k->ldr->InInitializationOrderLinks; break; }
-    list_append(at, &m->ldr->InInitializationOrderLinks);   /* before 'at' */
+    if (m->ldr) {
+        LIST_ENTRY *at = &ldr_data->InInitializationOrderModuleList;
+        if (!strcmp(m->name, "kernelbase.dll"))
+            TT_FOR_EACH_MODULE(k) if (k->builtin && k->ldr && !strcmp(k->name, "kernel32.dll")) { at = &k->ldr->InInitializationOrderLinks; break; }
+        list_append(at, &m->ldr->InInitializationOrderLinks);   /* before 'at' */
+    }
     return m;
 }
 static void builtin_load_deps(tt_module *m, const char *lname);
@@ -8428,7 +8430,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
         if (tt_module *u32 = builtin_by_lname("user32"))
             if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0)) __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
     }
-    if (!came) return;
+    if (!came || !m->ldr) return;
     list_unlink(&m->ldr->InInitializationOrderLinks);   /* what a DLL needs is initialised before it */
     list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
 }
