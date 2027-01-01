@@ -1171,7 +1171,7 @@ static bool resolve_trustee_sid(const T *t, sid_buf &out)
     } else {
         std::string a;
         if (!tt_peek_guest_astr(name, a) || a.empty()) return false;
-        u16 = tt_acp_to_u16(a);
+        if (!tt_acp_to_u16(a, u16)) return false;
     }
     return resolve_account_or_sid_u16(u16, out);
 }
@@ -1192,7 +1192,9 @@ static bool check_provider_ptr(const C *prov)
     } else {
         std::string a;
         if (!safe_read_astr(prov, 256, a)) return false;
-        return valid_provider_u16(tt_acp_to_u16(a));
+        std::u16string w;
+        if (!tt_acp_to_u16(a, w)) return false;
+        return valid_provider_u16(w);
     }
 }
 
@@ -1270,7 +1272,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
         std::string a;
         if (!safe_read_astr(obj_name, 0, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
-        path_u16 = tt_acp_to_u16(a);
+        if (!tt_acp_to_u16(a, path_u16)) return ERR_NOT_ENOUGH_MEMORY_;
     }
     GENERIC_MAPPING_ map_snap{};
     if (!mapping || !tt_peek_copy(&map_snap, mapping, sizeof map_snap)) return ERR_INVALID_PARAMETER_;
@@ -1439,7 +1441,7 @@ static DWORD probe_tree_inputs(const char *obj_name, DWORD sec_info, void *owner
         if (!peek_acl_snap(sacl, snap.sacl, &pst)) return ERR_INVALID_ACL_;
         snap.has_sacl = true;
     }
-    wname_out = tt_acp_to_u16(a);
+    if (!tt_acp_to_u16(a, wname_out)) return ERR_NOT_ENOUGH_MEMORY_;
     return ERR_SUCCESS_;
 }
 
@@ -1715,7 +1717,7 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
             std::string oa;
             if (!tt_peek_guest_astr(owner_name, oa, false, &oom))
                 return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
-            ow = tt_acp_to_u16(oa);
+            if (!tt_acp_to_u16(oa, ow)) return ERR_NOT_ENOUGH_MEMORY_;
         }
         if (!ow.empty()) {
             if (!resolve_account_or_sid_u16(ow, osid)) return ERR_INVALID_PARAMETER_;
@@ -1732,7 +1734,7 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
             std::string ga;
             if (!tt_peek_guest_astr(group_name, ga, false, &oom))
                 return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
-            gr = tt_acp_to_u16(ga);
+            if (!tt_acp_to_u16(ga, gr)) return ERR_NOT_ENOUGH_MEMORY_;
         }
         if (!gr.empty()) {
             if (!resolve_account_or_sid_u16(gr, gsid)) return ERR_INVALID_PARAMETER_;
@@ -2042,7 +2044,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
         } else {
             std::string pa;
             if (!safe_read_astr(prop_name, 1024, pa)) return ERR_INVALID_PARAMETER_;
-            target_prop = tt_acp_to_u16(pa);
+            if (!tt_acp_to_u16(pa, target_prop)) return ERR_NOT_ENOUGH_MEMORY_;
         }
         target_has_prop = !target_prop.empty();
     }
@@ -2070,7 +2072,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
                 } else {
                     std::string pa;
                     if (!safe_read_astr(pe.lpProperty, 0, pa)) return ERR_INVALID_PARAMETER_;
-                    mp.name = tt_acp_to_u16(pa);
+                    if (!tt_acp_to_u16(pa, mp.name)) return ERR_NOT_ENOUGH_MEMORY_;
                 }
                 mp.has_name = !mp.name.empty();
             }
@@ -2329,7 +2331,7 @@ static DWORD prepare_sec_info_ex_parts(DWORD &sec_info,
         } else {
             std::string oa;
             if (!safe_read_astr(owner, 256, oa)) return ERR_INVALID_PARAMETER_;
-            ow = tt_acp_to_u16(oa);
+            if (!tt_acp_to_u16(oa, ow)) return ERR_NOT_ENOUGH_MEMORY_;
         }
         if (!resolve_account_or_sid_u16(ow, osid)) return ERR_INVALID_PARAMETER_;
         has_owner = true;
@@ -2342,7 +2344,7 @@ static DWORD prepare_sec_info_ex_parts(DWORD &sec_info,
         } else {
             std::string ga;
             if (!safe_read_astr(group, 256, ga)) return ERR_INVALID_PARAMETER_;
-            gr = tt_acp_to_u16(ga);
+            if (!tt_acp_to_u16(ga, gr)) return ERR_NOT_ENOUGH_MEMORY_;
         }
         if (!resolve_account_or_sid_u16(gr, gsid)) return ERR_INVALID_PARAMETER_;
         has_group = true;
@@ -2381,7 +2383,7 @@ static DWORD set_named_sec_info_ex_impl(const C *obj_name, int obj_type, DWORD s
         std::string a;
         if (!safe_read_astr(obj_name, 0, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
-        wname = tt_acp_to_u16(a);
+        if (!tt_acp_to_u16(a, wname)) return ERR_NOT_ENOUGH_MEMORY_;
     }
     if (!check_provider_ptr<C>(provider)) return ERR_BAD_PROVIDER_;
     if (ov && !tt_mem_writable(ov, sizeof(*ov))) return ERR_INVALID_PARAMETER_;
@@ -2497,7 +2499,7 @@ static DWORD trustee_access_to_obj_impl(const C *obj_name, int obj_type, const C
         std::string a;
         if (!safe_read_astr(obj_name, 0, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
-        wname = tt_acp_to_u16(a);
+        if (!tt_acp_to_u16(a, wname)) return ERR_NOT_ENOUGH_MEMORY_;
     }
     if (!check_provider_ptr<C>(provider)) return ERR_BAD_PROVIDER_;
     size_t al_bytes = 0;
@@ -2507,10 +2509,13 @@ static DWORD trustee_access_to_obj_impl(const C *obj_name, int obj_type, const C
         return ERR_INVALID_PARAMETER_;
 
     for (ULONG i = 0; i < c_entries; i++) {
+        const C *prop = nullptr;
+        if (!tt_peek_copy(&prop, &access_list[i].lpProperty, sizeof prop))
+            return ERR_INVALID_PARAMETER_;
         if constexpr (std::is_same_v<C, WCHAR>) {
-            if (!probe_optional_wstr(access_list[i].lpProperty, 1024)) return ERR_INVALID_PARAMETER_;
+            if (!probe_optional_wstr(prop, 1024)) return ERR_INVALID_PARAMETER_;
         } else {
-            if (!probe_optional_astr(access_list[i].lpProperty, 1024)) return ERR_INVALID_PARAMETER_;
+            if (!probe_optional_astr(prop, 1024)) return ERR_INVALID_PARAMETER_;
         }
     }
 
@@ -2537,11 +2542,12 @@ static DWORD trustee_access_to_obj_impl(const C *obj_name, int obj_type, const C
     if (err) return err;
 
     for (ULONG i = 0; i < c_entries; i++) {
-        DWORD want = access_list[i].Access;
-        if (want == 0 || (eff & want) == want)
-            access_list[i].fReturnedAccess = TRUSTEE_ACCESS_ALLOWED_;
-        else
-            access_list[i].fReturnedAccess = 0;
+        DWORD want = 0;
+        if (!tt_peek_copy(&want, &access_list[i].Access, sizeof want))
+            return ERR_INVALID_PARAMETER_;
+        DWORD ret_acc = (want == 0 || (eff & want) == want) ? TRUSTEE_ACCESS_ALLOWED_ : 0u;
+        if (!tt_poke_copy(&access_list[i].fReturnedAccess, &ret_acc, sizeof ret_acc))
+            return ERR_INVALID_PARAMETER_;
     }
     return ERR_SUCCESS_;
 }

@@ -2600,7 +2600,9 @@ static WINAPI DWORD tt_AddLocalAlternateComputerNameA(const char *lpDnsFQHostnam
     if (!lpDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
     std::string a;
     if (!read_guest_astr(lpDnsFQHostname, 260, a)) return ERR_NOACCESS_K2;
-    return add_alt_comp_name_impl(tt_acp_to_u16(a), ulFlags);
+    std::u16string name;
+    if (!tt_acp_to_u16(a, name)) return ERR_NOT_ENOUGH_MEMORY_K2;
+    return add_alt_comp_name_impl(name, ulFlags);
 }
 
 static WINAPI DWORD tt_RemoveLocalAlternateComputerNameW(const WCHAR *lpAltDnsFQHostname, ULONG ulFlags)
@@ -2618,7 +2620,9 @@ static WINAPI DWORD tt_RemoveLocalAlternateComputerNameA(const char *lpAltDnsFQH
     if (!lpAltDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
     std::string a;
     if (!read_guest_astr(lpAltDnsFQHostname, 260, a)) return ERR_NOACCESS_K2;
-    return remove_alt_comp_name_impl(tt_acp_to_u16(a), ulFlags);
+    std::u16string name;
+    if (!tt_acp_to_u16(a, name)) return ERR_NOT_ENOUGH_MEMORY_K2;
+    return remove_alt_comp_name_impl(name, ulFlags);
 }
 
 static WINAPI DWORD tt_SetLocalPrimaryComputerNameW(const WCHAR *lpAltDnsFQHostname, ULONG ulFlags)
@@ -2636,7 +2640,9 @@ static WINAPI DWORD tt_SetLocalPrimaryComputerNameA(const char *lpAltDnsFQHostna
     if (!lpAltDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
     std::string a;
     if (!read_guest_astr(lpAltDnsFQHostname, 260, a)) return ERR_NOACCESS_K2;
-    return set_primary_comp_name_impl(tt_acp_to_u16(a), ulFlags);
+    std::u16string name;
+    if (!tt_acp_to_u16(a, name)) return ERR_NOT_ENOUGH_MEMORY_K2;
+    return set_primary_comp_name_impl(name, ulFlags);
 }
 
 static WINAPI DWORD tt_EnumerateLocalComputerNamesW(int NameType, ULONG ulFlags,
@@ -2726,13 +2732,27 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
                                                   void *VariableValue, ULONG *VariableValueLength)
 {
     SaveLastError sle;
+    bool opt_oom = false;
     auto read_opt = [&](const void *p, std::u16string &out, bool &present) -> bool {
         present = (p != nullptr);
         if (!p) return true;
-        if (Unicode) return tt_peek_guest_wstr((const WCHAR *)p, out);
+        bool oom = false;
+        if (Unicode) {
+            if (!tt_peek_guest_wstr((const WCHAR *)p, out, false, &oom)) {
+                if (oom) opt_oom = true;
+                return false;
+            }
+            return true;
+        }
         std::string a;
-        if (!tt_peek_guest_astr((const char *)p, a)) return false;
-        out = tt_acp_to_u16(a);
+        if (!tt_peek_guest_astr((const char *)p, a, false, &oom)) {
+            if (oom) opt_oom = true;
+            return false;
+        }
+        if (!tt_acp_to_u16(a, out)) {
+            opt_oom = true;
+            return false;
+        }
         return true;
     };
 
@@ -2741,7 +2761,7 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
     if (!read_opt(FileName, file_w, has_file)
         || !read_opt(ApplicationName, app_w, has_app)
         || !read_opt(VariableName, var_w, has_var)) {
-        return ST_ACCESS_VIOLATION_K2;
+        return opt_oom ? ST_NO_MEMORY_K2 : ST_ACCESS_VIOLATION_K2;
     }
     if (!has_file || file_w.empty()) file_w = u"win.ini";
 
@@ -2794,7 +2814,8 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
                             msz.push_back(0);
                             break;
                         }
-                        std::u16string witem = tt_acp_to_u16(item);
+                        std::u16string witem;
+                        if (!tt_acp_to_u16(item, witem)) return ST_NO_MEMORY_K2;
                         size_t need = 0;
                         if (!tt::checked_add(msz.size(), witem.size() + 1u, &need) || !tt::try_str_reserve(msz, need))
                             return ST_NO_MEMORY_K2;

@@ -5506,43 +5506,65 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             rc = NRC_CMDTMO_;
         } else {
             UCHAR lana = ncb.ncb_lana_num;
-            memset(ncb.ncb_buffer, 0, ncb.ncb_length);
-            auto *as = (ADAPTER_STATUS_ *)ncb.ncb_buffer;
-            memcpy(as->adapter_address, adapters[lana].mac, 6);
-            as->rev_major         = 3;
-            as->adapter_type      = 0xFE; /* Ethernet */
-            as->rev_minor         = 0;
-            as->free_ncbs         = 254;
-            as->max_cfg_ncbs      = 254;
-            as->max_ncbs          = 254;
-            as->max_dgram_size    = 512;
-            as->max_cfg_sess      = 254;
-            as->max_sess          = 254;
-            as->max_sess_pkt_size = 512;
-
+            std::vector<BYTE> out;
             std::vector<NbNameRec> names;
-            {
-                auto &st = net_state();
-                tt::ScopedLock lk(st.mu);
-                if (lana < st.nb_names.size()) names = st.nb_names[lana];
+            bool oom = !tt::try_vec_grow(out, ncb.ncb_length);
+            if (!oom) {
+                out.assign(ncb.ncb_length, 0);
+                {
+                    auto &st = net_state();
+                    tt::ScopedLock lk(st.mu);
+                    if (lana < st.nb_names.size()) {
+                        if (!tt::try_vec_grow(names, st.nb_names[lana].size()))
+                            oom = true;
+                        else
+                            names = st.nb_names[lana];
+                    }
+                }
             }
-            if (names.empty()) {
-                NbNameRec self{};
-                format_nb_name(tt_fp::computer_name(), self.name);
-                self.num = 1;
-                self.flags = 0x04; /* REGISTERED | UNIQUE_NAME */
-                names.push_back(self);
+            if (!oom && names.empty()) {
+                if (!tt::try_vec_grow(names, 1u)) {
+                    oom = true;
+                } else {
+                    NbNameRec self{};
+                    format_nb_name(tt_fp::computer_name(), self.name);
+                    self.num = 1;
+                    self.flags = 0x04; /* REGISTERED | UNIQUE_NAME */
+                    names.push_back(self);
+                }
             }
-            size_t avail = (ncb.ncb_length - sizeof(ADAPTER_STATUS_)) / sizeof(NAME_BUFFER_);
-            size_t write_n = std::min(avail, names.size());
-            auto *nb = (NAME_BUFFER_ *)(ncb.ncb_buffer + sizeof(ADAPTER_STATUS_));
-            for (size_t i = 0; i < write_n; i++) {
-                memcpy(nb[i].name, names[i].name, NCBNAMSZ_);
-                nb[i].name_num   = names[i].num;
-                nb[i].name_flags = names[i].flags;
+            if (oom) {
+                rc = NRC_NORES_;
+            } else {
+                auto *as = (ADAPTER_STATUS_ *)out.data();
+                memcpy(as->adapter_address, adapters[lana].mac, 6);
+                as->rev_major         = 3;
+                as->adapter_type      = 0xFE; /* Ethernet */
+                as->rev_minor         = 0;
+                as->free_ncbs         = 254;
+                as->max_cfg_ncbs      = 254;
+                as->max_ncbs          = 254;
+                as->max_dgram_size    = 512;
+                as->max_cfg_sess      = 254;
+                as->max_sess          = 254;
+                as->max_sess_pkt_size = 512;
+
+                size_t avail = (ncb.ncb_length - sizeof(ADAPTER_STATUS_)) / sizeof(NAME_BUFFER_);
+                size_t write_n = std::min(avail, names.size());
+                auto *nb = (NAME_BUFFER_ *)(out.data() + sizeof(ADAPTER_STATUS_));
+                for (size_t i = 0; i < write_n; i++) {
+                    memcpy(nb[i].name, names[i].name, NCBNAMSZ_);
+                    nb[i].name_num   = names[i].num;
+                    nb[i].name_flags = names[i].flags;
+                }
+                as->name_count = (WORD)write_n;
+                if (!tt_poke_copy(ncb.ncb_buffer, out.data(), out.size())) {
+                    rc = NRC_BADDR_;
+                    immediate_reject = true;
+                } else {
+                    rc = NRC_GOODRET_;
+                }
             }
-            as->name_count = (WORD)write_n;
-            rc = NRC_GOODRET_;
         }
     } else if (cmd == NCBADDNAME_ || cmd == NCBADDGRNAME_) {
         if (ncb.ncb_name[0] == '*') {
@@ -5597,7 +5619,7 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
                     }
                 }
             }
-            if (rc == NRC_GOODRET_) pncb->ncb_num = assigned_num;
+            if (rc == NRC_GOODRET_) (void)tt_poke_copy(&pncb->ncb_num, &assigned_num, sizeof assigned_num);
         }
     } else if (cmd == NCBDELNAME_) {
         UCHAR lana = ncb.ncb_lana_num;
@@ -5624,8 +5646,13 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             rc = NRC_BADDR_;
             immediate_reject = true;
         } else {
-            memset(ncb.ncb_buffer, 0, sizeof(SESSION_HEADER_));
-            rc = NRC_GOODRET_;
+            SESSION_HEADER_ sh{};
+            if (!tt_poke_copy(ncb.ncb_buffer, &sh, sizeof sh)) {
+                rc = NRC_BADDR_;
+                immediate_reject = true;
+            } else {
+                rc = NRC_GOODRET_;
+            }
         }
     } else if (cmd == NCBCANCEL_) {
         rc = NRC_CANOCCR_;
@@ -5637,8 +5664,8 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
         immediate_reject = true;
     }
 
-    pncb->ncb_retcode = rc;
-    pncb->ncb_cmd_cplt = rc;
+    (void)tt_poke_copy(&pncb->ncb_retcode, &rc, sizeof rc);
+    (void)tt_poke_copy(&pncb->ncb_cmd_cplt, &rc, sizeof rc);
     if (async && !immediate_reject) {
         if (ncb.ncb_event) {
             typedef BOOL (WINAPI *set_ev_t)(HANDLE);

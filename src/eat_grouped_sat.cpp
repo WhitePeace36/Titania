@@ -1008,23 +1008,24 @@ static WINAPI LONG tt_SaslGetProfilePackageW(WCHAR *profile_name, void **pkg_inf
 
 static const char *identify_sasl_token(void *p_input)
 {
-    if (!p_input || !tt_mem_readable(p_input, sizeof(sat_sec_buffer_desc))) {   /* Win11 26100 reads it blindly */
+    sat_sec_buffer_desc desc = {};
+    if (!p_input || !tt_peek_copy(&desc, p_input, sizeof(desc))) {   /* Win11 26100 reads it blindly */
         ULONG_PTR info[2] = { 0, (ULONG_PTR)p_input };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         return nullptr;
     }
-    sat_sec_buffer_desc desc = {};
-    memcpy(&desc, p_input, sizeof(desc));
-    if (desc.cBuffers == 0 || desc.cBuffers > 32 || !desc.pBuffers ||
-        !tt_mem_readable(desc.pBuffers, desc.cBuffers * sizeof(sat_sec_buffer)))
+    size_t buf_bytes = 0;
+    if (desc.cBuffers == 0 || !desc.pBuffers ||
+        !tt::checked_mul((size_t)desc.cBuffers, sizeof(sat_sec_buffer), &buf_bytes) ||
+        !tt_mem_readable(desc.pBuffers, buf_bytes))
         return nullptr;
     for (ULONG i = 0; i < desc.cBuffers; i++) {
         sat_sec_buffer b = {};
-        memcpy(&b, &desc.pBuffers[i], sizeof(b));
+        if (!tt_peek_copy(&b, &desc.pBuffers[i], sizeof(b))) return nullptr;
         if ((b.BufferType & 0x0FFF) != 2 /* SECBUFFER_TOKEN */ || !b.pvBuffer || b.cbBuffer < 2) continue;
-        size_t check = b.cbBuffer > 32 ? 32 : b.cbBuffer;
-        if (!tt_mem_readable(b.pvBuffer, check)) return nullptr;
-        const uint8_t *p = (const uint8_t *)b.pvBuffer;
+        uint8_t p[32] = {};
+        size_t check = b.cbBuffer > sizeof(p) ? sizeof(p) : b.cbBuffer;
+        if (!tt_peek_copy(p, b.pvBuffer, check)) return nullptr;
         if (check >= 8 && memcmp(p, "NTLMSSP\0", 8) == 0) return "NTLM";
         /* GSS-API InitialContextToken: 0x60 der-len 0x06 oidlen oid; Kerberos v5 or SPNEGO only */
         static const uint8_t krb5[] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02 };
@@ -1202,31 +1203,75 @@ static WINAPI BOOLEAN tt_SecpTranslateNameEx(const WCHAR *dns_domain, const WCHA
                                              ULONG supplied_fmt, const ULONG *desired_fmts,
                                              ULONG desired_count, WCHAR ***translated_out)
 {
-    std::u16string tmp;
-    if (dns_domain && !read_wstr(dns_domain, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    if (!read_wstr(name, tmp) || desired_count == 0 || desired_count > 64 ||
-        !desired_fmts || !tt_mem_readable(desired_fmts, (size_t)desired_count * sizeof(ULONG)) ||
+    std::u16string dom_tmp, name_tmp;
+    bool oom = false;
+    if (dns_domain && !tt_peek_guest_wstr(dns_domain, dom_tmp, false, &oom)) {
+        tt_set_last_error(oom ? ERR_OUTOFMEMORY_ : ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (!tt_peek_guest_wstr(name, name_tmp, false, &oom)) {
+        tt_set_last_error(oom ? ERR_OUTOFMEMORY_ : ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    size_t fmts_bytes = 0, arr_sz = 0;
+    if (desired_count == 0 || !desired_fmts ||
+        !tt::checked_mul((size_t)desired_count, sizeof(ULONG), &fmts_bytes) ||
+        !tt::checked_mul((size_t)desired_count, sizeof(WCHAR *), &arr_sz) ||
+        !tt_mem_readable(desired_fmts, fmts_bytes) ||
         !translated_out || !tt_mem_writable(translated_out, sizeof(*translated_out))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *translated_out = nullptr;
+    WCHAR **null_out = nullptr;
+    if (!tt_poke_copy(translated_out, &null_out, sizeof(null_out))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     auto tn = SAT_API("secur32", TranslateNameW, BOOLEAN, const WCHAR *, ULONG, ULONG, WCHAR *, ULONG *);
     if (!tn) return FALSE;
-    std::vector<std::u16string> results(desired_count);
+    std::vector<std::u16string> results;
+    if (!tt::try_vec_grow(results, desired_count)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    results.resize(desired_count);
+    std::vector<WCHAR> buf;
     size_t str_bytes = 0;
     for (ULONG i = 0; i < desired_count; i++) {
         ULONG dfmt = 0;
-        memcpy(&dfmt, &desired_fmts[i], sizeof(dfmt));
-        WCHAR buf[512] = {};
-        ULONG cch = 512;
-        if (!tn(name, supplied_fmt, dfmt, buf, &cch)) return FALSE;
-        size_t slen = tt_wcslen(buf);
-        results[i].assign((const char16_t *)buf, slen);
-        str_bytes += (slen + 1) * sizeof(WCHAR);
+        if (!tt_peek_copy(&dfmt, &desired_fmts[i], sizeof(dfmt))) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
+        ULONG cch = 0;
+        tn((const WCHAR *)name_tmp.c_str(), supplied_fmt, dfmt, nullptr, &cch);
+        if (cch == 0) return FALSE;
+        if (!tt::try_vec_grow(buf, cch)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
+        buf.resize(cch);
+        ULONG got = cch;
+        if (!tn((const WCHAR *)name_tmp.c_str(), supplied_fmt, dfmt, buf.data(), &got)) return FALSE;
+        size_t slen = 0;
+        while (slen < buf.size() && buf[slen] != 0) slen++;
+        if (!tt::try_str_reset_resize(results[i], slen)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
+        if (slen) memcpy(&results[i][0], buf.data(), slen * sizeof(WCHAR));
+        size_t entry_bytes = 0;
+        if (!tt::checked_mul(slen + 1u, sizeof(WCHAR), &entry_bytes) ||
+            !tt::checked_add(str_bytes, entry_bytes, &str_bytes)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
     }
-    size_t arr_sz = (size_t)desired_count * sizeof(WCHAR *);
-    size_t total = arr_sz + str_bytes;
+    size_t total = 0;
+    if (!tt::checked_add(arr_sz, str_bytes, &total)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
     uint8_t *blk = (uint8_t *)tt_heap_alloc(total, true);
     if (!blk) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     WCHAR **arr = (WCHAR **)blk;
@@ -1238,7 +1283,11 @@ static WINAPI BOOLEAN tt_SecpTranslateNameEx(const WCHAR *dns_domain, const WCHA
         memset(dst + results[i].size() * sizeof(WCHAR), 0, sizeof(WCHAR));
         dst += cb;
     }
-    *translated_out = arr;
+    if (!tt_poke_copy(translated_out, &arr, sizeof(arr))) {
+        tt_heap_free(blk);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     return TRUE;
 }
 

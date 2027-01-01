@@ -273,10 +273,16 @@ struct std_include final : ID3DInclude_ {
     HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) override
     {
         (void)type;
-        if (!name || !data || !bytes) return E_INVALIDARG_;
+        if (!name || !data || !bytes ||
+            !tt_mem_writable(data, sizeof(*data)) || !tt_mem_writable(bytes, sizeof(*bytes)))
+            return E_INVALIDARG_;
+        std::string name_a;
+        bool name_oom = false;
+        if (!tt_peek_guest_astr(name, name_a, false, &name_oom))
+            return name_oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
         /* #include "..." codepage inside HLSL source is unrecorded on Windows; keep main's UTF-8 decode. */
         std::u16string n;
-        if (!tt_utf8_to_u16(name, strlen(name), n)) return E_OUTOFMEMORY_;
+        if (!tt_utf8_to_u16(name_a.data(), name_a.size(), n)) return E_OUTOFMEMORY_;
         const std::u16string *dir = &base;
         for (auto *f : files) if (parent && f->buf == parent) dir = &f->dir;
         tt::TryBuf tmp;
@@ -309,9 +315,12 @@ struct std_include final : ID3DInclude_ {
         o->len = (UINT)sz;
         if (!try_dir_of((used_fallback || abs_n) ? n : path, o->dir)) { delete o; return E_OUTOFMEMORY_; }
         if (!tt::try_vec_grow(files, files.size() + 1)) { delete o; return E_OUTOFMEMORY_; }
+        const void *buf_out = o->buf;
+        if (!tt_poke_copy(data, &buf_out, sizeof(buf_out)) || !tt_poke_copy(bytes, &o->len, sizeof(o->len))) {
+            delete o;
+            return E_INVALIDARG_;
+        }
         files.push_back(o);
-        *data = o->buf;
-        *bytes = o->len;
         return S_OK;
     }
     HRESULT WINAPI Close(const void *data) override

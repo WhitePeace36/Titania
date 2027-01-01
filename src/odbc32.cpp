@@ -328,10 +328,8 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
         uintptr_t next_a = 0;
         if (__builtin_add_overflow((uintptr_t)p, item.size() + 1u, &next_a) || !next_a) return false;
         std::u16string w;
-        if (tt_acp_to_u16(item, w)) {
-            if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
-            out.push_back(std::move(w));
-        }
+        if (!tt_acp_to_u16(item, w) || !tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(std::move(w));
         p = (const char *)next_a;
     }
 }
@@ -4966,18 +4964,6 @@ static HKEY open_private_profile_section(HKEY root, const std::u16string &filena
     return rc == ERROR_SUCCESS ? hk : nullptr;
 }
 
-/* Simple INI helpers for SQLReadFileDSN / SQLWriteFileDSN */
-static std::string trim_ws(const std::string &s)
-{
-    size_t a = 0;
-    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-    size_t b = s.size();
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-    return s.substr(a, b - a);
-}
-
-static bool ieq_ascii(const std::string &a, const std::string &b) { return tt_ascii_ieq(a, b); }
-
 } /* anonymous namespace */
 
 static WINAPI BOOL tt_ODBCCPlApplet(LONG i, LONG j, void *p1, void *p2)
@@ -6303,17 +6289,23 @@ static bool read_file_dsn_raw(const char *path, tt::TryBuf &out)
     }
 }
 
-static void split_dsn_lines(const char *data, size_t len, std::vector<std::string> &lines)
+static void trim_dsn_span(const char *&p, size_t &n)
 {
-    size_t pos = 0;
-    while (pos < len) {
-        const char *nl_p = (const char *)memchr(data + pos, '\n', len - pos);
-        size_t end = nl_p ? (size_t)(nl_p - data) : len;
-        size_t trim_end = (end > pos && data[end - 1] == '\r') ? end - 1 : end;
-        lines.emplace_back(data + pos, trim_end - pos);
-        if (!nl_p) break;
-        pos = end + 1;
+    while (n && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { ++p; --n; }
+    while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\r' || p[n - 1] == '\n')) --n;
+}
+
+static bool ieq_dsn_span(const char *p, size_t n, const std::string &rhs)
+{
+    if (n != rhs.size()) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char a = static_cast<unsigned char>(p[i]);
+        unsigned char b = static_cast<unsigned char>(rhs[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
     }
+    return true;
 }
 
 static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName, LPCWSTR lpszKeyName, LPCWSTR lpszString)
@@ -6332,71 +6324,96 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
     if (lpszKeyName && !read_guest_wstr(lpszKeyName, SQL_NTS_, key)) return FALSE;
     if (lpszString && !read_guest_wstr(lpszString, SQL_NTS_, val)) return FALSE;
 
-    std::string win_path = tt_u16_to_utf8(fname);
+    std::string win_path, sec_u8, key_u8, val_u8;
+    if (!tt_u16_to_utf8(fname, win_path) || !tt_u16_to_utf8(app, sec_u8) ||
+        (lpszKeyName && !tt_u16_to_utf8(key, key_u8)) ||
+        (lpszString && !tt_u16_to_utf8(val, val_u8))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
     tt::Malloc<char> unix_path(tt_win_to_unix(win_path.c_str()));
     if (!unix_path.get()) { inst_push_error(ODBC_ERROR_INVALID_PATH_, u"Invalid path"); return FALSE; }
 
     /* Read existing lines via O_NONBLOCK + S_ISREG fallible helper. */
-    std::vector<std::string> lines;
-    {
-        tt::TryBuf raw;
-        if (!read_file_dsn_raw(unix_path.get(), raw)) {
-            if (errno != ENOENT) {
-                tt_set_last_error(errno == EACCES ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno));
-                inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to read file DSN");
-                return FALSE;
-            }
-        } else {
-            split_dsn_lines(raw.data(), raw.size(), lines);
-        }
+    tt::TryBuf raw;
+    if (!read_file_dsn_raw(unix_path.get(), raw) && errno != ENOENT) {
+        tt_set_last_error(errno == EACCES ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno));
+        inst_push_error(errno == ENOMEM ? ODBC_ERROR_OUT_OF_MEM_ : ODBC_ERROR_REQUEST_FAILED_, u"Failed to read file DSN");
+        return FALSE;
     }
 
-    std::string sec_u8 = tt_u16_to_utf8(app);
-    std::string key_u8 = tt_u16_to_utf8(key);
-    std::string val_u8 = tt_u16_to_utf8(val);
+    tt::TryBuf blob;
+    auto push_line = [&](const char *p, size_t n) -> bool {
+        return (!n || blob.append(p, n)) && blob.append("\r\n", 2);
+    };
+    auto push_kv = [&]() -> bool {
+        return (!key_u8.empty() ? blob.append(key_u8.data(), key_u8.size()) : true) &&
+               blob.append("=", 1) &&
+               (!val_u8.empty() ? blob.append(val_u8.data(), val_u8.size()) : true) &&
+               blob.append("\r\n", 2);
+    };
+    auto push_sec = [&]() -> bool {
+        return blob.append("[", 1) &&
+               (!sec_u8.empty() ? blob.append(sec_u8.data(), sec_u8.size()) : true) &&
+               blob.append("]\r\n", 3);
+    };
 
-    std::vector<std::string> out;
     bool in_sec = false, found_sec = false, wrote_key = false;
-    for (const auto &ln : lines) {
-        std::string t = trim_ws(ln);
-        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+    const char *data = raw.data();
+    size_t len = raw.size(), pos = 0;
+    while (pos < len) {
+        const char *nl_p = static_cast<const char *>(memchr(data + pos, '\n', len - pos));
+        size_t end = nl_p ? static_cast<size_t>(nl_p - data) : len;
+        size_t ln_len = (end > pos && data[end - 1] == '\r') ? (end - pos - 1) : (end - pos);
+        const char *ln_p = data + pos;
+        pos = nl_p ? (end + 1) : len;
+
+        const char *tp = ln_p;
+        size_t tn = ln_len;
+        trim_dsn_span(tp, tn);
+        if (tn >= 2 && tp[0] == '[' && tp[tn - 1] == ']') {
             if (in_sec && !wrote_key && lpszKeyName && lpszString) {
-                out.push_back(key_u8 + "=" + val_u8);
+                if (!push_kv()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory"); return FALSE; }
                 wrote_key = true;
             }
-            std::string name = trim_ws(t.substr(1, t.size() - 2));
-            in_sec = ieq_ascii(name, sec_u8);
+            const char *np = tp + 1;
+            size_t nn = tn - 2;
+            trim_dsn_span(np, nn);
+            in_sec = ieq_dsn_span(np, nn, sec_u8);
             if (in_sec) {
                 found_sec = true;
                 if (!lpszKeyName) continue; /* deleting section */
             }
-            out.push_back(ln);
+            if (!push_line(ln_p, ln_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory"); return FALSE; }
             continue;
         }
         if (in_sec) {
             if (!lpszKeyName) continue; /* deleting section */
-            size_t eq = ln.find('=');
-            if (eq != std::string::npos && ieq_ascii(trim_ws(ln.substr(0, eq)), key_u8)) {
-                if (lpszString) {
-                    out.push_back(key_u8 + "=" + val_u8);
-                    wrote_key = true;
+            const char *eq_p = static_cast<const char *>(memchr(ln_p, '=', ln_len));
+            if (eq_p) {
+                const char *kp = ln_p;
+                size_t kn = static_cast<size_t>(eq_p - ln_p);
+                trim_dsn_span(kp, kn);
+                if (ieq_dsn_span(kp, kn, key_u8)) {
+                    if (lpszString) {
+                        if (!push_kv()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory"); return FALSE; }
+                        wrote_key = true;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
-        out.push_back(ln);
+        if (!push_line(ln_p, ln_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory"); return FALSE; }
     }
     if (in_sec && !wrote_key && lpszKeyName && lpszString) {
-        out.push_back(key_u8 + "=" + val_u8);
+        if (!push_kv()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory"); return FALSE; }
         wrote_key = true;
     }
     if (!found_sec && lpszKeyName && lpszString) {
-        out.push_back("[" + sec_u8 + "]");
-        out.push_back(key_u8 + "=" + val_u8);
+        if (!push_sec() || !push_kv()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory"); return FALSE; }
     }
 
-    std::string blob;
-    for (const auto &ln : out) { blob += ln; blob += "\r\n"; }
     if (tt_save_replace(unix_path.get(), blob.data(), blob.size())) {
         tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
         inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to write file DSN");
@@ -6417,7 +6434,14 @@ static WINAPI BOOL tt_SQLWriteFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, L
     if (!lpszAppName || !read_guest_astr(lpszAppName, SQL_NTS_, a)) return FALSE;
     if (lpszKeyName && !read_guest_astr(lpszKeyName, SQL_NTS_, k)) return FALSE;
     if (lpszString && !read_guest_astr(lpszString, SQL_NTS_, v)) return FALSE;
-    std::u16string wf = a_to_u16(f), wa = a_to_u16(a), wk = a_to_u16(k), wv = a_to_u16(v);
+    std::u16string wf, wa, wk, wv;
+    if (!tt_acp_to_u16(f, wf) || !tt_acp_to_u16(a, wa) ||
+        (lpszKeyName && !tt_acp_to_u16(k, wk)) ||
+        (lpszString && !tt_acp_to_u16(v, wv))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
     return tt_SQLWriteFileDSNW(
         reinterpret_cast<LPCWSTR>(wf.c_str()), reinterpret_cast<LPCWSTR>(wa.c_str()),
         lpszKeyName ? reinterpret_cast<LPCWSTR>(wk.c_str()) : nullptr,
@@ -6427,7 +6451,12 @@ static WINAPI BOOL tt_SQLWriteFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, L
 static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string &app, const std::u16string &key, std::u16string &out_val)
 {
     out_val.clear();
-    std::string win_path = tt_u16_to_utf8(fname);
+    std::string win_path, sec_u8, key_u8;
+    if (!tt_u16_to_utf8(fname, win_path) || !tt_u16_to_utf8(app, sec_u8) || !tt_u16_to_utf8(key, key_u8)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return false;
+    }
     tt::Malloc<char> unix_path(tt_win_to_unix(win_path.c_str()));
     if (!unix_path.get()) {
         inst_push_error(ODBC_ERROR_INVALID_PATH_, u"Invalid path");
@@ -6437,25 +6466,45 @@ static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string 
     tt::TryBuf raw;
     if (!read_file_dsn_raw(unix_path.get(), raw)) {
         tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? 3u /* ERROR_PATH_NOT_FOUND */ : tt_errno_to_win(errno));
-        inst_push_error(ODBC_ERROR_INVALID_PATH_, u"File DSN not found");
+        inst_push_error(errno == ENOMEM ? ODBC_ERROR_OUT_OF_MEM_ : ODBC_ERROR_INVALID_PATH_, u"File DSN not found");
         return false;
     }
 
-    std::string sec_u8 = tt_u16_to_utf8(app);
-    std::string key_u8 = tt_u16_to_utf8(key);
     bool in_sec = false;
-    std::vector<std::string> lines;
-    split_dsn_lines(raw.data(), raw.size(), lines);
-    for (const auto &ln : lines) {
-        std::string t = trim_ws(ln);
-        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
-            in_sec = ieq_ascii(trim_ws(t.substr(1, t.size() - 2)), sec_u8);
+    const char *data = raw.data();
+    size_t len = raw.size(), pos = 0;
+    while (pos < len) {
+        const char *nl_p = static_cast<const char *>(memchr(data + pos, '\n', len - pos));
+        size_t end = nl_p ? static_cast<size_t>(nl_p - data) : len;
+        size_t ln_len = (end > pos && data[end - 1] == '\r') ? (end - pos - 1) : (end - pos);
+        const char *ln_p = data + pos;
+        pos = nl_p ? (end + 1) : len;
+
+        const char *tp = ln_p;
+        size_t tn = ln_len;
+        trim_dsn_span(tp, tn);
+        if (tn >= 2 && tp[0] == '[' && tp[tn - 1] == ']') {
+            const char *np = tp + 1;
+            size_t nn = tn - 2;
+            trim_dsn_span(np, nn);
+            in_sec = ieq_dsn_span(np, nn, sec_u8);
             continue;
         }
         if (!in_sec) continue;
-        size_t eq = ln.find('=');
-        if (eq != std::string::npos && ieq_ascii(trim_ws(ln.substr(0, eq)), key_u8)) {
-            out_val = tt_utf8_to_u16(trim_ws(ln.substr(eq + 1)));
+        const char *eq_p = static_cast<const char *>(memchr(ln_p, '=', ln_len));
+        if (!eq_p) continue;
+        const char *kp = ln_p;
+        size_t kn = static_cast<size_t>(eq_p - ln_p);
+        trim_dsn_span(kp, kn);
+        if (ieq_dsn_span(kp, kn, key_u8)) {
+            const char *vp = eq_p + 1;
+            size_t vn = static_cast<size_t>((ln_p + ln_len) - vp);
+            trim_dsn_span(vp, vn);
+            if (!tt_utf8_to_u16(vp, vn, out_val)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+                return false;
+            }
             return true;
         }
     }
@@ -6511,10 +6560,20 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
         inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid parameter string");
         return FALSE;
     }
-    std::u16string val_w;
-    if (!read_file_dsn_u16(a_to_u16(f), a_to_u16(a), a_to_u16(k), val_w)) return FALSE;
+    std::u16string wf, wa, wk, val_w;
+    if (!tt_acp_to_u16(f, wf) || !tt_acp_to_u16(a, wa) || !tt_acp_to_u16(k, wk)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
+    if (!read_file_dsn_u16(wf, wa, wk, val_w)) return FALSE;
 
-    std::string val = u16_to_a(val_w);
+    std::string val;
+    if (!tt_u16_to_acp(val_w, val)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
     WORD len = static_cast<WORD>(std::min<size_t>(val.size(), 65534));
     if (pcbString) {
         if (!tt_probe_write(pcbString, sizeof(WORD)) || !odbc_poke_val(pcbString, len)) {

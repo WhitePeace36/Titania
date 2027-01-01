@@ -1781,16 +1781,21 @@ struct MemWinRtBuffer final : IBuffer_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
+        GUID g{};
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IBuffer) {
-            AddRef(); *out = static_cast<IBuffer_ *>(this); return S_OK;
+            void *iface = static_cast<IBuffer_ *>(this);
+            AddRef();
+            if (!tt_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            return S_OK;
         }
         if (g == IID_IBufferByteAccess) {
-            AddRef(); *out = static_cast<IBufferByteAccess_ *>(&ba); return S_OK;
+            void *iface = static_cast<IBufferByteAccess_ *>(&ba);
+            AddRef();
+            if (!tt_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            return S_OK;
         }
         return E_NOINTERFACE;
     }

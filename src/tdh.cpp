@@ -1377,48 +1377,36 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
                                               const tdh_payload_filter_predicate *preds, void **out_filter)
 {
     constexpr ULONG MAX_PAYLOAD_PREDICATES = 8;
-    if (!provider || !tt_mem_readable(provider, sizeof(*provider)) ||
-        !desc || !tt_mem_readable(desc, sizeof(*desc)) ||
+    GUID prov_snap{};
+    tdh_event_descriptor desc_snap{};
+    if (!provider || !tt_peek_copy(&prov_snap, provider, sizeof prov_snap) ||
+        !desc || !tt_peek_copy(&desc_snap, desc, sizeof desc_snap) ||
         !count || count > MAX_PAYLOAD_PREDICATES ||
         !preds || !tt_mem_readable(preds, (size_t)count * sizeof(*preds)) ||
         !out_filter || !tt_mem_writable(out_filter, sizeof(*out_filter)))
         return ERROR_INVALID_PARAMETER;
-    if (!out_filter || !tt_poke(out_filter, (void *)nullptr)) return ERROR_INVALID_PARAMETER;
+    if (!tt_poke(out_filter, (void *)nullptr)) return ERROR_INVALID_PARAMETER;
     std::vector<SavedPredicate> saved;
-    saved.reserve(count);
+    if (!tt::try_vec_grow(saved, count)) return ERROR_NOT_ENOUGH_MEMORY;
     for (ULONG i = 0; i < count; i++) {
-        tdh_payload_filter_predicate pred;
-        memcpy(&pred, &preds[i], sizeof pred);
+        tdh_payload_filter_predicate pred{};
+        if (!tt_peek_copy(&pred, &preds[i], sizeof pred)) return ERROR_INVALID_PARAMETER;
         std::u16string fn_w, vl_w;
         bool fn_oom = false, vl_oom = false;
         if (!pred.FieldName || !tt_peek_guest_wstr(pred.FieldName, fn_w, false, &fn_oom) || fn_w.empty() || fn_w.size() > 0x7FFFFFFFu)
             return fn_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
         if (!pred.Value || !tt_peek_guest_wstr(pred.Value, vl_w, false, &vl_oom) || vl_w.size() > 0x7FFFFFFFu)
             return vl_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
-        char *fn = tt_w2u((const WCHAR *)fn_w.data(), (int)fn_w.size());
-        char *vl = vl_w.empty() ? nullptr : tt_w2u((const WCHAR *)vl_w.data(), (int)vl_w.size());
         SavedPredicate sp = { {}, pred.CompareOp, {} };
-        bool ok = true;
-        if (fn) {
-            size_t n = strlen(fn);
-            ok = tt::try_str_reset_resize(sp.field, n);
-            if (ok && n) memcpy(&sp.field[0], fn, n);
-        }
-        if (ok && vl) {
-            size_t n = strlen(vl);
-            ok = tt::try_str_reset_resize(sp.value, n);
-            if (ok && n) memcpy(&sp.value[0], vl, n);
-        }
-        free(fn);
-        free(vl);
-        if (!ok) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_u16_to_utf8(fn_w, sp.field) || !tt_u16_to_utf8(vl_w, sp.value))
+            return ERROR_NOT_ENOUGH_MEMORY;
         saved.push_back(std::move(sp));
     }
     TdhPayloadFilter *f = new (std::nothrow) TdhPayloadFilter();
     if (!f) return ERROR_NOT_ENOUGH_MEMORY;
     f->magic = PAYLOAD_FILTER_MAGIC;
-    memcpy(&f->provider, provider, sizeof f->provider);
-    memcpy(&f->desc, desc, sizeof f->desc);
+    f->provider = prov_snap;
+    f->desc = desc_snap;
     f->match_any = match_any;
     f->preds = std::move(saved);
     bool inserted = false;

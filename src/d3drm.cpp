@@ -9267,7 +9267,6 @@ public:
         (void)obj_id;
         if (load_cb_raw && !tt_code_callable(load_cb_raw)) return D3DRMERR_BADVALUE_;
         if (tex_cb_raw && !tt_code_callable(tex_cb_raw)) return D3DRMERR_BADVALUE_;
-        if (num_iids > 256u) return E_INVALIDARG;
         if (num_iids && !tt_probe_read_array(iids, num_iids, sizeof(GUID *))) return E_INVALIDARG;
         bool has_mb = false, has_fr = false;
         GUID want_mb_guid = {}, want_fr_guid = {};

@@ -769,10 +769,16 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBuffer_) {
-            AddRef(); *ppv = static_cast<IBuffer_ *>(this); return S_OK;
+            void *iface = static_cast<IBuffer_ *>(this);
+            AddRef();
+            if (!tt_poke_copy(ppv, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            return S_OK;
         }
         if (id == IID_IBufferByteAccess_) {
-            AddRef(); *ppv = static_cast<IBufferByteAccess_ *>(&ba_); return S_OK;
+            void *iface = static_cast<IBufferByteAccess_ *>(&ba_);
+            AddRef();
+            if (!tt_poke_copy(ppv, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            return S_OK;
         }
         return E_NOINTERFACE;
     }

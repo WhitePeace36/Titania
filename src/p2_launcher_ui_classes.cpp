@@ -1293,14 +1293,13 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
                 return E_OUTOFMEMORY;
             }
             size_t bytes = 0;
+            snap->ptrs.resize(cDimension);
             if (!animations || !tt::checked_mul((size_t)cDimension, sizeof(tt::IUnknown *), &bytes) ||
-                !tt_mem_readable(animations, bytes)) {
+                !tt_mem_readable(animations, bytes) || !tt_peek_copy(snap->ptrs.data(), animations, bytes)) {
                 snap_undo.end();
                 delete snap;
                 return E_POINTER;
             }
-            snap->ptrs.resize(cDimension);
-            memcpy(snap->ptrs.data(), animations, bytes);
             HRESULT hr = S_OK;
             for (UINT i = 0; i < cDimension; i++) {
                 hr = fill_curve_one(snap->ptrs[i], snap->vals[i]);

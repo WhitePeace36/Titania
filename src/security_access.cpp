@@ -9,6 +9,7 @@
 #include "nls.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/str_conv.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
@@ -1601,29 +1602,35 @@ void tt_spawn_token_drop(void *held) { token_unref((token *)held); }
 
 static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { return create_process_token(tok, app, cmd, pa, ta, inh, flags, env, dir, si, pi); }
-bool tt_ansi_cmdline_refused(const char *cmdline, const WCHAR *c);   /* spawn.cpp */
 static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const char *dir, void *si, void *pi)
 {   /* STARTUPINFOA and the environment block as CreateProcessA (spawn.cpp) passes them */
-    WCHAR *c = cmd ? tt_acp2w(cmd, -1) : NULL;
-    if (cmd && !c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (tt_ansi_cmdline_refused(cmd, c)) { free(c); return FALSE; }
-    tt::UnwindUndo c_undo(c, free);
-    WCHAR *a = app ? tt_acp2w(app, -1) : NULL;
-    tt::UnwindUndo a_undo(a, free);
-    WCHAR *d = dir ? tt_acp2w(dir, -1) : NULL;
-    tt::UnwindUndo d_undo(d, free);
-    if ((app && !a) || (dir && !d)) {
-        d_undo.end(); free(d);
-        a_undo.end(); free(a);
-        c_undo.end(); free(c);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
+    auto peek_acp = [](const char *p, std::string &a_out, std::u16string &w_out) -> bool {
+        bool oom = false;
+        if (!tt_peek_guest_astr(p, a_out, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+            return false;
+        }
+        if (!tt_acp_to_u16(a_out, w_out)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        return true;
+    };
+    std::string cmd_a, app_a, dir_a;
+    std::u16string cmd_w, app_w, dir_w;
+    if (cmd) {
+        if (!peek_acp(cmd, cmd_a, cmd_w)) return FALSE;
+        if (cmd_w.size() > 32766) {
+            tt_set_last_error(cmd_a.size() < 0xFFFF ? ERROR_INVALID_PARAMETER : 206 /* ERROR_FILENAME_EXCED_RANGE */);
+            return FALSE;
+        }
     }
-    BOOL r = create_process_token(tok, a, c, pa, ta, inh, flags, env, d, si, pi);
-    d_undo.end(); free(d);
-    a_undo.end(); free(a);
-    c_undo.end(); free(c);
-    return r;
+    if (app && !peek_acp(app, app_a, app_w)) return FALSE;
+    if (dir && !peek_acp(dir, dir_a, dir_w)) return FALSE;
+    return create_process_token(tok, app ? (const WCHAR *)app_w.c_str() : NULL,
+                                cmd ? (WCHAR *)cmd_w.data() : NULL,
+                                pa, ta, inh, flags, env,
+                                dir ? (const WCHAR *)dir_w.c_str() : NULL, si, pi);
 }
 static WINAPI BOOL tt_CreateProcessWithTokenW(HANDLE tok, DWORD logon, const WCHAR *app, WCHAR *cmd, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 {

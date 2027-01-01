@@ -1722,37 +1722,47 @@ static bool parse_named_reg_key_u16(const std::u16string &full, HANDLE &hive_out
     return true;
 }
 
-static std::vector<BYTE> strip_inherited_aces_acl(const ACL_ *acl)
+static bool strip_inherited_aces_acl(const ACL_ *acl, std::vector<BYTE> &out)
 {
+    out.clear();
     std::vector<BYTE> kept;
     WORD cnt = 0;
     BYTE rev = 2;
     ACL_ h{};
     if (acl && tt_peek_copy(&h, acl, sizeof h) && h.AclSize >= sizeof h) {
         std::vector<BYTE> snap;
-        if (tt::try_vec_grow(snap, h.AclSize)) {
-            snap.resize(h.AclSize);
-            if (tt_peek_copy(snap.data(), acl, h.AclSize)) {
-                memcpy(snap.data(), &h, sizeof h);
-                const ACL_ *sacl = reinterpret_cast<const ACL_ *>(snap.data());
-                if (acl_ok(sacl, h)) {
-                    rev = h.AclRevision;
-                    const BYTE *p = snap.data() + sizeof(ACL_);
-                    for (WORD i = 0; i < h.AceCount; i++) {
-                        WORD sz = 0;
-                        memcpy(&sz, p + 2, 2);
-                        if (!(p[1] & 0x10u /* INHERITED_ACE */)) {
-                            if (!tt::try_vec_grow(kept, kept.size() + sz)) break;
-                            kept.insert(kept.end(), p, p + sz);
-                            cnt++;
-                        }
-                        p += sz;
+        if (!tt::try_vec_grow(snap, h.AclSize)) return false;
+        snap.resize(h.AclSize);
+        if (tt_peek_copy(snap.data(), acl, h.AclSize)) {
+            memcpy(snap.data(), &h, sizeof h);
+            const ACL_ *sacl = reinterpret_cast<const ACL_ *>(snap.data());
+            if (acl_ok(sacl, h)) {
+                rev = h.AclRevision;
+                const BYTE *p = snap.data() + sizeof(ACL_);
+                for (WORD i = 0; i < h.AceCount; i++) {
+                    WORD sz = 0;
+                    memcpy(&sz, p + 2, 2);
+                    if (!(p[1] & 0x10u /* INHERITED_ACE */)) {
+                        if (!tt::try_vec_grow(kept, kept.size() + sz)) return false;
+                        kept.insert(kept.end(), p, p + sz);
+                        cnt++;
                     }
+                    p += sz;
                 }
             }
         }
     }
-    return make_acl(kept, cnt, rev);
+    if (kept.size() > 0xFFFFu - sizeof(ACL_)) return false;
+    size_t total = sizeof(ACL_) + kept.size();
+    if (!tt::try_vec_grow(out, total)) return false;
+    out.resize(total);
+    ACL_ hdr{};
+    hdr.AclRevision = rev;
+    hdr.AclSize = (WORD)total;
+    hdr.AceCount = cnt;
+    memcpy(out.data(), &hdr, sizeof hdr);
+    if (!kept.empty()) memcpy(out.data() + sizeof(ACL_), kept.data(), kept.size());
+    return true;
 }
 
 static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
@@ -1793,8 +1803,9 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
             if (action == 3 /* TREE_SEC_INFO_RESET_KEEP_EXPLICIT */ && gnsi) {
                 void *old_d = nullptr, *old_sd = nullptr;
                 if (gnsi((const WCHAR *)cur.c_str(), obj_type, 4u, nullptr, nullptr, &old_d, nullptr, &old_sd) == 0) {
-                    kept_dacl = strip_inherited_aces_acl((const ACL_ *)old_d);
+                    bool ok = strip_inherited_aces_acl((const ACL_ *)old_d, kept_dacl);
                     if (old_sd) tt_heap_free(old_sd);
+                    if (!ok) return ERR_NOT_ENOUGH_MEMORY_;
                     child_dacl = (ACL_ *)kept_dacl.data();
                 } else {
                     child_dacl = (ACL_ *)const_cast<BYTE *>(empty_acl.data());
@@ -1808,8 +1819,9 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
             if (action == 3 && gnsi) {
                 void *old_s = nullptr, *old_sd = nullptr;
                 if (gnsi((const WCHAR *)cur.c_str(), obj_type, 8u, nullptr, nullptr, nullptr, &old_s, &old_sd) == 0) {
-                    kept_sacl = strip_inherited_aces_acl((const ACL_ *)old_s);
+                    bool ok = strip_inherited_aces_acl((const ACL_ *)old_s, kept_sacl);
                     if (old_sd) tt_heap_free(old_sd);
+                    if (!ok) return ERR_NOT_ENOUGH_MEMORY_;
                     child_sacl = (ACL_ *)kept_sacl.data();
                 } else {
                     child_sacl = (ACL_ *)const_cast<BYTE *>(empty_acl.data());

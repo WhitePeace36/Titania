@@ -28,6 +28,8 @@
 #include "util/fd_pass.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/keep_errno.h"
 #include "util/named_object.h"
 #include "util/open_eintr.h"
@@ -1974,22 +1976,25 @@ static WINAPI BOOL tt_AddIntegrityLabelToBoundaryDescriptor(HANDLE *bd, void *si
 /* an existing namespace (in any process of the prefix): NULL with ERROR_ALREADY_EXISTS, as Windows */
 static WINAPI HANDLE tt_CreatePrivateNamespaceW(void *sa, void *bd, LPCWSTR alias) { return pns_open(sa, bd, alias, true); }
 static WINAPI HANDLE tt_OpenPrivateNamespaceW(void *bd, LPCWSTR alias) { return pns_open(NULL, bd, alias, false); }
-static WINAPI HANDLE tt_CreatePrivateNamespaceA(void *sa, void *bd, LPCSTR alias)
+static HANDLE pns_open_a(void *sa, void *bd, LPCSTR alias, bool create)
 {
-    WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL;
-    if (alias && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    HANDLE h = pns_open(sa, bd, w, true);
-    free(w);
-    return h;
+    std::u16string w;
+    if (alias) {
+        std::string a;
+        bool oom = false;
+        if (!tt_peek_guest_astr(alias, a, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+            return NULL;
+        }
+        if (!tt_acp_to_u16(a, w)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+    }
+    return pns_open(sa, bd, alias ? (LPCWSTR)w.c_str() : NULL, create);
 }
-static WINAPI HANDLE tt_OpenPrivateNamespaceA(void *bd, LPCSTR alias)
-{
-    WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL;
-    if (alias && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    HANDLE h = pns_open(NULL, bd, w, false);
-    free(w);
-    return h;
-}
+static WINAPI HANDLE tt_CreatePrivateNamespaceA(void *sa, void *bd, LPCSTR alias) { return pns_open_a(sa, bd, alias, true); }
+static WINAPI HANDLE tt_OpenPrivateNamespaceA(void *bd, LPCSTR alias) { return pns_open_a(NULL, bd, alias, false); }
 /* PRIVATE_NAMESPACE_FLAG_DESTROY (1): nobody can open it any more (a new CreatePrivateNamespace makes another
  * one); the handles open on it and the objects in it stay */
 static void pns_forget(pns *n)
