@@ -3537,6 +3537,7 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
         return FALSE;
     }
     tt::U8 u(reinterpret_cast<const WCHAR *>(wstr_snap.c_str()));
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::string lname = lower(u.c_str());
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr, *owner = nullptr;
     ULONG roster = 0;

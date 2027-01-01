@@ -1052,8 +1052,9 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     /* CFFILE table */
     fci_patch32(cab, 16, (uint32_t)cab.size());
     for (const auto &fe : st->files) {
-        size_t need = 16u + fe.name.size() + 1u;
-        if (cab.size() > 0x7FFFFFFFull - need) {
+        size_t need = 0;
+        if (!tt::checked_add(fe.name.size(), (size_t)17u, &need) ||
+            need > 0x7FFFFFFFull || cab.size() > 0x7FFFFFFFull - need) {
             fci_set_erf(st, FCIERR_CAB_FILE, 0);
             return false;
         }

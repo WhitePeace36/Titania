@@ -450,6 +450,10 @@ bool peek_wstr_utf8(const WCHAR *w, std::string &out, bool *oom = nullptr)
     std::u16string ws;
     if (!tt_peek_guest_wstr(w, ws, false, oom)) return false;
     tt::U8 u(reinterpret_cast<const WCHAR *>(ws.c_str()));
+    if (!u.c_str()) {
+        if (oom) *oom = true;
+        return false;
+    }
     size_t len = strlen(u.c_str());
     if (!tt::try_str_reserve(out, len)) {
         if (oom) *oom = true;
@@ -874,6 +878,7 @@ public:
         if (!tt_peek_guest_wstr(fileName, fn, false, &oom))
             return oom ? E_OUTOFMEMORY : E_POINTER;
         tt::U8 u(reinterpret_cast<const WCHAR *>(fn.c_str()));
+        if (!u.c_str()) return E_OUTOFMEMORY;
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
         int fd = tt_open_eintr(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
