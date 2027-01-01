@@ -1304,7 +1304,9 @@ HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name) { return tt_LoadMenuW(inst
 static WINAPI HMENU tt_LoadMenuA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadMenuW(inst, (LPCWSTR)name);
-    tt::A16 w(name);
+    std::string snap;
+    if (!copy_flags_text_a(name, &snap)) return nullptr;
+    tt::A16 w(snap.c_str());
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return tt_LoadMenuW(inst, w.c_str());
 }

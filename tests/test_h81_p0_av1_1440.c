@@ -69,6 +69,10 @@ static void test_menu_ansi(void *ro_page, void *na_page)
     len = GetMenuStringA(m, 102, (LPSTR)ro_page, 64, MF_BYCOMMAND);
     CHECK(len == 0 && GetLastError() == ERROR_NOACCESS, "GetMenuStringA(ro_page) len=%d err=%lu", len, (unsigned long)GetLastError());
 
+    SetLastError(0);
+    HMENU lm = LoadMenuA(GetModuleHandleA(NULL), (LPCSTR)na_page);
+    CHECK(lm == NULL && GetLastError() == ERROR_NOACCESS, "LoadMenuA(na_page) lm=%p err=%lu", (void *)lm, (unsigned long)GetLastError());
+
     DestroyMenu(m);
 }
 
