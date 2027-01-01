@@ -28744,3 +28744,8 @@ src/rtworkq.cpp                        ^test_h70_p1_dlk_retire2_1440\b
 src/upnp.cpp                           ^test_h70_p1_dlk_retire2_1440\b
 src/wgi.cpp                            ^test_h70_p1_dlk_retire2_1440\b
 tests/test_h70_p1_dlk_retire2_1440.c   ^test_h70_p1_dlk_retire2_1440\b
+src/dsound_internal.h                  ^test_h70_p1_ds_mta_1440\b
+src/dsound.cpp                         ^test_h70_p1_ds_mta_1440\b
+src/dsound_ds.cpp                      ^test_h70_p1_ds_mta_1440\b
+src/dsound_capture.cpp                 ^test_h70_p1_ds_mta_1440\b
+tests/test_h70_p1_ds_mta_1440.c        ^test_h70_p1_ds_mta_1440\b

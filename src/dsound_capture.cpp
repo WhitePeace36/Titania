@@ -333,6 +333,7 @@ public:
         bool zero = false;
         ULONG r = dec_ref_cas(ref_, &zero);
         if (zero) iface_down();
+        ds_drain_retired_mta_cookies();
         return r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -346,6 +347,7 @@ public:
     }
     HRESULT WINAPI Initialize(const GUID *g) override
     {
+        ds_drain_retired_mta_cookies();
         if (mm) return DSERR_ALREADYINITIALIZED;
         HRESULT hr = find_endpoint(1 /* eCapture */, g, &mm, &guid);
         if (hr != DS_OK_) return hr;
@@ -447,6 +449,7 @@ public:
         bool zero = false;
         ULONG r = dec_ref_cas(ref_, &zero);
         if (zero) iface_down();
+        ds_drain_retired_mta_cookies();
         return r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -462,6 +465,7 @@ public:
     HRESULT WINAPI Initialize(const GUID *cg, const GUID *rg, const DSCBUFFERDESC *cdesc, const DSBUFFERDESC *rdesc, HWND hwnd,
                               DWORD level, IDirectSoundCaptureBuffer **cbuf, IDirectSoundBuffer **rbuf) override
     {
+        ds_drain_retired_mta_cookies();
         if (ds) return DSERR_ALREADYINITIALIZED;
         if (!cdesc || !rdesc || !cbuf || !rbuf ||
             !tt_mem_writable(cbuf, sizeof(*cbuf)) || !tt_mem_writable(rbuf, sizeof(*rbuf))) return E_INVALIDARG;
@@ -528,6 +532,7 @@ HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out)
 /* dsound's class factories answer a NULL result pointer with DSERR_INVALIDPARAM (Wine's propset.c) */
 template <class T> HRESULT make(T *o, const GUID &iid, void **out)
 {
+    ds_drain_retired_mta_cookies();
     if (!tt_probe_out_ptr(out)) { if (o) o->Release(); return E_INVALIDARG; }
     if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
@@ -893,6 +898,7 @@ TT_COM_CLASS(DirectSoundFullDuplex, CLSID_DirectSoundFullDuplex, create_fd)
 
 static HRESULT ds_create(const GUID *guid, IDirectSound **out, tt::IUnknown *outer, bool v8)
 {
+    ds_drain_retired_mta_cookies();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
     IDirectSound *zero = nullptr;
     if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
@@ -923,6 +929,7 @@ static WINAPI HRESULT tt_DirectSoundCaptureEnumerateA(DSENUMCALLBACKA cb, void *
 }
 static HRESULT dsc_create(const GUID *guid, IDirectSoundCapture **out, tt::IUnknown *outer)
 {
+    ds_drain_retired_mta_cookies();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
     /* aggregation is refused before the result is touched (Wine's Windows-verified capture.c test_COM;
      * bug: the pointer was cleared) */
@@ -943,6 +950,7 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
                                                      HWND hwnd, DWORD level, IDirectSoundFullDuplex **out, IDirectSoundCaptureBuffer **cbuf,
                                                      IDirectSoundBuffer **rbuf, tt::IUnknown *outer)
 {
+    ds_drain_retired_mta_cookies();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
     IDirectSoundFullDuplex *zero = nullptr;
     if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
@@ -976,6 +984,7 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
 /* a DSDEVID_* alias -> its endpoint GUID; active endpoint GUIDs come back unchanged; GUID_NULL / unknown GUIDs -> DSERR_NODRIVER */
 static WINAPI HRESULT tt_GetDeviceID(const GUID *src, GUID *dst)
 {
+    ds_drain_retired_mta_cookies();
     if (!src || !dst || !tt_mem_readable(src, sizeof(*src)) || !tt_mem_writable(dst, sizeof(*dst)))
         return DSERR_INVALIDPARAM;
     const GUID want = *src;
@@ -994,9 +1003,14 @@ static WINAPI HRESULT tt_GetDeviceID(const GUID *src, GUID *dst)
     if (d) d->Release();
     return hr == DS_OK_ ? DS_OK_ : DSERR_NODRIVER;
 }
-static WINAPI HRESULT tt_ds_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_ds_DllCanUnloadNow(void)
+{
+    ds_drain_retired_mta_cookies();
+    return S_FALSE;
+}
 static WINAPI HRESULT tt_ds_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
+    ds_drain_retired_mta_cookies();
     if (!tt_probe_out_ptr(out)) return E_INVALIDARG;   /* DSERR_INVALIDPARAM (Wine's propset.c) */
     GUID c{}, i{};
     if (!tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &i)) return E_INVALIDARG;

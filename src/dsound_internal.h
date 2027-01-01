@@ -6,7 +6,6 @@
 #include "util/audio_keep.h"
 #include "util/com_box.h"
 #include "util/known_wait.h"
-#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -740,6 +739,7 @@ public:
 };
 
 constexpr uint64_t ONE = 1ull << 32;
+inline void ds_drain_retired_mta_cookies(void);
 
 class Buffer final : public IDirectSoundBuffer {
 public:
@@ -851,6 +851,7 @@ public:
         bool zero = false;
         ULONG r = dec_ref_cas(ref_, &zero);   /* the primary buffer's count stops at 0 (it belongs to the device) */
         if (zero) iface_down();
+        ds_drain_retired_mta_cookies();
         return r;
     }
     HRESULT WINAPI GetCaps(DSBCAPS *caps) override;
@@ -888,9 +889,13 @@ struct DsMtaCookieNode {
     void *cookie;
     DsMtaCookieNode *next;
 };
-inline DsMtaCookieNode *g_ds_retired_mta_cookies = nullptr;
-inline void ds_drain_retired_mta_cookies(void);
-inline tt_retire_drain_hook g_ds_mta_drain_hook = { ds_drain_retired_mta_cookies, nullptr, 0u, 0u };
+extern DsMtaCookieNode *g_ds_retired_mta_cookies;
+WINAPI __attribute__((noinline, cold)) void ds_drain_retired_mta_cookies_slow(void);
+inline void ds_drain_retired_mta_cookies(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_ACQUIRE) != nullptr, 0))
+        ds_drain_retired_mta_cookies_slow();
+}
 inline void ds_retire_mta_cookie_list(DsMtaCookieNode *list)
 {
     if (!list) return;
@@ -899,43 +904,12 @@ inline void ds_retire_mta_cookie_list(DsMtaCookieNode *list)
     DsMtaCookieNode *h = __atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_RELAXED);
     do { tail->next = h; }
     while (!__atomic_compare_exchange_n(&g_ds_retired_mta_cookies, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ds_mta_drain_hook);
 }
 inline void ds_retire_mta_cookie_push(DsMtaCookieNode *node)
 {
     DsMtaCookieNode *h = __atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_RELAXED);
     do { node->next = h; }
     while (!__atomic_compare_exchange_n(&g_ds_retired_mta_cookies, &h, node, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ds_mta_drain_hook);
-}
-inline void ds_drain_retired_mta_list(void *p)
-{
-    auto *list = static_cast<DsMtaCookieNode *>(p);
-    if (!list) return;
-    typedef HRESULT (WINAPI *dec_t)(void *);
-    auto dec = (dec_t)TT_DS_CACHED_BUILTIN_("ole32", "CoDecrementMTAUsage");
-    while (list) {
-        DsMtaCookieNode *cur = list;
-        list = cur->next;
-        cur->next = nullptr;
-        void *c = cur->cookie;
-        delete cur;
-        if (dec && c) {
-            tt::UnwindUndo rest(list, [](void *q) { ds_retire_mta_cookie_list(static_cast<DsMtaCookieNode *>(q)); }, /*at_end=*/true);
-            dec(c);
-            rest.end();
-        }
-    }
-}
-inline void ds_drain_retired_mta_cookies(void)
-{
-    if (__builtin_expect(!__atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_ds_mta_drain_hook);
-        return;
-    }
-    DsMtaCookieNode *list = __atomic_exchange_n(&g_ds_retired_mta_cookies, (DsMtaCookieNode *)nullptr, __ATOMIC_ACQ_REL);
-    ds_drain_retired_mta_list(list);
 }
 inline void ds_retire_mta_cookie_cb(void *p)
 {
@@ -961,6 +935,7 @@ public:
         bool zero = false;
         ULONG r = dec_ref_cas(ref_, &zero);
         if (zero) iface_down();
+        ds_drain_retired_mta_cookies();
         return r;
     }
     ~DSound()
@@ -974,7 +949,6 @@ public:
             if (auto dec = (dec_t)TT_DS_CACHED_BUILTIN_("ole32", "CoDecrementMTAUsage")) dec(c);
         };
         DsMtaCookieNode *node = cookie ? new (std::nothrow) DsMtaCookieNode{ cookie, nullptr } : nullptr;
-        if (node) tt_retire_drain_register(&g_ds_mta_drain_hook);
         /* Keep implicit MTA alive until mixer shutdown and buffer/device release complete (SIB-MTA-5). */
         tt::UnwindUndo undo_mta(node, ds_retire_mta_cookie_cb, /*at_end=*/true);
         tt::UnwindUndo undo_mta_oom((!node && cookie) ? cookie : nullptr, +drop_mta);

@@ -740,6 +740,41 @@ void Device::release()
 WINAPI void DSound::iface_up_slow() { duplex_iface_up(owner); }
 WINAPI void DSound::iface_down_slow() { if (owner) duplex_iface_down(owner); else delete this; }
 
+DsMtaCookieNode *g_ds_retired_mta_cookies = nullptr;
+/* Drained strictly from unlocked DirectSound entry points (never inside TT_RETIRE_DRAIN_HOOK,
+ * as CoDecrementMTAUsage -> tt_com_revoke_apartment(0) invokes guest COM Release / FreeLibrary). */
+WINAPI __attribute__((noinline, cold)) void ds_drain_retired_mta_cookies_slow(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, [](void *q) {
+        ds_retire_mta_cookie_list(static_cast<DsMtaCookieNode *>(q));
+    }, /*at_end=*/true);
+    DsMtaCookieNode *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_ds_retired_mta_cookies, (DsMtaCookieNode *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    if (!list) { repush.end(); return; }
+    typedef HRESULT (WINAPI *dec_t)(void *);
+    static void *dec_slot_ = nullptr;
+    auto dec = (dec_t)tt_cached_builtin(&dec_slot_, "ole32", "CoDecrementMTAUsage");
+    while (list) {
+        DsMtaCookieNode *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush.held(list);
+        }
+        void *c = cur->cookie;
+        delete cur;
+        if (dec && c) dec(c);
+    }
+    repush.end();
+}
+
 [[gnu::noinline, gnu::cold]] void Buffer::destroy(void *p)
 {
     auto *self = static_cast<Buffer *>(p);
@@ -1577,6 +1612,7 @@ HRESULT WINAPI TT_NOSP Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 HRESULT WINAPI TT_NOSP Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 {
     (void)r1;
+    ds_drain_retired_mta_cookies();
     HRESULT hr = DS_OK_;
     bool started = false, wake;
     fx_lock.lock();
@@ -1608,6 +1644,7 @@ HRESULT WINAPI TT_NOSP Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 
 HRESULT WINAPI TT_NOSP Buffer::Stop()
 {
+    ds_drain_retired_mta_cookies();
     DsGuard l(dev->lock);
     if (primary) { playing = false; return DS_OK_; }
     stop_locked(true);

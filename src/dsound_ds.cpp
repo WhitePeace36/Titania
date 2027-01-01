@@ -338,6 +338,7 @@ HRESULT WINAPI Listener3D::CommitDeferredSettings()
 
 HRESULT WINAPI DSound::Initialize(const GUID *guid)
 {
+    ds_drain_retired_mta_cookies();
     if (dev) return DSERR_ALREADYINITIALIZED;
     IMMDevice_ *mm = nullptr;
     GUID g;
@@ -363,6 +364,7 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
 
 HRESULT WINAPI DSound::GetCaps(DSCAPS *c)
 {
+    ds_drain_retired_mta_cookies();
     if (!dev) return DSERR_UNINITIALIZED;
     DWORD size = 0;
     if (!c || !tt_peek_u32(&c->dwSize, &size) || size < sizeof(DSCAPS)) return DSERR_INVALIDPARAM;
@@ -379,6 +381,7 @@ HRESULT WINAPI DSound::GetCaps(DSCAPS *c)
 
 HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer)
 {
+    ds_drain_retired_mta_cookies();
     if (!dev) return DSERR_UNINITIALIZED;
     if (!desc || !out) return DSERR_INVALIDPARAM;
     DWORD dsz = 0;
@@ -478,6 +481,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
 
 HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoundBuffer **out)
 {
+    ds_drain_retired_mta_cookies();
     if (!dev) return DSERR_UNINITIALIZED;
     if (!src || !out) return DSERR_INVALIDPARAM;
     IDirectSoundBuffer *null_out = nullptr;
@@ -524,6 +528,7 @@ HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoun
 HRESULT WINAPI DSound::SetCooperativeLevel(HWND hwnd, DWORD level)
 {
     (void)hwnd;
+    ds_drain_retired_mta_cookies();
     if (!dev) return DSERR_UNINITIALIZED;
     if (level < DSSCL_NORMAL || level > DSSCL_WRITEPRIMARY) return DSERR_INVALIDPARAM;
     DsGuard l(dev->lock);
@@ -549,6 +554,7 @@ HRESULT WINAPI DSound::SetCooperativeLevel(HWND hwnd, DWORD level)
 
 HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
 {
+    ds_drain_retired_mta_cookies();
     if (!cb || !tt_code_callable((void *)cb)) return DSERR_INVALIDPARAM;
     IMMDeviceEnumerator_ *en = enumerator();
     if (!en) return DS_OK_;
