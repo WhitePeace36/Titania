@@ -28548,3 +28548,6 @@ src/mfplat.cpp                         ^test_h65_p3_seh_msg_1440\b
 src/mfsession.cpp                      ^test_h65_p3_seh_msg_1440\b
 src/process_suspend.cpp                ^test_h65_p3_seh_msg_1440\b
 tests/test_h65_p3_seh_msg_1440.c       ^test_h65_p3_seh_msg_1440\b
+src/mshtml_dom.cpp                     ^test_sib_stl_t4c_1440\b
+src/p2_web_script_classes.cpp          ^test_sib_stl_t4c_1440\b
+tests/test_sib_stl_t4c_1440.c          ^test_sib_stl_t4c_1440\b

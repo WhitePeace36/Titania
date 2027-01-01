@@ -524,6 +524,7 @@ public:
             dst = cur_ + used_;
             used_ += need;
         } else {
+            if (!tt::try_vec_grow(slabs_, slabs_.size() + 1u)) return nullptr;
             size_t slab_w = need > 4096 ? need : 4096;
             WCHAR *slab = static_cast<WCHAR *>(tt_heap_alloc(slab_w * sizeof(WCHAR), false));
             if (!slab) return nullptr;
@@ -1183,6 +1184,30 @@ static BSTR alloc_bstr_acp_len(const char *s, size_t len)
 
 static bool ascii_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 static bool ascii_ieq_cstr(const std::u16string &a, const char *b) { return b && tt_u16_ascii_ieq(a, b); }
+static inline bool p2s_try_assign_u16(std::u16string &dst, const std::u16string &src) noexcept
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst.assign(src.data(), src.size());
+    return true;
+}
+static inline bool p2s_try_append_u16(std::u16string &dst, const char16_t *s, size_t n) noexcept
+{
+    if (!n) return true;
+    size_t need = 0;
+    if (__builtin_add_overflow(dst.size(), n, &need) || !tt::try_str_reserve(dst, need)) return false;
+    dst.append(s, n);
+    return true;
+}
+static inline bool p2s_try_append_u16(std::u16string &dst, const std::u16string &s) noexcept
+{
+    return p2s_try_append_u16(dst, s.data(), s.size());
+}
+static inline bool p2s_try_lower_u16(const std::u16string &src, std::u16string &out) noexcept
+{
+    if (!p2s_try_assign_u16(out, src)) return false;
+    for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+    return true;
+}
 
 static HRESULT unwrap_byref_readonly(const VARIANT *src, VARIANT *out);
 
@@ -2255,8 +2280,9 @@ class DictionaryObj final : public IDictionary_ {
             return h;
         }
     };
-    static bool make_index_key(const DictKeyNorm &kn, LONG compare_mode, DictIndexKey *out)
+    static bool make_index_key(const DictKeyNorm &kn, LONG compare_mode, DictIndexKey *out, bool *oom = nullptr)
     {
+        if (oom) *oom = false;
         out->kind = kn.kind;
         out->bits = 0;
         out->str.clear();
@@ -2273,9 +2299,13 @@ class DictionaryObj final : public IDictionary_ {
         case DictKeyNorm::K_PTR:
             out->bits = (uint64_t)kn.ptr;
             return true;
-        case DictKeyNorm::K_STR:
-            out->str = (compare_mode == 1 || compare_mode == 2) ? tt_u16_ascii_lower(kn.str) : kn.str;
+        case DictKeyNorm::K_STR: {
+            bool ok = (compare_mode == 1 || compare_mode == 2)
+                    ? p2s_try_lower_u16(kn.str, out->str)
+                    : p2s_try_assign_u16(out->str, kn.str);
+            if (!ok) { if (oom) *oom = true; return false; }
             return true;
+        }
         }
         return false;
     }
@@ -2498,10 +2528,10 @@ class DictionaryObj final : public IDictionary_ {
         delete self;
     }
 
-    std::list<Entry>::iterator find_locked(const DictKeyNorm &kn)
+    std::list<Entry>::iterator find_locked(const DictKeyNorm &kn, bool *oom = nullptr)
     {
         DictIndexKey ik;
-        if (!make_index_key(kn, compare_mode_, &ik)) return entries_.end();
+        if (!make_index_key(kn, compare_mode_, &ik, oom)) return entries_.end();
         auto it = index_.find(ik);
         if (it != index_.end()) return it->second;
         /* VT_EMPTY bridges numeric 0 and empty string (but NOT VT_NULL; 0 does not match ""). */
@@ -2525,12 +2555,23 @@ class DictionaryObj final : public IDictionary_ {
         }
         return entries_.end();
     }
-    void push_entry_locked(DictKeyNorm &&kn, VarBox &&kb, VarBox &&vb)
+    bool push_entry_locked(DictKeyNorm &&kn, VarBox &kb, VarBox &vb)
     {
         DictIndexKey ik;
-        bool indexable = make_index_key(kn, compare_mode_, &ik);
-        entries_.push_back({ next_seq_++, std::move(kn), std::move(kb), std::move(vb) });
+        bool oom = false;
+        bool indexable = make_index_key(kn, compare_mode_, &ik, &oom);
+        if (oom || !tt::try_alloc_probe(sizeof(Entry) + 64u)) return false;
+        std::list<Entry> tmp;
+        tmp.push_back({ next_seq_++, std::move(kn), std::move(kb), std::move(vb) });
+        if (indexable && !tt::try_hash_insert_probe(index_)) {
+            /* Return boxes to caller so COM Release runs off-lock. */
+            kb = std::move(tmp.front().key);
+            vb = std::move(tmp.front().val);
+            return false;
+        }
+        entries_.splice(entries_.end(), tmp);
         if (indexable) index_.emplace(std::move(ik), std::prev(entries_.end()));
+        return true;
     }
 
     static HRESULT copy_deref(VARIANT *dst, const VARIANT *src)
@@ -2736,16 +2777,20 @@ public:
         kb = VarBox(kh);
 
         VarBox old_v;
+        HRESULT res = S_OK;
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        auto it = find_locked(kn);
-        if (it != entries_.end()) {
+        auto it = find_locked(kn, &oom);
+        if (oom) {
+            res = E_OUTOFMEMORY;
+        } else if (it != entries_.end()) {
             old_v.swap(it->val);
             it->val = std::move(vb);
         } else {
-            push_entry_locked(std::move(kn), std::move(kb), std::move(vb));
+            if (!push_entry_locked(std::move(kn), kb, vb)) res = E_OUTOFMEMORY;
         }
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI get_Item(VARIANT *Key, VARIANT *pRetItem) override
     {
@@ -2769,14 +2814,18 @@ public:
         if (!empty_vb) { tt_probe_poke_copy(pRetItem, &out_v, sizeof(out_v)); return E_OUTOFMEMORY; }
 
         VarBox found_vb;
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        auto it = find_locked(kn);
-        if (it != entries_.end()) {
-            found_vb = it->val;
-        } else {
-            push_entry_locked(std::move(kn), std::move(kb), std::move(empty_vb));
+        auto it = find_locked(kn, &oom);
+        if (!oom) {
+            if (it != entries_.end()) {
+                found_vb = it->val;
+            } else {
+                if (!push_entry_locked(std::move(kn), kb, empty_vb)) oom = true;
+            }
         }
         pthread_mutex_unlock(&mu_);
+        if (oom) { tt_probe_poke_copy(pRetItem, &out_v, sizeof(out_v)); return E_OUTOFMEMORY; }
 
         if (!found_vb) return disp_set_variant(pRetItem, out_v, S_OK); /* VT_EMPTY */
         VarHolder *fh = pin_varbox(refs, found_vb);
@@ -2808,15 +2857,19 @@ public:
         refs.give(kh);
         kb = VarBox(kh);
 
-        bool dup = false;
+        HRESULT res = S_OK;
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        if (find_locked(kn) != entries_.end()) {
-            dup = true;
+        auto it = find_locked(kn, &oom);
+        if (oom) {
+            res = E_OUTOFMEMORY;
+        } else if (it != entries_.end()) {
+            res = CTL_E_KEY_ALREADY_EXISTS_;
         } else {
-            push_entry_locked(std::move(kn), std::move(kb), std::move(vb));
+            if (!push_entry_locked(std::move(kn), kb, vb)) res = E_OUTOFMEMORY;
         }
         pthread_mutex_unlock(&mu_);
-        return dup ? CTL_E_KEY_ALREADY_EXISTS_ : S_OK;
+        return res;
     }
     HRESULT WINAPI get_Count(LONG *pCount) override
     {
@@ -2836,9 +2889,11 @@ public:
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        VARIANT_BOOL ex = (find_locked(kn) != entries_.end()) ? VARIANT_TRUE : VARIANT_FALSE;
+        VARIANT_BOOL ex = (find_locked(kn, &oom) != entries_.end()) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
         return p2s_poke(pExists, ex) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Items(VARIANT *pItemsArray) override
@@ -2879,22 +2934,33 @@ public:
 
         VarBox old_kb;
         HRESULT res = S_OK;
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        auto it = find_locked(kn_old);
-        if (it == entries_.end()) {
+        auto it = find_locked(kn_old, &oom);
+        if (oom) {
+            res = E_OUTOFMEMORY;
+        } else if (it == entries_.end()) {
             res = CTL_E_ELEMENT_NOT_FOUND_;
         } else {
-            auto dup = find_locked(kn_new);
-            if (dup != entries_.end() && dup != it) {
+            auto dup = find_locked(kn_new, &oom);
+            if (oom) {
+                res = E_OUTOFMEMORY;
+            } else if (dup != entries_.end() && dup != it) {
                 res = CTL_E_KEY_ALREADY_EXISTS_;
             } else {
-                DictIndexKey ok;
-                if (make_index_key(it->norm, compare_mode_, &ok)) index_.erase(ok);
-                old_kb.swap(it->key);
-                it->norm = std::move(kn_new);
-                it->key = std::move(new_kb);
-                DictIndexKey nk;
-                if (make_index_key(it->norm, compare_mode_, &nk)) index_.emplace(std::move(nk), it);
+                DictIndexKey ok, nk;
+                bool oom1 = false, oom2 = false;
+                bool has_ok = make_index_key(it->norm, compare_mode_, &ok, &oom1);
+                bool has_nk = make_index_key(kn_new, compare_mode_, &nk, &oom2);
+                if (oom1 || oom2 || (has_nk && !tt::try_hash_insert_probe(index_))) {
+                    res = E_OUTOFMEMORY;
+                } else {
+                    if (has_ok) index_.erase(ok);
+                    old_kb.swap(it->key);
+                    it->norm = std::move(kn_new);
+                    it->key = std::move(new_kb);
+                    if (has_nk) index_.emplace(std::move(nk), it);
+                }
             }
         }
         pthread_mutex_unlock(&mu_);
@@ -2930,18 +2996,26 @@ public:
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
         VarBox old_k, old_v;
-        bool removed = false;
+        bool removed = false, oom = false;
         pthread_mutex_lock(&mu_);
-        auto it = find_locked(kn);
-        if (it != entries_.end()) {
+        auto it = find_locked(kn, &oom);
+        if (!oom && it != entries_.end()) {
             DictIndexKey ok;
-            if (make_index_key(it->norm, compare_mode_, &ok)) index_.erase(ok);
+            bool oom_ok = false;
+            if (make_index_key(it->norm, compare_mode_, &ok, &oom_ok)) {
+                index_.erase(ok);
+            } else if (oom_ok) {
+                for (auto ix = index_.begin(); ix != index_.end(); ++ix) {
+                    if (ix->second == it) { index_.erase(ix); break; }
+                }
+            }
             old_k.swap(it->key);
             old_v.swap(it->val);
             entries_.erase(it);
             removed = true;
         }
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
         return removed ? S_OK : CTL_E_ELEMENT_NOT_FOUND_;
     }
     HRESULT WINAPI RemoveAll() override
@@ -3039,6 +3113,10 @@ class FileTextStreamObj final : public ITextStream_ {
             eof_ = true;
             return false;
         }
+        if (!tt::try_vec_grow(rbuf_, (size_t)got + 1u)) {
+            eof_ = true;
+            return false;
+        }
         rbuf_.assign(tmp, tmp + got);
         return true;
     }
@@ -3056,7 +3134,10 @@ class FileTextStreamObj final : public ITextStream_ {
             rbuf_.clear();
             rpos_ = 0;
             if (!fill_locked()) return -1;
-            if (has_carry) rbuf_.insert(rbuf_.begin(), carry);
+            if (has_carry) {
+                if (!tt::try_vec_grow(rbuf_, rbuf_.size() + 1u)) { eof_ = true; return -1; }
+                rbuf_.insert(rbuf_.begin(), carry);
+            }
             if (rbuf_.size() < 2) { eof_ = true; return -1; }
         }
         return (int)((uint16_t)rbuf_[rpos_] | ((uint16_t)rbuf_[rpos_ + 1] << 8));
@@ -3418,7 +3499,7 @@ public:
         }
         LONG chunk_lines = Lines < 2048 ? Lines : 2048;
         std::u16string w;
-        w.reserve((size_t)chunk_lines * 2);
+        if (!tt::try_str_reserve(w, (size_t)chunk_lines * 2u)) return E_OUTOFMEMORY;
         for (LONG i = 0; i < chunk_lines; i++) { w.push_back('\r'); w.push_back('\n'); }
         pthread_mutex_lock(&mu_);
         HRESULT hr = S_OK;
@@ -5636,7 +5717,12 @@ class WshCollectionObj final : public IWshCollection_ {
     }
 
 public:
-    void add_entry(std::u16string k, std::u16string v) { items_.emplace_back(std::move(k), std::move(v)); }
+    bool add_entry(std::u16string k, std::u16string v)
+    {
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) return false;
+        items_.emplace_back(std::move(k), std::move(v));
+        return true;
+    }
     explicit WshCollectionObj(bool special_folders = false) : special_folders_(special_folders)
     {
         if (special_folders_) {
@@ -7387,6 +7473,10 @@ public:
                 return (HRESULT)0x80070055u /* ERROR_ALREADY_ASSIGNED */;
             }
         }
+        if (!tt::try_vec_grow(drives_, drives_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         drives_.emplace_back(std::move(loc), std::move(rem));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -7411,12 +7501,18 @@ public:
         if (!out_Enum || !tt_mem_writable(out_Enum, sizeof(void *))) return E_POINTER;
         auto *col = new (std::nothrow) WshCollectionObj(false);
         if (!col) { *out_Enum = nullptr; return E_OUTOFMEMORY; }
+        bool ok = true;
         pthread_mutex_lock(&mu_);
         for (const auto &d : drives_) {
-            col->add_entry({}, d.first);
-            col->add_entry({}, d.second);
+            std::u16string a, b;
+            if (!p2s_try_assign_u16(a, d.first) || !p2s_try_assign_u16(b, d.second) ||
+                !col->add_entry({}, std::move(a)) || !col->add_entry({}, std::move(b))) {
+                ok = false;
+                break;
+            }
         }
         pthread_mutex_unlock(&mu_);
+        if (!ok) { col->Release(); *out_Enum = nullptr; return E_OUTOFMEMORY; }
         *out_Enum = col;
         return S_OK;
     }
@@ -7431,6 +7527,10 @@ public:
                 pthread_mutex_unlock(&mu_);
                 return (HRESULT)0x80070055u;
             }
+        }
+        if (!tt::try_vec_grow(printers_, printers_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
         }
         printers_.emplace_back(std::move(loc), std::move(rem));
         pthread_mutex_unlock(&mu_);
@@ -7456,12 +7556,18 @@ public:
         if (!out_Enum || !tt_mem_writable(out_Enum, sizeof(void *))) return E_POINTER;
         auto *col = new (std::nothrow) WshCollectionObj(false);
         if (!col) { *out_Enum = nullptr; return E_OUTOFMEMORY; }
+        bool ok = true;
         pthread_mutex_lock(&mu_);
         for (const auto &p : printers_) {
-            col->add_entry({}, p.first);
-            col->add_entry({}, p.second);
+            std::u16string a, b;
+            if (!p2s_try_assign_u16(a, p.first) || !p2s_try_assign_u16(b, p.second) ||
+                !col->add_entry({}, std::move(a)) || !col->add_entry({}, std::move(b))) {
+                ok = false;
+                break;
+            }
         }
         pthread_mutex_unlock(&mu_);
+        if (!ok) { col->Release(); *out_Enum = nullptr; return E_OUTOFMEMORY; }
         *out_Enum = col;
         return S_OK;
     }
@@ -7480,6 +7586,10 @@ public:
         if (!safe_read_wstr(PrinterPath, &pr, false) || pr.empty() || !safe_read_wstr(PortName, &po, true))
             return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(printers_, printers_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         printers_.emplace_back(std::move(po), std::move(pr));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -9913,7 +10023,13 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     ScriptDispatchObj *next_waiting_ = nullptr; /* of Release */
     ScriptDispatchObj *running_ = nullptr; /* of a CallFrame: the VBScript Function or Property Get it runs (proc_name_ is its name) */
 
-    void enter_live_locked(std::vector<ScriptDispatchObj *> &v) { live_place_ = (uint32_t)v.size(); v.push_back(this); }
+    bool enter_live_locked(std::vector<ScriptDispatchObj *> &v)
+    {
+        if (!tt::try_vec_grow(v, v.size() + 1u)) return false;
+        live_place_ = (uint32_t)v.size();
+        v.push_back(this);
+        return true;
+    }
     void leave_live_locked(std::vector<ScriptDispatchObj *> &v)   /* (bug: a search from the front, slower with each object that lives) */
     {
         v[live_place_] = v.back();
@@ -9955,19 +10071,22 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         pthread_mutex_destroy(&mu_);
     }
 
-    std::u16string index_key(const std::u16string &nm) const
-    {
-        return is_vbs() ? script_ascii_lower(nm) : nm;
-    }
-
     int find_prop_locked(const std::u16string &nm, bool ci) const
     {
-        if (is_vbs() || !ci) {
-            auto it = name_index_.find(is_vbs() ? script_ascii_lower(nm) : nm);
+        if (!is_vbs() && !ci) {
+            auto it = name_index_.find(nm);
             if (it != name_index_.end() && !props_[it->second].deleted) return (int)it->second;
             return -1;
         }
-        /* Rare case-insensitive lookup on a case-sensitive JScript object: preserve first-match order */
+        if (is_vbs()) {
+            std::u16string lo;
+            if (p2s_try_lower_u16(nm, lo)) {
+                auto it = name_index_.find(lo);
+                if (it != name_index_.end() && !props_[it->second].deleted) return (int)it->second;
+                return -1;
+            }
+        }
+        /* Rare case-insensitive lookup on a case-sensitive JScript object (or VBS OOM fallback): preserve first-match order */
         for (size_t i = 0; i < props_.size(); i++) {
             if (props_[i].deleted) continue;
             if (script_ieq(props_[i].name, nm)) return (int)i;
@@ -9996,16 +10115,30 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     void maybe_compact_props_locked()
     {
         if (deleted_count_ < 32 || deleted_count_ * 2 < props_.size()) return;
+        std::u16string lk;
+        if (is_vbs()) {
+            size_t max_len = 0;
+            for (const auto &pr : props_)
+                if (!pr.deleted && pr.name.size() > max_len) max_len = pr.name.size();
+            if (!tt::try_str_reserve(lk, max_len)) return;
+        }
         size_t w = 0;
-        name_index_.clear();
         for (size_t i = 0; i < props_.size(); i++) {
             if (props_[i].deleted) continue;
-            if (w != i) props_[w] = std::move(props_[i]);
-            name_index_[index_key(props_[w].name)] = w;
+            if (w != i) {
+                props_[w] = std::move(props_[i]);
+                if (is_vbs()) {
+                    p2s_try_lower_u16(props_[w].name, lk);
+                    auto it = name_index_.find(lk);
+                    if (it != name_index_.end()) it->second = w;
+                } else {
+                    auto it = name_index_.find(props_[w].name);
+                    if (it != name_index_.end()) it->second = w;
+                }
+            }
             w++;
         }
         props_.resize(w);
-        if (props_.capacity() > 64 && props_.capacity() > w * 4) props_.shrink_to_fit();
         deleted_count_ = 0;
         props_compacted_ = true;
     }
@@ -10017,7 +10150,18 @@ class ScriptDispatchObj final : public IDispatchEx_ {
             deleted_count_++;
         }
         old.swap(props_[idx].val);
-        name_index_.erase(index_key(props_[idx].name));
+        if (is_vbs()) {
+            std::u16string lo;
+            if (p2s_try_lower_u16(props_[idx].name, lo)) {
+                name_index_.erase(lo);
+            } else {
+                for (auto it = name_index_.begin(); it != name_index_.end(); ++it) {
+                    if (it->second == idx) { name_index_.erase(it); break; }
+                }
+            }
+        } else {
+            name_index_.erase(props_[idx].name);
+        }
         maybe_compact_props_locked();
     }
 
@@ -10044,8 +10188,7 @@ public:
         }
         if (state_ && !state_->is_vbscript) {
             pthread_mutex_lock(&state_->mu);
-            enter_live_locked(state_->js_live_objects);
-            js_tracked_ = 1;
+            if (enter_live_locked(state_->js_live_objects)) js_tracked_ = 1;
             pthread_mutex_unlock(&state_->mu);
         }
     }
@@ -10057,11 +10200,12 @@ public:
         std::vector<VarBox> vals;
         ComBox<ScriptDispatchObj> pr, cl, ev;
         pthread_mutex_lock(&mu_);
-        vals.reserve(props_.size() + 1);
-        for (const auto &p : props_) {
-            if (!p.deleted && p.val) vals.push_back(p.val);
+        if (tt::try_vec_grow(vals, props_.size() + 1u)) {
+            for (const auto &p : props_) {
+                if (!p.deleted && p.val) vals.push_back(p.val);
+            }
+            if (prim_val_) vals.push_back(prim_val_);
         }
-        if (prim_val_) vals.push_back(prim_val_);
         pr = proto_;
         cl = closure_scope_;
         ev = eval_scope_;
@@ -10162,11 +10306,12 @@ public:
                   ULONG start_line = 0, ULONG end_line = 0, std::vector<bool> byval = {}, LONG start_col = 0)
     {
         size_t arity = params.size();
+        std::u16string body_copy = body;
         ComBox<ScriptDispatchObj> cbox;
         if (closure) { closure->AddRef(); cbox = adopt_com(closure); }
         ComBox<ScriptDispatchObj> old_c;
         pthread_mutex_lock(&mu_);
-        proc_body_ = body;
+        proc_body_ = std::move(body_copy);
         proc_params_ = std::move(params);
         proc_byval_ = std::move(byval);
         proc_is_expr_ = is_expr;
@@ -10205,10 +10350,10 @@ public:
     }
     void set_date_ms(double ms) { pthread_mutex_lock(&mu_); date_ms_ = ms; pthread_mutex_unlock(&mu_); }
     double date_ms() { pthread_mutex_lock(&mu_); double d = date_ms_; pthread_mutex_unlock(&mu_); return d; }
-    std::u16string proc_name_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_name_; pthread_mutex_unlock(&mu_); return s; }
-    std::u16string proc_body_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_body_; pthread_mutex_unlock(&mu_); return s; }
+    std::u16string proc_name_copy() { std::u16string s; pthread_mutex_lock(&mu_); (void)p2s_try_assign_u16(s, proc_name_); pthread_mutex_unlock(&mu_); return s; }
+    std::u16string proc_body_copy() { std::u16string s; pthread_mutex_lock(&mu_); (void)p2s_try_assign_u16(s, proc_body_); pthread_mutex_unlock(&mu_); return s; }
     void set_proc_raw_src(std::u16string s) { pthread_mutex_lock(&mu_); proc_raw_src_ = std::move(s); pthread_mutex_unlock(&mu_); }
-    std::u16string proc_raw_src_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_raw_src_; pthread_mutex_unlock(&mu_); return s; }
+    std::u16string proc_raw_src_copy() { std::u16string s; pthread_mutex_lock(&mu_); (void)p2s_try_assign_u16(s, proc_raw_src_); pthread_mutex_unlock(&mu_); return s; }
     LONG refcount() const { return __atomic_load_n(&refs_, __ATOMIC_ACQUIRE); }
     void set_builtin_math_max() { builtin_id_ = JSB_MATH_MAX; is_builtin_native_ = true; }
     void set_builtin_native() { is_builtin_native_ = true; }
@@ -10273,21 +10418,22 @@ public:
     }
     std::u16string custom_type_name()
     {
+        std::u16string s;
         pthread_mutex_lock(&mu_);
-        auto s = custom_type_name_;
+        (void)p2s_try_assign_u16(s, custom_type_name_);
         pthread_mutex_unlock(&mu_);
         return s;
     }
-    void set_vbs_default_member(const std::u16string &nm) { pthread_mutex_lock(&mu_); vbs_default_member_ = nm; pthread_mutex_unlock(&mu_); }
-    std::u16string vbs_default_member() { pthread_mutex_lock(&mu_); std::u16string s = vbs_default_member_; pthread_mutex_unlock(&mu_); return s; }
+    void set_vbs_default_member(const std::u16string &nm) { std::u16string c = nm; pthread_mutex_lock(&mu_); vbs_default_member_ = std::move(c); pthread_mutex_unlock(&mu_); }
+    std::u16string vbs_default_member() { std::u16string s; pthread_mutex_lock(&mu_); (void)p2s_try_assign_u16(s, vbs_default_member_); pthread_mutex_unlock(&mu_); return s; }
     bool try_addref() { return try_addref_atomic(&refs_); }
     void track_vbs_instance()
     {
         if (!state_) return;
         pthread_mutex_lock(&state_->mu);
         if (!__atomic_load_n(&vbs_tracked_, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&vbs_tracked_, 1, __ATOMIC_RELEASE);
-            enter_live_locked(state_->vbs_live_instances);
+            if (enter_live_locked(state_->vbs_live_instances))
+                __atomic_store_n(&vbs_tracked_, 1, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&state_->mu);
     }
@@ -10387,6 +10533,11 @@ public:
         ComBox<ScriptDispatchObj> box = adopt_com(fn);
         ComBox<ScriptDispatchObj> old;
         bool ci = is_vbs();
+        std::u16string nm_copy, ik;
+        bool prep_ok = p2s_try_assign_u16(nm_copy, nm) &&
+                       (ci ? p2s_try_lower_u16(nm, ik) : p2s_try_assign_u16(ik, nm));
+        VARIANT ev; tt_VariantInit(&ev);
+        VarBox empty_vb = adopt_var(ev);
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, ci);
         if (idx >= 0) {
@@ -10394,12 +10545,12 @@ public:
             if (is_set) old.swap(pr.prop_set_fn), pr.prop_set_fn = std::move(box);
             else old.swap(pr.prop_let_fn), pr.prop_let_fn = std::move(box);
             if (declared) pr.is_declared = true;
-        } else {
+        } else if (prep_ok && tt::try_vec_grow(props_, props_.size() + 1u) &&
+                   tt::try_hash_insert_probe(name_index_)) {
             Prop pr;
             pr.id = next_id_++;
-            pr.name = nm;
-            VARIANT ev; tt_VariantInit(&ev);
-            pr.val = adopt_var(ev);
+            pr.name = std::move(nm_copy);
+            pr.val = std::move(empty_vb);
             pr.gen = ++write_seq_;
             pr.is_declared = declared;
             pr.is_func = true;
@@ -10407,7 +10558,7 @@ public:
             if (is_set) pr.prop_set_fn = std::move(box);
             else pr.prop_let_fn = std::move(box);
             props_.push_back(std::move(pr));
-            name_index_[index_key(nm)] = props_.size() - 1;
+            name_index_.emplace(std::move(ik), props_.size() - 1);
         }
         pthread_mutex_unlock(&mu_);
     }
@@ -10427,8 +10578,15 @@ public:
     const std::u16string &kind() const { return kind_; }
     std::vector<std::u16string> proc_params_copy()
     {
+        std::vector<std::u16string> p;
         pthread_mutex_lock(&mu_);
-        auto p = proc_params_;
+        if (tt::try_vec_grow(p, proc_params_.size())) {
+            for (const auto &s : proc_params_) {
+                std::u16string sc;
+                if (!p2s_try_assign_u16(sc, s)) break;
+                p.push_back(std::move(sc));
+            }
+        }
         pthread_mutex_unlock(&mu_);
         return p;
     }
@@ -10464,7 +10622,11 @@ public:
         std::vector<std::u16string> keys;
         pthread_mutex_lock(&mu_);
         for (const auto &pr : props_) {
-            if (!pr.deleted && (pr.enumerable || others_too)) keys.push_back(pr.name);
+            if (!pr.deleted && (pr.enumerable || others_too)) {
+                std::u16string kc;
+                if (!p2s_try_assign_u16(kc, pr.name) || !tt::try_vec_grow(keys, keys.size() + 1u)) break;
+                keys.push_back(std::move(kc));
+            }
         }
         pthread_mutex_unlock(&mu_);
         return keys;
@@ -10569,6 +10731,7 @@ public:
             }
             if (!shadowed) mapped[k] = params[k];
         }
+        std::vector<std::u16string> mapped2 = mapped;
         aobj->AddRef();
         ComBox<ScriptDispatchObj> abox = adopt_com(aobj);
         this->AddRef();
@@ -10577,7 +10740,7 @@ public:
         pthread_mutex_lock(&mu_);
         old_a.swap(args_alias_);
         args_alias_ = std::move(abox);
-        alias_names_ = mapped;
+        alias_names_ = std::move(mapped2);
         pthread_mutex_unlock(&mu_);
         pthread_mutex_lock(&aobj->mu_);
         old_f.swap(aobj->args_alias_);
@@ -10706,8 +10869,12 @@ public:
         VarBox vb = adopt_var(copy);
         VarBox old;
         bool ci = is_vbs();
+        std::u16string nm_copy, ik;
+        bool prep_ok = p2s_try_assign_u16(nm_copy, nm) &&
+                       (ci ? p2s_try_lower_u16(nm, ik) : p2s_try_assign_u16(ik, nm));
         ComBox<ScriptDispatchObj> mirror_target;
         std::u16string mirror_key;
+        size_t mirror_idx = SIZE_MAX;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, ci);
         if (idx >= 0) {
@@ -10721,10 +10888,11 @@ public:
             pr.gen = ++write_seq_;
             if (declared) pr.is_declared = true;
             if (is_func) { pr.is_func = true; pr.is_sub = is_sub; pr.params = std::move(params); }
-        } else {
+        } else if (prep_ok && tt::try_vec_grow(props_, props_.size() + 1u) &&
+                   tt::try_hash_insert_probe(name_index_)) {
             Prop pr;
             pr.id = next_id_++;
-            pr.name = nm;
+            pr.name = std::move(nm_copy);
             pr.val = std::move(vb);
             pr.gen = ++write_seq_;
             pr.is_declared = declared;
@@ -10733,14 +10901,13 @@ public:
             pr.enumerable = enumerable;
             pr.params = std::move(params);
             props_.push_back(std::move(pr));
-            name_index_[index_key(nm)] = props_.size() - 1;
+            name_index_.emplace(std::move(ik), props_.size() - 1);
         }
         if (sync_alias && args_alias_ && !alias_names_.empty()) {
             if (kind_ == u"CallFrame") {
                 for (size_t k = 0; k < alias_names_.size(); k++) {
                     if (!alias_names_[k].empty() && alias_names_[k] == nm) {
-                        char kb[32]; snprintf(kb, sizeof kb, "%zu", k);
-                        mirror_key = tt_ascii_to_u16(kb);
+                        mirror_idx = k;
                         mirror_target = args_alias_;
                         break;
                     }
@@ -10754,12 +10921,15 @@ public:
                     if (k >= alias_names_.size()) { digits = false; break; }
                 }
                 if (digits && (nm.size() == 1 || nm[0] != '0') && k < alias_names_.size() && !alias_names_[k].empty()) {
-                    mirror_key = alias_names_[k];
-                    mirror_target = args_alias_;
+                    if (p2s_try_assign_u16(mirror_key, alias_names_[k])) mirror_target = args_alias_;
                 }
             }
         }
         pthread_mutex_unlock(&mu_);
+        if (mirror_idx != SIZE_MAX) {
+            char kb[32]; snprintf(kb, sizeof kb, "%zu", mirror_idx);
+            mirror_key = tt_ascii_to_u16(kb);
+        }
         if (mirror_target && mirror_target->ptr && !mirror_key.empty()) {
             mirror_target->ptr->set_member_impl(mirror_key, val, false, false, false, {}, false, true, false);
         }
@@ -10912,29 +11082,50 @@ public:
         *ppTInfo = nullptr;
         if (iTInfo != 0) return DISP_E_BADINDEX_;
         std::vector<ScriptTypeMember> vars, funcs;
-        std::unordered_set<std::u16string> seen_lower;
+        std::u16string tname;
         bool vbs = is_vbs();
+        bool oom = false;
         pthread_mutex_lock(&mu_);
         for (const auto &pr : props_) {
             if (pr.deleted || !pr.is_declared) continue;
-            if (!vbs) {
-                std::u16string lo = script_ascii_lower(pr.name);
-                if (!seen_lower.insert(std::move(lo)).second) {
-                    pthread_mutex_unlock(&mu_);
-                    return TYPE_E_AMBIGUOUSNAME_;
-                }
-            }
             ScriptTypeMember m;
             m.memid = pr.id;
-            m.name = pr.name;
             m.is_func = pr.is_func;
             m.is_sub = pr.is_sub;
-            m.params = pr.params;
-            if (pr.is_func) funcs.push_back(std::move(m));
-            else vars.push_back(std::move(m));
+            if (!p2s_try_assign_u16(m.name, pr.name) ||
+                !tt::try_vec_grow(m.params, pr.params.size())) {
+                oom = true;
+                break;
+            }
+            for (const auto &ps : pr.params) {
+                std::u16string psc;
+                if (!p2s_try_assign_u16(psc, ps)) { oom = true; break; }
+                m.params.push_back(std::move(psc));
+            }
+            if (oom) break;
+            auto &dst = pr.is_func ? funcs : vars;
+            if (!tt::try_vec_grow(dst, dst.size() + 1u)) { oom = true; break; }
+            dst.push_back(std::move(m));
         }
-        std::u16string tname = custom_type_name_;
+        if (!oom && !p2s_try_assign_u16(tname, custom_type_name_)) oom = true;
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
+        if (!vbs) {
+            std::unordered_set<std::u16string> seen_lower;
+            auto check_dups = [&](const std::vector<ScriptTypeMember> &vec) -> HRESULT {
+                for (const auto &m : vec) {
+                    std::u16string lo;
+                    if (!p2s_try_lower_u16(m.name, lo) || !tt::try_hash_insert_probe(seen_lower))
+                        return E_OUTOFMEMORY;
+                    if (!seen_lower.insert(std::move(lo)).second) return TYPE_E_AMBIGUOUSNAME_;
+                }
+                return S_OK;
+            };
+            HRESULT dhr = check_dups(vars);
+            if (dhr < 0) return dhr;
+            dhr = check_dups(funcs);
+            if (dhr < 0) return dhr;
+        }
         if (tname.empty()) tname = vbs ? u"VBScriptTypeInfo" : u"JScriptTypeInfo";
         return poke_com(ppTInfo, new (std::nothrow) ScriptTypeInfoObj(std::move(tname),
                                                         lcid, std::move(vars), std::move(funcs)));
@@ -12563,10 +12754,11 @@ static void script_collect_garbage(const std::shared_ptr<ScriptRuntimeState> &st
     protos[3] = st->str_proto; protos[4] = st->num_proto; protos[5] = st->bool_proto;
     protos[6] = st->err_proto; protos[7] = st->date_proto; protos[8] = st->regexp_proto;
     protos[9] = st->enum_proto; protos[10] = st->vbarray_proto;
-    subs = st->sub_protos;
-    pinned.reserve(st->js_live_objects.size());
-    for (ScriptDispatchObj *o : st->js_live_objects) {
-        if (o && o->try_addref()) pinned.push_back(adopt_com(o));
+    if (tt::try_vec_grow(subs, st->sub_protos.size())) subs = st->sub_protos;
+    if (tt::try_vec_grow(pinned, st->js_live_objects.size())) {
+        for (ScriptDispatchObj *o : st->js_live_objects) {
+            if (o && o->try_addref()) pinned.push_back(adopt_com(o));
+        }
     }
     pthread_mutex_unlock(&st->mu);
 
@@ -12889,12 +13081,20 @@ static bool script_resolve_host_dispid(const std::shared_ptr<ScriptRuntimeState>
     if (FAILED(id_hr)) return false;
     *out_id = id;
     if (st && !item_name.empty()) {
-        pthread_mutex_lock(&st->mu);
-        for (auto &ni : st->named_items) {
-            bool eq = st->is_vbscript ? script_ieq(ni.name, item_name) : (ni.name == item_name);
-            if (eq) { ni.dispid_cache[key] = id; break; }
+        std::u16string key_copy;
+        if (p2s_try_assign_u16(key_copy, key)) {
+            pthread_mutex_lock(&st->mu);
+            for (auto &ni : st->named_items) {
+                bool eq = st->is_vbscript ? script_ieq(ni.name, item_name) : (ni.name == item_name);
+                if (eq) {
+                    auto cit = ni.dispid_cache.find(key_copy);
+                    if (cit != ni.dispid_cache.end()) cit->second = id;
+                    else if (tt::try_hash_insert_probe(ni.dispid_cache)) ni.dispid_cache.emplace(std::move(key_copy), id);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&st->mu);
         }
-        pthread_mutex_unlock(&st->mu);
     }
     return true;
 }
@@ -12919,7 +13119,7 @@ static bool script_host_check_ctx_member(const std::shared_ptr<ScriptRuntimeStat
             site_ref = st->site;
             for (const auto &ni : st->named_items) {
                 bool eq = st->is_vbscript ? script_ieq(ni.name, ctx_item) : (ni.name == ctx_item);
-                if (eq) { flags = ni.flags; has_unk = (bool)ni.unk; ctx_bound = ni.ctx_bound; reinit_p = ni.reinit_persistent; canonical_name = ni.name; break; }
+                if (eq) { flags = ni.flags; has_unk = (bool)ni.unk; ctx_bound = ni.ctx_bound; reinit_p = ni.reinit_persistent; p2s_try_assign_u16(canonical_name, ni.name); break; }
             }
             pthread_mutex_unlock(&st->mu);
             allow_lazy = (flags & 0x200u /* SCRIPTITEM_CODEONLY */) == 0 && (flags & 0x2u /* SCRIPTITEM_ISVISIBLE */) != 0;
@@ -12975,7 +13175,11 @@ static void script_collect_host_candidates(const std::shared_ptr<ScriptRuntimeSt
             bool eq = st->is_vbscript ? script_ieq(ni.name, ctx_item) : (ni.name == ctx_item);
             if (eq) {
                 bool allow_lazy = (ni.flags & 0x200u /* SCRIPTITEM_CODEONLY */) == 0;
-                if (allow_lazy || (ni.unk && ni.reinit_persistent)) out_list->push_back({ ni.name, allow_lazy });
+                if (allow_lazy || (ni.unk && ni.reinit_persistent)) {
+                    std::u16string nm_c;
+                    if (p2s_try_assign_u16(nm_c, ni.name) && tt::try_vec_grow(*out_list, out_list->size() + 1u))
+                        out_list->push_back({ std::move(nm_c), allow_lazy });
+                }
                 break;
             }
         }
@@ -12988,7 +13192,11 @@ static void script_collect_host_candidates(const std::shared_ptr<ScriptRuntimeSt
             for (const auto &e : *out_list) {
                 if (st->is_vbscript ? script_ieq(e.first, ni.name) : (e.first == ni.name)) { dup = true; break; }
             }
-            if (!dup) out_list->push_back({ ni.name, true });
+            if (!dup) {
+                std::u16string nm_c;
+                if (!p2s_try_assign_u16(nm_c, ni.name) || !tt::try_vec_grow(*out_list, out_list->size() + 1u)) break;
+                out_list->push_back({ std::move(nm_c), true });
+            }
         }
     }
     pthread_mutex_unlock(&st->mu);
@@ -21071,7 +21279,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             bool deleted_in_with = false;
             if (st) {
                 std::vector<ComBox<IDispatch>> wstack;
-                pthread_mutex_lock(&st->mu); wstack = st->js_with_stack; pthread_mutex_unlock(&st->mu);
+                pthread_mutex_lock(&st->mu);
+                if (tt::try_vec_grow(wstack, st->js_with_stack.size())) wstack = st->js_with_stack;
+                pthread_mutex_unlock(&st->mu);
                 for (size_t wi = wstack.size(); wi > 0; wi--) {
                     IDispatch *wd = wstack[wi - 1]->ptr;
                     void *raw_w = nullptr;
@@ -25640,10 +25850,14 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                 if (st && wobj.vt == VT_DISPATCH && wobj.pdispVal && probe_com_vtable(wobj.pdispVal, 7)) {
                     wobj.pdispVal->AddRef();
                     ComBox<IDispatch> wb = adopt_com(wobj.pdispVal);
+                    if (!wb) { tt_VariantClear(&wobj); return E_OUTOFMEMORY; }
                     pthread_mutex_lock(&st->mu);
-                    st->js_with_stack.push_back(std::move(wb));
+                    if (tt::try_vec_grow(st->js_with_stack, st->js_with_stack.size() + 1u)) {
+                        st->js_with_stack.push_back(std::move(wb));
+                        pushed = true;
+                    }
                     pthread_mutex_unlock(&st->mu);
-                    pushed = true;
+                    if (!pushed) { wb.reset(); tt_VariantClear(&wobj); return E_OUTOFMEMORY; }
                 }
                 tt_VariantClear(&wobj);
                 HRESULT hr = run(body_s, body_p, out, flow);
@@ -26009,8 +26223,12 @@ static HRESULT js_preprocess_cc(const std::shared_ptr<ScriptRuntimeState> &rt,
     };
     auto set_var = [&](const std::u16string &nm, CcVal v) {
         if (!rt) return;
+        std::u16string nm_copy;
+        if (!p2s_try_assign_u16(nm_copy, nm)) return;
         pthread_mutex_lock(&rt->mu);
-        rt->cc_vars[nm] = { v.is_bool, v.num };
+        auto it = rt->cc_vars.find(nm_copy);
+        if (it != rt->cc_vars.end()) it->second = { v.is_bool, v.num };
+        else if (tt::try_hash_insert_probe(rt->cc_vars)) rt->cc_vars.emplace(std::move(nm_copy), std::make_pair(v.is_bool, v.num));
         pthread_mutex_unlock(&rt->mu);
     };
     auto enable_cc = [&]() {
@@ -29050,7 +29268,13 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 for (auto &pg : rt->vbs_global_decls) {
                     if (pg.first == g.first) { pg.second = g.second; found = true; break; }
                 }
-                if (!found) rt->vbs_global_decls.push_back(g);
+                if (!found) {
+                    std::u16string gc;
+                    if (!p2s_try_assign_u16(gc, g.first) ||
+                        !tt::try_vec_grow(rt->vbs_global_decls, rt->vbs_global_decls.size() + 1u))
+                        break;
+                    rt->vbs_global_decls.push_back({ std::move(gc), g.second });
+                }
             }
             pthread_mutex_unlock(&rt->mu);
         }
@@ -29328,22 +29552,38 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             rt_->errors_reported = reported_before;
             pthread_mutex_unlock(&rt_->mu);
             if (FAILED(hr)) return reported ? (HRESULT)0x80020101u : hr;
+            bool persist = (flags & 0x40u /* SCRIPTTEXT_ISPERSISTENT */) != 0;
             QueuedScript qs{ c, persist_item, flags, src_ctx, start_line, detach_on_uninit, false };
+            QueuedScript qs2;
+            if (persist) {
+                qs2 = qs;
+            }
+            bool oom = false;
             pthread_mutex_lock(&mu_);
             if (state_ != 4 /* CLOSED */) {
-                pending_scripts_.push_back(qs);
-                if (flags & 0x40u /* SCRIPTTEXT_ISPERSISTENT */) persistent_scripts_.push_back(std::move(qs));
+                if (!tt::try_vec_grow(pending_scripts_, pending_scripts_.size() + 1u) ||
+                    (persist && !tt::try_vec_grow(persistent_scripts_, persistent_scripts_.size() + 1u))) {
+                    oom = true;
+                } else {
+                    pending_scripts_.push_back(std::move(qs));
+                    if (persist) persistent_scripts_.push_back(std::move(qs2));
+                }
             }
             pthread_mutex_unlock(&mu_);
-            return S_OK;
+            return oom ? E_OUTOFMEMORY : S_OK;
         }
 
         HRESULT hr = exec_script_chunk(c, item_name, flags, pvarResult, src_ctx, start_line, false);
         if (SUCCEEDED(hr) && (flags & 0x40u /* SCRIPTTEXT_ISPERSISTENT */)) {
             QueuedScript qs{ c, persist_item, flags, src_ctx, start_line, detach_on_uninit, false };
+            bool oom = false;
             pthread_mutex_lock(&mu_);
-            if (state_ != 4 /* CLOSED */) persistent_scripts_.push_back(std::move(qs));
+            if (state_ != 4 /* CLOSED */) {
+                if (!tt::try_vec_grow(persistent_scripts_, persistent_scripts_.size() + 1u)) oom = true;
+                else persistent_scripts_.push_back(std::move(qs));
+            }
             pthread_mutex_unlock(&mu_);
+            if (oom) return E_OUTOFMEMORY;
         }
         return hr;
     }
@@ -29473,8 +29713,13 @@ public:
         if (persist_names.v) {
             pthread_mutex_lock(&rt_->mu);
             for (const auto &ni : rt_->named_items) {
-                if ((ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) && !ni.unk)
-                    persist_names.v->push_back(ni.name);
+                if ((ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) && !ni.unk) {
+                    std::u16string nm_c;
+                    if (!p2s_try_assign_u16(nm_c, ni.name) ||
+                        !tt::try_vec_grow(*persist_names.v, persist_names.v->size() + 1u))
+                        break;
+                    persist_names.v->push_back(std::move(nm_c));
+                }
             }
             pthread_mutex_unlock(&rt_->mu);
             for (const auto &pnm : *persist_names.v) {
@@ -29556,14 +29801,53 @@ public:
                     prev_state = state_;
                     if (prev_state == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); next_gd.reset(); return E_UNEXPECTED_; }
                     if (prev_state == 0 /* UNINITIALIZED */) { pthread_mutex_unlock(&mu_); next_gd.reset(); return S_OK; }
+                    std::vector<QueuedScript> next_pending;
+                    bool prep_ok = tt::try_vec_grow(next_pending, persistent_scripts_.size());
+                    if (prep_ok) {
+                        for (const auto &ps : persistent_scripts_) {
+                            QueuedScript qc;
+                            if (!p2s_try_assign_u16(qc.code, ps.code) ||
+                                !p2s_try_assign_u16(qc.item_name, ps.item_name)) {
+                                prep_ok = false;
+                                break;
+                            }
+                            qc.flags = ps.flags;
+                            qc.src_ctx = ps.src_ctx;
+                            qc.start_line = ps.start_line;
+                            qc.detached_on_uninit = ps.detached_on_uninit;
+                            qc.detached = ps.detached || ps.detached_on_uninit;
+                            next_pending.push_back(std::move(qc));
+                        }
+                    }
+                    pthread_mutex_lock(&rt_->mu);
+                    size_t n_kept = 0, n_drop = 0, n_unk = 0, n_cd = 0;
+                    for (const auto &ni : rt_->named_items) {
+                        if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
+                            n_kept++;
+                            if (ni.unk) n_unk++;
+                            if (ni.code_disp) n_cd++;
+                        } else {
+                            n_drop++;
+                        }
+                    }
+                    std::vector<ScriptNamedItem> kept;
+                    if (!prep_ok ||
+                        !tt::try_vec_grow(kept, n_kept) ||
+                        !tt::try_vec_grow(dropped_items, n_drop) ||
+                        !tt::try_vec_grow(dropped_unks, n_unk) ||
+                        !tt::try_vec_grow(dropped_cds, n_cd)) {
+                        pthread_mutex_unlock(&rt_->mu);
+                        pthread_mutex_unlock(&mu_);
+                        next_gd.reset();
+                        return E_OUTOFMEMORY;
+                    }
                     state_ = 0; /* SCRIPTSTATE_UNINITIALIZED */
                     old_gd.swap(global_disp_);
                     global_disp_ = next_gd;
                     for (auto &ps : persistent_scripts_) {
                         if (ps.detached_on_uninit) ps.detached = true;
                     }
-                    pending_scripts_ = persistent_scripts_;
-                    pthread_mutex_lock(&rt_->mu);
+                    pending_scripts_.swap(next_pending);
                     rt_->global_scope = next_gd;
                     __atomic_store_n(&rt_->uninitialized, true, __ATOMIC_RELEASE);
                     __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
@@ -29573,7 +29857,6 @@ public:
                     rt_->vbs_classes.clear();
                     old_site.swap(rt_->site);
                     old_sm.swap(rt_->secmgr);
-                    std::vector<ScriptNamedItem> kept;
                     for (auto &ni : rt_->named_items) {
                         if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
                             if (ni.unk) { ComBox<IUnknown> u; u.swap(ni.unk); dropped_unks.push_back(std::move(u)); }
@@ -29620,12 +29903,39 @@ public:
             ComBox<ScriptDispatchObj> next_gd;
             std::vector<ScriptNamedItem> dropped_items;
             std::vector<ComBox<ScriptDispatchObj>> dropped_cds;
-            auto reset_named_items_locked = [&]() {
+            auto reset_named_items_locked = [&]() -> bool {
+                std::vector<QueuedScript> next_pending;
+                if (!tt::try_vec_grow(next_pending, persistent_scripts_.size())) return false;
+                for (const auto &ps : persistent_scripts_) {
+                    QueuedScript qc;
+                    if (!p2s_try_assign_u16(qc.code, ps.code) ||
+                        !p2s_try_assign_u16(qc.item_name, ps.item_name))
+                        return false;
+                    qc.flags = ps.flags;
+                    qc.src_ctx = ps.src_ctx;
+                    qc.start_line = ps.start_line;
+                    qc.detached_on_uninit = ps.detached_on_uninit;
+                    qc.detached = ps.detached || ps.detached_on_uninit;
+                    next_pending.push_back(std::move(qc));
+                }
+                size_t n_kept = 0, n_drop = 0, n_cd = 0;
+                for (const auto &ni : rt_->named_items) {
+                    if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
+                        n_kept++;
+                        if (ni.code_disp) n_cd++;
+                    } else {
+                        n_drop++;
+                    }
+                }
+                std::vector<ScriptNamedItem> kept;
+                if (!tt::try_vec_grow(kept, n_kept) ||
+                    !tt::try_vec_grow(dropped_items, dropped_items.size() + n_drop) ||
+                    !tt::try_vec_grow(dropped_cds, dropped_cds.size() + n_cd))
+                    return false;
                 for (auto &ps : persistent_scripts_) {
                     if (ps.detached_on_uninit) ps.detached = true;
                 }
-                pending_scripts_ = persistent_scripts_;
-                std::vector<ScriptNamedItem> kept;
+                pending_scripts_.swap(next_pending);
                 for (auto &ni : rt_->named_items) {
                     if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
                         if (ni.code_disp) { ComBox<ScriptDispatchObj> cd; cd.swap(ni.code_disp); dropped_cds.push_back(std::move(cd)); }
@@ -29636,6 +29946,7 @@ public:
                     }
                 }
                 rt_->named_items.swap(kept);
+                return true;
             };
             LONG prev_state = 0;
             pthread_mutex_lock(&mu_);
@@ -29647,16 +29958,20 @@ public:
             if (prev_state == 5 /* INITIALIZED */) {
                 pthread_mutex_lock(&rt_->mu);
                 bool has_site = (bool)rt_->site;
+                bool reset_ok = true;
                 if (has_site) {
-                    __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
-                    rt_->interrupt_has_custom_ei = false;
-                    reset_named_items_locked();
+                    reset_ok = reset_named_items_locked();
+                    if (reset_ok) {
+                        __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
+                        rt_->interrupt_has_custom_ei = false;
+                    }
                 }
                 pthread_mutex_unlock(&rt_->mu);
                 pthread_mutex_unlock(&mu_);
                 for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
                 for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
-                return has_site ? S_OK : E_UNEXPECTED_;
+                if (!has_site) return E_UNEXPECTED_;
+                return reset_ok ? S_OK : E_OUTOFMEMORY;
             }
             pthread_mutex_unlock(&mu_);
 
@@ -29678,6 +29993,12 @@ public:
                 next_gd.reset();
                 return E_UNEXPECTED_;
             }
+            if (!reset_named_items_locked()) {
+                pthread_mutex_unlock(&rt_->mu);
+                pthread_mutex_unlock(&mu_);
+                next_gd.reset();
+                return E_OUTOFMEMORY;
+            }
             state_ = 5; /* SCRIPTSTATE_INITIALIZED */
             old_gd.swap(global_disp_);
             global_disp_ = next_gd;
@@ -29687,7 +30008,6 @@ public:
             rt_->option_explicit = false;
             rt_->vbs_global_decls.clear();
             rt_->vbs_classes.clear();
-            reset_named_items_locked();
             pthread_mutex_unlock(&rt_->mu);
             pthread_mutex_unlock(&mu_);
 
@@ -30010,7 +30330,8 @@ public:
                     pthread_mutex_lock(&rt_->mu);
                     bool exists = false;
                     for (const auto &d : rt_->vbs_global_decls) if (d.first == lnm) { exists = true; break; }
-                    if (!exists) rt_->vbs_global_decls.push_back({ std::move(lnm), 2 /* Const */ });
+                    if (!exists && tt::try_vec_grow(rt_->vbs_global_decls, rt_->vbs_global_decls.size() + 1u))
+                        rt_->vbs_global_decls.push_back({ std::move(lnm), 2 /* Const */ });
                     pthread_mutex_unlock(&rt_->mu);
                 }
                 tt_VariantClear(&val);
@@ -30454,7 +30775,7 @@ struct ScriptProcStore {
             for (auto &ex : procs) {
                 if (ascii_ieq(ex.name, f.name)) { ex = std::move(f); updated = true; break; }
             }
-            if (!updated) procs.push_back(std::move(f));
+            if (!updated && tt::try_vec_grow(procs, procs.size() + 1u)) procs.push_back(std::move(f));
         }
         pthread_mutex_unlock(&mu);
     }
@@ -30529,6 +30850,8 @@ public:
         auto *po = new (std::nothrow) ScriptProcedureObj(nm, num_args, has_ret, cache_);
         if (!po) return nullptr;
         if (cache_) {
+            std::u16string nm_copy;
+            bool nm_ok = p2s_try_assign_u16(nm_copy, nm);
             pthread_mutex_lock(&cache_->mu);
             for (const auto &kv : cache_->live) {
                 if (ascii_ieq(kv.first, nm) && kv.second && kv.second->try_addref()) {
@@ -30538,7 +30861,8 @@ public:
                     return existing;
                 }
             }
-            cache_->live.push_back({ nm, po });
+            if (nm_ok && tt::try_vec_grow(cache_->live, cache_->live.size() + 1u))
+                cache_->live.push_back({ std::move(nm_copy), po });
             pthread_mutex_unlock(&cache_->mu);
         }
         return po;
@@ -31066,6 +31390,8 @@ struct ScriptHostState {
                 gr_u.end();
             }
         }
+        std::u16string name_copy;
+        bool name_ok = p2s_try_assign_u16(name_copy, name);
         GuestRef<IUnknown> *old = nullptr;
         pthread_mutex_lock(&mu_);
         bool found = false;
@@ -31077,7 +31403,12 @@ struct ScriptHostState {
                 break;
             }
         }
-        if (!found && gr) items.push_back({ name, gr });
+        if (!found && gr) {
+            if (name_ok && tt::try_vec_grow(items, items.size() + 1u))
+                items.push_back({ std::move(name_copy), gr });
+            else
+                old = gr;
+        }
         pthread_mutex_unlock(&mu_);
         if (old) old->drop();
     }
@@ -32044,11 +32375,13 @@ public:
         if (start < mods_.size()) {
             size_t avail = mods_.size() - start;
             size_t take = avail < (size_t)celt ? avail : (size_t)celt;
-            out->reserve(take);
-            for (size_t i = 0; i < take; i++) {
-                ScriptModuleObj *m = mods_[start + i];
-                m->addref_internal();
-                out->push_back(m);
+            size_t need = 0;
+            if (!__builtin_add_overflow(out->size(), take, &need) && tt::try_vec_grow(*out, need)) {
+                for (size_t i = 0; i < take; i++) {
+                    ScriptModuleObj *m = mods_[start + i];
+                    m->addref_internal();
+                    out->push_back(m);
+                }
             }
         }
         pthread_mutex_unlock(&mu_);
@@ -32056,12 +32389,13 @@ public:
     ScriptHostState *host() const { return host_; }
     void reset_for_language(bool has_lang)
     {
-        std::vector<ScriptModuleObj *> old;
+        std::vector<ScriptModuleObj *> old, next;
+        if (has_lang && tt::try_vec_grow(next, 1u)) {
+            if (auto *g = new (std::nothrow) ScriptModuleObj(u"Global", host_)) next.push_back(g);
+        }
         pthread_mutex_lock(&mu_);
         old.swap(mods_);
-        if (has_lang) {
-            if (auto *g = new (std::nothrow) ScriptModuleObj(u"Global", host_)) mods_.push_back(g);
-        }
+        mods_.swap(next);
         pthread_mutex_unlock(&mu_);
         for (ScriptModuleObj *m : old) m->Release();
     }
@@ -32132,6 +32466,8 @@ public:
                 obj_unk = ov.pdispVal;
             }
         }
+        std::u16string mod_nm;
+        if (!p2s_try_assign_u16(mod_nm, nm)) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         for (ScriptModuleObj *ex : mods_) {
             if (ascii_ieq(ex->name(), nm)) {
@@ -32139,7 +32475,11 @@ public:
                 return E_INVALIDARG;
             }
         }
-        ScriptModuleObj *m = new (std::nothrow) ScriptModuleObj(nm, host_);
+        if (!tt::try_vec_grow(mods_, mods_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        ScriptModuleObj *m = new (std::nothrow) ScriptModuleObj(std::move(mod_nm), host_);
         if (!m) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         mods_.push_back(m);
         m->addref_internal();
@@ -32847,6 +33187,11 @@ public:
         guest_addref(pUnkSink);
         ref_u.end();
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(conns_, conns_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            ref->drop();
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         if (!c) c = next_cookie_++;
         conns_.push_back({ c, ref });
@@ -32871,7 +33216,10 @@ public:
         *ppEnum = nullptr;
         std::vector<ConnEntry> snap;
         pthread_mutex_lock(&mu_);
-        snap.reserve(conns_.size());
+        if (!tt::try_vec_grow(snap, conns_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (const auto &e : conns_) {
             if (e.sink) e.sink->grab();
             snap.push_back(e);
@@ -34736,7 +35084,7 @@ public:
         RawAttr r{ std::move(uri), std::move(local), std::move(qname), std::move(type), std::move(value) };
         pthread_mutex_lock(&mu_);
         Attr a;
-        if (intern_attr_locked(r, &a)) attrs_.push_back(a);
+        if (tt::try_vec_grow(attrs_, attrs_.size() + 1u) && intern_attr_locked(r, &a)) attrs_.push_back(a);
         pthread_mutex_unlock(&mu_);
     }
 
@@ -34840,7 +35188,7 @@ public:
             !safe_read_wstr(value, &r.value, is_v6_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         Attr a;
-        bool ok = intern_attr_locked(r, &a);
+        bool ok = tt::try_vec_grow(attrs_, attrs_.size() + 1u) && intern_attr_locked(r, &a);
         if (ok) attrs_.push_back(a);
         pthread_mutex_unlock(&mu_);
         return ok ? S_OK : E_OUTOFMEMORY;
@@ -34877,7 +35225,7 @@ public:
         if (hr < 0) return hr;
         pthread_mutex_lock(&mu_);
         Attr a;
-        bool ok = intern_attr_locked(r, &a);
+        bool ok = tt::try_vec_grow(attrs_, attrs_.size() + 1u) && intern_attr_locked(r, &a);
         if (ok) attrs_.push_back(a);
         pthread_mutex_unlock(&mu_);
         return ok ? S_OK : E_OUTOFMEMORY;
@@ -36483,6 +36831,7 @@ public:
         bool is_bstr_prop = false;
         bool has_bstr = false;
         std::u16string bstr_val;
+        bool bstr_oom = false;
         pthread_mutex_lock(&mu_);
         if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler")) {
             is_unk_prop = true;
@@ -36495,11 +36844,14 @@ public:
         } else if (ascii_ieq_cstr(p, "max-element-depth")) {
             is_i4_prop = true; i4_val = max_elem_depth_;
         } else if (ascii_ieq_cstr(p, "xmldecl-version")) {
-            is_bstr_prop = true; has_bstr = has_xmldecl_ver_; bstr_val = xmldecl_ver_;
+            is_bstr_prop = true; has_bstr = has_xmldecl_ver_;
+            if (has_bstr && !p2s_try_assign_u16(bstr_val, xmldecl_ver_)) bstr_oom = true;
         } else if (ascii_ieq_cstr(p, "xmldecl-encoding")) {
-            is_bstr_prop = true; has_bstr = has_xmldecl_enc_; bstr_val = xmldecl_enc_;
+            is_bstr_prop = true; has_bstr = has_xmldecl_enc_;
+            if (has_bstr && !p2s_try_assign_u16(bstr_val, xmldecl_enc_)) bstr_oom = true;
         } else if (ascii_ieq_cstr(p, "xmldecl-standalone")) {
-            is_bstr_prop = true; has_bstr = has_xmldecl_standalone_; bstr_val = xmldecl_standalone_;
+            is_bstr_prop = true; has_bstr = has_xmldecl_standalone_;
+            if (has_bstr && !p2s_try_assign_u16(bstr_val, xmldecl_standalone_)) bstr_oom = true;
         } else if (p == u"__vb_content_handler") got = vb_content_;
         else if (p == u"__vb_error_handler") got = vb_error_;
         else if (p == u"__vb_dtd_handler") got = vb_dtd_;
@@ -36510,6 +36862,7 @@ public:
             known = false;
         pthread_mutex_unlock(&mu_);
         std::u16string().swap(p);   /* gone before guest_addref() */
+        if (bstr_oom) return E_OUTOFMEMORY;
         if (!known) return E_INVALIDARG;
         if (is_i4_prop) {
             pValue->vt = VT_I4;
@@ -37584,6 +37937,22 @@ class MXWriterObj final : public IMXWriter_ {
         return true;
     }
 
+    static bool append_str_try(std::u16string &dst, const std::u16string &s) noexcept
+    {
+        return append_str_try(dst, s.data(), s.size());
+    }
+
+    template <size_t N>
+    static bool append_lit_try(std::u16string &dst, const char16_t (&s)[N]) noexcept
+    {
+        return append_str_try(dst, s, N - 1u);
+    }
+
+    static bool append_ch_try(std::u16string &dst, char16_t c) noexcept
+    {
+        return append_str_try(dst, &c, 1u);
+    }
+
     static bool append_escaped(std::u16string &dst, const std::u16string &src, bool for_attr, bool is_v6) noexcept
     {
         const unsigned flags = for_attr ? TT_XML_ESC_QUOT : TT_XML_ESC_TEXT;
@@ -37607,42 +37976,50 @@ class MXWriterObj final : public IMXWriter_ {
         return seg < src.size() ? tt_xml_escape_append_impl(dst, src.data() + seg, src.size() - seg, flags) : true;
     }
 
-    static void append_raw_norm_lb(std::u16string &dst, const std::u16string &src)
+    static bool append_raw_norm_lb(std::u16string &dst, const std::u16string &src) noexcept
     {
         for (size_t i = 0; i < src.size(); i++) {
             char16_t c = src[i];
             if (c == '\r') {
                 if (i + 1 < src.size() && src[i + 1] == '\n') i++;
-                dst.append(u"\r\n");
+                if (!append_lit_try(dst, u"\r\n")) return false;
             } else if (c == '\n') {
-                dst.append(u"\r\n");
+                if (!append_lit_try(dst, u"\r\n")) return false;
             } else {
-                dst.push_back(c);
+                if (!append_ch_try(dst, c)) return false;
             }
         }
+        return true;
     }
 
-    void append_indent_locked(size_t tabs)
+    bool append_indent_locked(size_t tabs) noexcept
     {
-        if (!buf_.empty() && (buf_.size() < 2 || buf_[buf_.size() - 2] != '\r' || buf_[buf_.size() - 1] != '\n'))
-            buf_.append(u"\r\n");
+        size_t extra = tabs;
+        bool need_crlf = !buf_.empty() && (buf_.size() < 2 || buf_[buf_.size() - 2] != '\r' || buf_[buf_.size() - 1] != '\n');
+        if (need_crlf && __builtin_add_overflow(extra, (size_t)2u, &extra)) return false;
+        size_t need = 0;
+        if (__builtin_add_overflow(buf_.size(), extra, &need) || !tt::try_str_reserve(buf_, need)) return false;
+        if (need_crlf) buf_.append(u"\r\n");
         for (size_t i = 0; i < tabs; i++) buf_.push_back('\t');
+        return true;
     }
 
-    void close_open_tag_locked()
+    bool close_open_tag_locked() noexcept
     {
         if (open_tag_) {
-            buf_.push_back('>');
+            if (!append_ch_try(buf_, '>')) return false;
             open_tag_ = false;
         }
+        return true;
     }
 
-    void latch_stream_encoding_locked()
+    bool latch_stream_encoding_locked() noexcept
     {
         if (out_stream_ && !stream_started_) {
-            active_encoding_ = encoding_;
+            if (!p2s_try_assign_u16(active_encoding_, encoding_)) return false;
             stream_started_ = true;
         }
+        return true;
     }
 
     WINAPI HRESULT flush_internal(bool force)
@@ -37656,20 +38033,24 @@ class MXWriterObj final : public IMXWriter_ {
         {   /* stage bytes into refs and destroy STL strings before guest Write() calls */
             ComBox<ISequentialStream_> stm;
             std::u16string chunk_u16, enc;
+            bool oom = false;
             pthread_mutex_lock(&mu_);
             if (out_stream_ && (force || buf_.size() >= 1024)) {
                 if (!buf_.empty()) {
-                    stm = out_stream_;
-                    chunk_u16.swap(buf_);
-                    latch_stream_encoding_locked();
-                    enc = active_encoding_;
-                    if (!bom_written_) {
-                        bom_written_ = true;
-                        write_bom = bom_ && is_utf16_enc(enc);
+                    if (!latch_stream_encoding_locked() || !p2s_try_assign_u16(enc, active_encoding_)) {
+                        oom = true;
+                    } else {
+                        stm = out_stream_;
+                        chunk_u16.swap(buf_);
+                        if (!bom_written_) {
+                            bom_written_ = true;
+                            write_bom = bom_ && is_utf16_enc(enc);
+                        }
                     }
                 }
             }
             pthread_mutex_unlock(&mu_);
+            if (oom) return E_OUTOFMEMORY;
             if (!stm || chunk_u16.empty()) return S_OK;
             stm_raw = pin_box(refs, stm);
             if (!stm_raw) return E_OUTOFMEMORY;
@@ -37711,31 +38092,41 @@ class MXWriterObj final : public IMXWriter_ {
         ComBox<ISequentialStream_> bom_stm;
         bool write_bom_now = false;
         pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        latch_stream_encoding_locked();
+        if (!close_open_tag_locked() || !latch_stream_encoding_locked()) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        if (!html_ && !omit_decl_) {
+            size_t mark = buf_.size();
+            bool ok = append_lit_try(buf_, u"<?xml version=\"") &&
+                      append_str_try(buf_, version_);
+            if (ok) {
+                if (out_stream_) {
+                    ok = append_lit_try(buf_, u"\" encoding=\"") && append_str_try(buf_, encoding_);
+                } else if (!is_v6_) {
+                    ok = append_lit_try(buf_, u"\" encoding=\"UTF-16");
+                } else if (!encoding_explicit_) {
+                    ok = append_lit_try(buf_, u"\" encoding=\"") && append_str_try(buf_, encoding_);
+                }
+            }
+            if (ok) {
+                ok = append_lit_try(buf_, u"\" standalone=\"") &&
+                     (standalone_ ? append_lit_try(buf_, u"yes") : append_lit_try(buf_, u"no")) &&
+                     append_lit_try(buf_, u"\"?>\r\n");
+            }
+            if (!ok) {
+                buf_.resize(mark);
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+        }
         if (out_stream_ && !bom_written_) {
-            std::u16string enc = active_encoding_.empty() ? encoding_ : active_encoding_;
+            const std::u16string &enc = active_encoding_.empty() ? encoding_ : active_encoding_;
             if (bom_ && is_utf16_enc(enc)) {
                 bom_written_ = true;
                 bom_stm = out_stream_;
                 write_bom_now = true;
             }
-        }
-        if (!html_ && !omit_decl_) {
-            buf_.append(u"<?xml version=\"");
-            buf_.append(version_);
-            if (out_stream_) {
-                buf_.append(u"\" encoding=\"");
-                buf_.append(encoding_);
-            } else if (!is_v6_) {
-                buf_.append(u"\" encoding=\"UTF-16");
-            } else if (!encoding_explicit_) {
-                buf_.append(u"\" encoding=\"");
-                buf_.append(encoding_);
-            }
-            buf_.append(u"\" standalone=\"");
-            buf_.append(standalone_ ? u"yes" : u"no");
-            buf_.append(u"\"?>\r\n");
         }
         pthread_mutex_unlock(&mu_);
         if (write_bom_now && bom_stm) {
@@ -37758,8 +38149,9 @@ class MXWriterObj final : public IMXWriter_ {
             dom = out_unk_;
             dom_text_.clear();
         }
-        close_open_tag_locked();
+        bool ok = close_open_tag_locked();
         pthread_mutex_unlock(&mu_);
+        if (!ok) return E_OUTOFMEMORY;
         if (dom) {
             tt::CallRefs refs;
             IUnknown *dom_raw = pin_box(refs, dom);
@@ -37810,41 +38202,49 @@ class MXWriterObj final : public IMXWriter_ {
             }
 
             ComBox<IUnknown> dom;
-            std::string dom_txt;
+            std::u16string dom_u16;
             pthread_mutex_lock(&mu_);
             if (out_is_dom_ && out_unk_) {
                 dom = out_unk_;
-                if (!dom_text_.empty()) { dom_txt = tt_u16_to_utf8(dom_text_); dom_text_.clear(); }
+                dom_u16.swap(dom_text_);
                 pthread_mutex_unlock(&mu_);
+                std::string dom_txt = dom_u16.empty() ? std::string() : tt_u16_to_utf8(dom_u16);
                 tt::CallRefs refs;
                 IUnknown *dom_raw = pin_box(refs, dom);
                 if (!dom_raw) return E_OUTOFMEMORY;
                 std::vector<std::pair<std::string, std::string>> a8;
-                a8.reserve(sd->attrs.size());
+                if (!tt::try_vec_grow(a8, sd->attrs.size())) return E_OUTOFMEMORY;
                 for (const auto &kv : sd->attrs) a8.push_back({ tt_u16_to_utf8(kv.first), tt_u16_to_utf8(kv.second) });
                 return tt_msxml_sax_start_elem(dom_raw, tt_u16_to_utf8(sd->u).c_str(), tt_u16_to_utf8(name).c_str(), a8, dom_txt.c_str());
             }
-            close_open_tag_locked();
-            latch_stream_encoding_locked();
-            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+            if (!close_open_tag_locked() || !latch_stream_encoding_locked() ||
+                !tt::try_vec_grow(elem_had_child_, elem_had_child_.size() + 1u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            size_t mark = buf_.size();
+            bool ok = true;
             if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
-                append_indent_locked(elem_had_child_.size());
+                ok = append_indent_locked(elem_had_child_.size());
+            if (ok) ok = append_ch_try(buf_, '<') && append_str_try(buf_, name);
+            for (size_t ai = 0; ok && ai < sd->attrs.size(); ai++) {
+                const auto &kv = sd->attrs[ai];
+                ok = append_ch_try(buf_, ' ') && append_str_try(buf_, kv.first) && append_lit_try(buf_, u"=\"");
+                if (ok) {
+                    if (!is_v6_ && disable_esc_) ok = append_raw_norm_lb(buf_, kv.second);
+                    else ok = append_escaped(buf_, kv.second, true, is_v6_);
+                }
+                if (ok) ok = append_ch_try(buf_, '"');
+            }
+            if (!ok) {
+                buf_.resize(mark);
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
             seen_root_ = true;
             after_chars_ = false;
             elem_had_child_.push_back(false);
-            buf_.push_back('<');
-            buf_.append(name);
-            for (const auto &kv : sd->attrs) {
-                buf_.push_back(' ');
-                buf_.append(kv.first);
-                buf_.append(u"=\"");
-                if (!is_v6_ && disable_esc_) append_raw_norm_lb(buf_, kv.second);
-                else if (!append_escaped(buf_, kv.second, true, is_v6_)) {
-                    pthread_mutex_unlock(&mu_);
-                    return E_OUTOFMEMORY;
-                }
-                buf_.push_back('"');
-            }
             open_tag_ = true;
             pthread_mutex_unlock(&mu_);
         }
@@ -37861,30 +38261,34 @@ class MXWriterObj final : public IMXWriter_ {
                 return E_INVALIDARG;
             const std::u16string &name = q;
             ComBox<IUnknown> dom;
-            std::string dom_txt;
+            std::u16string dom_u16;
             pthread_mutex_lock(&mu_);
             if (out_is_dom_ && out_unk_) {
                 dom = out_unk_;
-                if (!dom_text_.empty()) { dom_txt = tt_u16_to_utf8(dom_text_); dom_text_.clear(); }
+                dom_u16.swap(dom_text_);
                 pthread_mutex_unlock(&mu_);
+                std::string dom_txt = dom_u16.empty() ? std::string() : tt_u16_to_utf8(dom_u16);
                 tt::CallRefs refs;
                 IUnknown *dom_raw = pin_box(refs, dom);
                 return dom_raw ? tt_msxml_sax_end_elem(dom_raw, dom_txt.c_str()) : E_OUTOFMEMORY;
             }
-            bool had_child = false;
-            if (!elem_had_child_.empty()) {
-                had_child = elem_had_child_.back();
-                elem_had_child_.pop_back();
-            }
+            size_t mark = buf_.size();
+            bool had_child = !elem_had_child_.empty() ? elem_had_child_.back() : false;
+            size_t pop_depth = !elem_had_child_.empty() ? (elem_had_child_.size() - 1u) : 0u;
+            bool ok = true;
             if (open_tag_) {
-                buf_.append(u"/>");
-                open_tag_ = false;
+                ok = append_lit_try(buf_, u"/>");
             } else {
-                if (indent_ && had_child) append_indent_locked(elem_had_child_.size());
-                buf_.append(u"</");
-                buf_.append(name);
-                buf_.push_back('>');
+                if (indent_ && had_child) ok = append_indent_locked(pop_depth);
+                if (ok) ok = append_lit_try(buf_, u"</") && append_str_try(buf_, name) && append_ch_try(buf_, '>');
             }
+            if (!ok) {
+                buf_.resize(mark);
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            if (!elem_had_child_.empty()) elem_had_child_.pop_back();
+            if (open_tag_) open_tag_ = false;
             after_chars_ = false;
             pthread_mutex_unlock(&mu_);
         }
@@ -37898,19 +38302,25 @@ class MXWriterObj final : public IMXWriter_ {
             if (!read_sax_str(c, n, allow_null_in_v3, &s)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
             if (out_is_dom_) {
-                dom_text_.append(s);
+                bool ok = append_str_try(dom_text_, s);
                 pthread_mutex_unlock(&mu_);
-                return S_OK;
+                return ok ? S_OK : E_OUTOFMEMORY;
             }
-            close_open_tag_locked();
-            latch_stream_encoding_locked();
-            after_chars_ = true;
-            if (raw_no_norm) buf_.append(s);
-            else if (in_cdata_ || disable_esc_) append_raw_norm_lb(buf_, s);
-            else if (!append_escaped(buf_, s, false, is_v6_)) {
+            if (!close_open_tag_locked() || !latch_stream_encoding_locked()) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
+            size_t mark = buf_.size();
+            bool ok = true;
+            if (raw_no_norm) ok = append_str_try(buf_, s);
+            else if (in_cdata_ || disable_esc_) ok = append_raw_norm_lb(buf_, s);
+            else ok = append_escaped(buf_, s, false, is_v6_);
+            if (!ok) {
+                buf_.resize(mark);
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            after_chars_ = true;
             pthread_mutex_unlock(&mu_);
         }
         return flush_internal(false);
@@ -37922,10 +38332,14 @@ class MXWriterObj final : public IMXWriter_ {
             std::u16string s;
             if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
-            close_open_tag_locked();
-            latch_stream_encoding_locked();
-            if (disable_esc_) append_raw_norm_lb(buf_, s);
-            else if (!append_escaped(buf_, s, false, is_v6_)) {
+            if (!close_open_tag_locked() || !latch_stream_encoding_locked()) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            size_t mark = buf_.size();
+            bool ok = disable_esc_ ? append_raw_norm_lb(buf_, s) : append_escaped(buf_, s, false, is_v6_);
+            if (!ok) {
+                buf_.resize(mark);
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -37940,16 +38354,18 @@ class MXWriterObj final : public IMXWriter_ {
             std::u16string tgt, dat;
             if (!read_sax_str(t, nt, false, &tgt) || !read_sax_str(d, nd, true, &dat)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
-            close_open_tag_locked();
-            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+            if (!close_open_tag_locked()) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            size_t mark = buf_.size();
+            bool ok = true;
             if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
-                append_indent_locked(elem_had_child_.size());
+                ok = append_indent_locked(elem_had_child_.size());
+            if (ok) ok = append_lit_try(buf_, u"<?") && append_str_try(buf_, tgt);
+            if (ok && !dat.empty()) ok = append_ch_try(buf_, ' ') && append_str_try(buf_, dat);
+            if (ok) ok = append_lit_try(buf_, u"?>");
+            if (ok && !indent_ && !seen_root_) ok = append_lit_try(buf_, u"\r\n");
+            if (!ok) { buf_.resize(mark); pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
             after_chars_ = false;
-            buf_.append(u"<?");
-            buf_.append(tgt);
-            if (!dat.empty()) { buf_.push_back(' '); buf_.append(dat); }
-            buf_.append(u"?>");
-            if (!indent_ && !seen_root_) buf_.append(u"\r\n");
             pthread_mutex_unlock(&mu_);
         }
         return flush_internal(false);
@@ -37961,15 +38377,16 @@ class MXWriterObj final : public IMXWriter_ {
             std::u16string s;
             if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
-            close_open_tag_locked();
-            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+            if (!close_open_tag_locked()) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            size_t mark = buf_.size();
+            bool ok = true;
             if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
-                append_indent_locked(elem_had_child_.size());
+                ok = append_indent_locked(elem_had_child_.size());
+            if (ok) ok = append_lit_try(buf_, u"<!--") && append_str_try(buf_, s) && append_lit_try(buf_, u"-->");
+            if (ok && !indent_ && !seen_root_) ok = append_lit_try(buf_, u"\r\n");
+            if (!ok) { buf_.resize(mark); pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
             after_chars_ = false;
-            buf_.append(u"<!--");
-            buf_.append(s);
-            buf_.append(u"-->");
-            if (!indent_ && !seen_root_) buf_.append(u"\r\n");
             pthread_mutex_unlock(&mu_);
         }
         return flush_internal(false);
@@ -37978,8 +38395,10 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_start_cdata()
     {
         pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        buf_.append(u"<![CDATA[");
+        if (!close_open_tag_locked() || !append_lit_try(buf_, u"<![CDATA[")) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         in_cdata_ = true;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -37988,7 +38407,10 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_end_cdata()
     {
         pthread_mutex_lock(&mu_);
-        buf_.append(u"]]>");
+        if (!append_lit_try(buf_, u"]]>")) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         in_cdata_ = false;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -38002,26 +38424,22 @@ class MXWriterObj final : public IMXWriter_ {
             !read_sax_str(pub, npub, true, &pub_s) ||
             !read_sax_str(sys, nsys, true, &sys_s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        buf_.append(u"<!DOCTYPE ");
-        buf_.append(name);
-        if (!pub_s.empty()) {
-            buf_.append(u" PUBLIC \"");
-            buf_.append(pub_s);
-            buf_.push_back('"');
+        if (!close_open_tag_locked()) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!DOCTYPE ") && append_str_try(buf_, name);
+        if (ok && !pub_s.empty()) {
+            ok = append_lit_try(buf_, u" PUBLIC \"") && append_str_try(buf_, pub_s) && append_ch_try(buf_, '"');
+            if (!ok) { buf_.resize(mark); pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
             if (sys_s.empty()) {
                 pthread_mutex_unlock(&mu_);
                 return E_INVALIDARG;
             }
-            buf_.append(u" \"");
-            buf_.append(sys_s);
-            buf_.push_back('"');
-        } else if (!sys_s.empty()) {
-            buf_.append(u" SYSTEM \"");
-            buf_.append(sys_s);
-            buf_.push_back('"');
+            ok = append_lit_try(buf_, u" \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
+        } else if (ok && !sys_s.empty()) {
+            ok = append_lit_try(buf_, u" SYSTEM \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
         }
-        buf_.append(u" [\r\n");
+        if (ok) ok = append_lit_try(buf_, u" [\r\n");
+        if (!ok) { buf_.resize(mark); pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -38029,9 +38447,9 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_end_dtd()
     {
         pthread_mutex_lock(&mu_);
-        buf_.append(u"]>\r\n");
+        bool ok = append_lit_try(buf_, u"]>\r\n");
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT on_element_decl(const WCHAR *n, int32_t nn, const WCHAR *m, int32_t nm)
@@ -38039,13 +38457,12 @@ class MXWriterObj final : public IMXWriter_ {
         std::u16string name, model;
         if (!read_sax_str(n, nn, false, &name) || !read_sax_str(m, nm, false, &model)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        buf_.append(u"<!ELEMENT ");
-        buf_.append(name);
-        buf_.push_back(' ');
-        buf_.append(model);
-        buf_.append(u">\r\n");
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!ELEMENT ") && append_str_try(buf_, name) &&
+                  append_ch_try(buf_, ' ') && append_str_try(buf_, model) && append_lit_try(buf_, u">\r\n");
+        if (!ok) buf_.resize(mark);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
     WINAPI HRESULT on_attr_decl(const WCHAR *en, int32_t nen, const WCHAR *an, int32_t nan,
@@ -38057,21 +38474,18 @@ class MXWriterObj final : public IMXWriter_ {
             !read_sax_str(ty, nty, false, &t_s) || !read_sax_str(vd, nvd, true, &d_s) ||
             !read_sax_str(v, nv, true, &v_s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        buf_.append(u"<!ATTLIST ");
-        buf_.append(e_s);
-        buf_.push_back(' ');
-        buf_.append(a_s);
-        if (!t_s.empty()) { buf_.push_back(' '); buf_.append(t_s); }
-        if (!d_s.empty()) { buf_.push_back(' '); buf_.append(d_s); }
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!ATTLIST ") && append_str_try(buf_, e_s) &&
+                  append_ch_try(buf_, ' ') && append_str_try(buf_, a_s);
+        if (ok && !t_s.empty()) ok = append_ch_try(buf_, ' ') && append_str_try(buf_, t_s);
+        if (ok && !d_s.empty()) ok = append_ch_try(buf_, ' ') && append_str_try(buf_, d_s);
         bool omit_val = is_v6_ && (d_s == u"#REQUIRED" || d_s == u"#IMPLIED");
-        if (!omit_val && !v_s.empty()) {
-            buf_.append(u" \"");
-            buf_.append(v_s);
-            buf_.push_back('"');
-        }
-        buf_.append(u">\r\n");
+        if (ok && !omit_val && !v_s.empty())
+            ok = append_lit_try(buf_, u" \"") && append_str_try(buf_, v_s) && append_ch_try(buf_, '"');
+        if (ok) ok = append_lit_try(buf_, u">\r\n");
+        if (!ok) buf_.resize(mark);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT on_internal_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *v, int32_t nv)
@@ -38079,13 +38493,12 @@ class MXWriterObj final : public IMXWriter_ {
         std::u16string name, val;
         if (!read_sax_str(n, nn, false, &name) || !read_sax_str(v, nv, false, &val)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        buf_.append(u"<!ENTITY ");
-        buf_.append(name);
-        buf_.append(u" \"");
-        buf_.append(val);
-        buf_.append(u"\">\r\n");
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!ENTITY ") && append_str_try(buf_, name) &&
+                  append_lit_try(buf_, u" \"") && append_str_try(buf_, val) && append_lit_try(buf_, u"\">\r\n");
+        if (!ok) buf_.resize(mark);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
     WINAPI HRESULT on_external_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
@@ -38103,30 +38516,28 @@ class MXWriterObj final : public IMXWriter_ {
                 !read_sax_str(sys, nsys, true, &sys_s)) return E_INVALIDARG;
             if (sys_s.empty()) {
                 pthread_mutex_lock(&mu_);
-                buf_.append(u"<!ENTITY ");
-                buf_.append(name);
-                if (!pub_s.empty()) { buf_.append(u" PUBLIC \""); buf_.append(pub_s); buf_.push_back('"'); }
+                size_t mark = buf_.size();
+                bool ok = append_lit_try(buf_, u"<!ENTITY ") && append_str_try(buf_, name);
+                if (ok && !pub_s.empty())
+                    ok = append_lit_try(buf_, u" PUBLIC \"") && append_str_try(buf_, pub_s) && append_ch_try(buf_, '"');
+                if (!ok) buf_.resize(mark);
                 pthread_mutex_unlock(&mu_);
-                return E_INVALIDARG;
+                return ok ? E_INVALIDARG : E_OUTOFMEMORY;
             }
         }
         pthread_mutex_lock(&mu_);
-        buf_.append(u"<!ENTITY ");
-        buf_.append(name);
-        if (!pub_s.empty()) {
-            buf_.append(u" PUBLIC \"");
-            buf_.append(pub_s);
-            buf_.append(u"\" \"");
-            buf_.append(sys_s);
-            buf_.push_back('"');
-        } else {
-            buf_.append(u" SYSTEM \"");
-            buf_.append(sys_s);
-            buf_.push_back('"');
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!ENTITY ") && append_str_try(buf_, name);
+        if (ok && !pub_s.empty()) {
+            ok = append_lit_try(buf_, u" PUBLIC \"") && append_str_try(buf_, pub_s) &&
+                 append_lit_try(buf_, u"\" \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
+        } else if (ok) {
+            ok = append_lit_try(buf_, u" SYSTEM \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
         }
-        buf_.append(u">\r\n");
+        if (ok) ok = append_lit_try(buf_, u">\r\n");
+        if (!ok) buf_.resize(mark);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
     WINAPI HRESULT on_notation_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
@@ -38137,29 +38548,24 @@ class MXWriterObj final : public IMXWriter_ {
             !read_sax_str(pub, npub, true, &pub_s) ||
             !read_sax_str(sys, nsys, true, &sys_s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        buf_.append(u"<!NOTATION ");
-        buf_.append(name);
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!NOTATION ") && append_str_try(buf_, name);
+        if (!ok) { buf_.resize(mark); pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         if (pub_s.empty() && sys_s.empty()) {
             pthread_mutex_unlock(&mu_);
             return E_INVALIDARG;
         }
         if (!pub_s.empty()) {
-            buf_.append(u" PUBLIC \"");
-            buf_.append(pub_s);
-            buf_.push_back('"');
-            if (!sys_s.empty()) {
-                buf_.append(u" \"");
-                buf_.append(sys_s);
-                buf_.push_back('"');
-            }
+            ok = append_lit_try(buf_, u" PUBLIC \"") && append_str_try(buf_, pub_s) && append_ch_try(buf_, '"');
+            if (ok && !sys_s.empty())
+                ok = append_lit_try(buf_, u" \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
         } else {
-            buf_.append(u" SYSTEM \"");
-            buf_.append(sys_s);
-            buf_.push_back('"');
+            ok = append_lit_try(buf_, u" SYSTEM \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
         }
-        buf_.append(u">\r\n");
+        if (ok) ok = append_lit_try(buf_, u">\r\n");
+        if (!ok) buf_.resize(mark);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
     WINAPI HRESULT on_unparsed_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
@@ -38169,14 +38575,19 @@ class MXWriterObj final : public IMXWriter_ {
         if (!read_sax_str(n, nn, false, &name) || !read_sax_str(pub, npub, true, &pub_s) ||
             !read_sax_str(sys, nsys, true, &sys_s) || !read_sax_str(notn, nnotn, false, &not_s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        buf_.append(u"<!ENTITY ");
-        buf_.append(name);
-        if (!pub_s.empty()) { buf_.append(u" PUBLIC \""); buf_.append(pub_s); buf_.append(u"\" \""); buf_.append(sys_s); buf_.push_back('"'); }
-        else { buf_.append(u" SYSTEM \""); buf_.append(sys_s); buf_.push_back('"'); }
-        if (!not_s.empty()) { buf_.append(u" NDATA "); buf_.append(not_s); }
-        buf_.append(u">\r\n");
+        size_t mark = buf_.size();
+        bool ok = append_lit_try(buf_, u"<!ENTITY ") && append_str_try(buf_, name);
+        if (ok && !pub_s.empty()) {
+            ok = append_lit_try(buf_, u" PUBLIC \"") && append_str_try(buf_, pub_s) &&
+                 append_lit_try(buf_, u"\" \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
+        } else if (ok) {
+            ok = append_lit_try(buf_, u" SYSTEM \"") && append_str_try(buf_, sys_s) && append_ch_try(buf_, '"');
+        }
+        if (ok && !not_s.empty()) ok = append_lit_try(buf_, u" NDATA ") && append_str_try(buf_, not_s);
+        if (ok) ok = append_lit_try(buf_, u">\r\n");
+        if (!ok) buf_.resize(mark);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 
 public:
@@ -38340,11 +38751,16 @@ public:
         tt_VariantInit(Destination);
         ComBox<IUnknown> unk;
         std::u16string b;
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        unk = out_unk_;
-        b = buf_;
+        if (!close_open_tag_locked()) {
+            oom = true;
+        } else {
+            unk = out_unk_;
+            if (!unk && !p2s_try_assign_u16(b, buf_)) oom = true;
+        }
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
         if (unk) {
             tt::CallRefs refs;
             IUnknown *raw = pin_box(refs, unk);
@@ -38379,7 +38795,12 @@ public:
     HRESULT WINAPI get_encoding(BSTR *enc) override
     {
         if (!enc || !tt_mem_writable(enc, sizeof(BSTR))) return E_POINTER;
-        pthread_mutex_lock(&mu_); std::u16string s = encoding_; pthread_mutex_unlock(&mu_);
+        std::u16string s;
+        bool ok = false;
+        pthread_mutex_lock(&mu_);
+        ok = p2s_try_assign_u16(s, encoding_);
+        pthread_mutex_unlock(&mu_);
+        if (!ok) return E_OUTOFMEMORY;
         return poke_bstr(enc, alloc_bstr(s));
     }
     HRESULT WINAPI put_byteOrderMark(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); bom_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&mu_); return S_OK; }
@@ -38402,7 +38823,12 @@ public:
     HRESULT WINAPI get_version(BSTR *ver) override
     {
         if (!ver || !tt_mem_writable(ver, sizeof(BSTR))) return E_POINTER;
-        pthread_mutex_lock(&mu_); std::u16string s = version_; pthread_mutex_unlock(&mu_);
+        std::u16string s;
+        bool ok = false;
+        pthread_mutex_lock(&mu_);
+        ok = p2s_try_assign_u16(s, version_);
+        pthread_mutex_unlock(&mu_);
+        if (!ok) return E_OUTOFMEMORY;
         return poke_bstr(ver, alloc_bstr(s));
     }
     HRESULT WINAPI put_disableOutputEscaping(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); disable_esc_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&mu_); return S_OK; }
@@ -38504,11 +38930,22 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             std::vector<std::u16string> list;
+            bool ok = true;
             pthread_mutex_lock(&p_->mu_);
-            const auto &top = p_->stack_.back();
-            list.reserve(top.size());
-            for (const auto &b : top) list.push_back(b.prefix);
+            if (!p_->stack_.empty()) {
+                const auto &top = p_->stack_.back();
+                if (!tt::try_vec_grow(list, top.size())) {
+                    ok = false;
+                } else {
+                    for (const auto &b : top) {
+                        std::u16string pc;
+                        if (!p2s_try_assign_u16(pc, b.prefix)) { ok = false; break; }
+                        list.push_back(std::move(pc));
+                    }
+                }
+            }
             pthread_mutex_unlock(&p_->mu_);
+            if (!ok) return E_OUTOFMEMORY;
             return tt_p2_web_create_ns_prefixes(list, pp);
         }
         HRESULT WINAPI getPrefixes(BSTR uri, IDispatch **pp) override
@@ -38517,13 +38954,22 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
             std::u16string u;
             if (!safe_read_wstr(uri, &u, false) || u.empty()) return E_INVALIDARG;
             std::vector<std::u16string> list;
+            bool ok = true;
             pthread_mutex_lock(&p_->mu_);
-            for (size_t s = p_->stack_.size(); s > 0; s--) {
+            for (size_t s = p_->stack_.size(); ok && s > 0; s--) {
                 for (const auto &b : p_->stack_[s - 1]) {
-                    if (b.uri == u) list.push_back(b.prefix);
+                    if (b.uri == u) {
+                        std::u16string pc;
+                        if (!p2s_try_assign_u16(pc, b.prefix) || !tt::try_vec_grow(list, list.size() + 1u)) {
+                            ok = false;
+                            break;
+                        }
+                        list.push_back(std::move(pc));
+                    }
                 }
             }
             pthread_mutex_unlock(&p_->mu_);
+            if (!ok) return E_OUTOFMEMORY;
             return tt_p2_web_create_ns_prefixes(list, pp);
         }
         HRESULT WINAPI getURI(BSTR prefix, VARIANT *uri) override
@@ -38533,7 +38979,8 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
             std::u16string pfx;
             if (!safe_read_wstr(prefix, &pfx, true)) return E_INVALIDARG;
             std::u16string found;
-            if (!p_->lookup_uri(pfx, &found)) return S_OK;
+            bool oom = false;
+            if (!p_->lookup_uri(pfx, &found, &oom)) return oom ? E_OUTOFMEMORY : S_OK;
             BSTR b = alloc_bstr(found);
             if (!b) return E_OUTOFMEMORY;
             uri->vt = VT_BSTR;
@@ -38552,10 +38999,24 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
 
     ~MXNamespaceManagerObj() { pthread_mutex_destroy(&mu_); }
 
+    static bool build_initial_stack(std::vector<std::vector<Binding>> &out) noexcept
+    {
+        out.clear();
+        std::vector<Binding> base;
+        std::u16string pfx, uri;
+        if (!tt::try_vec_grow(out, out.size() + 1u) || !tt::try_vec_grow(base, 1u) ||
+            !p2s_try_append_u16(pfx, u"xml", 3u) ||
+            !p2s_try_append_u16(uri, u"http://www.w3.org/XML/1998/namespace", 36u))
+            return false;
+        base.push_back({ std::move(pfx), std::move(uri) });
+        out.push_back(std::move(base));
+        return true;
+    }
+
     void reset_locked()
     {
-        stack_.clear();
-        stack_.push_back({ { u"xml", u"http://www.w3.org/XML/1998/namespace" } });
+        std::vector<std::vector<Binding>> fresh;
+        if (build_initial_stack(fresh)) stack_.swap(fresh);
     }
 
     static HRESULT write_out_wstr(const std::u16string &s, WCHAR *buf, int32_t *pcch)
@@ -38610,12 +39071,18 @@ public:
     }
     HRESULT WINAPI reset() override
     {
-        pthread_mutex_lock(&mu_); reset_locked(); pthread_mutex_unlock(&mu_);
+        std::vector<std::vector<Binding>> fresh;
+        if (!build_initial_stack(fresh)) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&mu_); stack_.swap(fresh); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI pushContext() override
     {
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(stack_, stack_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         stack_.emplace_back();
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -38635,6 +39102,7 @@ public:
         if (!safe_read_wstr(prefix, &pfx, true) || !safe_read_wstr(namespaceURI, &uri, true)) return E_INVALIDARG;
         if (pfx == u"xml" || pfx == u"xmlns") return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
+        if (stack_.empty()) { pthread_mutex_unlock(&mu_); return E_FAIL; }
         auto &top = stack_.back();
         for (auto &b : top) {
             if (b.prefix == pfx) {
@@ -38644,6 +39112,7 @@ public:
                 return S_OK;
             }
         }
+        if (!tt::try_vec_grow(top, top.size() + 1u)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         top.push_back({ std::move(pfx), std::move(uri) });
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -38653,9 +39122,10 @@ public:
         if (nIndex < 0) return E_INVALIDARG;
         std::u16string found;
         pthread_mutex_lock(&mu_);
+        if (stack_.empty()) { pthread_mutex_unlock(&mu_); return E_FAIL; }
         const auto &top = stack_.back();
         if ((size_t)nIndex >= top.size()) { pthread_mutex_unlock(&mu_); return E_FAIL; }
-        found = top[(size_t)nIndex].prefix;
+        if (!p2s_try_assign_u16(found, top[(size_t)nIndex].prefix)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         pthread_mutex_unlock(&mu_);
         return write_out_wstr(found, pwchPrefix, pcchPrefix);
     }
@@ -38663,24 +39133,42 @@ public:
     {
         std::u16string uri;
         if (!safe_read_wstr(pwszNamespaceURI, &uri, false) || uri.empty() || nIndex < 0) return E_INVALIDARG;
-        std::vector<std::u16string> matches;
+        std::u16string found;
+        bool matched = false, oom = false;
+        size_t seen = 0;
         pthread_mutex_lock(&mu_);
-        for (size_t s = stack_.size(); s > 0; s--) {
+        for (size_t s = stack_.size(); s > 0 && !matched && !oom; s--) {
             for (const auto &b : stack_[s - 1]) {
-                if (b.uri == uri) matches.push_back(b.prefix);
+                if (b.uri == uri) {
+                    if (seen == (size_t)nIndex) {
+                        if (!p2s_try_assign_u16(found, b.prefix)) oom = true;
+                        else matched = true;
+                        break;
+                    }
+                    seen++;
+                }
             }
         }
         pthread_mutex_unlock(&mu_);
-        if ((size_t)nIndex >= matches.size()) return E_FAIL;
-        return write_out_wstr(matches[(size_t)nIndex], pwchPrefix, pcchPrefix);
+        if (oom) return E_OUTOFMEMORY;
+        if (!matched) return E_FAIL;
+        return write_out_wstr(found, pwchPrefix, pcchPrefix);
     }
-    bool lookup_uri(const std::u16string &pfx, std::u16string *out)
+    bool lookup_uri(const std::u16string &pfx, std::u16string *out, bool *oom = nullptr)
     {
-        bool ok = false;
+        bool found = false, ok = false;
         pthread_mutex_lock(&mu_);
-        for (size_t s = stack_.size(); s > 0 && !ok; s--) {
+        for (size_t s = stack_.size(); s > 0 && !found; s--) {
             for (const auto &b : stack_[s - 1]) {
-                if (b.prefix == pfx) { *out = b.uri; ok = true; break; }
+                if (b.prefix == pfx) {
+                    found = true;
+                    if (!p2s_try_assign_u16(*out, b.uri)) {
+                        if (oom) *oom = true;
+                    } else {
+                        ok = true;
+                    }
+                    break;
+                }
             }
         }
         pthread_mutex_unlock(&mu_);
@@ -38692,7 +39180,8 @@ public:
         std::u16string pfx;
         if (!safe_read_wstr(pwchPrefix, &pfx, true)) return E_INVALIDARG;
         std::u16string found;
-        if (!lookup_uri(pfx, &found)) return S_FALSE;
+        bool oom = false;
+        if (!lookup_uri(pfx, &found, &oom)) return oom ? E_OUTOFMEMORY : S_FALSE;
         return write_out_wstr(found, pwchUri, pcchUri);
     }
 };
@@ -38805,7 +39294,11 @@ public:
     HRESULT WINAPI GetErrorInfo(BSTR *pErrorInfo) override
     {
         if (!pErrorInfo || !tt_mem_writable(pErrorInfo, sizeof(BSTR))) return E_POINTER;
-        pthread_mutex_lock(&mu_); std::u16string s = err_info_; pthread_mutex_unlock(&mu_);
+        std::u16string s;
+        pthread_mutex_lock(&mu_);
+        bool ok = p2s_try_assign_u16(s, err_info_);
+        pthread_mutex_unlock(&mu_);
+        if (!ok) return E_OUTOFMEMORY;
         return poke_bstr(pErrorInfo, alloc_bstr(s));
     }
     ULONG WINAPI GetFlags() override { pthread_mutex_lock(&mu_); ULONG f = flags_; pthread_mutex_unlock(&mu_); return f; }
@@ -38820,7 +39313,8 @@ public:
     {
         std::u16string b, r;
         if (!safe_read_wstr(base, &b, true) || !safe_read_wstr(rel, &r, true)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); url_ = r.empty() ? b : r; pthread_mutex_unlock(&mu_);
+        std::u16string next = r.empty() ? std::move(b) : std::move(r);
+        pthread_mutex_lock(&mu_); url_ = std::move(next); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Load(BOOL, IUnknown *, IUnknown *, DWORD) override { return S_OK; }
@@ -38963,8 +39457,12 @@ public:
         if (pcbWritten) *pcbWritten = 0;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (cb) {
-            if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
             pthread_mutex_lock(&mu_);
+            size_t need = 0;
+            if (__builtin_add_overflow(data_.size(), (size_t)cb, &need) || !tt::try_str_reserve(data_, need)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             data_.append(static_cast<const char *>(pv), cb);
             pthread_mutex_unlock(&mu_);
         }
@@ -39107,36 +39605,70 @@ class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
         auto *st_text_box = new (std::nothrow) std::u16string();
         if (!st_text_box) { tt_http_stop(r); notify_err(E_OUTOFMEMORY); return 0; }
         refs.hold(st_text_box, [](void *x) { delete static_cast<std::u16string *>(x); });
-        bool stale = false;
+        bool stale = false, hdr_oom = false;
         {
-            std::u16string raw_hdrs;
-            std::vector<std::pair<std::u16string, std::u16string>> hdrs;
+            std::string st_txt8;
+            std::vector<std::pair<std::string, std::string>> resp8;
             {
                 pthread_mutex_lock(&r->mu);
                 st_code = static_cast<DWORD>(r->status);
-                *st_text_box = tt_utf8_to_u16(r->status_text.empty() ? std::string("OK") : r->status_text);
-                hdrs.reserve(r->resp.size());
-                for (const auto &kv : r->resp) {
-                    std::u16string k = tt_utf8_to_u16(kv.first);
-                    std::u16string v = tt_utf8_to_u16(kv.second);
-                    raw_hdrs += k; raw_hdrs += u": "; raw_hdrs += v; raw_hdrs += u"\r\n";
-                    hdrs.push_back({ std::move(k), std::move(v) });
+                if (!r->status_text.empty()) {
+                    if (!tt::try_str_reserve(st_txt8, r->status_text.size())) hdr_oom = true;
+                    else st_txt8.assign(r->status_text.data(), r->status_text.size());
+                }
+                if (!hdr_oom && !tt::try_vec_grow(resp8, r->resp.size())) {
+                    hdr_oom = true;
+                } else if (!hdr_oom) {
+                    for (const auto &kv : r->resp) {
+                        std::string k8, v8;
+                        if (!tt::try_str_reserve(k8, kv.first.size()) || !tt::try_str_reserve(v8, kv.second.size())) {
+                            hdr_oom = true;
+                            break;
+                        }
+                        k8.assign(kv.first.data(), kv.first.size());
+                        v8.assign(kv.second.data(), kv.second.size());
+                        resp8.push_back({ std::move(k8), std::move(v8) });
+                    }
                 }
                 pthread_mutex_unlock(&r->mu);
             }
-            {
-                pthread_mutex_lock(&self->mu_);
-                if (self->aborted_ || self->active_req_ != job->req) {
-                    stale = true;
+            if (!hdr_oom) {
+                *st_text_box = tt_utf8_to_u16(st_txt8.empty() ? std::string("OK") : st_txt8);
+                std::u16string raw_hdrs, st_text_copy;
+                std::vector<std::pair<std::u16string, std::u16string>> hdrs;
+                if (!p2s_try_assign_u16(st_text_copy, *st_text_box) || !tt::try_vec_grow(hdrs, resp8.size())) {
+                    hdr_oom = true;
                 } else {
-                    self->resp_status_ = st_code;
-                    self->resp_status_text_ = *st_text_box;
-                    self->resp_raw_headers_ = std::move(raw_hdrs);
-                    self->resp_headers_ = std::move(hdrs);
-                    self->headers_ready_ = true;
+                    for (const auto &kv : resp8) {
+                        std::u16string k = tt_utf8_to_u16(kv.first);
+                        std::u16string v = tt_utf8_to_u16(kv.second);
+                        if (!p2s_try_append_u16(raw_hdrs, k) || !p2s_try_append_u16(raw_hdrs, u": ", 2u) ||
+                            !p2s_try_append_u16(raw_hdrs, v) || !p2s_try_append_u16(raw_hdrs, u"\r\n", 2u)) {
+                            hdr_oom = true;
+                            break;
+                        }
+                        hdrs.push_back({ std::move(k), std::move(v) });
+                    }
                 }
-                pthread_mutex_unlock(&self->mu_);
+                if (!hdr_oom) {
+                    pthread_mutex_lock(&self->mu_);
+                    if (self->aborted_ || self->active_req_ != job->req) {
+                        stale = true;
+                    } else {
+                        self->resp_status_ = st_code;
+                        self->resp_status_text_ = std::move(st_text_copy);
+                        self->resp_raw_headers_ = std::move(raw_hdrs);
+                        self->resp_headers_ = std::move(hdrs);
+                        self->headers_ready_ = true;
+                    }
+                    pthread_mutex_unlock(&self->mu_);
+                }
             }
+        }
+        if (hdr_oom) {
+            tt_http_stop(r);
+            notify_err(E_OUTOFMEMORY);
+            return 0;
         }
         if (stale) {
             tt_http_stop(r);
@@ -39270,6 +39802,8 @@ public:
         ComBox<IUnknown> cb;
         ComBox<ISequentialStream_> cs;
         std::shared_ptr<tt_http_req> old_req;
+        std::u16string m_c, u_c, us_c, pa_c, pu_c, pp_c;
+        std::vector<std::pair<std::u16string, std::u16string>> rh_c;
         bool ok = false, oom_share = false;
         pthread_mutex_lock(&mu_);
         ok = opened_;
@@ -39279,16 +39813,25 @@ public:
                 if (!share_) oom_share = true;
             }
             if (!oom_share) {
+                if (!p2s_try_assign_u16(m_c, method_) || !p2s_try_assign_u16(u_c, url_) ||
+                    !p2s_try_assign_u16(us_c, user_) || !p2s_try_assign_u16(pa_c, pass_) ||
+                    !p2s_try_assign_u16(pu_c, proxy_user_) || !p2s_try_assign_u16(pp_c, proxy_pass_) ||
+                    !tt::try_vec_grow(rh_c, req_headers_.size())) {
+                    oom_share = true;
+                } else {
+                    for (const auto &kv : req_headers_) {
+                        std::u16string k, v;
+                        if (!p2s_try_assign_u16(k, kv.first) || !p2s_try_assign_u16(v, kv.second)) {
+                            oom_share = true;
+                            break;
+                        }
+                        rh_c.push_back({ std::move(k), std::move(v) });
+                    }
+                }
+            }
+            if (!oom_share) {
                 cb = callback_;
                 cs = custom_stream_;
-                req->method = tt_u16_to_utf8(method_);
-                req->url = tt_u16_to_utf8(url_);
-                req->user = tt_u16_to_utf8(user_);
-                req->pass = tt_u16_to_utf8(pass_);
-                req->proxy_user = tt_u16_to_utf8(proxy_user_);
-                req->proxy_pass = tt_u16_to_utf8(proxy_pass_);
-                for (const auto &kv : req_headers_)
-                    req->headers.push_back({ tt_u16_to_utf8(kv.first), tt_u16_to_utf8(kv.second) });
                 req->share = share_;
                 if (auto it = props_.find(1 /* XHR_PROP_TIMEOUT */); it != props_.end() && it->second > 0)
                     req->total_ms = static_cast<long>(std::min<ULONGLONG>(it->second, 0x7FFFFFFFu));
@@ -39307,6 +39850,20 @@ public:
         if (old_req) tt_http_cancel(old_req.get());
         if (!ok) return (HRESULT)0xC00C023Eu;
         if (oom_share) return E_OUTOFMEMORY;
+        req->method = tt_u16_to_utf8(m_c);
+        req->url = tt_u16_to_utf8(u_c);
+        req->user = tt_u16_to_utf8(us_c);
+        req->pass = tt_u16_to_utf8(pa_c);
+        req->proxy_user = tt_u16_to_utf8(pu_c);
+        req->proxy_pass = tt_u16_to_utf8(pp_c);
+        if (!tt::try_vec_grow(req->headers, rh_c.size())) {
+            pthread_mutex_lock(&mu_);
+            if (active_req_ == req) active_req_.reset();
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        for (const auto &kv : rh_c)
+            req->headers.push_back({ tt_u16_to_utf8(kv.first), tt_u16_to_utf8(kv.second) });
 
         /* Validate guest callback QI synchronously so a hostile/lying-QI object is rejected before
          * spawning a background thread (and never dereferenced after caller returns). */
@@ -39400,7 +39957,15 @@ public:
     HRESULT WINAPI SetProperty(DWORD prop, ULONGLONG val) override
     {
         pthread_mutex_lock(&mu_);
-        props_[prop] = val;
+        auto it = props_.find(prop);
+        if (it != props_.end()) {
+            it->second = val;
+        } else if (!tt::try_hash_insert_probe(props_)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        } else {
+            props_.emplace(prop, val);
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -39418,12 +39983,13 @@ public:
         if (!headers || !tt_mem_writable(headers, sizeof(WCHAR *))) return E_POINTER;
         *headers = nullptr;
         std::u16string raw;
-        bool ready = false;
+        bool ready = false, ok = true;
         pthread_mutex_lock(&mu_);
         ready = headers_ready_;
-        raw = resp_raw_headers_;
+        if (ready) ok = p2s_try_assign_u16(raw, resp_raw_headers_);
         pthread_mutex_unlock(&mu_);
         if (!ready) return (HRESULT)0x8000000A /* E_PENDING */;
+        if (!ok) return E_OUTOFMEMORY;
         return poke_comem(headers, tt_co_wcsdup(reinterpret_cast<const WCHAR *>(raw.c_str())));
     }
     HRESULT WINAPI GetCookie(const WCHAR *url, const WCHAR *name, DWORD, ULONG *cookies_cnt, void **cookies) override
@@ -39486,17 +40052,21 @@ public:
         if (!value || !tt_mem_writable(value, sizeof(WCHAR *))) return E_POINTER;
         *value = nullptr;
         std::u16string joined;
-        bool ready = false, found = false;
+        bool ready = false, found = false, oom = false;
         pthread_mutex_lock(&mu_);
         ready = headers_ready_;
         for (const auto &kv : resp_headers_) {
             if (tt_u16_ieq(kv.first, h)) {
-                if (found) joined += u", ";
-                joined += kv.second;
+                if ((found && !p2s_try_append_u16(joined, u", ", 2u)) ||
+                    !p2s_try_append_u16(joined, kv.second)) {
+                    oom = true;
+                    break;
+                }
                 found = true;
             }
         }
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
         if (!ready) return (HRESULT)0x8000000A /* E_PENDING */;
         if (!found) return E_NOTFOUND;
         return poke_comem(value, tt_co_wcsdup(reinterpret_cast<const WCHAR *>(joined.c_str())));
