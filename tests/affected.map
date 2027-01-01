@@ -28849,3 +28849,16 @@ src/winspool.cpp                       ^test_h71_p0_stl_lim_1440\b
 src/wintrust_cat.cpp                   ^test_h71_p0_stl_lim_1440\b
 src/wpcap.cpp                          ^test_h71_p0_stl_lim_1440\b
 tests/test_h71_p0_stl_lim_1440.c       ^test_h71_p0_stl_lim_1440\b
+src/ole32_storage.cpp                  ^test_h71_p1_dlk_1440\b
+src/mfdxgi.cpp                         ^test_h71_p1_dlk_1440\b
+src/dcomp.cpp                          ^test_h71_p1_dlk_1440\b
+src/propsheet.cpp                      ^test_h71_p1_dlk_1440\b
+src/mshtml_xhr.cpp                     ^test_h71_p1_dlk_1440\b
+src/webservices_channel.cpp            ^test_h71_p1_dlk_1440\b
+src/winmm_mci.cpp                      ^test_h71_p1_dlk_1440\b
+src/winmm_wave.cpp                     ^test_h71_p1_dlk_1440\b
+src/winmm_timer.cpp                    ^test_h71_p1_dlk_1440\b
+src/crypto_ncrypt.inc                  ^test_h71_p1_dlk_1440\b
+src/gdiplus_text.cpp                   ^test_h71_p1_dlk_1440\b
+src/util/audio_keep.h                  ^test_h71_p1_dlk_1440\b
+tests/test_h71_p1_dlk_1440.c           ^test_h71_p1_dlk_1440\b

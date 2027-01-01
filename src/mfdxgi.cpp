@@ -19,7 +19,6 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
-#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -241,9 +240,18 @@ static UINT new_token(void)
     return t ? t : new_token();
 }
 
+static TtTexturePool *g_tex_pool_retired = nullptr;
+static WINAPI __attribute__((noinline, cold)) void tex_pool_drain_retired_slow(void);
+static inline void tex_pool_drain_retired(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_tex_pool_retired, __ATOMIC_ACQUIRE) != nullptr, 0))
+        tex_pool_drain_retired_slow();
+}
+
 static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
     if (!tt_probe_write_obj(token) || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+    tex_pool_drain_retired();
     DeviceManager *m = new (std::nothrow) DeviceManager(new_token());
     if (!m) return E_OUTOFMEMORY;
     *token = m->token;
@@ -252,6 +260,7 @@ static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceMan
 }
 static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
+    tex_pool_drain_retired();
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (token && !tt_probe_write_obj(token)) return E_POINTER;
     SharedMgrBox *box = nullptr;
@@ -290,6 +299,7 @@ static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManag
 }
 static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
 {
+    tex_pool_drain_retired();
     SharedMgrBox *drop = nullptr;
     {
         tt::ScopedLock l(shared_lock);
@@ -529,14 +539,11 @@ struct TtTexturePool {
         unref();
     }
 };
-static TtTexturePool *g_tex_pool_retired = nullptr;
-TT_RETIRE_DRAIN_HOOK(g_tex_pool_drain_hook, tt_mf_texture_pool_drain_retired)
 static void tex_pool_push_retired(TtTexturePool *head, TtTexturePool *tail)
 {
     TtTexturePool *cur = __atomic_load_n(&g_tex_pool_retired, __ATOMIC_RELAXED);
     do { tail->retired_next = cur; }
     while (!__atomic_compare_exchange_n(&g_tex_pool_retired, &cur, head, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_tex_pool_drain_hook);
 }
 static void tex_pool_repush(void *p)
 {
@@ -546,13 +553,11 @@ static void tex_pool_repush(void *p)
     while (tail->retired_next) tail = tail->retired_next;
     tex_pool_push_retired(head, tail);
 }
-void tt_mf_texture_pool_drain_retired(void)
+static WINAPI __attribute__((noinline, cold)) void tex_pool_drain_retired_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_tex_pool_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_tex_pool_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo rest_u(nullptr, tex_pool_repush, /*at_end=*/true);
     TtTexturePool *list = nullptr;
     {
@@ -572,9 +577,10 @@ void tt_mf_texture_pool_drain_retired(void)
     }
     rest_u.end();
 }
-TtTexturePool *tt_mf_texture_pool_create(void) { tt_mf_texture_pool_drain_retired(); return new (std::nothrow) TtTexturePool; }
+void tt_mf_texture_pool_drain_retired(void) { tex_pool_drain_retired(); }
+TtTexturePool *tt_mf_texture_pool_create(void) { tex_pool_drain_retired(); return new (std::nothrow) TtTexturePool; }
 void tt_mf_texture_pool_pin(TtTexturePool *p) { if (p) p->ref(); }
-void tt_mf_texture_pool_unpin(TtTexturePool *p) { if (p) p->unref(); }
+void tt_mf_texture_pool_unpin(TtTexturePool *p) { if (p) p->unref(); tex_pool_drain_retired(); }
 bool tt_mf_texture_pool_unpin_nostop(TtTexturePool *p)
 {
     if (!p) return false;
@@ -639,6 +645,7 @@ void tt_mf_texture_pool_release(TtTexturePool *p)
     drain_pool_slots(drop);
     pool_undo.end();
     p->unref();
+    tex_pool_drain_retired();
 }
 
 namespace {
@@ -770,12 +777,15 @@ public:
             retry.end();
         }
         delete self;
+        tex_pool_drain_retired();
     }
+    static WINAPI __attribute__((noinline, cold)) void destroy_ms(void *p) { destroy(p); }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        tex_pool_drain_retired();
         return (ULONG)r;
     }
     DxgiBuffer(void *tex, UINT sub) : tex_(tex), sub_(sub) {}
@@ -1701,6 +1711,7 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
 HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
                                      const BYTE *data, UINT pitch, IMFMediaBuffer_ **out, UINT usage)
 {
+    tex_pool_drain_retired();
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!p) return E_OUTOFMEMORY;
     UINT row_bytes = 0, rows = 0;
@@ -1854,6 +1865,7 @@ static HRESULT create_d3d12_surface_buffer(tt::IUnknown *surface, UINT sub, IMFM
 
 static WINAPI HRESULT tt_MFCreateDXGISurfaceBuffer(const GUID *iid, tt::IUnknown *surface, UINT sub, BOOL bottom_up, IMFMediaBuffer_ **out)
 {
+    tex_pool_drain_retired();
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     GUID g;
     if (!tt_probe_read_guid(iid, &g)) return E_INVALIDARG;

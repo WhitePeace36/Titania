@@ -312,6 +312,28 @@ static bool valid_heap(const WS_HEAP *h) {
 HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader, ULONG *headerAttributes, WS_ERROR *error);
 HRESULT WINAPI WsAbortServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error);
 
+struct PipeIoStage;
+struct AcceptChannelGuard;
+struct ServiceHostWorkerArg;
+static PipeIoStage *g_retired_pipe_stages = nullptr;
+static AcceptChannelGuard *g_retired_accept_guards = nullptr;
+static ServiceHostWorkerArg *g_retired_host_refs = nullptr;
+static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_pipe_stages_slow(void);
+static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_host_work_slow(void);
+static inline void ws_drain_retired_pipe_stages(void) {
+    if (__builtin_expect(__atomic_load_n(&g_retired_pipe_stages, __ATOMIC_ACQUIRE) != nullptr, 0))
+        ws_drain_retired_pipe_stages_slow();
+}
+static inline void ws_drain_retired_host_work(void) {
+    if (__builtin_expect(__atomic_load_n(&g_retired_accept_guards, __ATOMIC_ACQUIRE) != nullptr ||
+                         __atomic_load_n(&g_retired_host_refs, __ATOMIC_ACQUIRE) != nullptr, 0))
+        ws_drain_retired_host_work_slow();
+}
+static inline void ws_drain_retired(void) {
+    ws_drain_retired_pipe_stages();
+    ws_drain_retired_host_work();
+}
+
 static HRESULT msg_ensure_header_buffer(WS_MESSAGE *m, WS_ERROR *error) {
     if (m->headerBuffer) return S_OK;
     if (!m->heap) {
@@ -437,6 +459,7 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
                                WS_ADDRESSING_VERSION addressingVersion,
                                const WS_MESSAGE_PROPERTY *properties, ULONG propertyCount,
                                WS_MESSAGE **message, WS_ERROR *error) {
+    ws_drain_retired();
     if (!probe_write_t(message) || !tt_poke(message, (WS_MESSAGE *)nullptr)) return E_INVALIDARG;
     if (envelopeVersion < WS_ENVELOPE_VERSION_SOAP_1_1 || envelopeVersion > WS_ENVELOPE_VERSION_NONE)
         return E_INVALIDARG;
@@ -464,6 +487,7 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
 
 void WINAPI WsFreeMessage(WS_MESSAGE *message) {
     ws_drain_retired_msg_uses();
+    ws_drain_retired();
     {
         tt::ScopedLock l(g_links);
         if (!valid_message(message) || message->freed || message->retired || message_left_to_call_locked(message)) return;
@@ -1788,10 +1812,6 @@ static PipeIoStage *pipe_io_stage_alloc(size_t buf_cap, BYTE **buf_out = nullptr
     return st;
 }
 
-static PipeIoStage *g_retired_pipe_stages = nullptr;
-static void ws_drain_retired_pipe_stages();
-TT_RETIRE_DRAIN_HOOK(g_ws_pipe_stage_drain_hook, ws_drain_retired_pipe_stages)
-
 static void pipe_io_stage_cleanup(void *raw) {
     auto *st = static_cast<PipeIoStage *>(raw);
     if (!st) return;
@@ -1814,7 +1834,6 @@ static void pipe_io_stage_cleanup(void *raw) {
             PipeIoStage *head = __atomic_load_n(&g_retired_pipe_stages, __ATOMIC_RELAXED);
             do { st->next_retired = head; }
             while (!__atomic_compare_exchange_n(&g_retired_pipe_stages, &head, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
             return;
         }
         st->pending = false;
@@ -1833,12 +1852,10 @@ static void pipe_io_stage_cleanup(void *raw) {
     if (pobj) tt_object_release(pobj);
 }
 
-static void ws_drain_retired_pipe_stages() {
+static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_pipe_stages_slow(void) {
     if (__builtin_expect(!__atomic_load_n(&g_retired_pipe_stages, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, [](void *p) {
         auto *rem = static_cast<PipeIoStage *>(p);
         if (!rem) return;
@@ -1847,7 +1864,6 @@ static void ws_drain_retired_pipe_stages() {
         PipeIoStage *head = __atomic_load_n(&g_retired_pipe_stages, __ATOMIC_RELAXED);
         do { tail->next_retired = head; }
         while (!__atomic_compare_exchange_n(&g_retired_pipe_stages, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
     }, /*at_end=*/true);
     PipeIoStage *list = nullptr;
     {
@@ -1874,7 +1890,6 @@ static void pipe_io_stage_retire_at_end(void *raw) {
     PipeIoStage *head = __atomic_load_n(&g_retired_pipe_stages, __ATOMIC_RELAXED);
     do { st->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_pipe_stages, &head, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
 }
 
 static bool pipe_wait_ov(HANDLE hPipe, WsOverlapped *ov, HANDLE opEv, HANDLE wakeEv, int64_t deadline,
@@ -3432,6 +3447,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
                                const WS_CHANNEL_PROPERTY *properties, ULONG propertyCount,
                                const WS_SECURITY_DESCRIPTION *securityDescription,
                                WS_CHANNEL **channel, WS_ERROR *error) {
+    ws_drain_retired();
     if (!probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     bool validPair = false;
@@ -3495,6 +3511,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
 
 HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNEL_PROPERTY *properties,
                                           ULONG propertyCount, WS_CHANNEL **channel, WS_ERROR *error) {
+    ws_drain_retired();
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
     if (!lref || !probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
@@ -3544,6 +3561,7 @@ HRESULT WINAPI WsCreateMessageForChannel(WS_CHANNEL *channel, const WS_MESSAGE_P
 }
 
 void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
+    ws_drain_retired();
     ChannelRef pin(channel);
     if (!pin) return;
     bool destroyNow = false;
@@ -4361,6 +4379,7 @@ static HRESULT channel_opened(WS_CHANNEL *ch) {
 
 HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *endpointAddress,
                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
     if (!cref) return E_INVALIDARG;
@@ -4458,6 +4477,7 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
 }
 
 HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
     if (!cref) return E_INVALIDARG;
@@ -5829,6 +5849,7 @@ HRESULT WINAPI WsSendMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
                              const WS_MESSAGE_DESCRIPTION *messageDescription,
                              WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     WS_MESSAGE_DESCRIPTION desc;
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
@@ -5970,6 +5991,7 @@ HRESULT WINAPI WsReceiveMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
                                 ULONG messageDescriptionCount, WS_RECEIVE_OPTION receiveOption,
                                 WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                                 ULONG *index, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
     if (!cref || !valid_message(message)) return E_INVALIDARG;
@@ -6066,6 +6088,7 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
                                 const WS_LISTENER_PROPERTY *properties, ULONG propertyCount,
                                 const WS_SECURITY_DESCRIPTION *securityDescription,
                                 WS_LISTENER **listener, WS_ERROR *error) {
+    ws_drain_retired();
     if (!probe_write_t(listener) || !tt_poke(listener, (WS_LISTENER *)nullptr)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     if ((channelBinding == WS_HTTP_CHANNEL_BINDING && channelType != WS_CHANNEL_TYPE_REPLY) ||
@@ -6163,6 +6186,7 @@ static void destroy_listener(WS_LISTENER *listener) {
 }
 
 void WINAPI WsFreeListener(WS_LISTENER *listener) {
+    ws_drain_retired();
     ListenerRef pin(listener);
     if (!pin) return;
     bool destroyNow = false;
@@ -6223,6 +6247,7 @@ HRESULT WINAPI WsSetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
 
 HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
                               const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
     if (!lref || !probe_ws_string(url)) return E_INVALIDARG;
@@ -6330,6 +6355,7 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
 
 
 HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
     if (!lref) return E_INVALIDARG;
@@ -6470,6 +6496,7 @@ static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
 
 HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                                const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
     if (!channel) return E_INVALIDARG;
@@ -7442,6 +7469,7 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
 HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const USHORT endpointCount,
                                    const WS_SERVICE_PROPERTY *serviceProperties, ULONG servicePropertyCount,
                                    WS_SERVICE_HOST **serviceHost, WS_ERROR *error) {
+    ws_drain_retired();
     if (!probe_write_t(serviceHost) || !tt_poke(serviceHost, (WS_SERVICE_HOST *)nullptr)) return E_INVALIDARG;
     if (endpointCount > 0 && (!endpoints || !probe_read_t(endpoints, endpointCount))) return E_INVALIDARG;
     if (servicePropertyCount > 0 && (!serviceProperties || !probe_read_t(serviceProperties, servicePropertyCount))) return E_INVALIDARG;
@@ -7769,11 +7797,6 @@ struct AcceptChannelGuard {
     AcceptChannelGuard *next_retired = nullptr;
 };
 
-static AcceptChannelGuard *g_retired_accept_guards = nullptr;
-static ServiceHostWorkerArg *g_retired_host_refs = nullptr;
-static void ws_drain_retired_host_work(void);
-TT_RETIRE_DRAIN_HOOK(g_ws_host_retire_hook, ws_drain_retired_host_work)
-
 static void ws_repush_accept_guards(void *p) {
     auto *rem = static_cast<AcceptChannelGuard *>(p);
     if (!rem) return;
@@ -7782,7 +7805,6 @@ static void ws_repush_accept_guards(void *p) {
     AcceptChannelGuard *h = __atomic_load_n(&g_retired_accept_guards, __ATOMIC_RELAXED);
     do { tail->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_accept_guards, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ws_host_retire_hook);
 }
 
 static void ws_repush_host_refs(void *p) {
@@ -7793,7 +7815,6 @@ static void ws_repush_host_refs(void *p) {
     ServiceHostWorkerArg *h = __atomic_load_n(&g_retired_host_refs, __ATOMIC_RELAXED);
     do { tail->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_host_refs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ws_host_retire_hook);
 }
 
 static void accept_channel_retire_at_end(void *p) {
@@ -7809,7 +7830,6 @@ static void accept_channel_retire_at_end(void *p) {
     AcceptChannelGuard *h = __atomic_load_n(&g_retired_accept_guards, __ATOMIC_RELAXED);
     do { g->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_accept_guards, &h, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ws_host_retire_hook);
 }
 
 static void host_ref_retire_at_end(void *p) {
@@ -7823,7 +7843,6 @@ static void host_ref_retire_at_end(void *p) {
     ServiceHostWorkerArg *h = __atomic_load_n(&g_retired_host_refs, __ATOMIC_RELAXED);
     do { wa->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_host_refs, &h, wa, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ws_host_retire_hook);
 }
 
 static void accept_channel_cleanup_fields(AcceptChannelGuard *g) {
@@ -7849,14 +7868,12 @@ static void accept_channel_cleanup_fields(AcceptChannelGuard *g) {
     }
 }
 
-static void ws_drain_retired_host_work(void) {
+static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_host_work_slow(void) {
     if (__builtin_expect(!__atomic_load_n(&g_retired_accept_guards, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_host_refs, __ATOMIC_ACQUIRE), 1))
         return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_ws_host_retire_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush_g(nullptr, ws_repush_accept_guards, /*at_end=*/true);
     tt::UnwindUndo repush_h(nullptr, ws_repush_host_refs, /*at_end=*/true);
     AcceptChannelGuard *glist = nullptr;
@@ -8021,12 +8038,12 @@ static void *service_host_accept_thread(void *arg) {
         ServiceHostWorkerArg *h = __atomic_load_n(&g_retired_host_refs, __ATOMIC_RELAXED);
         do { wa->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_host_refs, &h, wa, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_ws_host_retire_hook);
     }
     return nullptr;
 }
 
 HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!serviceHost) return E_INVALIDARG;
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
@@ -8125,6 +8142,7 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
 }
 
 HRESULT WINAPI WsCloseServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
     if (!serviceHost) return E_INVALIDARG;
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
@@ -8170,12 +8188,15 @@ HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
 }
 
 void WINAPI WsFreeServiceHost(WS_SERVICE_HOST *serviceHost) {
-    ws_drain_retired_host_work();
-    HostRef pin(serviceHost);
-    if (!pin) return;
-    bool destroyNow = false;
-    if (!ws_obj_begin_free(serviceHost, MAGIC_HOST, &destroyNow)) return;
-    host_stop_all(serviceHost, true);
+    {
+        HostRef pin(serviceHost);
+        if (pin) {
+            bool destroyNow = false;
+            if (ws_obj_begin_free(serviceHost, MAGIC_HOST, &destroyNow))
+                host_stop_all(serviceHost, true);
+        }
+    }
+    ws_drain_retired();
 }
 
 HRESULT WINAPI WsGetServiceHostProperty(WS_SERVICE_HOST *serviceHost, WS_SERVICE_PROPERTY_ID id,

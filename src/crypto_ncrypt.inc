@@ -520,8 +520,20 @@ bool ncrypt_store_pkey(const WCHAR *provider, const WCHAR *name, EVP_PKEY *pk, b
 }
 }
 
+namespace {
+struct NcNotifyReg;
+static NcNotifyReg *g_nc_notify_retired = nullptr;
+static WINAPI __attribute__((noinline, cold)) void nc_notify_drain_retired_slow(void);
+static inline void nc_notify_drain_retired(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_nc_notify_retired, __ATOMIC_ACQUIRE) != nullptr, 0))
+        nc_notify_drain_retired_slow();
+}
+}
+
 static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *name, DWORD flags)
 {
+    nc_notify_drain_retired();
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
     ULONG_PTR z = 0; if (!tt_poke_copy(out, &z, sizeof z)) return NTE_INVALID_PARAMETER__;
     std::string n = KSP;
@@ -546,7 +558,9 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
 }
 static WINAPI LONG tt_NCryptFreeObject(ULONG_PTR h)
 {
-    return nc_close(h) ? 0 : NTE_INVALID_HANDLE__;
+    LONG r = nc_close(h) ? 0 : NTE_INVALID_HANDLE__;
+    nc_notify_drain_retired();
+    return r;
 }
 static WINAPI LONG tt_NCryptIsKeyHandle(ULONG_PTR h) { nc_ref<nc_key> k(as_nckey(h)); return k ? TRUE : FALSE; }
 static WINAPI LONG tt_NCryptFreeBuffer(void *p) { if (p) tt_heap_free(p); return 0; }
@@ -563,6 +577,7 @@ static WINAPI LONG tt_NCryptIsAlgSupported(ULONG_PTR prov, const WCHAR *alg, DWO
 }
 static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR *alg, const WCHAR *name, DWORD keyspec, DWORD flags)
 {
+    nc_notify_drain_retired();
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !alg) return RPC_NULL_REF;
@@ -621,6 +636,7 @@ static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)
 }
 static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR *name, DWORD keyspec, DWORD flags)
 {
+    nc_notify_drain_retired();
     (void)keyspec;
     if (!prov && (!out || !name)) return NTE_INVALID_PARAMETER__;
     nc_ref<nc_prov> p(as_ncprov(prov));
@@ -639,6 +655,7 @@ static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR 
 }
 static WINAPI LONG tt_NCryptDeleteKey(ULONG_PTR h, DWORD flags)
 {
+    nc_notify_drain_retired();
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
@@ -1891,9 +1908,6 @@ struct NcNotifyReg {
 };
 pthread_mutex_t nc_notify_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HANDLE, NcNotifyReg *> *nc_notify_map;
-NcNotifyReg *g_nc_notify_retired = nullptr;
-static void nc_notify_drain_retired(void);
-TT_RETIRE_DRAIN_HOOK(g_nc_notify_drain_hook, nc_notify_drain_retired)
 
 static void nc_notify_destroy(NcNotifyReg *reg)
 {
@@ -1916,7 +1930,6 @@ static void nc_notify_retire_at_end(void *arg)
     NcNotifyReg *head = __atomic_load_n(&g_nc_notify_retired, __ATOMIC_RELAXED);
     do { reg->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_nc_notify_retired, &head, reg, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_nc_notify_drain_hook);
 }
 static void nc_notify_repush_list(void *arg)
 {
@@ -1927,15 +1940,12 @@ static void nc_notify_repush_list(void *arg)
     NcNotifyReg *head = __atomic_load_n(&g_nc_notify_retired, __ATOMIC_RELAXED);
     do { tail->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_nc_notify_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_nc_notify_drain_hook);
 }
-static void nc_notify_drain_retired(void)
+static WINAPI __attribute__((noinline, cold)) void nc_notify_drain_retired_slow(void)
 {
     if (!__atomic_load_n(&g_nc_notify_retired, __ATOMIC_ACQUIRE)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_nc_notify_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush_u(nullptr, nc_notify_repush_list, /*at_end=*/true);
     NcNotifyReg *list = nullptr;
     {
@@ -2004,6 +2014,7 @@ void *nc_notify_thread(void *arg)
 
 static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD flags)
 {
+    nc_notify_drain_retired();
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (flags & ~(1u | 2u | NCRYPT_MACHINE_KEY | NCRYPT_SILENT) || !(flags & 3u)) return NTE_INVALID_PARAMETER__;

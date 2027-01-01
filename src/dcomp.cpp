@@ -48,7 +48,6 @@
 #include "util/guest_probe.h"
 #include "util/guest_array.h"
 #include "util/plain_lock.h"
-#include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
@@ -544,7 +543,14 @@ ULONG ref(void *o)
 }
 void dcomp_heap_free_unwind(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
 void animator_drain_retired_waits();
-void dcomp_drain_retired_chains();
+struct RetiredChain;
+RetiredChain *g_retired_chains = NULL;
+WINAPI __attribute__((noinline, cold)) void dcomp_drain_retired_chains_slow();
+inline void dcomp_drain_retired_chains()
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_chains, __ATOMIC_ACQUIRE) != NULL, 0))
+        dcomp_drain_retired_chains_slow();
+}
 struct QiScratch { GUID g; void *res; };
 HRESULT qi(void *o, const GUID &iid, void **out)
 {
@@ -2559,6 +2565,7 @@ void WINAPI __attribute__((noinline, cold)) core_release(Core *c)
     delete c->desktop; delete c->v1; delete c->v3;
     delete c;
     rel(d3d);
+    dcomp_drain_retired_chains();
 }
 static void core_unref_undo(void *p)
 {
@@ -2617,6 +2624,7 @@ template <class I, DCompKind K> struct Obj : I {
         destroy();
         core_u.end();
         if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
+        dcomp_drain_retired_chains();
     }
     ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI TT_NOSP Release() override
@@ -3669,7 +3677,6 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     void destroy() override
     {
         animator_drain_retired_waits();
-        dcomp_drain_retired_chains();
         TargetJunk *junk = new (std::nothrow) TargetJunk();
         TargetJunk fallback;
         TargetJunk *jp = junk ? junk : &fallback;
@@ -3696,6 +3703,7 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
         junk_u.end();
         if (junk) target_junk_drop_seh(junk);
         else fallback.release();
+        dcomp_drain_retired_chains();
     }
     /* the D3D11 device of what it shows, host-pinned; NULL: nothing yet. (The first content's; compose finds out if another's
      * is the first one visible.) */
@@ -3774,6 +3782,7 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 }
 HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
+    dcomp_drain_retired_chains();
     tt::IUnknown *nc = NULL;
     bool sc = false, sh = false, surf_h = false;
     if (c) {
@@ -5034,11 +5043,9 @@ struct RetiredChain {
     void *chain = NULL;
     RetiredChain *next = NULL;
 };
-RetiredChain *g_retired_chains = NULL;
 pthread_mutex_t g_retired_chain_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 RetiredChain *g_retired_chain_pool = NULL;
 int g_retired_chain_pool_n = 0;
-TT_RETIRE_DRAIN_HOOK(g_dcomp_chain_drain_hook, dcomp_drain_retired_chains)
 [[gnu::noinline]] RetiredChain *retired_chain_alloc(void *ch)
 {
     RetiredChain *rc = NULL;
@@ -5076,7 +5083,6 @@ void dcomp_retire_chain_node(RetiredChain *rc)
     RetiredChain *head = __atomic_load_n(&g_retired_chains, __ATOMIC_RELAXED);
     do { rc->next = head; }
     while (!__atomic_compare_exchange_n(&g_retired_chains, &head, rc, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_dcomp_chain_drain_hook);
 }
 void dcomp_repush_retired_chains(void *p)
 {
@@ -5087,15 +5093,12 @@ void dcomp_repush_retired_chains(void *p)
     RetiredChain *head = __atomic_load_n(&g_retired_chains, __ATOMIC_RELAXED);
     do { tail->next = head; }
     while (!__atomic_compare_exchange_n(&g_retired_chains, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_dcomp_chain_drain_hook);
 }
-void dcomp_drain_retired_chains()
+WINAPI __attribute__((noinline, cold)) void dcomp_drain_retired_chains_slow()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_chains, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_dcomp_chain_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, dcomp_repush_retired_chains, /*at_end=*/true);
     RetiredChain *list = NULL;
     {
@@ -5942,6 +5945,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
  * was resized, are composed */
 HRESULT WINAPI TT_NOSP core_commit(Core *c)
 {
+    dcomp_drain_retired_chains();
     static uint64_t snapshots;
     /* Release old scene node contents right after the lock and before show_targets (so an SEH unwind in
      * show_targets cannot leak them), while preserving spare_scene & commit_vis_order capacities across frames. */
@@ -6150,6 +6154,7 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 =
         return E_NOINTERFACE;
     if (is_v2_or_3 && !dev && (req == IID_IUnknown || req == IID_IDCompositionDevice2 || req == IID_IDCompositionDevice3))
         return E_NOINTERFACE;
+    dcomp_drain_retired_chains();
     factory_hook();   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
@@ -6468,6 +6473,7 @@ static WINAPI HRESULT tt_DCompositionCreateDevice3(tt::IUnknown *rendering, cons
 struct DcompSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
 static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, void *securityAttributes, HANDLE *surfaceHandle)
 {
+    dcomp_drain_retired_chains();
     if (!surfaceHandle || !tt_mem_writable(surfaceHandle, sizeof(HANDLE)) || !tt_poke(surfaceHandle, (HANDLE)NULL)) return E_INVALIDARG;
     /* ACCESS_SYSTEM_SECURITY (0x01000000) requires SeSecurityPrivilege -> HRESULT_FROM_NT(STATUS_PRIVILEGE_NOT_HELD). */
     if (desiredAccess & 0x01000000u) return (HRESULT)0xD0000061u;

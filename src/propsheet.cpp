@@ -437,12 +437,12 @@ struct sheet {
     std::vector<HWND> changed_pages;
     std::vector<page *> creating;   /* pages inside create_page_window: their own WM_INITDIALOG may ask for them again */
     sheet *next_retired = nullptr;
-    bool retire_full_cleanup = false;
 };
 pthread_mutex_t g_pending_sheets_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<sheet *> g_pending_sheets;
 pthread_mutex_t g_sheet_busy_lock = PTHREAD_MUTEX_INITIALIZER;
 sheet *g_retired_sheets = nullptr;
+sheet *g_retired_full_sheets = nullptr;
 void cleanup_dead_sheet(sheet *s);
 void drain_retired_sheets();
 TT_RETIRE_DRAIN_HOOK(g_sheet_drain_hook, drain_retired_sheets)
@@ -463,6 +463,22 @@ void retire_sheet_list(sheet *list)
     while (!__atomic_compare_exchange_n(&g_retired_sheets, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_sheet_drain_hook);
 }
+void retire_full_sheet(sheet *s)
+{
+    sheet *h = __atomic_load_n(&g_retired_full_sheets, __ATOMIC_RELAXED);
+    do { s->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_full_sheets, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+void retire_full_sheet_list(sheet *list)
+{
+    if (!list) return;
+    sheet *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    sheet *h = __atomic_load_n(&g_retired_full_sheets, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_full_sheets, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+/* Host-only global drain: strictly deletes retired sheets with no guest callbacks or GDI/User32 teardown. */
 void drain_retired_sheets()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sheets, __ATOMIC_ACQUIRE), 1)) return;
@@ -477,27 +493,46 @@ void drain_retired_sheets()
         list = __atomic_exchange_n(&g_retired_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
         repush.held(list);
     }
-    bool has_teb = tt_thread_has_teb();
     while (list) {
         sheet *cur = list;
-        if (cur->retire_full_cleanup && !has_teb) {
-            tt::NoStop ns;
-            list = cur->next_retired;
-            repush.held(list);
-            cur->next_retired = nullptr;
-            retire_sheet(cur);
-            continue;
-        }
         {
             tt::NoStop ns;
             list = cur->next_retired;
             repush.held(list);
             cur->next_retired = nullptr;
         }
-        if (cur->retire_full_cleanup) cleanup_dead_sheet(cur);
-        else delete cur;
+        delete cur;
     }
     repush.end();
+}
+/* Full-cleanup sheets invoke GDI/User32 and guest LPFNPSPCALLBACK(PSPCB_RELEASE): drain strictly at unlocked propsheet entries. */
+WINAPI __attribute__((noinline, cold)) void drain_retired_full_sheets_slow()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_full_sheets, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, [](void *q) { retire_full_sheet_list(static_cast<sheet *>(q)); }, /*at_end=*/true);
+    sheet *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_full_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        sheet *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        cleanup_dead_sheet(cur);
+    }
+    repush.end();
+}
+inline void drain_retired_full_sheets()
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_full_sheets, __ATOMIC_ACQUIRE) != nullptr, 0))
+        drain_retired_full_sheets_slow();
 }
 
 void unpending_sheet_plain(sheet *s)
@@ -582,11 +617,11 @@ void undo_propsheet_busy(void *p)
     {
         tt::PlainLock l(g_sheet_busy_lock);
         if (!--s->busy) {
-            if (!s->hwnd || s->dead) { s->retire_full_cleanup = true; gone = true; }
+            if (!s->hwnd || s->dead) gone = true;
             else s->modeless = true;   /* let WM_NCDESTROY free s when the window goes */
         }
     }
-    if (gone) retire_sheet(s);
+    if (gone) retire_full_sheet(s);
 }
 void undo_free_tmpl(void *p)
 {
@@ -1448,6 +1483,7 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     if (!s) return sheet_msg(nullptr, h, m, wp, lp);
     drain_retired_sheets();
+    drain_retired_full_sheets();
     tt::UnwindUndo u_busy(nullptr, undo_sheet_busy, /*at_end=*/true);
     {
         tt::ScopedLock l(g_sheet_busy_lock);
@@ -1486,6 +1522,7 @@ struct tmpl {
 INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
 {
     drain_retired_sheets();
+    drain_retired_full_sheets();
     static bool cctl_loaded;
     if (!__atomic_load_n(&cctl_loaded, __ATOMIC_ACQUIRE) && tt_load_library("comctl32.dll", nullptr))
         __atomic_store_n(&cctl_loaded, true, __ATOMIC_RELEASE);
@@ -1720,9 +1757,15 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
 
 }   // namespace
 
-static WINAPI void *tt_CreatePropertySheetPageW(const void *psp) { auto pg = create_page((const PROPSHEETPAGE_ *)psp, false); return pg ? pg.get() : nullptr; }
-static WINAPI void *tt_CreatePropertySheetPageA(const void *psp) { auto pg = create_page((const PROPSHEETPAGE_ *)psp, true); return pg ? pg.get() : nullptr; }
-static WINAPI BOOL tt_DestroyPropertySheetPage(void *h) { return destroy_page((page *)h) ? TRUE : FALSE; }
+static WINAPI void *tt_CreatePropertySheetPageW(const void *psp) { drain_retired_full_sheets(); auto pg = create_page((const PROPSHEETPAGE_ *)psp, false); return pg ? pg.get() : nullptr; }
+static WINAPI void *tt_CreatePropertySheetPageA(const void *psp) { drain_retired_full_sheets(); auto pg = create_page((const PROPSHEETPAGE_ *)psp, true); return pg ? pg.get() : nullptr; }
+static WINAPI BOOL tt_DestroyPropertySheetPage(void *h)
+{
+    if (!h) { drain_retired_full_sheets(); return FALSE; }
+    BOOL r = destroy_page((page *)h) ? TRUE : FALSE;
+    drain_retired_full_sheets();
+    return r;
+}
 static WINAPI INT_PTR tt_PropertySheetW(const void *h) { return property_sheet((const PROPSHEETHEADER_ *)h, false); }
 static WINAPI INT_PTR tt_PropertySheetA(const void *h) { return property_sheet((const PROPSHEETHEADER_ *)h, true); }
 

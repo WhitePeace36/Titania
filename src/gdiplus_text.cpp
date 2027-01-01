@@ -12,7 +12,6 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -154,8 +153,12 @@ static void destroy_scratch_dc(ScratchFontDC *s)
     if (s->dc) g.DeleteDC(s->dc);
     delete s;
 }
-static void drain_retired_scratch_dcs(void);
-TT_RETIRE_DRAIN_HOOK(g_scratch_dc_drain_hook, drain_retired_scratch_dcs)
+static WINAPI __attribute__((noinline, cold)) void drain_retired_scratch_dcs_slow(void);
+static inline void drain_retired_scratch_dcs(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_scratch_dc_retired, __ATOMIC_ACQUIRE) != nullptr, 0))
+        drain_retired_scratch_dcs_slow();
+}
 static void gp_font_dc_retire_list(ScratchFontDC *list)
 {
     if (!list) return;
@@ -164,24 +167,30 @@ static void gp_font_dc_retire_list(ScratchFontDC *list)
     ScratchFontDC *head = __atomic_load_n(&g_scratch_dc_retired, __ATOMIC_RELAXED);
     do { tail->next = head; }
     while (!__atomic_compare_exchange_n(&g_scratch_dc_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_scratch_dc_drain_hook);
 }
-static void drain_retired_scratch_dcs(void)
+static WINAPI __attribute__((noinline, cold)) void drain_retired_scratch_dcs_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_scratch_dc_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (tt_nosuspend || tt_unwind_ending || !tt_thread_has_teb()) {
-        tt_retire_drain_mark(&g_scratch_dc_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
+    tt::UnwindUndo repush(nullptr, [](void *p) { gp_font_dc_retire_list(static_cast<ScratchFontDC *>(p)); }, /*at_end=*/true);
+    ScratchFontDC *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_scratch_dc_retired, (ScratchFontDC *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
-    ScratchFontDC *list = __atomic_exchange_n(&g_scratch_dc_retired, (ScratchFontDC *)nullptr, __ATOMIC_SEQ_CST);
     while (list) {
         ScratchFontDC *s = list;
-        list = s->next;
-        s->next = nullptr;
-        tt::UnwindUndo rest(list, [](void *p) { gp_font_dc_retire_list(static_cast<ScratchFontDC *>(p)); }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            list = s->next;
+            repush.held(list);
+            s->next = nullptr;
+        }
         destroy_scratch_dc(s);
-        rest.end();
     }
+    repush.end();
 }
 void gp_font_dc_retire(void *tok)
 {
@@ -190,7 +199,6 @@ void gp_font_dc_retire(void *tok)
     ScratchFontDC *head = __atomic_load_n(&g_scratch_dc_retired, __ATOMIC_RELAXED);
     do { s->next = head; }
     while (!__atomic_compare_exchange_n(&g_scratch_dc_retired, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_scratch_dc_drain_hook);
 }
 
 static bool scratch_dc_select(ScratchFontDC *s, const WCHAR *face, REAL em, INT style, BYTE quality)
@@ -253,7 +261,6 @@ void gp_font_dc_release(void *tok, tt::UnwindUndo *u)
 {
     auto *s = static_cast<ScratchFontDC *>(tok);
     if (!s) return;
-    bool retired = false;
     {
         tt::NoStop ns;
         bool pooled = false;
@@ -266,16 +273,14 @@ void gp_font_dc_release(void *tok, tt::UnwindUndo *u)
                 pooled = true;
             }
         }
-        if (!pooled) {
-            gp_font_dc_retire(s);
-            retired = true;
-        }
+        if (!pooled) gp_font_dc_retire(s);
         if (u) u->end();
     }
-    if (retired) drain_retired_scratch_dcs();
+    drain_retired_scratch_dcs();
 }
 HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void **tok, tt::UnwindUndo *u)
 {
+    drain_retired_scratch_dcs();
     *tok = nullptr;
     ScratchFontDC *s = nullptr;
     {
@@ -525,6 +530,7 @@ bool gp_family_release(GpFontFamily *f)   /* false: not a family object */
 
 static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 {
+    gp::drain_retired_scratch_dcs();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;
     GpFontCollection *c = installed();
@@ -534,6 +540,7 @@ static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 }
 static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 {
+    gp::drain_retired_scratch_dcs();
     if (!gp_initialized()) return GdiplusNotInitialized;
     GpFontCollection *null_col = nullptr;
     if (!out || !tt_probe_poke_copy(out, &null_col, sizeof null_col)) return InvalidParameter;
@@ -567,6 +574,7 @@ static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 }
 static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
 {
+    gp::drain_retired_scratch_dcs();
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!c || !tt_mem_writable(c, sizeof(*c))) return InvalidParameter;
     GpFontCollection *col = *c;
@@ -766,6 +774,7 @@ namespace gp {
 /* the design metrics: em square, ascent, descent, line spacing in font units (cached per font generation) */
 WINAPI bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
 {
+    drain_retired_scratch_dcs();
     unsigned gen = tt_gdi_font_generation();
     DmKey key{};
     key.style = style & 15;

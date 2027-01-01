@@ -36,7 +36,6 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
-#include "util/retire_drain.h"
 #include <linux/futex.h>
 #include <pthread.h>
 #include <string.h>
@@ -546,8 +545,12 @@ struct Doc {
     ~Doc() = default;
 };
 static Doc *g_retired_docs = nullptr;
-static void ole32_drain_retired_docs(void);
-TT_RETIRE_DRAIN_HOOK(g_ole32_doc_drain_hook, ole32_drain_retired_docs)
+static WINAPI __attribute__((noinline, cold)) void ole32_drain_retired_docs_slow(void);
+static inline void ole32_drain_retired_docs(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_docs, __ATOMIC_ACQUIRE) != nullptr, 0))
+        ole32_drain_retired_docs_slow();
+}
 static void doc_unref_at_end(void *x)
 {
     auto *d = static_cast<Doc *>(x);
@@ -556,7 +559,6 @@ static void doc_unref_at_end(void *x)
     Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
     do { d->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_docs, &head, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ole32_doc_drain_hook);
 }
 void Doc::retire_self_at_end(void *p)
 {
@@ -565,7 +567,6 @@ void Doc::retire_self_at_end(void *p)
     Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
     do { d->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_docs, &head, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ole32_doc_drain_hook);
 }
 static void ole32_repush_docs(void *p)
 {
@@ -576,15 +577,12 @@ static void ole32_repush_docs(void *p)
     Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
     do { tail->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_docs, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ole32_doc_drain_hook);
 }
-static void ole32_drain_retired_docs(void)
+static WINAPI __attribute__((noinline, cold)) void ole32_drain_retired_docs_slow(void)
 {
     if (!__atomic_load_n(&g_retired_docs, __ATOMIC_ACQUIRE)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_ole32_doc_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush_u(nullptr, ole32_repush_docs, /*at_end=*/true);
     Doc *list = nullptr;
     {
@@ -742,12 +740,14 @@ public:
             retry.end();
         }
         delete self;
+        ole32_drain_retired_docs();
     }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        ole32_drain_retired_docs();
         return (ULONG)r;
     }
     bool valid() const { return !doc->broken && e.valid(); }   /* (Stat and Seek work without: they only look at the element) */
@@ -1150,15 +1150,14 @@ public:
                     d_unref_u.end();
                     doc_unref_at_end(d);
                 }
-                ole32_drain_retired_docs();
             }
             if (void *ps = __atomic_exchange_n(&self->propset_, nullptr, __ATOMIC_ACQ_REL)) {
                 propset_destroy(ps);
             }
             retry.end();
         }
-        ole32_drain_retired_docs();
         delete self;
+        ole32_drain_retired_docs();
     }
     ULONG drop_ref()
     {
@@ -1174,6 +1173,7 @@ public:
     {
         LONG h = __atomic_load_n(&held, __ATOMIC_RELAXED);
         ULONG r = drop_ref();
+        ole32_drain_retired_docs();
         return r > (ULONG)h ? r - (ULONG)h : 0;
     }
     void *propset_ = nullptr;
@@ -2174,12 +2174,14 @@ public:
             retry.end();
         }
         delete self;
+        ole32_drain_retired_docs();
     }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        ole32_drain_retired_docs();
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
@@ -2596,6 +2598,7 @@ HRESULT root_as(IStorage *s, HRESULT ok, const GUID *iid, void **out)
 
 static WINAPI HRESULT tt_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD reserved, IStorage **out)
 {
+    ole32_drain_retired_docs();
     if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     ustr nm;
     if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -2605,6 +2608,7 @@ static WINAPI HRESULT tt_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD r
 
 static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
+    ole32_drain_retired_docs();
     if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     ustr nm;
     bool has_name = (name != nullptr);
@@ -2641,6 +2645,7 @@ static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, D
 
 static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
 {
+    ole32_drain_retired_docs();
     if (!out || !tt_poke(out, (void *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     GUID giid{};
     if (!iid || !tt_probe_read_guid(iid, &giid)) return cfb::STG_E_INVALIDPOINTER;
@@ -2670,6 +2675,7 @@ static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD
 
 static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
 {
+    ole32_drain_retired_docs();
     if (!out || !tt_poke(out, (void *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     GUID giid{};
     if (!iid || !tt_probe_read_guid(iid, &giid)) return cfb::STG_E_INVALIDPOINTER;
@@ -2694,6 +2700,7 @@ static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD f
 static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 {
     tt::KeepErrno keep_errno;
+    ole32_drain_retired_docs();
     if (!name) return cfb::STG_E_INVALIDNAME;
     ustr nm;
     if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -2710,6 +2717,7 @@ static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 
 static WINAPI HRESULT tt_StgIsStorageILockBytes(ILockBytes *lb)
 {
+    ole32_drain_retired_docs();
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
     struct Stage { STATSTG st; uint8_t sig[8]; ULONG got; };
@@ -2744,6 +2752,7 @@ static WINAPI HRESULT tt_StgIsStorageILockBytes(ILockBytes *lb)
 
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode, DWORD reserved, IStorage **out)
 {
+    ole32_drain_retired_docs();
     if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
@@ -2780,6 +2789,7 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
 
 static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
+    ole32_drain_retired_docs();
     if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     if (priority && !tt_probe_com_iface(priority, 18, true)) return cfb::STG_E_INVALIDPOINTER;
@@ -2807,6 +2817,7 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
 static WINAPI HRESULT tt_StgSetTimes(const WCHAR *name, const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m)
 {
     tt::KeepErrno keep_errno;
+    ole32_drain_retired_docs();
     if (!name) return cfb::STG_E_INVALIDNAME;
     ustr nm;
     if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;

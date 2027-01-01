@@ -124,9 +124,11 @@ static void timer_drain_retired(void)
             if (rem > 0) rearm.held((void *)(((uintptr_t)(uint32_t)rem << 4) | p));
         }
         while (rem > 0) {
-            tt::NoStop ns;
-            rem--;
-            rearm.held((void *)(((uintptr_t)(uint32_t)rem << 4) | p));
+            {
+                tt::NoStop ns;
+                rem--;
+                rearm.held((void *)(((uintptr_t)(uint32_t)rem << 4) | p));
+            }
             period_ref(p, false);
         }
         rearm.end();

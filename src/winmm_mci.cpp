@@ -1153,8 +1153,12 @@ struct MciIoState {
 };
 pthread_mutex_t mci_io_lock = PTHREAD_MUTEX_INITIALIZER;
 MciIoState *retired_io_states = nullptr;
-void mci_drain_retired_io(void);
-TT_RETIRE_DRAIN_HOOK(g_mci_io_drain_hook, mci_drain_retired_io)
+static WINAPI __attribute__((noinline, cold)) void mci_drain_retired_io_slow(void);
+static inline void mci_drain_retired_io(void)
+{
+    if (__builtin_expect(__atomic_load_n(&retired_io_states, __ATOMIC_ACQUIRE) != nullptr, 0))
+        mci_drain_retired_io_slow();
+}
 void mci_retire_io(MciIoState *st)
 {
     if (!st) return;
@@ -1163,7 +1167,6 @@ void mci_retire_io(MciIoState *st)
         st->next = retired_io_states;
         __atomic_store_n(&retired_io_states, st, __ATOMIC_RELEASE);
     }
-    tt_retire_drain_mark(&g_mci_io_drain_hook);
 }
 static void mci_repush_io(void *arg)
 {
@@ -1176,15 +1179,12 @@ static void mci_repush_io(void *arg)
         tail->next = retired_io_states;
         __atomic_store_n(&retired_io_states, list, __ATOMIC_RELEASE);
     }
-    tt_retire_drain_mark(&g_mci_io_drain_hook);
 }
-void mci_drain_retired_io(void)
+static WINAPI __attribute__((noinline, cold)) void mci_drain_retired_io_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&retired_io_states, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_mci_io_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo rest_u(nullptr, mci_repush_io, /*at_end=*/true);
     MciIoState *list = nullptr;
     {
@@ -1206,7 +1206,11 @@ void mci_drain_retired_io(void)
                 if (wclose) wclose(st->dev);
                 { tt::NoStop ns; st->dev = nullptr; }
             }
-            if (st->ev && close_h) { tt::NoStop ns; close_h(st->ev); st->ev = nullptr; }
+            if (st->ev && close_h) {
+                HANDLE ev = nullptr;
+                { tt::NoStop ns; ev = st->ev; st->ev = nullptr; }
+                if (ev) close_h(ev);
+            }
         } else if (st->kind == 2) {
             if (st->dev) {
                 auto mreset = (UINT (WINAPI *)(HANDLE))wapi("midiOutReset");
@@ -1227,7 +1231,11 @@ void mci_drain_retired_io(void)
                 if (wclose) wclose(st->dev);
                 { tt::NoStop ns; st->dev = nullptr; }
             }
-            if (st->ev && close_h) { tt::NoStop ns; close_h(st->ev); st->ev = nullptr; }
+            if (st->ev && close_h) {
+                HANDLE ev = nullptr;
+                { tt::NoStop ns; ev = st->ev; st->ev = nullptr; }
+                if (ev) close_h(ev);
+            }
         }
         {
             tt::NoStop ns;
@@ -1972,7 +1980,7 @@ void drain_closed_orphans(void)
         }
         HWND vh = d->video_hwnd, ch = d->child_hwnd;
         d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
-        if (HANDLE th = d->thread) { d->thread = nullptr; K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(th); }
+        if (HANDLE th = d->thread) { d->thread = nullptr; tt_handle_close(th); }
         delete d;
         /* TT_RETIRE_DRAIN_HOOK must stay 100% host-only: never invoke user32!DestroyWindow here. */
         HWND hs[2] = { ch, vh };
@@ -1992,7 +2000,10 @@ void drain_closed_orphans(void)
 }
 void drain_closed_orphans_lk(tt::UnwindLock<tt::CallMutex> *lk)
 {
-    mci_drain_retired_io();
+    if (__builtin_expect(__atomic_load_n(&retired_io_states, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+        CmdUnlock u(lk);
+        mci_drain_retired_io_slow();
+    }
     drain_closed_orphans();
     if (__builtin_expect(!__atomic_load_n(&pending_orphan_hwnds, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
@@ -3769,10 +3780,11 @@ const char *error_string(DWORD e)
 } // namespace
 
 /* ================================================================== exports */
-static WINAPI MCIERROR tt_mciSendCommandW(UINT id, UINT msg, DWORD_PTR flags, DWORD_PTR param) { return send_command(id, msg, (DWORD)flags, param, true); }
-static WINAPI MCIERROR tt_mciSendCommandA(UINT id, UINT msg, DWORD_PTR flags, DWORD_PTR param) { return send_command(id, msg, (DWORD)flags, param, false); }
+static WINAPI MCIERROR tt_mciSendCommandW(UINT id, UINT msg, DWORD_PTR flags, DWORD_PTR param) { mci_drain_retired_io(); return send_command(id, msg, (DWORD)flags, param, true); }
+static WINAPI MCIERROR tt_mciSendCommandA(UINT id, UINT msg, DWORD_PTR flags, DWORD_PTR param) { mci_drain_retired_io(); return send_command(id, msg, (DWORD)flags, param, false); }
 static WINAPI MCIERROR tt_mciSendStringW(const WCHAR *cmd, WCHAR *ret, UINT size, HWND cb)
 {
+    mci_drain_retired_io();
     if (ret && size) {
         WCHAR z = 0;
         if (!tt_probe_poke_copy(ret, &z, sizeof z)) return MCIERR_PARAM_OVERFLOW;
@@ -3792,6 +3804,7 @@ static WINAPI MCIERROR tt_mciSendStringW(const WCHAR *cmd, WCHAR *ret, UINT size
 }
 static WINAPI MCIERROR tt_mciSendStringA(const char *cmd, char *ret, UINT size, HWND cb)
 {
+    mci_drain_retired_io();
     if (ret && size) {
         char z = 0;
         if (!tt_probe_poke_copy(ret, &z, sizeof z)) return MCIERR_PARAM_OVERFLOW;
@@ -3862,6 +3875,7 @@ static UINT device_id(const str &name)
 }
 static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name)
 {
+    mci_drain_retired_io();
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     bool oom = false;
     str s;
@@ -3874,6 +3888,7 @@ static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name)
 }
 static WINAPI UINT tt_mciGetDeviceIDA(const char *name)
 {
+    mci_drain_retired_io();
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     bool oom = false;
     str s;

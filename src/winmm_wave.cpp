@@ -31,7 +31,6 @@
 #include "util/vm_probe.h"
 #include "util/endian.h"
 #include "util/plain_lock.h"
-#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -880,7 +879,18 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
 
 /* ================================================================== waveOut */
 
-static WINAPI UINT tt_waveOutGetNumDevs(void) { return num_devs(eRender_); }
+namespace {
+struct player;
+player *ps_orphans;
+static WINAPI __attribute__((noinline, cold)) void drain_ps_orphans_slow(void);
+static inline void drain_ps_orphans(void)
+{
+    if (__builtin_expect(__atomic_load_n(&ps_orphans, __ATOMIC_ACQUIRE) != nullptr, 0))
+        drain_ps_orphans_slow();
+}
+}
+
+static WINAPI UINT tt_waveOutGetNumDevs(void) { drain_ps_orphans(); return num_devs(eRender_); }
 static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
@@ -920,6 +930,7 @@ static WINAPI TT_NOSP MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ 
 }
 static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
+    drain_ps_orphans();
     DWORD type = flags & CALLBACK_TYPEMASK;
     /* unknown flag bits are ignored (Windows 11: 0x80000000 opens the mapper like 0) */
     if ((flags & 0x10 /* WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE */) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
@@ -1013,6 +1024,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
 }
 static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
 {
+    drain_ps_orphans();
     /* Fast path: avoid transiently flipping WAVE_SLOT_CLOSING (causing concurrent callers to see
      * MMSYSERR_INVALHANDLE) when buffers are visibly still queued. */
     {
@@ -1164,6 +1176,7 @@ static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
 /* stop, return every queued header (WHDR_DONE, WOM_DONE) and set the position back to 0 */
 static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
 {
+    drain_ps_orphans();
     auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
     tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); });
@@ -2042,7 +2055,6 @@ struct player {
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ps_cv = PTHREAD_COND_INITIALIZER;
 player *ps_current;
-player *ps_orphans;
 
 /* Closes active waveOut/event handles once (idempotent under ps_lock) and releases owner ref(s).
  * Keeps p alive across tt_waveOutReset/Close so wave_out never UAFs &p->hdr or p->pcm. */
@@ -2082,8 +2094,6 @@ void player_finish_cleanup(player *p, bool from_play, tt::UnwindUndo *exit_undo 
     }
     if (del) delete p;
 }
-void drain_ps_orphans();
-TT_RETIRE_DRAIN_HOOK(g_winmm_ps_drain_hook, drain_ps_orphans)
 static void ps_repush_orphans(void *arg)
 {
     auto *list = static_cast<player *>(arg);
@@ -2095,15 +2105,12 @@ static void ps_repush_orphans(void *arg)
         tail->next_orphan = ps_orphans;
         __atomic_store_n(&ps_orphans, list, __ATOMIC_RELEASE);
     }
-    tt_retire_drain_mark(&g_winmm_ps_drain_hook);
 }
-void drain_ps_orphans()
+static WINAPI __attribute__((noinline, cold)) void drain_ps_orphans_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&ps_orphans, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_winmm_ps_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo rest_u(nullptr, ps_repush_orphans, /*at_end=*/true);
     player *list = nullptr;
     {
@@ -2479,7 +2486,6 @@ void ps_play_unwind(void *arg)
 {
     if (!arg) return;
     player *q = (player *)arg;
-    bool retired = false;
     {
         tt::PlainLock l(ps_lock);
         /* Leave q->wo/done_ev/stop intact and defer cleanup to ps_orphans (off-unwind):
@@ -2489,24 +2495,20 @@ void ps_play_unwind(void *arg)
             q->refs--;   /* drop play()'s ref; transfer ps_current's 1 ref to ps_orphans */
             q->next_orphan = ps_orphans;
             __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
-            retired = true;
         } else {
             q->refs--;   /* tt_PlaySoundW already owns ps_current's ref */
             if (q->refs <= 0) {
                 q->next_orphan = ps_orphans;
                 __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
-                retired = true;
             }
         }
     }
-    if (retired) tt_retire_drain_mark(&g_winmm_ps_drain_hook);
     pthread_cond_broadcast(&ps_cv);
 }
 void ps_spawn_unwind(void *arg)
 {
     if (!arg) return;
     player *q = (player *)arg;
-    bool retired = false;
     {
         tt::PlainLock l(ps_lock);
         if (!q->spawning) {
@@ -2515,13 +2517,11 @@ void ps_spawn_unwind(void *arg)
                 q->refs--;
                 q->next_orphan = ps_orphans;
                 __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
-                retired = true;
             } else {
                 q->refs--;
                 if (q->refs <= 0) {
                     q->next_orphan = ps_orphans;
                     __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
-                    retired = true;
                 }
             }
         } else {
@@ -2537,11 +2537,9 @@ void ps_spawn_unwind(void *arg)
             if (q->refs <= 0) {
                 q->next_orphan = ps_orphans;
                 __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
-                retired = true;
             }
         }
     }
-    if (retired) tt_retire_drain_mark(&g_winmm_ps_drain_hook);
     pthread_cond_broadcast(&ps_cv);
 }
 /* plays p to the end (or until stopped) on the calling thread, then frees it */
@@ -2610,6 +2608,7 @@ DWORD WINAPI play_thread(void *arg) { play((player *)arg); return 0; }
 
 static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
 {
+    drain_ps_orphans();
     constexpr DWORD SND_VALID_FLAGS_ = 0x003F20DFu;
     if (flags & ~SND_VALID_FLAGS_) return FALSE;
     player *p = nullptr;

@@ -22,7 +22,6 @@ void tt_http_cancel_plain(tt_http_req *r); /* http.cpp: plain-lock cancel for at
 #include "util/locked_copy.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
-#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 
 #include <climits>
@@ -1492,16 +1491,18 @@ static void mshtml_send_guard_free(MshtmlSendGuard *sg)
 }
 
 static MshtmlSendGuard *g_mshtml_retired_send_guards = nullptr;
-static void mshtml_drain_retired_send_guards();
-TT_RETIRE_DRAIN_HOOK(g_mshtml_send_drain_hook, mshtml_drain_retired_send_guards)
+static WINAPI __attribute__((noinline, cold)) void mshtml_drain_retired_send_guards_slow(void);
+static inline void mshtml_drain_retired_send_guards(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_ACQUIRE) != nullptr, 0))
+        mshtml_drain_retired_send_guards_slow();
+}
 
-static void mshtml_drain_retired_send_guards()
+static WINAPI __attribute__((noinline, cold)) void mshtml_drain_retired_send_guards_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_mshtml_send_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, [](void *p) {
         auto *rem = static_cast<MshtmlSendGuard *>(p);
         if (!rem) return;
@@ -1510,7 +1511,6 @@ static void mshtml_drain_retired_send_guards()
         MshtmlSendGuard *h = __atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_RELAXED);
         do { tail->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_mshtml_retired_send_guards, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_mshtml_send_drain_hook);
     }, /*at_end=*/true);
     MshtmlSendGuard *list = nullptr;
     {
@@ -1555,7 +1555,6 @@ static void mshtml_send_guard_unwind(void *p)
     MshtmlSendGuard *h = __atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_RELAXED);
     do { s->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_mshtml_retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_mshtml_send_drain_hook);
 }
 
 class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
@@ -1805,6 +1804,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
             retry.end();
         }
         delete self;
+        mshtml_drain_retired_send_guards();
     }
 
 public:
@@ -1876,6 +1876,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        mshtml_drain_retired_send_guards();
         return (ULONG)r;
     }
 
@@ -2184,6 +2185,7 @@ public:
 
     HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl, VARIANT varAsync, VARIANT varUser, VARIANT varPassword) override
     {
+        mshtml_drain_retired_send_guards();
         tt::SelfPin<HtmlXhrObj> pin(this);
         if (!bstrMethod || !bstrUrl) return E_INVALIDARG;
         tt::TryBuf m8, u16_buf;
@@ -2608,6 +2610,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        mshtml_drain_retired_send_guards();
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
@@ -2628,6 +2631,7 @@ public:
     HRESULT WINAPI create(IHTMLXMLHttpRequest_x **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        mshtml_drain_retired_send_guards();
         *p = nullptr;
         auto *obj = new (std::nothrow) HtmlXhrObj(host_);
         if (!obj) return E_OUTOFMEMORY;
@@ -2638,6 +2642,7 @@ public:
 
 HRESULT tt_mshtml_create_xhr_factory(IMshtmlDocumentHost *host, void **ppv)
 {
+    mshtml_drain_retired_send_guards();
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     auto *f = new (std::nothrow) HtmlXhrFactoryObj(host);
@@ -2816,6 +2821,7 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
             retry.end();
         }
         delete self;
+        mshtml_drain_retired_send_guards();
     }
 
 public:
@@ -2943,6 +2949,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        mshtml_drain_retired_send_guards();
         return (ULONG)r;
     }
 
@@ -3037,6 +3044,7 @@ public:
 
     HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl) override
     {
+        mshtml_drain_retired_send_guards();
         if (!bstrMethod || !bstrUrl) return E_INVALIDARG;
         tt::TryBuf m8, u16_buf;
         HRESULT mhr = append_bstr_utf8_x(bstrMethod, m8);
@@ -3253,6 +3261,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        mshtml_drain_retired_send_guards();
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
@@ -3273,6 +3282,7 @@ public:
     HRESULT WINAPI create(IHTMLXDomainRequest_x **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        mshtml_drain_retired_send_guards();
         *p = nullptr;
         auto *obj = new (std::nothrow) HtmlXdrObj(host_);
         if (!obj) return E_OUTOFMEMORY;
@@ -3283,6 +3293,7 @@ public:
 
 HRESULT tt_mshtml_create_xdr_factory(IMshtmlDocumentHost *host, void **ppv)
 {
+    mshtml_drain_retired_send_guards();
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     auto *f = new (std::nothrow) HtmlXdrFactoryObj(host);
