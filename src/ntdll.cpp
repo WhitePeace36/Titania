@@ -3326,7 +3326,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
     }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }
-static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
+static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
 {
     tt::Ref o; DWORD acc;
     if (NTSTATUS_ st = file_ref(h, o, &acc)) return st;

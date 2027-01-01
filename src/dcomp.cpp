@@ -2460,7 +2460,7 @@ struct Core {
 };
 void WINAPI __attribute__((noinline, cold)) core_release(Core *c);
 HRESULT WINAPI TT_NOSP core_qi(Core *c, const GUID &iid, void **out);
-HRESULT WINAPI TT_NOSP core_commit(Core *c);
+HRESULT WINAPI core_commit(Core *c);
 HRESULT WINAPI TT_NOSP core_stats(FrameStats *s);
 int64_t next_frame();
 HRESULT WINAPI core_visual(Core *c, IDCompVisual **out);
@@ -5952,7 +5952,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 }
 /* the device's targets show their trees as they are now; those not composed since (review 107 M3), or whose window
  * was resized, are composed */
-HRESULT WINAPI TT_NOSP core_commit(Core *c)
+HRESULT WINAPI core_commit(Core *c)
 {
     dcomp_drain_retired_chains();
     static uint64_t snapshots;

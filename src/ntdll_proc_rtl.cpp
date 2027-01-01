@@ -1606,7 +1606,7 @@ static void rcu_sync_unlock(void *p)
         tt_wake_syscall(SYS_futex, &d->sync_lock, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
 
-static WINAPI __attribute__((no_stack_protector)) void *tt_RtlRcuAllocate(SIZE_T size)
+static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
 {
     rcu_drain_retired();
     void *p = tt_heap_alloc(size ? size : 1, true);

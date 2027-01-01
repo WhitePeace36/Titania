@@ -1005,7 +1005,7 @@ public:
         { EngineHold l(e()->lock); val = v_->ratio; }
         *r = val;
     }
-    HRESULT WINAPI TT_NOSP SetSourceSampleRate(UINT32 rate) override
+    HRESULT WINAPI SetSourceSampleRate(UINT32 rate) override
     {
         if (__builtin_expect(rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE, 0)) return XAUDIO2_E_INVALID_CALL;
         Engine *en = e();
@@ -1409,21 +1409,21 @@ public:
         if (__builtin_expect(!cb, 0)) return;
         c_.unregister_cb(cb);
     }
-    HRESULT WINAPI TT_NOSP CreateSourceVoice(IXAudio2SourceVoice **out, const WAVEFORMATEX *fmt, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,
+    HRESULT WINAPI CreateSourceVoice(IXAudio2SourceVoice **out, const WAVEFORMATEX *fmt, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,
                                      const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) override
     {
         if (__builtin_expect(!out || !fmt, 0)) return XAUDIO2_E_INVALID_CALL;
         SelfPin<XAudio2> pin(this);
         return c_.create_source(out, fmt, flags, max_ratio, cb, sends, chain);
     }
-    HRESULT WINAPI TT_NOSP CreateSubmixVoice(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage, const XAUDIO2_VOICE_SENDS *sends,
+    HRESULT WINAPI CreateSubmixVoice(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage, const XAUDIO2_VOICE_SENDS *sends,
                                      const XAUDIO2_EFFECT_CHAIN *chain) override
     {
         if (__builtin_expect(!out, 0)) return XAUDIO2_E_INVALID_CALL;
         SelfPin<XAudio2> pin(this);
         return c_.create_submix(out, ch, rate, flags, stage, sends, chain);
     }
-    HRESULT WINAPI TT_NOSP CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device,
+    HRESULT WINAPI CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device,
                                         const XAUDIO2_EFFECT_CHAIN *chain, int) override
     {
         if (__builtin_expect(!out, 0)) return XAUDIO2_E_INVALID_CALL;

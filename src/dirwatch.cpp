@@ -260,21 +260,23 @@ static std::map<tt_object *, tt_dirwatch *> notify_handles;   /* FindFirstChange
 static uint32_t notify_count = 0;
 static uint64_t next_id = 1;
 static int ep = -1, wake_fd = -1;   /* wake_fd: there is something in pending (epoll data 0) */
-static void wake_signal()
+static bool wake_pending = false;   /* dw_lock: wake_fd already signaled and not yet drained */
+static void wake_signal()           /* dw_lock held */
 {
-    if (wake_fd < 0) return;
+    if (wake_fd < 0 || wake_pending) return;
     uint64_t one = 1;
     ssize_t r;
     do { r = write(wake_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-    (void)r;
+    if (r == (ssize_t)sizeof one || (r < 0 && errno == EAGAIN)) wake_pending = true;
 }
-static void wake_drain()
+static void wake_drain()            /* dw_lock held */
 {
     if (wake_fd < 0) return;
     uint64_t v;
     ssize_t r;
     do { r = read(wake_fd, &v, sizeof v); } while (r < 0 && errno == EINTR);
     (void)r;
+    wake_pending = false;
 }
 static std::map<uint64_t, dw_ino *> inos;   /* by id, out of next_id like the watches' */
 static std::set<uint64_t> pending;          /* watches with events that another thread has read, or left to the watcher */

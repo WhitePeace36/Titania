@@ -1772,14 +1772,16 @@ public:
         }
         return false;
     }
+    [[gnu::noinline, gnu::cold]] void WINAPI release_zero_cold()
+    {
+        this->unreg();
+        Derived::destroy(static_cast<Derived *>(this));
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            this->unreg();
-            Derived::destroy(static_cast<Derived *>(this));
-        }
+        if (__builtin_expect(!r, 0)) release_zero_cold();
         return (ULONG)r;
     }
 };
@@ -2114,11 +2116,10 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         }
     };
     static BindStatePool bind_pool_;
-    static BindDropState *alloc_bind_state() { return bind_pool_.alloc(); }
-    static void recycle_bind_state(BindDropState *st) { bind_pool_.release(st); }
-    static void drop_bind_state(void *p)
+    [[gnu::noinline]] static BindDropState *WINAPI alloc_bind_state() { return bind_pool_.alloc(); }
+    [[gnu::noinline]] static void WINAPI recycle_bind_state(BindDropState *st) { bind_pool_.release(st); }
+    [[gnu::noinline]] static void WINAPI drop_bind_state_ms(BindDropState *st)
     {
-        auto *st = static_cast<BindDropState *>(p);
         if (!st || tt_unwind_ending) return;
         tt::UnwindUndo re_guard(st, drop_bind_state);
         while (!st->outs.empty()) { BoundSlot s = std::move(st->outs.back()); st->outs.pop_back(); s.res.reset(); }
@@ -2129,8 +2130,9 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         re_guard.end();
         recycle_bind_state(st);
     }
+    static void drop_bind_state(void *p) { drop_bind_state_ms(static_cast<BindDropState *>(p)); }
 
-    static BindDropState *parse_bindings_state(UINT32 count, const DML_BINDING_DESC *descs)
+    [[gnu::noinline]] static BindDropState *WINAPI parse_bindings_state(UINT32 count, const DML_BINDING_DESC *descs)
     {
         auto *st = alloc_bind_state();
         if (!st) return nullptr;
@@ -2187,26 +2189,76 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         return st;
     }
 
-    static BoundSlot parse_single(const DML_BINDING_DESC *desc)
+    [[gnu::noinline]] static BindDropState *WINAPI parse_single_state(const DML_BINDING_DESC *desc, bool is_pers)
     {
-        BoundSlot slot = {};
-        if (!desc || !tt_probe_read_obj(desc)) return slot;
+        auto *st = alloc_bind_state();
+        if (!st) return nullptr;
+        if (!desc || !tt_probe_read_obj(desc)) return st;
         DML_BINDING_DESC d = {};
-        memcpy(&d, desc, sizeof(d));
+        if (!tt_peek_copy(&d, desc, sizeof(d))) return st;
         if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc &&
             tt_probe_read_obj(static_cast<const DML_BUFFER_BINDING *>(d.Desc))) {
             DML_BUFFER_BINDING bb = {};
-            memcpy(&bb, d.Desc, sizeof(bb));
-            if (bb.Buffer) {
+            if (tt_peek_copy(&bb, d.Desc, sizeof(bb)) && bb.Buffer) {
+                tt::UnwindUndo st_undo(st, drop_bind_state);
+                BoundSlot &slot = is_pers ? st->pers : st->tmp;
                 slot.res = tt::ComBox<tt::IUnknown>::retain(bb.Buffer);
                 slot.offset = bb.Offset;
                 slot.size = bb.SizeInBytes;
+                st_undo.end();
             }
         }
-        return slot;
+        return st;
     }
 
-    [[gnu::noinline]] void WINAPI bind_array(UINT32 bindingCount, const DML_BINDING_DESC *bindings, bool is_output)
+    [[gnu::noinline, gnu::cold]] void WINAPI bind_single_oom_cold(const DML_BINDING_DESC *binding, bool is_pers)
+    {
+        BoundSlot next = {};
+        if (binding && tt_probe_read_obj(binding)) {
+            DML_BINDING_DESC d = {};
+            if (tt_peek_copy(&d, binding, sizeof(d)) && d.Type == DML_BINDING_TYPE_BUFFER && d.Desc &&
+                tt_probe_read_obj(static_cast<const DML_BUFFER_BINDING *>(d.Desc))) {
+                DML_BUFFER_BINDING bb = {};
+                if (tt_peek_copy(&bb, d.Desc, sizeof(bb)) && bb.Buffer) {
+                    next.res = tt::ComBox<tt::IUnknown>::retain(bb.Buffer);
+                    next.offset = bb.Offset;
+                    next.size = bb.SizeInBytes;
+                }
+            }
+        }
+        tt::ScopedLock lk(lock_);
+        BoundSlot &dst = is_pers ? persistent_ : temp_;
+        next.res.swap(dst.res);
+        dst.offset = next.offset;
+        dst.size = next.size;
+    }
+
+    [[gnu::noinline]] static BindDropState *WINAPI parse_reset_state(const DML_BINDING_TABLE_DESC *desc, HRESULT *hr_out)
+    {
+        auto *st = alloc_bind_state();
+        if (!st) { *hr_out = E_OUTOFMEMORY; return nullptr; }
+        if (desc) {
+            if (!tt_probe_read_obj(desc)) { recycle_bind_state(st); *hr_out = E_POINTER; return nullptr; }
+            DML_BINDING_TABLE_DESC d = {};
+            if (!tt_peek_copy(&d, desc, sizeof(d))) { recycle_bind_state(st); *hr_out = E_POINTER; return nullptr; }
+            if (d.Dispatchable) {
+                tt::UnwindUndo st_undo(st, drop_bind_state);
+                auto co = DmlCompiledOperator::acquire(d.Dispatchable);
+                if (co) {
+                    st->disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLCompiledOperator *>(co.get()));
+                } else {
+                    auto init = DmlOperatorInitializer::acquire(d.Dispatchable);
+                    if (!init) { st_undo.end(); recycle_bind_state(st); *hr_out = E_INVALIDARG; return nullptr; }
+                    st->disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
+                }
+                st_undo.end();
+            }
+        }
+        *hr_out = S_OK;
+        return st;
+    }
+
+    [[gnu::noinline]] void WINAPI __attribute__((no_stack_protector)) bind_array(UINT32 bindingCount, const DML_BINDING_DESC *bindings, bool is_output)
     {
         tt::SelfPin<DmlBindingTable> self_pin(this);
         BindDropState *st = parse_bindings_state(bindingCount, bindings);
@@ -2215,21 +2267,23 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
             tt::ScopedLock lk(lock_);
             st->ins.swap(is_output ? outputs_ : inputs_);
         }
-        drop_bind_state(st);
+        drop_bind_state_ms(st);
     }
 
-    [[gnu::noinline]] void WINAPI bind_single(const DML_BINDING_DESC *binding, bool is_pers)
+    [[gnu::noinline]] void WINAPI __attribute__((no_stack_protector)) bind_single(const DML_BINDING_DESC *binding, bool is_pers)
     {
         tt::SelfPin<DmlBindingTable> self_pin(this);
-        BoundSlot next = parse_single(binding);
-        auto *st = alloc_bind_state();
+        BindDropState *st = parse_single_state(binding, is_pers);
+        if (__builtin_expect(!st, 0)) { bind_single_oom_cold(binding, is_pers); return; }
         {
             tt::ScopedLock lk(lock_);
+            BoundSlot &slot = is_pers ? st->pers : st->tmp;
             BoundSlot &dst = is_pers ? persistent_ : temp_;
-            if (st) { (is_pers ? st->pers : st->tmp) = std::move(dst); dst = std::move(next); }
-            else { next.res.swap(dst.res); dst.offset = next.offset; dst.size = next.size; }
+            slot.res.swap(dst.res);
+            std::swap(slot.offset, dst.offset);
+            std::swap(slot.size, dst.size);
         }
-        if (st) drop_bind_state(st);
+        drop_bind_state_ms(st);
     }
 
 public:
@@ -2274,37 +2328,25 @@ public:
         bind_single(binding, true);
     }
 
-    HRESULT WINAPI Reset(const DML_BINDING_TABLE_DESC *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) Reset(const DML_BINDING_TABLE_DESC *desc) override
     {
         tt::SelfPin<DmlBindingTable> self_pin(this);
-        auto *st = alloc_bind_state();
-        if (!st) return E_OUTOFMEMORY;
-        tt::ComBox<tt::IUnknown> next_disp;
-        if (desc) {
-            if (!tt_probe_read_obj(desc)) { recycle_bind_state(st); return E_POINTER; }
-            DML_BINDING_TABLE_DESC d = {};
-            memcpy(&d, desc, sizeof(d));
-            if (d.Dispatchable) {
-                auto co = DmlCompiledOperator::acquire(d.Dispatchable);
-                if (co) {
-                    next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLCompiledOperator *>(co.get()));
-                } else {
-                    auto init = DmlOperatorInitializer::acquire(d.Dispatchable);
-                    if (!init) { recycle_bind_state(st); return E_INVALIDARG; }
-                    next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
-                }
-            }
-        }
+        HRESULT hr = S_OK;
+        BindDropState *st = parse_reset_state(desc, &hr);
+        if (!st) return hr;
         {
             tt::ScopedLock lk(lock_);
-            st->disp = std::move(dispatchable_);
-            dispatchable_ = std::move(next_disp);
+            st->disp.swap(dispatchable_);
             st->ins.swap(inputs_);
             st->outs.swap(outputs_);
-            st->tmp = std::move(temp_);
-            st->pers = std::move(persistent_);
+            st->tmp.res.swap(temp_.res);
+            st->tmp.offset = temp_.offset; st->tmp.size = temp_.size;
+            temp_.offset = 0; temp_.size = 0;
+            st->pers.res.swap(persistent_.res);
+            st->pers.offset = persistent_.offset; st->pers.size = persistent_.size;
+            persistent_.offset = 0; persistent_.size = 0;
         }
-        drop_bind_state(st);
+        drop_bind_state_ms(st);
         return S_OK;
     }
 };
@@ -2394,6 +2436,9 @@ public:
     static DispatchState *alloc_dispatch_state() { return dispatch_pool_.alloc(); }
     static void recycle_dispatch_state(DispatchState *st) { dispatch_pool_.release(st); }
     static void dispatch_cleanup(void *p);
+
+    [[gnu::noinline]] void WINAPI record_dispatch_ms(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
+                                                     IDMLBindingTable *bindings);
 
     void WINAPI RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
                                IDMLBindingTable *bindings) override;
@@ -3239,8 +3284,15 @@ static bool stage_upload_outputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
 void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
                                                IDMLBindingTable *bindings)
 {
-    if (!commandList || !tt_probe_com_iface(commandList, 3, true)) return;
-    if (!dispatchable || !bindings) return;
+    if (!commandList || !dispatchable || !bindings) return;
+    record_dispatch_ms(commandList, dispatchable, bindings);
+}
+
+[[gnu::noinline]] void WINAPI DmlCommandRecorder::record_dispatch_ms(tt::IUnknown *commandList,
+                                                                     IDMLDispatchable *dispatchable,
+                                                                     IDMLBindingTable *bindings)
+{
+    if (!tt_probe_com_iface(commandList, 3, true)) return;
     auto bt = DmlBindingTable::acquire(bindings);
     if (!bt) return;
 

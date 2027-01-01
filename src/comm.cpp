@@ -210,11 +210,19 @@ struct tt_comm {
     comm_op *done_head = nullptr, *done_tail = nullptr;   /* finished overlapped ops to complete outside the lock */
     tt_completing completing;          /* complete_overlapped() calls (barrier for cancel/purge/close) */
     uint64_t list_id = 0;              /* monotonic id under g_comm_list_lock for OOM-safe batched scan */
+    uint32_t wake_pending = 0;         /* atomic: wake eventfd already signaled and not yet drained */
     ~tt_comm() { free(ring); }
 };
 
 namespace {
-void wake_engine(tt_comm *c) { tt::KeepErrno keep_errno; uint64_t one = 1; while (write(c->wake, &one, 8) < 0 && errno == EINTR) {} }
+void wake_engine(tt_comm *c)
+{
+    if (!c || c->wake < 0) return;
+    if (__atomic_exchange_n(&c->wake_pending, 1u, __ATOMIC_SEQ_CST)) return;
+    tt::KeepErrno keep_errno;
+    uint64_t one = 1;
+    while (write(c->wake, &one, 8) < 0 && errno == EINTR) {}
+}
 
 int modem_bits(tt_comm *c)
 {
@@ -502,7 +510,11 @@ void *engine(void *arg)
         pthread_mutex_unlock(&c->m);
         int r = poll(pf, 2, timeout);
         if (r < 0 && errno == EINTR) { pthread_mutex_lock(&c->m); continue; }
-        if (r > 0 && pf[0].revents) { uint64_t v; while (read(c->wake, &v, 8) < 0 && errno == EINTR) {} }
+        if (r > 0 && pf[0].revents) {
+            uint64_t v;
+            while (read(c->wake, &v, 8) < 0 && errno == EINTR) {}
+            __atomic_store_n(&c->wake_pending, 0u, __ATOMIC_SEQ_CST);
+        }
         pthread_mutex_lock(&c->m);
         if (r > 0 && (pf[1].revents & (POLLERR | POLLNVAL))) c->gone = true;
         /* a hung-up device (USB adapter unplugged) never comes back: drain into the ring and stop polling

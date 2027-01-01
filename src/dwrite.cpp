@@ -403,7 +403,7 @@ public:
     explicit operator bool() const { return p_ != nullptr; }
 };
 
-static HRESULT dwrite_params_modes(IDWriteRenderingParams *params, bool try_v3, int *mode, int *grid_fit)
+static HRESULT WINAPI __attribute__((noinline)) dwrite_params_modes(IDWriteRenderingParams *params, bool try_v3, int *mode, int *grid_fit)
 {
     if (!params) return S_OK;
     if (!tt_probe_com_slots(params, { 7 }, true)) return E_INVALIDARG;
@@ -1654,6 +1654,14 @@ void face_metrics(FaceData *d, DWRITE_FONT_METRICS1_ *m, FaceReadCache *rc = nul
 }
 /* device pixels per DIP along the axis a transform turns into (dx, dy) */
 double axis_scale(FLOAT ppd, FLOAT dx, FLOAT dy) { double m = hypot(dx, dy); return m > 0 ? ppd * m : ppd; }
+static double WINAPI __attribute__((noinline)) dwrite_matrix_max_scale_ms(const DWRITE_MATRIX_ *t)
+{
+    return std::max(axis_scale(1, t->m11, t->m12), axis_scale(1, t->m21, t->m22));
+}
+static void WINAPI __attribute__((noinline)) dwrite_recommended_mode_ms(FaceData *d, double ppem, bool aliased_threshold, int measuring, int *mode, int *grid_fit)
+{
+    dwrite_recommended_mode(d, ppem, aliased_threshold, measuring, mode, grid_fit);
+}
 /* advances as GetGdiCompatibleGlyphPlacements gives them (whole pixels), in design units; 0 at size 0 */
 struct GdiWidth {
     double exact, ppem, upem;
@@ -2228,10 +2236,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         if (!mode || !grid_fit) return E_INVALIDARG;
         *mode = *grid_fit = 0;
         if (threshold < 0 || threshold > 1 || measuring < 0 || measuring > 2) return E_INVALIDARG;
-        if (FAILED(dwrite_params_modes(params, false, mode, grid_fit))) return E_INVALIDARG;
+        if (params && FAILED(dwrite_params_modes(params, false, mode, grid_fit))) return E_INVALIDARG;
         double ppem = (double)em * std::max(dpi_x, dpi_y) / 96;
-        if (t) ppem *= std::max(axis_scale(1, t->m11, t->m12), axis_scale(1, t->m21, t->m22));
-        dwrite_recommended_mode(data.get(), ppem, threshold == 1, measuring, mode, grid_fit);
+        if (t) ppem *= dwrite_matrix_max_scale_ms(t);
+        dwrite_recommended_mode_ms(data.get(), ppem, threshold == 1, measuring, mode, grid_fit);
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetGdiCompatibleMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, DWRITE_FONT_METRICS_ *m) override
@@ -2545,7 +2553,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         }
         return (BOOL)TT_COLD_CALL(has_char_cold, this, cp);
     }
-    HRESULT WINAPI GetRecommendedRenderingMode(FLOAT em, FLOAT dpi_x, FLOAT dpi_y, const DWRITE_MATRIX_ *t, BOOL sideways, int threshold, int measuring,
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) GetRecommendedRenderingMode(FLOAT em, FLOAT dpi_x, FLOAT dpi_y, const DWRITE_MATRIX_ *t, BOOL sideways, int threshold, int measuring,
         IDWriteRenderingParams *params, DWRITE_RENDERING_MODE1_ *mode, int *grid_fit) override
     {
         (void)sideways;
@@ -2553,10 +2561,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         *mode = DWRITE_RENDERING_MODE1_DEFAULT_; *grid_fit = 0;
         if (threshold < 0 || threshold > 1 || measuring < 0 || measuring > 2) return E_INVALIDARG;
         int m = 0;
-        if (FAILED(dwrite_params_modes(params, true, &m, grid_fit))) return E_INVALIDARG;
+        if (params && FAILED(dwrite_params_modes(params, true, &m, grid_fit))) return E_INVALIDARG;
         double ppem = (double)em * std::max(dpi_x, dpi_y) / 96;
-        if (t) ppem *= std::max(axis_scale(1, t->m11, t->m12), axis_scale(1, t->m21, t->m22));
-        dwrite_recommended_mode(data.get(), ppem, threshold == 1, measuring, &m, grid_fit);
+        if (t) ppem *= dwrite_matrix_max_scale_ms(t);
+        dwrite_recommended_mode_ms(data.get(), ppem, threshold == 1, measuring, &m, grid_fit);
         *mode = (DWRITE_RENDERING_MODE1_)m;
         return S_OK;
     }

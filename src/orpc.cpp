@@ -386,7 +386,8 @@ struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t c
              bool free_pending;     /* ended inside such a wait: the outermost one frees it */
              WPARAM seq;            /* the last queued job's number (its WM_ORPC's wParam) */
              tt_thread *owner = nullptr;
-             Apt *next_retired = nullptr; };
+             Apt *next_retired = nullptr;
+             bool efd_pending = false; };
 static inline bool apt_owner_finished(const Apt *a)
 {
     return a && a->owner && __atomic_load_n(&a->owner->finished, __ATOMIC_ACQUIRE) != 0;
@@ -731,6 +732,7 @@ WINAPI void drain(Apt *a, bool all, WPARAM upto = 0)
     tt::UnwindUndo waits_end(nullptr, apt_wait_leave_end, /*at_end=*/true);
     {
         tt::ScopedLock lk(a->lock);
+        if (all) a->efd_pending = false;
         a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
         waits_undo.held(a);
         waits_end.held(a);
@@ -893,17 +895,22 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     post_t post = ORPC_FN("user32", "PostMessageW", post_t);
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 1, 0, true };
     if (!j) { apt_leave(a); return false; }
-    bool dead, oom = false;
+    bool dead, oom = false, sig_efd = false;
     WPARAM seq = 0;
     {
         tt::ScopedLock lk(a->lock);
         dead = a->dead || apt_owner_finished(a);
         if (!dead) {
             if (!tt::try_deque_push_ok(a->q)) oom = true;
-            else { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+            else {
+                j->seq = ++a->seq;
+                a->q.push_back(j);
+                seq = j->seq;
+                if (a->efd >= 0 && !a->efd_pending) { a->efd_pending = true; sig_efd = true; }
+            }
         }
     }
-    if (!dead && !oom) { efd_signal(a->efd); post(a->hwnd, WM_ORPC, seq, 0); }
+    if (!dead && !oom) { if (sig_efd) efd_signal(a->efd); post(a->hwnd, WM_ORPC, seq, 0); }
     else j->unref();
     apt_leave(a);
     return !dead && !oom;
@@ -918,18 +925,23 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     /* Heap-allocated refcounted Job: survives TerminateThread on the caller without stack UAF or a->users deadlock. */
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 2, 0, false };
     if (!j) { apt_leave(a); return E_OUTOFMEMORY; }
-    bool dead, oom = false;
+    bool dead, oom = false, sig_efd = false;
     WPARAM seq = 0;
     {
         tt::ScopedLock lk(a->lock);
         dead = a->dead || apt_owner_finished(a);
         if (!dead) {
             if (!tt::try_deque_push_ok(a->q)) oom = true;
-            else { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+            else {
+                j->seq = ++a->seq;
+                a->q.push_back(j);
+                seq = j->seq;
+                if (a->efd >= 0 && !a->efd_pending) { a->efd_pending = true; sig_efd = true; }
+            }
         }
     }
     if (!dead && !oom) {
-        efd_signal(a->efd);
+        if (sig_efd) efd_signal(a->efd);
         post(a->hwnd, WM_ORPC, seq, 0);
     }
     apt_leave(a);

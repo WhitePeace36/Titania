@@ -4287,7 +4287,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, voi
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
 
 
-static __attribute__((noinline)) WINAPI TT_NOSP BOOL set_fp_via_nt(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
+static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
 {
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -4518,7 +4518,7 @@ static WINAPI TT_NOSP DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD
     if ((DWORD)np == 0xFFFFFFFF) tt_set_last_error(0);   /* tells a valid INVALID_SET_FILE_POINTER apart; else GLE stays */
     return (DWORD)np;
 }
-static __attribute__((noinline)) WINAPI TT_NOSP BOOL get_fsize_via_nt(void *fn, HANDLE h, LONGLONG *sz)
+static __attribute__((noinline)) WINAPI BOOL get_fsize_via_nt(void *fn, HANDLE h, LONGLONG *sz)
 {
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     struct stdi_t { LONGLONG Alloc, EndOfFile; ULONG Links; BYTE DelPend, IsDir, Pad[2]; };
@@ -4851,7 +4851,7 @@ static WINAPI TT_NOSP DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
     }
     return (DWORD)s;
 }
-static __attribute__((noinline)) WINAPI TT_NOSP DWORD get_ftype_via_nt(void *fn, HANDLE h)
+static __attribute__((noinline)) WINAPI DWORD get_ftype_via_nt(void *fn, HANDLE h)
 {
     struct sc_t { IO_STATUS_BLOCK_ io; ULONG dev_type, chars; };
     tt::GuestScratch<sc_t> sc;

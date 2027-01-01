@@ -20,6 +20,7 @@
 #include "wic.h"
 #include "util/endian.h"
 #include <math.h>
+#include <pthread.h>
 #include <emmintrin.h>
 #include <algorithm>
 #ifndef TT_NOSP
@@ -208,13 +209,21 @@ static inline void wrf(BYTE *p, float v) { memcpy(p, &v, 4); }
 static inline unsigned div255(unsigned x) { x += 128; return (x + (x >> 8)) >> 8; }   /* round(x / 255) for x <= 65025 */
 
 /* unpremultiply table: unp[a][c] = round(c * 255 / a) clamped; static storage, so it cannot fail to allocate */
+static BYTE g_unpremul_tbl[256][256];
+static uint8_t g_unpremul_ready = 0;
+static pthread_once_t g_unpremul_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) void unpremul_table_init(void)
+{
+    for (unsigned a = 0; a < 256; a++)
+        for (unsigned c = 0; c < 256; c++)
+            g_unpremul_tbl[a][c] = !a ? 0 : (BYTE)std::min(255u, (c * 255 + a / 2) / a);
+    __atomic_store_n(&g_unpremul_ready, (uint8_t)1, __ATOMIC_RELEASE);
+}
 static const BYTE (*unpremul_table(void))[256]
 {
-    static const struct Unp {
-        BYTE t[256][256];
-        Unp() { for (unsigned a = 0; a < 256; a++) for (unsigned c = 0; c < 256; c++) t[a][c] = !a ? 0 : (BYTE)std::min(255u, (c * 255 + a / 2) / a); }
-    } unp;
-    return unp.t;
+    if (__builtin_expect(!__atomic_load_n(&g_unpremul_ready, __ATOMIC_ACQUIRE), 0))
+        pthread_once(&g_unpremul_once, unpremul_table_init);
+    return g_unpremul_tbl;
 }
 
 /* Precomputed sRGB LUTs: exact bit-for-bit parity with powf() for 8-bit sRGB->linear, l2s_u8, and y_to_gray8 */
@@ -240,7 +249,7 @@ struct SrgbLut {
             lo_all = lo;
         }
     }
-    SrgbLut()
+    void init()
     {
         for (unsigned i = 0; i < 256; i++) s2l[i] = srgb_to_linear(i / 255.0f);
         for (unsigned i = 0; i < 4096; i++) {
@@ -252,7 +261,20 @@ struct SrgbLut {
         build_thresh(y8_thresh, ref_y8);
     }
 };
-static inline const SrgbLut &srgb_lut(void) { static const SrgbLut lut; return lut; }
+static SrgbLut g_srgb_lut;
+static uint8_t g_srgb_lut_ready = 0;
+static pthread_once_t g_srgb_lut_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) void srgb_lut_init(void)
+{
+    g_srgb_lut.init();
+    __atomic_store_n(&g_srgb_lut_ready, (uint8_t)1, __ATOMIC_RELEASE);
+}
+static inline const SrgbLut &srgb_lut(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_srgb_lut_ready, __ATOMIC_ACQUIRE), 0))
+        pthread_once(&g_srgb_lut_once, srgb_lut_init);
+    return g_srgb_lut;
+}
 
 static inline BYTE l2s_u8(float c)
 {
@@ -681,10 +703,14 @@ void wic_convert(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, B
     if (lut_src(sid) && is32(did)) { lut_rows(s, src, ss, d, dst, ds, w, h, spal, nspal); return; }
     if (is32(sid) && (did == PFI_PRGBA64 || did == PFI_PBGRA64)) {
         /* exact truncating reciprocal for (c * 255u) / a across all c,a in [0,255]: 0 divisions */
-        static const struct Pm8Recip {
-            uint32_t t[256];
-            Pm8Recip() { t[0] = 0; for (unsigned a = 1; a < 256; a++) t[a] = ((255u << 16) + a - 1u) / a; }
-        } pm_recip;
+        struct Pm8Recip {
+            uint32_t t[256] = {};
+            constexpr Pm8Recip() {
+                t[0] = 0;
+                for (unsigned a = 1; a < 256; a++) t[a] = ((255u << 16) + a - 1u) / a;
+            }
+        };
+        static constexpr Pm8Recip pm_recip{};
         const bool s_pm = sid == PFI_PBGRA || sid == PFI_PRGBA;
         const bool s_alpha = s_pm || sid == PFI_BGRA || sid == PFI_RGBA;
         const bool s_rgb = rgb_order(sid), d_rgb = did == PFI_PRGBA64;

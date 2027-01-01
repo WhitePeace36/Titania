@@ -1856,7 +1856,7 @@ static WINAPI TT_NOSP BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 }
 /* GetTransform (undocumented, used by gdiplus): 0x203 world-to-page, 0x304 page-to-device, 0x204 world-to-device,
  * 0x402 device-to-world (the inverse of 0x204) */
-static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_transform_inv_ms(const gdi_dcstate &st, const RECT &vis, XFORM_ *x)
+static WINAPI __attribute__((noinline)) BOOL get_transform_inv_ms(const gdi_dcstate &st, const RECT &vis, XFORM_ *x)
 {
     double sx, sy, tx, ty;
     mapping_s(st, vis, &sx, &sy, &tx, &ty);
@@ -1956,22 +1956,26 @@ static inline gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then 
     r.dx = off_term(a.dx, b.m11) + off_term(a.dy, b.m21) + b.dx; r.dy = off_term(a.dx, b.m12) + off_term(a.dy, b.m22) + b.dy;
     return r;
 }
-static WINAPI TT_NOSP BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
+static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
 {
-    float f[6] = { 1, 0, 0, 1, 0, 0 };
+    if (mode < 1 || mode > 4) return FALSE;
+    float f[6];
     if (mode != 1 && (!x || !tt_peek_copy(f, x, sizeof f))) return FALSE;
-    gdi_xform t = { f[0], f[1], f[2], f[3], f[4], f[5] };
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->s.graphics != 2) return FALSE;
-    switch (mode) {
-    case 1: dc->s.world = gdi_xform(); break;                                                                           /* MWT_IDENTITY */
-    case 2: { gdi_xform r = mul(t, dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; break; }           /* MWT_LEFTMULTIPLY */
-    case 3: { gdi_xform r = mul(dc->s.world, t); if (!valid_xform(r)) return FALSE; dc->s.world = r; break; }           /* MWT_RIGHTMULTIPLY */
-    case 4: if (!valid_xform(t)) return FALSE; dc->s.world = t; break;                                                  /* MWT_SET */
-    default: return FALSE;
+    if (mode == 1) {
+        dc->s.world = gdi_xform();                                                                                        /* MWT_IDENTITY */
+    } else {
+        gdi_xform t = { f[0], f[1], f[2], f[3], f[4], f[5] };
+        if (mode == 2) { gdi_xform r = mul(t, dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; }         /* MWT_LEFTMULTIPLY */
+        else if (mode == 3) { gdi_xform r = mul(dc->s.world, t); if (!valid_xform(r)) return FALSE; dc->s.world = r; }    /* MWT_RIGHTMULTIPLY */
+        else { if (!valid_xform(t)) return FALSE; dc->s.world = t; }                                                      /* MWT_SET */
     }
     dc_fast_publish(dc);
-    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_xform_cold(dc, f, mode, true);
+    if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) {
+        static const float id_f[6] = { 1, 0, 0, 1, 0, 0 };
+        dc_mf_xform_cold(dc, mode == 1 ? id_f : f, mode, true);
+    }
     return TRUE;
 }
 static WINAPI __attribute__((noinline)) TT_NOSP BOOL combine_transform_scale(XFORM_ *out, const XFORM_ *sa, const XFORM_ *sb)

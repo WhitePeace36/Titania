@@ -90,13 +90,21 @@ static bool gdi_region_from_spans_raw(pixman_region32_t *r, const pixman_box32_t
     pixman_region32_fini(r); pixman_region32_init(r);   /* out of memory: empty, not pixman's broken region */
     return false;
 }
+static int8_t g_rgn_spans_oom_hook = -1;
+static pthread_once_t g_rgn_spans_oom_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) void rgn_spans_oom_hook_init(void)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_RGN_SPANS_OOM");
+    __atomic_store_n(&g_rgn_spans_oom_hook, (int8_t)(h && !strcmp(h, "1") && e && !strcmp(e, "1") ? 1 : 0), __ATOMIC_RELEASE);
+}
 static inline bool rgn_spans_oom_hook(void)
 {
-    static const bool on = []() __attribute__((noinline, cold)) {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_RGN_SPANS_OOM");
-        return h && !strcmp(h, "1") && e && !strcmp(e, "1");
-    }();
-    return on;
+    int8_t v = __atomic_load_n(&g_rgn_spans_oom_hook, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) {
+        pthread_once(&g_rgn_spans_oom_once, rgn_spans_oom_hook_init);
+        v = __atomic_load_n(&g_rgn_spans_oom_hook, __ATOMIC_ACQUIRE);
+    }
+    return v != 0;
 }
 bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans)
 {

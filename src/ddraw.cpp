@@ -1083,6 +1083,13 @@ static bool map_try_set(M &m, const K &k, V &&v)
     m.emplace(k, std::forward<V>(v));
     return true;
 }
+template <class M, class K, class V>
+static bool WINAPI __attribute__((noinline, cold)) map_try_insert_ms(M &m, const K &k, const V &v)
+{
+    if (!tt::try_hash_insert_probe(m)) return false;
+    m.emplace(k, v);
+    return true;
+}
 static void dd_free_guest_heap(void *p) { if (p) tt_heap_free(p); }
 template <class T> struct GuestHeapBuf {
     T *p = nullptr;
@@ -2352,7 +2359,7 @@ struct PresentJob {
     HDC src = nullptr;
     Storage *st = nullptr;
     DirectDraw *d = nullptr;
-    void WINAPI TT_NOSP __attribute__((noinline, cold)) run_slow()
+    void WINAPI __attribute__((noinline, cold)) run_slow()
     {
         HDC dst = w32.GetDC(w);
         if (dst) {
@@ -2485,7 +2492,7 @@ PresentJob primary_damage(Surface *s, const RECT &r)
     w32.SetEvent(g_flush_ev);
     return {};
 }
-static void WINAPI TT_NOSP __attribute__((noinline, cold)) primary_damage_out(Surface *s, const RECT *r, PresentJob *pj)
+static void WINAPI __attribute__((noinline, cold)) primary_damage_out(Surface *s, const RECT *r, PresentJob *pj)
 {
     *pj = primary_damage(s, *r);
 }
@@ -2540,7 +2547,7 @@ struct DdPin {
     DdPin &operator=(const DdPin &) = delete;
 };
 /* the application released its last reference: as Windows, the display mode and the window come back */
-void WINAPI TT_NOSP __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
+void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
 {
     tt::UnwindUndo rel_undo(d, dd_internal_release_cb);
     tt::UnwindUndo dc_undo((void *)nullptr, dd_release_dc_cb);
@@ -2593,7 +2600,7 @@ static inline LONG *dd_ref_ptr(DirectDraw *d, int ver)
 }
 /* Serialize 0->1 resurrection (e.g. GetDDInterface after last app Release) with dd_last_release so every
  * 0->1 transition pairs 1:1 with dd_last_release's dd_internal_release(d). */
-static LONG WINAPI TT_NOSP __attribute__((noinline, cold)) dd_resurrect_addref(DirectDraw *d)
+static LONG WINAPI __attribute__((noinline, cold)) dd_resurrect_addref(DirectDraw *d)
 {
     Guard g;
     LONG c = __atomic_load_n(&d->refs, __ATOMIC_ACQUIRE);
@@ -5664,8 +5671,13 @@ public:
         Mat4 m{};
         if (!matrix || !tt_peek_copy(&m, matrix, sizeof(m))) return DDERR_INVALIDPARAMS;
         DdLockGuard l(&dev_mtx_);
-        if (recording_ && rec_sb_) return map_try_set(rec_sb_->transforms, state, m) ? DD_OK : DDERR_OUTOFMEMORY;
-        return map_try_set(transforms_, state, m) ? DD_OK : DDERR_OUTOFMEMORY;
+        auto &tbl = (recording_ && rec_sb_) ? rec_sb_->transforms : transforms_;
+        auto it = tbl.find(state);
+        if (__builtin_expect(it != tbl.end(), 1)) {
+            tt_block_move(&it->second, &m, sizeof(m));
+            return DD_OK;
+        }
+        return map_try_insert_ms(tbl, state, m) ? DD_OK : DDERR_OUTOFMEMORY;
     }
     HRESULT WINAPI TT_NOSP GetTransform(DWORD state, float *matrix) override
     {

@@ -836,6 +836,8 @@ public:
 
 /* ---- IDStorageFile ---- */
 
+static void WINAPI __attribute__((noinline, cold)) ds_close_fd_ms(int fd) { close(fd); }
+
 class DsFile final : public tt::LiveCom<DsFile, IDStorageFile> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     int fd_ = -1;
@@ -875,7 +877,7 @@ public:
                 fd_ = -1;
             }
         }
-        if (to_close >= 0) close(to_close);
+        if (to_close >= 0) ds_close_fd_ms(to_close);
         if (dec_global) {
             tt::ScopedLock gl(gstate().lock);
             if (gstate().active_files > 0) gstate().active_files--;
@@ -929,7 +931,7 @@ public:
                 fd_ = -1;
             }
         }
-        if (to_close >= 0) close(to_close);
+        if (to_close >= 0) ds_close_fd_ms(to_close);
     }
 
     void release_fd_plain()
@@ -943,7 +945,7 @@ public:
                 fd_ = -1;
             }
         }
-        if (to_close >= 0) close(to_close);
+        if (to_close >= 0) ds_close_fd_ms(to_close);
     }
 
     void copy_filename(WCHAR dst[260]) const
@@ -1073,6 +1075,14 @@ class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
     uint64_t next_id_ = 0;
     std::deque<Job *> pending_;
     std::unordered_map<uint64_t, Job *> inflight_;
+    size_t pending_cnt_ = 0;
+    size_t inflight_cnt_ = 0;
+    uint8_t ev_signaled_ = 0;
+    void sync_counts_locked()
+    {
+        __atomic_store_n(&pending_cnt_, pending_.size(), __ATOMIC_RELEASE);
+        __atomic_store_n(&inflight_cnt_, inflight_.size(), __ATOMIC_RELEASE);
+    }
     std::vector<Job *> job_pool_;
     bool destroying_ = false;
 
@@ -1155,6 +1165,7 @@ public:
                 }
             }
             inflight_.clear();
+            sync_counts_locked();
             for (Job *j : job_pool_) delete j;
             job_pool_.clear();
         }
@@ -1186,6 +1197,10 @@ public:
     HRESULT WINAPI TT_NOSP GetRequests(UINT32 maxRequests, DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
                                        UINT32 *numRequests) override;
 
+    [[gnu::noinline]] HRESULT WINAPI get_requests1_drain_ms(bool want_custom, bool want_builtin, UINT32 maxRequests,
+                                                              DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+                                                              UINT32 *numRequests);
+
     [[gnu::noinline]] HRESULT WINAPI get_requests1_ms(UINT32 flags, UINT32 maxRequests,
                                                         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
                                                         UINT32 *numRequests);
@@ -1194,19 +1209,47 @@ public:
                                         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
                                         UINT32 *numRequests) override;
 
-    HRESULT WINAPI SetRequestResults(UINT32 numResults,
-                                     const DSTORAGE_CUSTOM_DECOMPRESSION_RESULT *results) override
+    [[gnu::noinline, gnu::cold]] void WINAPI set_request_results_paused_ms(
+        const DSTORAGE_CUSTOM_DECOMPRESSION_RESULT *chunk, UINT32 take, int pause_ms)
     {
-        if (numResults == 0) return S_OK;
-        if (!tt_probe_read_array(results, numResults, sizeof(*results))) return E_POINTER;
+        bool any_inflight = false;
+        {
+            tt::ScopedLock l(lock_);
+            any_inflight = !inflight_.empty();
+        }
+        if (!any_inflight) return;
+        for (UINT32 i = 0; i < take; ++i) {
+            const auto &res = chunk[i];
+            Job *j = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                auto it = inflight_.find(res.Id);
+                if (it != inflight_.end()) {
+                    j = it->second;
+                    inflight_.erase(it);
+                    sync_counts_locked();
+                    /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
+                     * finds the request (bug: Close waited for ever) */
+                    j->hr = res.Result;
+                    j->done = true;
+                    pthread_cond_broadcast(&wait_cv_);
+                }
+            }
+            usleep((useconds_t)pause_ms * 1000u);
+            if (j) j->release();
+        }
+    }
 
+    [[gnu::noinline]] HRESULT WINAPI set_request_results_ms(UINT32 numResults,
+                                                            const DSTORAGE_CUSTOM_DECOMPRESSION_RESULT *results)
+    {
         DSTORAGE_CUSTOM_DECOMPRESSION_RESULT chunk[64];
         const int pause_ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED);
         for (UINT32 off = 0; off < numResults; ) {
             UINT32 take = std::min<UINT32>(numResults - off, (UINT32)(sizeof(chunk) / sizeof(chunk[0])));
             if (!tt_probe_peek_copy(chunk, results + off, (size_t)take * sizeof(*results))) return E_POINTER;
             off += take;
-            if (pause_ms == 0) {
+            if (__builtin_expect(pause_ms == 0, 1)) {
                 Job *done_jobs[64];
                 UINT32 ndone = 0;
                 {
@@ -1222,38 +1265,26 @@ public:
                             done_jobs[ndone++] = j;
                         }
                     }
-                    if (ndone > 0) pthread_cond_broadcast(&wait_cv_);
+                    if (ndone > 0) {
+                        sync_counts_locked();
+                        pthread_cond_broadcast(&wait_cv_);
+                    }
                 }
                 for (UINT32 i = 0; i < ndone; ++i) done_jobs[i]->release();
             } else {
-                bool any_inflight = false;
-                {
-                    tt::ScopedLock l(lock_);
-                    any_inflight = !inflight_.empty();
-                }
-                if (!any_inflight) continue;
-                for (UINT32 i = 0; i < take; ++i) {
-                    const auto &res = chunk[i];
-                    Job *j = nullptr;
-                    {
-                        tt::ScopedLock l(lock_);
-                        auto it = inflight_.find(res.Id);
-                        if (it != inflight_.end()) {
-                            j = it->second;
-                            inflight_.erase(it);
-                            /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
-                             * finds the request (bug: Close waited for ever) */
-                            j->hr = res.Result;
-                            j->done = true;
-                            pthread_cond_broadcast(&wait_cv_);
-                        }
-                    }
-                    usleep((useconds_t)pause_ms * 1000u);
-                    if (j) j->release();
-                }
+                set_request_results_paused_ms(chunk, take, pause_ms);
             }
         }
         return S_OK;
+    }
+
+    HRESULT WINAPI SetRequestResults(UINT32 numResults,
+                                     const DSTORAGE_CUSTOM_DECOMPRESSION_RESULT *results) override
+    {
+        if (numResults == 0) return S_OK;
+        if (!tt_probe_read_array(results, numResults, sizeof(*results))) return E_POINTER;
+        if (__builtin_expect(__atomic_load_n(&inflight_cnt_, __ATOMIC_ACQUIRE) == 0, 0)) return S_OK;
+        return set_request_results_ms(numResults, results);
     }
 
     /* a queue closes: its thread in submit_batch_and_wait looks at its abort_flag, which is set already */
@@ -1319,7 +1350,11 @@ public:
                 jobs[i] = j;
                 enqueued++;
             }
-            if (enqueued > 0 && ev_obj_) tt_event_set(ev_obj_);
+            sync_counts_locked();
+            if (enqueued > 0 && ev_obj_) {
+                __atomic_store_n(&ev_signaled_, (uint8_t)1, __ATOMIC_RELEASE);
+                tt_event_set(ev_obj_);
+            }
 
             /* Wait under lock_ until all enqueued jobs complete or queue aborts */
             size_t rem = enqueued;
@@ -1357,14 +1392,20 @@ public:
                     }
                 }
             }
-            if (any_reclaimed && !pending_.empty()) {
-                size_t w = 0;
-                for (size_t k = 0; k < pending_.size(); k++) {
-                    Job *pj = pending_[k];
-                    if (inflight_.find(pj->req.Id) != inflight_.end()) pending_[w++] = pj;
+            if (any_reclaimed) {
+                if (!pending_.empty()) {
+                    size_t w = 0;
+                    for (size_t k = 0; k < pending_.size(); k++) {
+                        Job *pj = pending_[k];
+                        if (inflight_.find(pj->req.Id) != inflight_.end()) pending_[w++] = pj;
+                    }
+                    pending_.resize(w);
+                    if (pending_.empty() && ev_obj_) {
+                        tt_event_reset(ev_obj_);
+                        __atomic_store_n(&ev_signaled_, (uint8_t)0, __ATOMIC_RELEASE);
+                    }
                 }
-                pending_.resize(w);
-                if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
+                sync_counts_locked();
             }
         }
         for (size_t i = 0; i < count; i++) {
@@ -3826,18 +3867,11 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
                                      uncompressedDataSize, num_threads_);
 }
 
-[[gnu::noinline]] HRESULT WINAPI DsCustomDecompQueue::get_requests1_ms(
-    UINT32 flags, UINT32 maxRequests,
+[[gnu::noinline]] HRESULT WINAPI DsCustomDecompQueue::get_requests1_drain_ms(
+    bool want_custom, bool want_builtin, UINT32 maxRequests,
     DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
     UINT32 *numRequests)
 {
-    if (maxRequests > 0 && !tt_probe_write_array(requests, maxRequests, sizeof(*requests)))
-        return E_POINTER;
-
-    bool want_custom  = (flags == 0) || ((flags & DS_GET_REQ_SELECT_CUSTOM) != 0);
-    bool want_builtin = (flags == 0) || ((flags & DS_GET_REQ_SELECT_BUILTIN) != 0);
-    if (!want_custom && !want_builtin) return E_INVALIDARG;
-
     std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> matched;
     {
         tt::ScopedLock l(lock_);
@@ -3862,14 +3896,37 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
                 }
             }
             pending_.resize(w);
+            sync_counts_locked();
         }
-        if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
+        if (pending_.empty() && ev_obj_) {
+            tt_event_reset(ev_obj_);
+            __atomic_store_n(&ev_signaled_, (uint8_t)0, __ATOMIC_RELEASE);
+        }
     }
     /* Write to guest buffers strictly off-lock with fault-safe copy */
     UINT32 nout = (UINT32)matched.size();
     if (nout && !tt_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) return E_POINTER;
     if (!tt_poke(numRequests, nout)) return E_POINTER;
     return S_OK;
+}
+
+[[gnu::noinline]] HRESULT WINAPI DsCustomDecompQueue::get_requests1_ms(
+    UINT32 flags, UINT32 maxRequests,
+    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+    UINT32 *numRequests)
+{
+    if (maxRequests > 0 && !tt_probe_write_array(requests, maxRequests, sizeof(*requests)))
+        return E_POINTER;
+
+    bool want_custom  = (flags == 0) || ((flags & DS_GET_REQ_SELECT_CUSTOM) != 0);
+    bool want_builtin = (flags == 0) || ((flags & DS_GET_REQ_SELECT_BUILTIN) != 0);
+    if (!want_custom && !want_builtin) return E_INVALIDARG;
+
+    if (__builtin_expect(__atomic_load_n(&pending_cnt_, __ATOMIC_ACQUIRE) == 0 &&
+                         !__atomic_load_n(&ev_signaled_, __ATOMIC_ACQUIRE), 1))
+        return S_OK;
+
+    return get_requests1_drain_ms(want_custom, want_builtin, maxRequests, requests, numRequests);
 }
 
 HRESULT WINAPI TT_NOSP DsCustomDecompQueue::GetRequests(

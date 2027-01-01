@@ -1793,7 +1793,7 @@ static WINAPI HGDIOBJ tt_CreateFontIndirectExA(const void *elf)
     LOGFONTW_ w = lf_from_a(&lfa);
     return create_font(&w, names);
 }
-static WINAPI __attribute__((no_stack_protector)) HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
+static WINAPI HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCWSTR face)
 {
     LOGFONTW_ lf = {};
@@ -1807,7 +1807,7 @@ static WINAPI __attribute__((no_stack_protector)) HGDIOBJ tt_CreateFontW(int h, 
     }
     return create_font(&lf, nullptr);
 }
-static WINAPI TT_NOSP HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
+static WINAPI HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCSTR face)
 {
     LOGFONTW_ lf = {};
@@ -1926,7 +1926,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     }
     tm->tmCharSet = realized_charset(f, font->lf);
 }
-static WINAPI TT_NOSP __attribute__((noipa)) bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)
+static WINAPI __attribute__((noipa)) bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)
 {
     *dc = gdi_get_dc(h);
     if (!*dc) { if (set_err) tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
@@ -1998,7 +1998,7 @@ constexpr int max_shared_text = 256;   /* characters: longer runs go to the excl
 static int logical_y_dir(const gdi_dc *dc) { return (dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0) ? -1 : 1; }
 struct tm_raw { uint32_t w[15]; };
 static_assert(sizeof(tm_raw) == sizeof(TEXTMETRICW_), "tm_raw covers all 60 bytes including tail padding");
-static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir, bool *is_raster_out = nullptr, char_range *cr_out = nullptr)
+static WINAPI __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir, bool *is_raster_out = nullptr, char_range *cr_out = nullptr)
 {
     TEXTMETRICW_ got;
     {
@@ -5627,7 +5627,7 @@ static WINAPI int tt_EnumFontFamiliesW(HDC h, LPCWSTR family, font_enum_w fn, LP
     return fn ? enum_fonts(h, &lf, fn, l, false) : 0;
 }
 static WINAPI int tt_EnumFontsW(HDC h, LPCWSTR face, font_enum_w fn, LPARAM l) { return tt_EnumFontFamiliesW(h, face, fn, l); }
-static WINAPI TT_NOSP int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
+static WINAPI int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
 {
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     LOGFONTA_ lf = {}; lf.b[3] = 1;
