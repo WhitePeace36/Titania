@@ -280,7 +280,8 @@ static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name)
         HMODULE h = load_library_w_chained(name, &handled);
         if (handled) return h;
     }
-    char *s = tt_w2u(name, -1);
+    char *s = name ? tt_w2u(name, -1) : NULL;
+    if (name && !s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HMODULE h = u8_LoadLibrary(s, nullptr, 0, tt_ntb_caller(__builtin_return_address(0)));
     free(s);
     return h;
@@ -689,7 +690,8 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
 }
 HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const void *caller)
 {
-    char *s = tt_w2u(name, -1);
+    char *s = name ? tt_w2u(name, -1) : NULL;
+    if (name && !s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HMODULE h = u8_LoadLibraryEx(s, f, flags, caller);
     free(s);
     return h;

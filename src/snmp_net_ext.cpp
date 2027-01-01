@@ -4487,7 +4487,7 @@ static CDECL void tt_SnmpUtilDbgPrint(INT nLogLevel, const char *szFormat, ...)
     }
     if (nLogLevel < 0 || (DWORD)nLogLevel > cur_level) return;
     std::string fmt;
-    if (!szFormat || !read_astr_std(szFormat, fmt, 1024)) return;
+    if (!szFormat || !read_astr_std(szFormat, fmt)) return;
     char out[512] = {};
     tt_va_list ap;
     tt_va_start(ap, szFormat);
@@ -4531,7 +4531,7 @@ static WINAPI void tt_SnmpSvcBufRevAndCpy(BYTE *dst, const BYTE *src, UINT len)
 static WINAPI BOOL tt_SnmpSvcAddrIsIpx(const char *addr, char *netNum, char *nodeNum)
 {
     std::string s;
-    if (!addr || !read_astr_std(addr, s, 64)) return FALSE;
+    if (!addr || !read_astr_std(addr, s)) return FALSE;
     /* IPX format: 8 hex digits (net) + '.' or ':' + 12 hex digits (node) */
     if (s.size() != 21 || (s[8] != '.' && s[8] != ':')) return FALSE;
     BYTE net[4], node[6];
@@ -4555,7 +4555,7 @@ static WINAPI BOOL tt_SnmpSvcAddrIsIpx(const char *addr, char *netNum, char *nod
 static WINAPI BOOL tt_SnmpSvcAddrToSocket(const char *addr, void *sockAddr)
 {
     std::string s;
-    if (!addr || !sockAddr || !read_astr_std(addr, s, 256) || s.empty() || !tt_mem_writable(sockAddr, 16))
+    if (!addr || !sockAddr || !read_astr_std(addr, s) || s.empty() || !tt_mem_writable(sockAddr, 16))
         return FALSE;
     BYTE sa[16] = {};
     char ipx_net[4], ipx_node[6];
@@ -4959,7 +4959,7 @@ static WINAPI void tt_SnmpSvcReportEvent(DWORD nMsgId, DWORD cSubStrings, const 
         if (tt::checked_mul((size_t)cap, sizeof(const char *), &bytes) && tt_mem_readable(ppSubStrings, bytes)) {
             for (DWORD i = 0; i < cap; i++) {
                 std::string part;
-                if (ppSubStrings[i] && read_astr_std(ppSubStrings[i], part, 256)) {
+                if (ppSubStrings[i] && read_astr_std(ppSubStrings[i], part)) {
                     if (!combined.empty()) combined += " | ";
                     combined += part;
                 }
@@ -5474,7 +5474,7 @@ static WINAPI DWORD tt_SnmpGetVendorInfo(smiVENDORINFO_ *vi)
 static WINAPI DWORD tt_SnmpStrToOid(const char *str, smiOID_ *dst)
 {
     std::string s;
-    if (!str || !dst || !read_astr_std(str, s, 2048) || !tt_mem_writable(dst, sizeof(*dst)))
+    if (!str || !dst || !read_astr_std(str, s) || !tt_mem_writable(dst, sizeof(*dst)))
         return SNMPAPI_FAILURE_;
     std::vector<uint32_t> ids;
     if (!parse_oid_str(s.c_str(), ids)) {
@@ -5654,7 +5654,7 @@ static WINAPI DWORD tt_wsnmp_ConveyAgentAddress(DWORD mode)
 static WINAPI DWORD tt_wsnmp_SetAgentAddress(const char *addr)
 {
     std::string s;
-    if (addr && !read_astr_std(addr, s, 256)) return SNMPAPI_FAILURE_;
+    if (addr && !read_astr_std(addr, s)) return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
     tt::ScopedLock lk(st.mu);
     st.agent_addr = std::move(s);
@@ -5686,7 +5686,7 @@ static bool wsnmp_valid_entity_addr(const std::string &s)
 static WINAPI HANDLE tt_SnmpStrToEntity(HANDLE sess, const char *str)
 {
     std::string s;
-    if (!str || !read_astr_std(str, s, 256) || !wsnmp_valid_entity_addr(s)) {
+    if (!str || !read_astr_std(str, s) || !wsnmp_valid_entity_addr(s)) {
         auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_);
         return nullptr;
     }
@@ -6878,7 +6878,7 @@ static WINAPI BOOL tt_SnmpMgrRequest(HANDLE session, BYTE reqType, SnmpVarBindLi
 static WINAPI BOOL tt_SnmpMgrStrToOid(const char *str, AsnObjectIdentifier_ *oid)
 {
     std::string s;
-    if (!str || !oid || !read_astr_std(str, s, 2048) || !tt_mem_writable(oid, sizeof(*oid))) {
+    if (!str || !oid || !read_astr_std(str, s) || !tt_mem_writable(oid, sizeof(*oid))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -7363,7 +7363,7 @@ struct WSD_NAME_LIST_ {
 static WINAPI HRESULT tt_WSDAddFirewallCheck(const WCHAR *pszName)
 {
     std::u16string s;
-    if (!pszName || !read_wstr_u16(pszName, s, 2048) || s.empty()) return HR_E_INVALIDARG_;
+    if (!pszName || !read_wstr_u16(pszName, s) || s.empty()) return HR_E_INVALIDARG_;
     tt::ScopedLock lk(g_wsd_cfg_mu);
     if (g_wsd_firewall_checks.find(s) == g_wsd_firewall_checks.end()) {
         if (!tt::try_hash_insert_probe(g_wsd_firewall_checks)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
@@ -7375,7 +7375,7 @@ static WINAPI HRESULT tt_WSDAddFirewallCheck(const WCHAR *pszName)
 static WINAPI HRESULT tt_WSDRemoveFirewallCheck(const WCHAR *pszName)
 {
     std::u16string s;
-    if (!pszName || !read_wstr_u16(pszName, s, 2048) || s.empty()) return HR_E_INVALIDARG_;
+    if (!pszName || !read_wstr_u16(pszName, s) || s.empty()) return HR_E_INVALIDARG_;
     tt::ScopedLock lk(g_wsd_cfg_mu);
     return g_wsd_firewall_checks.erase(s) ? 0 : 1 /* S_FALSE */;
 }
@@ -7412,7 +7412,7 @@ static tt_wsd::WSDXML_NAME_T *wsd_clone_name(void *parent, const tt_wsd::WSDXML_
     tt_wsd::WSDXML_NAME_T src_snap{};
     memcpy(&src_snap, src, sizeof src_snap);
     std::u16string local, uri, pref;
-    if (src_snap.LocalName && !read_wstr_u16(src_snap.LocalName, local, 8192)) return nullptr;
+    if (src_snap.LocalName && !read_wstr_u16(src_snap.LocalName, local)) return nullptr;
     bool has_sp = false, has_uri = false, has_pref = false;
     WORD enc = 0;
     if (src_snap.Space) {
@@ -7422,11 +7422,11 @@ static tt_wsd::WSDXML_NAME_T *wsd_clone_name(void *parent, const tt_wsd::WSDXML_
         has_sp = true;
         enc = sp_snap.Encoding;
         if (sp_snap.Uri) {
-            if (!read_wstr_u16(sp_snap.Uri, uri, 8192)) return nullptr;
+            if (!read_wstr_u16(sp_snap.Uri, uri)) return nullptr;
             has_uri = true;
         }
         if (sp_snap.PreferredPrefix) {
-            if (!read_wstr_u16(sp_snap.PreferredPrefix, pref, 8192)) return nullptr;
+            if (!read_wstr_u16(sp_snap.PreferredPrefix, pref)) return nullptr;
             has_pref = true;
         }
     }
@@ -7504,7 +7504,7 @@ static WINAPI HRESULT tt_WSDCompareEndpoints(const WSD_ENDPOINT_REF_ *e1, const 
     if (!e1 || !e2 || !tt_mem_readable(e1, sizeof(*e1)) || !tt_mem_readable(e2, sizeof(*e2)))
         return HR_E_INVALIDARG_;
     std::u16string a1, a2;
-    if (!e1->Address || !e2->Address || !read_wstr_u16(e1->Address, a1, 4096) || !read_wstr_u16(e2->Address, a2, 4096))
+    if (!e1->Address || !e2->Address || !read_wstr_u16(e1->Address, a1) || !read_wstr_u16(e2->Address, a2))
         return HR_E_INVALIDARG_;
     if (a1 != a2) return 1 /* S_FALSE */;
     if ((e1->PortType != nullptr) != (e2->PortType != nullptr)) return 1;
@@ -7518,7 +7518,7 @@ static WINAPI HRESULT tt_WSDCopyEndpoint(const WSD_ENDPOINT_REF_ *src, WSD_ENDPO
     *dst = nullptr;
     if (!src || !tt_mem_readable(src, sizeof(*src))) return HR_E_INVALIDARG_;
     std::u16string addr;
-    if (src->Address && !read_wstr_u16(src->Address, addr, 4096)) return HR_E_INVALIDARG_;
+    if (src->Address && !read_wstr_u16(src->Address, addr)) return HR_E_INVALIDARG_;
     auto *out = (WSD_ENDPOINT_REF_ *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(WSD_ENDPOINT_REF_));
     if (!out) return HR_E_OUTOFMEM_;
     if (src->Address) {
@@ -7566,7 +7566,7 @@ static WINAPI HRESULT tt_WSDCreateDeviceHost(const WCHAR *id, void *ctx, void **
     if (!ppHost || !tt_mem_writable(ppHost, sizeof(*ppHost))) return HR_E_POINTER_;
     *ppHost = nullptr;
     std::u16string lid;
-    if (!id || !read_wstr_u16(id, lid, 4096)) return HR_E_INVALIDARG_;
+    if (!id || !read_wstr_u16(id, lid)) return HR_E_INVALIDARG_;
     if (lid.empty()) return HR_E_FAIL_; /* Win11 26100 (S149-OPEN-4) */
     if (ctx && !tt_wsd::com_ptr_readable(ctx)) return HR_E_INVALIDARG_;
     tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
@@ -7602,9 +7602,9 @@ static WINAPI HRESULT tt_WSDCreateDeviceProxyAdvanced(const WCHAR *did, void *ad
     if (!ppProxy || !tt_mem_writable(ppProxy, sizeof(*ppProxy))) return HR_E_POINTER_;
     *ppProxy = nullptr;
     std::u16string sdid, slid;
-    if (!did || !read_wstr_u16(did, sdid, 4096)) return HR_E_INVALIDARG_;
+    if (!did || !read_wstr_u16(did, sdid)) return HR_E_INVALIDARG_;
     if (sdid.empty()) return HR_E_FAIL_;
-    if (lid && !read_wstr_u16(lid, slid, 4096)) return HR_E_INVALIDARG_;
+    if (lid && !read_wstr_u16(lid, slid)) return HR_E_INVALIDARG_;
     if (ctx && !tt_wsd::com_ptr_readable(ctx)) return HR_E_INVALIDARG_;
     /* Win11 26100 (S149-OPEN-4): WSDCreateDeviceProxy / ProxyAdvanced without a reachable transport address fails with E_FAIL */
     if (!addr) return HR_E_FAIL_;
@@ -7704,10 +7704,10 @@ static WINAPI HRESULT tt_WSDGenerateFault(const WCHAR *code, const WCHAR *sub, c
     /* Win11 26100: pContext is [in] required IWSDXMLContext (NULL -> E_INVALIDARG) */
     if (!ctx || !tt_probe_com_iface(ctx, 3, true)) return HR_E_INVALIDARG_;
     std::u16string sc, ssub, srsn, sdet;
-    if (!code || !read_wstr_u16(code, sc, 4096) || sc.empty()) return HR_E_INVALIDARG_;
-    if (sub && !read_wstr_u16(sub, ssub, 4096)) return HR_E_INVALIDARG_;
-    if (!reason || !read_wstr_u16(reason, srsn, 8192)) return HR_E_INVALIDARG_;
-    if (detail && !read_wstr_u16(detail, sdet, 8192)) return HR_E_INVALIDARG_;
+    if (!code || !read_wstr_u16(code, sc) || sc.empty()) return HR_E_INVALIDARG_;
+    if (sub && !read_wstr_u16(sub, ssub)) return HR_E_INVALIDARG_;
+    if (!reason || !read_wstr_u16(reason, srsn)) return HR_E_INVALIDARG_;
+    if (detail && !read_wstr_u16(detail, sdet)) return HR_E_INVALIDARG_;
     auto *flt = (tt_wsd::WSD_SOAP_FAULT_T *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(tt_wsd::WSD_SOAP_FAULT_T));
     if (!flt) return HR_E_OUTOFMEM_;
     auto *fc = (tt_wsd::WSD_SOAP_FAULT_CODE_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_CODE_T));
@@ -7763,7 +7763,7 @@ static WINAPI HRESULT tt_WSDGenerateFaultEx(void *code, void *sub, void *reasons
     if (!code_snap.Space || !code_snap.LocalName) return HR_E_INVALIDARG_;
     if (!reasons || !tt_mem_readable(reasons, sizeof(tt_wsd::WSD_LOCALIZED_STRING_LIST_T))) return HR_E_INVALIDARG_;
     std::u16string sdet;
-    if (detail && !read_wstr_u16(detail, sdet, 8192)) return HR_E_INVALIDARG_;
+    if (detail && !read_wstr_u16(detail, sdet)) return HR_E_INVALIDARG_;
     auto *flt = (tt_wsd::WSD_SOAP_FAULT_T *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(tt_wsd::WSD_SOAP_FAULT_T));
     if (!flt) return HR_E_OUTOFMEM_;
     auto *fc = (tt_wsd::WSD_SOAP_FAULT_CODE_T *)tt_WSDAllocateLinkedMemory(flt, sizeof(tt_wsd::WSD_SOAP_FAULT_CODE_T));
@@ -7796,14 +7796,14 @@ static WINAPI HRESULT tt_WSDGenerateFaultEx(void *code, void *sub, void *reasons
             if (!ls) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
             std::u16string sl, ss;
             if (cur_el.lang) {
-                if (!read_wstr_u16(cur_el.lang, sl, 256)) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+                if (!read_wstr_u16(cur_el.lang, sl)) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
                 auto *lb = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (sl.size() + 1) * sizeof(WCHAR));
                 if (!lb) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
                 memcpy(lb, sl.data(), sl.size() * sizeof(WCHAR)); lb[sl.size()] = 0;
                 ls->lang = lb;
             }
             if (cur_el.String) {
-                if (!read_wstr_u16(cur_el.String, ss, 8192)) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
+                if (!read_wstr_u16(cur_el.String, ss)) { tt_WSDFreeLinkedMemory(flt); return HR_E_INVALIDARG_; }
                 auto *sb = (WCHAR *)tt_WSDAllocateLinkedMemory(flt, (ss.size() + 1) * sizeof(WCHAR));
                 if (!sb) { tt_WSDFreeLinkedMemory(flt); return HR_E_OUTOFMEM_; }
                 memcpy(sb, ss.data(), ss.size() * sizeof(WCHAR)); sb[ss.size()] = 0;
@@ -7998,7 +7998,7 @@ static WINAPI HRESULT tt_WSDXMLGetNameFromBuiltinNamespace(const WCHAR *ns, cons
     if (!ppName || !tt_mem_writable(ppName, sizeof(*ppName))) return HR_E_POINTER_;
     *ppName = nullptr;
     std::u16string u, nm;
-    if (!ns || !name || !read_wstr_u16(ns, u, 4096) || !read_wstr_u16(name, nm, 4096) || u.empty() || nm.empty() ||
+    if (!ns || !name || !read_wstr_u16(ns, u) || !read_wstr_u16(name, nm) || u.empty() || nm.empty() ||
         !wsd_is_builtin_namespace(u))
         return HR_E_INVALIDARG_;
     auto *out = (tt_wsd::WSDXML_NAME_T *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(tt_wsd::WSDXML_NAME_T));
@@ -8221,7 +8221,7 @@ static DWORD clus_control_common(bool valid, DWORD code, const void *inBuf, DWOR
 static WINAPI DWORD tt_GetNodeClusterState(const WCHAR *nodeName, DWORD *pdwState)
 {
     std::u16string s;
-    if (!read_wstr_u16(nodeName, s, 512))
+    if (!read_wstr_u16(nodeName, s))
         return ERROR_INVALID_PARAMETER;
     if (!pdwState || !tt_mem_writable(pdwState, sizeof(*pdwState))) {
         snmp_raise_av(1, pdwState);
@@ -8239,7 +8239,7 @@ static WINAPI DWORD tt_GetNodeClusterState(const WCHAR *nodeName, DWORD *pdwStat
 static WINAPI HANDLE tt_OpenCluster(const WCHAR *name)
 {
     std::u16string s;
-    if (!read_wstr_u16(name, s, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!read_wstr_u16(name, s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tt_set_last_error(s.empty() ? 1753u /* EPT_S_NOT_REGISTERED */ : 11001u /* WSAHOST_NOT_FOUND */);
     return nullptr;
 }
@@ -8255,7 +8255,7 @@ static WINAPI BOOL tt_CloseCluster(HANDLE h)
 static WINAPI DWORD tt_SetClusterName(HANDLE h, const WCHAR *newName)
 {
     std::u16string nm;
-    if (!newName || !read_wstr_u16(newName, nm, 512) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!newName || !read_wstr_u16(newName, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.clusters.find(h);
     if (it == st.clusters.end()) return ERROR_INVALID_HANDLE;
@@ -8302,7 +8302,7 @@ static WINAPI DWORD tt_GetClusterQuorumResource(HANDLE h, WCHAR *resName, DWORD 
 static WINAPI DWORD tt_SetClusterQuorumResource(HANDLE hRes, const WCHAR *devName, DWORD maxLog)
 {
     std::u16string dn;
-    if (devName && !read_wstr_u16(devName, dn, 1024)) return ERROR_INVALID_PARAMETER;
+    if (devName && !read_wstr_u16(devName, dn)) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end()) return ERROR_INVALID_HANDLE;
@@ -8317,7 +8317,7 @@ static WINAPI DWORD tt_SetClusterQuorumResource(HANDLE hRes, const WCHAR *devNam
 static WINAPI DWORD tt_BackupClusterDatabase(HANDLE h, const WCHAR *path)
 {
     std::u16string p;
-    if (!path || !read_wstr_u16(path, p, 1024) || p.empty()) return ERROR_INVALID_PARAMETER;
+    if (!path || !read_wstr_u16(path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     return st.clusters.count(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
@@ -8326,7 +8326,7 @@ static WINAPI DWORD tt_RestoreClusterDatabase(const WCHAR *path, BOOL force, con
 {
     (void)force;
     std::u16string p, q;
-    if (!path || !read_wstr_u16(path, p, 1024) || p.empty() || !read_wstr_u16(quorumDrive, q, 64))
+    if (!path || !read_wstr_u16(path, p) || p.empty() || !read_wstr_u16(quorumDrive, q))
         return ERROR_INVALID_PARAMETER;
     return ERR_SERVICE_NOT_ACTIVE_;
 }
@@ -8357,7 +8357,7 @@ static WINAPI DWORD tt_SetClusterServiceAccountPassword(const WCHAR *clusName, c
     (void)flags;
     std::u16string cn, pw;
     tt_wipe_on_exit w_pw{ pw };
-    if (!read_wstr_u16(clusName, cn, 512) || !newPwd || !read_wstr_u16(newPwd, pw, 512))
+    if (!read_wstr_u16(clusName, cn) || !newPwd || !read_wstr_u16(newPwd, pw))
         return ERROR_INVALID_PARAMETER;
     if (cbBuf && !tt_mem_writable(cbBuf, 4)) return ERROR_INVALID_PARAMETER;
     if (statusBuf && cbBuf && *cbBuf > 0 && !tt_mem_writable(statusBuf, *cbBuf)) return ERROR_INVALID_PARAMETER;
@@ -8495,7 +8495,7 @@ static WINAPI DWORD tt_ClusterCloseEnum(HANDLE h) { return clus_enum_close(h, Cl
 static WINAPI HANDLE tt_OpenClusterNode(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -8619,7 +8619,7 @@ static WINAPI DWORD tt_ClusterNodeControl(HANDLE hNode, HANDLE hHost, DWORD code
 static WINAPI HANDLE tt_CreateClusterGroup(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::u16string reg_path;
     if (!tt::try_str_reserve(reg_path, nm.size() + 7)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     reg_path = u"Groups\\";
@@ -8649,7 +8649,7 @@ static WINAPI HANDLE tt_CreateClusterGroup(HANDLE hClus, const WCHAR *name)
 static WINAPI HANDLE tt_OpenClusterGroup(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -8693,7 +8693,7 @@ static WINAPI DWORD tt_GetClusterGroupState(HANDLE h, WCHAR *nodeName, DWORD *cc
 static WINAPI DWORD tt_SetClusterGroupName(HANDLE h, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end()) return ERROR_INVALID_HANDLE;
@@ -8808,7 +8808,7 @@ static WINAPI HANDLE tt_CreateClusterResource(HANDLE hGroup, const WCHAR *name, 
 {
     (void)flags;
     std::u16string nm, tp;
-    if (!name || !type || !read_wstr_u16(name, nm, 512) || nm.empty() || !read_wstr_u16(type, tp, 512) || tp.empty()) {
+    if (!name || !type || !read_wstr_u16(name, nm) || nm.empty() || !read_wstr_u16(type, tp) || tp.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -8842,7 +8842,7 @@ static WINAPI HANDLE tt_CreateClusterResource(HANDLE hGroup, const WCHAR *name, 
 static WINAPI HANDLE tt_OpenClusterResource(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -8914,7 +8914,7 @@ static WINAPI DWORD tt_GetClusterResourceState(HANDLE h, WCHAR *nodeName, DWORD 
 static WINAPI DWORD tt_SetClusterResourceName(HANDLE h, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.resources.find(h);
     if (it == st.resources.end()) return ERROR_INVALID_HANDLE;
@@ -9080,8 +9080,8 @@ static WINAPI DWORD tt_CreateClusterResourceType(HANDLE hClus, const WCHAR *name
                                                  const WCHAR *dll, DWORD looksAlive, DWORD isAlive)
 {
     std::u16string nm, dp, dl;
-    if (!name || !disp || !dll || !read_wstr_u16(name, nm, 512) || nm.empty() ||
-        !read_wstr_u16(disp, dp, 512) || !read_wstr_u16(dll, dl, 512))
+    if (!name || !disp || !dll || !read_wstr_u16(name, nm) || nm.empty() ||
+        !read_wstr_u16(disp, dp) || !read_wstr_u16(dll, dl))
         return ERROR_INVALID_PARAMETER;
     std::u16string rk_path = u"ResourceTypes\\" + nm;
     std::u16string nm_key = nm;
@@ -9103,7 +9103,7 @@ static WINAPI DWORD tt_CreateClusterResourceType(HANDLE hClus, const WCHAR *name
 static WINAPI DWORD tt_DeleteClusterResourceType(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
@@ -9112,7 +9112,7 @@ static WINAPI DWORD tt_DeleteClusterResourceType(HANDLE hClus, const WCHAR *name
 static WINAPI HANDLE tt_ClusterResourceTypeOpenEnum(HANDLE hClus, const WCHAR *typeName, DWORD dwType)
 {
     std::u16string nm;
-    if (!typeName || !read_wstr_u16(typeName, nm, 512) || nm.empty() || dwType == 0) {
+    if (!typeName || !read_wstr_u16(typeName, nm) || nm.empty() || dwType == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
@@ -9148,7 +9148,7 @@ static WINAPI DWORD tt_ClusterResourceTypeControl(HANDLE hClus, const WCHAR *typ
                                                   void *inB, DWORD inSz, void *outB, DWORD outSz, DWORD *ret)
 {
     std::u16string nm;
-    if (!typeName || !read_wstr_u16(typeName, nm, 512) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!typeName || !read_wstr_u16(typeName, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     bool ok = false;
     { auto &st = clus_state(); tt::ScopedLock lk(st.mu); ok = st.clusters.count(hClus) > 0 && (!hHost || st.nodes.count(hHost) > 0); }
     return clus_control_common(ok, code, inB, inSz, outB, outSz, ret);
@@ -9158,7 +9158,7 @@ static WINAPI DWORD tt_ClusterResourceTypeControl(HANDLE hClus, const WCHAR *typ
 static WINAPI HANDLE tt_OpenClusterNetwork(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -9202,7 +9202,7 @@ static WINAPI DWORD tt_GetClusterNetworkId(HANDLE h, WCHAR *buf, DWORD *cch)
 static WINAPI DWORD tt_SetClusterNetworkName(HANDLE h, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.networks.find(h);
     if (it == st.networks.end()) return ERROR_INVALID_HANDLE;
@@ -9246,7 +9246,7 @@ static WINAPI DWORD tt_ClusterNetworkControl(HANDLE hNet, HANDLE hHost, DWORD co
 static WINAPI HANDLE tt_OpenClusterNetInterface(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -9258,7 +9258,7 @@ static WINAPI DWORD tt_GetClusterNetInterface(HANDLE hClus, const WCHAR *nodeNam
                                               WCHAR *buf, DWORD *cch)
 {
     std::u16string nn, netn;
-    if (!nodeName || !netName || !read_wstr_u16(nodeName, nn, 512) || !read_wstr_u16(netName, netn, 512))
+    if (!nodeName || !netName || !read_wstr_u16(nodeName, nn) || !read_wstr_u16(netName, netn))
         return ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
@@ -9366,7 +9366,7 @@ static WINAPI HANDLE tt_GetClusterResourceTypeKey(HANDLE hClus, const WCHAR *typ
 {
     (void)sam;
     std::u16string nm;
-    if (!typeName || !read_wstr_u16(typeName, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!typeName || !read_wstr_u16(typeName, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -9379,7 +9379,7 @@ static WINAPI LONG tt_ClusterRegCreateKey(HANDLE hKey, const WCHAR *subKey, DWOR
 {
     (void)opts; (void)sam; (void)secAttr;
     std::u16string sk;
-    if (!subKey || !read_wstr_u16(subKey, sk, 512) || !phResult || !tt_mem_writable(phResult, sizeof(*phResult)))
+    if (!subKey || !read_wstr_u16(subKey, sk) || !phResult || !tt_mem_writable(phResult, sizeof(*phResult)))
         return (LONG)ERROR_INVALID_PARAMETER;
     if (pDisp && !tt_mem_writable(pDisp, 4)) return (LONG)ERROR_INVALID_PARAMETER;
     HANDLE nh = nullptr;
@@ -9425,7 +9425,7 @@ static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD 
 {
     (void)sam;
     std::u16string sk;
-    if (!subKey || !read_wstr_u16(subKey, sk, 512) || !phResult || !tt_mem_writable(phResult, sizeof(*phResult)))
+    if (!subKey || !read_wstr_u16(subKey, sk) || !phResult || !tt_mem_writable(phResult, sizeof(*phResult)))
         return (LONG)ERROR_INVALID_PARAMETER;
     HANDLE nh = nullptr;
     {
@@ -9447,7 +9447,7 @@ static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD 
 static WINAPI LONG tt_ClusterRegDeleteKey(HANDLE hKey, const WCHAR *subKey)
 {
     std::u16string sk;
-    if (!subKey || !read_wstr_u16(subKey, sk, 512) || sk.empty()) return (LONG)ERROR_INVALID_PARAMETER;
+    if (!subKey || !read_wstr_u16(subKey, sk) || sk.empty()) return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
@@ -9490,7 +9490,7 @@ static WINAPI LONG tt_ClusterRegEnumKey(HANDLE hKey, DWORD idx, WCHAR *name, DWO
 static WINAPI LONG tt_ClusterRegSetValue(HANDLE hKey, const WCHAR *valName, DWORD type, const BYTE *data, DWORD cbData)
 {
     std::u16string vn;
-    if (!read_wstr_u16(valName, vn, 512)) return (LONG)ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(valName, vn)) return (LONG)ERROR_INVALID_PARAMETER;
     if (cbData > 0 && (!data || !tt_mem_readable(data, cbData))) return (LONG)ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
     if (cbData > 0) {
@@ -9507,7 +9507,7 @@ static WINAPI LONG tt_ClusterRegSetValue(HANDLE hKey, const WCHAR *valName, DWOR
 static WINAPI LONG tt_ClusterRegDeleteValue(HANDLE hKey, const WCHAR *valName)
 {
     std::u16string vn;
-    if (!read_wstr_u16(valName, vn, 512)) return (LONG)ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(valName, vn)) return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
@@ -9520,7 +9520,7 @@ static WINAPI LONG tt_ClusterRegDeleteValue(HANDLE hKey, const WCHAR *valName)
 static WINAPI LONG tt_ClusterRegQueryValue(HANDLE hKey, const WCHAR *valName, DWORD *pType, BYTE *data, DWORD *pcbData)
 {
     std::u16string vn;
-    if (!read_wstr_u16(valName, vn, 512)) return (LONG)ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(valName, vn)) return (LONG)ERROR_INVALID_PARAMETER;
     if ((pType && !tt_mem_writable(pType, 4)) || (pcbData && !tt_mem_writable(pcbData, 4)))
         return (LONG)ERROR_INVALID_PARAMETER;
     DWORD vtype = 0;
@@ -9780,7 +9780,7 @@ static void ndf_rundll_common(const char *kind, HANDLE hwnd, const WCHAR *cmd, i
 {
     (void)show;
     std::u16string cmdline;
-    if (cmd && !read_wstr_u16(cmd, cmdline, 4096)) {
+    if (cmd && !read_wstr_u16(cmd, cmdline)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return;
     }
@@ -9960,8 +9960,8 @@ static WINAPI HRESULT tt_CIRestrictionToFullTree(const DBCOMMANDTREE_ *pTree, co
     *ppTree = nullptr;
     std::u16string c, s, g;
     if (!pTree || !tt_mem_readable(pTree, sizeof(*pTree)) ||
-        (cols && !read_wstr_u16(cols, c, 4096)) || (sort && !read_wstr_u16(sort, s, 4096)) ||
-        (group && !read_wstr_u16(group, g, 4096)))
+        (cols && !read_wstr_u16(cols, c)) || (sort && !read_wstr_u16(sort, s)) ||
+        (group && !read_wstr_u16(group, g)))
         return HR_E_INVALIDARG_;
     DBCOMMANDTREE_ *proj = query_alloc_node(45 /* DBOP_project */, 0);
     DBCOMMANDTREE_ *child = query_alloc_node(pTree->op, pTree->wKind);
@@ -9978,7 +9978,7 @@ static WINAPI HRESULT tt_CICreateCommand(void **ppCmd, void *pUnkOuter, const vo
     *ppCmd = nullptr;
     if (pUnkOuter) return (HRESULT)0x80040110u /* CLASS_E_NOAGGREGATION */;
     std::u16string c, m;
-    if (!riid || !tt_mem_readable(riid, 16) || !read_wstr_u16(cat, c, 2048) || !read_wstr_u16(mach, m, 2048))
+    if (!riid || !tt_mem_readable(riid, 16) || !read_wstr_u16(cat, c) || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     return (HRESULT)0x80070426u /* HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE) */;
 }
@@ -10007,7 +10007,7 @@ static WINAPI HRESULT tt_CIGetGlobalPropertyList(void **ppPropList)
 static WINAPI HRESULT tt_SetCatalogState(const WCHAR *cat, const WCHAR *mach, DWORD newState, DWORD *oldState)
 {
     std::u16string c, m;
-    if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty() || !read_wstr_u16(mach, m, 2048))
+    if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     if (oldState && !tt_mem_writable(oldState, 4)) return HR_E_POINTER_;
     if (newState == 0 || (newState & ~0x3Fu) != 0) return HR_E_INVALIDARG_;
@@ -10036,7 +10036,7 @@ static WINAPI HRESULT tt_BeginCacheTransaction(uintptr_t *pulToken, const WCHAR 
 {
     if (!pulToken || !tt_mem_writable(pulToken, sizeof(*pulToken))) return HR_E_POINTER_;
     std::u16string c;
-    if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty()) return HR_E_INVALIDARG_;
+    if (!cat || !read_wstr_u16(cat, c) || c.empty()) return HR_E_INVALIDARG_;
     uintptr_t tok = 0;
     {
         auto &st = query_state();
@@ -10067,7 +10067,7 @@ static WINAPI HRESULT tt_SetupCacheEx(const WCHAR *cat, const WCHAR *mach, const
 {
     (void)primaryStore; (void)flags;
     std::u16string c, m;
-    if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty() || !read_wstr_u16(mach, m, 2048) ||
+    if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m) ||
         !propSpec || !tt_mem_readable(propSpec, 16))
         return HR_E_INVALIDARG_;
     std::u16string def_k(u"default");
@@ -10102,7 +10102,7 @@ static WINAPI HRESULT tt_SetupCache(const WCHAR *cat, const WCHAR *mach, const v
 static WINAPI HRESULT tt_CreateSecurityStore(const WCHAR *cat, const WCHAR *mach)
 {
     std::u16string c, m;
-    if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty() || !read_wstr_u16(mach, m, 2048))
+    if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     auto &st = query_state();
     tt::ScopedLock lk(st.mu);
@@ -10119,7 +10119,7 @@ static WINAPI HRESULT tt_QueryAbortMerges(const WCHAR *cat, const WCHAR *mach, D
 {
     (void)r1; (void)r2;
     std::u16string c, m;
-    if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty() || !read_wstr_u16(mach, m, 2048))
+    if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     auto &st = query_state();
     tt::ScopedLock lk(st.mu);
@@ -10130,7 +10130,7 @@ static WINAPI HRESULT tt_QueryForceMasterMerge(const WCHAR *cat, const WCHAR *ma
 {
     (void)partId; (void)r2;
     std::u16string c, m;
-    if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty() || !read_wstr_u16(mach, m, 2048))
+    if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     auto &st = query_state();
     tt::ScopedLock lk(st.mu);
@@ -10142,7 +10142,7 @@ static WINAPI HRESULT tt_QueryLoadBHIFilter(const WCHAR *path, void *pUnkOuter, 
     if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return HR_E_POINTER_;
     *ppIUnk = nullptr;
     std::u16string s;
-    if (!path || !read_wstr_u16(path, s, 4096) || s.empty() || (riid && !tt_mem_readable(riid, 16)))
+    if (!path || !read_wstr_u16(path, s) || s.empty() || (riid && !tt_mem_readable(riid, 16)))
         return HR_E_INVALIDARG_;
     if (pUnkOuter) return (HRESULT)0x80040110u;
     return HR_E_FAIL_;
@@ -10151,7 +10151,7 @@ static WINAPI HRESULT tt_QueryLoadBHIFilter(const WCHAR *path, void *pUnkOuter, 
 static DWORD query_perf_collect(const WCHAR *valName, void **lppData, DWORD *lpcbTotalBytes, DWORD *lpNumObj)
 {
     std::u16string v;
-    if (valName && !read_wstr_u16(valName, v, 512)) return ERROR_INVALID_PARAMETER;
+    if (valName && !read_wstr_u16(valName, v)) return ERROR_INVALID_PARAMETER;
     if (!lppData || !lpcbTotalBytes || !lpNumObj ||
         !tt_mem_writable(lppData, sizeof(*lppData)) ||
         !tt_mem_writable(lpcbTotalBytes, 4) || !tt_mem_writable(lpNumObj, 4))
@@ -10163,7 +10163,7 @@ static DWORD query_perf_collect(const WCHAR *valName, void **lppData, DWORD *lpc
 
 static WINAPI DWORD tt_InitializeCIPerformanceData(const WCHAR *dev)
 {
-    std::u16string s; if (dev && !read_wstr_u16(dev, s, 512)) return ERROR_INVALID_PARAMETER;
+    std::u16string s; if (dev && !read_wstr_u16(dev, s)) return ERROR_INVALID_PARAMETER;
     query_state().perf_ci_refs.fetch_add(1, std::memory_order_relaxed);
     return ERROR_SUCCESS;
 }
@@ -10179,7 +10179,7 @@ static WINAPI DWORD tt_DoneCIPerformanceData(void)
 
 static WINAPI DWORD tt_InitializeCIISAPIPerformanceData(const WCHAR *dev)
 {
-    std::u16string s; if (dev && !read_wstr_u16(dev, s, 512)) return ERROR_INVALID_PARAMETER;
+    std::u16string s; if (dev && !read_wstr_u16(dev, s)) return ERROR_INVALID_PARAMETER;
     query_state().perf_isapi_refs.fetch_add(1, std::memory_order_relaxed);
     return ERROR_SUCCESS;
 }
@@ -10195,7 +10195,7 @@ static WINAPI DWORD tt_DoneCIISAPIPerformanceData(void)
 
 static WINAPI DWORD tt_InitializeFILTERPerformanceData(const WCHAR *dev)
 {
-    std::u16string s; if (dev && !read_wstr_u16(dev, s, 512)) return ERROR_INVALID_PARAMETER;
+    std::u16string s; if (dev && !read_wstr_u16(dev, s)) return ERROR_INVALID_PARAMETER;
     query_state().perf_filter_refs.fetch_add(1, std::memory_order_relaxed);
     return ERROR_SUCCESS;
 }
@@ -10420,7 +10420,7 @@ static void mpr_copy_wstr_fixed(WCHAR *dst, size_t max_chars, const std::u16stri
 static WINAPI BOOL tt_MprAdminIsServiceRunning(const WCHAR *server)
 {
     std::u16string s;
-    if (!read_wstr_u16(server, s, 512)) return FALSE;
+    if (!read_wstr_u16(server, s)) return FALSE;
     return FALSE;
 }
 
@@ -10445,19 +10445,21 @@ static WINAPI DWORD tt_MprAdminGetErrorString(DWORD dwError, WCHAR **lplpwsError
 static WINAPI DWORD tt_CompressPhoneNumber(const WCHAR *uncompressed, WCHAR *compressed)
 {
     std::u16string in;
-    if (!uncompressed || !compressed || !read_wstr_u16(uncompressed, in, 256))
+    if (!uncompressed || !compressed || !read_wstr_u16(uncompressed, in))
         return ERROR_INVALID_PARAMETER;
     std::u16string out;
-    out.reserve(in.size());
+    if (!tt::try_str_reserve(out, in.size())) return ERROR_NOT_ENOUGH_MEMORY;
     for (char16_t ch : in) {
         if (ch == u' ' || ch == u'-' || ch == u'(' || ch == u')' || ch == u'.') continue;
         out.push_back(ch);
     }
     size_t bytes = 0;
-    if (!tt::checked_mul(out.size() + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(compressed, bytes))
+    if (!tt::checked_mul(out.size() + 1u, sizeof(WCHAR), &bytes) || !tt_mem_writable(compressed, bytes))
         return ERROR_INVALID_PARAMETER;
-    if (!out.empty()) memcpy(compressed, out.data(), out.size() * sizeof(WCHAR));
-    compressed[out.size()] = 0;
+    WCHAR nul = 0;
+    if ((!out.empty() && !tt_poke_copy(compressed, out.data(), out.size() * sizeof(WCHAR))) ||
+        !tt_poke_copy(compressed + out.size(), &nul, sizeof(nul)))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -10685,7 +10687,7 @@ static DWORD mpr_connect_server(const WCHAR *server, HANDLE *phOut, bool is_admi
     if (!phOut || !tt_mem_writable(phOut, sizeof(*phOut))) return ERROR_INVALID_PARAMETER;
     *phOut = nullptr;
     std::u16string s;
-    if (!read_wstr_u16(server, s, 512)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(server, s)) return ERROR_INVALID_PARAMETER;
     if (!mpr_is_local_server(s)) return 53u /* ERROR_BAD_NETPATH */;
     HANDLE h = nullptr;
     {
@@ -10766,14 +10768,14 @@ static WINAPI DWORD tt_MprConfigServerInstall(DWORD dwLevel, void *pBuf)
 static WINAPI DWORD tt_MprConfigServerBackup(HANDLE hSrv, const WCHAR *path)
 {
     std::u16string p;
-    if (!path || !read_wstr_u16(path, p, 1024) || p.empty()) return ERROR_INVALID_PARAMETER;
+    if (!path || !read_wstr_u16(path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     return st.servers.count(hSrv) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_MprConfigServerRestore(HANDLE hSrv, const WCHAR *path)
 {
     std::u16string p;
-    if (!path || !read_wstr_u16(path, p, 1024) || p.empty()) return ERROR_INVALID_PARAMETER;
+    if (!path || !read_wstr_u16(path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     return st.servers.count(hSrv) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
@@ -10836,7 +10838,7 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
     if (!phTrans || !tt_mem_writable(phTrans, sizeof(*phTrans))) return ERROR_INVALID_PARAMETER;
     *phTrans = nullptr;
     std::u16string nm, dl;
-    if (!read_wstr_u16(name, nm, 256) || !read_wstr_u16(dllPath, dl, 512))
+    if (!read_wstr_u16(name, nm) || !read_wstr_u16(dllPath, dl))
         return ERROR_INVALID_PARAMETER;
     if ((gSz > 0 && (!gInfo || !tt_mem_readable(gInfo, gSz))) || (cSz > 0 && (!cInfo || !tt_mem_readable(cInfo, cSz))))
         return ERROR_INVALID_PARAMETER;
@@ -10907,7 +10909,7 @@ static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, con
                                                  const BYTE *cInfo, DWORD cSz, const WCHAR *dllPath)
 {
     std::u16string dl;
-    if (dllPath && !read_wstr_u16(dllPath, dl, 512))
+    if (dllPath && !read_wstr_u16(dllPath, dl))
         return ERROR_INVALID_PARAMETER;
     if ((gSz > 0 && (!gInfo || !tt_mem_readable(gInfo, gSz))) || (cSz > 0 && (!cInfo || !tt_mem_readable(cInfo, cSz))))
         return ERROR_INVALID_PARAMETER;
@@ -11103,7 +11105,7 @@ static WINAPI DWORD tt_MprConfigInterfaceGetHandle(HANDLE hSrv, const WCHAR *ifN
     if (!phIf || !tt_mem_writable(phIf, sizeof(*phIf))) return ERROR_INVALID_PARAMETER;
     *phIf = nullptr;
     std::u16string nm;
-    if (!ifName || !read_wstr_u16(ifName, nm, 257) || nm.empty()) return ERROR_INVALID_PARAMETER;
+    if (!ifName || !read_wstr_u16(ifName, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     HANDLE found = nullptr;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -11223,7 +11225,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, D
     if (!phIfTrans || !tt_mem_writable(phIfTrans, sizeof(*phIfTrans))) return ERROR_INVALID_PARAMETER;
     *phIfTrans = nullptr;
     std::u16string nm;
-    if (!read_wstr_u16(name, nm, 256) || (infoSz > 0 && (!info || !tt_mem_readable(info, infoSz))))
+    if (!read_wstr_u16(name, nm) || (infoSz > 0 && (!info || !tt_mem_readable(info, infoSz))))
         return ERROR_INVALID_PARAMETER;
     MprIfTransportRec rec;
     rec.transport_id = tid;
@@ -11480,8 +11482,8 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentials(const WCHAR *server, cons
 {
     std::u16string s, nm, u, d, p;
     tt_wipe_on_exit<std::u16string> wipe_p{p};
-    if (!read_wstr_u16(server, s, 512) || !ifName || !read_wstr_u16(ifName, nm, 257) || nm.empty() ||
-        !read_wstr_u16(user, u, 257) || !read_wstr_u16(dom, d, 257) || !read_wstr_u16(pwd, p, 257))
+    if (!read_wstr_u16(server, s) || !ifName || !read_wstr_u16(ifName, nm) || nm.empty() ||
+        !read_wstr_u16(user, u) || !read_wstr_u16(dom, d) || !read_wstr_u16(pwd, p))
         return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     for (auto &skv : st.servers) {
@@ -11501,7 +11503,7 @@ static WINAPI DWORD tt_MprAdminInterfaceGetCredentials(const WCHAR *server, cons
                                                        WCHAR *user, WCHAR *dom, WCHAR *pwd)
 {
     std::u16string s, nm;
-    if (!read_wstr_u16(server, s, 512) || !ifName || !read_wstr_u16(ifName, nm, 257) || nm.empty())
+    if (!read_wstr_u16(server, s) || !ifName || !read_wstr_u16(ifName, nm) || nm.empty())
         return ERROR_INVALID_PARAMETER;
     std::u16string u, d, p;
     tt_wipe_on_exit<std::u16string> wipe_p{p};
@@ -11611,7 +11613,7 @@ static WINAPI DWORD tt_MprAdminInterfaceUpdatePhonebookInfo(HANDLE hSrv, HANDLE 
 static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameCreate(const WCHAR *mach, const MPR_IPINIP_INTERFACE_0_ *info)
 {
     std::u16string m, fn;
-    if (!read_wstr_u16(mach, m, 512) || !info || !tt_mem_readable(info, sizeof(*info)))
+    if (!read_wstr_u16(mach, m) || !info || !tt_mem_readable(info, sizeof(*info)))
         return ERROR_INVALID_PARAMETER;
     MPR_IPINIP_INTERFACE_0_ copy{};
     if (!tt_peek_copy(&copy, info, sizeof(copy))) return ERROR_INVALID_PARAMETER;
@@ -11628,7 +11630,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameCreate(const WCHAR *ma
 static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameDelete(const WCHAR *mach, const BYTE *guid)
 {
     std::u16string m;
-    if (!read_wstr_u16(mach, m, 512) || !guid || !tt_mem_readable(guid, 16)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(mach, m) || !guid || !tt_mem_readable(guid, 16)) return ERROR_INVALID_PARAMETER;
     BYTE g[16];
     if (!tt_peek_copy(g, guid, sizeof(g))) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -11640,7 +11642,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameDelete(const WCHAR *ma
 static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameEnum(const WCHAR *mach, BYTE **ppBuf, DWORD *pRead)
 {
     std::u16string m;
-    if (!read_wstr_u16(mach, m, 512) || !ppBuf || !pRead ||
+    if (!read_wstr_u16(mach, m) || !ppBuf || !pRead ||
         !tt_mem_writable(ppBuf, sizeof(*ppBuf)) || !tt_mem_writable(pRead, 4))
         return ERROR_INVALID_PARAMETER;
     *ppBuf = nullptr; *pRead = 0;
@@ -11663,7 +11665,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameEnum(const WCHAR *mach
 static WINAPI DWORD tt_MprConfigGetFriendlyName(HANDLE hSrv, const WCHAR *guidName, WCHAR *buf, DWORD cbBuf)
 {
     std::u16string gn;
-    if (!guidName || !read_wstr_u16(guidName, gn, 257) || gn.empty()) return ERROR_INVALID_PARAMETER;
+    if (!guidName || !read_wstr_u16(guidName, gn) || gn.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -11688,7 +11690,7 @@ static WINAPI DWORD tt_MprConfigGetFriendlyName(HANDLE hSrv, const WCHAR *guidNa
 static WINAPI DWORD tt_MprConfigGetGuidName(HANDLE hSrv, const WCHAR *friendly, WCHAR *buf, DWORD cbBuf)
 {
     std::u16string fn;
-    if (!friendly || !read_wstr_u16(friendly, fn, 257) || fn.empty()) return ERROR_INVALID_PARAMETER;
+    if (!friendly || !read_wstr_u16(friendly, fn) || fn.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -11847,7 +11849,7 @@ static WINAPI DWORD tt_MprAdminDeviceEnum(HANDLE hSrv, DWORD dwLevel, BYTE **ppB
 static WINAPI DWORD tt_MprAdminSendUserMessage(HANDLE hSrv, HANDLE hConn, const WCHAR *msg)
 {
     std::u16string m;
-    if (!msg || !read_wstr_u16(msg, m, 2048)) return ERROR_INVALID_PARAMETER;
+    if (!msg || !read_wstr_u16(msg, m)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     if (!st.servers.count(hSrv) || !hConn) return ERROR_INVALID_HANDLE;
     return ERR_NOT_FOUND_;
@@ -11950,7 +11952,7 @@ static WINAPI DWORD tt_MprAdminUserOpen(HANDLE hUserSrv, const WCHAR *user, HAND
     if (!phUser || !tt_mem_writable(phUser, sizeof(*phUser))) return ERROR_INVALID_PARAMETER;
     *phUser = nullptr;
     std::u16string u;
-    if (!user || !read_wstr_u16(user, u, 256) || u.empty()) return ERROR_INVALID_PARAMETER;
+    if (!user || !read_wstr_u16(user, u) || u.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string u_key;
     if (!tt::try_str_reserve(u_key, u.size())) return ERROR_NOT_ENOUGH_MEMORY;
     u_key = u;
@@ -11984,7 +11986,7 @@ static WINAPI DWORD tt_MprAdminUserClose(HANDLE hUser)
 static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *user, DWORD dwLevel, const BYTE *pBuf)
 {
     std::u16string s, u;
-    if (!read_wstr_u16(server, s, 512) || !user || !read_wstr_u16(user, u, 256) || u.empty() || !pBuf)
+    if (!read_wstr_u16(server, s) || !user || !read_wstr_u16(user, u) || u.empty() || !pBuf)
         return ERROR_INVALID_PARAMETER;
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     RAS_USER_0_ ru{};
@@ -12005,7 +12007,7 @@ static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *use
 static WINAPI DWORD tt_MprAdminUserGetInfo(const WCHAR *server, const WCHAR *user, DWORD dwLevel, BYTE *pBuf)
 {
     std::u16string s, u;
-    if (!read_wstr_u16(server, s, 512) || !user || !read_wstr_u16(user, u, 256) || u.empty() || !pBuf)
+    if (!read_wstr_u16(server, s) || !user || !read_wstr_u16(user, u) || u.empty() || !pBuf)
         return ERROR_INVALID_PARAMETER;
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     if (!tt_mem_writable(pBuf, sizeof(RAS_USER_0_))) return ERROR_INVALID_PARAMETER;
@@ -12092,13 +12094,13 @@ static WINAPI DWORD tt_MprAdminUpgradeUsers(const WCHAR *server, BOOL fLocal)
 {
     (void)fLocal;
     std::u16string s;
-    if (!read_wstr_u16(server, s, 512)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(server, s)) return ERROR_INVALID_PARAMETER;
     return mpr_is_local_server(s) ? ERROR_SUCCESS : 53u;
 }
 static WINAPI DWORD tt_MprAdminEstablishDomainRasServer(const WCHAR *dom, const WCHAR *mach, BOOL enable)
 {
     std::u16string d, m;
-    if (!read_wstr_u16(dom, d, 256) || !mach || !read_wstr_u16(mach, m, 256) || m.empty())
+    if (!read_wstr_u16(dom, d) || !mach || !read_wstr_u16(mach, m) || m.empty())
         return ERROR_INVALID_PARAMETER;
     std::u16string key = d + u"\\" + m;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -12113,7 +12115,7 @@ static WINAPI DWORD tt_MprAdminEstablishDomainRasServer(const WCHAR *dom, const 
 static WINAPI DWORD tt_MprAdminIsDomainRasServer(const WCHAR *dom, const WCHAR *mach, BOOL *pIsRas)
 {
     std::u16string d, m;
-    if (!read_wstr_u16(dom, d, 256) || !mach || !read_wstr_u16(mach, m, 256) || m.empty() ||
+    if (!read_wstr_u16(dom, d) || !mach || !read_wstr_u16(mach, m) || m.empty() ||
         !pIsRas || !tt_mem_writable(pIsRas, sizeof(*pIsRas)))
         return ERROR_INVALID_PARAMETER;
     std::u16string key = d + u"\\" + m;
@@ -12134,7 +12136,7 @@ static WINAPI DWORD tt_MprDomainQueryRasServer(const WCHAR *dom, const WCHAR *ma
 static WINAPI DWORD tt_MprDomainSetAccess(const WCHAR *dom, DWORD flags)
 {
     std::u16string d;
-    if (!read_wstr_u16(dom, d, 256)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(dom, d)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto it = st.domain_access.find(d);
     if (it != st.domain_access.end()) it->second = flags;
@@ -12147,7 +12149,7 @@ static WINAPI DWORD tt_MprDomainSetAccess(const WCHAR *dom, DWORD flags)
 static WINAPI DWORD tt_MprDomainQueryAccess(const WCHAR *dom, DWORD *pFlags)
 {
     std::u16string d;
-    if (!read_wstr_u16(dom, d, 256) || !pFlags || !tt_mem_writable(pFlags, 4)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(dom, d) || !pFlags || !tt_mem_writable(pFlags, 4)) return ERROR_INVALID_PARAMETER;
     DWORD fl = 0;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
@@ -12160,7 +12162,7 @@ static WINAPI DWORD tt_MprDomainQueryAccess(const WCHAR *dom, DWORD *pFlags)
 static WINAPI DWORD tt_MprAdminGetPDCServer(const WCHAR *dom, const WCHAR *srv, WCHAR *pdcBuf)
 {
     std::u16string d, s;
-    if (!read_wstr_u16(dom, d, 256) || !read_wstr_u16(srv, s, 256) || !pdcBuf || !tt_mem_writable(pdcBuf, 32))
+    if (!read_wstr_u16(dom, d) || !read_wstr_u16(srv, s) || !pdcBuf || !tt_mem_writable(pdcBuf, 32))
         return ERROR_INVALID_PARAMETER;
     if (d.empty() && s.empty()) return 1355u /* ERROR_NO_SUCH_DOMAIN */;
     std::u16string out = !s.empty() ? s : (u"\\\\" + d);
@@ -12174,7 +12176,7 @@ static WINAPI DWORD tt_MprGetUsrParams(DWORD type, const WCHAR *inParams, WCHAR 
 {
     (void)type;
     std::u16string in;
-    if (!inParams || !outBuf || !read_wstr_u16(inParams, in, 256)) return ERROR_INVALID_PARAMETER;
+    if (!inParams || !outBuf || !read_wstr_u16(inParams, in)) return ERROR_INVALID_PARAMETER;
     size_t bytes = (in.size() + 1) * sizeof(WCHAR);
     if (!tt_mem_writable(outBuf, bytes)) return ERROR_INVALID_PARAMETER;
     if (!in.empty()) memcpy(outBuf, in.data(), in.size() * sizeof(WCHAR));
@@ -12606,7 +12608,7 @@ static WINAPI ULONG tt_TcOpenInterfaceW(const WCHAR *name, HANDLE client, HANDLE
     if (!pIfc || !tt_mem_writable(pIfc, sizeof(*pIfc))) return ERROR_INVALID_PARAMETER;
     *pIfc = nullptr;
     std::u16string s;
-    if (!name || !read_wstr_u16(name, s, 512) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_wstr_u16(name, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     HANDLE h = nullptr;
     {
         auto &st = tc_state();
@@ -12631,7 +12633,7 @@ static WINAPI ULONG tt_TcOpenInterfaceA(const char *name, HANDLE client, HANDLE 
     if (!pIfc || !tt_mem_writable(pIfc, sizeof(*pIfc))) return ERROR_INVALID_PARAMETER;
     *pIfc = nullptr;
     std::string a;
-    if (!name || !read_astr_std(name, a, 512) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_astr_std(name, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string w;
     w.reserve(a.size());
     for (unsigned char ch : a) w.push_back((char16_t)ch);
@@ -12955,7 +12957,7 @@ static WINAPI ULONG tt_TcGetFlowNameA(HANDLE flow, ULONG sz, char *name)
 static WINAPI ULONG tt_TcQueryFlowW(const WCHAR *name, const void *guid, ULONG *pSz, void *buf)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty() || !guid || !tt_mem_readable(guid, 16) ||
+    if (!name || !read_wstr_u16(name, nm) || nm.empty() || !guid || !tt_mem_readable(guid, 16) ||
         !pSz || !tt_mem_writable(pSz, 4))
         return ERROR_INVALID_PARAMETER;
     TcGuidKey gk{};
@@ -12988,7 +12990,7 @@ static WINAPI ULONG tt_TcQueryFlowW(const WCHAR *name, const void *guid, ULONG *
 static WINAPI ULONG tt_TcQueryFlowA(const char *name, const void *guid, ULONG *pSz, void *buf)
 {
     std::string a;
-    if (!name || !read_astr_std(name, a, 512) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_astr_std(name, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string w;
     for (unsigned char ch : a) w.push_back((char16_t)ch);
     return tt_TcQueryFlowW((const WCHAR *)w.c_str(), guid, pSz, buf);
@@ -12997,7 +12999,7 @@ static WINAPI ULONG tt_TcQueryFlowA(const char *name, const void *guid, ULONG *p
 static WINAPI ULONG tt_TcSetFlowW(const WCHAR *name, const void *guid, ULONG sz, const void *buf)
 {
     std::u16string nm;
-    if (!name || !read_wstr_u16(name, nm, 512) || nm.empty() || !guid || !tt_mem_readable(guid, 16))
+    if (!name || !read_wstr_u16(name, nm) || nm.empty() || !guid || !tt_mem_readable(guid, 16))
         return ERROR_INVALID_PARAMETER;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return ERROR_INVALID_PARAMETER;
     TcGuidKey gk{};
@@ -13021,7 +13023,7 @@ static WINAPI ULONG tt_TcSetFlowW(const WCHAR *name, const void *guid, ULONG sz,
 static WINAPI ULONG tt_TcSetFlowA(const char *name, const void *guid, ULONG sz, const void *buf)
 {
     std::string a;
-    if (!name || !read_astr_std(name, a, 512) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!name || !read_astr_std(name, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string w;
     for (unsigned char ch : a) w.push_back((char16_t)ch);
     return tt_TcSetFlowW((const WCHAR *)w.c_str(), guid, sz, buf);

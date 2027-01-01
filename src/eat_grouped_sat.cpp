@@ -129,12 +129,12 @@ bool guid_eq(const sat_guid &a, const sat_guid &b)
     return memcmp(&a, &b, sizeof(sat_guid)) == 0;
 }
 
-bool read_astr(const char *s, size_t /*max_chars*/, std::string &out)
+bool read_astr(const char *s, std::string &out)
 {
     return tt_peek_guest_astr(s, out);
 }
 
-bool read_wstr(const WCHAR *s, size_t /*max_chars*/, std::u16string &out)
+bool read_wstr(const WCHAR *s, std::u16string &out)
 {
     return tt_peek_guest_wstr(s, out);
 }
@@ -465,7 +465,7 @@ static WINAPI DWORD tt_SfcFileException(HANDLE rpc, const WCHAR *path, DWORD unk
 {
     (void)rpc; (void)unknown;
     std::u16string s;
-    if (!read_wstr(path, 32768, s) || s.empty()) return ERR_INVALID_PARAM_;
+    if (!read_wstr(path, s) || s.empty()) return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
 
@@ -506,7 +506,7 @@ static WINAPI BOOL tt_SfcInstallProtectedFiles(HANDLE rpc, const WCHAR *files, B
 {
     (void)rpc; (void)allow_ui; (void)cls; (void)inf; (void)src; (void)cb; (void)ctx;
     std::u16string tmp;
-    if (files && !read_wstr(files, 32768, tmp)) {
+    if (files && !read_wstr(files, tmp)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -521,15 +521,15 @@ static WINAPI DWORD tt_SfpInstallCatalog(const char *cat_path, const char *cat_n
 {
     (void)reserved;
     std::string p, n;
-    if (!read_astr(cat_path, 32768, p) || p.empty()) return ERR_INVALID_PARAM_;
-    if (cat_name && !read_astr(cat_name, 32768, n)) return ERR_INVALID_PARAM_;
+    if (!read_astr(cat_path, p) || p.empty()) return ERR_INVALID_PARAM_;
+    if (cat_name && !read_astr(cat_name, n)) return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
 
 static WINAPI DWORD tt_SfpDeleteCatalog(const char *cat_name)
 {
     std::string n;
-    if (!read_astr(cat_name, 32768, n) || n.empty()) return ERR_INVALID_PARAM_;
+    if (!read_astr(cat_name, n) || n.empty()) return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
 
@@ -825,8 +825,8 @@ static WINAPI BOOL tt_SslGenerateKeyPair(void *p_certs, char *psz_dn, char *psz_
         return FALSE;
     }
     std::string tmp;
-    if (psz_dn && !read_astr(psz_dn, 4096, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    if (psz_pw && !read_astr(psz_pw, 4096, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (psz_dn && !read_astr(psz_dn, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (psz_pw && !read_astr(psz_pw, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(ERR_CALL_NOT_IMPL_);
     return FALSE;
 }
@@ -834,14 +834,14 @@ static WINAPI BOOL tt_SslGenerateKeyPair(void *p_certs, char *psz_dn, char *psz_
 static WINAPI DWORD tt_OpenSslPerformanceData(const WCHAR *dev_names)
 {
     std::u16string tmp;
-    if (dev_names && !read_wstr(dev_names, 4096, tmp)) return ERR_INVALID_PARAM_;
+    if (dev_names && !read_wstr(dev_names, tmp)) return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
 
 static WINAPI DWORD tt_CollectSslPerformanceData(const WCHAR *val_name, void **lpp_data, DWORD *lpcb_total, DWORD *lp_num_obj)
 {
     std::u16string tmp;
-    if (val_name && !read_wstr(val_name, 4096, tmp)) return ERR_INVALID_PARAM_;
+    if (val_name && !read_wstr(val_name, tmp)) return ERR_INVALID_PARAM_;
     if (!lpp_data || !lpcb_total || !lp_num_obj ||
         !tt_mem_writable(lpp_data, sizeof(*lpp_data)) ||
         !tt_mem_writable(lpcb_total, sizeof(*lpcb_total)) ||
@@ -989,7 +989,7 @@ static WINAPI LONG tt_SaslGetProfilePackageA(char *profile_name, void **pkg_info
     if (!pkg_info || !tt_mem_writable(pkg_info, sizeof(*pkg_info))) return SEC_INVALID_PARAM_;
     *pkg_info = nullptr;
     std::string prof;
-    if (!read_astr(profile_name, 256, prof) || prof.empty()) return SEC_SECPKG_NOT_FOUND_;
+    if (!read_astr(profile_name, prof) || prof.empty()) return SEC_SECPKG_NOT_FOUND_;
     const char *pkg = map_sasl_profile(prof);
     if (!pkg) return SEC_SECPKG_NOT_FOUND_;
     return build_sasl_pkg_info_a(pkg, pkg_info);
@@ -1000,7 +1000,7 @@ static WINAPI LONG tt_SaslGetProfilePackageW(WCHAR *profile_name, void **pkg_inf
     if (!pkg_info || !tt_mem_writable(pkg_info, sizeof(*pkg_info))) return SEC_INVALID_PARAM_;
     *pkg_info = nullptr;
     std::u16string prof_w;
-    if (!read_wstr(profile_name, 256, prof_w) || prof_w.empty()) return SEC_SECPKG_NOT_FOUND_;
+    if (!read_wstr(profile_name, prof_w) || prof_w.empty()) return SEC_SECPKG_NOT_FOUND_;
     const char *pkg = map_sasl_profile(u16_to_ascii(prof_w));
     if (!pkg) return SEC_SECPKG_NOT_FOUND_;
     return build_sasl_pkg_info_w(pkg, pkg_info);
@@ -1189,8 +1189,8 @@ static WINAPI BOOLEAN tt_SecpTranslateName(const WCHAR *dns_domain, const WCHAR 
                                            WCHAR *out_buf, ULONG *out_size)
 {
     std::u16string tmp;
-    if (dns_domain && !read_wstr(dns_domain, 1024, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    if (!read_wstr(name, 2048, tmp) || !out_size || !tt_mem_writable(out_size, sizeof(*out_size))) {
+    if (dns_domain && !read_wstr(dns_domain, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!read_wstr(name, tmp) || !out_size || !tt_mem_writable(out_size, sizeof(*out_size))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -1203,8 +1203,8 @@ static WINAPI BOOLEAN tt_SecpTranslateNameEx(const WCHAR *dns_domain, const WCHA
                                              ULONG desired_count, WCHAR ***translated_out)
 {
     std::u16string tmp;
-    if (dns_domain && !read_wstr(dns_domain, 1024, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    if (!read_wstr(name, 2048, tmp) || desired_count == 0 || desired_count > 64 ||
+    if (dns_domain && !read_wstr(dns_domain, tmp)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!read_wstr(name, tmp) || desired_count == 0 || desired_count > 64 ||
         !desired_fmts || !tt_mem_readable(desired_fmts, (size_t)desired_count * sizeof(ULONG)) ||
         !translated_out || !tt_mem_writable(translated_out, sizeof(*translated_out))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
@@ -1411,10 +1411,10 @@ static WINAPI LONG tt_ChangeAccountPasswordA(char *pkg, char *dom, char *acct, c
                                               BOOLEAN imp, ULONG rsv, void *out)
 {
     std::string tmp;
-    if (!read_astr(pkg, 256, tmp) || !read_astr(acct, 512, tmp)) return SEC_INVALID_PARAM_;
-    if (dom && !read_astr(dom, 512, tmp)) return SEC_INVALID_PARAM_;
-    if (old_pw && !read_astr(old_pw, 512, tmp)) return SEC_INVALID_PARAM_;
-    if (new_pw && !read_astr(new_pw, 512, tmp)) return SEC_INVALID_PARAM_;
+    if (!read_astr(pkg, tmp) || !read_astr(acct, tmp)) return SEC_INVALID_PARAM_;
+    if (dom && !read_astr(dom, tmp)) return SEC_INVALID_PARAM_;
+    if (old_pw && !read_astr(old_pw, tmp)) return SEC_INVALID_PARAM_;
+    if (new_pw && !read_astr(new_pw, tmp)) return SEC_INVALID_PARAM_;
     auto isi = SAT_API("secur32", InitSecurityInterfaceA, SecFnTable_ *);
     if (isi) {
         SecFnTable_ *t = isi();
@@ -1430,10 +1430,10 @@ static WINAPI LONG tt_ChangeAccountPasswordW(WCHAR *pkg, WCHAR *dom, WCHAR *acct
                                               BOOLEAN imp, ULONG rsv, void *out)
 {
     std::u16string tmp;
-    if (!read_wstr(pkg, 256, tmp) || !read_wstr(acct, 512, tmp)) return SEC_INVALID_PARAM_;
-    if (dom && !read_wstr(dom, 512, tmp)) return SEC_INVALID_PARAM_;
-    if (old_pw && !read_wstr(old_pw, 512, tmp)) return SEC_INVALID_PARAM_;
-    if (new_pw && !read_wstr(new_pw, 512, tmp)) return SEC_INVALID_PARAM_;
+    if (!read_wstr(pkg, tmp) || !read_wstr(acct, tmp)) return SEC_INVALID_PARAM_;
+    if (dom && !read_wstr(dom, tmp)) return SEC_INVALID_PARAM_;
+    if (old_pw && !read_wstr(old_pw, tmp)) return SEC_INVALID_PARAM_;
+    if (new_pw && !read_wstr(new_pw, tmp)) return SEC_INVALID_PARAM_;
     auto isi = SAT_API("secur32", InitSecurityInterfaceW, SecFnTable_ *);
     if (isi) {
         SecFnTable_ *t = isi();
@@ -1481,7 +1481,7 @@ static WINAPI NTSTATUS tt_CredMarshalTargetInfo(void *in_info, USHORT **buf_out,
         if (!ptrs[i]) {
             hdr.str_lens[i] = UINT32_MAX;
         } else {
-            if (!read_wstr(ptrs[i], 0, strs[i])) return ST_INVALID_PARAM_;
+            if (!read_wstr(ptrs[i], strs[i])) return ST_INVALID_PARAM_;
             if (strs[i].size() >= UINT32_MAX) return ST_NO_MEMORY_;
             hdr.str_lens[i] = (uint32_t)strs[i].size();
             size_t slen1 = 0, scb = 0;
@@ -1898,7 +1898,7 @@ static WINAPI LONG tt_SspiExcludePackage(void *auth_id, const WCHAR *pkg_name, v
     if (!new_auth_id || !tt_mem_writable(new_auth_id, sizeof(*new_auth_id))) return SEC_INVALID_PARAM_;
     *new_auth_id = nullptr;
     std::u16string pkg;
-    if (!read_wstr(pkg_name, 256, pkg) || pkg.empty()) return SEC_INVALID_PARAM_;
+    if (!read_wstr(pkg_name, pkg) || pkg.empty()) return SEC_INVALID_PARAM_;
     if (!auth_id) {
         auto enc = SAT_API("secur32", SspiEncodeStringsAsAuthIdentity, LONG, const WCHAR *, const WCHAR *, const WCHAR *, void **);
         return enc ? enc((const WCHAR *)u"", nullptr, nullptr, new_auth_id) : SEC_UNSUPPORTED_;
@@ -1911,7 +1911,7 @@ static WINAPI LONG tt_SspiGetTargetHostName(const WCHAR *target_name, WCHAR **ho
     if (!host_out || !tt_mem_writable(host_out, sizeof(*host_out))) return SEC_INVALID_PARAM_;
     *host_out = nullptr;
     std::u16string tgt;   /* Win11 26100: a NULL target yields an empty host name */
-    if (target_name && (!read_wstr(target_name, 4096, tgt) || tgt.empty())) return SEC_INVALID_PARAM_;
+    if (target_name && (!read_wstr(target_name, tgt) || tgt.empty())) return SEC_INVALID_PARAM_;
     std::u16string host = extract_spn_host(tgt);
     WCHAR *p = local_dup_wstr(host);
     if (!p) return SEC_INSUFFICIENT_MEM_;
@@ -1938,7 +1938,7 @@ static WINAPI LONG tt_SspiPrepareForCredRead(void *auth_id, const WCHAR *target_
     *cred_target_out = nullptr;
     std::u16string tgt;
     if (target_name) {
-        if (!read_wstr(target_name, 4096, tgt)) return SEC_INVALID_PARAM_;
+        if (!read_wstr(target_name, tgt)) return SEC_INVALID_PARAM_;
     }
     if (!auth_id) return SEC_INVALID_TOKEN_;   /* Win11 26100: an identity is required */
     if (tt_SspiValidateAuthIdentity(auth_id) != SEC_OK_) return SEC_INVALID_PARAM_;
@@ -2234,7 +2234,7 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const
 static WINAPI BOOLEAN tt_AuditQueryGlobalSaclW(const WCHAR *obj_type, void **pp_acl)
 {
     std::u16string tmp;
-    if (!read_wstr(obj_type, 256, tmp) || tmp.empty() || !pp_acl || !tt_mem_writable(pp_acl, sizeof(*pp_acl))) {
+    if (!read_wstr(obj_type, tmp) || tmp.empty() || !pp_acl || !tt_mem_writable(pp_acl, sizeof(*pp_acl))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2247,7 +2247,7 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclW(const WCHAR *obj_type, void *p_acl)
 {
     (void)p_acl;
     std::u16string tmp;
-    if (!read_wstr(obj_type, 256, tmp) || tmp.empty()) {
+    if (!read_wstr(obj_type, tmp) || tmp.empty()) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2612,7 +2612,7 @@ static WINAPI BOOL tt_CredUnprotectA(BOOL f_as_self, char *psz_prot, DWORD cch_p
 static WINAPI BOOL tt_CredIsProtectedW(WCHAR *psz_prot, DWORD *prot_type)
 {
     std::u16string s;
-    if (!read_wstr(psz_prot, 65536, s)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!read_wstr(psz_prot, s)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (prot_type && !tt_mem_writable(prot_type, sizeof(*prot_type))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     size_t plen = sizeof(kCredProtPrefixW) / sizeof(kCredProtPrefixW[0]) - 1;
     bool prot = s.size() > plen &&
@@ -2624,7 +2624,7 @@ static WINAPI BOOL tt_CredIsProtectedW(WCHAR *psz_prot, DWORD *prot_type)
 static WINAPI BOOL tt_CredIsProtectedA(char *psz_prot, DWORD *prot_type)
 {
     std::string s;
-    if (!read_astr(psz_prot, 65536, s)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!read_astr(psz_prot, s)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (prot_type && !tt_mem_writable(prot_type, sizeof(*prot_type))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     size_t plen = strlen(kCredProtPrefixA);
     bool prot = s.size() > plen &&
@@ -2651,7 +2651,7 @@ static WINAPI BOOL tt_CredGetTargetInfoA(const char *target, DWORD flags, void *
 {
     (void)flags;
     std::string s;
-    if (!read_astr(target, 4096, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out))) {
+    if (!read_astr(target, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2664,7 +2664,7 @@ static WINAPI BOOL tt_CredGetTargetInfoW(const WCHAR *target, DWORD flags, void 
 {
     (void)flags;
     std::u16string s;
-    if (!read_wstr(target, 4096, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out))) {
+    if (!read_wstr(target, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -3096,7 +3096,7 @@ static WINAPI NTSTATUS tt_CredpEncodeCredential(void *cred)
 static WINAPI NTSTATUS tt_CredpEncodeSecret(const WCHAR *target, const BYTE *secret, DWORD len, BYTE **out, DWORD *out_len)
 {
     std::u16string t;
-    if (target && !read_wstr(target, 4096, t)) return ST_INVALID_PARAM_;
+    if (target && !read_wstr(target, t)) return ST_INVALID_PARAM_;
     if (len > 0 && (!secret || !tt_mem_readable(secret, len))) return ST_INVALID_PARAM_;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ST_INVALID_PARAM_;
     if (out_len && !tt_mem_writable(out_len, sizeof(*out_len))) return ST_INVALID_PARAM_;
@@ -3123,7 +3123,7 @@ static WINAPI BOOL tt_CapabilityCheck(HANDLE tok, const WCHAR *cap_name, BOOL *h
 {
     (void)tok;
     std::u16string cap;
-    if (!read_wstr(cap_name, 1024, cap) || cap.empty() || !has_cap || !tt_mem_writable(has_cap, sizeof(*has_cap))) {
+    if (!read_wstr(cap_name, cap) || cap.empty() || !has_cap || !tt_mem_writable(has_cap, sizeof(*has_cap))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -3140,7 +3140,7 @@ static WINAPI BOOL tt_CapabilityCheckForSingleSessionSku(HANDLE tok, const WCHAR
 static WINAPI DWORD tt_RpcClientCapabilityCheck(const WCHAR *cap_name)
 {
     std::u16string cap;
-    if (!read_wstr(cap_name, 1024, cap) || cap.empty())
+    if (!read_wstr(cap_name, cap) || cap.empty())
         return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
@@ -3204,7 +3204,7 @@ static WINAPI NTSTATUS tt_QueryTransientObjectSecurityDescriptor(ULONG obj_type,
 {
     (void)obj_type;
     std::u16string s;
-    if (!read_wstr(name, 2048, s) || !pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd))) return ST_INVALID_PARAM_;
+    if (!read_wstr(name, s) || !pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd))) return ST_INVALID_PARAM_;
     *pp_sd = nullptr;
     return ST_OBJ_NOT_FOUND_;
 }
@@ -3621,7 +3621,7 @@ static WINAPI DWORD tt_WaitServiceState(HANDLE svc, DWORD notify, DWORD timeout,
 static DWORD copy_user_svc_name(const WCHAR *svc, WCHAR *buf, DWORD *cch)
 {
     std::u16string s;
-    if (!read_wstr(svc, 256, s) || s.empty() || !cch || !tt_mem_writable(cch, sizeof(*cch)))
+    if (!read_wstr(svc, s) || s.empty() || !cch || !tt_mem_writable(cch, sizeof(*cch)))
         return ERR_INVALID_PARAM_;
     DWORD needed = (DWORD)(s.size() + 1);
     if (!buf || *cch < needed) {
@@ -3674,7 +3674,7 @@ static WINAPI BOOL tt_I_ScIsSecurityProcess(void) { return FALSE; }
 static WINAPI DWORD tt_I_QueryTagInformation(const WCHAR *machine, DWORD level, void *tag_info)
 {
     std::u16string m;
-    if (machine && !read_wstr(machine, 256, m)) return ERR_INVALID_PARAM_;
+    if (machine && !read_wstr(machine, m)) return ERR_INVALID_PARAM_;
     if (!tag_info || !tt_mem_readable(tag_info, sizeof(DWORD)) || level == 0) return ERR_INVALID_PARAM_;
     return ERR_NOT_FOUND_;
 }
@@ -3739,7 +3739,7 @@ static WINAPI DWORD tt_I_ScReparseServiceDatabase(HANDLE scm)
 static WINAPI DWORD tt_I_ScRpcBindA(const char *machine)
 {
     std::string m;
-    if (machine && !read_astr(machine, 256, m)) return ERR_INVALID_PARAM_;
+    if (machine && !read_astr(machine, m)) return ERR_INVALID_PARAM_;
     return ERR_RPC_UNAVAIL_;
 }
 
@@ -3747,7 +3747,7 @@ static WINAPI DWORD tt_I_ScRpcBindA(const char *machine)
 static WINAPI DWORD tt_I_ScRpcBindW(const WCHAR *machine)
 {
     std::u16string m;
-    if (machine && !read_wstr(machine, 256, m)) return ERR_INVALID_PARAM_;
+    if (machine && !read_wstr(machine, m)) return ERR_INVALID_PARAM_;
     return ERR_RPC_UNAVAIL_;
 }
 
@@ -3777,8 +3777,8 @@ static WINAPI DWORD tt_I_ScValidatePnPService(const WCHAR *machine, const WCHAR 
 {
     (void)a4;
     std::u16string tmp;
-    if (machine && !read_wstr(machine, 256, tmp)) return ERR_INVALID_PARAM_;
-    if (!read_wstr(svc, 256, tmp) || tmp.empty()) return ERR_INVALID_PARAM_;
+    if (machine && !read_wstr(machine, tmp)) return ERR_INVALID_PARAM_;
+    if (!read_wstr(svc, tmp) || tmp.empty()) return ERR_INVALID_PARAM_;
     if (out_h && !tt_mem_writable(out_h, sizeof(*out_h))) return ERR_INVALID_PARAM_;
     if (out_h) *out_h = nullptr;
     return ERR_OK_;
@@ -3858,13 +3858,13 @@ static WINAPI DWORD tt_SetLocalRpcServerProtseqSecurity(const WCHAR *protseq, co
 {
     (void)flags;
     std::u16string ps_u16;
-    if (!read_wstr(protseq, 256, ps_u16) || ps_u16.empty())
+    if (!read_wstr(protseq, ps_u16) || ps_u16.empty())
         return ERR_INVALID_PARAM_;
     std::string ps_ascii = u16_to_ascii(ps_u16);
     if (!sechost_known_rpc_protseq(ps_ascii))
         return ERR_RPC_PROTSEQ_NOT_SUPP_;
     std::u16string ep_u16;
-    if (ep && !read_wstr(ep, 512, ep_u16))
+    if (ep && !read_wstr(ep, ep_u16))
         return ERR_INVALID_PARAM_;
     if (sd && !sechost_validate_sd(sd))
         return ERR_INVALID_SD_;
@@ -3935,7 +3935,7 @@ static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **i
 {
     (void)a3;
     std::u16string s;
-    if (!read_wstr(name, 256, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)) ||
+    if (!read_wstr(name, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)) ||
         !tt_poke(info_out, (void *)nullptr))
         return ERR_INVALID_PARAM_;
     return ERR_NOT_FOUND_;
@@ -4010,9 +4010,9 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
         if (!tt_probe_poke_copy(sid_out, &z, sizeof z)) return ERR_INVALID_PARAM_;
     }
     std::u16string nm, dp, ds;
-    if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
-    if (display && !read_wstr(display, 512, dp)) return ERR_INVALID_PARAM_;
-    if (desc && !read_wstr(desc, 1024, ds)) return ERR_INVALID_PARAM_;
+    if (!read_wstr(name, nm) || nm.empty()) return ERR_INVALID_PARAM_;
+    if (display && !read_wstr(display, dp)) return ERR_INVALID_PARAM_;
+    if (desc && !read_wstr(desc, ds)) return ERR_INVALID_PARAM_;
     DWORD rid = 0;
     bool inserted = false;
     {
@@ -4065,7 +4065,7 @@ static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name, void *a2, DWO
 {
     (void)a2; (void)flags;
     std::u16string nm;
-    if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
+    if (!read_wstr(name, nm) || nm.empty()) return ERR_INVALID_PARAM_;
     tt::ScopedLock lk(g_iso_mu);
     return g_iso_containers.erase(nm) ? ERR_OK_ : ERR_NOT_FOUND_;
 }
@@ -4085,7 +4085,7 @@ static WINAPI DWORD tt_GetEmbeddedContainerIsolationPolicy(const WCHAR *path, DW
     if (!policy || !tt_mem_writable(policy, sizeof *policy)) return ERR_INVALID_PARAM_;
     *policy = 0;
     std::u16string p;
-    if (!read_wstr(path, 4096, p) || p.empty()) return ERR_INVALID_PARAM_;
+    if (!read_wstr(path, p) || p.empty()) return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
 
@@ -4096,7 +4096,7 @@ static WINAPI DWORD tt_GetEmbeddedImageMitigationPolicy(const WCHAR *path, DWORD
     if (!policy || !tt_mem_writable(policy, sizeof *policy)) return ERR_INVALID_PARAM_;
     *policy = 0;
     std::u16string p;
-    if (!read_wstr(path, 4096, p) || p.empty()) return ERR_INVALID_PARAM_;
+    if (!read_wstr(path, p) || p.empty()) return ERR_INVALID_PARAM_;
     return ERR_OK_;
 }
 
@@ -4240,7 +4240,7 @@ static WINAPI BOOL tt_IsValueSizeFixed(BYTE type) { return (type >= 0x01u && typ
 static WINAPI DWORD tt_GetOperatorIndexByToken(const WCHAR *token)
 {
     std::u16string s;
-    if (!read_wstr(token, 64, s) || s.empty()) return (DWORD)-1;
+    if (!read_wstr(token, s) || s.empty()) return (DWORD)-1;
     for (DWORD i = 0; i < k_cond_op_count; i++) {
         if (ieq_u16_ascii(s.data(), s.size(), k_cond_ops[i].token))
             return i;
@@ -4345,7 +4345,7 @@ static WINAPI DWORD tt_LocalGetSidForString(const WCHAR *str, void **sid, DWORD 
     *sid = nullptr;
     if (sid_len) { if (!tt_mem_writable(sid_len, sizeof *sid_len)) return ERR_INVALID_PARAM_; *sid_len = 0; }
     std::u16string s;
-    if (!read_wstr(str, 512, s) || s.empty()) return ERR_INVALID_PARAM_;
+    if (!read_wstr(str, s) || s.empty()) return ERR_INVALID_PARAM_;
     typedef BOOL (WINAPI *cs_t)(const WCHAR *, void **);
     typedef DWORD (WINAPI *gls_t)(void *);
     static void *cs_s, *gls_s;
@@ -4368,8 +4368,8 @@ static WINAPI DWORD tt_LocalGetStringForRelativeAttribute(const WCHAR *prefix, c
     *out = nullptr;
     if (out_len) *out_len = 0;
     std::u16string p, a;
-    if (!read_wstr(attr, 512, a) || a.empty()) return ERR_INVALID_PARAM_;
-    if (prefix && !read_wstr(prefix, 256, p)) return ERR_INVALID_PARAM_;
+    if (!read_wstr(attr, a) || a.empty()) return ERR_INVALID_PARAM_;
+    if (prefix && !read_wstr(prefix, p)) return ERR_INVALID_PARAM_;
     std::u16string full = p.empty() ? a : (p + u"." + a);
     WCHAR *buf = (WCHAR *)sechost_local_alloc((full.size() + 1) * sizeof(WCHAR));
     if (!buf) return ERR_OUTOFMEMORY_;
@@ -4562,7 +4562,7 @@ static WINAPI HRESULT tt_URLAssociationDialogA(HWND parent, DWORD flags, const c
 {
     (void)parent; (void)flags;
     std::string f, u;
-    if (!read_astr(file, 4096, f) || !read_astr(url, 4096, u)) return E_INVALIDARG;
+    if (!read_astr(file, f) || !read_astr(url, u)) return E_INVALIDARG;
     if (app_buf && app_buf_len > 0) {
         if (!tt_mem_writable(app_buf, app_buf_len)) return E_POINTER;
         app_buf[0] = 0;
@@ -4575,7 +4575,7 @@ static WINAPI HRESULT tt_URLAssociationDialogW(HWND parent, DWORD flags, const W
 {
     (void)parent; (void)flags;
     std::u16string f, u;
-    if (!read_wstr(file, 4096, f) || !read_wstr(url, 4096, u)) return E_INVALIDARG;
+    if (!read_wstr(file, f) || !read_wstr(url, u)) return E_INVALIDARG;
     if (app_buf && app_buf_len > 0) {
         size_t cb = 0;
         if (!tt::checked_mul((size_t)app_buf_len, sizeof(WCHAR), &cb) || !tt_mem_writable(app_buf, cb))
@@ -4590,7 +4590,7 @@ static WINAPI HRESULT tt_MIMEAssociationDialogA(HWND parent, DWORD flags, const 
 {
     (void)parent; (void)flags;
     std::string f, m;
-    if (!read_astr(file, 4096, f) || !read_astr(mime, 1024, m)) return E_INVALIDARG;
+    if (!read_astr(file, f) || !read_astr(mime, m)) return E_INVALIDARG;
     if (app_buf && app_buf_len > 0) {
         if (!tt_mem_writable(app_buf, app_buf_len)) return E_POINTER;
         app_buf[0] = 0;
@@ -4603,7 +4603,7 @@ static WINAPI HRESULT tt_MIMEAssociationDialogW(HWND parent, DWORD flags, const 
 {
     (void)parent; (void)flags;
     std::u16string f, m;
-    if (!read_wstr(file, 4096, f) || !read_wstr(mime, 1024, m)) return E_INVALIDARG;
+    if (!read_wstr(file, f) || !read_wstr(mime, m)) return E_INVALIDARG;
     if (app_buf && app_buf_len > 0) {
         size_t cb = 0;
         if (!tt::checked_mul((size_t)app_buf_len, sizeof(WCHAR), &cb) || !tt_mem_writable(app_buf, cb))
@@ -4617,7 +4617,7 @@ static WINAPI void tt_MailToProtocolHandlerA(HWND hwnd, HINSTANCE hinst, const c
 {
     (void)hinst;
     std::string url;
-    if (!read_astr(cmdline, 4096, url) || url.empty()) return;
+    if (!read_astr(cmdline, url) || url.empty()) return;
     if (url.size() < 7 || strncasecmp(url.c_str(), "mailto:", 7) != 0) url = "mailto:" + url;
     auto shex = SAT_API("shell32", ShellExecuteA, HINSTANCE, HWND, const char *, const char *, const char *, const char *, int);
     if (shex) shex(hwnd, "open", url.c_str(), nullptr, nullptr, show);
@@ -4627,7 +4627,7 @@ static WINAPI void tt_NewsProtocolHandlerA(HWND hwnd, HINSTANCE hinst, const cha
 {
     (void)hinst;
     std::string url;
-    if (!read_astr(cmdline, 4096, url) || url.empty()) return;
+    if (!read_astr(cmdline, url) || url.empty()) return;
     if (url.size() < 5 || strncasecmp(url.c_str(), "news:", 5) != 0) url = "news:" + url;
     auto shex = SAT_API("shell32", ShellExecuteA, HINSTANCE, HWND, const char *, const char *, const char *, const char *, int);
     if (shex) shex(hwnd, "open", url.c_str(), nullptr, nullptr, show);
@@ -4653,7 +4653,7 @@ TT_EXPORTS("url", url_eat472,
 static WINAPI HRESULT tt_HlinkFindFrame(const WCHAR *target, void **pp_frame)
 {
     std::u16string t;
-    if (target && !read_wstr(target, 1024, t)) return E_INVALIDARG;
+    if (target && !read_wstr(target, t)) return E_INVALIDARG;
     if (!pp_frame || !tt_mem_writable(pp_frame, sizeof(*pp_frame))) return E_POINTER;
     *pp_frame = nullptr;
     return E_FAIL;
@@ -4669,8 +4669,8 @@ static WINAPI HRESULT tt_AddUrlToFavorites(HWND hwnd, const WCHAR *url, const WC
 {
     (void)hwnd; (void)ui;
     std::u16string u, t;
-    if (!read_wstr(url, 4096, u) || u.empty()) return E_INVALIDARG;
-    if (title && !read_wstr(title, 1024, t)) return E_INVALIDARG;
+    if (!read_wstr(url, u) || u.empty()) return E_INVALIDARG;
+    if (title && !read_wstr(title, t)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -4679,8 +4679,8 @@ static WINAPI HRESULT tt_SHAddSubscribeFavorite(HWND hwnd, const WCHAR *url, con
 {
     (void)hwnd; (void)flags; (void)sub_type; (void)trigger;
     std::u16string u, n;
-    if (!read_wstr(url, 4096, u) || u.empty()) return E_INVALIDARG;
-    if (name && !read_wstr(name, 1024, n)) return E_INVALIDARG;
+    if (!read_wstr(url, u) || u.empty()) return E_INVALIDARG;
+    if (name && !read_wstr(name, n)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -4762,7 +4762,7 @@ static WINAPI HRESULT tt_DoPrivacyDlg(HWND owner, const WCHAR *url, void *priv_e
 {
     (void)owner; (void)priv_enum; (void)report_all;
     std::u16string u;
-    if (!read_wstr(url, 4096, u) || u.empty()) return E_INVALIDARG;
+    if (!read_wstr(url, u) || u.empty()) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -4806,7 +4806,7 @@ static WINAPI HRESULT tt_HlinkFrameNavigate(DWORD flags, void *pbc, void *pibsc,
     }
     if (hr < 0) return hr;
     std::u16string t, l;
-    bool ok = target && read_wstr(target, 4096, t) && (!loc || read_wstr(loc, 1024, l));
+    bool ok = target && read_wstr(target, t) && (!loc || read_wstr(loc, l));
     tt_CoTaskMemFree(target);
     tt_CoTaskMemFree(loc);
     return ok ? sat_open_in_browser(t, &l) : E_INVALIDARG;
@@ -4817,9 +4817,9 @@ static WINAPI HRESULT tt_HlinkFrameNavigateNHL(DWORD flags, void *pbc, void *pib
 {
     (void)flags; (void)pbc; (void)pibsc;
     std::u16string tmp, u, l;
-    if (frame && !read_wstr(frame, 1024, tmp)) return E_INVALIDARG;
-    if (!url || !read_wstr(url, 4096, u)) return E_INVALIDARG;
-    if (loc && !read_wstr(loc, 1024, l)) return E_INVALIDARG;
+    if (frame && !read_wstr(frame, tmp)) return E_INVALIDARG;
+    if (!url || !read_wstr(url, u)) return E_INVALIDARG;
+    if (loc && !read_wstr(loc, l)) return E_INVALIDARG;
     return sat_open_in_browser(u, &l);
 }
 
@@ -4837,7 +4837,7 @@ static WINAPI LONG_PTR tt_IEAboutBox(HWND hwnd)
 static WINAPI HRESULT tt_IEWriteErrorLog(const WCHAR *file)
 {
     std::u16string f;
-    if (file && !read_wstr(file, 4096, f)) return E_INVALIDARG;
+    if (file && !read_wstr(file, f)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -4853,7 +4853,7 @@ static WINAPI DWORD tt_SoftwareUpdateMessageBox(HWND hwnd, const WCHAR *dist_uni
 {
     (void)hwnd; (void)flags;
     std::u16string du;
-    if (dist_unit && !read_wstr(dist_unit, 1024, du)) return 0;
+    if (dist_unit && !read_wstr(dist_unit, du)) return 0;
     if (psdi && !tt_mem_readable(psdi, sizeof(DWORD))) return 0;
     return 7 /* IDNO: no update available */;
 }
@@ -4863,7 +4863,7 @@ static WINAPI HRESULT tt_URLQualifyA(const char *url, DWORD flags, char **out_ur
     if (!out_url || !tt_mem_writable(out_url, sizeof(*out_url))) return E_POINTER;
     *out_url = nullptr;
     std::string s;
-    if (!read_astr(url, 4096, s) || s.empty()) return E_INVALIDARG;
+    if (!read_astr(url, s) || s.empty()) return E_INVALIDARG;
     auto turl = SAT_API("url", TranslateURLA, HRESULT, const char *, DWORD, char **);
     if (turl) {
         HRESULT hr = turl(url, flags ? flags : 3u, out_url);
@@ -4881,7 +4881,7 @@ static WINAPI HRESULT tt_URLQualifyW(const WCHAR *url, DWORD flags, WCHAR **out_
     if (!out_url || !tt_mem_writable(out_url, sizeof(*out_url))) return E_POINTER;
     *out_url = nullptr;
     std::u16string s;
-    if (!read_wstr(url, 4096, s) || s.empty()) return E_INVALIDARG;
+    if (!read_wstr(url, s) || s.empty()) return E_INVALIDARG;
     auto turl = SAT_API("url", TranslateURLW, HRESULT, const WCHAR *, DWORD, WCHAR **);
     if (turl) {
         HRESULT hr = turl(url, flags ? flags : 3u, out_url);
@@ -5121,8 +5121,8 @@ static CDECL HRESULT tt_DtcGetTransactionManagerC(const char *host, const char *
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(sat_guid))) return E_INVALIDARG;
     std::string tmp;
-    if (host && !read_astr(host, 512, tmp)) return E_INVALIDARG;
-    if (tm && !read_astr(tm, 512, tmp)) return E_INVALIDARG;
+    if (host && !read_astr(host, tmp)) return E_INVALIDARG;
+    if (tm && !read_astr(tm, tmp)) return E_INVALIDARG;
     typedef HRESULT (CDECL *dtc_t)(const char *, const char *, const sat_guid *, DWORD, WORD, void *, void **);
     auto fn_c = (dtc_t)SAT_CACHED_BUILTIN_("xolehlp", "DtcGetTransactionManager");
     return fn_c ? fn_c(host, tm, riid, r1, r2, pv2, ppv) : E_FAIL;
@@ -5135,8 +5135,8 @@ static CDECL HRESULT tt_DtcGetTransactionManagerEx(const char *host, const char 
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(sat_guid))) return E_INVALIDARG;
     std::string tmp;
-    if (host && !read_astr(host, 512, tmp)) return E_INVALIDARG;
-    if (tm && !read_astr(tm, 512, tmp)) return E_INVALIDARG;
+    if (host && !read_astr(host, tmp)) return E_INVALIDARG;
+    if (tm && !read_astr(tm, tmp)) return E_INVALIDARG;
     typedef HRESULT (CDECL *dtcex_t)(const char *, const char *, const sat_guid *, DWORD, void *, void **);
     auto fn_c = (dtcex_t)SAT_CACHED_BUILTIN_("xolehlp", "DtcGetTransactionManagerExA");
     return fn_c ? fn_c(host, tm, riid, opts, cfg, ppv) : E_FAIL;

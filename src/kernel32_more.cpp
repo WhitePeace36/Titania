@@ -210,16 +210,18 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
     if (!drive) { tt_set_last_error(valid_guid_fmt ? 2 /* ERROR_FILE_NOT_FOUND */ : ERROR_INVALID_NAME_); return FALSE; }
     extern void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &out);
     std::vector<WCHAR> list;
+    if (!tt::try_vec_grow(list, 5)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     list.push_back((WCHAR)drive); list.push_back(':'); list.push_back('\\'); list.push_back(0);
     std::vector<std::string> extras;
     tt_list_custom_vol_mounts(v.c_str(), extras);
     for (const auto &mp : extras) {
         WCHAR *wmp = tt_u2w(mp.c_str(), -1);
-        if (wmp) {
-            for (const WCHAR *q = wmp; *q; q++) list.push_back(*q);
-            list.push_back(0);
-            free(wmp);
-        }
+        if (!wmp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t wl = tt_wcslen(wmp);
+        if (!tt::try_vec_grow(list, list.size() + wl + 2u)) { free(wmp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        list.insert(list.end(), wmp, wmp + wl);
+        list.push_back(0);
+        free(wmp);
     }
     list.push_back(0);
     DWORD need = (DWORD)list.size();
@@ -233,8 +235,11 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *ou
 {
     if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
     std::string vol_a;
-    if (!tt_peek_guest_astr(vol, vol_a)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    tt::A16 w(vol_a.c_str()); DWORD need = 0;
+    bool oom = false;
+    if (!tt_peek_guest_astr(vol, vol_a, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_); return FALSE; }
+    tt::A16 w(vol_a.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD need = 0;
     tt_GetVolumePathNamesForVolumeNameW(w.c_str(), nullptr, 0, &need);
     if (!need) {
         if (ret) { DWORD z = 0; if (!tt_probe_poke_copy(ret, &z, sizeof z)) tt_set_last_error(ERROR_NOACCESS_); }
@@ -250,9 +255,17 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *ou
     }
     std::string abuf;
     for (size_t i = 0; i < r; ) {
-        if (!buf[i]) { abuf.push_back(0); break; }
+        if (!buf[i]) {
+            if (!tt::try_str_reserve(abuf, abuf.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            abuf.push_back(0);
+            break;
+        }
         char *a = tt_w2acp(&buf[i], -1);
-        if (a) { abuf.append(a); free(a); }
+        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t al = strlen(a);
+        if (!tt::try_str_reserve(abuf, abuf.size() + al + 2u)) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        abuf.append(a, al);
+        free(a);
         abuf.push_back(0);
         while (i < r && buf[i]) i++;
         if (i < r) i++;

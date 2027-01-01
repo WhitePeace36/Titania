@@ -1073,6 +1073,7 @@ HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DW
 HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
 {
     char *u = name ? tt_w2u(name, -1) : NULL;
+    if (name && !u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = open_section_u8(access, inherit, u);
     free(u);
     return h;

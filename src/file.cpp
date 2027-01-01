@@ -2165,6 +2165,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
 {
     if (is_dos_device_wpath(wpath)) {
         char *p = tt_w2u(wpath, -1);
+        if (!p) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */); return INVALID_HANDLE_VALUE; }
         HANDLE h = create_file_sa(p, acc, share, sa, disp, flags);
         free(p);
         return h;
@@ -2184,6 +2185,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
     auto fus = (fus_t)tt_cached_builtin(&s_fus, "ntdll", "RtlFreeUnicodeString");
     if (!d2n || !fus) {
         char *p = tt_w2u(wpath, -1);
+        if (!p) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */); return INVALID_HANDLE_VALUE; }
         HANDLE h = create_file_sa(p, acc, share, sa, disp, flags);
         free(p);
         return h;
@@ -2568,6 +2570,7 @@ static WINAPI __attribute__((noipa)) HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, D
     char ubuf[512];
     char *heap = nullptr;
     const char *p = (tt_utf16_to_utf8(n, -1, ubuf, (int)sizeof ubuf) > 0) ? ubuf : (heap = tt_w2u(n, -1));
+    if (!p) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */); return INVALID_HANDLE_VALUE; }
     HANDLE h = create_file_sa(p, a, s, sa, d, f);
     if (__builtin_expect(tt_debug && p, 0)) {
         DWORD saved = tt_get_last_error();
@@ -2593,6 +2596,7 @@ static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATE
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile"))
         return create_file_via_nt(fn, n, a, s, sa, d, eff_flags);
     char *p = tt_w2u(n, -1);
+    if (!p) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */); return INVALID_HANDLE_VALUE; }
     HANDLE h = create_file_sa(p, a, s, sa, d, eff_flags);
     free(p);
     return h;

@@ -1251,7 +1251,9 @@ static WINAPI LRESULT tt_mmioSendMessage(HANDLE h, UINT msg, LPARAM a, LPARAM b)
 }
 /* mmioRename through a program's I/O procedure (MMIOINFO.pIOProc or .fccIOProc, else the name's "+" extension);
  * -1: none, rename the file */
-static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afrom, const char *ato, bool wide_call, const MMIOINFO_ *info, DWORD flags)
+static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afrom, const char *ato,
+                           const WCHAR *wfrom_s, const WCHAR *wto_s, const char *afrom_s, const char *ato_s,
+                           bool wide_call, const MMIOINFO_ *info, DWORD flags)
 {
     IOPROC proc = info ? (IOPROC)info->pIOProc : nullptr;
     proc_entry *ent = nullptr;
@@ -1259,19 +1261,36 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     bool wide = wide_call;
     FOURCC fcc = info ? info->fccIOProc : 0;
     if (!proc) {
-        if (!fcc) { if (wfrom) fcc = name_proc(wfrom); else if (afrom) { WCHAR *w = tt_acp2w(afrom, -1); fcc = name_proc(w); free(w); } }
+        if (!fcc) {
+            if (wfrom_s) fcc = name_proc(wfrom_s);
+            else if (afrom_s) {
+                WCHAR *w = tt_acp2w(afrom_s, -1);
+                if (!w) return MMIOERR_OUTOFMEMORY;
+                fcc = name_proc(w);
+                free(w);
+            }
+        }
         if (!fcc || fcc == FOURCC_DOS || fcc == FOURCC_MEM || !(ent = proc_acquire(fcc, &ent_undo))) return -1;
         proc = ent->proc; wide = ent->wide;
     }
     tt::GuestScratch<MMIOINFO_> mi;
-    if (!mi) { proc_release(ent, &ent_undo); return -1; }
+    if (!mi) { proc_release(ent, &ent_undo); return MMIOERR_OUTOFMEMORY; }
     if (info) *mi.get() = *info;
     mi->dwFlags = flags; mi->pIOProc = (void *)proc; mi->fccIOProc = fcc;
     void *c1 = nullptr, *c2 = nullptr;
     LPARAM a, b;
     if (wide == wide_call) { a = wide ? (LPARAM)wfrom : (LPARAM)afrom; b = wide ? (LPARAM)wto : (LPARAM)ato; }
-    else if (wide) { a = (LPARAM)(c1 = afrom ? guest_acp2w(afrom) : nullptr); b = (LPARAM)(c2 = ato ? guest_acp2w(ato) : nullptr); }
-    else { a = (LPARAM)(c1 = wfrom ? guest_w2acp(wfrom) : nullptr); b = (LPARAM)(c2 = wto ? guest_w2acp(wto) : nullptr); }
+    else if (wide) {
+        c1 = afrom_s ? guest_acp2w(afrom_s) : nullptr;
+        c2 = ato_s ? guest_acp2w(ato_s) : nullptr;
+        if ((afrom_s && !c1) || (ato_s && !c2)) { tt_heap_free(c1); tt_heap_free(c2); proc_release(ent, &ent_undo); return MMIOERR_OUTOFMEMORY; }
+        a = (LPARAM)c1; b = (LPARAM)c2;
+    } else {
+        c1 = wfrom_s ? guest_w2acp(wfrom_s) : nullptr;
+        c2 = wto_s ? guest_w2acp(wto_s) : nullptr;
+        if ((wfrom_s && !c1) || (wto_s && !c2)) { tt_heap_free(c1); tt_heap_free(c2); proc_release(ent, &ent_undo); return MMIOERR_OUTOFMEMORY; }
+        a = (LPARAM)c1; b = (LPARAM)c2;
+    }
     tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt_heap_free, false);
     tt::UnwindUndo c1_undo(c1, tt_heap_free, false);
     tt::UnwindUndo c2_undo(c2, tt_heap_free, false);
@@ -1292,27 +1311,34 @@ static UINT rename_file(const WCHAR *from, const WCHAR *to)
 }
 static WINAPI UINT tt_mmioRenameW(const WCHAR *from, const WCHAR *to, const MMIOINFO_ *info, DWORD flags)
 {
-    if (info && !tt_mem_readable(info, sizeof(MMIOINFO_))) return MMSYSERR_INVALPARAM;
+    MMIOINFO_ info_snap{};
+    if (info && !tt_peek_copy(&info_snap, info, sizeof(info_snap))) return MMSYSERR_INVALPARAM;
     std::u16string from_s, to_s;
     bool oom = false;
     if (from && !tt_peek_guest_wstr(from, from_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
     if (to && !tt_peek_guest_wstr(to, to_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
-    LRESULT r = rename_proc(from, to, nullptr, nullptr, true, info, flags);
+    const WCHAR *wf = from ? (const WCHAR *)from_s.c_str() : nullptr;
+    const WCHAR *wt = to ? (const WCHAR *)to_s.c_str() : nullptr;
+    LRESULT r = rename_proc(from, to, nullptr, nullptr, wf, wt, nullptr, nullptr, true, info ? &info_snap : nullptr, flags);
     if (r != -1) return (UINT)r;
-    return rename_file(from ? (const WCHAR *)from_s.c_str() : nullptr, to ? (const WCHAR *)to_s.c_str() : nullptr);
+    return rename_file(wf, wt);
 }
 static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags)
 {
-    if (info && !tt_mem_readable(info, sizeof(MMIOINFO_))) return MMSYSERR_INVALPARAM;
+    MMIOINFO_ info_snap{};
+    if (info && !tt_peek_copy(&info_snap, info, sizeof(info_snap))) return MMSYSERR_INVALPARAM;
     std::string from_s, to_s;
     bool oom = false;
     if (from && !tt_peek_guest_astr(from, from_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
     if (to && !tt_peek_guest_astr(to, to_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
-    LRESULT r = rename_proc(nullptr, nullptr, from, to, false, info, flags);
+    const char *af = from ? from_s.c_str() : nullptr;
+    const char *at = to ? to_s.c_str() : nullptr;
+    LRESULT r = rename_proc(nullptr, nullptr, from, to, nullptr, nullptr, af, at, false, info ? &info_snap : nullptr, flags);
     if (r != -1) return (UINT)r;
     if ((from && from_s.size() > (size_t)INT_MAX) || (to && to_s.size() > (size_t)INT_MAX)) return MMIOERR_OUTOFMEMORY;
     WCHAR *a = from ? tt_acp2w(from_s.c_str(), (int)from_s.size()) : nullptr;
     WCHAR *b = to ? tt_acp2w(to_s.c_str(), (int)to_s.size()) : nullptr;
+    if ((from && !a) || (to && !b)) { free(a); free(b); return MMIOERR_OUTOFMEMORY; }
     r = rename_file(a, b);
     free(a); free(b);
     return (UINT)r;

@@ -2119,45 +2119,56 @@ static WINAPI LONG tt_JetSetSystemParameterW(ULONG_PTR *pinstance, ULONG_PTR ses
     return JET_errSuccess;
 }
 
+static LONG ese_get_sys_param_raw(ULONG_PTR instance, ULONG paramid,
+                                  ULONG_PTR *plParam, ULONG_PTR *num_out,
+                                  void *szParam, ULONG cbMax, bool want_sz, std::string *str_out)
+{
+    bool pl_ok = !plParam || tt_mem_writable(plParam, sizeof(*plParam));
+    bool sz_ok = !want_sz || tt_mem_writable(szParam, cbMax);
+    tt::ScopedRdLock lk(g_ese_lock);
+    const std::map<ULONG, ULONG_PTR> *nm = &g_global_num_params;
+    const std::map<ULONG, std::string> *sm = &g_global_str_params;
+    if (instance != 0) {
+        EseInstance *inst = find_instance(instance);
+        if (!inst) return JET_errInvalidInstance;
+        nm = &inst->num_params;
+        sm = &inst->str_params;
+    }
+    if (plParam) {
+        if (!pl_ok) return JET_errInvalidParameter;
+        auto it = nm->find(paramid);
+        *num_out = (it != nm->end()) ? it->second : (paramid == 12u /* JET_paramMaxSessions */ ? 126u : 0u);
+    }
+    if (want_sz) {
+        if (!sz_ok) return JET_errInvalidParameter;
+        auto it = sm->find(paramid);
+        if (it != sm->end() && !it->second.empty()) {
+            if (!tt::try_str_reset_resize(*str_out, it->second.size())) return JET_errOutOfMemory;
+            memcpy(str_out->data(), it->second.data(), it->second.size());
+        }
+    }
+    return JET_errSuccess;
+}
+
 static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid, ULONG paramid, ULONG_PTR *plParam, WCHAR *szParam, ULONG cbMax)
 {
     (void)sesid;
-    bool pl_ok = !plParam || tt_mem_writable(plParam, sizeof(*plParam));
     bool want_sz = szParam && cbMax >= sizeof(WCHAR);
-    bool sz_ok = !want_sz || tt_mem_writable(szParam, cbMax);
     ULONG_PTR num_val = 0;
     std::string str_val;
-    {
-        tt::ScopedRdLock lk(g_ese_lock);
-        const std::map<ULONG, ULONG_PTR> *nm = &g_global_num_params;
-        const std::map<ULONG, std::string> *sm = &g_global_str_params;
-        if (instance != 0) {
-            EseInstance *inst = find_instance(instance);
-            if (!inst) return JET_errInvalidInstance;
-            nm = &inst->num_params;
-            sm = &inst->str_params;
-        }
-        if (plParam) {
-            if (!pl_ok) return JET_errInvalidParameter;
-            auto it = nm->find(paramid);
-            num_val = (it != nm->end()) ? it->second : (paramid == 12u /* JET_paramMaxSessions */ ? 126u : 0u);
-        }
-        if (want_sz) {
-            if (!sz_ok) return JET_errInvalidParameter;
-            auto it = sm->find(paramid);
-            if (it != sm->end()) str_val = it->second;
-        }
-    }
-    if (plParam) *plParam = num_val;
+    LONG r = ese_get_sys_param_raw(instance, paramid, plParam, &num_val, szParam, cbMax, want_sz, &str_val);
+    if (r < 0) return r;
+    if (plParam && !tt_poke_copy(plParam, &num_val, sizeof(num_val))) return JET_errInvalidParameter;
     if (want_sz) {
-        WCHAR *w = tt_a2w(str_val.c_str(), -1, 65001);
-        size_t chars = w ? tt_wcslen(w) : 0;
-        size_t max_chars = cbMax / sizeof(WCHAR) - 1;
-        size_t copy = std::min(chars, max_chars);
-        if (copy && w) memcpy(szParam, w, copy * sizeof(WCHAR));
-        szParam[copy] = 0;
-        free(w);
-        if (chars > max_chars) return JET_wrnBufferTruncated;
+        std::u16string ws;
+        if (!tt_utf8_to_u16(str_val, ws)) return JET_errOutOfMemory;
+        size_t max_chars = cbMax / sizeof(WCHAR) - 1u;
+        size_t copy = std::min(ws.size(), max_chars);
+        WCHAR nul = 0;
+        if ((copy && !tt_poke_copy(szParam, ws.data(), copy * sizeof(WCHAR))) ||
+            !tt_poke_copy(szParam + copy, &nul, sizeof(nul)))
+            return JET_errInvalidParameter;
+        if (ws.size() > max_chars) return JET_wrnBufferTruncated;
     }
     return JET_errSuccess;
 }
@@ -4048,24 +4059,26 @@ static WINAPI LONG tt_JetSetSystemParameterA(ULONG_PTR *pinstance, ULONG_PTR ses
 
 static WINAPI LONG tt_JetGetSystemParameterA(ULONG_PTR instance, ULONG_PTR sesid, ULONG paramid, ULONG_PTR *plParam, char *szParam, ULONG cbMax)
 {
-    if (szParam && cbMax) {
-        if (!tt_mem_writable(szParam, cbMax)) return JET_errInvalidParameter;
-        size_t cap_chars = std::min<size_t>(cbMax, 65535u) + 1u;
-        std::vector<WCHAR> wbuf(cap_chars, 0);
-        LONG r = tt_JetGetSystemParameterW(instance, sesid, paramid, plParam, wbuf.data(), (ULONG)(cap_chars * sizeof(WCHAR)));
-        if (r < 0) return r;
-        wbuf.back() = 0;
-        tt::A8 a(wbuf.data());
-        const char *s = a.c_str() ? a.c_str() : "";
-        size_t len = strlen(s);
-        if (len + 1 > cbMax) {
-            if (cbMax) { memcpy(szParam, s, cbMax - 1); szParam[cbMax - 1] = 0; }
-            return JET_wrnBufferTruncated;
-        }
-        memcpy(szParam, s, len + 1);
-        return (r == JET_wrnBufferTruncated) ? JET_wrnBufferTruncated : JET_errSuccess;
+    (void)sesid;
+    bool want_sz = szParam && cbMax != 0;
+    ULONG_PTR num_val = 0;
+    std::string str_val;
+    LONG r = ese_get_sys_param_raw(instance, paramid, plParam, &num_val, szParam, cbMax, want_sz, &str_val);
+    if (r < 0) return r;
+    if (plParam && !tt_poke_copy(plParam, &num_val, sizeof(num_val))) return JET_errInvalidParameter;
+    if (want_sz) {
+        std::u16string ws;
+        std::string as;
+        if (!tt_utf8_to_u16(str_val, ws) || !tt_u16_to_acp(ws, as)) return JET_errOutOfMemory;
+        size_t max_chars = (size_t)cbMax - 1u;
+        size_t copy = std::min(as.size(), max_chars);
+        char nul = 0;
+        if ((copy && !tt_poke_copy(szParam, as.data(), copy)) ||
+            !tt_poke_copy(szParam + copy, &nul, 1u))
+            return JET_errInvalidParameter;
+        if (as.size() > max_chars) return JET_wrnBufferTruncated;
     }
-    return tt_JetGetSystemParameterW(instance, sesid, paramid, plParam, nullptr, 0);
+    return JET_errSuccess;
 }
 
 static WINAPI LONG tt_JetInit3W(ULONG_PTR *pinstance, void *prstInfo, ULONG grbit)

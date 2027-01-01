@@ -2308,7 +2308,11 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceA(LPCSTR machine, LPCSTR pr
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    std::u16string wp = tt_acp_to_u16(pname), wd = tt_acp_to_u16(dname);
+    std::u16string wp, wd;
+    if (!tt_acp_to_u16(pname, wp) || !tt_acp_to_u16(dname, wd)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return tt_AssociateColorProfileWithDeviceW(nullptr, (LPCWSTR)wp.c_str(), (LPCWSTR)wd.c_str());
 }
 
@@ -2321,7 +2325,11 @@ static WINAPI BOOL tt_DisassociateColorProfileFromDeviceW(LPCWSTR machine, LPCWS
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    std::string up = tt_u16_to_utf8(pname), ud = tt_u16_to_utf8(dname);
+    std::string up, ud;
+    if (!tt_u16_to_utf8(pname, up) || !tt_u16_to_utf8(dname, ud)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     std::string lbn = lower_ascii(basename_win(up.c_str()));
     std::string dkey = lower_ascii(ud.c_str());
     tt::ScopedLock lk(g_cms_lock);
@@ -2344,7 +2352,11 @@ static WINAPI BOOL tt_DisassociateColorProfileFromDeviceA(LPCSTR machine, LPCSTR
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    std::u16string wp = tt_acp_to_u16(pname), wd = tt_acp_to_u16(dname);
+    std::u16string wp, wd;
+    if (!tt_acp_to_u16(pname, wp) || !tt_acp_to_u16(dname, wd)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return tt_DisassociateColorProfileFromDeviceW(nullptr, (LPCWSTR)wp.c_str(), (LPCWSTR)wd.c_str());
 }
 

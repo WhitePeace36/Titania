@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
@@ -94,15 +95,33 @@ typedef struct { BYTE fVirt; WORD key; WORD cmd; } ACCEL_;
 static WINAPI HANDLE tt_CreateAcceleratorTableA(const ACCEL_ *a, int n)
 {
     if (!a || n <= 0 || n > 32767) return API_FN("user32", "CreateAcceleratorTableW", HANDLE (WINAPI *)(const ACCEL_ *, int))(a, n);
-    if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    std::vector<ACCEL_> w(a, a + n);
+    size_t bytes = (size_t)n * sizeof(ACCEL_);
+    if (!tt_mem_readable(a, bytes)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    std::vector<ACCEL_> w;
+    if (!tt::try_vec_grow(w, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    w.resize((size_t)n);
+    if (!tt_peek_copy(w.data(), a, bytes)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     for (ACCEL_ &e : w) if (!(e.fVirt & 1 /* FVIRTKEY */)) e.key = (BYTE)e.key;   /* ASCII = UTF-16; high byte ignored */
     return API_FN("user32", "CreateAcceleratorTableW", HANDLE (WINAPI *)(const ACCEL_ *, int))(w.data(), n);
 }
 static WINAPI int tt_CopyAcceleratorTableA(HANDLE h, ACCEL_ *out, int n)
 {
-    int r = API_FN("user32", "CopyAcceleratorTableW", int (WINAPI *)(HANDLE, ACCEL_ *, int))(h, out, n);
-    if (out) for (int i = 0; i < r; i++) if (!(out[i].fVirt & 1) && out[i].key > 0x7F) out[i].key = 0;   /* not representable in one ANSI byte */
+    auto copy_w = API_FN("user32", "CopyAcceleratorTableW", int (WINAPI *)(HANDLE, ACCEL_ *, int));
+    if (!out || n <= 0) return copy_w(h, out, n);
+    int total = copy_w(h, nullptr, 0);
+    if (total <= 0) return total;
+    int take = n < total ? n : total;
+    std::vector<ACCEL_> tmp;
+    if (!tt::try_vec_grow(tmp, (size_t)take)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    tmp.resize((size_t)take);
+    int r = copy_w(h, tmp.data(), take);
+    if (r <= 0) return r;
+    for (int i = 0; i < r; i++) if (!(tmp[i].fVirt & 1) && tmp[i].key > 0x7F) tmp[i].key = 0;   /* not representable in one ANSI byte */
+    if (!tt_probe_write_array(out, (size_t)r, sizeof(ACCEL_)) ||
+        !tt_poke_copy(out, tmp.data(), (size_t)r * sizeof(ACCEL_))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return r;
 }
 

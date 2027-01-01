@@ -806,9 +806,11 @@ static void ci_resolve_named(std::u16string &out, size_t from)
     free(u8);
 }
 
-static bool named_exists(const std::u16string &name)
+static bool named_exists(const std::u16string &name, bool *oom = nullptr)
 {
+    if (name.size() > (size_t)INT_MAX) { if (oom) *oom = true; return false; }
     tt::U8 u8((const WCHAR *)name.c_str(), (int)name.size());
+    if (!u8.c_str()) { if (oom) *oom = true; return false; }
     DWORD err = 0;
     char *pn = tt_pns_translate(u8, &err);
     tt_object *o = err ? nullptr : tt_named_lookup(pn ? pn : u8.c_str());
@@ -1175,7 +1177,12 @@ static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string
     int parent = -1;
     if (NTSTATUS st = object_name(oa, out, false, oa_out, &parent, allow_host)) return st;
     if (oa_out->SecurityDescriptor || (oa_out->Attributes & 0x10 /* OBJ_PERMANENT */) || (access & 0x01000000u)) return ST_SUCCESS;
-    return dir_refuses_all(parent) && !oa_out->RootDirectory && !named_exists(out) ? ST_ACCESS_DENIED : ST_SUCCESS;
+    if (dir_refuses_all(parent) && !oa_out->RootDirectory) {
+        bool oom = false;
+        if (!named_exists(out, &oom))
+            return oom ? (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */ : ST_ACCESS_DENIED;
+    }
+    return ST_SUCCESS;
 }
 NTSTATUS tt_nt_new_object_name(const void *oa, ACCESS_MASK access, std::u16string &out)
 {

@@ -54,6 +54,7 @@ bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &targ
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/save_beside.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include "util/wipe.h"
@@ -3755,38 +3756,75 @@ template <class C> static bool set_proxy_info(inet *s, const void *buf, DWORD le
 template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
 {
     using ProxyInfo = INTERNET_PROXY_INFO_<C>;
+    DWORD cur_len = 0;
+    if (!len || !tt_peek_copy(&cur_len, len, sizeof cur_len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto set_len = [&](DWORD v) -> bool { return tt_poke_copy(len, &v, sizeof v); };
     std::string px, bp;
-    if (s) { tt::ScopedLock lk(s->mu); px = s->proxy; bp = s->bypass; }
-    else {
-        tt::ScopedLock lk(g_per_conn.mu);
-        if (g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) { px = g_per_conn.proxy; bp = g_per_conn.bypass; }
+    {
+        tt::ScopedLock lk(s ? s->mu : g_per_conn.mu);
+        const std::string *src_px = s ? &s->proxy : ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) ? &g_per_conn.proxy : nullptr);
+        const std::string *src_bp = s ? &s->bypass : ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) ? &g_per_conn.bypass : nullptr);
+        if (src_px && !src_px->empty()) {
+            if (!tt::try_str_reset_resize(px, src_px->size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(px.data(), src_px->data(), src_px->size());
+        }
+        if (src_bp && !src_bp->empty()) {
+            if (!tt::try_str_reset_resize(bp, src_bp->size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(bp.data(), src_bp->data(), src_bp->size());
+        }
     }
     std::vector<C> pw, bw;
-    auto conv = [](const std::string &u, std::vector<C> &out) {
-        if (u.empty()) return;
-        if constexpr (sizeof(C) == 1) { std::string a = ua8(u); out.assign(a.begin(), a.end()); }
-        else out = utf8_to_w(u);
+    auto conv = [](const std::string &u, std::vector<C> &out) -> bool {
+        if (u.empty()) return true;
+        std::u16string tmpw;
+        if (!tt_utf8_to_u16(u, tmpw)) return false;
+        if constexpr (sizeof(C) == 1) {
+            std::string a;
+            if (!tt_u16_to_acp(tmpw, a)) return false;
+            if (!tt::try_vec_grow(out, a.size() + 1u)) return false;
+            out.assign(a.begin(), a.end());
+        } else {
+            if (!tt::try_vec_grow(out, tmpw.size() + 1u)) return false;
+            out.assign(tmpw.begin(), tmpw.end());
+        }
         out.push_back(0);
+        return true;
     };
-    conv(px, pw); conv(bp, bw);
-    DWORD need = (DWORD)(sizeof(ProxyInfo) + (pw.size() + bw.size()) * sizeof(C));
-    if (!buf || *len < need) {
-        if (buf && *len && tt_mem_writable(buf, *len)) memset(buf, 0, *len);
-        *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE;
+    if (!conv(px, pw) || !conv(bp, bw)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
-    if (!tt_mem_writable(buf, need)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t str_chars = 0, str_bytes = 0, need_sz = 0;
+    if (!tt::checked_add(pw.size(), bw.size(), &str_chars) ||
+        !tt::checked_mul(str_chars, sizeof(C), &str_bytes) ||
+        !tt::checked_add(sizeof(ProxyInfo), str_bytes, &need_sz) ||
+        need_sz > UINT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    DWORD need = (DWORD)need_sz;
+    if (!buf || cur_len < need) {
+        if (buf && cur_len && tt_mem_writable(buf, cur_len)) (void)tt_poke_zero(buf, cur_len);
+        (void)set_len(need);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf, need)) { (void)set_len(0); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     C *str = (C *)((char *)buf + sizeof(ProxyInfo));
     ProxyInfo pi = { pw.empty() ? 1u /* INTERNET_OPEN_TYPE_DIRECT */ : 3u /* INTERNET_OPEN_TYPE_PROXY */, nullptr, nullptr };
     if (!pw.empty()) {
-        if (!tt_poke_copy(str, pw.data(), pw.size() * sizeof(C))) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_poke_copy(str, pw.data(), pw.size() * sizeof(C))) { (void)set_len(0); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         pi.proxy = str; str += pw.size();
     }
     if (!bw.empty()) {
-        if (!tt_poke_copy(str, bw.data(), bw.size() * sizeof(C))) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_poke_copy(str, bw.data(), bw.size() * sizeof(C))) { (void)set_len(0); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         pi.bypass = str;
     }
-    if (!tt_poke_copy(buf, &pi, sizeof pi)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *len = need;
+    if (!tt_poke_copy(buf, &pi, sizeof pi)) { (void)set_len(0); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!set_len(need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }

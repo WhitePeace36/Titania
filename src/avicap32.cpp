@@ -306,39 +306,42 @@ static bool query_v4l_driver(UINT index, V4lDriverInfo &out)
 static bool copy_u16_to_ansi(const std::u16string &ws, LPSTR dst, INT cb)
 {
     if (!dst || cb <= 0) return true;
-    size_t cap = std::min((size_t)cb, (size_t)65536);
-    std::vector<char> tmp(cap, '\0');
+    int need = tt_utf16_to_acp((const WCHAR *)ws.data(), (int)std::min(ws.size(), (size_t)INT_MAX), nullptr, 0);
+    size_t cap = (size_t)cb;
+    if (need >= 0 && (size_t)need + 1u < cap) cap = (size_t)need + 1u;
+    std::vector<char> tmp;
+    if (!tt::try_vec_grow(tmp, cap)) return false;
+    tmp.assign(cap, '\0');
     tt_utf16_to_acp_cut((const WCHAR *)ws.data(), ws.size(), tmp.data(), cap);
     size_t n = strlen(tmp.data());
-    if (!tt_mem_writable(dst, n + 1)) return false;
-    memcpy(dst, tmp.data(), n + 1);
-    return true;
+    return tt_mem_writable(dst, n + 1u) && tt_poke_copy(dst, tmp.data(), n + 1u);
 }
 
 static bool copy_utf8_to_ansi(const std::string &src, LPSTR dst, INT cb)
 {
     if (!dst || cb <= 0) return true;
-    return copy_u16_to_ansi(tt_utf8_to_u16(src), dst, cb);
+    std::u16string ws;
+    if (!tt_utf8_to_u16(src, ws)) return false;
+    return copy_u16_to_ansi(ws, dst, cb);
 }
 
 static bool copy_utf8_to_wide(const std::string &src, LPWSTR dst, INT cch)
 {
     if (!dst || cch <= 0) return true;
-    size_t cap = std::min((size_t)cch, (size_t)65536);
-    int needed = tt_utf8_to_utf16(src.c_str(), (int)src.size(), nullptr, 0);
-    if (needed < 0) {
-        if (!tt_mem_writable(dst, sizeof(WCHAR))) return false;
-        dst[0] = 0;
-        return true;
+    std::u16string ws;
+    if (!tt_utf8_to_u16(src, ws)) {
+        if (src.size() > (size_t)INT_MAX) return false;
+        if (tt_utf8_to_utf16(src.c_str(), (int)src.size(), nullptr, 0) < 0) {
+            WCHAR nul = 0;
+            return tt_mem_writable(dst, sizeof(WCHAR)) && tt_poke_copy(dst, &nul, sizeof(WCHAR));
+        }
+        return false;
     }
-    std::vector<WCHAR> tmp((size_t)needed + 1, 0);
-    if (needed > 0)
-        tt_utf8_to_utf16(src.c_str(), (int)src.size(), tmp.data(), needed);
-    size_t copy_n = std::min((size_t)needed, cap - 1);
-    if (!tt_mem_writable(dst, (copy_n + 1) * sizeof(WCHAR))) return false;
-    if (copy_n) memcpy(dst, tmp.data(), copy_n * sizeof(WCHAR));
-    dst[copy_n] = 0;
-    return true;
+    size_t copy_n = std::min(ws.size(), (size_t)cch - 1u);
+    WCHAR nul = 0;
+    if (!tt_mem_writable(dst, (copy_n + 1u) * sizeof(WCHAR))) return false;
+    if (copy_n && !tt_poke_copy(dst, ws.data(), copy_n * sizeof(WCHAR))) return false;
+    return tt_poke_copy(dst + copy_n, &nul, sizeof(WCHAR));
 }
 
 struct CapWindowState {

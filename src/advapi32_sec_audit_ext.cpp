@@ -819,12 +819,21 @@ static WINAPI BOOLEAN tt_AuditLookupSubCategoryNameA(const GUID_S_ *sub_guid, ch
 static WINAPI BOOLEAN tt_AuditQueryGlobalSaclA(const char *obj_type, ACL_ **pp_acl)
 {
     std::string a;
-    if (!safe_read_astr(obj_type, 256, a) || a.empty() || !pp_acl || !tt_mem_writable(pp_acl, sizeof(*pp_acl))) {
+    bool oom = false;
+    if (!tt_peek_guest_astr(obj_type, a, false, &oom) || a.empty() || !pp_acl || !tt_mem_writable(pp_acl, sizeof(*pp_acl))) {
+        tt_set_last_error(oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    ACL_ *zero = nullptr;
+    if (!tt_poke_copy(pp_acl, &zero, sizeof zero)) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    *pp_acl = nullptr;
-    std::u16string w = tt_acp_to_u16(a);
+    std::u16string w;
+    if (!tt_acp_to_u16(a, w)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return FALSE;
+    }
     typedef BOOLEAN (WINAPI *wfn_t)(const WCHAR *, void **);
     auto wfn = lookup_api<wfn_t>("sechost", "AuditQueryGlobalSaclW");
     if (!wfn) {
@@ -837,8 +846,9 @@ static WINAPI BOOLEAN tt_AuditQueryGlobalSaclA(const char *obj_type, ACL_ **pp_a
 static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
 {
     std::string a;
-    if (!safe_read_astr(obj_type, 256, a) || a.empty()) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
+    bool oom = false;
+    if (!tt_peek_guest_astr(obj_type, a, false, &oom) || a.empty()) {
+        tt_set_last_error(oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     std::vector<BYTE> acl_snap;
@@ -850,7 +860,11 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
             return FALSE;
         }
     }
-    std::u16string w = tt_acp_to_u16(a);
+    std::u16string w;
+    if (!tt_acp_to_u16(a, w)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return FALSE;
+    }
     typedef BOOLEAN (WINAPI *wfn_t)(const WCHAR *, void *);
     auto wfn = lookup_api<wfn_t>("sechost", "AuditSetGlobalSaclW");
     if (!wfn) {
