@@ -2563,7 +2563,7 @@ static WINAPI HRESULT tt_SetErrorInfo(ULONG reserved, IUnknown *ei)
     return S_OK;
 }
 /* ownership moves to the caller; S_FALSE when there is none */
-static WINAPI HRESULT tt_GetErrorInfo(ULONG reserved, IUnknown **out)
+static WINAPI TT_NOSP HRESULT tt_GetErrorInfo(ULONG reserved, IUnknown **out)
 {
     if (!out) return E_INVALIDARG;
     if (!tt_poke_zero(out, sizeof *out)) return E_POINTER;

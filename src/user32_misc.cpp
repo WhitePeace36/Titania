@@ -942,7 +942,7 @@ static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h)
     __atomic_store_n(&process_winsta_interactive, o->interactive, __ATOMIC_RELEASE);
     return TRUE;
 }
-bool tt_user32::is_interactive_winsta(void)
+WINAPI TT_NOSP bool tt_user32::is_interactive_winsta(void)
 {
     ensure_user_objects_init();
     return __atomic_load_n(&process_winsta_interactive, __ATOMIC_ACQUIRE);

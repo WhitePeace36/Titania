@@ -184,15 +184,32 @@ static __attribute__((noinline)) bool WINAPI TT_NOSP dw_poke_3f_range(
     }
     return true;
 }
-static __attribute__((noinline)) void *WINAPI dw_addref_raw(void *p)
+static inline __attribute__((always_inline)) bool dw_peek_iunk_slot(const void *obj, size_t slot, void **fn_out)
 {
-    if (!tt_probe_com_slots(p, { 1 }, false)) return nullptr;
-    { tt::CallOut app; static_cast<tt::IUnknown *>(p)->AddRef(); }
+    uintptr_t oa = (uintptr_t)obj;
+    if (!oa || oa + sizeof(void *) - 1u < oa) return false;
+    void *vtbl = nullptr;
+    if (!tt_probe_peek_copy(&vtbl, obj, sizeof(void *)) || !vtbl) return false;
+    uintptr_t va = (uintptr_t)vtbl;
+    size_t off = slot * sizeof(void *);
+    if (va + off + sizeof(void *) - 1u < va) return false;
+    void *fn = nullptr;
+    if (!tt_probe_peek_copy(&fn, (const uint8_t *)vtbl + off, sizeof(void *))) return false;
+    if (!tt_code_callable(fn)) return false;
+    *fn_out = fn;
+    return true;
+}
+static __attribute__((noinline)) void *WINAPI TT_NOSP dw_addref_raw(void *p)
+{
+    void *fn = nullptr;
+    if (!dw_peek_iunk_slot(p, 1, &fn)) return nullptr;
+    { tt::CallOut app; reinterpret_cast<ULONG (WINAPI *)(void *)>(fn)(p); }
     return p;
 }
-static __attribute__((noinline)) void WINAPI dw_release_raw(void *p)
+static __attribute__((noinline)) void WINAPI TT_NOSP dw_release_raw(void *p)
 {
-    if (tt_probe_com_slots(p, { 2 }, false)) { tt::CallOut app; static_cast<tt::IUnknown *>(p)->Release(); }
+    void *fn = nullptr;
+    if (dw_peek_iunk_slot(p, 2, &fn)) { tt::CallOut app; reinterpret_cast<ULONG (WINAPI *)(void *)>(fn)(p); }
 }
 static __attribute__((noinline)) IDWriteFontCollection *WINAPI dw_system_collection()
 {

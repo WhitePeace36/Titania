@@ -8,6 +8,9 @@
  * queues serialise their items on it (see "work queues allocated by the application").
  */
 #include "mf.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 #define MFPLAT_BUILTIN(dll, name) ({ \
     static void *tt_cached_slot_ = nullptr; \
@@ -514,7 +517,7 @@ class TrackedIface final : public IMFTrackedSample_ {
 public:
     Sample *s;
     explicit TrackedIface(Sample *o) : s(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) override;
@@ -524,7 +527,7 @@ class DesiredIface final : public IMFDesiredSample_ {
 public:
     Sample *s;
     explicit DesiredIface(Sample *o) : s(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) override;
@@ -583,7 +586,7 @@ public:
         }
     }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
         GUID g{};
@@ -1023,12 +1026,12 @@ HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
     }
     return S_OK;
 }
-HRESULT WINAPI TrackedIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP TrackedIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
 ULONG WINAPI TrackedIface::AddRef() { return s->AddRef(); }
 ULONG WINAPI TrackedIface::Release() { return s->Release(); }
 HRESULT WINAPI TrackedIface::SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) { return s->set_allocator(cb, state); }
 
-HRESULT WINAPI DesiredIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP DesiredIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
 ULONG WINAPI DesiredIface::AddRef() { return s->AddRef(); }
 ULONG WINAPI DesiredIface::Release() { return s->Release(); }
 HRESULT WINAPI DesiredIface::GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) { return s->get_desired(time, duration); }
@@ -1123,9 +1126,6 @@ static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMF
     if (align > 0x100000u || (align & (align + 1))) return E_INVALIDARG;   /* MF_xBYTE_ALIGNMENT: 2^n - 1, capped at 1 MiB */
     return create_memory_buffer(max, align < 15 ? 15 : align, out);
 }
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
 static WINAPI TT_NOSP HRESULT tt_MFCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
     return tt_rtwq_create_async_result(obj, cb, state, out);
@@ -3018,7 +3018,7 @@ class MFPropertyStore final : public tt::Com<MFPropertyStore, IPropertyStore_> {
     std::vector<Entry> items_;
 public:
     ~MFPropertyStore() { for (auto &e : items_) if (e.val) e.val->drop(); items_.clear(); pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;

@@ -490,7 +490,7 @@ template <class T> inline const T *dcomp_ref_ptr(const T &r)
     __asm__("" : "+r"(p));
     return p;
 }
-static bool WINAPI TT_NOSP __attribute__((noinline)) dcomp_copy_in(void *dst, const void *src, size_t n)
+static bool WINAPI TT_NOSP __attribute__((noinline, noipa)) dcomp_copy_in(void *dst, const void *src, size_t n)
 {
     if (!n) return true;
     if (!src) return false;
@@ -1035,9 +1035,9 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (__builtin_expect(!r, 0)) release_zero(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_POINTER;
         if (gid == IID_IUnknown || gid == IID_IDXGIObject || gid == IID_IDXGIDeviceSubObject || gid == IID_IDXGISwapChain || gid == IID_IDXGISwapChain1
@@ -1483,10 +1483,10 @@ struct SwapChain final : IDXGISwapChain4_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI SetBackgroundColor(const RGBA *c) override { RGBA col; if (!dcomp_read(c, &col)) return E_INVALIDARG; Lock l; bg = col; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetBackgroundColor(const RGBA *c) override { RGBA col; if (!dcomp_read(c, &col)) return E_INVALIDARG; Lock l; bg = col; return S_OK; }
     HRESULT WINAPI TT_NOSP GetBackgroundColor(RGBA *c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
+        if (!c) return E_INVALIDARG;
         RGBA col;
         { Lock l; col = bg; }
         return tt_poke_copy(c, &col, sizeof col) ? S_OK : E_INVALIDARG;
@@ -2465,8 +2465,8 @@ HRESULT WINAPI core_animation(Core *c, void **out);
 std::shared_ptr<const Curve> curve_of(void *animation, Core *c);
 HRESULT WINAPI core_effect_group(Core *c, void **out);
 HRESULT WINAPI core_filter_effect(Core *c, FilterKind kind, void **out);
-HRESULT WINAPI core_xform(Core *c, XKind kind, bool d3, void **out);
-HRESULT WINAPI core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
+HRESULT WINAPI __attribute__((noinline, noipa)) core_xform(Core *c, XKind kind, bool d3, void **out);
+HRESULT WINAPI __attribute__((noinline, noipa)) core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
 
 #define TT_DEV2_COMMON \
     ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); } \
@@ -2477,17 +2477,17 @@ HRESULT WINAPI core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, voi
     HRESULT WINAPI TT_NOSP GetFrameStatistics(FrameStats *s) override { return core_stats(s); } \
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, core->d3d, w, h, f, a, false, (void **)out); } \
     HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, core->d3d, w, h, f, a, true, (void **)out); } \
-    HRESULT WINAPI CreateTranslateTransform(void **out) override { return core_xform(core, X_TRANSLATE, false, out); } \
-    HRESULT WINAPI CreateScaleTransform(void **out) override { return core_xform(core, X_SCALE, false, out); } \
-    HRESULT WINAPI CreateRotateTransform(void **out) override { return core_xform(core, X_ROTATE, false, out); } \
-    HRESULT WINAPI CreateSkewTransform(void **out) override { return core_xform(core, X_SKEW, false, out); } \
-    HRESULT WINAPI CreateMatrixTransform(void **out) override { return core_xform(core, X_MATRIX, false, out); } \
-    HRESULT WINAPI CreateTransformGroup(tt::IUnknown **in, UINT n, void **out) override { return core_xform_group(core, in, n, false, out); } \
-    HRESULT WINAPI CreateTranslateTransform3D(void **out) override { return core_xform(core, X_TRANSLATE, true, out); } \
-    HRESULT WINAPI CreateScaleTransform3D(void **out) override { return core_xform(core, X_SCALE, true, out); } \
-    HRESULT WINAPI CreateRotateTransform3D(void **out) override { return core_xform(core, X_ROTATE, true, out); } \
-    HRESULT WINAPI CreateMatrixTransform3D(void **out) override { return core_xform(core, X_MATRIX, true, out); } \
-    HRESULT WINAPI CreateTransform3DGroup(tt::IUnknown **in, UINT n, void **out) override { return core_xform_group(core, in, n, true, out); } \
+    HRESULT WINAPI TT_NOSP CreateTranslateTransform(void **out) override { return core_xform(core, X_TRANSLATE, false, out); } \
+    HRESULT WINAPI TT_NOSP CreateScaleTransform(void **out) override { return core_xform(core, X_SCALE, false, out); } \
+    HRESULT WINAPI TT_NOSP CreateRotateTransform(void **out) override { return core_xform(core, X_ROTATE, false, out); } \
+    HRESULT WINAPI TT_NOSP CreateSkewTransform(void **out) override { return core_xform(core, X_SKEW, false, out); } \
+    HRESULT WINAPI TT_NOSP CreateMatrixTransform(void **out) override { return core_xform(core, X_MATRIX, false, out); } \
+    HRESULT WINAPI TT_NOSP CreateTransformGroup(tt::IUnknown **in, UINT n, void **out) override { return core_xform_group(core, in, n, false, out); } \
+    HRESULT WINAPI TT_NOSP CreateTranslateTransform3D(void **out) override { return core_xform(core, X_TRANSLATE, true, out); } \
+    HRESULT WINAPI TT_NOSP CreateScaleTransform3D(void **out) override { return core_xform(core, X_SCALE, true, out); } \
+    HRESULT WINAPI TT_NOSP CreateRotateTransform3D(void **out) override { return core_xform(core, X_ROTATE, true, out); } \
+    HRESULT WINAPI TT_NOSP CreateMatrixTransform3D(void **out) override { return core_xform(core, X_MATRIX, true, out); } \
+    HRESULT WINAPI TT_NOSP CreateTransform3DGroup(tt::IUnknown **in, UINT n, void **out) override { return core_xform_group(core, in, n, true, out); } \
     HRESULT WINAPI CreateEffectGroup(void **out) override { return core_effect_group(core, out); } \
     HRESULT WINAPI CreateRectangleClip(IDCompRectClip **out) override { return core_clip(core, out); } \
     HRESULT WINAPI CreateAnimation(void **out) override { return core_animation(core, out); }

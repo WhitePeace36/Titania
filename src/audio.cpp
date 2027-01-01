@@ -3722,7 +3722,7 @@ class Clock2 final : public tt::Com<Clock2, IAudioClock2> {
 public:
     Clock2(tt::IUnknown *clock, AudioClient *c) : clock_(clock), c_(c) { clock_->AddRef(); }
     ~Clock2() { clock_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;

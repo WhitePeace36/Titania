@@ -1675,7 +1675,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     }
     struct FaceRefTearOff final : IDWriteFontFaceReference1 {
         FontFace *p = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI TT_NOSP Release() override { return p->Release(); }
         HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **fontface) override
@@ -1788,7 +1788,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     };
     FaceRefTearOff face_ref_;
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -3550,7 +3550,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
     struct List2TearOff : IDWriteFontList2 {
         FontFamilyObj *p;
         explicit List2TearOff(FontFamilyObj *parent) : p(parent) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI TT_NOSP Release() override { return p->Release(); }
         HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override { return p->GetFontCollection(c); }

@@ -2241,12 +2241,13 @@ WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other
     }
     return r;
 }
-void tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD), HWND h, UINT m, UINT_PTR id, DWORD time)
+void TT_NOSP tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD), HWND h, UINT m, UINT_PTR id, DWORD time)
 {
     void *wact = nullptr;
     ULONG_PTR act_cookie = 0;
     bool caller_empty = false;
-    bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
+    bool act_pushed = w && __builtin_expect(__atomic_load_n(&win_actctx_count, __ATOMIC_RELAXED) || ::tt_actctx_used, 0) &&
+                      actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
     if (act_pushed) {
         tt::UnwindUndo act_undo((void *)(uintptr_t)act_cookie, [](void *ck) { ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
         { tt::AppCall app; proc(h, m, id, time); }
@@ -2850,17 +2851,21 @@ static void mm_snapshot(int out[4])
     memcpy(out, spi_mm, sizeof spi_mm);
     pthread_mutex_unlock(&access_lock);
 }
-static WINAPI __attribute__((noinline)) int get_system_metrics_display_ms(int i)
+static WINAPI TT_NOSP __attribute__((noinline)) int get_system_metrics_display_ms(int i)
 {
-    auto interactive = []() -> bool { return !tt_thread_has_teb() || is_interactive_winsta(); };
-    auto primary_rect = [&]() -> RECT { return interactive() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 }; };
+    bool inter = !tt_thread_has_teb_ms() || is_interactive_winsta();
     switch (i) {
-    case 0: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXSCREEN (Win11 26100 preserves LastError: sweep136, S141-WO-26) */
-    case 1: { RECT p = primary_rect(); return p.bottom - p.top; }   /* SM_CYSCREEN */
-    case 16: { RECT p = primary_rect(); return p.right - p.left; }  /* SM_CXFULLSCREEN: a maximized window's client area */
-    case 76: case 77: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 76 ? v.left : v.top; }
-    case 78: case 79: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
-    case 80: return interactive() ? tt_wl_monitor_count() : 1;      /* SM_CMONITORS */
+    case 0: case 1: case 16: {
+        RECT p = inter ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 };
+        return i == 1 ? (p.bottom - p.top) : (p.right - p.left);   /* SM_CXSCREEN/SM_CYSCREEN/SM_CXFULLSCREEN (Win11 26100 preserves LastError: sweep136, S141-WO-26) */
+    }
+    case 76: case 77: case 78: case 79: {
+        RECT v = inter ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 };
+        if (i == 76) return v.left;
+        if (i == 77) return v.top;
+        return i == 78 ? (v.right - v.left) : (v.bottom - v.top);
+    }
+    case 80: return inter ? tt_wl_monitor_count() : 1;      /* SM_CMONITORS */
     }
     return 0;
 }

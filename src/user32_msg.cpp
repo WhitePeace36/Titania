@@ -1832,7 +1832,53 @@ static void drain_internal(struct tt_msgq *q)
         run_internal(&m);
     }
 }
+extern bool tt_process_is_shutting_down(void);
 struct MsgWaitOwner { tt_thread *t; MsgWaitOwner *next; };
+static constexpr unsigned MSG_WAIT_POOL_CAP = 64;
+static MsgWaitOwner *g_msg_wait_pool[MSG_WAIT_POOL_CAP];
+static int32_t g_msg_wait_pool_n = 0;
+static uint32_t g_msg_wait_pool_hint = 0;
+static MsgWaitOwner *msg_wait_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_msg_wait_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_msg_wait_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < MSG_WAIT_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (MSG_WAIT_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_msg_wait_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (MsgWaitOwner *o = __atomic_exchange_n(&g_msg_wait_pool[idx], (MsgWaitOwner *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_msg_wait_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_msg_wait_pool_hint, idx, __ATOMIC_RELAXED);
+            return o;
+        }
+    }
+    return nullptr;
+}
+static bool msg_wait_pool_try_push(MsgWaitOwner *o)
+{
+    if (!o || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_msg_wait_pool_n, __ATOMIC_RELAXED) >= (int32_t)MSG_WAIT_POOL_CAP) return false;
+    o->t = nullptr;
+    o->next = nullptr;
+    unsigned start = __atomic_load_n(&g_msg_wait_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < MSG_WAIT_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (MSG_WAIT_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_msg_wait_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        MsgWaitOwner *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_msg_wait_pool[idx], &exp, o, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_msg_wait_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_msg_wait_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static void msg_wait_recycle(MsgWaitOwner *o)
+{
+    if (!o) return;
+    if (!msg_wait_pool_try_push(o)) delete o;
+}
 static MsgWaitOwner *g_msg_wait_retired = nullptr;
 static void msg_wait_drain_retired(void);
 TT_RETIRE_DRAIN_HOOK(g_msg_wait_drain_hook, msg_wait_drain_retired)
@@ -1863,14 +1909,17 @@ static void msg_wait_drain_retired(void)
     }
     while (list) {
         MsgWaitOwner *cur = list;
+        tt_thread *t = nullptr;
+        bool recycled = false;
         {
             tt::NoStop ns;
             list = cur->next;
             repush.held(list);
+            t = cur->t;
             cur->next = nullptr;
+            recycled = msg_wait_pool_try_push(cur);
         }
-        tt_thread *t = cur->t;
-        delete cur;
+        if (!recycled) delete cur;
         if (t) tt_thread_unref(t);
     }
     repush.end();
@@ -1887,7 +1936,7 @@ static void msg_wait_owner_leave(void *p)
         tt_retire_drain_mark(&g_msg_wait_drain_hook);
     } else {
         tt_thread *t = o->t;
-        delete o;
+        msg_wait_recycle(o);
         if (t) tt_thread_unref(t);
     }
 }
@@ -1914,16 +1963,19 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
     MsgWaitOwner *wait_o = nullptr;
     void *idle_s = nullptr;
     if (idle_counted) {
-        wait_o = new (std::nothrow) MsgWaitOwner{ me, nullptr };
+        tt_nosuspend_enter();
+        wait_o = msg_wait_pool_try_pop();
+        if (!wait_o) wait_o = new (std::nothrow) MsgWaitOwner{};
         if (wait_o) {
-            tt_nosuspend_enter();
+            wait_o->t = me;
+            wait_o->next = nullptr;
             tt_thread_ref(me);
             __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
             on_wait.held(wait_o);
             idle_s = idle_enter();
             on_idle.held(idle_s);
-            tt_nosuspend_leave();
         }
+        tt_nosuspend_leave();
     }
     uint64_t cur0 = (ms == INFINITE || ms == 0) ? 0ull : now_100ns();
     uint64_t deadline = (ms == INFINITE) ? ~0ull : (ms == 0 ? 0ull : cur0 + (uint64_t)ms * 10000ull);
@@ -2051,7 +2103,7 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         tt_nosuspend_enter();
         on_wait.end();
         __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
-        delete wait_o;
+        msg_wait_recycle(wait_o);
         tt_thread_unref(me);
         tt_nosuspend_leave();
     }

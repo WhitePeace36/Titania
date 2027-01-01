@@ -9,6 +9,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/mem_block.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -98,6 +99,99 @@ inline bool copy_value(const Value &src, Value *dst)
     memcpy(&dst->g, &src.g, sizeof(dst->g));
     if (dst->vt == T_UNKNOWN && dst->unk_box) dst->unk_box->pin();
     return true;
+}
+static inline __attribute__((always_inline)) Value *find_item(std::vector<std::pair<GUID, Value>> *items, const GUID &k)
+{
+    for (auto &i : *items) if (guid_eq(i.first, k)) return &i.second;
+    return nullptr;
+}
+static WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT get_len_ms(
+    tt::CallMutex *lock, std::vector<std::pair<GUID, Value>> *items, const GUID *pk, DWORD vt, UINT *out, bool is_str)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    UINT sz = 0;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != vt) return MF_E_INVALIDTYPE;
+        size_t nb = v->bytes.size();
+        sz = is_str ? (nb >= 2 ? (UINT)(nb / 2 - 1) : 0u) : (UINT)nb;
+    }
+    if (out && !tt_probe_poke_copy(out, &sz, sizeof(sz))) return E_POINTER;
+    return S_OK;
+}
+static WINAPI __attribute__((noinline, cold, noipa)) HRESULT get_bytes_large_ms(
+    tt::CallMutex *lock, std::vector<std::pair<GUID, Value>> *items, const GUID *key, DWORD vt,
+    void *buf, UINT size, UINT *out_len, bool is_str)
+{
+    uint8_t *heap_buf = nullptr;
+    tt::UnwindUndo heap_undo((void *)nullptr, [](void *p) { if (p && !tt_unwind_ending) delete[] static_cast<uint8_t *>(p); });
+    size_t nb = 0;
+    UINT out_val = 0;
+    bool too_small = false;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, *key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != vt) return MF_E_INVALIDTYPE;
+        nb = v->bytes.size();
+        size_t need = is_str ? (nb / 2) : nb;
+        out_val = is_str ? (need ? (UINT)(need - 1) : 0u) : (UINT)nb;
+        if (!buf || size < need) {
+            too_small = true;
+        } else if (nb > 0) {
+            heap_buf = new (std::nothrow) uint8_t[nb];
+            if (!heap_buf) return E_OUTOFMEMORY;
+            heap_undo.held(heap_buf);
+            memcpy(heap_buf, v->bytes.data(), nb);
+        }
+    }
+    HRESULT hr = S_OK;
+    if (out_len && !tt_probe_poke_copy(out_len, &out_val, sizeof(out_val))) hr = E_POINTER;
+    else if (too_small) hr = E_NOT_SUFFICIENT_BUFFER;
+    else if (nb > 0 && !tt_probe_poke_copy(buf, heap_buf, nb)) hr = E_POINTER;
+    if (heap_buf) {
+        tt::NoStop ns;
+        heap_undo.end();
+        delete[] heap_buf;
+    }
+    return hr;
+}
+static WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT get_bytes_ms(
+    tt::CallMutex *lock, std::vector<std::pair<GUID, Value>> *items, const GUID *pk, DWORD vt,
+    void *buf, UINT size, UINT *out_len, bool is_str)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    alignas(16) uint8_t small[512];
+    size_t nb = 0;
+    UINT out_val = 0;
+    bool too_small = false;
+    bool need_large = false;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != vt) return MF_E_INVALIDTYPE;
+        nb = v->bytes.size();
+        size_t need = is_str ? (nb / 2) : nb;
+        out_val = is_str ? (need ? (UINT)(need - 1) : 0u) : (UINT)nb;
+        if (!buf || size < need) {
+            too_small = true;
+        } else if (nb > sizeof(small)) {
+            need_large = true;
+        } else if (nb > 0) {
+            tt_block_move(small, v->bytes.data(), nb);
+        }
+    }
+    if (__builtin_expect(need_large, 0))
+        return get_bytes_large_ms(lock, items, &key, vt, buf, size, out_len, is_str);
+    if (out_len && !tt_probe_poke_copy(out_len, &out_val, sizeof(out_val))) return E_POINTER;
+    if (too_small) return E_NOT_SUFFICIENT_BUFFER;
+    if (nb > 0 && !tt_probe_poke_copy(buf, small, nb)) return E_POINTER;
+    return S_OK;
 }
 /* PROPVARIANT -> Value; false for types attribute stores do not hold or fault/OOM */
 inline bool from_prop(const PROPVARIANT &p, Value *v, HRESULT *err = nullptr)
@@ -482,26 +576,13 @@ public:
     {
         return get_scalar_ms(k, T_GUID, value, sizeof(*value));
     }
-    HRESULT WINAPI GetStringLength(const GUID &k, UINT *len) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetStringLength(const GUID &k, UINT *len) override
     {
-        Value v; HRESULT hr = get(k, T_STRING, &v);
-        if (hr >= 0 && len) {
-            UINT cch = v.bytes.size() >= 2 ? (UINT)(v.bytes.size() / 2 - 1) : 0u;
-            if (!tt_probe_poke_copy(len, &cch, sizeof(cch))) return E_POINTER;
-        }
-        return hr;
+        return get_len_ms(&lock_, &items_, tt_refiid_ptr(k), T_STRING, len, true);
     }
-    HRESULT WINAPI GetString(const GUID &k, WCHAR *buf, UINT size, UINT *len) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetString(const GUID &k, WCHAR *buf, UINT size, UINT *len) override
     {
-        Value v;
-        HRESULT hr = get(k, T_STRING, &v);
-        if (hr < 0) return hr;
-        UINT n = (UINT)(v.bytes.size() / 2);
-        UINT cch = n ? n - 1 : 0u;
-        if (len && !tt_probe_poke_copy(len, &cch, sizeof(cch))) return E_POINTER;
-        if (!buf || size < n) return E_NOT_SUFFICIENT_BUFFER;
-        if (!v.bytes.empty() && !tt_probe_poke_copy(buf, v.bytes.data(), v.bytes.size())) return E_POINTER;
-        return S_OK;
+        return get_bytes_ms(&lock_, &items_, tt_refiid_ptr(k), T_STRING, buf, size, len, true);
     }
     HRESULT WINAPI GetAllocatedString(const GUID &k, WCHAR **out, UINT *len) override
     {
@@ -527,25 +608,13 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetBlobSize(const GUID &k, UINT *size) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetBlobSize(const GUID &k, UINT *size) override
     {
-        Value v; HRESULT hr = get(k, T_BLOB, &v);
-        if (hr >= 0 && size) {
-            UINT sz = (UINT)v.bytes.size();
-            if (!tt_probe_poke_copy(size, &sz, sizeof(sz))) return E_POINTER;
-        }
-        return hr;
+        return get_len_ms(&lock_, &items_, tt_refiid_ptr(k), T_BLOB, size, false);
     }
-    HRESULT WINAPI GetBlob(const GUID &k, BYTE *buf, UINT size, UINT *got) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetBlob(const GUID &k, BYTE *buf, UINT size, UINT *got) override
     {
-        Value v;
-        HRESULT hr = get(k, T_BLOB, &v);
-        if (hr < 0) return hr;
-        UINT sz = (UINT)v.bytes.size();
-        if (got && !tt_probe_poke_copy(got, &sz, sizeof(sz))) return E_POINTER;
-        if (!buf || size < v.bytes.size()) return E_NOT_SUFFICIENT_BUFFER;
-        if (!v.bytes.empty() && !tt_probe_poke_copy(buf, v.bytes.data(), v.bytes.size())) return E_POINTER;
-        return S_OK;
+        return get_bytes_ms(&lock_, &items_, tt_refiid_ptr(k), T_BLOB, buf, size, got, false);
     }
     HRESULT WINAPI GetAllocatedBlob(const GUID &k, BYTE **out, UINT *size) override
     {

@@ -930,7 +930,7 @@ struct Multithread final : tt::Com<Multithread, ID2D1Multithread> {
     Factory *f;
     explicit Multithread(Factory *f_) : f(f_) { f->AddRef(); }
     ~Multithread() { f->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     BOOL WINAPI GetMultithreadProtected() override { return f->mt; }
     void WINAPI Enter() override
     {

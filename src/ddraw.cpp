@@ -501,10 +501,10 @@ struct W32 {
 };
 W32 w32;
 #define DD_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
-void w32_load()
+static bool g_w32_done;
+static WINAPI __attribute__((noinline, cold)) void w32_load_ms()
 {
-    static bool done;
-    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g_w32_done, __ATOMIC_ACQUIRE)) return;
 #define U(fn) w32.fn = (decltype(w32.fn))DD_CACHED_BUILTIN("user32", #fn)
 #define G(fn) w32.fn = (decltype(w32.fn))DD_CACHED_BUILTIN("gdi32", #fn)
 #define K(fn) w32.fn = (decltype(w32.fn))DD_CACHED_BUILTIN("kernel32", #fn)
@@ -522,7 +522,11 @@ void w32_load()
 #undef U
 #undef G
 #undef K
-    __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_w32_done, true, __ATOMIC_RELEASE);
+}
+static inline __attribute__((always_inline)) void w32_load()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_w32_done, __ATOMIC_ACQUIRE), 0)) w32_load_ms();
 }
 
 /* Real Windows ddraw.dll keeps COM vtables in writable .data; copy each class vtable once into a PAGE_READWRITE page. */
@@ -944,7 +948,7 @@ public:
     HRESULT WINAPI GetPixelFormat(DDPIXELFORMAT *pf) override;
     HRESULT WINAPI GetSurfaceDesc(DDSD2 *d) override;
     HRESULT WINAPI Initialize(void *, DDSD2 *) override { return DDERR_ALREADYINITIALIZED; }
-    HRESULT WINAPI IsLost() override;
+    HRESULT WINAPI TT_NOSP IsLost() override;
     HRESULT WINAPI Lock(RECT *r, DDSD2 *d, DWORD flags, HANDLE ev) override;
     HRESULT WINAPI ReleaseDC(HDC dc) override;
     HRESULT WINAPI Restore() override;
@@ -1349,8 +1353,8 @@ public:
     HRESULT WINAPI GetFourCCCodes(DWORD *n, DWORD *codes) override;
     HRESULT WINAPI GetGDISurface(void **out) override;
     HRESULT WINAPI GetMonitorFrequency(DWORD *f) override;
-    HRESULT WINAPI GetScanLine(DWORD *l) override;
-    HRESULT WINAPI GetVerticalBlankStatus(BOOL *b) override;
+    HRESULT WINAPI TT_NOSP GetScanLine(DWORD *l) override;
+    HRESULT WINAPI TT_NOSP GetVerticalBlankStatus(BOOL *b) override;
     HRESULT WINAPI Initialize(GUID *g) override;
     HRESULT WINAPI RestoreDisplayMode() override;
     HRESULT WINAPI SetCooperativeLevel(HWND h, DWORD flags) override;
@@ -1482,10 +1486,8 @@ void *dd_iface(DirectDraw *d, int ver)
 
 struct Mode { DWORD w, h; };
 /* SJ-WSI-08: Resolve the active monitor for a DirectDraw window instead of hardcoding monitor 0. */
-static int dd_monitor_hwnd(HWND h)
+static WINAPI __attribute__((noinline, cold)) int dd_monitor_hwnd_multi_ms(HWND h, int nmon)
 {
-    int nmon = tt_wl_monitor_count();
-    if (nmon <= 1) return 0;
     if (h) {
         tt_window *w = tt_window_get(h), *slow = w;
         bool step = false;
@@ -1512,7 +1514,13 @@ static int dd_monitor_hwnd(HWND h)
     int f = tt_wl_focus_monitor();
     return (f >= 0 && f < nmon) ? f : 0;
 }
-static int dd_monitor(const DirectDraw *d)
+static WINAPI TT_NOSP __attribute__((noinline, noipa)) int dd_monitor_hwnd(HWND h)
+{
+    int nmon = tt_wl_monitor_count();
+    if (__builtin_expect(nmon <= 1, 1)) return 0;
+    return dd_monitor_hwnd_multi_ms(h, nmon);
+}
+static WINAPI TT_NOSP __attribute__((noinline, noipa)) int dd_monitor(const DirectDraw *d)
 {
     HWND h = d ? d->hwnd : nullptr;
     if (d && !(d->coop & DDSCL_EXCLUSIVE) && !h && d->primary && d->primary->clip && d->primary->clip->hwnd)
@@ -1551,21 +1559,25 @@ int g_applying_mode = 0;
 extern std::vector<DirectDraw *> g_ddraws;
 void lose_all_surfaces();
 /* detect an external ChangeDisplaySettings (via GdiEntry13 display uniqueness); returns true if mode changed */
-bool sync_display_mode_locked()
+static WINAPI __attribute__((noinline, cold, noipa)) bool sync_display_mode_changed_ms(ULONG u)
+{
+    g_disp_uniq = u;
+    g_mode.set = false;
+    lose_all_surfaces();
+    return true;
+}
+static WINAPI TT_NOSP __attribute__((noinline, noipa)) bool sync_display_mode_locked()
 {
     if (g_applying_mode > 0) return false;
     w32_load();
     ULONG u = w32.GdiEntry13 ? w32.GdiEntry13() : 0;
     if (!u) return false;
     if (!g_disp_uniq) { g_disp_uniq = u; return false; }
-    if (u == g_disp_uniq) return false;
-    g_disp_uniq = u;
-    g_mode.set = false;
-    lose_all_surfaces();
-    return true;
+    if (__builtin_expect(u == g_disp_uniq, 1)) return false;
+    return sync_display_mode_changed_ms(u);
 }
 /* the mode the application sees now */
-WINAPI void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
+WINAPI __attribute__((noinline, noipa)) void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
 {
     w32_load();
     sync_display_mode_locked();
@@ -4586,7 +4598,7 @@ HRESULT TT_NOSP SurfIface::GetSurfaceDesc(DDSD2 *d)
     { Guard g; desc_out(s, &tmp); }
     return desc_poke(d, tmp, dsize, false) ? DD_OK : DDERR_INVALIDPARAMS;
 }
-static bool excl_fg_lost(DirectDraw *d)
+static WINAPI TT_NOSP __attribute__((noinline, noipa)) bool excl_fg_lost(DirectDraw *d)
 {
     if (!(d->coop & DDSCL_EXCLUSIVE) || !d->hwnd || !w32.GetForegroundWindow) return false;
     HWND fg = w32.GetForegroundWindow();
@@ -4595,7 +4607,7 @@ static bool excl_fg_lost(DirectDraw *d)
     for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
     return true;
 }
-HRESULT SurfIface::IsLost()
+HRESULT TT_NOSP SurfIface::IsLost()
 {
     Guard g;
     sync_display_mode_locked();
@@ -7204,7 +7216,7 @@ template <class B> HRESULT DDImpl<B>::GetMonitorFrequency(DWORD *f)
     return tt_poke(f, refresh_hz(mon)) ? DD_OK : DDERR_INVALIDPARAMS;
 }
 /* scan lines from the unified vblank grid helper (vblank.cpp, TIME-11) */
-WINAPI void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
+static WINAPI TT_NOSP __attribute__((noinline, noipa)) void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
 {
     DWORD w, h, bpp;
     current_mode(d, &w, &h, &bpp);
@@ -7212,22 +7224,23 @@ WINAPI void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
     tt_vblank_scanline(dd_monitor(d), h, &l, in_vb);
     *line = l;
 }
-template <class B> __attribute__((no_stack_protector)) HRESULT DDImpl<B>::GetScanLine(DWORD *l)
+template <class B> HRESULT TT_NOSP DDImpl<B>::GetScanLine(DWORD *l)
 {
-    if (!l || !tt_mem_writable(l, sizeof(*l))) return DDERR_INVALIDPARAMS;
+    if (!l) return DDERR_INVALIDPARAMS;
     DWORD line = 0;
     bool vb = false;
     { Guard g; scan_position(d, &line, &vb); }
-    if (!tt_poke(l, line)) return DDERR_INVALIDPARAMS;
+    if (!tt_probe_poke_copy(l, &line, sizeof(line))) return DDERR_INVALIDPARAMS;
     return vb ? DDERR_VERTICALBLANKINPROGRESS : DD_OK;
 }
-template <class B> __attribute__((no_stack_protector)) HRESULT DDImpl<B>::GetVerticalBlankStatus(BOOL *b)
+template <class B> HRESULT TT_NOSP DDImpl<B>::GetVerticalBlankStatus(BOOL *b)
 {
-    if (!b || !tt_mem_writable(b, sizeof(*b))) return DDERR_INVALIDPARAMS;
+    if (!b) return DDERR_INVALIDPARAMS;
     DWORD l = 0;
     bool vb = false;
     { Guard g; scan_position(d, &l, &vb); }
-    return tt_poke(b, (BOOL)(vb ? TRUE : FALSE)) ? DD_OK : DDERR_INVALIDPARAMS;
+    BOOL out = vb ? TRUE : FALSE;
+    return tt_probe_poke_copy(b, &out, sizeof(out)) ? DD_OK : DDERR_INVALIDPARAMS;
 }
 template <class B> HRESULT DDImpl<B>::Initialize(GUID *gd)
 {
