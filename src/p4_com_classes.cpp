@@ -5899,6 +5899,10 @@ public:
         ComBox<_Parameter_> box = adopt_com(p);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         items_.push_back(std::move(box));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -19673,7 +19677,13 @@ public:
             for (auto &p : objs_) {
                 if (p.first == svc_id) { old = std::move(p.second); p.second = std::move(nb); replaced = true; break; }
             }
-            if (!replaced) objs_.emplace_back(svc_id, std::move(nb));
+            if (!replaced) {
+                if (!tt::try_vec_grow(objs_, objs_.size() + 1u)) {
+                    pthread_mutex_unlock(&mu_);
+                    return hr;
+                }
+                objs_.emplace_back(svc_id, std::move(nb));
+            }
             pthread_mutex_unlock(&mu_);
         }
         return hr;

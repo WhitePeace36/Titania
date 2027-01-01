@@ -382,13 +382,29 @@ static LONGLONG now_filetime(void)
 {
     return (LONGLONG)tt_now_ft100();
 }
+static pthread_once_t etw_guid_salt_once = PTHREAD_ONCE_INIT;
+static uint64_t etw_guid_salt_val = 0;
+static bool etw_guid_salt_ready = false;
+static void etw_guid_salt_init(void)
+{
+    uint64_t s = 0;
+    if (syscall(SYS_getrandom, &s, sizeof s, 0) != (long)sizeof s) s = ((uint64_t)getpid() << 32) ^ (uintptr_t)&s;
+    etw_guid_salt_val = s;
+    __atomic_store_n(&etw_guid_salt_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static WINAPI uint64_t etw_guid_salt_slow(void)
+{
+    pthread_once(&etw_guid_salt_once, etw_guid_salt_init);
+    return etw_guid_salt_val;
+}
+static inline uint64_t etw_guid_salt(void)
+{
+    return __builtin_expect(__atomic_load_n(&etw_guid_salt_ready, __ATOMIC_ACQUIRE), 1)
+           ? etw_guid_salt_val : etw_guid_salt_slow();
+}
 static void new_unique_guid(GUID *id)
 {
-    static const uint64_t salt = [] {
-        uint64_t s = 0;
-        if (syscall(SYS_getrandom, &s, sizeof s, 0) != (long)sizeof s) s = (uint64_t)getpid() << 32 ^ (uintptr_t)&s;
-        return s;
-    }();
+    uint64_t salt = etw_guid_salt();
     static uint64_t counter;
     uint64_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
     memcpy(id, &n, 8);
@@ -2758,21 +2774,23 @@ static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULON
                 }
                 if (gp.IsEnable) break;
             }
+            if (!tt::try_vec_grow(list, list.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
             list.push_back(gp);
         }
     }
     ULONG n = (ULONG)list.size() < count ? (ULONG)list.size() : count;
-    std::vector<etw_trace_guid_properties *> snap(n);
+    std::vector<etw_trace_guid_properties *> snap;
     if (n) {
-        if (!tt_mem_readable(arr, (size_t)n * sizeof(*arr))) return ERROR_INVALID_PARAMETER;
-        memcpy(snap.data(), arr, (size_t)n * sizeof(*arr));
+        if (!tt::try_vec_grow(snap, n)) return ERROR_NOT_ENOUGH_MEMORY;
+        snap.resize(n);
+        if (!tt_peek_copy(snap.data(), arr, (size_t)n * sizeof(*arr))) return ERROR_INVALID_PARAMETER;
     }
     for (ULONG i = 0; i < n; i++) {
         if (!snap[i] || !tt_mem_writable(snap[i], sizeof(etw_trace_guid_properties))) return ERROR_INVALID_PARAMETER;
     }
-    *ret = (ULONG)list.size();
+    if (!tt_poke(ret, (ULONG)list.size())) return ERROR_INVALID_PARAMETER;
     for (ULONG i = 0; i < n; i++) {
-        memcpy(snap[i], &list[i], sizeof(etw_trace_guid_properties));
+        if (!tt_poke_copy(snap[i], &list[i], sizeof(etw_trace_guid_properties))) return ERROR_INVALID_PARAMETER;
     }
     return list.size() > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
 }

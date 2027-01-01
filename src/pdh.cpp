@@ -4535,8 +4535,7 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
     if (!h_log || !h_query) return PDH_INVALID_HANDLE_;
     LONGLONG ts = 0;
     if (timestamp) {
-        if (!tt_mem_readable(timestamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
-        memcpy(&ts, timestamp, sizeof(ts));
+        if (!tt_peek_copy(&ts, timestamp, sizeof(ts))) return PDH_INVALID_ARGUMENT_;
     } else {
         ts = (LONGLONG)tt_now_ft100();
     }
@@ -4545,7 +4544,14 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
     DWORD log_type = PDH_LOG_TYPE_CSV_;
     std::vector<std::string> hdr_fields;
     std::vector<std::string> row_fields;
-    hdr_fields.push_back("(PDH-CSV 4.0) (UTC)(0)");
+    if (!tt::try_vec_grow(hdr_fields, 1u) || !tt::try_vec_grow(row_fields, 1u))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    std::string first_hdr;
+    static constexpr const char kHdr0[] = "(PDH-CSV 4.0) (UTC)(0)";
+    if (!tt::try_str_reserve(first_hdr, sizeof(kHdr0) - 1u))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    first_hdr.assign(kHdr0, sizeof(kHdr0) - 1u);
+    hdr_fields.push_back(std::move(first_hdr));
     row_fields.push_back(pdh_format_ts(ts));
     {
         tt::ScopedLock l(pdh_lock);
@@ -4553,22 +4559,40 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
         query *q = as_query_locked(h_query);
         if (!lo || !q) return PDH_INVALID_HANDLE_;
         log_type = lo->log_type;
+        size_t need = 0;
+        if (!tt::checked_add(hdr_fields.size(), q->counters.size(), &need) ||
+            !tt::try_vec_grow(hdr_fields, need) || !tt::try_vec_grow(row_fields, need))
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         for (counter *c : q->counters) {
             if (!c) continue;
-            hdr_fields.push_back(c->full_path);
-            std::string val_s = " ";
+            std::string path_s;
+            if (!c->full_path.empty()) {
+                if (!tt::try_str_reserve(path_s, c->full_path.size()))
+                    return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+                path_s.assign(c->full_path);
+            }
+            char nbuf[64];
+            const char *val_p = " ";
+            size_t val_n = 1;
             if (!c->instances.empty() && c->instances[0].samples > 0) {
                 PDH_FMT_COUNTERVALUE_ fv{};
                 const PDH_RAW_COUNTER_ *r2 = c->instances[0].samples >= 2 ? &c->instances[0].prev : nullptr;
-                char nbuf[64];
+                int nw = 0;
                 if (compute_formatted_from_raw(c->desc, c->scale_factor, PDH_FMT_DOUBLE_, &c->instances[0].cur, r2, &fv) == PDH_CSTATUS_VALID_DATA_) {
-                    snprintf(nbuf, sizeof(nbuf), "%.17g", fv.doubleValue);
-                    val_s = nbuf;
+                    nw = snprintf(nbuf, sizeof(nbuf), "%.17g", fv.doubleValue);
                 } else {
-                    snprintf(nbuf, sizeof(nbuf), "%lld", (long long)c->instances[0].cur.FirstValue);
-                    val_s = nbuf;
+                    nw = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)c->instances[0].cur.FirstValue);
+                }
+                if (nw > 0) {
+                    val_p = nbuf;
+                    val_n = (size_t)nw < sizeof(nbuf) ? (size_t)nw : (sizeof(nbuf) - 1u);
                 }
             }
+            std::string val_s;
+            if (!tt::try_str_reserve(val_s, val_n))
+                return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+            val_s.assign(val_p, val_n);
+            hdr_fields.push_back(std::move(path_s));
             row_fields.push_back(std::move(val_s));
         }
     }

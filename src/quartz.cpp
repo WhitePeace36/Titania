@@ -3286,8 +3286,14 @@ public:
                 tt::ScopedLock al(async_lock_);
                 if (!async_spawning_) {
                     if (!worker_boxes_.empty()) {
-                        abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
-                        worker_boxes_.clear();
+                        if (abandoned_boxes_.empty()) {
+                            abandoned_boxes_.swap(worker_boxes_);
+                        } else if (tt::try_vec_grow(abandoned_boxes_, abandoned_boxes_.size() + worker_boxes_.size())) {
+                            abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
+                            worker_boxes_.clear();
+                        } else {
+                            break;
+                        }
                     }
                     async_dead_ = false;
                     async_spawning_ = true;

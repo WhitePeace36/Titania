@@ -2035,8 +2035,8 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
     if (f) return fail(NTE_BAD_FLAGS);
     obj_lock kl(k.get());
     if (param == 6 /* KP_PERMISSIONS */) {
-        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
-        DWORD v = 0; memcpy(&v, d, 4);
+        DWORD v = 0;
+        if (!tt_peek_copy(&v, d, 4)) return fail(ERROR_INVALID_PARAMETER);
         if ((v & 4u /* CRYPT_EXPORT */) && !(k->flags & CRYPT_EXPORTABLE_)) return fail(NTE_BAD_DATA_);
         return TRUE;
     }
@@ -2045,11 +2045,14 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
             return fail(NTE_BAD_TYPE);
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
         if (param == 11 || param == 12) {
-            if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
-            CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof blob);
-            if (!blob.cbData || blob.cbData > 512u || !blob.pbData || !tt_mem_readable(blob.pbData, blob.cbData))
+            CRYPT_DATA_BLOB_ blob = {};
+            if (!tt_peek_copy(&blob, d, sizeof blob)) return fail(ERROR_INVALID_PARAMETER);
+            if (!blob.cbData || blob.cbData > 512u || !blob.pbData)
                 return fail(ERROR_INVALID_PARAMETER);
-            std::vector<unsigned char> staged(blob.pbData, blob.pbData + blob.cbData);
+            std::vector<unsigned char> staged;
+            if (!tt::try_vec_grow(staged, blob.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            staged.resize(blob.cbData);
+            if (!tt_peek_copy(staged.data(), blob.pbData, blob.cbData)) return fail(ERROR_INVALID_PARAMETER);
             if (param == 11) { k->dh_p = std::move(staged); if (!k->dss_bits) k->dss_bits = (DWORD)(k->dh_p.size() * 8u); }
             else k->dh_g = std::move(staged);
             return TRUE;
@@ -2061,11 +2064,13 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
             ~CleanseU8Vec() { if (!v.empty()) OPENSSL_cleanse(v.data(), v.size()); }
         } w_x{ x_in };
         if (d) {
-            if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
-            CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof blob);
-            if (!blob.cbData || blob.cbData > 512u || !blob.pbData || !tt_mem_readable(blob.pbData, blob.cbData))
+            CRYPT_DATA_BLOB_ blob = {};
+            if (!tt_peek_copy(&blob, d, sizeof blob)) return fail(ERROR_INVALID_PARAMETER);
+            if (!blob.cbData || blob.cbData > 512u || !blob.pbData)
                 return fail(ERROR_INVALID_PARAMETER);
-            x_in.assign(blob.pbData, blob.pbData + blob.cbData);
+            if (!tt::try_vec_grow(x_in, blob.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            x_in.resize(blob.cbData);
+            if (!tt_peek_copy(x_in.data(), blob.pbData, blob.cbData)) return fail(ERROR_INVALID_PARAMETER);
         }
         const auto &pv = k->dh_p, &gv = k->dh_g;
         if (pv.empty() || gv.empty()) return fail(NTE_BAD_KEY_STATE_);
@@ -2114,8 +2119,8 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         return TRUE;
     }
     if (param == 7 /* KP_ALGID */ && k->dh_agreed) {
-        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
-        DWORD new_alg = 0; memcpy(&new_alg, d, 4);
+        DWORD new_alg = 0;
+        if (!tt_peek_copy(&new_alg, d, 4)) return fail(ERROR_INVALID_PARAMETER);
         if (!sym_alg(new_alg)) return fail(NTE_BAD_ALGID);
         unsigned len = sym_keylen(new_alg, 0, k->base);
         if (!len || k->key.size() < len) return fail(NTE_BAD_LEN_);
@@ -2137,12 +2142,16 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */)
             return fail(NTE_BAD_TYPE);
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
-        if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
-        CRYPT_DATA_BLOB_ b = {}; memcpy(&b, d, sizeof b);
-        if (b.cbData > 1024u || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
+        CRYPT_DATA_BLOB_ b = {};
+        if (!tt_peek_copy(&b, d, sizeof b)) return fail(ERROR_INVALID_PARAMETER);
+        if (b.cbData > 1024u || (b.cbData && !b.pbData))
             return fail(ERROR_INVALID_PARAMETER);
         std::vector<unsigned char> staged;
-        if (b.cbData) staged.assign(b.pbData, b.pbData + b.cbData);
+        if (b.cbData) {
+            if (!tt::try_vec_grow(staged, b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            staged.resize(b.cbData);
+            if (!tt_peek_copy(staged.data(), b.pbData, b.cbData)) return fail(ERROR_INVALID_PARAMETER);
+        }
         auto &dst = (param == 21) ? k->client_random : k->server_random;
         dst = std::move(staged);
         if (!k->master_secret.empty()) { OPENSSL_cleanse(k->master_secret.data(), k->master_secret.size()); k->master_secret.clear(); }
@@ -2152,8 +2161,8 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */)
             return fail(NTE_BAD_TYPE);
         struct SCHANNEL_ALG_ { DWORD dwUse; DWORD Algid; DWORD cBits; DWORD dwFlags; DWORD dwReserved; };
-        if (!tt_mem_readable(d, sizeof(SCHANNEL_ALG_))) return fail(ERROR_INVALID_PARAMETER);
-        SCHANNEL_ALG_ sa = {}; memcpy(&sa, d, sizeof sa);
+        SCHANNEL_ALG_ sa = {};
+        if (!tt_peek_copy(&sa, d, sizeof sa)) return fail(ERROR_INVALID_PARAMETER);
         if (sa.cBits == 0 || sa.cBits > 1024u || (sa.cBits % 8u) != 0) return fail(NTE_BAD_DATA_);
         if (sa.dwUse == 0 /* SCHANNEL_MAC_KEY */) { k->schannel_mac_alg = sa.Algid; k->schannel_mac_bits = sa.cBits; return TRUE; }
         if (sa.dwUse == 1 /* SCHANNEL_ENC_KEY */) { k->schannel_enc_alg = sa.Algid; k->schannel_enc_bits = sa.cBits; return TRUE; }
@@ -2163,22 +2172,21 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
     switch (param) {
     case 1: {
         if (!b) return fail(NTE_BAD_TYPE);
-        if (!tt_mem_readable(d, b)) return fail(ERROR_INVALID_PARAMETER);
         unsigned char iv_tmp[16] = {};
-        memcpy(iv_tmp, d, b);
+        if (!tt_peek_copy(iv_tmp, d, b)) return fail(ERROR_INVALID_PARAMETER);
         memcpy(k->iv, iv_tmp, b); sym_reset(k.get()); return TRUE;   /* KP_IV */
     }
     case 4: {                                                                                       /* KP_MODE */
-        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
-        DWORD m; memcpy(&m, d, 4);
+        DWORD m = 0;
+        if (!tt_peek_copy(&m, d, 4)) return fail(ERROR_INVALID_PARAMETER);
         if (!b) return fail(NTE_BAD_TYPE);
         if (m == 3 /* CRYPT_MODE_OFB */) return fail(k->is_dss ? NTE_BAD_DATA_ : 1359 /* ERROR_INTERNAL_ERROR */);
         if (m != 1 && m != 2 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, CFB */
         k->mode = m; k->invalidate_sym_ctx(); sym_reset(k.get()); return TRUE;
     }
     case 3: {
-        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
-        DWORD m; memcpy(&m, d, 4);
+        DWORD m = 0;
+        if (!tt_peek_copy(&m, d, 4)) return fail(ERROR_INVALID_PARAMETER);
         return m == 1 ? TRUE : fail(NTE_BAD_DATA_);   /* KP_PADDING: PKCS5 only */
     }
     case 2: {   /* KP_SALT */
@@ -2192,8 +2200,10 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         size_t want = !k->salt.empty() ? k->salt.size() :
                       ((k->algid == CALG_RC2_ || k->algid == CALG_RC4_) && k->key.size() < 16 ? 11u : 0u);
         if (want) {
-            if (!tt_mem_readable(d, want)) return fail(ERROR_INVALID_PARAMETER);
-            std::vector<unsigned char> staged(d, d + want);
+            std::vector<unsigned char> staged;
+            if (!tt::try_vec_grow(staged, want)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            staged.resize(want);
+            if (!tt_peek_copy(staged.data(), d, want)) return fail(ERROR_INVALID_PARAMETER);
             k->salt = std::move(staged);
             k->invalidate_sym_ctx();
             sym_reset(k.get());
@@ -2202,12 +2212,16 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
     }
     case 10: {   /* KP_SALT_EX */
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
-        if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
-        CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof(blob));
+        CRYPT_DATA_BLOB_ blob = {};
+        if (!tt_peek_copy(&blob, d, sizeof(blob))) return fail(ERROR_INVALID_PARAMETER);
         if (blob.cbData > 24u) return fail(NTE_BAD_DATA_);
-        if (blob.cbData && (!blob.pbData || !tt_mem_readable(blob.pbData, blob.cbData))) return fail(ERROR_INVALID_PARAMETER);
+        if (blob.cbData && !blob.pbData) return fail(ERROR_INVALID_PARAMETER);
         std::vector<unsigned char> staged;
-        if (blob.cbData) staged.assign(blob.pbData, blob.pbData + blob.cbData);
+        if (blob.cbData) {
+            if (!tt::try_vec_grow(staged, blob.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            staged.resize(blob.cbData);
+            if (!tt_peek_copy(staged.data(), blob.pbData, blob.cbData)) return fail(ERROR_INVALID_PARAMETER);
+        }
         k->salt = std::move(staged);
         k->invalidate_sym_ctx();
         sym_reset(k.get());
@@ -2215,8 +2229,8 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
     }
     case 19: {   /* KP_EFFECTIVE_KEYLEN */
         if (k->algid != CALG_RC2_) return fail(NTE_BAD_TYPE);
-        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
-        DWORD eb = 0; memcpy(&eb, d, 4);
+        DWORD eb = 0;
+        if (!tt_peek_copy(&eb, d, 4)) return fail(ERROR_INVALID_PARAMETER);
         if (eb < 1u || eb > 1024u) return fail(NTE_BAD_DATA_);
         if (k->base && eb > 40u) return fail(NTE_BAD_DATA_);
         k->eff_bits = eb; k->invalidate_sym_ctx(); sym_reset(k.get()); return TRUE;
@@ -2691,10 +2705,46 @@ void sf_des_key56(const BYTE *s, BYTE k[8])
     for (int i = 0; i < 8; i++) k[i] = (BYTE)(k[i] << 1);
 }
 
+static pthread_once_t sf_des_once = PTHREAD_ONCE_INIT;
+static EVP_CIPHER *sf_des_cached = nullptr;
+static bool sf_des_ready = false;
+static void sf_des_init(void)
+{
+    sf_des_cached = cr::cipher_fetch("DES-ECB");
+    __atomic_store_n(&sf_des_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static WINAPI EVP_CIPHER *sf_des_get_slow(void)
+{
+    pthread_once(&sf_des_once, sf_des_init);
+    return sf_des_cached;
+}
+static inline EVP_CIPHER *sf_des_get(void)
+{
+    return __builtin_expect(__atomic_load_n(&sf_des_ready, __ATOMIC_ACQUIRE), 1) ? sf_des_cached : sf_des_get_slow();
+}
+
+static pthread_once_t sf_md4_once = PTHREAD_ONCE_INIT;
+static EVP_MD *sf_md4_cached = nullptr;
+static bool sf_md4_ready = false;
+static void sf_md4_init(void)
+{
+    sf_md4_cached = cr::md_fetch("MD4");
+    __atomic_store_n(&sf_md4_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static WINAPI EVP_MD *sf_md4_get_slow(void)
+{
+    pthread_once(&sf_md4_once, sf_md4_init);
+    return sf_md4_cached;
+}
+static inline EVP_MD *sf_md4_get(void)
+{
+    return __builtin_expect(__atomic_load_n(&sf_md4_ready, __ATOMIC_ACQUIRE), 1) ? sf_md4_cached : sf_md4_get_slow();
+}
+
 /* one DES-ECB block; in and out may alias */
 bool sf_des_block(const BYTE *key7, const BYTE *in, BYTE *out, bool enc)
 {
-    static EVP_CIPHER *const des = cr::cipher_fetch("DES-ECB");
+    EVP_CIPHER *des = sf_des_get();
     if (!des) return false;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) return false;
@@ -2715,7 +2765,7 @@ bool sf_des_block(const BYTE *key7, const BYTE *in, BYTE *out, bool enc)
 
 bool sf_md4(const void *data, size_t n, BYTE out[16])
 {
-    static EVP_MD *const md4 = cr::md_fetch("MD4");
+    EVP_MD *md4 = sf_md4_get();
     unsigned int len = 0;
     if (md4 && EVP_Digest(data, n, out, &len, md4, nullptr) == 1 && len == 16) return true;
     ERR_clear_error();
@@ -2728,12 +2778,14 @@ bool sf_wr(void *p, size_t n) { return p && tt_mem_writable(p, n); }
 /* two DES blocks (16 bytes) with a 14-byte key: block 0 with key[0..6], block 1 with key[7..13] */
 static WINAPI __attribute__((noinline)) NTSTATUS_ sf_des2(const BYTE *in, const BYTE *key14, BYTE *out, bool enc)
 {
-    if (!sf_rd(in, 16) || !sf_rd(key14, 14) || !sf_wr(out, 16)) return ST_UNSUCCESSFUL;
     BYTE key[14], buf[16];
-    memcpy(key, key14, sizeof key);
-    memcpy(buf, in, sizeof buf);
+    if (!in || !key14 || !out || !tt_peek_copy(key, key14, sizeof key) || !tt_peek_copy(buf, in, sizeof buf)) {
+        explicit_bzero(key, sizeof key);
+        explicit_bzero(buf, sizeof buf);
+        return ST_UNSUCCESSFUL;
+    }
     bool ok = sf_des_block(key, buf, buf, enc) && sf_des_block(key + 7, buf + 8, buf + 8, enc);
-    if (ok) memcpy(out, buf, sizeof buf);
+    if (ok && !tt_poke_copy(out, buf, sizeof buf)) ok = false;
     explicit_bzero(key, sizeof key);
     explicit_bzero(buf, sizeof buf);
     return ok ? ST_OK : ST_UNSUCCESSFUL;

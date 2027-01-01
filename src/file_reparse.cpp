@@ -336,19 +336,38 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
     ULONG room = data - fixed, so = rd16(in + 8), sl = rd16(in + 10), po = rd16(in + 12), pl = rd16(in + 14);
     if ((so | sl | po | pl) & 1 || so + sl > room || po + pl > room || !sl) return ST_DATA_INVALID;
     (void)inl;
-    std::u16string s(sl / 2, u'\0');
+    std::u16string s;
+    if (!tt::try_str_reset_resize(s, sl / 2u)) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
     memcpy(&s[0], nb + so, sl);
     while (!s.empty() && !s.back()) s.pop_back();
     if (s.empty()) return ST_DATA_INVALID;
-    std::u16string ps(pl / 2, u'\0');
-    if (pl) { memcpy(&ps[0], nb + po, pl); while (!ps.empty() && !ps.back()) ps.pop_back(); }
+    std::u16string ps;
+    if (pl) {
+        if (!tt::try_str_reset_resize(ps, pl / 2u)) return (NTSTATUS)0xC0000017;
+        memcpy(&ps[0], nb + po, pl);
+        while (!ps.empty() && !ps.back()) ps.pop_back();
+    }
     bool relative = tag == TAG_SYMLINK && (rd32(in + 16) & 1);
     char *u8 = tt_w2u((const WCHAR *)s.c_str(), -1);
-    std::string orig_sub = u8 ? u8 : "";
+    if (!u8) return (NTSTATUS)0xC0000017;
+    std::string orig_sub;
+    size_t u8_len = strlen(u8);
+    if (u8_len) {
+        if (!tt::try_str_reset_resize(orig_sub, u8_len)) { free(u8); return (NTSTATUS)0xC0000017; }
+        memcpy(&orig_sub[0], u8, u8_len);
+    }
     free(u8);
-    char *p8 = ps.empty() ? nullptr : tt_w2u((const WCHAR *)ps.c_str(), -1);
-    std::string orig_print = p8 ? p8 : "";
-    free(p8);
+    std::string orig_print;
+    if (!ps.empty()) {
+        char *p8 = tt_w2u((const WCHAR *)ps.c_str(), -1);
+        if (!p8) return (NTSTATUS)0xC0000017;
+        size_t p8_len = strlen(p8);
+        if (p8_len) {
+            if (!tt::try_str_reset_resize(orig_print, p8_len)) { free(p8); return (NTSTATUS)0xC0000017; }
+            memcpy(&orig_print[0], p8, p8_len);
+        }
+        free(p8);
+    }
     std::string w = orig_sub;
     if (relative) {
         if ((w.size() > 1 && w[1] == ':') || w.find('/') != std::string::npos ||

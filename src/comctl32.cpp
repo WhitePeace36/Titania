@@ -2246,16 +2246,17 @@ static void cbe_text_out(const std::u16string &s, void *buf, int cap, bool ansi)
     if (!buf || cap <= 0) return;
     if (!ansi) {
         size_t n = std::min<size_t>(s.size(), (size_t)(cap - 1));
+        WCHAR nul = 0;
         if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return;
-        if (n) memcpy(buf, s.data(), n * sizeof(WCHAR));
-        ((WCHAR *)buf)[n] = 0;
+        if (n && !tt_poke_copy(buf, s.data(), n * sizeof(WCHAR))) return;
+        (void)tt_poke_copy((WCHAR *)buf + n, &nul, sizeof(nul));
     } else {
         size_t lim = std::min<size_t>((size_t)cap, s.size() * 4 + 1);
-        std::string tmp(lim, '\0');
-        tt_utf16_to_acp_cut((const WCHAR *)s.data(), s.size(), tmp.data(), lim);
+        std::string tmp;
+        if (!tt::try_str_reset_resize(tmp, lim)) return;
+        tt_utf16_to_acp_cut((const WCHAR *)s.data(), s.size(), &tmp[0], lim);
         size_t n = strlen(tmp.c_str());
-        if (!tt_mem_writable(buf, n + 1)) return;
-        memcpy(buf, tmp.c_str(), n + 1);
+        (void)tt_poke_copy(buf, tmp.c_str(), n + 1);
     }
 }
 static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -7169,14 +7170,25 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
 
     if (!hdc || !pszText || !prc) return 0;
     bool calc_only = (dwFlags & DT_CALCRECT_) != 0;
-    if (calc_only ? !tt_mem_writable(prc, sizeof(RECT)) : !tt_mem_readable(prc, sizeof(RECT)))
+    RECT rc = {};
+    if (!tt_peek_copy(&rc, prc, sizeof(RECT)) || (calc_only && !tt_mem_writable(prc, sizeof(RECT))))
         return 0;
 
-    size_t max_chars = (cch == (UINT)-1) ? 65536u : (size_t)cch;
     if (cch != (UINT)-1 && (cch == 0 || cch > (UINT)INT_MAX)) return 0;
-    size_t actual_len = 0;
-    if (!tt_safe_wcsnlen(pszText, max_chars, &actual_len) || actual_len == 0) return 0;
-    int n = (int)std::min(actual_len, (size_t)INT_MAX);
+    std::u16string text_snap;
+    if (cch == (UINT)-1) {
+        if (!tt_peek_guest_wstr(pszText, text_snap) || text_snap.empty()) return 0;
+    } else {
+        size_t actual_len = 0;
+        if (!tt_safe_wcsnlen(pszText, (size_t)cch, &actual_len) || actual_len == 0) return 0;
+        if (!tt::try_str_reset_resize(text_snap, actual_len)) return 0;
+        if (!tt_peek_copy(&text_snap[0], pszText, actual_len * sizeof(WCHAR))) return 0;
+        size_t nul_pos = text_snap.find(u'\0');
+        if (nul_pos != std::u16string::npos) text_snap.resize(nul_pos);
+        if (text_snap.empty()) return 0;
+    }
+    int n = (int)std::min(text_snap.size(), (size_t)INT_MAX);
+    const WCHAR *snap_w = (const WCHAR *)text_snap.c_str();
 
     typedef int (WINAPI *dtw_t)(HDC, LPCWSTR, int, RECT *, UINT);
     typedef int (WINAPI *sbm_t)(HDC, int);
@@ -7197,16 +7209,18 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
     if (!pDtw || !pSbm || !pStc) return 0;
 
     dwFlags &= ~DT_MODIFYSTRING_;
-    if (calc_only)
-        return pDtw(hdc, pszText, n, prc, dwFlags);
+    if (calc_only) {
+        int r = pDtw(hdc, snap_w, n, &rc, dwFlags);
+        if (!tt_poke_copy(prc, &rc, sizeof(RECT))) return 0;
+        return r;
+    }
 
     int old_bk = pSbm(hdc, 1 /* TRANSPARENT */);
     if (old_bk == 0) return 0;
     COLORREF old_clr = pStc(hdc, crText);
 
-    RECT rc = *prc;
     RECT calc = rc;
-    int measured_h = pDtw(hdc, pszText, n, &calc, dwFlags | DT_CALCRECT_);
+    int measured_h = pDtw(hdc, snap_w, n, &calc, dwFlags | DT_CALCRECT_);
     if (measured_h <= 0) {
         pStc(hdc, old_clr);
         pSbm(hdc, old_bk);
@@ -7279,7 +7293,7 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
                     clamp32((int64_t)rc.left - ox64), clamp32((int64_t)rc.top - oy64),
                     clamp32((int64_t)rc.right - ox64), clamp32((int64_t)rc.bottom - oy64)
                 };
-                pDtw(memdc, pszText, n, &drc, dwFlags);
+                pDtw(memdc, snap_w, n, &drc, dwFlags);
 
                 uint8_t *cov = (uint8_t *)malloc((size_t)pixels64);
                 if (cov) {
@@ -7347,12 +7361,12 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
                 clamp32((int64_t)rc.right + ixOffset), clamp32((int64_t)rc.bottom + iyOffset)
             };
             pStc(hdc, crShadow);
-            pDtw(hdc, pszText, n, &srect, dwFlags);
+            pDtw(hdc, snap_w, n, &srect, dwFlags);
         }
     }
 
     pStc(hdc, crText);
-    int ret = pDtw(hdc, pszText, n, &rc, dwFlags);
+    int ret = pDtw(hdc, snap_w, n, &rc, dwFlags);
     pStc(hdc, old_clr);
     pSbm(hdc, old_bk);
     return ret;
@@ -7990,8 +8004,7 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
     }
     if (is_binary) {
         UINT copy = std::min<UINT>(uLen, (UINT)d.size());
-        if (copy && !tt_mem_writable(lpData, copy)) return -1;
-        if (copy) memcpy(lpData, d.data(), copy);
+        if (copy && !tt_poke_copy(lpData, d.data(), copy)) return -1;
         return (int)copy;
     }
     const WCHAR *sw = d.size() >= sizeof(WCHAR) ? (const WCHAR *)d.data() : (const WCHAR *)u"";
@@ -7999,9 +8012,11 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
         size_t full_len = tt_wcslen(sw);
         if (uLen > 0) {
             size_t copy = std::min(full_len, (size_t)(uLen - 1));
-            if (!tt_mem_writable(lpData, (copy + 1) * sizeof(WCHAR))) return -1;
-            if (copy) memcpy(lpData, sw, copy * sizeof(WCHAR));
-            ((WCHAR *)lpData)[copy] = 0;
+            WCHAR nul = 0;
+            if (!tt_mem_writable(lpData, (copy + 1) * sizeof(WCHAR)) ||
+                (copy && !tt_poke_copy(lpData, sw, copy * sizeof(WCHAR))) ||
+                !tt_poke_copy((WCHAR *)lpData + copy, &nul, sizeof(nul)))
+                return -1;
         }
         return (int)full_len;
     } else {
@@ -8010,11 +8025,11 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
         size_t full_len = full_i > 0 ? (size_t)full_i : 0;
         if (uLen > 0) {
             size_t cap = std::min<size_t>((size_t)uLen, full_len + 1);
-            std::string tmp(cap, '\0');
-            tt_utf16_to_acp_cut(sw, wlen, tmp.data(), cap);
+            std::string tmp;
+            if (!tt::try_str_reset_resize(tmp, cap)) return -1;
+            tt_utf16_to_acp_cut(sw, wlen, &tmp[0], cap);
             size_t copy = strlen(tmp.c_str());
-            if (!tt_mem_writable(lpData, copy + 1)) return -1;
-            memcpy(lpData, tmp.c_str(), copy + 1);
+            if (!tt_poke_copy(lpData, tmp.c_str(), copy + 1)) return -1;
         }
         return (int)full_len;
     }

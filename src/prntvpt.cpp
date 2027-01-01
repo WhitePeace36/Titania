@@ -1035,11 +1035,10 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
 
 static WINAPI DWORD tt_GetSchemaVersionThunk(const WCHAR *printer)
 {
-    size_t len = 0;
-    if (!printer || !tt_safe_wcsnlen(printer, 1024, &len) || len == 0) return 0;
-    tt_wstr copy(printer, len);
+    std::u16string copy;
+    if (!printer || !tt_peek_guest_wstr(printer, copy) || copy.empty()) return 0;
     tt_printer_desc d;
-    if (!tt_printer_find(copy.c_str(), &d)) return 0;
+    if (!tt_printer_find((const WCHAR *)copy.c_str(), &d)) return 0;
     return 1;
 }
 

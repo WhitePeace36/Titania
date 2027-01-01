@@ -1008,7 +1008,10 @@ int device_caps_ex_impl(const std::u16string &device, WORD cap, void *out, const
         std::vector<uint8_t> tmp(out_bytes, 0);
         int r = wide ? pDcw((LPCWSTR)device.c_str(), nullptr, cap, (LPWSTR)tmp.data(), dm_ptr)
                      : pDca(dev_a.c_str(), nullptr, cap, (LPSTR)tmp.data(), dm_ptr);
-        if (r >= 0) memcpy(out, tmp.data(), out_bytes);
+        if (r >= 0 && !tt_probe_poke_copy(out, tmp.data(), out_bytes)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return -1;
+        }
         return r;
     }
     return cnt;
@@ -1757,7 +1760,10 @@ static WINAPI BOOL tt_GetCharWidthWOW(HDC hdc, UINT iFirstChar, UINT iLastChar, 
     }
     std::vector<int> widths(count, 0);
     if (!pGcw(hdc, iFirstChar, iLastChar, widths.data())) return FALSE;
-    memcpy(lpBuffer, widths.data(), out_bytes);
+    if (!tt_probe_poke_copy(lpBuffer, widths.data(), out_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2259,9 +2265,17 @@ static WINAPI BOOL tt_UnloadNetworkFonts(ULONG ulFlags)
     std::vector<net_font_item> to_remove;
     {
         tt::ScopedLock l(g_font_emf_lock);
+        size_t unc_count = 0;
+        for (const auto &kv : g_font_tracking) {
+            if (is_unc_path_u16(kv.second.orig_path)) unc_count++;
+        }
+        if (unc_count && !tt::try_vec_grow(to_remove, unc_count)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         for (auto it = g_font_tracking.begin(); it != g_font_tracking.end(); ) {
             if (is_unc_path_u16(it->second.orig_path)) {
-                to_remove.push_back({ it->second.orig_path, it->second.flags, it->second.ref_count });
+                to_remove.push_back({ std::move(it->second.orig_path), it->second.flags, it->second.ref_count });
                 it = g_font_tracking.erase(it);
             } else {
                 ++it;

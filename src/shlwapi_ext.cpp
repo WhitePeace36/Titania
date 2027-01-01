@@ -1699,7 +1699,7 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathW(const WCHAR *file, WCHAR *path,
     HRESULT hr = build_web_folder_path_w(wf, full);
     if (hr < 0) return hr;
     if (full.size() + 1 > path_len) return E_FAIL;
-    memcpy(path, full.c_str(), (full.size() + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(path, full.c_str(), (full.size() + 1) * sizeof(WCHAR))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -1713,18 +1713,31 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathA(const char *file, char *path, D
     if (hr < 0) return hr;
     std::string out = to_a(full.c_str());
     if (out.size() + 1 > path_len) return E_FAIL;
-    memcpy(path, out.c_str(), out.size() + 1);
+    if (!tt_poke_copy(path, out.c_str(), out.size() + 1)) return E_INVALIDARG;
     return S_OK;
 }
 
-static WINAPI TT_NOSP void tt_FixSlashesAndColonW(WCHAR *s)
+static WINAPI void tt_FixSlashesAndColonW(WCHAR *s)
 {
     if (!s) return;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, 32768, &n)) return;
-    if (!tt_mem_writable(s, n * sizeof(WCHAR))) return;
-    for (size_t i = 0; i < n; i++) {
-        if (s[i] == (WCHAR)'/') s[i] = (WCHAR)'\\';
+    WCHAR buf[256];
+    WCHAR *cur = s;
+    for (;;) {
+        uintptr_t addr = (uintptr_t)cur;
+        size_t page_rem_bytes = 4096u - (size_t)(addr & 4095u);
+        size_t chunk = page_rem_bytes >= sizeof(WCHAR) ? (page_rem_bytes / sizeof(WCHAR)) : 1u;
+        if (chunk > 256u) chunk = 256u;
+        if (!tt_probe_peek_copy(buf, cur, chunk * sizeof(WCHAR))) return;
+        size_t count = chunk;
+        bool done = false;
+        bool dirty = false;
+        for (size_t i = 0; i < chunk; i++) {
+            if (buf[i] == 0) { count = i; done = true; break; }
+            if (buf[i] == (WCHAR)'/') { buf[i] = (WCHAR)'\\'; dirty = true; }
+        }
+        if (dirty && !tt_probe_poke_copy(cur, buf, count * sizeof(WCHAR))) return;
+        if (done) return;
+        cur += chunk;
     }
 }
 

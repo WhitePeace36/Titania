@@ -6554,16 +6554,28 @@ static WINAPI SECURITY_STATUS tt_SspiPrepareForCredWrite(void *auth_id, const WC
 
     std::u16string tgt;
     if (target) {
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(target, 32767, &n)) return SEC_E_INVALID_PARAMETER;
-        if (!tt::try_str_reserve(tgt, n)) return SEC_E_INSUFFICIENT_MEMORY;
-        tgt.resize(n);
-        if (n && !tt_peek_copy(tgt.data(), target, n * sizeof(WCHAR))) return SEC_E_INVALID_PARAMETER;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(target, tgt, false, &oom))
+            return oom ? SEC_E_INSUFFICIENT_MEMORY : SEC_E_INVALID_PARAMETER;
     }
     DecodedAuthId d;
     if (!decode_auth_identity(auth_id, d)) return SEC_E_INVALID_PARAMETER;
 
-    std::u16string full_user = (!d.domain.empty() && !d.user.empty()) ? (d.domain + u"\\" + d.user) : d.user;
+    std::u16string full_user;
+    if (!d.domain.empty() && !d.user.empty()) {
+        size_t need = 0;
+        if (!tt::checked_add(d.domain.size(), (size_t)1u, &need) ||
+            !tt::checked_add(need, d.user.size(), &need) ||
+            !tt::try_str_reserve(full_user, need))
+            return SEC_E_INSUFFICIENT_MEMORY;
+        full_user.append(d.domain);
+        full_user.push_back(u'\\');
+        full_user.append(d.user);
+    } else if (!d.user.empty()) {
+        if (!tt::try_str_reserve(full_user, d.user.size()))
+            return SEC_E_INSUFFICIENT_MEMORY;
+        full_user.assign(d.user);
+    }
     const std::u16string &eff_target = target ? tgt : full_user;
     WCHAR *wt = sspi_dup_u16(eff_target);
     WCHAR *wu = sspi_dup_u16(full_user);
@@ -6612,8 +6624,11 @@ static WINAPI SECURITY_STATUS tt_SetCredentialsAttributes(SecHandle *h, ULONG at
         if (!copy.read(buf, cb)) return SEC_E_INVALID_PARAMETER;
         USHORT ps_off = rd_le16(copy.p + 8), ps_len = rd_le16(copy.p + 10);
         if ((size_t)ps_off + (size_t)ps_len > cb || (ps_len & 1u)) return SEC_E_INVALID_PARAMETER;
-        std::u16string w(ps_len / 2u, 0);
-        if (ps_len) memcpy(w.data(), copy.p + ps_off, ps_len);
+        std::u16string w;
+        if (ps_len) {
+            if (!tt::try_str_reset_resize(w, ps_len / 2u)) return SEC_E_INSUFFICIENT_MEMORY;
+            memcpy(&w[0], copy.p + ps_off, ps_len);
+        }
         std::string s = u8((const WCHAR *)w.c_str());
         tt::ScopedLock l(cred_attr_lock);
         cr->kdc_proxy_settings = std::move(s);

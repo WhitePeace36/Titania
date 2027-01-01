@@ -10827,11 +10827,13 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
     rec.dll_path = std::move(dl);
     if (gSz) {
         if (!tt::try_vec_grow(rec.global_info, gSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        rec.global_info.assign(gInfo, gInfo + gSz);
+        rec.global_info.resize(gSz);
+        if (!tt_peek_copy(rec.global_info.data(), gInfo, gSz)) return ERROR_INVALID_PARAMETER;
     }
     if (cSz) {
         if (!tt::try_vec_grow(rec.client_if_info, cSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        rec.client_if_info.assign(cInfo, cInfo + cSz);
+        rec.client_if_info.resize(cSz);
+        if (!tt_peek_copy(rec.client_if_info.data(), cInfo, cSz)) return ERROR_INVALID_PARAMETER;
     }
     HANDLE th = nullptr;
     {
@@ -10893,11 +10895,13 @@ static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, con
     std::vector<BYTE> gcopy, ccopy;
     if (gInfo && gSz > 0) {
         if (!tt::try_vec_grow(gcopy, gSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        gcopy.assign(gInfo, gInfo + gSz);
+        gcopy.resize(gSz);
+        if (!tt_peek_copy(gcopy.data(), gInfo, gSz)) return ERROR_INVALID_PARAMETER;
     }
     if (cInfo && cSz > 0) {
         if (!tt::try_vec_grow(ccopy, cSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        ccopy.assign(cInfo, cInfo + cSz);
+        ccopy.resize(cSz);
+        if (!tt_peek_copy(ccopy.data(), cInfo, cSz)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
@@ -10924,39 +10928,54 @@ static WINAPI DWORD tt_MprConfigTransportGetInfo(HANDLE hSrv, HANDLE hTrans, BYT
         (ppC && !tt_mem_writable(ppC, sizeof(*ppC))) || (pCSz && !tt_mem_writable(pCSz, 4)) ||
         (ppDll && !tt_mem_writable(ppDll, sizeof(*ppDll))))
         return ERROR_INVALID_PARAMETER;
-    MprTransportRec rec;
+    std::vector<BYTE> g_info, c_info;
+    std::u16string dll_path;
+    DWORD g_sz = 0, c_sz = 0;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto tit = sit->second.transports.find(hTrans);
         if (tit == sit->second.transports.end()) return ERROR_INVALID_HANDLE;
-        rec = tit->second;
+        g_sz = (DWORD)tit->second.global_info.size();
+        c_sz = (DWORD)tit->second.client_if_info.size();
+        if (ppG && g_sz) {
+            if (!tt::try_vec_grow(g_info, g_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+            g_info.assign(tit->second.global_info.begin(), tit->second.global_info.end());
+        }
+        if (ppC && c_sz) {
+            if (!tt::try_vec_grow(c_info, c_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+            c_info.assign(tit->second.client_if_info.begin(), tit->second.client_if_info.end());
+        }
+        if (ppDll && !tit->second.dll_path.empty()) {
+            if (!tt::try_str_reserve(dll_path, tit->second.dll_path.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            dll_path.assign(tit->second.dll_path);
+        }
     }
-    if (pGSz) *pGSz = (DWORD)rec.global_info.size();
+    if (pGSz) *pGSz = g_sz;
     if (ppG) {
-        if (rec.global_info.empty()) *ppG = nullptr;
+        if (g_info.empty()) *ppG = nullptr;
         else {
-            void *b = mpr_alloc_buf(rec.global_info.size());
+            void *b = mpr_alloc_buf(g_info.size());
             if (!b) return ERROR_NOT_ENOUGH_MEMORY;
-            memcpy(b, rec.global_info.data(), rec.global_info.size());
+            memcpy(b, g_info.data(), g_info.size());
             *ppG = (BYTE *)b;
         }
     }
-    if (pCSz) *pCSz = (DWORD)rec.client_if_info.size();
+    if (pCSz) *pCSz = c_sz;
     if (ppC) {
-        if (rec.client_if_info.empty()) *ppC = nullptr;
+        if (c_info.empty()) *ppC = nullptr;
         else {
-            void *b = mpr_alloc_buf(rec.client_if_info.size());
+            void *b = mpr_alloc_buf(c_info.size());
             if (!b) return ERROR_NOT_ENOUGH_MEMORY;
-            memcpy(b, rec.client_if_info.data(), rec.client_if_info.size());
+            memcpy(b, c_info.data(), c_info.size());
             *ppC = (BYTE *)b;
         }
     }
     if (ppDll) {
-        auto *d = (WCHAR *)mpr_alloc_buf((rec.dll_path.size() + 1) * sizeof(WCHAR));
+        auto *d = (WCHAR *)mpr_alloc_buf((dll_path.size() + 1) * sizeof(WCHAR));
         if (!d) return ERROR_NOT_ENOUGH_MEMORY;
-        if (!rec.dll_path.empty()) memcpy(d, rec.dll_path.data(), rec.dll_path.size() * sizeof(WCHAR));
+        if (!dll_path.empty()) memcpy(d, dll_path.data(), dll_path.size() * sizeof(WCHAR));
         *ppDll = d;
     }
     return ERROR_SUCCESS;
@@ -10979,12 +10998,20 @@ static WINAPI DWORD tt_MprConfigTransportEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
         (pResume && !tt_mem_writable(pResume, 4)))
         return ERROR_INVALID_PARAMETER;
     *ppBuf = nullptr; *pRead = 0; *pTotal = 0;
-    std::vector<std::pair<HANDLE, MprTransportRec>> snap;
+    struct TransSnap { HANDLE h; DWORD tid; WCHAR name[41]; };
+    std::vector<TransSnap> snap;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-        for (const auto &kv : sit->second.transports) snap.push_back(kv);
+        if (!tt::try_vec_grow(snap, sit->second.transports.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        for (const auto &kv : sit->second.transports) {
+            TransSnap e{};
+            e.h = kv.first;
+            e.tid = kv.second.transport_id;
+            mpr_copy_wstr_fixed(e.name, 41, kv.second.name);
+            snap.push_back(e);
+        }
     }
     DWORD start = pResume ? *pResume : 0u;
     *pTotal = (DWORD)snap.size();
@@ -10993,9 +11020,9 @@ static WINAPI DWORD tt_MprConfigTransportEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
     auto *arr = (MPR_TRANSPORT_0_ *)mpr_alloc_buf(count * sizeof(MPR_TRANSPORT_0_));
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < count; i++) {
-        arr[i].dwTransportId = snap[start + i].second.transport_id;
-        arr[i].hTransport = snap[start + i].first;
-        mpr_copy_wstr_fixed(arr[i].wszTransportName, 41, snap[start + i].second.name);
+        arr[i].dwTransportId = snap[start + i].tid;
+        arr[i].hTransport = snap[start + i].h;
+        memcpy(arr[i].wszTransportName, snap[start + i].name, sizeof(arr[i].wszTransportName));
     }
     *ppBuf = (BYTE *)arr;
     *pRead = (DWORD)count;
@@ -11132,12 +11159,22 @@ static WINAPI DWORD tt_MprConfigInterfaceEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
         (pResume && !tt_mem_writable(pResume, 4)))
         return ERROR_INVALID_PARAMETER;
     *ppBuf = nullptr; *pRead = 0; *pTotal = 0;
-    std::vector<std::pair<HANDLE, MprInterfaceRec>> snap;
+    struct IfSnap { HANDLE h; WCHAR name[257]; BOOL enabled; DWORD if_type; DWORD conn_state; };
+    std::vector<IfSnap> snap;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-        for (const auto &kv : sit->second.interfaces) snap.push_back(kv);
+        if (!tt::try_vec_grow(snap, sit->second.interfaces.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        for (const auto &kv : sit->second.interfaces) {
+            IfSnap e{};
+            e.h = kv.first;
+            mpr_copy_wstr_fixed(e.name, 257, kv.second.name);
+            e.enabled = kv.second.enabled;
+            e.if_type = kv.second.if_type;
+            e.conn_state = kv.second.conn_state;
+            snap.push_back(e);
+        }
     }
     DWORD start = pResume ? *pResume : 0u;
     *pTotal = (DWORD)snap.size();
@@ -11146,11 +11183,11 @@ static WINAPI DWORD tt_MprConfigInterfaceEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
     auto *arr = (MPR_INTERFACE_0_ *)mpr_alloc_buf(count * sizeof(MPR_INTERFACE_0_));
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < count; i++) {
-        mpr_copy_wstr_fixed(arr[i].wszInterfaceName, 257, snap[start + i].second.name);
-        arr[i].hInterface = snap[start + i].first;
-        arr[i].fEnabled = snap[start + i].second.enabled;
-        arr[i].dwIfType = snap[start + i].second.if_type;
-        arr[i].dwConnectionState = snap[start + i].second.conn_state;
+        memcpy(arr[i].wszInterfaceName, snap[start + i].name, sizeof(arr[i].wszInterfaceName));
+        arr[i].hInterface = snap[start + i].h;
+        arr[i].fEnabled = snap[start + i].enabled;
+        arr[i].dwIfType = snap[start + i].if_type;
+        arr[i].dwConnectionState = snap[start + i].conn_state;
     }
     *ppBuf = (BYTE *)arr;
     *pRead = (DWORD)count;
@@ -11174,7 +11211,8 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, D
     rec.name = std::move(nm);
     if (infoSz) {
         if (!tt::try_vec_grow(rec.info, infoSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        rec.info.assign(info, info + infoSz);
+        rec.info.resize(infoSz);
+        if (!tt_peek_copy(rec.info.data(), info, infoSz)) return ERROR_INVALID_PARAMETER;
     }
     HANDLE th = nullptr;
     {
@@ -11258,7 +11296,10 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hI
         if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
         auto tit = iit->second.transports.find(hIfTrans);
         if (tit == iit->second.transports.end()) return ERROR_INVALID_HANDLE;
-        data = tit->second.info;
+        if (!tit->second.info.empty()) {
+            if (!tt::try_vec_grow(data, tit->second.info.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            data.assign(tit->second.info.begin(), tit->second.info.end());
+        }
     }
     if (pSz) *pSz = (DWORD)data.size();
     if (ppInfo) {
@@ -11285,7 +11326,8 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportSetInfo(HANDLE hSrv, HANDLE hI
     std::vector<BYTE> data;
     if (sz) {
         if (!tt::try_vec_grow(data, sz)) return ERROR_NOT_ENOUGH_MEMORY;
-        data.assign(info, info + sz);
+        data.resize(sz);
+        if (!tt_peek_copy(data.data(), info, sz)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
@@ -11314,14 +11356,22 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportEnum(HANDLE hSrv, HANDLE hIf, 
         (pResume && !tt_mem_writable(pResume, 4)))
         return ERROR_INVALID_PARAMETER;
     *ppBuf = nullptr; *pRead = 0; *pTotal = 0;
-    std::vector<std::pair<HANDLE, MprIfTransportRec>> snap;
+    struct IfTransSnap { HANDLE h; DWORD tid; WCHAR name[41]; };
+    std::vector<IfTransSnap> snap;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
         if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
-        for (const auto &kv : iit->second.transports) snap.push_back(kv);
+        if (!tt::try_vec_grow(snap, iit->second.transports.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        for (const auto &kv : iit->second.transports) {
+            IfTransSnap e{};
+            e.h = kv.first;
+            e.tid = kv.second.transport_id;
+            mpr_copy_wstr_fixed(e.name, 41, kv.second.name);
+            snap.push_back(e);
+        }
     }
     DWORD start = pResume ? *pResume : 0u;
     *pTotal = (DWORD)snap.size();
@@ -11330,9 +11380,9 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportEnum(HANDLE hSrv, HANDLE hIf, 
     auto *arr = (MPR_IFTRANSPORT_0_ *)mpr_alloc_buf(count * sizeof(MPR_IFTRANSPORT_0_));
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < count; i++) {
-        arr[i].dwTransportId = snap[start + i].second.transport_id;
-        arr[i].hIfTransport = snap[start + i].first;
-        mpr_copy_wstr_fixed(arr[i].wszIfTransportName, 41, snap[start + i].second.name);
+        arr[i].dwTransportId = snap[start + i].tid;
+        arr[i].hIfTransport = snap[start + i].h;
+        memcpy(arr[i].wszIfTransportName, snap[start + i].name, sizeof(arr[i].wszIfTransportName));
     }
     *ppBuf = (BYTE *)arr;
     *pRead = (DWORD)count;
@@ -11365,13 +11415,19 @@ static WINAPI DWORD tt_MprAdminInterfaceDeviceSetInfo(HANDLE hSrv, HANDLE hIf, D
 {
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     size_t sz = (dwLevel == 0u) ? 290u : 560u;
-    if (!pBuf || !tt_mem_readable(pBuf, sz)) return ERROR_INVALID_PARAMETER;
-    std::vector<BYTE> v(pBuf, pBuf + sz);
+    if (!pBuf) return ERROR_INVALID_PARAMETER;
+    std::vector<BYTE> v;
+    if (!tt::try_vec_grow(v, sz)) return ERROR_NOT_ENOUGH_MEMORY;
+    v.resize(sz);
+    if (!tt_peek_copy(v.data(), pBuf, sz)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
     if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
+    if (iit->second.device_infos.find(idx) == iit->second.device_infos.end() &&
+        !tt::try_hash_insert_probe(iit->second.device_infos))
+        return ERROR_NOT_ENOUGH_MEMORY;
     iit->second.device_infos[idx] = std::move(v);
     return ERROR_SUCCESS;
 }
@@ -11389,7 +11445,10 @@ static WINAPI DWORD tt_MprAdminInterfaceDeviceGetInfo(HANDLE hSrv, HANDLE hIf, D
         if (iit == sit->second.interfaces.end()) return ERROR_INVALID_HANDLE;
         auto dit = iit->second.device_infos.find(idx);
         if (dit == iit->second.device_infos.end()) return ERR_NOT_FOUND_;
-        v = dit->second;
+        if (!dit->second.empty()) {
+            if (!tt::try_vec_grow(v, dit->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            v.assign(dit->second.begin(), dit->second.end());
+        }
     }
     void *b = mpr_alloc_buf(v.size());
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
@@ -11433,7 +11492,11 @@ static WINAPI DWORD tt_MprAdminInterfaceGetCredentials(const WCHAR *server, cons
         for (const auto &skv : st.servers) {
             for (const auto &ikv : skv.second.interfaces) {
                 if (ikv.second.name == nm) {
-                    u = ikv.second.cred_user; d = ikv.second.cred_domain; p = ikv.second.cred_pass;
+                    if ((!ikv.second.cred_user.empty() && !tt::try_str_reserve(u, ikv.second.cred_user.size())) ||
+                        (!ikv.second.cred_domain.empty() && !tt::try_str_reserve(d, ikv.second.cred_domain.size())) ||
+                        (!ikv.second.cred_pass.empty() && !tt::try_str_reserve(p, ikv.second.cred_pass.size())))
+                        return ERROR_NOT_ENOUGH_MEMORY;
+                    u.assign(ikv.second.cred_user); d.assign(ikv.second.cred_domain); p.assign(ikv.second.cred_pass);
                     found = true; break;
                 }
             }
@@ -11539,6 +11602,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameCreate(const WCHAR *ma
     for (auto &e : st.ipinip_names) {
         if (memcmp(e.Guid, copy.Guid, 16) == 0) { e = copy; return ERROR_SUCCESS; }
     }
+    if (!tt::try_vec_grow(st.ipinip_names, st.ipinip_names.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
     st.ipinip_names.push_back(copy);
     return ERROR_SUCCESS;
 }
@@ -11562,7 +11626,13 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameEnum(const WCHAR *mach
         return ERROR_INVALID_PARAMETER;
     *ppBuf = nullptr; *pRead = 0;
     std::vector<MPR_IPINIP_INTERFACE_0_> snap;
-    { auto &st = mprapi_state(); tt::ScopedLock lk(st.mu); snap = st.ipinip_names; }
+    {
+        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        if (!st.ipinip_names.empty()) {
+            if (!tt::try_vec_grow(snap, st.ipinip_names.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            snap.assign(st.ipinip_names.begin(), st.ipinip_names.end());
+        }
+    }
     if (snap.empty()) return ERROR_SUCCESS;
     auto *arr = (MPR_IPINIP_INTERFACE_0_ *)mpr_alloc_buf(snap.size() * sizeof(MPR_IPINIP_INTERFACE_0_));
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;

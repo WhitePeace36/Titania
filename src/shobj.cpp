@@ -1674,7 +1674,8 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
         size_t alen = 0;
         if (!tt_safe_wcsnlen(alias, 0x8000, &alen)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
         if (alen >= 0x8000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        alias_buf.resize(alen + 1, 0);
+        if (!tt::try_vec_grow(alias_buf, alen + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        alias_buf.assign(alen + 1, 0);
         if (alen && !tt_peek_copy(alias_buf.data(), alias, alen * sizeof(WCHAR))) {
             tt_set_last_error(ERROR_NOACCESS);
             return NULL;
@@ -1685,7 +1686,12 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     tt::U8 a(alias_buf.empty() ? no_alias : alias_buf.data());
     if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
-    std::string alias_str(a.c_str());
+    std::string alias_str;
+    size_t astr_len = strlen(a.c_str());
+    if (astr_len) {
+        if (!tt::try_str_reset_resize(alias_str, astr_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        memcpy(&alias_str[0], a.c_str(), astr_len);
+    }
     if (!alias_str.empty()) {
         /* Win11 26100: a process cannot register two simultaneously open private namespaces under the same alias prefix. */
         pthread_mutex_lock(&pns_lock);
@@ -1904,8 +1910,9 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorA(LPCSTR name, ULONG flags)
     size_t len = 0;
     if (!tt_safe_strnlen(name, 1, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    std::string copy(len, '\0');
-    if (len && !tt_peek_copy(copy.data(), name, len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    std::string copy;
+    if (!tt::try_str_reset_resize(copy, len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (len && !tt_peek_copy(&copy[0], name, len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     WCHAR *w = tt_acp2w(copy.c_str(), (int)len);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = tt_CreateBoundaryDescriptorW(w, flags);

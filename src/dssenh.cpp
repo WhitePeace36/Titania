@@ -1548,8 +1548,10 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
             blk = sym_block_bytes(k->algid);
         }
         if (blk == 0) return fail(NTE_BAD_TYPE_);
-        if (!tt_mem_readable(pbData, blk)) return fail(ERROR_INVALID_PARAMETER);
-        std::vector<BYTE> iv(pbData, pbData + blk);
+        std::vector<BYTE> iv;
+        if (!tt::try_vec_grow(iv, blk)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        iv.resize(blk);
+        if (!tt_peek_copy(iv.data(), pbData, blk)) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock klk(&k->mtx);
         if (sym_block_bytes(k->algid) != blk) return fail(NTE_BAD_TYPE_);
         k->iv = std::move(iv);
@@ -1558,9 +1560,8 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         return TRUE;
     }
     case KP_MODE_: {
-        if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         DWORD m = 0;
-        memcpy(&m, pbData, sizeof(DWORD));
+        if (!tt_peek_copy(&m, pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         if (m != CRYPT_MODE_CBC_ && m != CRYPT_MODE_ECB_ && m != CRYPT_MODE_CFB_)
             return fail(NTE_BAD_DATA_);
         tt::CallLock klk(&k->mtx);
@@ -1570,9 +1571,8 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         return TRUE;
     }
     case KP_PADDING_: {
-        if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         DWORD v = 0;
-        memcpy(&v, pbData, sizeof(DWORD));
+        if (!tt_peek_copy(&v, pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock klk(&k->mtx);
         k->padding = v;
         k->enc_active = k->dec_active = false;
@@ -2380,8 +2380,10 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
             const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
             sz = md ? (DWORD)EVP_MD_size(md) : 20u;
         }
-        if (!tt_mem_readable(pbData, sz)) return fail(ERROR_INVALID_PARAMETER);
-        std::vector<BYTE> dig(pbData, pbData + sz);
+        std::vector<BYTE> dig;
+        if (!tt::try_vec_grow(dig, sz)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        dig.resize(sz);
+        if (!tt_peek_copy(dig.data(), pbData, sz)) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock hlk(&h->mtx);
         h->digest = std::move(dig);
         h->finished = true;
@@ -2391,9 +2393,8 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
         bool is_hmac = false;
         { tt::CallLock hlk(&h->mtx); is_hmac = h->is_hmac; }
         if (!is_hmac) return fail(NTE_BAD_TYPE_);
-        if (!tt_mem_readable(pbData, sizeof(HMAC_INFO_))) return fail(ERROR_INVALID_PARAMETER);
         HMAC_INFO_ hi{};
-        memcpy(&hi, pbData, sizeof(hi));
+        if (!tt_peek_copy(&hi, pbData, sizeof(hi))) return fail(ERROR_INVALID_PARAMETER);
         if (!get_evp_md(hi.HashAlgid)) return fail(NTE_BAD_ALGID_);
         tt::CallLock hlk(&h->mtx);
         if (h->mac_ctx || h->finished) return fail(NTE_BAD_HASH_STATE_);

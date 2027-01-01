@@ -993,8 +993,13 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
         DHCP_OPTION_LIST_ olist_snap;
         if (tt_peek_copy(&olist_snap, opt_list, sizeof olist_snap) &&
             olist_snap.NumOptions > 0 && olist_snap.NumOptions <= 256 &&
-            olist_snap.OptionIDArray && tt_mem_readable(olist_snap.OptionIDArray, olist_snap.NumOptions)) {
-            std::vector<BYTE> opt_ids(olist_snap.NumOptions);
+            olist_snap.OptionIDArray) {
+            std::vector<BYTE> opt_ids;
+            if (!tt::try_vec_grow(opt_ids, olist_snap.NumOptions)) {
+                dhcp_tracked_free(blk);
+                return DHCP_ERR_NOT_ENOUGH_MEMORY;
+            }
+            opt_ids.resize(olist_snap.NumOptions);
             if (!tt_peek_copy(opt_ids.data(), olist_snap.OptionIDArray, olist_snap.NumOptions)) opt_ids.clear();
             resolv_info res = parse_resolv_conf();
             std::vector<BYTE> tlv;
@@ -1005,6 +1010,11 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
                     return DHCP_ERR_NOT_ENOUGH_MEMORY;
                 }
                 if (!v.empty() && v.size() <= 255) {
+                    size_t need = 0;
+                    if (!tt::checked_add(tlv.size(), v.size() + 2u, &need) || !tt::try_vec_grow(tlv, need)) {
+                        dhcp_tracked_free(blk);
+                        return DHCP_ERR_NOT_ENOUGH_MEMORY;
+                    }
                     tlv.push_back(id);
                     tlv.push_back((BYTE)v.size());
                     tlv.insert(tlv.end(), v.begin(), v.end());
@@ -2386,23 +2396,23 @@ static WINAPI DWORD tt_McastRequestAddress(
     if (!is_v4 && !is_v6) return DHCP_ERR_INVALID_PARAMETER;
     if (!pRequestID || !pScopeCtx || !pAddrRequest || !pAddrResponse)
         return DHCP_ERR_INVALID_PARAMETER;
-    if (!tt_mem_readable(pRequestID, sizeof *pRequestID) ||
-        !tt_mem_readable(pScopeCtx, sizeof *pScopeCtx) ||
-        !tt_mem_readable(pAddrRequest, sizeof *pAddrRequest) ||
-        !tt_mem_writable(pAddrResponse, sizeof *pAddrResponse))
-        return DHCP_ERR_INVALID_PARAMETER;
     MCAST_CLIENT_UID_ req_id = {};
     MCAST_SCOPE_CTX_ scope_ctx = {};
     MCAST_LEASE_REQUEST_ addr_req = {};
     MCAST_LEASE_RESPONSE_ addr_resp = {};
-    memcpy(&req_id, pRequestID, sizeof req_id);
-    memcpy(&scope_ctx, pScopeCtx, sizeof scope_ctx);
-    memcpy(&addr_req, pAddrRequest, sizeof addr_req);
-    memcpy(&addr_resp, pAddrResponse, sizeof addr_resp);
-    if (req_id.ClientUIDLength == 0 || req_id.ClientUIDLength > 256 ||
-        !req_id.ClientUID || !tt_mem_readable(req_id.ClientUID, req_id.ClientUIDLength))
+    if (!tt_peek_copy(&req_id, pRequestID, sizeof req_id) ||
+        !tt_peek_copy(&scope_ctx, pScopeCtx, sizeof scope_ctx) ||
+        !tt_peek_copy(&addr_req, pAddrRequest, sizeof addr_req) ||
+        !tt_peek_copy(&addr_resp, pAddrResponse, sizeof addr_resp) ||
+        !tt_mem_writable(pAddrResponse, sizeof *pAddrResponse))
         return DHCP_ERR_INVALID_PARAMETER;
-    std::vector<BYTE> uid(req_id.ClientUID, req_id.ClientUID + req_id.ClientUIDLength);
+    if (req_id.ClientUIDLength == 0 || req_id.ClientUIDLength > 256 || !req_id.ClientUID)
+        return DHCP_ERR_INVALID_PARAMETER;
+    std::vector<BYTE> uid;
+    if (!tt::try_vec_grow(uid, req_id.ClientUIDLength)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    uid.resize(req_id.ClientUIDLength);
+    if (!tt_peek_copy(uid.data(), req_id.ClientUID, req_id.ClientUIDLength))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     WORD req_count = addr_req.AddrCount;
     WORD max_count = is_v4 ? 254u : 256u;
@@ -2461,7 +2471,6 @@ static WINAPI DWORD tt_McastRequestAddress(
             memcpy(first, addrs.data(), 16);
         }
 
-        if (!tt::try_vec_grow(g_mcast_leases, g_mcast_leases.size() + 1u)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
         uint64_t my_id = ++g_mcast_lease_seq;
         active_mcast_lease rec = {};
         rec.id = my_id;
@@ -2498,27 +2507,27 @@ static WINAPI DWORD tt_McastRenewAddress(
     bool is_v6 = (AddrFamily == tt_net::WS_AF_INET6_);
     if (!is_v4 && !is_v6) return DHCP_ERR_INVALID_PARAMETER;
     if (!pRequestID || !pRenewRequest || !pRenewResponse) return DHCP_ERR_INVALID_PARAMETER;
-    if (!tt_mem_readable(pRequestID, sizeof *pRequestID) ||
-        !tt_mem_readable(pRenewRequest, sizeof *pRenewRequest) ||
-        !tt_mem_writable(pRenewResponse, sizeof *pRenewResponse))
-        return DHCP_ERR_INVALID_PARAMETER;
     MCAST_CLIENT_UID_ req_id = {};
     MCAST_LEASE_REQUEST_ renew_req = {};
     MCAST_LEASE_RESPONSE_ renew_resp = {};
-    memcpy(&req_id, pRequestID, sizeof req_id);
-    memcpy(&renew_req, pRenewRequest, sizeof renew_req);
-    memcpy(&renew_resp, pRenewResponse, sizeof renew_resp);
-    if (req_id.ClientUIDLength == 0 || req_id.ClientUIDLength > 256 ||
-        !req_id.ClientUID || !tt_mem_readable(req_id.ClientUID, req_id.ClientUIDLength))
+    if (!tt_peek_copy(&req_id, pRequestID, sizeof req_id) ||
+        !tt_peek_copy(&renew_req, pRenewRequest, sizeof renew_req) ||
+        !tt_peek_copy(&renew_resp, pRenewResponse, sizeof renew_resp) ||
+        !tt_mem_writable(pRenewResponse, sizeof *pRenewResponse))
         return DHCP_ERR_INVALID_PARAMETER;
-    std::vector<BYTE> uid(req_id.ClientUID, req_id.ClientUID + req_id.ClientUIDLength);
+    if (req_id.ClientUIDLength == 0 || req_id.ClientUIDLength > 256 || !req_id.ClientUID)
+        return DHCP_ERR_INVALID_PARAMETER;
+    std::vector<BYTE> uid;
+    if (!tt::try_vec_grow(uid, req_id.ClientUIDLength)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    uid.resize(req_id.ClientUIDLength);
+    if (!tt_peek_copy(uid.data(), req_id.ClientUID, req_id.ClientUIDLength))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     WORD cnt = renew_req.AddrCount;
     if (cnt == 0) return DHCP_ERR_INVALID_PARAMETER;
     size_t addr_sz = is_v4 ? 4u : 16u;
     size_t buf_bytes = (size_t)cnt * addr_sz;
-    if (!renew_req.pAddrBuf || !tt_mem_readable(renew_req.pAddrBuf, buf_bytes) ||
-        !renew_resp.pAddrBuf || !tt_mem_writable(renew_resp.pAddrBuf, buf_bytes))
+    if (!renew_req.pAddrBuf || !renew_resp.pAddrBuf || !tt_mem_writable(renew_resp.pAddrBuf, buf_bytes))
         return DHCP_ERR_INVALID_PARAMETER;
     std::vector<BYTE> req_addrs;
     if (!tt::try_vec_grow(req_addrs, buf_bytes)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
@@ -2531,6 +2540,8 @@ static WINAPI DWORD tt_McastRenewAddress(
     int64_t end64 = (int64_t)now + (int64_t)dur;
     LONG end = end64 > INT32_MAX ? INT32_MAX : (LONG)end64;
     IPNG_ADDRESS_ srv = {};
+    uint64_t matched_id = 0;
+    LONG old_start = 0, old_end = 0;
     {
         tt::ScopedLock l(g_state_lock);
         bool found = false;
@@ -2539,6 +2550,9 @@ static WINAPI DWORD tt_McastRenewAddress(
                 rec.uid.size() == uid.size() &&
                 !memcmp(rec.uid.data(), uid.data(), rec.uid.size()) &&
                 !memcmp(rec.first_addr, req_addrs.data(), addr_sz)) {
+                matched_id = rec.id;
+                old_start = rec.start_time;
+                old_end = rec.end_time;
                 rec.start_time = now;
                 rec.end_time = end;
                 srv = rec.server_addr;
@@ -2549,11 +2563,21 @@ static WINAPI DWORD tt_McastRenewAddress(
         if (!found) return DHCP_ERR_NOT_FOUND;
     }
 
-    memcpy(renew_resp.pAddrBuf, req_addrs.data(), buf_bytes);
-    pRenewResponse->LeaseStartTime = now;
-    pRenewResponse->LeaseEndTime = end;
-    pRenewResponse->ServerAddress = srv;
-    pRenewResponse->AddrCount = cnt;
+    if (!tt_poke_copy(renew_resp.pAddrBuf, req_addrs.data(), buf_bytes) ||
+        !tt_poke(&pRenewResponse->LeaseStartTime, now) ||
+        !tt_poke(&pRenewResponse->LeaseEndTime, end) ||
+        !tt_poke_copy(&pRenewResponse->ServerAddress, &srv, sizeof srv) ||
+        !tt_poke_copy(&pRenewResponse->AddrCount, &cnt, sizeof cnt)) {
+        tt::ScopedLock rb(g_state_lock);
+        for (active_mcast_lease &rec : g_mcast_leases) {
+            if (rec.id == matched_id) {
+                rec.start_time = old_start;
+                rec.end_time = old_end;
+                break;
+            }
+        }
+        return DHCP_ERR_INVALID_PARAMETER;
+    }
     return DHCP_ERR_SUCCESS;
 }
 
@@ -2564,24 +2588,24 @@ static WINAPI DWORD tt_McastReleaseAddress(
     bool is_v6 = (AddrFamily == tt_net::WS_AF_INET6_);
     if (!is_v4 && !is_v6) return DHCP_ERR_INVALID_PARAMETER;
     if (!pRequestID || !pReleaseRequest) return DHCP_ERR_INVALID_PARAMETER;
-    if (!tt_mem_readable(pRequestID, sizeof *pRequestID) ||
-        !tt_mem_readable(pReleaseRequest, sizeof *pReleaseRequest))
-        return DHCP_ERR_INVALID_PARAMETER;
     MCAST_CLIENT_UID_ req_id = {};
     MCAST_LEASE_REQUEST_ rel_req = {};
-    memcpy(&req_id, pRequestID, sizeof req_id);
-    memcpy(&rel_req, pReleaseRequest, sizeof rel_req);
-    if (req_id.ClientUIDLength == 0 || req_id.ClientUIDLength > 256 ||
-        !req_id.ClientUID || !tt_mem_readable(req_id.ClientUID, req_id.ClientUIDLength))
+    if (!tt_peek_copy(&req_id, pRequestID, sizeof req_id) ||
+        !tt_peek_copy(&rel_req, pReleaseRequest, sizeof rel_req))
         return DHCP_ERR_INVALID_PARAMETER;
-    std::vector<BYTE> uid(req_id.ClientUID, req_id.ClientUID + req_id.ClientUIDLength);
+    if (req_id.ClientUIDLength == 0 || req_id.ClientUIDLength > 256 || !req_id.ClientUID)
+        return DHCP_ERR_INVALID_PARAMETER;
+    std::vector<BYTE> uid;
+    if (!tt::try_vec_grow(uid, req_id.ClientUIDLength)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    uid.resize(req_id.ClientUIDLength);
+    if (!tt_peek_copy(uid.data(), req_id.ClientUID, req_id.ClientUIDLength))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     size_t addr_sz = is_v4 ? 4u : 16u;
-    if (rel_req.AddrCount == 0 || !rel_req.pAddrBuf ||
-        !tt_mem_readable(rel_req.pAddrBuf, addr_sz))
-        return DHCP_ERR_INVALID_PARAMETER;
     BYTE first_addr[16] = {};
-    memcpy(first_addr, rel_req.pAddrBuf, addr_sz);
+    if (rel_req.AddrCount == 0 || !rel_req.pAddrBuf ||
+        !tt_peek_copy(first_addr, rel_req.pAddrBuf, addr_sz))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     tt::ScopedLock l(g_state_lock);
     for (auto it = g_mcast_leases.begin(); it != g_mcast_leases.end(); ++it) {

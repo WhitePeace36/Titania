@@ -4546,15 +4546,16 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                     (ch.FromFragmentCache.FragmentNameLength & 1u) != 0)
                     return ERR_INVALID_PARAMETER;
                 size_t wchars = ch.FromFragmentCache.FragmentNameLength / 2u;
-                std::u16string ws(wchars, u'\0');
-                if (!tt_peek_copy(ws.data(), ch.FromFragmentCache.pFragmentName, ch.FromFragmentCache.FragmentNameLength))
+                std::u16string ws;
+                if (!tt::try_str_reset_resize(ws, wchars)) return ERR_NOT_ENOUGH_MEMORY;
+                if (!tt_peek_copy(&ws[0], ch.FromFragmentCache.pFragmentName, ch.FromFragmentCache.FragmentNameLength))
                     return ERR_NOACCESS;
                 while (!ws.empty() && ws.back() == 0) ws.pop_back();
                 if (ws.empty()) return ERR_INVALID_PARAMETER;
                 int u8n = tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), nullptr, 0);
                 if (u8n <= 0) return ERR_INVALID_PARAMETER;
-                key.resize((size_t)u8n);
-                tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), key.data(), u8n);
+                if (!tt::try_str_reset_resize(key, (size_t)u8n)) return ERR_NOT_ENOUGH_MEMORY;
+                tt_utf16_to_utf8((const WCHAR *)ws.data(), (int)ws.size(), &key[0], u8n);
             } else {
                 if (!ch.FromFragmentCacheEx.pFragmentName) return ERR_INVALID_PARAMETER;
                 ULONG ue = read_guest_wstr_u8_http(ch.FromFragmentCacheEx.pFragmentName, key);
@@ -4562,7 +4563,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                 off = ch.FromFragmentCacheEx.ByteRange.StartingOffset;
                 want_len = ch.FromFragmentCacheEx.ByteRange.Length;
             }
-            key = to_lower_ascii(key);
+            for (char &c : key) c = ascii_lower(c);
             if (key.empty()) return ERR_INVALID_PARAMETER;
             ULONG ferr = NO_ERROR;
             TxSegment cached_seg;

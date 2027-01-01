@@ -723,19 +723,35 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
         }
         return tt_poke(found, n) ? Ok : InvalidParameter;
     }
-    std::vector<std::u16string> names;
+    struct Name32 { WCHAR name[32]; };
+    std::vector<Name32> names;
     {
         tt::ScopedLock lk(c->mu);
-        for (auto &e : c->families) { if ((INT)names.size() >= want) break; names.push_back(e.second); }
+        size_t lim = std::min<size_t>((size_t)want, c->families.size());
+        if (lim && !tt::try_vec_grow(names, lim)) {
+            tt_poke(found, (INT)0);
+            return OutOfMemory;
+        }
+        for (auto &e : c->families) {
+            if (names.size() >= lim) break;
+            Name32 nm{};
+            for (size_t k = 0; k < 31 && k < e.second.size(); k++) nm.name[k] = e.second[k];
+            names.push_back(nm);
+        }
     }
     INT n = (INT)names.size();
     size_t cb = 0, probe_n = (size_t)(n > 0 ? n : (want > 0 ? 1 : 0));
     if (probe_n && (!tt::checked_mul(probe_n, sizeof(*list), &cb) || !tt_mem_writable(list, cb))) return InvalidParameter;
-    std::vector<GpFontFamily *> out((size_t)n);
+    std::vector<GpFontFamily *> out;
+    if (n) {
+        if (!tt::try_vec_grow(out, (size_t)n)) {
+            tt_poke(found, (INT)0);
+            return OutOfMemory;
+        }
+        out.resize((size_t)n);
+    }
     for (INT i = 0; i < n; i++) {
-        WCHAR name[32] = {};
-        for (size_t k = 0; k < 31 && k < names[i].size(); k++) name[k] = names[i][k];
-        if (!(out[(size_t)i] = gp_collection_family(c, name))) {
+        if (!(out[(size_t)i] = gp_collection_family(c, names[(size_t)i].name))) {
             for (INT j = 0; j < i; j++) gp_family_release(out[(size_t)j]);
             tt_poke(found, (INT)0);
             return OutOfMemory;
