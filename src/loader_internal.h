@@ -141,8 +141,7 @@ extern bool tt_share_image_can_map(const char *path);
 extern const void *tt_share_image_by_inode(const char *path);   /* the module of this file */
 extern __thread bool tt_fwd_loop_err;
 namespace tt { class UnwindUndo; }
-struct tt_load_call_save { char *dir; const char *prev_dir; DWORD prev_flags; NTSTATUS prev_img; };
-extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency = false, const tt_load_call_save *call_save = nullptr, tt::UnwindUndo *keep_locked_undo = nullptr);   /* keep_locked: gets whether the loader lock is still held for a native module */
+extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency = false, tt::UnwindUndo *keep_locked_undo = nullptr);   /* keep_locked: gets whether the loader lock is still held for a native module */
 
 namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */

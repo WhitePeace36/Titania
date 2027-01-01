@@ -92,6 +92,8 @@ static volatile int g_outer_hits;
 static volatile int g_inner_hits;
 static jmp_buf g_outer_jb;
 static jmp_buf g_inner_jb;
+static void *g_nested_blj_buf[5];
+static volatile int g_nested_blj_jumped;
 
 static void CALLBACK dummy_notif(ULONG reason, const LDR_DLL_NOTIFICATION_DATA_T *data, PVOID ctx)
 {
@@ -143,6 +145,20 @@ static void CALLBACK test_notif(ULONG reason, const LDR_DLL_NOTIFICATION_DATA_T 
         /* Full longjmp out of collect_cycle -> unload_unit -> finish_unload -> notify_dll(UNLOADED) */
         g_mode = 0;
         longjmp(g_outer_jb, 4);
+    } else if (m == 5 && reason == 1 && data && wstr_ends_ci(data->BaseDllName, "unload_fwd.dll")) {
+        /* Nested __builtin_longjmp out of re-entrant LoadLibrary back into outer notify_dll callback:
+         * tests that ~handoff_u() draining inner stale entries does NOT leak callout_depth or clobber
+         * outer load_dir/load_flags with freed dir pointer. */
+        g_mode = 6;
+        g_nested_blj_jumped = 0;
+        if (__builtin_setjmp(g_nested_blj_buf) == 0) {
+            HMODULE inner = LoadLibraryA("unload_dep.dll");
+            if (inner) FreeLibrary(inner);
+        }
+        g_mode = 0;
+    } else if (m == 6 && reason == 1 && data && wstr_ends_ci(data->BaseDllName, "unload_dep.dll")) {
+        g_nested_blj_jumped = 1;
+        __builtin_longjmp(g_nested_blj_buf, 1);
     }
 }
 
@@ -175,6 +191,31 @@ static __attribute__((noinline)) void trigger_stale_blj(void)
     if (__builtin_setjmp(g_blj_buf) == 0) {
         run_deeper_blj_enum();
     }
+}
+
+/* Case 4b worker: runs nested __builtin_longjmp from inner LoadLibrary back into outer
+ * LoadLibraryExA (with non-NULL dir + flags), verifies callout_depth==0 and load_dir/load_flags
+ * are not UAF/leaked after ~handoff_u() drains inner stale entries, then exits cleanly so
+ * tt_loader_unlock_for_thread_exit() reclaims the __builtin_longjmp-skipped CallEntry lock hold. */
+static DWORD WINAPI case4b_blj_worker(LPVOID arg)
+{
+    const char *fwd_full = (const char *)arg;
+    g_nested_blj_jumped = 0;
+    g_mode = 5;
+    HMODULE fwd = LoadLibraryExA(fwd_full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    g_mode = 0;
+    if (g_nested_blj_jumped != 1) return 1;
+    if (!fwd) return 2;
+    if (pRtlIsThreadWithinLoaderCallout() != 0) return 3;
+    HMODULE dep_check = LoadLibraryA("unload_dep.dll");
+    if (!dep_check) return 4;
+    if (!FreeLibrary(dep_check)) return 5;
+    if (GetModuleHandleA("unload_dep.dll")) FreeLibrary(GetModuleHandleA("unload_dep.dll"));
+    if (!FreeLibrary(fwd)) return 6;
+    if (GetModuleHandleA("unload_fwd.dll") != NULL) return 7;
+    if (GetModuleHandleA("unload_dep.dll") != NULL) return 8;
+    if (pRtlIsThreadWithinLoaderCallout() != 0) return 9;
+    return 0;
 }
 
 /* ---- Concurrent VirtualProtect TOCTOU stress for H83-AV-04 #1 & H83-AV-07 ---- */
@@ -319,6 +360,23 @@ int main(void)
         fn_t f = (fn_t)(void *)GetProcAddress(fwd, "fwd_value");
         CHECK(f != NULL && f() == 7);
         CHECK(FreeLibrary(fwd));
+    }
+    CHECK(pRtlIsThreadWithinLoaderCallout() == 0);
+    verify_loader_healthy_from_worker(__LINE__);
+
+    /* Case 4b: Nested __builtin_longjmp from inner LoadLibrary back into outer LoadLibraryExA (with dir + flags)
+     * verifies ~LoaderUnwindGuard reconciles callout_depth==0 and LoadStateRestore prevents freed load_dir UAF. */
+    char fwd_full[MAX_PATH] = "";
+    DWORD fplen = GetFullPathNameA("unload_fwd.dll", MAX_PATH, fwd_full, NULL);
+    CHECK(fplen > 0 && fplen < MAX_PATH);
+    HANDLE bth = CreateThread(NULL, 0, case4b_blj_worker, fwd_full, 0, NULL);
+    CHECK(bth != NULL);
+    if (bth) {
+        DWORD bw = WaitForSingleObject(bth, 5000);
+        DWORD bec = 99;
+        if (bw == WAIT_OBJECT_0) GetExitCodeThread(bth, &bec);
+        CloseHandle(bth);
+        CHECK(bw == WAIT_OBJECT_0 && bec == 0);
     }
     CHECK(pRtlIsThreadWithinLoaderCallout() == 0);
     verify_loader_healthy_from_worker(__LINE__);

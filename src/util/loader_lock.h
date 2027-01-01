@@ -17,6 +17,7 @@ extern "C" void *tt_loader_fwd_visited_save(void);
 extern "C" void tt_loader_fwd_visited_undo(void *p);
 extern "C" void *tt_loader_fwd_owner_save(void);
 extern "C" void tt_loader_fwd_owner_undo(void *p);
+extern "C" void tt_loader_guard_restore(void *callout, void *frames, void *fwd_v, void *fwd_o);
 extern "C" void tt_loader_refs_unsettled_undo(void *p);
 extern "C" uintptr_t tt_loader_refs_unsettled_inc(void);
 extern "C" void tt_loader_refs_unsettled_dec(uintptr_t id);
@@ -211,18 +212,12 @@ struct LoaderUnwindGuard {
         if (ru_entered_) leave_ru();
         if (!active_) return;
         active_ = false;
-        bool stale = (tt_undos.top[-1].self != (uintptr_t)&u_ru_.u);
         u_ru_.reset();
         u_fwd_o_.reset();
         u_fwd_v_.reset();
         u_frames_.reset();
         u_callout_.reset();
-        if (__builtin_expect(stale, 0)) {
-            tt_loader_fwd_owner_undo(saved_fwd_o_);
-            tt_loader_fwd_visited_undo(saved_fwd_v_);
-            tt_loader_frames_undo(saved_frames_);
-            tt_loader_callout_undo(saved_callout_);
-        }
+        tt_loader_guard_restore(saved_callout_, saved_frames_, saved_fwd_v_, saved_fwd_o_);
     }
     LoaderUnwindGuard(const LoaderUnwindGuard &) = delete;
     LoaderUnwindGuard &operator=(const LoaderUnwindGuard &) = delete;

@@ -178,9 +178,11 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     }
     return m->base;
 }
-static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller, tt::UnwindUndo &ldr_undo, tt::UnwindUndo &exp_undo)
+static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller, tt::UnwindUndo &ldr_undo, tt::UnwindUndo &exp_undo, const char *&saved_exp, bool &restore_exp)
 {
     const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+    saved_exp = prev_exp;
+    restore_exp = true;
     if (prev_exp) exp_undo.held((void *)prev_exp);
     tt_process_attach_module(m);
     exp_undo.end();
@@ -219,8 +221,29 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
     NTSTATUS prev_img = 0;
     const char *prev_dir = nullptr;
     DWORD prev_flags = 0;
+    const char *saved_exp = nullptr;
+    bool restore_exp = false;
     bool locked = false;
     tt_module *m;
+    /* Declared before all UnwindUndos so it reconciles TLS loader state strictly after ~handoff_u() /
+     * ~ldr_guard() drain any nested __builtin_longjmp entries (prevents freed load_dir UAF). */
+    struct LoadStateRestore {
+        const char *&prev_dir;
+        DWORD &prev_flags;
+        NTSTATUS &prev_img;
+        const char *&saved_exp;
+        bool &restore_exp;
+        bool active = false;
+        ~LoadStateRestore()
+        {
+            if (active) {
+                load_dir = prev_dir;
+                load_flags = prev_flags;
+                image_status = prev_img;
+            }
+            if (restore_exp) tt_loader_swap_explicit_path(saved_exp);
+        }
+    } ls_restore{ prev_dir, prev_flags, prev_img, saved_exp, restore_exp };
     tt::LoaderUnwindGuard ldr_guard;
     tt::UnwindUndo dir_u(dir, free);
     tt::UnwindUndo ldir_u([&]() -> void * { return const_cast<char *>(prev_dir = load_dir); },
@@ -229,13 +252,14 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
                             [](void *p) { load_flags = (DWORD)((uintptr_t)p & 0xFFFFFFFFu); });
     tt::UnwindUndo limg_u([&]() -> void * { return (void *)(uintptr_t)(uint32_t)(prev_img = image_status); },
                           [](void *p) { image_status = (NTSTATUS)((uintptr_t)p & 0xFFFFFFFFu); });
+    ls_restore.active = true;
     tt::UnwindUndo exp_u((void *)nullptr, [](void *p) { if (p) tt_loader_swap_explicit_path((const char *)p); });
     tt::UnwindUndo handoff_u(nullptr, tt_loader_unlock_unwind, /*at_end=*/true);
     ldr_guard.enter_ru();
 again:
     image_status = 0;
     load_dir = dir; load_flags = flags;
-    m = tt_load_library_impl(name, &err, &locked, false, nullptr, &handoff_u);
+    m = tt_load_library_impl(name, &err, &locked, false, &handoff_u);
     load_dir = prev_dir; load_flags = prev_flags;
     NTSTATUS cur_img = image_status;
     image_status = prev_img;
@@ -266,6 +290,8 @@ again:
     if (m->builtin) {
         if (__builtin_expect(m->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE), 0)) {
             const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+            saved_exp = prev_exp;
+            restore_exp = true;
             if (prev_exp) exp_u.held((void *)prev_exp);
             tt_process_attach_module(m);
             exp_u.end();
@@ -277,7 +303,7 @@ again:
         return m->base;
     }
     if (!locked) return m->base;   /* loaded and initialised before */
-    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0), handoff_u, exp_u);
+    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0), handoff_u, exp_u, saved_exp, restore_exp);
 }
 static TT_COLD_FN HMODULE load_library_w_chained(LPCWSTR name, bool *handled)
 {
@@ -2459,6 +2485,9 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
          * LoadLibrary, so its DllMain and TLS callbacks run (the manual image cannot own that one reference). Under the
          * (recursive) loader lock: two threads' first lookups load it once, and a native target stays pinned against a
          * concurrent FreeLibrary, as gpa_slow */
+        const char *saved_exp = nullptr;
+        bool restore_exp = false;
+        struct ExpRestore { const char *&p; bool &on; ~ExpRestore() { if (on) tt_loader_swap_explicit_path(p); } } exp_restore{ saved_exp, restore_exp };
         tt::UnwindUndo exp_u((void *)nullptr, [](void *p) { if (p) tt_loader_swap_explicit_path((const char *)p); });
         FARPROC fp = NULL;
         {
@@ -2473,6 +2502,8 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
                 if (!tm) return NULL;
                 if (!tm->builtin) {
                     const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+                    saved_exp = prev_exp;
+                    restore_exp = true;
                     if (prev_exp) exp_u.held((void *)prev_exp);
                     tt_process_attach_module(tm);
                     exp_u.end();
@@ -2485,6 +2516,8 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
                     if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();
                 } else if (__builtin_expect(tm->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE), 0)) {
                     const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+                    saved_exp = prev_exp;
+                    restore_exp = true;
                     if (prev_exp) exp_u.held((void *)prev_exp);
                     tt_process_attach_module(tm);
                     exp_u.end();

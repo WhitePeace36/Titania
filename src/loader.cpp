@@ -9631,7 +9631,7 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
 }
 
 static void d3d_without_device(tt_module *m, bool need_mprotect = false);   /* below, at steam_redirect */
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, [[maybe_unused]] const tt_load_call_save *call_save, tt::UnwindUndo *keep_locked_undo)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, tt::UnwindUndo *keep_locked_undo)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -13153,6 +13153,18 @@ extern "C" void *tt_loader_fwd_visited_save(void) { return const_cast<fwd_visit 
 extern "C" void tt_loader_fwd_visited_undo(void *p) { fwd_visited.set(static_cast<const fwd_visit *>(p)); }
 extern "C" void *tt_loader_fwd_owner_save(void) { return fwd_owner.get(); }
 extern "C" void tt_loader_fwd_owner_undo(void *p) { fwd_owner.set(static_cast<tt_module *>(p)); }
+extern "C" void tt_loader_guard_restore(void *callout, void *frames, void *fwd_v, void *fwd_o)
+{
+    auto *want_o = static_cast<tt_module *>(fwd_o);
+    if (__builtin_expect(fwd_owner.get() != want_o, 0)) fwd_owner.set(want_o);
+    auto *want_v = static_cast<const fwd_visit *>(fwd_v);
+    if (__builtin_expect(fwd_visited.get() != want_v, 0)) fwd_visited.set(want_v);
+    if (__builtin_expect(tl_notif_snap_top != nullptr || tl_attaching_top != nullptr, 0))
+        tt_loader_frames_undo(frames);
+    int want_c = (int)(uintptr_t)callout;
+    if (__builtin_expect(tt_loader::tl_loader_callout_depth.get() != want_c, 0))
+        tt_loader::tl_loader_callout_depth.set(want_c);
+}
 extern "C" void tt_loader_refs_unsettled_undo(void *p)
 {
     if (uintptr_t n = (uintptr_t)p)
