@@ -599,6 +599,18 @@ static void ldr_addr_remove(LDR_DATA_TABLE_ENTRY *e)
 static tt_module *comctl32_v5_mod, *comctl32_v6_mod;
 static bool is_comctl32_v6_lname(const char *lname) { return !strcmp(lname, "comctl32_v6"); }
 static const char *eat_dll_stem(const char *lname) { return is_comctl32_v6_lname(lname) ? "comctl32" : lname; }
+typedef BOOL (WINAPI *comctl32_facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
+static comctl32_facss_t g_comctl32_pfind = nullptr;
+static uint8_t g_comctl32_pfind_ready = 0;
+static pthread_once_t g_comctl32_pfind_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) comctl32_facss_t comctl32_pfind_init_slow(void)
+{
+    pthread_once(&g_comctl32_pfind_once, [] {
+        __atomic_store_n(&g_comctl32_pfind, (comctl32_facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW"), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_comctl32_pfind_ready, (uint8_t)1, __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&g_comctl32_pfind, __ATOMIC_RELAXED);
+}
 static bool comctl32_v6_active(void)
 {
     extern bool tt_anticheat_eos_game(void);
@@ -608,8 +620,9 @@ static bool comctl32_v6_active(void)
         int r = tt_actctx_eos_pre_comctl32_v6();
         if (r >= 0) return r != 0;
     }
-    typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
-    static facss_t const pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW");
+    comctl32_facss_t pFind = __builtin_expect(__atomic_load_n(&g_comctl32_pfind_ready, __ATOMIC_ACQUIRE) != 0, 1)
+        ? __atomic_load_n(&g_comctl32_pfind, __ATOMIC_RELAXED)
+        : comctl32_pfind_init_slow();
     if (!pFind) return false;
     struct { ULONG cbSize; DWORD pad[31]; } kd = {};
     kd.cbSize = sizeof kd;
@@ -8730,31 +8743,47 @@ static DllOvrKey dll_ovr_env_key(void)
     }
     return k;
 }
+struct DllOvrHostEnv { const char *wine; const char *tt; };
+static DllOvrHostEnv g_dll_ovr_host = { nullptr, nullptr };
+static uint8_t g_dll_ovr_host_ready = 0;
+static pthread_once_t g_dll_ovr_host_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) void dll_ovr_host_init_slow(void)
+{
+    pthread_once(&g_dll_ovr_host_once, [] {
+        const char *ew = getenv("WINEDLLOVERRIDES");
+        const char *et = getenv("TITANIA_DLLOVERRIDES");
+        const char *dw = (ew && *ew) ? strdup(ew) : nullptr;
+        const char *dt = (et && *et) ? strdup(et) : nullptr;
+        g_dll_ovr_host.wine = dw ? dw : "";
+        g_dll_ovr_host.tt = dt ? dt : "";
+        __atomic_store_n(&g_dll_ovr_host_ready, (uint8_t)1, __ATOMIC_RELEASE);
+    });
+}
 static DllOverride dll_override_mode(const char *lname)
 {
     /* H8HP-7: cache parsed override rules keyed by guest env generation + live PEB environment state. */
     static pthread_mutex_t ovr_lock = PTHREAD_MUTEX_INITIALIZER;
     static bool ovr_valid = false;
     static DllOvrKey ovr_key{};
-    static std::vector<DllOvrRule> ovr_rules;
-    static const std::string host_wine = [] { const char *e = getenv("WINEDLLOVERRIDES"); return e ? std::string(e) : std::string(); }();
-    static const std::string host_tt = [] { const char *e = getenv("TITANIA_DLLOVERRIDES"); return e ? std::string(e) : std::string(); }();
+    static std::vector<DllOvrRule> *ovr_rules = nullptr;
 
     DllOvrKey k = dll_ovr_env_key();
     {
         tt::ScopedLock l(ovr_lock);
-        if (ovr_valid && ovr_key == k) return eval_dll_override_rules(ovr_rules, lname);
+        if (ovr_valid && ovr_rules && ovr_key == k) return eval_dll_override_rules(*ovr_rules, lname);
     }
 
+    if (__builtin_expect(!__atomic_load_n(&g_dll_ovr_host_ready, __ATOMIC_ACQUIRE), 0))
+        dll_ovr_host_init_slow();
     std::vector<DllOvrRule> rules;
-    collect_dll_override_rules(host_wine.c_str(), rules);
+    collect_dll_override_rules(g_dll_ovr_host.wine, rules);
     if (k.peb) {
         if (char *peb_w = tt_env_get("WINEDLLOVERRIDES")) {
             collect_dll_override_rules(peb_w, rules);
             free(peb_w);
         }
     }
-    collect_dll_override_rules(host_tt.c_str(), rules);
+    collect_dll_override_rules(g_dll_ovr_host.tt, rules);
     if (k.peb) {
         if (char *peb_t = tt_env_get("TITANIA_DLLOVERRIDES")) {
             collect_dll_override_rules(peb_t, rules);
@@ -8764,9 +8793,12 @@ static DllOverride dll_override_mode(const char *lname)
     DllOverride res = eval_dll_override_rules(rules, lname);
     if (dll_ovr_env_key() == k) {
         tt::ScopedLock l(ovr_lock);
-        ovr_key = k;
-        ovr_rules = std::move(rules);
-        ovr_valid = true;
+        if (!ovr_rules) ovr_rules = new (std::nothrow) std::vector<DllOvrRule>();
+        if (ovr_rules) {
+            ovr_key = k;
+            *ovr_rules = std::move(rules);
+            ovr_valid = true;
+        }
     }
     return res;
 }

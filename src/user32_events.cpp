@@ -438,13 +438,20 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     if (tt_window_get(h)) send_message(h, 0x0232 /* WM_EXITSIZEMOVE */, 0, 0);
     if (quit) tt_PostQuitMessage(quit_code);
 }
+static int8_t g_drag_grab_race_hook = -1;
+static pthread_once_t g_drag_grab_race_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) bool drag_grab_race_hook_slow()
+{
+    pthread_once(&g_drag_grab_race_once, [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_DRAG_GRAB_RACE");
+        __atomic_store_n(&g_drag_grab_race_hook, (int8_t)(h && !strcmp(h, "1") && e && !strcmp(e, "1")), __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&g_drag_grab_race_hook, __ATOMIC_ACQUIRE) != 0;
+}
 static inline bool drag_grab_race_hook()
 {
-    static const bool on = []() __attribute__((noinline, cold)) {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_DRAG_GRAB_RACE");
-        return h && !strcmp(h, "1") && e && !strcmp(e, "1");
-    }();
-    return on;
+    int8_t v = __atomic_load_n(&g_drag_grab_race_hook, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v >= 0, 1) ? v != 0 : drag_grab_race_hook_slow();
 }
 /* drag_by_setwindowpos: SetWindowPos moves a toplevel while the mouse is captured in it and the left
  * button is down (an application dragging its borderless window by hand) */

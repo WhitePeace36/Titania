@@ -1314,7 +1314,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
 
 template <class B> BOOL WINAPI VarMixin<B>::IsValid() { return (ok && v->valid) ? TRUE : FALSE; }
 template <class B> ID3D10EffectType_ *WINAPI VarMixin<B>::GetType() { return ok ? v->GetType() : invalid_type(); }
-template <class B> HRESULT WINAPI TT_NOSP VarMixin<B>::GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) { return ok ? v->GetDesc(d) : E_FAIL; }
+template <class B> HRESULT WINAPI VarMixin<B>::GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) { return ok ? v->GetDesc(d) : E_FAIL; }
 template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetAnnotationByIndex(UINT i) { return ok ? v->GetAnnotationByIndex(i) : invalid_var(); }
 template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetAnnotationByName(const char *n) { return ok ? v->GetAnnotationByName(n) : invalid_var(); }
 template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetMemberByIndex(UINT i) { return ok ? v->GetMemberByIndex(i) : invalid_var(); }

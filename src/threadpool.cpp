@@ -712,7 +712,7 @@ void owner_done(item_owner *o, int what, bool plain = false)
  * wait. The object is freed now when nothing is outstanding, otherwise when its last queued or running
  * callback returns (also when the closer is that callback). *others: callbacks outstanding besides the
  * caller's own. Returns true when it was freed now. */
-WINAPI bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr, bool plain = false)
+bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr, bool plain = false)
 {
     if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
@@ -744,7 +744,8 @@ WINAPI bool close_async(item_owner *o, int *others = nullptr, bool *closed_first
  * Lock order: pools_lock -> p->lock -> o->lock; pools_lock -> wq_lock; t_lock -> p->lock. */
 pthread_mutex_t pools_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr int64_t INJECT_NS = 25000000;
-static WINAPI __attribute__((noinline)) int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+static inline int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+static WINAPI __attribute__((noinline)) int64_t pool_now_ns_ms(void) { return pool_now_ns(); }
 static WINAPI __attribute__((noinline, cold)) void tp_mutex_lock_plain_ms(pthread_mutex_t *m) { tt_mutex_lock_plain(m); }
 static WINAPI __attribute__((noinline, cold)) void tp_mutex_unlock_plain_ms(pthread_mutex_t *m) { tt_mutex_unlock_plain(m); }
 std::vector<tp_pool *> *live_pools;   /* private pools (pools_lock): the injector scans them and the default pool */
@@ -1213,12 +1214,13 @@ tt_thread *pop_idle_locked(tp_pool *p)
  * WAKES: with 2, eight 500 us callbacks took half as long again (workers started one after the other); 8 is as before. */
 constexpr int WAKES = 8;
 void claim_idle_locked(tp_pool *p) { p->idle--; p->claimed++; p->unwoken++; }
+template <bool ms = false>
 int due_wakes_locked(tp_pool *p, tt_thread *(&out)[WAKES])
 {
     while (p->unwoken && (size_t)p->claimed > p->jobs_size()) { p->unwoken--; p->claimed--; p->idle++; }
     int n = 0;
     while (p->unwoken && p->claimed - p->unwoken < WAKES) { p->unwoken--; out[n++] = pop_idle_locked(p); }
-    if (n) p->wake_ns = pool_now_ns();
+    if (n) p->wake_ns = ms ? pool_now_ns_ms() : pool_now_ns();
     return n;
 }
 /* Unlocks p->lock (a worker of a closing private pool may free p from then on), then wakes the n workers in wk (a
@@ -1404,10 +1406,10 @@ static void start_workers_unwind(void *arg)
     tp_retire_push(retired_spawn_toks, tok);
     tt_retire_drain_mark(&g_tp_pool_drain_hook);
 }
-WINAPI void injector_kick(bool plain = false);
+void injector_kick(bool plain = false);
 /* starts n workers of p (p->lock not held; their count and references are taken already).
  * If tok != nullptr, caller entered tt_nosuspend while holding p->lock; start_workers arms spawn_u and leaves it. */
-WINAPI void start_workers(tp_pool *p, int n, bool plain = false, worker_spawn_tok *tok = nullptr)
+void start_workers(tp_pool *p, int n, bool plain = false, worker_spawn_tok *tok = nullptr)
 {
     keep_last_error kle(!plain);
     tt::UnwindUndo spawn_u(tok, start_workers_unwind, /*at_end=*/true);
@@ -1467,7 +1469,7 @@ int reserve_workers_locked(tp_pool *p, int want)
     return n;
 }
 /* p->lock held: reserve workers together with a pre-allocated unwind token + tt_nosuspend bridge to start_workers(). */
-WINAPI int reserve_workers_guarded_locked(tp_pool *p, int want, bool plain, worker_spawn_tok **tok_out)
+int reserve_workers_guarded_locked(tp_pool *p, int want, bool plain, worker_spawn_tok **tok_out)
 {
     *tok_out = nullptr;
     int can = 0;
@@ -1562,7 +1564,7 @@ void *injector_main(void *)
     return nullptr;
 }
 /* Must be called WITHOUT p->lock or wq_lock held */
-WINAPI void injector_kick(bool plain)
+void injector_kick(bool plain)
 {
     if (__atomic_load_n(&injector_ticking, __ATOMIC_SEQ_CST)) return;
     if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
@@ -1594,6 +1596,11 @@ static WINAPI __attribute__((noinline, cold)) void submit_no_idle_ms(tp_pool *p,
         *kick_out = true;
     }
 }
+static WINAPI __attribute__((noinline, cold)) void submit_start_kick_ms(tp_pool *p, int spawn, bool plain, worker_spawn_tok *tok, bool kick)
+{
+    if (spawn) start_workers(p, spawn, plain, tok);
+    if (kick) injector_kick(plain);
+}
 /* counted: the caller counted the callback queued already (it pinned the object) */
 WINAPI TT_NOSP void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false, const io_packet *io = nullptr, uint64_t fire_gen = 0)
 {
@@ -1617,13 +1624,12 @@ WINAPI TT_NOSP void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bo
     if (__builtin_expect(p->idle > 0, 1)) claim_idle_locked(p);   /* this job's worker (a later submit does not count on it) */
     else submit_no_idle_ms(p, plain, &spawn, &spawn_tok, &qns, &kick);
     p->jobs.push_back_unchecked({ o, arg, qns, io ? *io : io_packet{}, fire_gen });
-    if (p->unwoken) { nwk = due_wakes_locked(p, wk); kick |= !nwk; }   /* (none signalled: the injector watches those on their way) */
+    if (p->unwoken) { nwk = due_wakes_locked<true>(p, wk); kick |= !nwk; }   /* (none signalled: the injector watches those on their way) */
     unlock_and_wake(p, wk, nwk, plain);
-    if (__builtin_expect(spawn != 0, 0)) start_workers(p, spawn, plain, spawn_tok);
-    if (__builtin_expect(kick, 0)) injector_kick(plain);
+    if (__builtin_expect(spawn != 0 || kick, 0)) submit_start_kick_ms(p, spawn, plain, spawn_tok, kick);
 }
 /* takes this owner's queued (not yet running) jobs out -> how many: the caller tells jobs_dropped */
-WINAPI int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr, uint64_t max_fire_gen = 0)
+int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr, uint64_t max_fire_gen = 0)
 {
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
@@ -1650,7 +1656,7 @@ WINAPI int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = null
     return removed;
 }
 /* n queued jobs of o are gone; true if o was closed, became idle, and was reaped */
-WINAPI bool jobs_dropped(item_owner *o, int n)
+bool jobs_dropped(item_owner *o, int n)
 {
     pthread_mutex_lock(&o->lock);
     uint64_t after = __atomic_sub_fetch(&o->state, ST_Q_ONE * (uint64_t)n, __ATOMIC_SEQ_CST);
@@ -1705,7 +1711,7 @@ static void idle_waiter_at_end(void *arg)
     if (reap) tp_retire_push(retired_owners, o);
 }
 /* true: o was closed while the caller waited (by one of its callbacks) and is the caller's, the last waiter's, to free */
-WINAPI bool wait_idle_keep(item_owner *o, bool cancel)
+bool wait_idle_keep(item_owner *o, bool cancel)
 {
     if (cancel && cancel_queued(o)) return false;
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return false;
@@ -1732,6 +1738,7 @@ WINAPI bool wait_idle_keep(item_owner *o, bool cancel)
     return closed && idle;
 }
 void wait_idle(item_owner *o, bool cancel) { if (wait_idle_keep(o, cancel)) o->destroy(o, false); }
+static WINAPI __attribute__((noinline)) void wait_idle_ms(item_owner *o, bool cancel) { wait_idle(o, cancel); }
 
 /* ---- cleanup groups ---- */
 struct cleanup_group {
@@ -3072,7 +3079,7 @@ static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel)
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WORK);
     if (!o) return;
-    wait_idle(o, cancel);
+    wait_idle_ms(o, cancel);
     owner_unref(o);
 }
 /* asynchronous, as on Windows (bug: it waited for the outstanding callbacks): queued callbacks still
@@ -3512,7 +3519,7 @@ static WINAPI TT_NOSP void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL 
     if (!o) return;
     bool was;
     if (cancel) timer_arm(&t->entry, 0, 0, false, 0, &was);
-    wait_idle(o, false);
+    wait_idle_ms(o, false);
     owner_unref(o);
 }
 /* stops the timer; frees it now or after its outstanding callbacks (asynchronous, as on Windows). was: as timer_arm's set */
@@ -3671,7 +3678,7 @@ static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return;
     if (cancel) wait_set(w, false);
-    wait_idle(o, cancel);
+    wait_idle_ms(o, cancel);
     owner_unref(o);
 }
 /* asynchronous, as on Windows: disarmed now, the object goes once its outstanding callbacks are done */
@@ -4056,7 +4063,7 @@ static WINAPI void tt_WaitForThreadpoolIoCallbacks(tp_io *io, BOOL cancel)
 {
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
-    if (!(cancel && io_skip_started(o))) wait_idle(o, cancel);
+    if (!(cancel && io_skip_started(o))) wait_idle_ms(o, cancel);
     owner_unref(o);
 }
 /* asynchronous: started operations still call back; the object goes after the last one */

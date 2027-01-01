@@ -934,10 +934,20 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
 }
 /* the Linux CPU behind a logical processor index (-1: none) */
 int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 && index < t.n ? t.ids[index] : -1; }
-static uint64_t cached_clk_tck(void)
+static uint64_t g_cached_clk_tck = 0;
+static pthread_once_t g_cached_clk_tck_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) uint64_t cached_clk_tck_slow(void)
 {
-    static const uint64_t hz = [] { long v = sysconf(_SC_CLK_TCK); return v > 0 ? (uint64_t)v : 100ull; }();
-    return hz;
+    pthread_once(&g_cached_clk_tck_once, [] {
+        long v = sysconf(_SC_CLK_TCK);
+        __atomic_store_n(&g_cached_clk_tck, v > 0 ? (uint64_t)v : 100ull, __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&g_cached_clk_tck, __ATOMIC_ACQUIRE);
+}
+static inline uint64_t cached_clk_tck(void)
+{
+    uint64_t hz = __atomic_load_n(&g_cached_clk_tck, __ATOMIC_ACQUIRE);
+    return __builtin_expect(hz != 0, 1) ? hz : cached_clk_tck_slow();
 }
 void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_out)
 {

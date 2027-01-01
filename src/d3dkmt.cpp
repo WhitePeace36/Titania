@@ -5516,13 +5516,21 @@ static __attribute__((noinline)) NTSTATUS kmt_create_sync_sysv(KMT_CREATESYNCHRO
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI __attribute__((noinline)) NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
-{
-    return kmt_create_sync_sysv(d);
-}
-
 static __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle_sysv(UINT hSyncObject);
 static WINAPI __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject);
+
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_create_sync_and_poke(void *p, KMT_CREATESYNCHRONIZATIONOBJECT2 &d2, KMT_CREATESYNCHRONIZATIONOBJECT *d1)
+{
+    NTSTATUS st = kmt_create_sync_sysv(d2);
+    if (st != KMT_STATUS_SUCCESS) return st;
+    bool ok = d1 ? (d1->hSyncObject = d2.hSyncObject, tt_poke_copy(p, d1, sizeof *d1))
+                 : tt_poke_copy(p, &d2, sizeof d2);
+    if (!ok) {
+        kmt_destroy_sync_handle_sysv(d2.hSyncObject);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
+    return KMT_STATUS_SUCCESS;
+}
 
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateSynchronizationObject2(void *p)
 {
@@ -5531,12 +5539,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateSynchronizationObject2(void *p)
     if (!kmt_probe_write(p, sizeof(KMT_CREATESYNCHRONIZATIONOBJECT2), &pst)) return pst;
     KMT_CREATESYNCHRONIZATIONOBJECT2 d;
     if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
-    NTSTATUS st = kmt_create_sync_impl(d);
-    if (st == KMT_STATUS_SUCCESS && !tt_poke_copy(p, &d, sizeof d)) {
-        kmt_destroy_sync_handle(d.hSyncObject);
-        return KMT_STATUS_ACCESS_VIOLATION;
-    }
-    return st;
+    return kmt_create_sync_and_poke(p, d, nullptr);
 }
 
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateSynchronizationObject(void *p)
@@ -5558,15 +5561,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateSynchronizationObject(void *p)
         d2.Info.Semaphore.MaxCount = d.Info.Semaphore.MaxCount;
         d2.Info.Semaphore.InitialCount = d.Info.Semaphore.InitialCount;
     }
-    NTSTATUS st = kmt_create_sync_impl(d2);
-    if (st == KMT_STATUS_SUCCESS) {
-        d.hSyncObject = d2.hSyncObject;
-        if (!tt_poke_copy(p, &d, sizeof d)) {
-            kmt_destroy_sync_handle(d.hSyncObject);
-            return KMT_STATUS_ACCESS_VIOLATION;
-        }
-    }
-    return st;
+    return kmt_create_sync_and_poke(p, d2, &d);
 }
 
 static __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle_sysv(UINT hSyncObject)
@@ -7641,8 +7636,7 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
     if (!shared) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!kmt_probe_write(shared, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero_h = nullptr;
-    if (!tt_poke_copy(shared, &zero_h, sizeof zero_h)) return KMT_STATUS_ACCESS_VIOLATION;
+    if (!tt_poke(shared, (HANDLE)nullptr)) return KMT_STATUS_ACCESS_VIOLATION;
 
     if (count != 1 && count != 3) return KMT_STATUS_INVALID_PARAMETER;
     if (!objects) return KMT_STATUS_INVALID_PARAMETER;
@@ -9278,16 +9272,22 @@ static __attribute__((noinline)) uint32_t kmt_aux_alloc_sysv(uint32_t kind, uint
     g_kmt_aux_handles[h] = { kind, device, sync };
     return h;
 }
-static WINAPI __attribute__((noinline)) uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
-{
-    return kmt_aux_alloc_sysv(kind, device, sync);
-}
 static __attribute__((noinline)) bool kmt_aux_free_sysv(uint32_t h)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
     g_kmt_ctx_prio.erase(h);
     g_kmt_ctx_inproc_prio.erase(h);
     return g_kmt_aux_handles.erase(h) != 0;
+}
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_aux_alloc_and_poke(uint32_t kind, uint32_t hDev, void *out_field)
+{
+    uint32_t h = kmt_aux_alloc_sysv(kind, hDev);
+    if (!h) return KMT_STATUS_NO_MEMORY;
+    if (!tt_poke_copy(out_field, &h, sizeof h)) {
+        kmt_aux_free_sysv(h);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
+    return KMT_STATUS_SUCCESS;
 }
 static WINAPI __attribute__((noinline)) bool kmt_aux_free(uint32_t h)
 {
@@ -9593,13 +9593,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateContext(void *p)
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_CTX_))) return KMT_STATUS_INVALID_PARAMETER;
     uint32_t hDev = 0;
     if (!tt_peek_copy(&hDev, p, sizeof hDev)) return KMT_STATUS_ACCESS_VIOLATION;
-    uint32_t h = kmt_aux_alloc(1u, hDev);
-    if (!h) return KMT_STATUS_NO_MEMORY;
-    if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_CTX_, hContext), &h, sizeof h)) {
-        kmt_aux_free(h);
-        return KMT_STATUS_ACCESS_VIOLATION;
-    }
-    return KMT_STATUS_SUCCESS;
+    return kmt_aux_alloc_and_poke(1u, hDev, (BYTE *)p + offsetof(KMT_CREATE_CTX_, hContext));
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateContextVirtual(void *p) { return tt_D3DKMTCreateContext(p); }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyContext(void *p)
@@ -9623,13 +9617,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateHwContext(void *p)
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_HWCTX_))) return KMT_STATUS_INVALID_PARAMETER;
     uint32_t hDev = 0;
     if (!tt_peek_copy(&hDev, p, sizeof hDev)) return KMT_STATUS_ACCESS_VIOLATION;
-    uint32_t h = kmt_aux_alloc(2u, hDev);
-    if (!h) return KMT_STATUS_NO_MEMORY;
-    if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_HWCTX_, hHwContext), &h, sizeof h)) {
-        kmt_aux_free(h);
-        return KMT_STATUS_ACCESS_VIOLATION;
-    }
-    return KMT_STATUS_SUCCESS;
+    return kmt_aux_alloc_and_poke(2u, hDev, (BYTE *)p + offsetof(KMT_CREATE_HWCTX_, hHwContext));
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyHwContext(void *p) { return tt_D3DKMTDestroyContext(p); }
 static WINAPI NTSTATUS tt_D3DKMTCreateHwQueue(void *p)

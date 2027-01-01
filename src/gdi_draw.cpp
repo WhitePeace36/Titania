@@ -1882,13 +1882,20 @@ static WINAPI BOOL tt_WidenPath(HDC h)
     return TRUE;
 }
 namespace { void region_span(void *c, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)c)->push_back({ x0, y, x1, y + 1 }); } }
+static int8_t g_path_rgn_oom_hook = -1;
+static pthread_once_t g_path_rgn_oom_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) bool path_rgn_oom_hook_slow(void)
+{
+    pthread_once(&g_path_rgn_oom_once, [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_PATH_RGN_OOM");
+        __atomic_store_n(&g_path_rgn_oom_hook, (int8_t)(h && strcmp(h, "1") == 0 && e && strcmp(e, "1") == 0), __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&g_path_rgn_oom_hook, __ATOMIC_ACQUIRE) != 0;
+}
 static inline bool path_rgn_oom_hook(void)
 {
-    static const bool on = []() __attribute__((noinline, cold)) {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_PATH_RGN_OOM");
-        return h && strcmp(h, "1") == 0 && e && strcmp(e, "1") == 0;
-    }();
-    return on;
+    int8_t v = __atomic_load_n(&g_path_rgn_oom_hook, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v >= 0, 1) ? v != 0 : path_rgn_oom_hook_slow();
 }
 /* false (ERROR_NOT_ENOUGH_MEMORY) for a path of more rows than a region can hold in memory */
 static bool path_region(gdi_dc *dc, const figures &figs, pixman_region32_t *r)

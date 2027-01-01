@@ -3147,15 +3147,21 @@ keyed_event global_keyed;   /* the NULL handle's keyed event */
 void keyed_destroy(void *p) { delete (keyed_event *)p; }
 static WINAPI int keyed_futex_wait(uint32_t *u, uint32_t v, const struct timespec *ts)
 { return (int)syscall(SYS_futex, u, FUTEX_WAIT_PRIVATE, v, ts, NULL, 0); }
-static WINAPI __attribute__((noinline, cold)) void keyed_lock_slow(uint32_t *l) { tt_count_lock_sleep(l, keyed_futex_wait); }
-static WINAPI __attribute__((noinline, cold)) void keyed_unlock_slow(uint32_t *l) { tt_wake_syscall(SYS_futex, l, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static __attribute__((noinline, cold)) void keyed_lock_sysv(uint32_t *l) { tt_count_lock_sleep(l, keyed_futex_wait); }
+static __attribute__((noinline, cold)) void keyed_unlock_sysv(uint32_t *l) { tt_wake_syscall(SYS_futex, l, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static WINAPI __attribute__((noinline, cold)) void keyed_lock_slow(uint32_t *l) { keyed_lock_sysv(l); }
+static WINAPI __attribute__((noinline, cold)) void keyed_unlock_slow(uint32_t *l) { keyed_unlock_sysv(l); }
 static WINAPI __attribute__((noinline, cold)) void keyed_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
+template <bool sysv = false>
 static inline __attribute__((always_inline)) void keyed_nosuspend_leave(void)
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0, 0)) {
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(tt_suspend_pending != 0, 0)) keyed_nosuspend_slow();
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) {
+            if constexpr (sysv) tt_nosuspend_leave_slow();
+            else keyed_nosuspend_slow();
+        }
     }
 }
 static WINAPI __attribute__((noinline, cold)) void keyed_wake_peer_slow(uint32_t *seq) { tt_futex_wake(seq, 1); }
@@ -3169,18 +3175,24 @@ static WINAPI TT_NOSP __attribute__((noinline, cold)) NTSTATUS keyed_pseudo_slow
 }
 static inline __attribute__((always_inline)) void keyed_oref_drop(tt_object *o)
 { if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) tt_object_destroy_ms(o); }
+template <bool sysv = false>
 static inline __attribute__((always_inline)) void keyed_bucket_lock(keyed_bucket *b)
 {
     tt_nosuspend_enter();
     uint32_t z = 0;
-    if (__builtin_expect(!__atomic_compare_exchange_n(&b->lock, &z, 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
-        keyed_lock_slow(&b->lock);
+    if (__builtin_expect(!__atomic_compare_exchange_n(&b->lock, &z, 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) {
+        if constexpr (sysv) keyed_lock_sysv(&b->lock);
+        else keyed_lock_slow(&b->lock);
+    }
 }
+template <bool sysv = false>
 static inline __attribute__((always_inline)) void keyed_bucket_unlock(keyed_bucket *b)
 {
-    if (__builtin_expect(__atomic_sub_fetch(&b->lock, 1u, __ATOMIC_RELEASE) != 0, 0))
-        keyed_unlock_slow(&b->lock);
-    keyed_nosuspend_leave();
+    if (__builtin_expect(__atomic_sub_fetch(&b->lock, 1u, __ATOMIC_RELEASE) != 0, 0)) {
+        if constexpr (sysv) keyed_unlock_sysv(&b->lock);
+        else keyed_unlock_slow(&b->lock);
+    }
+    keyed_nosuspend_leave<sysv>();
 }
 /* Plain bucket lock/unlock for at_end=true keyed_undo: no tt_nosuspend/tt_ns_blocked/TLS mutations. */
 static __attribute__((noinline, cold)) void keyed_lock_plain_slow(uint32_t *l)
@@ -3303,20 +3315,23 @@ static void keyed_obj_undo(void *p)
         tt_retire_drain_mark(&g_keyed_drain_hook);
     }
 }
+template <bool sysv = false>
 static inline __attribute__((always_inline)) void keyed_oref_drop_unguard(tt_object *o, tt::UnwindUndo &undo)
 {
     if (!o) return;
     tt_nosuspend_enter();
     undo.end();
     bool last = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0;
-    keyed_nosuspend_leave();
+    keyed_nosuspend_leave<sysv>();
     if (__builtin_expect(last, 0)) tt_object_destroy_ms(o);
 }
+template <bool sysv = false>
 static inline __attribute__((always_inline)) void keyed_thread_unref_ms(tt_thread *t)
 {
     int r = __atomic_load_n(&t->refs, __ATOMIC_RELAXED);
     if (__builtin_expect(r > 1 && __atomic_compare_exchange_n(&t->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 1)) return;
-    keyed_thread_unref_slow(t);
+    if constexpr (sysv) tt_thread_unref(t);
+    else keyed_thread_unref_slow(t);
 }
 static inline __attribute__((always_inline)) keyed_bucket *keyed_shard(keyed_event *k, const void *key)
 {
@@ -3324,12 +3339,15 @@ static inline __attribute__((always_inline)) keyed_bucket *keyed_shard(keyed_eve
     h ^= h >> 6;
     return &k->buckets[h & (KEYED_SHARDS - 1)];
 }
+template <bool sysv = false>
 static inline __attribute__((always_inline)) void wake_keyed_thread(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST) != 0, 0))
-        keyed_wake_peer_slow(&t->wake_seq);
-    keyed_thread_unref_ms(t);
+    if (__builtin_expect(__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST) != 0, 0)) {
+        if constexpr (sysv) tt_futex_wake(&t->wake_seq, 1);
+        else keyed_wake_peer_slow(&t->wake_seq);
+    }
+    keyed_thread_unref_ms<sysv>(t);
 }
 constexpr ACCESS_MASK KEYEDEVENT_WAIT = 1, KEYEDEVENT_WAKE = 2, GENERIC_READ_ = 0x80000000, GENERIC_WRITE_ = 0x40000000,
     GENERIC_EXECUTE_ = 0x20000000, GENERIC_ALL_ = 0x10000000, MAXIMUM_ALLOWED_ = 0x02000000;
@@ -3425,21 +3443,21 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
 {
     if (alertable && me_t) {
         if (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE)) {
-            keyed_bucket_unlock(b);
-            if (o) keyed_oref_drop_unguard(o, *o_undo);
+            keyed_bucket_unlock<true>(b);
+            if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
             __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
             return ST_ALERTED;
         }
         if (tt_apc_due(me_t)) {
-            keyed_bucket_unlock(b);
-            if (o) keyed_oref_drop_unguard(o, *o_undo);
+            keyed_bucket_unlock<true>(b);
+            if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
             tt_run_apcs();
             return ST_USER_APC;
         }
     }
     if (has_timeout && tv == 0) {
-        keyed_bucket_unlock(b);
-        if (o) keyed_oref_drop_unguard(o, *o_undo);
+        keyed_bucket_unlock<true>(b);
+        if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
         return ST_TIMEOUT;
     }
     auto match_peer_locked = [&](tt::UnwindUndo *u, keyed_entry *me, bool recycle) -> bool {
@@ -3460,15 +3478,15 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
                     tt_nosuspend_enter();
                 }
                 __atomic_store_n(&e->done, 1, __ATOMIC_SEQ_CST);
-                if (!peer) keyed_wake_non_teb_slow(&e->done);
+                if (!peer) futex_wake(&e->done);
                 if (u) u->end();
-                keyed_bucket_unlock(b);
+                keyed_bucket_unlock<true>(b);
                 if (peer) {
-                    wake_keyed_thread(peer);
-                    keyed_nosuspend_leave();
+                    wake_keyed_thread<true>(peer);
+                    keyed_nosuspend_leave<true>();
                 }
                 if (recycle) keyed_entry_recycle(me); else delete me;
-                if (o) keyed_oref_drop_unguard(o, *o_undo);
+                if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
                 return true;
             }
             prev = e;
@@ -3478,18 +3496,18 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     };
     obj_deadline deadline = has_timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     if (!me_t) {
-        keyed_bucket_unlock(b);
+        keyed_bucket_unlock<true>(b);
         keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, b, nullptr, key, nullptr, release, 0, 0 };
-        if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
-        keyed_bucket_lock(b);
+        if (!me) { if (o) keyed_oref_drop_unguard<true>(o, *o_undo); return ST_NO_MEMORY; }
+        keyed_bucket_lock<true>(b);
         if (match_peer_locked(nullptr, me, false)) return ST_SUCCESS;
         if (b->tail) b->tail->next = me; else __atomic_store_n(&b->head, me, __ATOMIC_RELEASE);
         b->tail = me;
-        keyed_bucket_unlock(b);
+        keyed_bucket_unlock<true>(b);
         NTSTATUS res = ST_SUCCESS;
         while (!__atomic_load_n(&me->done, __ATOMIC_ACQUIRE)) {
             if (!futex_wait_until(&me->done, 0, deadline)) {
-                keyed_bucket_lock(b);
+                keyed_bucket_lock<true>(b);
                 bool matched = __atomic_load_n(&me->done, __ATOMIC_ACQUIRE);
                 if (!matched) {
                     keyed_entry *p2 = nullptr;
@@ -3498,15 +3516,15 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
                         p2 = *pp; pp = &(*pp)->next;
                     }
                 }
-                keyed_bucket_unlock(b);
+                keyed_bucket_unlock<true>(b);
                 res = matched ? ST_SUCCESS : ST_TIMEOUT;
                 break;
             }
         }
-        /* Synchronize with peer's keyed_wake_non_teb_slow(&me->done) under b before deleting me. */
-        if (res == ST_SUCCESS) { keyed_bucket_lock(b); keyed_bucket_unlock(b); }
+        /* Synchronize with peer's non-TEB futex_wake(&me->done) under b before deleting me. */
+        if (res == ST_SUCCESS) { keyed_bucket_lock<true>(b); keyed_bucket_unlock<true>(b); }
         delete me;
-        if (o) keyed_oref_drop_unguard(o, *o_undo);
+        if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
         return res;
     }
     /* Fast path: reuse TLS keyed_entry and keep b locked when UnwindUndo has pre-allocated room (1 lock, 1 scan, 0 allocs). */
@@ -3520,7 +3538,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         *me = { nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
     } else {
         /* Release b before heap allocation and UnwindUndo registration (o stays guarded by *o_undo). */
-        keyed_bucket_unlock(b);
+        keyed_bucket_unlock<true>(b);
         tt_undo_left_below();
         me = tls_keyed_entry;
         if (me) {
@@ -3528,20 +3546,20 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
             *me = { nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
         } else {
             me = new (std::nothrow) keyed_entry{ nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
-            if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
+            if (!me) { if (o) keyed_oref_drop_unguard<true>(o, *o_undo); return ST_NO_MEMORY; }
         }
     }
     tt::UnwindUndo undo(me, keyed_undo, /*at_end=*/true);
     if (!fast_locked) {
-        keyed_bucket_lock(b);
+        keyed_bucket_lock<true>(b);
         if (alertable) {
             bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
             bool got_apc = !got_alert && tt_apc_due(me_t);
             if (got_alert || got_apc) {
                 undo.end();
-                keyed_bucket_unlock(b);
+                keyed_bucket_unlock<true>(b);
                 keyed_entry_recycle(me);
-                if (o) keyed_oref_drop_unguard(o, *o_undo);
+                if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
                 if (got_alert) {
                     __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
                     return ST_ALERTED;
@@ -3555,9 +3573,9 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     me->b = b;
     if (b->tail) b->tail->next = me; else __atomic_store_n(&b->head, me, __ATOMIC_RELEASE);
     b->tail = me;   /* O(1) FIFO append */
-    keyed_bucket_unlock(b);
+    keyed_bucket_unlock<true>(b);
     auto unlink_if_unmatched = [&]() -> bool {
-        keyed_bucket_lock(b);
+        keyed_bucket_lock<true>(b);
         bool matched = __atomic_load_n(&me->done, __ATOMIC_ACQUIRE);
         if (!matched) {
             keyed_entry *p2 = nullptr;
@@ -3571,7 +3589,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
                 pp = &(*pp)->next;
             }
         }
-        keyed_bucket_unlock(b);
+        keyed_bucket_unlock<true>(b);
         return matched;
     };
     NTSTATUS res = ST_SUCCESS;
@@ -3607,7 +3625,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     }
     undo.end();
     keyed_entry_recycle(me);
-    if (o) keyed_oref_drop_unguard(o, *o_undo);
+    if (o) keyed_oref_drop_unguard<true>(o, *o_undo);
     if (do_apc) tt_run_apcs();
     return res;
 }

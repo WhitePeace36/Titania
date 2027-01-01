@@ -539,7 +539,7 @@ static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD acces
     return handle_alloc_elsewhere(o, flags, access, reserved);
 }
 /* tt_handle_get and href of a value behind the arrays, or a pseudo handle */
-TT_BEHIND tt_object *href_behind(HANDLE h, int type)
+static __attribute__((noinline, cold)) tt_object *href_behind_sysv(HANDLE h, int type)
 {
     uintptr_t v = (uintptr_t)h;
     if (h == (HANDLE)(LONG_PTR)-2) {   /* current thread pseudo handle */
@@ -561,6 +561,7 @@ TT_BEHIND tt_object *href_behind(HANDLE h, int type)
         return o;
     }
 }
+TT_BEHIND tt_object *href_behind(HANDLE h, int type) { return href_behind_sysv(h, type); }
 HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
 HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access) { return handle_alloc_flags_access(o, flags, access); }
 HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted) { return handle_alloc_flags_access(o, inherit ? 1 : 0, access, counted); }
@@ -615,7 +616,8 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, 
     const uintptr_t i = v / 4;
     const HandleSlot e = slot_at(i);
     if (!e.obj) {
-        if (!expect && v >= 0x4E000000u && v < 0x50000000u) return ms_user_object_close_handle((HANDLE)v, force_unprotect);
+        if (!expect && v >= 0x4E000000u && v < 0x50000000u)
+            return force_unprotect ? tt_user_object_close_handle_force((HANDLE)v) : tt_user_object_close_handle((HANDLE)v);
         return (NTSTATUS)0xC0000008;
     }
     const uint32_t idx = (uint32_t)i, s = hstripe_of(idx);
@@ -2444,29 +2446,33 @@ WINAPI TT_NOSP void tt_obj_lock(tt_object *o) { olock(o); }
 WINAPI TT_NOSP void tt_obj_unlock(tt_object *o) { ounlock(o); }
 WINAPI void tt_mutex_lock_ms(pthread_mutex_t *m) { tt_mutex_lock_ns(m); }
 WINAPI void tt_mutex_unlock_ms(pthread_mutex_t *m) { tt_mutex_unlock_ns(m); }
+static __attribute__((noinline, cold)) void rwlock_rdlock_ns_slow(pthread_rwlock_t *l)
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
+    pthread_rwlock_rdlock(l);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+}
+static __attribute__((noinline, cold)) void rwlock_wrlock_ns_slow(pthread_rwlock_t *l)
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
+    pthread_rwlock_wrlock(l);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+}
 WINAPI void tt_rwlock_rdlock_ns_ms(pthread_rwlock_t *l)
 {
     tt_nosuspend_enter();
-    if (__builtin_expect(pthread_rwlock_tryrdlock(l) != 0, 0)) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_promote_nested_suspend();
-        pthread_rwlock_rdlock(l);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    }
+    if (__builtin_expect(pthread_rwlock_tryrdlock(l) != 0, 0)) rwlock_rdlock_ns_slow(l);
 }
 WINAPI void tt_rwlock_wrlock_ns_ms(pthread_rwlock_t *l)
 {
     tt_nosuspend_enter();
-    if (__builtin_expect(pthread_rwlock_trywrlock(l) != 0, 0)) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_promote_nested_suspend();
-        pthread_rwlock_wrlock(l);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    }
+    if (__builtin_expect(pthread_rwlock_trywrlock(l) != 0, 0)) rwlock_wrlock_ns_slow(l);
 }
 WINAPI void tt_rwlock_unlock_ns_ms(pthread_rwlock_t *l)
 {
@@ -2595,7 +2601,10 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished == 1 : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread; 2: tt_thread_told) */
+    case TT_OBJ_THREAD:
+        if (o->u.thread.t) return o->u.thread.t->finished == 1;
+        if constexpr (sysv) return tt_rthread_ended(o, NULL);
+        else return ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread; 2: tt_thread_told) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_SEQ_CST) != 0;   /* a wait does not take the packet (Dekker pair with iocp.cpp) */
     case TT_OBJ_FILE: {
@@ -2622,6 +2631,7 @@ static TT_AI bool obj_has_more(tt_object *o)
 }
 /* a lock-free look: may the object be signaled for tid? Used to skip locking objects that are
  * clearly not signaled (a racing change is the same as looking a moment earlier) */
+template <bool sysv = false>
 static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
@@ -2629,7 +2639,10 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return __atomic_load_n(&tt_tms(o)->signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || (o->sh && __atomic_load_n(&o->sh->p->tm_pad, __ATOMIC_ACQUIRE) > 1u); }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) == 1 : ms_rthread_ended(o);
+    case TT_OBJ_THREAD:
+        if (o->u.thread.t) return __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) == 1;
+        if constexpr (sysv) return tt_rthread_ended(o, NULL);
+        else return ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
     case TT_OBJ_FILE: {
@@ -2910,18 +2923,28 @@ void tt_obj_wake(tt_object *o)
 static WINAPI __attribute__((noinline)) void ms_object_destroy(tt_object *o) { object_destroy(o); }
 WINAPI __attribute__((noinline, cold)) void tt_object_destroy_ms(tt_object *o) { object_destroy(o); }
 static TT_AI void oref_drop(tt_object *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) ms_object_destroy(o); }
+template <bool sysv = false>
 static TT_AI tt_object *href(HANDLE h, int type)
 {
     uintptr_t v = (uintptr_t)h;
-    if (BEHIND_ARRAYS(h)) return href_behind(h, type);   /* tag bits ignored, as in tt_handle_get */
+    if (BEHIND_ARRAYS(h)) {
+        if constexpr (sysv) return href_behind_sysv(h, type);
+        else return href_behind(h, type);   /* tag bits ignored, as in tt_handle_get */
+    }
     for (;;) {
         tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
         if (!o) return NULL;
         int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
         do { if (n <= 0) break; } while (!__atomic_compare_exchange_n(&o->refs, &n, n + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
         if (n <= 0) return NULL;
-        if (__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o) { oref_drop(o); continue; }
-        if (type && o->type != type) { oref_drop(o); return NULL; }
+        if (__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o) {
+            if constexpr (sysv) tt_object_release(o); else oref_drop(o);
+            continue;
+        }
+        if (type && o->type != type) {
+            if constexpr (sysv) tt_object_release(o); else oref_drop(o);
+            return NULL;
+        }
         return o;
     }
 }
@@ -2939,17 +2962,18 @@ static WINAPI __attribute__((noinline, cold)) tt_object *href_rights_locked(HAND
 }
 /* of a value behind the arrays: object and rights of one and the same handle (the object again after its rights); a pseudo
  * handle has all (0) */
-TT_BEHIND tt_object *tt_handle_get_ms_behind(HANDLE h, int type, DWORD *access_out)
+static __attribute__((noinline, cold)) tt_object *tt_handle_get_ms_behind_sysv(HANDLE h, int type, DWORD *access_out)
 {
     for (;;) {
-        tt_object *o = href(h, type);
+        tt_object *o = href<true>(h, type);
         if (!o || !access_out) return o;
         *access_out = access_behind(h);
         const HandleSlot e = slot_at((uintptr_t)h / 4);
         if (!e.obj || __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) == o) return o;
-        oref_drop(o);   /* closed (and maybe reused) meanwhile */
+        tt_object_release(o);   /* closed (and maybe reused) meanwhile */
     }
 }
+TT_BEHIND tt_object *tt_handle_get_ms_behind(HANDLE h, int type, DWORD *access_out) { return tt_handle_get_ms_behind_sysv(h, type, access_out); }
 WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out)
 {
     if (BEHIND_ARRAYS(h)) return tt_handle_get_ms_behind(h, type, access_out);
@@ -3454,14 +3478,19 @@ WINAPI void tt_thread_wake_msg(tt_thread *t)
 /* ---- waiting ---- */
 __thread uint32_t tt_stops;   /* how often this thread was stopped and went on (process_suspend.cpp) */
 /* stops: tt_stops when the caller's wait began to look at its objects, now if it is in none */
+static __attribute__((noinline)) int64_t timer_look_sysv(tt_object *o, uint32_t stops = tt_stops);
 static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_t stops = tt_stops);
 /* o->sock_ev_dirty is set: look at the object before it is waited for. When it has to be looked at again (CLOCK_MONOTONIC ns);
  * INT64_MAX: whoever changes it wakes its waiters */
-static WINAPI __attribute__((noinline, cold)) int64_t ms_look_first(tt_object *o, uint32_t stops = tt_stops)
+static __attribute__((noinline, cold)) int64_t look_first_sysv(tt_object *o, uint32_t stops = tt_stops)
 {
-    if (o->type == TT_OBJ_TIMER) return timer_look(o, stops);
+    if (o->type == TT_OBJ_TIMER) return timer_look_sysv(o, stops);
     tt_sock_ev_flush(o);
     return INT64_MAX;
+}
+static WINAPI __attribute__((noinline, cold)) int64_t ms_look_first(tt_object *o, uint32_t stops = tt_stops)
+{
+    return look_first_sysv(o, stops);
 }
 static WINAPI __attribute__((noinline, cold)) void ms_proc_sync(tt_object *o) { tt_spawn_sync_obj(o); }
 static WINAPI __attribute__((noinline, cold)) bool ms_call_extra(bool (*f)(void)) { return f(); }
@@ -4616,15 +4645,16 @@ static WINAPI __attribute__((noinline, cold)) DWORD ms_wait_fail_err(DWORD err)
     return WAIT_FAILED;
 }
 /* a wait on several handles, for one behind the arrays or a translated standard handle (no pseudo handles here): *o has a reference if the answer is 0 */
-TT_BEHIND NTSTATUS wait_ref_behind(HANDLE h, tt_object **o)
+static __attribute__((noinline, cold)) NTSTATUS wait_ref_behind_sysv(HANDLE h, tt_object **o)
 {
     DWORD rights = 0;
-    *o = h == (HANDLE)(LONG_PTR)-2 ? NULL : tt_handle_get_ms_behind(h, 0, &rights);
+    *o = h == (HANDLE)(LONG_PTR)-2 ? NULL : tt_handle_get_ms_behind_sysv(h, 0, &rights);
     if (!*o) return (NTSTATUS)0xC0000008;
     if (!rights || (rights & 0x100000u /* SYNCHRONIZE */)) return 0;
-    oref_drop(*o);
+    tt_object_release(*o);
     return (NTSTATUS)0xC0000022;
 }
+TT_BEHIND NTSTATUS wait_ref_behind(HANDLE h, tt_object **o) { return wait_ref_behind_sysv(h, o); }
 /* Zero-RMW read-only state evaluation for a local, type-stable tt_object at handles[idx]
  * (H45-SIB-10, H46-RMW-02, H46-RMW-03). Gated on even life_seq seqlock + slot/access/refs
  * re-verification to prevent cross-type ABA and handle-access TOCTOU. Never dereferences
@@ -4858,13 +4888,14 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
 }
 
 /* WaitForSingleObject(Ex): the uncontended paths stay inline and lock one object */
+template <bool sysv = false>
 static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool kernel32)
 {
     DWORD fast_r;
     if (wait_single_ro_fast(h, timeout == 0, alertable, &fast_r)) return fast_r;
     tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
     tt_nosuspend_enter();
-    tt_object *o = href(h, 0);
+    tt_object *o = href<sysv>(h, 0);
     if (o) o_undo.held(o);
     tt_nosuspend_leave();
     if (!o) {
@@ -4872,7 +4903,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
             HANDLE t = std_translate(h);
             if (t != h) {
                 tt_nosuspend_enter();
-                o = href(t, 0);
+                o = href<sysv>(t, 0);
                 if (o) o_undo.held(o);
                 tt_nosuspend_leave();
                 h = t;
@@ -4897,18 +4928,21 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         sync_oref_drop_unguard(o, o_undo);
         return ms_wait_fail_nt(st);
     }
-    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
-    if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
-        ms_proc_sync(o);
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if constexpr (sysv) look_first_sysv(o); else ms_look_first(o);
+    }
+    if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0)) {
+        if constexpr (sysv) tt_spawn_sync_obj(o); else ms_proc_sync(o);
+    }
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
         if (__builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
         bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
-        if (!apc_first && obj_maybe_signaled(o, me->tid)) {
+        if (!apc_first && obj_maybe_signaled<sysv>(o, me->tid)) {
             olock(o);
             const bool shared = o->sh != NULL;   /* (meanwhile, SHE-4) */
-            if (__builtin_expect(!shared, 1) && obj_signaled(o, me->tid)) {
+            if (__builtin_expect(!shared, 1) && obj_signaled<sysv>(o, me->tid)) {
                 bool ab = obj_abandoned(o);
                 satisfy(o, me->tid, me);
                 ounlock(o);
@@ -4936,6 +4970,7 @@ queue:
 /* NtWaitForSingleObject core: probes optional Timeout BEFORE validating handle and SYNCHRONIZE
  * access (Windows 10/11 ntoskrnl PreviousMode probe order), preserves exact 100 ns precision, and
  * leaves LastError untouched. */
+template <bool sysv = false>
 static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONGLONG *timeout)
 {
     struct timespec ts;
@@ -4953,7 +4988,7 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
         return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE (Win11 26100: token pseudo-handles not valid for wait) */
     tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
     tt_nosuspend_enter();
-    tt_object *o = href(h, 0);
+    tt_object *o = href<sysv>(h, 0);
     if (o) o_undo.held(o);
     tt_nosuspend_leave();
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
@@ -4968,18 +5003,21 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
         if (r == WAIT_TIMEOUT && v > 0) tt_kuser_reach(v);
         return (NTSTATUS)r;
     }
-    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
-    if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
-        ms_proc_sync(o);
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if constexpr (sysv) look_first_sysv(o); else ms_look_first(o);
+    }
+    if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0)) {
+        if constexpr (sysv) tt_spawn_sync_obj(o); else ms_proc_sync(o);
+    }
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
         if (__builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
         bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
-        if (!apc_first && obj_maybe_signaled(o, me->tid)) {
+        if (!apc_first && obj_maybe_signaled<sysv>(o, me->tid)) {
             olock(o);
             const bool shared = o->sh != NULL;   /* (meanwhile, SHE-4) */
-            if (__builtin_expect(!shared, 1) && obj_signaled(o, me->tid)) {
+            if (__builtin_expect(!shared, 1) && obj_signaled<sysv>(o, me->tid)) {
                 bool ab = obj_abandoned(o);
                 satisfy(o, me->tid, me);
                 ounlock(o);
@@ -5003,7 +5041,7 @@ queue:
     if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
     return (NTSTATUS)r;
 }
-TT_BEHIND NTSTATUS tt_wait_single_nt_behind(HANDLE h, bool alertable, const LONGLONG *timeout) { return tt_wait_single_nt_any(h, alertable, timeout); }
+TT_BEHIND NTSTATUS tt_wait_single_nt_behind(HANDLE h, bool alertable, const LONGLONG *timeout) { return tt_wait_single_nt_any<true>(h, alertable, timeout); }
 WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *timeout) { return BEHIND_ARRAYS(h) ? tt_wait_single_nt_behind(h, alertable, timeout) : tt_wait_single_nt_any(h, alertable, timeout); }
 /* NtWaitForMultipleObjects core: exact 100 ns timeout precision, LastError untouched. */
 WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all, bool alertable, const LONGLONG *timeout)
@@ -5089,13 +5127,13 @@ NTSTATUS tt_wait_multi_nt_extra(DWORD count, const HANDLE *hs, tt_object *extra_
         HANDLE h = hs[i];
         if (BEHIND_ARRAYS(h)) {
             tt_nosuspend_enter();
-            NTSTATUS st = wait_ref_behind(h, &objs[i]);
+            NTSTATUS st = wait_ref_behind_sysv(h, &objs[i]);
             if (!st) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
             tt_nosuspend_leave();
             if (st) { sync_multi_drop_unguard(mr, mr_undo); return st; }
         } else {
             tt_nosuspend_enter();
-            objs[i] = href(h, 0);
+            objs[i] = href<true>(h, 0);
             if (objs[i]) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
             tt_nosuspend_leave();
             if (!objs[i]) { sync_multi_drop_unguard(mr, mr_undo); return (NTSTATUS)0xC0000008; }
@@ -5113,9 +5151,9 @@ NTSTATUS tt_wait_multi_nt_extra(DWORD count, const HANDLE *hs, tt_object *extra_
     __atomic_store_n(&mr->count, count + 1, __ATOMIC_RELEASE);
     tt_nosuspend_leave();
     for (DWORD i = 0; i < count; i++) {
-        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(objs[i]);
+        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) look_first_sysv(objs[i]);
         if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
-            ms_proc_sync(objs[i]);
+            tt_spawn_sync_obj(objs[i]);
     }
     DWORD err = 0;
     DWORD r = wait_core(objs, count + 1, false, prel, false, NULL, NULL, &err, false, &mr_undo, nullptr, mr);
@@ -5198,7 +5236,7 @@ static WINAPI BOOL tt_TitaniaTestShareObject(HANDLE h, LONG *held, LONG *go)
     tt_nosuspend_leave();
     return ok;
 }
-TT_BEHIND DWORD wait_single_behind(HANDLE h, DWORD ms, bool alertable) { return wait_single(h, ms, alertable, true); }
+TT_BEHIND DWORD wait_single_behind(HANDLE h, DWORD ms, bool alertable) { return wait_single<true>(h, ms, alertable, true); }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return BEHIND_ARRAYS(h) ? wait_single_behind(h, ms, false) : wait_single(h, ms, false, true); }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return BEHIND_ARRAYS(h) ? wait_single_behind(h, ms, alertable) : wait_single(h, ms, alertable, true); }
 static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return wait_multi(n, h, all, ms, false, NULL, true); }
@@ -5216,16 +5254,17 @@ static WINAPI __attribute__((noinline, cold)) bool ms_caller_is_titania(const vo
 /* Both handles are checked before anything happens. The signal comes after this thread is on
  * the wait list (Windows only promises "more efficient than two calls"; this is the stronger
  * guarantee programs written against Wine's server-side implementation rely on). */
+template <bool sysv = false>
 static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable, const void *caller)
 {
     LONG_PTR sv = (LONG_PTR)sig, wv = (LONG_PTR)w;
     if (__builtin_expect(sv == -1 || sv == -2 || sv == -4 || sv == -5 || sv == -6, 0)) {
-        tt_set_last_error(ms_soaw_type_mismatch(caller));
+        tt_set_last_error(sysv ? (tt_code_is_titania(caller) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE) : ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     tt::UnwindUndo s_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
     tt_nosuspend_enter();
-    tt_object *s = href(sig, 0);
+    tt_object *s = href<sysv>(sig, 0);
     if (s) s_undo.held(s);
     tt_nosuspend_leave();
     if (!s) {
@@ -5234,7 +5273,7 @@ static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertabl
     }
     if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX) {
         sync_oref_drop_unguard(s, s_undo);
-        tt_set_last_error(ms_soaw_type_mismatch(caller));
+        tt_set_last_error(sysv ? (tt_code_is_titania(caller) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE) : ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     if ((s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) && !handle_has_right(sig, 0x2u /* *_MODIFY_STATE */)) {
@@ -5244,19 +5283,19 @@ static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertabl
     }
     if (__builtin_expect(wv == -4 || wv == -5 || wv == -6, 0)) {
         sync_oref_drop_unguard(s, s_undo);
-        tt_set_last_error(ms_soaw_type_mismatch(caller));
+        tt_set_last_error(sysv ? (tt_code_is_titania(caller) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE) : ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
     tt_nosuspend_enter();
-    tt_object *o = href(w, 0);
+    tt_object *o = href<sysv>(w, 0);
     if (o) o_undo.held(o);
     tt_nosuspend_leave();
     if (!o && wv != -1) {
         HANDLE t = std_translate(w);
-        if (t != w && !ms_caller_is_titania(caller)) {
+        if (t != w && !(sysv ? tt_code_is_titania(caller) : ms_caller_is_titania(caller))) {
             tt_nosuspend_enter();
-            o = href(t, 0);
+            o = href<sysv>(t, 0);
             if (o) o_undo.held(o);
             tt_nosuspend_leave();
             w = t;
@@ -5265,24 +5304,27 @@ static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertabl
     if (!o && wv != -1) { sync_oref_drop_unguard(s, s_undo); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (o && !wait_access_ok(w)) { sync_oref_drop_unguard(o, o_undo); sync_oref_drop_unguard(s, s_undo); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     if (__builtin_expect(o && !obj_waitable(o), 0)) {
-        DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : ms_soaw_type_mismatch(caller);
+        DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : (sysv ? (tt_code_is_titania(caller) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE) : ms_soaw_type_mismatch(caller));
         sync_oref_drop_unguard(o, o_undo); sync_oref_drop_unguard(s, s_undo); tt_set_last_error(err); return WAIT_FAILED;
     }
-    if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
-    if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
-        ms_proc_sync(o);
+    if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if constexpr (sysv) look_first_sysv(o); else ms_look_first(o);
+    }
+    if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0)) {
+        if constexpr (sysv) tt_spawn_sync_obj(o); else ms_proc_sync(o);
+    }
     DWORD err = 0;
     struct timespec ts, end = {};
     if (__builtin_expect(alertable && ms != INFINITE && ms != 0, 0)) wait_deadline(ms, &end);
     DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err, false, o ? &o_undo : nullptr, &s_undo);
-    if (__builtin_expect(alertable && r == 0x101 && !ms_caller_is_titania(caller), 0))
+    if (__builtin_expect(alertable && r == 0x101 && !(sysv ? tt_code_is_titania(caller) : ms_caller_is_titania(caller)), 0))
         r = wait_retry_alerted(o ? &o : NULL, o ? 1 : 0, false, ms, &end, alertable, NULL, &err, o ? &o_undo : nullptr);
     if (o) sync_oref_drop_unguard(o, o_undo);
     sync_oref_drop_unguard(s, s_undo);
     if (r == WAIT_FAILED) tt_set_last_error(err);
     return r;
 }
-TT_BEHIND DWORD signal_and_wait_behind(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable, const void *caller) { return signal_and_wait(sig, w, ms, alertable, caller); }
+TT_BEHIND DWORD signal_and_wait_behind(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable, const void *caller) { return signal_and_wait<true>(sig, w, ms, alertable, caller); }
 static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertable)
 {
     if (BEHIND_ARRAYS(sig) || BEHIND_ARRAYS(w)) return signal_and_wait_behind(sig, w, ms, alertable, __builtin_return_address(0));
@@ -6528,6 +6570,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_nt_bad_handle(HANDLE h
     if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
 }
+template <bool sysv = false>
 static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
 {
     NTSTATUS pst = 0;
@@ -6537,10 +6580,16 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
         if (prev && __builtin_expect(!tt_poke(prev, prev_val), 0)) return (NTSTATUS)0xC0000005;
         return 0;
     }
-    tt_object *o = href(h, 0);
+    tt_object *o = href<sysv>(h, 0);
     if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
-    if (__builtin_expect(o->type != TT_OBJ_EVENT, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
-    if (__builtin_expect(!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */), 0)) { oref_drop(o); return (NTSTATUS)0xC0000022; }
+    if (__builtin_expect(o->type != TT_OBJ_EVENT, 0)) {
+        if constexpr (sysv) tt_object_release(o); else oref_drop(o);
+        return (NTSTATUS)0xC0000024;
+    }
+    if (__builtin_expect(!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */), 0)) {
+        if constexpr (sysv) tt_object_release(o); else oref_drop(o);
+        return (NTSTATUS)0xC0000022;
+    }
     bool was;
     olock(o);
     if (__builtin_expect(o->sh != NULL, 0)) {
@@ -6557,11 +6606,11 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
         overlay_sync(o, o->u.event.signaled);
         ounlock(o);
     }
-    oref_drop(o);
+    if constexpr (sysv) tt_object_release(o); else oref_drop(o);
     if (prev) { LONG w = was ? 1 : 0; if (__builtin_expect(!tt_poke(prev, w), 0)) return (NTSTATUS)0xC0000005; }
     return 0;
 }
-TT_BEHIND NTSTATUS tt_nt_event_op_behind(HANDLE h, int op, LONG *prev) { return tt_nt_event_op_any(h, op, prev); }
+TT_BEHIND NTSTATUS tt_nt_event_op_behind(HANDLE h, int op, LONG *prev) { return tt_nt_event_op_any<true>(h, op, prev); }
 WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev) { return BEHIND_ARRAYS(h) ? tt_nt_event_op_behind(h, op, prev) : tt_nt_event_op_any(h, op, prev); }
 static TT_AI NTSTATUS tt_nt_release_mutant_any(HANDLE h, LONG *prev)
 {
@@ -7040,7 +7089,7 @@ static void timer_expire_locked(tt_object *o, int64_t now)
 }
 /* A timer that is not on the list (sock_ev_dirty): makes it expire when it is due. When it is due next; INT64_MAX: it does not
  * run, or from now on the timer thread watches it */
-static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_t stops)
+static __attribute__((noinline)) int64_t timer_look_sysv(tt_object *o, uint32_t stops)
 {
     if (!__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE)) return INT64_MAX;
     int64_t next = INT64_MAX;
@@ -7072,7 +7121,8 @@ static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_
     tt_obj_unlock(o);
     return next;
 }
-void tt_timer_look(tt_object *o) { timer_look(o); }
+static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_t stops) { return timer_look_sysv(o, stops); }
+void tt_timer_look(tt_object *o) { timer_look_sysv(o); }
 
 static void *timer_main(void *)
 {
@@ -7677,7 +7727,7 @@ WINAPI NTSTATUS tt_wcp_associate_ms(tt_object *wcp_obj, tt_object *iocp_obj, tt_
     tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
     if (!w) return (NTSTATUS)0xC0000008;
     if (target_obj && __builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0))
-        ms_look_first(target_obj);
+        look_first_sysv(target_obj);
     tt_object *stale_iocp = nullptr;
     for (;;) {
         pthread_mutex_lock(&w->lock);
@@ -7774,7 +7824,7 @@ WINAPI NTSTATUS tt_wcp_associate_ms(tt_object *wcp_obj, tt_object *iocp_obj, tt_
     pthread_mutex_unlock(&w->lock);
     if (stale_iocp) tt_object_release(stale_iocp);
     if (__builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0))
-        ms_look_first(target_obj);
+        look_first_sysv(target_obj);
     *already_signaled = false;
     return 0;
 }
