@@ -2667,7 +2667,7 @@ static void kmt_close_adapter_infos(const KMT_ADAPTERINFO *infos, size_t n)
     if (removed) kmt_fast_adapters_rebuild_locked(st);
 }
 
-static WINAPI bool kmt_find_open_adapter(UINT hAdapter, kmt_adapter_entry *out)
+static bool kmt_find_open_adapter(UINT hAdapter, kmt_adapter_entry *out)
 {
     if (!hAdapter) return false;
     kmt_state *st = kmt();
@@ -2884,7 +2884,11 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromGdiDisplayName(void *p)
 
 /* the monitor a window is on: the output the compositor shows its surface on (wl_surface.enter),
  * else its fullscreen monitor, else the primary; child windows use their toplevel */
-static WINAPI __attribute__((noinline)) int window_monitor(HWND h)
+static WINAPI __attribute__((noinline)) bool kmt_find_open_adapter_ms(UINT hAdapter, kmt_adapter_entry *out)
+{
+    return kmt_find_open_adapter(hAdapter, out);
+}
+static __attribute__((noinline)) int window_monitor(HWND h)
 {
     tt_window *w = tt_window_get(h), *slow = w;
     bool step_slow = false;
@@ -2899,6 +2903,7 @@ static WINAPI __attribute__((noinline)) int window_monitor(HWND h)
     if (i < 0 && w->fullscreen) i = w->fs_monitor;
     return i >= 0 && i < tt_wl_monitor_count() ? i : 0;
 }
+static WINAPI __attribute__((noinline)) int window_monitor_ms(HWND h) { return window_monitor(h); }
 
 /* D3DKMT_OPENADAPTERFROMHDC: the source of the monitor the DC belongs to (display DCs: theirs;
  * window DCs: their window's; memory DCs: the primary). Not a DC: STATUS_INVALID_PARAMETER. */
@@ -3340,7 +3345,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
+static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP d;
@@ -3377,7 +3382,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCheckOcclusion(void *p)
         if (!kmt_xwin_monitor_ms(d.hWnd, &mon)) return KMT_STATUS_INVALID_PARAMETER;
     } else {
         if (w->destroyed) return KMT_STATUS_INVALID_PARAMETER;
-        mon = window_monitor(d.hWnd);
+        mon = window_monitor_ms(d.hWnd);
     }
     kmt_state *st = kmt_fast_ms();
     if (!st) return KMT_STATUS_NO_MEMORY;
@@ -4164,11 +4169,6 @@ static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS kmt_validate_process_ms
     return kmt_validate_process(h, require_query_info);
 }
 
-static WINAPI __attribute__((noinline)) uint64_t kmt_vram_used_ms(const char *sysfs_dev, uint64_t vram_total)
-{
-    return tt_display_vram_used_sysfs(sysfs_dev, vram_total);
-}
-
 static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_video_memory_info_slow(KMT_QUERYVIDEOMEMORYINFO *d, void *p)
 {
     kmt_adapter_entry ent;
@@ -4223,7 +4223,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
     if (__builtin_expect(!found, 0)) return kmt_query_video_memory_info_slow(&d, p);
     if (d.MemorySegmentGroup == 0) {
         d.Budget = vram_total;
-        d.CurrentUsage = need_vram ? kmt_vram_used_ms(sysfs_dev, vram_total) : 0;
+        d.CurrentUsage = need_vram ? tt_display_vram_used_sysfs(sysfs_dev, vram_total) : 0;
     } else {
         d.Budget = shared_mem;
         d.CurrentUsage = 0;
@@ -4305,7 +4305,7 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
     case 3: /* D3DKMT_QUERYSTATISTICS_SEGMENT */
         if (sub_id >= 2) return KMT_STATUS_INVALID_PARAMETER;
         if (sub_id == 0) {
-            uint64_t used = (ad.pci && ad.sysfs_dev[0]) ? kmt_vram_used_ms(ad.sysfs_dev, ad.vram_total) : 0;
+            uint64_t used = (ad.pci && ad.sysfs_dev[0]) ? tt_display_vram_used_sysfs(ad.sysfs_dev, ad.vram_total) : 0;
             res.SegmentInformation.CommitLimit = ad.vram_total;
             res.SegmentInformation.BytesCommitted = used;
             res.SegmentInformation.BytesResident = used;
@@ -4345,7 +4345,7 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
 static WINAPI TT_NOSP NTSTATUS vblank_args(UINT adapter, UINT source)
 {
     kmt_adapter_entry ent;
-    if (!kmt_find_open_adapter(adapter, &ent) || ent.adapter_idx != 0 || source >= (UINT)tt_wl_monitor_count())
+    if (!kmt_find_open_adapter_ms(adapter, &ent) || ent.adapter_idx != 0 || source >= (UINT)tt_wl_monitor_count())
         return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
@@ -5421,7 +5421,7 @@ static bool kmt_fence_watch_add(const std::shared_ptr<kmt_fence_map> &m)
     return true;
 }
 
-static WINAPI __attribute__((noinline)) NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
+static __attribute__((noinline)) NTSTATUS kmt_create_sync_sysv(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
 {
     if (d.Info.Type < KMT_SYNC_MUTEX || d.Info.Type > KMT_SYNC_PERIODIC_MONITORED_FENCE)
         return KMT_STATUS_INVALID_PARAMETER;
@@ -5516,6 +5516,12 @@ static WINAPI __attribute__((noinline)) NTSTATUS kmt_create_sync_impl(KMT_CREATE
     return KMT_STATUS_SUCCESS;
 }
 
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
+{
+    return kmt_create_sync_sysv(d);
+}
+
+static __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle_sysv(UINT hSyncObject);
 static WINAPI __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject);
 
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateSynchronizationObject2(void *p)
@@ -5563,7 +5569,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateSynchronizationObject(void *p)
     return st;
 }
 
-static WINAPI __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
+static __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle_sysv(UINT hSyncObject)
 {
     kmt_state *st = kmt();
     if (st) kmt_multi_waiter_drain_retired(st);
@@ -5625,6 +5631,11 @@ static std::shared_ptr<Obj> kmt_lookup_global_weak(kmt_state *st,
     return obj;
 }
 
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
+{
+    return kmt_destroy_sync_handle_sysv(hSyncObject);
+}
+
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
@@ -5682,7 +5693,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
     }
     d.hSyncObject = h_local;
     if (!tt_poke_copy(p, &d, sizeof d)) {
-        kmt_destroy_sync_handle(h_local);
+        kmt_destroy_sync_handle_sysv(h_local);
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;
@@ -5716,7 +5727,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle(void *p)
     }
     d.hSyncObject = h_local;
     if (!tt_poke_copy(p, &d, sizeof d)) {
-        kmt_destroy_sync_handle(h_local);
+        kmt_destroy_sync_handle_sysv(h_local);
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;
@@ -5761,7 +5772,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
         d.MonitoredFence.FenceValueGPUVirtualAddress = 0;
     }
     if (!tt_poke_copy(p, &d, sizeof d)) {
-        kmt_destroy_sync_handle(h_local);
+        kmt_destroy_sync_handle_sysv(h_local);
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;
@@ -7153,7 +7164,7 @@ static WINAPI NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateAllocation(void *p) { return kmt_create_allocation_impl(p, false); }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateAllocation2(void *p) { return kmt_create_allocation_impl(p, true); }
 
-static WINAPI NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const UINT *list, UINT count)
+static __attribute__((noinline)) NTSTATUS kmt_destroy_allocation_sysv(UINT hDevice, UINT hResource, const UINT *list, UINT count)
 {
     if (!hDevice) return KMT_STATUS_INVALID_PARAMETER;
     if (count && !list) return KMT_STATUS_INVALID_PARAMETER;
@@ -7220,6 +7231,11 @@ static WINAPI NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource,
         if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
     }
     return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const UINT *list, UINT count)
+{
+    return kmt_destroy_allocation_sysv(hDevice, hResource, list, count);
 }
 
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyAllocation(void *p)
@@ -7481,9 +7497,9 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     }
 
     auto rollback_open = [&]() {
-        if (h_sync) kmt_destroy_sync_handle(h_sync);
+        if (h_sync) kmt_destroy_sync_handle_sysv(h_sync);
         if (h_km) kmt_destroy_mutex_handle(h_km);
-        kmt_destroy_allocation_impl(hDevice, h_res, nullptr, 0);
+        kmt_destroy_allocation_sysv(hDevice, h_res, nullptr, 0);
     };
 
     if (!skip_rt && pRt && need_rt && !tt_poke_copy(pRt, rt_copy.data(), need_rt)) {
@@ -7575,7 +7591,7 @@ static NTSTATUS kmt_open_resource_global(void *p, bool is_v2)
                                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &d.hResource);
     if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) {
         if (!tt_poke_copy(p, &d, sizeof d)) {
-            if (err == KMT_STATUS_SUCCESS) kmt_destroy_allocation_impl(d.hDevice, d.hResource, nullptr, 0);
+            if (err == KMT_STATUS_SUCCESS) kmt_destroy_allocation_sysv(d.hDevice, d.hResource, nullptr, 0);
             return KMT_STATUS_ACCESS_VIOLATION;
         }
     }
@@ -7609,9 +7625,9 @@ static WINAPI NTSTATUS tt_D3DKMTOpenResourceFromNtHandle(void *p)
     if (err == KMT_STATUS_SUCCESS || err == KMT_STATUS_BUFFER_TOO_SMALL) {
         if (!tt_poke_copy(p, &d, sizeof d)) {
             if (err == KMT_STATUS_SUCCESS) {
-                if (d.hSyncObject) kmt_destroy_sync_handle(d.hSyncObject);
+                if (d.hSyncObject) kmt_destroy_sync_handle_sysv(d.hSyncObject);
                 if (d.hKeyedMutex) kmt_destroy_mutex_handle(d.hKeyedMutex);
-                kmt_destroy_allocation_impl(d.hDevice, d.hResource, nullptr, 0);
+                kmt_destroy_allocation_sysv(d.hDevice, d.hResource, nullptr, 0);
             }
             return KMT_STATUS_ACCESS_VIOLATION;
         }
@@ -9253,7 +9269,7 @@ uint32_t g_kmt_yield_pct = 0;
 uint32_t g_kmt_mem_budget_target = 0;
 BOOL g_kmt_stereo_enabled = FALSE;
 
-static WINAPI __attribute__((noinline)) uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
+static __attribute__((noinline)) uint32_t kmt_aux_alloc_sysv(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
     if (!tt::try_hash_insert_probe(g_kmt_aux_handles)) return 0;
@@ -9262,12 +9278,20 @@ static WINAPI __attribute__((noinline)) uint32_t kmt_aux_alloc(uint32_t kind, ui
     g_kmt_aux_handles[h] = { kind, device, sync };
     return h;
 }
-static WINAPI __attribute__((noinline)) bool kmt_aux_free(uint32_t h)
+static WINAPI __attribute__((noinline)) uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
+{
+    return kmt_aux_alloc_sysv(kind, device, sync);
+}
+static __attribute__((noinline)) bool kmt_aux_free_sysv(uint32_t h)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
     g_kmt_ctx_prio.erase(h);
     g_kmt_ctx_inproc_prio.erase(h);
     return g_kmt_aux_handles.erase(h) != 0;
+}
+static WINAPI __attribute__((noinline)) bool kmt_aux_free(uint32_t h)
+{
+    return kmt_aux_free_sysv(h);
 }
 static WINAPI TT_NOSP NTSTATUS kmt_probe_ok_4(void *p)
 {
@@ -9632,7 +9656,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateHwQueue(void *p)
         g_kmt_aux_handles[h] = { 3u, hDev, 0u };
     }
     if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_HWQ_, hHwQueue), &h, sizeof h)) {
-        kmt_aux_free(h);
+        kmt_aux_free_sysv(h);
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;
@@ -9661,18 +9685,18 @@ static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
     KMT_CREATESYNCHRONIZATIONOBJECT2 sd = {};
     sd.hDevice = d.hDevice;
     sd.Info.Type = KMT_SYNC_MONITORED_FENCE;
-    NTSTATUS st = kmt_create_sync_impl(sd);
+    NTSTATUS st = kmt_create_sync_sysv(sd);
     if (st != KMT_STATUS_SUCCESS) return st;
-    uint32_t h = kmt_aux_alloc(4u, d.hDevice, sd.hSyncObject);
-    if (!h) { kmt_destroy_sync_handle(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }
+    uint32_t h = kmt_aux_alloc_sysv(4u, d.hDevice, sd.hSyncObject);
+    if (!h) { kmt_destroy_sync_handle_sysv(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }
     {
         kmt_state *kst = kmt();
-        if (!kst) { kmt_aux_free(h); kmt_destroy_sync_handle(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }
+        if (!kst) { kmt_aux_free_sysv(h); kmt_destroy_sync_handle_sysv(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }
         tt::ScopedRdLock l(kst->lock);
         if (!find_device_locked(kst, d.hDevice)) {
             l.unlock();
-            kmt_aux_free(h);
-            kmt_destroy_sync_handle(sd.hSyncObject);
+            kmt_aux_free_sysv(h);
+            kmt_destroy_sync_handle_sysv(sd.hSyncObject);
             return KMT_STATUS_INVALID_PARAMETER;
         }
     }
@@ -9680,8 +9704,8 @@ static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
     d.hSyncObject = sd.hSyncObject;
     d.FenceValueCPUVirtualAddress = sd.Info.MonitoredFence.FenceValueCPUVirtualAddress;
     if (!tt_poke_copy(p, &d, sizeof d)) {
-        kmt_aux_free(h);
-        kmt_destroy_sync_handle(sd.hSyncObject);
+        kmt_aux_free_sysv(h);
+        kmt_destroy_sync_handle_sysv(sd.hSyncObject);
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;
@@ -9699,7 +9723,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p)
         hSync = it->second.sync;
         g_kmt_aux_handles.erase(it);
     }
-    if (hSync) kmt_destroy_sync_handle(hSync);
+    if (hSync) kmt_destroy_sync_handle_sysv(hSync);
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateOverlay(void *p) { return kmt_probe_unsup(p, 16); }

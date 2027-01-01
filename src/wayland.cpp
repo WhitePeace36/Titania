@@ -49,19 +49,20 @@ static void drain_deferred(void)
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
     bool did_any = false;
     for (;;) {
-        std::pair<void (*)(void *), void *> item{ nullptr, nullptr };
+        std::vector<std::pair<void (*)(void *), void *>> local;
         tt_wl_lock();
         if (deferred_deletes.empty()) {
             __atomic_store_n(&deferred_count, 0, __ATOMIC_RELEASE);
             tt_wl_unlock();
             break;
         }
-        item = deferred_deletes.front();
-        deferred_deletes.erase(deferred_deletes.begin());
-        __atomic_sub_fetch(&deferred_count, 1, __ATOMIC_RELEASE);
+        local.swap(deferred_deletes);
+        __atomic_store_n(&deferred_count, 0, __ATOMIC_RELEASE);
         tt_wl_unlock();
-        if (item.first) item.first(item.second);
+        for (const auto &item : local)
+            if (item.first) item.first(item.second);
         did_any = true;
+        if (!__atomic_load_n(&deferred_count, __ATOMIC_ACQUIRE)) break;
     }
     if (did_any) wl_mark_flush();
 }

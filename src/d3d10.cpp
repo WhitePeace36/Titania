@@ -1796,29 +1796,28 @@ HRESULT WINAPI TT_NOSP CbView::GetTextureBuffer(void **srv)
     }
     return S_OK;
 }
-static void fx_write_elem(BYTE *dst, UINT dst_ty, const void *src, UINT src_ty)
+static uint32_t fx_convert_elem(UINT dst_ty, const void *src, UINT src_ty)
 {
     int32_t iv = 0;
     float fv = 0.0f;
     if (src_ty == 3) memcpy(&fv, src, 4);
     else memcpy(&iv, src, 4);
+    uint32_t bits = 0;
     if (dst_ty == 3 /* FLOAT */) {
         float out = (src_ty == 3) ? fv : (src_ty == 1 ? (iv ? -1.0f : 0.0f) : (float)iv);
-        memcpy(dst, &out, 4);
+        memcpy(&bits, &out, 4);
     } else if (dst_ty == 1 /* BOOL */) {
         int32_t out = (src_ty == 1) ? iv : (src_ty == 3 ? (fv != 0.0f ? -1 : 0) : (iv ? -1 : 0));
-        memcpy(dst, &out, 4);
+        memcpy(&bits, &out, 4);
     } else if (dst_ty == 19 /* UINT */) {
-        uint32_t out = 0;
         if (src_ty == 3) {
-            if (fv >= 4294967296.0f) out = UINT32_MAX;
-            else if (fv > 0.0f) out = (uint32_t)fv;
+            if (fv >= 4294967296.0f) bits = UINT32_MAX;
+            else if (fv > 0.0f) bits = (uint32_t)fv;
         } else if (src_ty == 1) {
-            out = iv ? 0xffffffffu : 0u;
+            bits = iv ? 0xffffffffu : 0u;
         } else {
-            out = (uint32_t)iv;
+            bits = (uint32_t)iv;
         }
-        memcpy(dst, &out, 4);
     } else { /* INT */
         int32_t out = 0;
         if (src_ty == 3) {
@@ -1830,8 +1829,14 @@ static void fx_write_elem(BYTE *dst, UINT dst_ty, const void *src, UINT src_ty)
         } else {
             out = iv;
         }
-        memcpy(dst, &out, 4);
+        memcpy(&bits, &out, 4);
     }
+    return bits;
+}
+static void fx_write_elem(BYTE *dst, UINT dst_ty, const void *src, UINT src_ty)
+{
+    uint32_t bits = fx_convert_elem(dst_ty, src, src_ty);
+    memcpy(dst, &bits, 4);
 }
 
 static WINAPI HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, UINT off, UINT n, UINT comps, bool write)
@@ -1941,9 +1946,7 @@ static HRESULT fx_scalar_get(EffectVarImpl *v, bool ok, void *dst, UINT caller_t
     size_t avail = 0;
     BYTE *base = v->storage(&avail);
     if (!base || avail < 4u) return E_INVALIDARG;
-    uint32_t out = 0;
-    fx_write_elem((BYTE *)&out, caller_ty, base, v->type->ty);
-    return tt_poke_copy(dst, &out, 4) ? S_OK : E_INVALIDARG;
+    return tt_poke((uint32_t *)dst, fx_convert_elem(caller_ty, base, v->type->ty)) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI ScalarView::SetFloat(float val) { uint32_t bits; memcpy(&bits, &val, 4); return fx_scalar_set(v, ok, bits, 3); }
@@ -2704,7 +2707,7 @@ static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const Fx
     return (UINT)idx;
 }
 
-static WINAPI void apply_blend_dyn(const EffectImpl *fx, size_t pos, D3D10_BLEND_DESC1_ &bd)
+static void apply_blend_dyn(const EffectImpl *fx, size_t pos, D3D10_BLEND_DESC1_ &bd)
 {
     if (pos >= fx->blend_dyn.size() || fx->blend_dyn[pos].empty()) return;
     for (const auto &da : fx->blend_dyn[pos]) {
@@ -2741,7 +2744,7 @@ static WINAPI void apply_blend_dyn(const EffectImpl *fx, size_t pos, D3D10_BLEND
         }
     }
 }
-static WINAPI void apply_ds_dyn(const EffectImpl *fx, size_t pos, D3D10_DEPTH_STENCIL_DESC_ &ds)
+static void apply_ds_dyn(const EffectImpl *fx, size_t pos, D3D10_DEPTH_STENCIL_DESC_ &ds)
 {
     if (pos >= fx->ds_dyn.size() || fx->ds_dyn[pos].empty()) return;
     for (const auto &da : fx->ds_dyn[pos]) {
@@ -2768,7 +2771,7 @@ static WINAPI void apply_ds_dyn(const EffectImpl *fx, size_t pos, D3D10_DEPTH_ST
         }
     }
 }
-static WINAPI void apply_rs_dyn(const EffectImpl *fx, size_t pos, D3D10_RASTERIZER_DESC_ &rs)
+static void apply_rs_dyn(const EffectImpl *fx, size_t pos, D3D10_RASTERIZER_DESC_ &rs)
 {
     if (pos >= fx->rs_dyn.size() || fx->rs_dyn[pos].empty()) return;
     for (const auto &da : fx->rs_dyn[pos]) {
@@ -2792,7 +2795,11 @@ static WINAPI void apply_rs_dyn(const EffectImpl *fx, size_t pos, D3D10_RASTERIZ
         }
     }
 }
-static WINAPI void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAMPLER_DESC_ &ss)
+static WINAPI __attribute__((noinline)) void apply_rs_dyn_ms(const EffectImpl *fx, size_t pos, D3D10_RASTERIZER_DESC_ &rs)
+{
+    apply_rs_dyn(fx, pos, rs);
+}
+static void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAMPLER_DESC_ &ss)
 {
     if (pos >= fx->sampler_dyn.size() || fx->sampler_dyn[pos].empty()) return;
     for (const auto &da : fx->sampler_dyn[pos]) {
@@ -2815,6 +2822,11 @@ static WINAPI void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAM
         default: break;
         }
     }
+}
+
+static WINAPI __attribute__((noinline)) void apply_sampler_dyn_ms(const EffectImpl *fx, size_t pos, D3D10_SAMPLER_DESC_ &ss)
+{
+    apply_sampler_dyn(fx, pos, ss);
 }
 
 HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
@@ -2984,7 +2996,8 @@ HRESULT WINAPI TT_NOSP RsView::GetBackingStore(UINT idx, void *out)
     if (pos64 >= v->owner->rs_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
     D3D10_RASTERIZER_DESC_ rs = v->owner->rs_descs[pos];
-    apply_rs_dyn(v->owner, pos, rs);
+    if (__builtin_expect(pos < v->owner->rs_dyn.size() && !v->owner->rs_dyn[pos].empty(), 0))
+        apply_rs_dyn_ms(v->owner, pos, rs);
     return tt_probe_poke_copy(out, &rs, sizeof(rs)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI RsView::GetRasterizerState(UINT idx, void **out)
@@ -2999,7 +3012,8 @@ HRESULT WINAPI TT_NOSP SamplerView::GetBackingStore(UINT idx, void *out)
     if (pos64 >= v->owner->sampler_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
     D3D10_SAMPLER_DESC_ ss = v->owner->sampler_descs[pos];
-    apply_sampler_dyn(v->owner, pos, ss);
+    if (__builtin_expect(pos < v->owner->sampler_dyn.size() && !v->owner->sampler_dyn[pos].empty(), 0))
+        apply_sampler_dyn_ms(v->owner, pos, ss);
     return tt_probe_poke_copy(out, &ss, sizeof(ss)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI SamplerView::GetSampler(UINT idx, void **out)

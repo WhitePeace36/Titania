@@ -469,7 +469,7 @@ void tt_user32::wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWO
 }
 /* An event of ours. src: the thread it belongs to (a window's, for events the Wayland thread or another
  * thread generates for it), NULL: the calling thread */
-static WINAPI void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = NULL)
+static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = NULL)
 {
     if (!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) && !tt_wev_any()) return;   /* no hook anywhere: one load or two */
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
@@ -2304,7 +2304,7 @@ static void clear_warp_lock(bool reset_clip)
     if (reset_clip) clip_cursor_reset();
     if (had) update_pointer_mode();
 }
-static WINAPI BOOL destroy_window_ms(tt_window *w, destroy_how how)
+static BOOL destroy_window_impl(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
     if (how == DESTROY_WITH_PARENT) {   /* as a child of the same process, which its parent's WM_DESTROY reached before */
@@ -2635,11 +2635,11 @@ WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
     /* another process's or another thread's window: Windows refuses (only its own thread may destroy it) */
     if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!w->thread || w->thread != tt_ensure_thread()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    return destroy_window_ms(w, DESTROY_CALL);
+    return destroy_window_impl(w, DESTROY_CALL);
 }
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 {
-    return destroy_window_ms(w, how);
+    return destroy_window_impl(w, how);
 }
 
 static HWND any_parent(HWND h);
@@ -2779,7 +2779,7 @@ void tt_user32_modify_startup_flags(DWORD mask, DWORD flags)
     while (!__atomic_compare_exchange_n(&g_startup_flags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
 }
 }
-static WINAPI BOOL show_window_ms(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false)
+static BOOL show_window_impl(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: its thread shows it (bug: FALSE without an error) */
@@ -3163,11 +3163,11 @@ static WINAPI BOOL show_window_ms(HWND h, int cmd, bool from_swp, bool *size_nee
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
 {
-    return show_window_ms(h, cmd, false, nullptr, true);
+    return show_window_impl(h, cmd, false, nullptr, true);
 }
 BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api)
 {
-    return show_window_ms(h, cmd, from_swp, size_needed_out, from_api);
+    return show_window_impl(h, cmd, from_swp, size_needed_out, from_api);
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 {

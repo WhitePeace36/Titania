@@ -30036,3 +30036,17 @@ src/user32_ext.cpp                     ^test_h79_p1_av2_1440\b
 src/winrt.cpp                          ^test_h79_p1_av2_1440\b
 src/wmiutils.cpp                       ^test_h79_p1_av2_1440\b
 tests/test_h79_p1_av2_1440.c           ^test_h79_p1_av2_1440\b
+src/sync.cpp                           ^test_h79_p1_perf1_1440\b
+src/d3d10.cpp                          ^test_h79_p1_perf1_1440\b
+src/d2d1_effect.cpp                    ^test_h79_p1_perf1_1440\b
+src/d2d1_ink.cpp                       ^test_h79_p1_perf1_1440\b
+src/gdi_region.cpp                     ^test_h79_p1_perf1_1440\b
+src/d3dkmt.cpp                         ^test_h79_p1_perf1_1440\b
+src/gdi_text.cpp                       ^test_h79_p1_perf1_1440\b
+src/loader_api.cpp                     ^test_h79_p1_perf1_1440\b
+src/kernel32_heap.cpp                  ^test_h79_p1_perf1_1440\b
+src/atom.cpp                           ^test_h79_p1_perf1_1440\b
+src/user32_window.cpp                  ^test_h79_p1_perf1_1440\b
+src/wayland.cpp                        ^test_h79_p1_perf1_1440\b
+src/seh.cpp                            ^test_h79_p1_perf1_1440\b
+tests/test_h79_p1_perf1_1440.c         ^test_h79_p1_perf1_1440\b

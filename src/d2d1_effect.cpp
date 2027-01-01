@@ -864,6 +864,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         if (n <= sizeof(sbuf)) {
             if (!tt_peek_copy(sbuf, v, n)) return E_INVALIDARG;
         } else {
+            if (!tt_mem_readable(v, n)) return E_INVALIDARG;
             if (!vcopy.resize(n)) return E_OUTOFMEMORY;
             if (!tt_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
             vdata = reinterpret_cast<const BYTE *>(vcopy.data());
@@ -1516,7 +1517,7 @@ public:
         precision_ = p; depth_ = d; return S_OK;
     }
     void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
-    void WINAPI SetDescription(const D2D1_BLEND_DESC_ *d) override
+    void WINAPI TT_NOSP SetDescription(const D2D1_BLEND_DESC_ *d) override
     {
         D2D1_BLEND_DESC_ tmp;
         if (d && tt_peek_copy(&tmp, d, sizeof tmp)) desc_ = tmp;
@@ -1575,7 +1576,7 @@ public:
         return qi(iid, out, { &IID_ID2D1BoundsAdjustmentTransform_, &IID_ID2D1TransformNode_ });
     }
     UINT32 WINAPI GetInputCount() override { return 1; }
-    void WINAPI SetOutputBounds(const D2D1_RECT_L_ *r) override
+    void WINAPI TT_NOSP SetOutputBounds(const D2D1_RECT_L_ *r) override
     {
         D2D1_RECT_L_ tmp;
         if (r && tt_peek_copy(&tmp, r, sizeof tmp)) bounds_ = tmp;
@@ -2377,30 +2378,12 @@ public:
         : dev_(d), vb_cache_(std::move(vbc)), dpix_(dx), dpiy_(dy) { dev_->AddRef(); }
     ~EffectContextImpl() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
-    void WINAPI GetDpi(float *dx, float *dy) override
-    {
-        uint32_t bx, by;
-        { FLock l(dev_->factory); memcpy(&bx, &dpix_, sizeof bx); memcpy(&by, &dpiy_, sizeof by); }
-        if (dx) tt_poke_copy(dx, &bx, sizeof bx);
-        if (dy) tt_poke_copy(dy, &by, sizeof by);
-    }
+    void WINAPI GetDpi(float *dx, float *dy) override;
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override
     {
         return effect_create(dev_, clsid, effect, vb_cache_);
     }
-    HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override
-    {
-        if (!max_level || !tt_mem_writable(max_level, sizeof(*max_level))) return E_INVALIDARG;
-        if (count && (!levels || !tt_probe_read_array(levels, count, sizeof(*levels)))) return E_INVALIDARG;
-        UINT32 best = 0;
-        for (UINT32 i = 0; i < count; i++) {
-            UINT32 lv = 0;
-            if (!tt_peek_copy(&lv, levels + i, sizeof lv)) return E_INVALIDARG;
-            if (lv <= 0xb000u && lv > best) best = lv;
-        }
-        if (!tt_poke_copy(max_level, &best, sizeof best)) return E_INVALIDARG;
-        return best ? S_OK : (HRESULT)0x88990026; /* D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES */
-    }
+    HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override;
     HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *effect, tt::IUnknown **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
@@ -2734,6 +2717,26 @@ public:
     }
     BOOL WINAPI IsBufferPrecisionSupported(UINT32 p) override { return p <= 5; }
 };
+void WINAPI EffectContextImpl::GetDpi(float *dx, float *dy)
+{
+    uint32_t bx, by;
+    { FLock l(dev_->factory); memcpy(&bx, &dpix_, sizeof bx); memcpy(&by, &dpiy_, sizeof by); }
+    if (dx) tt_poke(reinterpret_cast<uint32_t *>(dx), bx);
+    if (dy) tt_poke(reinterpret_cast<uint32_t *>(dy), by);
+}
+HRESULT WINAPI EffectContextImpl::GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level)
+{
+    if (!max_level || !tt_mem_writable(max_level, sizeof(*max_level))) return E_INVALIDARG;
+    if (count && (!levels || !tt_probe_read_array(levels, count, sizeof(*levels)))) return E_INVALIDARG;
+    UINT32 best = 0;
+    for (UINT32 i = 0; i < count; i++) {
+        UINT32 lv = 0;
+        if (!tt_peek_u32(levels + i, &lv)) return E_INVALIDARG;
+        if (lv <= 0xb000u && lv > best) best = lv;
+    }
+    if (!tt_poke(max_level, best)) return E_INVALIDARG;
+    return best ? S_OK : (HRESULT)0x88990026; /* D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES */
+}
 
 class CustomEffect final : public PropsT<ID2D1Effect> {
 public:
@@ -2991,6 +2994,7 @@ public:
                 if (n <= sizeof(sbuf)) {
                     if (!tt_probe_peek_copy(sbuf, v, n)) return E_INVALIDARG;
                 } else {
+                    if (!tt_mem_readable(v, n)) return E_INVALIDARG;
                     if (!vcopy.resize(n)) return E_OUTOFMEMORY;
                     if (!tt_probe_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
                     vdata = reinterpret_cast<const BYTE *>(vcopy.data());

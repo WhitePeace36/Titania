@@ -64,14 +64,14 @@ struct InkStyle final : Com<InkStyle, ID2D1InkStyle> {
         fac->AddRef();
         if (!tt_poke(f, fac)) fac->Release();
     }
-    void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
+    void WINAPI TT_NOSP SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
     {
         D2D1_MATRIX_3X2_F tmp;
         if (!m || !tt_peek_copy(&tmp, m, sizeof tmp)) return;
         FLock l(factory);
         xf = tmp;
     }
-    void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) override
+    void WINAPI TT_NOSP GetNibTransform(D2D1_MATRIX_3X2_F *m) override
     {
         if (!m) return;
         D2D1_MATRIX_3X2_F tmp;
@@ -105,14 +105,14 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         fac->AddRef();
         if (!tt_poke(f, fac)) fac->Release();
     }
-    void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override
+    void WINAPI TT_NOSP SetStartPoint(const D2D1_INK_POINT *p) override
     {
         D2D1_INK_POINT tmp;
         if (!p || !tt_peek_copy(&tmp, p, sizeof tmp)) return;
         FLock l(factory);
         start = tmp;
     }
-    D2D1_INK_POINT *WINAPI GetStartPoint(D2D1_INK_POINT *ret) override
+    D2D1_INK_POINT *WINAPI TT_NOSP GetStartPoint(D2D1_INK_POINT *ret) override
     {
         D2D1_INK_POINT tmp;
         { FLock l(factory); tmp = start; }
@@ -156,7 +156,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         memcpy(&segs[at], tmp.data(), (size_t)n * sizeof *s);
         return S_OK;
     }
-    HRESULT WINAPI SetSegmentAtEnd(const D2D1_INK_BEZIER_SEGMENT *s) override
+    HRESULT WINAPI TT_NOSP SetSegmentAtEnd(const D2D1_INK_BEZIER_SEGMENT *s) override
     {
         D2D1_INK_BEZIER_SEGMENT tmp;
         if (!s || !tt_peek_copy(&tmp, s, sizeof tmp)) return E_INVALIDARG;
@@ -632,7 +632,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
         return ensure();
     }
     /* the cache is the whole image: it stays while any of it is to be kept, or when it could not be decoded again */
-    HRESULT WINAPI TrimCache(const D2D1_RECT_U *keep) override
+    HRESULT WINAPI TT_NOSP TrimCache(const D2D1_RECT_U *keep) override
     {
         D2D1_RECT_U kv{};
         if (keep) {

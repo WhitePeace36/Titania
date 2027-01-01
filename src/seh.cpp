@@ -6498,10 +6498,18 @@ static WINAPI NTSTATUS tt_KiUserCallbackDispatcher(ULONG id, void *args, ULONG l
         return (NTSTATUS)0xC000000D;
     if ((size_t)id > (UINTPTR_MAX - (uintptr_t)table) / sizeof(kcb_t))
         return (NTSTATUS)0xC000000D;
-    kcb_t fn = nullptr;
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return pst ? pst : (NTSTATUS)0xC000000D;
-    return fn(args, len);
+    uintptr_t a = (uintptr_t)&table[id];
+    uintptr_t umax = tt_probe_user_max();
+    uintptr_t last = a + sizeof(kcb_t) - 1u;
+    if (__builtin_expect(!a || a > umax || last < a || last > umax, 0)) {
+        tt_set_probe_fault(a);
+        return (NTSTATUS)0xC0000005;
+    }
+    void *fn_raw = nullptr;
+    if (__builtin_expect(!tt_peek_ptr(&table[id], &fn_raw), 0))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005;
+    if (!fn_raw) return (NTSTATUS)0xC000000D;
+    return ((kcb_t)fn_raw)(args, len);
 }
 
 static inline __attribute__((always_inline)) void copy_qwords_ms(void *dst, const void *src, size_t nbytes)

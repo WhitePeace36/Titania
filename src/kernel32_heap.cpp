@@ -3722,7 +3722,7 @@ static TT_AI bool heap_user_info_maybe(const void *p)
 static inline void *lfh_alloc_raw(xheap *h, size_t n, bool zero) { return h->is_process ? lfh_alloc_process(h, n, zero) : lfh_alloc_private(h, n, zero); }
 
 /* The magazine in use is full, or (claimed false) a HeapLock is held: the block is still live, and goes to its slab */
-static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xheap *h, void *p, unsigned ci, bool claimed)
+static __attribute__((noinline)) DWORD lfh_free_slow_sysv(lfh_tcache *tc, xheap *h, void *p, unsigned ci, bool claimed)
 {
     lfh_state *lfh = h->lfh;
     lfh_class *c = &lfh->cls[ci];
@@ -3801,15 +3801,21 @@ retry:
     return 0;
 }
 
+static WINAPI __attribute__((noinline)) DWORD lfh_free_slow_ms(lfh_tcache *tc, xheap *h, void *p, unsigned ci, bool claimed)
+{
+    return lfh_free_slow_sysv(tc, h, p, ci, claimed);
+}
+
+template <bool ms_slow = false>
 static TT_AI DWORD lfh_free_to(xheap *h, void *p, unsigned ci, bool is_process)
 {
     if (__builtin_expect(!lfh_claim(p), 0)) return ERROR_INVALID_PARAMETER;
     __atomic_signal_fence(__ATOMIC_ACQ_REL);
     lfh_tcache *tc = is_process ? (lfh_tc_p ? lfh_tc_p : lfh_tc_init()) : lfh_tc_private(h);
     if (__builtin_expect(tc && lfh_tc_push_claimed(tc, ci, p), 1)) return 0;
-    return lfh_free_slow(tc, h, p, ci, true);
+    return ms_slow ? lfh_free_slow_ms(tc, h, p, ci, true) : lfh_free_slow_sysv(tc, h, p, ci, true);
 }
-static WINAPI __attribute__((noinline)) DWORD lfh_free_private(xheap *h, void *p, unsigned ci) { return lfh_free_to(h, p, ci, false); }
+static WINAPI __attribute__((noinline)) DWORD lfh_free_private(xheap *h, void *p, unsigned ci) { return lfh_free_to<true>(h, p, ci, false); }
 static TT_AI DWORD lfh_free(void *p, lfh_slab *s)
 {
     xheap *h = s->heap;
@@ -3817,7 +3823,7 @@ static TT_AI DWORD lfh_free(void *p, lfh_slab *s)
     if (__builtin_expect(!h->is_process, 0)) return lfh_free_private(h, p, ci);
     if (__builtin_expect(!__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE), 1))
         return lfh_free_to(h, p, ci, true);
-    return lfh_free_slow(NULL, h, p, ci, false);
+    return lfh_free_slow_sysv(NULL, h, p, ci, false);
 }
 
 static bool lfh_check(xheap *h)
@@ -4484,7 +4490,7 @@ static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t claimed)
     if (__builtin_expect(claimed != 0, 0)) {
         if (__builtin_expect(heap_user_info_maybe((void *)p), 0)) heap_user_info_erase((void *)p);
         lfh_slab *s = lfh_slab_of((void *)p);
-        return lfh_free_slow(lfh_tc_p, s->heap, (void *)p, s->cls, true);
+        return lfh_free_slow_sysv(lfh_tc_p, s->heap, (void *)p, s->cls, true);
     }
     return heap_free_status<true>((void *)p);
 }
@@ -4878,7 +4884,7 @@ static TT_FAR_FN uintptr_t heap_free_slot(uintptr_t h, uintptr_t p)
         void *blk = (void *)(p & ~(uintptr_t)1u);
         if (__builtin_expect(heap_user_info_maybe(blk), 0)) heap_user_info_erase(blk);
         lfh_slab *s = lfh_slab_of(blk);
-        return heap_free_answer(lfh_free_slow(lfh_tc_p, s->heap, blk, s->cls, true));
+        return heap_free_answer(lfh_free_slow_sysv(lfh_tc_p, s->heap, blk, s->cls, true));
     }
     if (h && __builtin_expect(heap_noser_needed((HANDLE)h), 0)) return (uintptr_t)heap_noser_call((HANDLE)h, 1, (void *)p, 0, 1);
     if (__builtin_expect(heap_user_info_maybe((void *)p), 0)) heap_user_info_erase((void *)p);

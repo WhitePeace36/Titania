@@ -2474,13 +2474,12 @@ WINAPI void tt_rwlock_unlock_ns_ms(pthread_rwlock_t *l)
     tt_nosuspend_leave();
 }
 
-/* shared pages (shobj.cpp is SysV code) */
-static WINAPI __attribute__((noinline)) void ms_page_lock(tt_object *o) { tt_shobj_lock(o); }
-static WINAPI __attribute__((noinline)) void ms_page_unlock(tt_object *o) { tt_shobj_unlock(o); }
-static WINAPI __attribute__((noinline)) void ms_page_notify(tt_object *o) { tt_shobj_notify(o); }
-static WINAPI __attribute__((noinline)) bool ms_page_trylock(tt_object *o) { return tt_shobj_trylock(o); }
-static TT_AI void plock(tt_object *o) { if (o->sh) ms_page_lock(o); }
-static TT_AI void punlock(tt_object *o) { if (o->sh) ms_page_unlock(o); }
+/* shared pages (shobj.cpp is SysV code): SysV & shared-path helpers call tt_shobj_* directly;
+ * 0-spill local fast paths delegate shared objects to a single noinline WINAPI helper. */
+static WINAPI __attribute__((noinline)) void ms_pages_lock(tt_object *const *pages, int n)
+{ for (int i = 0; i < n; i++) tt_shobj_lock(pages[i]); }
+static WINAPI __attribute__((noinline)) void ms_pages_unlock(tt_object *const *pages, int n)
+{ for (int i = n - 1; i >= 0; i--) tt_shobj_unlock(pages[i]); }
 
 struct tt_wait_q;
 struct sync_multi_refs;
@@ -2557,10 +2556,11 @@ static bool owner_gone(pid_t tid)
     snprintf(p, sizeof p, "/proc/%d", (int)tid);   /* a thread of another process: /proc/<tid> resolves too */
     return access(p, F_OK) != 0;
 }
-static WINAPI __attribute__((noinline)) void ms_check_owner(tt_mutex_state *m)
+static void check_owner_sysv(tt_mutex_state *m)
 {
     if (owner_gone(m->owner)) { __atomic_store_n(&m->recursion, (DWORD)0, __ATOMIC_RELAXED); __atomic_store_n(&m->abandoned, true, __ATOMIC_RELEASE); __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE); }
 }
+static WINAPI __attribute__((noinline)) void ms_check_owner(tt_mutex_state *m) { check_owner_sysv(m); }
 static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o)
 {
     return tt_rthread_ended(o, NULL);
@@ -2580,6 +2580,7 @@ static TT_AI bool obj_custom_signaled(const tt_object *o)
     return true;
 }
 extern "C" WINAPI bool tt_job_signaled(const void *data);   /* spawn.cpp; WINAPI: same, obj_signaled inlines into waits */   /* spawn.cpp */
+template <bool sysv = false>
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
@@ -2587,7 +2588,10 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return tt_tms(o)->signaled;
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
-        if (o->sh && m->owner && m->owner != tid && __atomic_load_n(&o->sh->p->tm_pad, __ATOMIC_ACQUIRE) > 1u) ms_check_owner(m);
+        if (o->sh && m->owner && m->owner != tid && __atomic_load_n(&o->sh->p->tm_pad, __ATOMIC_ACQUIRE) > 1u) {
+            if constexpr (sysv) check_owner_sysv(m);
+            else ms_check_owner(m);
+        }
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
@@ -2699,6 +2703,44 @@ static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 }
 
 /* a wait-all waiter, seen from one of its objects (o, locked with its page); true iff satisfied */
+static WINAPI __attribute__((noinline)) bool wake_all_try_shared_ms(tt_wait_q *q, tt_object *o, bool pulse, DWORD start_i)
+{
+    tt_object **objs = q->objs;
+    tt_thread *th = q->thread;
+    DWORD n = q->count, i = start_i, k;
+    bool ok = true;
+    int result = Q_PENDING;
+    if (!tt_shobj_trylock(objs[i])) { unlk(&objs[i]->lock); ok = false; }
+    else {
+        for (i = start_i + 1; i < n; i++) {
+            if (objs[i] == o) continue;
+            if (!trylk(&objs[i]->lock)) { ok = false; break; }
+            if (objs[i]->sh && !tt_shobj_trylock(objs[i])) { unlk(&objs[i]->lock); ok = false; break; }
+        }
+    }
+    if (ok) {
+        bool all = true, ab = false;
+        for (k = 0; k < n && all; k++) {
+            all = (pulse && objs[k] == o) ? true : obj_signaled<true>(objs[k], q->tid);
+            ab |= obj_abandoned(objs[k]);
+        }
+        if (all && q_claim(q, Q_CLAIMING)) {
+            for (k = 0; k < n; k++) {
+                if (!(pulse && objs[k] == o)) satisfy(objs[k], q->tid, th);
+                q_unlink_held(q, objs[k], k);
+            }
+            result = ab ? Q_ABANDONED : 0;
+        }
+    }
+    for (k = 0; k < i; k++) {
+        if (objs[k] == o) continue;
+        if (objs[k]->sh) tt_shobj_unlock(objs[k]);
+        unlk(&objs[k]->lock);
+    }
+    if (result != Q_PENDING) __atomic_store_n(&q->signaled, result, __ATOMIC_RELEASE);
+    if (result != Q_PENDING || !ok) wake_deferred(th);
+    return result != Q_PENDING;
+}
 static WINAPI __attribute__((noinline)) bool wake_all_try(tt_wait_q *q, tt_object *o, bool pulse = false)
 {
     /* q, its objs array and the other objects belong to the waiter: once the result is published
@@ -2713,7 +2755,7 @@ static WINAPI __attribute__((noinline)) bool wake_all_try(tt_wait_q *q, tt_objec
     for (i = 0; i < n; i++) {
         if (objs[i] == o) continue;
         if (!trylk(&objs[i]->lock)) { ok = false; break; }
-        if (objs[i]->sh && !ms_page_trylock(objs[i])) { unlk(&objs[i]->lock); ok = false; break; }
+        if (__builtin_expect(objs[i]->sh != nullptr, 0)) return wake_all_try_shared_ms(q, o, pulse, i);
     }
     if (ok) {
         bool all = true, ab = false;
@@ -2731,7 +2773,6 @@ static WINAPI __attribute__((noinline)) bool wake_all_try(tt_wait_q *q, tt_objec
     }
     for (k = 0; k < i; k++) {
         if (objs[k] == o) continue;
-        if (objs[k]->sh) ms_page_unlock(objs[k]);
         unlk(&objs[k]->lock);
     }
     if (result != Q_PENDING) __atomic_store_n(&q->signaled, result, __ATOMIC_RELEASE);
@@ -2847,7 +2888,7 @@ void tt_obj_wake(tt_object *o)
     if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* set or cancelled there: this process's timer list follows */
     olock(o);
     if (o->wait_head || __builtin_expect(o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0)) {
-        plock(o);
+        if (o->sh) tt_shobj_lock(o);
         if (o->type == TT_OBJ_EVENT) {
             overlay_sync(o, tt_evs(o)->signaled);
             if (o->sh) pulses_look(o);
@@ -2860,7 +2901,7 @@ void tt_obj_wake(tt_object *o)
                         wake_deferred(e->q->thread);
             }
         }
-        punlock(o);
+        if (o->sh) tt_shobj_unlock(o);
     }
     ounlock(o);
 }
@@ -2961,7 +3002,7 @@ WINAPI TT_NOSP bool tt_handle_iocp_empty_ms(HANDLE h, DWORD need_right, uint32_t
  * the old state). This is the shared way: o is locked, and unlocked at the end. -> the state before */
 static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o, int op)
 {
-    ms_page_lock(o);
+    tt_shobj_lock(o);
     if (op == 2 && o->wait_head) pulses_look(o);   /* another process' pulse first, which the relay thread has not looked at yet (SDR2-2) */
     bool prev = tt_evs(o)->signaled;
     __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELEASE);
@@ -2974,9 +3015,9 @@ static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o
         __atomic_store_n(&p->ev.signaled, false, __ATOMIC_RELEASE);
     }
     overlay_sync(o, tt_evs(o)->signaled);
-    ms_page_unlock(o);
+    tt_shobj_unlock(o);
     ounlock(o);
-    if (op != 1) ms_page_notify(o);
+    if (op != 1) tt_shobj_notify(o);
     return prev;
 }
 void tt_event_set(tt_object *o)
@@ -3859,11 +3900,11 @@ static WINAPI __attribute__((noinline)) void all_lock(all_locks *l)
         while (k > 0 && l->pages[k - 1]->sh->id > o->sh->id) { l->pages[k] = l->pages[k - 1]; k--; }
         l->pages[k] = o;
     }
-    for (int i = 0; i < l->npages; i++) ms_page_lock(l->pages[i]);
+    if (__builtin_expect(l->npages > 0, 0)) ms_pages_lock(l->pages, l->npages);
 }
 static WINAPI __attribute__((noinline)) void all_unlock(all_locks *l)
 {
-    for (int i = l->npages - 1; i >= 0; i--) ms_page_unlock(l->pages[i]);
+    if (__builtin_expect(l->npages > 0, 0)) ms_pages_unlock(l->pages, l->npages);
     for (int i = l->n - 1; i >= 0; i--) ounlock(l->sorted[i]);
 }
 /* all locks held */
@@ -3876,16 +3917,28 @@ static TT_AI void all_try_locked(tt_wait_q *q)
         for (DWORD i = 0; i < q->count; i++) { satisfy(q->objs[i], q->tid, q->thread); q_unlink_held(q, q->objs[i], i); }
 }
 /* wait-any: try object i (not linked or linked, either way) */
+static WINAPI __attribute__((noinline)) void any_try_shared_locked_ms(tt_wait_q *q, tt_object *o, DWORD i)
+{
+    tt_shobj_lock(o);
+    if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled<true>(o, q->tid)
+        && q_claim(q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
+        satisfy(o, q->tid, q->thread);
+        q_unlink_held(q, o, i);
+    }
+    tt_shobj_unlock(o);
+    ounlock(o);
+}
 static TT_AI void any_try(tt_wait_q *q, DWORD i)
 {
     tt_object *o = q->objs[i];
-    olock(o); plock(o);
+    olock(o);
+    if (__builtin_expect(o->sh != nullptr, 0)) { any_try_shared_locked_ms(q, o, i); return; }
     if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(o, q->tid)
         && q_claim(q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
         satisfy(o, q->tid, q->thread);
         q_unlink_held(q, o, i);
     }
-    punlock(o); ounlock(o);
+    ounlock(o);
 }
 
 /* the end of one slice of a wait: 100 ms (a shared mutex) or a timer's due time, a day at most (32-bit time_t) */
@@ -4123,6 +4176,74 @@ static TT_AI void sync_multi_drop_unguard(sync_multi_refs *mr, tt::UnwindUndo &u
     for (DWORD i = 0; i < nd; i++) ms_object_destroy(to_destroy[i]);
 }
 
+/* Single-spill shared-object paths for wait_core (olock(s) already held on entry, unlocked on exit). */
+static WINAPI __attribute__((noinline)) bool wait_core_sig_only_shared_locked_ms(tt_object *sig, tt_thread *me, DWORD *err, bool *freed_last)
+{
+    bool failed = false, freed = false;
+    tt_shobj_lock(sig);
+    if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+    else if (sig->wait_head) wake_locked(sig);
+    if (freed) *freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
+    tt_shobj_unlock(sig);
+    ounlock(sig);
+    if (!failed) tt_shobj_notify(sig);
+    return failed;
+}
+static WINAPI __attribute__((noinline)) bool wait_core_sig_pair_shared_locked_ms(
+    tt_wait_q *q, tt_wait_entry *ent, tt_object *sig, tt_object *w, tt_object *a, tt_object *b,
+    tt_thread *me, DWORD *err, bool *freed_last)
+{
+    bool failed = false, freed = false;
+    tt_object *pa = a->sh ? a : NULL, *pb = b->sh ? b : NULL;
+    if (pa && pb && pa->sh->p == pb->sh->p) pb = NULL;
+    if (pa && pb && pa->sh->id > pb->sh->id) { tt_object *t = pa; pa = pb; pb = t; }
+    if (!pa) { pa = pb; pb = NULL; }
+    if (pa) tt_shobj_lock(pa);
+    if (pb) tt_shobj_lock(pb);
+    if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+    else {
+        ent->q = q; ent->index = 0;
+        if (w->sh && w->type == TT_OBJ_EVENT) ent->pulses = evp(w)->pulses;
+        entry_link(w, ent);
+        q->nlinked = 1;
+        if (sig->wait_head) wake_locked(sig);
+        if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled<true>(w, q->tid) && q_claim(q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
+            satisfy(w, q->tid, me);
+            q_unlink_held(q, w, 0);
+        }
+    }
+    bool is_shared = sig->sh != nullptr;
+    if (freed) *freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
+    if (pb) tt_shobj_unlock(pb);
+    if (pa) tt_shobj_unlock(pa);
+    if (b != a) ounlock(b);
+    ounlock(a);
+    if (!failed && is_shared) tt_shobj_notify(sig);
+    return failed;
+}
+static WINAPI __attribute__((noinline)) void wait_core_link_shared_from_ms(
+    tt_wait_q *q, tt_object **objs, tt_wait_entry *ents, DWORD start_i, DWORD count, bool all, tt_thread *me)
+{
+    for (DWORD i = start_i; i < count; i++) {
+        if (i != start_i && !all && __atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
+        tt_object *o = objs[i];
+        if (i != start_i) {
+            ents[i].q = q; ents[i].index = (int)i;
+            olock(o);
+        }
+        bool is_sh = o->sh != nullptr;
+        if (is_sh) { tt_shobj_lock(o); if (o->type == TT_OBJ_EVENT) ents[i].pulses = evp(o)->pulses; }
+        entry_link(o, &ents[i]);
+        q->nlinked = i + 1;
+        if (!all && __atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled<true>(o, q->tid) && q_claim(q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
+            satisfy(o, q->tid, me);
+            entry_unlink(o, &ents[i]);
+        }
+        if (is_sh) tt_shobj_unlock(o);
+        ounlock(o);
+    }
+}
+
 /* The wait itself. objs hold references (released by the caller); count may be 0 (a pure sleep
  * on the current-process pseudo handle). sig: SignalObjectAndWait's object, signaled after this
  * thread is on the wait list, so a PulseEvent provoked by the signal still reaches it.
@@ -4196,44 +4317,38 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             bool freed = false, freed_last = false;
             if (!count) {
                 /* waiting on the current-process pseudo handle (-1): signal sig, then wait/timeout */
-                olock(sig); plock(sig);
-                if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
-                else if (sig->wait_head) wake_locked(sig);
-                bool is_shared = sig->sh != nullptr;
-                if (freed) freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
-                punlock(sig);
-                ounlock(sig);
-                if (!failed && is_shared) ms_page_notify(sig);
+                olock(sig);
+                if (__builtin_expect(sig->sh != nullptr, 0)) {
+                    failed = wait_core_sig_only_shared_locked_ms(sig, me, err, &freed_last);
+                } else {
+                    if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+                    else if (sig->wait_head) wake_locked(sig);
+                    if (freed) freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
+                    ounlock(sig);
+                }
             } else {
                 /* one wait object: both objects locked (address order, pages in inode order) while
                  * this thread joins the wait list and the signal happens */
                 tt_object *w = objs[0], *a = sig < w ? sig : w, *b = sig < w ? w : sig;
                 olock(a); if (b != a) olock(b);
-                tt_object *pa = a->sh ? a : NULL, *pb = b->sh ? b : NULL;
-                if (pa && pb && pa->sh->p == pb->sh->p) pb = NULL;
-                if (pa && pb && pa->sh->id > pb->sh->id) { tt_object *t = pa; pa = pb; pb = t; }
-                if (!pa) { pa = pb; pb = NULL; }
-                if (pa) ms_page_lock(pa);
-                if (pb) ms_page_lock(pb);
-                if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
-                else {
-                    ents[0].q = &q; ents[0].index = 0;
-                    if (w->sh && w->type == TT_OBJ_EVENT) ents[0].pulses = evp(w)->pulses;
-                    entry_link(w, &ents[0]);
-                    q.nlinked = 1;
-                    if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
-                    if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
-                        satisfy(w, q.tid, me);
-                        q_unlink_held(&q, w, 0);
+                if (__builtin_expect(a->sh != nullptr || b->sh != nullptr, 0)) {
+                    failed = wait_core_sig_pair_shared_locked_ms(&q, &ents[0], sig, w, a, b, me, err, &freed_last);
+                } else {
+                    if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
+                    else {
+                        ents[0].q = &q; ents[0].index = 0;
+                        entry_link(w, &ents[0]);
+                        q.nlinked = 1;
+                        if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
+                        if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(w, q.tid) && q_claim(&q, obj_abandoned(w) ? Q_ABANDONED : 0)) {
+                            satisfy(w, q.tid, me);
+                            q_unlink_held(&q, w, 0);
+                        }
                     }
+                    if (freed) freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
+                    if (b != a) ounlock(b);
+                    ounlock(a);
                 }
-                bool is_shared = sig->sh != nullptr;
-                if (freed) freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
-                if (pb) ms_page_unlock(pb);
-                if (pa) ms_page_unlock(pa);
-                if (b != a) ounlock(b);
-                ounlock(a);
-                if (!failed && is_shared) ms_page_notify(sig);
             }
             if (__builtin_expect(freed_last, 0)) ms_object_destroy(sig);
             if (failed) {
@@ -4254,14 +4369,17 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 tt_object *o = objs[i];
                 ents[i].q = &q; ents[i].index = (int)i;
                 olock(o);
-                if (o->sh) { ms_page_lock(o); if (o->type == TT_OBJ_EVENT) ents[i].pulses = evp(o)->pulses; }
+                if (__builtin_expect(o->sh != nullptr, 0)) {
+                    wait_core_link_shared_from_ms(&q, objs, ents, i, count, all, me);
+                    break;
+                }
                 entry_link(o, &ents[i]);
                 q.nlinked = i + 1;
                 if (!all && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(o, q.tid) && q_claim(&q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
                     satisfy(o, q.tid, me);
                     entry_unlink(o, &ents[i]);
                 }
-                punlock(o); ounlock(o);
+                ounlock(o);
             }
         }
         /* Dekker handshake with ws2_32 reenable() (C2): after wait_head is published and all object
@@ -5072,11 +5190,11 @@ static WINAPI BOOL tt_TitaniaTestShareObject(HANDLE h, LONG *held, LONG *go)
     tt_nosuspend_enter();
     olock(o.get());
     const bool ok = tt_shobj_promote(o.get());
-    plock(o.get());
+    if (o->sh) tt_shobj_lock(o.get());
     ounlock(o.get());
     __atomic_store_n(held, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(go, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
-    punlock(o.get());
+    if (o->sh) tt_shobj_unlock(o.get());
     tt_nosuspend_leave();
     return ok;
 }
@@ -5493,12 +5611,12 @@ static void abandon_mutexes(tt_thread *t)
         if (m) __atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
         apc_unlock(t);
         if (!m) break;
-        olock(m); plock(m);
+        olock(m); if (m->sh) tt_shobj_lock(m);
         bool linked = own_unlink(t, m);
         tt_mutex_state *s = tt_mxs(m);
         bool mine = s->owner == t->tid;
         if (mine) { __atomic_store_n(&s->recursion, (DWORD)0, __ATOMIC_RELAXED); __atomic_store_n(&s->abandoned, true, __ATOMIC_RELEASE); __atomic_store_n(&s->owner, (pid_t)0, __ATOMIC_RELEASE); if (m->wait_head) wake_locked(m); }
-        punlock(m);
+        if (m->sh) tt_shobj_unlock(m);
         if (mine && m->sh) tt_shobj_notify(m);
         ounlock(m);
         if (linked) tt_object_release(m);
@@ -5805,9 +5923,10 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     auto finish_owned = [](tt_object *m, HANDLE h) {
         tt_thread *me = tt_current();
         if (h) {
-            olock(m); plock(m);
+            olock(m); if (m->sh) tt_shobj_lock(m);
             if (tt_mxs(m)->owner == me->tid) own_link(me, m);
-            punlock(m); ounlock(m);
+            if (m->sh) tt_shobj_unlock(m);
+            ounlock(m);
         } else {
             tt_mutex_give_back(m, false);
         }
@@ -6195,16 +6314,15 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name
     if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h;
 }
-static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
+static WINAPI __attribute__((noinline)) bool release_mutex_shared_locked_ms(tt_object *o, tt_thread *me, LONG *prev_out, bool *freed_last_out)
 {
-    tt_object *o = href(h, TT_OBJ_MUTEX);
-    if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
-    tt_thread *me = tt_current();
-    bool ok = true, freed = false, notify = false;
-    olock(o); plock(o);
+    tt_shobj_lock(o);
     tt_mutex_state *m = tt_mxs(o);
-    if (m->owner != me->tid) ok = false;
-    else {
+    bool ok = true, freed = false, notify = false;
+    if (__builtin_expect(m->owner != me->tid, 0)) {
+        ok = false;
+    } else {
+        if (prev_out) *prev_out = 1 - (LONG)m->recursion;
         DWORD next_rec = m->recursion - 1;
         __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
         if (next_rec == 0) {
@@ -6214,10 +6332,36 @@ static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
             notify = true;
         }
     }
-    bool is_shared = o->sh != nullptr;
-    punlock(o);
+    if (freed) *freed_last_out = (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0);
+    tt_shobj_unlock(o);
     ounlock(o);
-    if (notify && is_shared) ms_page_notify(o);
+    if (notify) tt_shobj_notify(o);
+    return ok;
+}
+static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
+{
+    tt_object *o = href(h, TT_OBJ_MUTEX);
+    if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
+    tt_thread *me = tt_current();
+    bool ok = true, freed = false, freed_last = false;
+    olock(o);
+    if (__builtin_expect(o->sh != nullptr, 0)) {
+        ok = release_mutex_shared_locked_ms(o, me, nullptr, &freed_last);
+    } else {
+        tt_mutex_state *m = &o->u.mutex;
+        if (m->owner != me->tid) ok = false;
+        else {
+            DWORD next_rec = m->recursion - 1;
+            __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+            if (next_rec == 0) {
+                __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE);
+                freed = own_unlink(me, o);
+                if (o->wait_head) wake_locked(o);
+            }
+        }
+        ounlock(o);
+    }
+    if (__builtin_expect(freed_last, 0)) ms_object_destroy(o);
     if (freed) oref_drop(o);   /* the owned list's reference */
     oref_drop(o);
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000046 /* STATUS_MUTANT_NOT_OWNED */);
@@ -6233,7 +6377,7 @@ void tt_mutex_give_back(tt_object *o, bool abandoned)
 {
     tt_thread *me = tt_current();
     bool freed = false, changed = false;
-    olock(o); plock(o);
+    olock(o); if (o->sh) tt_shobj_lock(o);
     tt_mutex_state *m = tt_mxs(o);
     if (m->owner == me->tid) {
         DWORD next_rec = m->recursion - 1;
@@ -6247,9 +6391,9 @@ void tt_mutex_give_back(tt_object *o, bool abandoned)
         }
     }
     bool is_shared = o->sh != nullptr;
-    punlock(o);
+    if (is_shared) tt_shobj_unlock(o);
     ounlock(o);
-    if (changed && is_shared) ms_page_notify(o);
+    if (changed && is_shared) tt_shobj_notify(o);
     if (freed) oref_drop(o);   /* the owned list's reference */
 }
 
@@ -6325,6 +6469,21 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD 
     TRACE_OBJA("CreateMutexExA", name, access, h, true);
     return h;
 }
+static WINAPI __attribute__((noinline)) bool release_sem_shared_locked_ms(tt_object *o, LONG n, LONG *old_out)
+{
+    tt_shobj_lock(o);
+    tt_sem_state *s = tt_sms(o);
+    *old_out = s->count;
+    bool ok = (LONGLONG)s->count + n <= s->max;
+    if (ok) {
+        __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
+        if (o->wait_head) wake_locked(o);
+    }
+    tt_shobj_unlock(o);
+    ounlock(o);
+    if (ok) tt_shobj_notify(o);
+    return ok;
+}
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
 static TT_AI BOOL tt_ReleaseSemaphore_any(HANDLE h, LONG n, LONG *prev)
@@ -6334,19 +6493,20 @@ static TT_AI BOOL tt_ReleaseSemaphore_any(HANDLE h, LONG n, LONG *prev)
     if (!handle_has_right(h, 0x2u /* SEMAPHORE_MODIFY_STATE */)) { oref_drop(o); return ms_bool_fail_nt((NTSTATUS)0xC0000022); }
     if (n <= 0) { oref_drop(o); return ms_bool_fail_nt((NTSTATUS)0xC000000D); }
     bool ok = true;
-    LONG old;
-    olock(o); plock(o);
-    tt_sem_state *s = tt_sms(o);
-    old = s->count;
-    if ((LONGLONG)s->count + n > s->max) ok = false;
-    else {
-        __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
-        if (o->wait_head) wake_locked(o);
+    LONG old = 0;
+    olock(o);
+    if (__builtin_expect(o->sh != nullptr, 0)) {
+        ok = release_sem_shared_locked_ms(o, n, &old);
+    } else {
+        tt_sem_state *s = &o->u.sem;
+        old = s->count;
+        if ((LONGLONG)s->count + n > s->max) ok = false;
+        else {
+            __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
+            if (o->wait_head) wake_locked(o);
+        }
+        ounlock(o);
     }
-    bool is_shared = o->sh != nullptr;
-    punlock(o);
-    ounlock(o);
-    if (ok && is_shared) ms_page_notify(o);
     oref_drop(o);
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000047 /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */);
     if (prev) *prev = old;
@@ -6406,29 +6566,28 @@ static TT_AI NTSTATUS tt_nt_release_mutant_any(HANDLE h, LONG *prev)
     if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
     if (__builtin_expect(o->type != TT_OBJ_MUTEX, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
     tt_thread *me = tt_current();
-    bool ok = true, freed = false, notify = false;
+    bool ok = true, freed = false, freed_last = false;
     LONG prev_count = 0;
-    olock(o); plock(o);
-    tt_mutex_state *m = tt_mxs(o);
-    if (__builtin_expect(m->owner != me->tid, 0)) {
-        ok = false;
+    olock(o);
+    if (__builtin_expect(o->sh != nullptr, 0)) {
+        ok = release_mutex_shared_locked_ms(o, me, &prev_count, &freed_last);
     } else {
-        prev_count = 1 - (LONG)m->recursion;
-        DWORD next_rec = m->recursion - 1;
-        __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
-        if (next_rec == 0) {
-            __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE);
-            freed = own_unlink(me, o);
-            if (o->wait_head) wake_locked(o);
-            notify = true;
+        tt_mutex_state *m = &o->u.mutex;
+        if (__builtin_expect(m->owner != me->tid, 0)) {
+            ok = false;
+        } else {
+            prev_count = 1 - (LONG)m->recursion;
+            DWORD next_rec = m->recursion - 1;
+            __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+            if (next_rec == 0) {
+                __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE);
+                freed = own_unlink(me, o);
+                if (o->wait_head) wake_locked(o);
+            }
         }
+        if (freed) freed_last = (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0);
+        ounlock(o);
     }
-    bool is_shared = o->sh != nullptr;
-    bool freed_last = false;
-    if (freed) freed_last = (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0);
-    punlock(o);
-    ounlock(o);
-    if (notify && is_shared) ms_page_notify(o);
     if (__builtin_expect(freed_last, 0)) ms_object_destroy(o);
     oref_drop(o);
     if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000046; /* STATUS_MUTANT_NOT_OWNED */
@@ -6447,19 +6606,20 @@ static TT_AI NTSTATUS tt_nt_release_semaphore_any(HANDLE h, LONG n, LONG *prev)
     if (__builtin_expect(o->type != TT_OBJ_SEMAPHORE, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
     if (__builtin_expect(!handle_has_right(h, 0x2u /* SEMAPHORE_MODIFY_STATE */), 0)) { oref_drop(o); return (NTSTATUS)0xC0000022; }
     bool ok = true;
-    LONG old;
-    olock(o); plock(o);
-    tt_sem_state *s = tt_sms(o);
-    old = s->count;
-    if (__builtin_expect((LONGLONG)s->count + n > s->max, 0)) ok = false;
-    else {
-        __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
-        if (o->wait_head) wake_locked(o);
+    LONG old = 0;
+    olock(o);
+    if (__builtin_expect(o->sh != nullptr, 0)) {
+        ok = release_sem_shared_locked_ms(o, n, &old);
+    } else {
+        tt_sem_state *s = &o->u.sem;
+        old = s->count;
+        if (__builtin_expect((LONGLONG)s->count + n > s->max, 0)) ok = false;
+        else {
+            __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
+            if (o->wait_head) wake_locked(o);
+        }
+        ounlock(o);
     }
-    bool is_shared = o->sh != nullptr;
-    punlock(o);
-    ounlock(o);
-    if (ok && is_shared) ms_page_notify(o);
     oref_drop(o);
     if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
     if (prev) memcpy(prev, &old, sizeof old);
@@ -7074,6 +7234,33 @@ static WINAPI __attribute__((noinline, cold)) void timer_due_recheck_ms(tt_objec
     s->due = tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
     timer_sched_locked(o);
 }
+static WINAPI __attribute__((noinline)) void set_timer_shared_locked_ms(
+    tt_object *o, int64_t when, int64_t due_ft, LONG period, void *cb, uint32_t seq)
+{
+    tt_shobj_lock(o);
+    tt_timer_state *s = tt_tms(o);
+    __atomic_store_n(&s->armed, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->signaled, false, __ATOMIC_RELEASE);
+    s->gen++;
+    s->due = when;
+    s->due_ft = due_ft;
+    s->period = period;
+    o->u.timer.period_ns = 0;
+    o->sh->p->tm_period_ns = 0;
+    o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
+    if (__builtin_expect(cb != NULL || o->u.timer.apc_thread != NULL, 0)) {
+        if (cb) tt_thread_pin(tt_current());
+        timer_set_apc_thread_locked(o, cb ? tt_current() : NULL);
+    }
+    timer_sched_locked(o);
+    if (__builtin_expect(due_ft != 0 && __atomic_load_n(&clock_set_seq, __ATOMIC_SEQ_CST) != seq, 0)) {
+        s->due = tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
+        timer_sched_locked(o);
+    }
+    tt_shobj_unlock(o);
+    tt_shobj_notify(o);
+    ounlock(o);
+}
 static WINAPI TT_NOSP BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume, bool has_wc)
 {
     DWORD rights = 0;
@@ -7114,24 +7301,24 @@ static WINAPI TT_NOSP BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due
             return ms_bool_fail_nt((NTSTATUS)0xC0000017);
         }
     }
-    plock(o);
-    tt_timer_state *s = tt_tms(o);
-    __atomic_store_n(&s->armed, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->signaled, false, __ATOMIC_RELEASE);   /* setting a timer resets it */
-    s->gen++;
-    s->due = when;
-    s->due_ft = due_ft;
-    s->period = period;
-    o->u.timer.period_ns = 0;
-    if (__builtin_expect(o->sh != NULL, 0)) o->sh->p->tm_period_ns = 0;
-    o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
-    if (__builtin_expect(cb != NULL || o->u.timer.apc_thread != NULL, 0)) timer_apc_thread_ms(o, cb);
-    timer_sched_ms(o);
-    if (__builtin_expect(due_ft != 0 && __atomic_load_n(&clock_set_seq, __ATOMIC_SEQ_CST) != seq, 0))
-        timer_due_recheck_ms(o, due_ft);
-    punlock(o);
-    if (__builtin_expect(o->sh != NULL, 0)) ms_page_notify(o);   /* other processes' lists follow (tt_timer_sync) */
-    ounlock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) {
+        set_timer_shared_locked_ms(o, when, due_ft, period, cb, seq);
+    } else {
+        tt_timer_state *s = &o->u.timer.st;
+        __atomic_store_n(&s->armed, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->signaled, false, __ATOMIC_RELEASE);   /* setting a timer resets it */
+        s->gen++;
+        s->due = when;
+        s->due_ft = due_ft;
+        s->period = period;
+        o->u.timer.period_ns = 0;
+        o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
+        if (__builtin_expect(cb != NULL || o->u.timer.apc_thread != NULL, 0)) timer_apc_thread_ms(o, cb);
+        timer_sched_ms(o);
+        if (__builtin_expect(due_ft != 0 && __atomic_load_n(&clock_set_seq, __ATOMIC_SEQ_CST) != seq, 0))
+            timer_due_recheck_ms(o, due_ft);
+        ounlock(o);
+    }
     oref_drop(o);
     tt_set_last_error(resume ? ERROR_NOT_SUPPORTED : 0);   /* Windows reports ERROR_SUCCESS; no wake from suspend: still TRUE */
     return TRUE;
@@ -7155,19 +7342,33 @@ static WINAPI TT_NOSP BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, 
  * timer.NtSetTimer.periodic5_cancel_after100; without one sweep157 timer.NtCancelTimer.*.periodic.fired) */
 static WINAPI __attribute__((noinline, cold)) void timer_sched_unlink_ms(tt_object *o) { timer_sched_locked(o); }
 static WINAPI __attribute__((noinline, cold)) void timer_apc_dequeue_ms(timer_apc *k) { timer_apc_dequeue(k); }
+static WINAPI __attribute__((noinline)) bool timer_cancel_shared_locked_ms(tt_object *o)
+{
+    tt_shobj_lock(o);
+    tt_timer_state *s = tt_tms(o);
+    bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
+    __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE);
+    s->gen++;
+    __atomic_store_n(&o->sock_ev_dirty, false, __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_load_n(&o->u.timer.listed, __ATOMIC_ACQUIRE), 0)) timer_sched_locked(o);
+    if (__builtin_expect(o->u.timer.apc != NULL, 0)) timer_apc_dequeue((timer_apc *)o->u.timer.apc);
+    tt_shobj_unlock(o);
+    tt_shobj_notify(o);
+    ounlock(o);
+    return state;
+}
 static WINAPI TT_NOSP bool timer_cancel_ms(tt_object *o)
 {
     if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE), 0)) timer_look(o);
-    olock(o); plock(o);
-    tt_timer_state *s = tt_tms(o);
+    olock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) return timer_cancel_shared_locked_ms(o);
+    tt_timer_state *s = &o->u.timer.st;
     bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
     __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE);
     s->gen++;
     __atomic_store_n(&o->sock_ev_dirty, false, __ATOMIC_RELEASE);
     if (__builtin_expect(__atomic_load_n(&o->u.timer.listed, __ATOMIC_ACQUIRE), 0)) timer_sched_unlink_ms(o);
     if (__builtin_expect(o->u.timer.apc != NULL, 0)) timer_apc_dequeue_ms((timer_apc *)o->u.timer.apc);
-    punlock(o);
-    if (__builtin_expect(o->sh != NULL, 0)) ms_page_notify(o);
     ounlock(o);
     return state;
 }
@@ -7507,8 +7708,9 @@ WINAPI NTSTATUS tt_wcp_associate_ms(tt_object *wcp_obj, tt_object *iocp_obj, tt_
         return 0;
     }
     bool signaled_now = false;
-    olock(target_obj); plock(target_obj);
-    if (obj_signaled(target_obj, 0)) {
+    olock(target_obj);
+    if (target_obj->sh) tt_shobj_lock(target_obj);
+    if (obj_signaled<true>(target_obj, 0)) {
         satisfy(target_obj, 0, NULL);
         signaled_now = true;
     } else {
@@ -7527,9 +7729,9 @@ WINAPI NTSTATUS tt_wcp_associate_ms(tt_object *wcp_obj, tt_object *iocp_obj, tt_
         if (target_obj->type == TT_OBJ_TIMER) timer_sched_locked(target_obj);   /* no thread sleeps for it: the timer thread does */
     }
     bool is_shared = target_obj->sh != nullptr;
-    punlock(target_obj);
+    if (is_shared) tt_shobj_unlock(target_obj);
     ounlock(target_obj);
-    if (signaled_now && is_shared) ms_page_notify(target_obj);
+    if (signaled_now && is_shared) tt_shobj_notify(target_obj);
     if (signaled_now) {
         __atomic_add_fetch(&iocp_obj->refs, 1, __ATOMIC_ACQ_REL);
         w->target = nullptr;

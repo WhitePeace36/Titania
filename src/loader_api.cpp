@@ -1756,7 +1756,7 @@ static WINAPI __attribute__((always_inline)) inline HMODULE peb_image_base(void)
         return (HMODULE)img;
     return tt_main_module ? (HMODULE)tt_main_module->base : NULL;
 }
-static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
+static HMODULE u8_GetModuleHandle(LPCSTR name)
 {
     if (!name) return peb_image_base();
     /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* / api-ms-onecore-* / ext-ms-onecore-*
@@ -2477,7 +2477,7 @@ static WINAPI __attribute__((noinline, cold)) void gpa_set_not_found(LPCSTR name
 {
     tt_set_last_nt_error(gpa_not_found_nt(name));
 }
-static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
+static __attribute__((noinline)) FARPROC gpa_slow_sysv(HMODULE h, LPCSTR name)
 {
     /* Builtins and tt_main_module are never unloaded, so they stay lock-free on this path.
      * Native PE DLLs stay mapped for the duration of tt::ModListRead (finish_unload runs
@@ -2666,6 +2666,10 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     }
     return p;
 }
+static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
+{
+    return gpa_slow_sysv(h, name);
+}
 /* a file of the Steam client install (STEAM_COMPAT_CLIENT_INSTALL_PATH, resolved like unix_path), not of a game in its
  * steamapps library */
 bool tt_steam_client_file(const char *p)
@@ -2818,7 +2822,7 @@ static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
             return r;
         }
     }
-    FARPROC r = gpa_slow(h, name);
+    FARPROC r = gpa_slow_sysv(h, name);
     if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, r, caller);
     return r;
 }
@@ -3339,7 +3343,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_w_heap_
     free(heap_path);
     return r;
 }
-static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
+static __attribute__((noinline)) DWORD get_module_file_name_w_sysv(HMODULE h, LPWSTR buf, DWORD size)
 {
     /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
     void *target = (void *)h;
@@ -3399,9 +3403,9 @@ static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE 
     tt_set_last_error(0);
     return (DWORD)n;
 }
-static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
+static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
-    return get_module_file_name_w_ms(h, buf, size);
+    return get_module_file_name_w_sysv(h, buf, size);
 }
 /* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
 /* the image of the process a handle refers to: ours, or another one a program can see (proclist.h). Of one that has
@@ -3532,20 +3536,20 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
     free(s);
     return ok;
 }
-static WINAPI __attribute__((noinline)) DWORD get_module_file_name_a_ms(HMODULE h, LPSTR buf, DWORD size)
+static __attribute__((noinline)) DWORD get_module_file_name_a_sysv(HMODULE h, LPSTR buf, DWORD size)
 {
     WCHAR ws[1024];
     std::vector<WCHAR> wdyn;
     WCHAR *w = ws;
     DWORD wcap = 1024;
-    DWORD n = get_module_file_name_w_ms(h, w, wcap);
+    DWORD n = get_module_file_name_w_sysv(h, w, wcap);
     while (n >= wcap) {
         if (wcap == UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         wcap = (wcap <= UINT32_MAX / 2u) ? (wcap * 2u) : UINT32_MAX;
         if (!tt::try_vec_grow(wdyn, wcap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         wdyn.resize(wcap);
         w = wdyn.data();
-        n = get_module_file_name_w_ms(h, w, wcap);
+        n = get_module_file_name_w_sysv(h, w, wcap);
     }
     if (!n) return 0;
     if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -3586,9 +3590,9 @@ static WINAPI __attribute__((noinline)) DWORD get_module_file_name_a_ms(HMODULE 
     tt_set_last_error(0);
     return (DWORD)l;
 }
-static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
+static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 {
-    return get_module_file_name_a_ms(h, buf, size);
+    return get_module_file_name_a_sysv(h, buf, size);
 }
 /* a module's base only: NULL, an address inside a module or a datafile handle is ERROR_MOD_NOT_FOUND (Windows) */
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
@@ -3745,7 +3749,7 @@ static bool res_astr_readable(LPCSTR s)
 static inline RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *faulted = nullptr)
 { return tt_pe_res_find(c, dir_off, id, faulted); }
 /* the image base of a module or datafile handle and its size */
-static WINAPI uint8_t *res_image(HMODULE h, size_t *size = nullptr)
+static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
 {
     if ((uintptr_t)h & 3) {   /* a datafile: its size as mapped, from its record (review 116 F1: not from its header) */
         uint8_t *b = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
@@ -3781,15 +3785,34 @@ static WINAPI uint8_t *res_image(HMODULE h, size_t *size = nullptr)
     }
     return NULL;
 }
+static WINAPI __attribute__((noinline)) uint8_t *res_image_ms(HMODULE h, size_t *size = nullptr)
+{
+    return res_image(h, size);
+}
 static inline bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file = false)
 { return tt_pe_res_root_at(base, size, c, raw_file); }
-static WINAPI bool res_root(HMODULE h, res_ctx *c)
+static bool res_root(HMODULE h, res_ctx *c)
 {
     size_t size = 0;
     uint8_t *base = res_image(h, &size);
     return base && res_root_at(base, size, c, ((uintptr_t)h & 3u) == 1u);
 }
+static WINAPI __attribute__((noinline)) bool res_root_ms(HMODULE h, res_ctx *c)
+{
+    return res_root(h, c);
+}
 extern "C" WINAPI TT_NOSP bool tt_res_resolve_module_ms(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
+{
+    if (!h) return false;
+    size_t sz = 0;
+    uint8_t *b = res_image_ms(h, &sz);
+    if (!b || !sz) return false;
+    if (base_out) *base_out = b;
+    if (size_out) *size_out = sz;
+    if (raw_file_out) *raw_file_out = (((uintptr_t)h & 3u) == 1u);
+    return true;
+}
+extern "C" bool tt_res_resolve_module(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
 {
     if (!h) return false;
     size_t sz = 0;
@@ -3799,10 +3822,6 @@ extern "C" WINAPI TT_NOSP bool tt_res_resolve_module_ms(HMODULE h, uint8_t **bas
     if (size_out) *size_out = sz;
     if (raw_file_out) *raw_file_out = (((uintptr_t)h & 3u) == 1u);
     return true;
-}
-extern "C" bool tt_res_resolve_module(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
-{
-    return tt_res_resolve_module_ms(h, base_out, size_out, raw_file_out);
 }
 extern "C" bool tt_res_root(HMODULE h, tt_pe_res_ctx *out)
 {
@@ -3840,7 +3859,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h,
              (unsigned)lang, (unsigned)st, (unsigned)err, c);
 }
 /* NLS2-2: check whether a module has a valid "MUI" (#1) RC_CONFIG resource (signature 0xFECDFECD). */
-static WINAPI bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, size_t fallback_cap = 0)
+static bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, size_t fallback_cap = 0)
 {
     static const WCHAR kMui[] = { 'M', 'U', 'I', 0 };
     void *r = NULL;
@@ -3907,7 +3926,7 @@ static WINAPI TT_NOSP HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR
 {
     void *r = NULL;
     res_ctx c;
-    bool have = res_root(h, &c);
+    bool have = res_root_ms(h, &c);
     NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, 3, false, &r);
     if (!st) return r;
     if (have && st != (NTSTATUS)0xC0000005 && st != (NTSTATUS)0xC000000D) {
@@ -3934,7 +3953,7 @@ static WINAPI TT_NOSP HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR
 /* LDR_RESOURCE_INFO { Type, Name, Language } (ULONG_PTR, ULONG_PTR, ULONG). A NULL module has no
  * resources here (Wine: STATUS_RESOURCE_DATA_NOT_FOUND). */
 struct LDR_RESOURCE_INFO_ { ULONG_PTR Type, Name; ULONG Language; };
-static WINAPI NTSTATUS ldr_find_impl(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
+static NTSTATUS ldr_find_impl(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
 {
     if (!h) return RES_DATA_NOT_FOUND;
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
@@ -4002,7 +4021,7 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
     }
     return st;
 }
-static WINAPI TT_NOSP NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
+static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
 namespace tt_loader {
 NTSTATUS ldr_find_resource_dir(HMODULE h, const ULONG_PTR *path, ULONG level, void **out)
 {
@@ -4066,7 +4085,7 @@ static WINAPI TT_NOSP HANDLE tt_LoadResource(HMODULE h, HANDLE res)
 {
     size_t size = 0;
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* Windows 26100 (oracle p13.res.load_null) */
-    uint8_t *base = res_image(h, &size);
+    uint8_t *base = res_image_ms(h, &size);
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     RES_DATA ent = {};
@@ -4321,7 +4340,7 @@ static WINAPI TT_NOSP DWORD tt_SizeofResource(HMODULE h, HANDLE res)
 {
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Windows 26100 (oracle p13.res.size_null) */
     size_t img_size = 0;
-    uint8_t *base = res_image(h, &img_size);
+    uint8_t *base = res_image_ms(h, &img_size);
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     RES_DATA ent = {};

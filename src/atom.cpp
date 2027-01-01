@@ -209,7 +209,7 @@ local_entry *local_slot(local_table *t, ATOM_ a)
 }
 }
 
-static WINAPI NTST local_add_ref(local_table *t, const WCHAR *name, size_t len, ATOM_ *atom)
+static NTST local_add_ref(local_table *t, const WCHAR *name, size_t len, ATOM_ *atom)
 {
     NTST s = classify(name, len, atom);
     if (s != ST_MORE_ENTRIES) return s;
@@ -257,7 +257,7 @@ static WINAPI NTST local_add(local_table *t, const WCHAR *name, ATOM_ *atom)
         return (NTST)STATUS_ACCESS_VIOLATION;
     return local_add_ref(ref.get(), name, len, atom);
 }
-static WINAPI NTST local_find_ref(local_table *t, const WCHAR *name, size_t len, ATOM_ *atom)
+static NTST local_find_ref(local_table *t, const WCHAR *name, size_t len, ATOM_ *atom)
 {
     NTST s = classify(name, len, atom);
     /* a name too long to add is just not there (Win11 26100: FindAtomW, 256 characters: ERROR_FILE_NOT_FOUND) */
@@ -284,7 +284,7 @@ static WINAPI NTST local_find(local_table *t, const WCHAR *name, ATOM_ *atom)
         return (NTST)STATUS_ACCESS_VIOLATION;
     return local_find_ref(ref.get(), name, len, atom);
 }
-static WINAPI NTST local_delete(local_table *t, ATOM_ a)
+static NTST local_delete(local_table *t, ATOM_ a)
 {
     table_ref ref = acquire_table(t);
     if (!ref) return ST_INVALID_PARAMETER;
@@ -302,6 +302,7 @@ static WINAPI NTST local_delete(local_table *t, ATOM_ a)
     }
     return ST_SUCCESS;
 }
+static WINAPI __attribute__((noinline)) NTST local_delete_ms(local_table *t, ATOM_ a) { return local_delete(t, a); }
 /* RtlQueryAtomInAtomTable: *len is the buffer size in bytes on input, the name's on output */
 static WINAPI NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len, bool probe_guest = false)
 {
@@ -751,7 +752,7 @@ void tt_atom_test_claim(uint32_t fake_cookie)
 
 
 struct SharedAtomKey { char16_t name[MAX_ATOM_LEN]; uint16_t len; uint32_t hash; };
-static WINAPI NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom, SharedAtomKey *key_out = nullptr)
+static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom, SharedAtomKey *key_out = nullptr)
 {
     char16_t snap[MAX_ATOM_LEN + 1];
     const WCHAR *use = name;
@@ -1299,13 +1300,17 @@ static inline bool peek_watom_len(const WCHAR *s, size_t *out_len)
     *out_len = MAX_ATOM_LEN + 1;
     return true;
 }
+static WINAPI __attribute__((noinline)) NTST shared_add_ms(int which, const WCHAR *name, size_t len, ATOM_ *atom)
+{
+    return shared_add(which, name, len, atom);
+}
 static WINAPI TT_NOSP ATOM_ tt_GlobalAddAtomW(const WCHAR *s)
 {
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
     size_t len = 0;
     if (!peek_watom_len(s, &len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (!ok_or_error(shared_add(0, s, len, &a))) return 0;
+    if (!ok_or_error(shared_add_ms(0, s, len, &a))) return 0;
     return a;
 }
 static WINAPI TT_NOSP ATOM_ tt_GlobalAddAtomA(const char *s)
@@ -1314,7 +1319,7 @@ static WINAPI TT_NOSP ATOM_ tt_GlobalAddAtomA(const char *s)
     if (integral(s, &a)) return a;
     WCHAR w[MAX_ATOM_LEN + 1]; size_t n = from_ansi(s, w);
     if (!n) { tt_set_last_error(87); return 0; }
-    if (!ok_or_error(shared_add(0, w, n, &a))) return 0;
+    if (!ok_or_error(shared_add_ms(0, w, n, &a))) return 0;
     return a;
 }
 static WINAPI TT_NOSP ATOM_ tt_GlobalAddAtomExW(const WCHAR *s, DWORD f)
@@ -1477,7 +1482,7 @@ static WINAPI TT_NOSP ATOM_ tt_FindAtomA(const char *s)
 }
 static WINAPI TT_NOSP ATOM_ tt_DeleteAtom(ATOM_ a)   /* 0 for a gone atom too (ERROR_INVALID_HANDLE), as GlobalDeleteAtom */
 {
-    if (a >= MAXINTATOM_) ok_or_error(local_delete(get_local_table(), a));
+    if (a >= MAXINTATOM_) ok_or_error(local_delete_ms(get_local_table(), a));
     return 0;
 }
 static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))

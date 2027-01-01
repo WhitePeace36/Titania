@@ -1805,7 +1805,7 @@ static inline void gdi_ensure_gui_thread(void)
     if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
         tt_user_ensure_gui_thread();
 }
-static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
+static __attribute__((noinline)) HDC window_dc_sysv(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
 {
     gdi_ensure_gui_thread();
     auto get_desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
@@ -1912,11 +1912,15 @@ extern "C" void tt_gdi_lock_update_changed(HWND hwnd)
         if (match) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_), &dead_backings);
     }
 }
+static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
+{
+    return window_dc_sysv(hwnd, whole, flags);
+}
 static WINAPI TT_NOSP HDC tt_GetDC(HWND h) { return window_dc(h, false, DCX_USESTYLE_); }
 static WINAPI TT_NOSP HDC tt_GetWindowDC(HWND h) { return window_dc(h, true, DCX_USESTYLE_); }
 /* user32_ext.cpp: the DC UpdateLayeredWindow draws the picture with, the only one that draws on such a window. A mark on
  * the DC (bug: one on the window let other threads' DCs draw over the picture, and a resize meanwhile lost it) */
-HDC tt_gdi_ulw_dc(HWND h, bool size) { return window_dc(h, true, DCX_USESTYLE_ | DCX_ULW_ | (size ? DCX_ULW_SIZE_ : 0)); }
+HDC tt_gdi_ulw_dc(HWND h, bool size) { return window_dc_sysv(h, true, DCX_USESTYLE_ | DCX_ULW_ | (size ? DCX_ULW_SIZE_ : 0)); }
 static WINAPI __attribute__((noinline, cold)) void get_dc_ex_apply_clip(HDC h_dc, HGDIOBJ clip, DWORD flags)
 {
     std::vector<std::shared_ptr<uint8_t>> dead_backings;
@@ -1948,7 +1952,7 @@ static WINAPI TT_NOSP HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
     return h_dc;
 }
 static void refresh_held_dirty_locked(void);
-static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
+static __attribute__((noinline)) int release_dc_sysv(HWND hwnd, HDC h)
 {
     std::vector<pending_present> jobs;
     std::vector<std::shared_ptr<uint8_t>> dead_backings;
@@ -1987,6 +1991,10 @@ static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
     if (recorder) tt_DeleteObject(h);   /* gone all the same (sweep118, metafile.enh_metafile_dc.ReleaseDC) */
     dispatch_presents(jobs);
     return ret;
+}
+static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
+{
+    return release_dc_sysv(hwnd, h);
 }
 static WINAPI TT_NOSP int tt_ReleaseDC(HWND hwnd, HDC h)
 {
@@ -2165,7 +2173,7 @@ static void begin_paint_undo(void *p)
             d->clear_paint_rgn();
         }
     }
-    release_dc_impl(nullptr, hdc);
+    release_dc_sysv(nullptr, hdc);
 }
 /* BeginPaint: the update region becomes the DC's clip and is validated; WM_NCPAINT if the frame is
  * due, WM_ERASEBKGND only if an erase was asked for (it erases the update region, nothing else). */
@@ -2188,11 +2196,11 @@ static WINAPI __attribute__((noinline)) HDC begin_paint_impl(HWND h, PAINTSTRUCT
         tt_window_take_update(w, &upd, &erase, &full_upd);
         pixman_region32_fini(&upd);
         if (erase) {
-            if (HDC tmp = window_dc(h, false)) {
-                tt::UnwindUndo tmp_u((void *)tmp, [](void *p) { if (p) release_dc_impl(nullptr, (HDC)p); });
+            if (HDC tmp = window_dc_sysv(h, false)) {
+                tt::UnwindUndo tmp_u((void *)tmp, [](void *p) { if (p) release_dc_sysv(nullptr, (HDC)p); });
                 sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)tmp, 0);
                 tmp_u.end();
-                tt_ReleaseDC(h, tmp);
+                release_dc_sysv(h, tmp);
             }
         }
         tt_set_last_error(ps ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
@@ -2200,7 +2208,7 @@ static WINAPI __attribute__((noinline)) HDC begin_paint_impl(HWND h, PAINTSTRUCT
     }
     memset(ps, 0, sizeof *ps);
     tt_window_painted();
-    HDC dc = window_dc(h, false);
+    HDC dc = window_dc_sysv(h, false);
     ps->hdc = dc;
     pixman_region32_t upd; pixman_region32_init(&upd);
     bool erase = false, full_upd = false;
@@ -2273,7 +2281,7 @@ static WINAPI __attribute__((noinline)) BOOL end_paint_impl(HWND h, const PAINTS
             d->clear_paint_rgn();
         }
     }
-    tt_ReleaseDC(h, hdc);
+    if (hdc) release_dc_sysv(h, hdc);
     paint_caret_restore(hdc);
     if (defer_depth.get() == 1) tt_user_painted();   /* (more: inside an UpdateWindow, whose caller may be half way through its own paint) */
     return TRUE;

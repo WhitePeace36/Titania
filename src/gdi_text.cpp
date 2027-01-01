@@ -1926,7 +1926,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     }
     tm->tmCharSet = realized_charset(f, font->lf);
 }
-static WINAPI __attribute__((noipa)) bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)
+static __attribute__((noipa)) bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)
 {
     *dc = gdi_get_dc(h);
     if (!*dc) { if (set_err) tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
@@ -3359,7 +3359,7 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
         at += sublen;
     }
 }
-static WINAPI __attribute__((noinline)) DWORD get_kerning_pairs_w_fill(HDC h, DWORD n, void *pairs, bool host_out)
+static __attribute__((noinline)) DWORD get_kerning_pairs_w_fill_sysv(HDC h, DWORD n, void *pairs, bool host_out)
 {
     std::vector<KERNINGPAIR_> all;
     DWORD c = 0;
@@ -3387,11 +3387,19 @@ static WINAPI __attribute__((noinline)) DWORD get_kerning_pairs_w_fill(HDC h, DW
     }
     return tt_mem_writable(pairs, (size_t)c * 8) && tt_poke_copy(pairs, all.data(), (size_t)c * 8) ? c : 0;   /* Win11: the last error stays */
 }
-static WINAPI __attribute__((noinline, cold)) DWORD get_kerning_pairs_w_count_slow(HDC h)
+static WINAPI __attribute__((noinline)) DWORD get_kerning_pairs_w_fill(HDC h, DWORD n, void *pairs, bool host_out)
+{
+    return get_kerning_pairs_w_fill_sysv(h, n, pairs, host_out);
+}
+static __attribute__((noinline, cold)) DWORD get_kerning_pairs_w_count_slow_sysv(HDC h)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f, false) || raster_font(font)) return 0;   /* Win11: a raster font has no pairs (sweep112) */
     return kern_pair_count(f->main.file);
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_kerning_pairs_w_count_slow(HDC h)
+{
+    return get_kerning_pairs_w_count_slow_sysv(h);
 }
 static WINAPI TT_NOSP DWORD get_kerning_pairs_w(HDC h, DWORD n, void *pairs, bool host_out)
 {
@@ -3417,7 +3425,16 @@ static int acp_single(WCHAR c)
 static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
 {
     if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    DWORD total = get_kerning_pairs_w(h, 0, nullptr, true);
+    DWORD total = 0;
+    bool got_count = false;
+    {
+        text_shared t(h);
+        if (__builtin_expect(t.dc != nullptr, 1)) {
+            total = kern_pair_count(t.fc->face->main.file);
+            got_count = true;
+        }
+    }
+    if (!got_count) total = get_kerning_pairs_w_count_slow_sysv(h);
     if (!total) return 0;
     size_t w_bytes = 0;
     if (!tt::checked_mul((size_t)total, sizeof(KERNINGPAIR_), &w_bytes)) {
@@ -3426,7 +3443,7 @@ static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
     }
     std::unique_ptr<KERNINGPAIR_[]> w(new (std::nothrow) KERNINGPAIR_[total]);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    DWORD got = get_kerning_pairs_w(h, total, w.get(), true);
+    DWORD got = get_kerning_pairs_w_fill_sysv(h, total, w.get(), true);
     DWORD c = 0;
     for (DWORD i = 0; i < got; i++) {
         KERNINGPAIR_ k = w[i];
@@ -3693,7 +3710,7 @@ static UINT fill_outline_text_metrics_locked(gdi_dc *dc, gdi_font *font, gdi_fac
     *o_out = o;
     return need;
 }
-static WINAPI __attribute__((noinline)) UINT get_outline_text_metrics_w_impl(HDC h, UINT n, OTM_ *out, bool host_out)
+static __attribute__((noinline)) UINT get_outline_text_metrics_w_sysv(HDC h, UINT n, OTM_ *out, bool host_out)
 {
     /* sweep112: a bad buffer is 0 with the last error as it was, in a 32-bit program (UINT)-1 with 998 */
     auto unwritable = [] {
@@ -3741,11 +3758,7 @@ static WINAPI __attribute__((noinline)) UINT get_outline_text_metrics_w_impl(HDC
         (n > sizeof o && !tt_poke_copy(out + 1, tail.data(), std::min<size_t>(n - sizeof o, tail.size())))) return unwritable();
     return ret;
 }
-static WINAPI TT_NOSP UINT get_outline_text_metrics_w(HDC h, UINT n, OTM_ *out, bool host_out)
-{
-    return get_outline_text_metrics_w_impl(h, n, out, host_out);
-}
-static WINAPI TT_NOSP UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out) { return get_outline_text_metrics_w(h, n, out, false); }
+static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out) { return get_outline_text_metrics_w_sysv(h, n, out, false); }
 
 /* GetGlyphOutline: metrics, bitmaps (1 bpp and 2/4/8-bit gray) and outlines (TTPOLYGONHEADER) */
 typedef struct { UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmCellIncX, gmCellIncY; } GLYPHMETRICS_;
@@ -4590,7 +4603,7 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
 }
 /* drawn text sets the last error to 0 */
 static inline BOOL text_done(BOOL ok, UINT n) { if (ok && n) tt_set_last_error(0); return ok; }
-static WINAPI BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
+static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     if (n < 0) return FALSE;
     bool pdy = (opts & 0x2000 /* ETO_PDY */) != 0;
@@ -4682,18 +4695,23 @@ static WINAPI BOOL tt_TextOutA(HDC h, int x, int y, LPCSTR s, int n)
     return tt_ExtTextOutA(h, x, y, 0, nullptr, s, (UINT)n, nullptr);
 }
 typedef struct { int x, y; UINT n; LPCWSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTW_;
-static WINAPI TT_NOSP BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
+static WINAPI __attribute__((noinline)) BOOL poly_text_out_w_ms(HDC h, const POLYTEXTW_ *t, int n)
 {
-    if (n < 0 || (n && !t)) return FALSE;
-    size_t bytes = 0;
-    if (n && (!tt::checked_mul((size_t)n, sizeof *t, &bytes) || !tt_mem_readable(t, bytes))) return FALSE;
-    /* (Win11 leaves the last error alone here) */
     for (int i = 0; i < n; i++) {
         POLYTEXTW_ item;
         if (!tt_peek_copy(&item, t + i, sizeof item)) return FALSE;
         if (!text_out(h, item.x, item.y, item.uiFlags, &item.rcl, item.lpstr, item.lpstr ? (int)item.n : 0, item.pdx)) return FALSE;
     }
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
+{
+    if (n < 0 || (n && !t)) return FALSE;
+    if (!n) return TRUE;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof *t, &bytes) || !tt_mem_readable(t, bytes)) return FALSE;
+    /* (Win11 leaves the last error alone here) */
+    return poly_text_out_w_ms(h, t, n);
 }
 typedef struct { DWORD lStructSize; LPWSTR lpOutString; UINT *lpOrder; int *lpDx; int *lpCaretPos; LPSTR lpClass; LPWSTR lpGlyphs; UINT nGlyphs; int nMaxFit; } GCP_RESULTSW_;
 static DWORD get_character_placement_w(HDC h, LPCWSTR s, int n, int max, GCP_RESULTSW_ *r, DWORD flags,
@@ -5403,7 +5421,7 @@ static bool known_family(const WCHAR *face)
 /* EnumFontFamilies(Ex)/EnumFonts. With a face name: every style of that family (or the face with that
  * full name); without: the first style of every family. Ex: once per charset of the face (filtered
  * by lfCharSet), else once. The entries are collected under the GDI lock, the callback runs without it. */
-static WINAPI int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex, bool direct_guest = true)
+static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex, bool direct_guest = true)
 {
     pthread_once(&ft_once, ft_init);
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
@@ -6015,7 +6033,7 @@ std::u16string visible(std::u16string_view s, size_t n, bool prefixes, int tabch
 }
 struct DRAWTEXTPARAMS_ { UINT cbSize; int iTabLength, iLeftMargin, iRightMargin; UINT uiLengthDrawn; };
 }
-static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params,
+static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params,
                           bool *modified = nullptr, bool host_str = false, bool host_params = false)
 {
     /* Windows' order (Wine user32:text test_DrawTextCalcRect): with a bad DC nothing else is looked at (wild
@@ -6254,7 +6272,7 @@ static WINAPI int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     }
     return total_h;
 }
-static WINAPI TT_NOSP int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_w(h, str, n, rc, fmt, params); }
+static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_w(h, str, n, rc, fmt, params); }
 /* DrawText's format has the tab length in bits 8-15 with DT_TABSTOP (which then name no options); DrawTextEx's has not */
 struct tab_format {
     DRAWTEXTPARAMS_ p;
@@ -6262,10 +6280,10 @@ struct tab_format {
     tab_format(UINT f) : p{ sizeof p, (int)((f >> 8) & 0xFF), 0, 0, 0 }, fmt(f & (f & DT_TABSTOP ? ~0xFF00u : ~0u)) {}
     DRAWTEXTPARAMS_ *params() { return fmt & DT_TABSTOP ? &p : nullptr; }
 };
-static WINAPI TT_NOSP int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_w(h, (LPWSTR)s, n, rc, t.fmt, t.params(), nullptr, false, true); }
+static WINAPI int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_w(h, (LPWSTR)s, n, rc, t.fmt, t.params(), nullptr, false, true); }
 /* Windows' order (Wine's DrawTextExA): the DC before the string, a count of 0 draws nothing, a NULL string is an
  * empty one; the text goes by its length (bug: it ended at an embedded NUL) */
-static WINAPI int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params, bool host_params = false)
+static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params, bool host_params = false)
 {
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
@@ -6309,8 +6327,8 @@ static WINAPI int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAW
     }
     return s || !r ? r : 1;   /* a NULL string with a count of -1: 1 (sweep112, ptr.DrawTextA) */
 }
-static WINAPI TT_NOSP int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
-static WINAPI TT_NOSP int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params(), true); }
+static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
+static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params(), true); }
 /* tab stops: positive stops left-align the next segment; negative stops right-align the next segment to |stop| */
 static WINAPI int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {
@@ -6475,10 +6493,10 @@ const struct { BYTE charset; WORD acp; } tci_bits[32] = {
 /* OUTLINETEXTMETRICA: the W structure with TEXTMETRICA and the names in the ANSI code page */
 static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
 {
-    UINT wn = get_outline_text_metrics_w(h, 0, nullptr, true);
+    UINT wn = get_outline_text_metrics_w_sysv(h, 0, nullptr, true);
     if (!wn) return 0;
     std::vector<uint8_t> wb(wn);
-    if (!get_outline_text_metrics_w(h, wn, (OTM_ *)wb.data(), true)) return 0;
+    if (!get_outline_text_metrics_w_sysv(h, wn, (OTM_ *)wb.data(), true)) return 0;
     const OTM_ *w = (const OTM_ *)wb.data();
     auto str = [&](char *off) { size_t o = (size_t)(uintptr_t)off; const char16_t *p = o < wn ? (const char16_t *)(wb.data() + o) : u""; return w_to_acp(p, -1); };
     std::string names[4] = { str(w->otmpFamilyName), str(w->otmpFaceName), str(w->otmpStyleName), str(w->otmpFullName) };   /* with their terminators */
