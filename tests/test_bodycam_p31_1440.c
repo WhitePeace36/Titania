@@ -72,10 +72,17 @@ static LONG p31_ucall_outer(void *arg)
 }
 
 static volatile LONG g_veh_hits = 0;
+static volatile uintptr_t g_veh_restore_sf = 0;
 static LONG CALLBACK p31_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
     g_veh_hits++;
+    if (g_veh_restore_sf) {
+        uint8_t *teb = NULL;
+        __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+        if (teb) *(volatile uintptr_t *)(teb + 0x378) = g_veh_restore_sf;
+        g_veh_restore_sf = 0;
+    }
     ep->ContextRecord->Rip++;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -86,6 +93,41 @@ static LONG p31_ucall_veh(void *arg)
     (void)arg;
     __asm__ volatile("int3" ::: "memory");
     return (LONG)0x14403133u;
+}
+
+static volatile int g_apc_ran = 0;
+static VOID CALLBACK p31_mutate_fstep_apc(ULONG_PTR param)
+{
+    uint8_t *teb = NULL;
+    __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+    if (teb) *(volatile uint32_t *)(teb + 0x328) = (uint32_t)param;
+    g_apc_ran = 1;
+}
+
+struct ucall_mut_ctx {
+    uint32_t new_fstep;
+    uintptr_t sframe1;
+};
+
+__attribute__((sysv_abi, noinline))
+static LONG p31_ucall_mutate_fstep(void *arg)
+{
+    struct ucall_mut_ctx *m = (struct ucall_mut_ctx *)arg;
+    uint8_t *teb = NULL;
+    __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+    m->sframe1 = teb ? *(const uintptr_t *)(teb + 0x378) : 0;
+    /* Mutate TEB+0x328 mid-unixcall to verify exit compares entry stepped ptr (%r15), not re-read TEB+0x328 */
+    if (teb) *(volatile uint32_t *)(teb + 0x328) = m->new_fstep;
+    return (LONG)0x14403134u;
+}
+
+static LONG raw_nt_close_ssn(uint32_t ssn, HANDLE h)
+{
+    LONG st;
+    register uint32_t r_eax __asm__("eax") = ssn;
+    register HANDLE r_r10 __asm__("r10") = h;
+    __asm__ volatile("syscall" : "=a"(st) : "0"(r_eax), "r"(r_r10) : "rcx", "r11", "memory");
+    return st;
 }
 
 struct worker_p31_info {
@@ -150,7 +192,7 @@ static void check_x64_p31(HMODULE nt, int is_eos)
                 memcpy(saved_tail, sframe0 + 0x300, tail_len);
                 memset(sframe0 + 0x300, 0xA5, tail_len);
             }
-            sysv_ucall_t tbl[3] = { p31_ucall_outer, p31_ucall_inner, p31_ucall_veh };
+            sysv_ucall_t tbl[4] = { p31_ucall_outer, p31_ucall_inner, p31_ucall_veh, p31_ucall_mutate_fstep };
             struct ucall_step_ctx ctx;
             memset(&ctx, 0, sizeof ctx);
             ctx.disp = *p_ud;
@@ -211,7 +253,113 @@ static void check_x64_p31(HMODULE nt, int is_eos)
                       "bad TEB+0x328=%#x fallback failed: ret=%#lx sf1=%p sf2=%p",
                       (unsigned)bad_fsz[bi], (unsigned long)bret, (void *)bctx.sframe1, (void *)bctx.sframe2);
             }
+
+            /* Mid-call TEB+0x328 mutation inside unixcall must not leak TEB+0x378 */
+            {
+                struct ucall_mut_ctx mctx;
+                memset(&mctx, 0, sizeof mctx);
+                mctx.new_fstep = (frame_sz == 0x800u) ? 0x400u : 0x800u;
+                LONG mret = (*p_ud)((uint64_t)(uintptr_t)tbl, 3u, &mctx);
+                uintptr_t sf_after = *(const uintptr_t *)(teb + 0x378);
+                *(volatile uint32_t *)(teb + 0x328) = frame_sz;
+                CHECK(mret == (LONG)0x14403134u && mctx.sframe1 == (uintptr_t)sframe0 - frame_sz &&
+                      sf_after == (uintptr_t)sframe0,
+                      "mid-unixcall TEB+0x328 mutation failed: ret=%#lx sf1=%p sf=%p vs %p",
+                      (unsigned long)mret, (void *)mctx.sframe1, (void *)sf_after, (void *)sframe0);
+            }
+
+            /* 6-arg NT syscall from guest stack exercises __tt_nt_svc_common rep movsq (%rax temp, %r12 preserved) */
+            {
+                typedef LONG (WINAPI *nt_qvm_t)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+                nt_qvm_t pQvm = (nt_qvm_t)(void *)GetProcAddress(nt, "NtQueryVirtualMemory");
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof mbi);
+                SIZE_T rlen = 0;
+                LONG qret = pQvm ? pQvm((HANDLE)(intptr_t)-1, teb, 0u, &mbi, sizeof mbi, &rlen) : -1;
+                uintptr_t sf_after = *(const uintptr_t *)(teb + 0x378);
+                CHECK(qret == 0 && rlen == sizeof mbi && sf_after == (uintptr_t)sframe0,
+                      "6-arg NtQueryVirtualMemory failed: ret=%#lx rlen=%zu sf=%p vs %p",
+                      (unsigned long)qret, (size_t)rlen, (void *)sf_after, (void *)sframe0);
+            }
+
+            /* Mid-syscall TEB+0x328 mutation inside NtDelayExecution APC must not leak TEB+0x378 */
+            {
+                typedef LONG (WINAPI *nt_delay_t)(BOOLEAN, const LARGE_INTEGER *);
+                nt_delay_t pDelay = (nt_delay_t)(void *)GetProcAddress(nt, "NtDelayExecution");
+                if (pDelay) {
+                    g_apc_ran = 0;
+                    uint32_t new_fsz = (frame_sz == 0x800u) ? 0x400u : 0x800u;
+                    QueueUserAPC(p31_mutate_fstep_apc, GetCurrentThread(), (ULONG_PTR)new_fsz);
+                    LARGE_INTEGER zero;
+                    zero.QuadPart = 0;
+                    LONG dret = pDelay(TRUE, &zero);
+                    uintptr_t sf_after = *(const uintptr_t *)(teb + 0x378);
+                    *(volatile uint32_t *)(teb + 0x328) = frame_sz;
+                    CHECK(g_apc_ran == 1 && (dret == 0 || dret == 0xC0 /* STATUS_USER_APC */) &&
+                          sf_after == (uintptr_t)sframe0,
+                          "mid-syscall TEB+0x328 mutation failed: apc=%d ret=%#lx sf=%p vs %p",
+                          g_apc_ran, (unsigned long)dret, (void *)sf_after, (void *)sframe0);
+                }
+            }
+
+            /* Max validated TEB+0x328 == 0x1000: root-span clearance, nested unixcall/NT, and VEH pause */
+            {
+                uint8_t saved_tail_hi = sframe0[0xFFF];
+                sframe0[0xFFF] = (uint8_t)(saved_tail_hi ^ 0x5Au);
+                CHECK(sframe0[0xFFF] == (uint8_t)(saved_tail_hi ^ 0x5Au),
+                      "root syscall_frame + 0xFFF not writable");
+                sframe0[0xFFF] = saved_tail_hi;
+
+                *(volatile uint32_t *)(teb + 0x328) = 0x1000u;
+                struct ucall_step_ctx xctx;
+                memset(&xctx, 0, sizeof xctx);
+                xctx.disp = *p_ud;
+                xctx.tbl = tbl;
+                xctx.sframe0 = (uintptr_t)sframe0;
+                LONG xret = (*p_ud)((uint64_t)(uintptr_t)tbl, 0u, &xctx);
+                uintptr_t xsf_after = *(const uintptr_t *)(teb + 0x378);
+                void *vh2 = AddVectoredExceptionHandler(1, p31_veh);
+                g_veh_hits = 0;
+                LONG xvret = (*p_ud)((uint64_t)(uintptr_t)tbl, 2u, NULL);
+                RemoveVectoredExceptionHandler(vh2);
+                uintptr_t xvsf_after = *(const uintptr_t *)(teb + 0x378);
+                *(volatile uint32_t *)(teb + 0x328) = frame_sz;
+                CHECK(xret == (LONG)0x14403131u && xctx.inner_ret == (LONG)0x14403132u &&
+                      xctx.nt_ret == (LONG)0xC0000008u &&
+                      xctx.sframe1 == xctx.sframe0 - 0x1000u && xctx.sframe2 == xctx.sframe1 - 0x1000u &&
+                      xctx.sp1 <= xctx.sframe1 && xctx.sp2 <= xctx.sframe2 &&
+                      xsf_after == xctx.sframe0 &&
+                      g_veh_hits == 1 && xvret == (LONG)0x14403133u && xvsf_after == xctx.sframe0,
+                      "fstep=0x1000 nesting/VEH failed: xret=%#lx sf1=%p sf2=%p xsf=%p vhits=%ld xvret=%#lx xvsf=%p",
+                      (unsigned long)xret, (void *)xctx.sframe1, (void *)xctx.sframe2,
+                      (void *)xsf_after, (long)g_veh_hits, (unsigned long)xvret, (void *)xvsf_after);
+            }
         }
+    }
+
+    /* Low-clobbered / zeroed TEB+0x378 must never fault host VEH or SIGSYS (is_guest_sud_pc) */
+    if (sframe0) {
+        const uint8_t *pClose = (const uint8_t *)(void *)GetProcAddress(nt, "NtClose");
+        uint32_t close_ssn = 0;
+        int have_ssn = (pClose && pClose[0] == 0x4Cu && pClose[1] == 0x8Bu && pClose[2] == 0xD1u && pClose[3] == 0xB8u);
+        if (have_ssn) memcpy(&close_ssn, pClose + 4, 4);
+        void *vh = AddVectoredExceptionHandler(1, p31_veh);
+        static const uintptr_t bad_sf[] = { 0u, 0x1000u };
+        for (size_t i = 0; i < sizeof(bad_sf) / sizeof(bad_sf[0]); i++) {
+            g_veh_hits = 0;
+            /* Non-zero garbage TEB+0x378 (0x1000) exercises is_guest_sud_pc & call_veh lower-bound check;
+             * restore inside VEH before NtContinue enters __wine_syscall_dispatcher (0x0 hits zero-fallback). */
+            g_veh_restore_sf = bad_sf[i] ? (uintptr_t)sframe0 : 0u;
+            *(volatile uintptr_t *)(teb + 0x378) = bad_sf[i];
+            LONG raw_st = have_ssn ? raw_nt_close_ssn(close_ssn, (HANDLE)(uintptr_t)0xdead0u) : (LONG)0xC0000008u;
+            __asm__ volatile("int3" ::: "memory");
+            *(volatile uintptr_t *)(teb + 0x378) = (uintptr_t)sframe0;
+            g_veh_restore_sf = 0u;
+            CHECK(g_veh_hits == 1 && raw_st == (LONG)0xC0000008u,
+                  "low TEB+0x378=%p crashed/failed: veh=%ld raw_st=%#lx",
+                  (void *)bad_sf[i], (long)g_veh_hits, (unsigned long)raw_st);
+        }
+        RemoveVectoredExceptionHandler(vh);
     }
 
     /* 3. Contiguous 128 KiB RW [0x7FFC0000, 0x7FFE0000) in EOS mode + worker TEBs < 0x7FFC0000 */

@@ -946,10 +946,16 @@ void tt_syscall_stack_init(void *lo, void *top)
     tt_sys_stack_cur = t - 16u;        /* active high-water mark (lowered across callbacks/fiber switches) */
     tt_sys_fiber_parked = 0;
 }
+#include "util/wine_frame.h"
+extern "C" {
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root; /* unixlib.cpp */
+}
 WINAPI bool tt_syscall_on_stack(uintptr_t sp)
 {
-    uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
-    return lo && top > lo && sp >= lo && sp <= top;
+    uintptr_t lo = tt_sys_stack_lo, hi = tt_sys_stack_top;
+    if (tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > hi)
+        hi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
+    return lo && hi > lo && sp >= lo && sp <= hi;
 }
 bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top)
 {
@@ -1378,11 +1384,13 @@ static void sud_leave(uintptr_t to, bool sp_known, uintptr_t pc)
         /* which stack: 1 the signal stack, 2 the thread's own, 3 the current fiber's (the TEB's bounds), 0 another
          * (a coroutine's: the frames left there may come back) */
         uintptr_t flo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), fhi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+        uintptr_t sys_hi = (tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > tt_sys_stack_top)
+            ? (tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN) : tt_sys_stack_top;
         auto which = [&](uintptr_t x) {
             if (on_alt && x - (uintptr_t)ss.ss_sp < ss.ss_size) return 1;
             if (x - sud_stk_lo < sud_stk_hi - sud_stk_lo) return 2;
             if (fhi > flo && x - flo < fhi - flo) return 3;
-            if (tt_sys_stack_top > tt_sys_stack_lo && x - tt_sys_stack_lo < tt_sys_stack_top - tt_sys_stack_lo) return 4;
+            if (sys_hi > tt_sys_stack_lo && x - tt_sys_stack_lo < sys_hi - tt_sys_stack_lo) return 4;
             return 0;
         };
         int wt = which(to);
@@ -2042,7 +2050,6 @@ static __thread pe_img_cache_t pe_img_cache;
 {
     return in_pe_image_hit_only(pc) || in_pe_image_miss(pc);
 }
-#include "util/wine_frame.h"
 extern "C" {
 __attribute__((visibility("hidden"))) extern __thread int tt_unix_call_depth;   /* unixlib.cpp */
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base; /* unixlib.cpp */
@@ -2054,7 +2061,7 @@ __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_ba
         uint8_t *teb = tt_teb();
         uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
         uintptr_t fstep = tt_wine_frame_step(teb);
-        if (__builtin_expect(fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0, 0))
+        if (__builtin_expect(tt_wine_frame_in_ucall(cur, tt_wine_frame_base, tt_sys_stack_lo, fstep), 0))
             return false;
     }
     if (__builtin_expect(eos_sud_passthrough, 0)) return in_pe_image_cached(site);

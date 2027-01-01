@@ -1780,7 +1780,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
         if (__builtin_expect(ddepth > 0, 0)) {
             uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
             bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
-    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + 0x400u > shi) shi = tt_wine_frame_root + 0x400u;
+            if (has_sys && tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > shi) shi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
             bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
             if (has_sys && sp >= slo && sp <= shi) {
                 while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= slo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
@@ -1927,7 +1927,7 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
     uintptr_t lo = tt_low_in_room(tt_stack_low(tt_teb())), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
-    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + 0x400u > shi) shi = tt_wine_frame_root + 0x400u;
+    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > shi) shi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     if (has_sys && sp >= slo && sp <= shi)
         return a >= slo && a <= shi && a < sp;
@@ -2100,7 +2100,7 @@ static void asan_unpoison_left_stack(uintptr_t sp)
     uint8_t *teb = tt_teb();
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
-    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + 0x400u > shi) shi = tt_wine_frame_root + 0x400u;
+    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > shi) shi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     if (has_sys && sp >= slo && sp <= shi) {
         if (sp > slo) __asan_unpoison_memory_region((const void *)slo, sp - slo);
@@ -2204,9 +2204,11 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         uint8_t *veh_teb = (tt_wine_frame_base && tt_thread_has_teb()) ? tt_teb() : nullptr;
         uintptr_t veh_teb378 = veh_teb ? *(const uintptr_t *)(veh_teb + 0x378) : 0u;
         uintptr_t veh_fstep = tt_wine_frame_step(veh_teb);
+        uintptr_t veh_slo = 0;
+        if (veh_teb) tt_syscall_stack_bounds(&veh_slo, nullptr);
         bool ucall_paused = __builtin_expect(
             tt_unix_call_depth != 0 ||
-            (veh_teb && ((veh_teb378 && veh_fstep <= tt_wine_frame_base && veh_teb378 <= tt_wine_frame_base - veh_fstep && (*(const uint32_t *)(veh_teb378 + veh_fstep + 0xb4u) & 0x20000u) != 0) ||
+            (veh_teb && (tt_wine_frame_in_ucall(veh_teb378, tt_wine_frame_base, veh_slo, veh_fstep) ||
                          *(const uint8_t *)(veh_teb + 0x340) == 0u)), 0);
         if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
         LONG rr = (tramp && kued_ret_slot)
@@ -2250,9 +2252,11 @@ static void __attribute__((noreturn)) continue_execution(CONTEXT *ctx, EXCEPTION
     uint8_t *cur_teb = (tt_wine_frame_base && tt_thread_has_teb()) ? tt_teb() : nullptr;
     uintptr_t cur_teb378 = cur_teb ? *(const uintptr_t *)(cur_teb + 0x378) : 0u;
     uintptr_t cur_fstep = tt_wine_frame_step(cur_teb);
+    uintptr_t cur_slo = 0;
+    if (cur_teb) tt_syscall_stack_bounds(&cur_slo, nullptr);
     bool ucall_paused = __builtin_expect(
         tt_unix_call_depth != 0 ||
-        (cur_teb && ((cur_teb378 && cur_fstep <= tt_wine_frame_base && cur_teb378 <= tt_wine_frame_base - cur_fstep && (*(const uint32_t *)(cur_teb378 + cur_fstep + 0xb4u) & 0x20000u) != 0) ||
+        (cur_teb && (tt_wine_frame_in_ucall(cur_teb378, tt_wine_frame_base, cur_slo, cur_fstep) ||
                      *(const uint8_t *)(cur_teb + 0x340) == 0u)), 0);
     if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
     ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))__atomic_load_n(&tt_instr_continue, __ATOMIC_ACQUIRE))(ctx, FALSE);

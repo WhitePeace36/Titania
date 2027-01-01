@@ -38,6 +38,7 @@
 #include "util/readlink_str.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/wine_frame.h"
 #include "proclist.h"
 #include "thread_times.h"
 #include "module_lookup.h"
@@ -725,7 +726,10 @@ WINAPI __attribute__((no_stack_protector)) bool tt_thread_has_teb(void) { return
 #ifdef __x86_64__
 static void set_gs(void *teb)
 {
-    if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb) != 0) { perror("arch_prctl(ARCH_SET_GS)"); abort(); }
+    extern long (*tt_unixlib_ntdll_arch_prctl(void))(int, unsigned long);
+    auto ap = tt_unixlib_ntdll_arch_prctl();
+    long r = ap ? ap(ARCH_SET_GS, (unsigned long)teb) : syscall(SYS_arch_prctl, ARCH_SET_GS, teb);
+    if (r != 0) { perror("arch_prctl(ARCH_SET_GS)"); abort(); }
 }
 #else
 /* 32-bit: the TEB is reached through %fs (glibc uses %gs). Each thread gets its own copy of a
@@ -2237,8 +2241,8 @@ static tt_thread *thread_alloc(void)
     *(uint32_t *)(t->teb + 0x33c) = 0x1f80u;
     *(uint8_t *)(t->teb + 0x340) = 1u;
     *(void **)(t->teb + 0x370) = tt_wine_syscall_table();
-    uint8_t *wframe = blk + SYSSTACK_TOTAL - 0x400;
-    memset(wframe, 0, 0x400);
+    uint8_t *wframe = blk + SYSSTACK_TOTAL - TT_WINE_FRAME_ROOT_SPAN;
+    memset(wframe, 0, TT_WINE_FRAME_ROOT_SPAN);
     *(uint64_t *)(wframe + 0x78) = 0x33ull;
     *(uint64_t *)(wframe + 0x80) = 0x202ull;
     *(uint64_t *)(wframe + 0x90) = 0x2bull;
@@ -2468,13 +2472,15 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb, bool already_listed = f
     ss.ss_size = TT_SIG_STACK_SIZE;
     tt_sig_top *top = (tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size);
     *top = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK, ((uintptr_t *)pthread_self())[1], 0, -1, 0, {}, 0 };   /* (the thread pointer: where %fs:0, %gs:0 is) */
-    sigaltstack(&ss, NULL);
+    extern int (*tt_unixlib_ntdll_sigaltstack(void))(const stack_t *, stack_t *);
+    if (auto sas = tt_unixlib_ntdll_sigaltstack()) sas(&ss, NULL);
+    else sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_start(top);   /* (else from the thread's first store at address 0 on) */
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack; top 16 KiB holds nested
-     * Wine syscall_frame slots starting at hblk + SYSSTACK_TOTAL - 0x400). */
+     * Wine syscall_frame slots starting at hblk + SYSSTACK_TOTAL - TT_WINE_FRAME_ROOT_SPAN). */
     tt_syscall_stack_init(hblk + SYSSTACK_GUARD, hblk + SYSSTACK_TOTAL - 0x4000);
-    tt_wine_frame_root = (uintptr_t)(hblk + SYSSTACK_TOTAL - 0x400);
+    tt_wine_frame_root = (uintptr_t)(hblk + SYSSTACK_TOTAL - TT_WINE_FRAME_ROOT_SPAN);
     tt_wine_frame_base = tt_wine_frame_root;
 #endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
@@ -2657,12 +2663,16 @@ static void ensure_thread_dtor(void *p)
     if (o) tt_object_release(o);   /* drop creator ref that tt_ensure_thread never handed to a HANDLE */
     prctl(59 /* PR_SET_SYSCALL_USER_DISPATCH */, 0 /* PR_SYS_DISPATCH_OFF */, 0, 0, 0);
     stack_t ss = {}; ss.ss_flags = SS_DISABLE;
-    sigaltstack(&ss, NULL);
+    extern int (*tt_unixlib_ntdll_sigaltstack(void))(const stack_t *, stack_t *);
+    if (auto sas = tt_unixlib_ntdll_sigaltstack()) sas(&ss, NULL);
+    else sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     tt_syscall_stack_init(NULL, NULL);
     tt_wine_frame_root = 0;
     tt_wine_frame_base = 0;
-    syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0);
+    extern long (*tt_unixlib_ntdll_arch_prctl(void))(int, unsigned long);
+    if (auto ap = tt_unixlib_ntdll_arch_prctl()) ap(ARCH_SET_GS, 0ul);
+    else syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0);
 #else
     unsigned short zero = 0;
     __asm__ volatile("movw %0, %%fs" : : "r"(zero));
@@ -3113,16 +3123,18 @@ static struct tm *(*real_gmtime)(const time_t *);
 static struct tm *(*real_localtime_r)(const time_t *, struct tm *);
 __attribute__((constructor)) static void load_real_libc(void)
 {
-    real_fork = (decltype(real_fork))dlsym(RTLD_NEXT, "fork");
-    real_getaddrinfo = (decltype(real_getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo");
-    real_gmtime = (decltype(real_gmtime))dlsym(RTLD_NEXT, "gmtime");
-    real_localtime_r = (decltype(real_localtime_r))dlsym(RTLD_NEXT, "localtime_r");
+    __atomic_store_n(&real_fork, (decltype(real_fork))dlsym(RTLD_NEXT, "fork"), __ATOMIC_RELEASE);
+    __atomic_store_n(&real_getaddrinfo, (decltype(real_getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo"), __ATOMIC_RELEASE);
+    __atomic_store_n(&real_gmtime, (decltype(real_gmtime))dlsym(RTLD_NEXT, "gmtime"), __ATOMIC_RELEASE);
+    __atomic_store_n(&real_localtime_r, (decltype(real_localtime_r))dlsym(RTLD_NEXT, "localtime_r"), __ATOMIC_RELEASE);
 }
 /* glibc renames gmtime/localtime_r under _TIME_BITS=64: the module's calls would bypass these wrappers */
 static_assert(sizeof(time_t) == 4, "i386 libc realign wrappers assume 32-bit time_t");
-template <typename F> static void tt_libc_resolve(F &fn, const char *name)
+template <typename F> static F tt_libc_resolve(F &fn, const char *name)
 {
-    __atomic_store_n(&fn, (F)dlsym(RTLD_NEXT, name), __ATOMIC_RELAXED);   /* racing threads store the same value */
+    F p = (F)dlsym(RTLD_NEXT, name);
+    __atomic_store_n(&fn, p, __ATOMIC_RELEASE);   /* racing threads store the same value */
+    return p;
 }
 static void touch_stack(int pages);
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
@@ -3135,29 +3147,33 @@ struct Sud32AllowGuard {
 };
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
-    if (!real_fork) { errno = ENOSYS; return -1; }
+    auto fn = __atomic_load_n(&real_fork, __ATOMIC_ACQUIRE);
+    if (!fn) { errno = ENOSYS; return -1; }
     touch_stack(1);   /* (below) */
     start_mask cpus(true);
     Sud32AllowGuard sud_allow;
-    return real_fork();
+    return fn();
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
 {
-    if (!real_getaddrinfo) tt_libc_resolve(real_getaddrinfo, "getaddrinfo");
-    if (!real_getaddrinfo) { errno = ENOSYS; return EAI_SYSTEM; }
-    return real_getaddrinfo(node, service, hints, res);
+    auto fn = __atomic_load_n(&real_getaddrinfo, __ATOMIC_ACQUIRE);
+    if (!fn) fn = tt_libc_resolve(real_getaddrinfo, "getaddrinfo");
+    if (!fn) { errno = ENOSYS; return EAI_SYSTEM; }
+    return fn(node, service, hints, res);
 }
 TT_LIBC_REALIGN struct tm *gmtime(const time_t *t) noexcept
 {
-    if (!real_gmtime) tt_libc_resolve(real_gmtime, "gmtime");
-    if (!real_gmtime) { errno = ENOSYS; return nullptr; }
-    return real_gmtime(t);
+    auto fn = __atomic_load_n(&real_gmtime, __ATOMIC_ACQUIRE);
+    if (!fn) fn = tt_libc_resolve(real_gmtime, "gmtime");
+    if (!fn) { errno = ENOSYS; return nullptr; }
+    return fn(t);
 }
 TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
 {
-    if (!real_localtime_r) tt_libc_resolve(real_localtime_r, "localtime_r");
-    if (!real_localtime_r) { errno = ENOSYS; return nullptr; }
-    return real_localtime_r(t, out);
+    auto fn = __atomic_load_n(&real_localtime_r, __ATOMIC_ACQUIRE);
+    if (!fn) fn = tt_libc_resolve(real_localtime_r, "localtime_r");
+    if (!fn) { errno = ENOSYS; return nullptr; }
+    return fn(t, out);
 }
 #undef TT_LIBC_REALIGN
 /* stat, lstat, fstat and fstatat: libc's fail with EOVERFLOW where a time of the file does not fit into the 32-bit time_t (bug: a
@@ -3168,8 +3184,10 @@ static int stat_at(int dir, const char *path, struct stat *st, int flags)
     if (!statx(dir, path, flags | AT_NO_AUTOMOUNT, STATX_BASIC_STATS, &x)) { tt_stat_from_statx(x, st); return 0; }
     if (errno != ENOSYS) return -1;
     static int (*real)(int, const char *, struct stat *, int);
-    if (!__atomic_load_n(&real, __ATOMIC_RELAXED)) tt_libc_resolve(real, "fstatat64");
-    return real(dir, path, st, flags);
+    auto fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+    if (!fn) fn = tt_libc_resolve(real, "fstatat64");
+    if (!fn) { errno = ENOSYS; return -1; }
+    return fn(dir, path, st, flags);
 }
 extern "C" int stat64(const char *path, struct stat64 *st) noexcept { return stat_at(AT_FDCWD, path, (struct stat *)st, 0); }
 extern "C" int lstat64(const char *path, struct stat64 *st) noexcept { return stat_at(AT_FDCWD, path, (struct stat *)st, AT_SYMLINK_NOFOLLOW); }
@@ -3279,21 +3297,21 @@ __attribute__((visibility("hidden"), used)) int (*tt_next_sigprocmask_ptr)(int, 
 /* before main (fork's caller may be a signal handler, where dlsym is not allowed), or for a library's constructor */
 __attribute__((constructor)) static void load_blocked_calls(void)
 {
-#define X(ret, name, params, args, ex) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
+#define X(ret, name, params, args, ex) __atomic_store_n(&next_##name, (decltype(next_##name))dlsym(RTLD_NEXT, #name), __ATOMIC_RELEASE);
     TT_THREAD_CALLS(X)
     TT_PROCESS_CALLS(X)
     TT_BLOCKED_CALLS(X)
     TT_PAGE_CALLS(X)
 #undef X
-#define X(name) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
+#define X(name) __atomic_store_n(&next_##name, (decltype(next_##name))dlsym(RTLD_NEXT, #name), __ATOMIC_RELEASE);
     TT_MASK_CALLS(X)
 #undef X
 #ifdef __x86_64__
-    __atomic_store_n(&tt_next_sigprocmask_ptr, next_sigprocmask, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_next_sigprocmask_ptr, __atomic_load_n(&next_sigprocmask, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
 #endif
 }
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
+    extern "C" ret (name) params ex { auto tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); if (!tt_fn) { load_blocked_calls(); tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); } touch_stack(1); return tt_fn args; }
 TT_BLOCKED_CALLS(X)
 #undef X
 /* A new thread starts with the control words of the one that made it: not with the exceptions, the precision and the rounding a
@@ -3304,15 +3322,15 @@ struct Sud32AllowGuard { Sud32AllowGuard() {} };
 #endif
 /* every thread and every process of the runtime and of the host libraries starts here */
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(false); default_fenv words; Sud32AllowGuard sud_allow; return next_##name args; }
+    extern "C" ret (name) params ex { auto tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); if (!tt_fn) { load_blocked_calls(); tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); } touch_stack(1); start_mask cpus(false); default_fenv words; Sud32AllowGuard sud_allow; return tt_fn args; }
 TT_THREAD_CALLS(X)
 #undef X
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(true); Sud32AllowGuard sud_allow; return next_##name args; }
+    extern "C" ret (name) params ex { auto tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); if (!tt_fn) { load_blocked_calls(); tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); } touch_stack(1); start_mask cpus(true); Sud32AllowGuard sud_allow; return tt_fn args; }
 TT_PROCESS_CALLS(X)
 #undef X
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(2); return next_##name args; }
+    extern "C" ret (name) params ex { auto tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); if (!tt_fn) { load_blocked_calls(); tt_fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); } touch_stack(2); return tt_fn args; }
 TT_PAGE_CALLS(X)
 #undef X
 #ifdef __x86_64__
@@ -3324,10 +3342,11 @@ TT_PAGE_CALLS(X)
 extern "C" __attribute__((visibility("hidden"), used, noinline)) int tt_sigprocmask_slow(int how, const sigset_t *set, sigset_t *old) noexcept
 {
     sigset_t most;
-    if (!next_sigprocmask) load_blocked_calls();
+    auto fn = __atomic_load_n(&next_sigprocmask, __ATOMIC_ACQUIRE);
+    if (!fn) { load_blocked_calls(); fn = __atomic_load_n(&next_sigprocmask, __ATOMIC_ACQUIRE); }
     touch_stack(1);
     if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; }
-    return next_sigprocmask(how, set, old);
+    return fn(how, set, old);
 }
 /* True tail-jump for ntdll.so callers (immune to -mincoming-stack-boundary=3 realignment) so libc/hook sees ntdll.so RA. */
 __asm__(
@@ -3358,20 +3377,22 @@ __asm__(
 extern "C" __attribute__((visibility("default"))) int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) noexcept
 {
     sigset_t most;
-    if (!next_pthread_sigmask) load_blocked_calls();
+    auto fn = __atomic_load_n(&next_pthread_sigmask, __ATOMIC_ACQUIRE);
+    if (!fn) { load_blocked_calls(); fn = __atomic_load_n(&next_pthread_sigmask, __ATOMIC_ACQUIRE); }
     touch_stack(1);
     if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; }
-    return next_pthread_sigmask(how, set, old);
+    return fn(how, set, old);
 }
 #else
 #define X(name) \
     extern "C" __attribute__((visibility("default"))) int name(int how, const sigset_t *set, sigset_t *old) noexcept \
     { \
         sigset_t most; \
-        if (!next_##name) load_blocked_calls(); \
+        auto fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); \
+        if (!fn) { load_blocked_calls(); fn = __atomic_load_n(&next_##name, __ATOMIC_ACQUIRE); } \
         touch_stack(1); \
         if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); TT_UNBLOCK_SIGSYS(most); set = &most; } \
-        return next_##name(how, set, old); \
+        return fn(how, set, old); \
     }
 TT_MASK_CALLS(X)
 #undef X
@@ -5963,8 +5984,9 @@ static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *c
 TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlUserThreadStart), TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
 
 /* TITANIA_DEBUG: catch unmaps (from Titania code: libc's internal ones are not interposed) that
- * would take a live thread's TEB with them (lock-free atomic scan: safe in signal/munmap paths) */
-extern "C" int munmap(void *addr, size_t len)
+ * would take a live thread's TEB with them (lock-free atomic scan: safe in signal/munmap paths).
+ * Hidden visibility keeps munmap out of titania's .dynsym so ntdll.so's munmap@plt binds to libc / hooks. */
+extern "C" __attribute__((visibility("hidden"))) int munmap(void *addr, size_t len)
 {
     if (__builtin_expect(tt_debug && len, 0)) {
         uintptr_t a = (uintptr_t)addr;

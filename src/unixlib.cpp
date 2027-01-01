@@ -816,7 +816,7 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
     uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
     uintptr_t slo = 0, shi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
-    uintptr_t wlo = has_sys ? slo : (root - 16u * fstep), whi = root + 0x400u;
+    uintptr_t wlo = has_sys ? slo : (root - 16u * fstep), whi = root + TT_WINE_FRAME_ROOT_SPAN;
     bool sp_in_wine = (sp >= wlo && sp <= whi);
     bool same_owner = ((uintptr_t)teb == restored_owner);
     if (same_owner && restored_teb378 && restored_teb378 <= root && !tt_syscall_fiber_parked_count()) {
@@ -846,7 +846,7 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
         if (cur != orig_cur) {
             *(uintptr_t *)(teb + 0x378) = cur;
             if (tt_wine_frame_base < cur) tt_wine_frame_base = cur;
-            bool in_ucall = (fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
+            bool in_ucall = tt_wine_frame_in_ucall(cur, tt_wine_frame_base, slo, fstep);
             if (!in_ucall) *(uint8_t *)(teb + 0x340) = 1u;
             else if (restored_sel >= 0 && same_owner) *(uint8_t *)(teb + 0x340) = (uint8_t)restored_sel;
             return;
@@ -858,11 +858,11 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
     uintptr_t ghi = *(const uintptr_t *)(teb + TEB_StackBase);
     bool has_g = (glo && ghi > glo);
     if (restored_sel >= 0 && same_owner) {
-        bool in_ucall = (fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
+        bool in_ucall = tt_wine_frame_in_ucall(cur, tt_wine_frame_base, slo, fstep);
         if (!in_ucall && restored_sel == 0 && has_g && (sp < glo || sp > ghi)) in_ucall = true;
         *(uint8_t *)(teb + 0x340) = !in_ucall ? 1u : (uint8_t)restored_sel;
     } else if (restored_sel < 0 && *(const uint8_t *)(teb + 0x340) == 0u) {
-        bool in_ucall = (fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
+        bool in_ucall = tt_wine_frame_in_ucall(cur, tt_wine_frame_base, slo, fstep);
         if (!in_ucall && has_g && sp >= glo && sp <= ghi) *(uint8_t *)(teb + 0x340) = 1u;
     }
 }
@@ -1109,12 +1109,13 @@ void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp, uintptr_t sys_sp)
             if (sp >= slo && sp < cur) prot_sp = sp;
             if (sys_sp >= slo && sys_sp < cur && (!prot_sp || sys_sp < prot_sp)) prot_sp = sys_sp;
         }
-        if (prot_sp && prot_sp > slo + 0x900u) {
-            uintptr_t fstep = tt_wine_frame_step(teb);
-            uintptr_t pad = (prot_sp > slo + 0x4400u) ? 0x4000u : 0x500u;
+        uintptr_t fstep = tt_wine_frame_step(teb);
+        uintptr_t min_pad = fstep + 0x100u;
+        if (prot_sp && prot_sp > slo + fstep + min_pad) {
+            uintptr_t pad = (prot_sp > slo + fstep + 0x4000u) ? 0x4000u : min_pad;
             uintptr_t target = prot_sp - pad;
             uintptr_t d = ((cur - target + (fstep - 1u)) / fstep) * fstep;
-            if (d && cur > slo + 0x400u + d && (cur - d) + fstep <= prot_sp) {
+            if (d && cur > slo + fstep + d && (cur - d) + fstep <= prot_sp) {
                 cur -= d;
                 *(uintptr_t *)(teb + 0x378) = cur;
             }
@@ -1586,9 +1587,11 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     uint8_t *kcb_teb = tt_teb();
     uintptr_t kcb_teb378 = tt_wine_frame_base ? *(const uintptr_t *)(kcb_teb + 0x378) : 0u;
     uintptr_t kcb_fstep = tt_wine_frame_step(kcb_teb);
+    uintptr_t kcb_slo = 0;
+    if (tt_wine_frame_base) tt_syscall_stack_bounds(&kcb_slo, nullptr);
     bool ucall_paused = __builtin_expect(
         tt_unix_call_depth != 0 ||
-        (tt_wine_frame_base && ((kcb_fstep <= tt_wine_frame_base && kcb_teb378 <= tt_wine_frame_base - kcb_fstep && (*(const uint32_t *)(kcb_teb378 + kcb_fstep + 0xb4u) & 0x20000u) != 0) ||
+        (tt_wine_frame_base && (tt_wine_frame_in_ucall(kcb_teb378, tt_wine_frame_base, kcb_slo, kcb_fstep) ||
                                 *(const uint8_t *)(kcb_teb + 0x340) == 0u)), 0);
 #else
     bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);

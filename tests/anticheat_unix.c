@@ -271,6 +271,7 @@ static int (*v_real_sigaction)(int, const struct sigaction *, struct sigaction *
 static int (*v_real_sigaltstack)(const stack_t *, stack_t *);
 static void **v19_got_sigaction;
 static void **v19_got_sigprocmask;
+static void **v19_got_munmap;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
 static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
@@ -393,6 +394,7 @@ struct v19_phdr_res {
     int p31_plt8_ok, p31_gotplt_rw_ok, p31_no_bind_now;
     void **got_sigaction;
     void **got_sigprocmask;
+    void **got_munmap;
 };
 static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *data)
 {
@@ -471,6 +473,7 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
                         if (!strcmp(nm, want8[wi])) mask |= (1u << wi);
                     if (!strcmp(nm, "sigaction")) r->got_sigaction = (void **)slot_a;
                     else if (!strcmp(nm, "sigprocmask")) r->got_sigprocmask = (void **)slot_a;
+                    else if (!strcmp(nm, "munmap")) r->got_munmap = (void **)slot_a;
                 }
                 r->p31_plt8_ok = (mask == 0xFFu) ? 1 : 0;
                 r->p31_gotplt_rw_ok = (n >= 8u && all_rw) ? 1 : 0;
@@ -506,6 +509,7 @@ void *dlopen(const char *path, int flags)
             if (getenv("TT_V19_LOG_P31")) {
                 __atomic_store_n(&v19_got_sigaction, pr.got_sigaction, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_got_sigprocmask, pr.got_sigprocmask, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_got_munmap, pr.got_munmap, __ATOMIC_RELEASE);
                 char p31l[192];
                 snprintf(p31l, sizeof p31l, "V19_P31_ELF plt8_ok=%d gotplt_rw_ok=%d no_bind_now=%d\n",
                          pr.p31_plt8_ok, pr.p31_gotplt_rw_ok, pr.p31_no_bind_now);
@@ -1148,7 +1152,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                             memcpy(&mxcsr, wf + 0xd8, 4);
                             memcpy(&mxmask, wf + 0xdc, 4);
                         }
-                        int got_sa_hit = 0, got_sm_hit = 0;
+                        int got_sa_hit = 0, got_sm_hit = 0, got_mm_hit = 0, mm_not_titania = 0;
                         if (!strcmp(dll, "kernel32.dll")) {
                             void *nh = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;
                             if (nh) {
@@ -1156,10 +1160,14 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                     (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(nh, "__tt_ntdll_sigaction");
                                 int (*nt_sm)(int, const sigset_t *, sigset_t *) =
                                     (int (*)(int, const sigset_t *, sigset_t *))dlsym(nh, "__tt_ntdll_sigprocmask");
+                                int (*nt_mm)(void *, size_t) =
+                                    (int (*)(void *, size_t))dlsym(nh, "__tt_ntdll_munmap");
                                 void **gsa = __atomic_load_n(&v19_got_sigaction, __ATOMIC_ACQUIRE);
                                 void **gsm = __atomic_load_n(&v19_got_sigprocmask, __ATOMIC_ACQUIRE);
+                                void **gmm = __atomic_load_n(&v19_got_munmap, __ATOMIC_ACQUIRE);
                                 static int (*orig_gsa)(int, const struct sigaction *, struct sigaction *);
                                 static int (*orig_gsm)(int, const sigset_t *, sigset_t *);
+                                static int (*orig_gmm)(void *, size_t);
                                 static volatile int sa_cnt, sm_cnt;
                                 if (nt_sa && gsa) {
                                     sa_cnt = 0;
@@ -1196,15 +1204,41 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                         *gsm = (void *)orig_gsm;
                                     }
                                 }
+                                if (nt_mm && gmm) {
+                                    void *pg0 = v_real_mmap ? v_real_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+                                    if (pg0 != MAP_FAILED) {
+                                        if (nt_mm(pg0, 4096) == 0) {
+                                            orig_gmm = (int (*)(void *, size_t))*gmm;
+                                            Dl_info di;
+                                            memset(&di, 0, sizeof di);
+                                            if (orig_gmm && dladdr((void *)orig_gmm, &di) && di.dli_fname &&
+                                                !strstr(di.dli_fname, "titania") && !strstr(di.dli_fname, "wine64-preloader"))
+                                                mm_not_titania = 1;
+                                            extern int v19_p31_got_mm_probe(void *, size_t);
+                                            extern int (*v19_p31_orig_mm)(void *, size_t);
+                                            extern volatile int v19_p31_mm_hits;
+                                            void *pg1 = v_real_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                                            if (orig_gmm && pg1 != MAP_FAILED) {
+                                                v19_p31_orig_mm = orig_gmm;
+                                                v19_p31_mm_hits = 0;
+                                                *gmm = (void *)v19_p31_got_mm_probe;
+                                                if (nt_mm(pg1, 4096) == 0 && v19_p31_mm_hits == 1) got_mm_hit = 1;
+                                                *gmm = (void *)orig_gmm;
+                                            }
+                                        }
+                                    }
+                                }
                                 (void)sa_cnt; (void)sm_cnt;
                                 dlclose(nh);
                             }
                         } else {
                             got_sa_hit = 1;
                             got_sm_hit = 1;
+                            got_mm_hit = 1;
+                            mm_not_titania = 1;
                         }
-                        snprintf(line, sizeof line, "V19_P31 %s fcw=0x%x mxcsr=0x%x mxmask=0x%x got_sa_hit=%d got_sm_hit=%d\n",
-                                 dll, (unsigned)fcw, (unsigned)mxcsr, (unsigned)mxmask, got_sa_hit, got_sm_hit);
+                        snprintf(line, sizeof line, "V19_P31 %s fcw=0x%x mxcsr=0x%x mxmask=0x%x got_sa_hit=%d got_sm_hit=%d got_mm_hit=%d mm_not_titania=%d\n",
+                                 dll, (unsigned)fcw, (unsigned)mxcsr, (unsigned)mxmask, got_sa_hit, got_sm_hit, got_mm_hit, mm_not_titania);
                         v19_log_line(logp, line);
                     }
                 }
@@ -1458,8 +1492,10 @@ int mprotect(void *addr, size_t len, int prot)
 }
 int (*v19_p31_orig_sa)(int, const struct sigaction *, struct sigaction *);
 int (*v19_p31_orig_sm)(int, const sigset_t *, sigset_t *);
+int (*v19_p31_orig_mm)(void *, size_t);
 volatile int v19_p31_sa_hits;
 volatile int v19_p31_sm_hits;
+volatile int v19_p31_mm_hits;
 int v19_p31_got_sa_probe(int sig, const struct sigaction *act, struct sigaction *old)
 {
     v19_p31_sa_hits++;
@@ -1469,6 +1505,11 @@ int v19_p31_got_sm_probe(int how, const sigset_t *set, sigset_t *old)
 {
     v19_p31_sm_hits++;
     return v19_p31_orig_sm ? v19_p31_orig_sm(how, set, old) : -1;
+}
+int v19_p31_got_mm_probe(void *addr, size_t len)
+{
+    v19_p31_mm_hits++;
+    return v19_p31_orig_mm ? v19_p31_orig_mm(addr, len) : -1;
 }
 int sigaction(int sig, const struct sigaction *act, struct sigaction *oldact)
 {

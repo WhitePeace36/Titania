@@ -11296,6 +11296,10 @@ signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
 def fail(m): print("FAIL: " + m); sys.exit(1)
 ntso = os.path.abspath("../ntdll.so")
+tbin = os.path.abspath("../titania")
+dynsym = subprocess.check_output(["readelf", "--dyn-syms", "-W", tbin], text=True)
+if re.search(r"\bGLOBAL\s+DEFAULT\s+\d+\s+munmap(\s|@|$)", dynsym):
+    fail("%s unexpectedly exports GLOBAL DEFAULT munmap in .dynsym" % tbin)
 rel = subprocess.check_output(["readelf", "-rW", ntso], text=True)
 if x64:
     m = re.search(r"Relocation section .\x27?\.rela\.plt\x27?.*?(?=\n\n|\Z)", rel, re.S)
@@ -11342,8 +11346,8 @@ try:
         "V19_P31_SIGACTION sig=11 caller_ntso=1 handler_ntso=1",
         "V19_P31_SIGACTION sig=31 caller_ntso=1 handler_ntso=1",
         "V19_SIGPROCMASK how=1 mask=0x10012a07 caller_ntso=1",
-        "V19_P31 kernel32.dll fcw=0x37f mxcsr=0x1f80 mxmask=0xffff got_sa_hit=1 got_sm_hit=1",
-        "V19_P31 kernelbase.dll fcw=0x37f mxcsr=0x1f80 mxmask=0xffff got_sa_hit=1 got_sm_hit=1",
+        "V19_P31 kernel32.dll fcw=0x37f mxcsr=0x1f80 mxmask=0xffff got_sa_hit=1 got_sm_hit=1 got_mm_hit=1 mm_not_titania=1",
+        "V19_P31 kernelbase.dll fcw=0x37f mxcsr=0x1f80 mxmask=0xffff got_sa_hit=1 got_sm_hit=1 got_mm_hit=1 mm_not_titania=1",
     ):
         if want not in ltxt:
             fail("missing %r in v19.log:\n%s" % (want, ltxt))

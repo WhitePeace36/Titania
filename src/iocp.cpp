@@ -27,6 +27,7 @@
 #include "util/retire_obj.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
+#include "util/wine_frame.h"
 #include "nt_internal.h"
 #include "frame_trace.h"
 #include "nt_due.h"
@@ -4974,6 +4975,9 @@ static inline void sio_node_unlink_locked(SioNode *w)
     w->free_next = sio_free_head;
     sio_free_head = w;
 }
+#ifdef __x86_64__
+extern "C" { __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root; }
+#endif
 static inline bool sio_addr_on_thread_stack(const tt_thread *t, uintptr_t addr)
 {
     uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : nullptr;
@@ -4987,7 +4991,13 @@ static inline bool sio_addr_on_thread_stack(const tt_thread *t, uintptr_t addr)
         }
     }
     uintptr_t slo = 0, shi = 0;
-    if (tt_syscall_stack_bounds(&slo, &shi) && addr >= slo && addr < shi) return true;
+    if (tt_syscall_stack_bounds(&slo, &shi)) {
+#ifdef __x86_64__
+        if (tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > shi)
+            shi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
+#endif
+        if (addr >= slo && addr < shi) return true;
+    }
 #ifdef __x86_64__
     uintptr_t nlo = 0, nhi = 0;
     if (tt_ntb_stack_bounds(&nlo, &nhi) && addr >= nlo && addr < nhi) return true;

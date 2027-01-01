@@ -33,6 +33,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/handle_rights.h"
 #include "util/io_threads.h"
 #include "util/named_object.h"
+#include "util/wine_frame.h"
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
 #include "util/keep_errno.h"
@@ -5707,7 +5708,9 @@ extern "C" void tt_wait_cancel(tt_thread *t) { cancel_wait(t); }
 
 /* SEH / C++ unwind or longjmp to frame sp: unlink any stack-allocated wait frames on this stack below sp
  * (e.g. WndProc inside MsgWaitForMultipleObjects throwing/longjmping out). */
-#ifndef __x86_64__
+#ifdef __x86_64__
+extern "C" { __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root; }
+#else
 extern "C" { uintptr_t tt_syscall_stack_cur(void); }
 #endif
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
@@ -5718,6 +5721,8 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     uintptr_t lo = tt_low_in_room(*(uintptr_t *)(teb + TEB_DeallocationStack)), hi = *(uintptr_t *)(teb + TEB_StackBase);
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > shi)
+        shi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     bool on_sys = has_sys && sp >= slo && sp <= shi;
     bool on_ntb = has_ntb && sp >= nlo && sp <= nhi;

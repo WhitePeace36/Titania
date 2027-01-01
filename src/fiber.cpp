@@ -285,7 +285,7 @@ static void fiber_reclaim_teb378(uintptr_t cur_sp)
     if (cur >= root) return;
     uintptr_t slo = 0, shi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
-    if (has_sys && root + 0x400u > shi) shi = root + 0x400u;
+    if (has_sys && root + TT_WINE_FRAME_ROOT_SPAN > shi) shi = root + TT_WINE_FRAME_ROOT_SPAN;
     bool on_sys = has_sys && cur_sp >= slo && cur_sp <= shi;
     if (!on_sys && !tt_unix_call_n && cur == tt_wine_frame_base &&
         !find_active_wine_svc_frame(cur_sp, false, cur, slo, nullptr, nullptr)) {
@@ -1240,8 +1240,8 @@ static __attribute__((noinline, cold)) void fiber_switch_pre_park_slow(
     p->has_ntb_frames = has_ntb_frames ? 1 : 0;
     if (parked_sys) {
         tt_syscall_stack_bounds(&p->owner_sys_lo, &p->owner_sys_hi);
-        if (tt_wine_frame_root && tt_wine_frame_root + 0x400u > p->owner_sys_hi)
-            p->owner_sys_hi = tt_wine_frame_root + 0x400u;
+        if (tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > p->owner_sys_hi)
+            p->owner_sys_hi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
         bool on_sys = p->owner_sys_lo && p->owner_sys_hi > p->owner_sys_lo &&
                       cur_sp >= p->owner_sys_lo && cur_sp <= p->owner_sys_hi;
         p->prev_sys_cur = tt_sys_stack_cur;
@@ -1254,10 +1254,11 @@ static __attribute__((noinline, cold)) void fiber_switch_pre_park_slow(
             uint8_t *teb = tt_teb();
             uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
             uintptr_t fstep = tt_wine_frame_step(teb);
-            if (cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + 0x900u) {
-                uintptr_t target = cur_sp - 0x500u;
+            uintptr_t min_pad = fstep + 0x100u;
+            if (cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + fstep + min_pad) {
+                uintptr_t target = cur_sp - min_pad;
                 uintptr_t drop = ((teb378 - target + (fstep - 1u)) / fstep) * fstep;
-                if (drop && teb378 > tt_sys_stack_lo + 0x400u + drop && (teb378 - drop) + fstep <= cur_sp) {
+                if (drop && teb378 > tt_sys_stack_lo + fstep + drop && (teb378 - drop) + fstep <= cur_sp) {
                     *(uintptr_t *)(teb + 0x378) = teb378 - drop;
                     p->teb378_drop = (uint32_t)drop;
                     p->lowered_teb378 = teb378 - drop;
@@ -1362,7 +1363,7 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     tt_ntb_host_rec = to->ntb_host_rec;
     to->ntb_host_rec = NULL;
     uintptr_t sys_lo = tt_sys_stack_lo, sys_top = tt_sys_stack_top;
-    uintptr_t sys_hi = tt_wine_frame_root ? (tt_wine_frame_root + 0x400u) : sys_top;
+    uintptr_t sys_hi = tt_wine_frame_root ? (tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN) : sys_top;
     bool on_sys = (sys_lo && sys_hi > sys_lo && cur_sp >= sys_lo && cur_sp <= sys_hi);
     uint8_t *teb = tt_teb();
     uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
