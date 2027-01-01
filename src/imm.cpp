@@ -4728,7 +4728,13 @@ void ensure_imc_imccs_locked(imc *p)
 }
 void destroy_imc_imccs(imc *del)
 {
-    auto drop = [](void *&h) { if (void *x = h) { h = nullptr; tt_ImmDestroyIMCC(x); } };
+    auto drop = [](void *&h) {
+        if (void *x = h) {
+            h = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ImmDestroyIMCC(x);
+        }
+    };
     drop(del->ic.hCompStr);
     drop(del->ic.hCandInfo);
     drop(del->ic.hGuideLine);

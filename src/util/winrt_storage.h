@@ -36,6 +36,7 @@ struct WinRtTxStream {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     tt::IInspectable *stream = nullptr;
     tt::IInspectable *retired = nullptr;
+    tt::IInspectable *closing = nullptr;
     uint32_t borrows = 0;
     bool closed = false;
 
@@ -51,7 +52,7 @@ struct WinRtTxStream {
     {
         auto *self = static_cast<WinRtTxStream *>(p);
         if (!self || tt_unwind_ending || !tt_thread_has_teb()) return;
-        if (self->stream || self->retired) {
+        if (self->stream || self->retired || self->closing) {
             tt::UnwindUndo rearm(self, destroy_cb);
             if (tt::IInspectable *cur = self->stream) {
                 self->stream = nullptr;
@@ -62,6 +63,11 @@ struct WinRtTxStream {
                 self->retired = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 close_and_release(ret);
+            }
+            if (tt::IInspectable *cl = self->closing) {
+                self->closing = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                close_and_release(cl);
             }
             rearm.end();
         }
@@ -83,35 +89,36 @@ struct WinRtTxStream {
         }
     }
 
+    static void repush_closing(void *p)
+    {
+        auto *self = static_cast<WinRtTxStream *>(p);
+        if (!self) return;
+        tt_mutex_lock_plain(&self->mu);
+        if (self->closing) {
+            if (!self->retired) self->retired = self->closing;
+            self->closing = nullptr;
+        }
+        tt_mutex_unlock_plain(&self->mu);
+    }
+
     static void drain_retired(void *p)
     {
         auto *self = static_cast<WinRtTxStream *>(p);
         if (!self || tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) return;
-        struct Repush { WinRtTxStream *self; tt::IInspectable *s; } rp{ self, nullptr };
-        tt::UnwindUndo close_u(nullptr, [](void *q) {
-            auto *r = static_cast<Repush *>(q);
-            if (!r || !r->s) return;
-            tt::IInspectable *s = r->s;
-            r->s = nullptr;
-            if (tt_unwind_ending) {
-                tt_mutex_lock_plain(&r->self->mu);
-                if (!r->self->retired) r->self->retired = s;
-                tt_mutex_unlock_plain(&r->self->mu);
-                return;
-            }
-            close_and_release(s);
-        }, /*at_end=*/true);
+        tt::UnwindUndo close_u(nullptr, repush_closing, /*at_end=*/true);
+        bool got = false;
         {
             tt::ScopedLock lk(self->mu);
-            if (self->borrows == 0 && self->retired) {
-                rp.s = self->retired;
+            if (self->borrows == 0 && self->retired && !self->closing) {
+                self->closing = self->retired;
                 self->retired = nullptr;
-                close_u.held(&rp);
+                close_u.held(self);
+                got = true;
             }
         }
-        if (rp.s) {
+        if (got) {
             tt::IInspectable *to_close = nullptr;
-            { tt::NoStop ns; to_close = rp.s; rp.s = nullptr; close_u.end(); }
+            { tt::NoStop ns; to_close = self->closing; self->closing = nullptr; close_u.end(); }
             close_and_release(to_close);
         }
     }
@@ -150,36 +157,25 @@ struct WinRtTxStream {
 
     void close()
     {
-        struct Repush { WinRtTxStream *self; tt::IInspectable *s; } rp{ this, nullptr };
-        tt::UnwindUndo close_u(nullptr, [](void *q) {
-            auto *r = static_cast<Repush *>(q);
-            if (!r || !r->s) return;
-            tt::IInspectable *s = r->s;
-            r->s = nullptr;
-            if (tt_unwind_ending) {
-                tt_mutex_lock_plain(&r->self->mu);
-                if (!r->self->retired) r->self->retired = s;
-                tt_mutex_unlock_plain(&r->self->mu);
-                return;
-            }
-            close_and_release(s);
-        }, /*at_end=*/true);
+        tt::UnwindUndo close_u(nullptr, repush_closing, /*at_end=*/true);
+        bool got = false;
         {
             tt::ScopedLock lk(mu);
             closed = true;
             if (stream) {
-                if (borrows == 0) rp.s = stream;
+                if (borrows == 0 && !closing) { closing = stream; got = true; }
                 else retired = stream;
                 stream = nullptr;
-            } else if (borrows == 0 && retired) {
-                rp.s = retired;
+            } else if (borrows == 0 && retired && !closing) {
+                closing = retired;
                 retired = nullptr;
+                got = true;
             }
-            if (rp.s) close_u.held(&rp);
+            if (got) close_u.held(this);
         }
-        if (rp.s) {
+        if (got) {
             tt::IInspectable *to_close = nullptr;
-            { tt::NoStop ns; to_close = rp.s; rp.s = nullptr; close_u.end(); }
+            { tt::NoStop ns; to_close = closing; closing = nullptr; close_u.end(); }
             close_and_release(to_close);
         }
     }

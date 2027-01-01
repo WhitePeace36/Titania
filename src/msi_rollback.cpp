@@ -456,21 +456,7 @@ struct ExecuteLock {
     void *h = nullptr;
     bool held = false;
     tt::UnwindUndo undo;
-    static void cleanup(void *p)
-    {
-        auto *self = static_cast<ExecuteLock *>(p);
-        if (!self || !self->h) return;
-        void *hm = self->h;
-        bool was_held = self->held;
-        self->h = nullptr;
-        self->held = false;
-        if (tt_unwind_ending) return;
-        if (was_held) {
-            if (auto rm = api<BOOL (WINAPI *)(void *)>("kernel32", "ReleaseMutex")) rm(hm);
-        }
-        if (auto ch = api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")) ch(hm);
-    }
-    ExecuteLock() : undo(nullptr, cleanup)
+    [[gnu::noinline]] void acquire()
     {
         auto cm = api<void *(WINAPI *)(void *, BOOL, const WCHAR *)>("kernel32", "CreateMutexW");
         h = cm ? cm(nullptr, FALSE, (const WCHAR *)u"Global\\_MSIExecute") : nullptr;
@@ -481,11 +467,23 @@ struct ExecuteLock {
             if (wr == 0 || wr == 0x80u /* WAIT_ABANDONED */) held = true;
         }
     }
-    ~ExecuteLock()
+    [[gnu::noinline]] static void cleanup(void *p)
     {
-        undo.end();
-        cleanup(this);
+        auto *self = static_cast<ExecuteLock *>(p);
+        if (!self || !self->h) return;
+        void *hm = self->h;
+        bool was_held = self->held;
+        self->h = nullptr;
+        self->held = false;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (tt_unwind_ending) return;
+        if (was_held) {
+            if (auto rm = api<BOOL (WINAPI *)(void *)>("kernel32", "ReleaseMutex")) rm(hm);
+        }
+        if (auto ch = api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")) ch(hm);
     }
+    __attribute__((always_inline)) ExecuteLock() : undo(nullptr, cleanup) { acquire(); }
+    __attribute__((always_inline)) ~ExecuteLock() { undo.end(); cleanup(this); }
     ExecuteLock(const ExecuteLock &) = delete;
     ExecuteLock &operator=(const ExecuteLock &) = delete;
 };
@@ -1161,10 +1159,12 @@ void Package::destroy()
     while (!async_threads.empty()) {
         void *th = async_threads.back();
         async_threads.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (th && close_h) close_h(th);
     }
     if (ui_initialized) {
         ui_initialized = false;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         send_ui_terminate();
     }
 }

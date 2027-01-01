@@ -117,15 +117,13 @@ struct Obj {
     virtual ~Obj() {}
     virtual void destroy() {}
     void add_ref() { refs.fetch_add(1); }
-    static void release_finish(void *p)
+    [[gnu::noinline, gnu::cold]] static void release_finish(void *p)
     {
         auto *self = static_cast<Obj *>(p);
-        if (!self) return;
-        if (!tt_unwind_ending) {
-            tt::UnwindUndo retry(self, release_finish, /*at_end=*/true);
-            self->destroy();
-            retry.end();
-        }
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, release_finish);
+        self->destroy();
+        retry.end();
         delete self;
     }
     void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) release_finish(this); }

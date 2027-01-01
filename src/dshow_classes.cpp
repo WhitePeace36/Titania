@@ -5452,6 +5452,27 @@ public:
         do { ctx->next_retired_com = h; }
         while (!__atomic_compare_exchange_n(&rec_retired_com_head_, &h, ctx, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }
+    static void rec_ctx_drain_owned(RecThreadCtx *c, tt::UnwindUndo &guard)
+    {
+        for (;;) {
+            std::shared_ptr<IMemInputPin_> in;
+            std::shared_ptr<IMemAllocator_> al;
+            {
+                tt::NoStop ns;
+                if (c->input) {
+                    in = std::move(c->input);
+                } else if (c->alloc) {
+                    al = std::move(c->alloc);
+                } else {
+                    guard.end();
+                    delete c;
+                    return;
+                }
+            }
+            in.reset();
+            al.reset();
+        }
+    }
     static void rec_ctx_destroy(void *p)
     {
         auto *c = static_cast<RecThreadCtx *>(p);
@@ -5461,18 +5482,7 @@ public:
             return;
         }
         tt::UnwindUndo retry(c, rec_ctx_destroy, /*at_end=*/true);
-        if (c->input) {
-            auto in = std::move(c->input);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            in.reset();
-        }
-        if (c->alloc) {
-            auto al = std::move(c->alloc);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            al.reset();
-        }
-        retry.end();
-        delete c;
+        rec_ctx_drain_owned(c, retry);
     }
     static void rec_drain_retired_com()
     {
@@ -5494,14 +5504,16 @@ public:
             repush.held(list);
         }
         while (list) {
-            RecThreadCtx *n = list->next_retired_com;
+            RecThreadCtx *cur = list;
+            tt::UnwindUndo cur_u(nullptr, rec_ctx_destroy, /*at_end=*/true);
             {
                 tt::NoStop ns;
-                repush.held(n);
-                list->next_retired_com = nullptr;
+                list = cur->next_retired_com;
+                cur->next_retired_com = nullptr;
+                cur_u.held(cur);
+                repush.held(list);
             }
-            rec_ctx_destroy(list);
-            list = n;
+            rec_ctx_drain_owned(cur, cur_u);
         }
         repush.end();
     }
