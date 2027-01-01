@@ -4954,9 +4954,37 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     static void wb_drain_retired_go(void)
     {
         if (__builtin_expect(!__atomic_load_n(&g_wb_go_retired_, __ATOMIC_ACQUIRE), 1)) return;
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-        GoUndo *list = __atomic_exchange_n(&g_wb_go_retired_, (GoUndo *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { GoUndo *nx = list->next_retired; delete list; list = nx; }
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+            tt_retire_drain_mark(&g_wb_go_drain_hook_);
+            return;
+        }
+        tt::UnwindUndo repush(nullptr, [](void *p) {
+            auto *rem = static_cast<GoUndo *>(p);
+            if (!rem) return;
+            GoUndo *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            GoUndo *h = __atomic_load_n(&g_wb_go_retired_, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_wb_go_retired_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_wb_go_drain_hook_);
+        }, /*at_end=*/true);
+        GoUndo *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&g_wb_go_retired_, (GoUndo *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            GoUndo *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next_retired;
+                cur->next_retired = nullptr;
+                repush.held(list);
+            }
+            delete cur;
+        }
+        repush.end();
     }
     static inline tt_retire_drain_hook g_wb_go_drain_hook_ = { wb_drain_retired_go, nullptr, 0u, 0u };
     static void wb_retire_go_undo(GoUndo *u)

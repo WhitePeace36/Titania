@@ -10,6 +10,7 @@
  */
 #include "stack_room.h"
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "custom_kinds.h"
 static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind tags must be unique");
 #include "frame_trace.h"
@@ -2449,6 +2450,7 @@ WINAPI void tt_rwlock_rdlock_ns_ms(pthread_rwlock_t *l)
     if (__builtin_expect(pthread_rwlock_tryrdlock(l) != 0, 0)) {
         tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         pthread_rwlock_rdlock(l);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();
@@ -2460,6 +2462,7 @@ WINAPI void tt_rwlock_wrlock_ns_ms(pthread_rwlock_t *l)
     if (__builtin_expect(pthread_rwlock_trywrlock(l) != 0, 0)) {
         tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         pthread_rwlock_wrlock(l);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();
@@ -3543,6 +3546,7 @@ WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(u
             tt_ns_blocked++;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
+            tt_promote_nested_suspend();
             ms_futex_wait(l, v, &rel);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_ns_blocked--;
@@ -3557,6 +3561,7 @@ WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(u
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
+        tt_promote_nested_suspend();
         ms_futex_wait(l, v, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
@@ -3620,6 +3625,7 @@ static WINAPI __attribute__((noinline, cold)) void fast_rwlock_rdlock_slow(tt::F
     tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     bool slept = false;
     for (;;) {
         uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
@@ -3663,6 +3669,7 @@ static WINAPI __attribute__((noinline, cold)) void fast_rwlock_wrlock_slow(tt::F
         tt_nosuspend_enter();
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
     }
     bool registered = false;
     for (;;) {

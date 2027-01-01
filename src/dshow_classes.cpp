@@ -9691,8 +9691,8 @@ struct AMQueuedSample {
 protected:
     ~AMQueuedSample()
     {
-        if (apc_thread_ && ds::w32.CloseHandle) {
-            ds::w32.CloseHandle(apc_thread_);
+        if (apc_thread_) {
+            if (tt::Ref o = tt::handle(apc_thread_, 0)) tt_handle_close_if(apc_thread_, o.get());
             apc_thread_ = nullptr;
         }
     }
@@ -10886,7 +10886,9 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
         if (IMediaStream_ *st = self->stream_) { self->stream_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); st->Release(); }
         retry.end();
     }
+    HANDLE apc = std::exchange(self->apc_thread_, nullptr);
     delete self;
+    if (apc) { if (tt::Ref o = tt::handle(apc, 0)) tt_handle_close_if(apc, o.get()); }
 }
 /* the sample times, and the stream time now (0: not running) */
 [[gnu::noinline]] static WINAPI HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur)
@@ -11374,7 +11376,9 @@ public:
             if (IMediaStream_ *st = self->stream_) { self->stream_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); st->Release(); }
             retry.end();
         }
+        HANDLE apc = std::exchange(self->apc_thread_, nullptr);
         delete self;
+        if (apc) { if (tt::Ref o = tt::handle(apc, 0)) tt_handle_close_if(apc, o.get()); }
     }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
@@ -12568,7 +12572,15 @@ public:
         std::shared_ptr<IReferenceClock_> clock;
         DWORD_PTR cookie = 0;
         bool cancelled = false;
-        ~Waiter() { if (ev && ds::w32.CloseHandle) ds::w32.CloseHandle(ev); }
+        ~Waiter() = default;
+        static void destroy(void *p)
+        {
+            auto *w = static_cast<Waiter *>(p);
+            if (!w) return;
+            HANDLE h = std::exchange(w->ev, nullptr);
+            delete w;
+            if (h) { if (tt::Ref o = tt::handle(h, 0)) tt_handle_close_if(h, o.get()); }
+        }
     };
     std::vector<DsRefPtr<Waiter>> waiters_;
     uint64_t cancel_gen_ = 0;
@@ -13254,7 +13266,7 @@ public:
         wr->clock = c;
         self_pin.hold(wr, [](void *x) {
             auto *w = static_cast<Waiter *>(x);
-            if (__atomic_sub_fetch(&w->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete w;
+            if (__atomic_sub_fetch(&w->refs_, 1, __ATOMIC_ACQ_REL) == 0) Waiter::destroy(w);
         });
         IReferenceClock_ *clk = nullptr;
         if (!hold_shared(self_pin, std::move(c), &clk)) return E_OUTOFMEMORY;

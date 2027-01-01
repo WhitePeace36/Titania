@@ -11126,18 +11126,48 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
                 tt_retire_drain_mark(&dispatch_start_drain_hook_);
                 return;
             }
-            DispatchStartToken *list = __atomic_exchange_n(&retired_head, (DispatchStartToken *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) {
-                DispatchStartToken *n = list->next_retired;
-                if (list->th) tt_handle_close_if(list->th, list->th_obj);
-                if (list->th_obj) tt_object_release(list->th_obj);
-                delete list;
-                list = n;
+            tt::UnwindUndo repush(nullptr, [](void *p) {
+                auto *rem = static_cast<DispatchStartToken *>(p);
+                if (!rem) return;
+                DispatchStartToken *tail = rem;
+                while (tail->next_retired) tail = tail->next_retired;
+                DispatchStartToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+                do { tail->next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&dispatch_start_drain_hook_);
+            }, /*at_end=*/true);
+            DispatchStartToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (DispatchStartToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
             }
+            while (list) {
+                DispatchStartToken *cur = list;
+                if (HANDLE th = cur->th) {
+                    tt_object *th_obj = cur->th_obj;
+                    cur->th = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_handle_close_if(th, th_obj);
+                }
+                if (tt_object *th_obj = cur->th_obj) {
+                    cur->th_obj = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_object_release(th_obj);
+                }
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    repush.held(list);
+                }
+                delete cur;
+            }
+            repush.end();
         }
         static void retire(DispatchStartToken *tok)
         {

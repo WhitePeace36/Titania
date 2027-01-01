@@ -13,6 +13,7 @@
  * routines and completion ports, WSAEventSelect, AcceptEx/ConnectEx/DisconnectEx.
  */
 #include "ws2_32_internal.h"
+#include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/leaf.h"
 #include "util/guest_copy.h"
@@ -1116,6 +1117,7 @@ static void wait_finish_slot(uint32_t *n, uint32_t self)
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
+        tt_promote_nested_suspend();
         syscall(SYS_futex, n, FUTEX_WAIT_PRIVATE, v | FINISHING_WAIT, nullptr, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }

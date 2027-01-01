@@ -786,6 +786,7 @@ struct Device {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     HANDLE thread = nullptr;
+    tt_object *thread_obj = nullptr;
     HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut/waveIn handle, opened before the thread starts */
     bool stop_req = false, stopping = false, running = false, recording = false, paused = false, repeat = false;
     std::vector<BYTE> rec_buf;
@@ -1685,6 +1686,7 @@ MCIERROR start_recorder(Device *d, double limit_ms)
         K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
         return MCIERR_OUT_OF_MEMORY;
     }
+    d->thread_obj = tt_handle_get(d->thread, TT_OBJ_THREAD);
     return 0;
 }
 
@@ -1803,10 +1805,13 @@ bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock<tt::CallMut
         }
         HWND nh = nullptr;
         UINT nid = 0;
+        tt_object *t_obj = nullptr;
         {
             tt::ScopedLock l(d->lock);
             stop_undo.end();
             d->thread = nullptr;
+            t_obj = d->thread_obj;
+            d->thread_obj = nullptr;
             d->stopping = false;
             d->running = false;
             d->recording = false;
@@ -1814,7 +1819,12 @@ bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock<tt::CallMut
             if (abort_notify && d->notify_pending) { nh = d->notify_hwnd; nid = d->id; d->notify_pending = false; }
             pthread_cond_broadcast(&d->cv);
         }
-        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
+        if (t_obj) {
+            tt_handle_close_if(t, t_obj);
+            tt_object_release(t_obj);
+        } else {
+            K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
+        }
         if (nh) { CmdUnlock u(lk); post_notify(nh, MCI_NOTIFY_ABORTED, nid); continue; }
         return true;
     }
@@ -1861,6 +1871,7 @@ MCIERROR start_player(Device *d)
         }
         return MCIERR_OUT_OF_MEMORY;
     }
+    d->thread_obj = tt_handle_get(d->thread, TT_OBJ_THREAD);
     return 0;
 }
 
@@ -1980,7 +1991,15 @@ void drain_closed_orphans(void)
         }
         HWND vh = d->video_hwnd, ch = d->child_hwnd;
         d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
-        if (HANDLE th = d->thread) { d->thread = nullptr; tt_handle_close(th); }
+        HANDLE th = d->thread;
+        tt_object *th_obj = d->thread_obj;
+        d->thread = nullptr;
+        d->thread_obj = nullptr;
+        if (th) {
+            if (th_obj) tt_handle_close_if(th, th_obj);
+            else tt_handle_close(th);
+        }
+        if (th_obj) tt_object_release(th_obj);
         delete d;
         /* TT_RETIRE_DRAIN_HOOK must stay 100% host-only: never invoke user32!DestroyWindow here. */
         HWND hs[2] = { ch, vh };

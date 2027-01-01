@@ -8,6 +8,7 @@
 #define TT_SD_TAIL_H
 
 #include "titania.h"
+#include "nested_suspend.h"
 #include "fd_io.h"
 #include "rwlock.h"
 #include <sys/xattr.h>
@@ -64,6 +65,7 @@ static inline void tt_sd_tail_rdlock_ns(pthread_rwlock_t *l)
     if (__builtin_expect(pthread_rwlock_tryrdlock(l) != 0, 0)) {
         tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         pthread_rwlock_rdlock(l);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();

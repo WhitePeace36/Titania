@@ -4,6 +4,7 @@
  * held. A thread that is stopped in this sleep does not count while it is stopped (suspend_handler, process_suspend.cpp):
  * TerminateThread would leave its count behind for good, and then no lock and unlock could ever take the fast path again. */
 #include "titania.h"
+#include "nested_suspend.h"
 
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint32_t *tt_count_lock_wait;   /* the lock this thread sleeps for */
 WINAPI bool tt_count_lock_stop(uint32_t *l) __attribute__((cold));   /* process_suspend.cpp */
@@ -21,6 +22,7 @@ static inline __attribute__((always_inline)) void tt_count_lock_sleep(uint32_t *
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
+        tt_promote_nested_suspend();
         futex_wait(l, v, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;

@@ -358,7 +358,14 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
      * threads are in the implicit MTA meanwhile (Windows; Wine's dsound.c apartment checks) */
     typedef HRESULT (WINAPI *inc_t)(void **);
     static void *inc_slot_ = nullptr;
-    if (auto inc = (inc_t)tt_cached_builtin(&inc_slot_, "ole32", "CoIncrementMTAUsage")) inc(&mta_cookie);
+    if (auto inc = (inc_t)tt_cached_builtin(&inc_slot_, "ole32", "CoIncrementMTAUsage")) {
+        DsMtaCookieNode *node = new (std::nothrow) DsMtaCookieNode{ nullptr, nullptr };
+        if (inc(&mta_cookie) >= 0 && mta_cookie) {
+            if (node) { node->cookie = mta_cookie; mta_node = node; }
+        } else {
+            delete node;
+        }
+    }
     return DS_OK_;
 }
 

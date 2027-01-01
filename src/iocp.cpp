@@ -1013,9 +1013,7 @@ WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const wai
         uint64_t rem = deadline - now;
         if (rem > 20000000ULL) rem = 20000000ULL;   /* 20 ms bounded slice in case waiters changed without announced_dec */
         struct timespec rel = { (time_t)(rem / 1000000000ULL), (long)(rem % 1000000000ULL) };
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &p->announced, FUTEX_WAIT_PRIVATE, cur, &rel, NULL, 0);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
 }
 /* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */

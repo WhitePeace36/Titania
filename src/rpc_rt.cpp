@@ -590,7 +590,7 @@ struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
 enum CtxHold : uint8_t { HOLD_NONE = 0, HOLD_SHARED = 1, HOLD_EXCL = 2 };
 struct SCtx { NDR_SCONTEXT_ h; GUID uuid; void (WINAPI *rundown)(void *); bool registered; int excl; int shared; int users; uint64_t owner; bool retired = false; SCtx *next_retired = nullptr; };
 struct CallCtx { SCtx *s; CtxHold hold; bool released; };
-struct Assoc { DWORD pid; uint64_t id; Protseq ps; int conns = 0; std::unordered_map<GUID, SCtx *, tt::GuidHash, GuidEq> ctxs; };
+struct Assoc { DWORD pid; uint64_t id; Protseq ps; int conns = 0; std::unordered_map<GUID, SCtx *, tt::GuidHash, GuidEq> ctxs; Assoc *next_rundown = nullptr; };
 struct ServerCall {
     Binding binding;
     Assoc *assoc = nullptr;
@@ -696,6 +696,7 @@ std::shared_ptr<Itf> find_itf_locked(const GUID &id, uint16_t vmaj, uint16_t vmi
 static SCtx *g_retired_sctx = nullptr;
 static ServerCall *g_retired_calls = nullptr;
 static ConnState *g_retired_conns = nullptr;
+static Assoc *g_retired_rundown_assocs = nullptr;
 static std::atomic<uint32_t> g_has_retired_rpc{ 0 };
 static void rpc_drain_retired_sctx(void);
 TT_RETIRE_DRAIN_HOOK(g_rpc_sctx_drain_hook, rpc_drain_retired_sctx)
@@ -704,6 +705,63 @@ static DWORD WINAPI assoc_end_thread(void *p)
 {
     assoc_end(static_cast<Assoc *>(p));
     return 0;
+}
+static void rpc_push_rundown_assoc_list(Assoc *list)
+{
+    if (!list) return;
+    Assoc *tail = list;
+    while (tail->next_rundown) tail = tail->next_rundown;
+    Assoc *h = __atomic_load_n(&g_retired_rundown_assocs, __ATOMIC_RELAXED);
+    do { tail->next_rundown = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_rundown_assocs, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void rpc_repush_rundown_assocs(void *arg)
+{
+    rpc_push_rundown_assoc_list(static_cast<Assoc *>(arg));
+}
+static WINAPI __attribute__((noinline, cold)) void rpc_drain_rundown_assocs_slow(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_rundown_assocs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo u(nullptr, rpc_repush_rundown_assocs, /*at_end=*/true);
+    Assoc *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_rundown_assocs, (Assoc *)nullptr, __ATOMIC_ACQ_REL);
+        u.held(list);
+    }
+    while (list) {
+        Assoc *la = list;
+        {
+            tt::NoStop ns;
+            list = la->next_rundown;
+            la->next_rundown = nullptr;
+            u.held(list);
+        }
+        if (tt_process_is_terminating()) {
+            {
+                tt::ScopedLock l(srv_lock);
+                for (auto &kv : la->ctxs)
+                    if (kv.second) g_live_sctx.erase(&kv.second->h);
+            }
+            for (auto &kv : la->ctxs) delete kv.second;
+            delete la;
+            continue;
+        }
+        DWORD err = 0;
+        HANDLE t = tt_thread_create_internal(tt_rpc_get_server_stack_size(), assoc_end_thread, la, 0, nullptr, &err);
+        if (t) {
+            if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
+        } else {
+            assoc_end(la);
+        }
+    }
+    u.end();
+}
+static inline void rpc_drain_rundown_assocs(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_rundown_assocs, __ATOMIC_ACQUIRE) != nullptr, 0))
+        rpc_drain_rundown_assocs_slow();
 }
 static void rpc_repush_calls(void *arg)
 {
@@ -849,19 +907,12 @@ static void rpc_drain_retired_sctx(void)
             }
             bool spawned = false;
             if (has_rundown) {
-                tt::Ref ho;
-                {
-                    tt::NoStop ns;
-                    DWORD err = 0;
-                    HANDLE t = tt_thread_create_internal(tt_rpc_get_server_stack_size(), assoc_end_thread, la, 0, nullptr, &err);
-                    if (t) {
-                        ho = tt::handle(t, TT_OBJ_THREAD);
-                        if (ho) tt_handle_close_if(t, ho.get());
-                        cs->assoc = nullptr;
-                        cs->assoc_last = false;
-                        spawned = true;
-                    }
-                }
+                tt::NoStop ns;
+                cs->assoc = nullptr;
+                cs->assoc_last = false;
+                la->next_rundown = nullptr;
+                rpc_push_rundown_assoc_list(la);
+                spawned = true;
             }
             if (!spawned) {
                 {
@@ -1356,6 +1407,7 @@ DWORD WINAPI conn_thread(void *p)
         delete cs;
     }
     if (end_a) assoc_end(end_a);
+    rpc_drain_rundown_assocs();
     return 0;
 }
 DWORD WINAPI accept_thread(void *p)
@@ -1364,6 +1416,7 @@ DWORD WINAPI accept_thread(void *p)
     delete (AcceptArg *)p;
     int lfd = arg.fd;
     for (;;) {
+        rpc_drain_rundown_assocs();
         int fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
@@ -2372,6 +2425,7 @@ static LONG from_string(const std::string &sb, void **out)
 }
 static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out)
 {
+    rpc_drain_rundown_assocs();
     if (!sb) return RPC_S_INVALID_STRING_BINDING;
     std::string s;
     if (LONG r = rpc_read_a(sb, &s)) return r;
@@ -2379,6 +2433,7 @@ static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out)
 }
 static WINAPI LONG tt_RpcBindingFromStringBindingW(const WCHAR *sb, void **out)
 {
+    rpc_drain_rundown_assocs();
     /* Win11 26100 reads the string unchecked: NULL faults */
     if (!sb) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return RPC_S_INVALID_STRING_BINDING; }
     std::string s;
@@ -2427,6 +2482,7 @@ static WINAPI LONG tt_RpcBindingToStringBindingW(void *h, WCHAR **out)
 }
 static WINAPI LONG tt_RpcBindingFree(void **h)
 {
+    rpc_drain_rundown_assocs();
     if (!h || !tt_mem_writable(h, sizeof(void *))) return RPC_S_INVALID_ARG;
     void *bh = nullptr;
     if (!tt_peek_ptr(h, &bh)) return RPC_S_INVALID_ARG;
@@ -2690,6 +2746,7 @@ static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
 
 static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, unsigned flags, void *cb, unsigned max_size = ~0u, std::vector<BYTE> sd = {})
 {
+    rpc_drain_rundown_assocs();
     RPC_INTERFACE_ sp = {};
     if (!spec || !tt_peek_copy(&sp, spec, sizeof(sp)) || sp.Length != sizeof(sp)) return RPC_S_UNKNOWN_IF;
     GUID type = nil_uuid;
@@ -2746,6 +2803,7 @@ static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *
 }
 static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GUID *mgr, unsigned wait)
 {
+    rpc_drain_rundown_assocs();
     RPC_INTERFACE_ sp = {};
     if (spec && !tt_peek_copy(&sp, spec, sizeof(sp))) return RPC_S_UNKNOWN_IF;
     GUID mgr_copy = nil_uuid;
@@ -2812,6 +2870,7 @@ static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const 
 
 static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, unsigned dontwait)
 {
+    rpc_drain_rundown_assocs();
     if (!minthreads || !maxcalls || minthreads > maxcalls) return RPC_S_MAX_CALLS_TOO_SMALL_;
     tt::UnwindUndo lw_u(nullptr, undo_listen_waiter, /*at_end=*/true);
     tt::ScopedLock l(srv_lock);
@@ -2840,6 +2899,7 @@ static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, un
 }
 static WINAPI LONG tt_RpcMgmtStopServerListening(void *h)
 {
+    rpc_drain_rundown_assocs();
     if (h) return binding_acquire(h) ? RPC_S_ACCESS_DENIED : RPC_S_INVALID_BINDING;   /* what a Windows server without RpcMgmtSetAuthorizationFn answers */
     tt::ScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
@@ -2851,6 +2911,7 @@ static WINAPI LONG tt_RpcMgmtStopServerListening(void *h)
 }
 static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
 {
+    rpc_drain_rundown_assocs();
     tt::UnwindUndo lw_u(nullptr, undo_listen_waiter, /*at_end=*/true);
     tt::ScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
@@ -2872,6 +2933,7 @@ static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
 }
 static WINAPI LONG tt_RpcMgmtIsServerListening(void *h)
 {
+    rpc_drain_rundown_assocs();
     if (h) {
         BindingRef b = binding_acquire(h);
         if (!b) return RPC_S_INVALID_BINDING;
@@ -2898,7 +2960,7 @@ static WINAPI LONG tt_RpcMgmtIsServerListening(void *h)
     }
     return __atomic_load_n(&g_listen_state, __ATOMIC_ACQUIRE) == 1u ? 0 : RPC_S_NOT_LISTENING;
 }
-static WINAPI LONG tt_RpcMgmtEnableIdleCleanup(void) { return 0; }
+static WINAPI LONG tt_RpcMgmtEnableIdleCleanup(void) { rpc_drain_rundown_assocs(); return 0; }
 
 /* ------------------------------------------------------------------ exports: the endpoint mapper */
 
@@ -3161,6 +3223,7 @@ static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **pri
 static WINAPI int tt_RpcExceptionFilter(DWORD code) { return tt_rpc_exception_filter(code); }
 static WINAPI void tt_RpcSsDestroyClientContext(void **ctx)
 {
+    rpc_drain_rundown_assocs();
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return;
     void *c = nullptr;
     if (!tt_peek_ptr(ctx, &c) || !tt_poke(ctx, (void *)nullptr)) return;
@@ -3168,6 +3231,7 @@ static WINAPI void tt_RpcSsDestroyClientContext(void **ctx)
 }
 static WINAPI LONG tt_RpcSmDestroyClientContext(void **ctx)
 {
+    rpc_drain_rundown_assocs();
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION (Win11 SEH-caught return) */
     void *c = nullptr;
     if (!tt_peek_ptr(ctx, &c)) return (LONG)0xC0000005u;
@@ -3184,6 +3248,7 @@ static WINAPI void *tt_NDRCContextBinding(void *ctx)
 /* I_RpcGetBuffer / I_RpcFreeBuffer: the buffers of /Os stubs (NdrGetBuffer, NdrStubGetBuffer) */
 static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
 {
+    rpc_drain_rundown_assocs();
     if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
     void *handle = nullptr;
     ULONG buf_len = 0;
@@ -3199,6 +3264,7 @@ static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
 }
 static WINAPI LONG tt_I_RpcFreeBuffer(RPC_MESSAGE_ *msg)
 {
+    rpc_drain_rundown_assocs();
     if (!msg || !tt_mem_readable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
     void *buf = nullptr;
     if (!tt_peek_ptr(&msg->Buffer, &buf)) return RPC_S_INVALID_ARG;

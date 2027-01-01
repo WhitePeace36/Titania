@@ -46,33 +46,55 @@ public:
 
     ~CaptureBuffer()
     {
-        if (thread) {
-            k32().SetEvent(quit);
-            if (!tt_process_only_exiter())
-                k32().WaitForSingleObject(thread, INFINITE);
-            k32().CloseHandle(thread);
-        }
-        if (client) client->Stop();
-        if (cap) cap->Release();
-        if (client) client->Release();
-        if (event) k32().CloseHandle(event);
-        if (quit) k32().CloseHandle(quit);
         tt_heap_free(mem);
         pthread_mutex_destroy(&lock);
         pthread_mutex_destroy(&ctrl_lock);
+    }
+    static void close_handle_cb(void *p) { if (p) k32().CloseHandle((HANDLE)p); }
+    static void release_com_cb(void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); }
+    static void destroy(CaptureBuffer *b)
+    {
+        if (!b) return;
+        if (b->thread && tt_process_only_exiter()) {
+            /* ExitProcess already terminated the capture thread; skip join and teardown of thread-owned state */
+            HANDLE th = std::exchange(b->thread, nullptr);
+            k32().SetEvent(b->quit);
+            k32().CloseHandle(th);
+            return;
+        }
+        tt::UnwindUndo retry(b, [](void *p) { if (p && !tt_unwind_ending) CaptureBuffer::destroy(static_cast<CaptureBuffer *>(p)); });
+        if (b->thread) {
+            k32().SetEvent(b->quit);
+            if (!tt_process_only_exiter())
+                k32().WaitForSingleObject(b->thread, INFINITE);
+            HANDLE th = std::exchange(b->thread, nullptr);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            k32().CloseHandle(th);
+        }
+        IAudioClient_ *cl = std::exchange(b->client, nullptr);
+        IAudioCaptureClient_ *cp = std::exchange(b->cap, nullptr);
+        IMMDevice_ *spec_dev = std::exchange(b->keep.spec.dev, nullptr);
+        HANDLE ev = std::exchange(b->event, nullptr);
+        HANDLE q = std::exchange(b->quit, nullptr);
+        retry.end();
+        delete b;
+        tt::UnwindUndo u_q(q, close_handle_cb);
+        tt::UnwindUndo u_ev(ev, close_handle_cb);
+        tt::UnwindUndo u_dev(spec_dev, release_com_cb);
+        tt::UnwindUndo u_cl(cl, release_com_cb);
+        tt::UnwindUndo u_cp(cp, release_com_cb);
+        if (cl) cl->Stop();
+        if (cp) { u_cp.end(); cp->Release(); }
+        if (cl) { u_cl.end(); cl->Release(); }
+        if (spec_dev) { u_dev.end(); spec_dev->Release(); }
+        if (ev) { u_ev.end(); k32().CloseHandle(ev); }
+        if (q) { u_q.end(); k32().CloseHandle(q); }
     }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
     void iface_down()
     {
         if (__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) return;
-        if (thread && tt_process_only_exiter()) {
-            /* ExitProcess already terminated the capture thread; skip join and teardown of thread-owned state */
-            k32().SetEvent(quit);
-            k32().CloseHandle(thread);
-            thread = nullptr;
-            return;
-        }
-        delete this;
+        destroy(this);
     }
     void queue(HANDLE h)
     {
@@ -328,12 +350,19 @@ public:
     unsigned channels = 2;
     FullDuplex *owner = nullptr;   /* as DSound */
     explicit DSoundCapture(FullDuplex *fd = nullptr) : owner(fd) { if (fd) ref_ = ifaces_ = 0; }
-    ~DSoundCapture() { if (mm) mm->Release(); }
+    ~DSoundCapture() = default;
+    static void destroy(DSoundCapture *c)
+    {
+        if (!c) return;
+        IMMDevice_ *m = std::exchange(c->mm, nullptr);
+        delete c;
+        if (m) m->Release();
+    }
     WINAPI __attribute__((noinline, cold)) void iface_up_slow() { duplex_iface_up(owner); }
     WINAPI __attribute__((noinline, cold)) void iface_down_slow()
     {
         if (owner) duplex_iface_down(owner);
-        else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this;
+        else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) destroy(this);
     }
     void iface_up() { if (owner) iface_up_slow(); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
     void iface_down() { iface_down_slow(); }
@@ -409,7 +438,7 @@ public:
         b->block = f.block;
         b->len = (d.dwBufferBytes + f.block - 1) / f.block * f.block;
         b->mem = (BYTE *)tt_heap_alloc(b->len, true);
-        if (!b->mem) { delete b; return DSERR_OUTOFMEMORY; }
+        if (!b->mem) { CaptureBuffer::destroy(b); return DSERR_OUTOFMEMORY; }
         b->silence = f.kind == K_U8 ? 0x80 : 0;
         if (b->silence) memset(b->mem, 0x80, b->len);
         b->flags = d.dwFlags & ~DSCBCAPS_CTRLFX;
@@ -431,9 +460,9 @@ public:
         if (role < 0) { mm->AddRef(); spec.dev = mm; } else spec.role = role;
         HRESULT hr = spec.open(&b->client, (void **)&b->cap);
         if (hr == S_OK) hr = b->client->SetEventHandle(b->event);
-        if (hr != S_OK) { delete b; return DSERR_BADFORMAT; }
+        if (hr != S_OK) { CaptureBuffer::destroy(b); return DSERR_BADFORMAT; }
         b->thread = start_thread([](void *p) WINAPI -> DWORD { tt_mmcss_scope mmcss("Capture"); ((CaptureBuffer *)p)->run(); return 0; }, b);
-        if (!b->thread) { delete b; return DSERR_NODRIVER; }
+        if (!b->thread) { CaptureBuffer::destroy(b); return DSERR_NODRIVER; }
         *out = b;
         return DS_OK_;
     }
@@ -450,11 +479,23 @@ public:
     TearOff<tt::IUnknown, FullDuplex> unk_{ this };
     DSound *ds = nullptr;
     DSoundCapture *dsc = nullptr;
-    ~FullDuplex() { delete ds; delete dsc; }
+    ~FullDuplex() = default;
+    static void destroy(FullDuplex *f)
+    {
+        if (!f) return;
+        DSound *d = std::exchange(f->ds, nullptr);
+        DSoundCapture *c = std::exchange(f->dsc, nullptr);
+        delete f;
+        tt::UnwindUndo u_c(c, [](void *p) { DSoundCapture::destroy(static_cast<DSoundCapture *>(p)); });
+        DSound::destroy(d);
+        u_c.end();
+        DSoundCapture::destroy(c);
+        ds_drain_retired_mta_cookies();
+    }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
     WINAPI __attribute__((noinline, cold)) void iface_down_slow()
     {
-        if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) { delete this; ds_drain_retired_mta_cookies(); }
+        if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) destroy(this);
     }
     void iface_down() { iface_down_slow(); }
     ULONG WINAPI TT_NOSP AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 1, 0)) iface_up(); return (ULONG)r; }
@@ -489,7 +530,7 @@ public:
         DSound *r = new (std::nothrow) DSound(true, this);
         if (!r) return DSERR_OUTOFMEMORY;
         DSoundCapture *c = new (std::nothrow) DSoundCapture(this);
-        if (!c) { delete r; return DSERR_OUTOFMEMORY; }
+        if (!c) { DSound::destroy(r); return DSERR_OUTOFMEMORY; }
         IDirectSoundBuffer *rb = nullptr;
         IDirectSoundCaptureBuffer *cb = nullptr;
         HRESULT hr = r->Initialize(rg);
@@ -505,7 +546,7 @@ public:
         if (hr < 0) {
             if (rb8) ((IDirectSoundBuffer *)rb8)->Release();
             if (cb8) ((IDirectSoundCaptureBuffer *)cb8)->Release();
-            delete r; delete c;
+            DSound::destroy(r); DSoundCapture::destroy(c);
             ds_drain_retired_mta_cookies();
             return hr;
         }
@@ -518,7 +559,7 @@ public:
             ds = nullptr; dsc = nullptr;
             rb_out->Release();
             cb_out->Release();
-            delete r; delete c;
+            DSound::destroy(r); DSoundCapture::destroy(c);
             ds_drain_retired_mta_cookies();
             return E_INVALIDARG;
         }

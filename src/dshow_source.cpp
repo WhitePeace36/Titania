@@ -218,7 +218,7 @@ public:
     {
         auto *self = static_cast<AsyncReaderFilter *>(p);
         if (!self || tt_unwind_ending) return;
-        if (self->done_head_ < self->done_.size() || self->path_ || self->type_.pUnk || self->type_.pbFormat) {
+        if (self->done_head_ < self->done_.size() || self->path_ || self->type_.pUnk || self->type_.pbFormat || self->file_) {
             tt::UnwindUndo retry(self, drain_state);
             while (self->done_head_ < self->done_.size()) {
                 IMediaSample_ *smp = self->done_[self->done_head_++].first;
@@ -238,6 +238,10 @@ public:
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 mt_free(&mt);
             }
+            if (HANDLE fh = std::exchange(self->file_, nullptr)) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (tt::Ref o = tt::handle(fh, 0)) tt_handle_close_if(fh, o.get());
+            }
             retry.end();
         }
     }
@@ -247,7 +251,7 @@ public:
     }
     ~AsyncReaderFilter()
     {
-        if (file_) { w32.CloseHandle(file_); file_ = nullptr; }
+        if (file_) { if (tt::Ref o = tt::handle(file_, 0)) tt_handle_close_if(file_, o.get()); file_ = nullptr; }
         pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&io_lock_);
     }

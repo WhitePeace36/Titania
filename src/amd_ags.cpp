@@ -28,6 +28,7 @@
  * Return codes are numbered as the game's AGS version numbers them (5.4.1 inserted NO_AMD_DRIVER_INSTALLED).
  */
 #include "amd_gpu.h"
+#include "util/nested_suspend.h"
 #include "com.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -379,6 +380,7 @@ TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
+        tt_promote_nested_suspend();
         if (__atomic_load_n(&ags_lock_word, __ATOMIC_RELAXED) == 2u)
             tt_futex_wait(&ags_lock_word, 2u, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

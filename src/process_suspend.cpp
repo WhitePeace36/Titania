@@ -9,6 +9,7 @@
 #include "util/call_refs.h"
 #include "util/call_site.h"
 #include "util/count_lock.h"
+#include "util/nested_suspend.h"
 #include "util/eos_mprotect.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -2520,9 +2521,38 @@ void *g_cr_retired_head;
 
 void CallRefs::drain_retired()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_cr_retired_head, __ATOMIC_RELAXED), 1)) return;
-    Refs *list = (Refs *)__atomic_exchange_n(&g_cr_retired_head, (void *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { Refs *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&g_cr_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&drain_hook_);
+        return;
+    }
+    UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<Refs *>(p);
+        if (!rem) return;
+        Refs *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        void *h = __atomic_load_n(&g_cr_retired_head, __ATOMIC_RELAXED);
+        do { tail->next_retired = (Refs *)h; }
+        while (!__atomic_compare_exchange_n(&g_cr_retired_head, &h, (void *)rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&drain_hook_);
+    }, /*at_end=*/true);
+    Refs *list = nullptr;
+    {
+        NoStop ns;
+        list = (Refs *)__atomic_exchange_n(&g_cr_retired_head, (void *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        Refs *cur = list;
+        {
+            NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
 }
 tt_retire_drain_hook CallRefs::drain_hook_ = { CallRefs::drain_retired, nullptr, 0u, 0u };
 
@@ -2762,6 +2792,22 @@ WINAPI bool tt_count_lock_stop(uint32_t *l)
     __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
     return true;
 }
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_promote_nested_suspend_slow(void)
+{
+    if (!tt_thread_has_teb()) return;
+    /* Nested region (tt_nosuspend > 1): SIG_SUSPEND arrived before tt_ns_blocked++ and set susp_in = 2
+     * without acking. Promote 2 -> 4 and ack monotonically so a suspender holding a contended lock
+     * cannot ABBA-stall 250 ms waiting for us to leave the outer region. */
+    tt_thread *t = tt_current();
+    uint32_t two = 2;
+    if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
+        while ((int32_t)(ack - req) < 0 &&
+               !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+    }
+}
 /* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
  * redirected to the region wrapper. */
 WINAPI int tt_mutex_lock_blocked(pthread_mutex_t *m)
@@ -2784,20 +2830,7 @@ WINAPI int tt_mutex_lock_blocked(pthread_mutex_t *m)
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
-    if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-        /* Nested region (tt_nosuspend > 1): SIG_SUSPEND arrived before tt_ns_blocked++ and set susp_in = 2
-         * without acking. Promote 2 -> 4 and ack monotonically so a suspender holding *m (e.g. suspend_lock)
-         * cannot ABBA-stall 250 ms waiting for us to leave the outer region. */
-        tt_thread *t = tt_current();
-        uint32_t two = 2;
-        if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-            uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-            while ((int32_t)(ack - req) < 0 &&
-                   !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-            futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-        }
-    }
+    tt_promote_nested_suspend();
     int r = (pthread_mutex_lock)(m);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
@@ -2848,19 +2881,10 @@ WINAPI bool tt::CallMutex::wait()
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         bool stop = tt_stop_due();
-        if (!stop && __builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-            /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically (matching tt_mutex_lock_blocked). */
-            tt_thread *t = tt_current();
-            uint32_t two = 2;
-            if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-                uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-                while ((int32_t)(ack - req) < 0 &&
-                       !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-                futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-            }
+        if (!stop) {
+            tt_promote_nested_suspend();
+            tt_futex_wait((uint32_t *)&state, c, c == 4 ? &one_ms : NULL);
         }
-        if (!stop) tt_futex_wait((uint32_t *)&state, c, c == 4 ? &one_ms : NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -4079,19 +4103,42 @@ static void temp_resume_node_free(TempResumeRetire *n)
 WINAPI __attribute__((noinline, cold)) void tt_temp_resume_drain_retired_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_temp_resume_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    TempResumeRetire *list = __atomic_exchange_n(&g_temp_resume_retired, (TempResumeRetire *)nullptr, __ATOMIC_SEQ_CST);
-    bool wake = false;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<TempResumeRetire *>(p);
+        if (!rem) return;
+        TempResumeRetire *tail = rem;
+        while (tail->next) tail = tail->next;
+        TempResumeRetire *h = __atomic_load_n(&g_temp_resume_retired, __ATOMIC_RELAXED);
+        do { tail->next = h; }
+        while (!__atomic_compare_exchange_n(&g_temp_resume_retired, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }, /*at_end=*/true);
+    TempResumeRetire *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_temp_resume_retired, (TempResumeRetire *)nullptr, __ATOMIC_SEQ_CST);
+        repush.held(list);
+    }
     while (list) {
         TempResumeRetire *rn = list;
-        list = rn->next;
-        rn->next = nullptr;
-        if (rn->wake_kuser) wake = true;
-        tt_thread *t = rn->t;
+        if (rn->wake_kuser) {
+            tt_kuser_woke();
+            rn->wake_kuser = false;
+        }
+        if (tt_thread *t = rn->t) {
+            rn->t = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_thread_unref(t);
+        }
+        {
+            tt::NoStop ns;
+            list = rn->next;
+            rn->next = nullptr;
+            repush.held(list);
+        }
         temp_resume_node_free(rn);
-        if (t) tt_thread_unref(t);
     }
-    if (wake) tt_kuser_woke();
+    repush.end();
 }
 /* Runs in at_end=true (tt_undo_thread_ended / TLS teardown): PlainLock-only, deferring tt_kuser_woke and tt_thread_unref. */
 static void temp_resume_undo(void *p)

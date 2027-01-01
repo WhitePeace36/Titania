@@ -17,6 +17,7 @@
  * locks; every length read from ASF data or a program buffer is bounds-checked (tt::ByteReader).
  */
 #include "mf_ext.h"
+#include "util/nested_suspend.h"
 #include "util/call_refs.h"
 #include "util/istream_read.h"
 #include "util/com_box.h"
@@ -72,6 +73,7 @@ struct AsfLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
+            tt_promote_nested_suspend();
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

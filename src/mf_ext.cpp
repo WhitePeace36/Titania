@@ -4514,15 +4514,28 @@ public:
 };
 
 class SignedLibraryObj final : public tt::Com<SignedLibraryObj, tt_mfx_iface::IMFSignedLibrary_mfx> {
+    LONG sl_refs_ = 1;
     HMODULE mod_;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) release_cold(uintptr_t p, uintptr_t)
+    {
+        auto *self = reinterpret_cast<SignedLibraryObj *>(p);
+        HMODULE m = std::exchange(self->mod_, nullptr);
+        delete self;
+        if (m) {
+            auto fl = (BOOL (WINAPI *)(HMODULE))tt_mfx_fn("kernel32", "FreeLibrary");
+            if (fl) fl(m);
+        }
+        return 0;
+    }
 public:
     explicit SignedLibraryObj(HMODULE m) : mod_(m) {}
-    ~SignedLibraryObj()
+    ~SignedLibraryObj() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&sl_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
-        if (mod_) {
-            auto fl = (BOOL (WINAPI *)(HMODULE))tt_mfx_fn("kernel32", "FreeLibrary");
-            if (fl) fl(mod_);
-        }
+        LONG r = __atomic_sub_fetch(&sl_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

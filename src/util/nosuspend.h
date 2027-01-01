@@ -8,9 +8,9 @@ namespace tt {
 class NoSuspend {
     bool on_ = true;
 public:
-    NoSuspend() { tt_nosuspend_enter(); }
-    ~NoSuspend() { if (on_) tt_nosuspend_leave(); }
-    void leave() { on_ = false; tt_nosuspend_leave(); }
+    __attribute__((always_inline)) NoSuspend() { tt_nosuspend_enter(); }
+    __attribute__((always_inline)) ~NoSuspend() { if (on_) tt_nosuspend_leave(); }
+    __attribute__((always_inline)) void leave() { on_ = false; tt_nosuspend_leave(); }
     NoSuspend(const NoSuspend &) = delete;
     NoSuspend &operator=(const NoSuspend &) = delete;
 };

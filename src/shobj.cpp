@@ -1021,7 +1021,7 @@ static bool ns_held(const std::string &path)
 /* The exclusive flock a creator holds while it initialises a namespace file is a lock of Titania's like any
  * mutex: creating or opening a named object is a no-suspend region. (A thread stopped by SuspendThread between
  * ns_open and the downgrade blocked every other open of that name, in this process and in others.) */
-struct NoSuspend { NoSuspend() { tt_nosuspend_enter(); } ~NoSuspend() { tt_nosuspend_leave(); } };
+struct NoSuspend { __attribute__((always_inline)) NoSuspend() { tt_nosuspend_enter(); } __attribute__((always_inline)) ~NoSuspend() { tt_nosuspend_leave(); } };
 /* initialised by its creator: an object page has its magic (init_page writes it last), a section its size, a
  * private namespace its creation id */
 static bool page_ready(int fd)

@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
@@ -299,6 +300,7 @@ void ev_lock(void)
             c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
             continue;
         }
+        tt_promote_nested_suspend();
         if (__atomic_load_n(&ev_lock_word, __ATOMIC_RELAXED) == 2)
             tt_futex_wait(&ev_lock_word, 2, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);

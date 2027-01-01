@@ -1980,14 +1980,34 @@ static void state_lock_wait_retire(void *p)
 }
 static void state_drain_retired()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_retired_state_lock_waits, __ATOMIC_RELAXED), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    StateLockWaitCtx *list = __atomic_exchange_n(&g_retired_state_lock_waits, (StateLockWaitCtx *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        auto *n = list->next_retired;
-        delete list;
-        list = n;
+    if (__builtin_expect(!__atomic_load_n(&g_retired_state_lock_waits, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<StateLockWaitCtx *>(p);
+        if (!rem) return;
+        StateLockWaitCtx *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        StateLockWaitCtx *h = __atomic_load_n(&g_retired_state_lock_waits, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_state_lock_waits, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }, /*at_end=*/true);
+    StateLockWaitCtx *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_state_lock_waits, (StateLockWaitCtx *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
+    while (list) {
+        StateLockWaitCtx *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
 }
 
 static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms, DWORD flags)

@@ -17,6 +17,7 @@
  * a device node there may be a SOCK_SEQPACKET socket, which carries reports both ways.
  */
 #include "hid.h"
+#include "util/nested_suspend.h"
 #include <new>
 #include "joystick.h"
 #include "com.h"
@@ -2271,7 +2272,7 @@ static uint64_t close_send_100ns()
  * while SuspendThread/ExitProcess get immediate susp_in=4 acks without deadlocking. */
 struct HidNsBlocked {
     tt::NoStop ns;
-    HidNsBlocked() { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+    HidNsBlocked() { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend(); }
     ~HidNsBlocked() { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 };
 

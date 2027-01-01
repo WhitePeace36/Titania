@@ -8,6 +8,7 @@
  * One recursive lock serialises GDI.
  */
 #include "gdi_internal.h"
+#include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/dib.h"
 #include "util/try_alloc.h"
@@ -137,6 +138,7 @@ static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             continue;
         }
+        tt_promote_nested_suspend();
         if (tt_futex_wait(&g_gdi_late, v, nullptr) == 0) break;
     }
     __atomic_signal_fence(__ATOMIC_SEQ_CST);

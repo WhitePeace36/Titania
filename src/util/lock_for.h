@@ -3,6 +3,7 @@
  * for good, and from then on the thread could be stopped inside any lock of ours.) */
 #pragma once
 #include "titania.h"
+#include "nested_suspend.h"
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 /* waits at most ms; 0: locked, ETIMEDOUT and the like: not */
@@ -34,6 +35,7 @@ static inline int tt_mutex_lock_for(pthread_mutex_t *m, unsigned ms)
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
+    tt_promote_nested_suspend();
     r = pthread_mutex_clocklock(m, CLOCK_MONOTONIC, &until);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;

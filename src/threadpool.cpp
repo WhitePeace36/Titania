@@ -10,6 +10,7 @@
  * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -167,6 +168,7 @@ static WINAPI __attribute__((noinline, cold)) int tp_pin_enter_slow_ms(int s)
                     tt_nosuspend_leave();
                     continue;
                 }
+                tt_promote_nested_suspend();
                 tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_ns_blocked--;
@@ -229,6 +231,7 @@ static WINAPI void tp_pin_drain(bool plain = false)
                     z = 0u;
                     continue;
                 }
+                tt_promote_nested_suspend();
                 tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_ns_blocked--;
@@ -526,7 +529,6 @@ static waiter *retired_waiters = nullptr;
 static void tp_drain_retired_pools(bool force_pin = false);
 static void tp_drain_retired_hook() { tp_drain_retired_pools(true); }
 TT_RETIRE_DRAIN_HOOK(g_tp_pool_drain_hook, tp_drain_retired_hook)
-static void tp_free_stale(stale_handle *s);
 static void tp_free_retired_waiters(waiter *list, tt::UnwindUndo *ws_u);
 static void tp_repush_retired_waiters(void *arg);
 template <class T> static inline void tp_retire_push(T *&head, T *node)
@@ -1783,27 +1785,54 @@ static void tp_drain_retired_pools(bool force_pin)
     }
     if (want_pin) tp_drain_pin_free(force_pin);
 }
+template <class T, T *&Head, T *T::*Next = &T::next_retired, class Fn>
+static inline void tp_drain_list_safe(Fn &&fn)
+{
+    if (__builtin_expect(!__atomic_load_n(&Head, __ATOMIC_ACQUIRE), 1)) return;
+    tt::UnwindUndo repush(nullptr, [](void *arg) {
+        auto *l = static_cast<T *>(arg);
+        if (!l) return;
+        while (l) {
+            T *n = l->*Next;
+            l->*Next = nullptr;
+            T *h = __atomic_load_n(&Head, __ATOMIC_RELAXED);
+            do { l->*Next = h; }
+            while (!__atomic_compare_exchange_n(&Head, &h, l, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            l = n;
+        }
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    T *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&Head, (T *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        T *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->*Next;
+            cur->*Next = nullptr;
+            repush.held(list);
+        }
+        fn(cur);
+    }
+    repush.end();
+}
+static void tp_drain_retired_stales();
 static void tp_drain_retired(bool force_pin)
 {
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    if (__builtin_expect(__atomic_load_n(&retired_batches, __ATOMIC_RELAXED) != nullptr, 0)) {
-        group_batch_state *b = __atomic_exchange_n(&retired_batches, (group_batch_state *)nullptr, __ATOMIC_ACQ_REL);
-        while (b) { auto *n = b->next_retired; delete b; b = n; }
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+        return;
     }
+    tp_drain_list_safe<group_batch_state, retired_batches>([](group_batch_state *b) { delete b; });
     tp_drain_retired_cb_runs();
-    if (__builtin_expect(__atomic_load_n(&retired_fins, __ATOMIC_RELAXED) != nullptr, 0)) {
-        fin_unwind *f = __atomic_exchange_n(&retired_fins, (fin_unwind *)nullptr, __ATOMIC_ACQ_REL);
-        while (f) { auto *n = f->next_retired; delete f; f = n; }
-    }
-    if (__builtin_expect(__atomic_load_n(&retired_stales, __ATOMIC_RELAXED) != nullptr, 0)) {
-        stale_handle *s = __atomic_exchange_n(&retired_stales, (stale_handle *)nullptr, __ATOMIC_ACQ_REL);
-        tp_free_stale(s);
-    }
+    tp_drain_list_safe<fin_unwind, retired_fins>([](fin_unwind *f) { delete f; });
+    tp_drain_retired_stales();
     tq_drain_retired();
-    if (__builtin_expect(__atomic_load_n(&retired_owners, __ATOMIC_RELAXED) != nullptr, 0)) {
-        item_owner *o = __atomic_exchange_n(&retired_owners, (item_owner *)nullptr, __ATOMIC_ACQ_REL);
-        while (o) { auto *n = o->next_retired; o->destroy(o, false); o = n; }
-    }
+    tp_drain_list_safe<item_owner, retired_owners>([](item_owner *o) { o->destroy(o, false); });
     tp_drain_retired_pools(force_pin);
 }
 static void group_disassoc_done(cleanup_group *g, bool plain)
@@ -2201,9 +2230,9 @@ static void stale_handle_recycle(stale_handle *s)
     if (!s) return;
     if (!stale_handle_pool_try_push(s)) delete s;
 }
-static void tp_free_stale(stale_handle *s)
+static void tp_drain_retired_stales()
 {
-    while (s) { auto *n = s->next; stale_handle_recycle(s); s = n; }
+    tp_drain_list_safe<stale_handle, retired_stales, &stale_handle::next>([](stale_handle *s) { stale_handle_recycle(s); });
 }
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX, due_ft = 0;   /* wq_lock; due_ft: an absolute timeout */
                     uint64_t id = 0; waiter *wt = nullptr; tt_io_threads arming; uint32_t arming_waiters = 0; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
@@ -4779,20 +4808,55 @@ struct tq_wait_retire {
 static tq_wait_retire *retired_tq_waits = nullptr;
 static void tq_drain_retired()
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_tq_waits, __ATOMIC_RELAXED), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    tq_wait_retire *r = __atomic_exchange_n(&retired_tq_waits, (tq_wait_retire *)nullptr, __ATOMIC_ACQ_REL);
-    while (r) {
-        auto *n = r->next_retired;
-        HANDLE ev = r->ev;
-        tt_object *ev_obj = r->ev_obj;
-        timer_queue *q = r->q;
-        delete r;
-        if (ev) tt_handle_close_if(ev, ev_obj);
-        if (ev_obj) tt_object_release(ev_obj);
-        tq_unref(q);
-        r = n;
+    if (__builtin_expect(!__atomic_load_n(&retired_tq_waits, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, [](void *arg) {
+        auto *l = static_cast<tq_wait_retire *>(arg);
+        if (!l) return;
+        while (l) {
+            auto *n = l->next_retired;
+            l->next_retired = nullptr;
+            tp_retire_push(retired_tq_waits, l);
+            l = n;
+        }
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tq_wait_retire *r = nullptr;
+    {
+        tt::NoStop ns;
+        r = __atomic_exchange_n(&retired_tq_waits, (tq_wait_retire *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(r);
+    }
+    while (r) {
+        tq_wait_retire *cur = r;
+        if (HANDLE ev = cur->ev) {
+            tt_object *ev_obj = cur->ev_obj;
+            cur->ev = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_handle_close_if(ev, ev_obj);
+        }
+        if (tt_object *ev_obj = cur->ev_obj) {
+            cur->ev_obj = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_object_release(ev_obj);
+        }
+        if (timer_queue *q = cur->q) {
+            cur->q = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tq_unref(q);
+        }
+        {
+            tt::NoStop ns;
+            r = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(r);
+        }
+        delete cur;
+    }
+    repush.end();
 }
 static void tq_wait_undo(void *p)
 {

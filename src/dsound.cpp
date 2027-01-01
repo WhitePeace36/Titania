@@ -750,11 +750,50 @@ void Device::release()
     delete this;
 }
 
+void DSound::destroy(DSound *s)
+{
+    if (!s) return;
+    DsMtaCookieNode *node = std::exchange(s->mta_node, nullptr);
+    void *cookie = std::exchange(s->mta_cookie, nullptr);
+    Device *d = std::exchange(s->dev, nullptr);
+    delete s;
+    if (node) node->cookie = cookie;
+    else if (cookie) node = new (std::nothrow) DsMtaCookieNode{ cookie, nullptr };
+    auto drop_mta = [](void *c) {
+        if (!c) return;
+        typedef HRESULT (WINAPI *dec_t)(void *);
+        static void *slot = nullptr;
+        if (auto dec = (dec_t)tt_cached_builtin(&slot, "ole32", "CoDecrementMTAUsage")) dec(c);
+    };
+    /* Keep implicit MTA alive until mixer shutdown and buffer/device release complete (SIB-MTA-5). */
+    tt::UnwindUndo undo_mta(node, ds_retire_mta_cookie_cb, /*at_end=*/true);
+    tt::UnwindUndo undo_mta_oom((!node && cookie) ? cookie : nullptr, +drop_mta);
+    if (d) {
+        d->shutdown();
+        d->lock.lock();
+        for (Buffer *b : d->buffers) b->playing = false;
+        Buffer *p = d->primary;
+        if (p) p->playing = false;
+        d->primary = nullptr;
+        d->lock.unlock();
+        if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
+        d->release();
+    }
+    if (node) {
+        tt::NoStop ns;
+        undo_mta.end();
+        ds_retire_mta_cookie_push(node);
+    } else {
+        undo_mta_oom.end();
+        drop_mta(cookie);
+    }
+}
+
 WINAPI void DSound::iface_up_slow() { duplex_iface_up(owner); }
 WINAPI void DSound::iface_down_slow()
 {
     if (owner) duplex_iface_down(owner);
-    else { delete this; ds_drain_retired_mta_cookies(); }
+    else { DSound::destroy(this); ds_drain_retired_mta_cookies(); }
 }
 
 DsMtaCookieNode *g_ds_retired_mta_cookies = nullptr;

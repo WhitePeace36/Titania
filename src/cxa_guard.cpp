@@ -25,6 +25,7 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include "titania.h"
+#include "util/nested_suspend.h"
 namespace tt_process { int tt_log_fd(void); }
 /* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr. tt_log_fd only does getenv
  * and open the first time: no locks, no statics with guards (this runs inside static initialisation) */
@@ -96,6 +97,7 @@ __attribute__((visibility("hidden"))) int __cxa_guard_acquire(int64_t *guard)
             tt_nosuspend_leave();
             continue;
         }
+        tt_promote_nested_suspend();
         futex_wait(word(g), cur | WAITERS);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) return 0;
@@ -143,6 +145,7 @@ WINAPI int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void))
             tt_nosuspend_leave();
             continue;
         }
+        tt_promote_nested_suspend();
         futex_wait((uint32_t *)o, (uint32_t)st);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }

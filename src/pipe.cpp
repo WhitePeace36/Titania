@@ -22,6 +22,7 @@
  * iocp.cpp, whose transfers come back here (tt_pipe_nb_transfer).
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/ascii.h"
@@ -504,6 +505,7 @@ static void pipe_conn_finishing(pipe_conn *c)
             tt_ns_blocked--; tt_nosuspend_leave();
             continue;
         }
+        tt_promote_nested_suspend();
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }
@@ -1461,6 +1463,7 @@ static inline void ds_vlock(dir_stream *ds)
             tt_nosuspend_enter();
             continue;
         }
+        tt_promote_nested_suspend();
         syscall(SYS_futex, &ds->void_lock, FUTEX_WAIT, cur, &ts, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;

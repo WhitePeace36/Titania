@@ -1653,9 +1653,18 @@ struct WsTls {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<bool> ended{ false };   /* aborted or shut down: what has already arrived does not count any more */
     explicit WsTls(SSL *s) : ssl(s) {}
-    ~WsTls() {
-        ERR_clear_error(); SSL_shutdown(ssl); tt_tls_flush(ssl); SSL_free(ssl); ERR_clear_error();
-        pthread_mutex_destroy(&lock);
+    ~WsTls() { pthread_mutex_destroy(&lock); }
+    static void destroy(WsTls *t) {
+        if (!t) return;
+        SSL *s = std::exchange(t->ssl, nullptr);
+        delete t;
+        if (s) {
+            ERR_clear_error();
+            SSL_shutdown(s);
+            tt_tls_flush(s);
+            SSL_free(s);
+            ERR_clear_error();
+        }
     }
     WsTls(const WsTls &) = delete;
     WsTls &operator=(const WsTls &) = delete;
@@ -1778,16 +1787,26 @@ struct WsSspi {
     size_t readOff = 0;
 
     ~WsSspi() {
-        const auto &api = ws_sspi_api();
-        if (haveCtx && api.DeleteSecurityContext) api.DeleteSecurityContext(&ctx);
-        if (haveCred && api.FreeCredentialsHandle) api.FreeCredentialsHandle(&cred);
         pthread_mutex_destroy(&writeLock);
         pthread_mutex_destroy(&readLock);
+    }
+    static void destroy(WsSspi *s) {
+        if (!s) return;
+        WsSecHandle c = s->ctx;
+        WsSecHandle cr = s->cred;
+        bool hctx = std::exchange(s->haveCtx, false);
+        bool hcred = std::exchange(s->haveCred, false);
+        delete s;
+        const auto &api = ws_sspi_api();
+        if (hctx && api.DeleteSecurityContext) api.DeleteSecurityContext(&c);
+        if (hcred && api.FreeCredentialsHandle) api.FreeCredentialsHandle(&cr);
     }
     WsSspi() = default;
     WsSspi(const WsSspi &) = delete;
     WsSspi &operator=(const WsSspi &) = delete;
 };
+struct WsSspiDeleter { void operator()(WsSspi *s) const { WsSspi::destroy(s); } };
+using WsSspiPtr = std::unique_ptr<WsSspi, WsSspiDeleter>;
 
 static std::u16string netpipe_win32_name(const std::string &host, const std::string &path, bool isListener) {
     std::string cleanHost = host;
@@ -2786,8 +2805,6 @@ struct WS_CHANNEL {
         if (tt::Ref o = tt::handle(h, 0)) tt_handle_close_if(h, o.get());
     }
     ~WS_CHANNEL() {
-        delete tls;
-        delete sspi;
         if (sslCtx) SSL_CTX_free(sslCtx);
         if (clientCert) X509_free(clientCert);
         if (clientKey) EVP_PKEY_free(clientKey);
@@ -2846,11 +2863,8 @@ struct WS_LISTENER {
         if (listenFd >= 0) close(listenFd);
         if (wakePipe[0] >= 0) close(wakePipe[0]);
         if (wakePipe[1] >= 0) close(wakePipe[1]);
-        const auto &k = ws_k32();
-        if (k.CloseHandle) {
-            if (pipeFirst) k.CloseHandle(pipeFirst);
-            if (pipeWakeEvent) k.CloseHandle(pipeWakeEvent);
-        }
+        WS_CHANNEL::close_handle_host(pipeFirst);
+        WS_CHANNEL::close_handle_host(pipeWakeEvent);
         pthread_cond_destroy(&cond);
         pthread_mutex_destroy(&lock);
     }
@@ -2938,8 +2952,8 @@ static void channel_finish_close_list(ChannelCloseBag *&bags, tt::UnwindUndo &u)
     tt::KeepErrno keep_errno;
     while (bags) {
         ChannelCloseBag *bag = bags;
-        if (WsTls *t = std::exchange(bag->tls, nullptr)) { __atomic_signal_fence(__ATOMIC_SEQ_CST); delete t; }
-        if (WsSspi *s = std::exchange(bag->sspi, nullptr)) { __atomic_signal_fence(__ATOMIC_SEQ_CST); delete s; }
+        if (WsTls *t = std::exchange(bag->tls, nullptr)) { __atomic_signal_fence(__ATOMIC_SEQ_CST); WsTls::destroy(t); }
+        if (WsSspi *s = std::exchange(bag->sspi, nullptr)) { __atomic_signal_fence(__ATOMIC_SEQ_CST); WsSspi::destroy(s); }
         if (SSL_CTX *ctx = std::exchange(bag->sslCtx, nullptr)) { __atomic_signal_fence(__ATOMIC_SEQ_CST); SSL_CTX_free(ctx); }
         if (int fd = std::exchange(bag->sockFd, -1); fd >= 0) close(fd);
         if (int fd = std::exchange(bag->wakeFd, -1); fd >= 0) close(fd);
@@ -3110,8 +3124,14 @@ static void channel_abort_native(WS_CHANNEL *ch) {
 static void channel_delete(WS_CHANNEL *ch) {
     auto freeCb = (!tt_unwind_ending && ch->isCustom) ? ch->customCbs.freeChannelCallback : nullptr;
     void *inst = ch->customInstance;
+    WsTls *tls = std::exchange(ch->tls, nullptr);
+    WsSspi *sspi = std::exchange(ch->sspi, nullptr);
     ch->magic = 0;
     delete ch;
+    tt::UnwindUndo u_sspi(sspi, [](void *p) { if (p) WsSspi::destroy(static_cast<WsSspi *>(p)); });
+    if (tls) WsTls::destroy(tls);
+    u_sspi.end();
+    if (sspi) WsSspi::destroy(sspi);
     if (freeCb && inst && tt_code_callable((const void *)freeCb)) { tt::AppCall app; freeCb(inst); }
 }
 
@@ -3972,10 +3992,10 @@ static HRESULT extract_endpoint_spn(const WS_ENDPOINT_IDENTITY *ident, const std
 }
 
 static HRESULT ws_sspi_client_handshake(const WsNmfIo &rawIo, const ChannelSecurity &sec, const std::u16string &spn,
-                                        int64_t deadline, std::unique_ptr<WsSspi> &outSspi) {
+                                        int64_t deadline, WsSspiPtr &outSspi) {
     const auto &api = ws_sspi_api();
     if (!api.AcquireCredentialsHandleW || !api.InitializeSecurityContextW) return WS_E_SECURITY_SYSTEM_FAILURE;
-    std::unique_ptr<WsSspi> s(new (std::nothrow) WsSspi());
+    WsSspiPtr s(new (std::nothrow) WsSspi());
     if (!s) return E_OUTOFMEMORY;
 
     WsAuthIdW aid{};
@@ -4062,10 +4082,10 @@ static HRESULT ws_sspi_client_handshake(const WsNmfIo &rawIo, const ChannelSecur
 }
 
 static HRESULT ws_sspi_server_handshake(const WsNmfIo &rawIo, const ChannelSecurity &sec, int64_t deadline,
-                                        std::unique_ptr<WsSspi> &outSspi) {
+                                        WsSspiPtr &outSspi) {
     const auto &api = ws_sspi_api();
     if (!api.AcquireCredentialsHandleW || !api.AcceptSecurityContext) return WS_E_SECURITY_SYSTEM_FAILURE;
-    std::unique_ptr<WsSspi> s(new (std::nothrow) WsSspi());
+    WsSspiPtr s(new (std::nothrow) WsSspi());
     if (!s) return E_OUTOFMEMORY;
 
     int64_t exp = 0;
@@ -4131,7 +4151,7 @@ static HRESULT ws_sspi_server_handshake(const WsNmfIo &rawIo, const ChannelSecur
     return S_OK;
 }
 
-static HRESULT channel_nmf_client_preamble(WS_CHANNEL *ch, WsNmfIo &io, int64_t deadline, std::unique_ptr<WsSspi> &outSspi) {
+static HRESULT channel_nmf_client_preamble(WS_CHANNEL *ch, WsNmfIo &io, int64_t deadline, WsSspiPtr &outSspi) {
     /* Send MC-NMF Preamble: Version(1.0), Mode, Via, KnownEncoding */
     std::vector<uint8_t> pre;
     pre.push_back(0x00); pre.push_back(0x01); pre.push_back(0x00); /* Version 1.0 */
@@ -4232,7 +4252,7 @@ static HRESULT channel_pipe_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error
     io.rEv = rEv;
     io.wEv = wEv;
     io.wakeEv = wakeEv;
-    std::unique_ptr<WsSspi> sspi;
+    WsSspiPtr sspi;
     HRESULT hr = channel_nmf_client_preamble(ch, io, deadline, sspi);
     if (FAILED(hr)) {
         {
@@ -4291,7 +4311,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
     if (!res) { channel_set_connect_fd(ch, -1); close(fd); return E_OUTOFMEMORY; }
     resRefs.hold(res, [](void *p) {
         auto *r = (ConnectRes *)p;
-        delete r->tls;
+        WsTls::destroy(r->tls);
         if (r->ctx) SSL_CTX_free(r->ctx);
         if (r->fd >= 0) { channel_set_connect_fd(r->ch, -1); close(r->fd); }
         delete r;
@@ -4415,7 +4435,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
     }
 
     bool nmfDone = false;
-    std::unique_ptr<WsSspi> sspi;
+    WsSspiPtr sspi;
     if (ch->binding == WS_TCP_CHANNEL_BINDING) {
         WsNmfIo io{};
         io.fd = res->fd;
@@ -6383,16 +6403,21 @@ static void listener_wait_idle_locked(WS_LISTENER *l) {
 }
 
 static void destroy_listener(WS_LISTENER *listener) {
+    HANDLE pFirst = nullptr, pWake = nullptr;
     {
         tt::ScopedLock l(listener->lock);
         listener->closing = true;
         listener_wake(listener);
         listener_wait_idle_locked(listener);   /* freed without a close: an acceptor still uses it */
+        pFirst = std::exchange(listener->pipeFirst, nullptr);
+        pWake = std::exchange(listener->pipeWakeEvent, nullptr);
     }
     auto freeCb = listener->isCustom ? listener->customCbs.freeListenerCallback : nullptr;
     void *inst = listener->customInstance;
     listener->magic = 0;
     delete listener;
+    WS_CHANNEL::close_handle_host(pFirst);
+    WS_CHANNEL::close_handle_host(pWake);
     if (freeCb && inst && tt_code_callable((const void *)freeCb)) { tt::AppCall app; freeCb(inst); }
 }
 
@@ -6661,7 +6686,7 @@ static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
     (void)error;
     const int64_t deadline = ws_deadline_ns(ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : 10000);
     WsNmfIo io{ ch->sockFd, ch->tls, ch->pipeHandle, ch->pipeReadEv, ch->pipeWriteEv, ch->pipeWakeEvent, nullptr };
-    std::unique_ptr<WsSspi> sspi;
+    WsSspiPtr sspi;
     bool sspiUpgraded = false;
     while (true) {
         BYTE rec = 0;

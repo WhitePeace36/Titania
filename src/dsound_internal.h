@@ -6,6 +6,7 @@
 #include "util/audio_keep.h"
 #include "util/com_box.h"
 #include "util/known_wait.h"
+#include "util/nested_suspend.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -395,18 +396,7 @@ struct DsLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
-            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
-                tt_thread *t = tt_current();
-                uint32_t two = 2u;
-                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-                    while ((int32_t)(ack - req) < 0 &&
-                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
-                }
-            }
+            tt_promote_nested_suspend();
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
@@ -937,8 +927,10 @@ public:
     FullDuplex *owner = nullptr;   /* part of a full-duplex object: no counts of its own */
     explicit DSound(bool v8, FullDuplex *fd = nullptr) : ds8(v8), owner(fd) { if (fd) ref_ = ifaces_ = 0; }
     void *mta_cookie = nullptr;
+    DsMtaCookieNode *mta_node = nullptr;
     WINAPI __attribute__((noinline, cold)) void iface_up_slow();
     WINAPI __attribute__((noinline, cold)) void iface_down_slow();
+    static void destroy(DSound *s);
     void iface_up() { if (owner) iface_up_slow(); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
     void iface_down() { if (owner) iface_down_slow(); else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) iface_down_slow(); }
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
@@ -950,39 +942,7 @@ public:
         ds_drain_retired_mta_cookies();
         return r;
     }
-    ~DSound()
-    {
-        void *cookie = mta_cookie;
-        mta_cookie = nullptr;
-        auto drop_mta = [](void *c) {
-            if (!c) return;
-            typedef HRESULT (WINAPI *dec_t)(void *);
-            if (auto dec = (dec_t)TT_DS_CACHED_BUILTIN_("ole32", "CoDecrementMTAUsage")) dec(c);
-        };
-        DsMtaCookieNode *node = cookie ? new (std::nothrow) DsMtaCookieNode{ cookie, nullptr } : nullptr;
-        /* Keep implicit MTA alive until mixer shutdown and buffer/device release complete (SIB-MTA-5). */
-        tt::UnwindUndo undo_mta(node, ds_retire_mta_cookie_cb, /*at_end=*/true);
-        tt::UnwindUndo undo_mta_oom((!node && cookie) ? cookie : nullptr, +drop_mta);
-        if (dev) {
-            dev->shutdown();
-            dev->lock.lock();
-            for (Buffer *b : dev->buffers) b->playing = false;
-            Buffer *p = dev->primary;
-            if (p) p->playing = false;
-            dev->primary = nullptr;
-            dev->lock.unlock();
-            if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
-            dev->release();
-        }
-        if (node) {
-            tt::NoStop ns;
-            undo_mta.end();
-            ds_retire_mta_cookie_push(node);
-        } else {
-            undo_mta_oom.end();
-            drop_mta(cookie);
-        }
-    }
+    ~DSound() = default;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;

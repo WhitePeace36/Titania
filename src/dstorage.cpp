@@ -1997,7 +1997,10 @@ class DsQueue final : public IDStorageQueue2 {
 
     void drop_alive_ref()
     {
-        if (__atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+        if (__atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (tt_unwind_ending || tt_nosuspend != 0) retire_queue_host(this);
+            else destroy_queue(this);
+        }
     }
 
     struct Cmd {
@@ -2988,15 +2991,32 @@ public:
 
     ~DsQueue()
     {
-        if (!closed_) close_impl(false);
         if (worker_thread_) { tt_handle_close_if(worker_thread_, worker_thread_obj_); worker_thread_ = nullptr; }
         if (worker_thread_obj_) { tt_object_release(worker_thread_obj_); worker_thread_obj_ = nullptr; }
         if (err_ev_handle_) { tt_handle_close_if(err_ev_handle_, err_ev_obj_); err_ev_handle_ = nullptr; }
         if (err_ev_obj_) { tt_object_release(err_ev_obj_); err_ev_obj_ = nullptr; }
-        if (factory_ref_) { factory_ref_->Release(); factory_ref_ = nullptr; }
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&lock_);
         pthread_mutex_destroy(&err_lock_);
+    }
+
+    static void destroy_queue(DsQueue *q)
+    {
+        if (!q) return;
+        if (!__atomic_load_n(&q->closed_, __ATOMIC_ACQUIRE)) {
+            tt::UnwindUndo retry(q, [](void *p) {
+                if (p && !tt_unwind_ending) destroy_queue(static_cast<DsQueue *>(p));
+            });
+            tt::UnwindUndo retry_end(q, [](void *p) {
+                if (p && tt_unwind_ending) retire_queue_host(static_cast<DsQueue *>(p));
+            }, /*at_end=*/true);
+            q->close_impl(false);
+            retry_end.end();
+            retry.end();
+        }
+        tt::IUnknown *fac = std::exchange(q->factory_ref_, nullptr);
+        delete q;
+        if (fac) fac->Release();
     }
 
     static void drop_alive_ref_at_end(void *p)
@@ -3021,7 +3041,7 @@ public:
             drop_end.end();
             drop_undo.end();
         }
-        if (last) delete this;
+        if (last) destroy_queue(this);
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3399,7 +3419,7 @@ public:
                 self_pin_end.end();
                 self_pin.end();
             }
-            if (last) delete this;
+            if (last) destroy_queue(this);
         }
     }
 
@@ -3512,7 +3532,7 @@ void DsQueue::close_state_retire_at_end(void *p)
             rest_u.held(list);
             cur->next_retired_ = nullptr;
         }
-        delete cur;
+        destroy_queue(cur);
     }
     rest_u.end();
 }

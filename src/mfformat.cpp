@@ -4,6 +4,7 @@
  * rates, DXGI <-> D3D9 formats, MFVIDEOFORMAT and VIDEOINFOHEADER(2) <-> media types, the platform heap.
  */
 #include "mf.h"
+#include "util/nested_suspend.h"
 #include "mf_attr.h"
 #include "mf_d3d.h"
 #include "util/code_ptr.h"
@@ -59,6 +60,7 @@ struct MfLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
+            tt_promote_nested_suspend();
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

@@ -1422,13 +1422,33 @@ void orpc_server_register_atfork(void)
 void disp_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&disp_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    DispJob *list = __atomic_exchange_n(&disp_retired, (DispJob *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        DispJob *nx = list->next;
-        delete list;
-        list = nx;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<DispJob *>(p);
+        if (!rem) return;
+        DispJob *tail = rem;
+        while (tail->next) tail = tail->next;
+        DispJob *h = __atomic_load_n(&disp_retired, __ATOMIC_RELAXED);
+        do { tail->next = h; }
+        while (!__atomic_compare_exchange_n(&disp_retired, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }, /*at_end=*/true);
+    DispJob *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&disp_retired, (DispJob *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
+    while (list) {
+        DispJob *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
 }
 bool disp_unlink_locked(DispJob *target)
 {

@@ -10381,13 +10381,70 @@ struct XslProcessor final : IXSLProcessor {
     }
     static void drain_retired_io_pins()
     {
-        if (__builtin_expect(__atomic_load_n(&retired_io_pins, __ATOMIC_RELAXED) != nullptr, 0)) {
-            IoPinRec *list = __atomic_exchange_n(&retired_io_pins, (IoPinRec *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { IoPinRec *n = list->next_retired; delete list; list = n; }
+        if (__builtin_expect(!__atomic_load_n(&retired_io_pins, __ATOMIC_ACQUIRE) &&
+                             !__atomic_load_n(&retired_ext_guards, __ATOMIC_ACQUIRE), 1))
+            return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+            tt_retire_drain_mark(&g_msxml_xsl_drain_hook);
+            return;
         }
-        if (__builtin_expect(__atomic_load_n(&retired_ext_guards, __ATOMIC_RELAXED) != nullptr, 0)) {
-            ExtPinsGuard *list = __atomic_exchange_n(&retired_ext_guards, (ExtPinsGuard *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { ExtPinsGuard *n = list->next_retired; delete list; list = n; }
+        if (__builtin_expect(__atomic_load_n(&retired_io_pins, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+            tt::UnwindUndo repush(nullptr, [](void *p) {
+                auto *rem = static_cast<IoPinRec *>(p);
+                if (!rem) return;
+                IoPinRec *tail = rem;
+                while (tail->next_retired) tail = tail->next_retired;
+                IoPinRec *h = __atomic_load_n(&retired_io_pins, __ATOMIC_RELAXED);
+                do { tail->next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_io_pins, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&g_msxml_xsl_drain_hook);
+            }, /*at_end=*/true);
+            IoPinRec *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_io_pins, (IoPinRec *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                IoPinRec *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    repush.held(list);
+                }
+                delete cur;
+            }
+            repush.end();
+        }
+        if (__builtin_expect(__atomic_load_n(&retired_ext_guards, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+            tt::UnwindUndo repush(nullptr, [](void *p) {
+                auto *rem = static_cast<ExtPinsGuard *>(p);
+                if (!rem) return;
+                ExtPinsGuard *tail = rem;
+                while (tail->next_retired) tail = tail->next_retired;
+                ExtPinsGuard *h = __atomic_load_n(&retired_ext_guards, __ATOMIC_RELAXED);
+                do { tail->next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_ext_guards, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&g_msxml_xsl_drain_hook);
+            }, /*at_end=*/true);
+            ExtPinsGuard *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_ext_guards, (ExtPinsGuard *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                ExtPinsGuard *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    repush.held(list);
+                }
+                delete cur;
+            }
+            repush.end();
         }
     }
     std::vector<IoPinRec *> io_pinners;

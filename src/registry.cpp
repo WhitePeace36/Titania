@@ -23,6 +23,7 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #define REG_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include <new>
 #include "util/handle_rights.h"
@@ -497,6 +498,7 @@ struct RegRwLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
+            tt_promote_nested_suspend();
             syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         }

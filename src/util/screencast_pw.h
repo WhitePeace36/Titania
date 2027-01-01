@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <vector>
 #include "titania.h"
+#include "nested_suspend.h"
 #include "try_alloc.h"
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
@@ -227,6 +228,7 @@ public:
         tt_nosuspend_enter();
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         pw_->pw_thread_loop_lock(loop_);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;

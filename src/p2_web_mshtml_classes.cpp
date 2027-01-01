@@ -6913,11 +6913,40 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         HANDLE hConn = nullptr;
         HANDLE hReq = nullptr;
         HttpHandles(HANDLE i, HANDLE c, HANDLE r) : hInet(i), hConn(c), hReq(r) {}
-        ~HttpHandles() { close_now(); pthread_mutex_destroy(&hmu_); }
+        ~HttpHandles() { pthread_mutex_destroy(&hmu_); }
         void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        static void close_one_handle(void *p)
+        {
+            if (!p) return;
+            if (auto iclose = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("wininet", "InternetCloseHandle")))
+                iclose((HANDLE)p);
+        }
+        static void close_handles(HANDLE r, HANDLE c, HANDLE i)
+        {
+            tt::UnwindUndo u_i(i, close_one_handle);
+            tt::UnwindUndo u_c(c, close_one_handle);
+            if (auto iclose = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("wininet", "InternetCloseHandle"))) {
+                if (r) iclose(r);
+                if (c) { u_c.end(); iclose(c); }
+                if (i) { u_i.end(); iclose(i); }
+            } else {
+                u_c.end();
+                u_i.end();
+            }
+        }
         void drop()
         {
-            if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+            if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                HANDLE r = nullptr, c = nullptr, i = nullptr;
+                {
+                    tt::ScopedLock lk2(hmu_);
+                    r = std::exchange(hReq, nullptr);
+                    c = std::exchange(hConn, nullptr);
+                    i = std::exchange(hInet, nullptr);
+                }
+                delete this;
+                close_handles(r, c, i);
+            }
         }
         HANDLE req()
         {
@@ -6934,11 +6963,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             c = hConn; hConn = nullptr;
             i = hInet; hInet = nullptr;
             lk2.unlock();
-            if (auto iclose = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("wininet", "InternetCloseHandle"))) {
-                if (r) iclose(r);
-                if (c) iclose(c);
-                if (i) iclose(i);
-            }
+            close_handles(r, c, i);
         }
     };
     enum : DWORD {

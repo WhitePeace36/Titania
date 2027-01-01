@@ -6,6 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
+#include "util/nested_suspend.h"
 #include "util/guest_copy.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
@@ -1084,6 +1085,7 @@ static inline void kmt_futex_wait_priv(uint32_t *word, uint32_t val)
 {
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, nullptr, nullptr, 0);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     tt_nosuspend_leave();
@@ -1098,6 +1100,7 @@ static inline long kmt_futex_wait_priv_abs_mono(uint32_t *word, uint32_t val, co
 #endif
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     long r = syscall(nr, word, abs_mono ? FUTEX_WAIT_BITSET_PRIVATE : FUTEX_WAIT_PRIVATE,
                      val, abs_mono, nullptr, abs_mono ? FUTEX_BITSET_MATCH_ANY : 0);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
@@ -1188,6 +1191,7 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
         if (now < next_check_ns) {
             struct timespec abs_ts = { (time_t)(next_check_ns / 1000000000LL), (long)(next_check_ns % 1000000000LL) };
             tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_promote_nested_suspend();
             long fr = kmt_futex_wait_abs_mono(w, v, &abs_ts);
             int ferr = errno;
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
@@ -1713,18 +1717,7 @@ struct alignas(64) KmtFastRwLock {
     uint32_t wr_waiters = 0; /* writers currently in wrlock() slow path */
     static void promote_nested_suspend()
     {
-        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-            /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
-            tt_thread *t = tt_current();
-            uint32_t two = 2u;
-            if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-                uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-                while ((int32_t)(ack - req) < 0 &&
-                       !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-                tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
-            }
-        }
+        tt_promote_nested_suspend();
     }
     WINAPI __attribute__((noinline, cold)) void rdlock_slow()
     {

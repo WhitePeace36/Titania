@@ -3714,8 +3714,9 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
     std::atomic<HANDLE> expiration_event{ nullptr };
     ~Collection()
     {
-        if (HANDLE ev = expiration_event.exchange(nullptr, std::memory_order_acq_rel)) dwrite_close_event(ev);
-        if (IDWriteFontSet *fs = fontset.exchange(nullptr, std::memory_order_acq_rel)) fs->Release();
+        if (HANDLE ev = expiration_event.exchange(nullptr, std::memory_order_acq_rel)) {
+            if (tt::Ref o = tt::handle(ev, 0)) tt_handle_close_if(ev, o.get());
+        }
         if (owned) delete data;
     }
     bool try_addref()
@@ -3730,11 +3731,16 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
     static TT_COLD_FN uintptr_t release_cold(uintptr_t self_ptr, uintptr_t)
     {
         auto *self = (Collection *)self_ptr;
-        Factory *f = self->owner_factory;
-        self->owner_factory = nullptr;
+        Factory *f = std::exchange(self->owner_factory, nullptr);
+        HANDLE ev = self->expiration_event.exchange(nullptr, std::memory_order_acq_rel);
+        IDWriteFontSet *fs = self->fontset.exchange(nullptr, std::memory_order_acq_rel);
         if (f) factory_detach_sys_coll(f, self);
         delete self;
-        if (f) factory_release(f);
+        tt::UnwindUndo u_f(f, [](void *p) { if (p) factory_release((Factory *)p); });
+        tt::UnwindUndo u_fs(fs, [](void *p) { if (p) ((IDWriteFontSet *)p)->Release(); });
+        if (ev) { if (tt::Ref o = tt::handle(ev, 0)) tt_handle_close_if(ev, o.get()); }
+        if (fs) { u_fs.end(); fs->Release(); }
+        if (f) { u_f.end(); factory_release(f); }
         return 0;
     }
     ULONG WINAPI TT_NOSP Release() override

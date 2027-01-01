@@ -17,6 +17,7 @@
  * about one period plus one quantum queued.
  */
 #include "audio_be.h"
+#include "util/nested_suspend.h"
 #include "util/leaf.h"
 #include "util/try_alloc.h"
 #include <dlfcn.h>
@@ -108,6 +109,7 @@ void pw_loop_lock()
     tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     pw.p_pw_thread_loop_lock(loop);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
@@ -125,6 +127,7 @@ int pw_loop_timed_wait(const timespec *until)
     tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     int r = pw.p_pw_thread_loop_timed_wait_full(loop, until);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;

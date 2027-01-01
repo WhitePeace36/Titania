@@ -4,6 +4,7 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user32_internal.h"
+#include "util/nested_suspend.h"
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
@@ -101,6 +102,7 @@ WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
+        tt_promote_nested_suspend();
         if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
             tt_futex_wait(lk, 2u, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

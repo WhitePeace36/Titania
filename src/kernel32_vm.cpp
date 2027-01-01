@@ -1,5 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/nested_suspend.h"
 #include "frame_trace.h"
 extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_record; }   /* tt_debug || tt_trace_syscalls (syscall.cpp) */
 #include "seh_diag.h"
@@ -339,8 +340,10 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
         if (!tt_in_fault_handler) {
             tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (!(__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()))
+            if (!(__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due())) {
+                tt_promote_nested_suspend();
                 syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
+            }
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             tt_nosuspend_leave();
         } else {

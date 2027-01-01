@@ -1138,12 +1138,14 @@ public:
         if (tt::IUnknown *m = self->mapper_unk_) { self->mapper_unk_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(m); }
         if (ComBoxQ *s = self->site_) { self->site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->unpin(); }
         if (ComBoxQ *c = self->clock_) { self->clock_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); c->unpin(); }
+        HANDLE ev = std::exchange(self->ev_handle_, nullptr);
         retry.end();
         delete self;
+        if (ev) { if (tt::Ref o = tt::handle(ev, 0)) tt_handle_close_if(ev, o.get()); }
     }
     ~Graph()
     {
-        if (ev_handle_) w32.CloseHandle(ev_handle_);
+        if (ev_handle_) { if (tt::Ref o = tt::handle(ev_handle_, 0)) tt_handle_close_if(ev_handle_, o.get()); }
         pthread_cond_destroy(&async_cond_);
         pthread_mutex_destroy(&async_lock_);
         pthread_cond_destroy(&ev_cond_);
