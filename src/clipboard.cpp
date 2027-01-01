@@ -255,16 +255,7 @@ HANDLE global_from_as(const void *p, size_t n, bool fixed) { return fixed ? glob
 bool safe_read_guest(void *dst, const void *src, size_t n)
 {
     if (!n) return true;
-    if (!src) return false;
-    struct iovec l = { dst, n }, r = { (void *)src, n };
-    ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
-    if (got == (ssize_t)n) return true;
-    if (got < 0 && (errno == ENOSYS || errno == EPERM)) {
-        if (!tt_mem_readable(src, n)) return false;
-        memcpy(dst, src, n);
-        return true;
-    }
-    return false;
+    return src && tt_peek_copy(dst, src, n);
 }
 /* fallible refcounted byte buffer for export snapshots (avoids std::bad_alloc abort on large clips) */
 struct SharedBytes {

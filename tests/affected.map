@@ -30091,3 +30091,10 @@ src/p2_web_mshtml_classes.cpp          ^test_h80_p1_av2_1440\b
 src/shlwapi_path.cpp                   ^test_h80_p1_av2_1440\b
 src/winrt_classes_ext.cpp              ^test_h80_p1_av2_1440\b
 tests/test_h80_p1_av2_1440.c           ^test_h80_p1_av2_1440\b
+src/iocp.cpp                           ^test_h80_p1_perf1_1440\b
+src/xaudio2_fx.cpp                     ^test_h80_p1_perf1_1440\b
+src/vulkan.cpp                         ^test_h80_p1_perf1_1440\b
+src/gdi_dc.cpp                         ^test_h80_p1_perf1_1440\b
+src/clipboard.cpp                      ^test_h80_p1_perf1_1440\b
+src/audio.cpp                          ^test_h80_p1_perf1_1440\b
+tests/test_h80_p1_perf1_1440.c         ^test_h80_p1_perf1_1440\b

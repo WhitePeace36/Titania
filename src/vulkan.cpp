@@ -9454,7 +9454,7 @@ const char *const remote_exts[] = { "VK_KHR_external_memory_fd", "VK_EXT_externa
 void rswap_free(rswap *r, VkDevice dev);
 pthread_cond_t rswap_idle = PTHREAD_COND_INITIALIZER;   /* with vk_lock: the last user of a retired swapchain has left */
 pid_t rswap_tid(void) { return tt_thread_has_teb() ? tt_current()->tid : 0; }   /* 0 (a thread of ours): never counts as ended */
-static VKT_WINAPI __attribute__((noinline)) void rswap_unref(rswap *r)
+static __attribute__((noinline)) void rswap_unref(rswap *r)
 {
     tt::ScopedLock l(vk_lock);
     r->users.leave(rswap_tid());
@@ -9499,7 +9499,7 @@ dev_ref dev_of(VkDevice d)
     }
     return {};
 }
-static VKT_WINAPI __attribute__((noinline)) rswap *rswap_of_slow(VkSwapchainKHR s, VkDevice dev)
+static __attribute__((noinline)) rswap *rswap_of_slow(VkSwapchainKHR s, VkDevice dev)
 {
     tt::ScopedLock l(vk_lock);
     for (rswap *r : rswaps) {
@@ -11203,7 +11203,7 @@ static uint64_t rswap_refresh_ns(rswap *r)
     tt_vblank_query(vk_window_monitor(r->hwnd), tt_vblank_now(), &vb);
     return vb.period_ns > 0 ? (uint64_t)vb.period_ns : 16666667ull;
 }
-static VKT_WINAPI __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
+static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
 {
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
@@ -11266,7 +11266,7 @@ static VKT_WINAPI __attribute__((noinline)) VkResult remote_wait_present(rswap *
 }
 /* Bounded-slice wait for local Wayland swapchains: Mesa WSI blocks forever in vkWaitForPresentKHR
  * when the surface is hidden/unmapped (!ww->shown) or destroyed mid-wait. */
-static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout, const VkPresentWait2InfoKHR *wi)
+static __attribute__((noinline)) VkResult wsi_local_wait_present_sysv(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout, const VkPresentWait2InfoKHR *wi)
 {
     auto call = [&](uint64_t slice) -> VkResult {
         if (wi) {
@@ -11322,30 +11322,47 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_wait_present(VkDe
         if (timeout != UINT64_MAX && slice == rem) return VK_TIMEOUT;
     }
 }
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout, const VkPresentWait2InfoKHR *wi)
+{
+    return wsi_local_wait_present_sysv(dev, s, id, timeout, wi);
+}
 static VKT_WINAPI __attribute__((noinline, cold)) VkResult wsi_local_wait_present2_null(VkDevice dev, VkSwapchainKHR s)
 {
     return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL));
+}
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_wait_present_remote_or_local(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
+{
+    rswap_ref r = rswap_of(s, dev);
+    if (!r) return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present_sysv(dev, s, id, timeout, NULL));
+    return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r.get(), id, timeout));
+}
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_wait_present2_remote_or_local(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
+{
+    rswap_ref r = rswap_of(s, dev);
+    if (!r) {
+        if (!wi) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL));
+        return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present_sysv(dev, s, 0, wi->timeout, wi));
+    }
+    if (!wi) return VK_SUCCESS;
+    return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r.get(), wi->presentId, wi->timeout));
 }
 /* Real Wayland wp_presentation feedback via XP_PRESENTED */
 static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap_ref r = rswap_of(s, dev);
-    if (!r) return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present(dev, s, id, timeout, NULL));
-    return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r.get(), id, timeout));
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0 && s != VK_NULL_HANDLE, 0))
+        return wsi_wait_present_remote_or_local(dev, s, id, timeout);
+    return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present(dev, s, id, timeout, NULL));
 }
 static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
     VkPresentWait2InfoKHR wi_copy = {};
     if (wi && !vk_read_val(wi, &wi_copy)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    rswap_ref r = rswap_of(s, dev);
-    if (!r) {
-        if (!wi) return wsi_local_wait_present2_null(dev, s);
-        return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present(dev, s, 0, wi_copy.timeout, &wi_copy));
-    }
-    if (!wi) return VK_SUCCESS;
-    return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r.get(), wi_copy.presentId, wi_copy.timeout));
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0 && s != VK_NULL_HANDLE, 0))
+        return wsi_wait_present2_remote_or_local(dev, s, wi ? &wi_copy : NULL);
+    if (!wi) return wsi_local_wait_present2_null(dev, s);
+    return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present(dev, s, 0, wi_copy.timeout, &wi_copy));
 }
 static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t count, const VkSwapchainKHR *scs, const VkHdrMetadataEXT *md)
 {
@@ -11374,26 +11391,32 @@ static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t 
     }
     if (out_n) real_fn(dev, out_n, sc_buf, md_buf);
 }
-static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_swapchain_status(VkDevice dev, VkSwapchainKHR s)
+static __attribute__((noinline)) VkResult wsi_local_swapchain_status_sysv(VkDevice dev, VkSwapchainKHR s)
 {
     VkResult res;
     { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s); }
     if (res == VK_SUCCESS && wsi_extent_suboptimal(s, dev)) res = VK_SUBOPTIMAL_KHR;
     return wsi_result("vkGetSwapchainStatusKHR", res);
 }
-static VKT_WINAPI __attribute__((noinline)) VkResult wsi_remote_swapchain_status(rswap *r)
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_swapchain_status(VkDevice dev, VkSwapchainKHR s)
 {
+    return wsi_local_swapchain_status_sysv(dev, s);
+}
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_swapchain_status_remote_or_local(VkDevice dev, VkSwapchainKHR s)
+{
+    rswap_ref r = rswap_of(s, dev);
+    if (!r) return wsi_local_swapchain_status_sysv(dev, s);
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
-    if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (!drain_nonblock(r.get())) return VK_ERROR_SURFACE_LOST_KHR;
     tt::ScopedLock l(r->mu);
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap_ref r = rswap_of(s, dev);
-    if (!r) return wsi_local_swapchain_status(dev, s);
-    return wsi_remote_swapchain_status(r.get());
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0 && s != VK_NULL_HANDLE, 0))
+        return wsi_swapchain_status_remote_or_local(dev, s);
+    return wsi_local_swapchain_status(dev, s);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
@@ -11407,7 +11430,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT
     if (size == 0 && r->pending_timings) r->pending_timings->clear();
     return VK_SUCCESS;
 }
-static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_timing_props(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
+static __attribute__((noinline)) VkResult wsi_local_timing_props_sysv(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
     PFN_vkGetSwapchainTimingPropertiesEXT real_fn = __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE);
     if (!real_fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -11431,11 +11454,17 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_timing_props(VkDe
     }
     return res;
 }
-static VKT_WINAPI __attribute__((noinline)) VkResult wsi_remote_timing_props(rswap *r, uint64_t *ref_out, uint64_t *cnt_out)
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_timing_props(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
+    return wsi_local_timing_props_sysv(dev, s, props, counter);
+}
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_timing_props_remote_or_local(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
+{
+    rswap_ref r = rswap_of(s, dev);
+    if (!r) return wsi_local_timing_props_sysv(dev, s, props, counter);
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
-    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
-    uint64_t ref_ns = rswap_refresh_ns(r);
+    if (!drain_nonblock(r.get())) return VK_ERROR_OUT_OF_DATE_KHR;
+    uint64_t ref_ns = rswap_refresh_ns(r.get());
     bool lost = false;
     uint64_t cnt = 0;
     {
@@ -11444,8 +11473,12 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_remote_timing_props(rsw
         cnt = r->timing_props_counter;
     }
     if (lost) return VK_ERROR_OUT_OF_DATE_KHR;
-    *ref_out = ref_ns;
-    *cnt_out = cnt;
+    r.reset();   /* release rswap_ref before guest writes (H13G-7) */
+    uint64_t zero = 0;
+    if (!tt_poke_copy(&props->refreshDuration, &ref_ns, sizeof ref_ns) ||
+        !tt_poke_copy(&props->refreshInterval, &zero, sizeof zero))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (counter && !tt_poke_copy(counter, &cnt, sizeof cnt)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return VK_SUCCESS;
 }
 static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
@@ -11457,18 +11490,9 @@ static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainTimingPropertiesE
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (counter && !vk_can_write(counter, sizeof *counter))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    rswap_ref r = rswap_of(s, dev);
-    if (!r) return wsi_local_timing_props(dev, s, props, counter);
-    uint64_t ref_ns = 0, cnt = 0;
-    VkResult res = wsi_remote_timing_props(r.get(), &ref_ns, &cnt);
-    if (res != VK_SUCCESS) return res;
-    r.reset();   /* release rswap_ref before guest writes (H13G-7) */
-    uint64_t zero = 0;
-    if (!tt_poke_copy(&props->refreshDuration, &ref_ns, sizeof ref_ns) ||
-        !tt_poke_copy(&props->refreshInterval, &zero, sizeof zero))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (counter && !tt_poke_copy(counter, &cnt, sizeof cnt)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    return VK_SUCCESS;
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0 && s != VK_NULL_HANDLE, 0))
+        return wsi_timing_props_remote_or_local(dev, s, props, counter);
+    return wsi_local_timing_props(dev, s, props, counter);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
 {
@@ -13773,7 +13797,7 @@ static VkResult vk_host_wait_for_present(VkDevice dev, VkSwapchainKHR s, uint64_
     if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0, 0)) {
         if (rswap_ref r = rswap_of(s, dev)) return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r.get(), id, timeout));
     }
-    return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present(dev, s, id, timeout, NULL));
+    return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present_sysv(dev, s, id, timeout, NULL));
 }
 
 static VkResult vk_host_wait_for_present2(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
@@ -13789,7 +13813,7 @@ static VkResult vk_host_wait_for_present2(VkDevice dev, VkSwapchainKHR s, const 
         vk_nosuspend ns;
         return wsi_wait_result("vkWaitForPresent2KHR", fn(dev, s, wi));
     }
-    return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present(dev, s, 0, wi->timeout, wi));
+    return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present_sysv(dev, s, 0, wi->timeout, wi));
 }
 
 static VkResult vk_host_get_swapchain_status(VkDevice dev, VkSwapchainKHR s)

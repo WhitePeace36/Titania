@@ -558,6 +558,10 @@ public:
         out->ValidFrameCount = n;
         out->BufferFlags = enabled ? 1 /* XAPO_BUFFER_VALID */ : in_s.BufferFlags;
         /* a program may call this itself: its samples are copied in and out without the lock */
+        if (n) render_buf(s, o, n, ich, och, enabled);
+    }
+    void WINAPI __attribute__((noinline)) render_buf(const float *s, float *o, UINT32 n, UINT32 ich, UINT32 och, BOOL enabled)
+    {
         UINT32 step = FX_CHUNK / (ich > och ? ich : och);
         float si[FX_CHUNK], so[FX_CHUNK];
         for (UINT32 k = 0; k < n; k += step, o += (size_t)step * och) {
@@ -568,7 +572,7 @@ public:
             copy_floats(o, so, (size_t)m * och);
         }
     }
-    bool WINAPI render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
+    inline __attribute__((always_inline)) bool render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
     {
         if (!locked_ || !comb_[0][0].p) return false;
         static const float er_w[4] = { 0.45f, 0.30f, 0.18f, 0.12f };

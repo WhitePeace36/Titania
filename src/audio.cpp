@@ -6040,18 +6040,43 @@ class SpatialAudioClient final : public tt::Com<SpatialAudioClient, ISpatialAudi
     static constexpr unsigned SPATIAL_RATE = 48000;
     static HRESULT check_spatial_format(const WAVEFORMATEX *wf)
     {
-        WAVEFORMATEX h = {};
-        if (!wf || !tt_peek_copy(&h, wf, sizeof(h))) return E_POINTER;
-        if (h.wFormatTag == 0xFFFE) {
-            if (h.cbSize < 22) return E_INVALIDARG;
-            WAVEFORMATEXTENSIBLE x = {};
-            if (!tt_peek_copy(&x, wf, sizeof(x))) return E_POINTER;
-            if (!(x.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        } else if (h.wFormatTag != 3 /* WAVE_FORMAT_IEEE_FLOAT */) {
+        if (!wf || (uintptr_t)wf > UINTPTR_MAX - sizeof(WAVEFORMATEX)) return E_POINTER;
+        const uint8_t *b = (const uint8_t *)wf;
+        uint16_t tag = 0, ch = 0, align = 0, bits = 0, cb = 0;
+        uint32_t rate = 0, avg = 0;
+        if (!tt_peek_u16(b + 0, &tag) || !tt_peek_u16(b + 2, &ch) ||
+            !tt_peek_u32(b + 4, &rate) || !tt_peek_u32(b + 8, &avg) ||
+            !tt_peek_u16(b + 12, &align) || !tt_peek_u16(b + 14, &bits) ||
+            !tt_peek_u16(b + 16, &cb))
+            return E_POINTER;
+        (void)avg; (void)align;
+        if (tag == 0xFFFE) {
+            if (cb < 22) return E_INVALIDARG;
+            if ((uintptr_t)wf > UINTPTR_MAX - sizeof(WAVEFORMATEXTENSIBLE)) return E_POINTER;
+            uint16_t vbits = 0;
+            uint32_t mask = 0, g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+            if (!tt_peek_u16(b + 18, &vbits) || !tt_peek_u32(b + 20, &mask) ||
+                !tt_peek_u32(b + 24, &g0) || !tt_peek_u32(b + 28, &g1) ||
+                !tt_peek_u32(b + 32, &g2) || !tt_peek_u32(b + 36, &g3))
+                return E_POINTER;
+            (void)vbits; (void)mask;
+            constexpr uint32_t sf0 = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d1;
+            constexpr uint32_t sf1 = (uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d2 |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d3 << 16);
+            constexpr uint32_t sf2 = (uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[0] |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[1] << 8) |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[2] << 16) |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[3] << 24);
+            constexpr uint32_t sf3 = (uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[4] |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[5] << 8) |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[6] << 16) |
+                                     ((uint32_t)KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.d4[7] << 24);
+            if (g0 != sf0 || g1 != sf1 || g2 != sf2 || g3 != sf3) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        } else if (tag != 3 /* WAVE_FORMAT_IEEE_FLOAT */) {
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
         }
-        if (h.nChannels != 1 || h.wBitsPerSample != 32) return E_INVALIDARG;
-        if (h.nSamplesPerSec != SPATIAL_RATE) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (ch != 1 || bits != 32) return E_INVALIDARG;
+        if (rate != SPATIAL_RATE) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         return S_OK;
     }
 public:

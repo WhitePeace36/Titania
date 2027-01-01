@@ -1002,7 +1002,6 @@ static WINAPI __attribute__((noinline, cold)) void dc_mf_layout_cold(gdi_dc *dc,
 static WINAPI __attribute__((noinline, cold)) void dc_mf_miter_cold(gdi_dc *dc, float l) { tt_mf_miter(dc, l); }
 static WINAPI __attribute__((noinline, cold)) void dc_mf_xform_cold(gdi_dc *dc, const float xf[6], DWORD mode, bool modify) { tt_mf_xform(dc, xf, mode, modify); }
 static WINAPI __attribute__((noinline, cold)) void dc_mf_int_cold(gdi_dc *dc, int kind, int val) { tt_mf_int(dc, kind, val); }
-static WINAPI __attribute__((noinline)) bool dc_get_vres_ms(HDC h, DWORD *vhr, DWORD *vvr, DWORD *vhs, DWORD *vvs) { return tt_gdi_get_virtual_resolution(h, vhr, vvr, vhs, vvs); }
 static WINAPI TT_NOSP COLORREF tt_GetDCBrushColor(HDC h) { return (COLORREF)dc_get_state_fast(h, DC_FAST_DC_BRUSH, 0xFFFFFFFFu, false); }
 static WINAPI COLORREF tt_SetDCBrushColor(HDC h, COLORREF v)
 {
@@ -1508,7 +1507,7 @@ static WINAPI TT_NOSP BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
     }
     return dptolp_slow(h, pts, n);
 }
-static WINAPI int caps(gdi_dc *dc, int idx);
+static int caps(gdi_dc *dc, int idx);
 static WINAPI void fix_isotropic(gdi_dc *dc)
 {
     gdi_dcstate &s = dc->s;
@@ -1517,6 +1516,26 @@ static WINAPI void fix_isotropic(gdi_dc *dc)
     auto mround = [](double v, double sign) { return (LONG)(floor(fabs(v) + 0.5) * (sign < 0 ? -1.0 : 1.0)); };
     if (fabs(xr) < fabs(yr)) s.vp_ext.cy = mround(s.wnd_ext.cy * fabs(xr), s.vp_ext.cy);
     else s.vp_ext.cx = mround(s.wnd_ext.cx * fabs(yr), s.vp_ext.cx);
+}
+static WINAPI __attribute__((noinline)) void set_map_mode_metric(HDC h, gdi_dc *dc, int m)
+{
+    gdi_dcstate &s = dc->s;
+    int hs = caps(dc, 4), vs = caps(dc, 6), hr = caps(dc, 8), vr = caps(dc, 10);
+    DWORD vhr = 0, vvr = 0, vhs = 0, vvs = 0;
+    bool has_vres = tt_gdi_get_virtual_resolution(h, &vhr, &vvr, &vhs, &vvs);
+    if (has_vres) {
+        hr = (int)vhr; vr = (int)vvr; hs = (int)vhs; vs = (int)vvs;
+    }
+    int dx = caps(dc, 88), dy = caps(dc, 90);
+    auto mdiv = [](int a, int b, int c) -> LONG { return c ? (LONG)(((long long)a * b + c / 2) / c) : 0; };
+    switch (m) {
+    case 7:   /* MM_ISOTROPIC initializes to MM_LOMETRIC when entering from another mode */
+    case 2: s.wnd_ext = has_vres ? SIZE{ hs * 10, vs * 10 } : SIZE{ mdiv(hr, 254, dx), mdiv(vr, 254, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 3: s.wnd_ext = has_vres ? SIZE{ hs * 100, vs * 100 } : SIZE{ mdiv(hr, 2540, dx), mdiv(vr, 2540, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 4: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 1000 / 254.0), (LONG)rnd(vs * 1000 / 254.0) } : SIZE{ mdiv(hr, 100, dx), mdiv(vr, 100, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 5: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 10000 / 254.0), (LONG)rnd(vs * 10000 / 254.0) } : SIZE{ mdiv(hr, 1000, dx), mdiv(vr, 1000, dy) }; s.vp_ext = { hr, -vr }; break;
+    case 6: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 14400 / 254.0), (LONG)rnd(vs * 14400 / 254.0) } : SIZE{ mdiv(hr, 1440, dx), mdiv(vr, 1440, dy) }; s.vp_ext = { hr, -vr }; break;
+    }
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetMapMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_MAPMODE, 0u, false); }
 static WINAPI TT_NOSP int tt_SetMapMode(HDC h, int m)
@@ -1527,22 +1546,11 @@ static WINAPI TT_NOSP int tt_SetMapMode(HDC h, int m)
     if (m < 1 || m > 8) return 0;
     int o = dc->s.mapmode;
     gdi_dcstate &s = dc->s;
-    int hs = caps(dc, 4), vs = caps(dc, 6), hr = caps(dc, 8), vr = caps(dc, 10);
-    DWORD vhr = 0, vvr = 0, vhs = 0, vvs = 0;
-    bool has_vres = dc_get_vres_ms(h, &vhr, &vvr, &vhs, &vvs);
-    if (has_vres) {
-        hr = (int)vhr; vr = (int)vvr; hs = (int)vhs; vs = (int)vvs;
-    }
-    int dx = caps(dc, 88), dy = caps(dc, 90);
-    auto mdiv = [](int a, int b, int c) -> LONG { return c ? (LONG)(((long long)a * b + c / 2) / c) : 0; };
-    switch (m) {
-    case 1: s.wnd_ext = { 1, 1 }; s.vp_ext = { 1, 1 }; break;
-    case 7: if (o == 7) break; [[fallthrough]];   /* MM_ISOTROPIC initializes to MM_LOMETRIC when entering from another mode */
-    case 2: s.wnd_ext = has_vres ? SIZE{ hs * 10, vs * 10 } : SIZE{ mdiv(hr, 254, dx), mdiv(vr, 254, dy) }; s.vp_ext = { hr, -vr }; break;
-    case 3: s.wnd_ext = has_vres ? SIZE{ hs * 100, vs * 100 } : SIZE{ mdiv(hr, 2540, dx), mdiv(vr, 2540, dy) }; s.vp_ext = { hr, -vr }; break;
-    case 4: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 1000 / 254.0), (LONG)rnd(vs * 1000 / 254.0) } : SIZE{ mdiv(hr, 100, dx), mdiv(vr, 100, dy) }; s.vp_ext = { hr, -vr }; break;
-    case 5: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 10000 / 254.0), (LONG)rnd(vs * 10000 / 254.0) } : SIZE{ mdiv(hr, 1000, dx), mdiv(vr, 1000, dy) }; s.vp_ext = { hr, -vr }; break;
-    case 6: s.wnd_ext = has_vres ? SIZE{ (LONG)rnd(hs * 14400 / 254.0), (LONG)rnd(vs * 14400 / 254.0) } : SIZE{ mdiv(hr, 1440, dx), mdiv(vr, 1440, dy) }; s.vp_ext = { hr, -vr }; break;
+    if (m == 1) {
+        s.wnd_ext = { 1, 1 };
+        s.vp_ext = { 1, 1 };
+    } else if (m != 8 && !(m == 7 && o == 7)) {
+        set_map_mode_metric(h, dc, m);
     }
     s.mapmode = (s.layout & 1 /* LAYOUT_RTL */) ? 8 /* MM_ANISOTROPIC */ : m;
     dc_fast_publish(dc);
@@ -2040,7 +2048,7 @@ static int print_caps(const tt_page_metrics &m, int idx)
     }
     return 0;
 }
-static WINAPI int caps(gdi_dc *dc, int idx)
+static int caps(gdi_dc *dc, int idx)
 {
     if (dc && dc->print) return print_caps(dc->print->m, idx);
     if (dc && dc->handle) {
