@@ -29931,3 +29931,15 @@ src/winmm_midi.cpp                     ^test_h78_p1_dlk_1440\b
 src/wininet.cpp                        ^test_h78_p1_dlk_1440\b
 src/coremessaging.cpp                  ^test_h78_p1_dlk_1440\b
 tests/test_h78_p1_dlk_1440.c           ^test_h78_p1_dlk_1440\b
+src/msvcrt.cpp                         ^test_h78_p1_perf1_1440\b
+src/d2d1.cpp                           ^test_h78_p1_perf1_1440\b
+src/d2d1_effect.cpp                    ^test_h78_p1_perf1_1440\b
+src/d2d1_geom.cpp                      ^test_h78_p1_perf1_1440\b
+src/d2d1_ink.cpp                       ^test_h78_p1_perf1_1440\b
+src/user32_display.cpp                 ^test_h78_p1_perf1_1440\b
+src/kernel32_heap.cpp                  ^test_h78_p1_perf1_1440\b
+src/vulkan.cpp                         ^test_h78_p1_perf1_1440\b
+src/gdi_draw.cpp                       ^test_h78_p1_perf1_1440\b
+src/user32_rawpads.cpp                 ^test_h78_p1_perf1_1440\b
+src/d3d10.cpp                          ^test_h78_p1_perf1_1440\b
+tests/test_h78_p1_perf1_1440.c         ^test_h78_p1_perf1_1440\b

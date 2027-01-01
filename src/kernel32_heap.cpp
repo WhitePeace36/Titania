@@ -4318,7 +4318,7 @@ static size_t glibc_tcache_key(void)
     __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
     return key;
 }
-__attribute__((noinline)) static WINAPI heap_kind glibc_chunk(const void *p, size_t w)
+__attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
 {
     const size_t SZ = sizeof(size_t);
     size_t sz = w & ~(size_t)7, v;
@@ -4424,7 +4424,7 @@ WINAPI TT_NOSP void *tt_heap_alloc_ms(size_t n, bool zero)
 WINAPI TT_NOSP void *tt_heap_alloc(size_t n, bool zero) { return tt_heap_alloc_ms(n, zero); }
 /* free a block: 0, or the error (ERROR_INVALID_PARAMETER, ERROR_NOACCESS) for a pointer that is no
  * live block (Unity calls LocalFree(argv + 1) on the CommandLineToArgvW result; double frees) */
-static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, heap_kind k)
+static __attribute__((noinline, cold)) DWORD heap_free_other_sysv(void *p, heap_kind k)
 {
     if (k == HEAP_GLIBC) { free(p); return 0; }
     if (k == HEAP_PRIVATE) return xh_free(p);
@@ -4432,10 +4432,14 @@ static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, hea
     if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
     return heap_kind_error(k);
 }
+static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, heap_kind k)
+{
+    return heap_free_other_sysv(p, k);
+}
 static TT_AI DWORD heap_free_fallback(void *p, size_t w)
 {
     if (xh_match_live(p, w)) return xh_free(p);
-    return heap_free_other(p, glibc_chunk(p, w));
+    return heap_free_other_sysv(p, glibc_chunk(p, w));
 }
 static WINAPI __attribute__((noinline, cold)) DWORD ms_heap_free_fallback(void *p, size_t w) { return heap_free_fallback(p, w); }
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
@@ -4680,7 +4684,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     lfh_free(p, s);
     return q;
 }
-static WINAPI TT_NOSP __attribute__((noinline, cold)) void *ms_heap_realloc_ms_slow(void *p, size_t n, bool zero_new)
+static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_ms_slow(void *p, size_t n, bool zero_new)
 {
     DWORD e;
     return heap_realloc_status(p, n, zero_new, &e);

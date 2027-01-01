@@ -33,57 +33,86 @@ void path_transform(Path &p, const Mat &m)
 {
     for (auto &f : p.figs) for (auto &pt : f.pts) pt = apply(m, pt);
 }
-static void fig_line(Figure &f, Pt p) { f.pts.push_back(p); f.segs.push_back(SEG_LINE); }
-static void fig_bezier(Figure &f, Pt a, Pt b, Pt c) { f.pts.push_back(a); f.pts.push_back(b); f.pts.push_back(c); f.segs.push_back(SEG_BEZIER); }
-void path_rect(Path &p, const D2D1_RECT_F &r)
+static bool fig_line(Figure &f, Pt p)
+{
+    if (!tt::try_vec_grow(f.pts, f.pts.size() + 1) || !tt::try_vec_grow(f.segs, f.segs.size() + 1)) return false;
+    f.pts.push_back(p);
+    f.segs.push_back(SEG_LINE);
+    return true;
+}
+static bool fig_bezier(Figure &f, Pt a, Pt b, Pt c)
+{
+    if (!tt::try_vec_grow(f.pts, f.pts.size() + 3) || !tt::try_vec_grow(f.segs, f.segs.size() + 1)) return false;
+    f.pts.push_back(a); f.pts.push_back(b); f.pts.push_back(c);
+    f.segs.push_back(SEG_BEZIER);
+    return true;
+}
+static bool try_path_rect(Path &p, const D2D1_RECT_F &r)
 {
     Figure f;
+    if (!tt::try_vec_grow(f.pts, 4) || !tt::try_vec_grow(f.segs, 3) ||
+        !tt::try_vec_grow(p.figs, p.figs.size() + 1))
+        return false;
     f.pts.push_back({ r.left, r.top });
-    fig_line(f, { r.right, r.top }); fig_line(f, { r.right, r.bottom }); fig_line(f, { r.left, r.bottom });
+    f.pts.push_back({ r.right, r.top }); f.segs.push_back(SEG_LINE);
+    f.pts.push_back({ r.right, r.bottom }); f.segs.push_back(SEG_LINE);
+    f.pts.push_back({ r.left, r.bottom }); f.segs.push_back(SEG_LINE);
     f.closed = true;
     p.figs.push_back(std::move(f));
+    return true;
 }
+void path_rect(Path &p, const D2D1_RECT_F &r) { (void)try_path_rect(p, r); }
 static const float KAPPA = 0.5522847498f;   /* quarter circle as a cubic */
-void path_ellipse(Path &p, const D2D1_ELLIPSE &e)
+static bool try_path_ellipse(Path &p, const D2D1_ELLIPSE &e)
 {
     float cx = e.point.x, cy = e.point.y, rx = e.radiusX, ry = e.radiusY, kx = rx * KAPPA, ky = ry * KAPPA;
     Figure f;
+    if (!tt::try_vec_grow(f.pts, 13) || !tt::try_vec_grow(f.segs, 4) ||
+        !tt::try_vec_grow(p.figs, p.figs.size() + 1))
+        return false;
     f.pts.push_back({ cx + rx, cy });
-    fig_bezier(f, { cx + rx, cy + ky }, { cx + kx, cy + ry }, { cx, cy + ry });
-    fig_bezier(f, { cx - kx, cy + ry }, { cx - rx, cy + ky }, { cx - rx, cy });
-    fig_bezier(f, { cx - rx, cy - ky }, { cx - kx, cy - ry }, { cx, cy - ry });
-    fig_bezier(f, { cx + kx, cy - ry }, { cx + rx, cy - ky }, { cx + rx, cy });
+    (void)fig_bezier(f, { cx + rx, cy + ky }, { cx + kx, cy + ry }, { cx, cy + ry });
+    (void)fig_bezier(f, { cx - kx, cy + ry }, { cx - rx, cy + ky }, { cx - rx, cy });
+    (void)fig_bezier(f, { cx - rx, cy - ky }, { cx - kx, cy - ry }, { cx, cy - ry });
+    (void)fig_bezier(f, { cx + kx, cy - ry }, { cx + rx, cy - ky }, { cx + rx, cy });
     f.closed = true;
     p.figs.push_back(std::move(f));
+    return true;
 }
-void path_rounded_rect(Path &p, const D2D1_ROUNDED_RECT &rr)
+void path_ellipse(Path &p, const D2D1_ELLIPSE &e) { (void)try_path_ellipse(p, e); }
+static bool try_path_rounded_rect(Path &p, const D2D1_ROUNDED_RECT &rr)
 {
     const D2D1_RECT_F &r = rr.rect;
     float l = fminf(r.left, r.right), t = fminf(r.top, r.bottom), R = fmaxf(r.left, r.right), B = fmaxf(r.top, r.bottom);
     float rx = fminf(fabsf(rr.radiusX), (R - l) / 2), ry = fminf(fabsf(rr.radiusY), (B - t) / 2);
-    if (rx <= 0 || ry <= 0) { path_rect(p, r); return; }
+    if (rx <= 0 || ry <= 0) return try_path_rect(p, r);
     float kx = rx * (1 - KAPPA), ky = ry * (1 - KAPPA);
     Figure f;
+    if (!tt::try_vec_grow(f.pts, 17) || !tt::try_vec_grow(f.segs, 8) ||
+        !tt::try_vec_grow(p.figs, p.figs.size() + 1))
+        return false;
     f.pts.push_back({ l + rx, t });
-    if (R - rx > l + rx) fig_line(f, { R - rx, t });
-    fig_bezier(f, { R - kx, t }, { R, t + ky }, { R, t + ry });
-    if (B - ry > t + ry) fig_line(f, { R, B - ry });
-    fig_bezier(f, { R, B - ky }, { R - kx, B }, { R - rx, B });
-    if (R - rx > l + rx) fig_line(f, { l + rx, B });
-    fig_bezier(f, { l + kx, B }, { l, B - ky }, { l, B - ry });
-    if (B - ry > t + ry) fig_line(f, { l, t + ry });
-    fig_bezier(f, { l, t + ky }, { l + kx, t }, { l + rx, t });
+    if (R - rx > l + rx) (void)fig_line(f, { R - rx, t });
+    (void)fig_bezier(f, { R - kx, t }, { R, t + ky }, { R, t + ry });
+    if (B - ry > t + ry) (void)fig_line(f, { R, B - ry });
+    (void)fig_bezier(f, { R, B - ky }, { R - kx, B }, { R - rx, B });
+    if (R - rx > l + rx) (void)fig_line(f, { l + rx, B });
+    (void)fig_bezier(f, { l + kx, B }, { l, B - ky }, { l, B - ry });
+    if (B - ry > t + ry) (void)fig_line(f, { l, t + ry });
+    (void)fig_bezier(f, { l, t + ky }, { l + kx, t }, { l + rx, t });
     f.closed = true;
     p.figs.push_back(std::move(f));
+    return true;
 }
+void path_rounded_rect(Path &p, const D2D1_ROUNDED_RECT &rr) { (void)try_path_rounded_rect(p, rr); }
 /* endpoint arc -> centre parameterisation (SVG implementation notes F.6.5; D2D's clockwise is
  * SVG's positive sweep: both have y pointing down), then <= 90 degree cubic pieces */
-void path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a)
+static bool try_path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a)
 {
     Pt p1 = { a.point.x, a.point.y };
     float rx = fabsf(a.size.width), ry = fabsf(a.size.height);
-    if (p0.x == p1.x && p0.y == p1.y) return;
-    if (rx == 0 || ry == 0 || !isfinite(rx) || !isfinite(ry)) { fig_line(f, p1); return; }
+    if (p0.x == p1.x && p0.y == p1.y) return true;
+    if (rx == 0 || ry == 0 || !isfinite(rx) || !isfinite(ry)) return fig_line(f, p1);
     float phi = a.rotationAngle * PI / 180, c = cosf(phi), s = sinf(phi);
     float dx2 = (p0.x - p1.x) / 2, dy2 = (p0.y - p1.y) / 2;
     float x1 = c * dx2 + s * dy2, y1 = -s * dx2 + c * dy2;
@@ -101,18 +130,23 @@ void path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a)
     else if (sweep && dth < 0) dth += 2 * PI;
     float nf = ceilf(fabsf(dth) / (PI / 2) - 1e-4f);
     int n = nf >= 1 && nf <= 4 ? (int)nf : nf > 4 ? 4 : 1;
+    if (!tt::try_vec_grow(f.pts, f.pts.size() + (size_t)n * 3) ||
+        !tt::try_vec_grow(f.segs, f.segs.size() + (size_t)n))
+        return false;
     float step = dth / n, k = 4.0f / 3.0f * tanf(step / 4);
     auto E = [&](float t) { float x = rx * cosf(t), y = ry * sinf(t); return Pt{ cx + c * x - s * y, cy + s * x + c * y }; };
     auto D = [&](float t) { float x = -rx * sinf(t), y = ry * cosf(t); return Pt{ c * x - s * y, s * x + c * y }; };
     for (int i = 0; i < n; i++) {
         float t0 = th1 + step * i, t1 = t0 + step;
         Pt e1 = i == n - 1 ? p1 : E(t1);
-        fig_bezier(f, E(t0) + D(t0) * k, E(t1) - D(t1) * k, e1);
+        (void)fig_bezier(f, E(t0) + D(t0) * k, E(t1) - D(t1) * k, e1);
     }
+    return true;
 }
+void path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a) { (void)try_path_arc(f, p0, a); }
 
 /* ---- flattening ---- */
-static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, Pt p0, Pt p1, Pt p2, Pt p3, float tol, const Mat *metric = nullptr)
+static bool flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, Pt p0, Pt p1, Pt p2, Pt p3, float tol, const Mat *metric = nullptr)
 {
     Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
     if (metric) {
@@ -124,7 +158,12 @@ static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, P
     /* at least two pieces: a tiny quarter ellipse as one chord loses a third of its area (a
      * 0.25 px circle: coverage 0.125 instead of 0.196) */
     int n = nf >= 2 && nf <= 500 ? (int)nf : nf > 500 ? 500 : 2;
-    if (smooth && smooth->size() < out.size()) smooth->resize(out.size(), 0);
+    if (!tt::try_vec_grow(out, out.size() + (size_t)n)) return false;
+    if (smooth) {
+        size_t need_s = std::max(smooth->size(), out.size()) + (size_t)n;
+        if (!tt::try_vec_grow(*smooth, need_s)) return false;
+        if (smooth->size() < out.size()) smooth->resize(out.size(), 0);
+    }
     for (int i = 1; i <= n; i++) {
         float t = (float)i / n, u = 1 - t;
         float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
@@ -132,6 +171,7 @@ static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, P
         if (smooth) smooth->push_back(i < n ? 1 : 0);
     }
     out.back() = p3;
+    return true;
 }
 static bool unit_dir(Pt d, Pt &out)
 {
@@ -142,7 +182,7 @@ static bool unit_dir(Pt d, Pt &out)
 }
 /* adaptive de Casteljau subdivision (matches Direct2D Linf flatness; when smooth/tan are
  * given, emits exact curve tangents at interior vertices for stroke widening) */
-static void simplify_bezier_rec(std::vector<Pt> &out, std::vector<uint8_t> *smooth, std::vector<Pt> *tan,
+static bool simplify_bezier_rec(std::vector<Pt> &out, std::vector<uint8_t> *smooth, std::vector<Pt> *tan,
                                 Pt p0, Pt p1, Pt p2, Pt p3, float tol, int depth, const Mat *metric, bool is_last)
 {
     Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
@@ -152,16 +192,23 @@ static void simplify_bezier_rec(std::vector<Pt> &out, std::vector<uint8_t> *smoo
     }
     bool finite = isfinite(d1.x) && isfinite(d1.y) && isfinite(d2.x) && isfinite(d2.y);
     if (!finite) {
+        size_t add = smooth ? 1u : 2u;
+        if (!tt::try_vec_grow(out, out.size() + add)) return false;
+        if (smooth && !tt::try_vec_grow(*smooth, smooth->size() + 1)) return false;
+        if (smooth && tan && !tt::try_vec_grow(*tan, tan->size() + 1)) return false;
         if (!smooth) out.push_back({ NAN, NAN });
         out.push_back(p3);
         if (smooth) {
             smooth->push_back(0);
             if (tan) tan->push_back({ 0, 0 });
         }
-        return;
+        return true;
     }
     float dd = fmaxf(fmaxf(fabsf(d1.x), fabsf(d1.y)), fmaxf(fabsf(d2.x), fabsf(d2.y)));
     if ((dd <= tol && (!smooth || depth >= 1)) || depth >= 9) {
+        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
+        if (smooth && !tt::try_vec_grow(*smooth, smooth->size() + 1)) return false;
+        if (smooth && tan && !tt::try_vec_grow(*tan, tan->size() + 1)) return false;
         out.push_back(p3);
         if (smooth) {
             if (is_last) {
@@ -174,20 +221,26 @@ static void simplify_bezier_rec(std::vector<Pt> &out, std::vector<uint8_t> *smoo
                 if (tan) tan->push_back(ok ? t : Pt{ 0, 0 });
             }
         }
-        return;
+        return true;
     }
     Pt q0 = (p0 + p1) * 0.5f, q1 = (p1 + p2) * 0.5f, q2 = (p2 + p3) * 0.5f;
     Pt r0 = (q0 + q1) * 0.5f, r1 = (q1 + q2) * 0.5f;
     Pt m = (r0 + r1) * 0.5f;
-    simplify_bezier_rec(out, smooth, tan, p0, q0, r0, m, tol, depth + 1, metric, false);
-    simplify_bezier_rec(out, smooth, tan, m, r1, q2, p3, tol, depth + 1, metric, is_last);
+    return simplify_bezier_rec(out, smooth, tan, p0, q0, r0, m, tol, depth + 1, metric, false) &&
+           simplify_bezier_rec(out, smooth, tan, m, r1, q2, p3, tol, depth + 1, metric, is_last);
 }
-static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol,
+static bool simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol,
                             std::vector<uint8_t> *smooth = nullptr, std::vector<Pt> *tan = nullptr, const Mat *metric = nullptr)
 {
-    if (smooth && smooth->size() < out.size()) smooth->resize(out.size(), 0);
-    if (tan && tan->size() < out.size()) tan->resize(out.size(), { 0, 0 });
-    simplify_bezier_rec(out, smooth, tan, p0, p1, p2, p3, tol, 0, metric, true);
+    if (smooth && smooth->size() < out.size()) {
+        if (!tt::try_vec_grow(*smooth, out.size())) return false;
+        smooth->resize(out.size(), 0);
+    }
+    if (tan && tan->size() < out.size()) {
+        if (!tt::try_vec_grow(*tan, out.size())) return false;
+        tan->resize(out.size(), { 0, 0 });
+    }
+    return simplify_bezier_rec(out, smooth, tan, p0, p1, p2, p3, tol, 0, metric, true);
 }
 void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points, bool pow2, const Mat *metric)
 {
@@ -200,6 +253,7 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
         Poly cur;
         cur.filled = f.filled;
         cur.closed = f.closed;
+        if (!tt::try_vec_grow(cur.p, 1)) return;
         cur.p.push_back(start);
         bool split = false;
         bool prev_has_tan = false, prev_curve = false;
@@ -222,8 +276,8 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                     cur_has_tout = unit_dir(end - b, cur_tout) || unit_dir(end - a, cur_tout) || unit_dir(end - last, cur_tout);
                 }
                 if (unstroked) {}
-                else if (pow2) simplify_bezier(cur.p, last, a, b, end, tol, for_stroke ? &cur.smooth : nullptr, for_stroke ? &cur.tan : nullptr, metric);
-                else flatten_bezier(cur.p, for_stroke ? &cur.smooth : nullptr, last, a, b, end, tol, metric);
+                else if (pow2) { if (!simplify_bezier(cur.p, last, a, b, end, tol, for_stroke ? &cur.smooth : nullptr, for_stroke ? &cur.tan : nullptr, metric)) return; }
+                else { if (!flatten_bezier(cur.p, for_stroke ? &cur.smooth : nullptr, last, a, b, end, tol, metric)) return; }
                 i += 3;
             } else {
                 if (i >= f.pts.size()) break;
@@ -231,18 +285,19 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 if (!unstroked) {
                     cur_has_tin = cur_has_tout = unit_dir(end - last, cur_tin);
                     cur_tout = cur_tin;
+                    if (!tt::try_vec_grow(cur.p, cur.p.size() + 1)) return;
                     cur.p.push_back(end);
-                    if (!cur.smooth.empty()) cur.smooth.push_back(0);
-                    if (!cur.tan.empty()) cur.tan.push_back({ 0, 0 });
+                    if (!cur.smooth.empty()) { if (!tt::try_vec_grow(cur.smooth, cur.smooth.size() + 1)) return; cur.smooth.push_back(0); }
+                    if (!cur.tan.empty()) { if (!tt::try_vec_grow(cur.tan, cur.tan.size() + 1)) return; cur.tan.push_back({ 0, 0 }); }
                 }
                 i++;
             }
             if (!unstroked) {
                 if (for_stroke && prev_has_tan && cur_has_tin && (prev_curve || cur_curve) && dot(prev_tout, cur_tin) > 0.9999f) {
-                    if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                    if (cur.smooth.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.smooth, cur.p.size())) return; cur.smooth.resize(cur.p.size(), 0); }
                     cur.smooth[jidx] = 1;
                     if (pow2) {
-                        if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                        if (cur.tan.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.tan, cur.p.size())) return; cur.tan.resize(cur.p.size(), { 0, 0 }); }
                         cur.tan[jidx] = prev_tout;
                     }
                 }
@@ -251,51 +306,67 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
             }
             if (unstroked) {
                 /* the stroke breaks here: what came before is an open piece */
-                if (cur.p.size() > 1) { cur.closed = false; out.push_back(cur); }
-                cur.p.clear();
-                cur.smooth.clear();
-                cur.tan.clear();
+                if (cur.p.size() > 1) {
+                    cur.closed = false;
+                    if (!tt::try_vec_grow(out, out.size() + 1)) return;
+                    out.push_back(std::move(cur));
+                    cur = Poly{};
+                    cur.filled = f.filled;
+                    cur.closed = f.closed;
+                } else {
+                    cur.p.clear();
+                    cur.smooth.clear();
+                    cur.tan.clear();
+                }
+                if (!tt::try_vec_grow(cur.p, 1)) return;
                 cur.p.push_back(end);
                 split = true;
                 prev_has_tan = false; prev_curve = false;
             }
             last = end;
-            if (total + cur.p.size() > max_points) { out.push_back(std::move(cur)); return; }
+            if (total + cur.p.size() > max_points) {
+                if (tt::try_vec_grow(out, out.size() + 1)) out.push_back(std::move(cur));
+                return;
+            }
         }
         if (split) {
             cur.closed = false;
-            if (f.closed) cur.p.push_back(start);   /* the implicit closing line */
+            if (f.closed) {
+                if (!tt::try_vec_grow(cur.p, cur.p.size() + 1)) return;
+                cur.p.push_back(start);   /* the implicit closing line */
+            }
         } else if (for_stroke && f.closed && cur.p.size() > 1) {
             /* closing segment from last to start if not already closed at start */
             Pt close_tan = { 0, 0 };
             bool has_close = unit_dir(start - last, close_tan);
             if (has_close) {
                 if (prev_has_tan && prev_curve && dot(prev_tout, close_tan) > 0.9999f) {
-                    if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                    if (cur.smooth.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.smooth, cur.p.size())) return; cur.smooth.resize(cur.p.size(), 0); }
                     cur.smooth.back() = 1;
                     if (pow2) {
-                        if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                        if (cur.tan.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.tan, cur.p.size())) return; cur.tan.resize(cur.p.size(), { 0, 0 }); }
                         cur.tan.back() = prev_tout;
                     }
                 }
                 if (first_has_tan && first_curve && dot(close_tan, first_tin) > 0.9999f) {
-                    if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                    if (cur.smooth.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.smooth, cur.p.size())) return; cur.smooth.resize(cur.p.size(), 0); }
                     cur.smooth[0] = 1;
                     if (pow2) {
-                        if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                        if (cur.tan.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.tan, cur.p.size())) return; cur.tan.resize(cur.p.size(), { 0, 0 }); }
                         cur.tan[0] = close_tan;
                     }
                 }
             } else if (prev_has_tan && first_has_tan && (prev_curve || first_curve) && dot(prev_tout, first_tin) > 0.9999f) {
-                if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                if (cur.smooth.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.smooth, cur.p.size())) return; cur.smooth.resize(cur.p.size(), 0); }
                 cur.smooth[0] = 1;
                 if (pow2) {
-                    if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                    if (cur.tan.size() < cur.p.size()) { if (!tt::try_vec_grow(cur.tan, cur.p.size())) return; cur.tan.resize(cur.p.size(), { 0, 0 }); }
                     cur.tan[0] = prev_tout;
                 }
             }
         }
         total += cur.p.size();
+        if (!tt::try_vec_grow(out, out.size() + 1)) return;
         out.push_back(std::move(cur));
     }
 }
@@ -919,7 +990,7 @@ static HRESULT emit_path(const Path &path, const Mat *xf, bool lines_only, float
                     size_t npts = 0;
                     {
                         std::vector<Pt> pts;
-                        simplify_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
+                        if (!simplify_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f)) return E_OUTOFMEMORY;
                         npts = pts.size();
                         if (npts) {
                             size_t cb = 0;
@@ -1311,22 +1382,22 @@ template <class D, class I> struct Geom : Com<D, I> {
 
 struct RectGeometry final : Geom<RectGeometry, ID2D1RectangleGeometry> {
     D2D1_RECT_F r;
-    RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); core.simple = true; }
+    RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { core.simple = true; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
-    void WINAPI GetRect(D2D1_RECT_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = r; }
+    void WINAPI GetRect(D2D1_RECT_F *out) override { if (out) tt_poke_copy(out, &r, sizeof r); }
     float stroke_hit_tol(float tol) const override { return fabsf(tol); }
 };
 struct RoundedRectGeometry final : Geom<RoundedRectGeometry, ID2D1RoundedRectangleGeometry> {
     D2D1_ROUNDED_RECT r;
-    RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { path_rounded_rect(core.path, r); core.simple = true; }
+    RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { core.simple = true; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RoundedRectangleGeometry }); }
-    void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = r; }
+    void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { if (out) tt_poke_copy(out, &r, sizeof r); }
 };
 struct EllipseGeometry final : Geom<EllipseGeometry, ID2D1EllipseGeometry> {
     D2D1_ELLIPSE e;
-    EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { path_ellipse(core.path, e); core.simple = true; }
+    EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { core.simple = true; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1EllipseGeometry }); }
-    void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = e; }
+    void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { if (out) tt_poke_copy(out, &e, sizeof e); }
 };
 struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
     FallibleVec<ID2D1Geometry *> src;
@@ -1616,7 +1687,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
         FLock l(factory);
         if (!check_open()) return;
         size_t before = fig().segs.size();
-        path_arc(fig(), fig().pts.back(), av);
+        if (!try_path_arc(fig(), fig().pts.back(), av)) { error = E_OUTOFMEMORY; return; }
         for (size_t i = before; i < fig().segs.size(); i++) fig().segs[i] |= flag();
         segments++;
     }
@@ -1711,22 +1782,34 @@ HRESULT WINAPI Sink::Close()
 }
 }
 
+static bool try_copy_figure(const Figure &src, Figure &dst)
+{
+    if (!tt::try_vec_grow(dst.pts, src.pts.size()) || !tt::try_vec_grow(dst.segs, src.segs.size())) return false;
+    dst.pts.assign(src.pts.begin(), src.pts.end());
+    dst.segs.assign(src.segs.begin(), src.segs.end());
+    dst.filled = src.filled;
+    dst.closed = src.closed;
+    return true;
+}
 HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out)
 {
     auto *g = new (std::nothrow) RectGeometry(f, r);
     if (!g) return E_OUTOFMEMORY;
+    if (!try_path_rect(g->core.path, r)) { g->Release(); return E_OUTOFMEMORY; }
     return d2d_publish_out(out, g);
 }
 HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out)
 {
     auto *g = new (std::nothrow) RoundedRectGeometry(f, r);
     if (!g) return E_OUTOFMEMORY;
+    if (!try_path_rounded_rect(g->core.path, r)) { g->Release(); return E_OUTOFMEMORY; }
     return d2d_publish_out(out, g);
 }
 HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out)
 {
     auto *g = new (std::nothrow) EllipseGeometry(f, e);
     if (!g) return E_OUTOFMEMORY;
+    if (!try_path_ellipse(g->core.path, e)) { g->Release(); return E_OUTOFMEMORY; }
     return d2d_publish_out(out, g);
 }
 HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out)
@@ -1753,7 +1836,14 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
         if (!gi) { grp->Release(); return E_INVALIDARG; }
         if (gi->factory != f) { geometry_release(gi); grp->Release(); return D2DERR_WRONG_FACTORY; }
         if (gi->is_ready()) {
-            for (const Figure &fig : gi->path.figs) grp->core.path.figs.push_back(fig);
+            if (!tt::try_vec_grow(grp->core.path.figs, grp->core.path.figs.size() + gi->path.figs.size())) {
+                geometry_release(gi); grp->Release(); return E_OUTOFMEMORY;
+            }
+            for (const Figure &fig : gi->path.figs) {
+                Figure copy;
+                if (!try_copy_figure(fig, copy)) { geometry_release(gi); grp->Release(); return E_OUTOFMEMORY; }
+                grp->core.path.figs.push_back(std::move(copy));
+            }
         }
         if (!grp->src.push_back(static_cast<ID2D1Geometry *>(gi->self))) { geometry_release(gi); grp->Release(); return E_OUTOFMEMORY; }
     }
@@ -1769,7 +1859,15 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
     auto *x = new (std::nothrow) XformGeometry(f, src, m);
     if (!x) { geometry_release(gi); return E_OUTOFMEMORY; }
     if (gi->is_ready() && !gi->path.figs.empty()) {
-        x->core.path = gi->path;
+        if (!tt::try_vec_grow(x->core.path.figs, gi->path.figs.size())) {
+            geometry_release(gi); x->Release(); return E_OUTOFMEMORY;
+        }
+        x->core.path.fill_mode = gi->path.fill_mode;
+        for (const Figure &fig : gi->path.figs) {
+            Figure copy;
+            if (!try_copy_figure(fig, copy)) { geometry_release(gi); x->Release(); return E_OUTOFMEMORY; }
+            x->core.path.figs.push_back(std::move(copy));
+        }
         x->core.simple = gi->simple;
         path_transform(x->core.path, m);
         x->synced = 1;

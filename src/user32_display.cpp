@@ -153,67 +153,62 @@ static WINAPI TT_NOSP HMONITOR tt_MonitorFromPoint(POINT p, DWORD f)
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
  * (ERROR_INVALID_MONITOR_HANDLE), then accepts exactly sizeof(MONITORINFO) or the EX size of the
  * call's character set (GetMonitorInfoA passes anything but MONITORINFOEXA on to the W call). */
-static WINAPI __attribute__((noinline)) BOOL get_monitor_info_w_inner(HMONITOR h, MONITORINFOEXW *mi, DWORD sz)
+static BOOL get_monitor_info_impl(HMONITOR h, void *mi, bool ansi)
 {
     int i = monitor_index(h);
     bool vis = is_interactive_winsta();
-    if (i < 0 || i >= (vis ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    if (i < 0 || i >= (vis ? tt_wl_monitor_count() : 1)) {
+        tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */);
+        return FALSE;
+    }
+    DWORD sz = 0;
+    if (!mi || !tt_peek_copy(&sz, mi, sizeof sz)) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
+    bool ex_a = ansi && sz == sizeof(MONITORINFOEXA);
+    if (!ex_a && sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(mi, sz)) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
+    MONITORINFOEXW w = {};
+    w.cbSize = sz;
     if (!vis) {   /* a non-interactive window station (a service's): one virtual 1024x768 primary, "WinDisc" (services:service:170) */
         static const WCHAR windisc[32] = { 'W', 'i', 'n', 'D', 'i', 's', 'c' };
-        mi->rcMonitor = mi->rcWork = RECT{ 0, 0, 1024, 768 };
-        mi->dwFlags = 1 /* MONITORINFOF_PRIMARY */;
-        if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, windisc, sizeof windisc);
+        w.rcMonitor = w.rcWork = RECT{ 0, 0, 1024, 768 };
+        w.dwFlags = 1 /* MONITORINFOF_PRIMARY */;
+        memcpy(w.szDevice, windisc, sizeof windisc);
+    } else {
+        struct { int i; RECT r; tt_monitor *m; } a = tt_one_monitor_list([&] {
+            int k = monitor_index(h);
+            return decltype(a){ k, monitor_rect(k), tt_wl_monitor(k) };
+        });
+        if (a.i < 0) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }   /* unplugged meanwhile */
+        w.rcMonitor = w.rcWork = a.r;
+        w.dwFlags = a.m->primary ? 1 : 0;
+        memcpy(w.szDevice, a.m->device, 64);
+    }
+    if (ex_a) {
+        MONITORINFOEXA out = {};
+        out.cbSize = sz;
+        out.rcMonitor = w.rcMonitor;
+        out.rcWork = w.rcWork;
+        out.dwFlags = w.dwFlags;
+        int wn = 0;
+        while (wn < 32 && w.szDevice[wn]) wn++;
+        if (wn > 0) tt_utf16_to_acp(w.szDevice, wn, out.szDevice, 31);
+        if (!tt_poke_copy(mi, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
-    struct { int i; RECT r; tt_monitor *m; } a = tt_one_monitor_list([&] {
-        int k = monitor_index(h);
-        return decltype(a){ k, monitor_rect(k), tt_wl_monitor(k) };
-    });
-    if (a.i < 0) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }   /* unplugged meanwhile */
-    mi->rcMonitor = mi->rcWork = a.r;
-    mi->dwFlags = a.m->primary ? 1 : 0;
-    if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, a.m->device, 64);
+    if (!tt_poke_copy(mi, &w, sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
-static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_monitor_info_a_ex_ms(HMONITOR h, MONITORINFOEXA *mi)
-{
-    MONITORINFOEXW w;
-    w.cbSize = sizeof w;
-    if (!get_monitor_info_w_inner(h, &w, sizeof w)) return FALSE;
-    mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
-    memset(mi->szDevice, 0, sizeof mi->szDevice);
-    tt_utf16_to_acp(w.szDevice, -1, mi->szDevice, 32);
-    return TRUE;
-}
-static WINAPI __attribute__((noinline)) BOOL monitor_handle_valid_ms(HMONITOR h)
-{
-    int i = monitor_index(h);
-    return i >= 0 && i < (is_interactive_winsta() ? tt_wl_monitor_count() : 1);
-}
-static WINAPI TT_NOSP BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
-{
-    if (__builtin_expect(!monitor_handle_valid_ms(h), 0)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
-    NTSTATUS pst = 0;
-    if (__builtin_expect(!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DWORD sz = mi->cbSize;
-    if (__builtin_expect(sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (__builtin_expect(!tt_probe_write_range(mi, sz, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    return get_monitor_info_w_inner(h, mi, sz);
-}
-static WINAPI TT_NOSP BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
-{
-    if (__builtin_expect(!monitor_handle_valid_ms(h), 0)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
-    NTSTATUS pst = 0;
-    if (__builtin_expect(!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DWORD sz = mi->cbSize;
-    if (sz != sizeof(MONITORINFOEXA)) {
-        if (__builtin_expect(sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (__builtin_expect(!tt_probe_write_range(mi, sz, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        return get_monitor_info_w_inner(h, (MONITORINFOEXW *)mi, sz);
-    }
-    if (__builtin_expect(!tt_probe_write_range(mi, sizeof(MONITORINFOEXA), &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    return get_monitor_info_a_ex_ms(h, mi);
-}
+static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi) { return get_monitor_info_impl(h, mi, false); }
+static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi) { return get_monitor_info_impl(h, mi, true); }
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
 static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn fn, LPARAM lp)
 {
@@ -222,10 +217,7 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
         return FALSE;
     }
     RECT cr = {};
-    if (clip) {
-        if (!tt_mem_readable(clip, sizeof cr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(&cr, clip, sizeof cr);
-    }
+    if (clip && !tt_peek_copy(&cr, clip, sizeof cr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     RECT dc_dev = {};
     POINT screen_org = { 0, 0 };
     if (dc) {
@@ -1098,7 +1090,7 @@ static inline bool poke_dm_driver_extra_zero(WORD *p)
     return tt_poke_copy(p, &zero, sizeof zero);
 }
 /* the non-Ex forms reset dmDriverExtra to 0 (the Ex forms leave it; Wine's monitor tests) */
-static WINAPI TT_NOSP LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f)
+static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f)
 {
     if (dm && !poke_dm_driver_extra_zero(&dm->dmDriverExtra)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
     return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL);
@@ -1694,8 +1686,7 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
 {
     if (!h) return 31;   /* ERROR_GEN_FAILURE, as DisplayConfigGetDeviceInfo */
     DC_HEADER hdr;
-    if (!tt_mem_readable(h, sizeof hdr)) return ERROR_NOACCESS;
-    memcpy(&hdr, h, sizeof hdr);
+    if (!tt_peek_copy(&hdr, h, sizeof hdr)) return ERROR_NOACCESS;
     if (hdr.size < sizeof hdr) return ERROR_INVALID_PARAMETER;
     static const struct { UINT type, size; } specs[] = {
         { (UINT)-4, 24 }, /* SET_SOURCE_DPI_SCALE */
@@ -1715,7 +1706,7 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
     int n = tt_wl_monitor_count();
     if (hdr.id >= (UINT)n) return ERROR_INVALID_PARAMETER;
     UINT32 val = 0;
-    memcpy(&val, (const uint8_t *)h + sizeof hdr, sizeof val);
+    if (!tt_peek_copy(&val, (const uint8_t *)h + sizeof hdr, sizeof val)) return ERROR_NOACCESS;
     switch (hdr.type) {
     case (UINT)-4: {   /* DISPLAYCONFIG_DEVICE_INFO_SET_SOURCE_DPI_SCALE */
         int step = (int)val, max_step = dc_max_dpi_step((int)hdr.id);
@@ -1758,17 +1749,15 @@ static UINT32 proc_orientation_pref;
 static WINAPI BOOL tt_GetAutoRotationState(UINT32 *state)
 {
     if (!state) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(state, sizeof(UINT32))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 v = 0x10u /* AR_NOSENSOR */ | 0x20u /* AR_NOT_SUPPORTED */ | (tt_wl_monitor_count() > 1 ? 0x8u /* AR_MULTIMON */ : 0u);
-    memcpy(state, &v, sizeof v);
+    if (!tt_poke(state, v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetDisplayAutoRotationPreferences(UINT32 *orientation)
 {
     if (!orientation) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(orientation, sizeof(UINT32))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 v = __atomic_load_n(&proc_orientation_pref, __ATOMIC_RELAXED);
-    memcpy(orientation, &v, sizeof v);
+    if (!tt_poke(orientation, v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetDisplayAutoRotationPreferences(UINT32 orientation)
@@ -3077,8 +3066,9 @@ static bool spi_check_size(UINT a, UINT ui, void *p, bool ansi, UINT *size)
         bool no_gle_null = (a == 0x29 || a == 0x2B || a == 0x2D || a == 0x42 || a == 0x48);
         bool no_gle_size = no_gle_null || (a == 0x32 || a == 0x34 || a == 0x36 || a == 0x3A || a == 0x3C || a == 0x40);
         if (!p) { if (!no_gle_null) tt_set_last_error(ERROR_NOACCESS_); return false; }
-        if (!tt_mem_readable(p, sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        UINT sz = *(const UINT *)p, want = ansi ? e.a : e.w, old = ansi ? e.a_old : e.w_old;
+        UINT sz = 0;
+        if (!tt_peek_copy(&sz, p, sizeof sz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        UINT want = ansi ? e.a : e.w, old = ansi ? e.a_old : e.w_old;
         if ((sz != want && (!old || sz != old)) || (e.get == 0x74 && ui != sz)) { if (!no_gle_size) tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (a == e.get ? !tt_mem_writable(p, sz) : !tt_mem_readable(p, sz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         *size = sz;
@@ -3241,9 +3231,9 @@ static BOOL access_struct(UINT a, void *p)
         DWORD tmp[6];
         if (a == s.get) {
             pthread_mutex_lock(&access_lock); memcpy(tmp, s.v, s.n * 4); pthread_mutex_unlock(&access_lock);
-            memcpy(f, tmp, s.n * 4);
+            if (!tt_poke_copy(f, tmp, s.n * 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         } else {
-            memcpy(tmp, f, s.n * 4);
+            if (!tt_peek_copy(tmp, f, s.n * 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
             pthread_mutex_lock(&access_lock); memcpy(s.v, tmp, s.n * 4); pthread_mutex_unlock(&access_lock);
         }
         return TRUE;
@@ -3375,14 +3365,12 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     };
     auto spi_get_u32 = [&](auto &slot) -> BOOL {
         using T = std::remove_reference_t<decltype(slot)>;
-        if (!p || !tt_mem_writable(p, sizeof(T))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         T v = __atomic_load_n(&slot, __ATOMIC_RELAXED);   /* the scalars are stored atomically, without access_lock */
-        *(T *)p = v;
+        if (!p || !tt_poke_copy(p, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     };
     auto spi_get_const = [&](DWORD v) -> BOOL {
-        if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(DWORD *)p = v;
+        if (!p || !tt_poke_copy(p, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     };
     switch (a) {
@@ -3394,17 +3382,17 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         maybe_broadcast();
         return TRUE;
     case 0x03: /* SPI_GETMOUSE */
-        if (!p || !tt_mem_writable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        if (!p) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         {
             int mv[3];
             pthread_mutex_lock(&access_lock); memcpy(mv, spi_mouse, sizeof mv); pthread_mutex_unlock(&access_lock);
-            memcpy(p, mv, sizeof mv);
+            if (!tt_poke_copy(p, mv, sizeof mv)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         }
         return TRUE;
     case 0x04: /* SPI_SETMOUSE */
-        if (!p || !tt_mem_readable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         {
-            int mv[3]; memcpy(mv, p, sizeof mv);
+            int mv[3];
+            if (!p || !tt_peek_copy(mv, p, sizeof mv)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             /* Win10 1709+ / Win11 26100: SPI_GETMOUSE clamps non-zero acceleration to 1 while registry keeps raw value */
             int store[3] = { mv[0], mv[1], mv[2] ? 1 : 0 };
             pthread_mutex_lock(&access_lock); memcpy(spi_mouse, store, sizeof store); pthread_mutex_unlock(&access_lock);
@@ -3430,18 +3418,24 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     }
     case 0x10: /* SPI_GETSCREENSAVEACTIVE: Win7..Win11 26100 returns FALSE unless SCRNSAVE.EXE is configured (sysparams.c:1019) */
-        if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(DWORD *)p = (__atomic_load_n(&spi_ss_active, __ATOMIC_RELAXED) && spi_has_screensaver()) ? TRUE : FALSE;
+        {
+            DWORD v = (__atomic_load_n(&spi_ss_active, __ATOMIC_RELAXED) && spi_has_screensaver()) ? TRUE : FALSE;
+            if (!p || !tt_poke_copy(p, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        }
         return TRUE;
     case 0x12: /* SPI_GETGRIDGRANULARITY: writes 0 and fails with ERROR_INVALID_SPI_VALUE on Win11 */
-        if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(DWORD *)p = 0;
+        {
+            DWORD z = 0;
+            if (!p || !tt_poke_copy(p, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        }
         tt_set_last_error(1439 /* ERROR_INVALID_SPI_VALUE */);
         return FALSE;
     case 0x23: /* SPI_GETFASTTASKSWITCH */ return spi_get_const(TRUE);
     case 0x59: /* SPI_GETDEFAULTINPUTLANG */
-        if (!p || !tt_mem_writable(p, sizeof(void *))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(uintptr_t *)p = 0x04090409u;
+        {
+            uintptr_t lang = 0x04090409u;
+            if (!p || !tt_poke_copy(p, &lang, sizeof lang)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        }
         return TRUE;
     case 0x5E: /* SPI_GETMOUSETRAILS */ return spi_get_const(0);
     case 0x70: /* SPI_GETMOUSESPEED */ return spi_get_const(10);
@@ -3450,8 +3444,10 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (sizeof(void *) == 4) { tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */); return FALSE; }
         return spi_get_const(5000);
     case 0x30: /* SPI_GETWORKAREA */
-        if (!p || !tt_mem_writable(p, sizeof(RECT))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(RECT *)p = is_interactive_winsta() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 };
+        {
+            RECT rc = is_interactive_winsta() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 };
+            if (!p || !tt_poke_copy(p, &rc, sizeof rc)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        }
         return TRUE;
     case 0x0A: /* SPI_GETKEYBOARDSPEED */ return spi_get_u32(spi_kbd_speed);
     case 0x0B: /* SPI_SETKEYBOARDSPEED */
@@ -3486,12 +3482,12 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     }
     case 0x29: { /* SPI_GETNONCLIENTMETRICS (W; the A form converts in SystemParametersInfoA) */
         BYTE w[504]; fill_ncm_w(w);
-        memcpy((BYTE *)p + 4, w + 4, sz - 4);
+        if (!tt_poke_copy((BYTE *)p + 4, w + 4, sz - 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     case 0x2A: { /* SPI_SETNONCLIENTMETRICS (W; the A form converts in SystemParametersInfoA) */
         BYTE in[504] = {};
-        memcpy(in, p, sz);
+        if (!tt_peek_copy(in, p, sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         int iv[5], sm[2], mn[2], pad = 0;
         LOGFONTW lfCap{}, lfSm{}, lfMn{}, lfSt{}, lfMsg{};
         memcpy(iv, in + 4, sizeof iv);
@@ -3550,13 +3546,18 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     }
     case 0x1F: { /* SPI_GETICONTITLELOGFONT */
-        if (!p || !tt_mem_writable(p, sizeof(LOGFONTW))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        LOGFONTW lf; icon_font(&lf); memcpy(p, &lf, sizeof lf);
+        LOGFONTW lf; icon_font(&lf);
+        if (!p || !tt_poke_copy(p, &lf, sizeof lf)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
-    case 0x2D: /* SPI_GETICONMETRICS (W) */ fill_iconmetrics_w((BYTE *)p); return TRUE;
+    case 0x2D: { /* SPI_GETICONMETRICS (W) */
+        BYTE im[108]; fill_iconmetrics_w(im);
+        if (!tt_poke_copy((BYTE *)p + 4, im + 4, 104)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
     case 0x2E: { /* SPI_SETICONMETRICS (W; the A form converts in SystemParametersInfoA) */
-        BYTE im[108]; memcpy(im, p, sizeof im);
+        BYTE im[108];
+        if (!tt_peek_copy(im, p, sizeof im)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         int v[3]; memcpy(v, im + 4, sizeof v);
         set_icon_spacing(0x0D, v[0], f); set_icon_spacing(0x18, v[1], f);
         __atomic_store_n(&spi_title_wrap, v[2] ? 1u : 0u, __ATOMIC_RELAXED);
@@ -3585,11 +3586,12 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     case 0x2B: { /* SPI_GETMINIMIZEDMETRICS { cbSize, iWidth, iHorzGap, iVertGap, iArrange } */
         int mv[4]; mm_snapshot(mv);
-        memcpy((int *)p + 1, mv, sizeof mv);
+        if (!tt_poke_copy((int *)p + 1, mv, sizeof mv)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     case 0x2C: { /* SPI_SETMINIMIZEDMETRICS */
-        int in[4]; memcpy(in, (const int *)p + 1, sizeof in);
+        int in[4];
+        if (!tt_peek_copy(in, (const int *)p + 1, sizeof in)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         int mv[4] = { std::max(0, in[0]), std::max(0, in[1]), std::max(0, in[2]), in[3] & 0xf };
         pthread_mutex_lock(&access_lock);
         ncm_ensure_init_locked();
@@ -3606,22 +3608,44 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         maybe_broadcast();
         return TRUE;
     }
-    case 0x48: /* SPI_GETANIMATION: no minimize/restore animation */ ((int *)p)[1] = 0; return TRUE;
+    case 0x48: { /* SPI_GETANIMATION: no minimize/restore animation */
+        int z = 0;
+        if (!tt_poke_copy((int *)p + 1, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
     case 0x42: { /* SPI_GETHIGHCONTRAST: { cbSize, dwFlags, lpszDefaultScheme } */
         pthread_mutex_lock(&access_lock); DWORD hc = access_highcontrast; pthread_mutex_unlock(&access_lock);
-        ((DWORD *)p)[1] = hc;
-        *(void **)((BYTE *)p + 8) = NULL;   /* bug: written at offset sizeof(void *), over dwFlags on i386 */
+        void *zptr = NULL;   /* bug: written at offset sizeof(void *), over dwFlags on i386 */
+        if (!tt_poke_copy((DWORD *)p + 1, &hc, sizeof hc) || !tt_poke_copy((BYTE *)p + 8, &zptr, sizeof zptr)) {
+            tt_set_last_error(ERROR_NOACCESS_);
+            return FALSE;
+        }
         return TRUE;
     }
     case 0x43: { /* SPI_SETHIGHCONTRAST */
-        DWORD hc = ((DWORD *)p)[1];
+        DWORD hc = 0;
+        if (!tt_peek_copy(&hc, (const DWORD *)p + 1, sizeof hc)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         pthread_mutex_lock(&access_lock); access_highcontrast = hc; pthread_mutex_unlock(&access_lock);
         maybe_broadcast();
         return TRUE;
     }
-    case 0x3E: /* SPI_GETSERIALKEYS: not available */ memset((BYTE *)p + 4, 0, sz - 4); return TRUE;
-    case 0x40: /* SPI_GETSOUNDSENTRY: available, off */ memset((BYTE *)p + 4, 0, sz - 4); ((DWORD *)p)[1] = 2 /* SSF_AVAILABLE */; return TRUE;
-    case 0x74: /* SPI_GETAUDIODESCRIPTION { cbSize, Enabled, Locale } */ ((DWORD *)p)[1] = 0; ((DWORD *)p)[2] = 0; return TRUE;
+    case 0x3E: { /* SPI_GETSERIALKEYS: not available */
+        BYTE z[56] = {};
+        if (!tt_poke_copy((BYTE *)p + 4, z, sz - 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
+    case 0x40: { /* SPI_GETSOUNDSENTRY: available, off */
+        BYTE ss[56] = {};
+        DWORD avail = 2 /* SSF_AVAILABLE */;
+        memcpy(ss, &avail, sizeof avail);
+        if (!tt_poke_copy((BYTE *)p + 4, ss, sz - 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
+    case 0x74: { /* SPI_GETAUDIODESCRIPTION { cbSize, Enabled, Locale } */
+        DWORD ad[2] = { 0, 0 };
+        if (!tt_poke_copy((DWORD *)p + 1, ad, sizeof ad)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
     case 0x4A: /* SPI_GETFONTSMOOTHING */ return spi_get_u32(spi_font_smooth);
     case 0x4B: /* SPI_SETFONTSMOOTHING */
         __atomic_store_n(&spi_font_smooth, b ? TRUE : FALSE, __ATOMIC_RELAXED);
@@ -3802,26 +3826,26 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
                 const char *src = abuf ? abuf : "";
                 size_t len = strlen(src);
                 size_t copy_len = std::min<size_t>((size_t)b - 1, len);
-                if (!tt_mem_writable(p, copy_len + 1)) {
+                const char nul = '\0';
+                if ((copy_len && !tt_poke_copy(p, src, copy_len)) || !tt_poke_copy((char *)p + copy_len, &nul, 1)) {
                     free(abuf);
                     tt_set_last_error(ERROR_NOACCESS_);
                     return FALSE;
                 }
-                if (copy_len) memcpy(p, src, copy_len);
-                ((char *)p)[copy_len] = '\0';
                 free(abuf);
             } else {
                 size_t len = 0;
                 if (wbuf) while (wbuf[len]) len++;
                 size_t copy_len = std::min<size_t>((size_t)b - 1, len);
                 size_t bytes = 0;
-                if (!tt::checked_mul(copy_len + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(p, bytes)) {
+                const WCHAR wnul = 0;
+                if (!tt::checked_mul(copy_len + 1, sizeof(WCHAR), &bytes) ||
+                    (copy_len && !tt_poke_copy(p, wbuf, copy_len * sizeof(WCHAR))) ||
+                    !tt_poke_copy((WCHAR *)p + copy_len, &wnul, sizeof wnul)) {
                     free(wbuf);
                     tt_set_last_error(ERROR_NOACCESS_);
                     return FALSE;
                 }
-                if (copy_len) memcpy(p, wbuf, copy_len * sizeof(WCHAR));
-                ((WCHAR *)p)[copy_len] = 0;
                 free(wbuf);
             }
         }
@@ -3831,8 +3855,10 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return spi_get_const(2 /* MOUSEWHEEL_ROUTING_MOUSE_POS */);
     case 0x104E:
-        if (!p || !tt_mem_writable(p, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(BOOL *)p = FALSE;
+        {
+            BOOL fval = FALSE;
+            if (!p || !tt_poke_copy(p, &fval, sizeof fval)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        }
         return TRUE;
     default:
         for (const spi_plain &e : spi_plains) {
@@ -3865,8 +3891,12 @@ static WINAPI TT_NOSP BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UIN
 static void logfont_w2a(const BYTE *w, BYTE *a)
 {
     memcpy(a, w, 28);
-    char *u = tt_w2acp((const WCHAR *)(w + 28), -1);   /* LOGFONTA's face name: the ANSI code page */
-    memset(a + 28, 0, 32); snprintf((char *)a + 28, 32, "%s", u); free(u);
+    WCHAR fw[32];
+    memcpy(fw, w + 28, sizeof fw);
+    int wn = 0;
+    while (wn < 32 && fw[wn]) wn++;
+    memset(a + 28, 0, 32);
+    if (wn > 0) tt_utf16_to_acp(fw, wn, (char *)a + 28, 31);   /* LOGFONTA's face name: the ANSI code page */
 }
 static void logfont_a2w(const BYTE *a, BYTE *w)
 {
@@ -3886,13 +3916,13 @@ static WINAPI __attribute__((noinline)) BOOL spi_ansi_logfont(UINT a, UINT b, vo
         memcpy(o + 84, w + 116, 8); logfont_w2a(w + 124, o + 92);
         memcpy(o + 152, w + 216, 8); logfont_w2a(w + 224, o + 160); logfont_w2a(w + 316, o + 220); logfont_w2a(w + 408, o + 280);
         memcpy(o + 340, w + 500, 4);
-        memcpy((BYTE *)p + 4, o + 4, sz - 4);
+        if (!tt_poke_copy((BYTE *)p + 4, o + 4, sz - 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     if (a == 0x2A) {   /* SETNONCLIENTMETRICSA: convert to W */
         if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
         BYTE in[344] = {}, w[504] = {};
-        memcpy(in, p, sz);
+        if (!tt_peek_copy(in, p, sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(UINT *)w = (sz >= 344) ? 504u : 500u;
         memcpy(w + 4, in + 4, 20); logfont_a2w(in + 24, w + 24);
         memcpy(w + 116, in + 84, 8); logfont_a2w(in + 92, w + 124);
@@ -3902,12 +3932,14 @@ static WINAPI __attribute__((noinline)) BOOL spi_ansi_logfont(UINT a, UINT b, vo
     }
     if (a == 0x1F) {
         if (!p || !tt_mem_writable(p, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        BYTE w[92]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, (BYTE *)p); return TRUE;
+        BYTE w[92], o[60]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, o);
+        if (!tt_poke_copy(p, o, sizeof o)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
     }
     if (a == 0x2E) {   /* SETICONMETRICSA: to the W form (LOGFONTA's face name in the ANSI code page) */
         if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
         BYTE in[76], w[108] = {};
-        memcpy(in, p, sizeof in);
+        if (!tt_peek_copy(in, p, sizeof in)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         memcpy(w + 4, in + 4, 40);   /* spacings, wrap, LOGFONT up to the face name */
         char face[33]; memcpy(face, in + 44, 32); face[32] = 0;
         WCHAR fw[32] = {}; tt_acp_to_utf16(face, -1, fw, 31);
@@ -3917,8 +3949,9 @@ static WINAPI __attribute__((noinline)) BOOL spi_ansi_logfont(UINT a, UINT b, vo
     }
     /* a == 0x2D: ICONMETRICSA: 76 bytes */
     if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
-    BYTE w[108]; fill_iconmetrics_w(w);
-    memcpy((BYTE *)p + 4, w + 4, 12); logfont_w2a(w + 16, (BYTE *)p + 16);
+    BYTE w[108], o[76] = {}; fill_iconmetrics_w(w);
+    memcpy(o + 4, w + 4, 12); logfont_w2a(w + 16, o + 16);
+    if (!tt_poke_copy((BYTE *)p + 4, o + 4, 72)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
@@ -3935,10 +3968,9 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
     switch (a) {
     case 0x1F: {   /* SPI_GETICONTITLELOGFONT */
         if (!p) return FALSE;
-        if (!tt_mem_writable(p, sizeof(LOGFONTW))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         LOGFONTW lf; icon_font(&lf);
         sc(&lf.lfHeight);
-        memcpy(p, &lf, sizeof lf);
+        if (!tt_poke_copy(p, &lf, sizeof lf)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     case 0x29: {   /* SPI_GETNONCLIENTMETRICS */
@@ -3959,7 +3991,7 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
             sc((int *)(o + 224)); sc((int *)(o + 316));
             if (sz >= 504) sc((int *)(o + 500));               /* iPaddedBorderWidth */
         }
-        memcpy((BYTE *)p + 4, o + 4, sz - 4);
+        if (!tt_poke_copy((BYTE *)p + 4, o + 4, sz - 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     case 0x2D: {   /* SPI_GETICONMETRICS */
@@ -3969,7 +4001,7 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
         alignas(8) BYTE im_buf[108] = {};
         fill_iconmetrics_w(im_buf);
         int *im = (int *)im_buf; sc(im + 1); sc(im + 2); sc(im + 4);   /* spacing, lfFont.lfHeight (iTitleWrap is a flag) */
-        memcpy((BYTE *)p + 4, im_buf + 4, 104);
+        if (!tt_poke_copy((BYTE *)p + 4, im_buf + 4, 104)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     }

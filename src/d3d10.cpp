@@ -1924,16 +1924,38 @@ static WINAPI HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT o
     return S_OK;
 }
 
-HRESULT WINAPI ScalarView::SetFloat(float val) { return fx_vec_xfer(v, ok, &val, 3, 0, 1, 1, true); }
-HRESULT WINAPI ScalarView::GetFloat(float *val) { return fx_vec_xfer(v, ok, val, 3, 0, 1, 1, false); }
+static HRESULT fx_scalar_set(EffectVarImpl *v, bool ok, uint32_t bits, UINT caller_ty)
+{
+    if (!ok || !v->valid || !v->type) return E_FAIL;
+    size_t avail = 0;
+    BYTE *base = v->storage(&avail);
+    if (!base || avail < 4u) return E_INVALIDARG;
+    fx_write_elem(base, v->type->ty, &bits, caller_ty);
+    v->touch();
+    return S_OK;
+}
+static HRESULT fx_scalar_get(EffectVarImpl *v, bool ok, void *dst, UINT caller_ty)
+{
+    if (!ok || !v->valid || !v->type) return E_FAIL;
+    if (!dst) return E_INVALIDARG;
+    size_t avail = 0;
+    BYTE *base = v->storage(&avail);
+    if (!base || avail < 4u) return E_INVALIDARG;
+    uint32_t out = 0;
+    fx_write_elem((BYTE *)&out, caller_ty, base, v->type->ty);
+    return tt_poke_copy(dst, &out, 4) ? S_OK : E_INVALIDARG;
+}
+
+HRESULT WINAPI ScalarView::SetFloat(float val) { uint32_t bits; memcpy(&bits, &val, 4); return fx_scalar_set(v, ok, bits, 3); }
+HRESULT WINAPI ScalarView::GetFloat(float *val) { return fx_scalar_get(v, ok, val, 3); }
 HRESULT WINAPI ScalarView::SetFloatArray(float *d, UINT off, UINT n) { (void)off; return fx_vec_xfer(v, ok, d, 3, 0, n, 1, true); }
 HRESULT WINAPI ScalarView::GetFloatArray(float *d, UINT off, UINT n) { (void)off; return fx_vec_xfer(v, ok, d, 3, 0, n, 1, false); }
-HRESULT WINAPI ScalarView::SetInt(int val) { return fx_vec_xfer(v, ok, &val, 2, 0, 1, 1, true); }
-HRESULT WINAPI ScalarView::GetInt(int *val) { return fx_vec_xfer(v, ok, val, 2, 0, 1, 1, false); }
+HRESULT WINAPI ScalarView::SetInt(int val) { return fx_scalar_set(v, ok, (uint32_t)val, 2); }
+HRESULT WINAPI ScalarView::GetInt(int *val) { return fx_scalar_get(v, ok, val, 2); }
 HRESULT WINAPI ScalarView::SetIntArray(int *d, UINT off, UINT n) { (void)off; return fx_vec_xfer(v, ok, d, 2, 0, n, 1, true); }
 HRESULT WINAPI ScalarView::GetIntArray(int *d, UINT off, UINT n) { (void)off; return fx_vec_xfer(v, ok, d, 2, 0, n, 1, false); }
-HRESULT WINAPI ScalarView::SetBool(BOOL val) { return fx_vec_xfer(v, ok, &val, 1, 0, 1, 1, true); }
-HRESULT WINAPI ScalarView::GetBool(BOOL *val) { return fx_vec_xfer(v, ok, val, 1, 0, 1, 1, false); }
+HRESULT WINAPI ScalarView::SetBool(BOOL val) { return fx_scalar_set(v, ok, (uint32_t)val, 1); }
+HRESULT WINAPI ScalarView::GetBool(BOOL *val) { return fx_scalar_get(v, ok, val, 1); }
 HRESULT WINAPI ScalarView::SetBoolArray(BOOL *d, UINT off, UINT n) { (void)off; return fx_vec_xfer(v, ok, d, 1, 0, n, 1, true); }
 HRESULT WINAPI ScalarView::GetBoolArray(BOOL *d, UINT off, UINT n) { (void)off; return fx_vec_xfer(v, ok, d, 1, 0, n, 1, false); }
 

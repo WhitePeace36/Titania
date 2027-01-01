@@ -57,21 +57,26 @@ struct InkStyle final : Com<InkStyle, ID2D1InkStyle> {
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1InkStyle });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI TT_NOSP SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
+    void WINAPI GetFactory(ID2D1Factory **f) override
     {
-        if (!m || !tt_mem_readable(m, sizeof *m)) return;
+        if (!f) return;
+        ID2D1Factory *fac = factory;
+        fac->AddRef();
+        if (!tt_poke(f, fac)) fac->Release();
+    }
+    void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
+    {
         D2D1_MATRIX_3X2_F tmp;
-        memcpy(&tmp, m, sizeof tmp);
+        if (!m || !tt_peek_copy(&tmp, m, sizeof tmp)) return;
         FLock l(factory);
         xf = tmp;
     }
     void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) override
     {
-        if (!m || !tt_mem_writable(m, sizeof *m)) return;
+        if (!m) return;
         D2D1_MATRIX_3X2_F tmp;
         { FLock l(factory); tmp = xf; }
-        *m = tmp;
+        tt_poke_copy(m, &tmp, sizeof tmp);
     }
     void WINAPI SetNibShape(UINT32 s) override { FLock l(factory); if (s <= NIB_SQUARE) shape = s; }
     UINT32 WINAPI GetNibShape() override { return shape; }
@@ -93,12 +98,17 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Ink });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI TT_NOSP SetStartPoint(const D2D1_INK_POINT *p) override
+    void WINAPI GetFactory(ID2D1Factory **f) override
     {
-        if (!p || !tt_mem_readable(p, sizeof *p)) return;
+        if (!f) return;
+        ID2D1Factory *fac = factory;
+        fac->AddRef();
+        if (!tt_poke(f, fac)) fac->Release();
+    }
+    void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override
+    {
         D2D1_INK_POINT tmp;
-        memcpy(&tmp, p, sizeof tmp);
+        if (!p || !tt_peek_copy(&tmp, p, sizeof tmp)) return;
         FLock l(factory);
         start = tmp;
     }
@@ -106,7 +116,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     {
         D2D1_INK_POINT tmp;
         { FLock l(factory); tmp = start; }
-        if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = tmp;
+        if (ret) tt_poke_copy(ret, &tmp, sizeof tmp);
         return ret;
     }
     /* [at, at + n) are segments there are */
@@ -116,7 +126,8 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         if (!n) return S_OK;
         if (!readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
         FallibleVec<D2D1_INK_BEZIER_SEGMENT> tmp;
-        if (!tmp.assign(s, n)) return E_OUTOFMEMORY;
+        if (!tmp.resize(n)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(tmp.data(), s, (size_t)n * sizeof *s)) return E_INVALIDARG;
         FLock l(factory);
         if (n > UINT32_MAX - segs.size()) return E_OUTOFMEMORY;
         if (!segs.append(tmp.data(), n)) return E_OUTOFMEMORY;
@@ -138,7 +149,8 @@ struct Ink final : Com<Ink, ID2D1Ink> {
             if (!there(at, n)) return E_INVALIDARG;
         }
         FallibleVec<D2D1_INK_BEZIER_SEGMENT> tmp;
-        if (!tmp.assign(s, n)) return E_OUTOFMEMORY;
+        if (!tmp.resize(n)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(tmp.data(), s, (size_t)n * sizeof *s)) return E_INVALIDARG;
         FLock l(factory);
         if (!there(at, n)) return E_INVALIDARG;
         memcpy(&segs[at], tmp.data(), (size_t)n * sizeof *s);
@@ -146,9 +158,8 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     }
     HRESULT WINAPI SetSegmentAtEnd(const D2D1_INK_BEZIER_SEGMENT *s) override
     {
-        if (!readable(s, 1, 0, sizeof *s)) return E_INVALIDARG;
         D2D1_INK_BEZIER_SEGMENT tmp;
-        memcpy(&tmp, s, sizeof tmp);
+        if (!s || !tt_peek_copy(&tmp, s, sizeof tmp)) return E_INVALIDARG;
         FLock l(factory);
         if (segs.empty()) return E_INVALIDARG;
         segs.back() = tmp;
@@ -165,8 +176,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
             if (!there(at, n)) return E_INVALIDARG;
             if (!tmp.assign(segs.data() + at, n)) return E_OUTOFMEMORY;
         }
-        memcpy(s, tmp.data(), (size_t)n * sizeof *s);
-        return S_OK;
+        return tt_poke_copy(s, tmp.data(), (size_t)n * sizeof *s) ? S_OK : E_INVALIDARG;
     }
     /* the union of the pieces (non-overlapping loops); nothing is written to the sink when it fails */
     HRESULT WINAPI StreamAsGeometry(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
@@ -174,10 +184,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         tt::SelfPin<ID2D1Ink> self_pin(this);
         Mat m = IDENTITY;
-        if (xf) {
-            if (!tt_mem_readable(xf, sizeof *xf)) return E_INVALIDARG;
-            memcpy(&m, xf, sizeof m);
-        }
+        if (xf && !tt_peek_copy(&m, xf, sizeof m)) return E_INVALIDARG;
         HRESULT hr = ink_polys(this, style, nullptr, IDENTITY, 1, nullptr);   /* checks the style */
         if (FAILED(hr)) return hr;
         if (stream_dot(style, m, sink)) return S_OK;
@@ -197,13 +204,14 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_INVALIDARG;
         Mat m = IDENTITY;
-        if (xf) {
-            if (!tt_mem_readable(xf, sizeof *xf)) return E_INVALIDARG;
-            memcpy(&m, xf, sizeof m);
-        }
+        if (xf && !tt_peek_copy(&m, xf, sizeof m)) return E_INVALIDARG;
         std::vector<Poly> polys;
         HRESULT hr = ink_polys(this, style, nullptr, m, 0.25f, &polys, true);
-        if (SUCCEEDED(hr)) { D2D1_RECT_F res; poly_bounds(polys, &res); *r = res; }
+        if (SUCCEEDED(hr)) {
+            D2D1_RECT_F res;
+            poly_bounds(polys, &res);
+            if (!tt_poke_copy(r, &res, sizeof res)) return E_INVALIDARG;
+        }
         return hr;
     }
     /* ink without segments as Windows streams it: the nib at the start point, a square once or a circle (four Beziers)
@@ -593,7 +601,13 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (QiScope *qs = t_qi_top.get(); SUCCEEDED(hr) && *piid == IID_ID2D1Image && qs) { qs->token = *out; qs->net_refs = 1; }
         return hr;
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override
+    {
+        if (!f) return;
+        ID2D1Factory *fac = dev->factory;
+        fac->AddRef();
+        if (!tt_poke(f, fac)) fac->Release();
+    }
     /* the cache goes while it can be decoded again; it is not drawn until reclaimed, which never finds it lost */
     HRESULT WINAPI OfferResources() override
     {
@@ -605,15 +619,14 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     {
         if (!discarded || !tt_mem_writable(discarded, sizeof *discarded)) return E_INVALIDARG;
         { FLock l(dev->factory); offered = false; }
-        *discarded = FALSE;
-        return S_OK;
+        BOOL v = FALSE;
+        return tt_poke(discarded, v) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI EnsureCached(const D2D1_RECT_U *r) override
     {
         if (r) {
-            if (!tt_mem_readable(r, sizeof *r)) return E_INVALIDARG;
             D2D1_RECT_U rv;
-            memcpy(&rv, r, sizeof rv);
+            if (!tt_peek_copy(&rv, r, sizeof rv)) return E_INVALIDARG;
             if (rv.left > rv.right || rv.top > rv.bottom) return E_INVALIDARG;
         }
         return ensure();
@@ -623,8 +636,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     {
         D2D1_RECT_U kv{};
         if (keep) {
-            if (!tt_mem_readable(keep, sizeof *keep)) return E_INVALIDARG;
-            memcpy(&kv, keep, sizeof kv);
+            if (!tt_peek_copy(&kv, keep, sizeof kv)) return E_INVALIDARG;
             if (kv.left > kv.right || kv.top > kv.bottom) return E_INVALIDARG;
         }
         if (src && !(keep && kv.left < kv.right && kv.top < kv.bottom)) drop();
@@ -1023,13 +1035,14 @@ struct TransformedImageSource final : Com<TransformedImageSource, ID2D1Transform
     void WINAPI GetFactory(ID2D1Factory **f) override { src->GetFactory(f); }
     void WINAPI GetSource(ID2D1ImageSource **s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof *s)) return;
-        *s = src;
-        src->AddRef();
+        if (!s) return;
+        ID2D1ImageSource *cur = src;
+        cur->AddRef();
+        if (!tt_poke(s, cur)) cur->Release();
     }
     void WINAPI GetProperties(D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *p) override
     {
-        if (p && tt_mem_writable(p, sizeof *p)) *p = props;
+        if (p) tt_poke_copy(p, &props, sizeof props);
     }
 };
 }
@@ -1042,8 +1055,8 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!props || !tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
-    D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES p = *props;
+    D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES p;
+    if (!props || !tt_peek_copy(&p, props, sizeof p)) return E_INVALIDARG;
     if (p.orientation < 1 || p.orientation > 8 || !(p.scaleX > 0) || !(p.scaleY > 0) || !std::isfinite(p.scaleX) || !std::isfinite(p.scaleY) ||
         p.interpolationMode > 5 /* HIGH_QUALITY_CUBIC */ || p.options > 1 /* DISABLE_DPI_SCALE */)
         return E_INVALIDARG;

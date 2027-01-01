@@ -20,6 +20,7 @@ uint64_t tt_user32::raw_pad_rt[3] __attribute__((aligned(8)));
 static pthread_mutex_t look_lock = PTHREAD_MUTEX_INITIALIZER, pads_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<raw_pad_ref> pads;
 static int wake_fd = -1;                     /* wakes the reader; -1: there is none (written under pads_lock) */
+static bool wake_pending = false;            /* coalesces wake_fd writes under pads_lock */
 
 raw_pad::~raw_pad() { if (fd >= 0) close(fd); free(made.pp); }
 
@@ -31,9 +32,12 @@ static raw_route route_of(USHORT usage)
 static bool any_route(void) { return raw_on(raw_pad_rt[0]) || raw_on(raw_pad_rt[1]) || raw_on(raw_pad_rt[2]); }
 static void wake_locked(void)
 {
+    if (wake_pending) return;
+    wake_pending = true;
     uint64_t one = 1;
     ssize_t r;
     do r = write(wake_fd, &one, sizeof one); while (r < 0 && errno == EINTR);
+    if (r < 0 && errno != EAGAIN) wake_pending = false;
 }
 static raw_pad *find_locked(uint32_t id) { for (raw_pad_ref &p : pads) if (p->id == id) return p.get(); return nullptr; }
 /* WM_INPUT_DEVICE_CHANGE (wp: GIDC_ARRIVAL 1, GIDC_REMOVAL 2) to the target of a registration with RIDEV_DEVNOTIFY */
@@ -252,6 +256,7 @@ static void *reader(void *arg)
                 if (!any_route()) {              /* nobody asks any more: the next registration starts another reader */
                     for (raw_pad_ref &p : pads) { if (p->fd >= 0) close(p->fd); p->fd = -1; p->dead = p->live = p->synced = false; }
                     __atomic_store_n(&wake_fd, -1, __ATOMIC_RELAXED);
+                    wake_pending = false;
                     close(wake);
                     return NULL;
                 }
@@ -276,7 +281,14 @@ static void *reader(void *arg)
             if (p->fd >= 0) { who.push_back(p); pf.push_back({ p->fd, POLLIN, 0 }); }
         }
         for (bool same = true; same && tt_poll_eintr(pf.data(), pf.size(), coming ? 10 : -1) > 0; ) {
-            if (pf[0].revents) { uint64_t v; ssize_t r; do { r = read(wake, &v, sizeof v); } while (r < 0 && errno == EINTR); (void)r; same = false; }
+            if (pf[0].revents) {
+                tt::ScopedLock l(pads_lock);
+                uint64_t v; ssize_t r;
+                do { r = read(wake, &v, sizeof v); } while (r < 0 && errno == EINTR);
+                (void)r;
+                wake_pending = false;
+                same = false;
+            }
             for (size_t i = 0; i < who.size(); i++) {
                 raw_pad &p = *who[i];
                 if (!pf[i + 1].revents) continue;
@@ -295,6 +307,7 @@ void tt_user32::raw_pads_changed(void)
     if (!any_route()) return;
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd < 0) return;
+    wake_pending = false;
     __atomic_store_n(&wake_fd, fd, __ATOMIC_RELAXED);
     pthread_t th;
     pthread_attr_t a; pthread_attr_init(&a);

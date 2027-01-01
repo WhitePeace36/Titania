@@ -1666,7 +1666,7 @@ static bool surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_wi
 /* a local surface (Wayland or headless) whose HWND is not (or no longer) a live window, or whose
  * kept wl_surface was orphaned by DestroyWindow: Windows drivers create a surface for a NULL or
  * dead HWND, then report it lost to capability queries and refuse swapchains on it */
-static VKT_WINAPI __attribute__((noinline)) bool surface_is_windowless(VkSurfaceKHR s)
+static bool surface_is_windowless(VkSurfaceKHR s)
 {
     if (!s) return false;
     bool local = false; HWND h = NULL; void *wls = NULL;
@@ -1916,8 +1916,10 @@ static void fix_extent(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitie
     /* Windows drivers report the window size as the only valid extent */
     c->minImageExtent = c->maxImageExtent = c->currentExtent;
 }
-static VKT_WINAPI __attribute__((noinline)) VkResult vk_get_surface_caps_host(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 {
+    if (surface_is_windowless(s)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkSurfaceCapabilitiesKHR local_c = {};
     VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(pd, s, &local_c);
     if (r == VK_SUCCESS) {
@@ -1926,12 +1928,6 @@ static VKT_WINAPI __attribute__((noinline)) VkResult vk_get_surface_caps_host(Vk
         if (__builtin_expect(tt_debug, 0)) wsi_log_caps("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", s, &local_c, NULL);
     }
     return r;
-}
-static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
-{
-    if (surface_is_windowless(s)) return VK_ERROR_SURFACE_LOST_KHR;
-    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    return vk_get_surface_caps_host(pd, s, c);
 }
 static __attribute__((noinline)) bool vk_pnext_readable(const void *head)
 {

@@ -857,10 +857,17 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 {
     if (!v) return E_INVALIDARG;
     tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
+    BYTE sbuf[64];
     tt::TryBuf vcopy;
+    const BYTE *vdata = sbuf;
     if (n) {
-        if (!vcopy.resize(n)) return E_OUTOFMEMORY;
-        if (!tt_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
+        if (n <= sizeof(sbuf)) {
+            if (!tt_peek_copy(sbuf, v, n)) return E_INVALIDARG;
+        } else {
+            if (!vcopy.resize(n)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
+            vdata = reinterpret_cast<const BYTE *>(vcopy.data());
+        }
     }
     tt::IUnknown *unk_in = nullptr;
     {
@@ -871,16 +878,16 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
         if (e->type == T_BLOB) {
             if (!tt::try_str_reserve(e->str, n)) return E_OUTOFMEMORY;
-            e->str.assign(vcopy.data(), n);
+            e->str.assign(reinterpret_cast<const char *>(vdata), n);
             e->size = n;
             if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
             return S_OK;
         }
-        if (n != e->size || !value_ok(*e, reinterpret_cast<const BYTE *>(vcopy.data()))) return E_INVALIDARG;
+        if (n != e->size || !value_ok(*e, vdata)) return E_INVALIDARG;
         if (is_iface_prop(e->type)) {
-            memcpy(&unk_in, vcopy.data(), sizeof unk_in);
+            memcpy(&unk_in, vdata, sizeof unk_in);
         } else {
-            memcpy(e->b, vcopy.data(), n);
+            memcpy(e->b, vdata, n);
             if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
             return S_OK;
         }
@@ -1511,11 +1518,12 @@ public:
     void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
     void WINAPI SetDescription(const D2D1_BLEND_DESC_ *d) override
     {
-        if (d && tt_mem_readable(d, sizeof(*d))) desc_ = *d;
+        D2D1_BLEND_DESC_ tmp;
+        if (d && tt_peek_copy(&tmp, d, sizeof tmp)) desc_ = tmp;
     }
     void WINAPI GetDescription(D2D1_BLEND_DESC_ *d) override
     {
-        if (d && tt_mem_writable(d, sizeof(*d))) *d = desc_;
+        if (d) tt_poke_copy(d, &desc_, sizeof desc_);
     }
 };
 
@@ -1553,7 +1561,7 @@ public:
     void WINAPI SetOffset(D2D1_POINT_2L_ o) override { offset_ = o; }
     D2D1_POINT_2L_ *WINAPI GetOffset(D2D1_POINT_2L_ *ret) override
     {
-        if (ret && tt_mem_writable(ret, sizeof(*ret))) *ret = offset_;
+        if (ret) tt_poke_copy(ret, &offset_, sizeof offset_);
         return ret;
     }
 };
@@ -1569,11 +1577,12 @@ public:
     UINT32 WINAPI GetInputCount() override { return 1; }
     void WINAPI SetOutputBounds(const D2D1_RECT_L_ *r) override
     {
-        if (r && tt_mem_readable(r, sizeof(*r))) bounds_ = *r;
+        D2D1_RECT_L_ tmp;
+        if (r && tt_peek_copy(&tmp, r, sizeof tmp)) bounds_ = tmp;
     }
     void WINAPI GetOutputBounds(D2D1_RECT_L_ *r) override
     {
-        if (r && tt_mem_writable(r, sizeof(*r))) *r = bounds_;
+        if (r) tt_poke_copy(r, &bounds_, sizeof bounds_);
     }
 };
 
@@ -1594,10 +1603,10 @@ public:
         if ((min_ext != nullptr) != (max_ext != nullptr)) return E_INVALIDARG;
         UINT32 lo[3] = { 0, 0, 0 }, hi[3] = { extents_[0], extents_[1], extents_[2] };
         if (min_ext) {
-            if (!tt_mem_readable(min_ext, dimensions * sizeof(UINT32)) || !tt_mem_readable(max_ext, dimensions * sizeof(UINT32)))
+            if (!tt_peek_copy(lo, min_ext, dimensions * sizeof(UINT32)) ||
+                !tt_peek_copy(hi, max_ext, dimensions * sizeof(UINT32)))
                 return E_INVALIDARG;
             for (UINT32 i = 0; i < dimensions; i++) {
-                lo[i] = min_ext[i]; hi[i] = max_ext[i];
                 if (lo[i] >= hi[i] || hi[i] > extents_[i]) return E_INVALIDARG;
             }
         }
@@ -1608,11 +1617,12 @@ public:
         if (dims_ == 3 && !strides && !tt::checked_mul(row_bytes, (uint64_t)h, &src_slice_stride)) return E_INVALIDARG;
         if (dims_ >= 2) {
             if (strides) {
-                if (!tt_mem_readable(strides, (dims_ - 1) * sizeof(UINT32))) return E_INVALIDARG;
-                src_row_stride = strides[0];
+                UINT32 st[2] = {};
+                if (!tt_peek_copy(st, strides, (dims_ - 1) * sizeof(UINT32))) return E_INVALIDARG;
+                src_row_stride = st[0];
                 if (h > 1 && src_row_stride < row_bytes) return E_INVALIDARG;
                 if (dims_ == 3) {
-                    src_slice_stride = strides[1];
+                    src_slice_stride = st[1];
                     uint64_t min_slice = 0;
                     if (dep > 1 && (!tt::checked_mul((uint64_t)(h - 1), src_row_stride, &min_slice) ||
                                     !tt::checked_add(min_slice, row_bytes, &min_slice) ||
@@ -1634,7 +1644,7 @@ public:
             for (UINT32 y = 0; y < h; y++) {
                 const BYTE *sp = data + (size_t)((uint64_t)z * src_slice_stride + (uint64_t)y * src_row_stride);
                 BYTE *dp = data_.data() + (size_t)(lo[2] + z) * dst_slice_stride + (size_t)(lo[1] + y) * dst_row_stride + (size_t)lo[0] * bpp_;
-                memcpy(dp, sp, (size_t)row_bytes);
+                if (!tt_peek_copy(dp, sp, (size_t)row_bytes)) return E_INVALIDARG;
             }
         }
         return S_OK;
@@ -2371,8 +2381,8 @@ public:
     {
         uint32_t bx, by;
         { FLock l(dev_->factory); memcpy(&bx, &dpix_, sizeof bx); memcpy(&by, &dpiy_, sizeof by); }
-        if (dx && tt_mem_writable(dx, sizeof(*dx))) memcpy(dx, &bx, sizeof bx);
-        if (dy && tt_mem_writable(dy, sizeof(*dy))) memcpy(dy, &by, sizeof by);
+        if (dx) tt_poke_copy(dx, &bx, sizeof bx);
+        if (dy) tt_poke_copy(dy, &by, sizeof by);
     }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override
     {
@@ -2383,8 +2393,12 @@ public:
         if (!max_level || !tt_mem_writable(max_level, sizeof(*max_level))) return E_INVALIDARG;
         if (count && (!levels || !tt_probe_read_array(levels, count, sizeof(*levels)))) return E_INVALIDARG;
         UINT32 best = 0;
-        for (UINT32 i = 0; i < count; i++) if (levels[i] <= 0xb000u && levels[i] > best) best = levels[i];
-        *max_level = best;
+        for (UINT32 i = 0; i < count; i++) {
+            UINT32 lv = 0;
+            if (!tt_peek_copy(&lv, levels + i, sizeof lv)) return E_INVALIDARG;
+            if (lv <= 0xb000u && lv > best) best = lv;
+        }
+        if (!tt_poke_copy(max_level, &best, sizeof best)) return E_INVALIDARG;
         return best ? S_OK : (HRESULT)0x88990026; /* D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES */
     }
     HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *effect, tt::IUnknown **out) override
@@ -2728,7 +2742,13 @@ public:
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return e->AddRef(); }
         ULONG WINAPI TT_NOSP Release() override { return e->Release(); }
-        void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = e->dev->factory; e->dev->factory->AddRef(); }
+        void WINAPI GetFactory(ID2D1Factory **f) override
+        {
+            if (!f) return;
+            ID2D1Factory *fac = e->dev->factory;
+            fac->AddRef();
+            if (!tt_poke_copy(f, &fac, sizeof fac)) fac->Release();
+        }
     } output;
     LONG refs = 1;
     Device *dev;
@@ -2964,10 +2984,17 @@ public:
         bool need_unk = false;
         tt::IUnknown *nu_pre = nullptr;
         {
+            BYTE sbuf[64];
             tt::TryBuf vcopy;
+            const BYTE *vdata = sbuf;
             if (n) {
-                if (!vcopy.resize(n)) return E_OUTOFMEMORY;
-                if (!tt_probe_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
+                if (n <= sizeof(sbuf)) {
+                    if (!tt_probe_peek_copy(sbuf, v, n)) return E_INVALIDARG;
+                } else {
+                    if (!vcopy.resize(n)) return E_OUTOFMEMORY;
+                    if (!tt_probe_peek_copy(vcopy.data(), v, n)) return E_INVALIDARG;
+                    vdata = reinterpret_cast<const BYTE *>(vcopy.data());
+                }
             }
             bool need_str = false;
             {
@@ -2981,11 +3008,11 @@ public:
                 } else {
                     if (n != e->size) return E_INVALIDARG;
                     if (is_iface_prop(e->type)) {
-                        memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
+                        memcpy(&nu_pre, vdata, sizeof nu_pre);
                         need_unk = true;
                     } else {
-                        if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
-                        memcpy(e->b, vcopy.data(), n);
+                        if (i == P_PRECISION) { UINT32 u; memcpy(&u, vdata, 4); if (u > 5) return E_INVALIDARG; }
+                        memcpy(e->b, vdata, n);
                         if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
                         return S_OK;
                     }
@@ -2996,7 +3023,7 @@ public:
                 size_t u16_len = 0;
                 while (u16_len < chars) {
                     WCHAR c = 0;
-                    memcpy(&c, vcopy.data() + u16_len * 2, 2);
+                    memcpy(&c, vdata + u16_len * 2, 2);
                     if (!c) break;
                     u16_len++;
                 }
@@ -3008,9 +3035,9 @@ public:
                     char cbuf[(CHUNK + 1) * 3];
                     for (size_t off = 0; off < u16_len; ) {
                         size_t take = std::min(CHUNK, u16_len - off);
-                        memcpy(wbuf, vcopy.data() + off * 2, take * 2);
+                        memcpy(wbuf, vdata + off * 2, take * 2);
                         if (take == CHUNK && off + take < u16_len && (wbuf[take - 1] & 0xFC00u) == 0xD800u) {
-                            memcpy(wbuf + take, vcopy.data() + (off + take) * 2, 2);
+                            memcpy(wbuf + take, vdata + (off + take) * 2, 2);
                             take++;
                         }
                         int got = tt_utf16_to_utf8(wbuf, (int)take, cbuf, (int)sizeof cbuf);
@@ -3269,7 +3296,13 @@ public:
         }
     }
     UINT32 WINAPI GetInputCount() override { FLock l(dev->factory); return (UINT32)inputs.size(); }
-    void WINAPI GetOutput(ID2D1Image **img) override { if (!img || !tt_mem_writable(img, sizeof(*img))) return; AddRef(); *img = &output; }
+    void WINAPI GetOutput(ID2D1Image **img) override
+    {
+        if (!img) return;
+        ID2D1Image *out_img = &output;
+        AddRef();
+        if (!tt_poke_copy(img, &out_img, sizeof out_img)) Release();
+    }
 };
 
 void custom_effects_destroy(void *p) { delete static_cast<CustomRegistry *>(p); }

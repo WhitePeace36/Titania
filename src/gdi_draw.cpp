@@ -1466,7 +1466,7 @@ static BOOL ellipse_core(gdi_dc *dc, int l, int t, int r, int b)
     f.x.pop_back(); f.y.pop_back();
     return emit(dc, { f }, true);
 }
-static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
+static WINAPI __attribute__((noinline, cold)) BOOL ellipse_slow(HDC h, int l, int t, int r, int b)
 {
     {
         memdc_shared_lock ml(h);
@@ -1477,6 +1477,16 @@ static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return ellipse_core(dc, l, t, r, b);
+}
+static WINAPI TT_NOSP BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
+{
+    if (__builtin_expect(l == r || t == b, 0)) {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (!dc->mf && is_fast_32bpp_draw_dc(dc)) return TRUE;
+        }
+    }
+    return ellipse_slow(h, l, t, r, b);
 }
 static BOOL roundrect_core(gdi_dc *dc, int l, int t, int r, int b, int ew, int eh)
 {
