@@ -360,9 +360,16 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
     else return;
     Node *n = new (std::nothrow) Node();
     if (!n) return;
-    n->id = id; n->flow = flow; n->name = name;
     const char *d = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
-    n->desc = d ? d : name;
+    const char *desc = d ? d : name;
+    const size_t name_len = strlen(name), desc_len = strlen(desc);
+    if (!tt::try_str_reserve(n->name, name_len) || !tt::try_str_reserve(n->desc, desc_len)) {
+        delete n;
+        return;
+    }
+    n->id = id; n->flow = flow;
+    n->name.assign(name, name_len);
+    n->desc.assign(desc, desc_len);
     if (const char *ch = spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS)) { unsigned c = atoi(ch); if (c) n->channels = c > 8 ? 8 : c; }
     if (const char *r = spa_dict_lookup(props, PW_KEY_AUDIO_RATE)) n->prop_rate = (unsigned)atoi(r);
     update_rate(n);

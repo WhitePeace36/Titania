@@ -1305,9 +1305,15 @@ static WINAPI __attribute__((noinline, cold)) bool region_overlaps_extra_ms(cons
         if ((uint64_t)o < (uint64_t)r.off + r.bytes && (uint64_t)r.off < (uint64_t)o + n) return true;
     return false;
 }
-static WINAPI __attribute__((noinline, cold)) void region_push_extra_ms(Shared *s, DWORD o, DWORD n)
+static WINAPI __attribute__((noinline, cold)) bool region_push_extra_ms(Shared *s, DWORD o, DWORD n)
 {
+    if (!tt::try_vec_grow(s->extra_regions, s->extra_regions.size() + 1)) return false;
     s->extra_regions.push_back({ o, n });
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) void region_pop_extra_ms(Shared *s)
+{
+    s->extra_regions.pop_back();
 }
 static WINAPI __attribute__((noinline, cold)) bool region_unlock_extra_ms(Shared *s, const BYTE *p, DWORD *off, DWORD *bytes)
 {
@@ -1330,7 +1336,11 @@ static WINAPI __attribute__((noinline, cold)) void play_dmos_and_unlock_ms(Buffe
         if (s.inplace() && s.obj() && s.box) {
             if (!dmos) {
                 dmos = new (std::nothrow) std::vector<FxBox *>();
-                if (!dmos) break;
+                if (!dmos || !tt::try_vec_grow(*dmos, b->fx.size())) {
+                    delete dmos;
+                    dmos = nullptr;
+                    break;
+                }
             }
             s.box->pin();
             FxBox *raw = s.box.b;
@@ -1501,13 +1511,23 @@ HRESULT WINAPI TT_NOSP Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD 
             return false;
         };
         if (overlaps(offset, a) || (b && overlaps(0, b))) return DSERR_INVALIDPARAM;   /* already locked */
-        if (__builtin_expect(data->n_inline < 4, 1)) data->inline_regions[data->n_inline++] = { offset, a };
-        else region_push_extra_ms(data, offset, a);
+        bool a_inline = false;
+        if (__builtin_expect(data->n_inline < 4, 1)) {
+            data->inline_regions[data->n_inline++] = { offset, a };
+            a_inline = true;
+        } else if (!region_push_extra_ms(data, offset, a)) {
+            return DSERR_OUTOFMEMORY;
+        }
         rp1 = data->mem + offset;
         rn1 = a;
         if (b) {
-            if (__builtin_expect(data->n_inline < 4, 1)) data->inline_regions[data->n_inline++] = { 0, b };
-            else region_push_extra_ms(data, 0, b);
+            if (__builtin_expect(data->n_inline < 4, 1)) {
+                data->inline_regions[data->n_inline++] = { 0, b };
+            } else if (!region_push_extra_ms(data, 0, b)) {
+                if (a_inline) data->n_inline--;
+                else region_pop_extra_ms(data);
+                return DSERR_OUTOFMEMORY;
+            }
             rp2 = data->mem;
             rn2 = b;
         }

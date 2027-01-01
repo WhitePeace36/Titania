@@ -400,14 +400,19 @@ void release_master_client(MasterClient &mc)
     mc.render = nullptr;
 }
 
-static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out)
+static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, MasterClient &client_out)
 {
     if (!v->fx.empty()) {
         if (fx_out.empty()) fx_out.swap(v->fx);
-        else { fx_out.insert(fx_out.end(), v->fx.begin(), v->fx.end()); v->fx.clear(); }
+        else if (tt::try_vec_grow(fx_out, fx_out.size() + v->fx.size())) {
+            fx_out.insert(fx_out.end(), v->fx.begin(), v->fx.end());
+            v->fx.clear();
+        } else {
+            v->fx.clear();
+        }
     }
     if (v->kind == MASTER && v->client) {
-        clients_out.push_back({ v->client, v->render });
+        client_out = { v->client, v->render };
         v->client = nullptr;
         v->render = nullptr;
     }
@@ -419,7 +424,7 @@ static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, std::vecto
  * engine runs application code without the lock) the voice leaves the engine at once and its memory
  * goes at the end of the pass, so the pass never reads a freed voice; another thread then waits for a
  * callback of the voice still running (VoiceImpl::DestroyVoice, wait_idle). */
-void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out)
+void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, MasterClient &client_out)
 {
     if (!voices.contains(v)) return;
     /* (traces only: a log line per misuse under the lock the mixer takes every period stalled the audio thread
@@ -469,7 +474,7 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
         doomed = v;
         return;
     }
-    detach_voice_resources(v, fx_out, clients_out);
+    detach_voice_resources(v, fx_out, client_out);
     free_voice_mem(v);
 }
 
@@ -478,12 +483,12 @@ void Engine::destroy(Voice *v, bool force)
     FxHold fx_hold;
     std::vector<Fx> fx_fallback;
     std::vector<Fx> &fx = fx_hold ? fx_hold.vec() : fx_fallback;
-    std::vector<MasterClient> clients;
+    MasterClient client = {};
     {
         EngineHold l(lock);
-        destroy_locked(v, force, fx, clients);
+        destroy_locked(v, force, fx, client);
     }
-    for (MasterClient &mc : clients) release_master_client(mc);
+    release_master_client(client);
     if (!fx_hold) release_fx_list(fx_fallback);
 }
 
@@ -1182,6 +1187,7 @@ void Engine::process_pass(float *out, UINT32 frames)
     Voice *m = master;   /* a mastering voice made by a callback starts with the next pass (no input, no device buffer) */
     /* engine callbacks: from a copy, one unregistered during the pass is neither skipped nor called afterwards */
     auto engine_cbs = [this](bool start) {
+        if (!tt::try_vec_grow(pass_cbs, cbs.size())) return;
         pass_cbs.assign(cbs.begin(), cbs.end());
         for (IXAudio2EngineCallback *cb : pass_cbs) {
             if (quit) return;   /* released from a callback: the application may have freed the others */
@@ -1192,8 +1198,10 @@ void Engine::process_pass(float *out, UINT32 frames)
         }
     };
     engine_cbs(true);
-    order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
-    subs.assign(sorted_subs.begin(), sorted_subs.end());   /* submixes already kept in stage order */
+    if (tt::try_vec_grow(order, voices.size())) order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
+    else order.clear();
+    if (tt::try_vec_grow(subs, sorted_subs.size())) subs.assign(sorted_subs.begin(), sorted_subs.end());   /* submixes already kept in stage order */
+    else subs.clear();
     for (Voice *v : order) {
         v->walk = Voice::TO_COME;
         if (v->kind != SOURCE && !v->dead) {
@@ -1223,6 +1231,7 @@ void Engine::device_lost()
     if (!master) return;
     master->lost = true;
     tt_log("xaudio2: the audio device was invalidated; OnCriticalError\n");
+    if (!tt::try_vec_grow(pass_cbs, cbs.size())) return;
     pass_cbs.assign(cbs.begin(), cbs.end());   /* callbacks (and other threads meanwhile) may unregister */
     for (IXAudio2EngineCallback *cb : pass_cbs) {
         if (quit) break;   /* released meanwhile: the application may have freed the others */

@@ -2422,11 +2422,13 @@ void lose_all_surfaces()
 DWORD WINAPI flusher(void *arg)
 {
     HANDLE ev = (HANDLE)arg;
+    std::vector<PresentJob> jobs;
     for (;;) {
         w32.WaitForSingleObject(ev, 0xFFFFFFFF);
         for (;;) {
             int64_t wait = -1;
-            std::vector<PresentJob> jobs;
+            PresentJob one;
+            jobs.clear();
             {
                 Guard g;
                 int64_t now = now_ns();
@@ -2438,12 +2440,21 @@ DWORD WINAPI flusher(void *arg)
                     }
                     int64_t due = d->last_present + MIN_PRESENT_NS;
                     if (due <= now) {
-                        PresentJob j = prepare_present(d, d->pending);
-                        if (j.w) jobs.push_back(j);
+                        if (tt::try_vec_grow(jobs, jobs.size() + 1)) {
+                            PresentJob j = prepare_present(d, d->pending);
+                            if (j.w) jobs.push_back(j);
+                        } else if (jobs.empty() && !one.w) {
+                            one = prepare_present(d, d->pending);
+                        } else {
+                            if (wait < 0 || MIN_PRESENT_NS < wait) wait = MIN_PRESENT_NS;
+                            break;
+                        }
                     } else if (wait < 0 || due - now < wait) wait = due - now;
                 }
             }
+            one.run();
             for (auto &j : jobs) j.run();
+            jobs.clear();
             if (wait < 0) break;
             struct timespec ts = { 0, (long)wait };
             nanosleep(&ts, nullptr);

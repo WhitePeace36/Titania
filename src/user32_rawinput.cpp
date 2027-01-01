@@ -58,15 +58,17 @@ static raw_route raw_route_of(const std::vector<RAWINPUTDEVICE> &regs, USHORT u)
     if (page) { r.on = true; r.flags = page->dwFlags & ~(DWORD)0x30; r.target = page->hwndTarget; }
     return r;
 }
-static void raw_apply_entry(std::vector<RAWINPUTDEVICE> &regs, const RAWINPUTDEVICE &e)
+static bool raw_apply_entry(std::vector<RAWINPUTDEVICE> &regs, const RAWINPUTDEVICE &e)
 {
     size_t pos = 0;
     while (pos < regs.size() && (regs[pos].usUsagePage < e.usUsagePage ||
            (regs[pos].usUsagePage == e.usUsagePage && regs[pos].usUsage < e.usUsage))) pos++;
     bool same = pos < regs.size() && regs[pos].usUsagePage == e.usUsagePage && regs[pos].usUsage == e.usUsage;
-    if (e.dwFlags & RIDEV_REMOVE) { if (same) regs.erase(regs.begin() + (ptrdiff_t)pos); return; }
-    if (same) regs[pos] = e;
-    else regs.insert(regs.begin() + (ptrdiff_t)pos, e);
+    if (e.dwFlags & RIDEV_REMOVE) { if (same) regs.erase(regs.begin() + (ptrdiff_t)pos); return true; }
+    if (same) { regs[pos] = e; return true; }
+    if (!tt::try_vec_grow(regs, regs.size() + 1)) return false;
+    regs.insert(regs.begin() + (ptrdiff_t)pos, e);
+    return true;
 }
 static raw_route raw_effective_route(USHORT u)
 {
@@ -316,10 +318,17 @@ static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, U
     }
     if (d && !cap && !TT_64) d = NULL;   /* the WoW64 thunk passes no buffer for a count of 0 */
     if (d && !cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    std::vector<RAWINPUTDEVICE> regs;
+    UINT count = 0;
+    bool oom = false;
     pthread_mutex_lock(&raw_lock);
-    const std::vector<RAWINPUTDEVICE> regs = raw_regs;   /* (a fault in the program's buffers must not happen under the lock) */
+    count = (UINT)raw_regs.size();
+    if (d && cap >= count && count) {
+        if (!tt::try_vec_grow(regs, count)) oom = true;
+        else regs.assign(raw_regs.begin(), raw_regs.end());
+    }
     pthread_mutex_unlock(&raw_lock);
-    UINT count = (UINT)regs.size();
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
     if (!d || cap < count) {
         if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     }

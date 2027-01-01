@@ -914,7 +914,7 @@ MCIERROR load_wave(Device *d)
             }
             size_t need = 18u + (size_t)cb;
             d->fmt.clear();
-            if (need > d->fmt.capacity() && !tt::try_alloc_probe(need)) { r = MCIERR_OUT_OF_MEMORY; break; }
+            if (!tt::try_vec_grow(d->fmt, need)) { r = MCIERR_OUT_OF_MEMORY; break; }
             d->fmt.resize(need, 0);
             memcpy(d->fmt.data(), hdr18, first);
             if (cb && k32_read(f, body + 18, d->fmt.data() + 18, cb) != cb) { r = MCIERR_INVALID_FILE; break; }
@@ -974,6 +974,7 @@ MCIERROR load_media(Device *d)
         delete a;
         if (secs <= 0) return MCIERR_INVALID_FILE;
         WAVEFORMATEX_ f = { 1, 2, 44100, 44100 * 4, 4, 16, 0 };
+        if (!tt::try_vec_grow(d->fmt, sizeof f)) return MCIERR_OUT_OF_MEMORY;
         d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
         d->data_len = (uint64_t)(secs * 44100) * 4;
         d->src = new (std::nothrow) SilentSource;
@@ -989,6 +990,7 @@ MCIERROR load_media(Device *d)
     a->rate = a->cc->sample_rate;
     if (a->rate < 1000 || a->rate > 384000 || !a->make_swr() || !(a->pkt = av.av_packet_alloc()) || !(a->fr = av.av_frame_alloc())) { delete a; return MCIERR_INVALID_FILE; }
     WAVEFORMATEX_ f = { 1, (WORD)a->ch, (DWORD)a->rate, (DWORD)(a->rate * a->ch * 2), (WORD)(a->ch * 2), 16, 0 };
+    if (!tt::try_vec_grow(d->fmt, sizeof f)) { delete a; return MCIERR_OUT_OF_MEMORY; }
     d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
     d->data_len = (uint64_t)(secs * a->rate) * f.nBlockAlign;
     d->src = a;
@@ -1086,8 +1088,7 @@ MCIERROR load_midi(Device *d)
                 /* resize + memcpy: GCC 13 reports a false -Warray-bounds on push_back + insert */
                 size_t pre = st == 0xF0;
                 size_t sysex_sz = 0;
-                if (!tt::checked_add(pre, (size_t)n, &sysex_sz) || sysex_sz > e.sysex.max_size() ||
-                    (sysex_sz && !tt::try_alloc_probe(sysex_sz))) {
+                if (!tt::checked_add(pre, (size_t)n, &sysex_sz) || !tt::try_vec_grow(e.sysex, sysex_sz)) {
                     free(b);
                     return MCIERR_OUT_OF_MEMORY;
                 }
@@ -1566,7 +1567,7 @@ DWORD WINAPI recorder_thread(void *arg)
                     tt::ScopedLock l(d->lock);
                     size_t old = d->rec_buf.size(), need = 0;
                     if (tt::checked_add<size_t>(old, got, &need) &&
-                        (need <= d->rec_buf.capacity() || tt::try_alloc_probe(need))) {
+                        tt::try_vec_grow(d->rec_buf, need)) {
                         d->rec_buf.resize(need);
                         memcpy(d->rec_buf.data() + old, hdr[i].lpData, got);
                         d->data_len = d->rec_buf.size();
@@ -2143,7 +2144,8 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
                 else r = load_media(d);
             } else if (is_new) {
                 WAVEFORMATEX_ f = { 1, 1, 11025, 11025, 1, 8, 0 };   /* mciwave's default recording format */
-                d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
+                if (!tt::try_vec_grow(d->fmt, sizeof f)) r = MCIERR_OUT_OF_MEMORY;
+                else d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
             }
             if (r) { delete d; return r; }
         }
@@ -2325,7 +2327,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     if (id == MCI_ALL_DEVICE_ID) {
         if (msg != MCI_CLOSE && msg != MCI_STOP && msg != MCI_PAUSE && msg != MCI_RESUME && msg != MCI_PLAY) return MCIERR_CANNOT_USE_ALL;
         tt::BoxVec<UINT> ids;
-        if (!ids.v) return MCIERR_OUT_OF_MEMORY;
+        if (!ids.v || !tt::try_vec_grow(*ids.v, devices.size())) return MCIERR_OUT_OF_MEMORY;
         for (auto *d : devices) ids.v->push_back(d->id);
         MCIERROR first = 0; bool differ = false;
         for (size_t i = 0; i < ids.v->size(); i++) {

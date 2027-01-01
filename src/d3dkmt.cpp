@@ -2578,7 +2578,10 @@ static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allo
         if (!st) return nullptr;
         tt::ScopedRdLock l(st->lock);
         auto it = st->named_ci_map.find(lc);
-        if (it != st->named_ci_map.end()) exact = it->second.first;
+        if (it != st->named_ci_map.end()) {
+            if (!tt::try_str_reserve(exact, it->second.first.size())) return nullptr;
+            exact.assign(it->second.first);
+        }
     }
     if (!exact.empty()) {
         if (tt_object *o = tt_named_open(exact.c_str())) {

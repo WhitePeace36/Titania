@@ -1267,7 +1267,6 @@ public:
         auto it = std::upper_bound(sorted_subs.begin(), sorted_subs.end(), v->stage,
             [](UINT32 st, const Voice *x) { return st < x->stage; });
         sorted_subs.insert(it, v);
-        if (sorted_subs.size() > subs.capacity()) (void)tt::try_vec_grow(subs, sorted_subs.size());
     }
     void remove_submix_sorted(Voice *v)
     {
@@ -1519,7 +1518,7 @@ public:
         __atomic_fetch_sub(&busy_waiters, 1, __ATOMIC_SEQ_CST);
     }
     void destroy(Voice *v, bool force);
-    void destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out);
+    void destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, MasterClient &client_out);
     void free_voice_mem(Voice *v);
     void drain_doomed();
     void device_lost();

@@ -764,16 +764,29 @@ static __attribute__((noinline, cold)) void trace_unsupported_iid(const char *wh
     tt_log("audio: %s(%s) not supported\n", what, s);
 }
 
-GUID hash_guid(const std::string &name)
+GUID hash_guid_parts(const char *a, size_t an, const char *b, size_t bn)
 {
     uint64_t h1 = TT_FNV1A_64_OFFSET, h2 = 0x84222325cbf29ce4ull;
-    for (unsigned char c : name) { h1 = (h1 ^ c) * TT_FNV1A_64_PRIME; h2 = (h2 ^ c) * TT_FNV1A_64_PRIME; h2 ^= h2 >> 29; }
+    auto feed = [&](const char *s, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)s[i];
+            h1 = (h1 ^ c) * TT_FNV1A_64_PRIME;
+            h2 = (h2 ^ c) * TT_FNV1A_64_PRIME;
+            h2 ^= h2 >> 29;
+        }
+    };
+    feed(a, an);
+    feed(b, bn);
     GUID g;
     g.d1 = (DWORD)(h1 >> 32);
     g.d2 = (WORD)((h1 >> 16) & 0xFFFF);
     g.d3 = (WORD)(h1 & 0xFFFF);
     for (int i = 0; i < 8; i++) g.d4[i] = (BYTE)((h2 >> (56 - i * 8)) & 0xFF);
     return g;
+}
+GUID hash_guid(const std::string &name)
+{
+    return hash_guid_parts(name.data(), name.size(), "", 0);
 }
 std::string endpoint_guid(const std::string &name)
 {
@@ -954,20 +967,41 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
                       const Volume *volp, int mute_state)
 {
     unsigned ch = channels > 8 ? 8 : channels ? channels : 2;
+    const char *desc_s = desc && *desc ? desc : name;
+    const size_t name_len = strlen(name), desc_len = strlen(desc_s);
     Device *d = nullptr;
-    bool added = false, revived = false, tell = false;
-    std::string def_id;
+    bool added = false, revived = false, tell = false, have_id = false;
+    std::string def_id, id;
     pthread_mutex_lock(&be.lock);
     for (Device *x : be.devs[flow]) if (x->name == name) d = x;
+    bool desc_changed = false;
     if (!d) {
         if (!tt::try_vec_grow(be.devs[flow], be.devs[flow].size() + 1u)) { pthread_mutex_unlock(&be.lock); return; }
         d = new (std::nothrow) Device();
         if (!d) { pthread_mutex_unlock(&be.lock); return; }
+        const char *pfx = flow == eRender ? "render:" : "capture:";
+        char guid_buf[40], id_buf[64];
+        tt_guid_format_a(hash_guid_parts(pfx, strlen(pfx), name, name_len), guid_buf, sizeof guid_buf, true, true);
+        const size_t guid_len = strlen(guid_buf);
+        const char *id_pfx = flow == eRender ? "{0.0.0.00000000}." : "{0.0.1.00000000}.";
+        const size_t id_pfx_len = 17;
+        const size_t id_len = id_pfx_len + guid_len;
+        memcpy(id_buf, id_pfx, id_pfx_len);
+        memcpy(id_buf + id_pfx_len, guid_buf, guid_len + 1);
+        if (!tt::try_str_reserve(d->name, name_len) ||
+            !tt::try_str_reserve(d->guid, guid_len) ||
+            !tt::try_str_reserve(d->id, id_len) ||
+            !tt::try_str_reserve(d->desc, desc_len)) {
+            delete d;
+            pthread_mutex_unlock(&be.lock);
+            return;
+        }
         d->flow = flow;
-        d->name = name;
-        d->guid = endpoint_guid(std::string(flow == eRender ? "render:" : "capture:") + name);
-        d->container_guid = hash_guid(std::string("container:") + name);
-        d->id = std::string(flow == eRender ? "{0.0.0.00000000}." : "{0.0.1.00000000}.") + d->guid;
+        d->name.assign(name, name_len);
+        d->guid.assign(guid_buf, guid_len);
+        d->container_guid = hash_guid_parts("container:", 10, name, name_len);
+        d->id.assign(id_buf, id_len);
+        d->desc.assign(desc_s, desc_len);
         /* Default to unity volume across all channels so fixed-volume PipeWire nodes (e.g. NOS USB DACs
          * without SPA_PROP_channelVolumes) never report GetChannelCount() == 0. */
         d->vol.channels = ch;
@@ -975,13 +1009,18 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         d->mute = false;
         be.devs[flow].push_back(d);
         added = be.ready;
-    } else if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) != DEVICE_STATE_ACTIVE) {
-        __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_ACTIVE, __ATOMIC_RELEASE);
-        revived = true;
+    } else {
+        if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) != DEVICE_STATE_ACTIVE) {
+            __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_ACTIVE, __ATOMIC_RELEASE);
+            revived = true;
+        }
+        if (d->desc.size() != desc_len || memcmp(d->desc.data(), desc_s, desc_len) != 0) {
+            if (tt::try_str_reserve(d->desc, desc_len)) {
+                desc_changed = be.ready;
+                d->desc.assign(desc_s, desc_len);
+            }
+        }
     }
-    std::string new_desc = desc && *desc ? desc : name;
-    bool desc_changed = !added && be.ready && d->desc != new_desc;
-    d->desc = std::move(new_desc);
     d->index = index;
     unsigned old_rate = d->rate, old_ch = d->channels;
     DWORD old_mask = d->mask;
@@ -1002,9 +1041,20 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         }
         pick_defaults_locked();
         tell = tell_default_locked(flow);
-        if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
+        if (be.def[flow]) {
+            new_def = be.def[flow];
+            if (tell) {
+                if (tt::try_str_reserve(def_id, be.def[flow]->id.size()))
+                    def_id.assign(be.def[flow]->id);
+                else
+                    tell = false;
+            }
+        }
     }
-    std::string id = d->id;
+    if ((added || revived || fmt_changed) && tt::try_str_reserve(id, d->id.size())) {
+        id.assign(d->id);
+        have_id = true;
+    }
     bool do_reg_sync = be.ready && (added || revived || stand_in != nullptr || desc_changed);
     pthread_mutex_unlock(&be.lock);
     bool changed = false;
@@ -1037,12 +1087,12 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         }
         pthread_mutex_unlock(&be.vlock);
     }
-    if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
-    if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
+    if (added && have_id) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
+    if (revived && have_id) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
     if (stand_in) post_device_event(1, stand_in->id, DEVICE_STATE_NOTPRESENT, flow);
     if (new_def) rebind_default_clients(flow, new_def);
     if (tell) post_device_event(2, def_id, 0, flow);
-    if (fmt_changed) post_device_event(3, id, 0, flow);
+    if (fmt_changed && have_id) post_device_event(3, id, 0, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
     if (do_reg_sync) schedule_endpoint_registry_sync();
 }
@@ -1057,14 +1107,22 @@ void be_device_removed(int flow, uint32_t index)
         if (d->index == index && __atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) {
             __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
             d->index = 0xFFFFFFFF;
-            id = d->id;
+            if (tt::try_str_reserve(id, d->id.size())) id.assign(d->id);
             removed_dev = d;
         }
-    if (!id.empty()) {
+    if (removed_dev) {
         do_reg_sync = be.ready;
         pick_defaults_locked();
         tell = tell_default_locked(flow);
-        if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
+        if (be.def[flow]) {
+            new_def = be.def[flow];
+            if (tell) {
+                if (tt::try_str_reserve(def_id, be.def[flow]->id.size()))
+                    def_id.assign(be.def[flow]->id);
+                else
+                    tell = false;
+            }
+        }
     }
     pthread_mutex_unlock(&be.lock);
     if (removed_dev) {
@@ -1078,16 +1136,26 @@ void be_device_removed(int flow, uint32_t index)
 
 void be_defaults(const char *sink, const char *source)
 {
+    const size_t sink_len = sink ? strlen(sink) : 0;
+    const size_t source_len = source ? strlen(source) : 0;
     pthread_mutex_lock(&be.lock);
-    if (sink) be.default_name[eRender] = sink;
-    if (source) be.default_name[eCapture] = source;
+    if (sink && tt::try_str_reserve(be.default_name[eRender], sink_len)) be.default_name[eRender].assign(sink, sink_len);
+    if (source && tt::try_str_reserve(be.default_name[eCapture], source_len)) be.default_name[eCapture].assign(source, source_len);
     pick_defaults_locked();
     std::string ids[2];
     Device *new_defs[2] = {};
     bool tell[2];
     for (int f = 0; f < 2; f++) {
         tell[f] = tell_default_locked(f);
-        if (be.def[f]) { ids[f] = be.def[f]->id; new_defs[f] = be.def[f]; }
+        if (be.def[f]) {
+            new_defs[f] = be.def[f];
+            if (tell[f]) {
+                if (tt::try_str_reserve(ids[f], be.def[f]->id.size()))
+                    ids[f].assign(be.def[f]->id);
+                else
+                    tell[f] = false;
+            }
+        }
     }
     pthread_mutex_unlock(&be.lock);
     for (int f = 0; f < 2; f++) {
@@ -3679,7 +3747,9 @@ private:
             if (amb_map_[i] == 0) iw = (int)i; else if (amb_map_[i] == 1) iy = (int)i;
             else if (amb_map_[i] == 2) iz = (int)i; else if (amb_map_[i] == 3) ix = (int)i;
         }
-        amb_out_.resize((size_t)n * oc);
+        size_t amb_need = 0;
+        if (!tt::checked_mul((size_t)n, (size_t)oc, &amb_need) || !tt::try_vec_grow(amb_out_, amb_need)) return;
+        amb_out_.resize(amb_need);
         const float *in = (const float *)p;
         for (UINT32 f = 0; f < n; f++, in += fmt_.channels) {
             float w = iw >= 0 ? in[iw] : 0, x = ix >= 0 ? in[ix] : 0, y = iy >= 0 ? in[iy] : 0, z = iz >= 0 ? in[iz] : 0;

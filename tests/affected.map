@@ -28647,3 +28647,15 @@ src/ntdll.cpp                          ^test_h70_p2_perf2_1440\b
 src/iphlpapi.cpp                       ^test_h70_p2_perf2_1440\b
 src/rtworkq.cpp                        ^test_h70_p2_perf2_1440\b
 tests/test_h70_p2_perf2_1440.c         ^test_h70_p2_perf2_1440\b
+src/audio_pw.cpp                       ^test_h70_p2_wsi_1440\b
+src/audio.cpp                          ^test_h70_p2_wsi_1440\b
+src/xaudio2.cpp                        ^test_h70_p2_wsi_1440\b
+src/xaudio2_voice.cpp                  ^test_h70_p2_wsi_1440\b
+src/xaudio2_internal.h                 ^test_h70_p2_wsi_1440\b
+src/dsound.cpp                         ^test_h70_p2_wsi_1440\b
+src/user32_rawinput.cpp                ^test_h70_p2_wsi_1440\b
+src/user32_rawpads.cpp                 ^test_h70_p2_wsi_1440\b
+src/d3dkmt.cpp                         ^test_h70_p2_wsi_1440\b
+src/ddraw.cpp                          ^test_h70_p2_wsi_1440\b
+src/winmm_mci.cpp                      ^test_h70_p2_wsi_1440\b
+tests/test_h70_p2_wsi_1440.c           ^test_h70_p2_wsi_1440\b

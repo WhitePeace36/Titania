@@ -52,6 +52,7 @@ static void send_state(raw_pad &p)           /* pads_lock held; the report tt_hi
     tt_pad_layout_of(&p.info, &play, (uint16_t)p.vid);
     size_t n = tt_hid_pad_report(p.info, p.layout, play, p.abs, p.keys, p.coll ? p.coll->len[0] : 0, r, sizeof r);
     if (!n || (p.report.size() == n && !memcmp(p.report.data(), r, n))) return;
+    if (!tt::try_vec_grow(p.report, n)) return;
     p.report.assign(r, r + n);
     post_raw_hid(route_of(p.usage), p, r);
 }
@@ -197,7 +198,13 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
     }
     return coming;
 }
-std::vector<raw_pad_ref> tt_user32::raw_pads_known(void) { tt::ScopedLock l(pads_lock); return pads; }
+std::vector<raw_pad_ref> tt_user32::raw_pads_known(void)
+{
+    std::vector<raw_pad_ref> out;
+    tt::ScopedLock l(pads_lock);
+    if (tt::try_vec_grow(out, pads.size())) out.assign(pads.begin(), pads.end());
+    return out;
+}
 raw_pad_ref tt_user32::raw_pad_of(const tt_joy_info &j, bool described)
 {
     for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
