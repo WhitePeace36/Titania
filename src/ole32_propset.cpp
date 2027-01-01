@@ -998,6 +998,7 @@ public:
     DWORD flags, mode, osver = 0x00020A00;
     UINT cp = CP_UNICODE;
     bool have_locale = false, dirty = false, found = false;   /* found: load() saw our section */
+    uint64_t dirty_gen = 0;
     bool have_ctime = false, have_atime = false, have_mtime = false;
     FILETIME_ ctime = {}, atime = {}, mtime = {};
     ULONG locale = 0;
@@ -1170,9 +1171,8 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStorage }); }
 
-    HRESULT load(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
+    HRESULT read_stream_unlocked(tt::TryBuf &raw)
     {
-        if (!clear(defer)) return E_OUTOFMEMORY;
         if (!stm || !tt_probe_com_slots(stm, {3, 5, 12}, false)) return E_POINTER;
         STATSTG st = {};
         HRESULT hr = tt_istream_stat(stm, &st, sizeof(st), STATFLAG_NONAME, false);
@@ -1180,11 +1180,15 @@ public:
         if (st.cbSize > (uint64_t)SIZE_MAX) return cfb::STG_E_INSUFFICIENTMEMORY;
         hr = tt_istream_seek(stm, 0, 0, nullptr, false);
         if (hr < 0) return hr;
-        tt::TryBuf raw;
         hr = tt_istream_read_all(stm, raw, st.cbSize);
         if (hr < 0) return hr == E_OUTOFMEMORY ? cfb::STG_E_INSUFFICIENTMEMORY : hr;
+        return S_OK;
+    }
+    HRESULT apply_loaded_locked(const tt::TryBuf &raw, std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
+    {
+        if (!clear(defer)) return E_OUTOFMEMORY;
         std::vector<Section> secs;
-        hr = parse_stream(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), secs, &clsid, &osver);
+        HRESULT hr = parse_stream(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), secs, &clsid, &osver);
         if (hr < 0) return hr;
         size_t mine = secs.size();
         for (size_t i = 0; i < secs.size(); i++) if (secs[i].fmtid == fmtid) { mine = i; break; }
@@ -1202,6 +1206,17 @@ public:
         others = std::move(secs);
         index = mine;
         return hr;
+    }
+    HRESULT load(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
+    {
+        tt::Box<tt::TryBuf> raw_b;
+        if (!raw_b) return cfb::STG_E_INSUFFICIENTMEMORY;
+        HRESULT hr = read_stream_unlocked(*raw_b);
+        if (hr < 0) {
+            if (!clear(defer)) return E_OUTOFMEMORY;
+            return hr;
+        }
+        return apply_loaded_locked(*raw_b, defer);
     }
     HRESULT parse_section(const std::vector<uint8_t> &s, std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
     {
@@ -1291,8 +1306,7 @@ public:
         o.put32(0, (uint32_t)o.b.size());
         return o.b;
     }
-    /* a full disk is met before the old set in the stream is written over, and gets it back */
-    [[nodiscard]] HRESULT save()
+    void build_stream_locked(std::vector<uint8_t> &out)
     {
         std::vector<Section> secs = others;
         Section me; me.fmtid = fmtid; me.raw = build_section();
@@ -1313,14 +1327,24 @@ public:
         size_t off = 28 + secs.size() * 20;
         for (auto &s : secs) { o.raw(&s.fmtid, 16); o.u32((uint32_t)off); off += s.raw.size(); }
         for (auto &s : secs) o.raw(s.raw.data(), s.raw.size());
-        if (!stm || !tt_probe_com_slots(stm, {3, 4, 5, 6, 8, 12}, false)) return E_POINTER;
+        out.swap(o.b);
+    }
+    /* a full disk is met before the old set in the stream is written over, and gets it back */
+    [[nodiscard]] HRESULT write_stream_unlocked(std::vector<uint8_t> &raw)
+    {
+        if (!stm || !tt_probe_com_slots(stm, {3, 4, 5, 6, 8, 12}, false)) {
+            std::vector<uint8_t>().swap(raw);
+            return E_POINTER;
+        }
         tt::Box<std::vector<uint8_t>> out_box;
-        if (!out_box) return cfb::STG_E_INSUFFICIENTMEMORY;
-        out_box->swap(o.b);
-        size_t out_sz = out_box->size();
+        if (!out_box) {
+            std::vector<uint8_t>().swap(raw);
+            return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        out_box->swap(raw);
         /* nothing of ours on the heap across the stream's calls: one that raises would leak it */
-        std::vector<Section>().swap(secs);
-        std::vector<uint8_t>().swap(me.raw);
+        std::vector<uint8_t>().swap(raw);
+        size_t out_sz = out_box->size();
         STATSTG st = {};
         bool have_stat = tt_istream_stat(stm, &st, sizeof(st), STATFLAG_NONAME, false) >= 0;
         bool grow = have_stat && st.cbSize < out_sz;
@@ -1355,7 +1379,32 @@ public:
             { tt::CallOut app; c = stm->Commit(0); }
             if (c < 0 && c != E_NOTIMPL) hr = c;
         }
+        return hr;
+    }
+    [[nodiscard]] HRESULT save()
+    {
+        std::vector<uint8_t> raw;
+        build_stream_locked(raw);
+        HRESULT hr = write_stream_unlocked(raw);
         if (hr >= 0) dirty = false;
+        return hr;
+    }
+    /* Build under lock, write to stm completely off-lock so Box/UnwindUndo/guest IStream calls never run under CallLock. */
+    [[nodiscard]] HRESULT flush_dirty()
+    {
+        std::vector<uint8_t> raw;
+        uint64_t gen;
+        {
+            tt::CallLock l(&lock);
+            if (!dirty) return S_OK;
+            build_stream_locked(raw);
+            gen = dirty_gen;
+        }
+        HRESULT hr = write_stream_unlocked(raw);
+        if (hr >= 0) {
+            tt::CallLock l(&lock);
+            if (dirty_gen == gen) dirty = false;
+        }
         return hr;
     }
     HRESULT put(const uint8_t *p, size_t n)
@@ -1363,10 +1412,11 @@ public:
         if (!n) return S_OK;
         return tt_istream_write_exact(stm, p, n, nullptr, cfb::STG_E_MEDIUMFULL, false, false);
     }
-    HRESULT changed()
+    bool mark_changed_locked()
     {
         dirty = true;
-        return (flags & PROPSETFLAG_UNBUFFERED) ? save() : S_OK;
+        dirty_gen++;
+        return (flags & PROPSETFLAG_UNBUFFERED) != 0;
     }
     struct StagedSpec {
         ULONG kind = 0;
@@ -1468,23 +1518,20 @@ public:
                 return finish_read(cfb::STG_E_INVALIDPARAMETER);
         if (!try_resize_vec(rb->plan, n) || !try_resize_vec(rb->staged_out, n))
             return finish_read(E_OUTOFMEMORY);
-        HRESULT hr = S_OK;
-        {
+        HRESULT hr = reverted() ? cfb::STG_E_REVERTED : S_OK;
+        if (hr >= 0) {
             tt::CallLock l(&lock);
-            if (reverted()) { hr = cfb::STG_E_REVERTED; }
-            else {
-                for (ULONG i = 0; i < n; i++) {
-                    ULONG id;
-                    if (rb->specs[i].kind == PRSPEC_LPWSTR) { if (!rb->specs[i].has_name || !find_name_u(rb->specs[i].name, &id)) continue; }
-                    else if (rb->specs[i].kind == PRSPEC_PROPID) id = rb->specs[i].propid;
-                    else { hr = E_INVALIDARG; break; }
-                    if (id == PID_CODEPAGE) { rb->plan[i].kind = ReadPlan::CODEPAGE; rb->plan[i].cp = (short)cp; continue; }
-                    if (id == PID_LOCALE && have_locale) { rb->plan[i].kind = ReadPlan::LOCALE; rb->plan[i].locale = locale; continue; }
-                    auto it = props.find(id);
-                    if (it == props.end()) continue;
-                    rb->plan[i].kind = ReadPlan::PROP;
-                    rb->plan[i].prop = it->second;
-                }
+            for (ULONG i = 0; i < n; i++) {
+                ULONG id;
+                if (rb->specs[i].kind == PRSPEC_LPWSTR) { if (!rb->specs[i].has_name || !find_name_u(rb->specs[i].name, &id)) continue; }
+                else if (rb->specs[i].kind == PRSPEC_PROPID) id = rb->specs[i].propid;
+                else { hr = E_INVALIDARG; break; }
+                if (id == PID_CODEPAGE) { rb->plan[i].kind = ReadPlan::CODEPAGE; rb->plan[i].cp = (short)cp; continue; }
+                if (id == PID_LOCALE && have_locale) { rb->plan[i].kind = ReadPlan::LOCALE; rb->plan[i].locale = locale; continue; }
+                auto it = props.find(id);
+                if (it == props.end()) continue;
+                rb->plan[i].kind = ReadPlan::PROP;
+                rb->plan[i].prop = it->second;
             }
         }
         rb->specs.clear();
@@ -1564,11 +1611,12 @@ public:
             HRESULT hr = pv_copy(&wb->staged_objs[i]->v, &v);
             if (hr < 0) return finish(hr);
         }
+        if (reverted()) return finish(cfb::STG_E_REVERTED);
+        bool need_save = false;
         HRESULT res = S_OK;
         {
             tt::CallLock l(&lock);
-            if (reverted()) { res = cfb::STG_E_REVERTED; }
-            else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
+            if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
             else {
                 /* validate every entry first: Windows writes nothing when one of them is bad (Win11 26100) */
                 bool grows = false;   /* an earlier entry of this call adds a property */
@@ -1626,9 +1674,10 @@ public:
                         }
                     }
                 }
-                if (res >= 0) res = changed();
+                if (res >= 0) need_save = mark_changed_locked();
             }
         }
+        if (need_save) res = flush_dirty();
         return finish(res);
     }
     HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) override
@@ -1645,11 +1694,12 @@ public:
         auto &to_clear = *to_clear_b.v;
         HRESULT shr = stage_specs(n, spec, specs);
         if (shr < 0) return shr;
+        if (reverted()) return cfb::STG_E_REVERTED;
+        bool need_save = false;
         HRESULT res = S_OK;
         {
             tt::CallLock l(&lock);
-            if (reverted()) { res = cfb::STG_E_REVERTED; }
-            else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
+            if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
             else {
                 for (ULONG i = 0; i < n; i++) {
                     ULONG id;
@@ -1665,9 +1715,10 @@ public:
                         props.erase(it);
                     }
                 }
-                if (res >= 0) res = changed();
+                if (res >= 0) need_save = mark_changed_locked();
             }
         }
+        if (need_save) res = flush_dirty();
         while (!to_clear.empty()) {
             auto cur = std::move(to_clear.back());
             to_clear.pop_back();
@@ -1693,9 +1744,9 @@ public:
         auto &klist = *klist_b.v;
         auto &snap = *snap_b.v;
         if (!tt_peek_copy(klist.data(), ids, idb)) return E_POINTER;
+        if (reverted()) return cfb::STG_E_REVERTED;
         {
             tt::CallLock l(&lock);
-            if (reverted()) return cfb::STG_E_REVERTED;
             for (ULONG i = 0; i < n; i++) {
                 auto it = names.find(klist[i]);
                 if (it != names.end()) { snap[i].first = true; snap[i].second = it->second; }
@@ -1777,17 +1828,21 @@ public:
                 }
             }
         }
-        tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        for (ULONG i = 0; i < n; i++) {
-            if (klist[i] == PID_DICTIONARY) continue;   /* skipped, S_OK (Win11 26100) */
-            if (klist[i] == PID_CODEPAGE || klist[i] >= PID_LOCALE || !has_nm[i]) return cfb::STG_E_INVALIDPARAMETER;
-            ULONG other;
-            if (find_name_u(nlist[i], &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
-            if (!set_name(klist[i], nlist[i])) return E_OUTOFMEMORY;
+        bool need_save = false;
+        {
+            tt::CallLock l(&lock);
+            if (!writable()) return cfb::STG_E_ACCESSDENIED;
+            for (ULONG i = 0; i < n; i++) {
+                if (klist[i] == PID_DICTIONARY) continue;   /* skipped, S_OK (Win11 26100) */
+                if (klist[i] == PID_CODEPAGE || klist[i] >= PID_LOCALE || !has_nm[i]) return cfb::STG_E_INVALIDPARAMETER;
+                ULONG other;
+                if (find_name_u(nlist[i], &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
+                if (!set_name(klist[i], nlist[i])) return E_OUTOFMEMORY;
+            }
+            need_save = mark_changed_locked();
         }
-        return changed();
+        return need_save ? flush_dirty() : S_OK;
     }
     HRESULT WINAPI DeletePropertyNames(ULONG n, const ULONG *ids) override
     {
@@ -1802,11 +1857,15 @@ public:
         if (!klist_b.v || !try_resize_vec(*klist_b.v, n)) return E_OUTOFMEMORY;
         auto &klist = *klist_b.v;
         if (!tt_peek_copy(klist.data(), ids, idb)) return E_POINTER;
-        tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        for (ULONG i = 0; i < n; i++) erase_name(klist[i]);
-        return changed();
+        bool need_save = false;
+        {
+            tt::CallLock l(&lock);
+            if (!writable()) return cfb::STG_E_ACCESSDENIED;
+            for (ULONG i = 0; i < n; i++) erase_name(klist[i]);
+            need_save = mark_changed_locked();
+        }
+        return need_save ? flush_dirty() : S_OK;
     }
     HRESULT WINAPI Commit(DWORD f) override
     {
@@ -1814,13 +1873,9 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
-        HRESULT hr = S_OK;
-        {
-            tt::CallLock l(&lock);
-            if (reverted()) return cfb::STG_E_REVERTED;
-            if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
-            hr = dirty ? save() : S_OK;
-        }
+        if (reverted()) return cfb::STG_E_REVERTED;
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
+        HRESULT hr = flush_dirty();
         if (hr >= 0 && holder) {
             /* Win11 26100 (S150-RP-22): non-simple Commit updates backing storage mtime. */
             if (tt_probe_com_slots(holder, {14}, false)) {
@@ -1850,15 +1905,23 @@ public:
         self_refs.hold(static_cast<PropStg *>(this));
         tt::BoxVec<std::shared_ptr<OwnedPV>> to_clear_b;
         if (!to_clear_b.v) return E_OUTOFMEMORY;
+        if (reverted()) return cfb::STG_E_REVERTED;
+        tt::Box<tt::TryBuf> raw_b;
+        if (!raw_b) return cfb::STG_E_INSUFFICIENTMEMORY;
+        HRESULT read_hr = read_stream_unlocked(*raw_b);
         HRESULT hr = S_OK;
         {
             tt::CallLock l(&lock);
-            if (reverted()) return cfb::STG_E_REVERTED;
             if (!tt::try_vec_grow(*to_clear_b.v, props.size())) return E_OUTOFMEMORY;
             dirty = false;
             have_ctime = have_atime = have_mtime = false;
             ctime = atime = mtime = {};
-            hr = load(to_clear_b.v);
+            if (read_hr < 0) {
+                if (!clear(to_clear_b.v)) return E_OUTOFMEMORY;
+                hr = read_hr;
+            } else {
+                hr = apply_loaded_locked(*raw_b, to_clear_b.v);
+            }
         }
         while (!to_clear_b.v->empty()) {
             auto cur = std::move(to_clear_b.v->back());
@@ -1874,10 +1937,10 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
+        if (reverted()) return cfb::STG_E_REVERTED;
         PropEnum *e = nullptr;
         {
             tt::CallLock l(&lock);
-            if (reverted()) return cfb::STG_E_REVERTED;
             auto items = tt::try_make_shared<std::vector<PropEnum::Item>>();
             if (!items) return E_OUTOFMEMORY;
             e = new (std::nothrow) PropEnum();
@@ -1901,6 +1964,7 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
+        if (reverted()) return cfb::STG_E_REVERTED;
         FILETIME_ *gft = nullptr;
         if (c || a || m) {
             gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
@@ -1911,8 +1975,7 @@ public:
         HRESULT res = S_OK;
         {
             tt::CallLock l(&lock);
-            if (reverted()) res = cfb::STG_E_REVERTED;
-            else if (!writable()) res = cfb::STG_E_ACCESSDENIED;
+            if (!writable()) res = cfb::STG_E_ACCESSDENIED;
             /* Win11 26100 (S150-RP-22): simple property sets have no timestamps; SetTimes is a no-op returning S_OK. */
             else if (holder && (c || a || m)) {
                 if (!tt_probe_com_slots(holder, {14}, false)) res = E_POINTER;
@@ -1938,11 +2001,15 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
-        tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        clsid = g;
-        return changed();
+        bool need_save = false;
+        {
+            tt::CallLock l(&lock);
+            if (!writable()) return cfb::STG_E_ACCESSDENIED;
+            clsid = g;
+            need_save = mark_changed_locked();
+        }
+        return need_save ? flush_dirty() : S_OK;
     }
     HRESULT WINAPI Stat(STATPROPSETSTG_ *st) override
     {
@@ -1951,36 +2018,31 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
+        STATSTG sst = {};
+        if (reverted(&sst)) return cfb::STG_E_REVERTED;
         auto *hst = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
         tt::UnwindUndo hst_u(hst, tt_heap_free);
         STATPROPSETSTG_ local = {};
-        HRESULT res = S_OK;
         {
             tt::CallLock l(&lock);
-            STATSTG sst = {};
-            if (reverted(&sst)) {
-                res = cfb::STG_E_REVERTED;
-            } else {
-                local.fmtid = fmtid; local.clsid = clsid;
-                local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
-                local.dwOSVersion = osver;
-                if (holder && tt_probe_com_slots(holder, {17}, false)) {
-                    if (hst) {
-                        HRESULT hhr;
-                        { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
-                        if (hhr >= 0) { local.ctime = hst->ctime; local.atime = hst->atime; local.mtime = hst->mtime; }
-                    }
-                } else {
-                    local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
+            local.fmtid = fmtid; local.clsid = clsid;
+            local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
+            local.dwOSVersion = osver;
+            if (holder && tt_probe_com_slots(holder, {17}, false)) {
+                if (hst) {
+                    HRESULT hhr;
+                    { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
+                    if (hhr >= 0) { local.ctime = hst->ctime; local.atime = hst->atime; local.mtime = hst->mtime; }
                 }
-                if (have_ctime) local.ctime = ctime;
-                if (have_atime) local.atime = atime;
-                if (have_mtime) local.mtime = mtime;
+            } else {
+                local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
             }
+            if (have_ctime) local.ctime = ctime;
+            if (have_atime) local.atime = atime;
+            if (have_mtime) local.mtime = mtime;
         }
         hst_u.end();
         if (hst) tt_heap_free(hst);
-        if (res < 0) return res;
         return tt_poke_copy(st, &local, sizeof local) ? S_OK : E_POINTER;
     }
 };

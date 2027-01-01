@@ -18,6 +18,7 @@
 #include "util/retire_obj.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/unflocked_mmap.h"
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -474,14 +475,6 @@ static bool hint_byte(int fd, short type, uint32_t b, uint32_t n = 1)
  * page's size), as small ones: a mapping that is smaller than a huge page gets no other. fallocate and write do not know the file will
  * stay small. (Bug: every named event, pipe and process took 2 MB of XDG_RUNTIME_DIR and 0.2 ms.) False: nothing done, or no room;
  * the size may have grown. No step shrinks the file for callers that use one size; one that others grow besides needs their lock. */
-static void *flock_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
-{
-#ifdef __x86_64__
-    extern bool tt_anticheat_eos_game(void);
-    if (tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, fd, o);
-#endif
-    return mmap(a, n, p, f, fd, o);
-}
 static bool fill_small(int fd, const struct stat &st, size_t size)
 {
     struct statfs sf;
@@ -491,7 +484,12 @@ static bool fill_small(int fd, const struct stat &st, size_t size)
         do tr = ftruncate(fd, (off_t)size); while (tr < 0 && errno == EINTR);
         if (tr) return false;
     }
-    void *p = flock_mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    void *p = tt::mmap_unflocked(fd, size, PROT_READ | PROT_WRITE, 0, tt_anticheat_eos_game());
+#else
+    void *p = tt::mmap_unflocked(fd, size, PROT_READ | PROT_WRITE, 0, false);
+#endif
     if (p == MAP_FAILED) return false;
     madvise(p, size, MADV_NOHUGEPAGE);   /* (kernels before about 6.11 look at this only, not at the size of the mapping) */
     const bool ok = !madvise(p, size, 23 /* MADV_POPULATE_WRITE, Linux 5.14: an error where a touch would be a SIGBUS */);
@@ -575,10 +573,17 @@ void *tt_session_page(const char *name, int *fd_out)
     struct stat st;
     void *p = MAP_FAILED;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
-        tt_fd_fill(fd, 4096) && !fstat(fd, &st) && st.st_size >= 4096)
-        /* MAP_POPULATE pre-faults the page without FOLL_WRITE so a process's first atomic write
-         * does not trigger a tmpfs write fault (file_update_time) and fallocated pages become uptodate. */
-        p = flock_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
+        tt_fd_fill(fd, 4096) && !fstat(fd, &st) && st.st_size >= 4096) {
+        /* Map an un-flocked OFD so vma->vm_file never pins hint_fd's F_OFD_SETLK past exit_files(),
+         * then pre-fault without FOLL_WRITE so fallocated pages become uptodate without touching mtime. */
+#ifdef __x86_64__
+        extern bool tt_anticheat_eos_game(void);
+        p = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE, 0, tt_anticheat_eos_game());
+#else
+        p = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE, 0, false);
+#endif
+        if (p != MAP_FAILED) madvise(p, 4096, 22 /* MADV_POPULATE_READ */);
+    }
     if (p == MAP_FAILED) { close(fd); return nullptr; }
     if (fd_out) *fd_out = fd; else close(fd);
     return p;

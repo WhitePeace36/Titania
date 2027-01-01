@@ -36,6 +36,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/steam_input_filter.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -629,7 +630,7 @@ WINAPI TT_NOSP __attribute__((noinline)) uint32_t get_bits(const uint8_t *b, ULO
     }
     return v;
 }
-WINAPI TT_NOSP void put_bits(uint8_t *b, ULONG blen, uint32_t bit, uint32_t n, uint32_t v)
+WINAPI TT_NOSP __attribute__((noinline)) void put_bits(uint8_t *b, ULONG blen, uint32_t bit, uint32_t n, uint32_t v)
 {
     uint64_t max_bit = (uint64_t)blen * 8;
     for (uint32_t i = 0; i < n && i < 32; i++) {
@@ -1472,7 +1473,7 @@ static void hid_try_arm_inotify_locked(void)
 }
 static bool hid_drain_inotify_dirty(void)
 {
-    tt::ScopedLock l(hid_ino_lock);
+    tt::SysvScopedLock l(hid_ino_lock);
     bool newly_armed = (hid_dev_wd < 0 || hid_sys_wd < 0);
     if (newly_armed) {
         hid_try_arm_inotify_locked();
@@ -1521,7 +1522,7 @@ static bool hid_si_unchanged(void)
 {
     tt_si_source snap;
     {
-        tt::ScopedLock l(hid_ino_lock);
+        tt::SysvScopedLock l(hid_ino_lock);
         if (!hid_has_last_si) return false;
         snap = hid_last_si;
     }
@@ -1535,7 +1536,7 @@ static void root_init(void)
     tt_si_getenv("TITANIA_HID_ROOT", r);
     snprintf(root_sys, sizeof root_sys, "%s/sys/class/hidraw", r.c_str());
     snprintf(root_dev, sizeof root_dev, "%s/dev", r.c_str());
-    tt::ScopedLock l(hid_ino_lock);
+    tt::SysvScopedLock l(hid_ino_lock);
     hid_try_arm_inotify_locked();
 }
 const char *tt_hid_dev_dir(void) { pthread_once(&root_once, root_init); return root_dev; }
@@ -1763,7 +1764,7 @@ int tt_hid_refresh(void)
     std::vector<size_t> to_scan_idx;
     if (!tt::try_vec_grow(to_scan_idx, probes.size())) return tt_hid_count();
     {
-        tt::ScopedLock l(devs_lock);
+        tt::SysvScopedLock l(devs_lock);
         if (my_gen < g_published_gen) return (int)devs.size();
         for (size_t pi = 0; pi < probes.size(); pi++) {
             auto &pr = probes[pi];
@@ -1784,7 +1785,7 @@ int tt_hid_refresh(void)
     int count = 0;
     bool published = false;
     {
-        tt::ScopedLock l(devs_lock);
+        tt::SysvScopedLock l(devs_lock);
         std::vector<uint8_t> seen;
         if (my_gen >= g_published_gen && tt::try_vec_grow(seen, devs.size() + found.size())) {
             g_published_gen = my_gen;
@@ -1831,7 +1832,7 @@ int tt_hid_refresh(void)
         count = (int)devs.size();
     }
     if (published) {
-        tt::ScopedLock l(hid_ino_lock);
+        tt::SysvScopedLock l(hid_ino_lock);
         if (my_gen >= hid_last_si_gen) {
             hid_last_si = std::move(cur_si);
             hid_has_last_si = true;
@@ -1895,7 +1896,7 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
         d->hash = pads[i].hash; d->usb_hash = pads[i].container;
         made[(size_t)i] = d;
     }
-    tt::ScopedLock l(devs_lock);
+    tt::SysvScopedLock l(devs_lock);
     for (int i = 0; i < n; i++) {
         tt_hid_dev *d = made[(size_t)i];
         if (!d) continue;
@@ -1916,11 +1917,11 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
     for (size_t k = 0; k < devs.size(); k++)
         if (devs[k]->evdev) __atomic_store_n(&devs[k]->present, std::find(dev, dev + n, (int)k) != dev + n, __ATOMIC_RELEASE);
 }
-tt_hid_dev *tt_hid_get(int i) { tt::ScopedLock l(devs_lock); return i >= 0 && (size_t)i < devs.size() ? devs.data()[i] : nullptr; }
-int tt_hid_count(void) { tt::ScopedLock l(devs_lock); return (int)devs.size(); }
+tt_hid_dev *tt_hid_get(int i) { tt::SysvScopedLock l(devs_lock); return i >= 0 && (size_t)i < devs.size() ? devs.data()[i] : nullptr; }
+int tt_hid_count(void) { tt::SysvScopedLock l(devs_lock); return (int)devs.size(); }
 bool tt_hid_copy_node(int i, char *out, size_t out_sz, bool *present)
 {
-    tt::ScopedLock l(devs_lock);
+    tt::SysvScopedLock l(devs_lock);
     if (i < 0 || i >= (int)devs.size()) return false;
     tt_hid_dev *d = devs[i];
     if (present) *present = __atomic_load_n(&d->present, __ATOMIC_ACQUIRE);
@@ -2036,18 +2037,23 @@ struct tt_hidh {
         }
         void wait(pthread_cond_t *c, pthread_mutex_t *m)
         {
-            if (!__atomic_load_n(&under_way, __ATOMIC_ACQUIRE)) return;
-            pthread_mutex_unlock(m);
-            tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
-            pthread_mutex_lock(m);
-            if (__atomic_load_n(&under_way, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
-                __atomic_add_fetch(&waiters, 1u, __ATOMIC_SEQ_CST);
-                u.held(this);
-                while (__atomic_load_n(&under_way, __ATOMIC_SEQ_CST) && !tt_process_only_exiter())
-                    tt_cond_wait_look(c, m);
-                __atomic_sub_fetch(&waiters, 1u, __ATOMIC_RELEASE);
-                u.end();
+            while (__atomic_load_n(&under_way, __ATOMIC_ACQUIRE) && !tt_process_only_exiter()) {
+                pthread_mutex_unlock(m);
+                {
+                    tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
+                    pthread_mutex_lock(m);
+                    if (__atomic_load_n(&under_way, __ATOMIC_ACQUIRE) && !tt_process_only_exiter()) {
+                        __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
+                        __atomic_add_fetch(&waiters, 1u, __ATOMIC_SEQ_CST);
+                        u.held(this);
+                        while (__atomic_load_n(&under_way, __ATOMIC_SEQ_CST) && !tt_process_only_exiter())
+                            tt_cond_wait_look(c, m);
+                        __atomic_sub_fetch(&waiters, 1u, __ATOMIC_RELEASE);
+                        u.end();
+                    }
+                    pthread_mutex_unlock(m);
+                }
+                pthread_mutex_lock(m);
             }
         }
     };
@@ -2208,7 +2214,7 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
         if (n) memcpy(slot->data, rep, n);
     };
     {
-        tt::ScopedLock l(hid_list.lock);
+        tt::SysvScopedLock l(hid_list.lock);
         for (tt_hidh *h : hid_list.handles) {
             if (!h->ev) continue;
             bool match = false;
@@ -2409,7 +2415,7 @@ static WINAPI tt_hid_dev *virtual_hid_dev(int coll)
     static bool vinit[2];
     int idx = coll - 1;
     if (__atomic_load_n(&vinit[idx], __ATOMIC_ACQUIRE)) return &vdev[idx];
-    tt::ScopedLock l(vmu);
+    tt::SysvScopedLock l(vmu);
     if (!vinit[idx]) {
         /* Standard USB HID boot mouse (50 B) and boot keyboard (63 B) report descriptors. */
         static const uint8_t mouse_rd[] = {
@@ -2505,7 +2511,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
                 return INVALID_HANDLE_VALUE;
             }
             {
-                tt::ScopedLock l(devs_lock);
+                tt::SysvScopedLock l(devs_lock);
                 auto it = evdev_joy_ids.find(di);
                 if (it != evdev_joy_ids.end()) ev_joy_id = it->second;
             }
@@ -2521,7 +2527,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
                     if (strlen(jp) > 4 && !strcasecmp(jp + 4, path + 4)) {
                         *ev_ji = js[i];
                         ev_joy_id = js[i].id;
-                        tt::ScopedLock l(devs_lock);
+                        tt::SysvScopedLock l(devs_lock);
                         auto eit = evdev_joy_ids.find(di);
                         if (eit != evdev_joy_ids.end()) eit->second = ev_joy_id;
                         else if (tt::try_hash_insert_probe(evdev_joy_ids)) evdev_joy_ids.emplace(di, ev_joy_id);
@@ -2624,7 +2630,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     }
     bool listed = false;
     {
-        tt::ScopedLock l(hid_list.lock);
+        tt::SysvScopedLock l(hid_list.lock);
         if (tt::try_vec_grow(hid_list.handles, hid_list.handles.size() + 1u)) {
             hid_list.handles.push_back(h);
             __atomic_add_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
@@ -2678,7 +2684,7 @@ void tt_hid_release(tt_object *o)
     if (!h) return;
     tt::NoStop ns; /* keep object_destroy atomic w.r.t. TerminateThread so threads/fds/pending I/O never leak */
     {
-        tt::ScopedLock l(hid_list.lock);
+        tt::SysvScopedLock l(hid_list.lock);
         bool erased = false;
         for (size_t i = 0; i < hid_list.handles.size(); i++)
             if (hid_list.handles[i] == h) { hid_list.handles[i] = hid_list.handles.back(); hid_list.handles.pop_back(); erased = true; break; }
@@ -2881,7 +2887,7 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     bool pending_ret = false;
     bool apc_ret = false;
     {
-        tt::ScopedLock l(h->m);
+        tt::SysvScopedLock l(h->m);
         if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
             fail_err = 995 /* ERROR_OPERATION_ABORTED */;
         } else if (!h->count && !h->dead && ov && o->u.file.overlapped) {
@@ -3006,7 +3012,7 @@ bool tt_hid_cancel_sync(uint64_t thread)
 {
     if (!thread || !__atomic_load_n(&hid_list.open, __ATOMIC_RELAXED)) return false;
     bool any = false;
-    tt::ScopedLock l(hid_list.lock);
+    tt::SysvScopedLock l(hid_list.lock);
     for (tt_hidh *h : hid_list.handles) {
         pthread_mutex_lock(&h->m);
         bool hit = false;
@@ -3030,7 +3036,7 @@ void tt_hid_thread_gone(uint64_t thread)
         size_t n = 0;
         bool more = false;
         {
-            tt::ScopedLock l(hid_list.lock);
+            tt::SysvScopedLock l(hid_list.lock);
             for (tt_hidh *h : hid_list.handles) {
                 pthread_mutex_lock(&h->m);
                 size_t sw = 0;
@@ -3080,7 +3086,7 @@ void tt_hid_thread_gone(uint64_t thread)
         tt_object *drain[16];
         size_t dn = 0;
         {
-            tt::ScopedLock l(hid_list.lock);
+            tt::SysvScopedLock l(hid_list.lock);
             for (tt_hidh *h : hid_list.handles) {
                 if (h->obj->port || !__atomic_load_n(&h->completing.under_way, __ATOMIC_ACQUIRE)) continue;
                 uintptr_t k = (uintptr_t)h->obj;
@@ -3120,7 +3126,7 @@ static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t 
     tt_hidh::HidBuf data;                      /* b is already staged in host memory */
     if (!data.alloc(wlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return WR_FAILED; }
     memcpy(data.data(), b, wlen);
-    tt::ScopedLock l(h->m);
+    tt::SysvScopedLock l(h->m);
     if (tt_io_closed(o) || h->wstop) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
     if (h->dead) return WR_NOW;                /* unplugged: fails at once */
     if (h->sock && h->writes.empty()) {
@@ -3598,7 +3604,14 @@ static WINAPI TT_NOSP BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;
     if (!a || !tt_mem_writable(a, sizeof *a)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_hid_dev *d = hid_dev_of(o->u.file.hid);
+    tt_hid_dev *d = nullptr;
+    if (o->u.file.hid->dev < 0) {
+        d = virtual_hid_dev(o->u.file.hid->coll);
+    } else {
+        tt::ScopedLock l(devs_lock);
+        int idx = o->u.file.hid->dev;
+        if (idx >= 0 && (size_t)idx < devs.size()) d = devs.data()[idx];
+    }
     if (!d) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     HIDD_ATTRIBUTES out = { sizeof out, d->vid, d->pid, d->ver };
     if (!tt_poke_copy(a, &out, sizeof out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3618,7 +3631,7 @@ static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
     memcpy(p, c->pp, c->pp_len);
     bool tracked = false;
     {
-        tt::ScopedLock l(g_hid_pp_lock);
+        tt::SysvScopedLock l(g_hid_pp_lock);
         if (tt::try_hash_insert_probe(g_hid_pp_bufs)) {
             g_hid_pp_bufs.insert(p);
             tracked = true;
@@ -3631,7 +3644,7 @@ static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
     }
     if (!tt_poke_copy(pd, &p, sizeof p)) {
         bool owned = false;
-        { tt::ScopedLock l(g_hid_pp_lock); owned = g_hid_pp_bufs.erase(p) != 0; }
+        { tt::SysvScopedLock l(g_hid_pp_lock); owned = g_hid_pp_bufs.erase(p) != 0; }
         if (owned) tt_heap_free(p);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

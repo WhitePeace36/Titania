@@ -928,30 +928,6 @@ void tt_shobj_notify(tt_object *o)
     syscall(SYS_futex, &p->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);
 }
 
-bool tt_shobj_promote(tt_object *o)
-{
-    if (o->sh) return true;
-    if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_TIMER) return false;
-    if (alive_token()) return false;
-    int fd = memfd_create("titania-object", MFD_CLOEXEC);
-    if (fd < 0 || !tt_fd_fill(fd, PAGE_SIZE_)) { if (fd >= 0) close(fd); return false; }
-    tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) { close(fd); return false; }
-    init_page(p, o->type, o);
-    extern bool tt_object_sd_mirror_to_page(tt_object *o, int fd, void *page);
-    if (!tt_object_sd_mirror_to_page(o, fd, p)) { munmap(p, PAGE_SIZE_); close(fd); errno = ENOMEM; return false; }
-    tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, NULL, file_id(fd) };
-    if (!sh) { munmap(p, PAGE_SIZE_); close(fd); return false; }
-    if (!reg_add(o, sh)) {
-        delete sh;
-        munmap(p, PAGE_SIZE_);
-        close(fd);
-        return false;
-    }
-    __atomic_store_n(&o->sh, sh, __ATOMIC_RELEASE);
-    if (o->type == TT_OBJ_MUTEX || o->type == TT_OBJ_EVENT) { extern void tt_waiters_shared(tt_object *o); tt_waiters_shared(o); }   /* sync.cpp */
-    return true;
-}
 static void *mmap_unflocked_page(int fd, bool eos_raw = false)
 {
     /* H80-DLK-01: map a separate un-flocked OFD and close it immediately so vma->vm_file never
@@ -972,6 +948,35 @@ static void *mmap_unflocked_page(int fd, bool eos_raw = false)
     if (mfd >= 0) close(mfd);
     if (m == MAP_FAILED) errno = e;
     return m;
+}
+bool tt_shobj_promote(tt_object *o)
+{
+    if (o->sh) return true;
+    if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_TIMER) return false;
+    if (alive_token()) return false;
+    int fd = memfd_create("titania-object", MFD_CLOEXEC);
+    if (fd < 0 || !tt_fd_fill(fd, PAGE_SIZE_)) { if (fd >= 0) close(fd); return false; }
+#ifdef __x86_64__
+    extern bool tt_anticheat_eos_game(void);
+    tt_shared_page *p = (tt_shared_page *)mmap_unflocked_page(fd, tt_anticheat_eos_game());
+#else
+    tt_shared_page *p = (tt_shared_page *)mmap_unflocked_page(fd);
+#endif
+    if (p == MAP_FAILED) { close(fd); return false; }
+    init_page(p, o->type, o);
+    extern bool tt_object_sd_mirror_to_page(tt_object *o, int fd, void *page);
+    if (!tt_object_sd_mirror_to_page(o, fd, p)) { munmap(p, PAGE_SIZE_); close(fd); errno = ENOMEM; return false; }
+    tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, NULL, file_id(fd) };
+    if (!sh) { munmap(p, PAGE_SIZE_); close(fd); return false; }
+    if (!reg_add(o, sh)) {
+        delete sh;
+        munmap(p, PAGE_SIZE_);
+        close(fd);
+        return false;
+    }
+    __atomic_store_n(&o->sh, sh, __ATOMIC_RELEASE);
+    if (o->type == TT_OBJ_MUTEX || o->type == TT_OBJ_EVENT) { extern void tt_waiters_shared(tt_object *o); tt_waiters_shared(o); }   /* sync.cpp */
+    return true;
 }
 tt_object *tt_shobj_attach(int fd)
 {

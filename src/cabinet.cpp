@@ -6,6 +6,7 @@
  * DIAMONDAPI is cdecl, for the exports and the callbacks.
  */
 #include "cab.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/file_save.h"
@@ -1456,12 +1457,19 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         fci_set_erf(st, FCIERR_OPEN_SRC, 0);
         return FALSE;
     }
-    std::string src_snap, name_snap;
-    bool str_oom = false;
-    if (!tt_peek_guest_astr(pszSourceFile, src_snap, false, &str_oom) || src_snap.empty() ||
-        !tt_peek_guest_astr(pszFileName, name_snap, false, &str_oom) || name_snap.empty()) {
-        fci_set_erf(st, str_oom ? FCIERR_ALLOC_FAIL : FCIERR_OPEN_SRC, 0);
+    tt::Box<std::string> name_snap_b;
+    if (!name_snap_b) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return FALSE;
+    }
+    {
+        std::string src_snap;
+        bool str_oom = false;
+        if (!tt_peek_guest_astr(pszSourceFile, src_snap, false, &str_oom) || src_snap.empty() ||
+            !tt_peek_guest_astr(pszFileName, *name_snap_b, false, &str_oom) || name_snap_b->empty()) {
+            fci_set_erf(st, str_oom ? FCIERR_ALLOC_FAIL : FCIERR_OPEN_SRC, 0);
+            return FALSE;
+        }
     }
 
     USHORT comp_kind = (USHORT)(typeCompress & 0x000Fu);
@@ -1562,7 +1570,7 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return FALSE;
     }
-    fe.name = std::move(name_snap);
+    fe.name = std::move(*name_snap_b);
     fe.size = file_size;
     fe.uoff = file_uoff;
     fe.folder = 0;

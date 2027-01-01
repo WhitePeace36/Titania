@@ -5,6 +5,7 @@
 #include "util/lock_for.h"
 #include "util/nosuspend.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
 #include "util/unwind_lock.h"
@@ -46,7 +47,7 @@ static pthread_mutex_t boost_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::pair<bool, uint32_t>> thread_boost_map;
 bool tt_thread_boost_get(const tt_thread *t)
 {
-    tt::ScopedLock l(boost_lock);
+    tt::SysvScopedLock l(boost_lock);
     uint32_t w = __atomic_load_n(&tt_proc_page_self()->boost, __ATOMIC_ACQUIRE);
     auto it = thread_boost_map.find(t->serial);
     return it != thread_boost_map.end() && it->second.second == w >> 1 ? it->second.first : w & 1;
@@ -59,14 +60,14 @@ static bool try_map_ensure_insert(Map &m, const typename Map::key_type &k)
 static void nt_prio_erase_serial(uint64_t serial);
 static void thread_boost_set(const tt_thread *t, bool dis)
 {
-    tt::ScopedLock l(boost_lock);
+    tt::SysvScopedLock l(boost_lock);
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !try_map_ensure_insert(thread_boost_map, t->serial)) return;
     thread_boost_map[t->serial] = { dis, __atomic_load_n(&tt_proc_page_self()->boost, __ATOMIC_ACQUIRE) >> 1 };
 }
 void tt_thread_boost_erase(uint64_t serial)
 {
     {
-        tt::ScopedLock l(boost_lock);
+        tt::SysvScopedLock l(boost_lock);
         thread_boost_map.erase(serial);
     }
     nt_prio_erase_serial(serial);
@@ -159,7 +160,7 @@ static void page_set_base_priority(tt_proc_page *p, LONG bp)
 static void nt_prio_erase_serial(uint64_t serial)
 {
     if (!__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE) && !__atomic_load_n(&abs_prio_cnt, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(nt_prio_lock);
+    tt::SysvScopedLock l(nt_prio_lock);
     if (nt_thread_prio.erase(serial)) __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
     if (abs_prio_threads.erase(serial)) __atomic_store_n(&abs_prio_cnt, (uint32_t)abs_prio_threads.size(), __ATOMIC_RELEASE);
 }
@@ -186,12 +187,12 @@ static void thread_sync_abs_prio(tt_thread *t)
 {
     if (!t || __builtin_expect(!__atomic_load_n(&abs_prio_cnt, __ATOMIC_ACQUIRE), 1)) return;
     const tt_proc_page *pg = tt_proc_page_self();
-    tt::ScopedLock l(nt_prio_lock);
+    tt::SysvScopedLock l(nt_prio_lock);
     thread_sync_abs_prio_locked(t, pg);
 }
 static void thread_set_win32_priority(tt_thread *t, int p)
 {
-    tt::ScopedLock l(nt_prio_lock);
+    tt::SysvScopedLock l(nt_prio_lock);
     __atomic_store_n(&t->priority, p, __ATOMIC_RELAXED);
     if (nt_thread_prio.erase(t->serial)) __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
     if (abs_prio_threads.erase(t->serial)) __atomic_store_n(&abs_prio_cnt, (uint32_t)abs_prio_threads.size(), __ATOMIC_RELEASE);
@@ -199,7 +200,7 @@ static void thread_set_win32_priority(tt_thread *t, int p)
 static void thread_set_abs_priority(tt_thread *t, LONG p)
 {
     const tt_proc_page *pg = tt_proc_page_self();
-    tt::ScopedLock l(nt_prio_lock);
+    tt::SysvScopedLock l(nt_prio_lock);
     DWORD c = page_class(pg);
     uint32_t gen = __atomic_load_n(&pg->prio_gen, __ATOMIC_ACQUIRE);
     __atomic_store_n(&t->priority, (int)(p - class_base(c)), __ATOMIC_RELAXED);
@@ -213,7 +214,7 @@ static ULONG thread_get_abs_priority(tt_thread *t)
 {
     const tt_proc_page *pg = tt_proc_page_self();
     if (__builtin_expect(__atomic_load_n(&abs_prio_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
-        tt::ScopedLock l(nt_prio_lock);
+        tt::SysvScopedLock l(nt_prio_lock);
         if (thread_sync_abs_prio_locked(t, pg)) {
             LONG p = class_base(page_class(pg)) + __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
             return (ULONG)(p < 1 ? 1 : p > 31 ? 31 : p);
@@ -233,7 +234,7 @@ void tt_thread_set_nt_priority(tt_thread *t, LONG p)
     if (!t) return;
     uint64_t serial = t->serial;
     uint32_t gen = __atomic_load_n(&tt_proc_page_self()->prio_gen, __ATOMIC_ACQUIRE);
-    tt::ScopedLock l(nt_prio_lock);
+    tt::SysvScopedLock l(nt_prio_lock);
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !try_map_ensure_insert(nt_thread_prio, serial)) return;
     nt_thread_prio[serial] = { p, gen };
     __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
@@ -245,7 +246,7 @@ LONG tt_thread_get_nt_priority(tt_thread *t)
     if (__builtin_expect(__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
         uint64_t serial = t->serial;
         uint32_t gen = __atomic_load_n(&pg->prio_gen, __ATOMIC_ACQUIRE);
-        tt::ScopedLock l(nt_prio_lock);
+        tt::SysvScopedLock l(nt_prio_lock);
         auto it = nt_thread_prio.find(serial);
         if (it != nt_thread_prio.end()) {
             if (it->second.second == gen) return it->second.first;
@@ -254,7 +255,7 @@ LONG tt_thread_get_nt_priority(tt_thread *t)
         }
     }
     if (__builtin_expect(__atomic_load_n(&abs_prio_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
-        tt::ScopedLock l(nt_prio_lock);
+        tt::SysvScopedLock l(nt_prio_lock);
         if (thread_sync_abs_prio_locked(t, pg)) {
             LONG p = page_base_priority(pg) + __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
             return p < 1 ? 1 : p > 31 ? 31 : p;
@@ -441,7 +442,7 @@ static void set_affinity(DWORD_PTR m)
     (void)tt::try_vec_grow(win_tids, 64);
     pthread_mutex_lock(&host_affinity_lock);
     {
-        tt::ScopedWrLock wlk(tt_threads_lock);
+        tt::SysvScopedWrLock wlk(tt_threads_lock);
         set_process_mask(m);
         had = host_affinity_applied;
         for (tt_thread *t = tt_threads; t; t = t->next) {
@@ -660,7 +661,7 @@ LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
     ULONG_PTR pm = process_mask();
     ULONG_PTR eff = m & pm;
     if (!eff) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
-    tt::ScopedWrLock wlk(tt_threads_lock);
+    tt::SysvScopedWrLock wlk(tt_threads_lock);
     __atomic_store_n(&t->affinity, eff, __ATOMIC_RELAXED);
     if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
     return 0;
@@ -708,7 +709,7 @@ static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
     if (!m || (m & ~pm)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     DWORD_PTR prev = 0;
     {
-        tt::ScopedWrLock wlk(tt_threads_lock);
+        tt::SysvScopedWrLock wlk(tt_threads_lock);
         DWORD_PTR cur = __atomic_load_n(&t->affinity, __ATOMIC_RELAXED);
         prev = cur ? cur : pm;
         __atomic_store_n(&t->affinity, m, __ATOMIC_RELAXED);
@@ -780,7 +781,7 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
         if (!tt_mem_writable(prev, sizeof *prev) || !tt_poke_copy(prev, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     {
-        tt::ScopedWrLock wlk(tt_threads_lock);
+        tt::SysvScopedWrLock wlk(tt_threads_lock);
         if (mask & ~process_mask()) set_process_mask(0);   /* every CPU of the group */
         __atomic_store_n(&t->affinity, mask ? mask : process_mask(), __ATOMIC_RELAXED);
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
@@ -1152,7 +1153,7 @@ size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
         size_t n = 0;
         const WCHAR *src = nullptr;
         {
-            tt::ScopedLock l(desc_lock);
+            tt::SysvScopedLock l(desc_lock);
             const WCHAR *d = t->description;
             n = desc_len(d);
             if (n > 0x7FFFu) n = 0x7FFFu;
@@ -1227,7 +1228,7 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         }
         uint64_t prev = 0;
         {
-            tt::ScopedWrLock wlk(tt_threads_lock);
+            tt::SysvScopedWrLock wlk(tt_threads_lock);
             DWORD_PTR cur = __atomic_load_n(&t->affinity, __ATOMIC_RELAXED);
             prev = cur ? (uint64_t)cur : pm;
             __atomic_store_n(&t->affinity, (DWORD_PTR)eff, __ATOMIC_RELAXED);
@@ -1300,7 +1301,7 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         if (m64 & ~(uint64_t)system_mask()) return bad;
         uint64_t prev = (uint64_t)tt_thread_get_affinity(t);
         {
-            tt::ScopedWrLock wlk(tt_threads_lock);
+            tt::SysvScopedWrLock wlk(tt_threads_lock);
             if (m64 & ~(uint64_t)process_mask()) set_process_mask(0);
             __atomic_store_n(&t->affinity, m64 ? (DWORD_PTR)m64 : process_mask(), __ATOMIC_RELAXED);
             if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
@@ -1366,7 +1367,7 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         for (;;) {
             size_t want = 0;
             {
-                tt::ScopedLock l(desc_lock);
+                tt::SysvScopedLock l(desc_lock);
                 const WCHAR *d = t->description;
                 size_t bytes = desc_len(d) * 2;
                 want = d ? std::min<size_t>(bytes, TT_RT_MAX) : 0;
@@ -1506,7 +1507,7 @@ bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
     if (tid <= 0) return false;
     bool stopped = true;   /* no such thread any more: it ended holding the lock */
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next)
             if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid) {
                 stopped = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || (suspended_too && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0);
@@ -1777,7 +1778,7 @@ static void reclaim_abandoned_loader_lock(void)
     }
     bool dead_win_thread = false;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) {
                 dead_win_thread = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
@@ -1882,7 +1883,7 @@ void tt_terminate_other_threads(UINT code)
     else if (done) reclaim_abandoned_loader_lock();
     if (!done) exit_wait_other();
     /* they no longer keep the process alive: it ends when the caller does */
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     tt_thread *self = tt_current();
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t != self && t->finished && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL)) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
@@ -1911,7 +1912,7 @@ static void freeze_others(bool event)
     if (__builtin_expect(pause != 0, 0)) usleep(pause);
     uint64_t signalled;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         __atomic_store_n(&dbg_freeze, 1, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (store before the tids are read; freeze_gate: the other way round) */
         size_t n = 0;
@@ -1949,7 +1950,7 @@ void tt_unfreeze(void)
     bool wake_kuser = false;
     pthread_mutex_lock(&suspend_lock);
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         __atomic_store_n(&dbg_freeze, 0, __ATOMIC_SEQ_CST);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (!t->dbg_frozen) continue;
@@ -1986,7 +1987,7 @@ void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed)
         }
         const bool use_hash = done > 16 && seen_ok;
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 bool known = t->finished;
                 if (!known && done) {
@@ -2082,9 +2083,9 @@ static void rundown_terminated_body(tt_thread *t)
 }
 void tt_process::rundown_terminated(tt_thread *t)
 {
-    if (pthread_equal(t->pthread, pthread_self())) {
-        /* Self-rundown (term_deferred_entry already blocks SIG_SUSPEND): do not push defer_undo onto
-         * our own tt_undos, or tt_undo_thread_ended(t) would pop it and double-decrement g_retire_obj_defer. */
+    if (pthread_equal(t->pthread, pthread_self()) || tt_nosuspend > 0) {
+        /* Self-rundown (term_deferred_entry blocks SIG_SUSPEND) or caller holds NoSuspend (terminate_thread):
+         * do not construct/destroy UnwindUndo under tt_nosuspend >= 1 or push onto our own tt_undos. */
         ::tt_retire_obj_defer_enter();
         rundown_terminated_body(t);
         ::tt_retire_obj_defer_leave();
@@ -2154,7 +2155,7 @@ static bool terminate_other_threads(UINT code, bool teardown)
     pthread_mutex_lock(&suspend_lock);
     uint64_t signalled;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         /* All of them are signalled first and waited for afterwards outside tt_threads_lock. */
         size_t total = 0;
         for (tt_thread *t = tt_threads; t; t = t->next) total++;
@@ -2491,7 +2492,7 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
 uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
 {
     uint32_t n = 0, i = 0;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t && n < max; t = t->next) {
         if (t->finished || !t->tid || !t->teb) continue;
         if (i++ < skip) continue;
@@ -2733,8 +2734,8 @@ int32_t tt_proc_page_info(tt_proc_page *p, bool set, int cls, uint8_t *d, uint32
         LONG bp = class_base(v);
         if (p == tt_proc_page_self()) {
             {
-                tt::ScopedRdLock rlk(tt_threads_lock);
-                tt::ScopedLock l(nt_prio_lock);
+                tt::SysvScopedRdLock rlk(tt_threads_lock);
+                tt::SysvScopedLock l(nt_prio_lock);
                 DWORD old_c = page_class(p);
                 __atomic_store_n(&p->prio_class, v, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->base_prio, (uint32_t)bp, __ATOMIC_RELAXED);

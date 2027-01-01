@@ -30477,3 +30477,15 @@ src/xaudio2_hrtf.cpp                   ^test_h84_p0_wsi1_1440\b
 src/dsound_capture.cpp                 ^test_h84_p0_wsi1_1440\b
 src/d3drm.cpp                          ^test_h84_p0_wsi1_1440\b
 tests/test_h84_p0_wsi1_1440.c          ^test_h84_p0_wsi1_1440\b
+src/util/completing.h                  ^test_h84_p0_dlk1_1440\b
+src/hid.cpp                            ^test_h84_p0_dlk1_1440\b
+src/dcomp.cpp                          ^test_h84_p0_dlk1_1440\b
+src/httpapi.cpp                        ^test_h84_p0_dlk1_1440\b
+src/process_thread.cpp                 ^test_h84_p0_dlk1_1440\b
+src/ole32_propset.cpp                  ^test_h84_p0_dlk1_1440\b
+src/ole32_storage.cpp                  ^test_h84_p0_dlk1_1440\b
+src/file_lock.cpp                      ^test_h84_p0_dlk1_1440\b
+src/shobj.cpp                          ^test_h84_p0_dlk1_1440\b
+src/cabinet.cpp                        ^test_h84_p0_dlk1_1440\b
+src/crypt_asn1.cpp                     ^test_h84_p0_dlk1_1440\b
+tests/test_h84_p0_dlk1_1440.c          ^test_h84_p0_dlk1_1440\b

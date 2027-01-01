@@ -259,7 +259,37 @@ struct LockBytesBacking final : cfb::Backing {
         if (own) { lb->AddRef(); held = true; }
         else held = tt::com_addref_safe(lb);
     }
-    ~LockBytesBacking() override = default;
+    struct StageSlot { uint8_t *buf; uint64_t fiber; uintptr_t frame; };
+    std::vector<StageSlot> io_stages;
+    std::vector<StageSlot> stat_stages;
+    uint8_t *acquire_stage(std::vector<StageSlot> &pool, size_t bytes, size_t *slot_idx, uintptr_t cur_frame)
+    {
+        uint64_t cur_fiber = tt_cur_fiber_id_get();
+        for (size_t i = 0; i < pool.size(); i++) {
+            if (pool[i].frame == 0 || pool[i].fiber != cur_fiber || pool[i].frame <= cur_frame) {
+                pool[i].fiber = cur_fiber;
+                pool[i].frame = cur_frame;
+                *slot_idx = i;
+                return pool[i].buf;
+            }
+        }
+        if (!tt::try_vec_grow(pool, pool.size() + 1)) return nullptr;
+        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(bytes, false));
+        if (!buf) return nullptr;
+        *slot_idx = pool.size();
+        pool.push_back({ buf, cur_fiber, cur_frame });
+        return buf;
+    }
+    static void free_stages(std::vector<StageSlot> &pool)
+    {
+        for (auto &s : pool) if (s.buf) tt_heap_free(s.buf);
+        pool.clear();
+    }
+    ~LockBytesBacking() override
+    {
+        free_stages(io_stages);
+        free_stages(stat_stages);
+    }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<LockBytesBacking *>(p);
@@ -293,14 +323,14 @@ struct LockBytesBacking final : cfb::Backing {
             if (pwcs) tt_CoTaskMemFree(pwcs);
             return hr;
         }
-        auto *st = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+        size_t slot = 0;
+        auto *st = reinterpret_cast<STATSTG *>(acquire_stage(stat_stages, sizeof(STATSTG), &slot, (uintptr_t)__builtin_frame_address(0)));
         if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
-        tt::UnwindUndo st_u(st, tt_heap_free, false);
+        memset(st, 0, sizeof(STATSTG));
         HRESULT hr = call([&] { return lb->Stat(st, STATFLAG_NONAME); });
         WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
         if (hr >= 0) { *out = *st; out->pwcsName = nullptr; }
-        st_u.end();
-        tt_heap_free(st);
+        stat_stages[slot].frame = 0;
         if (pwcs) tt_CoTaskMemFree(pwcs);
         return hr;
     }
@@ -326,15 +356,13 @@ struct LockBytesBacking final : cfb::Backing {
         if (!n) return S_OK;
         uint8_t *stage = nullptr;
         ULONG *stage_r = nullptr;
-        size_t bcap = 0;
+        size_t bcap = 0, slot = 0;
         if (!own) {
-            bcap = std::min<size_t>(n, 65536u);
-            const size_t roff = (bcap + 7u) & ~(size_t)7u;
-            stage = static_cast<uint8_t *>(tt_heap_alloc(roff + sizeof(ULONG), false));
+            bcap = 65536u;
+            stage = acquire_stage(io_stages, bcap + sizeof(ULONG), &slot, (uintptr_t)__builtin_frame_address(0));
             if (!stage) return cfb::STG_E_INSUFFICIENTMEMORY;
-            stage_r = reinterpret_cast<ULONG *>(stage + roff);
+            stage_r = reinterpret_cast<ULONG *>(stage + bcap);
         }
-        tt::UnwindUndo b_u(stage, tt_heap_free, false);
         HRESULT res = S_OK;
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), r = 0;
@@ -349,8 +377,7 @@ struct LockBytesBacking final : cfb::Backing {
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
             if (!r || hr == S_FALSE || (!end_known && r < k)) break;   /* the end: no ReadAt at it (bug: one more, the Guild Wars 2 crash class) */
         }
-        b_u.end();
-        if (stage) tt_heap_free(stage);
+        if (!own) io_stages[slot].frame = 0;
         return res;
     }
     HRESULT write(uint64_t off, const void *buf, size_t n) override
@@ -358,15 +385,13 @@ struct LockBytesBacking final : cfb::Backing {
         if (!n) return S_OK;
         uint8_t *stage = nullptr;
         ULONG *stage_w = nullptr;
-        size_t bcap = 0;
+        size_t bcap = 0, slot = 0;
         if (!own) {
-            bcap = std::min<size_t>(n, 65536u);
-            const size_t woff = (bcap + 7u) & ~(size_t)7u;
-            stage = static_cast<uint8_t *>(tt_heap_alloc(woff + sizeof(ULONG), false));
+            bcap = 65536u;
+            stage = acquire_stage(io_stages, bcap + sizeof(ULONG), &slot, (uintptr_t)__builtin_frame_address(0));
             if (!stage) return cfb::STG_E_INSUFFICIENTMEMORY;
-            stage_w = reinterpret_cast<ULONG *>(stage + woff);
+            stage_w = reinterpret_cast<ULONG *>(stage + bcap);
         }
-        tt::UnwindUndo b_u(stage, tt_heap_free, false);
         HRESULT res = S_OK;
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), w = 0;
@@ -382,8 +407,7 @@ struct LockBytesBacking final : cfb::Backing {
             off += w; n -= w; buf = (const uint8_t *)buf + w;
             if (end_known && off > end) end = off;
         }
-        b_u.end();
-        if (stage) tt_heap_free(stage);
+        if (!own) io_stages[slot].frame = 0;
         return res;
     }
     HRESULT size(uint64_t *n) override
@@ -617,7 +641,7 @@ struct Lock {
     Doc *d;
     tt::CallEntry entry;
     __attribute__((always_inline)) explicit Lock(Doc *x) : d(x), entry(doc_drop) { entry.lock(&x->lock, x); }
-    ~Lock() { entry.unlock(&d->lock); }
+    __attribute__((always_inline)) ~Lock() { entry.unlock(&d->lock); }
     Lock(const Lock &) = delete;
     Lock &operator=(const Lock &) = delete;
 };
@@ -632,7 +656,7 @@ struct Lock2 {
         b.lock(d2 ? &d2->lock : nullptr, d2);
         a.mark();
     }
-    ~Lock2() { b.unlock(d2 ? &d2->lock : nullptr); a.unlock(&d->lock); }
+    __attribute__((always_inline)) ~Lock2() { b.unlock(d2 ? &d2->lock : nullptr); a.unlock(&d->lock); }
     Lock2(const Lock2 &) = delete;
     Lock2 &operator=(const Lock2 &) = delete;
 };
@@ -1743,6 +1767,10 @@ public:
         size_t ibytes = 0;
         if (niid && (!tt::checked_mul((size_t)niid, sizeof(GUID), &ibytes) || !tt_mem_readable(iids, ibytes)))
             return cfb::STG_E_INVALIDPOINTER;
+        return copy_to_impl(niid, iids, exclude, dst);
+    }
+    [[gnu::noinline]] HRESULT WINAPI copy_to_impl(DWORD niid, const GUID *iids, SNB exclude, IStorage *dst)
+    {
         bool no_stg = false, no_stm = false;
         for (DWORD i = 0; i < niid; i++) {
             GUID g;

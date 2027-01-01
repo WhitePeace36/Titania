@@ -4685,37 +4685,51 @@ void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk)
     if (!g_listeners.empty() || !g_conns.empty() || !g_queues.empty()) return;
     if (pthread_equal(pthread_self(), g_io_thread)) return;
 
-    /* Keep g_io_running = true while stopping so no second thread can spawn or close fds in poll() (H4).
-     * Arm at_end=true UnwindUndo so TerminateThread during stop wait hands cleanup to io_thread_main. */
-    g_io_stop = true;
-    g_io_stopping = true;
-    g_io_abandoned = false;
-    g_io_exited = false;
-    tt::UnwindUndo stop_undo(&g_mu, abandon_io_stop, /*at_end=*/true);
-    wake_io_locked();
-    while (!g_io_exited && !tt_process_only_exiter())
-        tt_cond_wait_look(&g_io_cv, &g_mu);
-    if (g_io_exited) {
-        pthread_t th = g_io_thread;
-        stop_undo.end();
-        finish_io_stop_locked();
-        {
-            tt::NoStop ns;
-            lk.reset();
-            tt_nosuspend_enter();
-            tt_ns_blocked++;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_promote_nested_suspend();
-            pthread_join(th, nullptr);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_ns_blocked--;
-            tt_nosuspend_leave();
-        }
+    /* Drop g_mu before constructing/destroying UnwindUndo so tt_undo_grow/back never run under g_mu. */
+    lk.reset();
+    {
+        tt::UnwindUndo stop_undo(nullptr, abandon_io_stop, /*at_end=*/true);
         lk.emplace(g_mu);
-    } else {
-        stop_undo.end();
-        g_io_abandoned = true;
+        reap_abandoned_io_stop_locked();
+        if (g_io_running && !g_io_stopping && __atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE) == 0 &&
+            g_listeners.empty() && g_conns.empty() && g_queues.empty()) {
+            /* Keep g_io_running = true while stopping so no second thread can spawn or close fds in poll() (H4).
+             * Arm at_end=true UnwindUndo so TerminateThread during stop wait hands cleanup to io_thread_main. */
+            g_io_stop = true;
+            g_io_stopping = true;
+            g_io_abandoned = false;
+            g_io_exited = false;
+            stop_undo.held(&g_mu);
+            wake_io_locked();
+            while (!g_io_exited && !tt_process_only_exiter())
+                tt_cond_wait_look(&g_io_cv, &g_mu);
+            if (g_io_exited) {
+                pthread_t th = g_io_thread;
+                stop_undo.end();
+                finish_io_stop_locked();
+                {
+                    tt::NoStop ns;
+                    lk.reset();
+                    tt_nosuspend_enter();
+                    tt_ns_blocked++;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_promote_nested_suspend();
+                    pthread_join(th, nullptr);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_ns_blocked--;
+                    tt_nosuspend_leave();
+                }
+            } else {
+                stop_undo.end();
+                g_io_abandoned = true;
+                lk.reset();
+            }
+        } else {
+            stop_undo.end();
+            lk.reset();
+        }
     }
+    lk.emplace(g_mu);
 }
 
 } // namespace

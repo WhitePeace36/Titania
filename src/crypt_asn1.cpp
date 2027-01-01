@@ -2484,25 +2484,34 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         BYTE *z = nullptr;
         if (!tt_poke((BYTE **)out, z)) return fail(E_ACCESS_VIOLATION);
     }
-    std::string type_s;
-    const char *type_key = type;
-    if (((uintptr_t)type >> 16)) {
-        bool oom = false;
-        if (!tt_peek_guest_astr(type, type_s, false, &oom))
-            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
-        type_key = type_s.c_str();
+    const coder *cd = nullptr;
+    void *inst_ex = nullptr;
+    void *inst_nonex = nullptr;
+    {
+        std::string type_s;
+        const char *type_key = type;
+        if (((uintptr_t)type >> 16)) {
+            bool oom = false;
+            if (!tt_peek_guest_astr(type, type_s, false, &oom))
+                return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            type_key = type_s.c_str();
+        }
+        tt_set_last_error(0);
+        cd = valid_encoding(enc) ? find_coder(type_key) : nullptr;
+        if (!cd || !cd->enc) {
+            inst_ex = installed_coder("CryptDllEncodeObjectEx", enc, type_key);
+            if (!inst_ex) inst_nonex = lookup_nonex_coder("CryptDllEncodeObject", enc, type_key, true);
+        }
     }
-    tt_set_last_error(0);
-    const coder *cd = valid_encoding(enc) ? find_coder(type_key) : nullptr;
     if (!cd || !cd->enc) {
         typedef BOOL (WINAPI *encex_t)(DWORD, const char *, const void *, DWORD, ENCODE_PARA *, void *, DWORD *);
         typedef BOOL (WINAPI *enc_t)(DWORD, const char *, const void *, BYTE *, DWORD *);
-        if (void *f = installed_coder("CryptDllEncodeObjectEx", enc, type_key)) {
+        if (void *f = inst_ex) {
             if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             tt::AppCall app;
             return ((encex_t)f)(enc, type, info, flags, para, out, len);
         }
-        if (void *f = lookup_nonex_coder("CryptDllEncodeObject", enc, type, true)) {
+        if (void *f = inst_nonex) {
             if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             auto fn = (enc_t)f;
             if (!(flags & 0x8000)) {
@@ -2625,24 +2634,33 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         BYTE *z = nullptr;
         if (!tt_poke((BYTE **)out, z)) return fail(E_ACCESS_VIOLATION);   /* no stale pointer when the decode fails */
     }
-    std::string type_s;
-    const char *type_key = type;
-    if (((uintptr_t)type >> 16)) {
-        bool oom = false;
-        if (!tt_peek_guest_astr(type, type_s, false, &oom))
-            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
-        type_key = type_s.c_str();
+    const coder *cd = nullptr;
+    void *inst_ex = nullptr;
+    void *inst_nonex = nullptr;
+    {
+        std::string type_s;
+        const char *type_key = type;
+        if (((uintptr_t)type >> 16)) {
+            bool oom = false;
+            if (!tt_peek_guest_astr(type, type_s, false, &oom))
+                return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            type_key = type_s.c_str();
+        }
+        cd = valid_encoding(enc) ? find_coder(type_key) : nullptr;
+        if (!cd || !cd->dec) {
+            inst_ex = installed_coder("CryptDllDecodeObjectEx", enc, type_key);
+            if (!inst_ex) inst_nonex = lookup_nonex_coder("CryptDllDecodeObject", enc, type_key, false);
+        }
     }
-    const coder *cd = valid_encoding(enc) ? find_coder(type_key) : nullptr;
     if (!cd || !cd->dec) {
         typedef BOOL (WINAPI *decex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, ENCODE_PARA *, void *, DWORD *);
         typedef BOOL (WINAPI *dec_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
-        if (void *f = installed_coder("CryptDllDecodeObjectEx", enc, type_key)) {
+        if (void *f = inst_ex) {
             if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             tt::AppCall app;
             return ((decex_t)f)(enc, type, d, n, flags, para, out, len);
         }
-        if (void *f = lookup_nonex_coder("CryptDllDecodeObject", enc, type, false)) {
+        if (void *f = inst_nonex) {
             if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             auto fn = (dec_t)f;
             DWORD sub_flags = flags & ~0x8000u;
