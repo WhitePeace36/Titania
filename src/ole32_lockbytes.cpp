@@ -9,6 +9,7 @@
 #include "com.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <unordered_map>
 
@@ -39,10 +40,14 @@ struct HGlobalLockBytes final : ILockBytes_ {
     uint64_t size;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n) {}
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(live_lb_lock);
-        live_lb_map[static_cast<const void *>(static_cast<ILockBytes_ *>(this))] = this;
+        const void *k = static_cast<const void *>(static_cast<ILockBytes_ *>(this));
+        if (live_lb_map.find(k) == live_lb_map.end() && !tt::try_hash_insert_probe(live_lb_map))
+            return false;
+        live_lb_map[k] = this;
+        return true;
     }
     void unpublish()
     {
@@ -218,7 +223,11 @@ static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockByte
     else if (!tt_global_size(hg, &n)) return E_INVALIDARG;
     HGlobalLockBytes *obj = new (std::nothrow) HGlobalLockBytes(hg, del != FALSE, n);
     if (!obj) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
-    obj->publish();
+    if (!obj->publish()) {
+        obj->del = own_hg;
+        obj->Release();
+        return E_OUTOFMEMORY;
+    }
     ILockBytes_ *res = obj;
     if (!tt_poke_copy(out, &res, sizeof(res))) {
         obj->del = own_hg;

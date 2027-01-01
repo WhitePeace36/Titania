@@ -1979,11 +1979,16 @@ HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     auto *en = new (std::nothrow) FontConnEnum();
     if (!en) return E_OUTOFMEMORY;
+    bool oom = false;
     {
         tt::ScopedLock l(o->lock);
-        en->items.reserve(sinks.size());
-        for (const auto &s : sinks) en->items.push_back({ s.first, s.second });
+        if (!tt::try_vec_grow(en->items, sinks.size())) {
+            oom = true;
+        } else {
+            for (const auto &s : sinks) en->items.push_back({ s.first, s.second });
+        }
     }
+    if (oom) { en->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<tt::IUnknown *>(en))) { en->Release(); return E_POINTER; }
     return S_OK;
 }
@@ -4292,17 +4297,27 @@ struct CtlVar {
     CtlCustVec custdata;
 };
 
-static void ctl_put32(std::vector<uint8_t> &v, int32_t x)
+static bool ctl_put32(std::vector<uint8_t> &v, int32_t x, bool *oom = nullptr)
 {
-    size_t p = v.size();
-    v.resize(p + 4);
+    size_t p = v.size(), need = 0;
+    if (__builtin_add_overflow(p, (size_t)4u, &need) || !tt::try_vec_grow(v, need)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    v.resize(need);
     memcpy(v.data() + p, &x, 4);
+    return true;
 }
-static void ctl_put16(std::vector<uint8_t> &v, uint16_t x)
+static bool ctl_put16(std::vector<uint8_t> &v, uint16_t x, bool *oom = nullptr)
 {
-    size_t p = v.size();
-    v.resize(p + 2);
+    size_t p = v.size(), need = 0;
+    if (__builtin_add_overflow(p, (size_t)2u, &need) || !tt::try_vec_grow(v, need)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    v.resize(need);
     memcpy(v.data() + p, &x, 2);
+    return true;
 }
 static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, std::vector<uint8_t> &seg_arr, const CtlTypeDesc &td)
 {
@@ -5968,26 +5983,39 @@ HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, U
     parent->ensure_layout();
     std::vector<std::basic_string<WCHAR>> names;
     bool found = false;
+    bool oom = false;
     {
         tt::ScopedLock l(parent->lock);
+        auto push_name = [&](const std::basic_string<WCHAR> &s) -> bool {
+            std::basic_string<WCHAR> cp;
+            if (!tt::try_str_reserve(cp, s.size()) || !tt::try_vec_grow(names, names.size() + 1u)) {
+                oom = true;
+                return false;
+            }
+            cp.assign(s);
+            names.push_back(std::move(cp));
+            return true;
+        };
         for (const auto &f : parent->funcs) {
             if (f.memid != memid) continue;
             found = true;
-            names.push_back(f.name);
+            if (!push_name(f.name)) break;
             size_t nparams = f.params.size();
             if ((f.invkind == 4 || f.invkind == 8) && nparams > 0 && f.params.back().name.empty()) nparams--;
-            for (size_t k = 0; k < nparams && names.size() < cMaxNames; k++) names.push_back(f.params[k].name);
+            for (size_t k = 0; k < nparams && names.size() < cMaxNames; k++)
+                if (!push_name(f.params[k].name)) break;
             break;
         }
         if (!found) {
             for (const auto &v : parent->vars) {
                 if (v.memid != memid) continue;
                 found = true;
-                names.push_back(v.name);
+                (void)push_name(v.name);
                 break;
             }
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     if (!found) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
     UINT limit = (UINT)std::min<size_t>(names.size(), cMaxNames);
     std::vector<BSTR> out;
@@ -6555,16 +6583,40 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         }
         std::basic_string<WCHAR> path_copy;
         std::vector<uint8_t> out;
+        bool oom = false;
         {
         tt::ScopedLock lib_lk(lock);
         if (file_path.empty()) return E_INVALIDARG;
-        path_copy = file_path;
+        if (!tt::try_str_reserve(path_copy, file_path.size())) return E_OUTOFMEMORY;
+        path_copy.assign(file_path);
 
-        auto to_ansi = [](const std::basic_string<WCHAR> &w) -> std::string {
-            std::string a;
-            a.reserve(w.size());
-            for (WCHAR c : w) a.push_back(c < 128 ? (char)c : '?');
-            return a;
+        auto put_bytes = [&](std::vector<uint8_t> &v, const void *src, size_t n) -> bool {
+            if (!n) return true;
+            size_t p = v.size(), need = 0;
+            if (__builtin_add_overflow(p, n, &need) || !tt::try_vec_grow(v, need)) { oom = true; return false; }
+            v.resize(need);
+            memcpy(v.data() + p, src, n);
+            return true;
+        };
+        auto put_u8 = [&](std::vector<uint8_t> &v, uint8_t b) -> bool {
+            if (!tt::try_vec_grow(v, v.size() + 1u)) { oom = true; return false; }
+            v.push_back(b);
+            return true;
+        };
+        auto pad4 = [&](std::vector<uint8_t> &v) -> bool {
+            size_t rem = (4u - (v.size() % 4u)) % 4u;
+            if (!rem) return true;
+            size_t p = v.size(), need = 0;
+            if (__builtin_add_overflow(p, rem, &need) || !tt::try_vec_grow(v, need)) { oom = true; return false; }
+            v.resize(need, 0);
+            return true;
+        };
+        auto to_ansi = [&](const WCHAR *wp, size_t wlen, std::string &a, size_t max_n) -> bool {
+            size_t n = wlen > max_n ? max_n : wlen;
+            a.clear();
+            if (!tt::try_str_reserve(a, n)) { oom = true; return false; }
+            for (size_t i = 0; i < n; i++) a.push_back(wp[i] < 128 ? (char)wp[i] : '?');
+            return true;
         };
 
         std::vector<uint8_t> seg_impinfo, seg_impfiles, seg_reftab, seg_guid, seg_name, seg_str, seg_td, seg_arr, seg_cd, seg_cdguids;
@@ -6572,38 +6624,39 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
 
         auto add_guid = [&](const GUID &g) -> int32_t {
             int32_t off = (int32_t)seg_guid.size();
-            size_t p = seg_guid.size(); seg_guid.resize(p + 24, 0);
+            size_t p = seg_guid.size(), need = 0;
+            if (__builtin_add_overflow(p, (size_t)24u, &need) || !tt::try_vec_grow(seg_guid, need)) { oom = true; return -1; }
+            seg_guid.resize(need, 0);
             memcpy(seg_guid.data() + p, &g, 16);
             int32_t neg1 = -1;
             memcpy(seg_guid.data() + p + 16, &neg1, 4);
             memcpy(seg_guid.data() + p + 20, &neg1, 4);
             return off;
         };
-        auto add_name = [&](const std::basic_string<WCHAR> &w) -> int32_t {
-            if (w.empty()) return -1;
-            std::string a = to_ansi(w);
-            if (a.size() > 255) a.resize(255);
+        auto add_name_raw = [&](const WCHAR *wp, size_t wlen) -> int32_t {
+            if (!wlen) return -1;
+            std::string a;
+            if (!to_ansi(wp, wlen, a, 255u)) return -1;
             int32_t off = (int32_t)seg_name.size();
             uint16_t hash = (uint16_t)(tt_LHashValOfNameSysA(syskind, lcid, a.c_str()) & 0xFFFFu);
-            ctl_put32(seg_name, -1); /* href */
-            ctl_put32(seg_name, -1); /* next_hash */
-            seg_name.push_back((uint8_t)a.size());
-            seg_name.push_back(0);
-            ctl_put16(seg_name, hash);
-            seg_name.insert(seg_name.end(), a.begin(), a.end());
-            while (seg_name.size() % 4) seg_name.push_back(0);
+            if (!ctl_put32(seg_name, -1, &oom) || !ctl_put32(seg_name, -1, &oom) ||
+                !put_u8(seg_name, (uint8_t)a.size()) || !put_u8(seg_name, 0) ||
+                !ctl_put16(seg_name, hash, &oom) || !put_bytes(seg_name, a.data(), a.size()) || !pad4(seg_name))
+                return -1;
             nnames++;
             nchars += (uint32_t)a.size();
             return off;
         };
+        auto add_name = [&](const std::basic_string<WCHAR> &w) -> int32_t {
+            return add_name_raw(w.data(), w.size());
+        };
         auto add_str = [&](const std::basic_string<WCHAR> &w) -> int32_t {
             if (w.empty()) return -1;
-            std::string a = to_ansi(w);
-            if (a.size() > 65535) a.resize(65535);
+            std::string a;
+            if (!to_ansi(w.data(), w.size(), a, 65535u)) return -1;
             int32_t off = (int32_t)seg_str.size();
-            ctl_put16(seg_str, (uint16_t)a.size());
-            seg_str.insert(seg_str.end(), a.begin(), a.end());
-            while (seg_str.size() % 4) seg_str.push_back(0);
+            if (!ctl_put16(seg_str, (uint16_t)a.size(), &oom) || !put_bytes(seg_str, a.data(), a.size()) || !pad4(seg_str))
+                return -1;
             return off;
         };
         auto encode_const = [&](const VARIANT &vin) -> int32_t {
@@ -6625,31 +6678,33 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             int32_t off = (int32_t)seg_cd.size();
             switch (v.vt) {
             case VT_I1: case VT_UI1:
-                ctl_put16(seg_cd, v.vt);
-                seg_cd.push_back(v.bVal);
+                ctl_put16(seg_cd, v.vt, &oom);
+                put_u8(seg_cd, v.bVal);
                 break;
             case VT_I2: case VT_UI2: case VT_BOOL:
-                ctl_put16(seg_cd, v.vt);
-                ctl_put16(seg_cd, (uint16_t)v.iVal);
+                ctl_put16(seg_cd, v.vt, &oom);
+                ctl_put16(seg_cd, (uint16_t)v.iVal, &oom);
                 break;
             case VT_I4: case VT_UI4: case VT_R4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT:
-                ctl_put16(seg_cd, v.vt);
-                ctl_put32(seg_cd, v.lVal);
+                ctl_put16(seg_cd, v.vt, &oom);
+                ctl_put32(seg_cd, v.lVal, &oom);
                 break;
-            case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: {
-                ctl_put16(seg_cd, v.vt);
-                size_t p = seg_cd.size(); seg_cd.resize(p + 8);
-                memcpy(seg_cd.data() + p, &v.llVal, 8);
+            case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+                ctl_put16(seg_cd, v.vt, &oom);
+                put_bytes(seg_cd, &v.llVal, 8);
                 break;
-            }
             case VT_BSTR: {
-                ctl_put16(seg_cd, VT_BSTR);
+                ctl_put16(seg_cd, VT_BSTR, &oom);
                 if (!v.bstrVal) {
-                    ctl_put32(seg_cd, -1);
+                    ctl_put32(seg_cd, -1, &oom);
                 } else {
-                    std::string a = to_ansi(v.bstrVal);
-                    ctl_put32(seg_cd, (int32_t)a.size());
-                    seg_cd.insert(seg_cd.end(), a.begin(), a.end());
+                    size_t blen = 0;
+                    while (v.bstrVal[blen]) blen++;
+                    std::string a;
+                    if (to_ansi(v.bstrVal, blen, a, SIZE_MAX)) {
+                        ctl_put32(seg_cd, (int32_t)a.size(), &oom);
+                        put_bytes(seg_cd, a.data(), a.size());
+                    }
                 }
                 break;
             }
@@ -6658,7 +6713,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 tt_VariantClear(&conv);
                 return (int32_t)(0x80000000u | ((uint32_t)VT_EMPTY << 26));
             }
-            while (seg_cd.size() % 4) seg_cd.push_back(0);
+            pad4(seg_cd);
             tt_VariantClear(&conv);
             return off;
         };
@@ -6668,42 +6723,60 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             for (size_t k = cds.size(); k-- > 0;) {
                 if (!cds[k].second) continue;
                 int32_t off = (int32_t)seg_cdguids.size();
-                ctl_put32(seg_cdguids, add_guid(cds[k].first));
-                ctl_put32(seg_cdguids, encode_const(cds[k].second->v));
-                ctl_put32(seg_cdguids, head);
+                ctl_put32(seg_cdguids, add_guid(cds[k].first), &oom);
+                ctl_put32(seg_cdguids, encode_const(cds[k].second->v), &oom);
+                ctl_put32(seg_cdguids, head, &oom);
                 head = off;
+                if (oom) break;
             }
             return head;
         };
 
-        std::basic_string<WCHAR> lib_name = name.empty() ? std::basic_string<WCHAR>{ 'L','i','b' } : name;
+        static const WCHAR kDefaultLibName[3] = { 'L','i','b' };
+        static const WCHAR kDefaultTypeName[1] = { 'T' };
         int32_t lib_guid_off = has_guid ? add_guid(guid) : -1;
-        int32_t lib_name_off = add_name(lib_name);
+        int32_t lib_name_off = name.empty() ? add_name_raw(kDefaultLibName, 3u) : add_name(name);
         int32_t lib_doc_off  = add_str(doc);
         int32_t lib_help_off = add_str(helpfile);
         int32_t lib_cust_off = emit_cust(custdata);
+        if (oom) return E_OUTOFMEMORY;
 
         /* Snapshot {tkind, align} per type under each type's lock before the main loop */
-        std::vector<std::pair<int, WORD>> type_meta(types.size());
+        std::vector<std::pair<int, WORD>> type_meta;
+        if (!tt::try_vec_grow(type_meta, types.size())) return E_OUTOFMEMORY;
+        type_meta.resize(types.size());
         for (size_t i = 0; i < types.size(); i++) {
             tt::ScopedLock tl(types[i]->lock);
             type_meta[i] = { types[i]->tkind, types[i]->align };
         }
 
         /* Build typeinfo descriptors (0x64 bytes each) and per-type member blobs */
-        std::vector<uint8_t> seg_ti(types.empty() ? 4 : types.size() * 0x64, 0);
-        std::vector<std::vector<uint8_t>> member_blobs(types.size());
-        for (size_t i = 0; i < types.size(); i++) {
+        size_t ti_bytes = 4u;
+        if (!types.empty() && __builtin_mul_overflow(types.size(), (size_t)0x64u, &ti_bytes)) return E_OUTOFMEMORY;
+        std::vector<uint8_t> seg_ti;
+        std::vector<std::vector<uint8_t>> member_blobs;
+        if (!tt::try_vec_grow(seg_ti, ti_bytes) || !tt::try_vec_grow(member_blobs, types.size())) return E_OUTOFMEMORY;
+        seg_ti.resize(ti_bytes, 0);
+        member_blobs.resize(types.size());
+        for (size_t i = 0; i < types.size() && !oom; i++) {
             CreateTypeInfo2Impl *t = types[i];
             tt::ScopedLock tl(t->lock);
             int32_t tg = add_guid(t->guid);
-            int32_t tn = add_name(t->name.empty() ? std::basic_string<WCHAR>{ 'T' } : t->name);
+            int32_t tn = t->name.empty() ? add_name_raw(kDefaultTypeName, 1u) : add_name(t->name);
             int32_t td_doc = add_str(t->doc);
 
             /* Build member blob for funcs + vars */
             std::vector<uint8_t> recs;
             std::vector<int32_t> memids, nameoffs, recoffs;
+            size_t total_m = 0;
+            if (__builtin_add_overflow(t->funcs.size(), t->vars.size(), &total_m) ||
+                !tt::try_vec_grow(memids, total_m) || !tt::try_vec_grow(nameoffs, total_m) ||
+                !tt::try_vec_grow(recoffs, total_m)) {
+                oom = true;
+                break;
+            }
             for (const auto &f : t->funcs) {
+                if (oom) break;
                 recoffs.push_back((int32_t)recs.size());
                 memids.push_back(f.memid);
                 nameoffs.push_back(add_name(f.name));
@@ -6717,35 +6790,36 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 else if (f.helpctx != 0) nopt_dw = 1;
                 uint16_t rec_len = (uint16_t)(24 + nopt_dw * 4 + (has_defs ? nargs * 4 : 0) + nargs * 12);
                 int32_t fk = (f.funckind & 7) | ((f.invkind & 0xF) << 3) | ((f.callconv & 0xF) << 8) | (has_defs ? 0x1000 : 0);
-                ctl_put32(recs, (int32_t)rec_len);
-                ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, f.ret_td));
-                ctl_put32(recs, (int32_t)f.flags);
-                ctl_put16(recs, (uint16_t)f.oVft);
-                ctl_put16(recs, 0);
-                ctl_put32(recs, fk);
-                ctl_put16(recs, nargs);
-                ctl_put16(recs, (uint16_t)f.cParamsOpt); /* nopt */
-                if (nopt_dw >= 1) ctl_put32(recs, (int32_t)f.helpctx);
-                if (nopt_dw >= 2) ctl_put32(recs, add_str(f.doc));
-                if (nopt_dw >= 3) ctl_put32(recs, add_str(f.dll_entry));
-                if (nopt_dw >= 4) ctl_put32(recs, -1);
-                if (nopt_dw >= 5) ctl_put32(recs, -1);
-                if (nopt_dw >= 6) ctl_put32(recs, (int32_t)f.helpstrctx);
+                ctl_put32(recs, (int32_t)rec_len, &oom);
+                ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, f.ret_td), &oom);
+                ctl_put32(recs, (int32_t)f.flags, &oom);
+                ctl_put16(recs, (uint16_t)f.oVft, &oom);
+                ctl_put16(recs, 0, &oom);
+                ctl_put32(recs, fk, &oom);
+                ctl_put16(recs, nargs, &oom);
+                ctl_put16(recs, (uint16_t)f.cParamsOpt, &oom); /* nopt */
+                if (nopt_dw >= 1) ctl_put32(recs, (int32_t)f.helpctx, &oom);
+                if (nopt_dw >= 2) ctl_put32(recs, add_str(f.doc), &oom);
+                if (nopt_dw >= 3) ctl_put32(recs, add_str(f.dll_entry), &oom);
+                if (nopt_dw >= 4) ctl_put32(recs, -1, &oom);
+                if (nopt_dw >= 5) ctl_put32(recs, -1, &oom);
+                if (nopt_dw >= 6) ctl_put32(recs, (int32_t)f.helpstrctx, &oom);
                 if (has_defs) {
                     VARIANT empty_v = {};
                     tt_VariantInit(&empty_v);
                     for (uint16_t pi = 0; pi < nargs; pi++) {
-                        ctl_put32(recs, f.params[pi].has_default ? encode_const(f.params[pi].defval ? f.params[pi].defval->v : empty_v) : -1);
+                        ctl_put32(recs, f.params[pi].has_default ? encode_const(f.params[pi].defval ? f.params[pi].defval->v : empty_v) : -1, &oom);
                     }
                 }
                 for (uint16_t pi = 0; pi < nargs; pi++) {
                     const auto &p = f.params[pi];
-                    ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, p.td));
-                    ctl_put32(recs, add_name(p.name));
-                    ctl_put32(recs, (int32_t)p.flags);
+                    ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, p.td), &oom);
+                    ctl_put32(recs, add_name(p.name), &oom);
+                    ctl_put32(recs, (int32_t)p.flags, &oom);
                 }
             }
             for (const auto &v : t->vars) {
+                if (oom) break;
                 recoffs.push_back((int32_t)recs.size());
                 memids.push_back(v.memid);
                 nameoffs.push_back(add_name(v.name));
@@ -6754,28 +6828,29 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 else if (!v.doc.empty()) nopt_dw = 2;
                 else if (v.helpctx != 0) nopt_dw = 1;
                 uint16_t rec_len = (uint16_t)(20 + nopt_dw * 4);
-                ctl_put32(recs, (int32_t)rec_len);
-                ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, v.td));
-                ctl_put32(recs, (int32_t)v.flags);
-                ctl_put16(recs, (uint16_t)v.varkind);
-                ctl_put16(recs, 0);
+                ctl_put32(recs, (int32_t)rec_len, &oom);
+                ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, v.td), &oom);
+                ctl_put32(recs, (int32_t)v.flags, &oom);
+                ctl_put16(recs, (uint16_t)v.varkind, &oom);
+                ctl_put16(recs, 0, &oom);
                 VARIANT empty_v = {};
                 tt_VariantInit(&empty_v);
-                ctl_put32(recs, v.varkind == 2 /* VAR_CONST */ ? encode_const(v.value ? v.value->v : empty_v) : (int32_t)v.oInst);
-                if (nopt_dw >= 1) ctl_put32(recs, (int32_t)v.helpctx);
-                if (nopt_dw >= 2) ctl_put32(recs, add_str(v.doc));
-                if (nopt_dw >= 3) ctl_put32(recs, -1);
-                if (nopt_dw >= 4) ctl_put32(recs, -1);
-                if (nopt_dw >= 5) ctl_put32(recs, (int32_t)v.helpstrctx);
+                ctl_put32(recs, v.varkind == 2 /* VAR_CONST */ ? encode_const(v.value ? v.value->v : empty_v) : (int32_t)v.oInst, &oom);
+                if (nopt_dw >= 1) ctl_put32(recs, (int32_t)v.helpctx, &oom);
+                if (nopt_dw >= 2) ctl_put32(recs, add_str(v.doc), &oom);
+                if (nopt_dw >= 3) ctl_put32(recs, -1, &oom);
+                if (nopt_dw >= 4) ctl_put32(recs, -1, &oom);
+                if (nopt_dw >= 5) ctl_put32(recs, (int32_t)v.helpstrctx, &oom);
             }
-            if (!memids.empty()) {
+            if (!oom && !memids.empty()) {
                 std::vector<uint8_t> &mb = member_blobs[i];
-                ctl_put32(mb, (int32_t)recs.size());
-                mb.insert(mb.end(), recs.begin(), recs.end());
-                for (int32_t x : memids) ctl_put32(mb, x);
-                for (int32_t x : nameoffs) ctl_put32(mb, x);
-                for (int32_t x : recoffs) ctl_put32(mb, x);
+                ctl_put32(mb, (int32_t)recs.size(), &oom);
+                put_bytes(mb, recs.data(), recs.size());
+                for (int32_t x : memids) ctl_put32(mb, x, &oom);
+                for (int32_t x : nameoffs) ctl_put32(mb, x, &oom);
+                for (int32_t x : recoffs) ctl_put32(mb, x, &oom);
             }
+            if (oom) break;
 
             uint8_t *ti = seg_ti.data() + i * 0x64;
             ULONG inst_size = 0;
@@ -6832,10 +6907,10 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 nimpl = (uint16_t)std::min<size_t>(t->impls.size(), 0xFFFFu);
                 for (size_t k = 0; k < nimpl; k++) {
                     int32_t next_off = (k + 1 < nimpl) ? (int32_t)(seg_reftab.size() + 16) : -1;
-                    ctl_put32(seg_reftab, (int32_t)t->impls[k].first);
-                    ctl_put32(seg_reftab, (int32_t)t->impls[k].second);
-                    ctl_put32(seg_reftab, -1); /* cust */
-                    ctl_put32(seg_reftab, next_off);
+                    ctl_put32(seg_reftab, (int32_t)t->impls[k].first, &oom);
+                    ctl_put32(seg_reftab, (int32_t)t->impls[k].second, &oom);
+                    ctl_put32(seg_reftab, -1, &oom); /* cust */
+                    ctl_put32(seg_reftab, next_off, &oom);
                 }
             } else if ((t->tkind == 3 /* TKIND_INTERFACE */ || t->tkind == 4 /* TKIND_DISPATCH */) && !t->impls.empty()) {
                 dt1 = (int32_t)t->impls[0].first;
@@ -6861,6 +6936,8 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             memcpy(ti + 0x54, &dt1, 4);
         }
 
+        if (oom) return E_OUTOFMEMORY;
+
         /* Find IDispatch import href if present */
         static const GUID iid_disp = { 0x00020400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
         int32_t disp_href = -1;
@@ -6873,62 +6950,62 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         int32_t ver_magic = 0x00010002;
         int32_t varflags = (syskind & 0xF) | 0x20;
         int32_t libver = (int32_t)((uint32_t)major | ((uint32_t)minor << 16));
-        ctl_put32(out, magic);          /* 0x00 */
-        ctl_put32(out, ver_magic);      /* 0x04 */
-        ctl_put32(out, lib_guid_off);   /* 0x08 */
-        ctl_put32(out, (int32_t)(lcid ? lcid : 0x0409)); /* 0x0C name-hash LCID */
-        ctl_put32(out, (int32_t)lcid);  /* 0x10 lib LCID */
-        ctl_put32(out, varflags);       /* 0x14 */
-        ctl_put32(out, libver);         /* 0x18 */
-        ctl_put32(out, (int32_t)libflags); /* 0x1C */
-        ctl_put32(out, (int32_t)types.size()); /* 0x20 */
-        ctl_put32(out, lib_doc_off);    /* 0x24 */
-        ctl_put32(out, (int32_t)helpstrctx); /* 0x28 */
-        ctl_put32(out, (int32_t)helpctx);    /* 0x2C */
-        ctl_put32(out, (int32_t)nnames);     /* 0x30 */
-        ctl_put32(out, (int32_t)nchars);     /* 0x34 */
-        ctl_put32(out, lib_name_off);        /* 0x38 */
-        ctl_put32(out, lib_help_off);        /* 0x3C */
-        ctl_put32(out, lib_cust_off);        /* 0x40 cust */
-        ctl_put32(out, 0x20);           /* 0x44 */
-        ctl_put32(out, 0x200);          /* 0x48 */
-        ctl_put32(out, disp_href);      /* 0x4C dispatch_href */
-        ctl_put32(out, 0);              /* 0x50 */
+        ctl_put32(out, magic, &oom);          /* 0x00 */
+        ctl_put32(out, ver_magic, &oom);      /* 0x04 */
+        ctl_put32(out, lib_guid_off, &oom);   /* 0x08 */
+        ctl_put32(out, (int32_t)(lcid ? lcid : 0x0409), &oom); /* 0x0C name-hash LCID */
+        ctl_put32(out, (int32_t)lcid, &oom);  /* 0x10 lib LCID */
+        ctl_put32(out, varflags, &oom);       /* 0x14 */
+        ctl_put32(out, libver, &oom);         /* 0x18 */
+        ctl_put32(out, (int32_t)libflags, &oom); /* 0x1C */
+        ctl_put32(out, (int32_t)types.size(), &oom); /* 0x20 */
+        ctl_put32(out, lib_doc_off, &oom);    /* 0x24 */
+        ctl_put32(out, (int32_t)helpstrctx, &oom); /* 0x28 */
+        ctl_put32(out, (int32_t)helpctx, &oom);    /* 0x2C */
+        ctl_put32(out, (int32_t)nnames, &oom);     /* 0x30 */
+        ctl_put32(out, (int32_t)nchars, &oom);     /* 0x34 */
+        ctl_put32(out, lib_name_off, &oom);        /* 0x38 */
+        ctl_put32(out, lib_help_off, &oom);        /* 0x3C */
+        ctl_put32(out, lib_cust_off, &oom);        /* 0x40 cust */
+        ctl_put32(out, 0x20, &oom);           /* 0x44 */
+        ctl_put32(out, 0x200, &oom);          /* 0x48 */
+        ctl_put32(out, disp_href, &oom);      /* 0x4C dispatch_href */
+        ctl_put32(out, 0, &oom);              /* 0x50 */
         /* TypeInfo index table (ntypes * 4) */
-        for (size_t i = 0; i < types.size(); i++) ctl_put32(out, (int32_t)(i * 0x64));
+        for (size_t i = 0; i < types.size(); i++) ctl_put32(out, (int32_t)(i * 0x64), &oom);
 
         /* 15 segment descriptors (16 bytes each) */
         size_t seg_dir_pos = out.size();
         for (int s = 0; s < 15; s++) {
-            ctl_put32(out, -1); ctl_put32(out, 0); ctl_put32(out, -1); ctl_put32(out, 0x0F);
+            ctl_put32(out, -1, &oom); ctl_put32(out, 0, &oom); ctl_put32(out, -1, &oom); ctl_put32(out, 0x0F, &oom);
         }
 
         auto write_seg = [&](int idx, const std::vector<uint8_t> &blob) {
-            if (blob.empty()) return;
+            if (blob.empty() || oom) return;
             int32_t off = (int32_t)out.size();
             int32_t len = (int32_t)blob.size();
-            out.insert(out.end(), blob.begin(), blob.end());
+            if (!put_bytes(out, blob.data(), blob.size())) return;
             memcpy(out.data() + seg_dir_pos + (size_t)idx * 16, &off, 4);
             memcpy(out.data() + seg_dir_pos + (size_t)idx * 16 + 4, &len, 4);
         };
 
         /* Emit member blobs first so we know their exact file offsets for seg_ti[i] + 0x04 */
-        for (size_t i = 0; i < types.size(); i++) {
+        for (size_t i = 0; i < types.size() && !oom; i++) {
             if (!member_blobs[i].empty()) {
                 int32_t moff = (int32_t)out.size();
                 memcpy(seg_ti.data() + i * 0x64 + 0x04, &moff, 4);
-                out.insert(out.end(), member_blobs[i].begin(), member_blobs[i].end());
+                put_bytes(out, member_blobs[i].data(), member_blobs[i].size());
             }
         }
         for (const auto &imf : imp_files) {
-            ctl_put32(seg_impfiles, add_guid(imf.libid));
-            ctl_put32(seg_impfiles, (int32_t)imf.lcid);
-            ctl_put32(seg_impfiles, (int32_t)((uint32_t)imf.maj | ((uint32_t)imf.min << 16)));
+            ctl_put32(seg_impfiles, add_guid(imf.libid), &oom);
+            ctl_put32(seg_impfiles, (int32_t)imf.lcid, &oom);
+            ctl_put32(seg_impfiles, (int32_t)((uint32_t)imf.maj | ((uint32_t)imf.min << 16)), &oom);
         }
         for (const auto &ime : imp_entries) {
-            ctl_put32(seg_impinfo, 0x10000); /* oGuid is GUID offset */
-            ctl_put32(seg_impinfo, (int32_t)(ime.file_idx * 12u));
-            ctl_put32(seg_impinfo, add_guid(ime.type_guid));
+            ctl_put32(seg_impinfo, 0x10000, &oom); /* oGuid is GUID offset */
+            ctl_put32(seg_impinfo, (int32_t)(ime.file_idx * 12u), &oom);
+            ctl_put32(seg_impinfo, add_guid(ime.type_guid), &oom);
         }
         write_seg(0 /* S_TYPEINFO */, seg_ti);
         write_seg(1 /* S_IMPINFO */, seg_impinfo);
@@ -6941,6 +7018,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         write_seg(10 /* S_ARRAYDESC */, seg_arr);
         write_seg(11 /* S_CUSTDATA */, seg_cd);
         write_seg(12 /* S_CDGUIDS */, seg_cdguids);
+        if (oom) return E_OUTOFMEMORY;
         }
 
         if (tt_typelib_disk_path_loaded(path_copy.c_str()))

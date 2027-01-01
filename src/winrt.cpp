@@ -692,6 +692,9 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
                                             [&](uint32_t idx, const std::u16string &val) { return names[idx] < val; });
             if (it != order.get() + n && names[*it] == r.name) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
         }
+        size_t need = 0;
+        if (__builtin_add_overflow(registered->size(), (size_t)n, &need) || !tt::try_vec_grow(*registered, need))
+            return E_OUTOFMEMORY;
         c = new_cookie();
         for (uint32_t i = 0; i < n; i++) registered->push_back({ std::move(names[i]), fn_copy[i], c, apt });
         reg_count.store(registered->size(), std::memory_order_release);

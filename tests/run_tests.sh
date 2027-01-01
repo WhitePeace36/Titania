@@ -10863,6 +10863,7 @@ run "test_sib_stl_t1b_1440 (sib-h69-locked-stl Tier 1 Part B: OOM-guarded locked
 run "test_sib_stl_t2b_1440 (guarded locked-STL mutations across 19 User32/UxTheme/WIC/WinMM/WinSpool/WinTab/XAudio2/XWindow files)" "TEST_SIB_STL_T2B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t2b_1440.exe
 run "test_sib_stl_t3a_1440 (sib-h69-locked-stl Tier 3 Part A: OOM-guarded locked STL mutations across 20 AV/COM/Crypto/DDE/Net/DShow files)" "TEST_SIB_STL_T3A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t3a_1440.exe
 run "test_sib_stl_t3b_1440 (sib-h69-locked-stl Tier 3 Part B: OOM-guarded locked STL mutations across ESENT/HTTP/MF/NetAPI/Licensing/Marshal/IPHLPAPI/MSASN1/MSVFW32)" "TEST_SIB_STL_T3B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t3b_1440.exe
+run "test_sib_stl_t3c_1440 (locked STL OOM guards across Tier 3 Part C: ODBC/OLE/RPC/URLMon/WebSocket/WinINet/WinRT/VFW/WBEM/WinTrust)" "TEST_SIB_STL_T3C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t3c_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

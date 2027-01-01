@@ -1005,19 +1005,24 @@ public:
     size_t index = 0;                /* where ours goes among them */
     tt::CallMutex lock;
 
-    static ustr fold_name(const ustr &n)
+    static bool try_fold_name(const ustr &n, ustr &r)
     {
         typedef WCHAR (WINAPI *upcase_t)(WCHAR);
         static void *upf_s;
         const upcase_t upf = (upcase_t)tt_cached_builtin(&upf_s, "ntdll", "RtlUpcaseUnicodeChar");
-        ustr r;
-        r.resize(n.size());
+        if (!tt::try_str_reset_resize(r, n.size())) return false;
         for (size_t i = 0; i < n.size(); i++) {
             char16_t c = n[i];
             if (c >= u'a' && c <= u'z') r[i] = (char16_t)(c - 32);
             else if (c < 128 || !upf) r[i] = c;
             else r[i] = (char16_t)upf((WCHAR)c);
         }
+        return true;
+    }
+    static ustr fold_name(const ustr &n)
+    {
+        ustr r;
+        (void)try_fold_name(n, r);
         return r;
     }
     ustr name_key(const ustr &n) const { return (flags & PROPSETFLAG_CASE_SENSITIVE) ? n : fold_name(n); }
@@ -1027,17 +1032,41 @@ public:
         name_index.reserve(names.size());
         for (const auto &x : names) name_index.emplace(name_key(x.second), x.first);
     }
-    void set_name(ULONG id, const ustr &nm)
+    bool set_name(ULONG id, const ustr &nm)
     {
-        auto it = names.find(id);
-        if (it != names.end()) {
-            auto idx = name_index.find(name_key(it->second));
-            if (idx != name_index.end() && idx->second == id) name_index.erase(idx);
-            it->second = nm;
-        } else {
-            names.emplace(id, nm);
+        ustr key, nm_copy, old_key;
+        if (flags & PROPSETFLAG_CASE_SENSITIVE) {
+            if (!tt::try_str_reserve(key, nm.size())) return false;
+            key.assign(nm);
+        } else if (!try_fold_name(nm, key)) {
+            return false;
         }
-        name_index[name_key(nm)] = id;
+        if (!tt::try_str_reserve(nm_copy, nm.size())) return false;
+        nm_copy.assign(nm);
+        auto it = names.find(id);
+        if (it != names.end() && !(flags & PROPSETFLAG_CASE_SENSITIVE) && !try_fold_name(it->second, old_key))
+            return false;
+        size_t need_map = (it == names.end()) ? (sizeof(decltype(names)::value_type) + 64u) : 0u;
+        size_t need_idx = 0u;
+        if (name_index.find(key) == name_index.end() && !tt::hash_insert_probe_bytes(name_index, &need_idx))
+            return false;
+        size_t total = 0u;
+        if (__builtin_add_overflow(need_map, need_idx, &total) || (total && !tt::try_alloc_probe(total)))
+            return false;
+        if (it != names.end()) {
+            const ustr &ok_ref = (flags & PROPSETFLAG_CASE_SENSITIVE) ? it->second : old_key;
+            if (ok_ref != key) {
+                auto idx = name_index.find(ok_ref);
+                if (idx != name_index.end() && idx->second == id) name_index.erase(idx);
+            }
+            it->second = std::move(nm_copy);
+        } else {
+            names.emplace(id, std::move(nm_copy));
+        }
+        auto iit = name_index.find(key);
+        if (iit != name_index.end()) iit->second = id;
+        else name_index.emplace(std::move(key), id);
+        return true;
     }
     void erase_name(ULONG id)
     {
@@ -1559,7 +1588,7 @@ public:
                                 else {
                                     for (id = next_id; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
                                     if (id >= PID_LOCALE) { res = cfb::STG_E_INVALIDPARAMETER; break; }
-                                    set_name(id, wb->specs[i].name);
+                                    if (!set_name(id, wb->specs[i].name)) { res = E_OUTOFMEMORY; break; }
                                     next_id = id + 1;
                                 }
                             }
@@ -1582,8 +1611,16 @@ public:
                         grows = true;
                         if (!pass) continue;
                         auto it = props.find(id);
-                        if (it != props.end()) wb->to_clear.push_back(std::move(it->second));
-                        props[id] = std::move(wb->staged_objs[i]);
+                        if (it != props.end()) {
+                            wb->to_clear.push_back(std::move(it->second));
+                            it->second = std::move(wb->staged_objs[i]);
+                        } else {
+                            if (!tt::try_alloc_probe(sizeof(decltype(props)::value_type) + 64u)) {
+                                res = E_OUTOFMEMORY;
+                                break;
+                            }
+                            props.emplace(id, std::move(wb->staged_objs[i]));
+                        }
                     }
                 }
                 if (res >= 0) res = changed();
@@ -1745,7 +1782,7 @@ public:
             if (klist[i] == PID_CODEPAGE || klist[i] >= PID_LOCALE || !has_nm[i]) return cfb::STG_E_INVALIDPARAMETER;
             ULONG other;
             if (find_name_u(nlist[i], &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
-            set_name(klist[i], nlist[i]);
+            if (!set_name(klist[i], nlist[i])) return E_OUTOFMEMORY;
         }
         return changed();
     }

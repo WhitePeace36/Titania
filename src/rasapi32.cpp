@@ -2197,28 +2197,48 @@ static void ras_sync_watches_locked()
     std::unordered_set<std::string> wanted;
     for (const auto &n : g_ras_change_notifs) {
         for (const auto &up : n.unix_paths) {
+            size_t slash = up.rfind('/');
+            const char *dp = ".";
+            size_t dlen = 1u;
+            if (slash != std::string::npos) {
+                if (slash == 0) { dp = "/"; dlen = 1u; }
+                else { dp = up.data(); dlen = slash; }
+            }
             std::string dir;
-            ras_split_dir_base(up, &dir, nullptr);
-            if (!dir.empty()) wanted.insert(std::move(dir));
+            if (!tt::try_str_reserve(dir, dlen)) continue;
+            dir.assign(dp, dlen);
+            if (!dir.empty() && wanted.find(dir) == wanted.end() && tt::try_hash_insert_probe(wanted))
+                wanted.insert(std::move(dir));
         }
     }
-    std::vector<std::string> to_rm;
-    for (const auto &kv : g_ras_dir_to_wd) {
-        if (!wanted.count(kv.first)) to_rm.push_back(kv.first);
-    }
-    for (const auto &d : to_rm) {
-        int wd = g_ras_dir_to_wd[d];
-        inotify_rm_watch(g_ras_ino_fd, wd);
-        g_ras_wd_to_dir.erase(wd);
-        g_ras_dir_to_wd.erase(d);
+    for (auto it = g_ras_dir_to_wd.begin(); it != g_ras_dir_to_wd.end(); ) {
+        if (!wanted.count(it->first)) {
+            int wd = it->second;
+            inotify_rm_watch(g_ras_ino_fd, wd);
+            g_ras_wd_to_dir.erase(wd);
+            it = g_ras_dir_to_wd.erase(it);
+        } else {
+            ++it;
+        }
     }
     constexpr uint32_t kMask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB;
     for (const auto &d : wanted) {
         if (g_ras_dir_to_wd.count(d)) continue;
+        std::string dk, dv;
+        if (!tt::try_str_reserve(dk, d.size()) || !tt::try_str_reserve(dv, d.size())) continue;
+        dk.assign(d);
+        dv.assign(d);
+        size_t b1 = 0, b2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(g_ras_dir_to_wd, &b1) ||
+            !tt::hash_insert_probe_bytes(g_ras_wd_to_dir, &b2) ||
+            __builtin_add_overflow(b1, b2, &total) || !tt::try_alloc_probe(total))
+            continue;
         int wd = inotify_add_watch(g_ras_ino_fd, d.c_str(), kMask);
         if (wd >= 0) {
-            g_ras_dir_to_wd[d] = wd;
-            g_ras_wd_to_dir[wd] = d;
+            g_ras_dir_to_wd.emplace(std::move(dk), wd);
+            auto wit = g_ras_wd_to_dir.find(wd);
+            if (wit != g_ras_wd_to_dir.end()) wit->second = std::move(dv);
+            else g_ras_wd_to_dir.emplace(wd, std::move(dv));
         }
     }
 }
@@ -2262,6 +2282,7 @@ static void ras_push_unique_ev(std::vector<tt_object *> &list, tt_object *ev_obj
     if (!ev_obj) return;
     for (tt_object *existing : list)
         if (existing == ev_obj) return;
+    if (!tt::try_vec_grow(list, list.size() + 1u)) return;
     if (tt_object_try_ref(ev_obj)) list.push_back(ev_obj);
 }
 
@@ -2353,7 +2374,16 @@ static void *ras_watch_thread(void *)
 static void ras_local_write_begin(const std::string &unix_path)
 {
     tt::ScopedLock lk(ras_conn_lock);
-    g_ras_local_inflight[unix_path]++;
+    auto it = g_ras_local_inflight.find(unix_path);
+    if (it != g_ras_local_inflight.end()) {
+        it->second++;
+        return;
+    }
+    std::string k;
+    if (!tt::try_str_reserve(k, unix_path.size())) return;
+    k.assign(unix_path);
+    if (tt::try_hash_insert_probe(g_ras_local_inflight))
+        g_ras_local_inflight.emplace(std::move(k), 1);
 }
 
 static void ras_local_write_end(const std::string &unix_path, bool written)
@@ -2363,7 +2393,19 @@ static void ras_local_write_end(const std::string &unix_path, bool written)
     std::vector<tt_object *> to_signal;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        if (have_stat && !g_ras_change_notifs.empty()) g_ras_last_local[unix_path] = cur;
+        if (have_stat && !g_ras_change_notifs.empty()) {
+            auto lit = g_ras_last_local.find(unix_path);
+            if (lit != g_ras_last_local.end()) {
+                lit->second = cur;
+            } else {
+                std::string k;
+                if (tt::try_str_reserve(k, unix_path.size())) {
+                    k.assign(unix_path);
+                    if (tt::try_hash_insert_probe(g_ras_last_local))
+                        g_ras_last_local.emplace(std::move(k), cur);
+                }
+            }
+        }
         auto iit = g_ras_local_inflight.find(unix_path);
         if (iit != g_ras_local_inflight.end()) {
             if (iit->second <= 1) g_ras_local_inflight.erase(iit);
@@ -3016,25 +3058,34 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
     notif.ctx = ctx;
     for (const auto &f : files) notif.unix_paths.push_back(f.unix_path);
     HANDLE h = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        h = (HANDLE)(g_next_ras_notif++);
-        if (!h) h = (HANDLE)(g_next_ras_notif++);
-        notif.notif_handle = h;
-        if (g_ras_ino_fd < 0) g_ras_ino_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (g_ras_wake_fd < 0) g_ras_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        g_ras_change_notifs.push_back(std::move(notif));
-        ras_sync_watches_locked();
-        if (!g_ras_watch_started && g_ras_ino_fd >= 0 && g_ras_wake_fd >= 0) {
-            pthread_t th;
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            if (pthread_create(&th, &attr, ras_watch_thread, nullptr) == 0)
-                g_ras_watch_started = true;
-            pthread_attr_destroy(&attr);
+        if (!tt::try_vec_grow(g_ras_change_notifs, g_ras_change_notifs.size() + 1u)) {
+            oom = true;
+        } else {
+            h = (HANDLE)(g_next_ras_notif++);
+            if (!h) h = (HANDLE)(g_next_ras_notif++);
+            notif.notif_handle = h;
+            if (g_ras_ino_fd < 0) g_ras_ino_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+            if (g_ras_wake_fd < 0) g_ras_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            g_ras_change_notifs.push_back(std::move(notif));
+            ras_sync_watches_locked();
+            if (!g_ras_watch_started && g_ras_ino_fd >= 0 && g_ras_wake_fd >= 0) {
+                pthread_t th;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                if (pthread_create(&th, &attr, ras_watch_thread, nullptr) == 0)
+                    g_ras_watch_started = true;
+                pthread_attr_destroy(&attr);
+            }
+            ras_wake_watcher_locked();
         }
-        ras_wake_watcher_locked();
+    }
+    if (oom) {
+        ras_notif_destroy(ctx);
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke(phNotif, h)) {
         RasNotifCtx *to_free = nullptr;

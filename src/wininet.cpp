@@ -3292,7 +3292,25 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     tt_http_req *q = h->req;
     if (reqh) {
         tmp.method = h->verb; tmp.url = h->url;
-        { tt::ScopedLock lk(h->mu); tmp.headers = h->headers; }
+        bool oom = false;
+        {
+            tt::ScopedLock lk(h->mu);
+            if (!tt::try_vec_grow(tmp.headers, h->headers.size())) {
+                oom = true;
+            } else {
+                for (const auto &kv : h->headers) {
+                    std::string k, val;
+                    if (!tt::try_str_reserve(k, kv.first.size()) || !tt::try_str_reserve(val, kv.second.size())) {
+                        oom = true;
+                        break;
+                    }
+                    k.assign(kv.first);
+                    val.assign(kv.second);
+                    tmp.headers.emplace_back(std::move(k), std::move(val));
+                }
+            }
+        }
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         q = &tmp;
     }
     DWORD idx = index ? *index : 0;
@@ -3985,7 +4003,13 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
         if (h->kind != K_SESSION) return fail0(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
         {
             std::string ag;
-            { tt::ScopedLock lk(h->mu); ag = h->agent; }
+            bool oom = false;
+            {
+                tt::ScopedLock lk(h->mu);
+                if (!tt::try_str_reserve(ag, h->agent.size())) oom = true;
+                else ag.assign(h->agent);
+            }
+            if (oom) return fail0(ERROR_NOT_ENOUGH_MEMORY);
             BOOL r = put_string<C>(sizeof(C) == 1 ? ua8(ag) : ag, buf, len);
             if (r) tt_set_last_error(0);
             return r;

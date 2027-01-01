@@ -2167,7 +2167,8 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
         if (g_action_cache) {
             bool exists = false;
             for (auto &e : *g_action_cache) if (guid_eq(e.guid, action_guid)) { e.pfns = f; exists = true; break; }
-            if (!exists) g_action_cache->push_back(ActionCacheEntry{ action_guid, f });
+            if (!exists && tt::try_vec_grow(*g_action_cache, g_action_cache->size() + 1u))
+                g_action_cache->push_back(ActionCacheEntry{ action_guid, f });
         }
     }
     return TRUE;
@@ -2446,7 +2447,7 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
         {
             tt::ScopedLock l(known_usages_lock);
             if (!g_known_usage_allocs) g_known_usage_allocs = new (std::nothrow) std::vector<void *>();
-            if (g_known_usage_allocs) {
+            if (g_known_usage_allocs && tt::try_vec_grow(*g_known_usage_allocs, g_known_usage_allocs->size() + 1u)) {
                 g_known_usage_allocs->push_back((void *)arr);
                 ok = true;
             }
@@ -3484,7 +3485,8 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
                     if (old_ci->next_idx < old_ci->matches.size()) {
                         next_ci = new (std::nothrow) cat_info();
                         const auto &next_path = old_ci->matches[old_ci->next_idx];
-                        if (!next_ci || !tt::try_vec_grow(next_ci->win_path, next_path.size())) {
+                        if (!next_ci || !tt::try_vec_grow(next_ci->win_path, next_path.size()) ||
+                            !tt::try_vec_grow(*g_cat_infos, g_cat_infos->size() + 1u)) {
                             delete next_ci;
                             next_ci = nullptr;
                             err = ERROR_NOT_ENOUGH_MEMORY;

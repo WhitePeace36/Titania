@@ -271,18 +271,19 @@ struct sch_ctx {
  * matching Win11's CredHandle-scoped Schannel session cache. */
 static pthread_mutex_t ctx_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t cred_attr_lock = PTHREAD_MUTEX_INITIALIZER;
-static void cred_take_cert(const sch_cred *cr, X509 **xc, EVP_PKEY **pk, std::vector<X509 *> *chain = nullptr)
+static bool cred_take_cert(const sch_cred *cr, X509 **xc, EVP_PKEY **pk, std::vector<X509 *> *chain = nullptr)
 {
     *xc = nullptr; *pk = nullptr;
     if (chain) chain->clear();
     tt::ScopedLock l(cred_attr_lock);
     if (cr->cert && cr->pkey) {
+        if (chain && !cr->cert_chain.empty() && !tt::try_vec_grow(*chain, cr->cert_chain.size()))
+            return false;
         if (X509_up_ref(cr->cert) == 1) {
             if (EVP_PKEY_up_ref(cr->pkey) == 1) {
                 *xc = cr->cert;
                 *pk = cr->pkey;
                 if (chain) {
-                    chain->reserve(cr->cert_chain.size());
                     for (X509 *ix : cr->cert_chain) {
                         if (ix && X509_up_ref(ix) == 1) chain->push_back(ix);
                     }
@@ -292,6 +293,7 @@ static void cred_take_cert(const sch_cred *cr, X509 **xc, EVP_PKEY **pk, std::ve
             }
         }
     }
+    return true;
 }
 static X509_STORE *shared_root_store = nullptr;
 static unsigned ctx_cache_raw_gen = 0, ctx_cache_eff_gen = 0;
@@ -2720,7 +2722,12 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
         {
             X509 *xc = nullptr; EVP_PKEY *pk = nullptr;
             std::vector<X509 *> chain;
-            cred_take_cert(cr, &xc, &pk, &chain);
+            if (!cred_take_cert(cr, &xc, &pk, &chain)) {
+                SSL_free(nc->ssl);
+                explicit_bzero(nc->sign_key, sizeof nc->sign_key);
+                delete nc;
+                return SEC_E_INSUFFICIENT_MEMORY;
+            }
             if (xc && pk) {
                 bool cok = (SSL_use_certificate(nc->ssl, xc) == 1 && SSL_use_PrivateKey(nc->ssl, pk) == 1);
                 if (cok) {
@@ -3403,7 +3410,10 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         if (!nc->manual) nc->revocation = cr->revocation;
         X509 *cred_xc = nullptr; EVP_PKEY *cred_pk = nullptr;
         std::vector<X509 *> cred_chain;
-        cred_take_cert(cr.get(), &cred_xc, &cred_pk, &cred_chain);
+        if (!cred_take_cert(cr.get(), &cred_xc, &cred_pk, &cred_chain)) {
+            delete nc;
+            return SEC_E_INSUFFICIENT_MEMORY;
+        }
         struct CredCertGuard {
             X509 *c; EVP_PKEY *k; std::vector<X509 *> *ch;
             ~CredCertGuard() {

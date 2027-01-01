@@ -9,6 +9,7 @@
  *   - mciqtz32.dll : DriverProc (MCI DirectShow/Quartz Digital Video driver)
  */
 #include "titania.h"
+#include "util/try_alloc.h"
 #include "util/dib.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
@@ -643,6 +644,9 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         if (!inst) return 0;
         DWORD_PTR new_id = (DWORD_PTR)g_iyuv_next_id.fetch_add(1, std::memory_order_relaxed);
         tt::ScopedLock l(g_iyuv_mtx);
+        if (g_iyuv_insts.find(new_id) == g_iyuv_insts.end() &&
+            !tt::try_alloc_probe(sizeof(decltype(g_iyuv_insts)::value_type) + 64u))
+            return 0;
         g_iyuv_insts[new_id] = std::move(inst);
         return (LRESULT)new_id;
     }
@@ -1000,6 +1004,9 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         inst->kind = kind;
         DWORD_PTR new_id = (DWORD_PTR)g_av_vfw_next_id.fetch_add(1, std::memory_order_relaxed);
         tt::ScopedLock l(g_av_vfw_mtx);
+        if (g_av_vfw_insts.find(new_id) == g_av_vfw_insts.end() &&
+            !tt::try_alloc_probe(sizeof(decltype(g_av_vfw_insts)::value_type) + 64u))
+            return 0;
         g_av_vfw_insts[new_id] = std::move(inst);
         return (LRESULT)new_id;
     }
@@ -1263,6 +1270,9 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         MciVideoInst inst = {};
         inst.is_quartz = is_quartz;
         tt::ScopedLock l(g_mci_vid_mtx);
+        if (g_mci_vid_insts.find(nid) == g_mci_vid_insts.end() &&
+            !tt::try_alloc_probe(sizeof(decltype(g_mci_vid_insts)::value_type) + 64u))
+            return 0;
         g_mci_vid_insts[nid] = inst;
         return (LRESULT)nid;
     }

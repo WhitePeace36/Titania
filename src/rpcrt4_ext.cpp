@@ -4130,9 +4130,8 @@ static WINAPI void tt_I_RpcRequestMutex(void **m)
         void *cur = nullptr;
         if (!tt_peek_ptr(m, &cur)) return;
         if (!cur) {
-            if (!rpc_map_can_insert(g_rpc_mutexes, 64u)) return;
             obj = tt::try_make_shared<RpcMutexObj>();
-            if (!obj) return;
+            if (!obj || !rpc_map_can_insert(g_rpc_mutexes, 64u)) return;
             void *key = obj.get();
             if (!tt_poke(m, key)) return;
             g_rpc_mutexes.emplace(key, obj);
@@ -4276,13 +4275,13 @@ static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end()) {
+        std::unordered_set<void *> s;
+        if (!rpc_map_can_insert(s, 64u)) return RPC_S_OUT_OF_MEMORY_;
+        s.insert(if_spec);
         size_t kb = 0;
         if (!tt::checked_add(key.size(), (size_t)65u, &kb) ||
             !rpc_map_can_insert(g_ns_exported_ifs, kb))
             return RPC_S_OUT_OF_MEMORY_;
-        std::unordered_set<void *> s;
-        if (!rpc_map_can_insert(s, 64u)) return RPC_S_OUT_OF_MEMORY_;
-        s.insert(if_spec);
         g_ns_exported_ifs.emplace(std::move(key), std::move(s));
     } else if (it->second.find(if_spec) == it->second.end()) {
         if (!rpc_map_can_insert(it->second, 64u)) return RPC_S_OUT_OF_MEMORY_;
@@ -5134,16 +5133,16 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_sys_handles.find(call_obj);
         if (it == g_sys_handles.end()) {
-            if (!rpc_map_can_insert(g_sys_handles, 128u)) {
+            RpcSysHandleTable tbl;
+            if (!rpc_map_can_insert(tbl.items, 64u)) {
                 oom = true;
             } else {
-                RpcSysHandleTable tbl;
-                if (!rpc_map_can_insert(tbl.items, 64u)) {
+                idx = tbl.next_idx++;
+                if (idx == 0) idx = tbl.next_idx++;
+                tbl.items.emplace(idx, RpcSysHandleEntry{ dup, type, access_mask });
+                if (!rpc_map_can_insert(g_sys_handles, 128u)) {
                     oom = true;
                 } else {
-                    idx = tbl.next_idx++;
-                    if (idx == 0) idx = tbl.next_idx++;
-                    tbl.items.emplace(idx, RpcSysHandleEntry{ dup, type, access_mask });
                     g_sys_handles.emplace(call_obj, std::move(tbl));
                 }
             }
@@ -5222,20 +5221,19 @@ static WINAPI void tt_I_RpcFreeSystemHandle(BYTE type, void *handle)
 static WINAPI LONG tt_I_RpcFreeSystemHandleCollection(void *call_obj, ULONG flags)
 {
     (void)flags;
-    std::vector<HANDLE> to_close;
+    RpcSysHandleTable moved;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_sys_handles.find(call_obj);
         if (it != g_sys_handles.end()) {
-            to_close.reserve(it->second.items.size());
-            for (auto &kv : it->second.items)
-                if (kv.second.dup) to_close.push_back(kv.second.dup);
+            moved = std::move(it->second);
             g_sys_handles.erase(it);
         }
     }
     auto pClose = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     if (pClose) {
-        for (HANDLE h : to_close) pClose(h);
+        for (auto &kv : moved.items)
+            if (kv.second.dup) pClose(kv.second.dup);
     }
     return RPC_S_OK_LOCAL;
 }

@@ -763,7 +763,13 @@ struct LiveComMap {
         LiveComMap *p = __atomic_load_n(&s_inst_, __ATOMIC_ACQUIRE);
         return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
     }
-    void add(const void *k, T *o) { tt::ScopedLock l(mu); map[k] = o; }
+    bool add(const void *k, T *o)
+    {
+        tt::ScopedLock l(mu);
+        if (map.find(k) == map.end() && !tt::try_hash_insert_probe(map)) return false;
+        map[k] = o;
+        return true;
+    }
     void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }
     T *acquire(const void *k)
     {
@@ -4356,18 +4362,27 @@ static LONG load_zonemap_values(HANDLE hk, std::unordered_map<std::string, DWORD
     LONG err = tt_reg_list_values(hk, items);
     for (const auto &it : items) {
         if (it.name.empty()) continue;
-        std::string low = ascii_lower((const WCHAR *)it.name.c_str(), it.name.size());
+        std::string low;
+        if (!tt::try_str_reserve(low, it.name.size())) continue;
+        for (char16_t ch : it.name)
+            low.push_back((ch >= u'A' && ch <= u'Z') ? (char)(ch + 32) : (ch < 128 ? (char)ch : '?'));
         if (range_out && low == ":range" && (it.type == 1 /* REG_SZ */ || it.type == 2 /* REG_EXPAND_SZ */) && it.data.size() >= sizeof(WCHAR)) {
+            const char16_t *rp = reinterpret_cast<const char16_t *>(it.data.data());
             size_t wc = it.data.size() / sizeof(WCHAR);
-            std::u16string rs((const char16_t *)it.data.data(), wc);
-            while (!rs.empty() && rs.back() == 0) rs.pop_back();
-            *range_out = tt_u16_to_utf8(rs);
+            while (wc > 0 && rp[wc - 1] == 0) wc--;
+            range_out->clear();
+            if (tt::try_str_reserve(*range_out, wc)) {
+                for (size_t i = 0; i < wc; i++)
+                    range_out->push_back(rp[i] < 128 ? (char)rp[i] : '?');
+            }
             continue;
         }
         DWORD val;
         if (it.type != 4 /* REG_DWORD */ || it.data.size() != sizeof val) continue;
         memcpy(&val, it.data.data(), sizeof val);
-        dst[std::move(low)] = val;
+        auto dit = dst.find(low);
+        if (dit != dst.end()) dit->second = val;
+        else if (tt::try_hash_insert_probe(dst)) dst.emplace(std::move(low), val);
     }
     return err;
 }
@@ -4438,7 +4453,7 @@ static void ensure_zonemap_cache_loaded_locked()
         esc_on = (ieh != 0);
     else if (read_dw(HKEY_LM_UM, TT_IE_SETTINGS u"\\ZoneMap", u"IEHarden", &ieh))
         esc_on = (ieh != 0);
-    const std::u16string dom_sub = esc_on ? u"\\EscDomains" : u"\\Domains";
+    const std::u16string_view dom_sub = esc_on ? u"\\EscDomains" : u"\\Domains";
 
     static const struct { HANDLE root; const char16_t *base; } stores[4] = {
         { HKEY_LM_UM, u"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap" },
@@ -4449,9 +4464,9 @@ static void ensure_zonemap_cache_loaded_locked()
     for (int ri = 0; ri < 4; ri++) {
         auto &st = g_zonemap_cache[ri];
         st.clear();
-        const std::u16string base = stores[ri].base;
+        const std::u16string_view base = stores[ri].base;
         DWORD iname = 0;
-        if (read_dw(stores[ri].root, base.c_str(), u"IntranetName", &iname)) {
+        if (read_dw(stores[ri].root, stores[ri].base, u"IntranetName", &iname)) {
             st.has_intranet_name = true;
             st.intranet_name = (iname != 0);
         }
@@ -4459,8 +4474,12 @@ static void ensure_zonemap_cache_loaded_locked()
         /* Domains (or EscDomains when IEHarden != 0) */
         HANDLE hdoms = nullptr;
         std::vector<std::u16string> domains, subs;
-        std::u16string dpath = base + dom_sub;
-        if (ok(fn_open(stores[ri].root, (const WCHAR *)dpath.c_str(), 0, KEY_READ_UM, &hdoms))) {
+        std::u16string dpath;
+        if (tt::try_str_reserve(dpath, base.size() + dom_sub.size())) {
+            dpath.assign(base);
+            dpath.append(dom_sub);
+        }
+        if (!dpath.empty() && ok(fn_open(stores[ri].root, (const WCHAR *)dpath.c_str(), 0, KEY_READ_UM, &hdoms))) {
             ok(tt_reg_list_keys(hdoms, domains));
             for (const auto &dname : domains) {
                 HANDLE hd = nullptr;
@@ -4472,19 +4491,39 @@ static void ensure_zonemap_cache_loaded_locked()
                 for (const auto &sname : subs) {
                     HANDLE hs = nullptr;
                     if (!ok(fn_open(hd, (const WCHAR *)sname.c_str(), 0, KEY_READ_UM, &hs))) continue;
-                    ok(load_zonemap_values(hs, entry.subs[ascii_lower((const WCHAR *)sname.c_str(), sname.size())]));
+                    std::string sk;
+                    if (tt::try_str_reserve(sk, sname.size())) {
+                        for (char16_t ch : sname) sk.push_back((ch >= u'A' && ch <= u'Z') ? (char)(ch + 32) : (ch < 128 ? (char)ch : '?'));
+                        auto sit = entry.subs.find(sk);
+                        if (sit != entry.subs.end()) {
+                            ok(load_zonemap_values(hs, sit->second));
+                        } else if (tt::try_hash_insert_probe(entry.subs)) {
+                            auto &m = entry.subs[std::move(sk)];
+                            ok(load_zonemap_values(hs, m));
+                        }
+                    }
                     fn_close(hs);
                 }
                 fn_close(hd);
-                st.domains[ascii_lower((const WCHAR *)dname.c_str(), dname.size())] = std::move(entry);
+                std::string dk;
+                if (tt::try_str_reserve(dk, dname.size())) {
+                    for (char16_t ch : dname) dk.push_back((ch >= u'A' && ch <= u'Z') ? (char)(ch + 32) : (ch < 128 ? (char)ch : '?'));
+                    auto dit = st.domains.find(dk);
+                    if (dit != st.domains.end()) dit->second = std::move(entry);
+                    else if (tt::try_hash_insert_probe(st.domains)) st.domains.emplace(std::move(dk), std::move(entry));
+                }
             }
             fn_close(hdoms);
         }
 
         /* Ranges (IPv4 ranges under ZoneMap\Ranges\*) */
         HANDLE hrng = nullptr;
-        std::u16string rpath = base + u"\\Ranges";
-        if (fn_open(stores[ri].root, (const WCHAR *)rpath.c_str(), 0, KEY_READ_UM, &hrng) == 0 && hrng) {
+        std::u16string rpath;
+        if (tt::try_str_reserve(rpath, base.size() + 7u)) {
+            rpath.assign(base);
+            rpath.append(u"\\Ranges", 7u);
+        }
+        if (!rpath.empty() && fn_open(stores[ri].root, (const WCHAR *)rpath.c_str(), 0, KEY_READ_UM, &hrng) == 0 && hrng) {
             std::vector<std::u16string> rkeys;
             tt_reg_list_keys(hrng, rkeys);
             for (const auto &rk : rkeys) {
@@ -4494,7 +4533,8 @@ static void ensure_zonemap_cache_loaded_locked()
                 std::string rstr;
                 load_zonemap_values(hr, re.schemes, &rstr);
                 fn_close(hr);
-                if (!rstr.empty() && !re.schemes.empty() && parse_zonemap_ipv4_range(rstr, &re.lo, &re.hi))
+                if (!rstr.empty() && !re.schemes.empty() && parse_zonemap_ipv4_range(rstr, &re.lo, &re.hi) &&
+                    tt::try_vec_grow(st.ranges, st.ranges.size() + 1u))
                     st.ranges.push_back(std::move(re));
             }
             fn_close(hrng);
@@ -4502,8 +4542,12 @@ static void ensure_zonemap_cache_loaded_locked()
 
         /* ProtocolDefaults */
         HANDLE hpd = nullptr;
-        std::u16string ppath = base + u"\\ProtocolDefaults";
-        if (fn_open(stores[ri].root, (const WCHAR *)ppath.c_str(), 0, KEY_READ_UM, &hpd) == 0 && hpd) {
+        std::u16string ppath;
+        if (tt::try_str_reserve(ppath, base.size() + 17u)) {
+            ppath.assign(base);
+            ppath.append(u"\\ProtocolDefaults", 17u);
+        }
+        if (!ppath.empty() && fn_open(stores[ri].root, (const WCHAR *)ppath.c_str(), 0, KEY_READ_UM, &hpd) == 0 && hpd) {
             load_zonemap_values(hpd, st.proto_defaults);
             fn_close(hpd);
         }
@@ -4592,16 +4636,20 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
             }
 
             /* 2. Split host = sub + "." + dom */
+            std::string dom, sub, wpat;
             for (size_t pos = host.find('.'); pos != std::string::npos; pos = host.find('.', pos + 1)) {
-                std::string dom = host.substr(pos + 1);
-                if (dom.empty()) continue;
+                size_t dlen = host.size() - (pos + 1);
+                if (!dlen) continue;
+                if (!tt::try_str_reserve(dom, dlen)) continue;
+                dom.assign(host, pos + 1, dlen);
                 auto it_dom = doms.find(dom);
                 if (it_dom == doms.end()) continue;
                 const ZoneMapDomainEntry &entry = it_dom->second;
 
                 /* 2a. Exact subdomain subkey */
-                std::string sub;
-                if (!entry.subs.empty()) sub.assign(host, 0, pos);
+                sub.clear();
+                if (!entry.subs.empty() && pos > 0 && tt::try_str_reserve(sub, pos))
+                    sub.assign(host, 0, pos);
                 auto it_sub = sub.empty() ? entry.subs.end() : entry.subs.find(sub);
                 if (it_sub != entry.subs.end() && lookup_scheme_in_map(it_sub->second, scheme, out_zone)) {
                     pthread_mutex_unlock(&g_zonemap_mu);
@@ -4609,7 +4657,11 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
                 }
                 /* 2b. Wildcard subdomain subkeys ("*.rest") */
                 for (size_t sp = sub.find('.'); sp != std::string::npos; sp = sub.find('.', sp + 1)) {
-                    std::string wpat = "*." + sub.substr(sp + 1);
+                    size_t rlen = sub.size() - (sp + 1);
+                    size_t wlen = 0;
+                    if (__builtin_add_overflow((size_t)2u, rlen, &wlen) || !tt::try_str_reserve(wpat, wlen)) continue;
+                    wpat.assign("*.", 2u);
+                    wpat.append(sub, sp + 1, rlen);
                     auto it_w = entry.subs.find(wpat);
                     if (it_w != entry.subs.end() && lookup_scheme_in_map(it_w->second, scheme, out_zone)) {
                         pthread_mutex_unlock(&g_zonemap_mu);
@@ -4997,8 +5049,14 @@ public:
         pthread_mutex_lock(&lock_);
         if (dwFlags == 0 /* SZM_CREATE */) {
             bool found = false;
-            for (auto &m : mappings_) if (m.pat_low == low) { m.zone = dwZone; m.pat = pat; found = true; break; }
-            if (!found) mappings_.push_back({ dwZone, std::move(pat), std::move(low) });
+            for (auto &m : mappings_) if (m.pat_low == low) { m.zone = dwZone; m.pat = std::move(pat); found = true; break; }
+            if (!found) {
+                if (!tt::try_vec_grow(mappings_, mappings_.size() + 1u)) {
+                    pthread_mutex_unlock(&lock_);
+                    return E_OUTOFMEMORY_;
+                }
+                mappings_.push_back({ dwZone, std::move(pat), std::move(low) });
+            }
         } else {
             for (size_t i = 0; i < mappings_.size(); i++)
                 if (mappings_[i].zone == dwZone && mappings_[i].pat_low == low) {
@@ -5018,7 +5076,16 @@ public:
         if (dwZone > URLZONE_UNTRUSTED_ || dwFlags != 0) return E_INVALIDARG_;
         std::vector<std::u16string> list;
         pthread_mutex_lock(&lock_);
-        for (const auto &m : mappings_) if (m.zone == dwZone) list.push_back(m.pat);
+        for (const auto &m : mappings_) {
+            if (m.zone != dwZone) continue;
+            std::u16string cp;
+            if (!tt::try_str_reserve(cp, m.pat.size()) || !tt::try_vec_grow(list, list.size() + 1u)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY_;
+            }
+            cp.assign(m.pat);
+            list.push_back(std::move(cp));
+        }
         pthread_mutex_unlock(&lock_);
         auto *e = new (std::nothrow) StringEnum(std::move(list));
         if (!e) return E_OUTOFMEMORY_;
@@ -5299,10 +5366,17 @@ public:
     {
         if (!pdwEnum || !pdwCount || dwFlags != 0) return E_INVALIDARG_;
         if (!tt_mem_writable(pdwEnum, sizeof(DWORD)) || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_POINTER;
+        std::vector<DWORD> zones;
+        if (!tt::try_vec_grow(zones, 5u)) return E_OUTOFMEMORY_;
+        for (DWORD i = 0; i < 5u; i++) zones.push_back(i);
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(enums_, enums_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY_;
+        }
         DWORD id = next_enum_++;
         if (id == 0) id = next_enum_++;
-        enums_.push_back({ id, { 0, 1, 2, 3, 4 } });
+        enums_.push_back({ id, std::move(zones) });
         pthread_mutex_unlock(&lock_);
         DWORD cnt = 5;
         memcpy(pdwEnum, &id, sizeof id);
@@ -5381,7 +5455,13 @@ public:
         for (auto &a : zones_[dwZone].actions) {
             if (a.action == dwAction) { a.policy = pol; found = true; break; }
         }
-        if (!found) zones_[dwZone].actions.push_back({ dwAction, pol });
+        if (!found) {
+            if (!tt::try_vec_grow(zones_[dwZone].actions, zones_[dwZone].actions.size() + 1u)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY_;
+            }
+            zones_[dwZone].actions.push_back({ dwAction, pol });
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -6227,6 +6307,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 gpd->pData = dst;
         }
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(switch_copies_, switch_copies_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            tt_heap_free(gpd);
+            return E_OUTOFMEMORY_;
+        }
         switch_copies_.push_back(gpd);
         pthread_mutex_unlock(&mu_);
         HRESULT hr = E_FAIL_;
@@ -7083,6 +7168,10 @@ public:
         ComSlot<tt::IUnknown> ref = ComSlot<tt::IUnknown>::retain(pCF);
         if (!ref && tt_probe_com_slots(pCF, { 1 }, false)) return E_OUTOFMEMORY_;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(ns_, ns_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY_;
+        }
         ns_.push_back({ std::move(ref), g, std::move(key) });
         pthread_mutex_unlock(&lock_);
         __atomic_add_fetch(&g_ns_generation, 1, __ATOMIC_RELEASE);
@@ -7120,6 +7209,10 @@ public:
         ComSlot<tt::IUnknown> ref = ComSlot<tt::IUnknown>::retain(pCF);
         if (!ref && tt_probe_com_slots(pCF, { 1 }, false)) return E_OUTOFMEMORY_;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(mime_, mime_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY_;
+        }
         mime_.push_back({ std::move(ref), g, std::move(key) });
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -7841,7 +7934,9 @@ static bool http_host_first_find(const std::u16string &host_u16)
     if (!g_http_found_hosts) g_http_found_hosts = new (g_http_found_hosts_buf) std::vector<std::string>();
     bool first = true;
     for (const auto &s : *g_http_found_hosts) { if (s == key) { first = false; break; } }
-    if (first && g_http_found_hosts->size() < 256) g_http_found_hosts->push_back(std::move(key));
+    if (first && g_http_found_hosts->size() < 256 &&
+        tt::try_vec_grow(*g_http_found_hosts, g_http_found_hosts->size() + 1u))
+        g_http_found_hosts->push_back(std::move(key));
     pthread_mutex_unlock(&g_http_found_mu);
     return first;
 }
@@ -8193,11 +8288,13 @@ class NsBindSink final : public IInternetProtocolSink_um {
         }
     } http_to_{ this };
 
-    void enqueue(Task &&t)
+    bool enqueue(Task &&t)
     {
         tt::ScopedLock lk(mu_);
+        if (!tt::try_deque_push_ok(q_)) return false;
         q_.push_back(std::move(t));
         pthread_cond_signal(&cv_);
+        return true;
     }
     bool has_pending()
     {
@@ -8914,8 +9011,7 @@ public:
         Task t{};
         t.kind = TK_SWITCH;
         memcpy(&t.pd, pd, sizeof(PROTOCOLDATA_um));
-        enqueue(std::move(t));
-        return S_OK;
+        return enqueue(std::move(t)) ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI ReportProgress(ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
@@ -8932,8 +9028,7 @@ public:
                 t.kind = TK_PROGRESS;
                 t.code = ulStatusCode;
                 t.text = std::move(tmp);
-                enqueue(std::move(t));
-                return S_OK;
+                return enqueue(std::move(t)) ? S_OK : E_OUTOFMEMORY_;
             }
             s = new (std::nothrow) std::u16string(std::move(tmp));
             if (!s) return E_OUTOFMEMORY;
@@ -8955,8 +9050,7 @@ public:
             t.bscf = grfBSCF;
             t.prog = ulProgress;
             t.maxp = ulProgressMax;
-            enqueue(std::move(t));
-            return S_OK;
+            return enqueue(std::move(t)) ? S_OK : E_OUTOFMEMORY_;
         }
         exec_data(grfBSCF, ulProgress, ulProgressMax);
         return S_OK;
@@ -8977,8 +9071,7 @@ public:
                 t.hr = hrResult;
                 t.err = dwError;
                 t.text = std::move(tmp);
-                enqueue(std::move(t));
-                return S_OK;
+                return enqueue(std::move(t)) ? S_OK : E_OUTOFMEMORY_;
             }
             s = new (std::nothrow) std::u16string(std::move(tmp));
             if (!s) return E_OUTOFMEMORY;
@@ -13554,7 +13647,16 @@ public:
         if (!mime || !clsid || !read_guest_astr(mime, m) || !tt_probe_peek_copy(&g, clsid, sizeof g))
             return E_INVALIDARG_;
         pthread_mutex_lock(&mu_);
-        map_[std::move(m)] = g;
+        auto it = map_.find(m);
+        if (it != map_.end()) {
+            it->second = g;
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(map_)::value_type) + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY_;
+            }
+            map_.emplace(std::move(m), g);
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -13605,7 +13707,16 @@ static WINAPI HRESULT tt_RegisterMediaTypes(UINT ctypes, const char *const *rgsz
         if (!tt_poke_copy(rgcfTypes + i, &w, sizeof w)) return E_POINTER;
         std::string low = to_lower_ascii_str(name_s);
         pthread_mutex_lock(&g_urlmon_ext_lock);
-        g_media_type_cf[low] = w;
+        auto mit = g_media_type_cf.find(low);
+        if (mit != g_media_type_cf.end()) {
+            mit->second = w;
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_media_type_cf)::value_type) + 64u)) {
+                pthread_mutex_unlock(&g_urlmon_ext_lock);
+                return E_OUTOFMEMORY_;
+            }
+            g_media_type_cf.emplace(std::move(low), w);
+        }
         pthread_mutex_unlock(&g_urlmon_ext_lock);
     }
     return S_OK;
@@ -13636,7 +13747,10 @@ static WINAPI HRESULT tt_FindMediaType(const char *rgszTypes, WORD *rgcfTypes)
     WORD w = (WORD)cf;
     memcpy(rgcfTypes, &w, sizeof w);
     pthread_mutex_lock(&g_urlmon_ext_lock);
-    g_media_type_cf[low] = w;
+    auto mit = g_media_type_cf.find(low);
+    if (mit != g_media_type_cf.end()) mit->second = w;
+    else if (tt::try_alloc_probe(sizeof(decltype(g_media_type_cf)::value_type) + 64u))
+        g_media_type_cf.emplace(std::move(low), w);
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_OK;
 }
@@ -13714,8 +13828,18 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
         return S_OK;
     }
     pthread_mutex_lock(&g_urlmon_ext_lock);
-    for (const auto &it : items)
-        g_media_type_cls_global[it.first] = it.second;
+    for (auto &it : items) {
+        auto mit = g_media_type_cls_global.find(it.first);
+        if (mit != g_media_type_cls_global.end()) {
+            mit->second = it.second;
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_media_type_cls_global)::value_type) + 64u)) {
+                pthread_mutex_unlock(&g_urlmon_ext_lock);
+                return E_OUTOFMEMORY_;
+            }
+            g_media_type_cls_global.emplace(std::move(it.first), it.second);
+        }
+    }
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_OK;
 }
@@ -14071,7 +14195,16 @@ static WINAPI HRESULT tt_SetSoftwareUpdateAdvertisementState(const WCHAR *szDist
     std::u16string unit;
     if (!read_guest_wstr(szDistUnit, unit) || unit.empty()) return E_INVALIDARG_;
     pthread_mutex_lock(&g_urlmon_ext_lock);
-    g_softdist_ads[unit] = SoftDistAdState{ dwAdState, dwAdvertisedVersionMS, dwAdvertisedVersionLS };
+    auto sit = g_softdist_ads.find(unit);
+    if (sit != g_softdist_ads.end()) {
+        sit->second = SoftDistAdState{ dwAdState, dwAdvertisedVersionMS, dwAdvertisedVersionLS };
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_softdist_ads)::value_type) + 64u)) {
+            pthread_mutex_unlock(&g_urlmon_ext_lock);
+            return E_OUTOFMEMORY_;
+        }
+        g_softdist_ads.emplace(std::move(unit), SoftDistAdState{ dwAdState, dwAdvertisedVersionMS, dwAdvertisedVersionLS });
+    }
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_OK;
 }
@@ -15420,12 +15553,20 @@ public:
                 pthread_mutex_unlock(&lock_);
                 if (!seen) {
                     { tt::AppCall app; in_m.pUnkForRelease->AddRef(); }
-                    bool undo = false;
+                    bool undo = false, oom = false;
                     pthread_mutex_lock(&lock_);
                     for (tt::IUnknown *u : held_unks_) if (u == in_m.pUnkForRelease) { undo = true; break; }
-                    if (!undo) held_unks_.push_back(in_m.pUnkForRelease);
+                    if (!undo) {
+                        if (!tt::try_vec_grow(held_unks_, held_unks_.size() + 1u)) {
+                            undo = true;
+                            oom = true;
+                        } else {
+                            held_unks_.push_back(in_m.pUnkForRelease);
+                        }
+                    }
                     pthread_mutex_unlock(&lock_);
                     if (undo && tt_probe_com_slots(in_m.pUnkForRelease, { 2 }, false)) { tt::AppCall app; in_m.pUnkForRelease->Release(); }
+                    if (oom) return E_OUTOFMEMORY_;
                 }
             }
         }

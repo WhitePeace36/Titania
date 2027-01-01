@@ -601,6 +601,7 @@ public:
     std::unordered_set<void *> live_funcdescs, live_vardescs;
     int disp_state = 0;
     TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv);
+    bool publish();
     ~TypeInfoImpl();
     bool dual_disp() const { return kind == TKIND_DISPATCH && (t->flags & TYPEFLAG_FDUAL); }
     bool syntax2_disp() const { return kind == TKIND_DISPATCH && !(t->flags & TYPEFLAG_FDUAL) && t->funcs.empty() && !t->impls.empty(); }
@@ -753,13 +754,15 @@ public:
     }
     bool finish()
     {
+        if (!tt::try_vec_grow(infos, L.types.size()) || !tt::try_vec_grow(ifaces, L.types.size()))
+            return false;
         for (Type &t : L.types) {
             TypeInfoImpl *ti = new (std::nothrow) TypeInfoImpl(this, &t, false);
-            if (!ti) return false;
+            if (!ti || !ti->publish()) { delete ti; return false; }
             infos.push_back(ti);
             if (t.kind == TKIND_DISPATCH && (t.flags & TYPEFLAG_FDUAL)) {
                 TypeInfoImpl *iface = new (std::nothrow) TypeInfoImpl(this, &t, true);
-                if (!iface) return false;
+                if (!iface || !iface->publish()) { delete iface; return false; }
                 ifaces.push_back(iface);
             } else {
                 ifaces.push_back(nullptr);
@@ -1005,8 +1008,14 @@ TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), i
         else if (!TT_64 && l->L.syskind == 3 /* SYS_WIN64 */) vft = (WORD)(ty->vft / 2u);
     }
     comp.owner = this; comp.lib = nullptr; comp.ti = this;
+}
+bool TypeInfoImpl::publish()
+{
     tt::ScopedLock lk(g_live_typeinfos_lock);
+    if (g_live_typeinfos.find(this) == g_live_typeinfos.end() && !tt::try_hash_insert_probe(g_live_typeinfos))
+        return false;
     g_live_typeinfos.insert(this);
+    return true;
 }
 TypeInfoImpl::~TypeInfoImpl()
 {
@@ -1096,13 +1105,21 @@ void TypeInfoImpl::build_disp()
     {
         tt::ScopedLock l(lib->lock);
         if (!disp_state) {
-            held.swap(local_held);
             TypeInfoImpl *self_iv = iface();
+            size_t n_owners = 0, n_funcs = 0;
+            bool ok = true;
             for (TypeInfoImpl *o : chain)
-                if (o != this && o != self_iv) disp_owners.push_back(o);
+                if (o != this && o != self_iv) n_owners++;
             for (size_t k = chain.size(); k-- > 0;)
-                for (size_t i = 0; i < chain[k]->t->funcs.size(); i++) disp.push_back(DispFunc{ chain[k], i });
-            __atomic_store_n(&disp_state, 1, __ATOMIC_RELEASE);
+                if (__builtin_add_overflow(n_funcs, chain[k]->t->funcs.size(), &n_funcs)) { ok = false; break; }
+            if (ok && tt::try_vec_grow(disp_owners, n_owners) && tt::try_vec_grow(disp, n_funcs)) {
+                held.swap(local_held);
+                for (TypeInfoImpl *o : chain)
+                    if (o != this && o != self_iv) disp_owners.push_back(o);
+                for (size_t k = chain.size(); k-- > 0;)
+                    for (size_t i = 0; i < chain[k]->t->funcs.size(); i++) disp.push_back(DispFunc{ chain[k], i });
+                __atomic_store_n(&disp_state, 1, __ATOMIC_RELEASE);
+            }
         }
     }
     for (ITypeInfo *h : local_held) h->Release();
@@ -1322,9 +1339,21 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
             e.paramdesc.pparamdescex = x;
         }
     }
+    bool reg_ok = false;
     {
         tt::ScopedLock l(lib->lock);
-        live_funcdescs.insert(d);
+        if (live_funcdescs.find(d) != live_funcdescs.end() || tt::try_hash_insert_probe(live_funcdescs)) {
+            live_funcdescs.insert(d);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) {
+        for (SHORT k = 0; k < d->cParams && d->lprgelemdescParam; k++) {
+            PARAMDESCEX *x = d->lprgelemdescParam[k].paramdesc.pparamdescex;
+            if ((d->lprgelemdescParam[k].paramdesc.wParamFlags & PARAMFLAG_FHASDEFAULT) && x) tt_VariantClear(&x->varDefaultValue);
+        }
+        tt_heap_free(d);
+        return E_OUTOFMEMORY;
     }
     if (!tt_poke(out, d)) { ReleaseFuncDesc(d); return E_POINTER; }
     return S_OK;
@@ -1362,9 +1391,18 @@ HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
     } else d->oInst = v.oInst;
     p += al(sizeof(VARIANT));
     td_copy(d->elemdescVar.tdesc, v.td, p);
+    bool reg_ok = false;
     {
         tt::ScopedLock l(lib->lock);
-        live_vardescs.insert(d);
+        if (live_vardescs.find(d) != live_vardescs.end() || tt::try_hash_insert_probe(live_vardescs)) {
+            live_vardescs.insert(d);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) {
+        if (d->varkind == VAR_CONST && d->lpvarValue) tt_VariantClear(d->lpvarValue);
+        tt_heap_free(d);
+        return E_OUTOFMEMORY;
     }
     if (!tt_poke(out, d)) { ReleaseVarDesc(d); return E_POINTER; }
     return S_OK;

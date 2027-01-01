@@ -1529,17 +1529,19 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         if (c == CLSID_Pic_EnhMeta) { *cf = 14; *tymed = 64; return true; }
         return false;
     }
-    void ensure_static_slot_locked()
+    bool ensure_static_slot_locked()
     {
         WORD scf = 0; DWORD stym = 0;
-        if (!static_picture_fmt(clsid_, &scf, &stym)) return;
-        for (const auto &s : slots_) if (s.conn == 1 && s.fmt.dwAspect == 1 && s.fmt.cfFormat == scf) return;
+        if (!static_picture_fmt(clsid_, &scf, &stym)) return true;
+        for (const auto &s : slots_) if (s.conn == 1 && s.fmt.dwAspect == 1 && s.fmt.cfFormat == scf) return true;
+        if (!tt::try_vec_grow(slots_, slots_.size() + 1u)) return false;
         CacheSlot cs{};
         cs.conn = 1;
         cs.fmt = { scf, nullptr, 1 /* DVASPECT_CONTENT */, -1, stym };
         cs.advf = 0;
         slots_.insert(slots_.begin(), std::move(cs));
         dirty_ = true;
+        return true;
     }
 
     static bool is_pres_fmt(WORD cf) { return cf == 0 || cf == 2 || cf == 3 || cf == 8 || cf == 14; }
@@ -2238,12 +2240,13 @@ public:
                 new_conn = same_conn;
                 vhr = CACHE_S_SAMECACHE_;
             } else {
+                if (!tt::try_vec_grow(slots_, slots_.size() + 1u)) return E_OUTOFMEMORY;
                 new_conn = next_conn_++;
                 CacheSlot cs{};
                 cs.conn = new_conn;
                 cs.fmt = reg_fmt;
                 cs.advf = advf;
-                slots_.push_back(cs);
+                slots_.push_back(std::move(cs));
                 dirty_ = true;
                 if (running_data_ && !(advf & 0x08 /* ADVFCACHE_NOHANDLER */)) {
                     run_box = running_data_;
@@ -2440,6 +2443,8 @@ public:
         refs.hold(uw, [](void *p) { delete static_cast<UpdateWork *>(p); });
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(uw->snap, slots_.size()) || !tt::try_vec_grow(uw->drops, slots_.size()))
+                return E_OUTOFMEMORY;
             for (const auto &s : slots_) uw->snap.push_back({ s.conn, s.fmt, s.advf, s.box != nullptr });
         }
         if (uw->snap.empty()) return S_OK;
@@ -2538,10 +2543,15 @@ public:
                     return E_OUTOFMEMORY;
                 }
                 bool placed = false;
+                bool drop_oom = false;
                 {
                     tt::ScopedLock l(lock_);
                     for (auto &s : slots_) {
                         if (s.conn == it.conn) {
+                            if (s.box && !tt::try_vec_grow(uw->drops, uw->drops.size() + 1u)) {
+                                drop_oom = true;
+                                break;
+                            }
                             if (s.fmt.cfFormat == 0 && got_cf != 0) {
                                 s.fmt.cfFormat = got_cf;
                                 s.fmt.tymed = got_tymed;
@@ -2557,7 +2567,16 @@ public:
                         }
                     }
                 }
-                if (!placed) uw->drops.push_back(nb);
+                if (drop_oom) {
+                    nb->release();
+                    refs.undo(uw);
+                    if (changed_aspects) notify_view(changed_aspects);
+                    return E_OUTOFMEMORY;
+                }
+                if (!placed) {
+                    if (tt::try_vec_grow(uw->drops, uw->drops.size() + 1u)) uw->drops.push_back(nb);
+                    else nb->release();
+                }
             }
         }
         refs.undo(uw);
@@ -2566,13 +2585,24 @@ public:
     }
     HRESULT WINAPI DiscardCache(DWORD opts) override
     {
-        std::vector<MedBox *> drops;
-        {
-            tt::ScopedLock l(lock_);
-            if (opts == 0 /* DISCARDCACHE_SAVEIFDIRTY */ && !stg_) return (HRESULT)0x80040012; /* OLE_E_NOSTORAGE */
-            for (auto &s : slots_) if (s.box) { drops.push_back(s.box); s.box = nullptr; }
+        for (;;) {
+            MedBox *sbo[16];
+            size_t n = 0;
+            bool more = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (opts == 0 /* DISCARDCACHE_SAVEIFDIRTY */ && !stg_) return (HRESULT)0x80040012; /* OLE_E_NOSTORAGE */
+                for (auto &s : slots_) {
+                    if (s.box) {
+                        if (n == 16u) { more = true; break; }
+                        sbo[n++] = s.box;
+                        s.box = nullptr;
+                    }
+                }
+            }
+            for (size_t i = 0; i < n; i++) sbo[i]->release();
+            if (!more) break;
         }
-        for (auto *dm : drops) dm->release();
         return S_OK;
     }
 
@@ -2837,30 +2867,39 @@ public:
         UnkBox *nb = new (std::nothrow) UnkBox(stg);
         if (!nb) { tt::com_release_safe(stg); return E_OUTOFMEMORY; }
         bool already = false;
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
             if (stg_) {
                 already = true;
             } else {
-                stg_ = nb;
-                if (have_clsid) {
-                    /* Win11: when InitNew switches CLSID, demote previous static slot (conn==1) to back */
-                    if (!(st.clsid == clsid_)) {
-                        for (size_t i = 0; i < slots_.size(); i++) {
-                            if (slots_[i].conn == 1) {
-                                CacheSlot moved = std::move(slots_[i]);
-                                slots_.erase(slots_.begin() + (long)i);
-                                moved.conn = next_conn_++;
-                                slots_.push_back(std::move(moved));
-                                break;
+                WORD scf = 0; DWORD stym = 0;
+                if (have_clsid && static_picture_fmt(st.clsid, &scf, &stym) &&
+                    !tt::try_vec_grow(slots_, slots_.size() + 1u)) {
+                    oom = true;
+                } else {
+                    stg_ = nb;
+                    if (have_clsid) {
+                        /* Win11: when InitNew switches CLSID, demote previous static slot (conn==1) to back */
+                        if (!(st.clsid == clsid_)) {
+                            for (size_t i = 0; i < slots_.size(); i++) {
+                                if (slots_[i].conn == 1) {
+                                    std::rotate(slots_.begin() + (ptrdiff_t)i, slots_.begin() + (ptrdiff_t)i + 1, slots_.end());
+                                    slots_.back().conn = next_conn_++;
+                                    break;
+                                }
                             }
+                            clsid_ = st.clsid;
                         }
-                        clsid_ = st.clsid;
+                        ensure_static_slot_locked();
                     }
-                    ensure_static_slot_locked();
+                    dirty_ = true;
                 }
-                dirty_ = true;
             }
+        }
+        if (oom) {
+            nb->release();
+            return E_OUTOFMEMORY;
         }
         if (already) {
             nb->release();
@@ -3002,25 +3041,36 @@ public:
             return E_OUTOFMEMORY;
         }
         refs.hold(pl, [](void *p) { delete static_cast<PostLoad *>(p); });
+        bool load_oom = false;
         {
             tt::ScopedLock l(lock_);
-            pl->old = stg_;
-            stg_ = nb;
-            for (auto &s : slots_) {
-                if (s.box) pl->drops.push_back(s.box);
-                if (s.dadvise_conn) pl->old_dconns.push_back(s.dadvise_conn);
+            if (!tt::try_vec_grow(pl->drops, slots_.size()) ||
+                !tt::try_vec_grow(pl->old_dconns, slots_.size()) ||
+                (running_data_ && !tt::try_vec_grow(pl->new_adv, loaded->size()))) {
+                load_oom = true;
+            } else {
+                pl->old = stg_;
+                stg_ = nb;
+                for (auto &s : slots_) {
+                    if (s.box) pl->drops.push_back(s.box);
+                    if (s.dadvise_conn) pl->old_dconns.push_back(s.dadvise_conn);
+                }
+                slots_.swap(*loaded);
+                loaded->clear();
+                next_conn_ = conn_id;
+                dirty_ = false;
+                if (running_data_) {
+                    pl->run_box = running_data_;
+                    pl->run_box->pin();
+                    for (const auto &s : slots_)
+                        if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */))
+                            pl->new_adv.push_back({ s.conn, s.fmt, s.advf });
+                }
             }
-            slots_.swap(*loaded);
-            loaded->clear();
-            next_conn_ = conn_id;
-            dirty_ = false;
-            if (running_data_) {
-                pl->run_box = running_data_;
-                pl->run_box->pin();
-                for (const auto &s : slots_)
-                    if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */))
-                        pl->new_adv.push_back({ s.conn, s.fmt, s.advf });
-            }
+        }
+        if (load_oom) {
+            nb->release();
+            return E_OUTOFMEMORY;
         }
         if (pl->run_box) {
             IDataObject_ *run_d = static_cast<IDataObject_ *>(pl->run_box->ptr);
@@ -3218,9 +3268,16 @@ public:
                             (!sw->payload.size() || write_stream_all(stm, sw->payload.data(), sw->payload.size()));
                 }
                 if (wrote) {
-                    tt::ScopedLock l(lock_);
-                    if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
-                        for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
+                    const char16_t *np = (const char16_t *)name;
+                    size_t nlen = 0;
+                    while (np[nlen]) nlen++;
+                    std::u16string sname;
+                    if (tt::try_str_reserve(sname, nlen)) {
+                        sname.assign(np, nlen);
+                        tt::ScopedLock l(lock_);
+                        if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
+                            for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name = std::move(sname); s.is_contents = false; break; }
+                        }
                     }
                 }
                 refs.undo(stm);
@@ -3286,15 +3343,28 @@ public:
         tt::UnwindUndo rb_alloc_u(run_box, [](void *p) { delete static_cast<UnkBox *>(p); });
         { tt::AppCall app; d->AddRef(); }
         UnkBox *old_box = nullptr;
+        bool run_oom = false;
         {
             tt::ScopedLock l(lock_);
-            old_box = running_data_;
-            running_data_ = run_box;
-            rb_alloc_u.end();
-            for (auto &s : slots_) {
-                if (s.dadvise_conn) { st->old_conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
-                if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */)) st->snap.push_back({ s.conn, s.fmt, s.advf });
+            if (!tt::try_vec_grow(st->old_conns, slots_.size()) || !tt::try_vec_grow(st->snap, slots_.size())) {
+                run_oom = true;
+            } else {
+                old_box = running_data_;
+                running_data_ = run_box;
+                rb_alloc_u.end();
+                for (auto &s : slots_) {
+                    if (s.dadvise_conn) { st->old_conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
+                    if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */)) st->snap.push_back({ s.conn, s.fmt, s.advf });
+                }
             }
+        }
+        if (run_oom) {
+            rb_alloc_u.end();
+            run_box->release();
+            run_box->release();
+            st_u.end();
+            delete st;
+            return E_OUTOFMEMORY;
         }
         tt::UnwindUndo rb_u(run_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
         if (old_box) {
@@ -3342,9 +3412,10 @@ public:
             tt::ScopedLock l(lock_);
             old_box = running_data_;
             running_data_ = nullptr;
+            if (conns) (void)tt::try_vec_grow(*conns, slots_.size());
             for (auto &s : slots_) {
                 if (s.dadvise_conn) {
-                    if (conns) conns->push_back(s.dadvise_conn);
+                    if (conns && tt::try_vec_grow(*conns, conns->size() + 1u)) conns->push_back(s.dadvise_conn);
                     s.dadvise_conn = 0;
                 }
             }
@@ -3495,8 +3566,18 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = srv->DAdvise(f, advf, sink, &remote); }
         if (hr >= 0) {
-            tt::ScopedLock l(lock_);
-            forwarded_.push_back({ held, remote });
+            bool pushed = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (tt::try_vec_grow(forwarded_, forwarded_.size() + 1u)) {
+                    forwarded_.push_back({ held, remote });
+                    pushed = true;
+                }
+            }
+            if (!pushed) {
+                if (tt_probe_com_iface(srv, 11, true)) { tt::AppCall app; srv->DUnadvise(remote); }
+                return E_OUTOFMEMORY;
+            }
         }
         return hr;
     }

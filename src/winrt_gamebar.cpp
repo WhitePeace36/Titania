@@ -9,6 +9,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <pthread.h>
@@ -101,10 +102,20 @@ class GameBarFactory final : public tt::IActivationFactory {
             return E_NOINTERFACE;
         }
         int64_t id = 0;
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
-            id = next_token_++;
-            list.push_back({ id, eh });
+            if (!tt::try_vec_grow(list, list.size() + 1u)) {
+                oom = true;
+            } else {
+                id = next_token_++;
+                list.push_back({ id, eh });
+            }
+        }
+        if (oom) {
+            tt::AppCall app;
+            eh->Release();
+            return E_OUTOFMEMORY;
         }
         EventRegistrationToken out = { id };
         if (!tt_probe_poke_copy(token, &out, sizeof out)) {
