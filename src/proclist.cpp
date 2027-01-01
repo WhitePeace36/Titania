@@ -49,10 +49,13 @@ bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 DWORD tt_services_host_parent(void);          /* services.cpp */
 
 static std::string *proc_path_str;
+static std::string *proc_empty_str;
 static int proc_dir_fd = -1;
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
 static void find_proc_dir(void)
 {
+    alignas(std::string) static unsigned char empty_buf[sizeof(std::string)];
+    proc_empty_str = new (empty_buf) std::string();
     const char *base = tt_prefix_run_dir();
     if (!base || !*base) return;
     size_t blen = strlen(base), need = 0;
@@ -76,8 +79,7 @@ static const char *proc_dir_cstr(void)
 static const std::string &proc_dir(void)
 {
     pthread_once(&proc_once, find_proc_dir);
-    static const std::string empty;
-    return proc_path_str ? *proc_path_str : empty;
+    return proc_path_str ? *proc_path_str : *proc_empty_str;
 }
 static int format_entry_name(char *b, size_t cap, DWORD pid, uint64_t ns, uint64_t start)
 {
@@ -136,9 +138,27 @@ static pthread_mutex_t extra_tids_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<uint32_t> own_extra_tids;
 static std::unordered_map<const tt_proc_page *, std::pair<DWORD, uint64_t>> mapped_page_ids;
 
+static uint64_t own_proc_start(void)
+{
+    static uint64_t cached = 0;
+    uint64_t v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v != 0, 1)) return v;
+    v = tt_proc_start(getpid());
+    if (v) __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    return v;
+}
+static long proc_clk_tck(void)
+{
+    static long cached = 0;
+    long v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v != 0, 1)) return v;
+    v = sysconf(_SC_CLK_TCK);
+    if (v > 0) __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    return v;
+}
 static std::string extra_tids_path(DWORD pid, uint64_t start)
 {
-    if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
+    if (!start) { pid = (DWORD)getpid(); start = own_proc_start(); }
     const std::string &d = proc_dir();
     if (d.empty() || !start) return {};
     return d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t2";
@@ -322,7 +342,7 @@ static off_t sd_at(const tt_proc_page *p, uint32_t tid)
 }
 static int page_file(DWORD pid, uint64_t start)
 {
-    if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
+    if (!start) { pid = (DWORD)getpid(); start = own_proc_start(); }
     const std::string &d = proc_dir();
     if (d.empty() || !start) { errno = ENOENT; return -1; }
     int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -511,16 +531,17 @@ void tt_proclist_publish(void)
 /* the boot's wall-clock time in whole seconds (/proc/stat btime): the same for every process, before every process */
 static uint64_t host_boot_ft(void)
 {
-    static const uint64_t boot = [] {
-        tt::KeepErrno keep_errno;
-        unsigned long long bt = 0;
-        std::string line;
-        FILE *f = fopen("/proc/stat", "re");
-        while (f && tt_getline_str(f, line) && sscanf(line.c_str(), "btime %llu", &bt) != 1) {}
-        if (f) fclose(f);
-        if (bt) return tt_unix_sec_to_ft100((int64_t)bt);
-        return tt_boot_filetime_100ns();   /* (no /proc/stat: single cached boot FILETIME without dual-clock jitter) */
-    }();
+    static uint64_t cached = 0;
+    uint64_t boot = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(boot != 0, 1)) return boot;
+    tt::KeepErrno keep_errno;
+    unsigned long long bt = 0;
+    std::string line;
+    FILE *f = fopen("/proc/stat", "re");
+    while (f && tt_getline_str(f, line) && sscanf(line.c_str(), "btime %llu", &bt) != 1) {}
+    if (f) fclose(f);
+    boot = bt ? tt_unix_sec_to_ft100((int64_t)bt) : tt_boot_filetime_100ns();   /* (no /proc/stat: single cached boot FILETIME without dual-clock jitter) */
+    if (boot) __atomic_store_n(&cached, boot, __ATOMIC_RELEASE);
     return boot;
 }
 /* a process's creation time (FILETIME): as its creator took it (spawn.cpp), else its start in /proc after the boot (bugs:
@@ -532,7 +553,7 @@ static uint64_t creation_time(pid_t pid)
     tt::KeepErrno keep_errno;
     extern uint64_t tt_spawn_created_ft(DWORD pid);
     if (uint64_t c = tt_spawn_created_ft((DWORD)pid)) return c;
-    static const long hz = sysconf(_SC_CLK_TCK);
+    const long hz = proc_clk_tck();
     uint64_t boot = tt_boot_filetime_100ns();
     uint64_t start = tt_proc_ours() ? tt_proc_start(pid) : 0;   /* clock ticks since boot, + 2 */
     if (start >= 2 && hz > 0) return boot + (start - 2) / (uint64_t)hz * 10000000ull + (start - 2) % (uint64_t)hz * 10000000ull / (uint64_t)hz;
@@ -619,8 +640,14 @@ static DWORD own_parent(void)
 }
 static uint64_t own_create_time(void)
 {
-    static const uint64_t created = own_created_time(tt_session_id() == 0 && !tt_parent_pid());
-    return created;
+    static uint64_t cached = 0;
+    uint64_t v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v != 0, 1)) return v;
+    uint64_t fresh = own_created_time(tt_session_id() == 0 && !tt_parent_pid());
+    if (!fresh) return 0;
+    if (__atomic_compare_exchange_n(&cached, &v, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    return v;
 }
 static DWORD live_peb_session_id(void)
 {
@@ -632,7 +659,14 @@ static DWORD live_peb_session_id(void)
 /* this process as the list shows it */
 static tt_procinfo own_info(void)
 {
-    static const DWORD ppid = own_parent();
+    static uint64_t ppid_cached = 0;
+    uint64_t pv = __atomic_load_n(&ppid_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!pv, 0)) {
+        uint64_t fresh = (uint64_t)own_parent() | (1ull << 32);
+        if (__atomic_compare_exchange_n(&ppid_cached, &pv, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            pv = fresh;
+    }
+    const DWORD ppid = (DWORD)pv;
     tt_procinfo p{ tt_self_pid(), ppid, "", "" };
     if (tt_main_module && tt_main_module->win_path) p.image = image_path(tt_w2u(tt_main_module->win_path, -1));
     p.peb = (uint64_t)(uintptr_t)tt_peb;
@@ -1117,16 +1151,25 @@ static bool host_parent(DWORD pid, tt_procinfo *out)
 {
     uint64_t start;
     if (!SHOW_HOST_PARENT || !pid || tt_host_parent_pid(&start) != pid || !tt_proc_alive((pid_t)pid, start)) return false;
-    static const std::string image = [pid]() -> std::string {   /* (it stays that process: looked up once) */
-        if (!tt_proc_ours() || has_entry(pid)) return "";
-        WCHAR *img = host_parent_image(pid);
-        std::string u = one_line(img ? tt_w2u(img, -1) : nullptr);
-        free(img);
-        return u;
-    }();
-    if (image.empty()) return false;
+    static std::string *cached_image = nullptr;
+    std::string *imgp = __atomic_load_n(&cached_image, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!imgp, 0)) {   /* (it stays that process: looked up once, without holding __cxa_guard across /proc reads) */
+        std::string u;
+        if (tt_proc_ours() && !has_entry(pid)) {
+            WCHAR *img = host_parent_image(pid);
+            u = one_line(img ? tt_w2u(img, -1) : nullptr);
+            free(img);
+        }
+        auto *fresh = new (std::nothrow) std::string(std::move(u));
+        if (!fresh) return false;
+        if (__atomic_compare_exchange_n(&cached_image, &imgp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            imgp = fresh;
+        else
+            delete fresh;
+    }
+    if (imgp->empty()) return false;
     if (out) {
-        *out = tt_procinfo{ pid, 0, image, "" };   /* (no parent: the host's process tree is none of a program's) */
+        *out = tt_procinfo{ pid, 0, *imgp, "" };   /* (no parent: the host's process tree is none of a program's) */
         out->host = true;
         out->create_time = creation_time((pid_t)pid);
     }
@@ -1294,7 +1337,7 @@ bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_tab
     if (tt_process_handle_table(p.pid, start, t, open)) return true;
     if (tt_monotonic_100ns() >= until) return false;
     /* Measure process age on monotonic CLOCK_BOOTTIME (matches /proc/<pid>/stat starttime; immune to NTP steps). */
-    static const long hz = sysconf(_SC_CLK_TCK);
+    const long hz = proc_clk_tck();
     const uint64_t proc_start = tt_proc_ours() ? tt_proc_start((pid_t)p.pid) : 0;
     if (proc_start >= 2 && hz > 0) {
         const uint64_t ticks = proc_start - 2;

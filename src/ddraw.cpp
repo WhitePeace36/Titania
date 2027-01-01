@@ -923,8 +923,8 @@ class SurfIface final : public ISurf {
 public:
     Surface *s = nullptr;
     int ver = 0;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    HRESULT qi_from(const GUID &iid, void **out, void *caller);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI qi_from(const GUID &iid, void **out, void *caller);
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI AddAttachedSurface(void *s) override;
@@ -989,7 +989,7 @@ bool from_wrapper(void *ret);
 class Tex1Iface final : public ITex1 {
 public:
     Surface *s = nullptr;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Initialize(A, A) override { return DDERR_ALREADYINITIALIZED; }
@@ -1001,7 +1001,7 @@ public:
 class Tex2Iface final : public ITex2 {
 public:
     Surface *s = nullptr;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetHandle(A, A) override { return DDERR_UNSUPPORTED; }
@@ -1336,8 +1336,8 @@ template <class B> class DDImpl : public B {
 public:
     DirectDraw *d = nullptr;
     int ver = 0;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    HRESULT qi_from(const GUID &iid, void **out, void *caller);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI qi_from(const GUID &iid, void **out, void *caller);
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Compact() override { return DD_OK; }
@@ -3679,11 +3679,11 @@ static HRESULT WINAPI TT_NOSP do_blt(Surface *dst, RECT *pdr, Surface *src, RECT
 
 /* ------------------------------------------------------------------ surface methods */
 
-HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP SurfIface::QueryInterface(const GUID &iid, void **out)
 {
     return qi_from(iid, out, __builtin_return_address(0));
 }
-HRESULT SurfIface::qi_from(const GUID &iid, void **out, void *caller)
+HRESULT WINAPI SurfIface::qi_from(const GUID &iid, void **out, void *caller)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
@@ -5143,16 +5143,16 @@ static inline __attribute__((always_inline)) SurfPin tex_surface(void *p)
 {
     return p ? SurfPin(tex_surface_raw(p)) : SurfPin{};
 }
-static int surf_tex_ref_ver(Surface *s)
+static inline __attribute__((always_inline)) int surf_tex_ref_ver(Surface *s)
 {
     int v = __atomic_load_n(&s->tex_ref_ver, __ATOMIC_ACQUIRE);
     return v ? v : 1;
 }
-HRESULT Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
+HRESULT WINAPI TT_NOSP Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
 ULONG Tex1Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex1Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
 HRESULT TT_NOSP Tex1Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
-HRESULT Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
+HRESULT WINAPI TT_NOSP Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
 ULONG Tex2Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex2Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
 HRESULT TT_NOSP Tex2Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
@@ -6756,11 +6756,11 @@ Clipper *clipper_new()
 
 /* ------------------------------------------------------------------ DirectDraw methods */
 
-template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out)
+template <class B> HRESULT WINAPI TT_NOSP DDImpl<B>::QueryInterface(const GUID &iid, void **out)
 {
     return qi_from(iid, out, __builtin_return_address(0));
 }
-template <class B> HRESULT DDImpl<B>::qi_from(const GUID &iid, void **out, void *caller)
+template <class B> HRESULT WINAPI DDImpl<B>::qi_from(const GUID &iid, void **out, void *caller)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;

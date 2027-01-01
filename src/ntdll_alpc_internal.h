@@ -271,6 +271,7 @@ struct PortWaitState {
 
 void port_wait_retire(void *p);
 void port_drain_retired();
+PortWaitState *port_wait_acquire(tt::UnwindUndo &undo);
 void *port_capture_for_channel(const PortChannel *cli);
 bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid, void *tok);
 void port_erase_msg_token(const PortChannel *target, ULONG mid);
@@ -297,13 +298,8 @@ public:
      * leaked on TerminateThread (H48-TER-06). NULL: no memory. */
     __attribute__((always_inline)) PortWaitState *arm_new()
     {
-        auto *ws = new (std::nothrow) PortWaitState();
-        if (ws) {
-            tt::NoSuspend ns;
-            ws_ = ws;
-            undo_.held(ws);
-        }
-        return ws;
+        ws_ = port_wait_acquire(undo_);
+        return ws_;
     }
     __attribute__((always_inline)) ~PortWaitGuard()
     {

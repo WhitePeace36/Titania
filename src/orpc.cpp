@@ -245,7 +245,7 @@ namespace {
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define ORPC_FN(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 /* ------------------------------------------------------------------ paths */
 
@@ -809,11 +809,11 @@ Apt *sta_here(void)
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
     wc.proc = (void *)apt_wndproc; wc.name = cls;
-    fn<WORD (WINAPI *)(const WNDCLASSW_ *)>("user32", "RegisterClassW")(&wc);   /* fails harmlessly when registered */
+    ORPC_FN("user32", "RegisterClassW", WORD (WINAPI *)(const WNDCLASSW_ *))(&wc);   /* fails harmlessly when registered */
     {
         tt::UnwindUndo on_unwind(nullptr, [](void *m) { if (m) making.set(false); });   /* the hook may longjmp */
         if (making.set(true)) on_unwind.held((void *)1);
-        a->hwnd = fn<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+        a->hwnd = ORPC_FN("user32", "CreateWindowExW", HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))(
             0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
         making.set(false);
     }
@@ -821,7 +821,7 @@ Apt *sta_here(void)
         tt::ScopedWrLock l(apts_lock);
         if (!tt::try_hash_insert_probe(apts)) {
             l.unlock();
-            if (a->hwnd) fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
+            if (a->hwnd) ORPC_FN("user32", "DestroyWindow", BOOL (WINAPI *)(HWND))(a->hwnd);
             a_undo.end();
             if (a->owner) tt_thread_unref(a->owner);
             if (a->efd >= 0) close(a->efd);
@@ -835,7 +835,6 @@ Apt *sta_here(void)
     return a;
 }
 typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);
-post_t post_message;   /* looked up once (hot path, review 103 F13) */
 /* an ended apartment's record and eventfd, once no dispatcher uses them (bug, review 103 F11: every STA
  * that exported something leaked both); on the apartment's thread */
 void apt_free(Apt *a)
@@ -890,8 +889,7 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return true; }
     Apt *a = apt_find_enter(apt);
     if (!a) return false;
-    post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
-    if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
+    post_t post = ORPC_FN("user32", "PostMessageW", post_t);
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 1, 0, true };
     if (!j) { apt_leave(a); return false; }
     bool dead, oom = false;
@@ -915,8 +913,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return S_OK; }
     Apt *a = apt_find_enter(apt);
     if (!a) return RPC_E_DISCONNECTED_;
-    post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
-    if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
+    post_t post = ORPC_FN("user32", "PostMessageW", post_t);
     /* Heap-allocated refcounted Job: survives TerminateThread on the caller without stack UAF or a->users deadlock. */
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 2, 0, false };
     if (!j) { apt_leave(a); return E_OUTOFMEMORY; }
@@ -1993,12 +1990,7 @@ void ei_read_and_set(Rd &r)
         return;
     }
     typedef HRESULT (WINAPI *cei_t)(void **);
-    static cei_t cei_fn;
-    cei_t fn_p = __atomic_load_n(&cei_fn, __ATOMIC_ACQUIRE);
-    if (!fn_p) {
-        fn_p = fn<cei_t>("oleaut32", "CreateErrorInfo");
-        if (fn_p) __atomic_store_n(&cei_fn, fn_p, __ATOMIC_RELEASE);
-    }
+    cei_t fn_p = ORPC_FN("oleaut32", "CreateErrorInfo", cei_t);
     tt_orpc_ei::ICreateErrorInfo_ *cei = nullptr;
     if (!fn_p || fn_p((void **)&cei) < 0 || !cei) { tt_com_ei_set(nullptr); return; }
     cei->SetGUID(&g);
@@ -2020,8 +2012,7 @@ void ei_read_and_set(Rd &r)
 void pump_sent(void)
 {
     typedef BOOL (WINAPI *peek_t)(void *, HWND, UINT, UINT, UINT);
-    static peek_t peek;
-    if (!peek) peek = fn<peek_t>("user32", "PeekMessageW");
+    peek_t peek = ORPC_FN("user32", "PeekMessageW", peek_t);
     struct { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; } msg;
     peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */ | 0x00400000 /* PM_QS_SENDMESSAGE */);
 }
@@ -2210,16 +2201,16 @@ inline __attribute__((always_inline)) ULONG mgr_release(ProxyMgr *m)
     while (n > 1) if (__atomic_compare_exchange_n(&m->refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return (ULONG)(n - 1);
     return mgr_release_slow(m);
 }
-HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out);
+HRESULT WINAPI mgr_qi(ProxyMgr *m, const GUID &iid, void **out);
 HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out);
 }
 tt::IUnknown *tt_ndr_proxy_outer(void *itf);   /* src/rpcproxy.cpp */
 namespace {
 
-HRESULT WINAPI pitf_qi(ProxyItf *p, const GUID &iid, void **out) { return mgr_qi(p->mgr, iid, out); }
+HRESULT WINAPI TT_NOSP pitf_qi(ProxyItf *p, const GUID &iid, void **out) { return mgr_qi(p->mgr, iid, out); }
 ULONG WINAPI pitf_addref(ProxyItf *p) { return mgr_addref(p->mgr); }
 ULONG WINAPI TT_NOSP pitf_release(ProxyItf *p) { return mgr_release(p->mgr); }
-HRESULT WINAPI ident_qi(ProxyMgr *m, const GUID &iid, void **out) { return mgr_qi(m, iid, out); }
+HRESULT WINAPI TT_NOSP ident_qi(ProxyMgr *m, const GUID &iid, void **out) { return mgr_qi(m, iid, out); }
 ULONG WINAPI ident_addref(ProxyMgr *m) { return mgr_addref(m); }
 ULONG WINAPI TT_NOSP ident_release(ProxyMgr *m) { return mgr_release(m); }
 void *ident_vtbl[3] = { (void *)ident_qi, (void *)ident_addref, (void *)ident_release };
@@ -2276,7 +2267,7 @@ void **vtbl_for(const Iface *d)
     const_cast<Iface *>(d)->vtbl = v;
     return v;
 }
-HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
+HRESULT WINAPI mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
@@ -3804,7 +3795,7 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
         tt_utf8_to_utf16(k.c_str(), -1, key, 160);
         tt_utf8_to_utf16(v, -1, name, 32);
         DWORD n = size;
-        rgv_t rgv = fn<rgv_t>("advapi32", "RegGetValueW");
+        rgv_t rgv = ORPC_FN("advapi32", "RegGetValueW", rgv_t);
         void *hklm = (void *)(intptr_t)(LONG)0x80000002 /* HKLM */;
         if (!rgv(hklm, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0]) return true;
         n = size;
@@ -3823,7 +3814,7 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
 bool appid_interactive_user(const GUID &clsid)
 {
     typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    rgv_t rgv = fn<rgv_t>("advapi32", "RegGetValueW");
+    rgv_t rgv = ORPC_FN("advapi32", "RegGetValueW", rgv_t);
     if (!rgv) return false;
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
     auto get = [&](const std::string &sub, const char *val, WCHAR *buf, DWORD bytes) -> bool {
@@ -3904,22 +3895,22 @@ HRESULT service_class_object(const GUID &clsid, DWORD ctx, const WCHAR *svc_name
     typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
     typedef BOOL (WINAPI *close_t)(HANDLE);
     struct Status { DWORD type, state, accepted, exit, svc_exit, checkpoint, wait_hint; };
-    HANDLE scm = fn<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
+    HANDLE scm = ORPC_FN("advapi32", "OpenSCManagerW", open_scm_t)(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
     tt_scm_system = true;
-    HANDLE svc = scm ? fn<open_svc_t>("advapi32", "OpenServiceW")(scm, svc_name, 0x14 /* SERVICE_QUERY_STATUS | SERVICE_START */) : nullptr;
+    HANDLE svc = scm ? ORPC_FN("advapi32", "OpenServiceW", open_svc_t)(scm, svc_name, 0x14 /* SERVICE_QUERY_STATUS | SERVICE_START */) : nullptr;
     tt_scm_system = false;
-    if (scm) fn<close_t>("advapi32", "CloseServiceHandle")(scm);
+    if (scm) ORPC_FN("advapi32", "CloseServiceHandle", close_t)(scm);
     if (!svc) {
         TT_TRACE("COM: the service of {%08x-...} is not installed\n", clsid.d1);
         return CO_E_SERVER_EXEC_FAILURE_;
     }
     HRESULT hr;
-    if (ask_running(clsid, ctx, iid, out, &hr)) { fn<close_t>("advapi32", "CloseServiceHandle")(svc); return hr; }
-    if (!fn<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("advapi32", "StartServiceW")(svc, 0, nullptr)) {
-        DWORD e = fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
+    if (ask_running(clsid, ctx, iid, out, &hr)) { ORPC_FN("advapi32", "CloseServiceHandle", close_t)(svc); return hr; }
+    if (!ORPC_FN("advapi32", "StartServiceW", BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **))(svc, 0, nullptr)) {
+        DWORD e = ORPC_FN("kernel32", "GetLastError", DWORD (WINAPI *)(void))();
         if (e != 1056 /* ERROR_SERVICE_ALREADY_RUNNING */) {
             TT_TRACE("COM: the service of {%08x-...} does not start (error %u)\n", clsid.d1, (unsigned)e);
-            fn<close_t>("advapi32", "CloseServiceHandle")(svc);
+            ORPC_FN("advapi32", "CloseServiceHandle", close_t)(svc);
             return CO_E_SERVER_EXEC_FAILURE_;
         }
     }
@@ -3928,12 +3919,12 @@ HRESULT service_class_object(const GUID &clsid, DWORD ctx, const WCHAR *svc_name
         if (ask_running(clsid, ctx, iid, out, &hr)) break;
         hr = CO_E_SERVER_EXEC_FAILURE_;
         Status st = {};
-        if (!fn<BOOL (WINAPI *)(HANDLE, Status *)>("advapi32", "QueryServiceStatus")(svc, &st) || st.state == 1 /* SERVICE_STOPPED */) {
+        if (!ORPC_FN("advapi32", "QueryServiceStatus", BOOL (WINAPI *)(HANDLE, Status *))(svc, &st) || st.state == 1 /* SERVICE_STOPPED */) {
             if (ms > 500) { TT_TRACE("COM: the service of {%08x-...} stopped before registering\n", clsid.d1); break; }
         }
-        fn<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(10);
+        ORPC_FN("kernel32", "Sleep", void (WINAPI *)(DWORD))(10);
     }
-    fn<close_t>("advapi32", "CloseServiceHandle")(svc);
+    ORPC_FN("advapi32", "CloseServiceHandle", close_t)(svc);
     return hr;
 }
 }
@@ -3977,9 +3968,9 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     cmd[n] = 0;
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     typedef DWORD (WINAPI *wait_t)(HANDLE, DWORD);
-    cp_t create_proc = fn<cp_t>("kernel32", "CreateProcessW");
-    wait_t wait = fn<wait_t>("kernel32", "WaitForSingleObject");
-    auto close_h = fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    cp_t create_proc = ORPC_FN("kernel32", "CreateProcessW", cp_t);
+    wait_t wait = ORPC_FN("kernel32", "WaitForSingleObject", wait_t);
+    auto close_h = ORPC_FN("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     const bool interactive = explorer || (clsid == CLSID_ShellWindows_) || appid_interactive_user(clsid);
     hr = CO_E_SERVER_EXEC_FAILURE_;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -4171,21 +4162,21 @@ void sta_call_run(void *p)
 {
     StaCall *c = (StaCall *)p;
     c->f(c->arg);
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done);
+    ORPC_FN("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(c->done);
     c->unref();
 }
 void sta_call_fail(void *p)
 {
     StaCall *c = (StaCall *)p;
     c->hr = RPC_E_DISCONNECTED_;
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done);
+    ORPC_FN("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(c->done);
     c->unref();
 }
 void sta_call_wait_unwind(void *p)
 {
     if (!p) return;
     StaCall *c = (StaCall *)p;
-    if (c->done) fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
+    if (c->done) ORPC_FN("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(c->done, INFINITE);
 }
 void sta_call_clean_unwind(void *p) { if (p) ((StaCall *)p)->unref(); }
 void sta_call_end_unwind(void *p)
@@ -4206,7 +4197,7 @@ void mta_call_wait_unwind(void *p)
 {
     if (!p) return;
     MtaCall *c = (MtaCall *)p;
-    if (c->t && fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->t, INFINITE) == 0)
+    if (c->t && ORPC_FN("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(c->t, INFINITE) == 0)
         c->waited = true;
 }
 void mta_call_clean_unwind(void *p)
@@ -4269,10 +4260,10 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
             wait_undo.held(c);
         }
         DWORD index;
-        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) >= 0)
+        if (ORPC_FN("ole32", "CoWaitForMultipleHandles", HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *))(0, INFINITE, 1, &t, &index) >= 0)
             c->waited = true;
         else
-            c->waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
+            c->waited = (ORPC_FN("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(t, INFINITE) == 0);
         bool ok = false;
         bool waited = false;
         {
@@ -4291,7 +4282,7 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
     tt::UnwindUndo clean_undo(nullptr, sta_call_clean_unwind, false);
     tt::UnwindUndo end_undo(nullptr, sta_call_end_unwind, true);
     tt::UnwindUndo wait_undo(nullptr, sta_call_wait_unwind, false);
-    HANDLE done = fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+    HANDLE done = ORPC_FN("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, TRUE, FALSE, nullptr);
     if (!done) return E_OUTOFMEMORY;
     tt_object *done_obj = tt_handle_get(done, TT_OBJ_EVENT);
     StaCall *c = new (std::nothrow) StaCall{ f, arg, done, done_obj, S_OK, 2, nullptr };
@@ -4311,8 +4302,8 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         wait_undo.held(c);
     }
     DWORD index;
-    if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c->done, &index) < 0)
-        fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
+    if (ORPC_FN("ole32", "CoWaitForMultipleHandles", HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *))(0, INFINITE, 1, &c->done, &index) < 0)
+        ORPC_FN("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(c->done, INFINITE);
     HRESULT hr;
     {
         tt::NoSuspend ns;
@@ -4531,7 +4522,7 @@ void orpc::apartment_ended(long apt)
     }
     if (gone) teardown_exports(gone, true);
     if (a) {
-        fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
+        ORPC_FN("user32", "DestroyWindow", BOOL (WINAPI *)(HWND))(a->hwnd);
         my_apt = nullptr;
         tt_thread *me = tt_current();
         if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);

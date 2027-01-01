@@ -126,18 +126,21 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetThreadErrorMode(vo
     DWORD r = *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28));
     return rtl_err_to_win32(r);
 }
-static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 {
     if (m & ~0x8003u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX */
     NTSTATUS pst = 0;
     if (old && !tt_probe_write_range(old, sizeof *old, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     DWORD prev_r = 0;
-    NTSTATUS st = tt_rtl_set_thread_error_mode(win32_err_to_rtl(m), &prev_r);
-    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    volatile DWORD *teb_em = tt_thread_has_teb_ms() ? (volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28)) : nullptr;
+    if (teb_em) {
+        prev_r = *teb_em;
+        *teb_em = win32_err_to_rtl(m);
+    }
     if (old) {
         DWORD prev = rtl_err_to_win32(prev_r);
         if (!tt_probe_write_val(old, prev, &pst)) {
-            tt_rtl_set_thread_error_mode(prev_r, nullptr);
+            if (teb_em) *teb_em = prev_r;
             tt_set_last_nt_error(pst);
             return FALSE;
         }
@@ -1615,7 +1618,6 @@ static WINAPI int console_kind_ref(HANDLE h, tt_object **out_obj)
     if (!tt_console_attached()) { if (out_obj) *out_obj = nullptr; return 0; }
     return console_kind_ref_attached(h, out_obj);
 }
-static int console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
 static DWORD console_input_mode = 0x1F7, console_output_mode = 0x7;   /* defaults; output includes VIRTUAL_TERMINAL_PROCESSING */
 DWORD tt_console_input_mode(void)
 {
@@ -1638,9 +1640,9 @@ static WINAPI TT_K32_NOSP BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return get_console_mode_attached_ms(h, m);
 }
-static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
+static WINAPI __attribute__((noinline, cold)) BOOL set_console_mode_attached_ms(HANDLE h, DWORD m)
 {
-    int k = console_kind(h);
+    int k = console_kind_ref_attached(h, nullptr);
     if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* modes conhost does not know are refused: input ENABLE_PROCESSED_INPUT..ENABLE_VIRTUAL_TERMINAL_INPUT,
      * output ENABLE_PROCESSED_OUTPUT..ENABLE_LVB_GRID_WORLDWIDE */
@@ -1649,6 +1651,11 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
     if (k == 'i') { console_input_mode = m; tt_console_input_mode_io(nullptr, &m); tt_tty_mode_changed(); }
     else { console_output_mode = m; tt_console_buffer_mode(h, nullptr, &m); }
     return TRUE;
+}
+static WINAPI TT_K32_NOSP BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
+{
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return set_console_mode_attached_ms(h, m);
 }
 static pthread_mutex_t console_attach_lock = PTHREAD_MUTEX_INITIALIZER;
 static int console_attach_init = 0;   /* atomic: 0 uninit, 1 initing, 2 done */

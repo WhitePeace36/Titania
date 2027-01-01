@@ -87,7 +87,7 @@ asm(".text\n"
 
 namespace {
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define CB_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 constexpr DWORD WDT_INPROC_CALL_   = 0x48746457u;
 constexpr DWORD WDT_INPROC64_CALL_ = 0x50746457u;
@@ -144,7 +144,7 @@ static_assert(sizeof(SOLE_AUTHENTICATION_SERVICE_) == (TT_64 ? 24 : 16), "SOLE_A
 
 void raise_rpc(DWORD st)
 {
-    api<void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *)>("kernel32", "RaiseException")(st, 0, 0, nullptr);
+    CB_API("kernel32", "RaiseException", void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))(st, 0, 0, nullptr);
 }
 
 inline ULONG align_len_checked(ULONG n, ULONG mask, DWORD *err)
@@ -210,7 +210,7 @@ volatile LONG g_wow_loaded = 0;
 void *resolve_pe_export(HMODULE mod, const char *name)
 {
     if (!mod || !name) return nullptr;
-    return (void *)api<FARPROC (WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress")(mod, name);
+    return (void *)CB_API("kernel32", "GetProcAddress", FARPROC (WINAPI *)(HMODULE, const char *))(mod, name);
 }
 
 bool ensure_ndr_ext_tables(void ***out_ext, void ***out_fwd)
@@ -225,7 +225,7 @@ bool ensure_ndr_ext_tables(void ***out_ext, void ***out_fwd)
 
     /* Resolve DLL exports and allocate guest-heap tables OUTSIDE g_ndr_ext_lock (never hold lock across LoadLibraryW) */
     typedef HMODULE (WINAPI *loadlib_t)(const WCHAR *);
-    loadlib_t load_lib = api<loadlib_t>("kernel32", "LoadLibraryW");
+    loadlib_t load_lib = CB_API("kernel32", "LoadLibraryW", loadlib_t);
     HMODULE h_rpc = load_lib ? load_lib((const WCHAR *)u"rpcrt4.dll") : nullptr;
     HMODULE h_cb  = load_lib ? load_lib((const WCHAR *)u"combase.dll") : nullptr;
 
@@ -331,7 +331,7 @@ static WINAPI void tt_combase_ndr_ext_sbuf_init(RPC_MESSAGE_ *msg, MIDL_STUB_MES
         }
     }
     typedef void (WINAPI *init_fn_t)(RPC_MESSAGE_ *, MIDL_STUB_MESSAGE_ *, const MIDL_STUB_DESC_ *, IRpcChannelBuffer_ *);
-    init_fn_t fn = api<init_fn_t>("rpcrt4", "NdrStubInitialize");
+    init_fn_t fn = CB_API("rpcrt4", "NdrStubInitialize", init_fn_t);
     if (!fn) {
         raise_rpc(ndr::RPC_S_INTERNAL_ERROR);
         return;
@@ -358,7 +358,7 @@ static WINAPI HRESULT tt_combase_ndr_ole_dll_gco(const GUID *rclsid, const GUID 
 
     typedef HRESULT (WINAPI *gco_fn_t)(const GUID *, const GUID *, void **, const ProxyFileInfo_ **,
                                        const GUID *, CStdPSFactoryBuf_ *);
-    gco_fn_t fn = api<gco_fn_t>("rpcrt4", "NdrDllGetClassObject");
+    gco_fn_t fn = CB_API("rpcrt4", "NdrDllGetClassObject", gco_fn_t);
     if (!fn) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
     return fn(rclsid, riid, ppv, list, dll_clsid, factory);
 }
@@ -531,7 +531,7 @@ static WINAPI void tt_HSTRING_UserFree64(ULONG *flags, HSTRING *ph)
     HSTRING h = *ph;
     if (h) {
         if (probe_hstring_valid(h, true))
-            api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(h);
+            CB_API("combase", "WindowsDeleteString", HRESULT (WINAPI *)(HSTRING))(h);
         *ph = nullptr;
     }
 }
@@ -585,7 +585,7 @@ static WINAPI HRESULT tt_CoUnloadingWOW(BOOL fLoad)
     __atomic_store_n(&g_wow_loaded, fLoad ? 1 : 0, __ATOMIC_RELEASE);
     if (!fLoad) {
         typedef void (WINAPI *free_unused_t)(DWORD, DWORD);
-        free_unused_t fn = api<free_unused_t>("ole32", "CoFreeUnusedLibrariesEx");
+        free_unused_t fn = CB_API("ole32", "CoFreeUnusedLibrariesEx", free_unused_t);
         if (fn) fn(0, 0);
     }
     return S_OK;
@@ -614,9 +614,9 @@ static WINAPI HRESULT tt_UpdateDCOMSettings(void)
     typedef LONG (WINAPI *reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *reg_close_t)(HANDLE);
 
-    reg_open_t  reg_open  = api<reg_open_t>("advapi32", "RegOpenKeyExW");
-    reg_query_t reg_query = api<reg_query_t>("advapi32", "RegQueryValueExW");
-    reg_close_t reg_close = api<reg_close_t>("advapi32", "RegCloseKey");
+    reg_open_t  reg_open  = CB_API("advapi32", "RegOpenKeyExW", reg_open_t);
+    reg_query_t reg_query = CB_API("advapi32", "RegQueryValueExW", reg_query_t);
+    reg_close_t reg_close = CB_API("advapi32", "RegCloseKey", reg_close_t);
 
     BOOL enable_dcom = TRUE;
     DWORD authn_level = 2; /* RPC_C_AUTHN_LEVEL_CONNECT */

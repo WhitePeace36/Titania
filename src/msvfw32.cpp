@@ -330,11 +330,7 @@ static_assert(sizeof(DRAWDIBTIME_) == 28, "DRAWDIBTIME size");
 
 /* ================================================================== Dynamic builtin API lookup */
 
-template <class F>
-static inline F lookup_api(const char *dll, const char *name)
-{
-    return (F)tt_builtin_lookup(dll, name);
-}
+#define VFW_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 static inline int64_t monotonic_ms()
 {
@@ -366,7 +362,7 @@ static void copy_wstr_w(WCHAR *dst, size_t cap, const WCHAR *src)
 static std::u16string mb_to_u16(const char *s)
 {
     if (!s || !*s) return {};
-    auto mb = lookup_api<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    auto mb = VFW_API("kernel32", "MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
     if (!mb) return tt_ascii_to_u16(s);
     int n = mb(0, 0, s, -1, nullptr, 0);
     if (n <= 1) return {};
@@ -2122,7 +2118,7 @@ static void free_hic_mod(void *p)
 {
     HMODULE mod = (HMODULE)p;
     if (!mod) return;
-    auto free_lib = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
+    auto free_lib = VFW_API("kernel32", "FreeLibrary", BOOL (WINAPI *)(HMODULE));
     if (free_lib) free_lib(mod);
 }
 
@@ -2140,7 +2136,7 @@ static void teardown_hic(HicEntry *e, tt::UnwindUndo *handoff = nullptr)
 
     if (e->hdrv) {
         if (e->owns_hdrv) {
-            auto close_drv = lookup_api<LRESULT (WINAPI *)(HANDLE, LPARAM, LPARAM)>("winmm", "CloseDriver");
+            auto close_drv = VFW_API("winmm", "CloseDriver", LRESULT (WINAPI *)(HANDLE, LPARAM, LPARAM));
             if (close_drv) close_drv(e->hdrv, 0, 0);
         }
     } else if (e->proc && tt_code_callable((const void *)e->proc)) {
@@ -2219,8 +2215,8 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
 static HANDLE open_dll_driver(DWORD fccType, DWORD fccHandler, UINT wMode, const std::u16string &path)
 {
     if (path.empty()) return nullptr;
-    auto load_lib = lookup_api<HMODULE (WINAPI *)(const WCHAR *)>("kernel32", "LoadLibraryW");
-    auto get_proc = lookup_api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress");
+    auto load_lib = VFW_API("kernel32", "LoadLibraryW", HMODULE (WINAPI *)(const WCHAR *));
+    auto get_proc = VFW_API("kernel32", "GetProcAddress", void *(WINAPI *)(HMODULE, const char *));
     if (!load_lib || !get_proc) return nullptr;
     HMODULE mod = load_lib((const WCHAR *)path.c_str());
     if (!mod) return nullptr;
@@ -2244,7 +2240,7 @@ static HANDLE open_dll_driver(DWORD fccType, DWORD fccHandler, UINT wMode, const
 static bool lookup_drivers32_registry(DWORD fccType, DWORD fccHandler, std::u16string &out_path)
 {
     DWORD saved_gle = tt_get_last_error();
-    auto reg_get = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    auto reg_get = VFW_API("advapi32", "RegGetValueW", LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     char val_a[10];
     val_a[0] = (char)(fccType & 0xFF);
     val_a[1] = (char)((fccType >> 8) & 0xFF);
@@ -2269,7 +2265,7 @@ static bool lookup_drivers32_registry(DWORD fccType, DWORD fccHandler, std::u16s
             return true;
         }
     }
-    auto get_ini = lookup_api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW");
+    auto get_ini = VFW_API("kernel32", "GetPrivateProfileStringW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *));
     if (get_ini && get_ini((const WCHAR *)u"Drivers32", (const WCHAR *)val_w.c_str(), (const WCHAR *)u"", buf, MAX_PATH, (const WCHAR *)u"system.ini") > 0 && buf[0]) {
         out_path = (const char16_t *)buf;
         tt_set_last_error(saved_gle);
@@ -2451,7 +2447,7 @@ static void teardown_dd(DrawDibState *dd, tt::UnwindUndo *handoff = nullptr)
     }
     close_dd_hic(dd->hic, dd->hic_begun);
     if (dd->own_pal && dd->hpal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
         if (del_obj) del_obj(dd->hpal);
     }
     {
@@ -2526,7 +2522,7 @@ static HANDLE create_palette_from_dib(const BITMAPINFOHEADER_ *bi)
         lp->palPalEntry[i].peBlue = q[i].rgbBlue;
         lp->palPalEntry[i].peFlags = 0;
     }
-    auto create_pal = lookup_api<HANDLE (WINAPI *)(const LOGPALETTE_ *)>("gdi32", "CreatePalette");
+    auto create_pal = VFW_API("gdi32", "CreatePalette", HANDLE (WINAPI *)(const LOGPALETTE_ *));
     return create_pal ? create_pal(lp) : nullptr;
 }
 
@@ -2672,19 +2668,19 @@ static MciWndState *find_mciwnd_locked(HWND h)
 
 static DWORD mci_send_cmd_w(UINT id, UINT msg, DWORD_PTR flags, DWORD_PTR param)
 {
-    auto fn = lookup_api<DWORD (WINAPI *)(UINT, UINT, DWORD_PTR, DWORD_PTR)>("winmm", "mciSendCommandW");
+    auto fn = VFW_API("winmm", "mciSendCommandW", DWORD (WINAPI *)(UINT, UINT, DWORD_PTR, DWORD_PTR));
     return fn ? fn(id, msg, flags, param) : MCIERR_DRIVER_;
 }
 
 static DWORD mci_send_str_w(const WCHAR *cmd, WCHAR *ret, UINT ret_len, HWND cb)
 {
-    auto fn = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, UINT, HWND)>("winmm", "mciSendStringW");
+    auto fn = VFW_API("winmm", "mciSendStringW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, UINT, HWND));
     return fn ? fn(cmd, ret, ret_len, cb) : MCIERR_DRIVER_;
 }
 
 static UINT mci_get_dev_id_w(const WCHAR *name)
 {
-    auto fn = lookup_api<UINT (WINAPI *)(const WCHAR *)>("winmm", "mciGetDeviceIDW");
+    auto fn = VFW_API("winmm", "mciGetDeviceIDW", UINT (WINAPI *)(const WCHAR *));
     return fn ? fn(name) : 0;
 }
 
@@ -2990,8 +2986,8 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_PAINT_) {
         struct RECT_ { LONG left, top, right, bottom; };
         struct { HDC hdc; BOOL fErase; RECT_ rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; } ps{};
-        auto begin_paint = lookup_api<HDC (WINAPI *)(HWND, void *)>("user32", "BeginPaint");
-        auto end_paint = lookup_api<BOOL (WINAPI *)(HWND, const void *)>("user32", "EndPaint");
+        auto begin_paint = VFW_API("user32", "BeginPaint", HDC (WINAPI *)(HWND, void *));
+        auto end_paint = VFW_API("user32", "EndPaint", BOOL (WINAPI *)(HWND, const void *));
         if (begin_paint && end_paint) {
             begin_paint(hwnd, &ps);
             end_paint(hwnd, &ps);
@@ -3135,14 +3131,14 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             l.unlock();
             if (lp && wp > 0) {
                 if (msg == MCIWNDM_GETERRORW_) {
-                    auto fn = lookup_api<BOOL (WINAPI *)(DWORD, WCHAR *, UINT)>("winmm", "mciGetErrorStringW");
+                    auto fn = VFW_API("winmm", "mciGetErrorStringW", BOOL (WINAPI *)(DWORD, WCHAR *, UINT));
                     WCHAR tmp[256] = {};
                     if (fn && fn(err, tmp, 256))
                         mciwnd_write_out_str(lp, wp, std::u16string((const char16_t *)tmp), true);
                     else if (tt_mem_writable((void *)lp, sizeof(WCHAR)))
                         *(WCHAR *)lp = 0;
                 } else {
-                    auto fn = lookup_api<BOOL (WINAPI *)(DWORD, char *, UINT)>("winmm", "mciGetErrorStringA");
+                    auto fn = VFW_API("winmm", "mciGetErrorStringA", BOOL (WINAPI *)(DWORD, char *, UINT));
                     char tmp[256] = {};
                     if (fn && fn(err, tmp, 256))
                         mciwnd_write_out_ascii(lp, wp, tmp, false);
@@ -3246,7 +3242,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
     }
 
-    auto def_proc = lookup_api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW");
+    auto def_proc = VFW_API("user32", "DefWindowProcW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     return def_proc ? def_proc(hwnd, msg, wp, lp) : 0;
 }
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
@@ -3582,7 +3578,7 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
 
     LRESULT r = ICERR_UNSUPPORTED_;
     if (hdrv) {
-        auto send_drv = lookup_api<LRESULT (WINAPI *)(HANDLE, UINT, LPARAM, LPARAM)>("winmm", "SendDriverMessage");
+        auto send_drv = VFW_API("winmm", "SendDriverMessage", LRESULT (WINAPI *)(HANDLE, UINT, LPARAM, LPARAM));
         if (send_drv) r = send_drv(hdrv, msg, (LPARAM)dw1, (LPARAM)dw2);
     } else if (proc && tt_code_callable((const void *)proc)) {
         tt::AppCall app;
@@ -4222,7 +4218,7 @@ static WINAPI BOOL tt_DrawDibEnd(HANDLE hdd)
     }
     close_dd_hic(old_hic, old_hic_begun);
     if (old_pal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
         if (del_obj) del_obj(old_pal);
     }
     return TRUE;
@@ -4315,7 +4311,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     if (!tt::try_vec_grow(new_bi_in, in_hdr_sz)) {
         close_dd_hic(new_hic, new_hic_begun);
         if (new_pal) {
-            auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
             if (del_obj) del_obj(new_pal);
         }
         return FALSE;
@@ -4324,7 +4320,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     if (!g_bi_out) {
         close_dd_hic(new_hic, new_hic_begun);
         if (new_pal) {
-            auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
             if (del_obj) del_obj(new_pal);
         }
         return FALSE;
@@ -4345,7 +4341,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         }
     }
     if (new_pal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
         if (del_obj) del_obj(new_pal);
     }
     dd->hdc = hdc;
@@ -4377,7 +4373,7 @@ static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BI
     }
     close_dd_hic(old_hic, old_hic_begun);
     if (old_pal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
         if (del_obj) del_obj(old_pal);
     }
     return ok;
@@ -4415,10 +4411,10 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
         tt::UnwindLock op(ref.ptr->op_mtx);   /* (a codec of the program can fail in it, or at the program's picture) */
         DrawDibState *dd = ref.ptr;
 
-        auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
-        auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
-        auto stretch_dib = lookup_api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD)>("gdi32", "StretchDIBits");
-        auto set_stretch = lookup_api<int (WINAPI *)(HDC, int)>("gdi32", "SetStretchBltMode");
+        auto sel_pal = VFW_API("gdi32", "SelectPalette", HANDLE (WINAPI *)(HDC, HANDLE, BOOL));
+        auto real_pal = VFW_API("gdi32", "RealizePalette", UINT (WINAPI *)(HDC));
+        auto stretch_dib = VFW_API("gdi32", "StretchDIBits", int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD));
+        auto set_stretch = VFW_API("gdi32", "SetStretchBltMode", int (WINAPI *)(HDC, int));
 
         /* DDF_UPDATE: redraw the cached frame onto hdc */
         if (wFlags & DDF_UPDATE_) {
@@ -4592,7 +4588,7 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
 
     close_dd_hic(old_hic, old_hic_begun);
     if (old_pal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
         if (del_obj) del_obj(old_pal);
     }
     return result;
@@ -4643,7 +4639,7 @@ static WINAPI BOOL tt_DrawDibSetPalette(HANDLE hdd, HANDLE hpal)
         dd->own_pal = false;
     }
     if (old_pal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
         if (del_obj) del_obj(old_pal);
     }
     return TRUE;
@@ -4679,7 +4675,7 @@ static WINAPI BOOL tt_DrawDibChangePalette(HANDLE hdd, int iStart, int iLen, PAL
         hpal = dd->hpal;
     }
     if (hpal && iLen > 0) {
-        auto set_pal = lookup_api<UINT (WINAPI *)(HANDLE, UINT, UINT, const void *)>("gdi32", "SetPaletteEntries");
+        auto set_pal = VFW_API("gdi32", "SetPaletteEntries", UINT (WINAPI *)(HANDLE, UINT, UINT, const void *));
         if (set_pal) set_pal(hpal, (UINT)iStart, (UINT)iLen, entries);
     }
     return TRUE;
@@ -4692,8 +4688,8 @@ static WINAPI UINT tt_DrawDibRealize(HANDLE hdd, HDC hdc, BOOL fBackground)
     if (!ref.ptr) return 0;
     tt::UnwindLock op(ref.ptr->op_mtx);
     if (!ref.ptr->hpal) return 0;
-    auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
-    auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
+    auto sel_pal = VFW_API("gdi32", "SelectPalette", HANDLE (WINAPI *)(HDC, HANDLE, BOOL));
+    auto real_pal = VFW_API("gdi32", "RealizePalette", UINT (WINAPI *)(HDC));
     if (sel_pal) sel_pal(hdc, ref.ptr->hpal, fBackground);
     return real_pal ? real_pal(hdc) : 0;
 }
@@ -4812,28 +4808,28 @@ static WINAPI LRESULT tt_ICMThunk32(DWORD a1, DWORD a2, DWORD a3, DWORD a4, DWOR
 static WINAPI BOOL tt_GetOpenFileNamePreviewA(void *lpofn)
 {
     if (!lpofn) return FALSE;
-    auto fn = lookup_api<BOOL (WINAPI *)(void *)>("comdlg32", "GetOpenFileNameA");
+    auto fn = VFW_API("comdlg32", "GetOpenFileNameA", BOOL (WINAPI *)(void *));
     return fn ? fn(lpofn) : FALSE;
 }
 
 static WINAPI BOOL tt_GetOpenFileNamePreviewW(void *lpofn)
 {
     if (!lpofn) return FALSE;
-    auto fn = lookup_api<BOOL (WINAPI *)(void *)>("comdlg32", "GetOpenFileNameW");
+    auto fn = VFW_API("comdlg32", "GetOpenFileNameW", BOOL (WINAPI *)(void *));
     return fn ? fn(lpofn) : FALSE;
 }
 
 static WINAPI BOOL tt_GetSaveFileNamePreviewA(void *lpofn)
 {
     if (!lpofn) return FALSE;
-    auto fn = lookup_api<BOOL (WINAPI *)(void *)>("comdlg32", "GetSaveFileNameA");
+    auto fn = VFW_API("comdlg32", "GetSaveFileNameA", BOOL (WINAPI *)(void *));
     return fn ? fn(lpofn) : FALSE;
 }
 
 static WINAPI BOOL tt_GetSaveFileNamePreviewW(void *lpofn)
 {
     if (!lpofn) return FALSE;
-    auto fn = lookup_api<BOOL (WINAPI *)(void *)>("comdlg32", "GetSaveFileNameW");
+    auto fn = VFW_API("comdlg32", "GetSaveFileNameW", BOOL (WINAPI *)(void *));
     return fn ? fn(lpofn) : FALSE;
 }
 
@@ -4857,8 +4853,8 @@ static CDECL BOOL tt_MCIWndRegisterClass(void)
         LPCWSTR   lpszMenuName;
         LPCWSTR   lpszClassName;
     } wc{};
-    auto get_mod = lookup_api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW");
-    auto reg_cls = lookup_api<WORD (WINAPI *)(const void *)>("user32", "RegisterClassW");
+    auto get_mod = VFW_API("kernel32", "GetModuleHandleW", HINSTANCE (WINAPI *)(LPCWSTR));
+    auto reg_cls = VFW_API("user32", "RegisterClassW", WORD (WINAPI *)(const void *));
     if (!reg_cls) return FALSE;
     wc.style = 0x4000 /* CS_GLOBALCLASS */ | 0x0008 /* CS_DBLCLKS */ | 0x0020 /* CS_OWNDC */;
     wc.lpfnWndProc = mciwnd_proc;
@@ -4877,7 +4873,7 @@ static CDECL BOOL tt_MCIWndRegisterClass(void)
 static CDECL HWND tt_MCIWndCreateW(HWND hwndParent, HINSTANCE hInstance, DWORD dwStyle, const WCHAR *szFile)
 {
     if (!tt_MCIWndRegisterClass()) return nullptr;
-    auto create_wnd = lookup_api<HWND (WINAPI *)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>("user32", "CreateWindowExW");
+    auto create_wnd = VFW_API("user32", "CreateWindowExW", HWND (WINAPI *)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *));
     if (!create_wnd) return nullptr;
 
     DWORD win_style = dwStyle & 0xFFFF0000u;
@@ -4893,7 +4889,7 @@ static CDECL HWND tt_MCIWndCreateW(HWND hwndParent, HINSTANCE hInstance, DWORD d
             param.file = std::move(tmp);
     }
     if (!hInstance) {
-        auto get_mod = lookup_api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW");
+        auto get_mod = VFW_API("kernel32", "GetModuleHandleW", HINSTANCE (WINAPI *)(LPCWSTR));
         if (get_mod) hInstance = get_mod(nullptr);
     }
     const MciWndCreateParam *prev_param = nullptr;

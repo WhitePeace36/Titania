@@ -1433,19 +1433,24 @@ static WINAPI void tt_SetFileApisToOEM(void) { tt_file_apis_oem = true; }
 /* the console's code pages start as the OEM code page; only valid code pages can be set. A process without a console
  * (DETACHED_PROCESS, a GUI program that allocated none) has none: 0, and setting one fails with ERROR_INVALID_HANDLE */
 bool WINAPI tt_console_cp_io(bool output, UINT *get, const UINT *set);   /* console_output.cpp */
-static WINAPI UINT tt_GetConsoleCP(void)
+extern int tt_has_console;   /* kernel32.cpp: initialized by tt_console_init_peb() before guest entry */
+static WINAPI __attribute__((noinline, cold)) UINT get_console_cp_attached_ms(bool output)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    UINT cp = console_cp;
-    if (tt_console_cp_io(false, &cp, nullptr) && cp) return cp;
-    return console_cp;
+    UINT def = output ? console_out_cp : console_cp;
+    UINT cp = def;
+    if (tt_console_cp_io(output, &cp, nullptr) && cp) return cp;
+    return def;
 }
-static WINAPI UINT tt_GetConsoleOutputCP(void)
+static WINAPI __attribute__((no_stack_protector)) UINT tt_GetConsoleCP(void)
 {
-    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    UINT cp = console_out_cp;
-    if (tt_console_cp_io(true, &cp, nullptr) && cp) return cp;
-    return console_out_cp;
+    if (!__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return get_console_cp_attached_ms(false);
+}
+static WINAPI __attribute__((no_stack_protector)) UINT tt_GetConsoleOutputCP(void)
+{
+    if (!__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return get_console_cp_attached_ms(true);
 }
 static bool cp_is_valid(UINT cp)
 {

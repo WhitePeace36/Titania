@@ -152,11 +152,60 @@ bool animator_switch(Target *t)
     }
     return true;
 }
+}
+extern bool tt_process_is_shutting_down(void);
+namespace {
 struct AnimatorWaitHandle {
     HANDLE h;
     tt_object *obj = NULL;
     AnimatorWaitHandle *next = NULL;
 };
+constexpr unsigned ANIM_WAIT_POOL_CAP = 64;
+AnimatorWaitHandle *g_anim_wait_pool[ANIM_WAIT_POOL_CAP];
+int32_t g_anim_wait_pool_n = 0;
+uint32_t g_anim_wait_pool_hint = 0;
+AnimatorWaitHandle *anim_wait_pool_try_pop()
+{
+    if (__atomic_load_n(&g_anim_wait_pool_n, __ATOMIC_ACQUIRE) <= 0) return NULL;
+    unsigned start = __atomic_load_n(&g_anim_wait_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < ANIM_WAIT_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (ANIM_WAIT_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_anim_wait_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (AnimatorWaitHandle *w = __atomic_exchange_n(&g_anim_wait_pool[idx], (AnimatorWaitHandle *)NULL, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_anim_wait_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_anim_wait_pool_hint, idx, __ATOMIC_RELAXED);
+            return w;
+        }
+    }
+    return NULL;
+}
+bool anim_wait_pool_try_push(AnimatorWaitHandle *w)
+{
+    if (!w || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_anim_wait_pool_n, __ATOMIC_RELAXED) >= (int32_t)ANIM_WAIT_POOL_CAP) return false;
+    w->h = NULL;
+    w->obj = NULL;
+    w->next = NULL;
+    unsigned start = __atomic_load_n(&g_anim_wait_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < ANIM_WAIT_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (ANIM_WAIT_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_anim_wait_pool[idx], __ATOMIC_RELAXED) != NULL) continue;
+        AnimatorWaitHandle *exp = NULL;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_anim_wait_pool[idx], &exp, w, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_anim_wait_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_anim_wait_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+void anim_wait_recycle(AnimatorWaitHandle *w)
+{
+    if (!w) return;
+    if (!anim_wait_pool_try_push(w)) delete w;
+}
 AnimatorWaitHandle *retired_wait_handles = NULL;
 void animator_drain_retired_waits();
 TT_RETIRE_DRAIN_HOOK(g_dcomp_wait_drain_hook, animator_drain_retired_waits)
@@ -195,7 +244,9 @@ void animator_drain_retired_waits()
         }
         if (cur->h && cur->obj) tt_handle_close_if(cur->h, cur->obj);
         if (cur->obj) tt_object_release(cur->obj);
-        delete cur;
+        cur->h = NULL;
+        cur->obj = NULL;
+        anim_wait_recycle(cur);
     }
     repush_u.end();
 }
@@ -228,17 +279,35 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     {
         Lock l;
         if (t->latency && !t->dead) {
-            wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL, NULL };
+            {
+                tt::NoStop ns;
+                wh = anim_wait_pool_try_pop();
+                if (!wh) wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL, NULL };
+                if (wh) {
+                    wh->h = NULL;
+                    wh->obj = NULL;
+                    wh->next = NULL;
+                    wait_u.held(wh);
+                }
+            }
             if (wh) {
                 tt::Ref wait_ref;
                 if (tt_duplicate_handle_ref(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */, &wait_ref) && wait_ref) {
+                    tt::NoStop ns;
                     wh->h = wait;
                     wh->obj = wait_ref.release();
-                    wait_u.held(wh);
                 } else {
                     wait = NULL;
-                    delete wh;
-                    wh = NULL;
+                    AnimatorWaitHandle *drop = NULL;
+                    bool pushed = false;
+                    {
+                        tt::NoStop ns;
+                        drop = wh;
+                        wh = NULL;
+                        wait_u.held(nullptr);
+                        pushed = anim_wait_pool_try_push(drop);
+                    }
+                    if (!pushed) delete drop;
                 }
             }
         }

@@ -15,6 +15,8 @@
 #include "util/unwind_undo.h"
 #include <float.h>
 
+extern bool tt_process_is_shutting_down(void);
+
 namespace d2d {
 
 static tt::FiberVal<bool> tl_cmdlist_draining;
@@ -944,6 +946,52 @@ struct BoundsState {
 };
 void d2d_drain_retired_play_states();
 
+static constexpr unsigned BOUNDS_STATE_POOL_CAP = 64;
+static BoundsState *g_bounds_state_pool[BOUNDS_STATE_POOL_CAP];
+static int32_t g_bounds_state_pool_n = 0;
+static uint32_t g_bounds_state_pool_hint = 0;
+
+static BoundsState *bounds_state_pool_try_pop()
+{
+    if (__atomic_load_n(&g_bounds_state_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_bounds_state_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < BOUNDS_STATE_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (BOUNDS_STATE_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_bounds_state_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (BoundsState *st = __atomic_exchange_n(&g_bounds_state_pool[idx], (BoundsState *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_bounds_state_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_bounds_state_pool_hint, idx, __ATOMIC_RELAXED);
+            return st;
+        }
+    }
+    return nullptr;
+}
+
+static bool bounds_state_pool_try_push(BoundsState *st)
+{
+    if (!st || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_bounds_state_pool_n, __ATOMIC_RELAXED) >= (int32_t)BOUNDS_STATE_POOL_CAP) return false;
+    st->active_prev = 0;
+    st->frames.clear();
+    st->measure = nullptr;
+    st->next_retired = nullptr;
+    st->shrink_tls = true;
+    unsigned start = __atomic_load_n(&g_bounds_state_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < BOUNDS_STATE_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (BOUNDS_STATE_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_bounds_state_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        BoundsState *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_bounds_state_pool[idx], &exp, st, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_bounds_state_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_bounds_state_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
 static BoundsState *g_d2d_retired_bounds_states = nullptr;
 
 static void bounds_state_repush_list(BoundsState *list)
@@ -993,12 +1041,15 @@ static void bounds_state_cleanup_handoff(BoundsState *st, tt::UnwindUndo *outer_
     if (st->shrink_tls && !tt_unwind_ending && tt_cur_fiber_tls) {
         if (auto *bv = tl_list_bounds.peek(); bv && bv->size() > st->active_prev) bv->resize(st->active_prev);
     }
+    if (st->frames.capacity() > 64) std::vector<BoundsFrame>().swap(st->frames);
+    bool pushed = false;
     {
         tt::NoStop ns;
         again_end.end();
         again.end();
+        pushed = bounds_state_pool_try_push(st);
     }
-    delete st;
+    if (!pushed) delete st;
 }
 static void bounds_state_cleanup(void *raw)
 {
@@ -1038,11 +1089,24 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
     if (std::find(bv0->begin(), bv0->end(), l) != bv0->end())
         return D2DERR_CYCLIC_GRAPH;
     if (tt_stack_ends(65536)) return E_OUTOFMEMORY;
-    auto *st = new (std::nothrow) BoundsState();
+    tt::UnwindUndo st_undo((void *)nullptr, bounds_state_cleanup);
+    tt::UnwindUndo end_undo((void *)nullptr, bounds_state_end_cleanup, /*at_end=*/true);
+    BoundsState *st = nullptr;
+    {
+        tt::NoStop ns;
+        st = bounds_state_pool_try_pop();
+        if (!st) st = new (std::nothrow) BoundsState();
+        if (st) {
+            st->active_prev = bv0->size();
+            st->frames.clear();
+            st->measure = nullptr;
+            st->next_retired = nullptr;
+            st->shrink_tls = true;
+            st_undo.held(st);
+            end_undo.held(st);
+        }
+    }
     if (!st) return E_OUTOFMEMORY;
-    st->active_prev = bv0->size();
-    tt::UnwindUndo st_undo(st, bounds_state_cleanup);
-    tt::UnwindUndo end_undo(st, bounds_state_end_cleanup, /*at_end=*/true);
 
     const Mat dpi_scale = { 96 / dpix, 0, 0, 96 / dpiy, 0, 0 };
     auto push_frame = [&](CommandList *cl, const Mat &w) -> HRESULT {

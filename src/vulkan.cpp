@@ -245,10 +245,8 @@ static VkResult tt_wrap_vkWaitSemaphoresKHR(VkDevice dev, const VkSemaphoreWaitI
 
 static std::unordered_map<VkQueue, VkDevice> *queue_devs(void)
 {
-    using M = std::unordered_map<VkQueue, VkDevice>;
-    alignas(M) static unsigned char b[sizeof(M)];
-    static auto *m = new (b) M();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<std::unordered_map<VkQueue, VkDevice>, tag>::get();
 }
 static void tt_wrap_vkGetDeviceQueue(VkDevice dev, uint32_t qfi, uint32_t qi, VkQueue *pQueue)
 {

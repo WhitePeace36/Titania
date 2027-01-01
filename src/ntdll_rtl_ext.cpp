@@ -789,10 +789,10 @@ static SQM_STATE_ g_sqm;
 
 struct TIME_FIELDS_ { SHORT Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday; };
 
-static NTSTATUS get_tz_bias_100ns(LONGLONG *bias_100ns)
+static WINAPI __attribute__((noinline, cold)) LONGLONG get_tz_bias_100ns_fallback(void)
 {
     LOOKUP_API(gtz, "kernel32", GetTimeZoneInformation, DWORD (WINAPI *)(void *));
-    if (!gtz) { *bias_100ns = 0; return ST_SUCCESS; }
+    if (!gtz) return 0;
     BYTE tzi[172] = {};
     DWORD mode = gtz(tzi);
     LONG bias = 0, std_bias = 0, dst_bias = 0;
@@ -800,8 +800,13 @@ static NTSTATUS get_tz_bias_100ns(LONGLONG *bias_100ns)
     memcpy(&std_bias, tzi + 84, 4);
     memcpy(&dst_bias, tzi + 168, 4);
     LONG total_min = bias + (mode == 2 ? dst_bias : (mode == 1 ? std_bias : 0));
-    *bias_100ns = (LONGLONG)total_min * 60LL * 10000000LL;
-    return ST_SUCCESS;
+    return (LONGLONG)total_min * 60LL * 10000000LL;
+}
+static inline __attribute__((always_inline)) LONGLONG get_tz_bias_100ns(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0))
+        return get_tz_bias_100ns_fallback();
+    return (LONGLONG)tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0020);
 }
 
 } // namespace
@@ -1776,26 +1781,24 @@ done:
 
 /* ================================================================== Time & Timezones */
 
-static WINAPI NTSTATUS tt_RtlLocalTimeToSystemTime(const LONGLONG *local_time, LONGLONG *sys_time)
+static WINAPI TT_NOSP NTSTATUS tt_RtlLocalTimeToSystemTime(const LONGLONG *local_time, LONGLONG *sys_time)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!local_time || !sys_time) return ST_INVALID_PARAMETER;
     LONGLONG lt = 0;
     if (!tt_probe_read_val(local_time, &lt, &st)) return st;
-    LONGLONG bias = 0;
-    get_tz_bias_100ns(&bias);
+    LONGLONG bias = get_tz_bias_100ns();
     if (!tt_probe_write_val(sys_time, (LONGLONG)(lt + bias), &st)) return st;
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlSystemTimeToLocalTime(const LONGLONG *sys_time, LONGLONG *local_time)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSystemTimeToLocalTime(const LONGLONG *sys_time, LONGLONG *local_time)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sys_time || !local_time) return ST_INVALID_PARAMETER;
     LONGLONG stv = 0;
     if (!tt_probe_read_val(sys_time, &stv, &st)) return st;
-    LONGLONG bias = 0;
-    get_tz_bias_100ns(&bias);
+    LONGLONG bias = get_tz_bias_100ns();
     if (!tt_probe_write_val(local_time, (LONGLONG)(stv - bias), &st)) return st;
     return ST_SUCCESS;
 }
